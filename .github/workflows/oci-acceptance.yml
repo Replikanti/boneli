@@ -278,9 +278,13 @@ jobs:
       # part 4) is skipped: it needs about 14 GB and 10 minutes, which
       # replica-acceptance.yml has. The 1 GiB at-size test
       # (`postgres_data_registered_dump_at_size`) is skipped too: it runs
-      # alone in the job `at-size` below (#271). `--exact` makes both
-      # skips match whole test names, so a new test whose name contains
-      # one of them still runs here.
+      # alone in the job `at-size` below (#271). The pod-order
+      # measurement (`pod_order::*`, #285, ADR-076) is skipped as well: it
+      # runs only in pod-order.yml, and each of its four tests panics
+      # without its `BONELI_POD_ORDER_*` settings, so a skip lost here
+      # turns this step red. `--exact` makes every skip match a whole
+      # test name, so a new test whose name contains one of them still
+      # runs here.
       # Also when a pull above failed.
       - name: Run node:22 and postgres:17 as one pod, the data, agent and replica tests
         if: ${{ !cancelled() }}
@@ -290,7 +294,9 @@ jobs:
             BONELI_CLAUDE_CODE_BINARY="$BONELI_CLAUDE_CODE_BINARY" \
             BONELI_EGRESS_BINARY=target/release/boneli-egress \
             cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture \
-            --exact --skip replica::cal_diy --skip postgres_data_registered_dump_at_size
+            --exact --skip replica::cal_diy --skip postgres_data_registered_dump_at_size \
+            --skip pod_order::fixture --skip pod_order::fixture_control --skip pod_order::cal_diy \
+            --skip pod_order::summary
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times
       # and the targets' SHA-256 are printed. They need no host preparation.

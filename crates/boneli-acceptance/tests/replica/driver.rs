@@ -31,14 +31,15 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use boneli_app::{
-    CaseOutcome, Command, ExecResult, ExitStatus, Git, ImageOrigin, ImageRef, LayerRef, Limits,
-    Phase, Refusals, RelativePath, Replica, ReplicaError, ReplicaPodId, RepoUrl, Sandbox,
-    SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, TestCase, TestReport,
-    WorkspaceBytes,
+    CaseOutcome, CheckoutId, Command, ExcludedFiles, ExecResult, ExitStatus, Git, ImageOrigin,
+    ImageRef, LayerRef, Limits, Phase, PreparedId, Refusals, RelativePath, Replica, ReplicaError,
+    ReplicaPodId, RepoUrl, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
+    ServiceRefusals, TestCase, TestReport, WorkspaceBytes,
 };
 use boneli_domain::CommitSha;
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
@@ -117,7 +118,7 @@ pub(super) type Pick = (&'static str, fn(&TestCase) -> bool);
 
 /// A file the sealed layers must hold exactly once: its path from the
 /// layer root, and its lower-case hex SHA-256 on amd64 and on arm64.
-pub(super) type SealedFile = (&'static str, [&'static str; 2]);
+pub(crate) type SealedFile = (&'static str, [&'static str; 2]);
 
 /// A check of the replica's own in an open pod: the adapter, the pod and
 /// the loaded configuration.
@@ -456,8 +457,11 @@ fn literal_environment(suite: &Suite) -> Vec<(String, String)> {
 }
 
 /// The adapter's sandbox, printing and keeping every exec it makes.
-pub(super) struct Recorder {
+pub(crate) struct Recorder {
     pod: Arc<LinuxSandbox>,
+    /// Whether the exec lines and failing commands' tails are left out:
+    /// the pod-order chain (#285) prints one line per pod instead.
+    quiet: AtomicBool,
     suites: Vec<Named>,
     seen: Mutex<Vec<Seen>>,
     /// The last report the adapter read (`cat --`), for a refused one.
@@ -473,6 +477,12 @@ pub(super) struct Recorder {
 }
 
 impl Recorder {
+    /// Leaves out (or prints again) the line of every exec and the tails
+    /// of a failing command.
+    pub(crate) fn set_quiet(&self, quiet: bool) {
+        self.quiet.store(quiet, Ordering::Relaxed);
+    }
+
     /// A short name for a command: `baseline <suite>` or `single <suite>`
     /// for a suite's command (the suite whose argument head it starts with
     /// and whose literal variables it carries), else the program's or the
@@ -604,7 +614,8 @@ impl Sandbox for Recorder {
         };
         // A placement's appends are summed after the prepare, not printed
         // one by one: 127 of them for a 12 MB artifact.
-        if seen.what != "artifact append" || seen.status != "Code(0)" {
+        let quiet = self.quiet.load(Ordering::Relaxed);
+        if !quiet && (seen.what != "artifact append" || seen.status != "Code(0)") {
             println!(
                 "replica acceptance: exec {}: {:.1} s, {}, stdout {} B, stderr {} B, pod \
                  memory.peak {} B (limits {} ms, {} B)",
@@ -619,6 +630,7 @@ impl Sandbox for Recorder {
             );
         }
         if let Ok(out) = &result
+            && !quiet
             && out.status != ExitStatus::Code(0)
             && !seen.what.starts_with("pg_isready")
         {
@@ -836,7 +848,7 @@ fn data_steps(seen: &[Seen]) -> (String, u64) {
     (each, sum)
 }
 
-pub(super) type Pods =
+pub(crate) type Pods =
     ReplicaPods<OciImageStore, Recorder, boneli_data_postgres::PostgresData<LinuxSandbox>>;
 
 /// The sealed layers as [`sealed`] counts them.
@@ -1168,12 +1180,34 @@ fn globs(args: &[String]) -> impl Iterator<Item = &String> {
         .step_by(2)
 }
 
-/// The shipped configuration `file` end to end: the fetch at its pinned
-/// commit, the prepare through the egress, the seal, an offline Verify
-/// pod, the baseline with its exclusions and their evidence, the data
-/// copies per run and the single tests, with what `checks` adds.
-pub(super) fn end_to_end(file: &str, checks: &Checks) {
-    let total = Instant::now();
+/// A shipped replica prepared as its acceptance and the pod-order
+/// measurement (#285) use it: the configuration loaded, the repository at
+/// its pinned commit, the images pulled, the install through the egress
+/// and the seal, with every check of the prepare.
+pub(crate) struct Shipped {
+    // Fields drop in this order: the egress and the pods first, the
+    // scratch directory they live in last.
+    pub(crate) egress: Egress,
+    pub(crate) pods: Pods,
+    pub(crate) recorder: Arc<Recorder>,
+    pub(crate) git: GitCli,
+    pub(crate) checkout: CheckoutId,
+    pub(crate) workspace: WorkspaceBytes,
+    pub(crate) prepared: PreparedId,
+    pub(crate) loaded: Config,
+    pub(crate) arch: Arch,
+    /// The runner paths (ADR-065, D2) through the port.
+    pub(crate) runner_paths: Vec<String>,
+    /// The excluded files (ADR-065, D7) through the port.
+    pub(crate) excluded_files: Vec<ExcludedFiles>,
+    pub(crate) scratch: Scratch,
+}
+
+/// The shipped configuration `file` fetched, pulled, prepared through the
+/// egress and sealed, each step checked and printed; `sealed_file` is a
+/// file the sealed layers must hold exactly once, with its SHA-256 per
+/// platform. The prepared layer is the caller's to release.
+pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>) -> Shipped {
     let text = config_text(file);
     let config = operator(&text);
     let loaded = load(&config, &LoadPolicy::default()).expect("the configuration loads");
@@ -1231,6 +1265,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     let data = loaded.data.as_ref().expect("a [data] table");
     let recorder = Arc::new(Recorder {
         pod: Arc::clone(&linux),
+        quiet: AtomicBool::new(false),
         suites: Named::of(&loaded),
         seen: Mutex::new(Vec::new()),
         report: Mutex::new(Vec::new()),
@@ -1265,8 +1300,6 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         timeouts: ArtifactTimeouts::default(),
     });
     let pods: Pods = ReplicaPods::new(parts).expect("the parts");
-    // The data-step time of every `open`, in milliseconds.
-    let mut opens: Vec<u64> = Vec::new();
     let mut held = Held {
         pods: &pods,
         open: Vec::new(),
@@ -1356,15 +1389,6 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     // lists, which are exactly the files the baseline must not report.
     let excluded_files = pods.excluded_files(&prepared).expect("the excluded files");
     assert_eq!(excluded_files, loaded.tests.excluded_files(arch));
-    let listed_files: Vec<&str> = excluded_files
-        .iter()
-        .flat_map(|e| e.files.iter().map(RelativePath::as_str))
-        .collect();
-    assert_eq!(listed_files, checks.unreported, "the excluded files");
-    println!(
-        "replica acceptance: excluded files on {}: {listed_files:?}",
-        platform()
-    );
     let allowed = egress.records("allowed");
     let refused = egress.records("refused");
     let down: u64 = egress
@@ -1398,9 +1422,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         hosts.keys().all(|h| !h.contains("github")),
         "a GitHub host in the egress records: {hosts:?}"
     );
-    let wanted = checks
-        .sealed_file
-        .map(|(path, _)| path.rsplit('/').next().unwrap_or(path));
+    let wanted = sealed_file.map(|(path, _)| path.rsplit('/').next().unwrap_or(path));
     let layer = sealed(&scratch.path("sandbox/layers"), wanted);
     let budget = loaded.prepare_limits.workspace_bytes + SEAL_METADATA_BUDGET;
     println!(
@@ -1430,7 +1452,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     assert!(disk.kept <= DEFAULT_TOTAL_LAYER_DISK_BUDGET);
     assert_eq!((disk.sealing, disk.removing), (0, 0));
     extent_classes(&scratch.path("sandbox/layers"));
-    if let Some((path, sha256)) = checks.sealed_file {
+    if let Some((path, sha256)) = sealed_file {
         let at: Vec<&Path> = layer.found.iter().map(|(rel, _)| rel.as_path()).collect();
         println!("replica acceptance: sealed files named like {path}: {at:?}");
         assert_eq!(at, [Path::new(path)], "exactly one, at {path}");
@@ -1443,12 +1465,71 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         assert_eq!(got, sha256[usize::from(arch == Arch::Arm64)], "{path}");
     }
 
+    // The caller holds the prepared layer from here on.
+    held.prepared.clear();
+    drop(held);
+    Shipped {
+        egress,
+        pods,
+        recorder,
+        git,
+        checkout,
+        workspace,
+        prepared,
+        loaded,
+        arch,
+        runner_paths,
+        excluded_files,
+        scratch,
+    }
+}
+
+/// The shipped configuration `file` end to end: the fetch at its pinned
+/// commit, the prepare through the egress, the seal, an offline Verify
+/// pod, the baseline with its exclusions and their evidence, the data
+/// copies per run and the single tests, with what `checks` adds.
+pub(super) fn end_to_end(file: &str, checks: &Checks) {
+    let total = Instant::now();
+    let shipped = shipped(file, checks.sealed_file);
+    let Shipped {
+        egress,
+        pods,
+        recorder,
+        git,
+        checkout,
+        workspace,
+        prepared,
+        loaded,
+        arch,
+        runner_paths,
+        excluded_files,
+        scratch,
+    } = &shipped;
+    let arch = *arch;
+    let data = loaded.data.as_ref().expect("a [data] table");
+    let listed_files: Vec<&str> = excluded_files
+        .iter()
+        .flat_map(|e| e.files.iter().map(RelativePath::as_str))
+        .collect();
+    assert_eq!(listed_files, checks.unreported, "the excluded files");
+    println!(
+        "replica acceptance: excluded files on {}: {listed_files:?}",
+        platform()
+    );
+    // The data-step time of every `open`, in milliseconds.
+    let mut opens: Vec<u64> = Vec::new();
+    let mut held = Held {
+        pods,
+        open: Vec::new(),
+        prepared: vec![prepared.clone()],
+    };
+
     // An offline Verify pod: PostgreSQL, the setup, the data steps, the
     // template.
     let mark = recorder.seen().len();
     let pod = timed(
         "open (PostgreSQL, health, setup, data steps, snapshot, sizing)",
-        || pods.open(&prepared, Phase::Verify, &workspace, vec![]),
+        || pods.open(prepared, Phase::Verify, workspace, vec![]),
     )
     .unwrap_or_else(|e| panic!("open: {e}"));
     held.open.push(pod.clone());
@@ -1469,7 +1550,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         })
         .expect("the maintenance database's URL");
     let sizes = psql(
-        &pods,
+        pods,
         &pod,
         checks.psql,
         &maintenance,
@@ -1485,7 +1566,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         fields[2].parse::<u64>().expect("max_wal_size"),
     );
     let stat = exec(
-        &pods,
+        pods,
         &pod,
         data.container.as_str(),
         "/bin/sh",
@@ -1502,9 +1583,9 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     assert!(free >= need);
     println!(
         "replica acceptance: in the pod: node {}, vitest {}, prisma {}",
-        exec(&pods, &pod, "app", "/usr/local/bin/node", &["--version"]),
-        version(&pods, &pod, "vitest"),
-        version(&pods, &pod, "prisma"),
+        exec(pods, &pod, "app", "/usr/local/bin/node", &["--version"]),
+        version(pods, &pod, "vitest"),
+        version(pods, &pod, "prisma"),
     );
 
     // Which runner paths the pod's workspace holds: every one the
@@ -1517,7 +1598,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         "sh",
     ];
     args.extend(runner_paths.iter().map(String::as_str));
-    let held_paths = exec(&pods, &pod, "app", "/bin/sh", &args);
+    let held_paths = exec(pods, &pod, "app", "/bin/sh", &args);
     let held_paths: Vec<&str> = held_paths.lines().collect();
     println!("replica acceptance: runner paths {runner_paths:?}, in the pod {held_paths:?}");
     for path in checks.runner_present {
@@ -1536,7 +1617,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             "replica acceptance: the workspace after setup: {} B",
             exported.len()
         );
-        let diff = git.diff(&checkout, &exported).expect("diff");
+        let diff = git.diff(checkout, &exported).expect("diff");
         assert!(
             diff.is_empty(),
             "the setup changed the tree:\n{}",
@@ -1559,7 +1640,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         }
         let environment = literal_environment(suite);
         let (all_files, status) = listed(
-            &pods,
+            pods,
             &pod,
             &environment,
             suite,
@@ -1568,7 +1649,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         );
         assert_eq!(status, ExitStatus::Code(0), "vitest list --filesOnly");
         let (all_cases, _) = listed(
-            &pods,
+            pods,
             &pod,
             &environment,
             suite,
@@ -1577,7 +1658,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         );
         for glob in globs(&args) {
             let (files_left, status) = listed(
-                &pods,
+                pods,
                 &pod,
                 &environment,
                 suite,
@@ -1586,7 +1667,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             );
             assert_eq!(status, ExitStatus::Code(0), "vitest list --exclude {glob}");
             let (cases_left, _) = listed(
-                &pods,
+                pods,
                 &pod,
                 &environment,
                 suite,
@@ -1654,7 +1735,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     for (suite, environment, args) in &exclusion_runs {
         let whole = timed(
             &format!("suite {} without its exclusions", suite.name),
-            || without_exclusions(&pods, &pod, environment, suite),
+            || without_exclusions(pods, &pod, environment, suite),
         );
         println!(
             "replica acceptance: suite {} without its exclusions: {whole}",
@@ -1662,7 +1743,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         );
         for glob in globs(args) {
             let alone = timed(&format!("the excluded {glob} on its own"), || {
-                excluded_alone(&pods, &pod, environment, suite, glob)
+                excluded_alone(pods, &pod, environment, suite, glob)
             });
             println!("replica acceptance: the excluded {glob} on its own: {alone}");
         }
@@ -1679,7 +1760,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     // only its suite's run. A `NoReport` is printed as such, not failed:
     // a file excluded for a late rejection may end that way (ADR-071), and
     // the acceptance does not turn its flake into its own.
-    for e in &excluded_files {
+    for e in excluded_files {
         for file in &e.files {
             let got = timed(&format!("File of the excluded {}", file.as_str()), || {
                 pods.test(&pod, &run("r1"), &Selection::File { file: file.clone() })
@@ -1717,7 +1798,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     // vitest's junit layout (ADR-058, D6): the file relative to the root
     // in `classname`, no `file` attribute, describe blocks joined by ` > `.
     let xml = exec(
-        &pods,
+        pods,
         &pod,
         "app",
         "/bin/sh",
@@ -1748,7 +1829,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             .database_url
             .expect("r1's url");
         psql(
-            &pods,
+            pods,
             &pod,
             checks.psql,
             &u1,
@@ -1762,7 +1843,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         assert_ne!(u1, u2);
         assert_eq!(
             psql(
-                &pods,
+                pods,
                 &pod,
                 checks.psql,
                 &u2,
@@ -1771,7 +1852,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             "t"
         );
         let (sql, what, holds) = checks.fresh_copy;
-        let answer = psql(&pods, &pod, checks.psql, &u2, sql);
+        let answer = psql(pods, &pod, checks.psql, &u2, sql);
         println!("replica acceptance: {what} in r2's fresh copy: {answer}");
         assert!(holds(&answer), "{what}: {answer}");
         assert_eq!(
@@ -1791,7 +1872,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         assert!(matches!(past, Err(ReplicaError::Data { .. })), "{past:?}");
     });
     if let Some(check) = checks.in_pod {
-        check(&pods, &pod, &loaded);
+        check(pods, &pod, loaded);
     }
 
     // Single tests from the baseline: the most deeply nested case, the
@@ -2013,7 +2094,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     // check (ADR-071, D3).
     if let Some(probe) = checks.rejection_probe {
         timed(&format!("rejection probe in {}", probe.suite), || {
-            rejection_probe(&pods, &pod, &loaded, arch, probe)
+            rejection_probe(pods, &pod, loaded, arch, probe)
         });
     }
 
@@ -2027,7 +2108,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         .map(|(name, text)| (format!("{}/{name}", checks.scratch_dir), *text))
         .collect();
     let scratch_workspace = workspace_plus(
-        &workspace,
+        workspace,
         scratch_files
             .iter()
             .map(|(p, text)| (p.as_str(), text.as_bytes().to_vec()))
@@ -2035,7 +2116,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     );
     let mark = recorder.seen().len();
     let spod = timed("open (the scratch files' pod)", || {
-        pods.open(&prepared, Phase::Verify, &scratch_workspace, vec![])
+        pods.open(prepared, Phase::Verify, &scratch_workspace, vec![])
     })
     .unwrap_or_else(|e| panic!("open the scratch pod: {e}"));
     held.open.push(spod.clone());
@@ -2051,7 +2132,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             pods.test(&spod, &run("s"), &whole(path))
         });
         let xml = exec(
-            &pods,
+            pods,
             &spod,
             "app",
             "/bin/sh",
@@ -2135,7 +2216,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     }
     timed("close (the scratch files' pod)", || pods.close(&spod)).expect("close");
     held.open.clear();
-    timed("release", || pods.release(&prepared)).expect("release");
+    timed("release", || pods.release(prepared)).expect("release");
     held.prepared.clear();
     drop(held);
     let refused = egress.records("refused");

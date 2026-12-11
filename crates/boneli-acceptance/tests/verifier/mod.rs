@@ -206,7 +206,7 @@ exec /usr/local/bin/node --test --test-reporter=junit --test-reporter-destinatio
 $files\", \"sh\"]";
 
 /// The fixture's configuration, changed in four places.
-fn gate_config() -> String {
+pub(crate) fn gate_config() -> String {
     let text = fixture_config();
     let baseline = text
         .lines()
@@ -247,7 +247,7 @@ fn gate_config_loads() {
 /// The scratch repository: every fixture file but its configuration, plus
 /// `lib/sum.js` and the excluded test, in one commit on `main`; its
 /// `GitCli` over a `file://` URL.
-fn repository(scratch: &Scratch) -> (GitCli, RepoUrl, CommitSha) {
+pub(crate) fn repository(scratch: &Scratch) -> (GitCli, RepoUrl, CommitSha) {
     fn copy(from: &Path, to: &Path) {
         for entry in fs::read_dir(from).expect("read the fixture") {
             let entry = entry.expect("an entry");
@@ -287,7 +287,11 @@ fn repository(scratch: &Scratch) -> (GitCli, RepoUrl, CommitSha) {
 
 /// The diff from `checkout` to its tree with `changes` (a path and its new
 /// content, `None` to remove it).
-fn diff_of(git: &GitCli, checkout: &CheckoutId, changes: &[(&str, Option<&str>)]) -> Vec<u8> {
+pub(crate) fn diff_of(
+    git: &GitCli,
+    checkout: &CheckoutId,
+    changes: &[(&str, Option<&str>)],
+) -> Vec<u8> {
     let snapshot = git.snapshot(checkout).expect("snapshot");
     let workspace = Workspace::<TreeRule>::decode(&snapshot, DEFAULT_MAX_NODES).expect("decode");
     let mut entries: Vec<(TreePath, Kind, Vec<u8>)> = workspace

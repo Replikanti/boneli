@@ -58,7 +58,7 @@ use boneli_sandbox_linux::{
 
 mod cal;
 mod documenso;
-mod driver;
+pub(crate) mod driver;
 
 use super::{
     NODE, OciRootfs, POSTGRES, Scratch, USER, dial, environment, parent, platform, workspace_plus,

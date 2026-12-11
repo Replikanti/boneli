@@ -35,6 +35,16 @@
 //! `boneli-verifier-replica` on the real `boneli-git-cli` over a `file://`
 //! scratch repository and that pod adapter, with the same two binaries.
 //!
+//! The pod-order measurement (`pod_order::*`, #285, ADR-076) repeats B,
+//! Q1, Q2 chains of `Verify` pods on the fixture replica (with and
+//! without a planted CPU burner during Q1, the control) and on Cal.diy,
+//! one TSV row per run, and `pod_order::summary` pools a run's rows per
+//! cell. They run only in the `pod-order` workflow, which dispatches the
+//! full measurement by hand and a smoke run on every pull request that
+//! touches it or `tests/pod_order/`; `oci-acceptance` skips all four by
+//! name, and each panics, naming the variable, without its
+//! `BONELI_POD_ORDER_*` settings.
+//!
 //! CI runs the target in the `oci-acceptance` workflow on x86_64 and
 //! arm64, weekly and on every pull request that touches the workflow,
 //! `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
@@ -47,6 +57,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod agent;
+mod pod_order;
 mod replica;
 mod starvation;
 mod support;

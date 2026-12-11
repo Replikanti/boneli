@@ -2328,6 +2328,29 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   acceptance's store pins `support::AGENT_CATALOGUE`, which also holds
   `POSTGRES` now, and `oci-acceptance` checks that a second pull of each
   pinned image opens no connection.
+- The pod-order measurement, part 1 of #285 (ADR-076, proposed):
+  whether a pod's outcome depends on the pod before it, the known limit
+  of ADR-074 D2. `pod_order::fixture`, `pod_order::fixture_control` and
+  `pod_order::cal_diy` in `boneli_acceptance_sandbox` repeat cycles of
+  the fix gate's pod B and two (or three) probe pods of pod T's shape
+  on the fixture replica and on Cal.diy; a probe test measures CPU,
+  timer wake-up, file reads and process starts at module top level and
+  reports each as a case held to a running-median threshold the harness
+  plants. Every run is one TSV row; `pod_order::summary` pools a run's
+  shards per cell and judges them by the rule ADR-076 fixed before any
+  run: an exact one-sided McNemar test of Q1 failing while Q2 passes,
+  Holm over the four components at 0.05, a void cap of 1 in 50, and a
+  control whose CPU burner during Q1 must show a hit; a verdict needs
+  all four cells of ADR-076 D4 at their sizes (the replication run's
+  cells with three probe pods, Q2 against Q3 judged in both
+  directions), and b and c are printed per shard. The new
+  `pod-order` workflow dispatches the measurement by hand (`size`,
+  `probes`, `only`) and runs a smoke on every pull request that touches
+  it or the code the chain runs; each dispatch has its own concurrency
+  group, and the chain checks the excluded files before its first cycle;
+  `oci-acceptance` skips the four tests by name. The setup of
+  `replica::driver::end_to_end` is now `shipped()`, which the Cal.diy
+  chain shares, and its recorder can be quiet.
 
 ### Changed
 

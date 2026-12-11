@@ -1,0 +1,323 @@
+name: pod-order
+
+# Whether a pod's outcome depends on the pod before it (#285, ADR-076):
+# chains of B, Q1, Q2 `Verify` pods (`pod_order::*` in the
+# `boneli_acceptance_sandbox` target), each run one TSV row, on both
+# architectures, pooled per cell by `pod_order::summary`.
+#
+# Cells (replica × leg) and shards:
+#
+# - `cal-diy-<arch>`: Cal.diy through `replicas/cal-diy.toml`; full: 5
+#   shards × 28 cycles (4 warm-up + 24), 120 measured cycles per leg
+#   (ADR-076, D4); with `probes` 3, 6 shards × 24 (4 + 20), 120 again.
+#   One cycle takes 4.2-8.1 min (ADR-076, D4), so a shard 117-227 min
+#   plus 10-20 min of setup: `timeout-minutes` 330 under GitHub's 360.
+# - `fixture-<arch>`: the fixture replica of the gate test; full: 1 shard
+#   × 484 cycles (4 + 480), about 52-67 min plus setup.
+# - `control-<arch>`: the fixture with a CPU burner during Q1, 44 cycles
+#   (4 + 40), in every run, smoke and `only` included: the summary fails
+#   unless it shows a hit, so a silence elsewhere counts only next to a
+#   harness that has shown it can see a planted cause.
+#
+# A smoke run (every pull request that touches this file or the code the
+# chain runs, listed under `paths`, and `size` smoke) runs 3 cycles (1
+# warm-up) per cell and the full control, and judges only the shape of
+# every shard and the control. A full dispatch with `probes` 2 judges the
+# four cells of ADR-076 D4, and the summary gives no verdict unless all
+# four are there at their sizes (120 / 480 measured cycles, W = 4). With
+# `probes` 3 (the replication run, D5) `only` names the cells that hit,
+# and each is judged at its size. `only` with `probes` 2 runs some cells
+# (`cal-diy-x86_64`) or shards (`cal-diy-x86_64/s3`) again and judges
+# only the shape: a shard is run again only when its measure job failed
+# or the summary named it missing or short, never a complete one, and the
+# record lists every run id, the replaced ones too (ADR-076, D3). Its rows
+# are pooled with the first run's by hand: the summary test runs
+# anywhere, it needs no host, and it then judges the whole design. No
+# schedule: the measurement runs when the pod schedule or the code checks
+# change (ADR-076, D5).
+#
+# Each measure job uploads `pod-order-<cell>-<shard>` (the rows and the
+# test's output); the summary job runs also when some failed, so a
+# missing or short shard fails it by name. The repository is public: the
+# minutes are not billed.
+#
+# A pull request from a fork runs `pull_request`, never
+# `pull_request_target`: the jobs get the default token with `contents:
+# read` and no secret, and the repository asks for approval before a
+# workflow of an outside contributor runs (as replica-acceptance.yml).
+on:
+  workflow_dispatch:
+    inputs:
+      size:
+        description: "smoke (3 cycles per cell) or full (ADR-076, D4)"
+        type: choice
+        options: [smoke, full]
+        default: smoke
+      probes:
+        description: "Probe pods per cycle: 2, or 3 for the replication run after a hit"
+        type: choice
+        options: ["2", "3"]
+        default: "2"
+      only:
+        description: "Comma-separated cells or cell/shard to run (empty: all; the control always runs)"
+        type: string
+        default: ""
+  pull_request:
+    paths:
+      - .github/workflows/pod-order.yml
+      - crates/boneli-acceptance/tests/pod_order/**
+      # What the chain runs: the shipped Cal.diy setup, the gate test's
+      # fixture configuration and helpers, the shared test support, the
+      # replica format and its pod adapter, and the gate it mirrors. A
+      # change there would otherwise surface only in the next full
+      # dispatch, after hours of runner time.
+      - crates/boneli-acceptance/tests/replica/**
+      - crates/boneli-acceptance/tests/verifier/**
+      - crates/boneli-acceptance/tests/support/**
+      - crates/boneli-acceptance/tests/sandbox.rs
+      - replicas/cal-diy.toml
+      - crates/boneli-replica-toml/**
+      - crates/boneli-verifier-replica/**
+      - crates/boneli-acceptance/fixtures/replica-node/**
+
+concurrency:
+  # A push to a pull request replaces its smoke run. Every dispatch has a
+  # group of its own: GitHub keeps one pending run per group and cancels
+  # an older pending one whatever `cancel-in-progress` says, so a shared
+  # group would drop a rerun queued behind a running measurement.
+  group: pod-order-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      expect: ${{ steps.plan.outputs.expect }}
+      judge: ${{ steps.plan.outputs.judge }}
+      excluded: ${{ steps.plan.outputs.excluded }}
+    steps:
+      # Shell only: the matrix, the expected rows per shard and what the
+      # summary judges.
+      - id: plan
+        env:
+          SIZE: ${{ inputs.size || 'smoke' }}
+          PROBES: ${{ inputs.probes || '2' }}
+          ONLY: ${{ inputs.only || '' }}
+        run: |
+          set -eu
+          case $SIZE in smoke | full) ;; *) echo "size '$SIZE' is not smoke or full"; exit 1 ;; esac
+          case $PROBES in 2 | 3) ;; *) echo "probes '$PROBES' is not 2 or 3"; exit 1 ;; esac
+          case $ONLY in *[!a-z0-9_,/-]*) echo "only holds a character no cell or shard has"; exit 1 ;; esac
+          if [ "$SIZE" = smoke ]; then
+            cal_shards=1 cal_cycles=3 cal_warm=1 fix_cycles=3 fix_warm=1
+          elif [ "$PROBES" = 2 ]; then
+            cal_shards=5 cal_cycles=28 cal_warm=4 fix_cycles=484 fix_warm=4
+          else
+            cal_shards=6 cal_cycles=24 cal_warm=4 fix_cycles=484 fix_warm=4
+          fi
+          # A verdict only on ADR-076 D4's design: a smoke, a shard
+          # named in `only`, or `only` with `probes` 2 (some cells of the
+          # decision run) judge the shape; the summary refuses a verdict
+          # on fewer cells or other sizes in any case.
+          judge=cells
+          [ "$SIZE" = smoke ] && judge=shape
+          case $ONLY in */*) judge=shape ;; esac
+          [ -n "$ONLY" ] && [ "$PROBES" = 2 ] && judge=shape
+          # One excluded file in every cell (Cal.diy as shipped, ADR-071;
+          # the gate test's fixture); the chain checks it right after its
+          # prepare, before any cycle.
+          excluded=1
+          entries= expect=
+          wanted() {
+            [ -z "$ONLY" ] && return 0
+            case ",$ONLY," in *",$1,"* | *",$1/$2,"*) return 0 ;; esac
+            return 1
+          }
+          # kind arch runner musl shard cycles warm-up test timeout
+          add() {
+            cell="$1-$2"
+            # B runs the baseline and each excluded file, each probe pod
+            # the file twice.
+            rows=$(( $6 * (2 * PROBES + 1 + excluded) ))
+            known="${known:-} $cell/$5"
+            if [ "$1" != control ] && ! wanted "$cell" "$5"; then return 0; fi
+            entry=$(printf '{"cell":"%s","shard":"%s","arch":"%s","runner":"%s","musl":"%s","cycles":"%s","warmup":"%s","test":"%s","timeout":%s,"rows":"%s"}' \
+              "$cell" "$5" "$2" "$3" "$4" "$6" "$7" "$8" "$9" "$rows")
+            entries="${entries:+$entries,}$entry"
+            expect="${expect:+$expect }$cell/$5=$rows"
+          }
+          for arch in x86_64 arm64; do
+            if [ "$arch" = x86_64 ]; then
+              runner=ubuntu-latest musl=x86_64-unknown-linux-musl
+            else
+              runner=ubuntu-24.04-arm musl=aarch64-unknown-linux-musl
+            fi
+            i=1
+            while [ "$i" -le "$cal_shards" ]; do
+              add cal-diy "$arch" "$runner" "$musl" "s$i" "$cal_cycles" "$cal_warm" cal_diy 330
+              i=$((i + 1))
+            done
+            add fixture "$arch" "$runner" "$musl" s1 "$fix_cycles" "$fix_warm" fixture 150
+            add control "$arch" "$runner" "$musl" s1 44 4 fixture_control 60
+          done
+          # Every entry of `only` names a cell or a shard of this run.
+          for e in $(printf '%s' "$ONLY" | tr , ' '); do
+            case $e in
+              */*) case "$known " in *" $e "*) continue ;; esac ;;
+              *) case "$known" in *" $e/"*) continue ;; esac ;;
+            esac
+            echo "only: '$e' names no cell or shard of this run"
+            exit 1
+          done
+          echo "matrix={\"include\":[$entries]}" >> "$GITHUB_OUTPUT"
+          echo "excluded=$excluded" >> "$GITHUB_OUTPUT"
+          echo "expect=$expect" >> "$GITHUB_OUTPUT"
+          echo "judge=$judge" >> "$GITHUB_OUTPUT"
+          echo "size $SIZE, probes $PROBES, judge $judge"
+          echo "expected: $expect"
+
+  measure:
+    needs: plan
+    name: ${{ matrix.cell }}/${{ matrix.shard }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: ${{ matrix.timeout }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    env:
+      # As in ci.yml: the installed toolchain outranks any toolchain file
+      # in the checkout (ADR-001).
+      RUSTUP_TOOLCHAIN: stable
+      SHIM_TARGET: ${{ matrix.musl }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.musl }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo test -p boneli-acceptance --test boneli_acceptance_sandbox --no-run
+      # The shim as it ships, static for musl (ADR-050, D8).
+      - name: Static shim
+        run: cargo build --release --locked -p boneli-shim --target "$SHIM_TARGET"
+      # The egress proxy of the Prepare pod (ADR-006), native.
+      - name: Egress proxy
+        run: cargo build --release --locked -p boneli-egress
+      # The host-setup block from CLAUDE.md, extracted between its markers,
+      # as in replica-acceptance.yml.
+      - name: Prepare the runner host
+        run: |
+          awk '/^<!-- host-setup:begin -->$/ { m = 1; next }
+               /^<!-- host-setup:end -->$/ { m = 0 }
+               m && /^```$/ { c = 0 }
+               m && c { print }
+               m && /^```sh$/ { c = 1 }' CLAUDE.md > "$RUNNER_TEMP/host-setup.sh"
+          if [ ! -s "$RUNNER_TEMP/host-setup.sh" ]; then
+            echo "the host-setup block in CLAUDE.md is empty or missing"
+            exit 1
+          fi
+          TARGET_DIR="$GITHUB_WORKSPACE/target" RUN_USER="$USER" ENABLE_LINGER=1 MODPROBE_INSTALL=1 \
+            sh -eu "$RUNNER_TEMP/host-setup.sh"
+      # The shards are blocks of one cell; the pairing is within a cycle,
+      # so runner differences cancel, and each shard records its CPU.
+      - name: The runner
+        run: |
+          uname -a
+          nproc
+          lscpu | head -20
+          free -b
+          df -h "$GITHUB_WORKSPACE" /tmp
+      # Fails closed: green only when exactly one test ran and passed and
+      # the shard holds exactly its rows.
+      - name: Measure ${{ matrix.cell }}/${{ matrix.shard }}
+        env:
+          TEST: ${{ matrix.test }}
+          CYCLES: ${{ matrix.cycles }}
+          WARMUP: ${{ matrix.warmup }}
+          PROBES: ${{ inputs.probes || '2' }}
+          SHARD: ${{ matrix.shard }}
+          ROWS: ${{ matrix.rows }}
+          EXCLUDED: ${{ needs.plan.outputs.excluded }}
+        run: |
+          set -o pipefail
+          case $TEST in fixture | fixture_control | cal_diy) ;; *) echo "no test '$TEST'"; exit 1 ;; esac
+          out="$RUNNER_TEMP/pod-order"
+          mkdir -p "$out"
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
+            env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
+            BONELI_EGRESS_BINARY=target/release/boneli-egress \
+            BONELI_POD_ORDER_CYCLES="$CYCLES" BONELI_POD_ORDER_WARMUP="$WARMUP" \
+            BONELI_POD_ORDER_PROBES="$PROBES" BONELI_POD_ORDER_SHARD="$SHARD" \
+            BONELI_POD_ORDER_EXCLUDED="$EXCLUDED" \
+            BONELI_POD_ORDER_OUT="$out/rows.tsv" \
+            cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture --exact "pod_order::$TEST" \
+            2>&1 | tee "$out/test.log"
+          if ! grep -q '^test result: ok\. 1 passed; 0 failed;' "$out/test.log"; then
+            echo "pod_order::$TEST: not exactly one test ran and passed"
+            exit 1
+          fi
+          rows=$(( $(wc -l < "$out/rows.tsv") - 1 ))
+          if [ "$rows" != "$ROWS" ]; then
+            echo "pod_order::$TEST: $rows rows, $ROWS expected"
+            exit 1
+          fi
+      # Also a failed shard's rows: the summary names it.
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: pod-order-${{ matrix.cell }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/pod-order/
+          if-no-files-found: warn
+          retention-days: 90
+
+  summary:
+    needs: [plan, measure]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo test -p boneli-acceptance --test boneli_acceptance_sandbox --no-run
+      # A missing artifact is the summary's to name, not this step's.
+      - uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          pattern: pod-order-*
+          path: ${{ runner.temp }}/results
+      - name: Summary
+        env:
+          EXPECT: ${{ needs.plan.outputs.expect }}
+          JUDGE: ${{ needs.plan.outputs.judge }}
+          PROBES: ${{ inputs.probes || '2' }}
+        run: |
+          set +e -o pipefail
+          mkdir -p "$RUNNER_TEMP/results" "$RUNNER_TEMP/summary"
+          env BONELI_POD_ORDER_RESULTS="$RUNNER_TEMP/results" BONELI_POD_ORDER_EXPECT="$EXPECT" \
+            BONELI_POD_ORDER_JUDGE="$JUDGE" BONELI_POD_ORDER_PROBES="$PROBES" \
+            BONELI_POD_ORDER_OUT="$RUNNER_TEMP/summary/summary.md" \
+            cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture --exact pod_order::summary \
+            2>&1 | tee "$RUNNER_TEMP/summary/test.log"
+          status=$?
+          if [ -s "$RUNNER_TEMP/summary/summary.md" ]; then
+            cat "$RUNNER_TEMP/summary/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$status" != 0 ] || ! grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/summary/test.log"; then
+            echo "pod_order::summary: not exactly one test ran and passed"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() }}
+        with:
+          name: summary-pod-order
+          path: ${{ runner.temp }}/summary/
+          retention-days: 90
