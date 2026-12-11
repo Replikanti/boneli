@@ -10,8 +10,9 @@
 //! - In the main pod, before any test: the workspace's bytes and inodes
 //!   against `[limits.run]`, and the tracked files written since setup
 //!   began, each of which must be a runner path.
-//! - At the end of the main pod: setup's `prisma generate` again under
-//!   `NODE_DEBUG=module` and Prisma's env and configuration debug lines,
+//! - At the end of the main pod: setup's `prisma generate` again with
+//!   every module load of every process logged and Prisma's env and
+//!   configuration debug lines,
 //!   whose every workspace path outside the sealed dependencies must be a
 //!   runner path, beneath one, a name the gate refuses at any depth or the
 //!   base link the guard step keeps; the exposure probe (printed); and
@@ -417,38 +418,62 @@ fn setup_step(loaded: &Config, argument: &str, more: &[(&str, &str)]) -> (Comman
     )
 }
 
-/// The workspace paths a traced run names as loaded (`NODE_DEBUG=module`:
-/// `load "<file>"`) or in a line of Prisma's env and configuration debug
-/// namespaces, from the workspace root.
-fn traced_paths(text: &str) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for line in text.lines() {
-        if line.contains("MODULE ")
-            && let Some((_, rest)) = line.split_once(" load \"")
-            && let Some((path, _)) = rest.split_once('"')
-            && let Some(rel) = path.strip_prefix("/workspace/")
+/// The trace's hook (`--require` through `NODE_OPTIONS`, which Prisma
+/// passes on to every generator with the rest of its environment): every
+/// CommonJS module a process loads, by the resolved file name, appended to
+/// [`TRACE_LOG`] with the process id. A file, not the output: a
+/// generator's standard error is Prisma's JSON-RPC channel, which swallows
+/// `NODE_DEBUG=module`'s lines and could be broken by them.
+const TRACE_HOOK: &str = "const fs = require('fs');\n\
+     const Module = require('module');\n\
+     const load = Module.prototype.load;\n\
+     Module.prototype.load = function (filename) {\n\
+       fs.appendFileSync('/tmp/boneli-trace.log', 'load ' + process.pid + ' ' + filename + '\\n');\n\
+       return load.apply(this, arguments);\n\
+     };\n";
+
+/// Where [`TRACE_HOOK`] writes.
+const TRACE_LOG: &str = "/tmp/boneli-trace.log";
+
+/// The workspace paths in the trace log (`load <pid> <file>`) and in the
+/// lines of Prisma's env and configuration debug namespaces, from the
+/// workspace root; and the processes the log saw.
+fn traced_paths(log: &str, output: &str) -> (BTreeSet<String>, BTreeSet<String>, Vec<String>) {
+    let mut paths = BTreeSet::new();
+    let mut pids = BTreeSet::new();
+    for line in log.lines() {
+        if let Some(rest) = line.strip_prefix("load ")
+            && let Some((pid, file)) = rest.split_once(' ')
         {
-            out.insert(rel.to_owned());
+            pids.insert(pid.to_owned());
+            if let Some(rel) = file.strip_prefix("/workspace/") {
+                paths.insert(rel.to_owned());
+            }
         }
+    }
+    let mut debug = Vec::new();
+    for line in output.lines() {
         if ["prisma:tryLoadEnv", "prisma:loadEnv", "prisma:config"]
             .iter()
             .any(|n| line.contains(n))
         {
+            debug.push(line.chars().take(300).collect());
             for word in line.split(|c: char| c.is_whitespace() || "\"'`,()[]{}".contains(c)) {
                 if let Some(rel) = word.strip_prefix("/workspace/") {
                     let rel = rel.trim_end_matches(['.', ':', ';']);
                     if !rel.is_empty() {
-                        out.insert(rel.to_owned());
+                        paths.insert(rel.to_owned());
                     }
                 }
             }
         }
     }
-    out
+    (paths, pids, debug)
 }
 
-/// Setup's traced step again with module and Prisma debug output, then
-/// the exposure probe and the tools' exit codes; last in the main pod.
+/// Setup's traced step again with every module load logged and Prisma's
+/// env and configuration debug output, then the exposure probe and the
+/// tools' exit codes; last in the main pod.
 pub(super) fn trace_and_probe(
     pods: &Pods,
     pod: &ReplicaPodId,
@@ -457,19 +482,31 @@ pub(super) fn trace_and_probe(
     probes: &CodeCheckProbes,
 ) {
     // The trace.
+    let (status, text) = sh(
+        pods,
+        pod,
+        "rm -f /tmp/boneli-trace.log && printf '%s' \"$1\" > /tmp/boneli-trace.cjs",
+        &[TRACE_HOOK],
+    );
+    assert_eq!(status, ExitStatus::Code(0), "the trace hook: {text}");
     let (command, limits) = setup_step(
         loaded,
         probes.traced_step,
         &[
-            ("NODE_DEBUG", "module"),
+            ("NODE_OPTIONS", "--require=/tmp/boneli-trace.cjs"),
             ("DEBUG", "prisma:tryLoadEnv,prisma:loadEnv,prisma:config:*"),
         ],
     );
-    let (status, text) = super::timed("setup's traced step under NODE_DEBUG", || {
-        run_in(pods, pod, command, limits)
-    });
+    let (status, output) =
+        super::timed("setup's traced step", || run_in(pods, pod, command, limits));
     assert_eq!(status, ExitStatus::Code(0), "the traced step: {status:?}");
-    let all = traced_paths(&text);
+    let (_, log) = sh(pods, pod, "exec cat -- \"$1\"", &[TRACE_LOG]);
+    let (all, pids, debug) = traced_paths(&log, &output);
+    println!(
+        "replica acceptance: Prisma's env and configuration debug lines ({}):\n{}",
+        debug.len(),
+        debug.join("\n")
+    );
     let mut kept: Vec<(String, &str)> = Vec::new();
     let mut unlisted: Vec<String> = Vec::new();
     for path in all.iter().filter(|p| !node_modules(p)) {
@@ -487,8 +524,9 @@ pub(super) fn trace_and_probe(
         kept.push((path.clone(), why));
     }
     println!(
-        "replica acceptance: the traced step named {} workspace path(s), {} outside \
+        "replica acceptance: the traced step: {} process(es), {} workspace path(s), {} outside \
          node_modules: {kept:?}",
+        pids.len(),
         all.len(),
         kept.len() + unlisted.len()
     );

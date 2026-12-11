@@ -338,28 +338,62 @@ run with lint and typecheck `NotConfigured`.
      added to the list, from its documentation, in the pull request that
      declares the check; #233's second part declares Biome and tsc only.
   4. **A check with `after_setup = true` runs after setup's commands**,
-     which execute files of the tree: on Cal.diy, `prisma generate` runs
-     `packages/prisma/run-enum-generator.js` (and `enum-generator.ts` with
-     what it imports) and any generator a fix adds to `schema.prisma`. A
-     fix that changes those files can rewrite the tree before the
-     typecheck reads it. Not before data: the seed program, which imports
-     most of the repository, runs after the check (D3). **Closed by the
-     operator's choice (a) at the STOP of this PR**, carried out by
-     #233's second PR: the operator lists every file setup executes in the
-     check's `config_paths`, so a fix that changes one is refused before
-     any pod. On Cal.diy those are `schema.prisma` and the enum
-     generator's files (`run-enum-generator.js`, `enum-generator.ts` and
-     what it imports); 59 of the 4,986 fix commits (1.18 %) change
-     `schema.prisma`, so a replica with that typecheck refuses them.
-     Rejected: (b) running the setup steps on the base and writing the
-     fix's files over the result before the check, which needs a port
-     operation that writes a diff into an open pod and gives stale
-     generated types to a fix that changes the schema; (c) Cal.diy
-     shipping lint only. Until #233's second PR merges, no shipped replica
-     declares a check with `after_setup = true`. The same open-time code
-     runs before every test run of ADR-065 (a seed program could rewrite
-     `vitest.config.mts` in the pod), which ADR-065 known limit 2 does
-     not name; that exposure of the test runs is #288.
+     which execute files of the tree, and before the data steps, whose
+     seed program imports most of the repository (D3). **Closed by the
+     operator's choice (a)**: the operator lists every file setup executes
+     or loads as configuration in the check's `config_paths`, so a fix
+     that changes one is refused before any pod, and a file that cannot
+     be listed is kept by a setup step. On Cal.diy (#233's second PR,
+     read from the pinned tree and the published `prisma` 6.16.1,
+     `@prisma/config` 6.16.1 and `c12` 3.1.0, and measured in the pod by
+     `replica::cal_diy`'s trace):
+     - `prisma generate` starts 4 generators. `prisma-enum-generator` is
+       the `bin` of `packages/prisma`, `run-enum-generator.js`, which
+       loads `enum-generator.ts` through ts-node; that imports only
+       `@prisma/generator-helper` and Node built-ins. The other three
+       come from the sealed `node_modules`. Listed: `schema.prisma`
+       (its `generator` blocks name the commands),
+       `run-enum-generator.js`, `enum-generator.ts`.
+     - It loads a configuration file through jiti when one exists:
+       `prisma.config` and `prisma.config.<ext>` for 12 extensions, and
+       the same names under `.config/`. None exists at the pin. Listed:
+       the 13 names and the folder `.config`.
+     - It loads `.env` files into its own environment without overriding
+       a variable already set, and starts every generator with that
+       environment, so an `.env` that sets `NODE_OPTIONS` runs code in
+       every generator's `node`: `.env` (a runner path already) and the
+       first that exists of `packages/prisma/.env`, `prisma/.env` and
+       `.env`. Listed: `prisma/.env`.
+     - `packages/prisma/.env` is a base symlink to `../../.env`, dangling
+       at the pin, so it cannot be a runner path: a runner path at a base
+       link refuses every gate (ADR-065, D5). Nothing refused a fix that
+       replaces it with a file (#233 STOP 1 of the second part, option
+       A): a guard setup step right before `prisma generate` fails the
+       open unless the path is still a symlink to `../../.env`, so such a
+       fix ends the gate with a `JobFailure`, never `Passed`; it guards
+       the data steps' Prisma commands too. Its cost is one exec per pod.
+       The general rule, a change at a base link whose target is a
+       runner path, refused for every replica, is #288's.
+     - The typecheck's `extends` chain, `packages/tsconfig/base.json`,
+       `nextjs.json` and `react-library.json` (known limit 3).
+
+     `replica::cal_diy` checks the list in the pod: it runs `prisma
+     generate` again under `NODE_DEBUG=module` and Prisma's env and
+     configuration debug output, and every workspace path outside the
+     sealed dependencies it loads or names must be a runner path, beneath
+     one, a name the gate refuses at any depth (`package.json`,
+     `tsconfig*.json`) or the guarded link; and every tracked file
+     written since setup began must be a runner path. A pin that adds an
+     in-tree import to the enum generator, or a Prisma version with a new
+     lookup, fails it there. Measured on Cal.diy's history (the 4,986
+     fix commits of D1): 59 (1.18 %) change `schema.prisma`, 1 the enum
+     generator's files, 0 the `extends` chain, a Prisma configuration
+     name or `packages/prisma/.env`, and 2 `biome.json`; 61 (1.22 %)
+     change a check path of Cal.diy, all of them refused. The same
+     open-time code runs before every test run of ADR-065 (a seed
+     program could rewrite `vitest.config.mts` in the pod), which ADR-065
+     known limit 2 does not name; that exposure of the test runs is
+     #288.
   5. **An agent's configuration declares no check** (D4) until #281.
 
 ## Alternatives considered
