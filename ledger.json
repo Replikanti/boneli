@@ -2616,7 +2616,7 @@
    "title": "Fix gate: lint and typecheck commands in the replica format",
    "epic": null,
    "order": 102,
-   "state": "implementing",
+   "state": "accepting",
    "owner": "681d6050",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2624,8 +2624,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 289,
-   "note": "pod-order full run 48816601857 green; PR 3 docs (record, ADR-075 accepted, Closes #233) in progress",
-   "updated_at": "2026-12-11T20:49:00+00:00",
+   "note": "full pod-order run 48816601857: HIT cal-diy-x86_64 read (b31 c14 p 8.0e-3); ADR-076 D5 replication probes 3 running (run 48872936875 on 78a6dcfb); then operator branch per D5, PR 3",
+   "updated_at": "2026-12-11T20:50:20+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3036,14 +3036,6 @@
  "log": [
   {
    "at": "2026-12-10T22:34:23+00:00",
-   "issue": 248,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-10T22:34:23+00:00",
    "issue": 266,
    "from": "blocked",
    "to": "ready",
@@ -3433,6 +3425,14 @@
    "to": "implementing",
    "by": "681d6050",
    "note": "pod-order full run 48816601857 green; PR 3 docs (record, ADR-075 accepted, Closes #233) in progress"
+  },
+  {
+   "at": "2026-12-11T20:50:20+00:00",
+   "issue": 233,
+   "from": "implementing",
+   "to": "accepting",
+   "by": "681d6050",
+   "note": "full pod-order run 48816601857: HIT cal-diy-x86_64 read (b31 c14 p 8.0e-3); ADR-076 D5 replication probes 3 running (run 48872936875 on 78a6dcfb); then operator branch per D5, PR 3"
   }
  ],
  "open": [
@@ -3457,7 +3457,7 @@
   288
  ],
  "xopen": [],
- "updated_at": "2026-12-11T20:49:00+00:00",
+ "updated_at": "2026-12-11T20:50:20+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
