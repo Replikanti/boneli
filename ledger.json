@@ -175,11 +175,11 @@
    "title": "Case format and case builder: rebuild from the base SHA, sanitized issue, hidden oracle",
    "epic": 25,
    "order": 23,
-   "state": "stopped",
+   "state": "claimed",
    "owner": "2ff591ff",
    "pr": null,
-   "note": "scout RESCOPE: size::large, proposes sub-issues (ADR + format types, builder, bench harness) before a plan; operator to choose between a plan under #16 with a PR split and a split into sub-issues first",
-   "updated_at": "2026-12-11T19:19:26+00:00",
+   "note": "",
+   "updated_at": "2026-12-11T23:59:24+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -3036,14 +3036,6 @@
  "log": [
   {
    "at": "2026-12-10T22:34:23+00:00",
-   "issue": 266,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-10T22:34:23+00:00",
    "issue": 279,
    "from": "blocked",
    "to": "ready",
@@ -3433,6 +3425,14 @@
    "to": "accepting",
    "by": "681d6050",
    "note": "full pod-order run 48816601857: HIT cal-diy-x86_64 read (b31 c14 p 8.0e-3); ADR-076 D5 replication probes 3 running (run 48872936875 on 78a6dcfb); then operator branch per D5, PR 3"
+  },
+  {
+   "at": "2026-12-11T23:59:24+00:00",
+   "issue": 16,
+   "from": "stopped",
+   "to": "claimed",
+   "by": "2ff591ff",
+   "note": ""
   }
  ],
  "open": [
@@ -3457,7 +3457,7 @@
   288
  ],
  "xopen": [],
- "updated_at": "2026-12-11T20:50:20+00:00",
+ "updated_at": "2026-12-11T23:59:24+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
