@@ -621,7 +621,25 @@ ADR-074), each checked to be `Verify`, without a
 broker and from the base, the base with the test or the base with the
 fix. It needs `BONELI_SHIM_BINARY` and `BONELI_EGRESS_BINARY` and prints
 every open, run and close with its time and report, each gate's total
-and the ranges ADR-065 D8 and ADR-074 D4 take. The
+and the ranges ADR-065 D8 and ADR-074 D4 take. Its `pod_order::*`
+tests (#285, ADR-076) measure whether a pod's outcome depends on the
+pod before it: chains of the gate's pod B and probe pods of pod T's
+shape on the fixture (`pod_order::fixture`, and
+`pod_order::fixture_control` with a CPU burner during Q1, the control)
+and on Cal.diy (`pod_order::cal_diy`), one TSV row per run, which
+`pod_order::summary` pools per cell. They need `BONELI_POD_ORDER_CYCLES`
+(more than `BONELI_POD_ORDER_WARMUP`, default 4),
+`BONELI_POD_ORDER_SHARD` and `BONELI_POD_ORDER_OUT` (and optionally
+`BONELI_POD_ORDER_PROBES`, 2 or 3), and fail, naming the variable,
+without them; the summary needs `BONELI_POD_ORDER_RESULTS`,
+`BONELI_POD_ORDER_EXPECT`, `BONELI_POD_ORDER_JUDGE` and
+`BONELI_POD_ORDER_OUT` and no host. They run in the `pod-order`
+workflow: a full measurement by hand from `main` (`size` full), a smoke
+of 3 cycles per cell and the full control on every PR that touches the
+workflow or `tests/pod_order/`; `oci-acceptance` skips them by name. On
+the dev host only the fixture runs, in `heavy.slice` with a delegated
+scope (`BONELI_POD_ORDER_CYCLES=3 BONELI_POD_ORDER_WARMUP=1`, `--exact
+pod_order::fixture`); Cal.diy never does. The
 `replica-acceptance` workflow runs both replicas on both architectures, one job each, weekly and
 on every PR that touches `replicas/**`,
 `crates/boneli-replica-toml/**`, `tests/replica/` or `tests/sandbox.rs`

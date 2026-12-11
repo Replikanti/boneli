@@ -1,0 +1,688 @@
+//! Whether a pod's outcome depends on the pod before it (#285, ADR-076):
+//! the measurement of the known limit ADR-074 left open, that the fix
+//! gate opens T and T2 right after a pod that ran the whole baseline and F
+//! and F2 right after a pod that ran one test file.
+//!
+//! A chain repeats one cycle that mirrors the gate's positions, one live
+//! pod at a time:
+//!
+//! - B: a fresh `Git::snapshot` of the base, `open`, the baseline as
+//!   `verify-baseline`, each excluded file as `verify-excluded-<i>`,
+//!   `close`: pod B of the fix gate;
+//! - Q1, then Q2 (and Q3 with `BONELI_POD_ORDER_PROBES=3`): a fresh
+//!   snapshot of the base with the probe file (`probe.rs`), `open`, the
+//!   cycle's thresholds planted, the probe file twice (`verify-file`,
+//!   `verify-file-again`), `close`: pod T's shape.
+//!
+//! Q1 opens right after a full-baseline pod, as T and T2 do; Q2 right
+//! after a one-file pod, as F and F2 do. Each run is one TSV row
+//! (`analysis.rs`), written when its pod has closed; a run that could not
+//! count (a port error, a report of another shape) is a `void` row with
+//! its reason, so the row count is exact. A failed close panics: one live
+//! pod at a time could no longer be shown.
+//!
+//! - `pod_order::fixture`: the fixture replica with `gate_config()` of
+//!   the gate test (one excluded file);
+//! - `pod_order::fixture_control`: the same with `available_parallelism()`
+//!   host threads spinning from just before Q1's snapshot to just after
+//!   its close, a planted cause the summary must see;
+//! - `pod_order::cal_diy`: Cal.diy through `replicas/cal-diy.toml`;
+//! - `pod_order::summary`: no host, no pod: pools the TSV files of a run
+//!   per cell and judges them (ADR-076, D3).
+//!
+//! They run in the `pod-order` workflow; `oci-acceptance` skips them by
+//! name. Each panics, naming the variable, when a `BONELI_POD_ORDER_*`
+//! variable it needs is missing or malformed:
+//!
+//! - `BONELI_POD_ORDER_CYCLES`: the cycles, more than the warm-up;
+//! - `BONELI_POD_ORDER_WARMUP`: the warm-up cycles W, default 4;
+//! - `BONELI_POD_ORDER_PROBES`: the probe pods K per cycle, 2 or 3,
+//!   default 2;
+//! - `BONELI_POD_ORDER_SHARD`: the shard's name, `[a-z0-9-]{1,32}`;
+//! - `BONELI_POD_ORDER_OUT`: the TSV file to create (the summary's report
+//!   for `summary`);
+//! - `summary` only: `BONELI_POD_ORDER_RESULTS`, the directory of the
+//!   TSV files, `BONELI_POD_ORDER_EXPECT`, the shards as
+//!   `cell/shard=rows`, and `BONELI_POD_ORDER_JUDGE`, `cells` for a
+//!   verdict per cell or `shape` for the shape and the control only.
+
+pub(crate) mod analysis;
+pub(crate) mod probe;
+
+use std::fs;
+use std::io::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Instant;
+
+use boneli_app::{
+    CheckoutId, Git, ImageOrigin, ImageRef, Phase, PreparedId, RelativePath, Replica, Selection,
+    WorkspaceBytes,
+};
+use boneli_data_postgres::PostgresData;
+use boneli_domain::RunId;
+use boneli_git_cli::GitCli;
+use boneli_oci::OciImageStore;
+use boneli_replica_toml::ReplicaPods;
+use boneli_sandbox_linux::LinuxSandbox;
+
+use analysis::{
+    Judge, Pod, Row, Run, Settings, Signals, Thresholds, expected_rows, parse, parse_expect,
+    settings, signals_from, summarize, void_reason,
+};
+use probe::{COMPONENTS, Outcome, Site, decimal};
+
+use crate::POSTGRES;
+use crate::replica::driver::shipped;
+use crate::replica::{
+    Held, image_store, linux_sandbox, named_binary, operator, parts, pull_images, shim_copy, timed,
+};
+use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
+use crate::support::{NODE, Scratch, platform};
+use crate::verifier::{diff_of, gate_config, repository};
+
+type FixturePods = ReplicaPods<OciImageStore, LinuxSandbox, PostgresData<LinuxSandbox>>;
+
+/// The settings from the environment; a missing or malformed variable
+/// panics with its name, so a run that forgets to skip these tests fails.
+fn from_env() -> Settings {
+    settings(|name| std::env::var(name).ok()).unwrap_or_else(|e| panic!("pod order: {e}"))
+}
+
+/// The leg as the cells name it.
+fn arch() -> &'static str {
+    if platform() == "linux/arm64" {
+        "arm64"
+    } else {
+        "x86_64"
+    }
+}
+
+fn ms(since: Instant) -> u64 {
+    u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The host signals now; whatever the host lacks is `None`.
+fn host_signals() -> Signals {
+    let read = |path: &str| fs::read_to_string(path).ok();
+    let freqs: Vec<u64> = fs::read_dir("/sys/devices/system/cpu")
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.strip_prefix("cpu").is_some_and(|d| decimal(d).is_some()))
+        })
+        .filter_map(|e| fs::read_to_string(e.path().join("cpufreq/scaling_cur_freq")).ok())
+        .filter_map(|v| decimal(v.trim()))
+        .collect();
+    let (meminfo, stat, loadavg) = (
+        read("/proc/meminfo"),
+        read("/proc/stat"),
+        read("/proc/loadavg"),
+    );
+    let pressure = ["cpu", "io", "memory"].map(|p| read(&format!("/proc/pressure/{p}")));
+    signals_from(
+        meminfo.as_deref(),
+        [
+            pressure[0].as_deref(),
+            pressure[1].as_deref(),
+            pressure[2].as_deref(),
+        ],
+        stat.as_deref(),
+        loadavg.as_deref(),
+        &freqs,
+    )
+}
+
+/// The control's planted cause: one spinning thread per CPU the process
+/// may use, from its start to its drop.
+struct Burner {
+    stop: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<u64>>,
+}
+
+impl Burner {
+    fn start() -> Burner {
+        let stop = Arc::new(AtomicBool::new(false));
+        let n = std::thread::available_parallelism().map_or(1, |n| n.get());
+        let threads = (0..n)
+            .map(|i| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut x = 0x9e37_79b9_u64 ^ i as u64;
+                    while !stop.load(Ordering::Relaxed) {
+                        for _ in 0..4_096 {
+                            x = std::hint::black_box(
+                                x.wrapping_mul(6_364_136_223_846_793_005)
+                                    .wrapping_add(1_442_695_040_888_963_407),
+                            );
+                        }
+                    }
+                    x
+                })
+            })
+            .collect();
+        Burner { stop, threads }
+    }
+}
+
+impl Drop for Burner {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        for t in self.threads.drain(..) {
+            let _ = t.join();
+        }
+    }
+}
+
+/// One chain over a prepared replica.
+struct Chain<'a, G: Git, R: Replica> {
+    git: &'a G,
+    replica: &'a R,
+    prepared: &'a PreparedId,
+    base: &'a CheckoutId,
+    with_probe: &'a CheckoutId,
+    site: &'a Site,
+    /// The excluded files, flattened as the fix gate flattens them.
+    excluded: Vec<RelativePath>,
+    settings: Settings,
+    cell: String,
+    /// Whether Q1 runs under the burner (the control).
+    burn: bool,
+    epoch: Instant,
+    out: fs::File,
+    rows: u64,
+    held: Held<'a, R>,
+}
+
+impl<G: Git, R: Replica> Chain<'_, G, R> {
+    fn now_ns(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
+    }
+
+    fn row(&self, cycle: u32, pod: Pod, run: Run, started_ns: u64) -> Row {
+        Row {
+            cell: self.cell.clone(),
+            shard: self.settings.shard.clone(),
+            cycle,
+            measured: cycle >= self.settings.warmup,
+            pod,
+            run,
+            started_ns,
+            void: None,
+            snapshot_ms: None,
+            open_ms: None,
+            test_ms: None,
+            green: None,
+            components: None,
+            at_open: [None; 11],
+            at_close: [None; 11],
+        }
+    }
+
+    /// One pod of the chain; its rows, written.
+    fn pod(&mut self, cycle: u32, pod: Pod, planted: Option<[Option<u64>; 4]>) -> Vec<Row> {
+        let probe_file = RelativePath::parse(self.site.file).expect("the probe's path");
+        let runs: Vec<(Run, Selection)> = match pod {
+            Pod::B => std::iter::once((Run::Baseline, Selection::Baseline))
+                .chain(self.excluded.iter().enumerate().map(|(i, file)| {
+                    (
+                        Run::Excluded(u32::try_from(i).expect("few excluded files")),
+                        Selection::File { file: file.clone() },
+                    )
+                }))
+                .collect(),
+            Pod::Q(_) => {
+                let selection = Selection::File { file: probe_file };
+                vec![(Run::File, selection.clone()), (Run::Again, selection)]
+            }
+        };
+        let tree = if pod == Pod::B {
+            self.base
+        } else {
+            self.with_probe
+        };
+        let burner = (self.burn && pod == Pod::Q(1)).then(Burner::start);
+        let started = Instant::now();
+        let workspace = self
+            .git
+            .snapshot(tree)
+            .unwrap_or_else(|e| panic!("pod order: snapshot for pod {}: {e}", pod.name()));
+        let snapshot_ms = ms(started);
+        let at_open = host_signals();
+        let started = Instant::now();
+        let opened = self.replica.open(
+            self.prepared,
+            Phase::Verify,
+            &WorkspaceBytes::new(workspace),
+            Vec::new(),
+        );
+        let open_ms = ms(started);
+        let mut rows = Vec::new();
+        let mut failed: Option<String> = None;
+        let mut close_ms = 0;
+        match opened {
+            Err(e) => {
+                failed = Some(format!("open (pod {}): {e}", pod.name()));
+            }
+            Ok(id) => {
+                self.held.open.push(id.clone());
+                if let Some(planted) = planted {
+                    let file = RelativePath::parse(self.site.thresholds).expect("a path");
+                    let json = probe::thresholds_json(&planted).into_bytes();
+                    if let Err(e) = self.replica.plant(&id, &[(file, json)]) {
+                        failed = Some(format!("plant (pod {}): {e}", pod.name()));
+                    }
+                }
+                for (run, selection) in &runs {
+                    let mut row = self.row(cycle, pod, *run, self.now_ns());
+                    if let Some(why) = &failed {
+                        row.void = Some(void_reason(&format!("not run: {why}")));
+                        rows.push(row);
+                        continue;
+                    }
+                    let started = Instant::now();
+                    let got = self.replica.test(&id, &RunId::new(run.name()), selection);
+                    row.test_ms = Some(ms(started));
+                    match (got, pod) {
+                        (Err(e), _) => {
+                            let why = format!("test {} (pod {}): {e}", run.name(), pod.name());
+                            row.void = Some(void_reason(&why));
+                            failed = Some(why);
+                        }
+                        (Ok(report), Pod::B) => row.green = Some(report.green),
+                        (Ok(report), Pod::Q(_)) => {
+                            match probe::read_report(&report, self.site.file) {
+                                Ok(c)
+                                    if planted.is_some_and(|p| {
+                                        c.iter().zip(p).all(|(c, p)| c.threshold == p)
+                                    }) =>
+                                {
+                                    row.components = Some(c);
+                                }
+                                Ok(c) => {
+                                    row.void = Some(void_reason(&format!(
+                                        "the report's thresholds {:?} are not the planted {:?}",
+                                        c.map(|c| c.threshold),
+                                        planted
+                                    )));
+                                }
+                                Err(why) => {
+                                    row.void = Some(void_reason(&format!("the report: {why}")));
+                                }
+                            }
+                        }
+                    }
+                    rows.push(row);
+                }
+                let started = Instant::now();
+                if let Err(e) = self.replica.close(&id) {
+                    panic!(
+                        "pod order: close (pod {} of cycle {cycle}): {e}; one live pod at a \
+                         time can no longer be shown",
+                        pod.name()
+                    );
+                }
+                close_ms = ms(started);
+                self.held.open.clear();
+            }
+        }
+        if rows.is_empty() {
+            let why = failed.clone().unwrap_or_default();
+            for (run, _) in &runs {
+                let mut row = self.row(cycle, pod, *run, self.now_ns());
+                row.void = Some(void_reason(&why));
+                rows.push(row);
+            }
+        }
+        let at_close = host_signals();
+        drop(burner);
+        for row in &mut rows {
+            row.snapshot_ms = Some(snapshot_ms);
+            row.open_ms = Some(open_ms);
+            row.at_open = at_open;
+            row.at_close = at_close;
+            self.out
+                .write_all(analysis::render(row).as_bytes())
+                .and_then(|()| self.out.flush())
+                .unwrap_or_else(|e| panic!("pod order: write a row: {e}"));
+            self.rows += 1;
+        }
+        let runs: Vec<String> = rows.iter().map(shown).collect();
+        println!(
+            "pod order: {} {} cycle {cycle}/{} {}{}: snapshot {:.2} s, open {:.1} s, {}, close \
+             {:.1} s",
+            self.cell,
+            self.settings.shard,
+            self.settings.cycles,
+            pod.name(),
+            if self.burn && pod == Pod::Q(1) {
+                " (burner)"
+            } else {
+                ""
+            },
+            snapshot_ms as f64 / 1_000.0,
+            open_ms as f64 / 1_000.0,
+            runs.join("; "),
+            close_ms as f64 / 1_000.0
+        );
+        rows
+    }
+
+    /// Every cycle, then the row count against the expected one.
+    fn run(mut self) {
+        let mut thresholds = Thresholds::new(self.settings.warmup);
+        for cycle in 0..self.settings.cycles {
+            // Both probe pods of a cycle get the same file.
+            let planted = thresholds.for_cycle(cycle);
+            self.pod(cycle, Pod::B, None);
+            for q in 1..=self.settings.probes {
+                for row in self.pod(cycle, Pod::Q(q), Some(planted)) {
+                    if let (Run::File, Some(c)) = (row.run, &row.components) {
+                        thresholds.record(c);
+                    }
+                }
+            }
+        }
+        let want = expected_rows(
+            u64::from(self.settings.cycles),
+            u64::from(self.settings.probes),
+            self.excluded.len() as u64,
+        );
+        println!(
+            "pod order: {} {}: {} rows written, {want} expected",
+            self.cell, self.settings.shard, self.rows
+        );
+        assert_eq!(self.rows, want, "the rows of the shard");
+    }
+}
+
+/// One run's line: its time and outcome, or why it is void.
+fn shown(row: &Row) -> String {
+    let time = row
+        .test_ms
+        .map_or_else(String::new, |t| format!(" {:.1} s", t as f64 / 1_000.0));
+    if let Some(why) = &row.void {
+        let short: String = why.chars().take(200).collect();
+        return format!("{}{time} void ({short})", row.run.name());
+    }
+    match (&row.components, row.green) {
+        (Some(c), _) => {
+            let parts: Vec<String> = c
+                .iter()
+                .zip(COMPONENTS)
+                .map(|(c, name)| {
+                    format!(
+                        "{name} {}/{} {}",
+                        c.value,
+                        c.threshold
+                            .map_or_else(|| "-".to_owned(), |t| t.to_string()),
+                        if c.outcome == Outcome::Pass {
+                            "ok"
+                        } else {
+                            "FAIL"
+                        }
+                    )
+                })
+                .collect();
+            format!("{}{time} [{}]", row.run.name(), parts.join(", "))
+        }
+        (None, Some(green)) => format!(
+            "{}{time} {}",
+            row.run.name(),
+            if green { "green" } else { "not green" }
+        ),
+        (None, None) => row.run.name(),
+    }
+}
+
+/// The TSV file, new, with its header.
+fn create_out(path: &str) -> fs::File {
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .unwrap_or_else(|e| panic!("pod order: BONELI_POD_ORDER_OUT {path}: {e}"));
+    file.write_all(analysis::header().as_bytes())
+        .unwrap_or_else(|e| panic!("pod order: write the header: {e}"));
+    file
+}
+
+/// The flattened excluded files of the prepared layer.
+fn excluded<R: Replica>(replica: &R, prepared: &PreparedId) -> Vec<RelativePath> {
+    replica
+        .excluded_files(prepared)
+        .expect("the excluded files")
+        .into_iter()
+        .flat_map(|list| list.files)
+        .collect()
+}
+
+/// The chain on a prepared replica: the probe committed onto the base as
+/// an agent's reproduction test would be, then every cycle.
+#[allow(clippy::too_many_arguments)]
+fn chain<R: Replica>(
+    settings: Settings,
+    kind: &str,
+    burn: bool,
+    git: &GitCli,
+    checkout: &CheckoutId,
+    replica: &R,
+    prepared: &PreparedId,
+    site: &Site,
+) {
+    let source = probe::source(site);
+    let diff = diff_of(git, checkout, &[(site.file, Some(&source))]);
+    let with_probe = git.apply(checkout, &diff).expect("apply the probe");
+    let cell = format!("{kind}-{}", arch());
+    println!(
+        "pod order: {cell} shard {}: {} cycles ({} warm-up), {} probe pods, kernel {}, {} \
+         CPU(s), {}",
+        settings.shard,
+        settings.cycles,
+        settings.warmup,
+        settings.probes,
+        fs::read_to_string("/proc/sys/kernel/osrelease")
+            .unwrap_or_default()
+            .trim(),
+        std::thread::available_parallelism().map_or(0, |n| n.get()),
+        fs::read_to_string("/proc/cpuinfo")
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.starts_with("model name") || l.starts_with("CPU part"))
+            .unwrap_or("no CPU model line")
+    );
+    let out = create_out(&settings.out);
+    Chain {
+        git,
+        replica,
+        prepared,
+        base: checkout,
+        with_probe: &with_probe,
+        site,
+        excluded: excluded(replica, prepared),
+        settings,
+        cell,
+        burn,
+        epoch: Instant::now(),
+        out,
+        rows: 0,
+        held: Held {
+            pods: replica,
+            open: Vec::new(),
+            prepared: Vec::new(),
+        },
+    }
+    .run();
+}
+
+/// The fixture replica prepared as the gate test prepares it, then the
+/// chain.
+fn fixture_cell(kind: &str, burn: bool) {
+    let settings = from_env();
+    let scratch = Scratch::new("pod-order");
+    let shim = shim_copy(&scratch);
+    let store = image_store(&scratch);
+    pull_images(
+        &store,
+        [("library/node", NODE), ("library/postgres", POSTGRES)],
+    );
+    let linux = linux_sandbox(&scratch, &store, shim);
+    let db = ImageRef {
+        name: "library/postgres".to_owned(),
+        digest: POSTGRES.to_owned(),
+        platform: platform().to_owned(),
+        origin: ImageOrigin::Operator,
+    };
+    let pods: FixturePods =
+        ReplicaPods::new(parts(Arc::clone(&linux), &linux, &store, db)).expect("the parts");
+    let (git, repo, base) = repository(&scratch);
+    let checkout = git.fetch_base(&repo, &base).expect("fetch the base");
+    let config = operator(&gate_config());
+    let allow = pods.egress(&config).expect("the egress allowlist");
+    let egress = Egress::start(
+        &named_binary(EGRESS_VAR, EGRESS_BUILD),
+        &scratch,
+        "pod-order",
+        &allow,
+    );
+    let base_tree = WorkspaceBytes::new(git.snapshot(&checkout).expect("snapshot"));
+    let prepared = timed("prepare (npm ci through the egress, seal)", || {
+        pods.prepare(&config, &base_tree, Some(egress.broker()))
+            .result
+    })
+    .unwrap_or_else(|e| panic!("prepare: {e}"));
+    let held = Held {
+        pods: &pods,
+        open: Vec::new(),
+        prepared: vec![prepared.clone()],
+    };
+    chain(
+        settings,
+        kind,
+        burn,
+        &git,
+        &checkout,
+        &pods,
+        &prepared,
+        &probe::FIXTURE,
+    );
+    drop(held);
+    drop(egress);
+}
+
+/// The chain on the fixture replica (ADR-076, D2).
+#[test]
+#[ignore = "pod-order workflow: needs BONELI_POD_ORDER_*; network: Docker Hub and one npm package through boneli-egress; host: user namespaces, cgroup v2 delegation, host git; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn fixture() {
+    fixture_cell("fixture", false);
+}
+
+/// The chain on the fixture replica with the burner during Q1: the
+/// positive control (ADR-076, D3).
+#[test]
+#[ignore = "pod-order workflow: needs BONELI_POD_ORDER_*; network: Docker Hub and one npm package through boneli-egress; host: user namespaces, cgroup v2 delegation, host git; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn fixture_control() {
+    fixture_cell("control", true);
+}
+
+/// The chain on Cal.diy through `replicas/cal-diy.toml` (ADR-076, D2).
+#[test]
+#[ignore = "pod-order workflow: needs BONELI_POD_ORDER_*; network: GitHub, Docker Hub, registry.yarnpkg.com and binaries.prisma.sh; host: user namespaces, cgroup v2 delegation, about 14 GB of memory; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn cal_diy() {
+    let settings = from_env();
+    let shipped = shipped("cal-diy.toml", None);
+    shipped.recorder.set_quiet(true);
+    let held = Held {
+        pods: &shipped.pods,
+        open: Vec::new(),
+        prepared: vec![shipped.prepared.clone()],
+    };
+    chain(
+        settings,
+        "cal-diy",
+        false,
+        &shipped.git,
+        &shipped.checkout,
+        &shipped.pods,
+        &shipped.prepared,
+        &probe::CAL_DIY,
+    );
+    drop(held);
+}
+
+/// Every `*.tsv` under `dir`, by path.
+fn tsv_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    for entry in fs::read_dir(dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
+        let path = entry.expect("an entry").path();
+        if path.is_dir() {
+            tsv_files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "tsv") {
+            out.push(path);
+        }
+    }
+}
+
+/// The run's summary (ADR-076, D3): every TSV file under
+/// `BONELI_POD_ORDER_RESULTS` against `BONELI_POD_ORDER_EXPECT`, judged
+/// as `BONELI_POD_ORDER_JUDGE` says; the report goes to
+/// `BONELI_POD_ORDER_OUT` and to the output.
+#[test]
+#[ignore = "pod-order workflow: needs BONELI_POD_ORDER_RESULTS, BONELI_POD_ORDER_EXPECT, BONELI_POD_ORDER_JUDGE and BONELI_POD_ORDER_OUT"]
+fn summary() {
+    let need = |name: &str| {
+        std::env::var(name)
+            .ok()
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| panic!("pod order: {name} is not set"))
+    };
+    let dir = need("BONELI_POD_ORDER_RESULTS");
+    let expect =
+        parse_expect(&need("BONELI_POD_ORDER_EXPECT")).unwrap_or_else(|e| panic!("pod order: {e}"));
+    let judge = match need("BONELI_POD_ORDER_JUDGE").as_str() {
+        "cells" => Judge::Cells,
+        "shape" => Judge::Shape,
+        other => panic!("pod order: BONELI_POD_ORDER_JUDGE: {other:?} is not cells or shape"),
+    };
+    let out = need("BONELI_POD_ORDER_OUT");
+    let mut paths = Vec::new();
+    tsv_files(Path::new(&dir), &mut paths);
+    paths.sort();
+    let mut files = Vec::new();
+    let mut failures = Vec::new();
+    for path in &paths {
+        let label = path
+            .strip_prefix(&dir)
+            .unwrap_or(path)
+            .display()
+            .to_string();
+        let parsed = fs::read(path)
+            .map_err(|e| format!("{label}: {e}"))
+            .and_then(|b| String::from_utf8(b).map_err(|_| format!("{label}: not UTF-8")))
+            .and_then(|text| parse(&label, &text));
+        match parsed {
+            Ok(rows) => files.push((label, rows)),
+            Err(why) => failures.push(why),
+        }
+    }
+    let summary = summarize(&files, &expect, judge);
+    let mut text = summary.text;
+    if !failures.is_empty() {
+        text.push_str("\n## Unreadable files\n\n");
+        for f in &failures {
+            text.push_str(&format!("- {f}\n"));
+        }
+    }
+    failures.extend(summary.failures);
+    fs::write(&out, &text).unwrap_or_else(|e| panic!("pod order: {out}: {e}"));
+    println!("{text}");
+    assert!(
+        failures.is_empty(),
+        "pod order: the summary fails:\n{}",
+        failures.join("\n")
+    );
+}
