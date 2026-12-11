@@ -175,11 +175,11 @@
    "title": "Case format and case builder: rebuild from the base SHA, sanitized issue, hidden oracle",
    "epic": 25,
    "order": 23,
-   "state": "ready",
-   "owner": null,
+   "state": "claimed",
+   "owner": "2ff591ff",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-07T22:48:18+00:00",
+   "updated_at": "2026-12-11T19:15:49+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -192,10 +192,10 @@
     "bench"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "ready",
-   "owner": null,
+   "state": "claimed",
+   "owner": "e7bfafcd",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-11T19:15:40+00:00",
+   "updated_at": "2026-12-11T19:15:49+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -218,10 +218,10 @@
     "bench"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -3035,22 +3035,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-10T22:19:54+00:00",
-   "issue": 279,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-10T22:19:54+00:00",
-   "issue": 279,
-   "from": "ready",
-   "to": "claimed",
-   "by": "caacaf2e",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-10T22:21:14+00:00",
    "issue": 279,
    "from": "claimed",
@@ -3433,6 +3417,22 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-11T19:15:49+00:00",
+   "issue": 15,
+   "from": "ready",
+   "to": "claimed",
+   "by": "e7bfafcd",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-11T19:15:49+00:00",
+   "issue": 16,
+   "from": "ready",
+   "to": "claimed",
+   "by": "2ff591ff",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3457,7 +3457,7 @@
   288
  ],
  "xopen": [],
- "updated_at": "2026-12-11T19:15:40+00:00",
+ "updated_at": "2026-12-11T19:15:49+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
