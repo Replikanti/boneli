@@ -116,6 +116,23 @@ wall_ms = 60000
 output_bytes = 65536
 environment = {}
 
+# The guard of `packages/prisma/.env` (ADR-075, known limit 4): in the
+# base a symlink to `../../.env` (a runner path), dangling at the pinned
+# commit. `prisma generate` below loads the first `.env` it finds of
+# `packages/prisma/.env`, `prisma/.env` and `.env` into its environment,
+# and starts every generator with that environment, so a file there that
+# sets `NODE_OPTIONS` would run code in every generator before the
+# typecheck reads the tree. The link cannot be a check path: a runner
+# path at a base link refuses every gate (ADR-065, D5). So the open
+# fails unless the link is still the base's, and a fix that changes it
+# ends the gate with a job failure, never a pass.
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "[ -L packages/prisma/.env ] && [ \"$(readlink packages/prisma/.env)\" = ../../.env ] || (echo 'packages/prisma/.env is not the base link to ../../.env' >&2; exit 1)"]
+wall_ms = 60000
+output_bytes = 65536
+environment = { PATH = "/usr/bin:/bin" }
+
 [[setup.step]]
 container = "app"
 run = ["/usr/local/bin/node", "/workspace/node_modules/prisma/build/index.js", "generate", "--schema", "packages/prisma/schema.prisma"]
@@ -316,3 +333,71 @@ min_passed = 4086
 # under load, not a test that cannot pass, so it is not excluded.
 # With `CI`, its booking tests take its CI timeout of 5 s instead of 20 s.
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", CI = "true" }
+
+# The code checks of the fix gate (#233, ADR-075), Cal.diy's own `yarn
+# lint` and `yarn type-check:ci` without turbo and Yarn: turbo runs up to
+# 10 tasks at once in one pod's memory and writes its cache into the
+# sealed, read-only `node_modules`.
+#
+# Lint: one `biome lint` (biome 2.3.10) from the root over the 11
+# packages whose `lint` script turbo's `lint` task runs: `.` in apps/web,
+# packages/app-store, features, lib, testing, trpc and ui, `src` in
+# packages/coss-ui and the three embeds. The tree has one `biome.json`
+# (`"root": true`, no `extends`, `plugins` or `vcs`), so one run from the
+# root reads the configuration 11 runs from the package folders read.
+# No `--error-on-warnings`: Cal.diy's CI passes on warnings.
+# `--diagnostic-level=error` prints errors only: biome prints at most 20
+# diagnostics, and the warnings of the base would push a finding out of
+# them and out of the tail the gate logs; the exit is the same.
+# It needs nothing setup writes (`files.includes` leaves out the
+# generated `packages/prisma/zod` and `packages/prisma/enums`), so it
+# runs before any service, setup or data step. `HOME` is `/tmp`: setup
+# makes `/tmp/home`.
+[checks.lint]
+run = ["/usr/local/bin/node", "/workspace/node_modules/@biomejs/biome/bin/biome", "lint", "--colors=off", "--diagnostic-level=error", "apps/web", "packages/app-store", "packages/coss-ui/src", "packages/embeds/embed-core/src", "packages/embeds/embed-react/src", "packages/embeds/embed-snippet/src", "packages/features", "packages/lib", "packages/testing", "packages/trpc", "packages/ui"]
+failure_exit = 1
+after_setup = false
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp", PATH = "/usr/local/bin:/usr/bin:/bin" }
+config_paths = ["biome.json"]
+
+# Typecheck: turbo's `type-check:ci` graph one `tsc` (typescript 5.9.3)
+# at a time: `@calcom/trpc#build` (`tsc --project tsconfig.server.json`,
+# then `tsconfig.react.json`, which write the ignored
+# `packages/trpc/types/`), then `tsc --noEmit` in the 7 packages with a
+# `type-check:ci` script. `--incremental false` keeps every build-info
+# file out (apps/web gets `incremental` from `nextjs.json`), `--pretty
+# false` keeps escape codes out of the tail; a clean `tsc` prints
+# nothing, so a finding in the first run stays in the tail. tsc exits 2
+# for findings when it emits (the trpc builds) and 1 when it does not
+# (`--noEmit`): both count as `failure_exit`, any other code ends the
+# script at once with that code. tsc also exits 1 when the project file
+# is missing, so a broken tool can count as findings: that fails closed
+# (`Failed` on a clean base, `Unknown` on a red one). No `{` or `}` in
+# the script: those are placeholders.
+# It reads what setup writes (the Prisma client, enums and zod types, the
+# platform packages' `dist`), so it runs right after setup and before the
+# data steps. `config_paths` (ADR-075, known limits 3 and 4):
+# - the in-workspace `extends` chain of the 9 projects (through
+#   `@calcom/tsconfig`, the workspace's `packages/tsconfig`);
+# - what setup's `prisma generate` (prisma 6.16.1) executes or loads as
+#   configuration: the schema, whose `generator` blocks name commands;
+#   `prisma-enum-generator`, the `bin` of `packages/prisma`, which loads
+#   `enum-generator.ts` through ts-node (it imports only
+#   `@prisma/generator-helper` and Node built-ins); `prisma/.env`, one of
+#   the `.env` files it loads into the environment of every generator
+#   (`.env` is a runner path already, `packages/prisma/.env` is the
+#   base link the guard step keeps); and the configuration file it loads
+#   through jiti when one exists, `prisma.config` and `prisma.config.<ext>`
+#   for 12 extensions, and the same names under `.config/` (the folder,
+#   so everything beneath it). None of these exists at the pinned
+#   commit but the first six.
+[checks.typecheck]
+run = ["/bin/sh", "-c", "f=0; n=/workspace/node_modules/typescript/bin/tsc; for p in packages/trpc/tsconfig.server.json packages/trpc/tsconfig.react.json; do /usr/local/bin/node $n --project $p --pretty false; s=$?; case $s in 0) ;; 2) f=1 ;; *) exit $s ;; esac; done; for p in apps/web packages/app-store packages/ui packages/coss-ui packages/embeds/embed-core packages/embeds/embed-react packages/embeds/embed-snippet; do /usr/local/bin/node $n --noEmit --pretty false --incremental false --project $p/tsconfig.json; s=$?; case $s in 0) ;; 1) f=1 ;; *) exit $s ;; esac; done; exit $f"]
+failure_exit = 1
+after_setup = true
+wall_ms = 3600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", NODE_OPTIONS = "--max-old-space-size=6144" }
+config_paths = ["packages/tsconfig/base.json", "packages/tsconfig/nextjs.json", "packages/tsconfig/react-library.json", "packages/prisma/schema.prisma", "packages/prisma/run-enum-generator.js", "packages/prisma/enum-generator.ts", "prisma/.env", ".config", "prisma.config", "prisma.config.js", "prisma.config.ts", "prisma.config.mjs", "prisma.config.cjs", "prisma.config.mts", "prisma.config.cts", "prisma.config.json", "prisma.config.jsonc", "prisma.config.json5", "prisma.config.yaml", "prisma.config.yml", "prisma.config.toml"]

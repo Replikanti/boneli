@@ -32,14 +32,43 @@ pub(crate) const VOID_CAP: u64 = 50;
 /// cause `read` stands for.
 const CONTROL_COMPONENTS: [usize; 3] = [0, 1, 3];
 
-/// The design of ADR-076 D4: measured cycles per Cal.diy cell (5 shards
-/// × 24, or 6 × 20 with three probe pods) and per fixture cell (one
-/// shard of 480), and the warm-up cycles of every shard.
+/// The design of ADR-076 D4: measured cycles per Cal.diy cell (in the
+/// shards of [`CAL_DIY_SHARDS`]) and per fixture cell (one shard of 480),
+/// and the warm-up cycles of every shard.
 pub(crate) const CAL_DIY_MEASURED: u64 = 120;
 /// See [`CAL_DIY_MEASURED`].
 pub(crate) const FIXTURE_MEASURED: u64 = 480;
 /// See [`CAL_DIY_MEASURED`].
 pub(crate) const DESIGN_WARMUP: u32 = 4;
+
+/// The shard counts of a full Cal.diy cell in `pod-order.yml` with two
+/// and with three probe pods (ADR-075, D6): each the smallest of
+/// [`SHARD_SPLITS`] whose shard fits the job, by [`shard_split`] at the
+/// cycle times of [`CYCLE_TENTHS`].
+#[cfg(test)]
+pub(crate) const CAL_DIY_SHARDS: [u32; 2] = [6, 8];
+
+/// The minutes per Cal.diy cycle, in tenths, with two and with three
+/// probe pods (ADR-075, D6): the slowest shard's 8.1 min per cycle in
+/// run 48720801035 (ADR-076, D4) plus the largest time `open_checked`
+/// added to pod B, 4.3 min (ADR-075, D5), and 1.1 min more for Q3.
+#[cfg(test)]
+pub(crate) const CYCLE_TENTHS: [u32; 2] = [124, 135];
+
+/// The shard counts that divide [`CAL_DIY_MEASURED`] into whole shards.
+#[cfg(test)]
+const SHARD_SPLITS: [u32; 9] = [5, 6, 8, 10, 12, 15, 20, 24, 30];
+
+/// The smallest shard count whose shard, (120 / s + W) cycles of
+/// `tenths` / 10 min each plus 20 min of setup, fits the job's 330 min
+/// (`timeout-minutes`, under GitHub's 360); `None` when none does.
+#[cfg(test)]
+pub(crate) fn shard_split(tenths: u32) -> Option<u32> {
+    SHARD_SPLITS.into_iter().find(|s| {
+        let cycles = CAL_DIY_MEASURED as u32 / s + DESIGN_WARMUP;
+        cycles * tenths + 200 <= 3_300
+    })
+}
 
 /// A pod of the chain: B, or the probe pod Q1, Q2 or Q3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -2353,9 +2382,10 @@ mod tests {
         );
     }
 
-    /// The cells of ADR-076 D4 as a run would give them.
-    fn design_files(probes: u8, which: &[&str]) -> Vec<(String, Vec<Row>)> {
-        let (shards, cycles) = if probes == 2 { (5, 28) } else { (6, 24) };
+    /// The cells of ADR-076 D4 as a run would give them, each Cal.diy
+    /// cell in `shards` shards of 120 / `shards` measured cycles.
+    fn design_files(probes: u8, which: &[&str], shards: u32) -> Vec<(String, Vec<Row>)> {
+        let cycles = CAL_DIY_MEASURED as u32 / shards + 4;
         let mut files = Vec::new();
         for arch in ["x86_64", "arm64"] {
             if which.contains(&"cal-diy") {
@@ -2378,7 +2408,7 @@ mod tests {
     #[test]
     fn a_verdict_needs_the_design() {
         let full = run_summary(
-            design_files(2, &["cal-diy", "fixture"]),
+            design_files(2, &["cal-diy", "fixture"], 5),
             Judge::Cells(Design::adr_076(2)),
         );
         assert!(full.failures.is_empty(), "{:?}", full.failures);
@@ -2397,7 +2427,7 @@ mod tests {
         assert!(full.text.contains("| s5 | 24 | 0 | 0/0 |"), "{}", full.text);
         // A dispatch of the fixture cells only gives no verdict.
         let fixture = run_summary(
-            design_files(2, &["fixture"]),
+            design_files(2, &["fixture"], 5),
             Judge::Cells(Design::adr_076(2)),
         );
         assert!(
@@ -2415,7 +2445,7 @@ mod tests {
         );
         assert!(fixture.text.contains("None: the run is not the design"));
         // A cell short of its size, or of another warm-up.
-        let mut files = design_files(2, &["cal-diy", "fixture"]);
+        let mut files = design_files(2, &["cal-diy", "fixture"], 5);
         let i = files
             .iter()
             .position(|f| f.0 == "fixture-arm64.tsv")
@@ -2441,12 +2471,12 @@ mod tests {
         // The replication run judges the cells it ran, each at its size,
         // with three probe pods.
         let s = run_summary(
-            design_files(3, &["cal-diy"]),
+            design_files(3, &["cal-diy"], 6),
             Judge::Cells(Design::adr_076(3)),
         );
         assert!(s.failures.is_empty(), "{:?}", s.failures);
         let s = run_summary(
-            design_files(2, &["cal-diy"]),
+            design_files(2, &["cal-diy"], 5),
             Judge::Cells(Design::adr_076(3)),
         );
         assert!(
@@ -2457,7 +2487,7 @@ mod tests {
             s.failures
         );
         // A cell outside the design.
-        let mut files = design_files(2, &["cal-diy", "fixture"]);
+        let mut files = design_files(2, &["cal-diy", "fixture"], 5);
         files.push((
             "documenso.tsv".to_owned(),
             shard("documenso-x86_64", "s1", 28, 4, 2, &flat, &no_void),
@@ -2470,6 +2500,74 @@ mod tests {
             "{:?}",
             s.failures
         );
+    }
+
+    /// The shard split of ADR-075 D6: the shipped counts follow the rule at
+    /// the measured cycle times, the workflow runs them, and the summary
+    /// judges 120 measured cycles in those shards and refuses a split one
+    /// cycle short.
+    #[test]
+    fn a_verdict_takes_the_new_split() {
+        // The rule, written out (12.4 min: s = 5 gives 28 x 12.4 + 20 =
+        // 367.2 min, s = 6 gives 24 x 12.4 + 20 = 317.6; 13.5 min: s = 6
+        // gives 344, s = 8 gives 19 x 13.5 + 20 = 276.5).
+        assert_eq!(shard_split(81), Some(5));
+        assert_eq!(shard_split(124), Some(6));
+        assert_eq!(shard_split(135), Some(8));
+        assert_eq!(shard_split(1_000), None);
+        assert_eq!(CYCLE_TENTHS.map(shard_split), CAL_DIY_SHARDS.map(Some));
+        // The workflow's full sizes are these splits with W = 4.
+        let workflow = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../.github/workflows/pod-order.yml"),
+        )
+        .expect("pod-order.yml");
+        for (i, shards) in CAL_DIY_SHARDS.iter().enumerate() {
+            let line = format!(
+                "cal_shards={shards} cal_cycles={} cal_warm=4",
+                CAL_DIY_MEASURED as u32 / shards + 4
+            );
+            assert!(workflow.contains(&line), "probes {}: {line}", i + 2);
+        }
+        for (probes, shards) in [(2, CAL_DIY_SHARDS[0]), (3, CAL_DIY_SHARDS[1])] {
+            let files = design_files(probes, &["cal-diy", "fixture"], shards);
+            let n = files
+                .iter()
+                .filter(|f| f.0.starts_with("cal-diy-x86_64-"))
+                .count();
+            assert_eq!(n as u32, shards);
+            let design = Design::adr_076(probes);
+            let s = run_summary(files.clone(), Judge::Cells(design.clone()));
+            assert!(s.failures.is_empty(), "{:?}", s.failures);
+            let last = format!(
+                "| s{shards} | {} | 0 | 0/0 |",
+                CAL_DIY_MEASURED as u32 / shards
+            );
+            assert!(s.text.contains(&last), "{last}: {}", s.text);
+            // One cycle short in one shard.
+            let mut short = files;
+            let i = short
+                .iter()
+                .position(|f| f.0 == format!("cal-diy-arm64-s{shards}.tsv"))
+                .expect("the last shard");
+            let cycles = CAL_DIY_MEASURED as u32 / shards + 4 - 1;
+            short[i].1 = shard(
+                "cal-diy-arm64",
+                &format!("s{shards}"),
+                cycles,
+                4,
+                probes,
+                &flat,
+                &no_void,
+            );
+            let s = run_summary(short, Judge::Cells(design));
+            let want = "cell cal-diy-arm64: 119 measured cycles, the design 120";
+            assert!(
+                s.failures.iter().any(|f| f == want),
+                "{want}: {:?}",
+                s.failures
+            );
+        }
     }
 
     #[test]

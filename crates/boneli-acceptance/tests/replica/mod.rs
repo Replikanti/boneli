@@ -57,6 +57,7 @@ use boneli_sandbox_linux::{
 };
 
 mod cal;
+mod code_checks;
 mod documenso;
 pub(crate) mod driver;
 

@@ -3545,7 +3545,16 @@ fn cal_diy_and_fixture_pass_agent_rules_as_agent() {
     let policy = acceptance_policy();
     let fixture = read("crates/boneli-acceptance/fixtures/replica-node/replica.toml");
     load(&agent(&fixture), &policy).expect("the fixture as an agent's");
-    let cal = read("replicas/cal-diy.toml");
+    let shipped = read("replicas/cal-diy.toml");
+    // The checks first (ADR-075, D4), before any other agent rule; then
+    // the exclusions, with the two `[checks.*]` tables taken out.
+    let checks = agent_refused_at(&shipped, &policy, "checks");
+    assert!(checks.contains("only the operator"), "{checks}");
+    let cal = without_checks(&shipped);
+    assert!(
+        load(&operator(&cal), &LoadPolicy::default())
+            .is_ok_and(|c| c.checks.declared().count() == 0)
+    );
     let excluded = agent_refused_at(&cal, &policy, "tests.suite[2].exclude_amd64");
     assert!(excluded.contains("agent"), "{excluded}");
     let lines: Vec<&str> = cal.lines().collect();
@@ -3568,6 +3577,203 @@ fn cal_diy_and_fixture_pass_agent_rules_as_agent() {
             .suites
             .iter()
             .all(|s| s.exclude.iter().all(Vec::is_empty))
+    );
+}
+
+/// `text` without its `[checks.*]` tables: every line from a `[checks.`
+/// header up to the next header of another table.
+fn without_checks(text: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for line in text.lines() {
+        if line.starts_with('[') {
+            inside = line.starts_with("[checks.");
+        }
+        if !inside {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    assert!(out.len() < text.len(), "no [checks.*] table");
+    out
+}
+
+/// The 11 lint scopes of Cal.diy at the pinned commit: the packages whose
+/// `lint` script turbo's `lint` task runs, with the folder that script
+/// names (#233).
+const CAL_DIY_LINT_SCOPES: [&str; 11] = [
+    "apps/web",
+    "packages/app-store",
+    "packages/coss-ui/src",
+    "packages/embeds/embed-core/src",
+    "packages/embeds/embed-react/src",
+    "packages/embeds/embed-snippet/src",
+    "packages/features",
+    "packages/lib",
+    "packages/testing",
+    "packages/trpc",
+    "packages/ui",
+];
+
+/// The typecheck's paths (ADR-075, known limits 3 and 4): the `extends`
+/// chain, what setup's `prisma generate` executes, its other `.env` and
+/// its configuration file, by every name Prisma 6.16.1 looks for.
+const CAL_DIY_TYPECHECK_PATHS: [&str; 21] = [
+    "packages/tsconfig/base.json",
+    "packages/tsconfig/nextjs.json",
+    "packages/tsconfig/react-library.json",
+    "packages/prisma/schema.prisma",
+    "packages/prisma/run-enum-generator.js",
+    "packages/prisma/enum-generator.ts",
+    "prisma/.env",
+    ".config",
+    "prisma.config",
+    "prisma.config.js",
+    "prisma.config.ts",
+    "prisma.config.mjs",
+    "prisma.config.cjs",
+    "prisma.config.mts",
+    "prisma.config.cts",
+    "prisma.config.json",
+    "prisma.config.jsonc",
+    "prisma.config.json5",
+    "prisma.config.yaml",
+    "prisma.config.yml",
+    "prisma.config.toml",
+];
+
+/// Cal.diy declares both checks as #233 measured them: lint before
+/// setup, typecheck after it, the findings codes, the limits and the
+/// exact paths.
+#[test]
+fn cal_diy_declares_its_checks() {
+    let config = cal_diy();
+    let lint = config.checks.lint.as_ref().expect("lint");
+    let typecheck = config.checks.typecheck.as_ref().expect("typecheck");
+    assert!(!lint.after_setup);
+    assert!(typecheck.after_setup);
+    assert_eq!((lint.failure_exit, typecheck.failure_exit), (1, 1));
+    assert_eq!(
+        (lint.limits.wall_ms, lint.limits.output_bytes),
+        (600_000, 8_388_608)
+    );
+    assert_eq!(
+        (typecheck.limits.wall_ms, typecheck.limits.output_bytes),
+        (3_600_000, 8_388_608)
+    );
+    let names = |paths: &[RelativePath]| -> Vec<String> {
+        paths.iter().map(|p| String::from(p.as_str())).collect()
+    };
+    assert_eq!(names(&lint.config_paths), ["biome.json"]);
+    assert_eq!(names(&typecheck.config_paths), CAL_DIY_TYPECHECK_PATHS);
+    let args: Vec<String> = lint.run.args.iter().filter_map(|a| a.literal()).collect();
+    assert_eq!(args.len(), lint.run.args.len(), "a literal command");
+    assert_eq!(lint.run.program, "/usr/local/bin/node");
+    assert_eq!(
+        args[..4],
+        [
+            "/workspace/node_modules/@biomejs/biome/bin/biome",
+            "lint",
+            "--colors=off",
+            "--diagnostic-level=error"
+        ]
+    );
+    assert_eq!(args[4..], CAL_DIY_LINT_SCOPES);
+    assert!(!args.iter().any(|a| a == "--error-on-warnings"));
+    // The script runs the two trpc builds, then the 7 `--noEmit` runs one
+    // at a time, without build info and escape codes.
+    assert_eq!(typecheck.run.program, "/bin/sh");
+    let script = typecheck.run.args[1].literal().expect("a literal script");
+    assert_eq!(typecheck.run.args[0].literal().as_deref(), Some("-c"));
+    for part in [
+        "packages/trpc/tsconfig.server.json packages/trpc/tsconfig.react.json",
+        "apps/web packages/app-store packages/ui packages/coss-ui packages/embeds/embed-core \
+         packages/embeds/embed-react packages/embeds/embed-snippet",
+        "--noEmit --pretty false --incremental false --project $p/tsconfig.json",
+        "case $s in 0) ;; 2) f=1 ;; *) exit $s ;; esac",
+        "case $s in 0) ;; 1) f=1 ;; *) exit $s ;; esac",
+        "exit $f",
+    ] {
+        assert!(script.contains(part), "{part:?} in {script:?}");
+    }
+    let environment = |spec: &crate::config::CodeCheckSpec| -> Vec<(String, String)> {
+        spec.environment
+            .0
+            .iter()
+            .map(|(k, v)| (k.clone(), v.literal().expect("a literal")))
+            .collect()
+    };
+    assert!(environment(lint).contains(&(String::from("HOME"), String::from("/tmp"))));
+    assert!(environment(typecheck).contains(&(
+        String::from("NODE_OPTIONS"),
+        String::from("--max-old-space-size=6144")
+    )));
+}
+
+/// Setup's inputs are runner paths, the guard keeps the base link, and
+/// nothing the gate needs to leave to the tests is taken: `runner_paths()`
+/// holds Prisma's configuration names (also beneath `.config`), its other
+/// `.env` and the schema, but not the client's own `packages/prisma/index.ts`,
+/// and the guard is the setup step right before `prisma generate`.
+#[test]
+fn cal_diy_runner_paths_cover_setup_inputs() {
+    let config = cal_diy();
+    let runner: Vec<String> = config
+        .runner_paths()
+        .iter()
+        .map(|p| String::from(p.as_str()))
+        .collect();
+    let covered = |path: &str| {
+        runner.iter().any(|r| {
+            path == r
+                || path
+                    .strip_prefix(r.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+    for path in [
+        "prisma.config.ts",
+        ".config/prisma.ts",
+        "prisma/.env",
+        "packages/prisma/schema.prisma",
+        "biome.json",
+        ".env",
+    ] {
+        assert!(covered(path), "{path} in {runner:?}");
+    }
+    for path in [
+        "packages/prisma/index.ts",
+        "packages/prisma/.env",
+        "packages/prisma",
+    ] {
+        assert!(!covered(path), "{path} in {runner:?}");
+    }
+    // No runner path is a folder above the base link: that would refuse
+    // every gate (ADR-065, D5).
+    assert!(
+        !runner
+            .iter()
+            .any(|r| "packages/prisma/.env".starts_with(&format!("{r}/"))),
+        "{runner:?}"
+    );
+    let generate = config
+        .setup
+        .iter()
+        .position(|s| {
+            s.run
+                .args
+                .iter()
+                .any(|a| a.literal().as_deref() == Some("generate"))
+        })
+        .expect("prisma generate");
+    assert!(generate > 0);
+    let guard = &config.setup[generate - 1];
+    assert_eq!(guard.run.program, "/bin/sh");
+    let script = guard.run.args[1].literal().expect("a literal guard");
+    assert!(
+        script.contains("[ -L packages/prisma/.env ]")
+            && script.contains("\"$(readlink packages/prisma/.env)\" = ../../.env"),
+        "{script}"
     );
 }
 

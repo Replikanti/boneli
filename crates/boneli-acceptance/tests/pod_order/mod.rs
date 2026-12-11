@@ -6,13 +6,17 @@
 //! A chain repeats one cycle that mirrors the gate's positions, one live
 //! pod at a time:
 //!
-//! - B: a fresh `Git::snapshot` of the base, `open`, the baseline as
+//! - B: a fresh `Git::snapshot` of the base, `open` (`open_checked`, as
+//!   the fix gate opens it, when the configuration declares a code check,
+//!   ADR-075; each check run printed, not judged), the baseline as
 //!   `verify-baseline`, each excluded file as `verify-excluded-<i>`,
 //!   `close`: pod B of the fix gate;
 //! - Q1, then Q2 (and Q3 with `BONELI_POD_ORDER_PROBES=3`): a fresh
 //!   snapshot of the base with the probe file (`probe.rs`), `open`, the
 //!   cycle's thresholds planted, the probe file twice (`verify-file`,
-//!   `verify-file-again`), `close`: pod T's shape.
+//!   `verify-file-again`), `close`: pod T's shape. The Q pods stay on
+//!   `open`: Q1 stands for T and T2, which follow a pod that ran the
+//!   checks and a baseline; Q2 for F2, which runs no check.
 //!
 //! Q1 opens right after a full-baseline pod, as T and T2 do; Q2 right
 //! after a one-file pod, as F and F2 do. Each run is one TSV row
@@ -195,6 +199,9 @@ struct Chain<'a, G: Git, R: Replica> {
     site: &'a Site,
     /// The excluded files, flattened as the fix gate flattens them.
     excluded: Vec<RelativePath>,
+    /// Whether the configuration declares a code check: then pod B comes
+    /// from `open_checked`, as in the fix gate (ADR-075, D3).
+    checked: bool,
     settings: Settings,
     cell: String,
     /// Whether Q1 runs under the burner (the control).
@@ -261,12 +268,25 @@ impl<G: Git, R: Replica> Chain<'_, G, R> {
         let snapshot_ms = ms(started);
         let at_open = host_signals();
         let started = Instant::now();
-        let opened = self.replica.open(
-            self.prepared,
-            Phase::Verify,
-            &WorkspaceBytes::new(workspace),
-            Vec::new(),
-        );
+        let workspace = WorkspaceBytes::new(workspace);
+        let opened = if self.checked && pod == Pod::B {
+            self.replica
+                .open_checked(self.prepared, &workspace)
+                .map(|(id, runs)| {
+                    // B's runs are not in the statistic: printed, never
+                    // voided.
+                    for r in &runs {
+                        println!(
+                            "pod order: {} {} cycle {cycle} B check {}: {:?}, {:?}",
+                            self.cell, self.settings.shard, r.check, r.status, r.outcome
+                        );
+                    }
+                    id
+                })
+        } else {
+            self.replica
+                .open(self.prepared, Phase::Verify, &workspace, Vec::new())
+        };
         let open_ms = ms(started);
         let mut rows = Vec::new();
         let mut failed: Option<String> = None;
@@ -510,6 +530,11 @@ fn chain<R: Replica>(
         base: checkout,
         with_probe: &with_probe,
         site,
+        checked: {
+            let declared = replica.code_checks(prepared).expect("the code checks");
+            println!("pod order: {cell}: code checks in pod B: {declared:?}");
+            !declared.is_empty()
+        },
         excluded: {
             let files = excluded(replica, prepared);
             if let Some(want) = settings.excluded {

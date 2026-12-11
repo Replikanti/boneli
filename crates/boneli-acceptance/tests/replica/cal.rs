@@ -1,10 +1,13 @@
 //! Cal.diy as a replica (#13, part 4; ADR-058, ADR-057): the configuration
 //! shipped in `replicas/cal-diy.toml` through the shared sequence of
 //! `driver.rs`, with Cal.diy's own checks; the file of the title with
-//! ` > ` also runs whole (ADR-065, D1).
+//! ` > ` also runs whole (ADR-065, D1). Its lint and typecheck run as the
+//! fix gate runs them (#233, ADR-075), with a planted finding for each
+//! and the guard of `packages/prisma/.env`.
 
-use boneli_app::TestCase;
+use boneli_app::{CodeCheck, TestCase};
 
+use super::code_checks::CodeCheckProbes;
 use super::driver::{Checks, Probe, end_to_end};
 
 /// The file the unit baseline excludes on both legs (ADR-071, D1): its
@@ -20,6 +23,29 @@ fn arrow(case: &TestCase) -> bool {
     case.file == "packages/features/calendars/lib/timezone-conversion.test.ts"
         && case.name.ends_with(" > returns null for hours > 14")
 }
+
+/// The planted findings of pod P (#233): an import from `app-store`,
+/// which Cal.diy's `biome.json` refuses for `packages/lib/**` with
+/// `noRestrictedImports` at level `error`; a type error in `apps/web`
+/// (its `--noEmit` run) and one in `packages/trpc/server` (the first of
+/// the 9 `tsc` runs, the head of the output).
+const PLANTS: [(CodeCheck, &str, &str); 3] = [
+    (
+        CodeCheck::Lint,
+        "packages/lib/boneli-probe-lint.ts",
+        "import { boneliProbe } from \"../app-store/boneli-probe\";\n\nexport const probe = boneliProbe;\n",
+    ),
+    (
+        CodeCheck::Typecheck,
+        "apps/web/boneli-probe-type.ts",
+        "export const boneliProbe: number = \"boneli\";\n",
+    ),
+    (
+        CodeCheck::Typecheck,
+        "packages/trpc/server/boneli-probe-trpc.ts",
+        "export const boneliProbe: number = \"boneli\";\n",
+    ),
+];
 
 pub(super) fn cal_diy() {
     end_to_end(
@@ -51,6 +77,16 @@ pub(super) fn cal_diy() {
             rejection_probe: Some(Probe {
                 suite: "unit",
                 file: "packages/boneli-probe/unhandled-rejection.test.ts",
+            }),
+            code_checks: Some(CodeCheckProbes {
+                plants: &PLANTS,
+                // The guard step of `cal-diy.toml` (ADR-075, known limit
+                // 4), right before `prisma generate`.
+                guarded_link: ("packages/prisma/.env", "../../.env"),
+                guard_step: 1,
+                traced_step: "generate",
+                // ADR-058 D10, ADR-071: before the checks.
+                passed_before: &[("timezone", 62), ("integration", 114), ("unit", 4_128)],
             }),
         },
     );
