@@ -118,7 +118,7 @@ The line is a state machine. Every step is a job in a sandbox and every gate is 
 2. **Triage.** When information is missing, the line posts a comment with questions instead of guessing.
 3. **Reproduction.** The agent writes a test. Gate: on the base SHA it runs and fails on an assertion, not on compilation (ADR-065).
 4. **Root cause analysis** as structured output, every citation as `path:line@sha` with the quoted text. Gate: every citation is verified against the base SHA; unverifiable ones are flagged (ADR-065).
-5. **Fix.** Gate in a clean sandbox: the reproduction test is green, previously green tests stay green, lint and typecheck per configuration, and the reproduction test is unchanged (ADR-065).
+5. **Fix.** Gate in a clean sandbox: the reproduction test is green, previously green tests stay green, lint and typecheck per configuration (each declared by the operator and run on the base and on the fix before any test, ADR-075), and the reproduction test is unchanged (ADR-065).
 6. **Pull request** with the root cause, reproduction test, before and after results, cost and a link to the transcript. A human always merges.
 7. **Golden cases.** A human picks closed bugs as golden cases, and the line is regression-tested against them before every change of model, prompts or configuration. Review comments are only candidates; we do not generate rules from them automatically.
 

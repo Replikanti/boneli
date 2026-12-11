@@ -27,7 +27,7 @@ use std::sync::{Mutex, PoisonError};
 use std::num::NonZeroU32;
 
 use boneli_app::{
-    Agent, BranchName, BuildEnvironmentError, CheckoutId, Clock, CommitInfo, DataError,
+    Agent, BranchName, BuildEnvironmentError, CheckoutId, Clock, CodeCheck, CommitInfo, DataError,
     DebugReport, DebugRequest, DebugTicket, DebugTicketError, EgressError, EventStore, Evidence,
     EvidenceError, FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, JobFailure,
     PreviousRunError, PullRequest, RelativePath, ReplicaError, RepoUrl, ReproductionRequest,
@@ -870,6 +870,9 @@ pub fn render_app_errors() -> String {
     }
     for error in replica {
         let _ = writeln!(out, "display app: {error}\n{error:?}");
+    }
+    for check in CodeCheck::ALL {
+        let _ = writeln!(out, "display app: {check}\n{check:?}");
     }
     let egress = [
         EgressError::NoHosts,

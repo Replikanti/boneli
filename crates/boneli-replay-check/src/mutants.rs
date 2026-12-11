@@ -18,19 +18,19 @@ use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
 use boneli_app::contract::{self, SilentFailure, Violation};
 use boneli_app::{
     Adoption, Agent, AgentPolicy, BranchName, Broker, BrokerName, BuildLog, BuildStart, BuildStore,
-    CaseFailure, CaseOutcome, CatalogueImage, CheckoutId, Clock, Command as SandboxCommand,
-    CommitInfo, ContainerName, ContainerSpec, DataError, DataSnapshot, DatabaseCopy, Egress,
-    EgressError, EgressRecord, EgressSession, EgressSessionId, EnvironmentAgent,
-    EnvironmentRequest, EventStore, Evidence, EvidenceError, ExcludedFiles, ExecResult, ExitStatus,
-    FailureKind, FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, ImageExemption,
-    ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef, Limits, MAX_TALLY_CONNECTIONS, Phase,
-    PodLimits, PrepareReport, PreparedId, ProposalReport, PullRequest, Pulled, PulledExemption,
-    Refusal, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
-    ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart,
-    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId,
-    SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession,
-    TallySessionId, TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier,
-    WorkspaceBytes, Written,
+    CaseFailure, CaseOutcome, CatalogueImage, CheckoutId, Clock, CodeCheck, CodeCheckOutcome,
+    CodeCheckRun, Command as SandboxCommand, CommitInfo, ContainerName, ContainerSpec, DataError,
+    DataSnapshot, DatabaseCopy, Egress, EgressError, EgressRecord, EgressSession, EgressSessionId,
+    EnvironmentAgent, EnvironmentRequest, EventStore, Evidence, EvidenceError, ExcludedFiles,
+    ExecResult, ExitStatus, FailureKind, FixRequest, Forge, ForgeRef, Git, GitError, Ids,
+    ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef, Limits,
+    MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport, PreparedId, ProposalReport,
+    PullRequest, Pulled, PulledExemption, Refusal, Refusals, RelativePath, Replica, ReplicaConfig,
+    ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest, RootCauseReport, RootCauseRequest,
+    RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
+    ServiceRefusals, SnapshotId, SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally,
+    TallyError, TallyRecord, TallySession, TallySessionId, TestCase, TestReport, TreePath,
+    TriageReport, TriageRequest, Verifier, WorkspaceBytes, Written,
 };
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, Change, Citation, CitationStatus, CommitSha, Entry,
@@ -41,8 +41,9 @@ use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryBuildStore,
     MemoryDataSnapshot, MemoryEgress, MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence,
     MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica, MemorySandbox, MemoryTally,
-    MemoryVerifier, Pipeline, Program, ReplicaScript, Response, ScriptedFailure, SequentialIds,
-    StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, tree_patch, unpack_tree,
+    MemoryVerifier, Pipeline, Program, ReplicaScript, Response, ScriptCheck, ScriptedFailure,
+    SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, tree_patch,
+    unpack_tree,
 };
 
 use crate::isolation;
@@ -3924,6 +3925,26 @@ enum ReplicaBug {
     /// `excluded_files` answers from the last prepared layer, not from the
     /// handle it is given (review run 1 of #270).
     ExcludedFilesOfLastPrepared,
+    /// `code_checks` answers from the last prepared layer, not from the
+    /// handle it is given (ADR-075).
+    CodeChecksOfLastPrepared,
+    /// `runner_paths` leaves the code checks' paths out: it gives only as
+    /// many paths as the plain fixture declares.
+    CheckPathsDropped,
+    /// `open_checked` adds a clean run of every check the configuration
+    /// does not declare.
+    UndeclaredCheckClean,
+    /// A check that exits its failure exit is reported clean.
+    FindingsAsClean,
+    /// Every code check takes a copy of the data.
+    CopyPerCheck,
+    /// `open_checked` judges every check on the workspace after setup's
+    /// writes, the one that needs no setup output included.
+    ChecksAfterSetup,
+    /// `check`, `egress` and `prepare` serve the fixture's configuration
+    /// with a code check as the operator's whatever its origin, so an
+    /// agent's checks pass (ADR-075, D4).
+    AgentChecks,
     /// Every run of every pod gets the first run's data.
     SharedRunData,
     /// `run_data` makes a copy for every run, past the bound.
@@ -4003,20 +4024,39 @@ struct ReplicaMutant {
     /// The first data any run got (`SharedRunData`).
     first: Mutex<Option<RunData>>,
     /// The layer the last successful `prepare` gave
-    /// (`ExcludedFilesOfLastPrepared`).
+    /// (`ExcludedFilesOfLastPrepared`, `CodeChecksOfLastPrepared`).
     last_prepared: Mutex<Option<PreparedId>>,
+    /// The code checks run so far (`CopyPerCheck`).
+    check_runs: Mutex<u64>,
 }
 
 impl ReplicaMutant {
     /// The configuration as the inner adapter judges it: the operator's
-    /// under [`ReplicaBug::AgentArtifacts`], else as it is.
+    /// under [`ReplicaBug::AgentArtifacts`], and the fixture with a code
+    /// check as the operator's under [`ReplicaBug::AgentChecks`], else as
+    /// it is.
     fn judged(&self, config: &ReplicaConfig) -> ReplicaConfig {
         match self.bug {
             ReplicaBug::AgentArtifacts => ReplicaConfig {
                 bytes: config.bytes.clone(),
                 origin: ImageOrigin::Operator,
             },
+            ReplicaBug::AgentChecks if config.bytes == REPLICA_AGENT_CHECKS => ReplicaConfig {
+                bytes: config.bytes.clone(),
+                origin: ImageOrigin::Operator,
+            },
             _ => config.clone(),
+        }
+    }
+
+    /// A clean run of `check`, as a lying adapter reports one.
+    fn clean(check: CodeCheck) -> CodeCheckRun {
+        CodeCheckRun {
+            check,
+            status: ExitStatus::Code(0),
+            outcome: CodeCheckOutcome::Clean,
+            tail: String::new(),
+            refusals: Refusals::none(),
         }
     }
 }
@@ -4068,7 +4108,7 @@ impl Replica for ReplicaMutant {
                 report.exemptions.push(replica_exemption());
                 report
             }
-            ReplicaBug::ExcludedFilesOfLastPrepared => {
+            ReplicaBug::ExcludedFilesOfLastPrepared | ReplicaBug::CodeChecksOfLastPrepared => {
                 let report = self.inner.prepare(config, workspace, egress);
                 if let Ok(prepared) = &report.result {
                     *Mutex::lock(&self.last_prepared).expect("not poisoned") =
@@ -4097,8 +4137,22 @@ impl Replica for ReplicaMutant {
                 paths.pop();
                 Ok(paths)
             }
+            (ReplicaBug::CheckPathsDropped, Ok(mut paths)) => {
+                paths.truncate(replica_runner_paths().len());
+                Ok(paths)
+            }
             (_, got) => got,
         }
+    }
+
+    fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
+        if let ReplicaBug::CodeChecksOfLastPrepared = self.bug {
+            let last = Mutex::lock(&self.last_prepared)
+                .expect("not poisoned")
+                .clone();
+            return self.inner.code_checks(last.as_ref().unwrap_or(prepared));
+        }
+        self.inner.code_checks(prepared)
     }
 
     fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
@@ -4136,6 +4190,50 @@ impl Replica for ReplicaMutant {
             }
             _ => self.inner.open(prepared, phase, workspace, brokers),
         }
+    }
+
+    fn open_checked(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
+        let (pod, mut runs) = self.inner.open_checked(prepared, workspace)?;
+        match self.bug {
+            ReplicaBug::ChecksAfterSetup => {
+                // The same checks on what the pod holds after setup: a
+                // second pod opened from the first one's export.
+                let after = WorkspaceBytes::new(self.inner.export(&pod)?);
+                let (other, again) = self.inner.open_checked(prepared, &after)?;
+                self.inner.close(&other)?;
+                runs = again;
+            }
+            ReplicaBug::UndeclaredCheckClean => {
+                for check in CodeCheck::ALL {
+                    if !runs.iter().any(|r| r.check == check) {
+                        runs.push(Self::clean(check));
+                    }
+                }
+                runs.sort_by_key(|r| r.check);
+            }
+            ReplicaBug::FindingsAsClean => {
+                for run in &mut runs {
+                    if run.outcome == CodeCheckOutcome::Findings {
+                        run.outcome = CodeCheckOutcome::Clean;
+                    }
+                }
+            }
+            ReplicaBug::CopyPerCheck => {
+                for _ in &runs {
+                    let mut count = Mutex::lock(&self.check_runs).expect("not poisoned");
+                    *count += 1;
+                    let run = RunId::new(format!("check-{count}"));
+                    drop(count);
+                    self.inner.run_data(&pod, &run)?;
+                }
+            }
+            _ => {}
+        }
+        Ok((pod, runs))
     }
 
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
@@ -4547,6 +4645,7 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         racy: None,
         uncovered: Vec::new(),
         command_suffixes: Vec::new(),
+        checks: Vec::new(),
     }
 }
 
@@ -4846,6 +4945,22 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                     b"replica-over-command".to_vec(),
                     replica_outside_script(|s| s.command.output_bytes += 1),
                 ),
+                (b"replica-checks".to_vec(), replica_checks_script()),
+                (
+                    b"replica-checks-first".to_vec(),
+                    replica_checks_first_script(),
+                ),
+                (
+                    b"replica-broken-check".to_vec(),
+                    replica_broken_check_script(),
+                ),
+                (
+                    REPLICA_AGENT_CHECKS.to_vec(),
+                    ReplicaScript {
+                        checks: replica_broken_check_script().checks,
+                        ..replica_agent_script(replica_node(), false)
+                    },
+                ),
                 (b"replica-exclusion".to_vec(), {
                     // The mutant's loader does not see the keys.
                     let skips = matches!(bug, ReplicaBug::SkipsExclusions);
@@ -4864,6 +4979,7 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             extra_pods: Mutex::new(0),
             first: Mutex::new(None),
             last_prepared: Mutex::new(None),
+            check_runs: Mutex::new(0),
         },
         config: replica_config(b"replica"),
         refused: replica_config(b"format = 2"),
@@ -4934,6 +5050,84 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             path("src/boneli-plant.test.ts"),
             b"pass boneli plant pass\nfail boneli plant fail\n".to_vec(),
         ),
+        with_checks: replica_config(b"replica-checks"),
+        typecheck_failure_exit: REPLICA_TYPE_FAILURE_EXIT,
+        broken_check: replica_config(b"replica-broken-check"),
+        with_checks_runner_paths: replica_checks_script().runner_paths,
+        checks_first: replica_config(b"replica-checks-first"),
+        agent_checks: replica_config(REPLICA_AGENT_CHECKS),
+    }
+}
+
+/// The bytes of the fixture an agent may not write: a configuration with
+/// a code check (ADR-075, D4).
+const REPLICA_AGENT_CHECKS: &[u8] = b"replica-agent-checks";
+
+/// The failure exit of [`replica_checks_script`]'s typecheck.
+const REPLICA_TYPE_FAILURE_EXIT: i32 = 2;
+
+/// [`replica_script`] with a clean lint and a typecheck with findings,
+/// and the linter's configuration as one more runner path.
+fn replica_checks_script() -> ReplicaScript {
+    let mut runner_paths = replica_runner_paths();
+    runner_paths.push(path("biome.json"));
+    ReplicaScript {
+        checks: vec![
+            ScriptCheck {
+                check: CodeCheck::Lint,
+                failure_exit: 1,
+                otherwise: CodeCheckOutcome::Clean,
+                after_setup: true,
+            },
+            ScriptCheck {
+                check: CodeCheck::Typecheck,
+                failure_exit: REPLICA_TYPE_FAILURE_EXIT,
+                otherwise: CodeCheckOutcome::Findings,
+                after_setup: true,
+            },
+        ],
+        runner_paths,
+        ..replica_script(3)
+    }
+}
+
+/// [`replica_script`] with a lint that breaks.
+fn replica_broken_check_script() -> ReplicaScript {
+    ReplicaScript {
+        checks: vec![ScriptCheck {
+            check: CodeCheck::Lint,
+            failure_exit: 1,
+            otherwise: CodeCheckOutcome::Broken,
+            after_setup: true,
+        }],
+        ..replica_script(3)
+    }
+}
+
+/// [`replica_script`] with lint before open and typecheck after it, both
+/// clean on the workspace as given, and a setup that writes both checks'
+/// finding lines (ADR-075, D3).
+fn replica_checks_first_script() -> ReplicaScript {
+    ReplicaScript {
+        checks: vec![
+            ScriptCheck {
+                check: CodeCheck::Lint,
+                failure_exit: 1,
+                otherwise: CodeCheckOutcome::Clean,
+                after_setup: false,
+            },
+            ScriptCheck {
+                check: CodeCheck::Typecheck,
+                failure_exit: REPLICA_TYPE_FAILURE_EXIT,
+                otherwise: CodeCheckOutcome::Clean,
+                after_setup: true,
+            },
+        ],
+        setup_writes: vec![(
+            path("src/setup-wrote.ts"),
+            Some(b"lint-finding\ntype-finding\n".to_vec()),
+        )],
+        ..replica_script(3)
     }
 }
 
@@ -5441,6 +5635,31 @@ pub fn mutants() -> Vec<Mutant> {
         replica(
             "excluded-files-are-declared",
             ReplicaBug::ExcludedFilesDropLast,
+        ),
+        replica(
+            "code-checks-are-declared",
+            ReplicaBug::CodeChecksOfLastPrepared,
+        ),
+        replica(
+            "code-check-paths-are-runner-paths",
+            ReplicaBug::CheckPathsDropped,
+        ),
+        replica(
+            "open-checked-runs-the-declared-checks",
+            ReplicaBug::UndeclaredCheckClean,
+        ),
+        replica(
+            "code-check-outcome-follows-exit",
+            ReplicaBug::FindingsAsClean,
+        ),
+        replica("code-checks-take-no-copy", ReplicaBug::CopyPerCheck),
+        replica(
+            "code-checks-run-at-their-time",
+            ReplicaBug::ChecksAfterSetup,
+        ),
+        replica(
+            "agent-config-declares-no-code-check",
+            ReplicaBug::AgentChecks,
         ),
         replica("run-data-is-per-run", ReplicaBug::SharedRunData),
         replica("live-copies-are-bounded", ReplicaBug::UnboundedCopies),
