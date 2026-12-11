@@ -640,7 +640,9 @@ cycle), and fail, naming the variable, without them; the summary needs
 `BONELI_POD_ORDER_JUDGE` and `BONELI_POD_ORDER_OUT` and no host, and
 gives a verdict (`cells`, with `BONELI_POD_ORDER_PROBES`) only on
 ADR-076 D4's cells at their sizes. They run in the `pod-order`
-workflow: a full measurement by hand from `main` (`size` full), a smoke
+workflow: a full measurement by hand from `main` (`size` full; the
+first, run 48720801035 on 2026-12-11, found no dependence on either
+leg, ADR-076 accepted, so the gate's pod order stays), a smoke
 of 3 cycles per cell and the full control on every PR that touches the
 workflow, `tests/pod_order/` or the code the chain runs (the replica,
 verifier and support tests, `tests/sandbox.rs`, the fixture project,

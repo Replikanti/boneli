@@ -112,7 +112,11 @@ F, so a run fails with the same probability q on both.
   T2 and pass in F and F2 every time, and a no-op fix then passes
   whatever its rate. Swapping to B, T, F, F2, T2 breaks that alignment
   but lets a cause that changes state twice pass, so the order stays;
-  whether the dependence occurs is measured in #285.
+  whether the dependence occurs is measured in #285. ADR-076 closes this
+  limit by evidence: on Cal.diy and the fixture, on GitHub-hosted x86_64
+  and arm64 runners, its probe showed no dependence of a pod's outcome on
+  the pod before it by a rule fixed before the run, within the bounds
+  and scope its record states, so the order stays.
 - **The cost to real fixes.** A real fix whose reproduction is
   intermittent is refused more often: with independent runs it passes
   at q³ instead of q² (q = 0.9: 72.9 % instead of 81 %), under a cause
