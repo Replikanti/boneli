@@ -45,8 +45,8 @@ shm_bytes = 67108864
 # without the seed (ADR-068, D5) and at 1.32-1.42 GB with it (ADR-070,
 # D7); 4 GiB is the smallest whole GiB that holds its memory file systems
 # (1 GiB + 2 x (1 GiB + 64 MiB)). The database container's /tmp holds the
-# seeded template, two copies and max_wal_size: 409 MB of its 1 GiB
-# (ADR-048's sizing rule, ADR-070 D7).
+# seeded template, three copies and max_wal_size: 547 MB of its 1 GiB
+# (ADR-048's sizing rule, ADR-070 D7, ADR-065 D8).
 [limits.run]
 memory_bytes = 4294967296
 processes = 1024
@@ -183,7 +183,11 @@ environment = { PGHOST = "127.0.0.1", PGPORT = "5432", PGUSER = "postgres" }
 maintenance_database = "postgres"
 seed_database = "documenso_seed"
 url = "postgresql://postgres@127.0.0.1:5432/{database}"
-max_live_copies = 2
+# The fix gate's last pod holds 3 copies: the test file twice and the
+# baseline; nothing is excluded (ADR-065 D8). Sized by ADR-048 at 3:
+# 3 x 137,658,883 B + 134,217,728 B = 547,194,377 B, against 778.2 MB
+# free at least (ADR-070 D7's largest template and least free space).
+max_live_copies = 3
 
 [[data.step]]
 container = "app"

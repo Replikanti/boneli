@@ -8,10 +8,11 @@
 //! and U+007F to U+009F) escaped, the rest of Unicode as it is, every
 //! template with `{{` and `}}` for its literal braces, and no comments. An
 //! environment and an artifact's per-architecture source are inline tables
-//! on their key's line, as the shipped files write them. An optional key
-//! or table the configuration does not have is left out; a service's
-//! `environment` is always written, `{}` when it is empty, which loads to
-//! the same value.
+//! on their key's line, as the shipped files write them. `[checks.lint]`
+//! and `[checks.typecheck]` come last, in that order (ADR-075, D1). An
+//! optional key or table the configuration does not have is left out; a
+//! service's `environment` is always written, `{}` when it is empty,
+//! which loads to the same value.
 //!
 //! [`adopt`] is the one caller: it replaces every suite's `min_passed` and
 //! the prepare egress, renders the result, loads it again and requires it
@@ -260,6 +261,20 @@ pub fn render(c: &Config) -> String {
         line(&mut out, "wall_ms", s.limits.wall_ms);
         line(&mut out, "output_bytes", s.limits.output_bytes);
         line(&mut out, "min_passed", s.min_passed);
+    }
+    for (check, spec) in c.checks.declared() {
+        let _ = writeln!(out, "\n[checks.{check}]");
+        line(&mut out, "run", argv(&spec.run));
+        line(&mut out, "failure_exit", spec.failure_exit);
+        line(&mut out, "after_setup", spec.after_setup);
+        line(&mut out, "wall_ms", spec.limits.wall_ms);
+        line(&mut out, "output_bytes", spec.limits.output_bytes);
+        line(&mut out, "environment", environment(&spec.environment));
+        line(
+            &mut out,
+            "config_paths",
+            strings(spec.config_paths.iter().map(|p| p.as_str())),
+        );
     }
     out
 }

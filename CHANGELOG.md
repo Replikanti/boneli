@@ -2031,6 +2031,53 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reports and a file run serves. The replica acceptance checks the port's
   list against the files the baseline must not report and runs each
   listed file alone, printing its time and report.
+- The fix gate (part 3b of #17, ADR-065 D7 and D8, accepted):
+  `boneli-verifier-replica`'s `verify_fix` measures every field of
+  `FixChecks` in three `Verify` pods with no broker, opened one after
+  another from the base (the baseline, then each excluded file alone),
+  from the base with the test (the test file twice, R and C) and from the
+  base with the fix (the test file twice, A and A', the baseline, then
+  each excluded file the fix keeps). Before any pod: the test's shape, the fix's patch (a
+  path that is not UTF-8 fails the job), `reproduction_test_unchanged`
+  (the fix's change at the test's path equals the test's change, kind
+  and bytes), the runner-path and babel-plugin-macros rules on both
+  patches, and one read per excluded file at the base (no regular file
+  there fails the job, naming the suite and the file). The reproduction
+  test passes only when R and C both map to `FailedOnAssertion`, agree
+  case by case (`outcome::agree`: equal multisets of suite, file, name
+  and how each case ended, messages not compared), the fix changes a path
+  other than the test's, and A and A' both pass every case of C as often
+  and agree (`outcome::fix_status`); a vanished case, a fault on one base
+  run, a hook precondition that still fails with the fix and one lucky
+  run on the fix never pass. A fix with no change outside the test fails
+  `ReproductionTest` without a run on the fix; one pass and one failure
+  of A and A' is inconclusive, as R and C that disagree. ADR-065 D7
+  records what remains for an intermittent test and a no-op change,
+  q²(1 − q)², at most 6.25 %, and the one run per side that "previously
+  green" rests on. "Previously green" compares passed cases per
+  (suite, file, name) over each side's baseline and excluded-file runs:
+  `Unknown` when the base baseline is not green, the suites differ or an
+  excluded file is not clean alone on the base; `Failed` when the fix's
+  baseline is not green, an excluded file is not clean with the fix or a
+  case is passed fewer times (a file the fix removes counts as none).
+  Lint and typecheck are `NotConfigured` (#233). No field short-circuits
+  another; each pod is closed on every path and a failed close discards
+  its observations. The `backstop_*` tests show the patch policy passing
+  a dead-code look-alike, a computed `skip` and its alias that the
+  comparison then fails. `verifier::gates_end_to_end` in
+  `boneli_acceptance_sandbox` runs the gates on the real git adapter, the
+  pod adapter and the real sandbox over the fixture project with an
+  excluded file (26 pods, green on both legs), including a fix that
+  ends the process after a microtask, which Node reports as the file's
+  own passed case and the gate fails as a job; `oci-acceptance` also
+  runs on pull requests that touch `crates/boneli-verifier-replica/**`.
+  ADR-065 D8 records the times: on the fixture a fix gate took 5.1-6.7 s
+  with one run on the fix and an `open` 1.1-1.7 s; on Cal.diy a fix gate
+  is estimated at 6.3-13.0 minutes (378.0-780.6 s) from measured step
+  times. The fix gate's last pod now holds 3 + n data copies, so the
+  loader's bound on `max_live_copies` with `[data]` moves from 2 + n to
+  3 + n and `MAX_EXCLUDED_FILES` from 6 to 5; Cal.diy goes to 4 live
+  copies, Documenso and the Node fixture to 3.
 - The environment builder, part 1 of 7 (#14, ADR-072 proposed, D1 to
   D3): configurations an agent wrote in the `Replica` port and the
   loader. `Replica::prepare` returns `PrepareReport { exemptions, result }`
@@ -2329,9 +2376,117 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in a private directory removed on drop and on panic, and prints the
   counted cases' cost like for like (`agent.counted_cost`); `SocketTally`
   unit tests pin the read-error mark and the backlog read at close.
+- The pod-order measurement, part 1 of #285 (ADR-076, proposed):
+  whether a pod's outcome depends on the pod before it, the known limit
+  of ADR-074 D2. `pod_order::fixture`, `pod_order::fixture_control` and
+  `pod_order::cal_diy` in `boneli_acceptance_sandbox` repeat cycles of
+  the fix gate's pod B and two (or three) probe pods of pod T's shape
+  on the fixture replica and on Cal.diy; a probe test measures CPU,
+  timer wake-up, file reads and process starts at module top level and
+  reports each as a case held to a running-median threshold the harness
+  plants. Every run is one TSV row; `pod_order::summary` pools a run's
+  shards per cell and judges them by the rule ADR-076 fixed before any
+  run: an exact one-sided McNemar test of Q1 failing while Q2 passes,
+  Holm over the four components at 0.05, a void cap of 1 in 50, and a
+  control whose CPU burner during Q1 must show a hit; a verdict needs
+  all four cells of ADR-076 D4 at their sizes (the replication run's
+  cells with three probe pods, Q2 against Q3 judged in both
+  directions), and b and c are printed per shard. The new
+  `pod-order` workflow dispatches the measurement by hand (`size`,
+  `probes`, `only`) and runs a smoke on every pull request that touches
+  it or the code the chain runs; each dispatch has its own concurrency
+  group, and the chain checks the excluded files before its first cycle;
+  `oci-acceptance` skips the four tests by name. The setup of
+  `replica::driver::end_to_end` is now `shipped()`, which the Cal.diy
+  chain shares, and its recorder can be quiet.
+- Lint and typecheck in the fix gate, part 1 of 2 (#233, ADR-075
+  proposed): the replica format's optional `[checks.lint]` and
+  `[checks.typecheck]` (`run`, `failure_exit` 1 to 255, `after_setup`,
+  `wall_ms`, `output_bytes`, `environment`, `config_paths`, all required,
+  no placeholder), refused in a configuration an agent wrote and written
+  by the canonical renderer after the suites. Each check's `config_paths`
+  and the workspace paths its command names join `runner_paths`. The
+  `Replica` port gains `code_checks` and `open_checked`, which opens a
+  `Verify` pod and runs every declared check at its time: before any
+  service, setup or data step, or with `after_setup = true` right after
+  setup and before the data steps (one exec in the first container, no
+  data copy; `Clean` on exit 0, `Findings` on the failure exit, `Broken`
+  otherwise, with a 4,096-byte escaped tail), with seven contract clauses
+  and their mutants: 157 clauses and 201 mutant cases over all ports.
+  `MemoryReplica` scripts gain `checks` (`ScriptCheck`). The fix gate
+  opens the base's pod and the fix's with `open_checked`: a clean fix
+  passes, findings on a clean base are `Failed`, anything else `Unknown`;
+  an undeclared check stays `NotConfigured`. With a declared check, a fix
+  that changes a Biome, TypeScript or ESLint configuration name, an ignore
+  file, a `.tsbuildinfo` or `.eslintcache` file or a `node_modules` path in
+  any folder, or whose base holds a link there, is refused before any pod.
+  `verifier::gates_end_to_end` declares two `node --check` stand-ins (lint
+  before setup, typecheck after it) and adds a fix with a file that is no
+  valid JavaScript and two fixes on a red base (60 `Verify` pods, 45 before).
+- Lint and typecheck in the fix gate, part 2 of 3 (#233, ADR-075 still
+  proposed): `replicas/cal-diy.toml` declares `[checks.lint]` (one
+  `biome lint --diagnostic-level=error` over the 11 scopes of turbo's
+  `lint` task, before setup, `failure_exit` 1) and `[checks.typecheck]`
+  (a `/bin/sh -c` script that runs turbo's `type-check:ci` graph one
+  `tsc` at a time, the two trpc builds and 7 `--noEmit` runs with
+  `--incremental false`, after setup, `failure_exit` 2, tsc's measured
+  findings code), with the typecheck's `extends` chain and every file
+  setup's `prisma generate` executes or loads as configuration in its
+  `config_paths`, with the Prettier configuration names `prisma-kysely`
+  resolves from the workspace root (40 paths), and a guard setup step
+  right before `prisma generate` that fails the open unless
+  `packages/prisma/.env` is still the base's symlink to `../../.env`. Limits from 3 attempts
+  per leg (ADR-075 D5): lint 2.9-5.6 s → `wall_ms` 1 min, typecheck
+  88.9-168.1 s → 18 min, `memory.peak` at most 3.86 GB, so the run pod
+  keeps 8 GiB; a fix gate on Cal.diy takes 3.1-5.7 min more.
+  `replica::cal_diy` opens pod K and its main pod through `open_checked`
+  (both clean, equal statuses), checks the workspace's size and that
+  setup overwrote no tracked file outside the runner paths, traces setup's
+  `prisma generate` through a `--require` hook in every process and
+  Prisma's env and configuration debug lines (every workspace path must be
+  covered), prints the exposure probe and the tools' exit codes, and
+  opens a pod with a planted finding per check and a pod whose
+  `packages/prisma/.env` is a file, which the guard refuses; Documenso
+  prints `no code checks`. The pod-order chain opens pod B through
+  `open_checked` when the configuration declares a check, and the
+  workflow's Cal.diy shard count follows ADR-075 D6's rule.
 
 ### Changed
 
+- The pod-order measurement, part 2 of #285 (ADR-076 accepted): the
+  full run of `pod-order` on `main` (run 48720801035, commit 6380d74a,
+  all 16 jobs green) found no hit in any cell, Cal.diy (120 measured
+  cycles per leg, 1 void each) and the fixture (480) on x86_64 and
+  arm64, by the rule fixed before the run; the control's CPU burner
+  was detected on both legs. So the fix gate's pod order B, T, F, T2,
+  F2 stays, and ADR-074 D2's known limit points to ADR-076, whose
+  record holds the per-cell tables, the one-sided 95 % bounds (the
+  largest gate bound, 11.58 %, on Cal.diy arm64 `read`), the
+  descriptive tables and the scope: the probe stands in for the tests
+  that flake, GitHub-hosted runners only, and the fixture's pod B is
+  short. No code changes.
+- The fix gate observes the base and the fix again (#279, ADR-074
+  accepted; amends ADR-065 D7 and D8): when R, C, A and A' give
+  `Passed`, `verify_fix` opens pod T2 from the base with the test and
+  runs the test file once (R2, `verify-file-later`), and when R2 fails
+  alike R (`outcome::reproduces_alike`), pod F2 from the base with the
+  fix and runs it once more (A2, which must pass alike A against C,
+  `outcome::passes_alike`); otherwise `reproduction_test` is `Unknown`
+  (`outcome::later_status`). A cause shared by a whole pod (load, a
+  clock window) passes a fix that changes nothing that matters at most
+  at (q(1 − q))² ≤ 6.25 %, 25 % before, and only if it changes state
+  three times in step with the pods; independent runs go from 6.25 % to
+  1.56 %. Pinned by exact enumeration over every outcome of the six runs
+  and of the four pod states, and by 13 hand-applied mutants. T2 and F2
+  hold one copy each, so no loader bound moves; they open whatever the
+  other fields give. A real fix with an intermittent reproduction is
+  refused as inconclusive more often (q² → q³). On Cal.diy a gate a real
+  fix passes is estimated 80.1-125.5 s longer, 458.1-906.1 s. Known
+  limit 5 ("previously green" on one baseline per side, 1 − p) is stated
+  in ADR-074 D3 with no run added. `verifier::gates_end_to_end` adds two
+  cases with a flag file planted after a pod's create, once in pod T
+  only and once in T, T2 and F2, where ADR-065's rule on the same runs
+  gives `Passed` and the gate is inconclusive: 45 pods, 26 before.
 - `oci-acceptance` (#271): the 1 GiB at-size test
   (`postgres_data_registered_dump_at_size`) runs alone, in a job of its
   own per architecture (`at-size`), and the target's step skips it.

@@ -11,6 +11,7 @@ use boneli_app::{
     Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport, TreePath, WorkspaceBytes,
     adopted_values, plant_problem,
 };
+use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun};
 use boneli_domain::RunId;
 
 use crate::git::{Tree, pack_tree, unpack_tree};
@@ -295,6 +296,85 @@ pub struct ReplicaScript {
     /// [`ReplicaScript::suffixes`] (a command that runs more files than the
     /// configuration routes); empty for the declared ones.
     pub command_suffixes: Vec<Vec<String>>,
+    /// The code checks it declares (ADR-075), each once; `code_checks`
+    /// gives them lint first. A script with any is refused as a
+    /// configuration an agent wrote (ADR-075, D4).
+    pub checks: Vec<ScriptCheck>,
+}
+
+/// One code check of a [`ReplicaScript`] and what its command does on a
+/// pod's workspace: it finds a line `lint-broken` (`type-broken` for
+/// typecheck) in a file of the workspace (in the workspace's bytes when
+/// they are no packed tree) and breaks, else a line
+/// `lint-finding` (`type-finding`) and reports findings, else it ends as
+/// [`ScriptCheck::otherwise`]. So the base and the fix of one gate can
+/// differ, and two configurations can differ on one workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptCheck {
+    /// Which check.
+    pub check: CodeCheck,
+    /// Its failure exit, 1 to 255.
+    pub failure_exit: i32,
+    /// How it ends on a workspace with neither line.
+    pub otherwise: CodeCheckOutcome,
+    /// Whether it runs after setup, on the workspace with setup's writes
+    /// ([`ReplicaScript::setup_writes`]); else on the workspace as given
+    /// (ADR-075, D3).
+    pub after_setup: bool,
+}
+
+impl ScriptCheck {
+    /// The word its marker lines start with.
+    fn word(&self) -> &'static str {
+        match self.check {
+            CodeCheck::Lint => "lint",
+            CodeCheck::Typecheck => "type",
+        }
+    }
+
+    /// The exit of an outcome: 0, the failure exit, or another code.
+    fn exit(&self, outcome: CodeCheckOutcome) -> i32 {
+        match outcome {
+            CodeCheckOutcome::Clean => 0,
+            CodeCheckOutcome::Findings => self.failure_exit,
+            CodeCheckOutcome::Broken if self.failure_exit == MEMORY_BROKEN_EXIT => {
+                MEMORY_BROKEN_EXIT - 1
+            }
+            CodeCheckOutcome::Broken => MEMORY_BROKEN_EXIT,
+        }
+    }
+}
+
+/// The exit of a broken code check in memory, or one less where that is
+/// the check's failure exit.
+pub const MEMORY_BROKEN_EXIT: i32 = 125;
+
+/// Whether `bytes` holds `line` as a whole line.
+fn holds_line(bytes: &[u8], line: &str) -> bool {
+    bytes.split(|b| *b == b'\n').any(|l| l == line.as_bytes())
+}
+
+/// The run of `declared` on a workspace of `files`: every file of a
+/// packed tree, else the workspace's bytes as they came.
+fn judge(declared: &ScriptCheck, files: &[&[u8]]) -> CodeCheckRun {
+    let word = declared.word();
+    let holds = |line: String| files.iter().any(|f| holds_line(f, &line));
+    let outcome = if holds(format!("{word}-broken")) {
+        CodeCheckOutcome::Broken
+    } else if holds(format!("{word}-finding")) {
+        CodeCheckOutcome::Findings
+    } else {
+        declared.otherwise
+    };
+    let status = ExitStatus::Code(declared.exit(outcome));
+    let check = declared.check;
+    CodeCheckRun {
+        check,
+        status,
+        outcome: CodeCheckOutcome::of(status, declared.failure_exit),
+        tail: format!("{check}: {outcome:?}"),
+        refusals: Refusals::none(),
+    }
 }
 
 /// The exit code `MemoryReplica`'s suites use for failed tests.
@@ -373,6 +453,10 @@ impl State {
 /// run exit with [`MEMORY_FAILURE_EXIT`]. `adopt` makes a new known
 /// configuration of the script with the minimums and egress replaced,
 /// bytes that name both and the input.
+///
+/// A script's code checks ([`ScriptCheck`], ADR-075) run on the pod's
+/// workspace as it holds it, take no copy, and are `Selection` when the
+/// script does not declare them.
 #[derive(Debug)]
 pub struct MemoryReplica {
     configs: Vec<(Vec<u8>, ReplicaScript)>,
@@ -674,13 +758,18 @@ impl MemoryReplica {
 }
 
 /// The policy's rules for a configuration an agent wrote (ADR-072, D2):
-/// its images in the catalogue, no exclusion, its egress hosts in the
+/// no code check (ADR-075, D4), its images in the catalogue, no exclusion, its egress hosts in the
 /// policy's list, and no limit above the maxima; a limit at its maximum
 /// passes.
 fn agent_rules(script: &ReplicaScript, policy: &AgentPolicy) -> Result<(), ReplicaError> {
     let refuse = |detail: String| ReplicaError::Config {
         detail: format!("{detail} for configurations an agent wrote"),
     };
+    if !script.checks.is_empty() {
+        return Err(refuse(String::from(
+            "a [checks] table is not allowed; only the operator declares a code check",
+        )));
+    }
     if let Some(outside) = script
         .images
         .iter()
@@ -1575,6 +1664,53 @@ impl Replica for MemoryReplica {
         // listed: the port's `files` is never empty.
         out.retain(|e| !e.files.is_empty());
         Ok(out)
+    }
+
+    fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
+        let state = lock(&self.state);
+        let index = state
+            .prepared
+            .get(prepared)
+            .copied()
+            .ok_or(ReplicaError::UnknownPrepared)?;
+        let declared = &self.entry(&state, index).checks;
+        Ok(CodeCheck::ALL
+            .into_iter()
+            .filter(|c| declared.iter().any(|d| d.check == *c))
+            .collect())
+    }
+
+    fn open_checked(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
+        let pod = self.open(prepared, Phase::Verify, workspace, Vec::new())?;
+        let state = lock(&self.state);
+        let index = self.pod_script(&state, &pod)?;
+        let entry = state.pods.get(&pod).ok_or(ReplicaError::UnknownPod)?;
+        // Before setup: the workspace as given. After setup: the pod's
+        // tree with setup's writes, nothing planted yet.
+        let given = unpack_tree(workspace.as_bytes()).ok();
+        let files = |tree: &Option<Tree>, bytes: &[u8]| -> Vec<Vec<u8>> {
+            match tree {
+                Some(tree) => tree.values().cloned().collect(),
+                None => vec![bytes.to_vec()],
+            }
+        };
+        let before = files(&given, workspace.as_bytes());
+        let after = files(&entry.tree, &entry.workspace);
+        let declared = &self.entry(&state, index).checks;
+        let runs = CodeCheck::ALL
+            .into_iter()
+            .filter_map(|c| declared.iter().find(|d| d.check == c))
+            .map(|d| {
+                let seen = if d.after_setup { &after } else { &before };
+                let seen: Vec<&[u8]> = seen.iter().map(Vec::as_slice).collect();
+                judge(d, &seen)
+            })
+            .collect();
+        Ok((pod, runs))
     }
 
     fn open(

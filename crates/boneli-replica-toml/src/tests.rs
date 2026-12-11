@@ -18,7 +18,7 @@ const NODE: &str = "sha256:11111111111111111111111111111111111111111111111111111
 /// A configuration that passes every rule: two containers, a database
 /// service, data, one suite. The last key of the file is the last suite's
 /// `environment`, so every proper prefix lacks a required key.
-const VALID: &str = r#"format = 1
+pub(crate) const VALID: &str = r#"format = 1
 name = "fixture"
 
 [repository]
@@ -88,7 +88,7 @@ environment = { PGUSER = "postgres" }
 maintenance_database = "postgres"
 seed_database = "app_seed"
 url = "postgresql://postgres@127.0.0.1:5432/{database}"
-max_live_copies = 3
+max_live_copies = 4
 
 [[data.step]]
 container = "app"
@@ -169,7 +169,7 @@ fn refused_at(text: &str, at: &str) -> String {
 
 /// [`VALID`] without its `exclude_arm64` line: an agent's configuration
 /// declares no exclusion (ADR-072, D2).
-fn agent_valid() -> String {
+pub(crate) fn agent_valid() -> String {
     valid_with(EXCLUSION, "")
 }
 
@@ -220,7 +220,7 @@ fn valid_max_command() -> Limits {
 
 /// A policy at [`VALID`]'s own values, so [`agent_valid`] loads as an
 /// agent's at every maximum.
-fn valid_policy() -> LoadPolicy {
+pub(crate) fn valid_policy() -> LoadPolicy {
     LoadPolicy::new(
         &["registry.npmjs.org:443"],
         &valid_images(),
@@ -264,7 +264,7 @@ fn valid_fixture_loads() {
     assert_eq!(c.setup.len(), 1);
     assert_eq!(c.services[0].health_ms, 60_000);
     let data = c.data.expect("data");
-    assert_eq!(data.max_live_copies, 3);
+    assert_eq!(data.max_live_copies, 4);
     assert_eq!(data.seed_database, "app_seed");
     assert_eq!(
         c.tests.suites[0].single.program,
@@ -487,19 +487,19 @@ fn count_bounds() {
     refused_at(&egress(MAX_EGRESS + 1), "prepare.egress: 33 entries");
     assert!(accepted(&egress(0)).prepare.egress.is_empty());
 
-    // Live copies, with no excluded file: 2 and 8 accepted, 1 and 9
-    // refused. The fix gate's last pod holds 2 (#17, ADR-065 D8).
+    // Live copies, with no excluded file: 3 and 8 accepted, 2 and 9
+    // refused. The fix gate's last pod holds 3 (#17, ADR-065 D8).
     let copies = |n: u64| {
         edit(
             &agent_valid(),
-            "max_live_copies = 3",
+            "max_live_copies = 4",
             &format!("max_live_copies = {n}"),
         )
     };
-    for n in [2, MAX_LIVE_COPIES] {
+    for n in [3, MAX_LIVE_COPIES] {
         assert_eq!(accepted(&copies(n)).data.expect("data").max_live_copies, n);
     }
-    for n in [0, 1, MAX_LIVE_COPIES + 1] {
+    for n in [0, 1, 2, MAX_LIVE_COPIES + 1] {
         refused_at(&copies(n), "data.max_live_copies");
     }
 }
@@ -1929,7 +1929,7 @@ fn exclusion_arguments_per_architecture() {
          exclude_arm64 = [\"--exclude\", \"src/c.test.ts\"]\n\
          excluded_files_arm64 = [\"src/c.test.ts\"]\n",
         )
-        .replacen("max_live_copies = 3", "max_live_copies = 4", 1),
+        .replacen("max_live_copies = 4", "max_live_copies = 5", 1),
     );
     let s = &both.tests.suites[0];
     let last = |arch| {
@@ -3545,7 +3545,16 @@ fn cal_diy_and_fixture_pass_agent_rules_as_agent() {
     let policy = acceptance_policy();
     let fixture = read("crates/boneli-acceptance/fixtures/replica-node/replica.toml");
     load(&agent(&fixture), &policy).expect("the fixture as an agent's");
-    let cal = read("replicas/cal-diy.toml");
+    let shipped = read("replicas/cal-diy.toml");
+    // The checks first (ADR-075, D4), before any other agent rule; then
+    // the exclusions, with the two `[checks.*]` tables taken out.
+    let checks = agent_refused_at(&shipped, &policy, "checks");
+    assert!(checks.contains("only the operator"), "{checks}");
+    let cal = without_checks(&shipped);
+    assert!(
+        load(&operator(&cal), &LoadPolicy::default())
+            .is_ok_and(|c| c.checks.declared().count() == 0)
+    );
     let excluded = agent_refused_at(&cal, &policy, "tests.suite[2].exclude_amd64");
     assert!(excluded.contains("agent"), "{excluded}");
     let lines: Vec<&str> = cal.lines().collect();
@@ -3568,6 +3577,268 @@ fn cal_diy_and_fixture_pass_agent_rules_as_agent() {
             .suites
             .iter()
             .all(|s| s.exclude.iter().all(Vec::is_empty))
+    );
+}
+
+/// `text` without its `[checks.*]` tables: every line from a `[checks.`
+/// header up to the next header of another table.
+fn without_checks(text: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for line in text.lines() {
+        if line.starts_with('[') {
+            inside = line.starts_with("[checks.");
+        }
+        if !inside {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    assert!(out.len() < text.len(), "no [checks.*] table");
+    out
+}
+
+/// The 11 lint scopes of Cal.diy at the pinned commit: the packages whose
+/// `lint` script turbo's `lint` task runs, with the folder that script
+/// names (#233).
+const CAL_DIY_LINT_SCOPES: [&str; 11] = [
+    "apps/web",
+    "packages/app-store",
+    "packages/coss-ui/src",
+    "packages/embeds/embed-core/src",
+    "packages/embeds/embed-react/src",
+    "packages/embeds/embed-snippet/src",
+    "packages/features",
+    "packages/lib",
+    "packages/testing",
+    "packages/trpc",
+    "packages/ui",
+];
+
+/// The typecheck's paths (ADR-075, known limits 3 and 4): the `extends`
+/// chain, what setup's `prisma generate` executes, its other `.env` and
+/// its configuration file, by every name Prisma 6.16.1 looks for.
+const CAL_DIY_TYPECHECK_PATHS: [&str; 40] = [
+    "packages/tsconfig/base.json",
+    "packages/tsconfig/nextjs.json",
+    "packages/tsconfig/react-library.json",
+    "packages/prisma/schema.prisma",
+    "packages/prisma/run-enum-generator.js",
+    "packages/prisma/enum-generator.ts",
+    "prisma/.env",
+    ".config",
+    "prisma.config",
+    "prisma.config.js",
+    "prisma.config.ts",
+    "prisma.config.mjs",
+    "prisma.config.cjs",
+    "prisma.config.mts",
+    "prisma.config.cts",
+    "prisma.config.json",
+    "prisma.config.jsonc",
+    "prisma.config.json5",
+    "prisma.config.yaml",
+    "prisma.config.yml",
+    "prisma.config.toml",
+    "package.yaml",
+    ".prettierrc",
+    ".prettierrc.json",
+    ".prettierrc.yaml",
+    ".prettierrc.yml",
+    ".prettierrc.json5",
+    ".prettierrc.js",
+    ".prettierrc.ts",
+    ".prettierrc.mjs",
+    ".prettierrc.mts",
+    ".prettierrc.cjs",
+    ".prettierrc.cts",
+    "prettier.config.js",
+    "prettier.config.ts",
+    "prettier.config.mjs",
+    "prettier.config.mts",
+    "prettier.config.cjs",
+    "prettier.config.cts",
+    ".prettierrc.toml",
+];
+
+/// The root names Prettier searches from the working folder, as
+/// `prettier.resolveConfig` does in `prisma-kysely` (Prettier 2.8.7's
+/// `resolve-config.js` and 3.6.2's `config-searcher.js` search places;
+/// `package.json` is refused at any depth).
+const PRETTIER_ROOT_NAMES: [&str; 20] = [
+    "package.json",
+    "package.yaml",
+    ".prettierrc",
+    ".prettierrc.json",
+    ".prettierrc.yaml",
+    ".prettierrc.yml",
+    ".prettierrc.json5",
+    ".prettierrc.js",
+    ".prettierrc.ts",
+    ".prettierrc.mjs",
+    ".prettierrc.mts",
+    ".prettierrc.cjs",
+    ".prettierrc.cts",
+    "prettier.config.js",
+    "prettier.config.ts",
+    "prettier.config.mjs",
+    "prettier.config.mts",
+    "prettier.config.cjs",
+    "prettier.config.cts",
+    ".prettierrc.toml",
+];
+
+/// Cal.diy declares both checks as #233 measured them: lint before
+/// setup, typecheck after it, the findings codes, the limits and the
+/// exact paths.
+#[test]
+fn cal_diy_declares_its_checks() {
+    let config = cal_diy();
+    let lint = config.checks.lint.as_ref().expect("lint");
+    let typecheck = config.checks.typecheck.as_ref().expect("typecheck");
+    assert!(!lint.after_setup);
+    assert!(typecheck.after_setup);
+    assert_eq!((lint.failure_exit, typecheck.failure_exit), (1, 2));
+    // 6.2 × the slowest measured run (5.6 s, 168.1 s), rounded up to a
+    // whole minute (ADR-075 D5).
+    assert_eq!(
+        (lint.limits.wall_ms, lint.limits.output_bytes),
+        (60_000, 8_388_608)
+    );
+    assert_eq!(
+        (typecheck.limits.wall_ms, typecheck.limits.output_bytes),
+        (1_080_000, 8_388_608)
+    );
+    assert_eq!(config.run_limits.memory_bytes, 8 << 30);
+    let names = |paths: &[RelativePath]| -> Vec<String> {
+        paths.iter().map(|p| String::from(p.as_str())).collect()
+    };
+    assert_eq!(names(&lint.config_paths), ["biome.json"]);
+    assert_eq!(names(&typecheck.config_paths), CAL_DIY_TYPECHECK_PATHS);
+    let args: Vec<String> = lint.run.args.iter().filter_map(|a| a.literal()).collect();
+    assert_eq!(args.len(), lint.run.args.len(), "a literal command");
+    assert_eq!(lint.run.program, "/usr/local/bin/node");
+    assert_eq!(
+        args[..4],
+        [
+            "/workspace/node_modules/@biomejs/biome/bin/biome",
+            "lint",
+            "--colors=off",
+            "--diagnostic-level=error"
+        ]
+    );
+    assert_eq!(args[4..], CAL_DIY_LINT_SCOPES);
+    assert!(!args.iter().any(|a| a == "--error-on-warnings"));
+    // The script runs the two trpc builds, then the 7 `--noEmit` runs one
+    // at a time, without build info and escape codes.
+    assert_eq!(typecheck.run.program, "/bin/sh");
+    let script = typecheck.run.args[1].literal().expect("a literal script");
+    assert_eq!(typecheck.run.args[0].literal().as_deref(), Some("-c"));
+    for part in [
+        "packages/trpc/tsconfig.server.json packages/trpc/tsconfig.react.json",
+        "apps/web packages/app-store packages/ui packages/coss-ui packages/embeds/embed-core \
+         packages/embeds/embed-react packages/embeds/embed-snippet",
+        "--noEmit --pretty false --incremental false --project $p/tsconfig.json",
+        "case $s in 0) ;; 2) f=2 ;; *) exit $s ;; esac",
+        "exit $f",
+    ] {
+        assert!(script.contains(part), "{part:?} in {script:?}");
+    }
+    // Both loops map tsc's findings code 2 (measured with and without
+    // emit) to the failure exit and end at once on any other code.
+    assert_eq!(
+        script
+            .matches("case $s in 0) ;; 2) f=2 ;; *) exit $s ;; esac")
+            .count(),
+        2,
+        "{script}"
+    );
+    let environment = |spec: &crate::config::CodeCheckSpec| -> Vec<(String, String)> {
+        spec.environment
+            .0
+            .iter()
+            .map(|(k, v)| (k.clone(), v.literal().expect("a literal")))
+            .collect()
+    };
+    assert!(environment(lint).contains(&(String::from("HOME"), String::from("/tmp"))));
+    assert!(environment(typecheck).contains(&(
+        String::from("NODE_OPTIONS"),
+        String::from("--max-old-space-size=6144")
+    )));
+}
+
+/// Setup's inputs are runner paths, the guard keeps the base link, and
+/// nothing the gate needs to leave to the tests is taken: `runner_paths()`
+/// holds Prisma's configuration names (also beneath `.config`), its other
+/// `.env` and the schema, but not the client's own `packages/prisma/index.ts`,
+/// and the guard is the setup step right before `prisma generate`.
+#[test]
+fn cal_diy_runner_paths_cover_setup_inputs() {
+    let config = cal_diy();
+    let runner: Vec<String> = config
+        .runner_paths()
+        .iter()
+        .map(|p| String::from(p.as_str()))
+        .collect();
+    let covered = |path: &str| {
+        runner.iter().any(|r| {
+            path == r
+                || path
+                    .strip_prefix(r.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+    for path in [
+        "prisma.config.ts",
+        ".config/prisma.ts",
+        "prisma/.env",
+        "packages/prisma/schema.prisma",
+        "biome.json",
+        ".env",
+    ] {
+        assert!(covered(path), "{path} in {runner:?}");
+    }
+    // `prisma-kysely` resolves Prettier's configuration from
+    // `/workspace` during `prisma generate`.
+    for name in PRETTIER_ROOT_NAMES {
+        assert!(
+            covered(name) || name == "package.json",
+            "{name} in {runner:?}"
+        );
+    }
+    for path in [
+        "packages/prisma/index.ts",
+        "packages/prisma/.env",
+        "packages/prisma",
+    ] {
+        assert!(!covered(path), "{path} in {runner:?}");
+    }
+    // No runner path is a folder above the base link: that would refuse
+    // every gate (ADR-065, D5).
+    assert!(
+        !runner
+            .iter()
+            .any(|r| "packages/prisma/.env".starts_with(&format!("{r}/"))),
+        "{runner:?}"
+    );
+    let generate = config
+        .setup
+        .iter()
+        .position(|s| {
+            s.run
+                .args
+                .iter()
+                .any(|a| a.literal().as_deref() == Some("generate"))
+        })
+        .expect("prisma generate");
+    assert!(generate > 0);
+    let guard = &config.setup[generate - 1];
+    assert_eq!(guard.run.program, "/bin/sh");
+    let script = guard.run.args[1].literal().expect("a literal guard");
+    assert!(
+        script.contains("[ -L packages/prisma/.env ]")
+            && script.contains("\"$(readlink packages/prisma/.env)\" = ../../.env"),
+        "{script}"
     );
 }
 
@@ -3596,7 +3867,7 @@ fn excludes(arch: &str, list: &str) -> String {
 fn with_excluded(unit: &str, timezone: Option<&str>, copies: u64) -> String {
     let text = edit(
         &agent_valid(),
-        "max_live_copies = 3",
+        "max_live_copies = 4",
         &format!("max_live_copies = {copies}"),
     );
     let text = edit(
@@ -3652,7 +3923,7 @@ fn excluded_files_rules() {
     let at = |arch: &str| format!("tests.suite[0].excluded_files_{arch}");
     // Each key without the other, on either side.
     let detail = refused_at(
-        &with_excluded(&exclude_args("amd64"), None, 3),
+        &with_excluded(&exclude_args("amd64"), None, 4),
         &at("amd64"),
     );
     assert!(
@@ -3660,7 +3931,7 @@ fn excluded_files_rules() {
         "{detail}"
     );
     let detail = refused_at(
-        &with_excluded(&files_key("amd64", one), None, 3),
+        &with_excluded(&files_key("amd64", one), None, 4),
         &at("amd64"),
     );
     assert!(detail.contains("exclude_amd64 is not"), "{detail}");
@@ -3668,15 +3939,15 @@ fn excluded_files_rules() {
     // missing first, and with it in place the arm64 list stands alone.
     let arm_files = files_key("arm64", one);
     refused_at(
-        &with_excluded(&(exclude_args("amd64") + &arm_files), None, 3),
+        &with_excluded(&(exclude_args("amd64") + &arm_files), None, 4),
         &at("amd64"),
     );
     refused_at(
-        &with_excluded(&(excludes("amd64", one) + &arm_files), None, 3),
+        &with_excluded(&(excludes("amd64", one) + &arm_files), None, 4),
         &at("arm64"),
     );
     let detail = refused_at(
-        &with_excluded(&excludes("amd64", ""), None, 3),
+        &with_excluded(&excludes("amd64", ""), None, 4),
         &at("amd64"),
     );
     assert!(detail.contains("0 entries"), "{detail}");
@@ -3694,17 +3965,17 @@ fn excluded_files_rules() {
         "1",
     ] {
         refused_at(
-            &with_excluded(&excludes("amd64", entry), None, 3),
+            &with_excluded(&excludes("amd64", entry), None, 4),
             &format!("{}[0]", at("amd64")),
         );
     }
     let detail = refused_at(
-        &with_excluded(&excludes("amd64", "\"-a.test.ts\""), None, 3),
+        &with_excluded(&excludes("amd64", "\"-a.test.ts\""), None, 4),
         &at("amd64"),
     );
     assert!(detail.contains("option"), "{detail}");
     let detail = refused_at(
-        &with_excluded(&excludes("amd64", &format!("{one}, {one}")), None, 4),
+        &with_excluded(&excludes("amd64", &format!("{one}, {one}")), None, 5),
         &format!("{}[1]", at("amd64")),
     );
     assert!(detail.contains("twice"), "{detail}");
@@ -3712,7 +3983,7 @@ fn excluded_files_rules() {
     // suite lists it too.
     let tz = "\"src/x.timezone.test.ts\"";
     let detail = refused_at(
-        &with_excluded(&excludes("amd64", tz), Some(&excludes("amd64", tz)), 3),
+        &with_excluded(&excludes("amd64", tz), Some(&excludes("amd64", tz)), 4),
         "tests.suite[1].excluded_files_amd64[0]",
     );
     assert!(detail.contains("\"timezone\" too"), "{detail}");
@@ -3722,7 +3993,7 @@ fn excluded_files_rules() {
         let c = accepted(&with_excluded(
             &excludes("amd64", &format!("\"{alike}\"")),
             None,
-            3,
+            4,
         ));
         assert_eq!(
             listed(&c, Arch::Amd64),
@@ -3740,7 +4011,7 @@ fn excluded_files_route_to_their_suite() {
         &with_excluded(
             &excludes("amd64", "\"src/x.timezone.test.ts\""),
             Some(""),
-            3,
+            4,
         ),
         "tests.suite[1].excluded_files_amd64[0]",
     );
@@ -3750,7 +4021,7 @@ fn excluded_files_route_to_their_suite() {
     );
     // A file no suffix takes.
     let detail = refused_at(
-        &with_excluded(&excludes("amd64", "\"src/a.spec.ts\""), None, 3),
+        &with_excluded(&excludes("amd64", "\"src/a.spec.ts\""), None, 4),
         "tests.suite[0].excluded_files_amd64[0]",
     );
     assert!(detail.contains("routes to no suite"), "{detail}");
@@ -3758,7 +4029,7 @@ fn excluded_files_route_to_their_suite() {
     let c = accepted(&with_excluded(
         &excludes("amd64", "\"src/y.test.ts\""),
         Some(&excludes("amd64", "\"src/x.timezone.test.ts\"")),
-        4,
+        5,
     ));
     assert_eq!(
         listed(&c, Arch::Amd64),
@@ -3777,7 +4048,7 @@ fn excluded_files_route_to_their_suite() {
 /// architecture; the other architecture counts apart (#17, ADR-065 D8).
 #[test]
 fn excluded_files_bound() {
-    assert_eq!(MAX_EXCLUDED_FILES, 6);
+    assert_eq!(MAX_EXCLUDED_FILES, 5);
     let unit = |n: usize, from: usize| {
         (from..from + n)
             .map(|k| format!("\"src/f{k}.test.ts\""))
@@ -3790,26 +4061,26 @@ fn excluded_files_bound() {
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let six = accepted(&with_excluded(&excludes("amd64", &unit(6, 0)), None, 8));
-    assert_eq!(listed(&six, Arch::Amd64)[0].1.len(), 6);
+    let five = accepted(&with_excluded(&excludes("amd64", &unit(5, 0)), None, 8));
+    assert_eq!(listed(&five, Arch::Amd64)[0].1.len(), 5);
     let detail = refused_at(
-        &with_excluded(&excludes("amd64", &unit(7, 0)), None, 8),
+        &with_excluded(&excludes("amd64", &unit(6, 0)), None, 8),
         "tests.suite[0].excluded_files_amd64",
     );
-    assert!(detail.contains("7 entries"), "{detail}");
-    // Seven over two suites.
+    assert!(detail.contains("6 entries"), "{detail}");
+    // Six over two suites.
     let detail = refused_at(
         &with_excluded(
-            &excludes("amd64", &unit(4, 0)),
+            &excludes("amd64", &unit(3, 0)),
             Some(&excludes("amd64", &tz(3))),
             8,
         ),
         "tests.suite[1].excluded_files_amd64",
     );
-    assert!(detail.contains("7 files for amd64"), "{detail}");
+    assert!(detail.contains("6 files for amd64"), "{detail}");
     let split = accepted(&with_excluded(
         &excludes("amd64", &unit(3, 0)),
-        Some(&excludes("amd64", &tz(3))),
+        Some(&excludes("amd64", &tz(2))),
         8,
     ));
     assert_eq!(listed(&split, Arch::Amd64).len(), 2);
@@ -3817,15 +4088,15 @@ fn excluded_files_bound() {
     let both = accepted(&with_excluded(
         &(excludes("amd64", &unit(4, 0)) + &excludes("arm64", &unit(3, 10))),
         None,
-        6,
+        7,
     ));
     assert_eq!(listed(&both, Arch::Amd64)[0].1.len(), 4);
     assert_eq!(listed(&both, Arch::Arm64)[0].1.len(), 3);
 }
 
-/// With `[data]`, `max_live_copies` is at least 2 plus the excluded files
-/// of each architecture: the fix gate's last pod holds the test's run,
-/// the baseline and one copy per excluded file (#17, ADR-065 D8). Without
+/// With `[data]`, `max_live_copies` is at least 3 plus the excluded files
+/// of each architecture: the fix gate's last pod holds the test's two
+/// runs, the baseline and one copy per excluded file (#17, ADR-065 D8). Without
 /// `[data]` there are no copies to bound.
 #[test]
 fn excluded_files_need_live_copies() {
@@ -3843,12 +4114,12 @@ fn excluded_files_need_live_copies() {
         }
     };
     for (copies, n, loads) in [
-        (1, 0, false),
-        (2, 0, true),
-        (2, 1, false),
-        (3, 1, true),
-        (7, 6, false),
-        (8, 6, true),
+        (2, 0, false),
+        (3, 0, true),
+        (3, 1, false),
+        (4, 1, true),
+        (7, 5, false),
+        (8, 5, true),
     ] {
         let text = with_excluded(&keys(n), None, copies);
         if loads {
@@ -3857,25 +4128,25 @@ fn excluded_files_need_live_copies() {
             refused_at(&text, "data.max_live_copies");
         }
     }
-    let detail = refused_at(&with_excluded(&keys(1), None, 2), "data.max_live_copies");
+    let detail = refused_at(&with_excluded(&keys(1), None, 3), "data.max_live_copies");
     assert!(
-        detail.contains("below 3") && detail.contains("amd64"),
+        detail.contains("below 4") && detail.contains("amd64"),
         "{detail}"
     );
-    // Each architecture apart: one file on each needs 3, not 4.
+    // Each architecture apart: one file on each needs 4, not 5.
     accepted(&with_excluded(
         &(excludes("amd64", &files(1)) + &excludes("arm64", &files(1))),
         None,
-        3,
+        4,
     ));
     refused_at(
-        &with_excluded(&excludes("arm64", &files(2)), None, 3),
+        &with_excluded(&excludes("arm64", &files(2)), None, 4),
         "data.max_live_copies",
     );
-    // Without data, six files load.
-    let c = accepted(&without_data(&with_excluded(&keys(6), None, 2)));
+    // Without data, five files load.
+    let c = accepted(&without_data(&with_excluded(&keys(5), None, 3)));
     assert!(c.data.is_none());
-    assert_eq!(listed(&c, Arch::Amd64)[0].1.len(), 6);
+    assert_eq!(listed(&c, Arch::Amd64)[0].1.len(), 5);
 }
 
 /// An agent's configuration lists no excluded file: with both keys it is
@@ -3884,10 +4155,10 @@ fn excluded_files_need_live_copies() {
 #[test]
 fn agent_config_lists_no_excluded_file() {
     let policy = valid_policy();
-    let both = with_excluded(&excludes("amd64", "\"src/x.test.ts\""), None, 3);
+    let both = with_excluded(&excludes("amd64", "\"src/x.test.ts\""), None, 4);
     assert!(load(&operator(&both), &policy).is_ok());
     agent_refused_at(&both, &policy, "tests.suite[0].exclude_amd64");
-    let alone = with_excluded(&files_key("amd64", "\"src/x.test.ts\""), None, 3);
+    let alone = with_excluded(&files_key("amd64", "\"src/x.test.ts\""), None, 4);
     agent_refused_at(&alone, &policy, "tests.suite[0].excluded_files_amd64");
     // VALID's arm64 pair as an agent's: the exclusion first.
     agent_refused_at(VALID, &policy, "tests.suite[0].exclude_arm64");
@@ -3901,7 +4172,7 @@ fn render_round_trips_excluded_files() {
         &(excludes("amd64", "\"src/b.test.ts\", \"src/a.test.ts\"")
             + &excludes("arm64", "\"src/c.test.ts\"")),
         Some(&excludes("arm64", "\"src/t.timezone.test.ts\"")),
-        4,
+        5,
     );
     let config = accepted(&text);
     let canonical = crate::render::render(&config);

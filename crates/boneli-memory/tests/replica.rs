@@ -3,14 +3,15 @@
 
 use boneli_app::contract;
 use boneli_app::{
-    Adoption, AgentPolicy, Broker, BrokerName, CaseFailure, CaseOutcome, CatalogueImage,
-    ContainerName, ExcludedFiles, ExitStatus, FailureKind, ImageExemption, ImageOrigin, Limits,
-    Phase, PodLimits, PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig,
-    ReplicaError, ReplicaPodId, Selection, SuiteRun, TestCase, TreePath, WorkspaceBytes,
+    Adoption, AgentPolicy, Broker, BrokerName, CaseFailure, CaseOutcome, CatalogueImage, CodeCheck,
+    CodeCheckOutcome, ContainerName, ExcludedFiles, ExitStatus, FailureKind, ImageExemption,
+    ImageOrigin, Limits, Phase, PodLimits, PulledExemption, Refusals, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteRun, TestCase, TreePath,
+    WorkspaceBytes,
 };
 use boneli_domain::RunId;
 use boneli_memory::{
-    MemoryReplica, Pipeline, ReplicaScript, Surface, Tree, pack_tree, unpack_tree,
+    MemoryReplica, Pipeline, ReplicaScript, ScriptCheck, Surface, Tree, pack_tree, unpack_tree,
 };
 
 /// A case as a report gives it: a failed or errored case with the one
@@ -98,6 +99,7 @@ fn script(min_passed: u64) -> ReplicaScript {
         racy: None,
         uncovered: Vec::new(),
         command_suffixes: Vec::new(),
+        checks: Vec::new(),
     }
 }
 
@@ -316,6 +318,87 @@ fn broker(name: &str) -> Broker {
     }
 }
 
+/// The failure exit of [`checks_script`]'s typecheck.
+const TYPE_FAILURE_EXIT: i32 = 2;
+
+/// The configuration file of the linter, a path [`runner_paths`] lacks.
+fn check_path() -> RelativePath {
+    path("biome.json")
+}
+
+/// [`script`] with both code checks: lint clean, typecheck with findings
+/// on a workspace with no marker line (ADR-075).
+fn checks_script() -> ReplicaScript {
+    let mut runner = runner_paths();
+    runner.push(check_path());
+    ReplicaScript {
+        checks: vec![
+            ScriptCheck {
+                check: CodeCheck::Lint,
+                failure_exit: 1,
+                otherwise: CodeCheckOutcome::Clean,
+                after_setup: true,
+            },
+            ScriptCheck {
+                check: CodeCheck::Typecheck,
+                failure_exit: TYPE_FAILURE_EXIT,
+                otherwise: CodeCheckOutcome::Findings,
+                after_setup: true,
+            },
+        ],
+        runner_paths: runner,
+        ..script(3)
+    }
+}
+
+/// [`script`] with lint only, which breaks.
+fn broken_check_script() -> ReplicaScript {
+    ReplicaScript {
+        checks: vec![ScriptCheck {
+            check: CodeCheck::Lint,
+            failure_exit: 1,
+            otherwise: CodeCheckOutcome::Broken,
+            after_setup: true,
+        }],
+        ..script(3)
+    }
+}
+
+/// [`script`] with lint before open and typecheck after it, both clean on
+/// the workspace as given, and a setup that writes a file with both
+/// checks' finding lines (ADR-075, D3).
+fn checks_first_script() -> ReplicaScript {
+    ReplicaScript {
+        checks: vec![
+            ScriptCheck {
+                check: CodeCheck::Lint,
+                failure_exit: 1,
+                otherwise: CodeCheckOutcome::Clean,
+                after_setup: false,
+            },
+            ScriptCheck {
+                check: CodeCheck::Typecheck,
+                failure_exit: TYPE_FAILURE_EXIT,
+                otherwise: CodeCheckOutcome::Clean,
+                after_setup: true,
+            },
+        ],
+        setup_writes: vec![(
+            path("src/setup-wrote.ts"),
+            Some(b"lint-finding\ntype-finding\n".to_vec()),
+        )],
+        ..script(3)
+    }
+}
+
+/// [`agent_script`] of [`node`] with a code check.
+fn agent_checks_script() -> ReplicaScript {
+    ReplicaScript {
+        checks: broken_check_script().checks,
+        ..agent_script(node(), false)
+    }
+}
+
 /// The configurations the fixture's adapter knows.
 fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
     vec![
@@ -350,6 +433,17 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
         (b"replica-over-pod".to_vec(), over_pod_script()),
         (b"replica-over-command".to_vec(), over_command_script()),
         (b"replica-exclusion".to_vec(), exclusion_script()),
+        (b"replica-checks".to_vec(), checks_script()),
+        (b"replica-broken-check".to_vec(), broken_check_script()),
+        (b"replica-agent-checks".to_vec(), agent_checks_script()),
+        (b"replica-checks-first".to_vec(), checks_first_script()),
+        (
+            b"replica-checks-no-setup".to_vec(),
+            ReplicaScript {
+                setup_writes: Vec::new(),
+                ..checks_first_script()
+            },
+        ),
     ]
 }
 
@@ -419,6 +513,12 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         runner_paths: runner_paths(),
         excluded_files: excluded_files(),
         planted_failure: (path("src/boneli-plant.test.ts"), planted_failure()),
+        with_checks: config(b"replica-checks"),
+        typecheck_failure_exit: TYPE_FAILURE_EXIT,
+        broken_check: config(b"replica-broken-check"),
+        with_checks_runner_paths: checks_script().runner_paths,
+        checks_first: config(b"replica-checks-first"),
+        agent_checks: config(b"replica-agent-checks"),
     }
 }
 
@@ -483,6 +583,146 @@ fn copy_bound_fixture_must_be_in_range() {
             "live-copies-are-bounded",
         );
     }
+}
+
+/// A fixture with no check path, or with a failure exit of 0, would make
+/// its clause vacuous (ADR-075).
+#[test]
+fn code_check_fixtures_are_not_vacuous() {
+    let no_path = || contract::replica::Replicas {
+        with_checks_runner_paths: runner_paths(),
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(no_path, &Pods),
+        "code-check-paths-are-runner-paths",
+    );
+    let clean_exit = || contract::replica::Replicas {
+        typecheck_failure_exit: 0,
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(clean_exit, &Pods),
+        "code-check-outcome-follows-exit",
+    );
+    let agent_origin = || contract::replica::Replicas {
+        agent_checks: agent(b"replica-agent-checks"),
+        ..replicas()
+    };
+    assert_fixture(
+        contract::replica::run(agent_origin, &Pods),
+        "agent-config-declares-no-code-check",
+    );
+    // A setup that leaves the checks clean shows nothing about the order.
+    let no_setup = || contract::replica::Replicas {
+        checks_first: config(b"replica-checks-no-setup"),
+        ..replicas()
+    };
+    let got = contract::replica::run(no_setup, &Pods);
+    assert!(
+        matches!(&got, Err(v) if v.clause == "code-checks-run-at-their-time"),
+        "{got:?}"
+    );
+}
+
+/// [`workspace`] with `extra` files added.
+fn workspace_with(extra: &[(&str, &[u8])]) -> WorkspaceBytes {
+    let mut tree = unpack_tree(workspace().as_bytes()).expect("a tree");
+    for (file, bytes) in extra {
+        tree.insert(TreePath::from(path(file)), bytes.to_vec());
+    }
+    WorkspaceBytes::new(pack_tree(&tree))
+}
+
+/// `open_checked` judges the check that needs no setup output on the
+/// workspace as given and the one after setup on setup's writes, both in
+/// one call, lint first.
+#[test]
+fn memory_checks_run_at_their_time() {
+    let r = MemoryReplica::new(configs()).with_policy(policy());
+    let prepared = r
+        .prepare(
+            &config(b"replica-checks-first"),
+            &workspace(),
+            Some(broker("egress")),
+        )
+        .result
+        .expect("prepared");
+    let (_, runs) = r.open_checked(&prepared, &workspace()).expect("open");
+    let summary: Vec<_> = runs
+        .iter()
+        .map(|r| (r.check, r.status, r.outcome))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (
+                CodeCheck::Lint,
+                ExitStatus::Code(0),
+                CodeCheckOutcome::Clean
+            ),
+            (
+                CodeCheck::Typecheck,
+                ExitStatus::Code(TYPE_FAILURE_EXIT),
+                CodeCheckOutcome::Findings
+            )
+        ]
+    );
+}
+
+/// The memory checks follow the workspace: a marker line in a file turns
+/// a clean lint into findings, and `broken` wins over `finding`; `type-`
+/// lines are the typecheck's only and a line must be whole; the exit
+/// always agrees with the outcome.
+#[test]
+fn memory_checks_follow_the_workspace() {
+    let r = MemoryReplica::new(configs()).with_policy(policy());
+    let prepared = r
+        .prepare(
+            &config(b"replica-checks"),
+            &workspace(),
+            Some(broker("egress")),
+        )
+        .result
+        .expect("prepared");
+    assert_eq!(
+        r.code_checks(&prepared),
+        Ok(vec![CodeCheck::Lint, CodeCheck::Typecheck])
+    );
+    let lint_of = |w: &WorkspaceBytes| {
+        let (_, runs) = r.open_checked(&prepared, w).expect("opened");
+        runs.into_iter()
+            .find(|run| run.check == CodeCheck::Lint)
+            .expect("lint")
+    };
+    let lint = lint_of(&workspace());
+    assert_eq!(
+        (lint.status, lint.outcome),
+        (ExitStatus::Code(0), CodeCheckOutcome::Clean)
+    );
+    let finding = workspace_with(&[("src/x.ts", b"a\nlint-finding\n")]);
+    let lint = lint_of(&finding);
+    assert_eq!(
+        (lint.status, lint.outcome),
+        (ExitStatus::Code(1), CodeCheckOutcome::Findings)
+    );
+    let both = workspace_with(&[
+        ("src/x.ts", b"a\nlint-finding\n"),
+        ("src/y.ts", b"lint-broken"),
+    ]);
+    let lint = lint_of(&both);
+    assert_eq!(lint.outcome, CodeCheckOutcome::Broken);
+    assert!(!matches!(lint.status, ExitStatus::Code(0 | 1)), "{lint:?}");
+    let not_whole = workspace_with(&[("src/z.ts", b"no type-finding here\n")]);
+    let (_, runs) = r.open_checked(&prepared, &not_whole).expect("opened");
+    let summary: Vec<_> = runs.iter().map(|r| (r.check, r.outcome)).collect();
+    assert_eq!(
+        summary,
+        [
+            (CodeCheck::Lint, CodeCheckOutcome::Clean),
+            (CodeCheck::Typecheck, CodeCheckOutcome::Findings)
+        ]
+    );
 }
 
 /// A configuration without data gives every run the same `None`.

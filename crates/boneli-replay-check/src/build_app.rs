@@ -27,7 +27,7 @@ use boneli_app::{
     StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession, TestCase,
     TestReport, TreePath, WorkspaceBytes,
 };
-use boneli_app::{Broker, CaseOutcome, ExcludedFiles};
+use boneli_app::{Broker, CaseOutcome, CodeCheck, CodeCheckRun, ExcludedFiles};
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, CommitSha, EvidenceRef, Patch, RunId, SuitePlan,
     UnreadablePath,
@@ -485,6 +485,9 @@ impl Replica for Recording<'_, MemoryReplica> {
     fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
         self.inner.excluded_files(prepared)
     }
+    fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
+        self.inner.code_checks(prepared)
+    }
     fn open(
         &self,
         prepared: &PreparedId,
@@ -495,6 +498,13 @@ impl Replica for Recording<'_, MemoryReplica> {
         self.replica(BuildCall::Open, || {
             self.inner.open(prepared, phase, workspace, brokers)
         })
+    }
+    fn open_checked(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
+        self.inner.open_checked(prepared, workspace)
     }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
         self.replica(BuildCall::RunData, || self.inner.run_data(pod, run))
@@ -897,6 +907,7 @@ pub fn sound() -> ReplicaScript {
         racy: None,
         uncovered: Vec::new(),
         command_suffixes: Vec::new(),
+        checks: Vec::new(),
     }
 }
 

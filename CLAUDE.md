@@ -591,9 +591,20 @@ bytes and `memory.peak`, with `reschedule.test.ts` excluded from the
 unit baseline on both legs, listed by `excluded_files` and run alone
 as the fix gate runs it (ADR-065 D7), and a planted probe file that
 checks an unhandled rejection under the unit suite's exclusions is still
-`NoReport` (ADR-071); it needs about 14 GB of memory (13.4-13.6 GB
-measured on the hosted runners) and 10 GB of disk and takes about 10
-minutes there, so `oci-acceptance` skips it. Its
+`NoReport` (ADR-071). It also runs Cal.diy's lint and typecheck as the
+fix gate runs them (#233, ADR-075): through `open_checked` in a pod K
+and in its main pod, which must both be clean with equal statuses; the
+workspace's size and the tracked files setup wrote, which must be runner
+paths; a trace of setup's `prisma generate` (every CommonJS module load
+of every Node process through a `--require` hook, and Prisma's env and
+configuration debug lines), whose workspace paths must be covered, and
+the Prettier version `prisma-kysely` resolves; the exposure probe
+and the tools' exit codes, printed; a pod P with a planted finding per
+check, which must be `Findings` naming the file; and a pod G whose
+`packages/prisma/.env` is a file, which the guard setup step must refuse
+with no pod left. It needs about 14 GB of memory (13.4-13.6 GB
+measured on the hosted runners) and 10 GB of disk and takes about 20
+to 30 minutes there, so `oci-acceptance` skips it. Its
 `replica::documenso` runs the shipped `replicas/documenso.toml`
 (Documenso at a pinned commit, ADR-068) on the same driver
 (`tests/replica/driver.rs`): the skia-canvas binary fetched on the
@@ -602,7 +613,56 @@ runner as an operator artifact and placed into the Prepare pod (ADR-070),
 Documenso's own seed (its guard checked on the real image), the whole
 vitest suite of `packages/lib` with no exclusion, single tests and the
 data copies; it prints the fetch, the placement and the data-step time
-of every `open`; `oci-acceptance` runs it too (about 4 to 5 minutes). The
+of every `open`; `oci-acceptance` runs it too (about 4 to 5 minutes). Its
+`verifier::gates_end_to_end` runs `boneli-verifier-replica` (ADR-065) on
+the real `boneli-git-cli` over a `file://` scratch repository (the host's
+`git`) and the pod adapter: the fixture project plus a planted
+off-by-one and an excluded test file, prepared once through the egress,
+then the reproduction gate, three citations and the fix gate on thirteen
+fixes (it passes; it edits the test; the two backstop forms after the
+patch policy passed them; it breaks only the excluded file; its second
+case exits the process after a timer, and after a microtask, which fails
+the job; a test that fails only on its first run in a pod; with lint and
+typecheck stand-ins (`node --check`, ADR-075), a fix that adds a file
+that is no valid JavaScript and, on a second commit whose base fails
+both checks, a fix that keeps it and one that repairs it; and a fix
+that adds a comment, under a cause shared by a whole pod, a flag file
+planted after the pod's create, once in pod T only and once in T, T2
+and F2, where ADR-065's two-pod rule gives `Passed` and the gate is
+inconclusive, ADR-074), 60 `Verify`
+pods in all (a fix that passes on the fix's pod also opens T2 and F2,
+ADR-074), each checked to be `Verify`, without a
+broker and from the base, the base with the test or the base with the
+fix. It needs `BONELI_SHIM_BINARY` and `BONELI_EGRESS_BINARY` and prints
+every open, run and close with its time and report, each gate's total
+and the ranges ADR-065 D8 and ADR-074 D4 take. Its `pod_order::*`
+tests (#285, ADR-076) measure whether a pod's outcome depends on the
+pod before it: chains of the gate's pod B (through `open_checked` when
+the configuration declares code checks, as the fix gate opens it,
+ADR-075 D6) and probe pods of pod T's shape on the fixture (`pod_order::fixture`, and
+`pod_order::fixture_control` with a CPU burner during Q1, the control)
+and on Cal.diy (`pod_order::cal_diy`), one TSV row per run, which
+`pod_order::summary` pools per cell. They need `BONELI_POD_ORDER_CYCLES`
+(more than `BONELI_POD_ORDER_WARMUP`, default 4),
+`BONELI_POD_ORDER_SHARD` and `BONELI_POD_ORDER_OUT` (and optionally
+`BONELI_POD_ORDER_PROBES`, 2 or 3, and `BONELI_POD_ORDER_EXCLUDED`, the
+excluded files the configuration must have, checked before the first
+cycle), and fail, naming the variable, without them; the summary needs
+`BONELI_POD_ORDER_RESULTS`, `BONELI_POD_ORDER_EXPECT`,
+`BONELI_POD_ORDER_JUDGE` and `BONELI_POD_ORDER_OUT` and no host, and
+gives a verdict (`cells`, with `BONELI_POD_ORDER_PROBES`) only on
+ADR-076 D4's cells at their sizes. They run in the `pod-order`
+workflow: a full measurement by hand from `main` (`size` full; the
+first, run 48720801035 on 2026-12-11, found no dependence on either
+leg, ADR-076 accepted, so the gate's pod order stays), a smoke
+of 3 cycles per cell and the full control on every PR that touches the
+workflow, `tests/pod_order/` or the code the chain runs (the replica,
+verifier and support tests, `tests/sandbox.rs`, the fixture project,
+`replicas/cal-diy.toml`, `boneli-replica-toml`,
+`boneli-verifier-replica`); `oci-acceptance` skips them by name. On
+the dev host only the fixture runs, in `heavy.slice` with a delegated
+scope (`BONELI_POD_ORDER_CYCLES=3 BONELI_POD_ORDER_WARMUP=1`, `--exact
+pod_order::fixture`); Cal.diy never does. The
 `replica-acceptance` workflow runs both replicas on both architectures, one job each, weekly and
 on every PR that touches `replicas/**`,
 `crates/boneli-replica-toml/**`, `tests/replica/` or `tests/sandbox.rs`
@@ -610,7 +670,8 @@ of `boneli-acceptance`. The other tests of the target need the
 network and a prepared host, as the host tests above, and run in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
 `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
-`crates/boneli-replica-toml/**`, `crates/boneli-shim/**` (the agent and
+`crates/boneli-replica-toml/**`, `crates/boneli-verifier-replica/**`,
+`crates/boneli-shim/**` (the agent and
 replica pods run every exec under the shim, ADR-062) or
 `crates/boneli-acceptance/**`, so a change to these or to the tests
 needs no run by hand; run them by hand

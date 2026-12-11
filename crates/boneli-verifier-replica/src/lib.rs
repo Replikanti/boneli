@@ -15,8 +15,28 @@
 //!   (`Selection::File`, D1) in a `Verify` pod with no broker, opened from
 //!   `Git::snapshot` of the base with the test applied and nothing else;
 //!   and its report maps to a `TestStatus` (D6, [`outcome`]).
-//! - **The fix gate** comes with part 3 of #17; until then `verify_fix`
-//!   fails closed.
+//! - **The fix gate** (D7 and ADR-074, [`fix`]): the patches, the
+//!   unchanged test and the runner-path rule on both the test and the fix
+//!   before any pod; then up to five `Verify` pods with no broker, one
+//!   after another, opened from the base (the baseline and each excluded
+//!   file alone), from the base with the test (the test file twice, R and
+//!   C), from the base with the fix (the test file twice, A and A', the
+//!   baseline and each excluded file the fix keeps), and after a pass
+//!   there from the base with the test again (R2) and, when R2 reproduces
+//!   alike R, from the base with the fix again (A2). The reproduction test
+//!   passes only when R and C both fail on an assertion, agree case by
+//!   case, the fix changes something outside the test's path, A and A'
+//!   both pass every case of C and agree ([`outcome::fix_status`]), and
+//!   R2 fails alike R and A2 passes alike A ([`outcome::later_status`]),
+//!   so a cause shared by a whole pod must change state three times in
+//!   step with the pods to pass a fix; previously green tests
+//!   stay green when every case B passed is passed as often with the fix,
+//!   over the baseline and the excluded files alike
+//!   ([`previously_green`]). Each code check the replica declares
+//!   (ADR-075) runs first in the base's pod and first in the fix's, lint
+//!   before typecheck: a clean fix passes, findings on a clean base fail,
+//!   anything else is `Unknown` ([`code_checks`]); a check not declared is
+//!   `NotConfigured`.
 //!
 //! Every call fetches the base itself, so calls are stateless and none
 //! trusts an earlier one. The verifier spends no provider budget: every
@@ -24,7 +44,10 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod citations;
+mod code_checks;
+mod fix;
 pub mod outcome;
+mod previously_green;
 mod reproduction;
 mod runner_paths;
 mod shape;
@@ -122,16 +145,17 @@ impl<G: Git + ?Sized, R: Replica + ?Sized> Verifier for ReplicaVerifier<G, R> {
     fn verify_fix(
         &self,
         base: &CommitSha,
-        _diff: &[u8],
-        _test: &[u8],
+        diff: &[u8],
+        test: &[u8],
     ) -> Result<FixChecks, JobFailure> {
-        // The base is fetched first, so a base that cannot be had fails
-        // with its own cause; the gate itself is part 3 of #17 and fails
-        // closed until then. Nothing wires this crate before #32.
-        self.fetch(base)?;
-        Err(failure(
-            "verify_fix",
-            "the fix gate is not implemented yet, so no fix passes it",
-        ))
+        let checkout = self.fetch(base)?;
+        fix::verify(
+            &*self.git,
+            &*self.replica,
+            &self.config.prepared,
+            &checkout,
+            diff,
+            test,
+        )
     }
 }

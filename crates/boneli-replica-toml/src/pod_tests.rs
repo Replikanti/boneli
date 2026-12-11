@@ -5,9 +5,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::contract;
 use boneli_app::{
-    Broker, BrokerName, CaseOutcome, CatalogueImage, ContainerName, ExcludedFiles, ExitStatus,
-    ImageExemption, ImageOrigin, Limits, Phase, PodLimits, PulledExemption, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
+    Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseOutcome, CatalogueImage, CodeCheck,
+    CodeCheckOutcome, CodeCheckRun, ContainerName, ExcludedFiles, ExitStatus, ImageExemption,
+    ImageOrigin, Limits, Phase, PodLimits, PulledExemption, RelativePath, Replica, ReplicaConfig,
+    ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
@@ -110,7 +111,7 @@ environment = { PGUSER = "postgres" }
 maintenance_database = "postgres"
 seed_database = "fake_seed"
 url = "postgresql://postgres@127.0.0.1:5432/{database}"
-max_live_copies = 2
+max_live_copies = 3
 
 [[data.step]]
 container = "db"
@@ -188,7 +189,7 @@ fn green() -> ReplicaConfig {
 /// [`green`] with the unit suite excluding two files on amd64 and one on
 /// arm64, and the live copies that takes (#17, ADR-065 D7 and D8).
 fn excluding() -> ReplicaConfig {
-    let head = HEAD.replacen("max_live_copies = 2", "max_live_copies = 4", 1);
+    let head = HEAD.replacen("max_live_copies = 3", "max_live_copies = 5", 1);
     operator(&format!(
         "{head}{}",
         green_suites().replacen(
@@ -207,7 +208,7 @@ fn excluding() -> ReplicaConfig {
 /// in the unit suite, the file each keeps out, and the live copies that
 /// takes (ADR-065, D7 and D8).
 fn per_arch_exclusions() -> ReplicaConfig {
-    let head = HEAD.replacen("max_live_copies = 2", "max_live_copies = 3", 1);
+    let head = HEAD.replacen("max_live_copies = 3", "max_live_copies = 4", 1);
     operator(&format!(
         "{head}{}",
         green_suites().replacen(
@@ -534,7 +535,7 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         )),
         file_failure_single: single("u.test.js", "rejects"),
         min_passed: 3,
-        max_live_copies: 2,
+        max_live_copies: 3,
         workspace: workspace(),
         egress: Some(broker(EGRESS_BROKER)),
         broker: broker("gateway"),
@@ -553,7 +554,71 @@ fn replicas() -> contract::replica::Replicas<Pods> {
             path("boneli-plant.test.js"),
             b"pass boneli plant pass\nfail boneli plant fail\n".to_vec(),
         ),
+        with_checks: with_checks(),
+        typecheck_failure_exit: 2,
+        broken_check: with_check_tables(&check_table("lint", "\"--exit=7\"", 1)),
+        with_checks_runner_paths: vec![
+            path("setup/fake.js"),
+            path("fake.config.js"),
+            path("biome.json"),
+            path("tsconfig.json"),
+        ],
+        checks_first: checks_first(),
+        agent_checks: with_check_tables(&check_table("lint", "\"--exit=0\"", 1)),
     }
+}
+
+/// One `[checks.<kind>]` of `/fake/check` with `args` and `failure_exit`
+/// that runs after open (ADR-075, D1): `biome.json` as its configuration
+/// path, and for typecheck `/workspace/tsconfig.json` as an argument.
+fn check_table(kind: &str, args: &str, failure_exit: i32) -> String {
+    check_table_at(kind, args, failure_exit, true)
+}
+
+/// [`check_table`] with `after_setup` as given (ADR-075, D3).
+fn check_table_at(kind: &str, args: &str, failure_exit: i32, after_setup: bool) -> String {
+    let named = if kind == "typecheck" {
+        ", \"/workspace/tsconfig.json\""
+    } else {
+        ""
+    };
+    format!(
+        "\n[checks.{kind}]\nrun = [\"/fake/check\", {args}{named}]\nfailure_exit = {failure_exit}\n\
+         after_setup = {after_setup}\nwall_ms = 30000\noutput_bytes = 16384\nenvironment = {{ TOOL = \"{kind}\" }}\n\
+         config_paths = [\"biome.json\"]\n"
+    )
+}
+
+/// [`green`] with `tables` appended.
+fn with_check_tables(tables: &str) -> ReplicaConfig {
+    operator(&format!("{HEAD}{}{tables}", green_suites()))
+}
+
+/// [`green`] with a clean lint and a typecheck that exits its failure exit
+/// 2.
+fn with_checks() -> ReplicaConfig {
+    with_check_tables(
+        &(check_table("lint", "\"--exit=0\"", 1) + &check_table("typecheck", "\"--exit=2\"", 2)),
+    )
+}
+
+/// [`green`] with lint before open and typecheck after it, both exiting 0
+/// on the workspace as given, and a second setup step that writes 2 to
+/// `/workspace/check-exit`, as the workspace's own code run by setup could
+/// rewrite what a check reads (ADR-075, D3).
+fn checks_first() -> ReplicaConfig {
+    let head = HEAD.replacen(
+        "run = [\"/fake/step\", \"--exit=0\", \"setup-2\"]",
+        "run = [\"/fake/step\", \"--exit=0\", \"--check-exit=2\", \"setup-2\"]",
+        1,
+    );
+    assert_ne!(head, HEAD, "the fixture has no setup-2 step");
+    operator(&format!(
+        "{head}{}{}{}",
+        green_suites(),
+        check_table_at("lint", "\"--exit=0\"", 1, false),
+        check_table_at("typecheck", "\"--exit=0\"", 2, true)
+    ))
 }
 
 /// The adapter on fake pods passes every clause of the `Replica`
@@ -881,14 +946,14 @@ fn data_is_built_then_sized() {
 /// is `Data` and no pod is left.
 #[test]
 fn sizing_applies_before_any_copy() {
-    // S = 7,532,403, W = 134,217,728, c = 2: need 149,282,534.
-    let need: u64 = 2 * 7_532_403 + 134_217_728;
+    // S = 7,532,403, W = 134,217,728, c = 3: need 156,814,937.
+    let need: u64 = 3 * 7_532_403 + 134_217_728;
     let rig = Rig::knobs(|k| k.stat = format!("{need} 1\n").into_bytes());
     rig.open(&green()).expect("exactly enough");
     let rig = Rig::knobs(|k| k.stat = format!("{} 1\n", need - 1).into_bytes());
     let got = rig.open(&green());
     assert!(
-        matches!(&got, Err(ReplicaError::Data { detail }) if detail.contains("need 149282534")),
+        matches!(&got, Err(ReplicaError::Data { detail }) if detail.contains("need 156814937")),
         "{got:?}"
     );
     assert!(rig.data().copies.is_empty());
@@ -1797,7 +1862,7 @@ fn sizing_measures_the_data_directory() {
     let got = rig.open(&green());
     assert!(
         matches!(&got, Err(ReplicaError::Data { detail })
-            if detail.contains("/dev/shm/pgdata") && detail.contains("need 149282534")),
+            if detail.contains("/dev/shm/pgdata") && detail.contains("need 156814937")),
         "{got:?}"
     );
     assert_eq!(rig.sandbox.live_pods(), 0);
@@ -3356,4 +3421,287 @@ fn plant_script_on_a_real_shell() {
             .expect("sh runs");
         assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
     }
+}
+
+// ------------------------------------------------- code checks (ADR-075)
+
+/// The check execs of a rig, with their limits.
+fn check_execs(rig: &Rig) -> Vec<(boneli_app::Command, Limits)> {
+    rig.sandbox
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Exec {
+                command, limits, ..
+            } if command.program == "/fake/check" => Some((command, limits)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A pod of `config` from `open_checked` and the runs of its checks.
+fn checked(rig: &Rig, config: &ReplicaConfig) -> (ReplicaPodId, Vec<CodeCheckRun>) {
+    let prepared = rig.prepare(config).expect("prepare");
+    rig.pods
+        .open_checked(&prepared, &workspace())
+        .expect("open_checked")
+}
+
+/// The run of one lint of `args` and `failure_exit` on [`green`].
+fn lint_run(rig: &Rig, args: &str, failure_exit: i32) -> CodeCheckRun {
+    let (_, mut runs) = checked(
+        rig,
+        &with_check_tables(&check_table("lint", args, failure_exit)),
+    );
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    runs.remove(0)
+}
+
+/// Under a failure exit of 2: exit 0 is clean, 2 findings, and any other
+/// code, a signal or the wall limit broken.
+#[test]
+fn code_check_exit_classification() {
+    for (args, status, outcome) in [
+        ("\"--exit=0\"", ExitStatus::Code(0), CodeCheckOutcome::Clean),
+        (
+            "\"--exit=2\"",
+            ExitStatus::Code(2),
+            CodeCheckOutcome::Findings,
+        ),
+        (
+            "\"--exit=1\"",
+            ExitStatus::Code(1),
+            CodeCheckOutcome::Broken,
+        ),
+        (
+            "\"--exit=255\"",
+            ExitStatus::Code(255),
+            CodeCheckOutcome::Broken,
+        ),
+        (
+            "\"--signal=9\"",
+            ExitStatus::Signal(9),
+            CodeCheckOutcome::Broken,
+        ),
+        (
+            "\"--timeout\"",
+            ExitStatus::TimedOut,
+            CodeCheckOutcome::Broken,
+        ),
+    ] {
+        let rig = Rig::new();
+        let got = lint_run(&rig, args, 2);
+        assert_eq!(
+            (got.check, got.status, got.outcome),
+            (CodeCheck::Lint, status, outcome),
+            "{args}"
+        );
+    }
+}
+
+/// A check is one exec in the first container with the check's program,
+/// arguments, variables and limits, its refusals carried; no report is
+/// removed, and `open_checked` gives the runs lint first.
+#[test]
+fn code_check_runs_as_configured() {
+    let rig = Rig::new();
+    let (_, runs) = checked(&rig, &with_checks());
+    let summary: Vec<_> = runs.iter().map(|r| (r.check, r.outcome)).collect();
+    assert_eq!(
+        summary,
+        [
+            (CodeCheck::Lint, CodeCheckOutcome::Clean),
+            (CodeCheck::Typecheck, CodeCheckOutcome::Findings)
+        ]
+    );
+    let (command, limits) = check_execs(&rig).pop().expect("a check exec");
+    assert_eq!(command.container.as_str(), "app");
+    assert_eq!(command.program, "/fake/check");
+    assert_eq!(command.args, ["--exit=2", "/workspace/tsconfig.json"]);
+    assert_eq!(
+        command.environment,
+        [(String::from("TOOL"), String::from("typecheck"))]
+    );
+    assert_eq!(
+        limits,
+        Limits {
+            wall_ms: 30_000,
+            output_bytes: 16_384
+        }
+    );
+    assert_eq!(check_execs(&rig).len(), 2);
+    let rig = Rig::new();
+    let got = lint_run(&rig, "\"--exit=0\", \"--refused\"", 1);
+    assert_eq!(got.refusals.entries.len(), 1, "{got:?}");
+    assert_eq!(got.refusals.entries[0].syscall, "unshare");
+}
+
+/// After both checks the bound of live copies holds as many runs as
+/// before, and the next is `Data`.
+#[test]
+fn code_check_takes_no_copy() {
+    let rig = Rig::new();
+    let (pod, runs) = checked(&rig, &with_checks());
+    assert_eq!(runs.len(), 2);
+    for k in 0..3 {
+        rig.pods
+            .run_data(&pod, &run(&format!("r{k}")))
+            .expect("a copy");
+    }
+    assert!(
+        matches!(
+            rig.pods.run_data(&pod, &run("r3")),
+            Err(ReplicaError::Data { .. })
+        ),
+        "a fourth copy"
+    );
+}
+
+/// A configuration without checks runs none in `open_checked`, and
+/// plain `open` runs none whatever the configuration declares.
+#[test]
+fn undeclared_code_check_runs_nothing() {
+    let rig = Rig::new();
+    let (_, runs) = checked(&rig, &green());
+    assert!(runs.is_empty(), "{runs:?}");
+    assert!(check_execs(&rig).is_empty());
+    rig.open(&with_checks()).expect("open");
+    assert!(check_execs(&rig).is_empty());
+    let prepared = rig.prepare(&green()).expect("prepare");
+    assert_eq!(rig.pods.code_checks(&prepared), Ok(Vec::new()));
+    let prepared = rig.prepare(&with_checks()).expect("prepare");
+    assert_eq!(
+        rig.pods.code_checks(&prepared),
+        Ok(vec![CodeCheck::Lint, CodeCheck::Typecheck])
+    );
+}
+
+/// Output past the check's bound fails the exec: `open_checked` is
+/// `Failed` naming the check, for a check before setup and one after it,
+/// and the pod is destroyed and the layer not left in use.
+#[test]
+fn code_check_exec_error_is_failed() {
+    for after_setup in [false, true] {
+        let rig = Rig::new();
+        let config = with_check_tables(&check_table_at(
+            "lint",
+            "\"--exit=0\", \"--stdout=16385\"",
+            1,
+            after_setup,
+        ));
+        let prepared = rig.prepare(&config).expect("prepare");
+        let got = rig.pods.open_checked(&prepared, &workspace());
+        assert!(
+            matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("lint check")),
+            "{got:?}"
+        );
+        let calls = rig.sandbox.calls();
+        assert!(
+            calls.iter().any(|c| matches!(c, Call::Destroy(_))),
+            "{calls:?}"
+        );
+        assert_eq!(
+            calls.iter().any(|c| matches!(c, Call::Start { .. })),
+            after_setup,
+            "{calls:?}"
+        );
+        assert_eq!(rig.pods.release(&prepared), Ok(()));
+    }
+}
+
+/// The tail keeps the last 4,096 bytes of stderr then stdout, escaped,
+/// `...` in front when it was cut; less is kept whole, nothing is empty.
+/// The size is ADR-075 D5's number, pinned here: the expectation below is
+/// computed from the constant.
+#[test]
+fn code_check_tail_is_bounded() {
+    assert_eq!(CODE_CHECK_TAIL_BYTES, 4_096);
+    let stderr = b"check said 0\n";
+    for (bytes, cut) in [
+        (10_000, true),
+        (CODE_CHECK_TAIL_BYTES - stderr.len(), false),
+    ] {
+        let rig = Rig::new();
+        let got = lint_run(&rig, &format!("\"--exit=0\", \"--stdout={bytes}\""), 1);
+        let mut output = stderr.to_vec();
+        output.extend((0..bytes).map(|k| b"0123456789"[k % 10]));
+        let kept = &output[output.len().saturating_sub(CODE_CHECK_TAIL_BYTES)..];
+        let escaped = kept.escape_ascii().to_string();
+        let want = if cut {
+            format!("...{escaped}")
+        } else {
+            escaped
+        };
+        assert_eq!(got.tail, want, "{bytes}");
+    }
+    let rig = Rig::new();
+    let got = lint_run(&rig, "\"--exit=0\", \"--quiet\"", 1);
+    assert_eq!(got.tail, "");
+}
+
+/// The runner paths of a configuration with checks add each check's
+/// configuration paths and the paths its command names.
+#[test]
+fn code_check_paths_are_runner_paths() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&with_checks()).expect("prepare");
+    assert_eq!(
+        rig.pods.runner_paths(&prepared),
+        Ok(vec![
+            path("setup/fake.js"),
+            path("fake.config.js"),
+            path("biome.json"),
+            path("tsconfig.json"),
+        ])
+    );
+}
+
+/// `open_checked` runs a check that needs no setup output right after the
+/// pod's create, before any service starts and before any setup or data
+/// step, and one after setup right after the setup steps and before the
+/// data steps (ADR-075, D3): the setup step that rewrites what the checks
+/// read comes between them, so the lint is clean and the typecheck reads
+/// the rewrite.
+#[test]
+fn code_checks_run_at_their_time() {
+    let rig = Rig::new();
+    let (_, runs) = checked(&rig, &checks_first());
+    let summary: Vec<_> = runs
+        .iter()
+        .map(|r| (r.check, r.status, r.outcome))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            (
+                CodeCheck::Lint,
+                ExitStatus::Code(0),
+                CodeCheckOutcome::Clean
+            ),
+            (
+                CodeCheck::Typecheck,
+                ExitStatus::Code(2),
+                CodeCheckOutcome::Findings
+            )
+        ]
+    );
+    let order: Vec<String> = rig
+        .sandbox
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Exec { command, .. } if command.program == "/fake/check" => {
+                Some(format!("check {}", command.environment[0].1))
+            }
+            Call::Exec { command, .. } if command.program == "/fake/step" => {
+                command.args.iter().find(|a| !a.starts_with("--")).cloned()
+            }
+            Call::Start { .. } => Some(String::from("service")),
+            _ => None,
+        })
+        .collect();
+    let at = |what: &str| order.iter().position(|o| o == what).expect(what);
+    assert!(at("check lint") < at("service"), "{order:?}");
+    assert!(at("setup-2") < at("check typecheck"), "{order:?}");
+    assert!(at("check typecheck") < at("seed"), "{order:?}");
 }

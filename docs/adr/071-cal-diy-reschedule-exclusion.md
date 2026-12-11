@@ -182,7 +182,8 @@ minimums of D4 hold inclusively (`cal_diy_min_passed_is_99_percent_of_measured`)
   #17's "previously green" comparison no longer covers the round-robin
   reschedule path: a fix that breaks it is not caught by the baseline.
   A `File` or `Single` selection of the file still runs it, and can still
-  hit the rejection, which is `NoReport` (fail closed).
+  hit the rejection, which is `NoReport` (fail closed). The fix gate runs
+  the file alone on the base and on base plus the fix (ADR-065 D7).
 - **Negative:** nothing removes the exclusion by itself. The "on its
   own" and "without its exclusions" lines show when the pinned commit no
   longer needs it.

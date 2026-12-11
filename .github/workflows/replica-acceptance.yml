@@ -8,7 +8,11 @@ name: replica-acceptance
 # - Cal.diy (#13, part 4; ADR-058, ADR-057), `replica::cal_diy`:
 #   node:22 and postgres:17, `yarn install` and a Prisma engine command
 #   through registry.yarnpkg.com and binaries.prisma.sh, Cal.diy's vitest
-#   suites (timezone, integration, unit).
+#   suites (timezone, integration, unit), and its lint and typecheck as
+#   the fix gate runs them (#233, ADR-075): pods K and the main pod
+#   through `open_checked`, a pod with planted findings, a pod whose
+#   guarded `packages/prisma/.env` is a file, and a trace of setup's
+#   `prisma generate`.
 # - Documenso (#204, ADR-068; #243, ADR-070), `replica::documenso`:
 #   node:24 and postgres:15, the skia-canvas binary fetched on the runner
 #   from GitHub's release assets as an operator artifact (the pod still

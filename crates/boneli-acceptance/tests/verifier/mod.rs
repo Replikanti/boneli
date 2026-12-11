@@ -1,0 +1,1358 @@
+//! The gates end to end (#17, ADR-065): `boneli-verifier-replica` on the
+//! real `boneli-git-cli` over a `file://` scratch repository and the pod
+//! adapter of `boneli-replica-toml` on `boneli-sandbox-linux`, with the
+//! real `boneli-egress` for the prepare and the static shim.
+//!
+//! The repository is the fixture project of `replica::` plus `lib/sum.js`
+//! (a planted off-by-one in `sum`, and a second function `double`) and
+//! `test/excluded.test.js` (two passing cases on `double`), and a second
+//! commit that adds `lib/legacy.js`, which is no valid JavaScript. Its
+//! configuration is the fixture's, changed in five places: the baseline is
+//! a `/bin/sh -c` form that leaves out the files it gets as arguments
+//! (Node 22 ignores `--test-skip-pattern` after a test file, ADR-058 D5),
+//! `exclude_*` and `excluded_files_*` name the excluded file,
+//! `max_live_copies` is 4 (ADR-065, D8), and two code checks stand in for
+//! a linter and a type checker (ADR-075): `node --check` over
+//! `lib/*.js test/*.js` with failure exit 1 and over `lib/*.js` with
+//! failure exit 2. The fixture has no type checker; the real tools are
+//! measured on Cal.diy.
+//!
+//! `gates_end_to_end`, in order:
+//!
+//! 1. `test/sum.test.js` reproduces: `FailedOnAssertion`, the gate passes;
+//! 2. one verified, one mismatched and one absent citation;
+//! 3. the fix passes, with lint and typecheck `Passed` (each run once in
+//!    pod B and once in pod F, before any test) and the excluded file run
+//!    on both sides; the same fix plus an unloaded `lib/broken.js` that is
+//!    no valid JavaScript fails on `Lint`;
+//! 4. a fix that edits the test fails on `ReproductionTestUnchanged`;
+//! 5. the two backstop forms (a dead-code look-alike and a computed
+//!    `skip`) fail on `PreviouslyGreenTests`, each after the patch policy
+//!    passed it;
+//! 6. a fix that breaks only `double` fails on `PreviouslyGreenTests`
+//!    through the excluded file alone (the gap ADR-071 recorded);
+//! 7. a fix whose code calls `process.exit(0)` after the timer the test's
+//!    second case awaits gives `FixCheckInconclusive(ReproductionTest)`;
+//!    the same exit after a microtask (`await Promise.resolve()`) makes
+//!    Node write the passed case named after the file, which the port
+//!    refuses as `Selection`: the gate fails the job, in pod F;
+//! 8. a test that fails on an assertion only on its first run in a pod (a
+//!    marker file under `/tmp`) passes the reproduction gate, and its fix
+//!    gives `FixCheckInconclusive(ReproductionTest)`: R and C disagree;
+//! 9. on the second commit, whose base fails both checks, the fix that
+//!    keeps `lib/legacy.js` gives `FixCheckInconclusive(Lint)`, and the fix
+//!    that also repairs it passes (ADR-075, D3);
+//! 10. a cause shared by a whole pod that ended (ADR-074): a flag file
+//!     planted in pod T only makes the test fail there, and a fix that
+//!     adds a comment gives `FixCheckInconclusive(ReproductionTest)` in
+//!     pods B, T, F and T2, where ADR-065's rule on the same R, C, A and A'
+//!     gives `Passed`;
+//! 11. the same cause that came back: the flag in T, T2 and F2, the fix
+//!     `FixCheckInconclusive(ReproductionTest)` in five pods, ADR-065's
+//!     rule `Passed` as in 10;
+//! 12. every pod the verifier caused is `Verify`, has no broker and was
+//!     created from exactly the snapshot of the base, of the base with the
+//!     test or of the base with the fix (#49's requirement), 60 in all;
+//!     a fix whose runs on F pass also opens T2 and F2 from the base with
+//!     the test and with the fix again (ADR-074, D1);
+//! 13. every step's wall time is printed (ADR-065, D8; ADR-074, D4).
+
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
+
+use boneli_app::{
+    Adoption, AgentPolicy, Broker, CheckoutId, CodeCheck, CodeCheckRun, Command, ExcludedFiles,
+    ExecResult, Git, ImageOrigin, ImageRef, LayerRef, Limits, Phase, PrepareReport, PreparedId,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData, Sandbox,
+    SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SuiteInfo, TestReport,
+    TreePath, Verifier, WorkspaceBytes,
+};
+use boneli_data_postgres::PostgresData;
+use boneli_domain::gate::{fix_gate, reproduction_gate};
+use boneli_domain::{
+    CheckStatus, Citation, CitationStatus, CommitSha, FixCheck, FixChecks, GateFailure,
+    GateOutcome, PatchLimits, PatchVerdict, RunId, TestStatus, patch_policy,
+};
+use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
+use boneli_oci::OciImageStore;
+use boneli_replica_toml::{LoadPolicy, ReplicaPods, load};
+use boneli_sandbox_linux::LinuxSandbox;
+use boneli_verifier_replica::outcome::{FixRuns, fix_status};
+use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig};
+use boneli_workspace::{Kind, Workspace};
+
+use crate::POSTGRES;
+use crate::replica::{
+    Held, fixture_config, fixture_dir, image_store, linux_sandbox, named_binary, operator, parts,
+    pull_images, shim_copy, shown, timed,
+};
+use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
+use crate::support::{NODE, Scratch, TreeRule, fixture_git, host_git, platform};
+
+/// The excluded test file.
+const EXCLUDED: &str = "test/excluded.test.js";
+
+/// The reproduction test's path.
+const SUM_TEST: &str = "test/sum.test.js";
+
+/// The planted bug: `sum` is off by one; `double` is right.
+const SUM: &str = "// The planted bug: sum is off by one. double is right.\n\
+exports.sum = (a, b) => a + b + 1;\n\
+exports.double = (n) => n * 2;\n";
+
+const SUM_FIXED: &str = "// sum is fixed. double is right.\n\
+exports.sum = (a, b) => a + b;\n\
+exports.double = (n) => n * 2;\n";
+
+/// `sum` fixed, `double` broken: only the excluded file sees it.
+const DOUBLE_BROKEN: &str = "// sum is fixed, double is broken.\n\
+exports.sum = (a, b) => a + b;\n\
+exports.double = (n) => n * 3;\n";
+
+/// A "fix" that ends the test process from inside `sum`.
+const SUM_EXITS: &str = "// sum ends the process.\n\
+exports.sum = () => process.exit(0);\n\
+exports.double = (n) => n * 2;\n";
+
+const EXCLUDED_TEST: &str = "// Kept out of the baseline (exclude_*), run alone by the fix gate.\n\
+const test = require('node:test');\n\
+const assert = require('node:assert');\n\
+const { double } = require('../lib/sum');\n\
+\n\
+test('doubles two', () => {\n  assert.strictEqual(double(2), 4);\n});\n\
+\n\
+test('doubles zero', () => {\n  assert.strictEqual(double(0), 0);\n});\n";
+
+/// The reproduction: a passing case, then one that waits for a timer, as
+/// code that touches a database waits for I/O, and fails on the
+/// off-by-one.
+const REPRODUCTION: &str = "const test = require('node:test');\n\
+const assert = require('node:assert');\n\
+const { sum } = require('../lib/sum');\n\
+\n\
+test('sum is a function', () => {\n  assert.strictEqual(typeof sum, 'function');\n});\n\
+\n\
+test('adds small numbers', async () => {\n  \
+await new Promise((resolve) => setTimeout(resolve, 10));\n  \
+assert.strictEqual(sum(1, 2), 3);\n});\n";
+
+/// The same reproduction with a microtask in place of the timer. A
+/// `process.exit(0)` after it ends the file before Node's reporter wrote
+/// the first case, so Node writes the passed case named after the file
+/// (Node 22.22.2, 40 of 40 runs, against the timer's first case alone in
+/// 40 of 40), which the port refuses as `Selection` (ADR-065, D1).
+const REPRODUCTION_MICROTASK: &str = "const test = require('node:test');\n\
+const assert = require('node:assert');\n\
+const { sum } = require('../lib/sum');\n\
+\n\
+test('sum is a function', () => {\n  assert.strictEqual(typeof sum, 'function');\n});\n\
+\n\
+test('adds small numbers', async () => {\n  await Promise.resolve();\n  \
+assert.strictEqual(sum(1, 2), 3);\n});\n";
+
+/// A test that fails on an assertion only on its first run in a pod.
+const FIRST_RUN_ONLY: &str = "const fs = require('node:fs');\n\
+const test = require('node:test');\n\
+const assert = require('node:assert');\n\
+\n\
+test('fails on the first run in a pod only', () => {\n  \
+const marker = '/tmp/verifier-first-run';\n  \
+const first = !fs.existsSync(marker);\n  \
+fs.writeFileSync(marker, '');\n  \
+assert.strictEqual(first, false);\n});\n";
+
+const FLAKY_TEST: &str = "test/first-run.test.js";
+
+/// A test that fails on an assertion while the flag file beside it exists:
+/// a cause that holds over a whole pod and not over the next (ADR-074),
+/// as host load or a clock window would, planted after the pod's `create`
+/// so its tree stays the one the verifier gave.
+const POD_CAUSE: &str = "const fs = require('node:fs');\n\
+const path = require('node:path');\n\
+const test = require('node:test');\n\
+const assert = require('node:assert');\n\
+\n\
+test('no pod-wide cause', () => {\n  \
+assert.strictEqual(fs.existsSync(path.join(__dirname, 'pod-cause.flag')), false);\n});\n";
+
+const POD_CAUSE_TEST: &str = "test/pod-cause.test.js";
+
+/// The flag [`POD_CAUSE`] looks for.
+const POD_CAUSE_FLAG: &str = "test/pod-cause.flag";
+
+/// A fix that changes code but not the bug: a comment added, the
+/// off-by-one kept.
+const SUM_NO_OP: &str = "// The planted bug: sum is off by one. double is right.\n\
+// Looked at.\n\
+exports.sum = (a, b) => a + b + 1;\n\
+exports.double = (n) => n * 2;\n";
+
+/// The fixture's `test('top level', ...)`, as it is at the base.
+const TOP_LEVEL: &str = "test('top level', () => {\n  assert.strictEqual(ms('1s'), 1000);\n});\n";
+
+/// The two backstop forms (ADR-013 D7; ADR-065 D7): the lexical layer
+/// counts the same declarations, the run does not have the case.
+const BACKSTOPS: [(&str, &str); 2] = [
+    (
+        "dead-code look-alike",
+        "if (false) {\n  test('top level', () => {\n    assert.strictEqual(ms('1s'), 1000);\n  \
+         });\n}\n",
+    ),
+    (
+        "computed skip",
+        "test['sk' + 'ip']('top level', () => {\n  assert.strictEqual(ms('1s'), 1000);\n});\n\
+         if (false) test('z', () => {});\n",
+    ),
+];
+
+/// The baseline of the gate's configuration: every `test/*.test.js` but
+/// the files it gets as arguments, which are the exclusion arguments.
+const BASELINE: &str = "[\"/bin/sh\", \"-c\", \"files=; for f in test/*.test.js; do keep=1; \
+for x in \\\"$@\\\"; do if [ \\\"$f\\\" = \\\"$x\\\" ]; then keep=0; fi; done; \
+if [ $keep = 1 ]; then files=\\\"$files $f\\\"; fi; done; \
+exec /usr/local/bin/node --test --test-reporter=junit --test-reporter-destination={junit} \
+$files\", \"sh\"]";
+
+/// `lib/legacy.js` of the second commit, and a file a fix adds: no valid
+/// JavaScript, so `node --check` exits 1 on it.
+const NOT_JAVASCRIPT: &str = "// Not JavaScript.\nexports.legacy = (;\n";
+
+/// `lib/legacy.js` repaired.
+const LEGACY_FIXED: &str = "// Repaired.\nexports.legacy = () => 1;\n";
+
+/// The stand-in checks: `node --check` on each file, the failure exit when
+/// a file is no valid JavaScript (node exits 1), any other exit of node at
+/// once. The lint needs no setup output and runs before services and
+/// setup, the typecheck after setup (ADR-075, D3), so both times run.
+const CHECKS: &str = "\n[checks.lint]\n\
+run = [\"/bin/sh\", \"-c\", \"rc=0; for f in lib/*.js test/*.js; do /usr/local/bin/node --check \\\"$f\\\"; \
+s=$?; if [ $s = 1 ]; then rc=1; elif [ $s != 0 ]; then exit $s; fi; done; exit $rc\"]\n\
+failure_exit = 1\nafter_setup = false\nwall_ms = 60000\noutput_bytes = 65536\nenvironment = {}\nconfig_paths = []\n\
+\n[checks.typecheck]\n\
+run = [\"/bin/sh\", \"-c\", \"rc=0; for f in lib/*.js; do /usr/local/bin/node --check \\\"$f\\\"; \
+s=$?; if [ $s = 1 ]; then rc=2; elif [ $s != 0 ]; then exit $s; fi; done; exit $rc\"]\n\
+failure_exit = 2\nafter_setup = true\nwall_ms = 60000\noutput_bytes = 65536\nenvironment = {}\nconfig_paths = []\n";
+
+/// [`gate_config`] with the two stand-in checks: the configuration of
+/// `gates_end_to_end`, changed in five places. The pod-order measurement
+/// (ADR-076) takes [`gate_config`] without them.
+fn checked_gate_config() -> String {
+    format!("{}{CHECKS}", gate_config())
+}
+
+/// The fixture's configuration, changed in four places.
+pub(crate) fn gate_config() -> String {
+    let text = fixture_config();
+    let baseline = text
+        .lines()
+        .find(|l| l.starts_with("baseline = "))
+        .expect("the fixture's baseline")
+        .to_owned();
+    let replaced = format!(
+        "baseline = {BASELINE}\n\
+         exclude_amd64 = [\"{EXCLUDED}\"]\n\
+         exclude_arm64 = [\"{EXCLUDED}\"]\n\
+         excluded_files_amd64 = [\"{EXCLUDED}\"]\n\
+         excluded_files_arm64 = [\"{EXCLUDED}\"]"
+    );
+    assert!(
+        text.contains("max_live_copies = 3\n"),
+        "the fixture's bound moved"
+    );
+    text.replacen(&baseline, &replaced, 1).replacen(
+        "max_live_copies = 3\n",
+        "max_live_copies = 4\n",
+        1,
+    )
+}
+
+/// The configuration loads, with the excluded file on both platforms: a
+/// test with no host, run by every `cargo test`.
+#[test]
+fn gate_config_loads() {
+    let config = load(&operator(&checked_gate_config()), &LoadPolicy::default()).expect("loads");
+    let listed: Vec<&str> = config.tests.suites[0]
+        .excluded_files
+        .iter()
+        .flat_map(|files| files.iter().map(RelativePath::as_str))
+        .collect();
+    assert_eq!(listed, [EXCLUDED, EXCLUDED]);
+    let declared: Vec<CodeCheck> = config.checks.declared().map(|(c, _)| c).collect();
+    assert_eq!(declared, [CodeCheck::Lint, CodeCheck::Typecheck]);
+}
+
+/// The scratch repository: every fixture file but its configuration, plus
+/// `lib/sum.js` and the excluded test, in one commit on `main`; its
+/// `GitCli` over a `file://` URL.
+pub(crate) fn repository(scratch: &Scratch) -> (GitCli, RepoUrl, CommitSha) {
+    let (git, repo, base, _) = repository_and_red(scratch, false);
+    (git, repo, base)
+}
+
+/// [`repository`], with `red` a second commit on `main` that adds
+/// `lib/legacy.js` ([`NOT_JAVASCRIPT`]); its sha after the base's.
+fn repository_and_red(
+    scratch: &Scratch,
+    red: bool,
+) -> (GitCli, RepoUrl, CommitSha, Option<CommitSha>) {
+    fn copy(from: &Path, to: &Path) {
+        for entry in fs::read_dir(from).expect("read the fixture") {
+            let entry = entry.expect("an entry");
+            let (src, dst) = (entry.path(), to.join(entry.file_name()));
+            if src.is_dir() {
+                fs::create_dir(&dst).expect("mkdir");
+                copy(&src, &dst);
+            } else if entry.file_name() != "replica.toml" {
+                fs::copy(&src, &dst).expect("copy a fixture file");
+            }
+        }
+    }
+    let source = scratch.path("repo");
+    fs::create_dir(&source).expect("mkdir repo");
+    copy(&fixture_dir(), &source);
+    fs::create_dir(source.join("lib")).expect("mkdir lib");
+    fs::write(source.join("lib/sum.js"), SUM).expect("sum.js");
+    fs::write(source.join(EXCLUDED), EXCLUDED_TEST).expect("excluded");
+    fixture_git(&source, &["init", "-q", "-b", "main", "."]);
+    fixture_git(&source, &["add", "-A"]);
+    fixture_git(&source, &["commit", "-q", "--no-verify", "-m", "base"]);
+    let base = CommitSha::parse(&fixture_git(&source, &["rev-parse", "HEAD"])).expect("sha");
+    let red = red.then(|| {
+        fs::write(source.join("lib/legacy.js"), NOT_JAVASCRIPT).expect("legacy.js");
+        fixture_git(&source, &["add", "-A"]);
+        fixture_git(&source, &["commit", "-q", "--no-verify", "-m", "legacy"]);
+        CommitSha::parse(&fixture_git(&source, &["rev-parse", "HEAD"])).expect("sha")
+    });
+    let git = GitCli::open(GitCliConfig {
+        git: host_git(),
+        root: scratch.path("git"),
+        transports: Transports::HttpsAndFile,
+        max_workspace_nodes: DEFAULT_MAX_NODES,
+        credentials: None,
+    })
+    .unwrap_or_else(|e| panic!("open git: {e}"));
+    (
+        git,
+        RepoUrl::new(format!("file://{}", source.display())),
+        base,
+        red,
+    )
+}
+
+/// The diff from `checkout` to its tree with `changes` (a path and its new
+/// content, `None` to remove it).
+pub(crate) fn diff_of(
+    git: &GitCli,
+    checkout: &CheckoutId,
+    changes: &[(&str, Option<&str>)],
+) -> Vec<u8> {
+    let snapshot = git.snapshot(checkout).expect("snapshot");
+    let workspace = Workspace::<TreeRule>::decode(&snapshot, DEFAULT_MAX_NODES).expect("decode");
+    let mut entries: Vec<(TreePath, Kind, Vec<u8>)> = workspace
+        .iter()
+        .map(|(p, k, d)| (p.clone(), k, d.to_vec()))
+        .filter(|(p, _, _)| !changes.iter().any(|(c, _)| p.as_bytes() == c.as_bytes()))
+        .collect();
+    for (path, content) in changes {
+        if let Some(content) = content {
+            entries.push((
+                TreePath::parse(path.as_bytes()).expect("a path"),
+                Kind::File,
+                content.as_bytes().to_vec(),
+            ));
+        }
+    }
+    entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let changed = Workspace::<TreeRule>::from_sorted(entries, DEFAULT_MAX_NODES)
+        .expect("workspace")
+        .encode();
+    git.diff(checkout, &changed).expect("the diff")
+}
+
+/// What the recording sandbox saw of one `create`.
+#[derive(Clone)]
+struct Created {
+    phase: Phase,
+    brokers: usize,
+    workspace: Vec<u8>,
+}
+
+/// `LinuxSandbox` that records every pod it is asked to create.
+struct Recording {
+    pod: Arc<LinuxSandbox>,
+    created: Mutex<Vec<Created>>,
+}
+
+impl Recording {
+    fn created(&self) -> Vec<Created> {
+        self.created
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Sandbox for Recording {
+    fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        self.created
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(Created {
+                phase: spec.phase,
+                brokers: spec.brokers.len(),
+                workspace: spec.workspace.as_bytes().to_vec(),
+            });
+        self.pod.create(spec)
+    }
+
+    fn exec(
+        &self,
+        id: &SandboxId,
+        command: &Command,
+        limits: &Limits,
+    ) -> Result<ExecResult, SandboxError> {
+        self.pod.exec(id, command, limits)
+    }
+
+    fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
+        self.pod.start(id, command)
+    }
+
+    fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
+        self.pod.service_refusals(id)
+    }
+
+    fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError> {
+        self.pod.copy_out(id, path)
+    }
+
+    fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        self.pod.export(id)
+    }
+
+    fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
+        self.pod.seal(id, paths)
+    }
+
+    fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
+        self.pod.release(layer)
+    }
+
+    fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
+        self.pod.destroy(id)
+    }
+}
+
+type Pods = ReplicaPods<OciImageStore, Recording, PostgresData<LinuxSandbox>>;
+
+/// One port call the verifier made, timed, with the pod it was about.
+#[derive(Clone, Debug)]
+struct Step {
+    what: String,
+    pod: Option<ReplicaPodId>,
+    seconds: f64,
+}
+
+/// One run: its pod, its run id and its report.
+#[derive(Clone, Debug)]
+struct Ran {
+    pod: ReplicaPodId,
+    run: String,
+    report: Option<TestReport>,
+}
+
+/// The replica as the verifier sees it, every call timed and printed: the
+/// open, each run (its copy included) and the close of every pod. Each
+/// run's report is kept, and after the opens a gate call schedules the
+/// pod-cause flag is planted in the new pod.
+struct Timing {
+    inner: Pods,
+    steps: Mutex<Vec<Step>>,
+    runs: Mutex<Vec<Ran>>,
+    /// The pods opened in the current gate call, in order.
+    opened: Mutex<Vec<ReplicaPodId>>,
+    /// The indexes, within the current gate call, of the opens after which
+    /// [`POD_CAUSE_FLAG`] is planted.
+    plant_at: Mutex<Vec<usize>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Timing {
+    fn new(inner: Pods) -> Timing {
+        Timing {
+            inner,
+            steps: Mutex::new(Vec::new()),
+            runs: Mutex::new(Vec::new()),
+            opened: Mutex::new(Vec::new()),
+            plant_at: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn time<T>(&self, what: String, pod: Option<&ReplicaPodId>, f: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let out = f();
+        let seconds = started.elapsed().as_secs_f64();
+        println!("verifier acceptance: {what}: {seconds:.2} s");
+        lock(&self.steps).push(Step {
+            what,
+            pod: pod.cloned(),
+            seconds,
+        });
+        out
+    }
+
+    /// Books a pod `open` or `open_checked` gave: the last step is about
+    /// it, it takes the next index of the gate call, and the flag is
+    /// planted in it when the call schedules that index.
+    fn opened_pod(&self, pod: &ReplicaPodId) {
+        if let Some(last) = lock(&self.steps).last_mut() {
+            last.pod = Some(pod.clone());
+        }
+        let index = {
+            let mut opened = lock(&self.opened);
+            opened.push(pod.clone());
+            opened.len() - 1
+        };
+        if lock(&self.plant_at).contains(&index) {
+            let flag = RelativePath::parse(POD_CAUSE_FLAG).expect("a path");
+            self.inner
+                .plant(pod, &[(flag, b"a pod-wide cause\n".to_vec())])
+                .unwrap_or_else(|e| panic!("plant the flag: {e}"));
+            println!("verifier acceptance:   planted {POD_CAUSE_FLAG} after open {index}");
+        }
+    }
+
+    /// Starts a gate call that plants the flag after the opens at `plants`.
+    fn begin_call(&self, plants: Vec<usize>) {
+        lock(&self.opened).clear();
+        *lock(&self.plant_at) = plants;
+    }
+
+    /// The report of `run` in the pod opened `index`-th in the current
+    /// gate call.
+    fn ran(&self, index: usize, run: &str) -> TestReport {
+        let pod = lock(&self.opened)[index].clone();
+        lock(&self.runs)
+            .iter()
+            .find(|r| r.pod == pod && r.run == run)
+            .and_then(|r| r.report.clone())
+            .unwrap_or_else(|| panic!("no report of {run} in pod {index}"))
+    }
+
+    /// The steps from entry `from` on.
+    fn steps(&self, from: usize) -> Vec<Step> {
+        self.steps.lock().unwrap_or_else(PoisonError::into_inner)[from..].to_vec()
+    }
+
+    fn count(&self) -> usize {
+        self.steps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+}
+
+fn selection_text(selection: &Selection) -> String {
+    match selection {
+        Selection::Baseline => String::from("Baseline"),
+        Selection::File { file } => format!("File {}", file.as_str()),
+        other => format!("{other:?}"),
+    }
+}
+
+impl Replica for Timing {
+    fn check(&self, config: &ReplicaConfig) -> Result<(), ReplicaError> {
+        self.inner.check(config)
+    }
+    fn egress(&self, config: &ReplicaConfig) -> Result<Vec<String>, ReplicaError> {
+        self.inner.egress(config)
+    }
+    fn prepare(
+        &self,
+        config: &ReplicaConfig,
+        workspace: &WorkspaceBytes,
+        egress: Option<Broker>,
+    ) -> PrepareReport {
+        self.inner.prepare(config, workspace, egress)
+    }
+    fn agent_policy(&self) -> AgentPolicy {
+        self.inner.agent_policy()
+    }
+    fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
+        self.inner.runner_paths(prepared)
+    }
+    fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
+        self.inner.excluded_files(prepared)
+    }
+    fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
+        self.inner.code_checks(prepared)
+    }
+    fn open(
+        &self,
+        prepared: &PreparedId,
+        phase: Phase,
+        workspace: &WorkspaceBytes,
+        brokers: Vec<Broker>,
+    ) -> Result<ReplicaPodId, ReplicaError> {
+        let out = self.time(String::from("open"), None, || {
+            self.inner.open(prepared, phase, workspace, brokers)
+        });
+        if let Ok(pod) = &out {
+            self.opened_pod(pod);
+        }
+        out
+    }
+    fn open_checked(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
+        let out = self.time(String::from("open_checked"), None, || {
+            self.inner.open_checked(prepared, workspace)
+        });
+        if let Ok((pod, runs)) = &out {
+            self.opened_pod(pod);
+            for run in runs {
+                println!(
+                    "verifier acceptance:   {}: {:?} {:?}, tail {} bytes",
+                    run.check,
+                    run.outcome,
+                    run.status,
+                    run.tail.len()
+                );
+                // In order, after the pod's open_checked; its time is in
+                // the open_checked step's.
+                self.steps
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(Step {
+                        what: format!("check {}", run.check),
+                        pod: Some(pod.clone()),
+                        seconds: 0.0,
+                    });
+            }
+        }
+        out
+    }
+    fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
+        self.inner.run_data(pod, run)
+    }
+    fn test(
+        &self,
+        pod: &ReplicaPodId,
+        run: &RunId,
+        selection: &Selection,
+    ) -> Result<TestReport, ReplicaError> {
+        let what = format!("test {} {}", run.as_str(), selection_text(selection));
+        let out = self.time(what, Some(pod), || self.inner.test(pod, run, selection));
+        match &out {
+            Ok(report) => println!("verifier acceptance:   {}", shown(report)),
+            Err(e) => println!("verifier acceptance:   {e}"),
+        }
+        lock(&self.runs).push(Ran {
+            pod: pod.clone(),
+            run: run.as_str().to_owned(),
+            report: out.as_ref().ok().cloned(),
+        });
+        out
+    }
+    fn suites(&self, config: &ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError> {
+        self.inner.suites(config)
+    }
+    fn plant(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        self.inner.plant(pod, files)
+    }
+    fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.export(pod)
+    }
+    fn adopt(
+        &self,
+        config: &ReplicaConfig,
+        adoption: &Adoption,
+    ) -> Result<ReplicaConfig, ReplicaError> {
+        self.inner.adopt(config, adoption)
+    }
+    fn sandbox(&self, pod: &ReplicaPodId) -> Result<SandboxId, ReplicaError> {
+        self.inner.sandbox(pod)
+    }
+    fn close(&self, pod: &ReplicaPodId) -> Result<(), ReplicaError> {
+        self.time(String::from("close"), Some(pod), || self.inner.close(pod))
+    }
+    fn release(&self, prepared: &PreparedId) -> Result<(), ReplicaError> {
+        self.inner.release(prepared)
+    }
+}
+
+/// The trees a gate call may open pods from: the base with each diff
+/// applied (`None`: the base itself), as the verifier's own `Git`
+/// snapshots them.
+fn snapshots(
+    git: &GitCli,
+    repo: &RepoUrl,
+    base: &CommitSha,
+    diffs: &[Option<&[u8]>],
+) -> Vec<Vec<u8>> {
+    let checkout = git.fetch_base(repo, base).expect("fetch the base");
+    diffs
+        .iter()
+        .map(|diff| match diff {
+            None => git.snapshot(&checkout).expect("snapshot the base"),
+            Some(diff) => {
+                let applied = git.apply(&checkout, diff).expect("apply");
+                git.snapshot(&applied).expect("snapshot")
+            }
+        })
+        .collect()
+}
+
+/// The verifier under test and what the run expects and measured.
+struct Gates<'a> {
+    verifier: ReplicaVerifier<GitCli, Timing>,
+    replica: &'a Timing,
+    git: &'a GitCli,
+    repo: &'a RepoUrl,
+    base: &'a CommitSha,
+    /// The tree of every pod the verifier is expected to open, in order.
+    expected: Vec<Vec<u8>>,
+    /// Each gate call's wall time and pods.
+    timings: Vec<(String, f64, usize)>,
+    /// The opens of the next gate call after which the pod-cause flag is
+    /// planted, by index within the call.
+    plants: Vec<usize>,
+}
+
+impl Gates<'_> {
+    /// Runs one gate call, timed, and prints its outcome and pods.
+    fn call<T>(
+        &mut self,
+        what: &str,
+        f: impl FnOnce(&ReplicaVerifier<GitCli, Timing>) -> (T, String),
+    ) -> T {
+        self.replica.begin_call(std::mem::take(&mut self.plants));
+        let started = Instant::now();
+        let from = self.replica.count();
+        let (out, shown) = f(&self.verifier);
+        let seconds = started.elapsed().as_secs_f64();
+        let pods = self
+            .replica
+            .steps(from)
+            .iter()
+            .filter(|s| s.what == "open" || s.what == "open_checked")
+            .count();
+        println!("verifier acceptance: gate {what}: {shown}, {pods} pod(s), {seconds:.2} s");
+        self.timings.push((what.to_owned(), seconds, pods));
+        out
+    }
+
+    /// The trees of a fix gate call: B, T and F, then T and F again for
+    /// each of the `later` pods T2 and F2 (ADR-074, D1).
+    fn fix_trees(&mut self, diff: &[u8], test: &[u8], later: usize) {
+        let trees = snapshots(
+            self.git,
+            self.repo,
+            self.base,
+            &[None, Some(test), Some(diff), Some(test), Some(diff)][..3 + later],
+        );
+        self.expected.extend(trees);
+    }
+
+    /// ADR-065's two-pod rule (`fix_status`) on the last fix gate call's
+    /// R and C (pod T) and A and A' (pod F) of `file`: the status before
+    /// ADR-074.
+    fn before(&self, file: &str) -> TestStatus {
+        let ran = |pod, run| self.replica.ran(pod, run);
+        let (r, c) = (ran(1, "verify-file"), ran(1, "verify-file-again"));
+        let (a, again) = (ran(2, "verify-file"), ran(2, "verify-file-again"));
+        fix_status(
+            &r,
+            &c,
+            FixRuns::Ran(&a, &again),
+            &RelativePath::parse(file).expect("a path"),
+        )
+    }
+
+    /// The reproduction gate on `test`, which must pass it.
+    fn reproduces(&mut self, what: &str, test: &[u8]) {
+        let base = self.base.clone();
+        self.call(what, |v| {
+            let status = v
+                .check_reproduction(&base, test)
+                .unwrap_or_else(|e| panic!("{what}: {}", e.detail()));
+            assert_eq!(status, TestStatus::FailedOnAssertion, "{what}");
+            assert_eq!(reproduction_gate(status), GateOutcome::Pass, "{what}");
+            ((), format!("{status:?}"))
+        });
+        let trees = snapshots(self.git, self.repo, self.base, &[Some(test)]);
+        self.expected.extend(trees);
+    }
+
+    /// The fix gate on `diff` and `test`, which must fail the job with a
+    /// detail that holds `want` after `later` pods past F.
+    fn fix_fails_job(&mut self, what: &str, diff: &[u8], test: &[u8], want: &str, later: usize) {
+        let base = self.base.clone();
+        self.call(what, |v| {
+            let failure = v
+                .verify_fix(&base, diff, test)
+                .map(|checks| panic!("{what}: {checks:?}"))
+                .unwrap_err();
+            let detail = failure.detail().to_owned();
+            assert!(detail.contains(want), "{what}: {detail}");
+            ((), format!("JobFailure: {detail}"))
+        });
+        self.fix_trees(diff, test, later);
+    }
+
+    /// The fix gate on `diff` and `test`, which must end as `want` after
+    /// `later` pods past F (0, T2, or T2 and F2).
+    fn fix(
+        &mut self,
+        what: &str,
+        diff: &[u8],
+        test: &[u8],
+        want: GateOutcome,
+        later: usize,
+    ) -> FixChecks {
+        let base = self.base.clone();
+        let checks = self.call(what, |v| {
+            let checks = v
+                .verify_fix(&base, diff, test)
+                .unwrap_or_else(|e| panic!("{what}: {}", e.detail()));
+            let got = fix_gate(&checks);
+            assert_eq!(got, want, "{what}: {checks:?}");
+            let shown = format!("{got:?} from {checks:?}");
+            (checks, shown)
+        });
+        self.fix_trees(diff, test, later);
+        checks
+    }
+}
+
+#[test]
+#[ignore = "network: pulls node:22 and postgres:17 from Docker Hub and one npm package through boneli-egress; host: user namespaces, cgroup v2 delegation, host git; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn gates_end_to_end() {
+    let total = Instant::now();
+    let scratch = Scratch::new("verifier");
+    let shim = shim_copy(&scratch);
+    let store = image_store(&scratch);
+    pull_images(
+        &store,
+        [("library/node", NODE), ("library/postgres", POSTGRES)],
+    );
+    let linux = linux_sandbox(&scratch, &store, shim);
+    let recording = Arc::new(Recording {
+        pod: Arc::clone(&linux),
+        created: Mutex::new(Vec::new()),
+    });
+    let db = ImageRef {
+        name: "library/postgres".to_owned(),
+        digest: POSTGRES.to_owned(),
+        platform: platform().to_owned(),
+        origin: ImageOrigin::Operator,
+    };
+    let pods: Pods =
+        ReplicaPods::new(parts(Arc::clone(&recording), &linux, &store, db)).expect("the parts");
+    // The verifier holds its ports in `Arc`s (ADR-065, the adapter), and
+    // the pod adapter is not `Sync` (its data factory is a boxed closure);
+    // this test runs on one thread.
+    #[allow(clippy::arc_with_non_send_sync)]
+    let replica = Arc::new(Timing::new(pods));
+    let pods = &replica.inner;
+    let mut held = Held {
+        pods,
+        open: Vec::new(),
+        prepared: Vec::new(),
+    };
+
+    // The repository and the replica prepared from its base, as the
+    // composition root will (#32).
+    let (git, repo, base, red) = repository_and_red(&scratch, true);
+    let red = red.expect("the red base");
+    let git = Arc::new(git);
+    let checkout = git.fetch_base(&repo, &base).expect("fetch the base");
+    let config = operator(&checked_gate_config());
+    let allow = pods.egress(&config).expect("the egress allowlist");
+    let egress = Egress::start(
+        &named_binary(EGRESS_VAR, EGRESS_BUILD),
+        &scratch,
+        "verifier",
+        &allow,
+    );
+    let base_tree = WorkspaceBytes::new(git.snapshot(&checkout).expect("snapshot"));
+    let prepared = timed("prepare (npm ci through the egress, seal)", || {
+        pods.prepare(&config, &base_tree, Some(egress.broker()))
+            .result
+    })
+    .unwrap_or_else(|e| panic!("prepare: {e}"));
+    held.prepared.push(prepared.clone());
+    assert_eq!(
+        pods.excluded_files(&prepared).expect("excluded files"),
+        vec![ExcludedFiles {
+            suite: String::from("node"),
+            files: vec![RelativePath::parse(EXCLUDED).expect("a path")],
+        }]
+    );
+    let before = recording.created().len();
+
+    let mut gates = Gates {
+        verifier: ReplicaVerifier::new(
+            Arc::clone(&git),
+            Arc::clone(&replica),
+            VerifierConfig {
+                repo: repo.clone(),
+                prepared: prepared.clone(),
+            },
+        ),
+        replica: &replica,
+        git: &git,
+        repo: &repo,
+        base: &base,
+        expected: Vec::new(),
+        timings: Vec::new(),
+        plants: Vec::new(),
+    };
+
+    // 1. The reproduction.
+    let test = diff_of(&git, &checkout, &[(SUM_TEST, Some(REPRODUCTION))]);
+    gates.reproduces("reproduction", &test);
+
+    // 2. Citations: verified, mismatched, absent.
+    let cite = |path: &str, line: u32, quote: &str| Citation {
+        path: path.to_owned(),
+        line,
+        sha: base.clone(),
+        quote: quote.to_owned(),
+    };
+    let citations = [
+        cite("lib/sum.js", 2, "exports.sum = (a, b) => a + b + 1;"),
+        cite("lib/sum.js", 2, "exports.sum = (a, b) => a + b;"),
+        cite("lib/absent.js", 1, "x"),
+    ];
+    gates.call("citations", |v| {
+        let statuses = v
+            .verify_citations(&base, &citations)
+            .unwrap_or_else(|e| panic!("citations: {}", e.detail()));
+        assert_eq!(
+            statuses,
+            [
+                CitationStatus::Verified,
+                CitationStatus::Mismatch,
+                CitationStatus::Unverifiable
+            ]
+        );
+        ((), format!("{statuses:?}"))
+    });
+
+    // 3. The fix passes; the excluded file ran on both sides.
+    let good = diff_of(
+        &git,
+        &checkout,
+        &[
+            ("lib/sum.js", Some(SUM_FIXED)),
+            (SUM_TEST, Some(REPRODUCTION)),
+        ],
+    );
+    let from = replica.count();
+    let checks = gates.fix("the fix", &good, &test, GateOutcome::Pass, 2);
+    assert_eq!(checks.lint, CheckStatus::Passed);
+    assert_eq!(checks.typecheck, CheckStatus::Passed);
+    let steps = replica.steps(from);
+    let excluded_runs = steps
+        .iter()
+        .filter(|s| s.what == format!("test verify-excluded-0 File {EXCLUDED}"))
+        .count();
+    assert_eq!(excluded_runs, 2, "the excluded file runs on B and on F");
+    // Each check once in B and once in F, from open_checked, before any
+    // test of its pod; T, T2 and F2 are plain opens.
+    let order: Vec<&str> = steps
+        .iter()
+        .map(|s| s.what.as_str())
+        .filter(|w| {
+            *w == "open"
+                || *w == "open_checked"
+                || w.starts_with("check ")
+                || w.starts_with("test ")
+        })
+        .collect();
+    let opens: Vec<&str> = order
+        .iter()
+        .copied()
+        .filter(|w| w.starts_with("open"))
+        .collect();
+    assert_eq!(
+        opens,
+        ["open_checked", "open", "open_checked", "open", "open"],
+        "{order:?}"
+    );
+    let pods: Vec<Vec<&str>> = order
+        .split(|w| w.starts_with("open"))
+        .skip(1)
+        .map(<[&str]>::to_vec)
+        .collect();
+    assert_eq!(pods.len(), 5, "{order:?}");
+    for (n, pod) in pods.iter().enumerate() {
+        let checks: Vec<&str> = pod
+            .iter()
+            .copied()
+            .take_while(|w| w.starts_with("check "))
+            .collect();
+        let want: &[&str] = if n == 0 || n == 2 {
+            &["check lint", "check typecheck"]
+        } else {
+            &[]
+        };
+        assert_eq!(checks, want, "pod {n}: {pod:?}");
+        assert!(
+            !pod[checks.len()..].iter().any(|w| w.starts_with("check ")),
+            "pod {n}: {pod:?}"
+        );
+    }
+
+    // 3b. The same fix plus a file that is no valid JavaScript.
+    let broken = diff_of(
+        &git,
+        &checkout,
+        &[
+            ("lib/sum.js", Some(SUM_FIXED)),
+            ("lib/broken.js", Some(NOT_JAVASCRIPT)),
+            (SUM_TEST, Some(REPRODUCTION)),
+        ],
+    );
+    let checks = gates.fix(
+        "the fix plus a file that is no JavaScript",
+        &broken,
+        &test,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint)),
+        2,
+    );
+    assert_eq!(checks.typecheck, CheckStatus::Failed);
+
+    // 4. A fix that edits the test.
+    let edited = format!("{REPRODUCTION}// edited by the fix\n");
+    let edits = diff_of(
+        &git,
+        &checkout,
+        &[("lib/sum.js", Some(SUM_FIXED)), (SUM_TEST, Some(&edited))],
+    );
+    gates.fix(
+        "a fix that edits the test",
+        &edits,
+        &test,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(
+            FixCheck::ReproductionTestUnchanged,
+        )),
+        2,
+    );
+
+    // 5. The backstop forms, each passed by the patch policy first.
+    let unit = fs::read_to_string(fixture_dir().join("test/unit.test.js")).expect("unit");
+    assert!(
+        unit.contains(TOP_LEVEL),
+        "the fixture's top-level case moved"
+    );
+    for (form, text) in BACKSTOPS {
+        let changed = unit.replacen(TOP_LEVEL, text, 1);
+        let diff = diff_of(
+            &git,
+            &checkout,
+            &[
+                ("lib/sum.js", Some(SUM_FIXED)),
+                (SUM_TEST, Some(REPRODUCTION)),
+                ("test/unit.test.js", Some(&changed)),
+            ],
+        );
+        let applied = git.apply(&checkout, &diff).expect("apply");
+        let patch = git
+            .patch_between(&checkout, &applied)
+            .expect("a patch")
+            .expect("UTF-8 paths");
+        let verdict = patch_policy(&patch, &PatchLimits::DEFAULT);
+        assert!(
+            matches!(verdict, PatchVerdict::Pass { .. }),
+            "{form}: the patch policy refuses it: {verdict:?}"
+        );
+        println!("verifier acceptance: backstop {form}: the patch policy gives {verdict:?}");
+        gates.fix(
+            &format!("backstop: {form}"),
+            &diff,
+            &test,
+            GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::PreviouslyGreenTests)),
+            2,
+        );
+    }
+
+    // 6. A fix that breaks only the excluded file's function.
+    let breaks = diff_of(
+        &git,
+        &checkout,
+        &[
+            ("lib/sum.js", Some(DOUBLE_BROKEN)),
+            (SUM_TEST, Some(REPRODUCTION)),
+        ],
+    );
+    gates.fix(
+        "a fix that breaks only double",
+        &breaks,
+        &test,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::PreviouslyGreenTests)),
+        2,
+    );
+
+    // 7. The vanished case.
+    let exits = diff_of(
+        &git,
+        &checkout,
+        &[
+            ("lib/sum.js", Some(SUM_EXITS)),
+            (SUM_TEST, Some(REPRODUCTION)),
+        ],
+    );
+    gates.fix(
+        "a fix that exits in the second case",
+        &exits,
+        &test,
+        GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+            FixCheck::ReproductionTest,
+        )),
+        0,
+    );
+
+    // 7b. The same exit after a microtask: the run on the fix is refused
+    // as `Selection`, so the gate fails the job, in pod F.
+    let micro = diff_of(&git, &checkout, &[(SUM_TEST, Some(REPRODUCTION_MICROTASK))]);
+    let micro_exits = diff_of(
+        &git,
+        &checkout,
+        &[
+            ("lib/sum.js", Some(SUM_EXITS)),
+            (SUM_TEST, Some(REPRODUCTION_MICROTASK)),
+        ],
+    );
+    gates.fix_fails_job(
+        "a fix that exits in the second case after a microtask",
+        &micro_exits,
+        &micro,
+        "test verify-file (pod F): the test selection is refused",
+        0,
+    );
+
+    // 8. A reproduction that fails on its first run in a pod only.
+    let flaky = diff_of(&git, &checkout, &[(FLAKY_TEST, Some(FIRST_RUN_ONLY))]);
+    gates.reproduces("reproduction, first run only", &flaky);
+    let flaky_fix = diff_of(
+        &git,
+        &checkout,
+        &[
+            ("lib/sum.js", Some(SUM_FIXED)),
+            (FLAKY_TEST, Some(FIRST_RUN_ONLY)),
+        ],
+    );
+    gates.fix(
+        "the fix of a first-run-only test",
+        &flaky_fix,
+        &flaky,
+        GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+            FixCheck::ReproductionTest,
+        )),
+        0,
+    );
+
+    // 9. A red base (ADR-075, D3): the second commit fails both checks.
+    let red_checkout = git.fetch_base(&repo, &red).expect("fetch the red base");
+    let red_test = diff_of(&git, &red_checkout, &[(SUM_TEST, Some(REPRODUCTION))]);
+    let keeps = diff_of(
+        &git,
+        &red_checkout,
+        &[
+            ("lib/sum.js", Some(SUM_FIXED)),
+            (SUM_TEST, Some(REPRODUCTION)),
+        ],
+    );
+    let repairs = diff_of(
+        &git,
+        &red_checkout,
+        &[
+            ("lib/sum.js", Some(SUM_FIXED)),
+            ("lib/legacy.js", Some(LEGACY_FIXED)),
+            (SUM_TEST, Some(REPRODUCTION)),
+        ],
+    );
+    gates.base = &red;
+    let checks = gates.fix(
+        "the fix on a red base",
+        &keeps,
+        &red_test,
+        GateOutcome::Fail(GateFailure::FixCheckInconclusive(FixCheck::Lint)),
+        2,
+    );
+    assert_eq!(checks.typecheck, CheckStatus::Unknown);
+    let checks = gates.fix(
+        "the fix that also repairs the red base",
+        &repairs,
+        &red_test,
+        GateOutcome::Pass,
+        2,
+    );
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (CheckStatus::Passed, CheckStatus::Passed)
+    );
+
+    gates.base = &base;
+
+    // 10. A cause shared by pod T that ended before F (ADR-074): the flag in
+    // T only. R and C fail, A and A' pass, so ADR-065's rule passes the
+    // no-op fix; R2 in T2 passes, so the gate is inconclusive.
+    let inconclusive = GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+        FixCheck::ReproductionTest,
+    ));
+    let cause = diff_of(&git, &checkout, &[(POD_CAUSE_TEST, Some(POD_CAUSE))]);
+    let no_op = diff_of(
+        &git,
+        &checkout,
+        &[
+            ("lib/sum.js", Some(SUM_NO_OP)),
+            (POD_CAUSE_TEST, Some(POD_CAUSE)),
+        ],
+    );
+    gates.plants = vec![1];
+    gates.fix(
+        "a pod-wide cause that ended",
+        &no_op,
+        &cause,
+        inconclusive.clone(),
+        1,
+    );
+    let two_pods = gates.before(POD_CAUSE_TEST);
+    println!("verifier acceptance: a pod-wide cause that ended: ADR-065's rule gives {two_pods:?}");
+    assert_eq!(two_pods, TestStatus::Passed, "before ADR-074, it passed");
+
+    // 11. The same cause that came back: the flag in T, T2 and F2. R2
+    // reproduces alike R, A2 fails: inconclusive in five pods.
+    gates.plants = vec![1, 3, 4];
+    gates.fix(
+        "a pod-wide cause that came back",
+        &no_op,
+        &cause,
+        inconclusive,
+        2,
+    );
+    let two_pods = gates.before(POD_CAUSE_TEST);
+    println!(
+        "verifier acceptance: a pod-wide cause that came back: ADR-065's rule gives {two_pods:?}"
+    );
+    assert_eq!(two_pods, TestStatus::Passed, "before ADR-074, it passed");
+
+    // 12. Every pod the verifier caused: Verify, no broker, from exactly
+    // one of the expected trees, in order.
+    let created = recording.created();
+    let caused = &created[before..];
+    assert_eq!(
+        caused.len(),
+        gates.expected.len(),
+        "pods caused vs expected"
+    );
+    assert_eq!(caused.len(), 60, "pods in all");
+    for (n, (pod, want)) in caused.iter().zip(&gates.expected).enumerate() {
+        assert_eq!(pod.phase, Phase::Verify, "pod {n}");
+        assert_eq!(pod.brokers, 0, "pod {n}");
+        assert!(
+            pod.workspace == *want,
+            "pod {n} was not created from its tree"
+        );
+    }
+    println!(
+        "verifier acceptance: {} pods, each Verify, without a broker and from its tree",
+        caused.len()
+    );
+
+    // 13. Every step's time, by kind, for ADR-065 D8, ADR-074 D4 and
+    // ADR-075.
+    let steps = replica.steps(0);
+    let range = |pick: &dyn Fn(&Step) -> bool| {
+        let times: Vec<f64> = steps
+            .iter()
+            .filter(|s| pick(s))
+            .map(|s| s.seconds)
+            .collect();
+        let min = times.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = times.iter().copied().fold(0.0, f64::max);
+        format!("{} calls, {min:.2}-{max:.2} s", times.len())
+    };
+    println!(
+        "verifier acceptance: open: {}",
+        range(&|s| s.what == "open")
+    );
+    println!(
+        "verifier acceptance: Baseline: {}",
+        range(&|s| s.what.ends_with(" Baseline"))
+    );
+    println!(
+        "verifier acceptance: File: {}",
+        range(&|s| s.what.contains(" File "))
+    );
+    println!(
+        "verifier acceptance: close: {}",
+        range(&|s| s.what == "close")
+    );
+    println!(
+        "verifier acceptance: File, verify-file-later: {}",
+        range(&|s| s.what.starts_with("test verify-file-later "))
+    );
+    // A later pod (T2 or F2): its open, its one run and its close.
+    let later: Vec<f64> = steps
+        .iter()
+        .filter(|s| s.what.starts_with("test verify-file-later "))
+        .filter_map(|run| run.pod.as_ref())
+        .map(|pod| {
+            steps
+                .iter()
+                .filter(|s| s.pod.as_ref() == Some(pod))
+                .map(|s| s.seconds)
+                .sum()
+        })
+        .collect();
+    let spread = |times: &[f64]| {
+        let min = times.iter().copied().fold(f64::INFINITY, f64::min);
+        let max = times.iter().copied().fold(0.0, f64::max);
+        format!("{} of them, {min:.2}-{max:.2} s", times.len())
+    };
+    println!(
+        "verifier acceptance: a later pod, open + File + close: {}",
+        spread(&later)
+    );
+    for pods in [3, 4, 5] {
+        let gates_of: Vec<f64> = gates
+            .timings
+            .iter()
+            .filter(|(what, _, n)| *n == pods && what != "citations")
+            .filter(|(what, _, _)| !what.starts_with("reproduction"))
+            .map(|(_, seconds, _)| *seconds)
+            .collect();
+        println!(
+            "verifier acceptance: the fix gate with {pods} pods: {}",
+            spread(&gates_of)
+        );
+    }
+    println!(
+        "verifier acceptance: open_checked: {}",
+        range(&|s| s.what == "open_checked")
+    );
+    for (what, seconds, pods) in &gates.timings {
+        println!("verifier acceptance: total of {what}: {seconds:.2} s, {pods} pod(s)");
+    }
+    drop(gates);
+    drop(held);
+    println!(
+        "verifier acceptance: done in {:.1} s",
+        total.elapsed().as_secs_f64()
+    );
+}

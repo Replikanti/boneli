@@ -19,7 +19,7 @@ use boneli_app::{
     ProposalReport, PulledExemption, Refusals, RelativePath, ReplicaConfig, RepoUrl, RunnerPlants,
     Source, SuiteRun, Tally, TallyError, TallyRecord, TallySession, TestCase, TreePath,
 };
-use boneli_app::{BuildLog, BuildStart, ExcludedFiles, StoreError};
+use boneli_app::{BuildLog, BuildStart, CodeCheck, CodeCheckRun, ExcludedFiles, StoreError};
 use boneli_domain::{
     AttemptRefusal, Budget, BudgetDimension, BuildBudget, BuildCommand, BuildEvent, BuildId,
     BuildOutcome, BuildStage, CommitSha, JudgeRule, Patch, PlantCase, PlantPod, PlantRun,
@@ -174,6 +174,7 @@ fn sound() -> ReplicaScript {
         racy: None,
         uncovered: Vec::new(),
         command_suffixes: Vec::new(),
+        checks: Vec::new(),
     }
 }
 
@@ -1488,6 +1489,9 @@ impl Replica for Faulty<'_> {
     fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
         self.inner.excluded_files(prepared)
     }
+    fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
+        self.inner.code_checks(prepared)
+    }
     fn open(
         &self,
         prepared: &PreparedId,
@@ -1496,6 +1500,13 @@ impl Replica for Faulty<'_> {
         brokers: Vec<Broker>,
     ) -> Result<ReplicaPodId, ReplicaError> {
         self.inner.open(prepared, phase, workspace, brokers)
+    }
+    fn open_checked(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
+        self.inner.open_checked(prepared, workspace)
     }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
         self.inner.run_data(pod, run)
@@ -2771,6 +2782,9 @@ impl Replica for Bloated<'_> {
     fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
         self.inner.excluded_files(prepared)
     }
+    fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
+        self.inner.code_checks(prepared)
+    }
     fn open(
         &self,
         prepared: &PreparedId,
@@ -2779,6 +2793,13 @@ impl Replica for Bloated<'_> {
         brokers: Vec<Broker>,
     ) -> Result<ReplicaPodId, ReplicaError> {
         self.inner.open(prepared, phase, workspace, brokers)
+    }
+    fn open_checked(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
+        self.inner.open_checked(prepared, workspace)
     }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
         self.inner.run_data(pod, run)

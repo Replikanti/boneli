@@ -396,6 +396,12 @@ impl Replica for Metered<'_> {
     fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
         self.timed("excluded_files", || self.inner.excluded_files(prepared))
     }
+    fn code_checks(
+        &self,
+        prepared: &PreparedId,
+    ) -> Result<Vec<boneli_app::CodeCheck>, ReplicaError> {
+        self.timed("code_checks", || self.inner.code_checks(prepared))
+    }
     fn open(
         &self,
         prepared: &PreparedId,
@@ -413,6 +419,25 @@ impl Replica for Metered<'_> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .opened
                 .entry(format!("{phase:?}"))
+                .or_default() += 1;
+        }
+        out
+    }
+    fn open_checked(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<(ReplicaPodId, Vec<boneli_app::CodeCheckRun>), ReplicaError> {
+        let out = self.timed("open_checked", || {
+            self.inner.open_checked(prepared, workspace)
+        });
+        if out.is_ok() {
+            *self
+                .meter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .opened
+                .entry(format!("{:?}", Phase::Verify))
                 .or_default() += 1;
         }
         out

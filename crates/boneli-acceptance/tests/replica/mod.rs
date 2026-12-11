@@ -57,8 +57,9 @@ use boneli_sandbox_linux::{
 };
 
 mod cal;
+mod code_checks;
 mod documenso;
-mod driver;
+pub(crate) mod driver;
 
 use super::{
     NODE, OciRootfs, POSTGRES, Scratch, USER, dial, environment, parent, platform, workspace_plus,
@@ -76,15 +77,15 @@ const PREFIX: &str = "replica";
 
 type Pods = ReplicaPods<OciImageStore, LinuxSandbox, PostgresData<LinuxSandbox>>;
 
-fn fixture_dir() -> PathBuf {
+pub(crate) fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/replica-node")
 }
 
-fn fixture_config() -> String {
+pub(crate) fn fixture_config() -> String {
     fs::read_to_string(fixture_dir().join("replica.toml")).expect("the fixture's replica.toml")
 }
 
-fn operator(text: &str) -> ReplicaConfig {
+pub(crate) fn operator(text: &str) -> ReplicaConfig {
     ReplicaConfig {
         bytes: text.as_bytes().to_vec(),
         origin: ImageOrigin::Operator,
@@ -129,7 +130,7 @@ fn fixture_workspace() -> WorkspaceBytes {
 
 /// A binary a variable names; a relative path is taken from the workspace
 /// root.
-fn named_binary(var: &str, build: &str) -> PathBuf {
+pub(crate) fn named_binary(var: &str, build: &str) -> PathBuf {
     let named = std::env::var_os(var)
         .filter(|v| !v.is_empty())
         .unwrap_or_else(|| panic!("the replica pod test needs {var}: {build}"));
@@ -147,7 +148,7 @@ fn named_binary(var: &str, build: &str) -> PathBuf {
 
 /// The real egress's socket as the broker `egress` of the prepare pod.
 impl Egress {
-    fn broker(&self) -> Broker {
+    pub(crate) fn broker(&self) -> Broker {
         Broker {
             name: BrokerName::parse(EGRESS_BROKER).expect("the broker name"),
             socket: self.socket_str().to_owned(),
@@ -157,10 +158,10 @@ impl Egress {
 
 /// Closes the pods and releases the prepared layers it holds, whatever
 /// the test did.
-struct Held<'a, R: Replica> {
-    pods: &'a R,
-    open: Vec<ReplicaPodId>,
-    prepared: Vec<PreparedId>,
+pub(crate) struct Held<'a, R: Replica> {
+    pub(crate) pods: &'a R,
+    pub(crate) open: Vec<ReplicaPodId>,
+    pub(crate) prepared: Vec<PreparedId>,
 }
 
 impl<R: Replica> Drop for Held<'_, R> {
@@ -178,7 +179,7 @@ impl<R: Replica> Drop for Held<'_, R> {
     }
 }
 
-fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
+pub(crate) fn timed<T>(what: &str, f: impl FnOnce() -> T) -> T {
     let started = Instant::now();
     let out = f();
     println!(
@@ -241,7 +242,7 @@ const NODE_SCRATCH: [(&str, &str); 6] = [
     ),
 ];
 
-fn shown(report: &TestReport) -> String {
+pub(crate) fn shown(report: &TestReport) -> String {
     let mut out = format!("green {}", report.green);
     for r in &report.runs {
         out.push_str(&format!("\n  suite {} {:?}:", r.suite, r.status));
@@ -315,7 +316,7 @@ fn psql<S: Sandbox>(
 }
 
 /// The static shim, copied into the scratch directory with mode 0755.
-fn shim_copy(scratch: &Scratch) -> PathBuf {
+pub(crate) fn shim_copy(scratch: &Scratch) -> PathBuf {
     let shim = scratch.path("shim");
     fs::copy(
         named_binary(
@@ -333,14 +334,17 @@ fn shim_copy(scratch: &Scratch) -> PathBuf {
 /// A store of the test's own. Docker Official Images carry no signature;
 /// the configurations are the operator's, so their pulls are `Operator`
 /// pulls (ADR-032).
-fn image_store(scratch: &Scratch) -> Arc<OciImageStore> {
+pub(crate) fn image_store(scratch: &Scratch) -> Arc<OciImageStore> {
     let mut store_config = StoreConfig::new(dial()).expect("config");
     store_config.signatures = SignaturePolicy::off();
     Arc::new(OciImageStore::open(&scratch.path("store"), store_config).expect("open"))
 }
 
 /// Pulls each image by its pinned digest, timed.
-fn pull_images<'a>(store: &OciImageStore, images: impl IntoIterator<Item = (&'a str, &'a str)>) {
+pub(crate) fn pull_images<'a>(
+    store: &OciImageStore,
+    images: impl IntoIterator<Item = (&'a str, &'a str)>,
+) {
     for (image, digest) in images {
         timed(&format!("pull {image}"), || {
             store
@@ -355,7 +359,7 @@ fn pull_images<'a>(store: &OciImageStore, images: impl IntoIterator<Item = (&'a 
     }
 }
 
-fn linux_sandbox(
+pub(crate) fn linux_sandbox(
     scratch: &Scratch,
     store: &Arc<OciImageStore>,
     shim: PathBuf,
@@ -384,7 +388,7 @@ fn linux_sandbox(
 /// The parts of a replica adapter over `sandbox`, its data adapters on the
 /// plain Linux sandbox: the database image `db`'s `Env` (PATH) next to the
 /// configuration's libpq variables.
-fn parts<S: Sandbox>(
+pub(crate) fn parts<S: Sandbox>(
     sandbox: Arc<S>,
     linux: &Arc<LinuxSandbox>,
     store: &Arc<OciImageStore>,
@@ -754,8 +758,15 @@ fn node_fixture_end_to_end() {
             .as_deref(),
         Some(u1.as_str())
     );
-    let third = pods.run_data(&pod, &run("r3"));
-    assert!(matches!(third, Err(ReplicaError::Data { .. })), "{third:?}");
+    // The fixture's bound is 3 (ADR-065, D8): a third run gets its copy,
+    // a fourth none.
+    pods.run_data(&pod, &run("r3"))
+        .unwrap_or_else(|e| panic!("r3's data: {e}"));
+    let fourth = pods.run_data(&pod, &run("r4"));
+    assert!(
+        matches!(fourth, Err(ReplicaError::Data { .. })),
+        "{fourth:?}"
+    );
 
     // The baseline: green, every case of both files, the skipped one too.
     let report = timed("baseline", || {
