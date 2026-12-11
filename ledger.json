@@ -2988,7 +2988,7 @@
    "title": "Fix gate: measure whether a pod's outcome depends on the previous pod (ADR-074 pod order)",
    "epic": null,
    "order": 117,
-   "state": "pr-review",
+   "state": "accepting",
    "owner": "4769d0bc",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2996,8 +2996,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 286,
-   "note": "",
-   "updated_at": "2026-12-11T04:23:15+00:00",
+   "note": "PR 1 #286 merged; full pod-order run 48720801035 dispatched 06:27, then PR 2",
+   "updated_at": "2026-12-11T05:27:40+00:00",
    "priority": "P?",
    "size": "medium",
    "deps": [],
@@ -3007,14 +3007,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-10T09:13:06+00:00",
-   "issue": 14,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "dcfe580b",
-   "note": "PRs 1-5/8 merged (#263, #264, #267, #268, #273); PR 6 in progress"
-  },
   {
    "at": "2026-12-10T09:38:22+00:00",
    "issue": 14,
@@ -3406,6 +3398,14 @@
    "to": "pr-review",
    "by": "4769d0bc",
    "note": null
+  },
+  {
+   "at": "2026-12-11T05:27:40+00:00",
+   "issue": 285,
+   "from": "pr-review",
+   "to": "accepting",
+   "by": "4769d0bc",
+   "note": "PR 1 #286 merged; full pod-order run 48720801035 dispatched 06:27, then PR 2"
   }
  ],
  "open": [
@@ -3431,7 +3431,7 @@
   285
  ],
  "xopen": [],
- "updated_at": "2026-12-11T04:23:15+00:00",
+ "updated_at": "2026-12-11T05:27:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3441,7 +3441,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796943921,
+  "at": 1796966860,
   "private": false
  },
  "schema": 2,
