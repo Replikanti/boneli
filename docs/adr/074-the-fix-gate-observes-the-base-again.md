@@ -105,7 +105,14 @@ F, so a run fails with the same probability q on both.
 - **Known limit, replacing limit 4.** A cause that changes state three
   times in step with the pods passes a no-op fix
   (`pod_cause_flipping_three_times_passes`), and so do pods that are not
-  independent, at the rates above.
+  independent, at the rates above. The order is fixed: T and T2 always
+  open right after a pod that ran the full baseline (B, F), F and F2
+  right after a pod that ran one file. A test whose outcome depends on
+  host state the previous pod left behind can therefore fail in T and
+  T2 and pass in F and F2 every time, and a no-op fix then passes
+  whatever its rate. Swapping to B, T, F, F2, T2 breaks that alignment
+  but lets a cause that changes state twice pass, so the order stays;
+  whether the dependence occurs is measured in #285.
 - **The cost to real fixes.** A real fix whose reproduction is
   intermittent is refused more often: with independent runs it passes
   at q³ instead of q² (q = 0.9: 72.9 % instead of 81 %), under a cause
