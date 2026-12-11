@@ -343,21 +343,23 @@ run with lint and typecheck `NotConfigured`.
      what it imports) and any generator a fix adds to `schema.prisma`. A
      fix that changes those files can rewrite the tree before the
      typecheck reads it. Not before data: the seed program, which imports
-     most of the repository, runs after the check (D3). How this closes
-     is a choice for the operator at #233's second STOP, before Cal.diy
-     declares its typecheck: (a) the operator lists every file setup
-     executes in the check's `config_paths`, so a fix that changes one is
-     refused (on Cal.diy `schema.prisma` and the enum generator's files;
-     59 of the 4,986 fix commits, 1.18 %, change `schema.prisma`); (b) the
-     setup steps run on the base and the fix's files are written over the
-     result before the check, which needs a port operation that writes a
-     diff into an open pod and gives stale generated types to a fix that
-     changes the schema; (c) Cal.diy ships lint only. Until one is chosen
-     and merged, no shipped replica declares a check with `after_setup =
-     true`. The same open-time code runs before every test run of ADR-065
-     (a seed program could rewrite `vitest.config.mts` in the pod), which
-     ADR-065 known limit 2 does not name; that is the same choice for the
-     tests and goes to the operator with it.
+     most of the repository, runs after the check (D3). **Closed by the
+     operator's choice (a) at the STOP of this PR**, carried out by
+     #233's second PR: the operator lists every file setup executes in the
+     check's `config_paths`, so a fix that changes one is refused before
+     any pod. On Cal.diy those are `schema.prisma` and the enum
+     generator's files (`run-enum-generator.js`, `enum-generator.ts` and
+     what it imports); 59 of the 4,986 fix commits (1.18 %) change
+     `schema.prisma`, so a replica with that typecheck refuses them.
+     Rejected: (b) running the setup steps on the base and writing the
+     fix's files over the result before the check, which needs a port
+     operation that writes a diff into an open pod and gives stale
+     generated types to a fix that changes the schema; (c) Cal.diy
+     shipping lint only. Until #233's second PR merges, no shipped replica
+     declares a check with `after_setup = true`. The same open-time code
+     runs before every test run of ADR-065 (a seed program could rewrite
+     `vitest.config.mts` in the pod), which ADR-065 known limit 2 does
+     not name.
   5. **An agent's configuration declares no check** (D4) until #281.
 
 ## Alternatives considered
