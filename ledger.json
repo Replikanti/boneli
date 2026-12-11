@@ -2616,16 +2616,16 @@
    "title": "Fix gate: lint and typecheck commands in the replica format",
    "epic": null,
    "order": 102,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "da66793e",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 284,
    "note": "",
-   "updated_at": "2026-12-10T23:48:26+00:00",
+   "updated_at": "2026-12-11T00:40:14+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2985,14 +2985,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-10T02:10:39+00:00",
-   "issue": 271,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "3f4d1b20",
-   "note": null
-  },
   {
    "at": "2026-12-10T02:52:54+00:00",
    "issue": 271,
@@ -3384,6 +3376,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #283 open"
+  },
+  {
+   "at": "2026-12-11T00:40:14+00:00",
+   "issue": 233,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "da66793e",
+   "note": null
   }
  ],
  "open": [
@@ -3409,7 +3409,7 @@
   282
  ],
  "xopen": [],
- "updated_at": "2026-12-11T00:26:57+00:00",
+ "updated_at": "2026-12-11T00:40:14+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
