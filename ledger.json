@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-12T07:00:29+00:00",
+   "updated_at": "2026-12-11T19:15:40+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -229,11 +229,11 @@
    "title": "Env builder agent: propose the replica configuration and reach a green baseline",
    "epic": 24,
    "order": 20,
-   "state": "pr-review",
-   "owner": "dcfe580b",
+   "state": "done",
+   "owner": null,
    "pr": 276,
-   "note": "PRs 1-8/9 merged; part 9 #276 (closes #14) in review; live run Ready",
-   "updated_at": "2026-12-10T21:26:30+00:00",
+   "note": "9 PRs merged (#268, #273-#276, #278 + earlier); ADR-072 accepted; reqs posted on #15/#32; playbook v0 boneli-cloud#17",
+   "updated_at": "2026-12-11T19:15:37+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -245,10 +245,10 @@
     "env-builder"
    ],
    "manual": false,
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null
   },
   {
@@ -3035,22 +3035,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-10T21:08:01+00:00",
-   "issue": 14,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #276 open"
-  },
-  {
-   "at": "2026-12-10T21:26:30+00:00",
-   "issue": 14,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "dcfe580b",
-   "note": "PRs 1-8/9 merged; part 9 #276 (closes #14) in review; live run Ready"
-  },
-  {
    "at": "2026-12-10T22:19:54+00:00",
    "issue": 279,
    "from": null,
@@ -3433,11 +3417,26 @@
    "to": "accepting",
    "by": "681d6050",
    "note": "PR 2 merged (#289, 777b3143); pod-order full/probes 2 running on main (run 48816601857, ~5.5 h); then PR 3 docs: record result under ADR-076 D3/D5, ADR-075 accepted, Closes #233"
+  },
+  {
+   "at": "2026-12-11T19:15:37+00:00",
+   "issue": 14,
+   "from": "pr-review",
+   "to": "done",
+   "by": "dcfe580b",
+   "note": "9 PRs merged (#268, #273-#276, #278 + earlier); ADR-072 accepted; reqs posted on #15/#32; playbook v0 boneli-cloud#17"
+  },
+  {
+   "at": "2026-12-11T19:15:40+00:00",
+   "issue": 15,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
   11,
-  14,
   15,
   16,
   20,
@@ -3458,7 +3457,7 @@
   288
  ],
  "xopen": [],
- "updated_at": "2026-12-11T15:42:40+00:00",
+ "updated_at": "2026-12-11T19:15:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3468,7 +3467,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1796989885,
+  "at": 1797016540,
   "private": false
  },
  "schema": 2,
