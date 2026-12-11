@@ -55,8 +55,8 @@ pub use forge::{ForgeRequest, ForgeScript, MemoryForge};
 pub use git::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, tree_patch, unpack_tree};
 pub use image::MemoryImageStore;
 pub use replica::{
-    MEMORY_FAILURE_EXIT, MemoryReplica, Pipeline, Racy, ReplicaScript, Rerun, SetupCopy, Surface,
-    UnhandledShape,
+    MEMORY_BROKEN_EXIT, MEMORY_FAILURE_EXIT, MemoryReplica, Pipeline, Racy, ReplicaScript, Rerun,
+    ScriptCheck, SetupCopy, Surface, UnhandledShape,
 };
 pub use sandbox::{MemorySandbox, Program, WORKSPACE, Write};
 pub use store::{MemoryBuildStore, MemoryEventStore};

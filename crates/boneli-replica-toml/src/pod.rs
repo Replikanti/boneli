@@ -26,7 +26,12 @@
 //!   steps, loads it as the snapshot through `DataSnapshot`, drops the
 //!   seed and applies ADR-048's sizing rule to the file system of the
 //!   server's data directory before any copy. Any failure destroys the
-//!   pod.
+//!   pod. **open_checked** opens a `Verify` pod the same way and runs
+//!   every declared check at its time (ADR-075, D3): one with
+//!   `after_setup = false` right after the create, before any service
+//!   starts and before any setup or data step, so no code of the
+//!   workspace has run when it reads the tree; one with `after_setup =
+//!   true` right after the setup steps, before the data steps.
 //! - **run_data** and **test** make the run's copy on its first use, at most
 //!   `max_live_copies` of them. Before every suite command the report path
 //!   is removed, and after it the report is read with `cat` under
@@ -35,6 +40,11 @@
 //!   A `Suite` selection runs that suite's baseline command alone, with
 //!   this platform's exclusion arguments, and judges it as a baseline of
 //!   that suite (ADR-072, D4).
+//!   A check is one exec in the first container, with its own variables
+//!   and limits; its exit is classified by its failure exit, and it takes
+//!   no copy and touches no report (ADR-075, D2). **code_checks** and
+//!   **runner_paths** read the prepared configuration; the runner paths
+//!   include each check's paths (D1).
 //! - **plant** writes each file with one exec in the first container,
 //!   [`PLANT_SCRIPT`] under `/bin/sh` with the content in the variable
 //!   `C` and the path as `$1`: a private temporary file linked to the
@@ -66,19 +76,21 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use boneli_app::{
-    Adoption, AgentPolicy, Broker, Command, ContainerName, ContainerSpec, DataSnapshot,
-    DatabaseCopy, ExcludedFiles, ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef,
-    ImageStore, LayerRef, Limits, Phase, PrepareReport, PreparedId, PulledExemption, RelativePath,
-    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
-    SandboxSpec, Selection, SnapshotId, SnapshotSource, SuiteInfo, TestReport, WorkspaceBytes,
-    cap_detail, overlapping_paths, plant_problem,
+    Adoption, AgentPolicy, Broker, CODE_CHECK_TAIL_BYTES, CodeCheck, CodeCheckOutcome,
+    CodeCheckRun, Command, ContainerName, ContainerSpec, DataSnapshot, DatabaseCopy, ExcludedFiles,
+    ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits,
+    Phase, PrepareReport, PreparedId, PulledExemption, RelativePath, Replica, ReplicaConfig,
+    ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
+    SnapshotId, SnapshotSource, SuiteInfo, TestReport, WorkspaceBytes, cap_detail,
+    overlapping_paths, plant_problem,
 };
 use boneli_domain::RunId;
 use boneli_https::{Dial, Sha256};
 
 use crate::artifact::{self, ArtifactTimeouts, Fetch};
 use crate::config::{
-    Arch, Argv, Artifact, Config, Data, Environment, LoadPolicy, Source, Step, Suite, load,
+    Arch, Argv, Artifact, CodeCheckSpec, Config, Data, Environment, LoadPolicy, Source, Step,
+    Suite, load,
 };
 use crate::junit::WORKSPACE_PREFIX;
 use crate::placement::{self, NAME, PLACE_APPEND, PLACE_START};
@@ -1320,13 +1332,174 @@ where
     }
 
     /// Everything `open` does once the pod exists.
-    fn open_in(&self, id: &SandboxId, config: &Config) -> Result<Option<PodData<D>>, ReplicaError> {
+    /// `open` and `open_checked`: with `checks`, every declared check runs
+    /// at its time in the new sandbox, and the runs come back with the pod,
+    /// lint first (ADR-075, D3).
+    fn open_pod(
+        &self,
+        prepared: &PreparedId,
+        phase: Phase,
+        workspace: &WorkspaceBytes,
+        brokers: Vec<Broker>,
+        checks: bool,
+    ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
+        match phase {
+            Phase::Prepare => {
+                return Err(ReplicaError::Config {
+                    detail: String::from(
+                        "a Prepare pod comes from prepare, the one phase with the egress broker",
+                    ),
+                });
+            }
+            Phase::Verify if !brokers.is_empty() => {
+                return Err(ReplicaError::Config {
+                    detail: format!(
+                        "a Verify pod takes no broker, {} were given (ADR-042, D2)",
+                        brokers.len()
+                    ),
+                });
+            }
+            _ => {}
+        }
+        // The layer is counted as in use before the pod exists, so a
+        // release in between cannot take it.
+        let (config, at_prepare, layer) = {
+            let mut state = self.state();
+            let p = state
+                .prepared
+                .get_mut(prepared.as_str())
+                .ok_or(ReplicaError::UnknownPrepared)?;
+            p.open += 1;
+            let at_prepare = Pulls {
+                containers: p.containers.clone(),
+                exemptions: p.exemptions.clone(),
+                records: Vec::new(),
+            };
+            (p.config.clone(), at_prepare, p.layer.clone())
+        };
+        let unuse = || {
+            if let Some(p) = self.state().prepared.get_mut(prepared.as_str()) {
+                p.open = p.open.saturating_sub(1);
+            }
+        };
+        // Nothing kept the images in the store since `prepare`, and the
+        // port offers no lease: they are pulled again (warm, no request
+        // for an operator's reference, nor for an agent's the store pins,
+        // ADR-072 D15; one manifest request for any other agent's,
+        // ADR-032 S6), and the store must give the same
+        // root filesystems and, per container, the same exemption, none
+        // included (ADR-058, D9; ADR-072, D1): the record `prepare` gave
+        // stays the record of every pod.
+        let mut pulled = Pulls::default();
+        if let Err(detail) = self.pull_all(&config, &mut pulled) {
+            unuse();
+            return Err(failed(format!("opening the pod: {detail}")));
+        }
+        if pulled.containers != at_prepare.containers {
+            unuse();
+            let shown: Vec<&str> = pulled
+                .containers
+                .iter()
+                .map(|c| c.rootfs.as_str())
+                .collect();
+            let was: Vec<&str> = at_prepare
+                .containers
+                .iter()
+                .map(|c| c.rootfs.as_str())
+                .collect();
+            return Err(failed(format!(
+                "the image store gave the root filesystems {:?}, not those of prepare {:?}",
+                escape_for_detail(&shown.join(" ")),
+                escape_for_detail(&was.join(" "))
+            )));
+        }
+        if let Some((c, (now, was))) = config
+            .containers
+            .iter()
+            .zip(pulled.exemptions.iter().zip(&at_prepare.exemptions))
+            .find(|(_, (now, was))| now != was)
+        {
+            unuse();
+            let text = |e: &Option<ImageExemption>| match e {
+                Some(e) => exemption_text(e),
+                None => String::from("none"),
+            };
+            return Err(failed(format!(
+                "the image store reported the exemption {:?} for {}@{} of container {:?}, \
+                 where prepare saw {:?} (ADR-072, D1)",
+                text(now),
+                c.image,
+                c.digest,
+                c.name.as_str(),
+                text(was)
+            )));
+        }
+        let spec = SandboxSpec {
+            phase,
+            containers: pulled.containers,
+            workspace: workspace.clone(),
+            dependencies: vec![layer],
+            brokers,
+            limits: config.run_limits,
+            user: self.user,
+        };
+        let id = match self.sandbox.create(&spec) {
+            Ok(id) => id,
+            Err(e) => {
+                unuse();
+                return Err(failed(format!("creating the pod: {e}")));
+            }
+        };
+        let (data, first) = match self.open_in(&id, &config, checks) {
+            Ok(opened) => opened,
+            Err(e) => {
+                unuse();
+                return Err(self.abandon(&id, e));
+            }
+        };
+        let handle = self.issue("pod");
+        self.state().pods.insert(
+            handle.clone(),
+            Arc::new(Mutex::new(Pod {
+                prepared: String::from(prepared.as_str()),
+                sandbox: id,
+                config,
+                data,
+            })),
+        );
+        Ok((ReplicaPodId::new(handle), first))
+    }
+
+    fn open_in(
+        &self,
+        id: &SandboxId,
+        config: &Config,
+        checks: bool,
+    ) -> Result<(Option<PodData<D>>, Vec<CodeCheckRun>), ReplicaError> {
+        // Each declared check at its time (ADR-075, D3): before any
+        // service, setup or data step, when nothing of the workspace has
+        // run yet, or right after setup and before the data steps.
+        let mut runs = Vec::new();
+        let at = |after_setup: bool, runs: &mut Vec<CodeCheckRun>| {
+            if checks {
+                for (check, spec) in config.checks.declared() {
+                    if spec.after_setup == after_setup {
+                        runs.push(self.code_check_exec(id, config, check, spec)?);
+                    }
+                }
+            }
+            Ok::<_, ReplicaError>(())
+        };
+        at(false, &mut runs)?;
         self.services(id, config)?;
         self.setup(id, config)?;
-        match &config.data {
-            Some(data) => self.data(id, data).map(Some),
-            None => Ok(None),
-        }
+        at(true, &mut runs)?;
+        let data = match &config.data {
+            Some(data) => Some(self.data(id, data)?),
+            None => None,
+        };
+        runs.sort_by_key(|r| r.check);
+        Ok((data, runs))
     }
 
     // ------------------------------------------------------------------ tests
@@ -1603,6 +1776,39 @@ where
         Ok(())
     }
 
+    /// One exec of a declared check in the first container, as the
+    /// configuration writes it: no report removed or read, no copy taken
+    /// (ADR-075, D2). The exit is classified by the check's failure exit.
+    fn code_check_exec(
+        &self,
+        sandbox: &SandboxId,
+        config: &Config,
+        check: CodeCheck,
+        spec: &CodeCheckSpec,
+    ) -> Result<CodeCheckRun, ReplicaError> {
+        let first = &config.containers[0].name;
+        let values = Values::default();
+        let out = self
+            .exec(
+                sandbox,
+                first,
+                &spec.run.program,
+                render_all(&spec.run.args, &values)?,
+                render_environment(&spec.environment, &values)?,
+                spec.limits,
+            )
+            .map_err(|e| failed(format!("running the {check} check: {e}")))?;
+        let mut output = out.stderr;
+        output.extend_from_slice(&out.stdout);
+        Ok(CodeCheckRun {
+            check,
+            status: out.status,
+            outcome: CodeCheckOutcome::of(out.status, spec.failure_exit),
+            tail: readback::tail(&output, CODE_CHECK_TAIL_BYTES),
+            refusals: out.refusals,
+        })
+    }
+
     fn close_pod(&self, sandbox: &SandboxId, data: Option<PodData<D>>) -> Result<(), ReplicaError> {
         let mut problems = Vec::new();
         if let Some(data) = &data {
@@ -1668,7 +1874,15 @@ where
         self.state()
             .prepared
             .get(prepared.as_str())
-            .map(|p| p.config.tests.runner_paths())
+            .map(|p| p.config.runner_paths())
+            .ok_or(ReplicaError::UnknownPrepared)
+    }
+
+    fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
+        self.state()
+            .prepared
+            .get(prepared.as_str())
+            .map(|p| p.config.checks.declared().map(|(check, _)| check).collect())
             .ok_or(ReplicaError::UnknownPrepared)
     }
 
@@ -1688,131 +1902,16 @@ where
         workspace: &WorkspaceBytes,
         brokers: Vec<Broker>,
     ) -> Result<ReplicaPodId, ReplicaError> {
-        match phase {
-            Phase::Prepare => {
-                return Err(ReplicaError::Config {
-                    detail: String::from(
-                        "a Prepare pod comes from prepare, the one phase with the egress broker",
-                    ),
-                });
-            }
-            Phase::Verify if !brokers.is_empty() => {
-                return Err(ReplicaError::Config {
-                    detail: format!(
-                        "a Verify pod takes no broker, {} were given (ADR-042, D2)",
-                        brokers.len()
-                    ),
-                });
-            }
-            _ => {}
-        }
-        // The layer is counted as in use before the pod exists, so a
-        // release in between cannot take it.
-        let (config, at_prepare, layer) = {
-            let mut state = self.state();
-            let p = state
-                .prepared
-                .get_mut(prepared.as_str())
-                .ok_or(ReplicaError::UnknownPrepared)?;
-            p.open += 1;
-            let at_prepare = Pulls {
-                containers: p.containers.clone(),
-                exemptions: p.exemptions.clone(),
-                records: Vec::new(),
-            };
-            (p.config.clone(), at_prepare, p.layer.clone())
-        };
-        let unuse = || {
-            if let Some(p) = self.state().prepared.get_mut(prepared.as_str()) {
-                p.open = p.open.saturating_sub(1);
-            }
-        };
-        // Nothing kept the images in the store since `prepare`, and the
-        // port offers no lease: they are pulled again (warm, no request
-        // for an operator's reference, nor for an agent's the store pins,
-        // ADR-072 D15; one manifest request for any other agent's,
-        // ADR-032 S6), and the store must give the same
-        // root filesystems and, per container, the same exemption, none
-        // included (ADR-058, D9; ADR-072, D1): the record `prepare` gave
-        // stays the record of every pod.
-        let mut pulled = Pulls::default();
-        if let Err(detail) = self.pull_all(&config, &mut pulled) {
-            unuse();
-            return Err(failed(format!("opening the pod: {detail}")));
-        }
-        if pulled.containers != at_prepare.containers {
-            unuse();
-            let shown: Vec<&str> = pulled
-                .containers
-                .iter()
-                .map(|c| c.rootfs.as_str())
-                .collect();
-            let was: Vec<&str> = at_prepare
-                .containers
-                .iter()
-                .map(|c| c.rootfs.as_str())
-                .collect();
-            return Err(failed(format!(
-                "the image store gave the root filesystems {:?}, not those of prepare {:?}",
-                escape_for_detail(&shown.join(" ")),
-                escape_for_detail(&was.join(" "))
-            )));
-        }
-        if let Some((c, (now, was))) = config
-            .containers
-            .iter()
-            .zip(pulled.exemptions.iter().zip(&at_prepare.exemptions))
-            .find(|(_, (now, was))| now != was)
-        {
-            unuse();
-            let text = |e: &Option<ImageExemption>| match e {
-                Some(e) => exemption_text(e),
-                None => String::from("none"),
-            };
-            return Err(failed(format!(
-                "the image store reported the exemption {:?} for {}@{} of container {:?}, \
-                 where prepare saw {:?} (ADR-072, D1)",
-                text(now),
-                c.image,
-                c.digest,
-                c.name.as_str(),
-                text(was)
-            )));
-        }
-        let spec = SandboxSpec {
-            phase,
-            containers: pulled.containers,
-            workspace: workspace.clone(),
-            dependencies: vec![layer],
-            brokers,
-            limits: config.run_limits,
-            user: self.user,
-        };
-        let id = match self.sandbox.create(&spec) {
-            Ok(id) => id,
-            Err(e) => {
-                unuse();
-                return Err(failed(format!("creating the pod: {e}")));
-            }
-        };
-        let data = match self.open_in(&id, &config) {
-            Ok(data) => data,
-            Err(e) => {
-                unuse();
-                return Err(self.abandon(&id, e));
-            }
-        };
-        let handle = self.issue("pod");
-        self.state().pods.insert(
-            handle.clone(),
-            Arc::new(Mutex::new(Pod {
-                prepared: String::from(prepared.as_str()),
-                sandbox: id,
-                config,
-                data,
-            })),
-        );
-        Ok(ReplicaPodId::new(handle))
+        self.open_pod(prepared, phase, workspace, brokers, false)
+            .map(|(pod, _)| pod)
+    }
+
+    fn open_checked(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
+        self.open_pod(prepared, Phase::Verify, workspace, Vec::new(), true)
     }
 
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {

@@ -64,6 +64,8 @@ pub fn egress(config: &ReplicaConfig, policy: &LoadPolicy) -> Result<Vec<String>
 }
 
 #[cfg(test)]
+mod checks_tests;
+#[cfg(test)]
 mod fake;
 #[cfg(test)]
 mod fake_http;

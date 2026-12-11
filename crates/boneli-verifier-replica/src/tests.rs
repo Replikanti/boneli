@@ -8,11 +8,11 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
-    Adoption, AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckoutId, CommitInfo,
-    ExcludedFiles, ExitStatus, FailureKind, Git, GitError, Limits, Phase, PodLimits, PrepareReport,
-    PreparedId, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-    RepoUrl, RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath,
-    Verifier, WorkspaceBytes,
+    Adoption, AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckoutId, CodeCheck,
+    CodeCheckOutcome, CodeCheckRun, CommitInfo, ExcludedFiles, ExitStatus, FailureKind, Git,
+    GitError, Limits, Phase, PodLimits, PrepareReport, PreparedId, Refusals, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData, SandboxId, Selection, SuiteInfo,
+    SuiteRun, TestCase, TestReport, TreePath, Verifier, WorkspaceBytes,
 };
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::patch::patch_policy;
@@ -213,10 +213,20 @@ impl Git for TestGit {
 enum Call {
     RunnerPaths(PreparedId),
     ExcludedFiles(PreparedId),
+    CodeChecks(PreparedId),
+    /// A check `open_checked` ran in the pod it opened.
+    Checked {
+        pod: ReplicaPodId,
+        check: CodeCheck,
+    },
     Open {
         prepared: PreparedId,
         phase: Phase,
         brokers: usize,
+        workspace: Vec<u8>,
+    },
+    OpenChecked {
+        prepared: PreparedId,
         workspace: Vec<u8>,
     },
     Test {
@@ -240,6 +250,13 @@ type Queue = (
 struct TreeReplica {
     runner_paths: Result<Vec<RelativePath>, ReplicaError>,
     excluded: Result<Vec<ExcludedFiles>, ReplicaError>,
+    /// What `code_checks` lists (ADR-075).
+    checks: Result<Vec<CodeCheck>, ReplicaError>,
+    /// Check runs by workspace and check; a declared check with none
+    /// scripted runs clean, an undeclared one is `Selection`.
+    check_runs: Vec<(Vec<u8>, CodeCheck, Result<CodeCheckRun, ReplicaError>)>,
+    /// What `open_checked` gives instead of a run of each declared check.
+    runs_override: Option<Vec<CodeCheckRun>>,
     /// Reports by workspace and selection, in order; the latest script of a
     /// key comes first.
     queued: Mutex<Vec<Queue>>,
@@ -267,6 +284,9 @@ impl TreeReplica {
         TreeReplica {
             runner_paths: Ok(runner_paths.iter().map(|p| rel(p)).collect()),
             excluded: Ok(Vec::new()),
+            checks: Ok(Vec::new()),
+            check_runs: Vec::new(),
+            runs_override: None,
             queued: Mutex::new(Vec::new()),
             reports: BTreeMap::new(),
             fallback: None,
@@ -291,6 +311,57 @@ impl TreeReplica {
         answers: Vec<Result<TestReport, ReplicaError>>,
     ) -> TreeReplica {
         lock(&self.queued).insert(0, (workspace.to_vec(), selection, answers.into()));
+        self
+    }
+
+    /// Declares `checks`, in this order.
+    fn checking(mut self, checks: &[CodeCheck]) -> TreeReplica {
+        self.checks = Ok(checks.to_vec());
+        self
+    }
+
+    /// A new pod of `workspace`, or the open fault.
+    fn open_pod(&self, workspace: &WorkspaceBytes) -> Result<ReplicaPodId, ReplicaError> {
+        if let Some(e) = &self.open_fault {
+            return Err(e.clone());
+        }
+        if let Some((n, e)) = &self.open_fault_at
+            && self.opens() == *n
+        {
+            return Err(e.clone());
+        }
+        let mut opened = lock(&self.opened);
+        *opened += 1;
+        let pod = ReplicaPodId::new(format!("pod-{opened}"));
+        lock(&self.pods).insert(pod.clone(), workspace.as_bytes().to_vec());
+        lock(&self.copies).insert(pod.clone(), BTreeSet::new());
+        Ok(pod)
+    }
+
+    /// The scripted answer of `check` on `workspace`, clean without one.
+    fn scripted_check(
+        &self,
+        workspace: &[u8],
+        check: CodeCheck,
+    ) -> Result<CodeCheckRun, ReplicaError> {
+        self.check_runs
+            .iter()
+            .find(|(w, c, _)| *w == workspace && *c == check)
+            .map_or_else(
+                || Ok(check_run(check, CodeCheckOutcome::Clean)),
+                |(_, _, answer)| answer.clone(),
+            )
+    }
+
+    /// Answers `check` in the pods opened from `workspace` with `answer`;
+    /// an earlier script of the same key wins.
+    fn check_on(
+        mut self,
+        workspace: &[u8],
+        check: CodeCheck,
+        answer: Result<CodeCheckRun, ReplicaError>,
+    ) -> TreeReplica {
+        self.check_runs.push((workspace.to_vec(), check, answer));
         self
     }
 
@@ -322,7 +393,7 @@ impl TreeReplica {
     fn opens(&self) -> usize {
         self.calls()
             .iter()
-            .filter(|c| matches!(c, Call::Open { .. }))
+            .filter(|c| matches!(c, Call::Open { .. } | Call::OpenChecked { .. }))
             .count()
     }
 
@@ -391,6 +462,45 @@ impl Replica for TreeReplica {
         self.excluded.clone()
     }
 
+    fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
+        self.record(Call::CodeChecks(prepared.clone()));
+        self.checks.clone()
+    }
+
+    fn open_checked(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
+        self.record(Call::OpenChecked {
+            prepared: prepared.clone(),
+            workspace: workspace.as_bytes().to_vec(),
+        });
+        let pod = self.open_pod(workspace)?;
+        if let Some(runs) = &self.runs_override {
+            return Ok((pod, runs.clone()));
+        }
+        let declared = self.checks.clone().unwrap_or_default();
+        let mut runs = Vec::new();
+        for check in CodeCheck::ALL {
+            if declared.contains(&check) {
+                self.record(Call::Checked {
+                    pod: pod.clone(),
+                    check,
+                });
+                match self.scripted_check(workspace.as_bytes(), check) {
+                    Ok(run) => runs.push(run),
+                    // As the adapter does: no pod stays open.
+                    Err(e) => {
+                        lock(&self.pods).remove(&pod);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok((pod, runs))
+    }
+
     fn open(
         &self,
         prepared: &PreparedId,
@@ -404,20 +514,7 @@ impl Replica for TreeReplica {
             brokers: brokers.len(),
             workspace: workspace.as_bytes().to_vec(),
         });
-        if let Some(e) = &self.open_fault {
-            return Err(e.clone());
-        }
-        if let Some((n, e)) = &self.open_fault_at
-            && self.opens() == *n
-        {
-            return Err(e.clone());
-        }
-        let mut opened = lock(&self.opened);
-        *opened += 1;
-        let pod = ReplicaPodId::new(format!("pod-{opened}"));
-        lock(&self.pods).insert(pod.clone(), workspace.as_bytes().to_vec());
-        lock(&self.copies).insert(pod.clone(), BTreeSet::new());
-        Ok(pod)
+        self.open_pod(workspace)
     }
 
     fn run_data(&self, _pod: &ReplicaPodId, _run: &RunId) -> Result<RunData, ReplicaError> {
@@ -520,6 +617,23 @@ impl Replica for TreeReplica {
 
     fn release(&self, _prepared: &PreparedId) -> Result<(), ReplicaError> {
         Err(unused("release"))
+    }
+}
+
+/// A run of `check` that ended as `outcome` says, with an exit that agrees:
+/// 0, the failure exit 1, or 125.
+fn check_run(check: CodeCheck, outcome: CodeCheckOutcome) -> CodeCheckRun {
+    let code = match outcome {
+        CodeCheckOutcome::Clean => 0,
+        CodeCheckOutcome::Findings => 1,
+        CodeCheckOutcome::Broken => 125,
+    };
+    CodeCheckRun {
+        check,
+        status: ExitStatus::Code(code),
+        outcome,
+        tail: String::new(),
+        refusals: Refusals::none(),
     }
 }
 
@@ -2924,7 +3038,7 @@ fn runs_by_pod(calls: &[Call]) -> Vec<Vec<(String, Selection)>> {
     let mut pods: Vec<Vec<(String, Selection)>> = Vec::new();
     for call in calls {
         match call {
-            Call::Open { .. } => pods.push(Vec::new()),
+            Call::Open { .. } | Call::OpenChecked { .. } => pods.push(Vec::new()),
             Call::Test { run, selection, .. } => {
                 if let Some(pod) = pods.last_mut() {
                     pod.push((run.clone(), selection.clone()));
@@ -4660,6 +4774,7 @@ fn fix_operation_order() {
         vec![
             Call::RunnerPaths(prepared.clone()),
             Call::ExcludedFiles(prepared.clone()),
+            Call::CodeChecks(prepared.clone()),
             open(gate.b()),
             test(1, "verify-baseline", Selection::Baseline),
             test(1, "verify-excluded-0", file_of(EXCLUDED)),
@@ -5092,4 +5207,511 @@ fn backstop_computed_skip_and_alias() {
             GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::PreviouslyGreenTests))
         );
     }
+}
+
+// ------------------------------------------- Code checks (ADR-075) ---
+
+/// Every cell of the table: B on the rows, F on the columns; a clean F
+/// passes on its own, findings fail only on a clean base.
+#[test]
+fn code_check_status_table() {
+    use CheckStatus::{Failed, Passed, Unknown};
+    use CodeCheckOutcome::{Broken, Clean, Findings};
+    for (base, row) in [
+        (Clean, [Passed, Failed, Unknown]),
+        (Findings, [Passed, Unknown, Unknown]),
+        (Broken, [Passed, Unknown, Unknown]),
+    ] {
+        for (fix, want) in [Clean, Findings, Broken].into_iter().zip(row) {
+            assert_eq!(
+                crate::code_checks::status(base, fix),
+                want,
+                "{base:?} {fix:?}"
+            );
+        }
+    }
+}
+
+/// An outcome its own exit contradicts counts as broken; one it agrees
+/// with is taken.
+#[test]
+fn code_check_outcome_not_trusted_against_status() {
+    let run = |outcome, status| CodeCheckRun {
+        status,
+        ..check_run(CodeCheck::Lint, outcome)
+    };
+    for (outcome, status) in [
+        (CodeCheckOutcome::Clean, ExitStatus::Code(1)),
+        (CodeCheckOutcome::Clean, ExitStatus::Signal(9)),
+        (CodeCheckOutcome::Findings, ExitStatus::Code(0)),
+        (CodeCheckOutcome::Findings, ExitStatus::Signal(15)),
+        (CodeCheckOutcome::Findings, ExitStatus::TimedOut),
+        (CodeCheckOutcome::Broken, ExitStatus::Code(0)),
+    ] {
+        assert_eq!(
+            crate::code_checks::outcome(&run(outcome, status)),
+            CodeCheckOutcome::Broken,
+            "{outcome:?} {status:?}"
+        );
+    }
+    for (outcome, status) in [
+        (CodeCheckOutcome::Clean, ExitStatus::Code(0)),
+        (CodeCheckOutcome::Findings, ExitStatus::Code(1)),
+        (CodeCheckOutcome::Findings, ExitStatus::Code(2)),
+        (CodeCheckOutcome::Broken, ExitStatus::Code(125)),
+    ] {
+        assert_eq!(crate::code_checks::outcome(&run(outcome, status)), outcome);
+    }
+}
+
+/// The calls of one kind the verifier made.
+fn check_calls(calls: &[Call]) -> Vec<(String, CodeCheck)> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Checked { pod, check } => Some((String::from(pod.as_str()), *check)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// No check declared: both `NotConfigured`, and no check runs.
+#[test]
+fn fix_runs_no_undeclared_check() {
+    let gate = Gate::excluding();
+    let (got, v) = gate.verify(gate.replica());
+    assert_eq!(got, Ok(passing()));
+    assert!(check_calls(&v.replica.calls()).is_empty());
+}
+
+/// Lint only: typecheck stays `NotConfigured`, lint runs once in B and
+/// once in F and nowhere else.
+#[test]
+fn fix_runs_only_declared_checks() {
+    let gate = Gate::excluding();
+    let (got, v) = gate.verify(gate.replica().checking(&[CodeCheck::Lint]));
+    let checks = got.expect("observed");
+    assert_eq!(checks.lint, CheckStatus::Passed);
+    assert_eq!(checks.typecheck, CheckStatus::NotConfigured);
+    assert_eq!(fix_gate(&checks), GateOutcome::Pass);
+    assert_eq!(
+        check_calls(&v.replica.calls()),
+        [
+            (String::from("pod-1"), CodeCheck::Lint),
+            (String::from("pod-3"), CodeCheck::Lint)
+        ]
+    );
+}
+
+/// What each pod did, in order: `open_checked` when it came from there,
+/// then the checks it ran as `check <kind>`, tests as their run name.
+fn steps_by_pod(calls: &[Call]) -> Vec<Vec<String>> {
+    let mut pods: Vec<Vec<String>> = Vec::new();
+    for call in calls {
+        match call {
+            Call::Open { .. } => pods.push(Vec::new()),
+            Call::OpenChecked { .. } => pods.push(vec![String::from("open_checked")]),
+            Call::Test { run, .. } => {
+                if let Some(pod) = pods.last_mut() {
+                    pod.push(run.clone());
+                }
+            }
+            Call::Checked { check, .. } => {
+                if let Some(pod) = pods.last_mut() {
+                    pod.push(format!("check {check}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    pods
+}
+
+/// The checks run first in B and in F, lint before typecheck, and never
+/// in T, T2 or F2; a fix of the test file alone runs the checks, then the
+/// baseline.
+#[test]
+fn fix_runs_checks_first_in_b_and_f() {
+    let gate = Gate::excluding();
+    let replica = gate
+        .replica()
+        .checking(&[CodeCheck::Lint, CodeCheck::Typecheck]);
+    let (got, v) = gate.verify(replica);
+    let checks = got.expect("observed");
+    assert_eq!(
+        checks,
+        FixChecks {
+            lint: CheckStatus::Passed,
+            typecheck: CheckStatus::Passed,
+            ..passing()
+        }
+    );
+    assert_eq!(
+        steps_by_pod(&v.replica.calls()),
+        [
+            vec![
+                "open_checked",
+                "check lint",
+                "check typecheck",
+                "verify-baseline",
+                "verify-excluded-0"
+            ],
+            vec!["verify-file", "verify-file-again"],
+            vec![
+                "open_checked",
+                "check lint",
+                "check typecheck",
+                "verify-file",
+                "verify-file-again",
+                "verify-baseline",
+                "verify-excluded-0"
+            ],
+            vec!["verify-file-later"],
+            vec!["verify-file-later"],
+        ]
+    );
+    let only = Gate::new().without_change_at("lib/sum.js");
+    let replica = only
+        .replica()
+        .checking(&[CodeCheck::Lint, CodeCheck::Typecheck]);
+    let (_, v) = only.verify(replica);
+    assert_eq!(
+        steps_by_pod(&v.replica.calls())[2],
+        [
+            "open_checked",
+            "check lint",
+            "check typecheck",
+            "verify-baseline"
+        ]
+    );
+}
+
+/// The outcome of each check is the one `open_checked` gave in B and in
+/// F: a lint that finds something in F fails the gate on a clean B, and
+/// the gate asks nothing else about the checks.
+#[test]
+fn fix_takes_check_outcomes_from_open_checked() {
+    let gate = Gate::excluding();
+    let f = gate.f();
+    let replica = gate
+        .replica()
+        .checking(&[CodeCheck::Lint, CodeCheck::Typecheck])
+        .check_on(
+            &f,
+            CodeCheck::Lint,
+            Ok(check_run(CodeCheck::Lint, CodeCheckOutcome::Findings)),
+        );
+    let (got, v) = gate.verify(replica);
+    let checks = got.expect("observed");
+    assert_eq!(checks.lint, CheckStatus::Failed);
+    assert_eq!(checks.typecheck, CheckStatus::Passed);
+    let opened: Vec<bool> = v
+        .replica
+        .calls()
+        .iter()
+        .filter_map(|c| match c {
+            Call::Open { .. } => Some(false),
+            Call::OpenChecked { .. } => Some(true),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(opened, [true, false, true, false, false]);
+}
+
+/// A run set `open_checked` gives that is not one run per declared check
+/// (an undeclared check, one check twice, a declared check missing) fails
+/// the job naming pod B, and the pod is closed; an `open_checked` error
+/// names it too.
+#[test]
+fn open_checked_runs_are_checked() {
+    let gate = Gate::new();
+    for (runs, why) in [
+        (
+            vec![
+                check_run(CodeCheck::Lint, CodeCheckOutcome::Clean),
+                check_run(CodeCheck::Typecheck, CodeCheckOutcome::Clean),
+            ],
+            "does not list",
+        ),
+        (
+            vec![
+                check_run(CodeCheck::Lint, CodeCheckOutcome::Clean),
+                check_run(CodeCheck::Lint, CodeCheckOutcome::Clean),
+            ],
+            "twice",
+        ),
+        (Vec::new(), "no run"),
+    ] {
+        let mut replica = gate.replica().checking(&[CodeCheck::Lint]);
+        replica.runs_override = Some(runs.clone());
+        let (got, v) = gate.verify(replica);
+        let detail = got.expect_err("a job failure");
+        assert!(detail.starts_with("open_checked (pod B): "), "{detail}");
+        assert!(detail.contains(why), "{detail}");
+        assert_eq!(v.replica.opens(), 1, "{runs:?}");
+        assert_eq!(closes(&v.replica.calls()), 1, "{runs:?}");
+    }
+}
+
+/// With a declared check, a fix at a code-check configuration name fails
+/// the job before any pod; without one the same fix is verified (ADR-075,
+/// D1).
+#[test]
+fn check_config_names_refused_only_with_checks() {
+    let gate = Gate::new().fixing("apps/web/biome.json", Some(b"{\"root\": false}\n"));
+    let (got, v) = gate.verify(gate.replica().checking(&[CodeCheck::Lint]));
+    let detail = got.expect_err("a job failure");
+    assert!(detail.starts_with("the fix: "), "{detail}");
+    assert!(detail.contains("configuration from"), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
+    let (got, _) = gate.verify(gate.replica());
+    assert!(got.is_ok(), "{got:?}");
+}
+
+/// `tsc` with `incremental` or `composite` trusts a `.tsbuildinfo` over
+/// the sources, so a forged one turns a type error into exit 0: a fix that
+/// adds one, by whatever stem, is refused with a declared check (ADR-075,
+/// D1). Cal.diy tracks two at the pin.
+#[test]
+fn build_info_refused_with_checks() {
+    for path in [
+        "apps/web/tsconfig.tsbuildinfo",
+        "packages/trpc/tsconfig.server.build.tsbuildinfo",
+        "apps/web/TSConfig.tsbuildinfo",
+    ] {
+        let gate = Gate::new().fixing(path, Some(b"{\"version\":\"5.7.3\"}\n"));
+        let (got, v) = gate.verify(gate.replica().checking(&[CodeCheck::Typecheck]));
+        let detail = got.expect_err(path);
+        assert!(detail.starts_with("the fix: "), "{path}: {detail}");
+        assert!(detail.contains("configuration from"), "{path}: {detail}");
+        assert_eq!(v.replica.opens(), 0, "{path}");
+    }
+}
+
+/// A base link at a code-check name or through `node_modules` refuses a
+/// replica with checks, whatever the fix changes; one elsewhere does not
+/// (ADR-075, D1).
+#[test]
+fn check_config_base_links_refused() {
+    let fix_patch = |link: &str| {
+        patch(
+            vec![
+                change(
+                    "lib/sum.js",
+                    Some(file_entry(EntryKind::File, base_files()[0].1)),
+                    Some(file_entry(EntryKind::File, FIXED_SUM)),
+                ),
+                change(
+                    REPRO,
+                    None,
+                    Some(file_entry(EntryKind::File, &repro_bytes())),
+                ),
+            ],
+            vec![BaseLink {
+                path: String::from(link),
+                target: b"elsewhere".to_vec(),
+            }],
+        )
+    };
+    let gate = Gate::new();
+    for (link, refused) in [
+        ("apps/web/biome.json", true),
+        ("tsconfig.json", true),
+        ("a/tsconfig.tsbuildinfo", true),
+        ("node_modules/x", true),
+        ("lib/link.js", false),
+    ] {
+        let mut git = gate.git();
+        git.faults
+            .patch_to
+            .insert(String::from("checkout-3"), Ok(fix_patch(link)));
+        let (got, v) = gate.verify_on(git, gate.replica().checking(&[CodeCheck::Lint]));
+        if refused {
+            let detail = got.expect_err(link);
+            assert!(detail.starts_with("the fix: "), "{link}: {detail}");
+            assert!(detail.contains("symlink 0 of the base"), "{link}: {detail}");
+            assert_eq!(v.replica.opens(), 0, "{link}");
+        } else {
+            assert!(got.is_ok(), "{link}: {got:?}");
+        }
+    }
+}
+
+/// The checks take no copy: [1 + n, 2, 3 + n, 1, 1] as without them, and
+/// F's bound of 3 + n is still enough.
+#[test]
+fn fix_checks_take_no_copy() {
+    for gate in [Gate::new(), Gate::excluding()] {
+        let n = gate.excluded.len();
+        let mut replica = gate
+            .replica()
+            .checking(&[CodeCheck::Lint, CodeCheck::Typecheck]);
+        replica.max_copies = Some(3 + n);
+        let (got, v) = gate.verify(replica);
+        assert!(got.is_ok(), "{got:?}");
+        assert_eq!(v.replica.copies(), vec![1 + n, 2, 3 + n, 1, 1]);
+    }
+}
+
+/// A `code_checks` error fails the job before any pod.
+#[test]
+fn code_checks_error_fails_before_any_pod() {
+    let gate = Gate::excluding();
+    let mut replica = gate.replica();
+    replica.checks = Err(ReplicaError::UnknownPrepared);
+    let (got, v) = gate.verify(replica);
+    let detail = got.expect_err("a job failure");
+    assert!(detail.starts_with("code_checks: "), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
+}
+
+/// A check listed twice fails the job before any pod; the adapter's order
+/// is not the gate's, which runs lint first.
+#[test]
+fn code_checks_list_is_a_set() {
+    let gate = Gate::new();
+    let (got, v) = gate.verify(gate.replica().checking(&[CodeCheck::Lint, CodeCheck::Lint]));
+    let detail = got.expect_err("a job failure");
+    assert!(detail.starts_with("code_checks: "), "{detail}");
+    assert!(detail.contains("twice"), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
+    let (got, v) = gate.verify(
+        gate.replica()
+            .checking(&[CodeCheck::Typecheck, CodeCheck::Lint]),
+    );
+    assert!(got.is_ok(), "{got:?}");
+    assert_eq!(
+        check_calls(&v.replica.calls()),
+        [
+            (String::from("pod-1"), CodeCheck::Lint),
+            (String::from("pod-1"), CodeCheck::Typecheck),
+            (String::from("pod-3"), CodeCheck::Lint),
+            (String::from("pod-3"), CodeCheck::Typecheck),
+        ]
+    );
+}
+
+/// A failing check run fails `open_checked` and so the job, naming the
+/// pod and the adapter's detail; every pod the gate got is closed, and the
+/// one whose `open_checked` failed was never the gate's.
+#[test]
+fn code_check_error_names_pod() {
+    let gate = Gate::excluding();
+    for (name, workspace, opens) in [("B", gate.b(), 1), ("F", gate.f(), 3)] {
+        for check in CodeCheck::ALL {
+            let replica = gate
+                .replica()
+                .checking(&[CodeCheck::Lint, CodeCheck::Typecheck])
+                .check_on(
+                    &workspace,
+                    check,
+                    Err(ReplicaError::Failed {
+                        detail: String::from("the output passed its limit"),
+                    }),
+                );
+            let (got, v) = gate.verify(replica);
+            let detail = got.expect_err("a job failure");
+            assert!(
+                detail.starts_with(&format!("open_checked (pod {name}): ")),
+                "{check}: {detail}"
+            );
+            assert!(detail.contains("passed its limit"), "{detail}");
+            assert_eq!(v.replica.opens(), opens);
+            assert_eq!(closes(&v.replica.calls()), opens - 1);
+        }
+    }
+}
+
+/// The gate names the first field that does not pass, in field order:
+/// lint before typecheck, previously green tests before both, and an
+/// unknown lint is inconclusive.
+#[test]
+fn fix_gate_reports_code_checks_in_field_order() {
+    let gate = Gate::new();
+    let both = [CodeCheck::Lint, CodeCheck::Typecheck];
+    let findings = |check| Ok(check_run(check, CodeCheckOutcome::Findings));
+    let run = |replica: TreeReplica| {
+        let (got, _) = gate.verify(replica);
+        let checks = got.expect("observed");
+        (checks, fix_gate(&checks))
+    };
+    let (checks, outcome) = run(gate.replica().checking(&both).check_on(
+        &gate.f(),
+        CodeCheck::Lint,
+        findings(CodeCheck::Lint),
+    ));
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (CheckStatus::Failed, CheckStatus::Passed)
+    );
+    assert_eq!(
+        outcome,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint))
+    );
+    let (_, outcome) = run(gate.replica().checking(&both).check_on(
+        &gate.f(),
+        CodeCheck::Typecheck,
+        findings(CodeCheck::Typecheck),
+    ));
+    assert_eq!(
+        outcome,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Typecheck))
+    );
+    let (_, outcome) = run(gate
+        .replica()
+        .checking(&both)
+        .check_on(&gate.f(), CodeCheck::Lint, findings(CodeCheck::Lint))
+        .check_on(
+            &gate.f(),
+            CodeCheck::Typecheck,
+            findings(CodeCheck::Typecheck),
+        ));
+    assert_eq!(
+        outcome,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint))
+    );
+    let red_after = green(&[(REPRO, "passes first"), (REPRO, "fails on the bug")]);
+    let (checks, outcome) = run(gate
+        .replica()
+        .checking(&both)
+        .on(&gate.f(), Selection::Baseline, vec![Ok(red_after)])
+        .check_on(&gate.f(), CodeCheck::Lint, findings(CodeCheck::Lint)));
+    assert_eq!(checks.previously_green_tests, CheckStatus::Failed);
+    assert_eq!(checks.lint, CheckStatus::Failed);
+    assert_eq!(
+        outcome,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::PreviouslyGreenTests))
+    );
+    // A red base with a red fix, and a broken tool: inconclusive.
+    for (base, fix) in [
+        (CodeCheckOutcome::Findings, CodeCheckOutcome::Findings),
+        (CodeCheckOutcome::Clean, CodeCheckOutcome::Broken),
+    ] {
+        let (checks, outcome) = run(gate
+            .replica()
+            .checking(&both)
+            .check_on(
+                &gate.b(),
+                CodeCheck::Lint,
+                Ok(check_run(CodeCheck::Lint, base)),
+            )
+            .check_on(
+                &gate.f(),
+                CodeCheck::Lint,
+                Ok(check_run(CodeCheck::Lint, fix)),
+            ));
+        assert_eq!(checks.lint, CheckStatus::Unknown);
+        assert_eq!(
+            outcome,
+            GateOutcome::Fail(GateFailure::FixCheckInconclusive(FixCheck::Lint))
+        );
+    }
+    // A red base the fix makes clean passes (ADR-075, D3).
+    let (checks, outcome) = run(gate.replica().checking(&both).check_on(
+        &gate.b(),
+        CodeCheck::Lint,
+        findings(CodeCheck::Lint),
+    ));
+    assert_eq!(checks.lint, CheckStatus::Passed);
+    assert_eq!(outcome, GateOutcome::Pass);
 }

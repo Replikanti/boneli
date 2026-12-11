@@ -18,7 +18,7 @@ const NODE: &str = "sha256:11111111111111111111111111111111111111111111111111111
 /// A configuration that passes every rule: two containers, a database
 /// service, data, one suite. The last key of the file is the last suite's
 /// `environment`, so every proper prefix lacks a required key.
-const VALID: &str = r#"format = 1
+pub(crate) const VALID: &str = r#"format = 1
 name = "fixture"
 
 [repository]
@@ -169,7 +169,7 @@ fn refused_at(text: &str, at: &str) -> String {
 
 /// [`VALID`] without its `exclude_arm64` line: an agent's configuration
 /// declares no exclusion (ADR-072, D2).
-fn agent_valid() -> String {
+pub(crate) fn agent_valid() -> String {
     valid_with(EXCLUSION, "")
 }
 
@@ -220,7 +220,7 @@ fn valid_max_command() -> Limits {
 
 /// A policy at [`VALID`]'s own values, so [`agent_valid`] loads as an
 /// agent's at every maximum.
-fn valid_policy() -> LoadPolicy {
+pub(crate) fn valid_policy() -> LoadPolicy {
     LoadPolicy::new(
         &["registry.npmjs.org:443"],
         &valid_images(),

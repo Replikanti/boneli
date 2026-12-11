@@ -30,7 +30,14 @@
 //!   case) and reports an unhandled error as Node does: a failed case
 //!   named after the file, whatever the name filter, beside the passed
 //!   one (ADR-072, D15).
-//! - `/fake/step`: exits with `--exit=<n>` and says so on stderr.
+//! - `/fake/step`: exits with `--exit=<n>` and says so on stderr;
+//!   `--check-exit=<n>` writes `<n>` to `/workspace/check-exit` first, as
+//!   a setup program of the workspace could rewrite what a check reads.
+//! - `/fake/check`: a code check (ADR-075). It exits with `--exit=<n>`,
+//!   or ends with `--signal=<n>` or `--timeout`; it writes `--stdout=<n>`
+//!   bytes counting up from `0` to `9` and again, and `check said <n>` on
+//!   stderr unless `--quiet`; `--refused` reports one refused call. A file planted at
+//!   `/workspace/check-exit` overrides the exit with the number it holds.
 //! - `/fake/health`: fails until the pod's health tries pass
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
 //! - `/fake/postgres`: a service; it is only started.
@@ -611,8 +618,58 @@ impl FakeSandbox {
             "/fake/runner" => Self::runner(pod, args),
             "/fake/step" => {
                 pod.stepped = true;
+                if let Some(exit) = flag(args, "--check-exit=") {
+                    pod.files.insert(
+                        String::from("/workspace/check-exit"),
+                        exit.as_bytes().to_vec(),
+                    );
+                }
                 let code = i32::try_from(number(args, "--exit=")).unwrap_or(0);
                 result(code, Vec::new(), &format!("step said {code}\n"))
+            }
+            "/fake/check" => {
+                let planted = pod
+                    .files
+                    .get("/workspace/check-exit")
+                    .and_then(|b| std::str::from_utf8(b).ok()?.trim().parse().ok());
+                let code =
+                    planted.unwrap_or_else(|| i32::try_from(number(args, "--exit=")).unwrap_or(0));
+                let stdout = (0..number(args, "--stdout="))
+                    .map(|k| b"0123456789"[k % 10])
+                    .collect();
+                let status = if args.iter().any(|a| a == "--timeout") {
+                    ExitStatus::TimedOut
+                } else if let Some(signal) = flag(args, "--signal=") {
+                    ExitStatus::Signal(signal.parse().unwrap_or(9))
+                } else {
+                    ExitStatus::Code(code)
+                };
+                let refusals = if args.iter().any(|a| a == "--refused") {
+                    Refusals {
+                        entries: vec![boneli_app::Refusal {
+                            row: String::from("NewUserNamespace"),
+                            syscall: String::from("unshare"),
+                            arguments: String::from("flags=CLONE_NEWUSER"),
+                            errno: String::from("EPERM"),
+                            count: 1,
+                            pid: None,
+                            comm: None,
+                        }],
+                        complete: true,
+                    }
+                } else {
+                    Refusals::none()
+                };
+                ExecResult {
+                    status,
+                    stdout,
+                    stderr: if args.iter().any(|a| a == "--quiet") {
+                        Vec::new()
+                    } else {
+                        format!("check said {code}\n").into_bytes()
+                    },
+                    refusals,
+                }
             }
             "/fake/health" => {
                 if let Some(clock) = &self.clock {

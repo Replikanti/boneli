@@ -5392,9 +5392,9 @@ pub mod replica {
     use crate::image::ImageOrigin;
     use crate::path::RelativePath;
     use crate::replica::{
-        Adoption, CaseOutcome, CatalogueImage, ExcludedFiles, FailureKind, MAX_ADOPTED_MIN_PASSED,
-        PreparedId, PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection,
-        SuiteInfo, TestCase, TestReport,
+        Adoption, CaseOutcome, CatalogueImage, CodeCheck, CodeCheckOutcome, CodeCheckRun,
+        ExcludedFiles, FailureKind, MAX_ADOPTED_MIN_PASSED, PreparedId, PulledExemption, Replica,
+        ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteInfo, TestCase, TestReport,
     };
     use crate::sandbox::{Broker, ExitStatus, Phase, WorkspaceBytes};
 
@@ -5411,8 +5411,14 @@ pub mod replica {
         "agent-policy-bounds-check",
         "runner-paths-are-declared",
         "excluded-files-are-declared",
+        "code-checks-are-declared",
+        "code-check-paths-are-runner-paths",
+        "open-checked-runs-the-declared-checks",
+        "code-check-outcome-follows-exit",
+        "agent-config-declares-no-code-check",
         "run-data-is-per-run",
         "live-copies-are-bounded",
+        "code-checks-take-no-copy",
         "empty-selection-is-never-green",
         "baseline-green-needs-min-passed",
         "suite-below-min-passed-is-never-green",
@@ -5431,6 +5437,7 @@ pub mod replica {
         "open-refuses-prepare-phase",
         "verify-pod-takes-no-broker",
         "closed-pod-is-unknown",
+        "code-checks-run-at-their-time",
         "release-while-open-fails",
         "suite-selection-runs-one-suite",
         "unknown-suite-is-selection",
@@ -5607,6 +5614,38 @@ pub mod replica {
         /// failed or errored case of it: a planted known failure (ADR-072,
         /// D4).
         pub planted_failure: (RelativePath, Vec<u8>),
+        /// An `Operator` configuration `check` accepts, with the data, the
+        /// bound of live copies and the egress of [`Replicas::config`],
+        /// that declares both code checks (ADR-075, D1): on
+        /// [`Replicas::workspace`] its lint exits 0 and its typecheck
+        /// exits [`Replicas::typecheck_failure_exit`].
+        pub with_checks: ReplicaConfig,
+        /// The failure exit of [`Replicas::with_checks`]' typecheck, not
+        /// 0.
+        pub typecheck_failure_exit: i32,
+        /// A configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], that declares lint only, whose command on
+        /// [`Replicas::workspace`] exits a code that is neither 0 nor its
+        /// failure exit: a broken tool.
+        pub broken_check: ReplicaConfig,
+        /// What `runner_paths` of [`Replicas::with_checks`] gives: its
+        /// runner paths, then each check's configuration paths and the
+        /// paths its command names, as the adapter orders them; it holds
+        /// at least one path [`Replicas::runner_paths`] lacks (ADR-075,
+        /// D1).
+        pub with_checks_runner_paths: Vec<RelativePath>,
+        /// An `Operator` configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], whose lint runs before setup and whose
+        /// typecheck runs after it (ADR-075, D3). On
+        /// [`Replicas::workspace`] as given both exit 0, and its setup
+        /// changes the workspace so that neither exits 0 once setup ran:
+        /// setup stands for the workspace's own code that runs at open.
+        pub checks_first: ReplicaConfig,
+        /// An `Operator` configuration `check` accepts, otherwise within
+        /// `agent_policy` as [`Replicas::over_pod`] is, that declares a
+        /// code check. The same bytes with the origin `Agent` must be
+        /// refused (ADR-075, D4).
+        pub agent_checks: ReplicaConfig,
     }
 
     /// What only the adapter's own test can see.
@@ -5630,8 +5669,14 @@ pub mod replica {
         agent_policy_bounds_check(&make(), probe)?;
         runner_paths_are_declared(&make())?;
         excluded_files_are_declared(&make())?;
+        code_checks_are_declared(&make())?;
+        code_check_paths_are_runner_paths(&make())?;
+        open_checked_runs_the_declared_checks(&make())?;
+        code_check_outcome_follows_exit(&make())?;
+        agent_config_declares_no_code_check(&make(), probe)?;
         run_data_is_per_run(&make())?;
         live_copies_are_bounded(&make())?;
+        code_checks_take_no_copy(&make())?;
         empty_selection_is_never_green(&make())?;
         baseline_green_needs_min_passed(&make())?;
         suite_below_min_passed_is_never_green(&make())?;
@@ -5650,6 +5695,7 @@ pub mod replica {
         open_refuses_prepare_phase(&make(), probe)?;
         verify_pod_takes_no_broker(&make(), probe)?;
         closed_pod_is_unknown(&make())?;
+        code_checks_run_at_their_time(&make())?;
         release_while_open_fails(&make())?;
         suite_selection_runs_one_suite(&make())?;
         unknown_suite_is_selection(&make())?;
@@ -5719,6 +5765,21 @@ pub mod replica {
         let prepared = prepare(r, clause, config)?;
         let pod = open(r, clause, &prepared)?;
         Ok((prepared, pod))
+    }
+
+    /// A `Verify` pod of `config` from `open_checked`, prepared for the
+    /// clause, and the runs of its checks.
+    fn checked<R: Replica>(
+        r: &Replicas<R>,
+        clause: &'static str,
+        config: &ReplicaConfig,
+    ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), Violation> {
+        let prepared = prepare(r, clause, config)?;
+        call(
+            clause,
+            "open_checked",
+            r.adapter.open_checked(&prepared, &r.workspace),
+        )
     }
 
     fn run_id(name: &str) -> RunId {
@@ -6181,6 +6242,311 @@ pub mod replica {
                 )
             },
         )
+    }
+
+    /// `code_checks` of a prepared configuration is exactly the checks it
+    /// declares, lint before typecheck (ADR-075, D2): none, both, or lint
+    /// alone. The fix gate runs exactly these, so a dropped one is a
+    /// check the gate reports `NotConfigured` while the operator declared
+    /// it. All three layers are prepared before any is asked, so an
+    /// adapter that answers from its last `prepare` instead of the handle
+    /// fails, and a released handle is `UnknownPrepared`.
+    fn code_checks_are_declared<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "code-checks-are-declared";
+        let plain = prepare(r, clause, &r.config)?;
+        let both = prepare(r, clause, &r.with_checks)?;
+        let lint = prepare(r, clause, &r.broken_check)?;
+        for (prepared, want, what) in [
+            (&plain, Vec::new(), "the configuration"),
+            (
+                &both,
+                vec![CodeCheck::Lint, CodeCheck::Typecheck],
+                "the configuration with both checks",
+            ),
+            (
+                &lint,
+                vec![CodeCheck::Lint],
+                "the configuration with lint only",
+            ),
+        ] {
+            let got = r.adapter.code_checks(prepared);
+            ensure(got.as_ref() == Ok(&want), PORT, clause, || {
+                format!("code_checks of {what} gave {got:?}, expected {want:?}")
+            })?;
+        }
+        call(clause, "release", r.adapter.release(&both))?;
+        let gone = r.adapter.code_checks(&both);
+        ensure(
+            gone == Err(ReplicaError::UnknownPrepared),
+            PORT,
+            clause,
+            || format!("code_checks of a released layer gave {gone:?}, expected UnknownPrepared"),
+        )
+    }
+
+    /// `runner_paths` of a configuration with code checks is its runner
+    /// paths and every check's paths, no path more and none dropped
+    /// (ADR-075, D1): a fix that edits the linter's or the type checker's
+    /// configuration could switch off what they find, so the gates refuse
+    /// a diff at these paths as at the test runner's (ADR-065, D5).
+    fn code_check_paths_are_runner_paths<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "code-check-paths-are-runner-paths";
+        ensure(
+            r.with_checks_runner_paths
+                .iter()
+                .any(|p| !r.runner_paths.contains(p)),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the runner paths of the configuration with checks {:?} add none to \
+                     {:?}; the clause needs a check path",
+                    r.with_checks_runner_paths, r.runner_paths
+                )
+            },
+        )?;
+        let prepared = prepare(r, clause, &r.with_checks)?;
+        let got = r.adapter.runner_paths(&prepared);
+        ensure(
+            got.as_ref() == Ok(&r.with_checks_runner_paths),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "runner_paths of the configuration with checks gave {got:?}, expected {:?}",
+                    r.with_checks_runner_paths
+                )
+            },
+        )
+    }
+
+    /// `open_checked` runs exactly the declared checks, once each, lint
+    /// before typecheck (ADR-075, D2): none for a configuration without
+    /// checks, lint alone for one that declares lint alone, both for one
+    /// that declares both. A run of an undeclared check reports a check the
+    /// operator never configured; a dropped one leaves the gate without
+    /// the outcome of a check the operator declared.
+    fn open_checked_runs_the_declared_checks<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "open-checked-runs-the-declared-checks";
+        for (config, want, what) in [
+            (&r.config, Vec::new(), "the configuration without checks"),
+            (
+                &r.broken_check,
+                vec![CodeCheck::Lint],
+                "the configuration with lint only",
+            ),
+            (
+                &r.with_checks,
+                vec![CodeCheck::Lint, CodeCheck::Typecheck],
+                "the configuration with both checks",
+            ),
+        ] {
+            let (_, runs) = checked(r, clause, config)?;
+            let got: Vec<CodeCheck> = runs.iter().map(|run| run.check).collect();
+            ensure(got == want, PORT, clause, || {
+                format!("open_checked of {what} ran {got:?}, expected {want:?}")
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A check's outcome follows its exit (ADR-075, D2): exit 0 is
+    /// `Clean`, the check's failure exit `Findings`, any other code
+    /// `Broken`, and the run names the check and carries the exit. The
+    /// fix gate decides on the outcome, so findings reported as clean
+    /// pass a fix that breaks the build.
+    fn code_check_outcome_follows_exit<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "code-check-outcome-follows-exit";
+        ensure(r.typecheck_failure_exit != 0, PORT, clause, || {
+            String::from("fixture: the typecheck's failure exit is 0, which is clean")
+        })?;
+        let (_, runs) = checked(r, clause, &r.with_checks)?;
+        let [lint, typecheck] = runs.as_slice() else {
+            return ensure(false, PORT, clause, || {
+                format!("open_checked of the configuration with checks gave {runs:?}")
+            });
+        };
+        ensure(
+            lint.check == CodeCheck::Lint
+                && lint.status == ExitStatus::Code(0)
+                && lint.outcome == CodeCheckOutcome::Clean,
+            PORT,
+            clause,
+            || {
+                format!(
+                    "lint of the configuration with checks gave {lint:?}, expected Clean on Code(0)"
+                )
+            },
+        )?;
+        ensure(
+            typecheck.check == CodeCheck::Typecheck
+                && typecheck.status == ExitStatus::Code(r.typecheck_failure_exit)
+                && typecheck.outcome == CodeCheckOutcome::Findings,
+            PORT,
+            clause,
+            || {
+                format!(
+                    "typecheck of the configuration with checks gave {typecheck:?}, expected \
+                     Findings on Code({})",
+                    r.typecheck_failure_exit
+                )
+            },
+        )?;
+        let (_, runs) = checked(r, clause, &r.broken_check)?;
+        let broken = runs.first();
+        ensure(
+            broken.is_some_and(|b| {
+                b.check == CodeCheck::Lint
+                    && b.status != ExitStatus::Code(0)
+                    && b.outcome == CodeCheckOutcome::Broken
+            }),
+            PORT,
+            clause,
+            || format!("the broken lint gave {runs:?}, expected Broken on another exit"),
+        )
+    }
+
+    /// A code check takes no copy of the data (ADR-075, D2): after both
+    /// checks ran in a pod, the bound of live copies still holds as many
+    /// runs as before, and the next is `Data`. The fix gate's last pod
+    /// holds the bound's worth of runs on a configuration that excludes
+    /// files (ADR-065, D8), so a copy per check would fail it.
+    fn code_checks_take_no_copy<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "code-checks-take-no-copy";
+        let max = r.max_live_copies;
+        ensure(
+            (1..=MAX_FIXTURE_COPIES).contains(&max),
+            PORT,
+            clause,
+            || format!("fixture: max_live_copies {max} is outside 1 to {MAX_FIXTURE_COPIES}"),
+        )?;
+        let (pod, _) = checked(r, clause, &r.with_checks)?;
+        for k in 0..max {
+            let run = run_id(&format!("checked-{k}"));
+            call(clause, "run_data", r.adapter.run_data(&pod, &run))?;
+        }
+        let past = run_id(&format!("checked-{max}"));
+        let got = r.adapter.run_data(&pod, &past);
+        ensure(
+            matches!(&got, Err(ReplicaError::Data { detail }) if !is_blank(detail)),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "after both checks, run {} of a bound of {max} gave {got:?}, expected Data",
+                    max + 1
+                )
+            },
+        )
+    }
+
+    /// `open_checked` runs each check at its time (ADR-075, D3): on
+    /// [`Replicas::checks_first`] the lint, which needs no setup output,
+    /// reads the workspace as given and is clean on `Code(0)`, while the
+    /// typecheck, which reads what setup writes, sees what setup changed
+    /// and does not exit 0. Setup and data steps run the workspace's own
+    /// code, which in the fix gate's pod F is the fix's: a check run after
+    /// it can read a tree that code rewrote, so a fix could clean its own
+    /// findings away.
+    fn code_checks_run_at_their_time<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "code-checks-run-at-their-time";
+        let (_, runs) = checked(r, clause, &r.checks_first)?;
+        let [lint, typecheck] = runs.as_slice() else {
+            return ensure(false, PORT, clause, || {
+                format!("open_checked of the configuration with checks first gave {runs:?}")
+            });
+        };
+        ensure(
+            typecheck.check == CodeCheck::Typecheck && typecheck.status != ExitStatus::Code(0),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "the typecheck after setup gave {typecheck:?}; it must see what setup wrote"
+                )
+            },
+        )?;
+        ensure(
+            lint.check == CodeCheck::Lint
+                && lint.status == ExitStatus::Code(0)
+                && lint.outcome == CodeCheckOutcome::Clean,
+            PORT,
+            clause,
+            || {
+                format!(
+                    "the lint before setup gave {lint:?}, expected Clean on Code(0) as the \
+                     workspace was given"
+                )
+            },
+        )
+    }
+
+    /// A configuration an agent wrote declares no code check (ADR-075,
+    /// D4): the bytes of an operator's configuration that does, otherwise
+    /// within `agent_policy`, are `Config` with a detail in `check`,
+    /// `egress` and `prepare` once their origin is `Agent`, and that
+    /// `prepare` creates no pod. The loader checks a command's shape, not
+    /// what it checks, so an agent's `/bin/true` would put "lint passed"
+    /// into a pull request with nothing checked.
+    fn agent_config_declares_no_code_check<R: Replica>(
+        r: &Replicas<R>,
+        probe: &impl Probe<R>,
+    ) -> Result<(), Violation> {
+        let clause = "agent-config-declares-no-code-check";
+        ensure(
+            r.agent_checks.origin == ImageOrigin::Operator,
+            PORT,
+            clause,
+            || {
+                String::from(
+                    "fixture: the configuration with a code check is not the operator's; the \
+                     clause needs one",
+                )
+            },
+        )?;
+        let accepted = r.adapter.check(&r.agent_checks);
+        ensure(accepted.is_ok(), PORT, clause, || {
+            format!(
+                "fixture: check of the operator's configuration with a code check gave \
+                 {accepted:?}; the clause needs one check accepts"
+            )
+        })?;
+        let agent = ReplicaConfig {
+            bytes: r.agent_checks.bytes.clone(),
+            origin: ImageOrigin::Agent,
+        };
+        let checked = r.adapter.check(&agent);
+        ensure(refused_with_detail(&checked), PORT, clause, || {
+            format!(
+                "check of an agent's configuration with a code check gave {checked:?}, expected \
+                 Config with a detail"
+            )
+        })?;
+        let egress = r.adapter.egress(&agent);
+        ensure(refused_with_detail(&egress), PORT, clause, || {
+            format!(
+                "egress of an agent's configuration with a code check gave {egress:?}, expected \
+                 Config with a detail"
+            )
+        })?;
+        let before = pods(r, probe, clause)?;
+        let got = r
+            .adapter
+            .prepare(&agent, &r.workspace, r.egress.clone())
+            .result;
+        ensure(refused_with_detail(&got), PORT, clause, || {
+            format!(
+                "prepare of an agent's configuration with a code check gave {got:?}, expected \
+                 Config with a detail"
+            )
+        })?;
+        let after = pods(r, probe, clause)?;
+        ensure(after == before, PORT, clause, || {
+            format!(
+                "prepare of an agent's configuration with a code check created {} pods",
+                after.saturating_sub(before)
+            )
+        })
     }
 
     /// Every run has its own data, and the same run gets the same data
