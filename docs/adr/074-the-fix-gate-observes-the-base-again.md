@@ -1,6 +1,6 @@
 # ADR-074: The fix gate observes the base again after the fix
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-11
 
 Amends ADR-065 D7 (the fix gate's `reproduction_test`, known limits 4
@@ -165,7 +165,17 @@ and 1.33-2.07 s on arm64. Measured:
   three pods (3), 10.39 s with four (1) and 11.99-16.11 s with five (6),
   against 6.73-9.12 s for every fix gate on the same host under ADR-065;
   the whole test 204.4 s, 154.6 s before;
-- in `oci-acceptance` on this ADR's pull request: MEASURED_CI.
+- in `oci-acceptance` run 48679854914 (this ADR's pull request),
+  x86_64 / arm64, one run each: a later pod 1.29-1.51 s / 1.36-1.67 s
+  over 13, inside the estimate; `open` 0.94-2.08 s / 1.07-1.41 s over
+  45, a `verify-file-later` run 0.19-0.31 s / 0.21-0.29 s; the fix gate
+  5.00-5.94 s / 5.66-7.06 s with three pods (3), 7.48 s / 8.23 s with
+  four (1) and 8.13-12.31 s / 8.37-8.88 s with five (6), against
+  5.49-6.53 s / 4.94-7.16 s for every fix gate under ADR-065 (run
+  48624450798); the whole test 139.9 s / 157.5 s.
+
+On the fixture the `open` is most of a later pod, as it is of every
+pod (ADR-065 D8); on Cal.diy too (39.2-60.8 s of 40.05-62.75 s).
 
 ### D5. The evidence
 
@@ -263,3 +273,10 @@ and 1.33-2.07 s on arm64. Measured:
 this ADR's pull request with steps 9 and 10 showing ADR-065's rule
 `Passed` and the gate inconclusive, 45 pods each, and D4's fixture times
 are filled in from that run.
+
+*Met:* `oci-acceptance` run 48679854914 at commit `f7e4bea3`, 2026-12-11,
+both legs: steps 9 and 10 print ADR-065's rule `Passed` and end
+`FixCheckInconclusive(ReproductionTest)`, 45 pods on each, every one
+`Verify`, without a broker and from its tree; D4's times are from that
+run. The commit after it changed only this ADR, the changelog and the
+pull request text.

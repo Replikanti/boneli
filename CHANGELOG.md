@@ -2332,7 +2332,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Changed
 
 - The fix gate observes the base and the fix again (#279, ADR-074
-  proposed; amends ADR-065 D7 and D8): when R, C, A and A' give
+  accepted; amends ADR-065 D7 and D8): when R, C, A and A' give
   `Passed`, `verify_fix` opens pod T2 from the base with the test and
   runs the test file once (R2, `verify-file-later`), and when R2 fails
   alike R (`outcome::reproduces_alike`), pod F2 from the base with the
