@@ -2331,6 +2331,28 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The fix gate observes the base and the fix again (#279, ADR-074
+  proposed; amends ADR-065 D7 and D8): when R, C, A and A' give
+  `Passed`, `verify_fix` opens pod T2 from the base with the test and
+  runs the test file once (R2, `verify-file-later`), and when R2 fails
+  alike R (`outcome::reproduces_alike`), pod F2 from the base with the
+  fix and runs it once more (A2, which must pass alike A against C,
+  `outcome::passes_alike`); otherwise `reproduction_test` is `Unknown`
+  (`outcome::later_status`). A cause shared by a whole pod (load, a
+  clock window) passes a fix that changes nothing that matters at most
+  at (q(1 − q))² ≤ 6.25 %, 25 % before, and only if it changes state
+  three times in step with the pods; independent runs go from 6.25 % to
+  1.56 %. Pinned by exact enumeration over every outcome of the six runs
+  and of the four pod states, and by 13 hand-applied mutants. T2 and F2
+  hold one copy each, so no loader bound moves; they open whatever the
+  other fields give. A real fix with an intermittent reproduction is
+  refused as inconclusive more often (q² → q³). On Cal.diy a gate a real
+  fix passes is estimated 80.1-125.5 s longer, 458.1-906.1 s. Known
+  limit 5 ("previously green" on one baseline per side, 1 − p) is stated
+  in ADR-074 D3 with no run added. `verifier::gates_end_to_end` adds two
+  cases with a flag file planted after a pod's create, once in pod T
+  only and once in T, T2 and F2, where ADR-065's rule on the same runs
+  gives `Passed` and the gate is inconclusive: 45 pods, 26 before.
 - `oci-acceptance` (#271): the 1 GiB at-size test
   (`postgres_data_registered_dump_at_size`) runs alone, in a job of its
   own per architecture (`at-size`), and the target's step skips it.

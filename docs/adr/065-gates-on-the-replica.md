@@ -995,11 +995,13 @@ reports the first failure.
   is then q × (1 − q), at most 1/4 = 25 % at q = 1/2, as with one run
   on each side (review run 2 of part 3b). Another base run after pod F
   would catch a cause that ended between T and F, for one more pod open
-  per fix gate; not done here. (5) `previously_green_tests` rests on one run per side:
+  per fix gate; not done here. ADR-074 closes this limit with two later
+  pods, the base and the fix again, which bound the rate under such a
+  cause by (q(1 − q))² ≤ 6.25 %. (5) `previously_green_tests` rests on one run per side:
   a fix that makes a previously green case fail with probability p per
   run passes the check when A's baseline (or the excluded file's run)
   happens to be green, with probability 1 − p for that case. Not
-  changed here.
+  changed here. ADR-074 D3 states this bound and why no run is added.
 - **The acceptance** (`verifier::gates_end_to_end`) runs both gates on
   the real git adapter over a `file://` repository and the pod adapter
   over the fixture project with one excluded file: a reproduction, three

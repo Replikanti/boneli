@@ -1,18 +1,20 @@
-//! The fix gate's observations (ADR-065, D7; ADR-002 D2;
+//! The fix gate's observations (ADR-065, D7; ADR-074; ADR-002 D2;
 //! `docs/ARCHITECTURE.md`, "Debugging line", step 5): every field of
-//! [`FixChecks`], measured in three `Verify` pods with no broker, opened one
-//! after another, each from exactly one of three trees:
+//! [`FixChecks`], measured in up to five `Verify` pods with no broker,
+//! opened one after another, each from exactly one of three trees:
 //!
 //! - B, the base;
 //! - T, the base with the test;
 //! - F, the base with the fix diff, which holds the test (the agent adapter
 //!   returns the fix against the base).
 //!
-//! | Pod | Runs, in order |
-//! |---|---|
-//! | B | the baseline, then each excluded file alone |
-//! | T | the test file twice: R (`verify-file`), then C (`verify-file-again`) |
-//! | F | the test file twice (A, `verify-file`, then A', `verify-file-again`) unless the fix changes nothing outside the test's path or F holds no regular file there, the baseline, then each excluded file F still holds |
+//! | Pod | Opens | Runs, in order | Copies |
+//! |---|---|---|---|
+//! | B | always | the baseline, then each excluded file alone | 1 + n |
+//! | T | always | the test file twice: R (`verify-file`), then C (`verify-file-again`) | 2 |
+//! | F | always | the test file twice (A, `verify-file`, then A', `verify-file-again`) unless the fix changes nothing outside the test's path or F holds no regular file there, the baseline, then each excluded file F still holds | 3 + n (1 + n without A and A') |
+//! | T2, T's tree | when R, C, A and A' give `Passed` | the test file once: R2 (`verify-file-later`) | 1 |
+//! | F2, F's tree | when R2 reproduces alike R | the test file once: A2 (`verify-file-later`) | 1 |
 //!
 //! Before any pod: the test's shape (D4) on T's patch, the fix's patch
 //! (a path that is not UTF-8 is a [`JobFailure`]), `unchanged`, the
@@ -22,7 +24,12 @@
 //!
 //! - `reproduction_test`: [`outcome::fix_status`] of R, C and what ran on
 //!   F: nothing for a fix with no change outside the test's path (it fixed
-//!   nothing), else A and A' when F holds the test file.
+//!   nothing), else A and A' when F holds the test file. A `Passed` there
+//!   is then [`outcome::later_status`] of R2 and A2 (ADR-074, D1): the base
+//!   and the fix observed again after F, so a cause that holds over a whole
+//!   pod and ended between T and F (or came back for F2) is `Unknown`.
+//!   T2 and F2 depend on this field's own runs only, so they open whatever
+//!   the other fields give.
 //! - `reproduction_test_unchanged`: `Passed` when F's patch has a change at
 //!   the test's path equal to T's change there (kind and bytes), else
 //!   `Failed`.
@@ -35,16 +42,19 @@
 //! that names its step. Each pod is closed on every path once it is open,
 //! and a close that fails discards that pod's observations: no status is
 //! returned past a pod that may still hold a run. Data copies live until
-//! the pod closes (ADR-058), so the pods take 1 + n, 2 and 3 + n copies
-//! for n excluded files, F 1 + n when the file does not run there (D8).
+//! the pod closes (ADR-058), so the pods take 1 + n, 2, 3 + n, 1 and 1
+//! copies for n excluded files, F 1 + n when the file does not run there
+//! (D8); T2 and F2 leave the bound 3 + n as it was. T2 and F2 are opened
+//! from a second `Git::snapshot` of T's and F's checkouts, so no snapshot
+//! is held across pods.
 
 use boneli_app::{
     CheckoutId, Git, JobFailure, Phase, PreparedId, RelativePath, Replica, ReplicaPodId, Selection,
     TestReport, WorkspaceBytes,
 };
-use boneli_domain::{CheckStatus, EntryKind, FixChecks, Patch, RunId};
+use boneli_domain::{CheckStatus, EntryKind, FixChecks, Patch, RunId, TestStatus};
 
-use crate::outcome::FixRuns;
+use crate::outcome::{FixRuns, Later};
 use crate::previously_green::{Side, previously_green};
 use crate::reproduction::FILE_RUN;
 use crate::{failure, git_failure, outcome, replica_failure, runner_paths, shape};
@@ -55,6 +65,10 @@ pub(crate) const BASELINE_RUN: &str = "verify-baseline";
 /// The second run of the test file on base plus the test (C) and on base
 /// plus the fix (A').
 pub(crate) const AGAIN_RUN: &str = "verify-file-again";
+
+/// The run of the test file in each later pod: R2 in T2 and A2 in F2
+/// (ADR-074, D1).
+pub(crate) const LATER_RUN: &str = "verify-file-later";
 
 /// The run of the excluded file at `index` of the flattened list.
 pub(crate) fn excluded_run(index: usize) -> String {
@@ -268,8 +282,37 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
         Some((a, again)) => FixRuns::Ran(a, again),
         None => FixRuns::NotHeld,
     };
+    // Pods T2 and F2 (ADR-074, D1): only after a pass on F, and F2 only
+    // after R2 reproduced alike R. Each its own snapshot again.
+    let reproduction_test = match (outcome::fix_status(&r, &c, fix_runs, &file), &a) {
+        (TestStatus::Passed, Some((a, _))) => {
+            let workspace = git
+                .snapshot(&with_test)
+                .map_err(|e| git_failure("snapshot (the test, again)", &e))?;
+            let r2 = in_pod(replica, prepared, "T2", workspace, |pod| {
+                run(replica, pod, "T2", LATER_RUN, &selection)
+            })?;
+            let later = if outcome::reproduces_alike(&r, &r2, &file) {
+                let workspace = git
+                    .snapshot(&with_fix)
+                    .map_err(|e| git_failure("snapshot (the fix, again)", &e))?;
+                let a2 = in_pod(replica, prepared, "F2", workspace, |pod| {
+                    run(replica, pod, "F2", LATER_RUN, &selection)
+                })?;
+                Some(a2)
+            } else {
+                None
+            };
+            let later = match &later {
+                Some(a2) => Later::Both(&r2, a2),
+                None => Later::Base(&r2),
+            };
+            outcome::later_status(&r, &c, a, later, &file)
+        }
+        (first, _) => first,
+    };
     Ok(FixChecks {
-        reproduction_test: outcome::fix_status(&r, &c, fix_runs, &file),
+        reproduction_test,
         reproduction_test_unchanged: unchanged,
         previously_green_tests: previously_green(
             &Side {

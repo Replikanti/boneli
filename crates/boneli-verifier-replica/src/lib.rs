@@ -15,16 +15,21 @@
 //!   (`Selection::File`, D1) in a `Verify` pod with no broker, opened from
 //!   `Git::snapshot` of the base with the test applied and nothing else;
 //!   and its report maps to a `TestStatus` (D6, [`outcome`]).
-//! - **The fix gate** (D7, [`fix`]): the patches, the unchanged test and
-//!   the runner-path rule on both the test and the fix before any pod;
-//!   then three `Verify` pods with no broker, one after another, opened
-//!   from the base (the baseline and each excluded file alone), from the
-//!   base with the test (the test file twice, R and C) and from the base
-//!   with the fix (the test file twice, A and A', the baseline and each
-//!   excluded file the fix keeps). The reproduction test passes only when
-//!   R and C both fail on an assertion, agree case by case, the fix
-//!   changes something outside the test's path, and A and A' both pass
-//!   every case of C and agree ([`outcome::fix_status`]); previously green tests
+//! - **The fix gate** (D7 and ADR-074, [`fix`]): the patches, the
+//!   unchanged test and the runner-path rule on both the test and the fix
+//!   before any pod; then up to five `Verify` pods with no broker, one
+//!   after another, opened from the base (the baseline and each excluded
+//!   file alone), from the base with the test (the test file twice, R and
+//!   C), from the base with the fix (the test file twice, A and A', the
+//!   baseline and each excluded file the fix keeps), and after a pass
+//!   there from the base with the test again (R2) and, when R2 reproduces
+//!   alike R, from the base with the fix again (A2). The reproduction test
+//!   passes only when R and C both fail on an assertion, agree case by
+//!   case, the fix changes something outside the test's path, A and A'
+//!   both pass every case of C and agree ([`outcome::fix_status`]), and
+//!   R2 fails alike R and A2 passes alike A ([`outcome::later_status`]),
+//!   so a cause shared by a whole pod must change state three times in
+//!   step with the pods to pass a fix; previously green tests
 //!   stay green when every case B passed is passed as often with the fix,
 //!   over the baseline and the excluded files alike
 //!   ([`previously_green`]). Lint and typecheck are `NotConfigured`.
