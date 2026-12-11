@@ -2354,6 +2354,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The pod-order measurement, part 2 of #285 (ADR-076 accepted): the
+  full run of `pod-order` on `main` (run 48720801035, commit 6380d74a,
+  all 16 jobs green) found no hit in any cell, Cal.diy (120 measured
+  cycles per leg, 1 void each) and the fixture (480) on x86_64 and
+  arm64, by the rule fixed before the run; the control's CPU burner
+  was detected on both legs. So the fix gate's pod order B, T, F, T2,
+  F2 stays, and ADR-074 D2's known limit points to ADR-076, whose
+  record holds the per-cell tables, the one-sided 95 % bounds (the
+  largest gate bound, 11.58 %, on Cal.diy arm64 `read`), the
+  descriptive tables and the scope: the probe stands in for the tests
+  that flake, GitHub-hosted runners only, and the fixture's pod B is
+  short. No code changes.
 - The fix gate observes the base and the fix again (#279, ADR-074
   accepted; amends ADR-065 D7 and D8): when R, C, A and A' give
   `Passed`, `verify_fix` opens pod T2 from the base with the test and

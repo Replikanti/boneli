@@ -1,6 +1,6 @@
 # ADR-076: The fix gate's pod order, measured
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-11
 
 #285. ADR-074 D2 left a known limit: the fix gate opens its pods in a
@@ -16,7 +16,8 @@ this. Review run 1 of #283 found it by reasoning; nothing measured it.
 This ADR is the measurement's pre-registration: the probe, the chain,
 the statistic, the decision rule, the sample size and the remedies are
 fixed here before any run. It is accepted with the run's tables, or the
-run sends it back (Accept when).
+run sends it back (Accept when). The full run found no hit in any cell,
+with the control detected on both legs, so the order stays (Record).
 
 ## Context
 
@@ -295,11 +296,197 @@ The rule does not drift after the data: the record does not change n,
 α, W, the components, the threshold rule or the decision rule; if it
 must, it says so and measures again.
 
+## Record
+
+**The run.** `pod-order.yml` dispatched on `main` at commit
+`6380d74aaab07911eddc9a8a1498fb0207f9d263` (#286) with `size` full and
+`probes` 2: run 48720801035, attempt 1, 2026-12-11 05:27-09:18 UTC. All
+16 jobs succeeded, so by D3 no shard was run again; there is no other
+run id. The two `pod-order` runs on #286's branch (48709531158,
+48716501796) were smoke runs and are not evidence. The summary job gave a
+verdict per cell on D4's design: Cal.diy 120 measured cycles per leg in
+5 shards of 28 (W = 4), the fixture 480 in one shard of 484, the control
+40 in one of 44, and every shard had exactly its rows (168, 2,904, 264).
+The run took 3 h 51 min of wall-clock and 1,840 runner-minutes, inside
+D4's 2.1-4.1 h and 1,430-2,660. The rows (one TSV per shard) and the
+summary are the run's artifacts `pod-order-<cell>-<shard>` and
+`summary-pod-order`; the tables below are copied from the summary.
+
+**Hosts.** Every shard ran on a fresh GitHub-hosted runner with 4 CPUs.
+Cal.diy x86_64: kernel 7.0.0-1020-azure; s1 and s2 on AMD EPYC 9V45, s3
+on EPYC 9V74, s4 on EPYC 7763, s5 on Intel Xeon Platinum 8573C. Cal.diy
+arm64 and the fixture arm64: 7.0.0-1020-azure, CPU part 0xd49. The
+fixture x86_64: 7.0.0-1020-azure, EPYC 9V74. The control x86_64:
+7.0.0-1018-aws, Intel Xeon 6975P-C; the control arm64: 7.0.0-1020-azure,
+CPU part 0xd84. No host reported `scaling_cur_freq` except the Cal.diy
+x86_64 ones.
+
+**Voids.** One measured cycle per Cal.diy leg (arm64 s4 cycle 16, x86_64
+s5 cycle 20) and one warm-up cycle per leg (arm64 s4 cycle 1, x86_64 s2
+cycle 2) are void, each through its pod B: the `unit` suite exited with
+1 while its report held no failed or errored case (ADR-058 D7), so the
+excluded file was not run. 4 void B pods of 280; no probe pod was void,
+and the fixture and the control had none. 50 × 1 ≤ 120, so both Cal.diy
+cells are under the cap; 119 cycles count in each.
+
+**The decision: Q1 against Q2, first runs.** b = cycles where Q1 failed
+and Q2 passed, c the reverse; p the exact one-sided McNemar tail in each
+direction; Holm over the four components with b > c; the last two
+columns as D4 defines them (below).
+
+| cell | component | b | c | p (b > c) | p (c > b) | Holm | b/n upper (95 %) | gate bound |
+|---|---|---|---|---|---|---|---|---|
+| Cal.diy arm64 (n 119) | cpu | 24 | 31 | 0.860 | 0.209 | no | 0.2685 | 0.0721 |
+| | timer | 24 | 30 | 0.830 | 0.248 | no | 0.2685 | 0.0721 |
+| | read | 32 | 18 | 0.0325 | 0.984 | no | 0.3404 | 0.1158 |
+| | spawn | 25 | 20 | 0.276 | 0.814 | no | 0.2776 | 0.0771 |
+| Cal.diy x86_64 (n 119) | cpu | 16 | 23 | 0.900 | 0.168 | no | 0.1941 | 0.0377 |
+| | timer | 25 | 29 | 0.752 | 0.342 | no | 0.2776 | 0.0771 |
+| | read | 25 | 19 | 0.226 | 0.854 | no | 0.2776 | 0.0771 |
+| | spawn | 18 | 28 | 0.948 | 0.0920 | no | 0.2130 | 0.0454 |
+| fixture arm64 (n 480) | cpu | 75 | 99 | 0.971 | 0.0405 | no | 0.1854 | 0.0344 |
+| | timer | 102 | 130 | 0.972 | 0.0380 | no | 0.2448 | 0.0599 |
+| | read | 120 | 97 | 0.0676 | 0.9485 | no | 0.2839 | 0.0806 |
+| | spawn | 81 | 83 | 0.593 | 0.469 | no | 0.1987 | 0.0395 |
+| fixture x86_64 (n 480) | cpu | 101 | 115 | 0.846 | 0.188 | no | 0.2426 | 0.0589 |
+| | timer | 119 | 108 | 0.2535 | 0.787 | no | 0.2817 | 0.0793 |
+| | read | 106 | 110 | 0.633 | 0.419 | no | 0.2535 | 0.0643 |
+| | spawn | 94 | 89 | 0.384 | 0.671 | no | 0.2273 | 0.0517 |
+| control arm64 (n 40) | cpu | 34 | 0 | 5.8e-11 | 1 | HIT | 0.9204 | 0.8471 |
+| | timer | 16 | 6 | 0.0262 | 0.9915 | HIT | 0.5298 | 0.2807 |
+| | read | 37 | 0 | 7.3e-12 | 1 | HIT | 0.9696 | 0.9402 |
+| | spawn | 38 | 0 | 3.6e-12 | 1 | HIT | 0.9833 | 0.9669 |
+| control x86_64 (n 40) | cpu | 38 | 0 | 3.6e-12 | 1 | HIT | 0.9833 | 0.9669 |
+| | timer | 6 | 20 | 0.999 | 0.0047 | no | 0.2647 | 0.0701 |
+| | read | 36 | 0 | 1.5e-11 | 1 | HIT | 0.9543 | 0.9107 |
+| | spawn | 35 | 0 | 2.9e-11 | 1 | HIT | 0.9378 | 0.8795 |
+
+The smallest p with b > c in the four measured cells is Cal.diy arm64
+`read`, 0.0325, above Holm's first bound 0.0125, so no cell rejects
+anything: **no hit**. The control rejected `cpu` and `spawn` on both
+legs and `timer` on arm64 (`read` too, outside the rule, as D3
+expected), so the harness saw the planted cause on its own runners in
+this run. On x86_64 the control's `timer` went the other way (6 against
+20), as on the dev host (D3). The rule needed only what it names: no
+case outside D5 arose.
+
+**The b/n upper and gate bound columns.** D4 defines them: b/n upper is
+the one-sided 95 % Wilson upper bound of p_b, the chance per cycle that
+the observing pod after a full-baseline pod fails and the one after a
+one-file pod passes; the gate bound is its square, the chance that a
+no-op fix passes both (T, F) pairs of ADR-074's gate when the two pairs
+are taken as independent, as ADR-074 D2's pod-wide row takes them. Each
+is a bound on its own component and cell. With no carry-over and q =
+1/2, p_b = 1/4 and the square is ADR-074's 6.25 %; a bound above 6.25 %
+is therefore not a measured excess but the part of the data's
+uncertainty a sample of this size cannot remove: D4 predicted about
+9.2 % for Cal.diy and 7.6 % for the fixture at b = c. What the column
+implies is that a carry-over through that component which would raise a
+no-op fix's pass rate past the printed figure is excluded at 95 %
+(one-sided), and one below it is not. The largest figures are Cal.diy
+arm64 `read`, 11.58 % (b 32, c 18, δ = (b − c)/n = 0.118 from the
+table), under the 12.25 % that D4's detectable δ = 0.20 gives; Cal.diy
+x86_64 7.71 % (`timer`, `read`); the fixture 8.06 % (arm64 `read`) and
+7.93 % (x86_64 `timer`). ADR-074's bounds stay as ADR-074 states them;
+within these bounds the measurement found no carry-over it can tell
+from chance.
+
+**Reverse shifts** (c > b, reported, not acted on, D3): the fixture
+arm64's `cpu` (99 against 75, p 0.0405) and `timer` (130 against 102,
+p 0.0380), Cal.diy x86_64 `spawn` (28 against 18, p 0.092). These
+would refuse real fixes more often, never pass a no-op fix.
+
+**Second runs** (reported, no decision), b/c for cpu, timer, read,
+spawn: Cal.diy arm64 30/23, 25/25, 34/19, 22/15; Cal.diy x86_64 20/21,
+23/33, 18/17, 20/20; the fixture arm64 90/84, 126/115, 0/0, 78/84; the
+fixture x86_64 107/113, 124/111, 1/0, 89/93; the control arm64 33/0,
+20/4, 24/0, 40/0; the control x86_64 37/0, 3/20, 40/0, 38/0. A second
+run's `read` is faster than a first run's (the fixture arm64: 35.8
+against 42.2 ms on average, computed from the rows), and all 960
+measured second runs there passed it, hence 0 and 1 discordant cycles
+on the fixture.
+
+**Per shard** (first runs, b/c for cpu, timer, read, spawn; D3 has the
+summary print them so that every shard's b and c are on the record
+before any shard could be run again; none was):
+
+| shard | Cal.diy arm64 | Cal.diy x86_64 |
+|---|---|---|
+| s1 | 3/3, 6/6, 9/2, 4/2 | 8/3, 6/6, 2/2, 6/5 |
+| s2 | 7/8, 8/5, 10/1, 6/6 | 2/3, 2/8, 5/6, 1/7 |
+| s3 | 3/7, 1/10, 4/5, 6/3 | 1/7, 7/4, 9/1, 3/4 |
+| s4 (arm64 1 void) | 5/6, 5/2, 3/5, 2/4 | 5/4, 5/7, 5/6, 3/8 |
+| s5 (x86_64 1 void) | 6/7, 4/7, 6/5, 7/5 | 0/6, 5/4, 4/4, 5/4 |
+
+**Descriptive only** (D3: no decision rests on these). Sign tests of Q1
+against Q2 over every cycle that counts, warm-up included (Cal.diy 138,
+the fixture 484, the control 44), as Q1 larger / Q2 larger, one-sided p
+of Q1 larger:
+
+| measure | Cal.diy arm64 | Cal.diy x86_64 | fixture arm64 | fixture x86_64 |
+|---|---|---|---|---|
+| cpu | 71/67, 0.40 | 71/67, 0.40 | 242/239, 0.46 | 229/253, 0.87 |
+| timer | 59/77, 0.95 | 68/68, 0.53 | 227/250, 0.86 | 246/236, 0.34 |
+| read | 95/43, 5.7e-6 | 73/65, 0.28 | 272/212, 0.0036 | 252/232, 0.19 |
+| spawn | 82/56, 0.016 | 67/70, 0.63 | 232/252, 0.83 | 262/222, 0.038 |
+| open_ms | 90/48, 2.2e-4 | 73/65, 0.28 | 212/205, 0.38 | 222/233, 0.71 |
+| test_ms | 73/62, 0.19 | 60/74, 0.90 | 206/234, 0.92 | 238/217, 0.17 |
+
+In the control every measure but `timer` was larger in Q1 in all 44
+cycles on both legs. On Cal.diy arm64, Q1's file reads, its process
+starts and its pod's open took longer than Q2's more often than chance
+gives; the size is small (medians of the first runs, computed from the
+rows: `read` 11.43 against 11.30 ms, `spawn` 88.1 against 87.0 ms, open
+50.46 against 50.35 s), and at the running median it moved the
+outcomes by b 32 against c 18 on `read`, which the rule does not tell
+from chance. The fixture arm64 shows the `read` direction too, after a
+pod B of 0.1-0.2 s. Q1 opened at a higher load average than Q2 on
+Cal.diy (load1 at open, means: arm64 6.38 against 3.42, x86_64 7.12
+against 3.97), which is the one-minute average still carrying pod B's
+baseline; dirty memory at open was 0.2-0.5 MB in both positions, and
+the I/O pressure while open went the other way on the two legs (arm64
+6.7 against 1.7 ms of PSI `some`, x86_64 5.3 against 23.2 ms). Pod B's
+baseline took 163.6-304.4 s on x86_64 and 173.9-202.5 s on arm64, a
+probe pod's file run 1.0-1.8 s, a pod's open 46.7 and 50.5 s on
+average.
+
+**The decision (D5).** No hit in any cell, and the control detected on
+both legs: this ADR is accepted, ADR-074 D2's known-limit bullet gets
+one sentence pointing here, and the order B, T, F, T2, F2 stays. No
+replication run is due and no pod is added. The rule was applied as
+fixed: n, α, W, the components, the threshold rule and the decision
+rule are those of D1-D5.
+
+**What the record does not show.** The claim is scoped as the
+Consequences state it, and three limits stay:
+
+- The probe stands in for the tests that flake. It shows that a pod
+  after a full baseline does not change the outcome of a test at the
+  edge of its threshold in CPU time, timer wake-up, file reads or
+  process start-up beyond the bounds above; a carry-over through
+  another channel (state inside PostgreSQL, which is per pod, or a
+  test's own files) is not measured, and neither are the real
+  intermittent tests of Cal.diy, whose rates allow no sample (Context).
+- The evidence covers GitHub-hosted x86_64 and arm64 runners of 4 CPUs
+  (Azure, one AWS host for the x86_64 control), not customer hosts:
+  bare metal with turbo and thermal limits or slower disks may carry
+  more from one pod to the next (#32, #33). `pod-order.yml` runs again
+  on other runners by dispatch.
+- The fixture's pod B runs a baseline of 0.1-0.2 s, so its cells, the
+  ones with the finer δ = 0.10, test the order of short pods only. The
+  carry-over from a heavy baseline is Cal.diy's cell, which detects δ =
+  0.20 with about 80 % power and leaves the bounds above, up to 11.58 %
+  on arm64 `read`.
+
+The measurement ran without code checks; #233 part 2 runs it again on
+Cal.diy with its checks (D2).
+
 ## Consequences
 
 - The known limit gets evidence or a remedy chosen by a rule fixed before
   the data, for the four mechanisms the probe senses and the timing of
-  the harness's own steps, on both legs.
+  the harness's own steps, on both legs. The run gave evidence: no hit,
+  the order stays, and ADR-074 D2's known limit points here (Record).
 - `pod-order.yml` stays on `main`, dispatch-only plus a smoke run on
   pull requests that touch it, so the measurement runs again after the
   pod schedule changes or #233 part 2 lands (operator, STOP 1). No
