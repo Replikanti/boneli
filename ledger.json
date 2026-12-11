@@ -2988,7 +2988,7 @@
    "title": "Fix gate: measure whether a pod's outcome depends on the previous pod (ADR-074 pod order)",
    "epic": null,
    "order": 117,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "4769d0bc",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2997,7 +2997,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-11T02:00:13+00:00",
+   "updated_at": "2026-12-11T03:13:45+00:00",
    "priority": "P?",
    "size": "medium",
    "deps": [],
@@ -3007,14 +3007,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-10T05:05:01+00:00",
-   "issue": 17,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "7e61838b",
-   "note": "PR 1 #239 + PR 2 #261 merged; PR 3a #270 in QA + review; 3b (gate) follows"
-  },
   {
    "at": "2026-12-10T05:59:07+00:00",
    "issue": 17,
@@ -3406,6 +3398,14 @@
    "to": "plan-review",
    "by": "4769d0bc",
    "note": null
+  },
+  {
+   "at": "2026-12-11T03:13:45+00:00",
+   "issue": 285,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "4769d0bc",
+   "note": null
   }
  ],
  "open": [
@@ -3431,7 +3431,7 @@
   285
  ],
  "xopen": [],
- "updated_at": "2026-12-11T02:00:13+00:00",
+ "updated_at": "2026-12-11T03:13:45+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
