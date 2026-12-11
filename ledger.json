@@ -2988,16 +2988,16 @@
    "title": "Fix gate: measure whether a pod's outcome depends on the previous pod (ADR-074 pod order)",
    "epic": null,
    "order": 117,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "4769d0bc",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 286,
    "note": "",
-   "updated_at": "2026-12-11T03:13:45+00:00",
+   "updated_at": "2026-12-11T04:23:15+00:00",
    "priority": "P?",
    "size": "medium",
    "deps": [],
@@ -3007,14 +3007,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-10T05:59:07+00:00",
-   "issue": 17,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "7e61838b",
-   "note": "PR 1 #239 + PR 2 #261 + PR 3a #270 merged; next: 3b (the fix gate, closes #17; ADR-065 accepted then)"
-  },
   {
    "at": "2026-12-10T09:13:06+00:00",
    "issue": 14,
@@ -3406,6 +3398,14 @@
    "to": "implementing",
    "by": "4769d0bc",
    "note": null
+  },
+  {
+   "at": "2026-12-11T04:23:15+00:00",
+   "issue": 285,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "4769d0bc",
+   "note": null
   }
  ],
  "open": [
@@ -3431,7 +3431,7 @@
   285
  ],
  "xopen": [],
- "updated_at": "2026-12-11T03:13:45+00:00",
+ "updated_at": "2026-12-11T04:23:15+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
