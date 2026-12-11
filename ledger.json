@@ -2616,7 +2616,7 @@
    "title": "Fix gate: lint and typecheck commands in the replica format",
    "epic": null,
    "order": 102,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "da66793e",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2624,8 +2624,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 284,
-   "note": "",
-   "updated_at": "2026-12-11T00:40:14+00:00",
+   "note": "PR 1 merged (#284, ADR-075); PR 2 next: Cal.diy [checks] lint+typecheck, setup files in typecheck config_paths (STOP 2 choice a), measurement x86_64+arm64",
+   "updated_at": "2026-12-11T10:26:24+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3035,14 +3035,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-10T17:03:20+00:00",
-   "issue": 17,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "6a72f972",
-   "note": "taken over from 7e61838b"
-  },
-  {
    "at": "2026-12-10T17:03:29+00:00",
    "issue": 17,
    "from": "implementing",
@@ -3433,6 +3425,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-11T10:26:24+00:00",
+   "issue": 233,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "da66793e",
+   "note": "PR 1 merged (#284, ADR-075); PR 2 next: Cal.diy [checks] lint+typecheck, setup files in typecheck config_paths (STOP 2 choice a), measurement x86_64+arm64"
   }
  ],
  "open": [
@@ -3459,7 +3459,7 @@
   288
  ],
  "xopen": [],
- "updated_at": "2026-12-11T09:52:06+00:00",
+ "updated_at": "2026-12-11T10:26:24+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
