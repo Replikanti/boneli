@@ -359,7 +359,7 @@ run with lint and typecheck `NotConfigured`.
      declares a check with `after_setup = true`. The same open-time code
      runs before every test run of ADR-065 (a seed program could rewrite
      `vitest.config.mts` in the pod), which ADR-065 known limit 2 does
-     not name.
+     not name; that exposure of the test runs is #288.
   5. **An agent's configuration declares no check** (D4) until #281.
 
 ## Alternatives considered
