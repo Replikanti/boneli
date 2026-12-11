@@ -401,12 +401,24 @@ config_paths = ["biome.json"]
 #   through jiti when one exists, `prisma.config` and `prisma.config.<ext>`
 #   for 12 extensions, and the same names under `.config/` (the folder,
 #   so everything beneath it). None of these exists at the pinned
-#   commit but the first six. A trace of `prisma generate` in the pod
-#   (every module load of its 4 processes through a `--require` hook)
-#   names no workspace file outside `node_modules` but these, the three
-#   `package.json` files and the guarded link.
+#   commit but the first six;
+# - what setup's generators load by name from the working folder
+#   `/workspace`, read from their sources (a trace sees only files the
+#   base has): `prisma-kysely` formats its output with
+#   `prettier.resolveConfig(process.cwd())`, which `require`s a `.js` or
+#   `.cjs` configuration and loads the `plugins` any configuration names.
+#   The root names Prettier 2.8.7 and 3.6.2 (the two in `yarn.lock`)
+#   search, `package.json` aside (refused at any depth): `package.yaml`
+#   and 18 `.prettierrc` and `prettier.config` names. None exists at the
+#   pinned commit. `zod-prisma-types` reads only `package.json`, and
+#   ts-node in the enum generator only `tsconfig.json`, refused at any
+#   depth.
+# A trace of `prisma generate` in the pod (every CommonJS module load of
+# its 4 processes through a `--require` hook) names no workspace file
+# outside `node_modules` but these, the three `package.json` files and
+# the guarded link.
 # Limits (ADR-075 D5, from 3 replica-acceptance attempts per leg, 2
-# clean runs each): the slowest run took 168.1 s (arm64; 144.9-168.1 s
+# clean runs each): the slowest run took 168.1 s (arm64; 88.9-168.1 s
 # over both legs), so `wall_ms` is 6.2 × 168.1 = 1,042.2 s rounded up to
 # 18 min. A clean run prints nothing and two planted findings 214 B. The
 # pod's `memory.peak` reached 3,864,215,552 B, under 8 GiB / 1.4 =
@@ -420,4 +432,4 @@ after_setup = true
 wall_ms = 1080000
 output_bytes = 8388608
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", NODE_OPTIONS = "--max-old-space-size=6144" }
-config_paths = ["packages/tsconfig/base.json", "packages/tsconfig/nextjs.json", "packages/tsconfig/react-library.json", "packages/prisma/schema.prisma", "packages/prisma/run-enum-generator.js", "packages/prisma/enum-generator.ts", "prisma/.env", ".config", "prisma.config", "prisma.config.js", "prisma.config.ts", "prisma.config.mjs", "prisma.config.cjs", "prisma.config.mts", "prisma.config.cts", "prisma.config.json", "prisma.config.jsonc", "prisma.config.json5", "prisma.config.yaml", "prisma.config.yml", "prisma.config.toml"]
+config_paths = ["packages/tsconfig/base.json", "packages/tsconfig/nextjs.json", "packages/tsconfig/react-library.json", "packages/prisma/schema.prisma", "packages/prisma/run-enum-generator.js", "packages/prisma/enum-generator.ts", "prisma/.env", ".config", "prisma.config", "prisma.config.js", "prisma.config.ts", "prisma.config.mjs", "prisma.config.cjs", "prisma.config.mts", "prisma.config.cts", "prisma.config.json", "prisma.config.jsonc", "prisma.config.json5", "prisma.config.yaml", "prisma.config.yml", "prisma.config.toml", "package.yaml", ".prettierrc", ".prettierrc.json", ".prettierrc.yaml", ".prettierrc.yml", ".prettierrc.json5", ".prettierrc.js", ".prettierrc.ts", ".prettierrc.mjs", ".prettierrc.mts", ".prettierrc.cjs", ".prettierrc.cts", "prettier.config.js", "prettier.config.ts", "prettier.config.mjs", "prettier.config.mts", "prettier.config.cjs", "prettier.config.cts", ".prettierrc.toml"]

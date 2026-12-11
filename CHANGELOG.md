@@ -2384,9 +2384,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--incremental false`, after setup, `failure_exit` 2, tsc's measured
   findings code), with the typecheck's `extends` chain and every file
   setup's `prisma generate` executes or loads as configuration in its
-  `config_paths` (21 paths), and a guard setup step right before
-  `prisma generate` that fails the open unless `packages/prisma/.env`
-  is still the base's symlink to `../../.env`. Limits from 3 attempts
+  `config_paths`, with the Prettier configuration names `prisma-kysely`
+  resolves from the workspace root (40 paths), and a guard setup step
+  right before `prisma generate` that fails the open unless
+  `packages/prisma/.env` is still the base's symlink to `../../.env`. Limits from 3 attempts
   per leg (ADR-075 D5): lint 2.9-5.6 s → `wall_ms` 1 min, typecheck
   88.9-168.1 s → 18 min, `memory.peak` at most 3.86 GB, so the run pod
   keeps 8 GiB; a fix gate on Cal.diy takes 3.1-5.7 min more.

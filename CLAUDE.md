@@ -595,9 +595,10 @@ checks an unhandled rejection under the unit suite's exclusions is still
 fix gate runs them (#233, ADR-075): through `open_checked` in a pod K
 and in its main pod, which must both be clean with equal statuses; the
 workspace's size and the tracked files setup wrote, which must be runner
-paths; a trace of setup's `prisma generate` (every module load of every
-process through a `--require` hook, and Prisma's env and configuration
-debug lines), whose workspace paths must be covered; the exposure probe
+paths; a trace of setup's `prisma generate` (every CommonJS module load
+of every Node process through a `--require` hook, and Prisma's env and
+configuration debug lines), whose workspace paths must be covered, and
+the Prettier version `prisma-kysely` resolves; the exposure probe
 and the tools' exit codes, printed; a pod P with a planted finding per
 check, which must be `Findings` naming the file; and a pod G whose
 `packages/prisma/.env` is a file, which the guard setup step must refuse

@@ -428,17 +428,31 @@ slow run is never judged short.
        the data steps' Prisma commands too. Its cost is one exec per pod.
        The general rule, a change at a base link whose target is a
        runner path, refused for every replica, is #288's.
+     - The generators look up configuration by name in the working
+       folder `/workspace`, read from their sources as Prisma's lookups
+       were. `prisma-kysely` 2.2.0 formats its output through
+       `prettier.resolveConfig(process.cwd())`, which `require`s a `.js`
+       or `.cjs` configuration and loads the `plugins` any configuration
+       names, so such a file runs code in setup. `yarn.lock` at the pin
+       holds Prettier 2.8.7 and 3.6.2; the trace prints the one the
+       generator resolves. Listed, for both versions' search places:
+       `package.yaml` and the 18 `.prettierrc` and `prettier.config`
+       names (`package.json` is refused at any depth). None exists at
+       the pin. `zod-prisma-types` 3.2.4 reads only `package.json`, and
+       ts-node in the enum generator only `tsconfig.json`, which is
+       refused at any depth (D1).
      - The typecheck's `extends` chain, `packages/tsconfig/base.json`,
        `nextjs.json` and `react-library.json` (known limit 3).
 
      `replica::cal_diy` checks the list in the pod: it runs `prisma
      generate` again with a `--require` hook in `NODE_OPTIONS` that logs
-     every module load of every process to a file (Prisma passes its
-     environment to each generator; `NODE_DEBUG=module` would not do,
-     since a generator's standard error is Prisma's JSON-RPC channel,
-     which swallows it) and with Prisma's env and configuration debug
-     output, and every workspace path outside the sealed dependencies it
-     loads or names must be a runner path, beneath one, a name the gate
+     to a file every CommonJS module (`Module.prototype.load`) every
+     Node process loads (Prisma passes its environment to each
+     generator; `NODE_DEBUG=module` would not do, since a generator's
+     standard error is Prisma's JSON-RPC channel, which swallows it) and
+     with Prisma's env and configuration debug output, and every
+     workspace path outside the sealed dependencies it loads or names
+     must be a runner path, beneath one, a name the gate
      refuses at any depth (`package.json`, `tsconfig*.json`) or the
      guarded link; and every tracked file written since setup began must
      be a runner path. Measured on both legs: 4 processes, 1,414
@@ -447,7 +461,13 @@ slow run is never judged short.
      written since setup began tracked. Its exposure probe replaced
      `packages/prisma/.env` by a file that sets `NODE_OPTIONS`, and the
      three generators' processes loaded the probe: the guard closes a
-     real path, not a hypothetical one. A pin that adds an
+     real path, not a hypothetical one. The trace cannot see an ES
+     module loaded through `import()` or `import`, a file read without
+     `require`, or a file a tool looks up by name that the base does not
+     have; it pins the list against the base, and the lookups by name
+     come from the tools' sources (the bullets above). A pin that moves
+     a tool to such a lookup is caught by reading its source, not by
+     the trace. A pin that adds an
      in-tree import to the enum generator, or a Prisma version with a new
      lookup, fails it there. Measured on Cal.diy's history (the 4,986
      fix commits of D1): 59 (1.18 %) change `schema.prisma`, 1 the enum

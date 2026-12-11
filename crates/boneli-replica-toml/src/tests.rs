@@ -3618,7 +3618,7 @@ const CAL_DIY_LINT_SCOPES: [&str; 11] = [
 /// The typecheck's paths (ADR-075, known limits 3 and 4): the `extends`
 /// chain, what setup's `prisma generate` executes, its other `.env` and
 /// its configuration file, by every name Prisma 6.16.1 looks for.
-const CAL_DIY_TYPECHECK_PATHS: [&str; 21] = [
+const CAL_DIY_TYPECHECK_PATHS: [&str; 40] = [
     "packages/tsconfig/base.json",
     "packages/tsconfig/nextjs.json",
     "packages/tsconfig/react-library.json",
@@ -3640,6 +3640,52 @@ const CAL_DIY_TYPECHECK_PATHS: [&str; 21] = [
     "prisma.config.yaml",
     "prisma.config.yml",
     "prisma.config.toml",
+    "package.yaml",
+    ".prettierrc",
+    ".prettierrc.json",
+    ".prettierrc.yaml",
+    ".prettierrc.yml",
+    ".prettierrc.json5",
+    ".prettierrc.js",
+    ".prettierrc.ts",
+    ".prettierrc.mjs",
+    ".prettierrc.mts",
+    ".prettierrc.cjs",
+    ".prettierrc.cts",
+    "prettier.config.js",
+    "prettier.config.ts",
+    "prettier.config.mjs",
+    "prettier.config.mts",
+    "prettier.config.cjs",
+    "prettier.config.cts",
+    ".prettierrc.toml",
+];
+
+/// The root names Prettier searches from the working folder, as
+/// `prettier.resolveConfig` does in `prisma-kysely` (Prettier 2.8.7's
+/// `resolve-config.js` and 3.6.2's `config-searcher.js` search places;
+/// `package.json` is refused at any depth).
+const PRETTIER_ROOT_NAMES: [&str; 20] = [
+    "package.json",
+    "package.yaml",
+    ".prettierrc",
+    ".prettierrc.json",
+    ".prettierrc.yaml",
+    ".prettierrc.yml",
+    ".prettierrc.json5",
+    ".prettierrc.js",
+    ".prettierrc.ts",
+    ".prettierrc.mjs",
+    ".prettierrc.mts",
+    ".prettierrc.cjs",
+    ".prettierrc.cts",
+    "prettier.config.js",
+    "prettier.config.ts",
+    "prettier.config.mjs",
+    "prettier.config.mts",
+    "prettier.config.cjs",
+    "prettier.config.cts",
+    ".prettierrc.toml",
 ];
 
 /// Cal.diy declares both checks as #233 measured them: lint before
@@ -3751,6 +3797,14 @@ fn cal_diy_runner_paths_cover_setup_inputs() {
         ".env",
     ] {
         assert!(covered(path), "{path} in {runner:?}");
+    }
+    // `prisma-kysely` resolves Prettier's configuration from
+    // `/workspace` during `prisma generate`.
+    for name in PRETTIER_ROOT_NAMES {
+        assert!(
+            covered(name) || name == "package.json",
+            "{name} in {runner:?}"
+        );
     }
     for path in [
         "packages/prisma/index.ts",

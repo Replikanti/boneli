@@ -11,8 +11,10 @@
 //!   against `[limits.run]`, and the tracked files written since setup
 //!   began, each of which must be a runner path.
 //! - At the end of the main pod: setup's `prisma generate` again with
-//!   every module load of every process logged and Prisma's env and
-//!   configuration debug lines,
+//!   every CommonJS module load of every Node process logged (not ESM
+//!   `import()`, and never a file looked up by name that the base lacks)
+//!   and Prisma's env and configuration debug lines, and the Prettier
+//!   `prisma-kysely` resolves (printed),
 //!   whose every workspace path outside the sealed dependencies must be a
 //!   runner path, beneath one, a name the gate refuses at any depth or the
 //!   base link the guard step keeps; the exposure probe (printed); and
@@ -471,7 +473,7 @@ fn traced_paths(log: &str, output: &str) -> (BTreeSet<String>, BTreeSet<String>,
     (paths, pids, debug)
 }
 
-/// Setup's traced step again with every module load logged and Prisma's
+/// Setup's traced step again with every CommonJS module load logged and Prisma's
 /// env and configuration debug output, then the exposure probe and the
 /// tools' exit codes; last in the main pod.
 pub(super) fn trace_and_probe(
@@ -543,6 +545,27 @@ pub(super) fn trace_and_probe(
     assert!(
         all.contains(generator),
         "the trace does not show {generator} loaded"
+    );
+    // The Prettier the kysely generator formats with (it resolves its
+    // configuration from the working folder, ADR-075 known limit 4), and
+    // the Prettier files the trace saw loaded.
+    let (status, text) = sh(
+        pods,
+        pod,
+        "exec /usr/local/bin/node -e \"$1\"",
+        &["const path = require('path'); \
+           const k = require.resolve('prisma-kysely/package.json', { paths: ['/workspace/packages/prisma'] }); \
+           const p = require.resolve('prettier/package.json', { paths: [path.dirname(k)] }); \
+           console.log(path.dirname(k) + ' resolves ' + path.dirname(p) + ' ' + require(p).version);"],
+    );
+    let prettier: BTreeSet<&str> = all
+        .iter()
+        .filter_map(|p| p.split_once("node_modules/prettier/").map(|(head, _)| head))
+        .collect();
+    println!(
+        "replica acceptance: Prettier: {status:?}, {}; the trace loaded node_modules/prettier \
+         under {prettier:?}",
+        text.trim()
     );
 
     // The exposure probe (printed): the guarded link replaced by a file
