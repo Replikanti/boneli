@@ -2375,6 +2375,33 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `verifier::gates_end_to_end` declares two `node --check` stand-ins (lint
   before setup, typecheck after it) and adds a fix with a file that is no
   valid JavaScript and two fixes on a red base (60 `Verify` pods, 45 before).
+- Lint and typecheck in the fix gate, part 2 of 3 (#233, ADR-075 still
+  proposed): `replicas/cal-diy.toml` declares `[checks.lint]` (one
+  `biome lint --diagnostic-level=error` over the 11 scopes of turbo's
+  `lint` task, before setup, `failure_exit` 1) and `[checks.typecheck]`
+  (a `/bin/sh -c` script that runs turbo's `type-check:ci` graph one
+  `tsc` at a time, the two trpc builds and 7 `--noEmit` runs with
+  `--incremental false`, after setup, `failure_exit` 2, tsc's measured
+  findings code), with the typecheck's `extends` chain and every file
+  setup's `prisma generate` executes or loads as configuration in its
+  `config_paths`, with the Prettier configuration names `prisma-kysely`
+  resolves from the workspace root (40 paths), and a guard setup step
+  right before `prisma generate` that fails the open unless
+  `packages/prisma/.env` is still the base's symlink to `../../.env`. Limits from 3 attempts
+  per leg (ADR-075 D5): lint 2.9-5.6 s → `wall_ms` 1 min, typecheck
+  88.9-168.1 s → 18 min, `memory.peak` at most 3.86 GB, so the run pod
+  keeps 8 GiB; a fix gate on Cal.diy takes 3.1-5.7 min more.
+  `replica::cal_diy` opens pod K and its main pod through `open_checked`
+  (both clean, equal statuses), checks the workspace's size and that
+  setup overwrote no tracked file outside the runner paths, traces setup's
+  `prisma generate` through a `--require` hook in every process and
+  Prisma's env and configuration debug lines (every workspace path must be
+  covered), prints the exposure probe and the tools' exit codes, and
+  opens a pod with a planted finding per check and a pod whose
+  `packages/prisma/.env` is a file, which the guard refuses; Documenso
+  prints `no code checks`. The pod-order chain opens pod B through
+  `open_checked` when the configuration declares a check, and the
+  workflow's Cal.diy shard count follows ADR-075 D6's rule.
 
 ### Changed
 

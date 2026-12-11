@@ -36,10 +36,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use boneli_app::{
-    CaseOutcome, CheckoutId, Command, ExcludedFiles, ExecResult, ExitStatus, Git, ImageOrigin,
-    ImageRef, LayerRef, Limits, Phase, PreparedId, Refusals, RelativePath, Replica, ReplicaError,
-    ReplicaPodId, RepoUrl, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
-    ServiceRefusals, TestCase, TestReport, WorkspaceBytes,
+    CaseOutcome, CheckoutId, CodeCheck, CodeCheckRun, Command, ExcludedFiles, ExecResult,
+    ExitStatus, Git, ImageOrigin, ImageRef, LayerRef, Limits, Phase, PreparedId, Refusals,
+    RelativePath, Replica, ReplicaError, ReplicaPodId, RepoUrl, Sandbox, SandboxError, SandboxId,
+    SandboxSpec, Selection, ServiceRefusals, TestCase, TestReport, WorkspaceBytes,
 };
 use boneli_domain::CommitSha;
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
@@ -58,6 +58,7 @@ use boneli_sandbox_linux::{
     DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, LinuxSandbox,
 };
 
+use super::code_checks::{self, CodeCheckProbes};
 use super::{
     EGRESS_BUILD, EGRESS_VAR, Egress, Held, exec, file as whole, image_store, linux_sandbox,
     named_binary, operator, parts, psql, pull_images, run, shim_copy, single, timed,
@@ -163,6 +164,9 @@ pub(super) struct Checks {
     /// rejections go unhandled: its run must still be `NoReport` under the
     /// suite's exclusions (ADR-071, D3).
     pub rejection_probe: Option<Probe>,
+    /// What the code checks' pods plant and replace (#233, ADR-075):
+    /// `Some` exactly when the configuration declares a check.
+    pub code_checks: Option<CodeCheckProbes>,
 }
 
 /// Where [`rejection_probe`] plants its file: the suite whose baseline
@@ -227,18 +231,18 @@ const KEEP: &str = "BONELI_REPLICA_KEEP_OUTPUT";
 
 /// One exec as the recorder saw it.
 #[derive(Clone)]
-struct Seen {
-    what: String,
+pub(crate) struct Seen {
+    pub(crate) what: String,
     /// Whether it is a data step: a command with the seed database's URL
     /// in its environment.
     data_step: bool,
-    millis: u64,
+    pub(crate) millis: u64,
     status: String,
-    stdout: usize,
-    stderr: usize,
+    pub(crate) stdout: usize,
+    pub(crate) stderr: usize,
     /// The pod's `memory.peak` after the command: its own cgroup's peak
     /// so far, tmpfs pages included, the figure `memory_bytes` bounds.
-    pod_peak: u64,
+    pub(crate) pod_peak: u64,
 }
 
 /// The largest `memory.peak` of the pods' cgroups beside the test's own.
@@ -474,6 +478,9 @@ pub(crate) struct Recorder {
     artifacts: Vec<String>,
     /// `/` and the seed database's name: a data step's URL ends in it.
     seed_suffix: String,
+    /// The code checks (ADR-075): each one's name and whole command,
+    /// whose exec is `check <name>`.
+    checks: Vec<(String, Vec<String>)>,
 }
 
 impl Recorder {
@@ -509,6 +516,11 @@ impl Recorder {
         if words.first() == Some(&"/bin/sh") && words.get(3) == Some(&"boneli-artifact") {
             let kind = if words.len() == 5 { "start" } else { "append" };
             return format!("artifact {kind}");
+        }
+        if let Some((name, _)) = self.checks.iter().find(|(_, argv)| {
+            words.len() == argv.len() && words.iter().zip(argv).all(|(w, a)| w == a)
+        }) {
+            return format!("check {name}");
         }
         if words.first().is_some_and(|w| w.ends_with("/cat"))
             && words
@@ -565,7 +577,7 @@ impl Recorder {
         String::from_utf8_lossy(&report[from..to]).into_owned()
     }
 
-    fn seen(&self) -> Vec<Seen> {
+    pub(crate) fn seen(&self) -> Vec<Seen> {
         self.seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1277,6 +1289,16 @@ pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>) -> Shipped {
             .map(|a| a.destination.clone())
             .collect(),
         seed_suffix: format!("/{}", data.seed_database),
+        checks: loaded
+            .checks
+            .declared()
+            .map(|(check, spec)| {
+                let argv = std::iter::once(spec.run.program.clone())
+                    .chain(spec.run.args.iter().filter_map(|a| a.literal()))
+                    .collect();
+                (check.to_string(), argv)
+            })
+            .collect(),
     });
     let db = loaded
         .containers
@@ -1368,8 +1390,8 @@ pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>) -> Shipped {
         placed,
         "one read-back per artifact of this platform"
     );
-    // The runner paths (ADR-065, D2) through the port: the declared ones
-    // and those the suite commands name.
+    // The runner paths (ADR-065, D2) through the port: the declared ones,
+    // those the suite commands name and the code checks' (ADR-075, D1).
     let runner_paths: Vec<String> = pods
         .runner_paths(&prepared)
         .expect("the runner paths")
@@ -1379,7 +1401,6 @@ pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>) -> Shipped {
     assert_eq!(
         runner_paths,
         loaded
-            .tests
             .runner_paths()
             .iter()
             .map(|p| p.as_str().to_owned())
@@ -1524,15 +1545,66 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         prepared: vec![prepared.clone()],
     };
 
+    // The code checks (ADR-075) through the port: none on a replica that
+    // declares none, which then runs as before.
+    let declared = pods.code_checks(prepared).expect("the code checks");
+    assert_eq!(
+        declared,
+        loaded.checks.declared().map(|(c, _)| c).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        declared.is_empty(),
+        checks.code_checks.is_none(),
+        "the replica's probes against the declared checks {declared:?}"
+    );
+    // Pod K: the checks on the base in a pod of their own, before the
+    // main pod, whose runs must equal them.
+    let pod_k = match &checks.code_checks {
+        None => {
+            println!("replica acceptance: no code checks");
+            None
+        }
+        Some(_) => {
+            println!("replica acceptance: code checks {declared:?}");
+            code_checks::base_links(workspace, runner_paths);
+            Some(code_checks::pod_k(
+                pods, recorder, &mut held, prepared, workspace, &declared,
+            ))
+        }
+    };
+
     // An offline Verify pod: PostgreSQL, the setup, the data steps, the
-    // template.
+    // template; with code checks through `open_checked`, as the fix
+    // gate's pods B and F.
     let mark = recorder.seen().len();
-    let pod = timed(
-        "open (PostgreSQL, health, setup, data steps, snapshot, sizing)",
-        || pods.open(prepared, Phase::Verify, workspace, vec![]),
-    )
-    .unwrap_or_else(|e| panic!("open: {e}"));
-    held.open.push(pod.clone());
+    let pod = match &pod_k {
+        None => {
+            let pod = timed(
+                "open (PostgreSQL, health, setup, data steps, snapshot, sizing)",
+                || pods.open(prepared, Phase::Verify, workspace, vec![]),
+            )
+            .unwrap_or_else(|e| panic!("open: {e}"));
+            held.open.push(pod.clone());
+            pod
+        }
+        Some(k) => {
+            let (pod, runs) = code_checks::open_checked(
+                pods, recorder, &mut held, prepared, workspace, "main pod",
+            )
+            .unwrap_or_else(|e| panic!("open_checked (main pod): {e}"));
+            code_checks::assert_clean(&runs, &declared, "main pod");
+            let statuses = |r: &[CodeCheckRun]| -> Vec<(CodeCheck, ExitStatus)> {
+                r.iter().map(|r| (r.check, r.status)).collect()
+            };
+            assert_eq!(
+                statuses(&runs),
+                statuses(k),
+                "the main pod's checks against pod K's"
+            );
+            code_checks::after_open(pods, &pod, loaded, workspace, runner_paths);
+            pod
+        }
+    };
     let (each, millis) = data_steps(&recorder.seen()[mark..]);
     println!(
         "replica acceptance: data steps of this open: {each}; {:.1} s in all",
@@ -1704,6 +1776,21 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         )
     });
     println!("replica acceptance: baseline: {}", summary(&report));
+    if let Some(probes) = &checks.code_checks {
+        for (suite, before) in probes.passed_before {
+            let now = report
+                .runs
+                .iter()
+                .filter(|r| r.suite == *suite)
+                .flat_map(|r| &r.cases)
+                .filter(|c| c.outcome == CaseOutcome::Passed)
+                .count();
+            println!(
+                "replica acceptance: suite {suite} after the checks: {now} passed, {before} \
+                 measured before them"
+            );
+        }
+    }
     for suite in &loaded.tests.suites {
         let args = exclusions(suite, arch);
         println!(
@@ -2098,8 +2185,23 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         });
     }
 
+    // Last in the main pod: the trace of setup's inputs, the exposure
+    // probe and the tools' exit codes (#233).
+    if let Some(probes) = &checks.code_checks {
+        code_checks::trace_and_probe(pods, &pod, loaded, runner_paths, probes);
+    }
+
     timed("close", || pods.close(&pod)).expect("close");
     held.open.clear();
+
+    // Pods P (planted findings) and G (the guarded link changed), each
+    // alone.
+    if let Some(probes) = &checks.code_checks {
+        code_checks::pod_p(
+            pods, recorder, &mut held, prepared, workspace, loaded, probes,
+        );
+        code_checks::pod_g(pods, recorder, &mut held, prepared, workspace, probes);
+    }
 
     // The shapes a failing reproduction test can take, in a pod of their
     // own: in the checkout's pod the baseline would run them too.

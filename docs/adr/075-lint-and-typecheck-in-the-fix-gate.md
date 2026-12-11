@@ -289,16 +289,70 @@ run with lint and typecheck `NotConfigured`.
   copy, and Cal.diy's `max_live_copies` of 4 = F's 3 + n with n = 1 stays
   enough (ADR-065 D8). Running a check before setup or after it moves it
   inside the same `open`, so neither adds a pod.
-- **Time.** Each declared check adds one run in B and one in F. From
-  Cal.diy's CI log (estimated, parallel turbo tasks, not measured in a
-  pod): lint about 10-20 s and typecheck about 120-240 s per pod, so about
-  4.3 to 8.7 min more per fix gate (2 × (10 + 120) s to 2 × (20 + 240) s)
-  on ADR-074 D4's 7.6 to 15.1 min for a gate a real fix passes. #233's
-  second part replaces the estimate with measured runs.
+- **Time.** Each declared check adds one run in B and one in F.
+  Measured on Cal.diy in `replica-acceptance` (#233 part 2, 3 attempts
+  per leg, two clean runs per attempt: pod K and the main pod): lint
+  2.9-5.6 s, typecheck 88.9-168.1 s (x86_64 88.9-91.8 s in its first
+  attempt and 144.9-147.8 s in the other two, arm64 161.8-168.1 s), and
+  the checks together took 92.1-171.4 s of an `open_checked` of
+  127.4-222.8 s (a plain `open` of the same pod 51.8-55.3 s in the last
+  attempt). So a fix gate takes 2 × (92.1 to 171.4) s = 3.1 to 5.7 min
+  more, on ADR-074 D4's 458.1-906.1 s for a gate a real fix passes:
+  642.3 to 1,248.9 s. The estimate this replaces
+  (lint 10-20 s, typecheck 120-240 s, from Cal.diy's CI log) bounded
+  the measurement.
+- **Cal.diy's limits** follow from those runs by rules fixed before the
+  measurement: `wall_ms` = 6.2 × the slowest run, rounded up to a whole
+  minute (6.2 = 655 s / 106 s, the largest dev-host/runner ratio of
+  ADR-058 D10; lower, a slower host times out to `Broken` and an
+  inconclusive gate; higher, a hung check only holds its pod longer):
+  lint 6.2 × 5.6 s = 34.7 s → 60,000 ms, typecheck 6.2 × 168.1 s =
+  1,042.2 s → 1,080,000 ms. `output_bytes` stays 8,388,608, since no
+  clean run printed more than 1/8 of it (lint 44 B, typecheck 0 B; a
+  planted finding 846 B and 107 B per diagnostic). The run pod's memory
+  stays 8 GiB, since the pod's `memory.peak` through the checks
+  (3,864,215,552 B at most) stayed under 8,589,934,592 / 1.4 =
+  6,135,667,565 B, 1.4 being the smallest headroom of a shipped limit
+  (the prepare pod, ADR-058 D10). The findings codes are measured too:
+  biome exits 1 for an error-level finding (and for a missing path, so
+  a broken biome counts as findings and fails closed), tsc exits 2 for
+  findings with and without emit and 1 for a missing project file, so
+  Cal.diy's typecheck script maps 2 to `failure_exit` 2 and ends on any
+  other code.
 - **`verifier::gates_end_to_end`** now opens 60 `Verify` pods (45 before,
   ADR-074): three fix gates more, the fix that adds a file that is no
   valid JavaScript and the two fixes on a red base, each with B, T, F, T2
   and F2, as the reproduction passes on F in all three.
+
+### D6. The pod-order measurement runs pod B as the gate does
+
+ADR-076 measures whether a pod's outcome depends on the pod before it
+on chains of the gate's pods. With a declared check, the gate's pod B
+comes from `open_checked`, so the chain's pod B does too (the probe
+pods stay on `open`: Q1 stands for T and T2, which follow a pod that ran
+the checks and a baseline, and Q2 for F2, which runs no check). An
+`open_checked` error in B gives the chain's existing void rows; a check
+that is not `Clean` in B is printed, not voided, since B's runs are not
+in the statistic. The TSV columns stay; B's `open_ms` includes the
+checks. A configuration without checks (Documenso, the fixture cells)
+opens B as before.
+
+The checks make a cycle longer, so the full size's shard count is set
+by a rule, not by hand: the smallest s of {5, 6, 8, 10, 12, 15, 20, 24,
+30} (the shard counts that divide 120 measured cycles) with (120 / s +
+4) × c + 20 ≤ 330 min, 330 being the job's `timeout-minutes` under
+GitHub's 360, 4 the warm-up cycles, 20 the setup. c is the slowest
+Cal.diy shard's minutes per cycle in run 48720801035 (8.1, ADR-076 D4)
+plus the largest time the checks added to an `open` in D5's runs
+(171.4 s, rounded up to 2.9 min): 11.0, so s = 5 (28 × 11.0 + 20 =
+328 min); with three probe pods the Q3 pod adds up to 1.1 min, c =
+12.1, so s = 6 (5 gives 358.8, 6 gives 24 × 12.1 + 20 = 310.4). These
+are the sizes `pod-order.yml` ran before; `tests/pod_order/analysis.rs`
+pins the rule, the cycle times and the workflow's sizes. The split
+has 2 min to spare: at c = 11.1 the rule gives 6 shards. A run slower
+than the measured cycles can hit the timeout; the missing shard then
+fails the summary by name (ADR-076), and the shard is run again, so a
+slow run is never judged short.
 
 ## Consequences
 
@@ -338,28 +392,92 @@ run with lint and typecheck `NotConfigured`.
      added to the list, from its documentation, in the pull request that
      declares the check; #233's second part declares Biome and tsc only.
   4. **A check with `after_setup = true` runs after setup's commands**,
-     which execute files of the tree: on Cal.diy, `prisma generate` runs
-     `packages/prisma/run-enum-generator.js` (and `enum-generator.ts` with
-     what it imports) and any generator a fix adds to `schema.prisma`. A
-     fix that changes those files can rewrite the tree before the
-     typecheck reads it. Not before data: the seed program, which imports
-     most of the repository, runs after the check (D3). **Closed by the
-     operator's choice (a) at the STOP of this PR**, carried out by
-     #233's second PR: the operator lists every file setup executes in the
-     check's `config_paths`, so a fix that changes one is refused before
-     any pod. On Cal.diy those are `schema.prisma` and the enum
-     generator's files (`run-enum-generator.js`, `enum-generator.ts` and
-     what it imports); 59 of the 4,986 fix commits (1.18 %) change
-     `schema.prisma`, so a replica with that typecheck refuses them.
-     Rejected: (b) running the setup steps on the base and writing the
-     fix's files over the result before the check, which needs a port
-     operation that writes a diff into an open pod and gives stale
-     generated types to a fix that changes the schema; (c) Cal.diy
-     shipping lint only. Until #233's second PR merges, no shipped replica
-     declares a check with `after_setup = true`. The same open-time code
-     runs before every test run of ADR-065 (a seed program could rewrite
-     `vitest.config.mts` in the pod), which ADR-065 known limit 2 does
-     not name; that exposure of the test runs is #288.
+     which execute files of the tree, and before the data steps, whose
+     seed program imports most of the repository (D3). **Closed by the
+     operator's choice (a)**: the operator lists every file setup executes
+     or loads as configuration in the check's `config_paths`, so a fix
+     that changes one is refused before any pod, and a file that cannot
+     be listed is kept by a setup step. On Cal.diy (#233's second PR,
+     read from the pinned tree and the published `prisma` 6.16.1,
+     `@prisma/config` 6.16.1 and `c12` 3.1.0, and measured in the pod by
+     `replica::cal_diy`'s trace):
+     - `prisma generate` starts 4 generators. `prisma-enum-generator` is
+       the `bin` of `packages/prisma`, `run-enum-generator.js`, which
+       loads `enum-generator.ts` through ts-node; that imports only
+       `@prisma/generator-helper` and Node built-ins. The other three
+       come from the sealed `node_modules`. Listed: `schema.prisma`
+       (its `generator` blocks name the commands),
+       `run-enum-generator.js`, `enum-generator.ts`.
+     - It loads a configuration file through jiti when one exists:
+       `prisma.config` and `prisma.config.<ext>` for 12 extensions, and
+       the same names under `.config/`. None exists at the pin. Listed:
+       the 13 names and the folder `.config`.
+     - It loads `.env` files into its own environment without overriding
+       a variable already set, and starts every generator with that
+       environment, so an `.env` that sets `NODE_OPTIONS` runs code in
+       every generator's `node`: `.env` (a runner path already) and the
+       first that exists of `packages/prisma/.env`, `prisma/.env` and
+       `.env`. Listed: `prisma/.env`.
+     - `packages/prisma/.env` is a base symlink to `../../.env`, dangling
+       at the pin, so it cannot be a runner path: a runner path at a base
+       link refuses every gate (ADR-065, D5). Nothing refused a fix that
+       replaces it with a file (#233 STOP 1 of the second part, option
+       A): a guard setup step right before `prisma generate` fails the
+       open unless the path is still a symlink to `../../.env`, so such a
+       fix ends the gate with a `JobFailure`, never `Passed`; it guards
+       the data steps' Prisma commands too. Its cost is one exec per pod.
+       The general rule, a change at a base link whose target is a
+       runner path, refused for every replica, is #288's.
+     - The generators look up configuration by name in the working
+       folder `/workspace`, read from their sources as Prisma's lookups
+       were. `prisma-kysely` 2.2.0 formats its output through
+       `prettier.resolveConfig(process.cwd())`, which `require`s a `.js`
+       or `.cjs` configuration and loads the `plugins` any configuration
+       names, so such a file runs code in setup. `yarn.lock` at the pin
+       holds Prettier 2.8.7 and 3.6.2; the trace prints the one the
+       generator resolves. Listed, for both versions' search places:
+       `package.yaml` and the 18 `.prettierrc` and `prettier.config`
+       names (`package.json` is refused at any depth). None exists at
+       the pin. `zod-prisma-types` 3.2.4 reads only `package.json`, and
+       ts-node in the enum generator only `tsconfig.json`, which is
+       refused at any depth (D1).
+     - The typecheck's `extends` chain, `packages/tsconfig/base.json`,
+       `nextjs.json` and `react-library.json` (known limit 3).
+
+     `replica::cal_diy` checks the list in the pod: it runs `prisma
+     generate` again with a `--require` hook in `NODE_OPTIONS` that logs
+     to a file every CommonJS module (`Module.prototype.load`) every
+     Node process loads (Prisma passes its environment to each
+     generator; `NODE_DEBUG=module` would not do, since a generator's
+     standard error is Prisma's JSON-RPC channel, which swallows it) and
+     with Prisma's env and configuration debug output, and every
+     workspace path outside the sealed dependencies it loads or names
+     must be a runner path, beneath one, a name the gate
+     refuses at any depth (`package.json`, `tsconfig*.json`) or the
+     guarded link; and every tracked file written since setup began must
+     be a runner path. Measured on both legs: 4 processes, 1,414
+     workspace paths, 5 outside `node_modules` (three `package.json`
+     files and the enum generator's two files), and 0 of the 1,176 files
+     written since setup began tracked. Its exposure probe replaced
+     `packages/prisma/.env` by a file that sets `NODE_OPTIONS`, and the
+     three generators' processes loaded the probe: the guard closes a
+     real path, not a hypothetical one. The trace cannot see an ES
+     module loaded through `import()` or `import`, a file read without
+     `require`, or a file a tool looks up by name that the base does not
+     have; it pins the list against the base, and the lookups by name
+     come from the tools' sources (the bullets above). A pin that moves
+     a tool to such a lookup is caught by reading its source, not by
+     the trace. A pin that adds an
+     in-tree import to the enum generator, or a Prisma version with a new
+     lookup, fails it there. Measured on Cal.diy's history (the 4,986
+     fix commits of D1): 59 (1.18 %) change `schema.prisma`, 1 the enum
+     generator's files, 0 the `extends` chain, a Prisma configuration
+     name or `packages/prisma/.env`, and 2 `biome.json`; 61 (1.22 %)
+     change a check path of Cal.diy, all of them refused. The same
+     open-time code runs before every test run of ADR-065 (a seed
+     program could rewrite `vitest.config.mts` in the pod), which ADR-065
+     known limit 2 does not name; that exposure of the test runs is
+     #288.
   5. **An agent's configuration declares no check** (D4) until #281.
 
 ## Alternatives considered
@@ -413,6 +531,10 @@ per leg: each check `Clean` twice per pod at the pin with equal status
 (determinism), a planted finding per check giving `Findings` with the file
 in its tail, the baseline counts unchanged after the checks, and D5's time
 estimate replaced by the measured runs, with `wall_ms`, `output_bytes` and
-the run pod's memory derived from them. If typecheck does not fit the run
+the run pod's memory derived from them (done in that part, D5); and a full
+`pod-order` dispatch on `main` with pod B through `open_checked` (D6)
+finds no dependence of a pod's outcome on the pod before it, judged by
+ADR-076 D3, on either leg. A hit runs ADR-076 D5's replication first; a
+remedy it calls for is a new issue. If typecheck does not fit the run
 pod's memory or is not clean at the pin, Cal.diy ships lint only and this
 ADR records why.
