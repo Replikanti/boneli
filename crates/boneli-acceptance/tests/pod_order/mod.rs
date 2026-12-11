@@ -44,7 +44,13 @@
 //! - `summary` only: `BONELI_POD_ORDER_RESULTS`, the directory of the
 //!   TSV files, `BONELI_POD_ORDER_EXPECT`, the shards as
 //!   `cell/shard=rows`, and `BONELI_POD_ORDER_JUDGE`, `cells` for a
-//!   verdict per cell or `shape` for the shape and the control only.
+//!   verdict per cell or `shape` for the shape and the control only; a
+//!   verdict needs the cells of ADR-076 D4 at their sizes, all four with
+//!   `BONELI_POD_ORDER_PROBES` 2 (the default), the ones run with 3.
+//! - `BONELI_POD_ORDER_EXCLUDED` (optional): the excluded files the
+//!   configuration must flatten to; the chain fails right after its
+//!   prepare when it does not, before any cycle, so a changed
+//!   configuration does not cost a shard's hours.
 
 pub(crate) mod analysis;
 pub(crate) mod probe;
@@ -69,8 +75,8 @@ use boneli_replica_toml::ReplicaPods;
 use boneli_sandbox_linux::LinuxSandbox;
 
 use analysis::{
-    Judge, Pod, Row, Run, Settings, Signals, Thresholds, expected_rows, parse, parse_expect,
-    settings, signals_from, summarize, void_reason,
+    Design, Judge, Pod, Row, Run, Settings, Signals, Thresholds, expected_rows, parse,
+    parse_expect, settings, signals_from, summarize, void_reason,
 };
 use probe::{COMPONENTS, Outcome, Site, decimal};
 
@@ -504,7 +510,19 @@ fn chain<R: Replica>(
         base: checkout,
         with_probe: &with_probe,
         site,
-        excluded: excluded(replica, prepared),
+        excluded: {
+            let files = excluded(replica, prepared);
+            if let Some(want) = settings.excluded {
+                assert_eq!(
+                    files.len() as u64,
+                    u64::from(want),
+                    "pod order: {cell}: the configuration flattens to {} excluded file(s), \
+                     BONELI_POD_ORDER_EXCLUDED says {want}; the row count would not match",
+                    files.len()
+                );
+            }
+            files
+        },
         settings,
         cell,
         burn,
@@ -644,7 +662,13 @@ fn summary() {
     let expect =
         parse_expect(&need("BONELI_POD_ORDER_EXPECT")).unwrap_or_else(|e| panic!("pod order: {e}"));
     let judge = match need("BONELI_POD_ORDER_JUDGE").as_str() {
-        "cells" => Judge::Cells,
+        "cells" => Judge::Cells(Design::adr_076(
+            match std::env::var("BONELI_POD_ORDER_PROBES").ok().as_deref() {
+                None | Some("2") => 2,
+                Some("3") => 3,
+                Some(v) => panic!("pod order: BONELI_POD_ORDER_PROBES: {v:?} is not 2 or 3"),
+            },
+        )),
         "shape" => Judge::Shape,
         other => panic!("pod order: BONELI_POD_ORDER_JUDGE: {other:?} is not cells or shape"),
     };
@@ -669,7 +693,7 @@ fn summary() {
             Err(why) => failures.push(why),
         }
     }
-    let summary = summarize(&files, &expect, judge);
+    let summary = summarize(&files, &expect, &judge);
     let mut text = summary.text;
     if !failures.is_empty() {
         text.push_str("\n## Unreadable files\n\n");

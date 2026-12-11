@@ -24,9 +24,22 @@ pub(crate) const Z_95: f64 = 1.6449;
 /// most 2 % of the cycles may drop out (ADR-076, D3).
 pub(crate) const VOID_CAP: u64 = 50;
 
-/// The components the planted control must move (`read` reads the page
-/// cache, which a CPU burner does not touch).
+/// The components the planted control must move. `read` is left out of
+/// the rule, not because a burner cannot move it (it did on every
+/// control run, ADR-076 D3), but because `read` is there for the page
+/// cache, a cause the burner does not plant: a hit there would show the
+/// harness sees CPU contention through file reads, not that it sees the
+/// cause `read` stands for.
 const CONTROL_COMPONENTS: [usize; 3] = [0, 1, 3];
+
+/// The design of ADR-076 D4: measured cycles per Cal.diy cell (5 shards
+/// × 24, or 6 × 20 with three probe pods) and per fixture cell (one
+/// shard of 480), and the warm-up cycles of every shard.
+pub(crate) const CAL_DIY_MEASURED: u64 = 120;
+/// See [`CAL_DIY_MEASURED`].
+pub(crate) const FIXTURE_MEASURED: u64 = 480;
+/// See [`CAL_DIY_MEASURED`].
+pub(crate) const DESIGN_WARMUP: u32 = 4;
 
 /// A pod of the chain: B, or the probe pod Q1, Q2 or Q3.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -641,6 +654,8 @@ pub(crate) struct Settings {
     pub probes: u8,
     pub shard: String,
     pub out: String,
+    /// The excluded files the configuration must have, if given.
+    pub excluded: Option<u32>,
 }
 
 fn count(name: &str, value: Option<String>, default: Option<u32>) -> Result<u32, String> {
@@ -687,12 +702,22 @@ pub(crate) fn settings(get: impl Fn(&str) -> Option<String>) -> Result<Settings,
     let out = get("BONELI_POD_ORDER_OUT")
         .filter(|v| !v.is_empty())
         .ok_or_else(|| "BONELI_POD_ORDER_OUT is not set".to_owned())?;
+    let excluded = get("BONELI_POD_ORDER_EXCLUDED")
+        .map(|v| {
+            decimal(&v)
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| {
+                    format!("BONELI_POD_ORDER_EXCLUDED: {v:?} is no count in ASCII digits")
+                })
+        })
+        .transpose()?;
     Ok(Settings {
         cycles,
         warmup,
         probes,
         shard,
         out,
+        excluded,
     })
 }
 
@@ -731,13 +756,93 @@ pub(crate) fn parse_expect(text: &str) -> Result<Vec<Expect>, String> {
     Ok(out)
 }
 
-/// What the summary decides: a verdict per cell (a full run), or only the
-/// shape of every shard and the control (a smoke run, or a run of some
-/// shards again).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the summary decides: a verdict per cell on the cells a
+/// [`Design`] requires, or only the shape of every shard and the control
+/// (a smoke run, or a run of some shards again).
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Judge {
-    Cells,
+    Cells(Design),
     Shape,
+}
+
+/// The cells a verdict needs (ADR-076, D4): a summary under
+/// [`Judge::Cells`] that has other cells, other sizes or other warm-ups
+/// fails and gives no verdict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Design {
+    /// The probe pods per cycle of every cell.
+    probes: u8,
+    /// Every cell of the design with its measured cycles. Empty only in
+    /// this module's unit tests, where any cell of any size passes.
+    cells: Vec<(String, u64)>,
+    /// Every design cell must be present: the decision run (K = 2). The
+    /// replication run (K = 3) runs the cells that hit, each at its size.
+    all: bool,
+    /// The warm-up cycles of every shard.
+    warmup: Option<u32>,
+}
+
+impl Design {
+    /// ADR-076 D4's design with `probes` probe pods per cycle: Cal.diy
+    /// and the fixture on both legs, every cell at its size, W = 4; all
+    /// four cells with 2 probe pods, the cells that hit with 3.
+    pub(crate) fn adr_076(probes: u8) -> Design {
+        let mut cells = Vec::new();
+        for arch in ["x86_64", "arm64"] {
+            cells.push((format!("cal-diy-{arch}"), CAL_DIY_MEASURED));
+            cells.push((format!("fixture-{arch}"), FIXTURE_MEASURED));
+        }
+        Design {
+            probes,
+            cells,
+            all: probes == 2,
+            warmup: Some(DESIGN_WARMUP),
+        }
+    }
+
+    /// Why the run is not this design, if it is not: `cells` are the
+    /// cells that are not controls, each with its shards' shapes.
+    fn misfits(&self, cells: &[(&Cell, Vec<&Shape>)]) -> Vec<String> {
+        let mut out = Vec::new();
+        if cells.is_empty() {
+            out.push("no cell to judge".to_owned());
+        }
+        for (cell, shapes) in cells {
+            if cell.probes != self.probes {
+                out.push(format!(
+                    "cell {}: {} probe pods per cycle, the design has {}",
+                    cell.name, cell.probes, self.probes
+                ));
+            }
+            if let Some(w) = self.warmup
+                && let Some(s) = shapes.iter().find(|s| s.warmup != w)
+            {
+                out.push(format!(
+                    "cell {}: shard {} has {} warm-up cycles, the design {w}",
+                    cell.name, s.shard, s.warmup
+                ));
+            }
+            if self.cells.is_empty() {
+                continue;
+            }
+            match self.cells.iter().find(|(name, _)| *name == cell.name) {
+                None => out.push(format!("cell {}: not a cell of the design", cell.name)),
+                Some((_, size)) if cell.measured != *size => out.push(format!(
+                    "cell {}: {} measured cycles, the design {size}",
+                    cell.name, cell.measured
+                )),
+                Some(_) => {}
+            }
+        }
+        if self.all {
+            for (name, _) in &self.cells {
+                if !cells.iter().any(|(c, _)| &c.name == name) {
+                    out.push(format!("cell {name}: missing, the design needs it"));
+                }
+            }
+        }
+        out
+    }
 }
 
 // --------------------------------------------------------------- summary
@@ -749,6 +854,7 @@ struct Shape {
     shard: String,
     probes: u8,
     excluded: u32,
+    warmup: u32,
     rows: u64,
 }
 
@@ -887,6 +993,7 @@ fn check_shard(label: &str, rows: &[Row]) -> Result<Shape, String> {
         shard: first.shard.clone(),
         probes: probes as u8,
         excluded: excluded as u32,
+        warmup: cycles.values().filter(|rs| !rs[0].measured).count() as u32,
         rows: rows.len() as u64,
     })
 }
@@ -914,6 +1021,13 @@ impl Discordant {
     pub(crate) fn hits(&self) -> [bool; 4] {
         let rejected = holm(self.p(), ALPHA);
         [0, 1, 2, 3].map(|i| rejected[i] && self.b[i] > self.c[i])
+    }
+
+    /// Holm's rejections in the direction c > b, its own family: Q2
+    /// against Q3 must show none in either direction (ADR-076, D5).
+    pub(crate) fn reverse_hits(&self) -> [bool; 4] {
+        let rejected = holm(self.reverse_p(), ALPHA);
+        [0, 1, 2, 3].map(|i| rejected[i] && self.c[i] > self.b[i])
     }
 }
 
@@ -1086,6 +1200,68 @@ fn analyze(name: &str, probes: u8, shards: &[&[Row]]) -> Cell {
     }
 }
 
+/// One judged cell's verdict: with two probe pods the hits of Q1 against
+/// Q2; with three, whether Q1 against Q2 replicates (one-sided p ≤ 0.05,
+/// b > c) and whether Q2 and Q3 differ in either direction (ADR-076, D5).
+fn verdict_line(cell: &Cell) -> String {
+    let named = |set: [bool; 4]| -> Vec<&str> {
+        (0..4).filter(|i| set[*i]).map(|i| COMPONENTS[i]).collect()
+    };
+    let Some(later) = &cell.later else {
+        let hits = named(cell.first.hits());
+        return if hits.is_empty() {
+            "no hit".to_owned()
+        } else {
+            format!("HIT on {}", hits.join(", "))
+        };
+    };
+    let p = cell.first.p();
+    let replicates =
+        named([0, 1, 2, 3].map(|i| p[i] <= ALPHA && cell.first.b[i] > cell.first.c[i]));
+    let (q2_more, q3_more) = (named(later.hits()), named(later.reverse_hits()));
+    format!(
+        "Q1 against Q2 at one-sided p <= 0.05 with b > c on {}; Q2 against Q3: {}",
+        if replicates.is_empty() {
+            "none".to_owned()
+        } else {
+            replicates.join(", ")
+        },
+        if q2_more.is_empty() && q3_more.is_empty() {
+            "no Holm hit in either direction".to_owned()
+        } else {
+            format!(
+                "they differ (Q2 fails more on [{}], Q3 fails more on [{}])",
+                q2_more.join(", "),
+                q3_more.join(", ")
+            )
+        }
+    )
+}
+
+/// Each shard's discordant counts on the first runs, descriptive: a shard
+/// run again leaves a trace in the report (ADR-076, D3).
+fn render_shards(out: &mut String, name: &str, probes: u8, parts: &[&(Shape, &[Row])]) {
+    let _ = writeln!(
+        out,
+        "\nQ1 against Q2 by shard, first runs, b/c, descriptive\n\n\
+         | shard | measured | void | cpu | timer | read | spawn |\n|---|---|---|---|---|---|---|"
+    );
+    for (shape, rows) in parts {
+        let one = analyze(name, probes, &[rows]);
+        let bc: Vec<String> = (0..4)
+            .map(|i| format!("{}/{}", one.first.b[i], one.first.c[i]))
+            .collect();
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} |",
+            shape.shard,
+            one.measured,
+            one.voids,
+            bc.join(" | ")
+        );
+    }
+}
+
 /// The summary of a run: every table, and every reason the run fails.
 pub(crate) struct Summary {
     pub text: String,
@@ -1093,8 +1269,11 @@ pub(crate) struct Summary {
     pub cells: Vec<Cell>,
 }
 
-fn table(out: &mut String, title: &str, d: &Discordant, verdict: bool) {
+/// One comparison's table; `both` judges the direction c > b too, as its
+/// own Holm family (Q2 against Q3).
+fn table(out: &mut String, title: &str, d: &Discordant, verdict: bool, both: bool) {
     let hits = d.hits();
+    let reverse = d.reverse_hits();
     let rejected = holm(d.p(), ALPHA);
     let _ = writeln!(out, "\n{title} ({} cycles that count)\n", d.n);
     let _ = writeln!(
@@ -1106,7 +1285,9 @@ fn table(out: &mut String, title: &str, d: &Discordant, verdict: bool) {
         let upper = wilson_upper(d.b[i], d.n, Z_95);
         let holm_text = match (verdict, hits[i], rejected[i]) {
             (false, _, _) => "-",
+            (true, true, _) if both => "HIT (b > c)",
             (true, true, _) => "HIT",
+            (true, false, _) if both && reverse[i] => "HIT (c > b)",
             (true, false, true) => "rejected, b <= c",
             (true, false, false) => "no",
         };
@@ -1135,15 +1316,23 @@ fn render_cell(out: &mut String, cell: &Cell, verdict: bool) {
         "Q1 against Q2, first runs (the decision)",
         &cell.first,
         verdict,
+        false,
     );
     table(
         out,
         "Q1 against Q2, second runs (reported)",
         &cell.second,
         false,
+        false,
     );
     if let Some(later) = &cell.later {
-        table(out, "Q2 against Q3, first runs", later, verdict);
+        table(
+            out,
+            "Q2 against Q3, first runs (Holm in each direction)",
+            later,
+            verdict,
+            true,
+        );
         let _ = writeln!(
             out,
             "\nReplication of Q1 against Q2, one-sided p at 0.05 without Holm: {}",
@@ -1193,7 +1382,7 @@ fn render_cell(out: &mut String, cell: &Cell, verdict: bool) {
 /// missing, short or malformed shard, a cell with no measured cycle or
 /// past the void cap, an inconsistent outcome, and a control that shows
 /// no hit (or, under [`Judge::Cells`], a leg without a control).
-pub(crate) fn summarize(files: &[(String, Vec<Row>)], expect: &[Expect], judge: Judge) -> Summary {
+pub(crate) fn summarize(files: &[(String, Vec<Row>)], expect: &[Expect], judge: &Judge) -> Summary {
     let mut failures = Vec::new();
     let mut shapes: BTreeMap<(String, String), (Shape, &[Row])> = BTreeMap::new();
     for (label, rows) in files {
@@ -1235,11 +1424,13 @@ pub(crate) fn summarize(files: &[(String, Vec<Row>)], expect: &[Expect], judge: 
     let mut text = format!(
         "# Pod order (ADR-076)\n\nJudged: {}\n",
         match judge {
-            Judge::Cells => "a verdict per cell",
+            Judge::Cells(_) => "a verdict per cell",
             Judge::Shape => "the shape and the control only, no verdict on a cell",
         }
     );
+    let verdict = matches!(judge, Judge::Cells(_));
     let mut cells = Vec::new();
+    let mut shapes_of: Vec<Vec<&Shape>> = Vec::new();
     for (name, parts) in &by_cell {
         let (probes, excluded) = (parts[0].0.probes, parts[0].0.excluded);
         if parts
@@ -1252,7 +1443,8 @@ pub(crate) fn summarize(files: &[(String, Vec<Row>)], expect: &[Expect], judge: 
         let rows: Vec<&[Row]> = parts.iter().map(|p| p.1).collect();
         let cell = analyze(name, probes, &rows);
         let control = name.starts_with("control-");
-        render_cell(&mut text, &cell, judge == Judge::Cells || control);
+        render_cell(&mut text, &cell, verdict || control);
+        render_shards(&mut text, name, probes, parts);
         if cell.measured == 0 {
             failures.push(format!("cell {name}: no measured cycle"));
         } else if !void_cap_ok(cell.voids, cell.measured) {
@@ -1268,30 +1460,32 @@ pub(crate) fn summarize(files: &[(String, Vec<Row>)], expect: &[Expect], judge: 
             ));
         }
         cells.push(cell);
+        shapes_of.push(parts.iter().map(|p| &p.0).collect());
     }
-    if judge == Judge::Cells {
-        for cell in cells.iter().filter(|c| !c.name.starts_with("control-")) {
+    if let Judge::Cells(design) = judge {
+        let judged: Vec<(&Cell, Vec<&Shape>)> = cells
+            .iter()
+            .zip(shapes_of)
+            .filter(|(c, _)| !c.name.starts_with("control-"))
+            .collect();
+        for (cell, _) in &judged {
             let arch = cell.name.rsplit('-').next().unwrap_or_default();
             if !cells.iter().any(|c| c.name == format!("control-{arch}")) {
                 failures.push(format!("cell {}: no control on its leg", cell.name));
             }
         }
+        let misfits = design.misfits(&judged);
         let _ = writeln!(text, "\n## Verdict\n");
-        for cell in cells.iter().filter(|c| !c.name.starts_with("control-")) {
-            let hits: Vec<&str> = (0..4)
-                .filter(|i| cell.first.hits()[*i])
-                .map(|i| COMPONENTS[i])
-                .collect();
+        if misfits.is_empty() {
+            for (cell, _) in &judged {
+                let _ = writeln!(text, "- {}: {}", cell.name, verdict_line(cell));
+            }
+        } else {
             let _ = writeln!(
                 text,
-                "- {}: {}",
-                cell.name,
-                if hits.is_empty() {
-                    "no hit".to_owned()
-                } else {
-                    format!("HIT on {}", hits.join(", "))
-                }
+                "None: the run is not the design of ADR-076 D4 (see the failures)."
             );
+            failures.extend(misfits);
         }
     }
     if !failures.is_empty() {
@@ -1405,6 +1599,16 @@ mod tests {
         [100; 4]
     }
 
+    /// A verdict on any cell of any size with two probe pods.
+    fn cells() -> Judge {
+        Judge::Cells(Design {
+            probes: 2,
+            cells: Vec::new(),
+            all: false,
+            warmup: None,
+        })
+    }
+
     fn run_summary(files: Vec<(String, Vec<Row>)>, judge: Judge) -> Summary {
         let expect: Vec<Expect> = files
             .iter()
@@ -1414,7 +1618,7 @@ mod tests {
                 rows: rows.len() as u64,
             })
             .collect();
-        summarize(&files, &expect, judge)
+        summarize(&files, &expect, &judge)
     }
 
     fn control(values: &dyn Fn(u32, u8, Run) -> [u64; 4]) -> (String, Vec<Row>) {
@@ -1447,7 +1651,7 @@ mod tests {
                 ),
                 control(&shifted),
             ],
-            Judge::Cells,
+            cells(),
         );
         assert!(s.failures.is_empty(), "{:?}", s.failures);
         let cell = s
@@ -1464,10 +1668,7 @@ mod tests {
     fn one_cycle_is_counted() {
         // Cycles 0 and 1, warm-up 1: cycle 1 is the one measured cycle.
         let one = shard("fixture-x86_64", "f", 2, 1, 2, &shifted, &no_void);
-        let s = run_summary(
-            vec![("f.tsv".to_owned(), one), control(&shifted)],
-            Judge::Cells,
-        );
+        let s = run_summary(vec![("f.tsv".to_owned(), one), control(&shifted)], cells());
         let cell = s
             .cells
             .iter()
@@ -1483,10 +1684,7 @@ mod tests {
     #[test]
     fn reverse_shift_is_reported_not_a_hit() {
         let rows = shard("fixture-x86_64", "f", 44, 4, 2, &reversed, &no_void);
-        let s = run_summary(
-            vec![("f.tsv".to_owned(), rows), control(&shifted)],
-            Judge::Cells,
-        );
+        let s = run_summary(vec![("f.tsv".to_owned(), rows), control(&shifted)], cells());
         let cell = s
             .cells
             .iter()
@@ -1604,10 +1802,7 @@ mod tests {
             r.components
                 .is_none_or(|c| c.iter().all(|c| c.threshold.is_none()))
         }));
-        let s = run_summary(
-            vec![("f.tsv".to_owned(), rows), control(&shifted)],
-            Judge::Cells,
-        );
+        let s = run_summary(vec![("f.tsv".to_owned(), rows), control(&shifted)], cells());
         let cell = s
             .cells
             .iter()
@@ -1630,10 +1825,7 @@ mod tests {
         // a void cycle drops out of both arms.
         let void = |cycle: u32, pod: Pod| matches!((cycle, pod), (10 | 20 | 30, Pod::Q(2)));
         let rows = shard("fixture-x86_64", "f", 44, 4, 2, &shifted, &void);
-        let s = run_summary(
-            vec![("f.tsv".to_owned(), rows), control(&shifted)],
-            Judge::Cells,
-        );
+        let s = run_summary(vec![("f.tsv".to_owned(), rows), control(&shifted)], cells());
         let cell = s
             .cells
             .iter()
@@ -1658,10 +1850,7 @@ mod tests {
         let c = rows[at].components.as_mut().expect("components");
         assert_eq!(c[1].outcome, Outcome::Pass);
         c[1].outcome = Outcome::Fail;
-        let s = run_summary(
-            vec![("f.tsv".to_owned(), rows), control(&shifted)],
-            Judge::Cells,
-        );
+        let s = run_summary(vec![("f.tsv".to_owned(), rows), control(&shifted)], cells());
         assert!(
             s.failures
                 .iter()
@@ -1796,11 +1985,7 @@ mod tests {
     }
 
     fn shape_failure(rows: Vec<Row>) -> Vec<String> {
-        run_summary(
-            vec![("f.tsv".to_owned(), rows), control(&shifted)],
-            Judge::Cells,
-        )
-        .failures
+        run_summary(vec![("f.tsv".to_owned(), rows), control(&shifted)], cells()).failures
     }
 
     #[test]
@@ -1866,7 +2051,7 @@ mod tests {
         let s = summarize(
             &[("s1.tsv".to_owned(), short), control(&shifted)],
             &expect,
-            Judge::Cells,
+            &cells(),
         );
         assert!(
             s.failures.iter().any(|f| f
@@ -1884,7 +2069,7 @@ mod tests {
         let s = summarize(
             &[("s1.tsv".to_owned(), rows), control(&shifted)],
             &expect[..1],
-            Judge::Cells,
+            &cells(),
         );
         assert!(
             s.failures
@@ -1901,7 +2086,7 @@ mod tests {
         assert!(rows.iter().all(|r| !r.measured));
         let s = run_summary(
             vec![("f.tsv".to_owned(), rows.clone()), control(&shifted)],
-            Judge::Cells,
+            cells(),
         );
         assert!(
             s.failures
@@ -1911,12 +2096,19 @@ mod tests {
             s.failures
         );
         rows.clear();
-        let s = run_summary(vec![control(&shifted)], Judge::Cells);
+        let s = run_summary(vec![control(&shifted)], Judge::Shape);
         assert!(s.failures.is_empty(), "{:?}", s.failures);
+        // A verdict needs a cell to judge.
+        let s = run_summary(vec![control(&shifted)], cells());
+        assert!(
+            s.failures.iter().any(|f| f == "no cell to judge"),
+            "{:?}",
+            s.failures
+        );
         let s = summarize(
             &[("f.tsv".to_owned(), rows), control(&shifted)],
             &parse_expect("fixture-x86_64/f=264 control-x86_64/c=264").expect("parses"),
-            Judge::Cells,
+            &cells(),
         );
         assert!(
             s.failures.iter().any(|f| f == "f.tsv: no row"),
@@ -1970,15 +2162,17 @@ mod tests {
                 probes: 2,
                 shard: "s-1".to_owned(),
                 out: "rows.tsv".to_owned(),
+                excluded: None,
             })
         );
         let ok = with(&[
             ("BONELI_POD_ORDER_WARMUP", Some("1")),
             ("BONELI_POD_ORDER_PROBES", Some("3")),
+            ("BONELI_POD_ORDER_EXCLUDED", Some("0")),
         ])
         .expect("valid");
-        assert_eq!((ok.warmup, ok.probes), (1, 3));
-        let refused: [(&str, Option<&str>); 18] = [
+        assert_eq!((ok.warmup, ok.probes, ok.excluded), (1, 3, Some(0)));
+        let refused: [(&str, Option<&str>); 21] = [
             ("BONELI_POD_ORDER_CYCLES", None),
             ("BONELI_POD_ORDER_CYCLES", Some("")),
             ("BONELI_POD_ORDER_CYCLES", Some("0")),
@@ -2000,6 +2194,9 @@ mod tests {
                 Some("a-shard-name-of-thirty-three-byte"),
             ),
             ("BONELI_POD_ORDER_OUT", None),
+            ("BONELI_POD_ORDER_EXCLUDED", Some("")),
+            ("BONELI_POD_ORDER_EXCLUDED", Some("-1")),
+            ("BONELI_POD_ORDER_EXCLUDED", Some("01")),
         ];
         for (name, value) in refused {
             let err = with(&[(name, value)]).expect_err(&format!("{name}={value:?}"));
@@ -2054,7 +2251,7 @@ mod tests {
         let rows = shard("fixture-arm64", "f", 10, 4, 2, &flat, &no_void);
         let s = run_summary(
             vec![("f.tsv".to_owned(), rows.clone()), control(&shifted)],
-            Judge::Cells,
+            cells(),
         );
         assert!(
             s.failures
@@ -2079,15 +2276,200 @@ mod tests {
         };
         let rows = shard("cal-diy-x86_64", "s1", 24, 4, 3, &later, &no_void);
         assert_eq!(rows.len() as u64, expected_rows(24, 3, 1));
-        let s = run_summary(
-            vec![("s.tsv".to_owned(), rows), control(&shifted)],
-            Judge::Cells,
-        );
+        let s = run_summary(vec![("s.tsv".to_owned(), rows), control(&shifted)], three());
         assert!(s.failures.is_empty(), "{:?}", s.failures);
         let cell = s.cells.iter().find(|c| c.probes == 3).expect("the cell");
         assert_eq!(cell.first.b, [20; 4]);
         let q3 = cell.later.expect("Q2 against Q3");
         assert_eq!((q3.b, q3.c), ([0; 4], [0; 4]));
+        assert!(
+            s.text.contains(
+                "- cal-diy-x86_64: Q1 against Q2 at one-sided p <= 0.05 with b > c on cpu, \
+                 timer, read, spawn; Q2 against Q3: no Holm hit in either direction"
+            ),
+            "{}",
+            s.text
+        );
+    }
+
+    /// A verdict on any cell of any size with three probe pods.
+    fn three() -> Judge {
+        Judge::Cells(Design {
+            probes: 3,
+            cells: Vec::new(),
+            all: false,
+            warmup: None,
+        })
+    }
+
+    /// The control of `arch`, shifted.
+    fn control_on(arch: &str) -> (String, Vec<Row>) {
+        (
+            format!("control-{arch}.tsv"),
+            shard(
+                &format!("control-{arch}"),
+                "s1",
+                44,
+                4,
+                2,
+                &shifted,
+                &no_void,
+            ),
+        )
+    }
+
+    #[test]
+    fn q3_failing_more_is_a_hit_in_the_reverse_direction() {
+        let d = Discordant {
+            b: [0; 4],
+            c: [20, 0, 0, 0],
+            n: 20,
+        };
+        assert_eq!(d.hits(), [false; 4]);
+        assert_eq!(d.reverse_hits(), [true, false, false, false]);
+        let mut text = String::new();
+        table(&mut text, "t", &d, true, true);
+        assert!(
+            text.contains("| cpu | 0 | 20 | 1.000e0 | 9.537e-7 | HIT (c > b) |"),
+            "{text}"
+        );
+        // Q3 slow on cpu only: Q2 passes where Q3 fails, every cycle.
+        let q3_slow = |_: u32, q: u8, _: Run| match q {
+            3 => [1_000, 10, 10, 10],
+            _ => [10; 4],
+        };
+        let rows = shard("cal-diy-x86_64", "s1", 24, 4, 3, &q3_slow, &no_void);
+        let s = run_summary(vec![("s.tsv".to_owned(), rows), control(&shifted)], three());
+        assert!(s.failures.is_empty(), "{:?}", s.failures);
+        let cell = s.cells.iter().find(|c| c.probes == 3).expect("the cell");
+        let q3 = cell.later.expect("Q2 against Q3");
+        assert_eq!((q3.b, q3.c), ([0; 4], [20, 0, 0, 0]));
+        assert!(
+            s.text.contains(
+                "Q2 against Q3: they differ (Q2 fails more on [], Q3 fails more on [cpu])"
+            ),
+            "{}",
+            s.text
+        );
+    }
+
+    /// The cells of ADR-076 D4 as a run would give them.
+    fn design_files(probes: u8, which: &[&str]) -> Vec<(String, Vec<Row>)> {
+        let (shards, cycles) = if probes == 2 { (5, 28) } else { (6, 24) };
+        let mut files = Vec::new();
+        for arch in ["x86_64", "arm64"] {
+            if which.contains(&"cal-diy") {
+                for i in 1..=shards {
+                    let cell = format!("cal-diy-{arch}");
+                    let rows = shard(&cell, &format!("s{i}"), cycles, 4, probes, &flat, &no_void);
+                    files.push((format!("{cell}-s{i}.tsv"), rows));
+                }
+            }
+            if which.contains(&"fixture") {
+                let cell = format!("fixture-{arch}");
+                let rows = shard(&cell, "s1", 484, 4, probes, &flat, &no_void);
+                files.push((format!("{cell}.tsv"), rows));
+            }
+            files.push(control_on(arch));
+        }
+        files
+    }
+
+    #[test]
+    fn a_verdict_needs_the_design() {
+        let full = run_summary(
+            design_files(2, &["cal-diy", "fixture"]),
+            Judge::Cells(Design::adr_076(2)),
+        );
+        assert!(full.failures.is_empty(), "{:?}", full.failures);
+        for cell in [
+            "cal-diy-x86_64",
+            "cal-diy-arm64",
+            "fixture-x86_64",
+            "fixture-arm64",
+        ] {
+            assert!(
+                full.text.contains(&format!("- {cell}: no hit")),
+                "{}",
+                full.text
+            );
+        }
+        assert!(full.text.contains("| s5 | 24 | 0 | 0/0 |"), "{}", full.text);
+        // A dispatch of the fixture cells only gives no verdict.
+        let fixture = run_summary(
+            design_files(2, &["fixture"]),
+            Judge::Cells(Design::adr_076(2)),
+        );
+        assert!(
+            fixture
+                .failures
+                .iter()
+                .any(|f| f == "cell cal-diy-x86_64: missing, the design needs it"),
+            "{:?}",
+            fixture.failures
+        );
+        assert!(
+            !fixture.text.contains("- fixture-x86_64: no hit"),
+            "{}",
+            fixture.text
+        );
+        assert!(fixture.text.contains("None: the run is not the design"));
+        // A cell short of its size, or of another warm-up.
+        let mut files = design_files(2, &["cal-diy", "fixture"]);
+        let i = files
+            .iter()
+            .position(|f| f.0 == "fixture-arm64.tsv")
+            .expect("fixture");
+        files[i].1 = shard("fixture-arm64", "s1", 400, 4, 2, &flat, &no_void);
+        let i = files
+            .iter()
+            .position(|f| f.0 == "cal-diy-x86_64-s2.tsv")
+            .expect("s2");
+        files[i].1 = shard("cal-diy-x86_64", "s2", 28, 1, 2, &flat, &no_void);
+        let s = run_summary(files, Judge::Cells(Design::adr_076(2)));
+        for want in [
+            "cell fixture-arm64: 396 measured cycles, the design 480",
+            "cell cal-diy-x86_64: shard s2 has 1 warm-up cycles, the design 4",
+            "cell cal-diy-x86_64: 123 measured cycles, the design 120",
+        ] {
+            assert!(
+                s.failures.iter().any(|f| f == want),
+                "{want}: {:?}",
+                s.failures
+            );
+        }
+        // The replication run judges the cells it ran, each at its size,
+        // with three probe pods.
+        let s = run_summary(
+            design_files(3, &["cal-diy"]),
+            Judge::Cells(Design::adr_076(3)),
+        );
+        assert!(s.failures.is_empty(), "{:?}", s.failures);
+        let s = run_summary(
+            design_files(2, &["cal-diy"]),
+            Judge::Cells(Design::adr_076(3)),
+        );
+        assert!(
+            s.failures
+                .iter()
+                .any(|f| f == "cell cal-diy-arm64: 2 probe pods per cycle, the design has 3"),
+            "{:?}",
+            s.failures
+        );
+        // A cell outside the design.
+        let mut files = design_files(2, &["cal-diy", "fixture"]);
+        files.push((
+            "documenso.tsv".to_owned(),
+            shard("documenso-x86_64", "s1", 28, 4, 2, &flat, &no_void),
+        ));
+        let s = run_summary(files, Judge::Cells(Design::adr_076(2)));
+        assert!(
+            s.failures
+                .iter()
+                .any(|f| f == "cell documenso-x86_64: not a cell of the design"),
+            "{:?}",
+            s.failures
+        );
     }
 
     #[test]

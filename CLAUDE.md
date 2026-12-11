@@ -630,13 +630,19 @@ and on Cal.diy (`pod_order::cal_diy`), one TSV row per run, which
 `pod_order::summary` pools per cell. They need `BONELI_POD_ORDER_CYCLES`
 (more than `BONELI_POD_ORDER_WARMUP`, default 4),
 `BONELI_POD_ORDER_SHARD` and `BONELI_POD_ORDER_OUT` (and optionally
-`BONELI_POD_ORDER_PROBES`, 2 or 3), and fail, naming the variable,
-without them; the summary needs `BONELI_POD_ORDER_RESULTS`,
-`BONELI_POD_ORDER_EXPECT`, `BONELI_POD_ORDER_JUDGE` and
-`BONELI_POD_ORDER_OUT` and no host. They run in the `pod-order`
+`BONELI_POD_ORDER_PROBES`, 2 or 3, and `BONELI_POD_ORDER_EXCLUDED`, the
+excluded files the configuration must have, checked before the first
+cycle), and fail, naming the variable, without them; the summary needs
+`BONELI_POD_ORDER_RESULTS`, `BONELI_POD_ORDER_EXPECT`,
+`BONELI_POD_ORDER_JUDGE` and `BONELI_POD_ORDER_OUT` and no host, and
+gives a verdict (`cells`, with `BONELI_POD_ORDER_PROBES`) only on
+ADR-076 D4's cells at their sizes. They run in the `pod-order`
 workflow: a full measurement by hand from `main` (`size` full), a smoke
 of 3 cycles per cell and the full control on every PR that touches the
-workflow or `tests/pod_order/`; `oci-acceptance` skips them by name. On
+workflow, `tests/pod_order/` or the code the chain runs (the replica,
+verifier and support tests, `tests/sandbox.rs`, the fixture project,
+`replicas/cal-diy.toml`, `boneli-replica-toml`,
+`boneli-verifier-replica`); `oci-acceptance` skips them by name. On
 the dev host only the fixture runs, in `heavy.slice` with a delegated
 scope (`BONELI_POD_ORDER_CYCLES=3 BONELI_POD_ORDER_WARMUP=1`, `--exact
 pod_order::fixture`); Cal.diy never does. The

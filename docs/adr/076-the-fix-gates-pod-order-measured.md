@@ -145,6 +145,9 @@ procedure runs over the four components at α = 0.05 (bounds 0.0125,
 - **Hit**: any component rejected with b > c in any cell.
 - **Shift found**: a hit that the K = 3 run (D5) replicates: the same
   component in the same cell, b > c, one-sided p ≤ 0.05.
+- **Q2 against Q3** (the K = 3 run): Holm over the four components in
+  each direction, each its own family at α = 0.05; "no Holm hit in
+  either direction" (D5) means neither family rejects.
 - **Descriptive only**: exact sign tests (ties dropped) of Q1 against Q2
   on the components' values and on the harness-side `open_ms` and the
   first run's `test_ms`, the second-run table, the host signals by
@@ -159,13 +162,28 @@ hide behind its voids. A missing or short shard, an inconsistent
 outcome, a threshold that is not the running median's (the summary
 recomputes it from the rows) or a malformed row fails the summary.
 
+**The design.** A verdict is given only on D4's design: with K = 2
+every one of the four cells (Cal.diy and the fixture, both legs), each
+with exactly its measured cycles (120, 480) and every shard with W = 4
+warm-up cycles; with K = 3 the cells that hit, each at its size. A
+summary with fewer cells, other sizes, another warm-up or a cell outside
+the design fails and gives none. A shard is run again only when its
+measure job failed or the summary named it missing or short, never a
+complete one, so no shard is replaced after its b and c were seen; the
+summary prints b and c per shard, and the record lists every run id,
+the replaced runs included.
+
 **The control.** `pod_order::fixture_control` runs 44 cycles (4 + 40)
 on the fixture with one spinning thread per CPU the process may use from
 just before Q1's snapshot until just after its close, a planted host
 cause as ADR-074's flag file is a planted pod cause. The summary fails
 unless the control shows a Holm hit with b > c on `cpu`, `timer` or
-`spawn`: `read` is left out because the cause it is there for, the page
-cache, is one a CPU burner does not plant. With c = 0 that takes b ≥ 7
+`spawn`. `read` is left out of the rule although the burner moves it
+(every control run below hit it, 25/1 on the dev host, 39/0 and 38/0 on
+the CI legs): `read` is there for the page cache, a cause the burner
+does not plant, and a hit on it shows only that file reads also run on
+a contended CPU. Leaving it out keeps the rule as strict or stricter.
+With c = 0 that takes b ≥ 7
 of 40 (2^−7 = 0.0078 ≤ 0.0125). On the dev host (x86_64, 3 CPUs of its
 `heavy.slice`, one run of 44 cycles) the control hit `cpu` (b 23, c 0),
 `read` (25, 1) and `spawn` (29, 0), and `timer` went the other way (7,
@@ -183,18 +201,29 @@ p_c, ψ = p_b + p_c = 0.5 at q = 1/2 and no correlation within a cycle
 0.0125, Holm's first step) and z_β = 0.8416 (80 % power):
 
 - Cal.diy, δ = 0.20: (1.5849 + 0.8416 × 0.6782)² / 0.04 = 116.2, so
-  **120 measured cycles per leg** (power 81.4 %), 5 shards × 28 cycles
-  (4 warm-up + 24);
+  **120 measured cycles per leg** (power 81.4 % by the approximation,
+  79.2 % exact), 5 shards × 28 cycles (4 warm-up + 24);
 - the fixture, δ = 0.10: (1.5849 + 0.8416 × 0.7000)² / 0.01 = 472.6, so
-  **480 per leg** (power 80.7 %), one shard of 484.
+  **480 per leg** (power 80.7 % by the approximation, 79.1 % exact), one
+  shard of 484.
+
+The exact powers sum, over the number of discordant cycles m ~ Bin(n,
+ψ), the chance that b ~ Bin(m, p_b/ψ) reaches the exact test's critical
+value at 0.0125; the discrete test is conservative, so they sit below
+the approximation. 80 % was the target, not a bound; n stays.
 
 What δ means for the gate: a no-op fix passes one (T, F) pair at p_b =
 (ψ + δ)/2, and the gate's two pairs, taken as independent as ADR-074
 D2's pod-wide row takes them, at p_b²: 1/16 = 6.25 % at δ = 0, 0.30² =
 9.0 % at δ = 0.10 and 0.35² = 12.25 % at δ = 0.20. So Cal.diy detects a
-carry-over that doubles ADR-074's bound with 80 % power, and the fixture
-one that raises it by half. The fixture's cycle is about 40 times
-cheaper, which is why it carries the finer δ. Cal.diy at δ = 0.14 needs
+carry-over that doubles ADR-074's bound with about 80 % power, and the
+fixture one that raises it by half. The fixture's cycle is about 40
+times cheaper, which is why it carries the finer δ; but its pod B runs a
+baseline of 0.1-0.3 s (this ADR's pull request's smoke run and the dev
+host), so the fixture tests the
+order of short pods only, and a carry-over from a heavy baseline (the
+page cache, writeback, heat after minutes of work) is Cal.diy's cell to
+find. Cal.diy at δ = 0.14 needs
 240 cycles, 10 shards per leg; the operator chose 120 at STOP 1.
 
 If nothing is found, the resolution at δ̂ = 0 is δ_U = 1.645 √(0.5/n):
@@ -202,8 +231,8 @@ If nothing is found, the resolution at δ̂ = 0 is δ_U = 1.645 √(0.5/n):
 7.6 %. These are predictions; the summary prints the one-sided 95 %
 Wilson upper bound of b/n per component and its square, and the record
 takes those. The replication run's power (one-sided 0.05, n = 120, δ =
-0.20) is 93.5 %, so finding a shift has about 0.81 × 0.935 ≈ 0.76 power
-in all. Up to 4 cells give up to 1 − 0.95⁴ ≈ 18.5 % chance of a spurious
+0.20) is 93.5 % by the approximation and 92.1 % exact, so finding a
+shift has about 0.792 × 0.921 ≈ 0.73 power in all. Up to 4 cells give up to 1 − 0.95⁴ ≈ 18.5 % chance of a spurious
 hit, which is why no product change follows a hit that does not
 replicate.
 
@@ -224,8 +253,10 @@ the control about 15 min, so 60. One full dispatch is about
 1,430-2,660 runner-minutes, 2.1-4.1 h of wall-clock (the longest
 shard); the repository is public, so the minutes are not billed. A smoke
 run (3 cycles, 1 warm-up, per cell, and the full control) costs about
-100-140 runner-minutes. The snapshot times are untimed so far; the rows
-record them.
+100-140 runner-minutes. The rows record the snapshot times, which
+ADR-065 D8 does not time: this ADR's pull request's smoke run took
+1.8-1.9 s per snapshot and about 6.1 min per Cal.diy cycle on both
+legs, inside the range above.
 
 ### D5. Outcomes and remedies
 

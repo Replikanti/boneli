@@ -2340,10 +2340,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   shards per cell and judges them by the rule ADR-076 fixed before any
   run: an exact one-sided McNemar test of Q1 failing while Q2 passes,
   Holm over the four components at 0.05, a void cap of 1 in 50, and a
-  control whose CPU burner during Q1 must show a hit. The new
+  control whose CPU burner during Q1 must show a hit; a verdict needs
+  all four cells of ADR-076 D4 at their sizes (the replication run's
+  cells with three probe pods, Q2 against Q3 judged in both
+  directions), and b and c are printed per shard. The new
   `pod-order` workflow dispatches the measurement by hand (`size`,
   `probes`, `only`) and runs a smoke on every pull request that touches
-  it; `oci-acceptance` skips the four tests by name. The setup of
+  it or the code the chain runs; each dispatch has its own concurrency
+  group, and the chain checks the excluded files before its first cycle;
+  `oci-acceptance` skips the four tests by name. The setup of
   `replica::driver::end_to_end` is now `shipped()`, which the Cal.diy
   chain shares, and its recorder can be quiet.
 
