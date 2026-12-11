@@ -345,7 +345,10 @@ environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = 
 # packages/coss-ui and the three embeds. The tree has one `biome.json`
 # (`"root": true`, no `extends`, `plugins` or `vcs`), so one run from the
 # root reads the configuration 11 runs from the package folders read.
-# No `--error-on-warnings`: Cal.diy's CI passes on warnings.
+# No `--error-on-warnings`: Cal.diy's CI passes on warnings. Measured in
+# the pod: biome exits 1 for an error-level finding and 1 for a missing
+# path, so a broken biome counts as findings, which fails closed
+# (`Failed` on a clean base, `Unknown` on a red one, never `Passed`).
 # `--diagnostic-level=error` prints errors only: biome prints at most 20
 # diagnostics, and the warnings of the base would push a finding out of
 # them and out of the tail the gate logs; the exit is the same.
@@ -369,13 +372,13 @@ config_paths = ["biome.json"]
 # `type-check:ci` script. `--incremental false` keeps every build-info
 # file out (apps/web gets `incremental` from `nextjs.json`), `--pretty
 # false` keeps escape codes out of the tail; a clean `tsc` prints
-# nothing, so a finding in the first run stays in the tail. tsc exits 2
-# for findings when it emits (the trpc builds) and 1 when it does not
-# (`--noEmit`): both count as `failure_exit`, any other code ends the
-# script at once with that code. tsc also exits 1 when the project file
-# is missing, so a broken tool can count as findings: that fails closed
-# (`Failed` on a clean base, `Unknown` on a red one). No `{` or `}` in
-# the script: those are placeholders.
+# nothing, so a finding in the first run stays in the tail. Measured in
+# the pod (#233): tsc exits 2 for findings, with `--noEmit` and when it
+# emits (the trpc builds) alike, and 1 for a missing project file. A run
+# that exits 2 sets the script's exit to `failure_exit` and the next run
+# goes on; any other code ends the script at once with that code, so a
+# broken tsc is `Broken`. No `{` or `}` in the script: those are
+# placeholders.
 # It reads what setup writes (the Prisma client, enums and zod types, the
 # platform packages' `dist`), so it runs right after setup and before the
 # data steps. `config_paths` (ADR-075, known limits 3 and 4):
@@ -394,8 +397,8 @@ config_paths = ["biome.json"]
 #   so everything beneath it). None of these exists at the pinned
 #   commit but the first six.
 [checks.typecheck]
-run = ["/bin/sh", "-c", "f=0; n=/workspace/node_modules/typescript/bin/tsc; for p in packages/trpc/tsconfig.server.json packages/trpc/tsconfig.react.json; do /usr/local/bin/node $n --project $p --pretty false; s=$?; case $s in 0) ;; 2) f=1 ;; *) exit $s ;; esac; done; for p in apps/web packages/app-store packages/ui packages/coss-ui packages/embeds/embed-core packages/embeds/embed-react packages/embeds/embed-snippet; do /usr/local/bin/node $n --noEmit --pretty false --incremental false --project $p/tsconfig.json; s=$?; case $s in 0) ;; 1) f=1 ;; *) exit $s ;; esac; done; exit $f"]
-failure_exit = 1
+run = ["/bin/sh", "-c", "f=0; n=/workspace/node_modules/typescript/bin/tsc; for p in packages/trpc/tsconfig.server.json packages/trpc/tsconfig.react.json; do /usr/local/bin/node $n --project $p --pretty false; s=$?; case $s in 0) ;; 2) f=2 ;; *) exit $s ;; esac; done; for p in apps/web packages/app-store packages/ui packages/coss-ui packages/embeds/embed-core packages/embeds/embed-react packages/embeds/embed-snippet; do /usr/local/bin/node $n --noEmit --pretty false --incremental false --project $p/tsconfig.json; s=$?; case $s in 0) ;; 2) f=2 ;; *) exit $s ;; esac; done; exit $f"]
+failure_exit = 2
 after_setup = true
 wall_ms = 3600000
 output_bytes = 8388608

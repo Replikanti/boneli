@@ -3652,7 +3652,7 @@ fn cal_diy_declares_its_checks() {
     let typecheck = config.checks.typecheck.as_ref().expect("typecheck");
     assert!(!lint.after_setup);
     assert!(typecheck.after_setup);
-    assert_eq!((lint.failure_exit, typecheck.failure_exit), (1, 1));
+    assert_eq!((lint.failure_exit, typecheck.failure_exit), (1, 2));
     assert_eq!(
         (lint.limits.wall_ms, lint.limits.output_bytes),
         (600_000, 8_388_608)
@@ -3690,12 +3690,20 @@ fn cal_diy_declares_its_checks() {
         "apps/web packages/app-store packages/ui packages/coss-ui packages/embeds/embed-core \
          packages/embeds/embed-react packages/embeds/embed-snippet",
         "--noEmit --pretty false --incremental false --project $p/tsconfig.json",
-        "case $s in 0) ;; 2) f=1 ;; *) exit $s ;; esac",
-        "case $s in 0) ;; 1) f=1 ;; *) exit $s ;; esac",
+        "case $s in 0) ;; 2) f=2 ;; *) exit $s ;; esac",
         "exit $f",
     ] {
         assert!(script.contains(part), "{part:?} in {script:?}");
     }
+    // Both loops map tsc's findings code 2 (measured with and without
+    // emit) to the failure exit and end at once on any other code.
+    assert_eq!(
+        script
+            .matches("case $s in 0) ;; 2) f=2 ;; *) exit $s ;; esac")
+            .count(),
+        2,
+        "{script}"
+    );
     let environment = |spec: &crate::config::CodeCheckSpec| -> Vec<(String, String)> {
         spec.environment
             .0

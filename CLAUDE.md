@@ -591,9 +591,19 @@ bytes and `memory.peak`, with `reschedule.test.ts` excluded from the
 unit baseline on both legs, listed by `excluded_files` and run alone
 as the fix gate runs it (ADR-065 D7), and a planted probe file that
 checks an unhandled rejection under the unit suite's exclusions is still
-`NoReport` (ADR-071); it needs about 14 GB of memory (13.4-13.6 GB
-measured on the hosted runners) and 10 GB of disk and takes about 10
-minutes there, so `oci-acceptance` skips it. Its
+`NoReport` (ADR-071). It also runs Cal.diy's lint and typecheck as the
+fix gate runs them (#233, ADR-075): through `open_checked` in a pod K
+and in its main pod, which must both be clean with equal statuses; the
+workspace's size and the tracked files setup wrote, which must be runner
+paths; a trace of setup's `prisma generate` (every module load of every
+process through a `--require` hook, and Prisma's env and configuration
+debug lines), whose workspace paths must be covered; the exposure probe
+and the tools' exit codes, printed; a pod P with a planted finding per
+check, which must be `Findings` naming the file; and a pod G whose
+`packages/prisma/.env` is a file, which the guard setup step must refuse
+with no pod left. It needs about 14 GB of memory (13.4-13.6 GB
+measured on the hosted runners) and 10 GB of disk and takes about 20
+to 30 minutes there, so `oci-acceptance` skips it. Its
 `replica::documenso` runs the shipped `replicas/documenso.toml`
 (Documenso at a pinned commit, ADR-068) on the same driver
 (`tests/replica/driver.rs`): the skia-canvas binary fetched on the
@@ -626,8 +636,9 @@ fix. It needs `BONELI_SHIM_BINARY` and `BONELI_EGRESS_BINARY` and prints
 every open, run and close with its time and report, each gate's total
 and the ranges ADR-065 D8 and ADR-074 D4 take. Its `pod_order::*`
 tests (#285, ADR-076) measure whether a pod's outcome depends on the
-pod before it: chains of the gate's pod B and probe pods of pod T's
-shape on the fixture (`pod_order::fixture`, and
+pod before it: chains of the gate's pod B (through `open_checked` when
+the configuration declares code checks, as the fix gate opens it,
+ADR-075 D6) and probe pods of pod T's shape on the fixture (`pod_order::fixture`, and
 `pod_order::fixture_control` with a CPU burner during Q1, the control)
 and on Cal.diy (`pod_order::cal_diy`), one TSV row per run, which
 `pod_order::summary` pools per cell. They need `BONELI_POD_ORDER_CYCLES`
