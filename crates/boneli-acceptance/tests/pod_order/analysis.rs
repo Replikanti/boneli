@@ -46,14 +46,15 @@ pub(crate) const DESIGN_WARMUP: u32 = 4;
 /// [`SHARD_SPLITS`] whose shard fits the job, by [`shard_split`] at the
 /// cycle times of [`CYCLE_TENTHS`].
 #[cfg(test)]
-pub(crate) const CAL_DIY_SHARDS: [u32; 2] = [6, 8];
+pub(crate) const CAL_DIY_SHARDS: [u32; 2] = [5, 6];
 
 /// The minutes per Cal.diy cycle, in tenths, with two and with three
 /// probe pods (ADR-075, D6): the slowest shard's 8.1 min per cycle in
-/// run 48720801035 (ADR-076, D4) plus the largest time `open_checked`
-/// added to pod B, 4.3 min (ADR-075, D5), and 1.1 min more for Q3.
+/// run 48720801035 (ADR-076, D4) plus the largest time the checks added
+/// to an `open` in `replica-acceptance`, 171.4 s on arm64 rounded up to
+/// 2.9 min (ADR-075, D5), and 1.1 min more for Q3.
 #[cfg(test)]
-pub(crate) const CYCLE_TENTHS: [u32; 2] = [124, 135];
+pub(crate) const CYCLE_TENTHS: [u32; 2] = [110, 121];
 
 /// The shard counts that divide [`CAL_DIY_MEASURED`] into whole shards.
 #[cfg(test)]
@@ -2508,10 +2509,15 @@ mod tests {
     /// cycle short.
     #[test]
     fn a_verdict_takes_the_new_split() {
-        // The rule, written out (12.4 min: s = 5 gives 28 x 12.4 + 20 =
-        // 367.2 min, s = 6 gives 24 x 12.4 + 20 = 317.6; 13.5 min: s = 6
-        // gives 344, s = 8 gives 19 x 13.5 + 20 = 276.5).
+        // The rule, written out (11.0 min: s = 5 gives 28 x 11.0 + 20 =
+        // 328 min; 11.1 min gives 330.8, so s = 6; 12.1 min: s = 5 gives
+        // 358.8, s = 6 gives 24 x 12.1 + 20 = 310.4; 12.4 min: s = 6
+        // gives 317.6; 13.5 min: s = 6 gives 344, s = 8 gives 19 x 13.5 +
+        // 20 = 276.5).
         assert_eq!(shard_split(81), Some(5));
+        assert_eq!(shard_split(110), Some(5));
+        assert_eq!(shard_split(111), Some(6));
+        assert_eq!(shard_split(121), Some(6));
         assert_eq!(shard_split(124), Some(6));
         assert_eq!(shard_split(135), Some(8));
         assert_eq!(shard_split(1_000), None);

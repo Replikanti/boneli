@@ -9,15 +9,16 @@ name: pod-order
 #
 # - `cal-diy-<arch>`: Cal.diy through `replicas/cal-diy.toml`, pod B
 #   through `open_checked` with Cal.diy's lint and typecheck as in the
-#   fix gate (ADR-075, D6); full: 6 shards × 24 cycles (4 warm-up + 20),
-#   120 measured cycles per leg (ADR-076, D4); with `probes` 3, 8 shards
-#   × 19 (4 + 15), 120 again. The shard count s is the smallest divisor
+#   fix gate (ADR-075, D6); full: 5 shards × 28 cycles (4 warm-up + 24),
+#   120 measured cycles per leg (ADR-076, D4); with `probes` 3, 6 shards
+#   × 24 (4 + 20), 120 again. The shard count s is the smallest divisor
 #   of 120 from 5 up with (120 / s + 4) × c + 20 ≤ 330 min
 #   (`timeout-minutes` 330 under GitHub's 360), c the minutes per cycle:
-#   8.1 (the slowest shard of run 48720801035, ADR-076 D4) plus 4.3 for
-#   the checks in pod B (ADR-075, D5) = 12.4, so s = 6 (5 gives 367.2,
-#   6 gives 317.6); with Q3, 1.1 min more, c = 13.5 and s = 8 (6 gives
-#   344, 8 gives 276.5). `analysis.rs` pins the rule and these sizes.
+#   8.1 (the slowest shard of run 48720801035, ADR-076 D4) plus 2.9 for
+#   the checks in pod B (the slowest measured, 171.4 s on arm64, ADR-075
+#   D5) = 11.0, so s = 5 (28 × 11.0 + 20 = 328); with Q3, 1.1 min more,
+#   c = 12.1 and s = 6 (5 gives 358.8, 6 gives 310.4). `analysis.rs`
+#   pins the rule and these sizes.
 # - `fixture-<arch>`: the fixture replica of the gate test; full: 1 shard
 #   × 484 cycles (4 + 480), about 52-67 min plus setup.
 # - `control-<arch>`: the fixture with a CPU burner during Q1, 44 cycles
@@ -122,9 +123,9 @@ jobs:
           if [ "$SIZE" = smoke ]; then
             cal_shards=1 cal_cycles=3 cal_warm=1 fix_cycles=3 fix_warm=1
           elif [ "$PROBES" = 2 ]; then
-            cal_shards=6 cal_cycles=24 cal_warm=4 fix_cycles=484 fix_warm=4
+            cal_shards=5 cal_cycles=28 cal_warm=4 fix_cycles=484 fix_warm=4
           else
-            cal_shards=8 cal_cycles=19 cal_warm=4 fix_cycles=484 fix_warm=4
+            cal_shards=6 cal_cycles=24 cal_warm=4 fix_cycles=484 fix_warm=4
           fi
           # A verdict only on ADR-076 D4's design: a smoke, a shard
           # named in `only`, or `only` with `probes` 2 (some cells of the

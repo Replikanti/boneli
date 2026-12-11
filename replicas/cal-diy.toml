@@ -356,11 +356,17 @@ environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = 
 # generated `packages/prisma/zod` and `packages/prisma/enums`), so it
 # runs before any service, setup or data step. `HOME` is `/tmp`: setup
 # makes `/tmp/home`.
+# Limits (ADR-075 D5, from 3 replica-acceptance attempts per leg, 2
+# clean runs each): the slowest run took 5.6 s (x86_64; 2.9-5.6 s), so
+# `wall_ms` is 6.2 × 5.6 = 34.7 s rounded up to a whole minute. A clean
+# run prints 44 B and the planted finding 846 B, far under 1/8 of the
+# 8 MiB `output_bytes`; the pod's `memory.peak` stayed at or below
+# 60,588,032 B.
 [checks.lint]
 run = ["/usr/local/bin/node", "/workspace/node_modules/@biomejs/biome/bin/biome", "lint", "--colors=off", "--diagnostic-level=error", "apps/web", "packages/app-store", "packages/coss-ui/src", "packages/embeds/embed-core/src", "packages/embeds/embed-react/src", "packages/embeds/embed-snippet/src", "packages/features", "packages/lib", "packages/testing", "packages/trpc", "packages/ui"]
 failure_exit = 1
 after_setup = false
-wall_ms = 600000
+wall_ms = 60000
 output_bytes = 8388608
 environment = { HOME = "/tmp", PATH = "/usr/local/bin:/usr/bin:/bin" }
 config_paths = ["biome.json"]
@@ -395,12 +401,23 @@ config_paths = ["biome.json"]
 #   through jiti when one exists, `prisma.config` and `prisma.config.<ext>`
 #   for 12 extensions, and the same names under `.config/` (the folder,
 #   so everything beneath it). None of these exists at the pinned
-#   commit but the first six.
+#   commit but the first six. A trace of `prisma generate` in the pod
+#   (every module load of its 4 processes through a `--require` hook)
+#   names no workspace file outside `node_modules` but these, the three
+#   `package.json` files and the guarded link.
+# Limits (ADR-075 D5, from 3 replica-acceptance attempts per leg, 2
+# clean runs each): the slowest run took 168.1 s (arm64; 144.9-168.1 s
+# over both legs), so `wall_ms` is 6.2 × 168.1 = 1,042.2 s rounded up to
+# 18 min. A clean run prints nothing and two planted findings 214 B. The
+# pod's `memory.peak` reached 3,864,215,552 B, under 8 GiB / 1.4 =
+# 6,135,667,565 B, so `[limits.run]` keeps 8 GiB; `NODE_OPTIONS` sets
+# Node's heap limit to 6 GiB, under the pod's 8 GiB, so a tsc that
+# outgrows it ends with Node's heap error, not the pod's OOM kill.
 [checks.typecheck]
 run = ["/bin/sh", "-c", "f=0; n=/workspace/node_modules/typescript/bin/tsc; for p in packages/trpc/tsconfig.server.json packages/trpc/tsconfig.react.json; do /usr/local/bin/node $n --project $p --pretty false; s=$?; case $s in 0) ;; 2) f=2 ;; *) exit $s ;; esac; done; for p in apps/web packages/app-store packages/ui packages/coss-ui packages/embeds/embed-core packages/embeds/embed-react packages/embeds/embed-snippet; do /usr/local/bin/node $n --noEmit --pretty false --incremental false --project $p/tsconfig.json; s=$?; case $s in 0) ;; 2) f=2 ;; *) exit $s ;; esac; done; exit $f"]
 failure_exit = 2
 after_setup = true
-wall_ms = 3600000
+wall_ms = 1080000
 output_bytes = 8388608
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", NODE_OPTIONS = "--max-old-space-size=6144" }
 config_paths = ["packages/tsconfig/base.json", "packages/tsconfig/nextjs.json", "packages/tsconfig/react-library.json", "packages/prisma/schema.prisma", "packages/prisma/run-enum-generator.js", "packages/prisma/enum-generator.ts", "prisma/.env", ".config", "prisma.config", "prisma.config.js", "prisma.config.ts", "prisma.config.mjs", "prisma.config.cjs", "prisma.config.mts", "prisma.config.cts", "prisma.config.json", "prisma.config.jsonc", "prisma.config.json5", "prisma.config.yaml", "prisma.config.yml", "prisma.config.toml"]

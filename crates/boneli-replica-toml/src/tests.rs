@@ -3653,14 +3653,17 @@ fn cal_diy_declares_its_checks() {
     assert!(!lint.after_setup);
     assert!(typecheck.after_setup);
     assert_eq!((lint.failure_exit, typecheck.failure_exit), (1, 2));
+    // 6.2 × the slowest measured run (5.6 s, 168.1 s), rounded up to a
+    // whole minute (ADR-075 D5).
     assert_eq!(
         (lint.limits.wall_ms, lint.limits.output_bytes),
-        (600_000, 8_388_608)
+        (60_000, 8_388_608)
     );
     assert_eq!(
         (typecheck.limits.wall_ms, typecheck.limits.output_bytes),
-        (3_600_000, 8_388_608)
+        (1_080_000, 8_388_608)
     );
+    assert_eq!(config.run_limits.memory_bytes, 8 << 30);
     let names = |paths: &[RelativePath]| -> Vec<String> {
         paths.iter().map(|p| String::from(p.as_str())).collect()
     };
