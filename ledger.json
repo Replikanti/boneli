@@ -2909,16 +2909,16 @@
    "title": "Fix gate: repeated runs against causes shared by a pod and intermittent regressions",
    "epic": null,
    "order": 114,
-   "state": "pr-review",
-   "owner": "f3df0036",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 283,
    "note": "PR #283 open",
-   "updated_at": "2026-12-11T00:19:21+00:00",
+   "updated_at": "2026-12-11T01:43:32+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3007,14 +3007,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-10T03:26:55+00:00",
-   "issue": 271,
-   "from": "pr-review",
-   "to": "done",
-   "by": "3f4d1b20",
-   "note": null
-  },
   {
    "at": "2026-12-10T05:04:57+00:00",
    "issue": 17,
@@ -3406,6 +3398,14 @@
    "to": "claimed",
    "by": "4769d0bc",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-11T01:43:32+00:00",
+   "issue": 279,
+   "from": "pr-review",
+   "to": "done",
+   "by": "f3df0036",
+   "note": null
   }
  ],
  "open": [
@@ -3426,13 +3426,12 @@
   233,
   251,
   266,
-  279,
   281,
   282,
   285
  ],
  "xopen": [],
- "updated_at": "2026-12-11T01:41:18+00:00",
+ "updated_at": "2026-12-11T01:43:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
