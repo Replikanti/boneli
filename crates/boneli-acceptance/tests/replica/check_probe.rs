@@ -13,7 +13,6 @@
 //!   their failure exit: each reports its own plant and is clean on the
 //!   other.
 
-use std::fs;
 use std::time::Instant;
 
 use boneli_app::{
@@ -184,16 +183,6 @@ fn workspace_with(changed: &[(RelativePath, String)]) -> boneli_app::WorkspaceBy
     crate::workspace_of(files)
 }
 
-/// The pods' cgroups beside the test's own.
-fn pod_cgroups() -> usize {
-    fs::read_dir(crate::parent().path())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().starts_with("boneli-"))
-        .count()
-}
-
 fn shown(runs: &[CodeCheckRun]) -> Vec<(CodeCheck, CodeCheckOutcome, ExitStatus)> {
     runs.iter()
         .map(|r| (r.check, r.outcome, r.status))
@@ -271,7 +260,6 @@ pub(super) fn check_probe_shapes() {
                 .map(|p| (p.path.clone(), planted(&p.content, plant)))
                 .collect();
             let workspace = workspace_with(&changed);
-            let before = pod_cgroups();
             let started = Instant::now();
             let runs = pods
                 .probe_checks(&prepared, &workspace)
@@ -284,10 +272,19 @@ pub(super) fn check_probe_shapes() {
                     shape.name, run.check, run.status, run.outcome, run.tail
                 );
             }
-            assert_eq!(pod_cgroups(), before, "{pod} of {} left a pod", shape.name);
             assert_eq!(shown(&runs), shape.expected[n], "{} ({pod})", shape.name);
         }
-        pods.release(&prepared).expect("release");
+        // No count of pod cgroups here: this target runs its tests in
+        // parallel, so another test's pods come and go beside these
+        // (`replica::cal_diy`, alone in its job, counts them). `Ok` from
+        // `probe_checks` means the sandbox's `destroy` returned `Ok`, and
+        // a layer an open pod still uses refuses its release.
+        pods.release(&prepared).unwrap_or_else(|e| {
+            panic!(
+                "the probe pods of {} left the layer in use: {e}",
+                shape.name
+            )
+        });
         held.prepared.clear();
     }
     drop(held);
