@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "e7bfafcd",
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-12T00:23:38+00:00",
+   "note": "plan approved 2026-12-12; PR A of 4 (DataPlan image, vitest rows in CI, ADR-077 proposed)",
+   "updated_at": "2026-12-12T07:48:27+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3113,14 +3113,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-11T05:27:40+00:00",
-   "issue": 285,
-   "from": "pr-review",
-   "to": "accepting",
-   "by": "4769d0bc",
-   "note": "PR 1 #286 merged; full pod-order run 48720801035 dispatched 06:27, then PR 2"
-  },
-  {
    "at": "2026-12-11T09:21:41+00:00",
    "issue": 285,
    "from": "accepting",
@@ -3511,6 +3503,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #295 open"
+  },
+  {
+   "at": "2026-12-12T07:48:27+00:00",
+   "issue": 15,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "e7bfafcd",
+   "note": "plan approved 2026-12-12; PR A of 4 (DataPlan image, vitest rows in CI, ADR-077 proposed)"
   }
  ],
  "open": [
@@ -3537,7 +3537,7 @@
   292
  ],
  "xopen": [],
- "updated_at": "2026-12-12T06:06:49+00:00",
+ "updated_at": "2026-12-12T07:48:27+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3547,7 +3547,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797039386,
+  "at": 1797061707,
   "private": false
  },
  "schema": 2,
