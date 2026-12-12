@@ -2616,16 +2616,16 @@
    "title": "Fix gate: lint and typecheck commands in the replica format",
    "epic": null,
    "order": 102,
-   "state": "pr-review",
-   "owner": "681d6050",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 293,
    "note": "PR #293 open",
-   "updated_at": "2026-12-12T01:47:58+00:00",
+   "updated_at": "2026-12-12T01:52:18+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2935,7 +2935,7 @@
    "title": "Patch policy: refuse suppression directives a fix adds (@ts-ignore, @ts-expect-error, eslint-disable, biome-ignore)",
    "epic": null,
    "order": 115,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2944,7 +2944,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-10T23:56:31+00:00",
+   "updated_at": "2026-12-12T01:52:22+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2961,7 +2961,7 @@
    "title": "Replica checks in agent-written configurations: a planted finding proves each check before an agent may declare it",
    "epic": null,
    "order": 116,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2970,7 +2970,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-10T23:56:31+00:00",
+   "updated_at": "2026-12-12T01:52:22+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3010,7 +3010,7 @@
    "title": "Fix gate: open-time code of the fix runs before the test runs (ADR-065)",
    "epic": null,
    "order": 118,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3019,7 +3019,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-11T09:52:06+00:00",
+   "updated_at": "2026-12-12T01:52:22+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3112,38 +3112,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-10T23:48:26+00:00",
-   "issue": 233,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "da66793e",
-   "note": null
-  },
-  {
-   "at": "2026-12-10T23:56:31+00:00",
-   "issue": 282,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-10T23:56:31+00:00",
-   "issue": 281,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-10T23:56:31+00:00",
-   "issue": 282,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-10T23:56:31+00:00",
    "issue": 281,
@@ -3511,6 +3479,38 @@
    "to": "implementing",
    "by": "b171e29d",
    "note": null
+  },
+  {
+   "at": "2026-12-12T01:52:18+00:00",
+   "issue": 233,
+   "from": "pr-review",
+   "to": "done",
+   "by": "681d6050",
+   "note": null
+  },
+  {
+   "at": "2026-12-12T01:52:22+00:00",
+   "issue": 282,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-12T01:52:22+00:00",
+   "issue": 281,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-12T01:52:22+00:00",
+   "issue": 288,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3527,7 +3527,6 @@
   33,
   69,
   205,
-  233,
   251,
   266,
   281,
@@ -3538,7 +3537,7 @@
   292
  ],
  "xopen": [],
- "updated_at": "2026-12-12T01:49:24+00:00",
+ "updated_at": "2026-12-12T01:52:22+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
