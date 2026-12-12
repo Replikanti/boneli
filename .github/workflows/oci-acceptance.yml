@@ -110,10 +110,13 @@ name: oci-acceptance
 # And of ADR-077 (#205, part 1): the jest fixture
 # (`replica::jest_fixture_end_to_end`) pulls node:22 into a store of its
 # own (index and manifest; no `[data]`, so no postgres), 2 more Docker
-# Hub requests, so at most 39 per architecture per run in the main job,
-# and runs `npm ci` through registry.npmjs.org: of jest four times (its
-# prepare, the prepare with a low worker memory limit and two that fail
-# at the tools step) and of the reporter twice.
+# Hub requests, so 39 per architecture per run in the main job. That
+# count is read from the test's code, not measured: it assumes that the
+# test's later prepares, which use the same store, send no Docker Hub
+# request, and the job's log prints no request counter to check it by.
+# The test runs `npm ci` through registry.npmjs.org: of jest four times
+# (its prepare, the prepare with a low worker memory limit and two that
+# fail at the tools step) and of the reporter twice.
 # The 1 GiB at-size test (`postgres_data_registered_dump_at_size`,
 # ADR-056) runs alone, in the job `at-size` of its own per architecture
 # beside `acceptance` (#271). ADR-056 D3 sets its `transfer_ms` of 360 s
