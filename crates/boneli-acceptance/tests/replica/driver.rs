@@ -2522,7 +2522,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
                 .runs
                 .iter()
                 .flat_map(|r| &r.cases)
-                .filter(|c| c.file.starts_with('/') || c.file.contains("/workspace/"))
+                .filter(|c| c.file.starts_with('/') || c.file.starts_with("workspace/"))
                 .count();
             out.say(format!(
                 "the last report's `<testcase ` and `file` attributes: {n:?}; reported cases \
