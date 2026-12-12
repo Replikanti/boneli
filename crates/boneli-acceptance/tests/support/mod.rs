@@ -68,14 +68,39 @@ pub const POSTGRES: &str =
 
 /// The operator's catalogue of the acceptance (ADR-072, D2): the images an
 /// agent's configuration may name, as repository and digest on
-/// `docker.io`. The store pins the same pairs (ADR-072, D15), so the
-/// loader's catalogue and the store's pins come from this one list.
+/// `docker.io`. The store pins these pairs as part of [`BENCH_CATALOGUE`]
+/// (ADR-072, D15), so the loader's catalogue and the store's pins come
+/// from one list.
 pub const AGENT_CATALOGUE: [(&str, &str); 2] =
     [("library/node", NODE), ("library/postgres", POSTGRES)];
 
-/// [`AGENT_CATALOGUE`] as the store's agent pins (ADR-072, D15).
+/// `library/node:24`, the index `replicas/documenso.toml` pins (ADR-068).
+pub const DOCUMENSO_NODE: &str =
+    "sha256:9a870218441ce75f25e49dff2ab2a8eefd47004b77da810b4b51986adf4cffcc";
+
+/// `library/postgres:15`, the index `replicas/documenso.toml` pins
+/// (ADR-068).
+pub const DOCUMENSO_POSTGRES: &str =
+    "sha256:868b5ee219026c0f34c99d696d4494ccb3705cf1a18bed1e0b9de64d9c011ccd";
+
+/// The catalogue of the onboarding benchmark (#15, ADR-078): the
+/// acceptance's [`AGENT_CATALOGUE`] and Documenso's own node and postgres,
+/// so an agent's configuration of either public replica names only images
+/// of the catalogue. `bench_catalogue_matches_the_replicas` checks every
+/// digest against the one `replicas/*.toml` pins.
+pub const BENCH_CATALOGUE: [(&str, &str); 4] = [
+    AGENT_CATALOGUE[0],
+    AGENT_CATALOGUE[1],
+    ("library/node", DOCUMENSO_NODE),
+    ("library/postgres", DOCUMENSO_POSTGRES),
+];
+
+/// [`BENCH_CATALOGUE`] as the store's agent pins (ADR-072, D15): the store
+/// pins the whole catalogue, so a warm pull of any image an agent's
+/// configuration may name makes no registry request, whichever of the two
+/// catalogues the loader holds it to.
 pub fn agent_pins() -> Vec<AgentPin> {
-    AGENT_CATALOGUE
+    BENCH_CATALOGUE
         .iter()
         .map(|(repository, digest)| AgentPin {
             registry: String::from("docker.io"),

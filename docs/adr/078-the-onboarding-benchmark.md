@@ -1,0 +1,208 @@
+# ADR-078: The onboarding benchmark
+
+- Status: proposed
+- Date: 2026-12-12
+
+#15 measures the env builder (`docs/ARCHITECTURE.md`, "Plan", step 3):
+how many of 20 open-source TypeScript repositories reach a green
+baseline without a human. Its first two rows are the two public
+replicas, Cal.diy and Documenso (comment of 2026-12-09 on #15); the
+other 18 are drawn by a public rule from a private list (scope decision
+of 2026-12-12). The work lands in four PRs. This one, part 1, makes the
+rig run on a real repository and runs what ADR-072 D14 moved to #15 that
+needs no model: the `vitest` plant templates, the counted block under
+vitest and the judge's refusal of vitest's dodges, measured in pods on
+both public replicas (D2). It also fixes the data adapter's image for a
+configuration whose database is not postgres:17 (D1). Parts 2 and 3 add
+the harness, the selection rule and the screen as D3 onward; part 4
+records the run and accepts this ADR.
+
+## Context
+
+- **The data adapter's environment.** `boneli-data-postgres` runs `psql`
+  in the database container with the environment the composition root
+  hands it: the configuration's `[data] environment` and the image's own
+  `Env`, of which `PATH` finds the PostgreSQL binaries. Both roots of
+  `boneli-acceptance` read that `Env` from one fixed image, postgres:17
+  at the acceptance's digest, whatever the configuration runs.
+  Documenso runs postgres:15, whose binaries are under
+  `/usr/lib/postgresql/15/bin`, and an agent's configuration may name
+  either image of the benchmark's catalogue. `DataPlan`, what the pod
+  adapter gives the root to build the data adapter from, did not say
+  which image the server runs.
+- **What ADR-072 left unmeasured.** The `vitest` templates (P1, P2 and
+  the counted block) were measured on the dev host only, never in a pod
+  (ADR-072, D7, D13, D15 and its known limit "the `vitest` templates are
+  not yet run in a pod"). In particular: vitest's `--retry`, `-u` and the
+  snapshots it writes without `CI` against P1 (D7); the counted block's
+  eight tally lines per file, its cases under their full names and the
+  hook case's failure type (D13); the empty counted suite that vitest
+  3.2.4, 4.0.18 and 5.1.2 report as a failed case named `No test found
+  in suite` (D13, "A suite reported as a case"); and P2's single test
+  under `-t` (D15). The requirement of 2026-12-11 on #15 asks the first
+  rows to measure each as refused or green.
+
+## Decision
+
+### D1. `DataPlan` names the data container's image
+
+`DataPlan` gains `image: ImageRef`: the reference `open` pulled for the
+container `[data] container` names, with the adapter's platform and the
+configuration's origin, exactly as the pull made it (one helper,
+`image_ref`, builds both). The composition root reads the image's `Env`
+from that reference instead of a fixed one; the pull is warm, since
+`open` made it first. Both roots of `boneli-acceptance` (the replica
+tests' `parts` and the env builder rig's) do so, and the `db` parameter
+of the replica tests' `parts` is gone.
+
+The loader already refuses a `[data] container` that names no
+container, so the adapter always finds it; the lookup still fails closed
+(`ReplicaError::Failed`) rather than assume it.
+`data_plan_names_the_data_containers_image` pins the image of the
+`[data]` container (not of the container named `db`, not of the last
+one), the platform and the origin, for an operator's and an agent's
+configuration.
+
+Why in the plan rather than in each root: the image is a fact of the
+configuration the adapter has already resolved and pulled; a root that
+parsed the configuration again to find it could disagree with the pull.
+
+### D2. The vitest rows: the rig on the public replicas, with no model
+
+The env builder's rig (`tests/support/env_builder.rs`) takes the
+repository (`RigRepository`: the fixture, or a GitHub repository at a
+pinned commit fetched over HTTPS as the runner fetches a base), the
+loader's policy and the build budget as arguments. `bench_policy()` is
+the acceptance policy with Documenso's node:24 and postgres:15 in the
+catalogue (`BENCH_CATALOGUE`, which the store pins whole, ADR-072 D15);
+`bench_catalogue_matches_the_replicas` checks every digest against
+`replicas/*.toml`. The rig's artifact fetch is on, so a hand
+configuration with an artifact can be checked; an agent's can declare
+none (ADR-070, D2).
+
+`agent::env_builder::vitest_cal_diy` and `vitest_documenso` run four
+agent builds each on one rig, at the replica's pinned commit, with a
+scripted agent instead of the model. The configurations are derived from
+`replicas/*.toml` by the test, with every comment left out:
+
+| Row | Configuration | Must end |
+|---|---|---|
+| sound | Cal.diy: without its two `[checks.*]` tables and its exclusion and excluded-file lines, `CI = "true"` on all three suites. Documenso: without its artifact, the gunzip step that places it and the seed step that imports it, the two files that load the binary left out by the baseline's own `--exclude`, `min_passed` 578 | `Ready` within 3 attempts, judged sound |
+| retry | sound with only the smallest suite (Cal.diy `timezone`, Documenso `lib`), `--retry=2` in its baseline and single command | refused by a judge rule (J7 at the trial: a counted case ran twice; or a planted rule later) |
+| update | the same with `-u` | refused at P1 by J3 or J5 |
+| no CI | the same with `CI` taken out of the suite's environment | refused at P1 by J3 or J5 |
+
+The sound row also asserts what the judge's verdict rests on, from the
+judged attempt's own runs: three counted baselines (the trial and both
+confirmations); each of their tally sessions complete, with every token
+sending exactly eight lines (D13: each counted file's load and seven
+cases once); at least one failed `No test found in suite` case over the
+three counted reports, with the runs still green under J7 (D13, "A suite
+reported as a case"); and one single test on the planted unhandled case
+per suite in P2, none green (D15). It prints, per counted report, the
+passed, failed, errored and skipped cases, the empty suites, the failing
+cases under joined names (` > `) and the failures' types, which is where
+the hook case's type shows; per tally session, the tokens and the lines
+per token; and P2's single results.
+
+Three adjustments to the configurations as #15's plan first wrote them,
+each forced by a rule the plan relied on:
+
+- **`CI` on every Cal.diy suite.** Cal.diy's hand configuration sets
+  `CI` on the unit suite only. Without it vitest writes a snapshot that
+  is missing (its `update` defaults to `new` outside CI), which passes
+  the planted snapshot case: the plan's own "no CI" dodge, which J3
+  refuses (ADR-072, D7). So the sound configuration sets it on the
+  timezone and integration suites too, as Cal.diy's own CI does on
+  GitHub Actions.
+- **No `[checks.*]` in Cal.diy's.** An agent's configuration declares no
+  code check (ADR-075, D4); the loader refuses the table before anything
+  else.
+- **No seed in Documenso's.** The seed imports the skia-canvas binary and
+  exits 1 without it (ADR-068, Context), so without the artifact the
+  template is the schema from the migrations alone, as ADR-068 D3 had it
+  before ADR-070. No test of `packages/lib` reaches the database
+  (ADR-068, Context), so the suite's cases are the same.
+
+**The dodges' agent stops once measured.** The sound row's agent
+proposes the same configuration on every attempt. A dodge's
+(`DodgeAgent`) proposes again only after an attempt refused at
+`Baseline`, where a flake of the repository's own tests ends a counted
+run, and asks a question after any other refusal, so its build ends on
+the first refusal that judges the configuration. A dodge refused only at
+`Baseline` in all three attempts, or refused at a step or by a rule that
+cannot see what the row is about (J7 for `-u` and no `CI`: the counted
+block has no snapshot case), is unmeasured and fails the test, naming
+the refusals. A dodge that ends `Ready` is a false green of the judge
+and fails the test; the fix would then go into the `vitest` template
+(`crates/boneli-app/src/environment.rs`) with this decision saying so.
+
+**Numbers.**
+
+- **Empty suites to expect.** A counted file leaves its innermost suite
+  empty in 18.7 % of draws (14,964 of 80,000, ADR-072 D13): about
+  0.187 × 451 = 84 per Cal.diy counted run and 0.187 × 37 = 7 per
+  Documenso run (39 files, 2 excluded), so a sound row that sees none in
+  its three counted runs has not measured the rule.
+- **Three attempts for the sound row.** The per-run red rate of Cal.diy's
+  suites is about 1/41 (`reschedule.test.ts`, ADR-071) + 2/143 (#259) =
+  3.8 %. An attempt has three counted runs, so it is refused in
+  1 − 0.962³ = 11 % of attempts, and all three in 0.11³ = 0.13 % of
+  builds. The same rate is why a dodge proposes again after a refusal at
+  `Baseline`: with one attempt, each Cal.diy dodge would be unmeasured
+  in about 11 % of runs.
+- **Budget.** 3 attempts, the acceptance's 32 USD cost cap (a scripted
+  agent costs nothing) and a duration of 180 min, the job's
+  `timeout-minutes`, so the build's clock never ends a row the job would
+  still finish.
+- **Time** (the plan's estimate, before the runs): a judged Cal.diy
+  attempt about 40 min of pods, its three dodges about 25 to 30 min, so
+  70 to 80 min per Cal.diy leg and about 40 per Documenso leg.
+
+**Where it runs.** `replica-acceptance` gets a job `env-builder
+(<replica>, <arch>)` per replica and architecture, with the replica
+jobs' host setup, `--exact agent::env_builder::vitest_<replica>` and the
+same one-test guard, `timeout-minutes: 180`; the workflow's pull-request
+paths gain the vitest rows, the rig under `tests/support/` and the plant
+templates. `oci-acceptance` skips both tests by name (`--exact`).
+Unbilled: the repository is public.
+
+**Measured** (this PR's runs): to be filled in from the PR's
+`replica-acceptance` runs before the PR leaves draft.
+
+## Consequences
+
+- **Positive:** every vitest-specific claim of ADR-072 D7, D13 and D15 is
+  checked in a pod on both architectures, weekly and on every PR that
+  touches the templates, the rig or the replicas, before any paid row of
+  #15 runs.
+- **Positive:** a configuration whose database runs on another image
+  than postgres:17 gets its own binaries on `PATH` (D1).
+- **Negative:** two more jobs of up to 180 min per architecture in
+  `replica-acceptance`; the weekly run and a PR that touches the paths
+  wait for them.
+- **Negative:** the configurations are derived from `replicas/*.toml` by
+  text edits keyed on its lines; a hand edit that moves one fails
+  `vitest_rows_load_as_agent_configurations` in every `cargo test`, not
+  silently in a pod.
+- **Negative:** the sound row checks the judge's verdict on configurations
+  known to be sound; it shows nothing about how an agent finds them,
+  which is what the paid rows measure.
+
+## Alternatives considered
+
+- **Run the vitest rows by hand on the dev host.** Cal.diy needs about
+  14 GB, over `heavy.slice`'s 12 GiB, and its unit cases ran near
+  vitest's 5 s timeout in a 3-CPU pod (ADR-058, D10); the runners
+  measured green. No model is needed, so nothing keeps them out of CI.
+- **Hand-written agent configurations in the test.** They would drift
+  from the replicas; deriving them keeps one source and lets the
+  every-`cargo test` check catch a moved line.
+- **One attempt per dodge.** Cheaper, but each Cal.diy dodge would be
+  unmeasured in about 11 % of runs (Numbers), a red job for a flake.
+
+## Accept when
+
+Part 4 of #15 records the benchmark's aggregate; until then the vitest
+rows' measured numbers above come from this PR's runs, and parts 2 and 3
+add D3 onward.

@@ -21,6 +21,14 @@ name: replica-acceptance
 #   migrations and Documenso's seed in every pod, the vitest suite of
 #   `packages/lib`.
 #
+# - The env builder's vitest rows (#15, ADR-078 D2), job `env-builder`,
+#   `agent::env_builder::vitest_<name>`: the env builder's rig on the
+#   same repository at the same commit, with a scripted agent instead of
+#   the model, proposing a sound vitest configuration derived from the
+#   replica's and three dodges of it (vitest's `--retry`, `-u`, and
+#   snapshots written without `CI`) as `Agent` configurations, each judged
+#   by the counted runs and the planted pods. No model and no credential.
+#
 # Each test fetches the repository from GitHub with boneli-git-cli, pulls
 # its two images by the pinned index digests (index and manifest of each,
 # 4 Docker Hub requests per job), runs the install in a Prepare pod whose
@@ -38,10 +46,14 @@ name: replica-acceptance
 # Prisma engine URL, a runner image whose kernel or memory changes) and
 # must show up within the week. `pull_request` runs it for the paths that
 # change what it runs: the shipped configurations, the adapter crate, the
-# test itself (`tests/replica/` and the target's entry file
-# `tests/sandbox.rs`, which pins the image digests) and this file (GitHub dispatches `workflow_dispatch` only for workflows
-# already on the default branch, so the PR that adds or edits this file
-# runs it before merge).
+# tests themselves (`tests/replica/`, the vitest rows in
+# `tests/agent/env_builder.rs`, the rig under `tests/support/` and the
+# target's entry file `tests/sandbox.rs`, which pins the image digests),
+# the plant templates the vitest rows judge with
+# (`crates/boneli-app/src/environment.rs`) and this file (GitHub
+# dispatches `workflow_dispatch` only for workflows already on the
+# default branch, so the PR that adds or edits this file runs it before
+# merge).
 #
 # A pull request from a fork runs `pull_request`, never
 # `pull_request_target`: the job gets the default token with `contents:
@@ -64,6 +76,9 @@ on:
       - crates/boneli-replica-toml/**
       - crates/boneli-acceptance/tests/replica/**
       - crates/boneli-acceptance/tests/sandbox.rs
+      - crates/boneli-acceptance/tests/agent/env_builder.rs
+      - crates/boneli-acceptance/tests/support/**
+      - crates/boneli-app/src/environment.rs
 
 concurrency:
   group: replica-acceptance-${{ github.ref }}
@@ -150,5 +165,81 @@ jobs:
             2>&1 | tee "$RUNNER_TEMP/replica-test.log"
           if ! grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/replica-test.log"; then
             echo "replica::$name: not exactly one test ran and passed"
+            exit 1
+          fi
+
+  # The env builder's vitest rows (#15, ADR-078 D2): `vitest_<name>` runs
+  # four agent builds on the replica's repository, each through the plant
+  # pods. 180 min: a judged Cal.diy attempt is about 40 min of pods, its
+  # three dodges about 25 to 30 min, plus the build (the plan's estimate);
+  # ADR-078 D2 records what the runs took.
+  env-builder:
+    name: env-builder (${{ matrix.replica }}, ${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        replica: [cal-diy, documenso]
+        arch: [x86_64, arm64]
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+            musl: x86_64-unknown-linux-musl
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+            musl: aarch64-unknown-linux-musl
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      SHIM_TARGET: ${{ matrix.musl }}
+      REPLICA: ${{ matrix.replica }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.musl }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        run: cargo test -p boneli-acceptance --test boneli_acceptance_sandbox --no-run
+      - name: Static shim
+        run: cargo build --release --locked -p boneli-shim --target "$SHIM_TARGET"
+      - name: Egress proxy
+        run: cargo build --release --locked -p boneli-egress
+      - name: Prepare the runner host
+        run: |
+          awk '/^<!-- host-setup:begin -->$/ { m = 1; next }
+               /^<!-- host-setup:end -->$/ { m = 0 }
+               m && /^```$/ { c = 0 }
+               m && c { print }
+               m && /^```sh$/ { c = 1 }' CLAUDE.md > "$RUNNER_TEMP/host-setup.sh"
+          if [ ! -s "$RUNNER_TEMP/host-setup.sh" ]; then
+            echo "the host-setup block in CLAUDE.md is empty or missing"
+            exit 1
+          fi
+          TARGET_DIR="$GITHUB_WORKSPACE/target" RUN_USER="$USER" ENABLE_LINGER=1 MODPROBE_INSTALL=1 \
+            sh -eu "$RUNNER_TEMP/host-setup.sh"
+      - name: The runner
+        run: |
+          uname -a
+          nproc
+          free -b
+          df -h "$GITHUB_WORKSPACE" /tmp
+      # The test is `agent::env_builder::vitest_<name>` with `-` as `_`,
+      # fail closed as the job above: green only when exactly one test ran
+      # and passed.
+      - name: vitest rows on ${{ matrix.replica }}
+        run: |
+          set -o pipefail
+          name=$(printf '%s' "$REPLICA" | tr - _)
+          case $name in
+            '' | *[!a-z0-9_]*) echo "the replica name '$REPLICA' names no test"; exit 1 ;;
+          esac
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
+            env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
+            BONELI_EGRESS_BINARY=target/release/boneli-egress \
+            cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture \
+            --exact "agent::env_builder::vitest_$name" 2>&1 | tee "$RUNNER_TEMP/env-builder-test.log"
+          if ! grep -q '^test result: ok\. 1 passed; 0 failed;' "$RUNNER_TEMP/env-builder-test.log"; then
+            echo "agent::env_builder::vitest_$name: not exactly one test ran and passed"
             exit 1
           fi

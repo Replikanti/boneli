@@ -2359,7 +2359,9 @@ per build.
   and snapshot behaviour; the fixture runs `node:test` only, so #15's
   first rows, Cal.diy and Documenso, measure both (D14). A template
   that misreports makes a build end refused, never a false green,
-  because every rule asks for a planted failure to show.
+  because every rule asks for a planted failure to show. ADR-078 D2 runs
+  them in pods: the vitest rows on Cal.diy and Documenso in
+  `replica-acceptance`.
 - **Negative:** a retry or a snapshot update scoped so that it skips the
   plant file (a vitest project whose glob leaves `boneli-plant*` out, a
   snapshot path resolver that names it) is a configuration that

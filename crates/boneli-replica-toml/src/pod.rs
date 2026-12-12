@@ -89,8 +89,8 @@ use boneli_https::{Dial, Sha256};
 
 use crate::artifact::{self, ArtifactTimeouts, Fetch};
 use crate::config::{
-    Arch, Argv, Artifact, CodeCheckSpec, Config, Data, Environment, LoadPolicy, Source, Step,
-    Suite, load,
+    Arch, Argv, Artifact, CodeCheckSpec, Config, Container, Data, Environment, LoadPolicy, Source,
+    Step, Suite, load,
 };
 use crate::junit::WORKSPACE_PREFIX;
 use crate::placement::{self, NAME, PLACE_APPEND, PLACE_START};
@@ -210,6 +210,12 @@ struct Fetched {
 pub struct DataPlan {
     /// The container of the database server, `[data] container`.
     pub container: ContainerName,
+    /// The image `open` pulled for that container, with the adapter's
+    /// platform and the configuration's origin: what the root reads the
+    /// image's own environment (`PATH`) from, so a server on another
+    /// image than the root expects (postgres:15 next to 17, an agent's
+    /// choice) gets its own (#15, ADR-078 D1).
+    pub image: ImageRef,
     /// `[data] environment`, rendered with the seed database's URL. The
     /// root adds the image's own (`PATH`).
     pub environment: Vec<(String, String)>,
@@ -225,6 +231,7 @@ impl fmt::Debug for DataPlan {
         let names: Vec<&str> = self.environment.iter().map(|(k, _)| k.as_str()).collect();
         f.debug_struct("DataPlan")
             .field("container", &self.container)
+            .field("image", &self.image)
             .field("environment", &names)
             .field("maintenance_database", &self.maintenance_database)
             .field("prefix", &self.prefix)
@@ -629,6 +636,17 @@ where
 
     // ---------------------------------------------------------------- prepare
 
+    /// The reference every pull of container `c` makes: its image and
+    /// digest, this adapter's platform and the configuration's origin.
+    fn image_ref(&self, config: &Config, c: &Container) -> ImageRef {
+        ImageRef {
+            name: c.image.clone(),
+            digest: c.digest.clone(),
+            platform: self.platform.clone(),
+            origin: config.origin,
+        }
+    }
+
     /// Pulls every image of the configuration with its origin and this
     /// adapter's platform, unchanged (ADR-032), into `pulls`, in
     /// configuration order. A pull that reports an operator exemption is
@@ -640,12 +658,7 @@ where
     /// catalogue (ADR-072, D15), makes no registry request.
     fn pull_all(&self, config: &Config, pulls: &mut Pulls) -> Result<(), String> {
         for c in &config.containers {
-            let image = ImageRef {
-                name: c.image.clone(),
-                digest: c.digest.clone(),
-                platform: self.platform.clone(),
-                origin: config.origin,
-            };
+            let image = self.image_ref(config, c);
             let pulled = self.images.pull(&image).map_err(|e| {
                 format!(
                     "pulling {}@{} for {}: {e}",
@@ -1225,7 +1238,12 @@ where
 
     /// Builds the seed database, loads it as the snapshot, drops it and
     /// applies the sizing rule.
-    fn data(&self, id: &SandboxId, data: &Data) -> Result<PodData<D>, ReplicaError> {
+    fn data(
+        &self,
+        id: &SandboxId,
+        config: &Config,
+        data: &Data,
+    ) -> Result<PodData<D>, ReplicaError> {
         let data_error = |detail: String| ReplicaError::Data {
             detail: cap_detail(detail),
         };
@@ -1241,8 +1259,17 @@ where
             seed_url: Some(seed_url),
             ..Values::default()
         };
+        // The loader refuses a `[data] container` that names no container,
+        // so this finds the one `open` pulled the server's image for.
+        let image = config
+            .containers
+            .iter()
+            .find(|c| c.name == data.container)
+            .map(|c| self.image_ref(config, c))
+            .ok_or_else(|| failed(String::from("[data] container names no container")))?;
         let plan = DataPlan {
             container: data.container.clone(),
+            image,
             environment: render_environment(&data.environment, &seed_values)?,
             maintenance_database: data.maintenance_database.clone(),
             prefix: self.data_prefix.clone(),
@@ -1495,7 +1522,7 @@ where
         self.setup(id, config)?;
         at(true, &mut runs)?;
         let data = match &config.data {
-            Some(data) => Some(self.data(id, data)?),
+            Some(data) => Some(self.data(id, config, data)?),
             None => None,
         };
         runs.sort_by_key(|r| r.check);

@@ -37,9 +37,9 @@ use std::time::{Duration, Instant};
 
 use boneli_app::{
     CaseOutcome, CheckoutId, CodeCheck, CodeCheckRun, Command, ExcludedFiles, ExecResult,
-    ExitStatus, Git, ImageOrigin, ImageRef, LayerRef, Limits, Phase, PreparedId, Refusals,
-    RelativePath, Replica, ReplicaError, ReplicaPodId, RepoUrl, Sandbox, SandboxError, SandboxId,
-    SandboxSpec, Selection, ServiceRefusals, TestCase, TestReport, WorkspaceBytes,
+    ExitStatus, Git, LayerRef, Limits, Phase, PreparedId, Refusals, RelativePath, Replica,
+    ReplicaError, ReplicaPodId, RepoUrl, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
+    ServiceRefusals, TestCase, TestReport, WorkspaceBytes,
 };
 use boneli_domain::CommitSha;
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
@@ -1300,20 +1300,9 @@ pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>) -> Shipped {
             })
             .collect(),
     });
-    let db = loaded
-        .containers
-        .iter()
-        .find(|c| c.name == data.container)
-        .expect("the data container");
-    let db = ImageRef {
-        name: db.image.clone(),
-        digest: db.digest.clone(),
-        platform: platform().to_owned(),
-        origin: ImageOrigin::Operator,
-    };
     // The runner's own dial for the artifacts (ADR-070, D3), counted.
     let hops = Arc::new(Mutex::new(Vec::new()));
-    let mut parts = parts(Arc::clone(&recorder), &linux, &store, db);
+    let mut parts = parts(Arc::clone(&recorder), &linux, &store);
     parts.artifacts = Some(ArtifactFetch {
         dial: Box::new(CountingDial {
             inner: dial(),
