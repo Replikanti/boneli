@@ -2616,7 +2616,7 @@
    "title": "Fix gate: lint and typecheck commands in the replica format",
    "epic": null,
    "order": 102,
-   "state": "accepting",
+   "state": "implementing",
    "owner": "681d6050",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2624,8 +2624,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 289,
-   "note": "replication run 48872936875: read hit does NOT replicate (b14 c22 p 0.934); ADR-076 D5: operator decides, recommendation no-shift branch; then PR 3 docs",
-   "updated_at": "2026-12-12T01:36:26+00:00",
+   "note": "operator 12-12: keep pod order (hit not replicated, runs 48816601857 + 48872936875); PR 3 docs in progress (record both runs, ADR-075 accepted, Closes #233)",
+   "updated_at": "2026-12-12T01:40:22+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3035,14 +3035,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-10T22:34:30+00:00",
-   "issue": 21,
-   "from": "ready",
-   "to": "claimed",
-   "by": "23d6d242",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-10T22:36:15+00:00",
    "issue": 21,
    "from": "claimed",
@@ -3433,6 +3425,14 @@
    "to": "accepting",
    "by": "681d6050",
    "note": "replication run 48872936875: read hit does NOT replicate (b14 c22 p 0.934); ADR-076 D5: operator decides, recommendation no-shift branch; then PR 3 docs"
+  },
+  {
+   "at": "2026-12-12T01:40:22+00:00",
+   "issue": 233,
+   "from": "accepting",
+   "to": "implementing",
+   "by": "681d6050",
+   "note": "operator 12-12: keep pod order (hit not replicated, runs 48816601857 + 48872936875); PR 3 docs in progress (record both runs, ADR-075 accepted, Closes #233)"
   }
  ],
  "open": [
@@ -3457,7 +3457,7 @@
   288
  ],
  "xopen": [],
- "updated_at": "2026-12-12T01:36:26+00:00",
+ "updated_at": "2026-12-12T01:40:22+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
