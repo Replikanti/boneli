@@ -2961,7 +2961,7 @@
    "title": "Replica checks in agent-written configurations: a planted finding proves each check before an agent may declare it",
    "epic": null,
    "order": 116,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "fa21e3b3",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2970,7 +2970,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-12T02:28:59+00:00",
+   "updated_at": "2026-12-12T07:48:31+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3112,14 +3112,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-11T09:21:41+00:00",
-   "issue": 285,
-   "from": "accepting",
-   "to": "implementing",
-   "by": "4769d0bc",
-   "note": "full run 48720801035: no hit in all 4 cells, control hit; PR 2 = evidence pointer"
-  },
   {
    "at": "2026-12-11T09:41:44+00:00",
    "issue": 285,
@@ -3511,6 +3503,14 @@
    "to": "implementing",
    "by": "e7bfafcd",
    "note": "plan approved 2026-12-12; PR A of 4 (DataPlan image, vitest rows in CI, ADR-077 proposed)"
+  },
+  {
+   "at": "2026-12-12T07:48:31+00:00",
+   "issue": 281,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "fa21e3b3",
+   "note": null
   }
  ],
  "open": [
@@ -3537,7 +3537,7 @@
   292
  ],
  "xopen": [],
- "updated_at": "2026-12-12T07:48:27+00:00",
+ "updated_at": "2026-12-12T07:48:31+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
