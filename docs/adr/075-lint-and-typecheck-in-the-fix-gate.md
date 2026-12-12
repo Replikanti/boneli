@@ -1,6 +1,6 @@
 # ADR-075: Lint and typecheck in the fix gate
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-11
 
 #233. The fix gate of ADR-065 D7 reports `lint` and `typecheck` as
@@ -353,6 +353,235 @@ has 2 min to spare: at c = 11.1 the rule gives 6 shards. A run slower
 than the measured cycles can hit the timeout; the missing shard then
 fails the summary by name (ADR-076), and the shard is run again, so a
 slow run is never judged short.
+
+## Record
+
+This section is the record of #233's third part (docs only). It holds the
+measurements of part 2 (`replica-acceptance`) and the two `pod-order` runs
+that D6 and "Accept when" name. The first `pod-order` run gave a hit under
+ADR-076 D3; the replication that ADR-076 D5 calls for did not confirm it;
+the operator took D5's no-shift branch. All of it is below; none of it is
+a clean first run.
+
+### Measurements in `replica-acceptance` (D5)
+
+**Runs.** `replica-acceptance` dispatched on the PR's branch of part 2
+(#289), 3 attempts per leg on provisional heads: run 48783061906
+(attempt 1, head 22eaccee, cancelled after its checks and baseline on
+arm64, stopped at the first trace on x86_64), run 48785677793 (attempt 2,
+head 18f03de5, failed at pod P's typecheck exit, `Broken, Code(2)`: the
+planned `failure_exit` of 1 was wrong) and run 48789894746 (attempt 3,
+head c180fe68, both legs green end to end). The pull request's own runs
+on later heads: 48796109815 (head 3b7a4f20) and 48807260211 (head
+48db5f1f, the head that merged as 777b3143), both green on both legs.
+
+**Each check, each run** (pod K, then the main pod; times from the exec
+lines of the logs):
+
+| check | leg | attempt 1 / 2 / 3 | slowest | `memory.peak` max | clean output |
+|---|---|---|---|---|---|
+| lint | x86_64 | 3.2, 2.9 / 5.6, 5.0 / 4.9, 5.0 s | 5.6 s | 45.8 MB | 44 B |
+| lint | arm64 | 3.4, 3.2 / 3.4, 3.2 / 3.3, 3.1 s | 3.4 s | 60.6 MB | 44 B |
+| typecheck | x86_64 | 88.9, 91.8 / 147.8, 146.1 / 145.0, 144.9 s | 147.8 s | 3,861,647,360 B | 0 B |
+| typecheck | arm64 | 164.5, 168.1 / 166.9, 164.0 / 165.6, 161.8 s | 168.1 s | 3,864,215,552 B | 0 B |
+
+Run 48807260211 (head 48db5f1f), read from its logs after the
+derivation: lint 3.1 and 2.8 s on x86_64 (`memory.peak` 44,236,800 and
+43,261,952 B) and 3.3 and 3.0 s on arm64 (59,535,360 and 59,322,368 B),
+44 B each; typecheck 87.4 and 87.9 s on x86_64 (3,685,343,232 and
+3,663,044,608 B) and 151.5 and 155.1 s on arm64 (3,864,612,864 and
+3,866,071,040 B), 0 B each. Every run of every attempt is `Code(0)` and
+`Clean`, with equal statuses in pod K and the main pod (12 runs per check
+in the three attempts). Two figures of the final-head run lie outside
+D5's ranges, which are ranges of the three attempts: lint 2.8 s is below
+2.9 s, and the arm64 `memory.peak` of 3,864,612,864 and 3,866,071,040 B
+is 0.4 and 1.9 MB above the attempts' 3,864,215,552 B. Both stay on the
+right side of the rules: the limits derive from the slowest run, and
+3,866,071,040 B is under 6,135,667,565 B, so they do not move.
+
+**Derived limits** (D5's rules, fixed before the measurement): lint 6.2 ×
+5.6 s = 34.7 s, `wall_ms` 60,000; typecheck 6.2 × 168.1 s = 1,042.2 s,
+`wall_ms` 1,080,000; `output_bytes` 8,388,608 for both; the run pod's
+memory stays 8 GiB, since 3,864,215,552 B is under 6,135,667,565 B. The
+checks took 92.1-171.4 s of an `open_checked` of 127.4-222.8 s, against a
+plain `open` of 51.8-55.3 s in the last attempt.
+
+**Planted results** (pod P, attempt 3, both legs): lint `Code(1)`,
+`Findings`, its tail names `packages/lib/boneli-probe-lint.ts`, 846 B
+(stdout 59 B, stderr 787 B); typecheck `Code(2)`, `Findings`, its tail
+names both planted type files, 214 B of output. Run 48807260211 shows
+the same on both legs (lint tail 2,038 B; typecheck tail 224 B with 214 B
+of stdout, naming `packages/trpc/server/boneli-probe-trpc.ts` and
+`apps/web/boneli-probe-type.ts`). Pod G (the guard): `Setup:
+setup.step[1]: Code(1)`, `packages/prisma/.env is not the base link to
+../../.env`, no pod left (run 48807260211: 5.0 s, of which the checks
+3.0 s).
+Baseline after the checks: 62 / 114 / 4,128 passed in every attempt and
+in run 48807260211, equal to the counts measured before them. The
+workspace after the checks: 378,097,664 B of 1 GiB and 11,588 of 100,000
+inodes; 1,176 files written since setup began, 0 of them tracked.
+
+### The full `pod-order` run with checks (D6, ADR-076 D3)
+
+**Run 1: a hit.** `pod-order.yml` dispatched on `main` at commit
+`777b31433767318238cd035a0e1c2051ef2b1d05` (#289) with `size` full and
+`probes` 2: run 48816601857, attempt 1, 2026-12-11 15:42 to 20:47 UTC.
+All 16 jobs succeeded and the summary job gave a verdict per cell on
+ADR-076 D4's design (Cal.diy 120 measured cycles per leg in 5 shards of
+28 with W = 4, the fixture 480 in one shard, the control 40 in one of
+44), so no shard was run again. Pod B of every Cal.diy cycle came from
+`open_checked`, as the fix gate opens it (D6). Voids: Cal.diy arm64 one
+measured cycle (shard s1, cycle 12) and Cal.diy x86_64 none, the arm64
+one through its pod B (the `unit` suite exited with 1 while its report
+held no failed or errored case, ADR-058 D7); 119 cycles count on arm64,
+120 on x86_64, 50 × 1 ≤ 120. The summary's verdict:
+
+> cal-diy-arm64: no hit / cal-diy-x86_64: HIT on read /
+> fixture-arm64: no hit / fixture-x86_64: no hit
+
+**Cal.diy x86_64 `read` is a hit under ADR-076 D3**: b 31, c 14, one-sided
+p (b > c) 8.047e-3, below Holm's first bound of 0.0125 (it is the smallest
+of the four p values). It is not a "no hit" and this record does not call
+it one. The control was detected on both legs in the same run, so the run
+is valid. The tables are copied from the run's `summary-pod-order`
+artifact (Q1 against Q2, first runs, the decision; Holm over the four
+components; the last two columns as ADR-076 D4 defines them):
+
+| cell | component | b | c | p (b > c) | p (c > b) | Holm | b/n upper (95 %) | gate bound |
+|---|---|---|---|---|---|---|---|---|
+| Cal.diy arm64 (n 119) | cpu | 32 | 23 | 1.403e-1 | 9.115e-1 | no | 0.3404 | 0.1158 |
+| | timer | 28 | 32 | 7.405e-1 | 3.494e-1 | no | 0.3047 | 0.0928 |
+| | read | 29 | 29 | 5.522e-1 | 5.522e-1 | no | 0.3137 | 0.0984 |
+| | spawn | 23 | 15 | 1.279e-1 | 9.283e-1 | no | 0.2594 | 0.0673 |
+| Cal.diy x86_64 (n 120) | cpu | 26 | 30 | 7.478e-1 | 3.444e-1 | no | 0.2844 | 0.0809 |
+| | timer | 29 | 27 | 4.469e-1 | 6.556e-1 | no | 0.3112 | 0.0968 |
+| | read | 31 | 14 | 8.047e-3 | 9.967e-1 | **HIT** | 0.3289 | 0.1082 |
+| | spawn | 22 | 14 | 1.215e-1 | 9.338e-1 | no | 0.2482 | 0.0616 |
+| fixture arm64 (n 480) | cpu | 103 | 95 | 3.095e-1 | 7.387e-1 | no | 0.2470 | 0.0610 |
+| | timer | 119 | 124 | 6.498e-1 | 3.988e-1 | no | 0.2817 | 0.0793 |
+| | read | 90 | 124 | 9.917e-1 | 1.193e-2 | no | 0.2185 | 0.0478 |
+| | spawn | 87 | 91 | 6.460e-1 | 4.111e-1 | no | 0.2119 | 0.0449 |
+| fixture x86_64 (n 480) | cpu | 82 | 97 | 8.842e-1 | 1.477e-1 | no | 0.2009 | 0.0404 |
+| | timer | 67 | 69 | 6.014e-1 | 4.659e-1 | no | 0.1676 | 0.0281 |
+| | read | 103 | 96 | 3.354e-1 | 7.146e-1 | no | 0.2470 | 0.0610 |
+| | spawn | 52 | 61 | 8.266e-1 | 2.259e-1 | no | 0.1339 | 0.0179 |
+
+The control (40 cycles per leg, no void): arm64 `cpu` 36/0, `timer`
+17/7, `read` 36/0 and `spawn` 39/0, all four Holm hits; x86_64 `cpu`
+33/0, `read` 33/0 and `spawn` 30/0 hits, `timer` 11/13 no hit. D3's rule
+needs a hit on `cpu`, `timer` or `spawn` with b > c, which both legs
+show.
+
+The hit cell by shard (first runs, b/c, `read`): s1 7/1, s2 7/2, s3 9/1,
+s4 3/2, s5 5/8. The shards ran on AMD EPYC 9V74 (s1), AMD EPYC 7763
+(s2), AMD EPYC 9V45 (s3), Intel Xeon 6975P-C (s4) and Intel Xeon
+Platinum 8573C (s5), 4 CPUs each. The descriptive sign tests of the same
+cell, Q1 larger / Q2 larger: `read` 86/54 (p 4.278e-3) and `test_ms`
+89/49 (p 4.180e-4); `open_ms` 64/75. The run of ADR-076 without checks
+(48720801035) had `read` at 25/19 (p 0.226) in this cell.
+
+**Run 2: the replication (ADR-076 D5).** `pod-order.yml` dispatched on
+`main` at commit `78a6dcfb255fa733f1efd64c3e1ce6fc5a2a2543` with `size`
+full, `probes` 3 and `only` the Cal.diy x86_64 cell: run 48872936875,
+attempt 1, 2026-12-11 20:50 UTC to 2026-12-12 01:33 UTC. All 10 jobs
+succeeded (plan, Cal.diy x86_64 in 6 shards of 24 cycles, 4 of them
+warm-up, so 120 measured cycles again, both controls with three probe
+pods, summary). Q3 opens after two one-file pods. Void: one measured
+cycle (shard s4, cycle 4), through its pod B, the same exit-status-and-
+report disagreement as above; 119 cycles count. The summary's verdict:
+
+> cal-diy-x86_64: Q1 against Q2 at one-sided p <= 0.05 with b > c on
+> none; Q2 against Q3: no Holm hit in either direction
+
+| comparison (Cal.diy x86_64, n 119) | component | b | c | p (b > c) | p (c > b) | Holm | b/n upper (95 %) | gate bound |
+|---|---|---|---|---|---|---|---|---|
+| Q1 against Q2 | cpu | 23 | 30 | 8.642e-1 | 2.051e-1 | no | 0.2594 | 0.0673 |
+| | timer | 30 | 19 | 7.620e-2 | 9.573e-1 | no | 0.3226 | 0.1041 |
+| | read | 14 | 22 | 9.338e-1 | 1.215e-1 | no | 0.1749 | 0.0306 |
+| | spawn | 25 | 18 | 1.802e-1 | 8.890e-1 | no | 0.2776 | 0.0771 |
+| Q2 against Q3 | cpu | 27 | 30 | 7.017e-1 | 3.957e-1 | no | 0.2957 | 0.0874 |
+| | timer | 28 | 26 | 4.460e-1 | 6.583e-1 | no | 0.3047 | 0.0928 |
+| | read | 26 | 22 | 3.327e-1 | 7.646e-1 | no | 0.2867 | 0.0822 |
+| | spawn | 24 | 21 | 3.830e-1 | 7.243e-1 | no | 0.2685 | 0.0721 |
+
+`read` in the replication is b 14, c 22, p (b > c) 9.338e-1: it does not
+replicate. No component of the replication has b > c at one-sided p ≤
+0.05 (the smallest is `timer`, 7.620e-2). The control (40 cycles per leg,
+no void, three probe pods): arm64 `cpu` 25/0, `read` 24/0 and `spawn`
+24/0 are Holm hits and `timer` 10/9 is not; x86_64 `cpu` 29/0, `timer`
+17/3, `read` 28/0 and `spawn` 36/0 are all Holm hits. So the harness
+saw the planted cause on both legs again. The cell by shard (first runs,
+b/c, `read`): s1 4/4, s2 2/1, s3 3/4, s4 3/3, s5 1/2, s6 1/8. Hosts:
+EPYC 9V74 (s1, s2), Xeon Platinum 8573C (s3), Xeon 6975P-C (s4, s5) and
+EPYC 7763 (s6). The descriptive sign tests, Q1 larger / Q2 larger:
+`read` 68/75 (p 7.482e-1), `test_ms` 74/66 (p 2.771e-1), `open_ms`
+71/72.
+
+**What changed between the runs.** The commits differ (777b3143 against
+78a6dcfb, #276 between them). `git diff 777b3143 78a6dcfb` shows
+`.github/workflows/pod-order.yml`, `replicas/cal-diy.toml` and
+everything under `crates/boneli-acceptance/tests/pod_order/` unchanged.
+The diff holds the env builder's part 9 (#276): new test modules and
+`boneli-store-fs` as a dev dependency of `boneli-acceptance`, and
+changes in the shared `tests/support/` module that the pod-order chain
+takes `NODE`, `Scratch` and `Egress` from (the node image's pull now
+counts its connections, the egress proxy's log directory became a
+parameter). None of those is the probe, the chain, the threshold rule
+or the analysis. What differs by design is the shard split (6 × 24
+cycles against 5 × 28), which moves each shard's running-median
+thresholds, and the third probe pod.
+
+### The decision (ADR-076 D3, D5)
+
+Under D5, a hit is replicated with `probes` 3 on the hit cell. D3 calls
+a hit replicated when the same component in the same cell has b > c at
+one-sided p ≤ 0.05: `read` had b 14 and c 22. The branch "it replicates
+but Q2 and Q3 differ" needs a replication: Q2 against Q3 has no Holm
+hit in either direction either. D5's remaining branch is "it does not
+replicate: the operator decides with both runs; the recommendation is
+the no-shift branch, citing both". **The operator decided on 2026-12-12
+for the no-shift branch** (recorded on #233): the fix gate's pod order B,
+T, F, T2, F2 stays with Cal.diy's checks, no pod is added and ADR-074's
+bounds stand as ADR-074 states them. The rule was applied as ADR-076
+fixed it: n, α, W, the components, the threshold rule and the decision
+rule were not changed.
+
+What the two runs do and do not show:
+
+- The first run's hit is a measurement and stays one. The replication did
+  not reproduce it, so the data do not show a shift in `read` that
+  survives a second measurement; they do not show that there is none.
+  ADR-076 D4 expects up to 4 cells to give "up to 1 − 0.95⁴ ≈ 18.5 %
+  chance of a spurious hit, which is why no product change follows a hit
+  that does not replicate".
+- The bounds of the cell's `read`, by run and not pooled (D3 defines no
+  pooling): b/n upper 0.3289 and gate bound 0.1082 in run 1, b/n upper
+  0.1749 and gate bound 0.0306 in run 2. The gate bound is the square of
+  the one-sided 95 % Wilson upper bound of p_b, as ADR-076 D4 defines it.
+  Run 1's bound is above the 6.25 % that ADR-074's gate has with no
+  carry-over, so run 1's data alone do not exclude one; run 2's is below
+  it (b < c).
+- An effect smaller than the δ = 0.20 that 120 measured cycles find with
+  about 80 % power (ADR-076 D4) is not excluded, in either run, in `read`
+  or in any other component or cell. The replication's power at δ = 0.20
+  is ADR-076 D4's 93.5 % by the approximation.
+- The claim is ADR-076's, scoped as its record scopes it: the probe
+  stands in for the tests that flake, the evidence covers GitHub-hosted
+  runners of 4 CPUs, and the fixture's pod B is short. The probe pods
+  stay on `open` (D6), so the carry-over measured is the one from pod B
+  with its checks to the next pod, not from a pod that ran a check
+  itself. Cal.diy arm64 and the fixture cells were not replicated, since
+  they gave no hit.
+
+**"Accept when", read as written.** The full dispatch on `main` with pod
+B through `open_checked` has a green summary with the control detected
+on both legs; its first run gave a hit, "A hit runs ADR-076 D5's
+replication first" was done, and the operator's decision on the two runs
+is the no-shift branch. `replica-acceptance` measured both checks on
+both architectures, 3 attempts per leg, with `Findings` for the planted
+finding per check and the baseline counts unchanged (above). No
+remedy is called for, so no new issue follows from the pod order. This
+ADR is accepted on that evidence.
 
 ## Consequences
 
