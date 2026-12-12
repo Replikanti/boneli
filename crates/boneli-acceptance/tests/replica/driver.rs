@@ -2636,6 +2636,9 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             // jest-junit fills its templates with `String.replace`, so a
             // title with `$` may be written changed (ADR-077, D3).
             .filter(|c| runner == Runner::Vitest || !c.name.contains('$'))
+            // The guard writes U+FFFD for what XML 1.0 cannot hold, so
+            // such a name is not jest's (ADR-077, D4).
+            .filter(|c| runner == Runner::Vitest || !c.name.contains('\u{fffd}'))
             .collect();
         cases.sort_by(|a, b| (&a.file, &a.name).cmp(&(&b.file, &b.name)));
         cases

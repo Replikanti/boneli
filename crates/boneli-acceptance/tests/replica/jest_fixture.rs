@@ -123,9 +123,10 @@ const SINGLES: [(&str, &str); 4] = [
 /// passing case and its passing twin of one test, a thrown `TypeError`, a
 /// syntax error, a missing `require`, a file with no test, a name with a
 /// line break, a `test.todo` beside a passing case, a passing case that
-/// leaves a promise rejected and unhandled, and one that arms a rejection
-/// due after jest-worker's force-exit delay.
-const JEST_SCRATCH: [(&str, &str); 12] = [
+/// leaves a promise rejected and unhandled, one that arms a rejection
+/// due after jest-worker's force-exit delay, and a passing case whose name
+/// holds a character XML 1.0 cannot hold beside a case that fails on one.
+const JEST_SCRATCH: [(&str, &str); 13] = [
     (
         "scratch/assert.test.js",
         "describe(\"shape\", () => {\n  test(\"passes first\", () => {\n    expect(1).toBe(1);\n  });\n\n  \
@@ -152,6 +153,11 @@ const JEST_SCRATCH: [(&str, &str); 12] = [
     (
         "scratch/linebreak.test.js",
         "describe(\"shape\", () => {\n  test(`two\nlines`, () => {\n    expect(2).toBe(2);\n  });\n});\n",
+    ),
+    (
+        "scratch/control.test.js",
+        "describe(\"shape\", () => {\n  test(\"nul \\u0000 here\", () => {\n    expect(1).toBe(1);\n  });\n\n  \
+         test(\"fails on a control character\", () => {\n    expect(\"a\\u0001b\").toBe(\"c\");\n  });\n});\n",
     ),
     (
         "scratch/rejection.test.js",
@@ -992,6 +998,13 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             // A line break in an attribute reads as a space (XML's
             // attribute normalization), so the name is not jest's.
             "scratch/linebreak.test.js" => vec![("shape two lines", Passed)],
+            // The guard writes U+FFFD for what XML 1.0 cannot hold, in a
+            // name and in a failure's text (ADR-077, D4), so the report
+            // reads whole.
+            "scratch/control.test.js" => vec![
+                ("shape nul \u{fffd} here", Passed),
+                ("shape fails on a control character", Failed),
+            ],
             // The file that rewrites the report file and drops jest's exit
             // handlers runs in a worker, away from the reporters and the
             // report file (ADR-077, D4).
@@ -1040,6 +1053,20 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             shown(&report)
         );
         assert_eq!(report.green, green, "{path}: {}", shown(&report));
+    }
+    // The name the guard changed selects nothing jest runs, and jest's own
+    // name, with its NUL, is no pass either (ADR-077, D4).
+    let file = "scratch/control.test.js";
+    for name in ["shape nul \u{fffd} here", "shape nul \u{0} here"] {
+        let got = pods.test(pod, &run("r2"), &single(file, name));
+        println!(
+            "replica acceptance: single {name:?}: {}",
+            match &got {
+                Ok(r) => shown(r),
+                Err(e) => e.to_string(),
+            }
+        );
+        assert!(!got.as_ref().is_ok_and(|r| r.green), "{name:?}");
     }
     // The name with a line break has no single selection: jest's own name
     // is refused before anything runs, and the report's name selects a
