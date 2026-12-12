@@ -3010,7 +3010,7 @@
    "title": "Fix gate: open-time code of the fix runs before the test runs (ADR-065)",
    "epic": null,
    "order": 118,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "878622e0",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3019,7 +3019,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-12T01:52:32+00:00",
+   "updated_at": "2026-12-12T02:31:56+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3112,14 +3112,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-11T01:43:32+00:00",
-   "issue": 279,
-   "from": "pr-review",
-   "to": "done",
-   "by": "f3df0036",
-   "note": null
-  },
   {
    "at": "2026-12-11T02:00:13+00:00",
    "issue": 285,
@@ -3511,6 +3503,14 @@
    "to": "plan-review",
    "by": "fa21e3b3",
    "note": null
+  },
+  {
+   "at": "2026-12-12T02:31:56+00:00",
+   "issue": 288,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "878622e0",
+   "note": null
   }
  ],
  "open": [
@@ -3537,7 +3537,7 @@
   292
  ],
  "xopen": [],
- "updated_at": "2026-12-12T02:28:59+00:00",
+ "updated_at": "2026-12-12T02:31:56+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
