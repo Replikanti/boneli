@@ -396,20 +396,21 @@ pub(crate) fn linux_sandbox(
 }
 
 /// The parts of a replica adapter over `sandbox`, its data adapters on the
-/// plain Linux sandbox: the database image `db`'s `Env` (PATH) next to the
-/// configuration's libpq variables.
+/// plain Linux sandbox: the `Env` (PATH) of the image the configuration's
+/// `[data]` container runs (`DataPlan::image`, #15, ADR-078 D1) next to
+/// the configuration's libpq variables.
 pub(crate) fn parts<S: Sandbox>(
     sandbox: Arc<S>,
     linux: &Arc<LinuxSandbox>,
     store: &Arc<OciImageStore>,
-    db: ImageRef,
 ) -> Parts<OciImageStore, S, PostgresData<LinuxSandbox>> {
     let data = {
         let sandbox = Arc::clone(linux);
         let store = Arc::clone(store);
         Box::new(move |plan: &DataPlan| {
+            // `open` pulled it already: a warm pull, no registry request.
             let pulled = store
-                .pull(&db)
+                .pull(&plan.image)
                 .map_err(|e| format!("the database image: {e}"))?;
             let mut env = environment(&store, &pulled.rootfs);
             env.retain(|(k, _)| !plan.environment.iter().any(|(p, _)| p == k));
@@ -646,14 +647,8 @@ fn node_fixture_end_to_end() {
         [("library/node", NODE), ("library/postgres", POSTGRES)],
     );
     let sandbox = linux_sandbox(&scratch, &store, shim);
-    let db = ImageRef {
-        name: "library/postgres".to_owned(),
-        digest: POSTGRES.to_owned(),
-        platform: platform().to_owned(),
-        origin: ImageOrigin::Operator,
-    };
     let pods: Pods =
-        ReplicaPods::new(parts(Arc::clone(&sandbox), &sandbox, &store, db)).expect("the parts");
+        ReplicaPods::new(parts(Arc::clone(&sandbox), &sandbox, &store)).expect("the parts");
     let mut held = Held {
         pods: &pods,
         open: Vec::new(),
@@ -1396,18 +1391,12 @@ fn artifact_placement() {
         pod: Arc::clone(&linux),
         micros: Mutex::new(Vec::new()),
     });
-    let db = ImageRef {
-        name: "library/postgres".to_owned(),
-        digest: POSTGRES.to_owned(),
-        platform: platform().to_owned(),
-        origin: ImageOrigin::Operator,
-    };
     let body: Vec<u8> = (0..ARTIFACT_BYTES as u32)
         .map(|k| (k.wrapping_mul(2_654_435_761) >> 24) as u8)
         .collect();
     let sha256 = hex(&Sha256::digest(&body));
     let heads = Arc::new(Mutex::new(Vec::new()));
-    let mut parts = parts(Arc::clone(&timer), &linux, &store, db);
+    let mut parts = parts(Arc::clone(&timer), &linux, &store);
     parts.artifacts = Some(ArtifactFetch {
         dial: Box::new(FakeOrigin {
             body: Arc::new(body.clone()),

@@ -7,8 +7,8 @@ use boneli_app::contract;
 use boneli_app::{
     Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseOutcome, CatalogueImage, CodeCheck,
     CodeCheckOutcome, CodeCheckRun, ContainerName, ExcludedFiles, ExitStatus, ImageExemption,
-    ImageOrigin, Limits, Phase, PodLimits, PulledExemption, RelativePath, Replica, ReplicaConfig,
-    ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
+    ImageOrigin, ImageRef, Limits, Phase, PodLimits, PulledExemption, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
@@ -940,6 +940,65 @@ fn data_is_built_then_sized() {
         data.database_url.as_deref(),
         Some("postgresql://postgres@127.0.0.1:5432/rp_c2")
     );
+}
+
+/// The plan carries the image `open` pulled for `[data] container`, with
+/// the adapter's platform and the configuration's origin: a configuration
+/// whose database runs on another image (Documenso's postgres:15, or an
+/// agent's) gets that image's reference, so the root builds the data
+/// adapter's `PATH` from it, never from one fixed image (#15, ADR-078
+/// D1).
+#[test]
+fn data_plan_names_the_data_containers_image() {
+    let four = format!("sha256:{}", "4".repeat(64));
+    let cases = [
+        (
+            green(),
+            "linux/amd64",
+            "library/postgres",
+            image("postgres", '2').digest,
+        ),
+        (
+            edited(&image("postgres", '2').digest, &four),
+            "linux/arm64",
+            "library/postgres",
+            four.clone(),
+        ),
+        (
+            // The data on the node container: the plan follows `[data]
+            // container`, not the container named `db` or the last one.
+            edited("[data]\ncontainer = \"db\"", "[data]\ncontainer = \"app\""),
+            "linux/amd64",
+            "library/node",
+            image("node", '1').digest,
+        ),
+        (
+            agent_green(),
+            "linux/amd64",
+            "library/postgres",
+            image("postgres", '2').digest,
+        ),
+    ];
+    for (config, platform, name, digest) in cases {
+        let rig = Rig::with(knobs(), FakeImages::default(), platform);
+        rig.images.exempt("library/node");
+        rig.images.exempt("library/postgres");
+        rig.open(&config).expect("open");
+        let plans = rig.plans.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(
+            plans[0].image,
+            ImageRef {
+                name: String::from(name),
+                digest,
+                platform: String::from(platform),
+                origin: config.origin,
+            },
+            "{config:?}"
+        );
+        // The pull it names is one `open` made.
+        assert!(rig.images.pulls().contains(&plans[0].image));
+    }
 }
 
 /// The sizing rule at run time: F = c × S + W opens the pod, one byte less

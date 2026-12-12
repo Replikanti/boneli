@@ -668,15 +668,28 @@ scope (`BONELI_POD_ORDER_CYCLES=3 BONELI_POD_ORDER_WARMUP=1`, `--exact
 pod_order::fixture`); Cal.diy never does. The
 `replica-acceptance` workflow runs both replicas on both architectures, one job each, weekly and
 on every PR that touches `replicas/**`,
-`crates/boneli-replica-toml/**`, `tests/replica/` or `tests/sandbox.rs`
-of `boneli-acceptance`. The other tests of the target need the
+`crates/boneli-replica-toml/**`, `tests/replica/`, `tests/sandbox.rs`,
+`tests/agent/env_builder.rs` or `tests/support/` of `boneli-acceptance`
+or `crates/boneli-app/src/environment.rs`; its `env-builder` jobs run
+the env builder's vitest rows (#15, ADR-078 D2) there,
+`agent::env_builder::vitest_cal_diy` and `vitest_documenso`: the env
+builder's rig on each replica's repository at its pinned commit, no
+model, a scripted agent proposing a sound vitest configuration derived
+from the replica's (`Ready` within 3 attempts, judged sound, every
+counted file's eight tally lines once, on Documenso a `No test found in
+suite` case in a green counted run, P2's single test not green; Cal.diy's
+without its timezone suite, whose files its unit suite runs too, which
+J7 refuses as a retry) and three dodges on
+its smallest suite (`--retry=2`, `-u`, no `CI`; each must be refused by
+the judge, the last two at P1), up to 180 minutes per job. The other tests of the target need the
 network and a prepared host, as the host tests above, and run in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
 `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
 `crates/boneli-replica-toml/**`, `crates/boneli-verifier-replica/**`,
 `crates/boneli-shim/**` (the agent and
 replica pods run every exec under the shim, ADR-062) or
-`crates/boneli-acceptance/**`, so a change to these or to the tests
+`crates/boneli-acceptance/**` (the vitest rows skipped by name, as
+`replica::cal_diy` is), so a change to these or to the tests
 needs no run by hand; run them by hand
 before a change to the sandbox adapter or to the image store's leases
 merges.

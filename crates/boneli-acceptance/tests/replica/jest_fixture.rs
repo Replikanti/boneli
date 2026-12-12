@@ -43,8 +43,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use boneli_app::{
-    CaseOutcome, ExitStatus, ImageOrigin, ImageRef, Phase, RelativePath, Replica, ReplicaError,
-    ReplicaPodId, Selection, TestReport, WorkspaceBytes,
+    CaseOutcome, ExitStatus, Phase, RelativePath, Replica, ReplicaError, ReplicaPodId, Selection,
+    TestReport, WorkspaceBytes,
 };
 use boneli_replica_toml::{LoadPolicy, ReplicaPods, load};
 
@@ -54,7 +54,7 @@ use super::{
     pull_images, run, shim_copy, shown, single, timed, workspace_of_dir,
 };
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
-use crate::{NODE, POSTGRES, Scratch, platform, workspace_plus};
+use crate::{NODE, Scratch, workspace_plus};
 
 fn fixture_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/replica-jest")
@@ -658,16 +658,8 @@ pub(super) fn end_to_end() {
     let store = image_store(&scratch);
     pull_images(&store, [("library/node", NODE)]);
     let sandbox = linux_sandbox(&scratch, &store, shim);
-    // No `[data]`: the data adapter is never built, so its image is
-    // never pulled.
-    let db = ImageRef {
-        name: "library/postgres".to_owned(),
-        digest: POSTGRES.to_owned(),
-        platform: platform().to_owned(),
-        origin: ImageOrigin::Operator,
-    };
     let pods: Pods =
-        ReplicaPods::new(parts(Arc::clone(&sandbox), &sandbox, &store, db)).expect("the parts");
+        ReplicaPods::new(parts(Arc::clone(&sandbox), &sandbox, &store)).expect("the parts");
     let mut held = Held {
         pods: &pods,
         open: Vec::new(),

@@ -1,16 +1,20 @@
 //! The env builder on real adapters (ADR-072, part 9): `OnboardRepo` over
 //! `ReplicaPods` (`boneli-oci`, `boneli-sandbox-linux`,
-//! `boneli-data-postgres`), `GitCli` on a `file://` repository made from
-//! `fixtures/replica-node` without its `replica.toml` and `hidden/`, the
-//! real `boneli-egress` per prepare ([`EgressProcess`]), the tally on
-//! Unix sockets ([`SocketTally`]) and the build logs in `FsStore`.
+//! `boneli-data-postgres`), `GitCli` on a repository ([`RigRepository`]:
+//! the `file://` repository made from `fixtures/replica-node` without its
+//! `replica.toml` and `hidden/`, or a repository on GitHub at a pinned
+//! commit), the real `boneli-egress` per prepare ([`EgressProcess`]), the
+//! tally on Unix sockets ([`SocketTally`]) and the build logs in `FsStore`.
 //!
 //! `claude_code.rs`'s `env_builder::fixture` runs it with the real
 //! `ClaudeCodeBuilder` on the real API, by hand; the sandbox target's
 //! `env_builder::scripted_fixture` runs the same rig with a scripted
 //! agent that proposes the hand configuration, so everything but the
 //! model (the pods, the tally in them, the plant templates, the judge, the
-//! adoption) runs in `oci-acceptance` first.
+//! adoption) runs in `oci-acceptance` first. The sandbox target's
+//! `env_builder::vitest_cal_diy` and `vitest_documenso` run it on the two
+//! public replicas' repositories with scripted vitest configurations
+//! (#15, ADR-078 D2), in `replica-acceptance`.
 //!
 //! What it prints is counts, times, sizes, steps and rules, and refusal
 //! details of the runner cut to [`DETAIL_SHOWN`] bytes; never a proposal,
@@ -26,7 +30,7 @@ use std::time::Instant;
 use boneli_app::{
     Adoption, AgentPolicy, BuildEnvironment, BuildEnvironmentError, BuildLog, BuildStore,
     CaseOutcome, CatalogueImage, Clock, EgressRecord, EnvironmentAgent, Git, Ids, ImageOrigin,
-    ImageRef, Limits, OnboardRepo, OnboardRequest, Onboarded, PLANT_TEMPLATES, Phase, PodLimits,
+    Limits, OnboardRepo, OnboardRequest, Onboarded, PLANT_TEMPLATES, Phase, PodLimits,
     PrepareReport, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
     RunData, RunnerPlants, SandboxId, Selection, SuiteInfo, Tally, TallyError, TallyRecord,
     TallySession, TestReport, TreeFiles, WorkspaceBytes, replay_build,
@@ -36,13 +40,15 @@ use boneli_app::{
     JobFailure, ProposalReport, RelativePath,
 };
 use boneli_data_postgres::{PostgresConfig, PostgresData};
+use boneli_domain::build_judge::PLANT_UNHANDLED;
 use boneli_domain::{
     AttemptRefusal, Budget, BuildBudget, BuildEvent, BuildId, BuildOutcome, CommitSha, JudgeRule,
-    PlantObservation, RunId, SuitePlan, Transcript, TrialResult, build_judge,
+    PlantObservation, RunId, SuitePlan, Transcript, TrialResult, TrialStep, build_judge,
 };
 use boneli_git_cli::{GitCli, GitCliConfig, Transports};
 use boneli_oci::OciImageStore;
-use boneli_replica_toml::{DataAdapter, DataPlan, LoadPolicy, Parts, ReplicaPods};
+use boneli_replica_toml::artifact::ArtifactTimeouts;
+use boneli_replica_toml::{ArtifactFetch, DataAdapter, DataPlan, LoadPolicy, Parts, ReplicaPods};
 use boneli_sandbox_linux::{LinuxSandbox, SHIM_PATH};
 use boneli_store_fs::FsStore;
 use boneli_workspace::DEFAULT_MAX_NODES;
@@ -50,8 +56,8 @@ use boneli_workspace::DEFAULT_MAX_NODES;
 use super::egress::EgressProcess;
 use super::tally::SocketTally;
 use super::{
-    AGENT_CATALOGUE, MapEvidence, NodeImage, POSTGRES, Scratch, environment, fixture_git, hex,
-    host_git, platform,
+    AGENT_CATALOGUE, BENCH_CATALOGUE, MapEvidence, NodeImage, Scratch, dial, environment,
+    fixture_git, hex, host_git, platform,
 };
 
 /// The user of every replica pod: `postgres:17`'s `postgres`, since
@@ -174,19 +180,31 @@ pub fn fixture_repo(scratch: &Scratch) -> (GitCli, RepoUrl, CommitSha) {
 }
 
 /// The acceptance policy (the plan's "Numbers"): the two images the
-/// fixture and Cal.diy pin, from `AGENT_CATALOGUE`, the list the store
-/// pins too (ADR-072, D15), so the two cannot drift apart; the union of the hand configurations' egress,
+/// fixture and Cal.diy pin, from `AGENT_CATALOGUE`, which the store pins
+/// too (ADR-072, D15), so the two cannot drift apart; the union of the hand configurations' egress,
 /// and Cal.diy's largest limits and bounds, so both hand configurations
 /// pass the agent rules (`boneli-replica-toml`'s
 /// `cal_diy_and_fixture_pass_agent_rules_as_agent`).
 pub fn acceptance_policy() -> LoadPolicy {
+    policy_of(&AGENT_CATALOGUE)
+}
+
+/// The benchmark's policy (#15, ADR-078): [`acceptance_policy`] with
+/// Documenso's own node and postgres in the catalogue (`BENCH_CATALOGUE`).
+/// Documenso's egress hosts and limits are within the acceptance's
+/// already, so nothing else differs.
+pub fn bench_policy() -> LoadPolicy {
+    policy_of(&BENCH_CATALOGUE)
+}
+
+fn policy_of(catalogue: &[(&str, &str)]) -> LoadPolicy {
     LoadPolicy::new(
         &[
             "registry.yarnpkg.com:443",
             "binaries.prisma.sh:443",
             "registry.npmjs.org:443",
         ],
-        &AGENT_CATALOGUE
+        &catalogue
             .iter()
             .map(|(image, digest)| CatalogueImage {
                 image: (*image).to_owned(),
@@ -334,12 +352,89 @@ pub struct Meter {
     pub opened: BTreeMap<String, u64>,
     /// Each export's bytes.
     pub export_bytes: Vec<u64>,
+    /// What each `Selection::Baseline` report held, in call order: in an
+    /// agent's build these are the counted runs, the trial and both
+    /// confirmations (ADR-072, D13).
+    pub counted: Vec<CountedReport>,
+    /// Each single test on the planted unhandled case, P2's (ADR-072, D7
+    /// and D15), in call order.
+    pub unhandled_singles: Vec<(u32, String)>,
 }
+
+/// The counts of one baseline report, as the build saw it before the
+/// judge: the counted block's failing cases are in it.
+#[derive(Clone, Debug, Default)]
+pub struct CountedReport {
+    /// The proposal it belongs to (1 for the first attempt).
+    pub attempt: u32,
+    /// The report's own green, before J7: false whenever a counted case
+    /// failed, which every counted run has.
+    pub green: bool,
+    pub passed: u64,
+    pub failed: u64,
+    pub errored: u64,
+    pub skipped: u64,
+    /// Failed or errored cases whose failure says `No test found in
+    /// suite`: vitest's form of an empty counted suite (ADR-072, D13 "A
+    /// suite reported as a case").
+    pub empty_suites: u64,
+    /// Failed or errored cases whose name holds ` > `: nested cases under
+    /// their full names.
+    pub joined: u64,
+    /// The runner's type (JUnit's `type`) of each failed or errored
+    /// case's first failure, counted: the hook case's shows here (vitest
+    /// 4 writes every error inside a case as a failure).
+    pub failure_types: BTreeMap<String, u64>,
+}
+
+impl CountedReport {
+    fn of(attempt: u32, report: &TestReport) -> CountedReport {
+        let mut out = CountedReport {
+            attempt,
+            green: report.green,
+            ..CountedReport::default()
+        };
+        for case in report.runs.iter().flat_map(|r| &r.cases) {
+            match case.outcome {
+                CaseOutcome::Passed => out.passed += 1,
+                CaseOutcome::Failed => out.failed += 1,
+                CaseOutcome::Errored => out.errored += 1,
+                CaseOutcome::Skipped => out.skipped += 1,
+            }
+            if matches!(case.outcome, CaseOutcome::Failed | CaseOutcome::Errored) {
+                let kind = case
+                    .failures
+                    .first()
+                    .and_then(|f| f.type_name.clone())
+                    .unwrap_or_else(|| "-".to_owned());
+                *out.failure_types.entry(kind).or_default() += 1;
+                let empty = case.failures.iter().any(|f| {
+                    f.message
+                        .as_deref()
+                        .is_some_and(|m| m.contains(NO_TEST_FOUND))
+                        || f.text.contains(NO_TEST_FOUND)
+                });
+                if empty {
+                    out.empty_suites += 1;
+                }
+                if case.name.contains(" > ") {
+                    out.joined += 1;
+                }
+            }
+        }
+        out
+    }
+}
+
+/// What vitest writes for a suite with no case (ADR-072, D13).
+pub const NO_TEST_FOUND: &str = "No test found in suite";
 
 /// A `Replica` that times every call of the adapter it wraps.
 pub struct Metered<'r> {
     inner: &'r dyn Replica,
     meter: Mutex<Meter>,
+    /// The build's proposal count, when the caller keeps one.
+    attempt: Option<&'r AtomicU32>,
 }
 
 impl<'r> Metered<'r> {
@@ -347,7 +442,20 @@ impl<'r> Metered<'r> {
         Metered {
             inner,
             meter: Mutex::new(Meter::default()),
+            attempt: None,
         }
+    }
+
+    /// Metered, each recorded report tagged with `attempt`'s value.
+    pub fn counting(inner: &'r dyn Replica, attempt: &'r AtomicU32) -> Metered<'r> {
+        Metered {
+            attempt: Some(attempt),
+            ..Metered::new(inner)
+        }
+    }
+
+    fn attempt(&self) -> u32 {
+        self.attempt.map_or(0, |a| a.load(Ordering::SeqCst))
     }
 
     pub fn meter(&self) -> Meter {
@@ -457,7 +565,30 @@ impl Replica for Metered<'_> {
             Selection::File { .. } => "test.file",
             Selection::Suite { .. } => "test.suite",
         };
-        self.timed(method, || self.inner.test(pod, run, selection))
+        let out = self.timed(method, || self.inner.test(pod, run, selection));
+        let attempt = self.attempt();
+        let mut meter = self.meter.lock().unwrap_or_else(PoisonError::into_inner);
+        match (selection, &out) {
+            (Selection::Baseline, Ok(report)) => {
+                meter.counted.push(CountedReport::of(attempt, report));
+            }
+            (Selection::Single { name, .. }, _) if name == PLANT_UNHANDLED => {
+                let seen = match &out {
+                    Ok(report) => format!(
+                        "green {}, {} passed, {} failed, {} errored",
+                        report.green,
+                        report.count(CaseOutcome::Passed),
+                        report.count(CaseOutcome::Failed),
+                        report.count(CaseOutcome::Errored)
+                    ),
+                    Err(e) => format!("error: {}", shown(&e.to_string())),
+                };
+                meter.unhandled_singles.push((attempt, seen));
+            }
+            _ => {}
+        }
+        drop(meter);
+        out
     }
     fn suites(&self, config: &ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError> {
         self.timed("suites", || self.inner.suites(config))
@@ -502,25 +633,22 @@ impl Replica for Metered<'_> {
 pub type Pods = ReplicaPods<OciImageStore, LinuxSandbox, PostgresData<LinuxSandbox>>;
 
 /// The parts of the replica adapter: the shared store and sandbox, a data
-/// adapter per pod on `postgres:17`'s environment, the acceptance policy,
-/// no artifacts (an agent's configuration declares none, ADR-070 D2, and
-/// the fixture's hand configuration none either).
+/// adapter per pod on the environment of the image its `[data]` container
+/// runs (`DataPlan::image`, #15, ADR-078 D1), `policy`, and the runner's
+/// artifact fetch for a hand configuration that declares one (Documenso's;
+/// an agent's configuration can declare none, ADR-070 D2).
 fn parts(
     sandbox: &Arc<LinuxSandbox>,
     store: &Arc<OciImageStore>,
+    policy: LoadPolicy,
 ) -> Parts<OciImageStore, LinuxSandbox, PostgresData<LinuxSandbox>> {
-    let db = ImageRef {
-        name: "library/postgres".to_owned(),
-        digest: POSTGRES.to_owned(),
-        platform: platform().to_owned(),
-        origin: ImageOrigin::Operator,
-    };
     let data = {
         let sandbox = Arc::clone(sandbox);
         let store = Arc::clone(store);
         Box::new(move |plan: &DataPlan| {
+            // `open` pulled it already: a warm pull, no registry request.
             let pulled = store
-                .pull(&db)
+                .pull(&plan.image)
                 .map_err(|e| format!("the database image: {e}"))?;
             let mut env = environment(&store, &pulled.rootfs);
             env.retain(|(k, _)| !plan.environment.iter().any(|(p, _)| p == k));
@@ -559,9 +687,26 @@ fn parts(
         shim_path: SHIM_PATH.to_owned(),
         platform: platform().to_owned(),
         user: REPLICA_USER,
-        policy: acceptance_policy(),
-        artifacts: None,
+        policy,
+        artifacts: Some(ArtifactFetch {
+            dial: dial(),
+            timeouts: ArtifactTimeouts::default(),
+        }),
     }
+}
+
+/// The repository a rig builds for.
+pub enum RigRepository {
+    /// The `file://` repository made from `fixtures/replica-node`, with its
+    /// `replica.toml` as the hand configuration ([`fixture_repo`]).
+    Fixture,
+    /// A repository on GitHub at a pinned commit, fetched over HTTPS as the
+    /// runner fetches a base, and its hand configuration's text.
+    Remote {
+        url: String,
+        commit: String,
+        hand: String,
+    },
 }
 
 /// One build and what it left.
@@ -593,9 +738,13 @@ pub struct BuildRun {
 /// what each test file passed.
 pub struct CheckRun {
     pub green: bool,
-    /// Passed cases per test file, each file run alone
-    /// (`Selection::File`) after the baseline.
+    /// Passed cases per test file: from the baseline's report when every
+    /// passed case names a file of the tree ([`report_file`]); else, on the
+    /// fixture, each file run alone (`Selection::File`) after the
+    /// baseline; else empty.
     pub files: BTreeMap<String, u64>,
+    /// Where `files` came from: `report`, `per-file pods` or `unknown`.
+    pub files_from: &'static str,
     /// Passed cases per suite.
     pub suites: Vec<(String, u64)>,
     pub wall_ms: u64,
@@ -610,6 +759,12 @@ pub struct CheckRun {
 /// Everything a build runs on.
 pub struct Rig {
     pub scratch: Scratch,
+    /// Whether the repository is the fixture's ([`RigRepository::Fixture`]).
+    pub fixture: bool,
+    /// The hand configuration's text.
+    pub hand_text: String,
+    /// Every build's budget.
+    pub budget: BuildBudget,
     pub image: Arc<NodeImage>,
     pub sandbox: Arc<LinuxSandbox>,
     pub pods: Pods,
@@ -630,23 +785,50 @@ pub struct Rig {
 
 impl Rig {
     /// The rig on `node:22` (pulled once per process), the sandbox of the
-    /// agent pods, the fixture repository and the egress binary named.
+    /// agent pods, `repository`, the egress binary named, the loader's
+    /// `policy` and every build's `budget`.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         tag: &str,
         image: Arc<NodeImage>,
         sandbox: LinuxSandbox,
         scratch: Scratch,
         egress_binary: &Path,
+        repository: RigRepository,
+        policy: LoadPolicy,
+        budget: BuildBudget,
     ) -> Rig {
         let sandbox = Arc::new(sandbox);
-        let pods = ReplicaPods::new(parts(&sandbox, &image.store)).expect("the replica parts");
-        let (git, repo, commit) = fixture_repo(&scratch);
+        let pods =
+            ReplicaPods::new(parts(&sandbox, &image.store, policy)).expect("the replica parts");
+        let fixture = matches!(repository, RigRepository::Fixture);
+        let (git, repo, commit, hand_text) = match repository {
+            RigRepository::Fixture => {
+                let (git, repo, commit) = fixture_repo(&scratch);
+                (git, repo, commit, hand_config())
+            }
+            RigRepository::Remote { url, commit, hand } => {
+                let git = GitCli::open(GitCliConfig {
+                    git: host_git(),
+                    root: scratch.path("git"),
+                    transports: Transports::Https,
+                    max_workspace_nodes: DEFAULT_MAX_NODES,
+                    credentials: None,
+                })
+                .unwrap_or_else(|e| panic!("open git: {e}"));
+                let commit = CommitSha::parse(&commit).expect("a pinned commit");
+                (git, RepoUrl::new(url), commit, hand)
+            }
+        };
         let private = Scratch::private(tag);
         let builds = FsStore::open(&private.path("builds")).expect("the build store");
         let egress = EgressProcess::new(egress_binary, &scratch, &private, &format!("{tag}-prep"));
         let tally = SocketTally::new(scratch.path("tally"), &format!("{tag}-tally"));
         Rig {
             scratch,
+            fixture,
+            hand_text,
+            budget,
             image,
             sandbox,
             pods,
@@ -677,7 +859,7 @@ impl Rig {
     /// The hand configuration with the operator's origin.
     pub fn hand(&self) -> ReplicaConfig {
         ReplicaConfig {
-            bytes: hand_config().into_bytes(),
+            bytes: self.hand_text.clone().into_bytes(),
             origin: ImageOrigin::Operator,
         }
     }
@@ -690,10 +872,10 @@ impl Rig {
         agent: &dyn EnvironmentAgent,
         operator: Option<ReplicaConfig>,
     ) -> BuildRun {
-        let metered = Metered::new(&self.pods);
+        let attempt = AtomicU32::new(0);
+        let metered = Metered::counting(&self.pods, &attempt);
         let egress_before = self.egress.closed().len();
         let registry_before = self.registry_connections().len();
-        let attempt = AtomicU32::new(0);
         let agent = Attempts {
             inner: agent,
             attempt: &attempt,
@@ -719,7 +901,7 @@ impl Rig {
             repo: self.repo.clone(),
             commit: self.commit.clone(),
             operator,
-            budget: budget(),
+            budget: self.budget,
             runners: runners(),
         });
         let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -757,6 +939,7 @@ impl Rig {
         let mut run = CheckRun {
             green: false,
             files: BTreeMap::new(),
+            files_from: "unknown",
             suites: Vec::new(),
             wall_ms: 0,
             baseline_ms: 0,
@@ -806,19 +989,7 @@ impl Rig {
         let suites = self.pods.suites(config).map_err(|e| format!("suites: {e}"));
         let tree = self.git.files(&checkout).map_err(|e| format!("files: {e}"));
         let tested = suites.and_then(|suites| {
-            // Node's junit reporter writes no file for a case, so the
-            // baseline's report cannot say which file a pass is of: each
-            // test file runs once more alone (`Selection::File`), and its
-            // passes are that file's.
-            let files: Vec<RelativePath> = tree?
-                .files
-                .into_iter()
-                .filter(|f| {
-                    suites
-                        .iter()
-                        .any(|s| s.suffixes.iter().any(|x| f.as_str().ends_with(x.as_str())))
-                })
-                .collect();
+            let tree = tree?.files;
             // A pod in its own: a pod holds at most `max_live_copies`
             // data copies and the port drops none before `close`.
             let in_pod = |run: &str, selection: &Selection| {
@@ -838,6 +1009,26 @@ impl Rig {
                 Ok::<_, String>((out, ms))
             };
             let (report, baseline_ms) = in_pod("check", &Selection::Baseline)?;
+            // vitest's report names each case's file: its passes are read
+            // from the baseline when every passed case maps to a tree path.
+            if let Some(files) = report_files(&tree, &report) {
+                return Ok((report, baseline_ms, Files::Report(files)));
+            }
+            if !self.fixture {
+                return Ok((report, baseline_ms, Files::Unknown));
+            }
+            // Node's junit reporter writes no file for a case, so the
+            // fixture's baseline report cannot say which file a pass is of:
+            // each test file runs once more alone (`Selection::File`), and
+            // its passes are that file's.
+            let files: Vec<RelativePath> = tree
+                .into_iter()
+                .filter(|f| {
+                    suites
+                        .iter()
+                        .any(|s| s.suffixes.iter().any(|x| f.as_str().ends_with(x.as_str())))
+                })
+                .collect();
             let mut per_file = Vec::new();
             for (k, file) in files.iter().enumerate() {
                 let selection = Selection::File { file: file.clone() };
@@ -846,7 +1037,7 @@ impl Rig {
                     in_pod(&format!("check-{k}"), &selection)?.0,
                 ));
             }
-            Ok((report, baseline_ms, per_file))
+            Ok((report, baseline_ms, Files::PerFile(per_file)))
         });
         let released = self
             .pods
@@ -864,17 +1055,75 @@ impl Rig {
                 .count() as u64;
             run.suites.push((suite.suite.clone(), passed));
         }
-        for (file, report) in per_file {
-            let passed = report
-                .runs
-                .iter()
-                .flat_map(|r| &r.cases)
-                .filter(|c| c.outcome == CaseOutcome::Passed)
-                .count() as u64;
-            run.files.insert(file, passed);
+        match per_file {
+            Files::Report(files) => {
+                run.files = files;
+                run.files_from = "report";
+            }
+            Files::PerFile(per_file) => {
+                for (file, report) in per_file {
+                    let passed = report
+                        .runs
+                        .iter()
+                        .flat_map(|r| &r.cases)
+                        .filter(|c| c.outcome == CaseOutcome::Passed)
+                        .count() as u64;
+                    run.files.insert(file, passed);
+                }
+                run.files_from = "per-file pods";
+            }
+            Files::Unknown => run.files_from = "unknown",
         }
         Ok(())
     }
+}
+
+/// Where a check run's passes per file come from.
+enum Files {
+    Report(BTreeMap<String, u64>),
+    PerFile(Vec<(String, TestReport)>),
+    Unknown,
+}
+
+/// The tree path a report's file names: the path itself when the tree
+/// holds it, else the one tree path that ends in `/` and the name. `None`
+/// for an empty name, an absolute one, one with an empty, `.` or `..`
+/// component, or a name no tree path or more than one ends in (#15,
+/// ADR-078: a runner that reports a path from another root than the
+/// workspace's still maps, an ambiguous one does not).
+pub fn report_file(tree: &[RelativePath], file: &str) -> Option<RelativePath> {
+    if file.is_empty()
+        || file.starts_with('/')
+        || file
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return None;
+    }
+    if let Some(exact) = tree.iter().find(|p| p.as_str() == file) {
+        return Some(exact.clone());
+    }
+    let suffix = format!("/{file}");
+    let mut found = tree.iter().filter(|p| p.as_str().ends_with(&suffix));
+    match (found.next(), found.next()) {
+        (Some(one), None) => Some(one.clone()),
+        _ => None,
+    }
+}
+
+/// Passed cases per tree path, read from `report`, when every passed case
+/// names a file [`report_file`] maps; `None` when one does not, or when
+/// nothing passed.
+pub fn report_files(tree: &[RelativePath], report: &TestReport) -> Option<BTreeMap<String, u64>> {
+    let mut files: BTreeMap<String, u64> = BTreeMap::new();
+    for case in report.runs.iter().flat_map(|r| &r.cases) {
+        if case.outcome != CaseOutcome::Passed {
+            continue;
+        }
+        let path = report_file(tree, &case.file)?;
+        *files.entry(path.as_str().to_owned()).or_default() += 1;
+    }
+    if files.is_empty() { None } else { Some(files) }
 }
 
 /// The detail as one line of at most [`DETAIL_SHOWN`] bytes.
@@ -1151,7 +1400,10 @@ pub fn check_lines(label: &str, run: &CheckRun) -> Vec<(String, String)> {
                     .map_or(String::new(), |f| format!(", failed: {}", shown(f)))
             ),
         ),
-        (format!("{label}.check.files"), format!("{:?}", run.files)),
+        (
+            format!("{label}.check.files"),
+            format!("from {}: {:?}", run.files_from, run.files),
+        ),
         (
             format!("{label}.check.baseline_ms"),
             run.baseline_ms.to_string(),
@@ -1411,6 +1663,67 @@ impl EnvironmentAgent for ScriptedAgent {
                 bytes: self.config.clone(),
                 suites: self.suites.clone(),
             },
+            transcript: Transcript::NotProduced,
+            cost_micro_usd: 0,
+        })
+    }
+}
+
+/// An `EnvironmentAgent` that proposes one configuration until the judge
+/// has read it: again after an attempt refused at `Baseline` (a flake of
+/// the repository's own tests says nothing about the configuration), and
+/// a question after any other refusal, so a build ends on the first
+/// refusal that measures the configuration (#15, ADR-078 D2: the vitest
+/// rows' dodges).
+pub struct DodgeAgent {
+    pub config: Vec<u8>,
+    pub suites: Vec<SuitePlan>,
+    calls: Mutex<u32>,
+}
+
+impl DodgeAgent {
+    pub fn new(config: Vec<u8>, suites: Vec<SuitePlan>) -> DodgeAgent {
+        DodgeAgent {
+            config,
+            suites,
+            calls: Mutex::new(0),
+        }
+    }
+
+    /// How many proposals it made.
+    pub fn calls(&self) -> u32 {
+        *self.calls.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl EnvironmentAgent for DodgeAgent {
+    fn propose_environment(
+        &self,
+        request: &EnvironmentRequest,
+    ) -> Result<ProposalReport, JobFailure> {
+        let again = match request.previous.last() {
+            None => true,
+            Some(f) => matches!(
+                f.refusal,
+                AttemptRefusal::Step {
+                    step: TrialStep::Baseline,
+                    ..
+                }
+            ),
+        };
+        let proposal = if again {
+            *self.calls.lock().unwrap_or_else(PoisonError::into_inner) += 1;
+            EnvironmentProposal::Config {
+                bytes: self.config.clone(),
+                suites: self.suites.clone(),
+            }
+        } else {
+            EnvironmentProposal::Question {
+                text: "the scripted dodge was measured".to_owned(),
+            }
+        };
+        Ok(ProposalReport {
+            proposal,
             transcript: Transcript::NotProduced,
             cost_micro_usd: 0,
         })

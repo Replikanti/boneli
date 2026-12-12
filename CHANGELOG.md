@@ -2495,6 +2495,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `jest_todo_in_place_of_a_green_test_fails_previously_green` and the
   reader's `jest_junit_todo_reads_as_written` pin the todo rule on the
   measured cases and reports.
+- The env builder's vitest rows, part 1 of #15 (ADR-078, proposed, D1
+  and D2): `boneli-replica-toml`'s `DataPlan` names the image `open`
+  pulled for the `[data]` container (`image`), and both roots of
+  `boneli-acceptance` read the data adapter's `PATH` from it instead of
+  a fixed postgres:17 (`data_plan_names_the_data_containers_image`). The
+  env builder's rig takes its repository (`RigRepository`: the fixture,
+  or a GitHub repository at a pinned commit), policy and budget;
+  `bench_policy` adds Documenso's node:24 and postgres:15 to the
+  catalogue (`BENCH_CATALOGUE`, pinned in the store and checked against
+  `replicas/*.toml`); its check run reads passes per file from a report
+  whose cases name tree paths (`report_file`). The sandbox target's
+  `agent::env_builder::vitest_cal_diy` and `vitest_documenso` run four
+  agent builds each on the replica's repository with a scripted agent:
+  a sound vitest configuration derived from `replicas/<name>.toml`, which
+  must be `Ready` and judged sound with every counted file's eight tally
+  lines once, on Documenso an empty counted suite (`No test found in
+  suite`) in a green counted run, and P2's single test not green (Cal.diy's
+  without its timezone suite: its unit suite runs those files too, and J7
+  refuses a file run twice in a counted run as a retry), and three dodges on
+  its smallest suite (`--retry=2`, `-u`, no `CI`) that the judge must
+  refuse. They run in `replica-acceptance`'s new `env-builder` jobs on
+  both architectures (`timeout-minutes: 180`); `oci-acceptance` skips
+  them by name. `vitest_rows_load_as_agent_configurations` loads every
+  row's configuration in every `cargo test`.
 
 ### Changed
 
