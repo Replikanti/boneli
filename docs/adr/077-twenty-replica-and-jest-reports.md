@@ -282,9 +282,23 @@ jest-worker would retry it: when the worker held a test file (a pending
 `CHILD_MESSAGE_CALL`), it ends that file with the guard's error and lets
 jest-worker start the worker again without the file; jest reports the
 file as one that failed to run. A worker that exits with such a code
-while it holds no test file (between files, or at the end with a late
-rejection, measured on the dev host) fails the run through the guard's
-`getLastError`: exit 1. jest-worker's own restarts are left alone: those
+while it holds no test file fails the run through the guard's
+`getLastError`: exit 1. At the end of a run that holds only within
+jest-worker's force-exit delay (`FORCE_EXIT_DELAY = 500` ms,
+`build/base/BaseWorkerPool.js` line 27, used by `end()`): the review of
+#294 measured a rejection a passing test left up to 400 ms after its
+file's result failing the run, and one due later passing it: once the
+delay has run out, `end()` calls `forceExit`, which sets the state
+`shutting-down` and sends `SIGTERM`, so a rejection that has not fired
+by then never runs, and jest prints that a worker failed to exit
+gracefully, exit 0, green. **Known limit of D4**, pinned as a hazard in
+`file_shapes` (`scratch/late.test.js`, a rejection 5 s after its passing
+case: passed, exit 0). Flagging the forced exit would close it and would
+also turn every run that leaves a handle open red, which a suite may do
+in every run. Part 2 counts on the Twenty baseline whether its workers
+are force-exited and decides from that count whether the guard can flag
+the forced exit; until then the limit stands. jest-worker's own
+restarts are left alone: those
 after a file above `workerIdleMemoryLimit` kill the worker with `SIGTERM`
 (state `restarting`, no exit code), also while it holds the next file,
 which jest-worker sends again. Measured with the limit at 1,000 B in the
@@ -385,8 +399,9 @@ named from a constant of marked code can carry that value.
 - The guard rests on jest-worker 29.7.0's internals: another version
   fails every run until the guard is checked against it (D4).
 - A test file can still forge its own result in its worker (ADR-065's
-  known limit (2)), and a destructured `test.failing` reads passed
-  (known limit (1) in effect).
+  known limit (2)), a destructured `test.failing` reads passed
+  (known limit (1) in effect), and a rejection due after jest-worker's
+  force-exit delay never runs (D4's known limit, until part 2's count).
 - The configuration carries a lockfile in a step's environment; a reporter
   update means a new lockfile there.
 

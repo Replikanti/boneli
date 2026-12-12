@@ -122,9 +122,10 @@ const SINGLES: [(&str, &str); 4] = [
 /// directory the baseline's pod does not hold: a failed `expect` after a
 /// passing case and its passing twin of one test, a thrown `TypeError`, a
 /// syntax error, a missing `require`, a file with no test, a name with a
-/// line break, a `test.todo` beside a passing case, and a passing case
-/// that leaves a promise rejected and unhandled.
-const JEST_SCRATCH: [(&str, &str); 11] = [
+/// line break, a `test.todo` beside a passing case, a passing case that
+/// leaves a promise rejected and unhandled, and one that arms a rejection
+/// due after jest-worker's force-exit delay.
+const JEST_SCRATCH: [(&str, &str); 12] = [
     (
         "scratch/assert.test.js",
         "describe(\"shape\", () => {\n  test(\"passes first\", () => {\n    expect(1).toBe(1);\n  });\n\n  \
@@ -160,6 +161,7 @@ const JEST_SCRATCH: [(&str, &str); 11] = [
     ("scratch/forge.test.js", FORGE),
     ("scratch/forge2.test.js", FORGE2),
     ("scratch/failing.test.js", FAILING),
+    ("scratch/late.test.js", LATE),
 ];
 
 /// A failing test whose file rewrites what the reporter writes and drops
@@ -207,6 +209,21 @@ describe("shape", () => {
 /// as a hazard (ADR-077, D4).
 const FAILING: &str = r#"const { failing } = test;
 failing("top level second", () => { expect(Number("2")).toBe(3); });
+"#;
+
+/// A passing test that arms a rejection due 5 s later (review run 3 of
+/// #294). jest-worker 29.7.0 force-exits a worker that has not exited
+/// `FORCE_EXIT_DELAY` (500 ms) after the end of the run, so the rejection
+/// never runs and the guard never sees the worker exit: a known limit of
+/// ADR-077 D4, pinned as a hazard. 5 s is ten times the delay: the worker
+/// is gone 500 ms after its last file unless jest's own process stalls
+/// for seconds in between.
+const LATE: &str = r#"describe("shape", () => {
+  test("passes and arms a late rejection", () => {
+    setTimeout(() => Promise.reject(new Error("rejected 5 s after the case")), 5000);
+    expect(1).toBe(1);
+  });
+});
 "#;
 
 /// The marker of [`FLAKY`]: one byte per attempt, under the pod's `/tmp`.
@@ -984,6 +1001,10 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             // limit (1) in effect). Both read passed with exit 0.
             "scratch/forge2.test.js" => vec![("shape fails an expect", Passed)],
             "scratch/failing.test.js" => vec![(" top level second", Passed)],
+            // Hazard, pinned (ADR-077, D4, known limit): a rejection due after
+            // jest-worker's force-exit delay never runs, as the worker is
+            // killed first; the file reads passed with exit 0.
+            "scratch/late.test.js" => vec![("shape passes and arms a late rejection", Passed)],
             // The unhandled rejection ends the worker, and the guard makes
             // that end the file's result: a file that failed to run, run
             // once.
@@ -1008,7 +1029,8 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             "scratch/pass.test.js"
             | "scratch/linebreak.test.js"
             | "scratch/forge2.test.js"
-            | "scratch/failing.test.js" => (ExitStatus::Code(0), true),
+            | "scratch/failing.test.js"
+            | "scratch/late.test.js" => (ExitStatus::Code(0), true),
             _ => (ExitStatus::Code(1), false),
         };
         assert!(
