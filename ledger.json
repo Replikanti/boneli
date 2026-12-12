@@ -2961,7 +2961,7 @@
    "title": "Replica checks in agent-written configurations: a planted finding proves each check before an agent may declare it",
    "epic": null,
    "order": 116,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "fa21e3b3",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2970,7 +2970,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-12T01:52:32+00:00",
+   "updated_at": "2026-12-12T02:28:59+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3112,14 +3112,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-11T01:40:51+00:00",
-   "issue": 285,
-   "from": "ready",
-   "to": "claimed",
-   "by": "4769d0bc",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-11T01:43:32+00:00",
    "issue": 279,
@@ -3511,6 +3503,14 @@
    "to": "pr-review",
    "by": "b171e29d",
    "note": null
+  },
+  {
+   "at": "2026-12-12T02:28:59+00:00",
+   "issue": 281,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "fa21e3b3",
+   "note": null
   }
  ],
  "open": [
@@ -3537,7 +3537,7 @@
   292
  ],
  "xopen": [],
- "updated_at": "2026-12-12T02:26:51+00:00",
+ "updated_at": "2026-12-12T02:28:59+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
