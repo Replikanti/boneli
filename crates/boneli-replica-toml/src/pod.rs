@@ -1331,18 +1331,20 @@ where
         })
     }
 
-    /// Everything `open` does once the pod exists.
-    /// `open` and `open_checked`: with `checks`, every declared check runs
-    /// at its time in the new sandbox, and the runs come back with the pod,
-    /// lint first (ADR-075, D3).
+    /// `open`, `open_checked` and `probe_checks`: with
+    /// [`Opening::Checked`] every declared check runs at its time in the
+    /// new sandbox, and the runs come back with the pod, lint first
+    /// (ADR-075, D3); with [`Opening::Probe`] the same checks run, the pod
+    /// stops after the last one and is destroyed before this returns, so
+    /// no handle comes back (ADR-078, D3).
     fn open_pod(
         &self,
         prepared: &PreparedId,
         phase: Phase,
         workspace: &WorkspaceBytes,
         brokers: Vec<Broker>,
-        checks: bool,
-    ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
+        opening: Opening,
+    ) -> Result<(Option<ReplicaPodId>, Vec<CodeCheckRun>), ReplicaError> {
         match phase {
             Phase::Prepare => {
                 return Err(ReplicaError::Config {
@@ -1450,13 +1452,26 @@ where
                 return Err(failed(format!("creating the pod: {e}")));
             }
         };
-        let (data, first) = match self.open_in(&id, &config, checks) {
+        let (data, first) = match self.open_in(&id, &config, opening) {
             Ok(opened) => opened,
             Err(e) => {
                 unuse();
                 return Err(self.abandon(&id, e));
             }
         };
+        if opening == Opening::Probe {
+            // No data step ran, so no copy exists: the sandbox is all
+            // there is to destroy, and the layer is free again either way,
+            // as `close` frees it.
+            let destroyed = self.sandbox.destroy(&id);
+            unuse();
+            return match destroyed {
+                Ok(()) => Ok((None, first)),
+                Err(e) => Err(failed(format!(
+                    "destroying the probe's pod after its checks: {e}"
+                ))),
+            };
+        }
         let handle = self.issue("pod");
         self.state().pods.insert(
             handle.clone(),
@@ -1467,21 +1482,21 @@ where
                 data,
             })),
         );
-        Ok((ReplicaPodId::new(handle), first))
+        Ok((Some(ReplicaPodId::new(handle)), first))
     }
 
     fn open_in(
         &self,
         id: &SandboxId,
         config: &Config,
-        checks: bool,
+        opening: Opening,
     ) -> Result<(Option<PodData<D>>, Vec<CodeCheckRun>), ReplicaError> {
         // Each declared check at its time (ADR-075, D3): before any
         // service, setup or data step, when nothing of the workspace has
         // run yet, or right after setup and before the data steps.
         let mut runs = Vec::new();
         let at = |after_setup: bool, runs: &mut Vec<CodeCheckRun>| {
-            if checks {
+            if opening != Opening::Plain {
                 for (check, spec) in config.checks.declared() {
                     if spec.after_setup == after_setup {
                         runs.push(self.code_check_exec(id, config, check, spec)?);
@@ -1491,9 +1506,20 @@ where
             Ok::<_, ReplicaError>(())
         };
         at(false, &mut runs)?;
+        // The probe stops after its last check (ADR-078, D3): services and
+        // setup only when a check reads what setup writes, never the data
+        // steps.
+        let probe = opening == Opening::Probe;
+        if probe && !config.checks.declared().any(|(_, spec)| spec.after_setup) {
+            return Ok((None, runs));
+        }
         self.services(id, config)?;
         self.setup(id, config)?;
         at(true, &mut runs)?;
+        if probe {
+            runs.sort_by_key(|r| r.check);
+            return Ok((None, runs));
+        }
         let data = match &config.data {
             Some(data) => Some(self.data(id, data)?),
             None => None,
@@ -1832,6 +1858,19 @@ where
     }
 }
 
+/// What [`ReplicaPods::open_pod`] runs in a new pod.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Opening {
+    /// `open`: services, setup and the data steps.
+    Plain,
+    /// `open_checked`: the same with every declared check at its time
+    /// (ADR-075, D3).
+    Checked,
+    /// `probe_checks`: the declared checks up to the last one, then the
+    /// pod is destroyed (ADR-078, D3).
+    Probe,
+}
+
 impl<I, S, D> Replica for ReplicaPods<I, S, D>
 where
     I: ImageStore + ?Sized,
@@ -1902,8 +1941,10 @@ where
         workspace: &WorkspaceBytes,
         brokers: Vec<Broker>,
     ) -> Result<ReplicaPodId, ReplicaError> {
-        self.open_pod(prepared, phase, workspace, brokers, false)
-            .map(|(pod, _)| pod)
+        match self.open_pod(prepared, phase, workspace, brokers, Opening::Plain)? {
+            (Some(pod), _) => Ok(pod),
+            (None, _) => Err(failed(String::from("opening the pod gave no handle"))),
+        }
     }
 
     fn open_checked(
@@ -1911,7 +1952,42 @@ where
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
     ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
-        self.open_pod(prepared, Phase::Verify, workspace, Vec::new(), true)
+        match self.open_pod(
+            prepared,
+            Phase::Verify,
+            workspace,
+            Vec::new(),
+            Opening::Checked,
+        )? {
+            (Some(pod), runs) => Ok((pod, runs)),
+            (None, _) => Err(failed(String::from("opening the pod gave no handle"))),
+        }
+    }
+
+    fn probe_checks(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
+        let declared = {
+            let state = self.state();
+            let p = state
+                .prepared
+                .get(prepared.as_str())
+                .ok_or(ReplicaError::UnknownPrepared)?;
+            p.config.checks.declared().count()
+        };
+        if declared == 0 {
+            return Ok(Vec::new());
+        }
+        self.open_pod(
+            prepared,
+            Phase::Verify,
+            workspace,
+            Vec::new(),
+            Opening::Probe,
+        )
+        .map(|(_, runs)| runs)
     }
 
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {

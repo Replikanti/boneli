@@ -501,6 +501,18 @@ impl Replica for TreeReplica {
         Ok((pod, runs))
     }
 
+    /// The gates never probe the checks (ADR-078 is the build's step), so
+    /// a call fails the test that made it.
+    fn probe_checks(
+        &self,
+        _prepared: &PreparedId,
+        _workspace: &WorkspaceBytes,
+    ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
+        Err(ReplicaError::Failed {
+            detail: String::from("the verifier called probe_checks"),
+        })
+    }
+
     fn open(
         &self,
         prepared: &PreparedId,

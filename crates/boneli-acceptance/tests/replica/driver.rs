@@ -1572,6 +1572,11 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             ))
         }
     };
+    // The probe's places (#281, ADR-078 D1), drawn from the checkout.
+    let probe_places = checks
+        .code_checks
+        .as_ref()
+        .map(|probes| code_checks::probe_places(git, checkout, loaded, runner_paths, probes));
 
     // An offline Verify pod: PostgreSQL, the setup, the data steps, the
     // template; with code checks through `open_checked`, as the fix
@@ -2190,6 +2195,10 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     if let Some(probes) = &checks.code_checks {
         code_checks::trace_and_probe(pods, &pod, loaded, runner_paths, probes);
     }
+    // Then Biome per rule of the lint plant on the probe's places (#281).
+    if let Some(picked) = &probe_places {
+        code_checks::biome_per_rule(pods, &pod, loaded, picked);
+    }
 
     timed("close", || pods.close(&pod)).expect("close");
     held.open.clear();
@@ -2201,6 +2210,10 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             pods, recorder, &mut held, prepared, workspace, loaded, probes,
         );
         code_checks::pod_g(pods, recorder, &mut held, prepared, workspace, probes);
+    }
+    // Pods L and T of the code-check probe (#281, ADR-078), each alone.
+    if let Some(picked) = &probe_places {
+        code_checks::probe_pods(pods, git, checkout, &held, prepared, loaded, picked);
     }
 
     // The shapes a failing reproduction test can take, in a pod of their
