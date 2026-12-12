@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "stopped",
+   "state": "claimed",
    "owner": "e7bfafcd",
    "pr": null,
-   "note": "scout RESCOPE: before a public plan can name them, the operator decides whether the 20-repository list (with SHAs) and the per-repository results are public or kept private; harness, format and run rules are public either way",
-   "updated_at": "2026-12-11T19:19:22+00:00",
+   "note": "",
+   "updated_at": "2026-12-12T00:00:14+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3036,14 +3036,6 @@
  "log": [
   {
    "at": "2026-12-10T22:34:30+00:00",
-   "issue": 233,
-   "from": "ready",
-   "to": "claimed",
-   "by": "da66793e",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-10T22:34:30+00:00",
    "issue": 248,
    "from": "ready",
    "to": "claimed",
@@ -3433,6 +3425,14 @@
    "to": "claimed",
    "by": "dispatch",
    "note": "parked: one large task too many for its holder's profile; opens again when there is a place"
+  },
+  {
+   "at": "2026-12-12T00:00:14+00:00",
+   "issue": 15,
+   "from": "stopped",
+   "to": "claimed",
+   "by": "e7bfafcd",
+   "note": ""
   }
  ],
  "open": [
@@ -3457,7 +3457,7 @@
   288
  ],
  "xopen": [],
- "updated_at": "2026-12-11T23:59:29+00:00",
+ "updated_at": "2026-12-12T00:00:14+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
