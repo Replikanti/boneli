@@ -2935,16 +2935,16 @@
    "title": "Patch policy: refuse suppression directives a fix adds (@ts-ignore, @ts-expect-error, eslint-disable, biome-ignore)",
    "epic": null,
    "order": 115,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "52b751e2",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-12T01:52:22+00:00",
+   "note": "",
+   "updated_at": "2026-12-12T01:52:32+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -2961,16 +2961,16 @@
    "title": "Replica checks in agent-written configurations: a planted finding proves each check before an agent may declare it",
    "epic": null,
    "order": 116,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "fa21e3b3",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-12T01:52:22+00:00",
+   "note": "",
+   "updated_at": "2026-12-12T01:52:32+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3010,16 +3010,16 @@
    "title": "Fix gate: open-time code of the fix runs before the test runs (ADR-065)",
    "epic": null,
    "order": 118,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "878622e0",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-12T01:52:22+00:00",
+   "note": "",
+   "updated_at": "2026-12-12T01:52:32+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3112,30 +3112,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-10T23:56:31+00:00",
-   "issue": 281,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-11T00:19:21+00:00",
-   "issue": 279,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #283 open"
-  },
-  {
-   "at": "2026-12-11T00:40:14+00:00",
-   "issue": 233,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "da66793e",
-   "note": null
-  },
   {
    "at": "2026-12-11T01:40:51+00:00",
    "issue": 285,
@@ -3511,6 +3487,30 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-12T01:52:32+00:00",
+   "issue": 282,
+   "from": "ready",
+   "to": "claimed",
+   "by": "52b751e2",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-12T01:52:32+00:00",
+   "issue": 281,
+   "from": "ready",
+   "to": "claimed",
+   "by": "fa21e3b3",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-12T01:52:32+00:00",
+   "issue": 288,
+   "from": "ready",
+   "to": "claimed",
+   "by": "878622e0",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3537,7 +3537,7 @@
   292
  ],
  "xopen": [],
- "updated_at": "2026-12-12T01:52:22+00:00",
+ "updated_at": "2026-12-12T01:52:32+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
