@@ -364,25 +364,37 @@ fn run_raw(
     environment: Vec<(String, String)>,
     wall_ms: u64,
 ) -> (ExitStatus, Vec<u8>, Vec<u8>) {
-    let out = check.out;
-    let id = out.must_replica(check.pods.sandbox(check.pod), "the pod's sandbox");
-    let got = out.must(
-        check.pods.sandbox_port().exec(
-            &id,
-            &Command {
-                container: crate::name("app"),
-                program: program.to_owned(),
-                args,
-                environment,
-            },
-            &Limits {
-                wall_ms,
-                output_bytes: 16 << 20,
-            },
-        ),
+    let got = check.out.must(
+        run_try(check, program, args, environment, wall_ms),
         &format!("exec {program}"),
     );
     (got.status, got.stdout, got.stderr)
+}
+
+/// [`run_raw`] that hands the sandbox's error back.
+fn run_try(
+    check: &PodCheck<'_>,
+    program: &str,
+    args: Vec<String>,
+    environment: Vec<(String, String)>,
+    wall_ms: u64,
+) -> Result<boneli_app::ExecResult, boneli_app::SandboxError> {
+    let id = check
+        .out
+        .must_replica(check.pods.sandbox(check.pod), "the pod's sandbox");
+    check.pods.sandbox_port().exec(
+        &id,
+        &Command {
+            container: crate::name("app"),
+            program: program.to_owned(),
+            args,
+            environment,
+        },
+        &Limits {
+            wall_ms,
+            output_bytes: 16 << 20,
+        },
+    )
 }
 
 /// A configuration's variables with `{junit}` given `junit`.
@@ -817,14 +829,31 @@ fn memory_probe(check: &PodCheck<'_>) {
     args[at] = "--workerIdleMemoryLimit=16GB".to_owned();
     let environment = variables(&suite.environment, "/tmp/boneli-probe-junit.xml");
     let started = Instant::now();
-    let (status, _, stderr) = run_raw(
+    let got = run_try(
         check,
         &suite.baseline.program,
         args,
         environment,
         suite.limits.wall_ms,
     );
-    let (forced, restarted) = guard_counts(&stderr);
+    let took = started.elapsed().as_secs_f64();
+    let got = match got {
+        Ok(got) => got,
+        Err(e) => {
+            // Only the kind: the probe's pod is gone after an OOM kill.
+            let kind = if e.to_string().contains("OOM kill") {
+                "an OOM kill of the pod"
+            } else {
+                "a sandbox error"
+            };
+            out.say(format!(
+                "memory probe: the baseline at --workerIdleMemoryLimit=16GB: {kind} after \
+                 {took:.1} s"
+            ));
+            return;
+        }
+    };
+    let (forced, restarted) = guard_counts(&got.stderr);
     let cases = sh(
         check,
         "grep -o '<testcase ' /tmp/boneli-probe-junit.xml | wc -l; \
@@ -833,10 +862,10 @@ fn memory_probe(check: &PodCheck<'_>) {
         &[],
     );
     out.say(format!(
-        "memory probe: the baseline at --workerIdleMemoryLimit=16GB: {status:?} in {:.1} s, \
+        "memory probe: the baseline at --workerIdleMemoryLimit=16GB: {:?} in {took:.1} s, \
          workers force-exited {forced}, restarted for memory {restarted}, cases and failure \
          lines {:?}",
-        started.elapsed().as_secs_f64(),
+        got.status,
         cases.split_whitespace().collect::<Vec<_>>()
     ));
 }
@@ -847,9 +876,9 @@ fn in_pod(check: &PodCheck<'_>) {
     properties_probe(check);
     swcrc_probe(check);
     marked_probe(check);
-    memory_probe(check);
     setup_trace(check);
     test_trace(check);
+    memory_probe(check);
 }
 
 pub(super) fn twenty() {
@@ -912,8 +941,8 @@ pub(super) fn twenty() {
     );
 }
 
-/// The tools step's variables of a configuration: the guard, the
-/// reporter's package and its lockfile.
+/// The tools step's variables of a configuration: the guard in two
+/// strings, the reporter's package and its lockfile.
 fn tools(out: &Out, steps: &[Step]) -> Vec<(String, String)> {
     let step = out.some(
         steps
@@ -985,7 +1014,7 @@ fn twenty_config_loads() {
         tools(&out, &config.prepare.steps),
         tools(&out, &fixture.prepare.steps),
     );
-    out.check(ours.len() == 3 && ours == theirs, || {
+    out.check(ours.len() == 4 && ours == theirs, || {
         "the tools step's variables differ from the jest fixture's".to_owned()
     });
     let [suite] = config.tests.suites.as_slice() else {

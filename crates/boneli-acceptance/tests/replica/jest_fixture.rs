@@ -29,8 +29,12 @@
 //! exit handlers among them (it runs in a worker, ADR-077 D4), and two
 //! hazards pinned as they read, passed. Then [`memory_restarts`] prepares
 //! the configuration with a worker memory limit of 1,000 bytes: jest
-//! restarts every worker after every file, and the baseline, a file and a
-//! single test stay green. Last, [`tools_dir_taken_fails_prepare`]
+//! restarts every worker after every file, the guard ends each one as at
+//! the end of the run, the baseline, a file and a single test stay green,
+//! and a file whose rejection a kill would have hidden is not.
+//! [`fresh_workers`] preloads a hold in workers that ran no file: such a
+//! worker's forced exit leaves a single test green, a forced exit after a
+//! file does not. Last, [`tools_dir_taken_fails_prepare`]
 //! prepares again with `boneli-tools` made by an earlier step and with the
 //! guard reporter's file in the checkout: the tools step must fail and
 //! leave no layer.
@@ -268,6 +272,20 @@ fn pid_file(n: usize) -> String {
 /// jest-worker restarts every worker after every file (its own
 /// `RESTARTING`, a SIGTERM), which the guard must not take for a crash.
 const LOW_LIMIT: &str = "--workerIdleMemoryLimit=1000";
+
+/// A passing file whose case arms a rejection due 300 ms later (review
+/// run 1 of #295, F1): under [`LOW_LIMIT`] jest-worker 29.7.0 kills the
+/// worker for memory with `SIGTERM` as soon as the file ends, before the
+/// rejection runs, so the rejection was never seen. The guard ends such a
+/// worker as jest ends one at the end of the run (ADR-077, D4): the
+/// rejection then ends it with exit code 1, which fails the run.
+const LATE_RESTART: &str = r#"describe("shape", () => {
+  test("passes and arms a rejection", () => {
+    setTimeout(() => Promise.reject(new Error("rejected 300 ms after the case")), 300);
+    expect(1).toBe(1);
+  });
+});
+"#;
 
 /// Where [`IDLE`] writes the pid of each worker it holds.
 const IDLE_MARKER: &str = "/tmp/boneli-idle-workers";
@@ -1373,13 +1391,15 @@ fn worker_exits(pods: &Pods, prepared: &boneli_app::PreparedId, workspace: &Work
     );
 }
 
-/// The guard leaves jest's own worker restarts alone (ADR-077, D4): the
-/// configuration again with [`LOW_LIMIT`] in both commands, prepared and
-/// opened with four files that write their worker's pid. jest-worker then
-/// kills and restarts every worker after every file, also while it holds
-/// the next file, which it sends again; with at most two workers, four
-/// distinct pids show the restarts. The baseline, a file and a single test
-/// stay green with exit 0.
+/// jest-worker's restarts for memory, judged (ADR-077, D4; review run 1
+/// of #295, F1): the configuration again with [`LOW_LIMIT`] in both
+/// commands, prepared and opened with four files that write their
+/// worker's pid, then once more with [`LATE_RESTART`]. jest-worker then restarts every
+/// worker after every file, and the guard ends each one as jest ends a
+/// worker at the end of the run; with at most two workers, four distinct
+/// pids show the restarts. Workers that end in time leave the baseline, a
+/// file and a single test green with exit 0; the file whose rejection a
+/// kill would have hidden is not green.
 fn memory_restarts(pods: &Pods, egress: &Egress, text: &str, workspace: &WorkspaceBytes) {
     assert_eq!(text.matches("--workerIdleMemoryLimit=1G").count(), 2);
     let low = text.replace("--workerIdleMemoryLimit=1G", LOW_LIMIT);
@@ -1389,14 +1409,12 @@ fn memory_restarts(pods: &Pods, egress: &Egress, text: &str, workspace: &Workspa
     })
     .unwrap_or_else(|e| panic!("prepare: {e}"));
     let names: Vec<String> = (1..=4).map(|n| format!("scratch/pid{n}.test.js")).collect();
-    let opened = workspace_plus(
-        workspace,
-        names
-            .iter()
-            .enumerate()
-            .map(|(n, p)| (p.as_str(), pid_file(n + 1).into_bytes()))
-            .collect(),
-    );
+    let files: Vec<(&str, Vec<u8>)> = names
+        .iter()
+        .enumerate()
+        .map(|(n, p)| (p.as_str(), pid_file(n + 1).into_bytes()))
+        .collect();
+    let opened = workspace_plus(workspace, files);
     let pod = timed("open (the memory pod)", || {
         pods.open(&prepared, Phase::Verify, &opened, vec![])
     })
@@ -1439,6 +1457,28 @@ fn memory_restarts(pods: &Pods, egress: &Egress, text: &str, workspace: &Workspa
     );
     assert!(file.green, "{}", shown(&file));
     green_single(pods, &pod, &names[1], " pid 2");
+    timed("close", || pods.close(&pod)).expect("close");
+    // A second pod of the same prepare holds the late file, which would
+    // fail the baseline above.
+    let opened = workspace_plus(
+        workspace,
+        vec![(
+            "scratch/late-restart.test.js",
+            LATE_RESTART.as_bytes().to_vec(),
+        )],
+    );
+    let pod = timed("open (the memory pod, late rejection)", || {
+        pods.open(&prepared, Phase::Verify, &opened, vec![])
+    })
+    .unwrap_or_else(|e| panic!("open: {e}"));
+    let late = timed("late rejection with worker restarts", || {
+        pods.test(&pod, &run("r5"), &whole("scratch/late-restart.test.js"))
+    });
+    println!(
+        "replica acceptance: late rejection with worker restarts: {}",
+        outcome_text(&late)
+    );
+    refused(&late, "late rejection with worker restarts");
     timed("close", || pods.close(&pod)).expect("close");
     timed("release", || pods.release(&prepared)).expect("release");
 }
