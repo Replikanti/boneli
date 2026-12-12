@@ -2616,16 +2616,16 @@
    "title": "Fix gate: lint and typecheck commands in the replica format",
    "epic": null,
    "order": 102,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "681d6050",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 289,
-   "note": "operator 12-12: keep pod order (hit not replicated, runs 48816601857 + 48872936875); PR 3 docs in progress (record both runs, ADR-075 accepted, Closes #233)",
-   "updated_at": "2026-12-12T01:40:22+00:00",
+   "pr": 293,
+   "note": "PR #293 open",
+   "updated_at": "2026-12-12T01:47:58+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3113,14 +3113,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-10T23:05:17+00:00",
-   "issue": 248,
-   "from": "pr-review",
-   "to": "done",
-   "by": "1a8fea98",
-   "note": null
-  },
-  {
    "at": "2026-12-10T23:46:56+00:00",
    "issue": 279,
    "from": "plan-review",
@@ -3511,6 +3503,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-12T01:47:58+00:00",
+   "issue": 233,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #293 open"
   }
  ],
  "open": [
@@ -3538,7 +3538,7 @@
   292
  ],
  "xopen": [],
- "updated_at": "2026-12-12T01:42:55+00:00",
+ "updated_at": "2026-12-12T01:47:58+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
