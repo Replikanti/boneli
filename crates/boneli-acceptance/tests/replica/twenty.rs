@@ -63,17 +63,23 @@ const PLAIN_PROBE: &str = "packages/twenty-server/src/boneli-probe/plain.spec.ts
 const MARKED_SENTINEL: &str = "boneli-sentinel-marked-4f1c";
 const PLAIN_SENTINEL: &str = "boneli-sentinel-plain-9b2e";
 
-/// The probes' failing case and the describe around it.
-const PROBE_FAILS: &str = "boneli probe fails on its sentinel";
+/// Each probe's failing case and the describe around it: names of their
+/// own, as the screen withholds a marked case's name wherever it appears.
+const MARKED_FAILS: &str = "boneli marked probe fails on its sentinel";
+const PLAIN_FAILS: &str = "boneli plain probe fails on its sentinel";
 
 fn probe_source(marked: bool) -> String {
-    let (head, sentinel) = if marked {
-        ("/* @license Enterprise */\n", MARKED_SENTINEL)
+    let (head, sentinel, describe) = if marked {
+        (
+            "/* @license Enterprise */\n",
+            MARKED_SENTINEL,
+            "boneli marked probe",
+        )
     } else {
-        ("", PLAIN_SENTINEL)
+        ("", PLAIN_SENTINEL, "boneli plain probe")
     };
     format!(
-        "{head}describe(\"boneli probe\", () => {{\n  it(\"passes\", () => {{\n    \
+        "{head}describe(\"{describe}\", () => {{\n  it(\"passes\", () => {{\n    \
          expect(1).toBe(1);\n  }});\n\n  it(\"fails on its sentinel\", () => {{\n    \
          expect(\"{sentinel}\").toBe(\"other\");\n  }});\n}});\n"
     )
@@ -124,15 +130,13 @@ fn marked_probe(check: &PodCheck<'_>) {
     plant(check, PLAIN_PROBE, &probe_source(false));
     out.marked(|m| m.add_file(MARKED_PROBE));
     let ((), lines) = out.capture(|| {
-        for path in [MARKED_PROBE, PLAIN_PROBE] {
+        for (path, fails) in [(MARKED_PROBE, MARKED_FAILS), (PLAIN_PROBE, PLAIN_FAILS)] {
             let got = check.pods.test(check.pod, &run("r2"), &whole(path));
             if let Ok(r) = &got {
                 out.marked(|m| m.add_names(r));
             }
             out.say(format!("probe file: {}", verdict(out, &got)));
-            let alone = check
-                .pods
-                .test(check.pod, &run("r2"), &single(path, PROBE_FAILS));
+            let alone = check.pods.test(check.pod, &run("r2"), &single(path, fails));
             out.say(format!("probe single: {}", verdict(out, &alone)));
         }
     });
@@ -155,11 +159,12 @@ fn marked_probe(check: &PodCheck<'_>) {
         "src/boneli-probe/marked",
         MARKED_SENTINEL,
         PLAIN_SENTINEL,
+        "boneli marked probe",
     ]
     .into_iter()
     .filter(|word| text.contains(word))
     .collect();
-    let named = text.contains(PLAIN_PROBE) && text.contains(PROBE_FAILS);
+    let named = text.contains(PLAIN_PROBE) && text.contains(PLAIN_FAILS);
     out.say(format!(
         "marked_probe_prints_a_count_only: {} captured line(s), {counted} with the marked \
          count, the unmarked twin named {named}, leaks {leaks:?}",
