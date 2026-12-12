@@ -2517,7 +2517,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `replica::check_probe_shapes` pins the raw runs of three check shapes
   in real pods; `replica::cal_diy` prints the probe's candidates and
   content-skip share, Biome per rule of the lint plant and pods L and T
-  on Cal.diy's checks. An agent's configuration still declares no check.
+  on Cal.diy's checks. Measured on both legs (`replica-acceptance` run
+  48954962258): Biome 2.3.10 reports `noDebugger` and `noDuplicateCase`
+  on all 6 places under a lint path at `--diagnostic-level=error` and not
+  `noEmptyPattern`, which Cal.diy's `biome.json` lowers to `warn`; tsc
+  5.9.3 reports the type plant as TS2345 only; the lint is `Findings` in
+  pod L and `Clean` in pod T, the typecheck the other way round; the
+  content skip drops 287 of 4,519 candidates (6.35 %, all for a
+  suppression). An agent's configuration still declares no check.
 
 ### Changed
 
