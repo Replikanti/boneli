@@ -107,6 +107,12 @@ name: oci-acceptance
 # pods of the fixture one after another (26 under ADR-065; ADR-074's later
 # pods T2 and F2 and its two pod-wide cause cases add 19, ADR-075's three
 # code-check fixes 15 with their T2 and F2, with no Docker Hub request).
+# And of ADR-077 (#205, part 1): the jest fixture
+# (`replica::jest_fixture_end_to_end`) pulls node:22 into a store of its
+# own (index and manifest; no `[data]`, so no postgres), 2 more Docker
+# Hub requests, so at most 39 per architecture per run in the main job,
+# and runs `npm ci` through registry.npmjs.org: of jest three times (its
+# prepare and two that fail at the tools step) and of the reporter once.
 # The 1 GiB at-size test (`postgres_data_registered_dump_at_size`,
 # ADR-056) runs alone, in the job `at-size` of its own per architecture
 # beside `acceptance` (#271). ADR-056 D3 sets its `transfer_ms` of 360 s
@@ -125,7 +131,7 @@ name: oci-acceptance
 # passed only through the scaled repeat of #221. The main job loses about 2 minutes, and this job takes
 # about 4, so the run's wall time does not grow.
 # The job pulls postgres:17 into a store of its own (index and
-# manifest), 2 more Docker Hub requests, so at most 39 per architecture
+# manifest), 2 more Docker Hub requests, so at most 41 per architecture
 # per run in all.
 # Not a required check. `pull_request` runs it for seven paths only. This
 # file: GitHub dispatches `workflow_dispatch` only for workflows already on

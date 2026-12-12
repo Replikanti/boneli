@@ -2457,23 +2457,33 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configuration's own into `boneli-tools/` from a lockfile the
   configuration carries, `mkdir` without `-p`; all 20 jest-junit
   variables set, the properties directories pointed at a sealed directory
-  without such files; the single command maps a leading `^ ` to `^ ?`).
+  without such files; the single command maps a leading `^ ` to `^ ?`;
+  a reporter of the configuration's own, listed before jest-junit, makes
+  every `test.todo` a skipped test, since jest-junit writes a todo as a
+  passed case; `--workerIdleMemoryLimit` runs every test file in a
+  worker, so no test file shares a process with the reporters).
   `replica::jest_fixture_end_to_end` prepares it through the real egress
   and checks, in `Verify` pods with no service and no data, the baseline
   and its layout (`file` relative to the workspace on every case, a
   top-level name with one leading space), four single tests, the
   selections that are not green (names that differ only in case, a `$&`
   title, a name with a line break), whole files, the File shapes (a load
-  failure is two cases named after the file, `<error>` then `<failure>`;
-  `test.todo` reads `Passed`; an unhandled rejection in a single file
-  leaves no report), that a checkout's `package.json["jest-junit"]` and
-  properties files take no effect, and that a prepare whose
-  `boneli-tools` exists fails with no layer. The reader's
+  failure is two cases named after the file, `<error>` then `<failure>`,
+  and so is an unhandled rejection, which ends the worker; a file that
+  rewrites the report and drops jest's exit handlers still fails), a todo
+  pod (a todo in place of a test green on the base, a single test on a
+  todo and a file of todos are neither green nor kept), that a checkout's
+  `package.json["jest-junit"]` and properties files take no effect, and
+  that a prepare whose `boneli-tools` exists, or whose checkout ships the
+  todo reporter's file, fails with no layer. The reader's
   `jest_junit_report_reads` and
   `jest_junit_load_failure_is_two_cases_named_after_the_file` read
   reports captured from it, and the verifier's
   `jest_junit_failure_is_not_an_assertion_yet` pins that a jest
-  failure, which carries no `type`, is `Errored` until #290.
+  failure, which carries no `type`, is `Errored` until #290. Its
+  `jest_todo_in_place_of_a_green_test_fails_previously_green` and the
+  reader's `jest_junit_todo_reads_as_written` pin the todo rule on the
+  measured cases and reports.
 
 ### Changed
 

@@ -1913,6 +1913,56 @@ Received: 1
 </testsuites>
 "##;
 
+    /// A file of two `test.todo`s as jest-junit 17.0.0 writes it alone:
+    /// no child element in either case.
+    const JEST_TODO_ALONE: &str = r##"
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="jest tests" tests="0" failures="0" errors="0" time="0.212">
+  <testsuite name="scratch/onlytodo.test.js" errors="0" failures="0" skipped="0" timestamp="2026-12-12T03:08:21" time="0.149" tests="0">
+    <testcase classname=" one later" name=" one later" time="0" file="scratch/onlytodo.test.js">
+    </testcase>
+    <testcase classname=" two later" name=" two later" time="0" file="scratch/onlytodo.test.js">
+    </testcase>
+  </testsuite>
+</testsuites>
+"##;
+
+    /// The same file with the todo reporter listed before jest-junit.
+    const JEST_TODO_SKIPPED: &str = r##"
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="jest tests" tests="2" failures="0" errors="0" time="0.446">
+  <testsuite name="scratch/onlytodo.test.js" errors="0" failures="0" skipped="2" timestamp="2026-12-12T03:10:48" time="0.265" tests="2">
+    <testcase classname=" one later" name=" one later" time="0" file="scratch/onlytodo.test.js">
+      <skipped/>
+    </testcase>
+    <testcase classname=" two later" name=" two later" time="0" file="scratch/onlytodo.test.js">
+      <skipped/>
+    </testcase>
+  </testsuite>
+</testsuites>
+"##;
+
+    /// jest-junit writes a todo with no child element, the form of a
+    /// passed case, so the report alone cannot tell a todo from a pass
+    /// (ADR-077, D4): both todos read `Passed`. With the todo reporter of
+    /// the configuration listed before jest-junit, each is `<skipped/>`.
+    #[test]
+    fn jest_junit_todo_reads_as_written() {
+        let file = "scratch/onlytodo.test.js";
+        for (report, outcome) in [
+            (JEST_TODO_ALONE, CaseOutcome::Passed),
+            (JEST_TODO_SKIPPED, CaseOutcome::Skipped),
+        ] {
+            assert_eq!(
+                read_str(report.trim_start()),
+                Ok(vec![
+                    tc(file, " one later", outcome),
+                    tc(file, " two later", outcome),
+                ])
+            );
+        }
+    }
+
     /// jest-junit's layout under ADR-077 D2: every case carries `file`,
     /// relative to the workspace, which wins over its `classname`; a name
     /// is jest's ancestors and title joined by one space, so a top-level

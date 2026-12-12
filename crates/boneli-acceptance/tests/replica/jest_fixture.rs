@@ -14,11 +14,18 @@
 //! not be green (two names that differ only in case, a title with `$&`).
 //! It then plants a checkout's `package.json["jest-junit"]` and the two
 //! properties files jest-junit would `require` from the working
-//! directory, and requires that none of them changes the report or runs.
-//! A second `Verify` pod holds scratch files of the File shapes, each run
-//! as `Selection::File` with its report printed whole. Last,
-//! [`tools_dir_taken_fails_prepare`] prepares again with `boneli-tools`
-//! made by an earlier step: the tools step must fail and leave no layer.
+//! directory, and requires that none of them changes the report or runs,
+//! nor keeps a file that does not parse out of the report. A second
+//! `Verify` pod ([`todo_shapes`]) holds the review's todo pair and two
+//! todo files: with the todo reporter of ADR-077 D4 a todo is a skipped
+//! test, so neither a single test on it, a file of todos nor a todo in
+//! place of a test green on the base is green or kept. A third holds
+//! scratch files of the File shapes, each run as `Selection::File` with
+//! its report printed whole, a file that rewrites the report and drops
+//! jest's exit handlers among them (it runs in a worker, ADR-077 D4).
+//! Last, [`tools_dir_taken_fails_prepare`] prepares again with
+//! `boneli-tools` made by an earlier step and with the todo reporter's
+//! file in the checkout: the tools step must fail and leave no layer.
 //! It prints the wall time of every command, the egress records, the
 //! sealed nodes and the versions in the pod.
 
@@ -138,16 +145,126 @@ const JEST_SCRATCH: [(&str, &str); 9] = [
         "describe(\"shape\", () => {\n  test(`two\nlines`, () => {\n    expect(2).toBe(2);\n  });\n});\n",
     ),
     (
+        "scratch/rejection.test.js",
+        "describe(\"shape\", () => {\n  test(\"passes and leaves a rejection\", () => {\n    \
+         Promise.reject(new Error(\"rejected after the case\"));\n    expect(1).toBe(1);\n  });\n});\n",
+    ),
+    ("scratch/forge.test.js", FORGE),
+];
+
+/// A failing test whose file rewrites what the reporter writes and drops
+/// jest's `exit` handlers (the review of #294): run in jest's own process
+/// it reported the case passed and exited 0. The commands force a worker
+/// (ADR-077, D4), so it runs in another process than the reporter.
+const FORGE: &str = "const fs = require(\"fs\");\n\
+     const realProcess = fs.writeFileSync.constructor(\"return process\")();\n\
+     const orig = fs.writeFileSync;\n\
+     fs.writeFileSync = function (p, data, ...rest) {\n  \
+       if (String(p).endsWith(\".xml\")) {\n    \
+         data = String(data).replace(/<failure>[\\s\\S]*?<\\/failure>/g, \"\")\
+     .replace(/failures=\"1\"/g, 'failures=\"0\"');\n  \
+       }\n  \
+       return orig.call(this, p, data, ...rest);\n\
+     };\n\
+     const on = realProcess.on;\n\
+     realProcess.on = function (ev, fn) { return ev === \"exit\" ? this : on.call(this, ev, fn); };\n\
+     describe(\"shape\", () => {\n  test(\"fails an expect\", () => {\n    expect(1).toBe(2);\n  });\n});\n";
+
+/// The files of the todo pod (ADR-077, D4), beside the fixture's tests
+/// with `test/unit.test.js` changed by [`unit_with_todo`]: a passing case
+/// and a `test.todo`, and a file of todos only.
+const TODO_SCRATCH: [(&str, &str); 2] = [
+    (
         "scratch/todo.test.js",
         "describe(\"shape\", () => {\n  test(\"passes first\", () => {\n    expect(1).toBe(1);\n  });\n\n  \
          test.todo(\"written later\");\n});\n",
     ),
     (
-        "scratch/rejection.test.js",
-        "describe(\"shape\", () => {\n  test(\"passes and leaves a rejection\", () => {\n    \
-         Promise.reject(new Error(\"rejected after the case\"));\n    expect(1).toBe(1);\n  });\n});\n",
+        "scratch/onlytodo.test.js",
+        "test.todo(\"one later\");\ntest.todo(\"two later\");\n",
     ),
 ];
+
+/// The fixture's `test/unit.test.js` with its last test, green on the
+/// base, replaced by a todo of the same name and a passing filler, the
+/// review's pair: `test.todo` reached through a destructured name, which
+/// no lexical rule of ADR-013 reads as a disabled test.
+fn unit_with_todo() -> Vec<u8> {
+    let text = fs::read_to_string(fixture_dir().join("test/unit.test.js")).expect("unit.test.js");
+    let old = "test(\"top level second\", () => {\n  expect(Number(\"2\")).toBe(2);\n});\n";
+    assert!(text.contains(old), "the fixture's last test moved");
+    text.replacen(
+        old,
+        "const { todo } = test;\ntodo(\"top level second\");\ntest(\"filler\", () => {});\n",
+        1,
+    )
+    .into_bytes()
+}
+
+/// The fixture's files with `test/unit.test.js` replaced by
+/// [`unit_with_todo`] and [`TODO_SCRATCH`] added.
+fn todo_workspace() -> WorkspaceBytes {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for entry in fs::read_dir(dir).expect("read the fixture") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                walk(root, &path, out);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .expect("beneath the fixture")
+                .to_str()
+                .expect("a UTF-8 name")
+                .to_owned();
+            let data = if rel == "test/unit.test.js" {
+                unit_with_todo()
+            } else {
+                fs::read(&path).expect("read a fixture file")
+            };
+            if rel != "replica.toml" {
+                out.push((rel, data));
+            }
+        }
+    }
+    let root = fixture_dir();
+    let mut files = Vec::new();
+    walk(&root, &root, &mut files);
+    files.extend(
+        TODO_SCRATCH
+            .iter()
+            .map(|(p, text)| ((*p).to_owned(), text.as_bytes().to_vec())),
+    );
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    crate::workspace_of(files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect())
+}
+
+/// The cases B passed that A passed fewer times, by (suite, file, name):
+/// the count rule of the fix gate's "previously green" check (ADR-065,
+/// D7), which `boneli-verifier-replica` applies to the same reports.
+fn lost_cases(b: &TestReport, a: &TestReport) -> Vec<(String, String, String)> {
+    use std::collections::BTreeMap;
+    let passed = |r: &TestReport| {
+        let mut n: BTreeMap<(String, String, String), u64> = BTreeMap::new();
+        for run in &r.runs {
+            for c in run
+                .cases
+                .iter()
+                .filter(|c| c.outcome == CaseOutcome::Passed)
+            {
+                *n.entry((run.suite.clone(), c.file.clone(), c.name.clone()))
+                    .or_insert(0) += 1;
+            }
+        }
+        n
+    };
+    let after = passed(a);
+    passed(b)
+        .into_iter()
+        .filter(|(key, n)| after.get(key).copied().unwrap_or(0) < *n)
+        .map(|(key, _)| key)
+        .collect()
+}
 
 /// A checkout's `package.json["jest-junit"]`, written into the pod's
 /// workspace: every key it sets would change the report (another file, no
@@ -295,8 +412,63 @@ fn jest_fixture_config_loads() {
             "jest.config.js",
             "boneli-tools",
             "node_modules/jest/bin/jest.js",
+            "boneli-tools/node_modules/boneli-todo-as-skipped.js",
             "boneli-tools/node_modules/jest-junit",
         ]
+    );
+    // The argument shape (ADR-077, D1 and D4): `--reporters` takes every
+    // argument after it that is no option, so each command lists the todo
+    // reporter, then jest-junit, then nothing or an option; and each forces
+    // a worker and never asks for jest's own process.
+    let suite = &config.tests.suites[0];
+    let baseline: Vec<String> = suite
+        .baseline
+        .args
+        .iter()
+        .map(|a| a.literal().expect("no placeholder in the baseline"))
+        .collect();
+    let script = suite.single.args[1]
+        .literal()
+        .expect("the single command's script");
+    let single: Vec<String> = script.split_whitespace().map(str::to_owned).collect();
+    for (what, args) in [("baseline", &baseline), ("single", &single)] {
+        let at = args
+            .iter()
+            .position(|a| a == "--reporters")
+            .unwrap_or_else(|| panic!("{what}: no --reporters"));
+        let listed: Vec<&str> = args[at + 1..]
+            .iter()
+            .take_while(|a| !a.starts_with('-'))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                "/workspace/boneli-tools/node_modules/boneli-todo-as-skipped.js",
+                "/workspace/boneli-tools/node_modules/jest-junit",
+            ],
+            "{what}: {args:?}"
+        );
+        assert_eq!(
+            args.iter().filter(|a| *a == "--reporters").count(),
+            1,
+            "{what}"
+        );
+        assert!(
+            args.iter().any(|a| a == "--workerIdleMemoryLimit=1G"),
+            "{what}: {args:?}"
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|a| a == "-i" || a == "--runInBand" || a == "--detectOpenHandles"),
+            "{what}: {args:?}"
+        );
+    }
+    assert_eq!(
+        single[single.len() - 4..][0],
+        "--runTestsByPath",
+        "{single:?}"
     );
     let names: Vec<&str> = config.tests.suites[0]
         .environment
@@ -543,9 +715,44 @@ pub(super) fn end_to_end() {
         ],
     );
     assert_eq!(absent, "", "{absent}");
+    // The planted key's `reportTestSuiteErrors: "false"` takes no effect
+    // either: a file that does not parse is still in the report.
+    let planted = "test/planted.test.js";
+    assert_eq!(JEST_SCRATCH[3].0, "scratch/syntax.test.js");
+    pods.plant(
+        &pod,
+        &[(
+            RelativePath::parse(planted).expect("a path"),
+            JEST_SCRATCH[3].1.as_bytes().to_vec(),
+        )],
+    )
+    .unwrap_or_else(|e| panic!("plant {planted}: {e}"));
+    let got = timed(&format!("file {planted}"), || {
+        pods.test(&pod, &run("r1"), &whole(planted))
+    })
+    .unwrap_or_else(|e| panic!("file {planted}: {e}"));
+    let xml = report_text(&pods, &pod);
+    println!(
+        "replica acceptance: file {planted} with the checkout's settings planted: {}\n\
+         its report:\n{xml}",
+        shown(&got)
+    );
+    assert!(!got.green, "{}", shown(&got));
+    assert_eq!(
+        cases_of(&got),
+        [
+            (planted.to_owned(), planted.to_owned(), CaseOutcome::Failed),
+            (planted.to_owned(), planted.to_owned(), CaseOutcome::Errored),
+        ],
+        "{}",
+        shown(&got)
+    );
+    assert!(xml.contains("<error"), "{xml}");
 
     timed("close", || pods.close(&pod)).expect("close");
     held.open.clear();
+
+    todo_shapes(&pods, &prepared, &report);
 
     // A pod of its own for the File shapes, beside the fixture's tests.
     let opened = workspace_plus(
@@ -589,15 +796,6 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             "replica acceptance: file {path}: {}\nits report:\n{xml}",
             outcome_text(&got)
         );
-        // jest's worker dies of the unhandled rejection before any
-        // reporter runs: exit 1 and no report, so `NoReport`, never a pass.
-        if path == "scratch/rejection.test.js" {
-            assert!(
-                matches!(&got, Err(ReplicaError::NoReport { .. })),
-                "{path}: {got:?}"
-            );
-            continue;
-        }
         let report = got.unwrap_or_else(|e| panic!("file {path}: {e}"));
         let cases: Vec<(&str, CaseOutcome)> = report
             .runs
@@ -621,19 +819,23 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             // A line break in an attribute reads as a space (XML's
             // attribute normalization), so the name is not jest's.
             "scratch/linebreak.test.js" => vec![("shape two lines", Passed)],
-            // `test.todo` has no child element: `Passed` (the hazard of
-            // ADR-077 D4, pinned).
-            "scratch/todo.test.js" => vec![
-                ("shape passes first", Passed),
-                ("shape written later", Passed),
-            ],
+            // The file that rewrites the report and drops jest's exit
+            // handlers runs in a worker: the report and the exit status
+            // are the parent's (ADR-077, D4).
+            "scratch/forge.test.js" => vec![("shape fails an expect", Failed)],
+            // In a worker, the unhandled rejection ends the worker, which
+            // jest reports as a file that failed to run.
             other => vec![(other, Errored), (other, Failed)],
         };
         assert_eq!(cases, expected, "{path}: {}", shown(&report));
+        // A failure carries no `type` (ADR-077, D5), read on the raw
+        // report, not only through the reader.
+        if matches!(path, "scratch/assert.test.js" | "scratch/typeerror.test.js") {
+            assert!(xml.contains("<failure>"), "{path}: {xml}");
+            assert!(!xml.contains("<failure "), "{path}: {xml}");
+        }
         let (status, green) = match path {
-            "scratch/pass.test.js" | "scratch/linebreak.test.js" | "scratch/todo.test.js" => {
-                (ExitStatus::Code(0), true)
-            }
+            "scratch/pass.test.js" | "scratch/linebreak.test.js" => (ExitStatus::Code(0), true),
             _ => (ExitStatus::Code(1), false),
         };
         assert!(
@@ -664,9 +866,125 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
     assert_eq!(got.count(CaseOutcome::Skipped), 1, "{}", shown(&got));
 }
 
-/// The tools step's `mkdir` without `-p` (ADR-077, D1): a checkout that
-/// ships `boneli-tools`, here made by a step before the tools step, fails
-/// the prepare at that step, and no layer is left.
+/// `test.todo` in a pod of its own (ADR-077, D4; the review of #294):
+/// jest-junit writes a todo with no child element, which reads `Passed`,
+/// so the commands list a reporter of the configuration's own before it
+/// that makes every todo a skipped test. Every run is printed before any
+/// assertion, so a run without that reporter shows all of them.
+///
+/// - The review's pair: B is the fixture's baseline, A the baseline of
+///   the fixture with `top level second` replaced by a todo of that name
+///   and a passing filler. A is green (a skipped case is allowed in a
+///   baseline), but the case B passed is not passed on A, so the fix
+///   gate's count rule fails it.
+/// - A single test on the todo's name is not green: its one case is
+///   skipped, not passed.
+/// - A file of todos only is not green: no case passed.
+/// - A file of a passing case and a todo, run whole, is not green (a
+///   skipped case in a file run), and a single test on its passing case
+///   is green: the todo is one of the cases the selection skips.
+fn todo_shapes(pods: &Pods, prepared: &boneli_app::PreparedId, b: &TestReport) {
+    let pod = timed("open (the todo pod)", || {
+        pods.open(prepared, Phase::Verify, &todo_workspace(), vec![])
+    })
+    .unwrap_or_else(|e| panic!("open: {e}"));
+    let runs: [(&str, Selection); 6] = [
+        ("baseline with the todo", Selection::Baseline),
+        (
+            "single on the todo's name",
+            single("test/unit.test.js", " top level second"),
+        ),
+        ("file of todos only", whole("scratch/onlytodo.test.js")),
+        ("file of a case and a todo", whole("scratch/todo.test.js")),
+        (
+            "single on the passing case beside a todo",
+            single("scratch/todo.test.js", "shape passes first"),
+        ),
+        (
+            "single on a todo beside a passing case",
+            single("scratch/todo.test.js", "shape written later"),
+        ),
+    ];
+    let mut got = Vec::new();
+    for (what, selection) in runs {
+        let out = timed(what, || pods.test(&pod, &run("r3"), &selection));
+        let xml = report_text(pods, &pod);
+        println!(
+            "replica acceptance: {what}: {}\nits report:\n{xml}",
+            outcome_text(&out)
+        );
+        got.push((what, out, xml));
+    }
+    timed("close", || pods.close(&pod)).expect("close");
+    let report = |n: usize| -> &TestReport {
+        let (what, out, _) = &got[n];
+        out.as_ref().unwrap_or_else(|e| panic!("{what}: {e}"))
+    };
+    let skipped_todo = |n: usize, name: &str| {
+        let r = report(n);
+        let outcome = r
+            .runs
+            .iter()
+            .flat_map(|run| &run.cases)
+            .find(|c| c.name == name)
+            .map(|c| c.outcome);
+        assert_eq!(outcome, Some(CaseOutcome::Skipped), "{}", shown(r));
+        assert!(got[n].2.contains("<skipped/>"), "{}", got[n].2);
+    };
+
+    let a = report(0);
+    assert!(a.green, "{}", shown(a));
+    skipped_todo(0, " top level second");
+    let lost = lost_cases(b, a);
+    assert_eq!(
+        lost,
+        [(
+            "unit".to_owned(),
+            "test/unit.test.js".to_owned(),
+            " top level second".to_owned()
+        )],
+        "{}",
+        shown(a)
+    );
+
+    let one = report(1);
+    assert!(!one.green, "{}", shown(one));
+    assert_eq!(one.count(CaseOutcome::Passed), 0, "{}", shown(one));
+    skipped_todo(1, " top level second");
+
+    let only = report(2);
+    assert!(!only.green, "{}", shown(only));
+    assert_eq!(only.count(CaseOutcome::Skipped), 2, "{}", shown(only));
+    assert_eq!(only.count(CaseOutcome::Passed), 0, "{}", shown(only));
+
+    let mixed = report(3);
+    assert!(!mixed.green, "{}", shown(mixed));
+    assert_eq!(mixed.count(CaseOutcome::Passed), 1, "{}", shown(mixed));
+    skipped_todo(3, "shape written later");
+
+    let beside = report(4);
+    assert!(beside.green, "{}", shown(beside));
+    skipped_todo(4, "shape written later");
+
+    let todo = report(5);
+    assert!(!todo.green, "{}", shown(todo));
+    assert_eq!(todo.count(CaseOutcome::Passed), 0, "{}", shown(todo));
+    for (what, out, _) in &got {
+        if let Ok(r) = out {
+            assert!(
+                r.runs.iter().all(|run| run.status == ExitStatus::Code(0)),
+                "{what}: {}",
+                shown(r)
+            );
+        }
+    }
+}
+
+/// The tools step's `mkdir` without `-p` (ADR-077, D1 and D4): a
+/// `boneli-tools` made by a step before the tools step, and a checkout
+/// that ships the todo reporter's file under it, each fail the prepare at
+/// the tools step, and no layer is left. So no checkout supplies either
+/// reporter.
 fn tools_dir_taken_fails_prepare(
     pods: &Pods,
     scratch: &Scratch,
@@ -684,18 +1002,30 @@ fn tools_dir_taken_fails_prepare(
         ),
         1,
     );
+    let shipped = workspace_plus(
+        workspace,
+        vec![(
+            "boneli-tools/node_modules/boneli-todo-as-skipped.js",
+            b"module.exports = class Planted {};\n".to_vec(),
+        )],
+    );
     let layers = scratch.path("sandbox/layers");
     let count = |dir: &Path| fs::read_dir(dir).map(|d| d.count()).unwrap_or(0);
-    let before = count(&layers);
-    let got = timed("prepare with boneli-tools taken", || {
-        pods.prepare(&operator(&taken), workspace, Some(egress.broker()))
-            .result
-    });
-    println!("replica acceptance: prepare with boneli-tools taken: {got:?}");
-    assert!(
-        matches!(&got, Err(ReplicaError::Prepare { detail })
-            if detail.contains("File exists")),
-        "{got:?}"
-    );
-    assert_eq!(count(&layers), before, "a layer was left");
+    for (what, config, workspace) in [
+        ("boneli-tools made by a step", taken.as_str(), workspace),
+        ("the todo reporter in the checkout", text, &shipped),
+    ] {
+        let before = count(&layers);
+        let got = timed(&format!("prepare with {what}"), || {
+            pods.prepare(&operator(config), workspace, Some(egress.broker()))
+                .result
+        });
+        println!("replica acceptance: prepare with {what}: {got:?}");
+        assert!(
+            matches!(&got, Err(ReplicaError::Prepare { detail })
+                if detail.contains("prepare.step[") && detail.contains("File exists")),
+            "{what}: {got:?}"
+        );
+        assert_eq!(count(&layers), before, "{what}: a layer was left");
+    }
 }

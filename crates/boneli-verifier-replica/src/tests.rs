@@ -4451,6 +4451,40 @@ fn compare(b: &TestReport, a: &TestReport) -> CheckStatus {
     )
 }
 
+/// ADR-077 D4, the review of #294: a fix that replaces a test green on
+/// the base by a `test.todo` of the same name and a passing filler. The
+/// cases are those the jest fixture's pod test read from the base's
+/// baseline and the fix's. jest-junit alone writes the todo as a passed
+/// case, so the count rule keeps it (`Passed`, the hazard); with the todo
+/// reporter before jest-junit it is skipped, so the case the base passed
+/// is passed fewer times and the check fails.
+#[test]
+fn jest_todo_in_place_of_a_green_test_fails_previously_green() {
+    use CaseOutcome::{Passed as P, Skipped as S};
+    let unit = "test/unit.test.js";
+    let b = suites(&[(
+        "unit",
+        &[
+            (unit, " top level first", P),
+            (unit, " top level second", P),
+            (unit, "outer skipped one", S),
+        ],
+    )]);
+    for (todo, want) in [(P, CheckStatus::Passed), (S, CheckStatus::Failed)] {
+        let a = suites(&[(
+            "unit",
+            &[
+                (unit, " top level first", P),
+                (unit, " top level second", todo),
+                (unit, " filler", P),
+                (unit, "outer skipped one", S),
+            ],
+        )]);
+        assert!(a.green);
+        assert_eq!(compare(&b, &a), want, "todo read {todo:?}");
+    }
+}
+
 #[test]
 fn previously_green_count_table() {
     use CaseOutcome::{Passed as P, Skipped as S};
