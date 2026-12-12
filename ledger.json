@@ -2289,7 +2289,7 @@
    "title": "Replica configuration for Twenty and a green baseline in the sandbox",
    "epic": 24,
    "order": 89,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "b171e29d",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2298,7 +2298,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-11T20:19:08+00:00",
+   "updated_at": "2026-12-12T01:49:24+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -3113,14 +3113,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-10T23:46:56+00:00",
-   "issue": 279,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "f3df0036",
-   "note": null
-  },
-  {
    "at": "2026-12-10T23:48:26+00:00",
    "issue": 233,
    "from": "plan-review",
@@ -3511,6 +3503,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #293 open"
+  },
+  {
+   "at": "2026-12-12T01:49:24+00:00",
+   "issue": 205,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "b171e29d",
+   "note": null
   }
  ],
  "open": [
@@ -3538,7 +3538,7 @@
   292
  ],
  "xopen": [],
- "updated_at": "2026-12-12T01:47:58+00:00",
+ "updated_at": "2026-12-12T01:49:24+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
