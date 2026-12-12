@@ -80,8 +80,9 @@ commands put the two last or before an option, never before a path;
 
 The fixture's lockfile is 1,996 B in compact JSON, 2,032 B with the braces
 doubled, under the format's 4,096 B per string (ADR-058); the
-guard is 3,468 B as written, 3,524 B with its braces doubled; the tools
-tree is 134 nodes.
+guard is 3,880 B as written, 3,942 B with its braces doubled (3,468 B and
+3,524 B in part 1, before it counted forced exits, D4); the tools tree is
+134 nodes.
 
 **Why not our own reporter written into the configuration** for the whole
 report: code to own and review per runner, while jest-junit's report
@@ -272,7 +273,8 @@ file and as a single test (measured in the pod before the guard: green,
 the file ran twice). The guard installs itself on the `ChildProcessWorker`
 of the `jest-worker` that `jest-runner` resolves from the configuration's
 `rootDir`: it requires that copy's `package.json` version to be exactly
-29.7.0, its worker class to carry `initialize` and `_onExit`, its
+29.7.0, its worker class to carry `initialize`, `_onExit` and
+`forceExit`, its
 `WorkerStates.SHUTTING_DOWN` to be `shutting-down` and its
 `CHILD_MESSAGE_CALL` to be 1, and refuses `workerThreads` (a worker class
 it does not watch); anything else throws while jest builds its reporters,

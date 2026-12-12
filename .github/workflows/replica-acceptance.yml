@@ -20,17 +20,26 @@ name: replica-acceptance
 #   command through registry.npmjs.org and binaries.prisma.sh, the
 #   migrations and Documenso's seed in every pod, the vitest suite of
 #   `packages/lib`.
+# - Twenty (#205, ADR-077), `replica::twenty`: node:26.13.1 alone (no
+#   service, no `[data]`), a focused `yarn workspaces focus` and the
+#   reporter's tools install through registry.yarnpkg.com, the setup
+#   builds of the workspaces the server's tests import in every pod, and
+#   the server's jest unit suite with jest-junit and the guard reporter.
+#   Its log is redacted (ADR-077, D7): no failure text, no command output
+#   of a Verify pod and only a count for a file marked `@license
+#   Enterprise`; a red run is read again by hand on a prepared host with
+#   `BONELI_REPLICA_KEEP_OUTPUT`, which this workflow never sets.
 #
 # Each test fetches the repository from GitHub with boneli-git-cli, pulls
-# its two images by the pinned index digests (index and manifest of each,
-# 4 Docker Hub requests per job), runs the install in a Prepare pod whose
+# its images by the pinned index digests (index and manifest of each, 2
+# Docker Hub requests per image), runs the install in a Prepare pod whose
 # only way out is boneli-egress with the configuration's allowlist (port
 # 443), seals every `node_modules` the install made, and runs the suites
-# in an offline Verify pod with PostgreSQL, a template database and a
-# copy per run. It prints the wall time and output size of every command,
+# in an offline Verify pod, with PostgreSQL, a template database and a
+# copy per run where the configuration has `[data]`. It prints the wall time and output size of every command,
 # the egress records, the sealed nodes and bytes, the cases per suite,
-# `memory.peak` and `df`; those numbers are what ADR-058 D8, ADR-057 and
-# ADR-068 record.
+# `memory.peak` and `df`; those numbers are what ADR-058 D8, ADR-057,
+# ADR-068 and ADR-077 record.
 #
 # Not a required check: a registry or GitHub outage must not hold an
 # unrelated PR. Weekly, an hour after oci-acceptance, because the pins
@@ -81,7 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        replica: [cal-diy, documenso]
+        replica: [cal-diy, documenso, twenty]
         arch: [x86_64, arm64]
         include:
           - arch: x86_64

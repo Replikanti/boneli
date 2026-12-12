@@ -8,7 +8,7 @@
 use boneli_app::{CodeCheck, TestCase};
 
 use super::code_checks::CodeCheckProbes;
-use super::driver::{Checks, Probe, end_to_end};
+use super::driver::{Checks, DataChecks, Probe, Runner, end_to_end};
 
 /// The file the unit baseline excludes on both legs (ADR-071, D1): its
 /// helper leaves `vi.waitFor` unawaited, and a late rejection fails a run
@@ -51,11 +51,16 @@ pub(super) fn cal_diy() {
     end_to_end(
         "cal-diy.toml",
         &Checks {
-            psql: "/usr/lib/postgresql/17/bin/psql",
-            // The seed program's users (40 at the pinned commit).
-            fresh_copy: ("SELECT count(*) FROM users", "users (the seed)", |n| {
-                n != "0"
+            runner: Runner::Vitest,
+            data: Some(DataChecks {
+                psql: "/usr/lib/postgresql/17/bin/psql",
+                // The seed program's users (40 at the pinned commit).
+                fresh_copy: ("SELECT count(*) FROM users", "users (the seed)", |n| {
+                    n != "0"
+                }),
             }),
+            redacted: false,
+            versions: &["node_modules/vitest", "node_modules/prisma"],
             nested_in: "unit",
             first_of: &["integration"],
             singles: &[("title with ` > `", arrow)],
@@ -74,6 +79,7 @@ pub(super) fn cal_diy() {
             ],
             // The default `include` takes every directory.
             scratch_dir: "boneli-scratch",
+            scratch_suffix: ".test.ts",
             rejection_probe: Some(Probe {
                 suite: "unit",
                 file: "packages/boneli-probe/unhandled-rejection.test.ts",

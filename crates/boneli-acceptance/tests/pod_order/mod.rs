@@ -556,6 +556,7 @@ fn chain<R: Replica>(
         rows: 0,
         held: Held {
             pods: replica,
+            out: None,
             open: Vec::new(),
             prepared: Vec::new(),
         },
@@ -601,6 +602,7 @@ fn fixture_cell(kind: &str, burn: bool) {
     .unwrap_or_else(|e| panic!("prepare: {e}"));
     let held = Held {
         pods: &pods,
+        out: None,
         open: Vec::new(),
         prepared: vec![prepared.clone()],
     };
@@ -638,10 +640,15 @@ fn fixture_control() {
 #[ignore = "pod-order workflow: needs BONELI_POD_ORDER_*; network: GitHub, Docker Hub, registry.yarnpkg.com and binaries.prisma.sh; host: user namespaces, cgroup v2 delegation, about 14 GB of memory; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn cal_diy() {
     let settings = from_env();
-    let shipped = shipped("cal-diy.toml", None);
+    let shipped = shipped(
+        "cal-diy.toml",
+        None,
+        std::sync::Arc::new(crate::replica::redact::Out::plain()),
+    );
     shipped.recorder.set_quiet(true);
     let held = Held {
         pods: &shipped.pods,
+        out: None,
         open: Vec::new(),
         prepared: vec![shipped.prepared.clone()],
     };

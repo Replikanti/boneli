@@ -12,9 +12,8 @@
 //! (ADR-065, D1).
 
 use boneli_app::{Command, ExitStatus, Limits, Replica, ReplicaPodId, Sandbox, TestCase};
-use boneli_replica_toml::Config;
 
-use super::driver::{Checks, Pods, end_to_end};
+use super::driver::{Checks, DataChecks, PodCheck, Pods, Runner, end_to_end};
 
 /// A test file that loads the skia-canvas binary (excluded by ADR-068 D2,
 /// back with the artifact).
@@ -106,7 +105,8 @@ const STAND_IN: &str = "/bin/rm -rf /tmp/boneli-guard && \
 /// for a failed file; a stand-in that logs it and exits 0 fails the step,
 /// one that does not passes, and the program's own failure keeps its
 /// exit status.
-fn seed_guard(pods: &Pods, pod: &ReplicaPodId, config: &Config) {
+fn seed_guard(check: &PodCheck<'_>) {
+    let (pods, pod, config) = (check.pods, check.pod, check.config);
     let data = config.data.as_ref().expect("a [data] table");
     let step = data
         .steps
@@ -173,8 +173,13 @@ pub(super) fn documenso() {
     end_to_end(
         "documenso.toml",
         &Checks {
-            psql: "/usr/lib/postgresql/15/bin/psql",
-            fresh_copy: (SEEDED, "migrations, users, documents, teams", seeded),
+            runner: Runner::Vitest,
+            data: Some(DataChecks {
+                psql: "/usr/lib/postgresql/15/bin/psql",
+                fresh_copy: (SEEDED, "migrations, users, documents, teams", seeded),
+            }),
+            redacted: false,
+            versions: &["node_modules/vitest", "node_modules/prisma"],
             nested_in: "lib",
             first_of: &[],
             singles: &[
@@ -204,6 +209,7 @@ pub(super) fn documenso() {
             ],
             // Within `--dir packages/lib`, in no directory of the checkout.
             scratch_dir: "packages/lib/boneli-scratch",
+            scratch_suffix: ".test.ts",
             rejection_probe: None,
             // No code check declared: the driver asserts it.
             code_checks: None,

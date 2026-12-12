@@ -670,6 +670,7 @@ pub(super) fn end_to_end() {
         ReplicaPods::new(parts(Arc::clone(&sandbox), &sandbox, &store, db)).expect("the parts");
     let mut held = Held {
         pods: &pods,
+        out: None,
         open: Vec::new(),
         prepared: Vec::new(),
     };
