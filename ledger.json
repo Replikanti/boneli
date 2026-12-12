@@ -2289,16 +2289,16 @@
    "title": "Replica configuration for Twenty and a green baseline in the sandbox",
    "epic": 24,
    "order": 89,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "b171e29d",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 294,
-   "note": "PR 1 (#294) merged; PR 2 (replicas/twenty.toml) next",
-   "updated_at": "2026-12-12T05:18:51+00:00",
+   "pr": 295,
+   "note": "PR #295 open",
+   "updated_at": "2026-12-12T06:06:49+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -3113,14 +3113,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-11T04:23:15+00:00",
-   "issue": 285,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "4769d0bc",
-   "note": null
-  },
-  {
    "at": "2026-12-11T05:27:40+00:00",
    "issue": 285,
    "from": "pr-review",
@@ -3511,6 +3503,14 @@
    "to": "implementing",
    "by": "b171e29d",
    "note": "PR 1 (#294) merged; PR 2 (replicas/twenty.toml) next"
+  },
+  {
+   "at": "2026-12-12T06:06:49+00:00",
+   "issue": 205,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #295 open"
   }
  ],
  "open": [
@@ -3537,7 +3537,7 @@
   292
  ],
  "xopen": [],
- "updated_at": "2026-12-12T05:18:51+00:00",
+ "updated_at": "2026-12-12T06:06:49+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
