@@ -83,13 +83,22 @@ impl Marked {
     }
 
     /// Keeps the names of the cases `report` gives marked files, so a name
-    /// that reaches a text without its file is screened too.
+    /// that reaches a text without its file is screened too; not a name an
+    /// unmarked file's case has too, which is no name of marked code alone
+    /// (`should be defined`).
     pub(crate) fn add_names(&mut self, report: &TestReport) {
-        for case in report.runs.iter().flat_map(|r| &r.cases) {
-            if self.files.contains(&case.file) && case.name.trim().len() >= MIN_NAME_BYTES {
-                self.names.insert(case.name.trim().to_owned());
-            }
-        }
+        let cases = || report.runs.iter().flat_map(|r| &r.cases);
+        let unmarked: BTreeSet<&str> = cases()
+            .filter(|c| !self.files.contains(&c.file))
+            .map(|c| c.name.trim())
+            .collect();
+        let marked: Vec<String> = cases()
+            .filter(|c| self.files.contains(&c.file))
+            .map(|c| c.name.trim())
+            .filter(|n| n.len() >= MIN_NAME_BYTES && !unmarked.contains(n))
+            .map(str::to_owned)
+            .collect();
+        self.names.extend(marked);
     }
 
     /// How many files are marked.

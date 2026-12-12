@@ -845,6 +845,10 @@ impl Recorder {
         }
         if words.first() == Some(&"/usr/local/bin/node") {
             words.remove(0);
+            // A script of the configuration's own, named by its flag only.
+            if words.first() == Some(&"-e") {
+                return String::from("node -e");
+            }
         }
         let base = |w: &str| w.rsplit('/').next().unwrap_or(w).to_owned();
         let head = words.first().map_or(String::new(), |w| base(w));
@@ -2494,8 +2498,9 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             out.check(!xml.contains(" file=\""), || xml.clone());
         }
         // jest-junit's layout as ADR-077 D2 configures it: every case
-        // carries `file`, relative to the workspace. Counts only: the
-        // report's text is Twenty's (ADR-077, D7).
+        // carries `file`, and the reader's `file` of every case is
+        // relative to the workspace. Counts only: the report's text is
+        // Twenty's (ADR-077, D7).
         Runner::Jest => {
             let counts = exec_in(
                 out,
@@ -2506,21 +2511,26 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
                 &[
                     "-c",
                     "grep -o '<testcase ' /tmp/junit.xml | wc -l; \
-                     grep -o '<testcase [^>]* file=\"[^/\"][^\"]*\"' /tmp/junit.xml | wc -l; \
-                     grep -c '/workspace/' /tmp/junit.xml || true",
+                     grep -o ' file=\"' /tmp/junit.xml | wc -l",
                 ],
             );
-            let n: Vec<u64> = counts
+            let n: Vec<usize> = counts
                 .split_whitespace()
                 .filter_map(|w| w.parse().ok())
                 .collect();
+            let absolute = report
+                .runs
+                .iter()
+                .flat_map(|r| &r.cases)
+                .filter(|c| c.file.starts_with('/') || c.file.contains("/workspace/"))
+                .count();
             out.say(format!(
-                "the last report's cases, cases with a relative `file`, lines naming \
-                 /workspace/: {n:?}"
+                "the last report's `<testcase ` and `file` attributes: {n:?}; reported cases \
+                 {reported}, of which {absolute} with an absolute `file`"
             ));
             out.check(
-                n.len() == 3 && n[0] > 0 && n[0] == n[1] && n[2] == 0,
-                || format!("jest-junit's layout: {n:?}"),
+                n.len() == 2 && n[0] == reported && n[1] == reported && absolute == 0,
+                || format!("jest-junit's layout: {n:?}, {absolute} absolute"),
             );
         }
     }

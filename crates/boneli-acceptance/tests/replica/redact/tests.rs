@@ -48,7 +48,8 @@ fn screen_withholds_every_path_form() {
 }
 
 /// A case name of a marked file, once the report gave it, is withheld
-/// without its file too; a short one is not kept.
+/// without its file too; a short one is not kept, nor one an unmarked
+/// file's case has too.
 #[test]
 fn screen_withholds_marked_case_names() {
     let out = out_with_mark();
@@ -66,7 +67,9 @@ fn screen_withholds_marked_case_names() {
             cases: vec![
                 case(MARKED, "PlanService charges the seat price"),
                 case(MARKED, "works"),
+                case(MARKED, "the service should be defined"),
                 case(PLAIN, "sum adds two numbers"),
+                case(PLAIN, "the service should be defined"),
             ],
             refusals: Refusals::none(),
         }],
@@ -78,6 +81,10 @@ fn screen_withholds_marked_case_names() {
             .starts_with("<withheld: ")
     );
     assert_eq!(out.screen("works fine"), "works fine");
+    assert_eq!(
+        out.screen("the service should be defined"),
+        "the service should be defined"
+    );
     assert_eq!(out.screen("sum adds two numbers"), "sum adds two numbers");
 }
 
