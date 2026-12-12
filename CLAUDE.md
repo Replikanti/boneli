@@ -592,7 +592,7 @@ unit baseline on both legs, listed by `excluded_files` and run alone
 as the fix gate runs it (ADR-065 D7), and a planted probe file that
 checks an unhandled rejection under the unit suite's exclusions is still
 `NoReport` (ADR-071). It also runs Cal.diy's lint and typecheck as the
-fix gate runs them (#233, ADR-075): through `open_checked` in a pod K
+fix gate runs them (#233, ADR-075 accepted): through `open_checked` in a pod K
 and in its main pod, which must both be clean with equal statuses; the
 workspace's size and the tracked files setup wrote, which must be runner
 paths; a trace of setup's `prisma generate` (every CommonJS module load
@@ -654,7 +654,10 @@ gives a verdict (`cells`, with `BONELI_POD_ORDER_PROBES`) only on
 ADR-076 D4's cells at their sizes. They run in the `pod-order`
 workflow: a full measurement by hand from `main` (`size` full; the
 first, run 48720801035 on 2026-12-11, found no dependence on either
-leg, ADR-076 accepted, so the gate's pod order stays), a smoke
+leg, ADR-076 accepted, so the gate's pod order stays; the second, run
+48816601857 with Cal.diy's code checks in pod B, gave a hit on Cal.diy
+x86_64 `read` that the `probes` 3 replication, run 48872936875, did not
+confirm, so the order stays, ADR-075 D6 and its Record), a smoke
 of 3 cycles per cell and the full control on every PR that touches the
 workflow, `tests/pod_order/` or the code the chain runs (the replica,
 verifier and support tests, `tests/sandbox.rs`, the fixture project,

@@ -2453,6 +2453,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Lint and typecheck in the fix gate, part 3 of 3 (#233, ADR-075
+  accepted; docs only): the full `pod-order` run with Cal.diy's checks in
+  pod B (run 48816601857, commit 777b3143, size full, probes 2, all 16
+  jobs green, control detected on both legs) gave a hit under ADR-076 D3
+  on Cal.diy x86_64 `read` (b 31, c 14, p 8.047e-3); the other three
+  cells gave none. The `probes` 3 replication on that cell (run
+  48872936875, commit 78a6dcfb, 10 jobs green, control detected on both
+  legs) did not replicate it (b 14, c 22, p 9.338e-1; Q2 against Q3 no
+  Holm hit in either direction), and the operator took ADR-076 D5's
+  no-shift branch: the fix gate's pod order B, T, F, T2, F2 stays. The
+  one-sided 95 % bounds of the two runs (`read`: b/n upper 0.3289, gate
+  bound 0.1082 and 0.1749, 0.0306) do not exclude a smaller effect. ADR-075
+  holds the record with `replica-acceptance`'s measurements of both
+  checks (3 attempts per leg), ADR-076 points to it. No code changes.
 - The pod-order measurement, part 2 of #285 (ADR-076 accepted): the
   full run of `pod-order` on `main` (run 48720801035, commit 6380d74a,
   all 16 jobs green) found no hit in any cell, Cal.diy (120 measured

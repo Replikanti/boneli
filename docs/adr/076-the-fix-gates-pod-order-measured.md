@@ -479,7 +479,9 @@ Consequences state it, and three limits stay:
   on arm64 `read`.
 
 The measurement ran without code checks; #233 part 2 runs it again on
-Cal.diy with its checks (D2).
+Cal.diy with its checks (D2). That run gave a hit on Cal.diy x86_64
+`read` which its D5 replication did not confirm, and the order stays;
+the record is in ADR-075 (Record).
 
 ## Consequences
 
