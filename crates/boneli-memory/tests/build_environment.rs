@@ -175,6 +175,8 @@ fn sound() -> ReplicaScript {
         uncovered: Vec::new(),
         command_suffixes: Vec::new(),
         checks: Vec::new(),
+        setup_fails_on: None,
+        data_fails: false,
     }
 }
 
@@ -1515,6 +1517,13 @@ impl Replica for Faulty<'_> {
     ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
         self.inner.open_checked(prepared, workspace)
     }
+    fn probe_checks(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
+        self.inner.probe_checks(prepared, workspace)
+    }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
         self.inner.run_data(pod, run)
     }
@@ -2807,6 +2816,13 @@ impl Replica for Bloated<'_> {
         workspace: &WorkspaceBytes,
     ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
         self.inner.open_checked(prepared, workspace)
+    }
+    fn probe_checks(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
+        self.inner.probe_checks(prepared, workspace)
     }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
         self.inner.run_data(pod, run)

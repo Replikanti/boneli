@@ -100,6 +100,8 @@ fn script(min_passed: u64) -> ReplicaScript {
         uncovered: Vec::new(),
         command_suffixes: Vec::new(),
         checks: Vec::new(),
+        setup_fails_on: None,
+        data_fails: false,
     }
 }
 
@@ -338,12 +340,18 @@ fn checks_script() -> ReplicaScript {
                 failure_exit: 1,
                 otherwise: CodeCheckOutcome::Clean,
                 after_setup: true,
+                scope: Vec::new(),
+                finds_plants: false,
+                ignores_input: false,
             },
             ScriptCheck {
                 check: CodeCheck::Typecheck,
                 failure_exit: TYPE_FAILURE_EXIT,
                 otherwise: CodeCheckOutcome::Findings,
                 after_setup: true,
+                scope: Vec::new(),
+                finds_plants: false,
+                ignores_input: false,
             },
         ],
         runner_paths: runner,
@@ -359,6 +367,9 @@ fn broken_check_script() -> ReplicaScript {
             failure_exit: 1,
             otherwise: CodeCheckOutcome::Broken,
             after_setup: true,
+            scope: Vec::new(),
+            finds_plants: false,
+            ignores_input: false,
         }],
         ..script(3)
     }
@@ -375,12 +386,18 @@ fn checks_first_script() -> ReplicaScript {
                 failure_exit: 1,
                 otherwise: CodeCheckOutcome::Clean,
                 after_setup: false,
+                scope: Vec::new(),
+                finds_plants: false,
+                ignores_input: false,
             },
             ScriptCheck {
                 check: CodeCheck::Typecheck,
                 failure_exit: TYPE_FAILURE_EXIT,
                 otherwise: CodeCheckOutcome::Clean,
                 after_setup: true,
+                scope: Vec::new(),
+                finds_plants: false,
+                ignores_input: false,
             },
         ],
         setup_writes: vec![(
@@ -442,6 +459,20 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
             ReplicaScript {
                 setup_writes: Vec::new(),
                 ..checks_first_script()
+            },
+        ),
+        (
+            b"replica-setup-failing".to_vec(),
+            ReplicaScript {
+                setup_fails_on: Some(String::from("test")),
+                ..checks_script()
+            },
+        ),
+        (
+            b"replica-data-failing".to_vec(),
+            ReplicaScript {
+                data_fails: true,
+                ..checks_script()
             },
         ),
     ]
@@ -519,7 +550,22 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         with_checks_runner_paths: checks_script().runner_paths,
         checks_first: config(b"replica-checks-first"),
         agent_checks: config(b"replica-agent-checks"),
+        planted_workspace: planted_workspace(),
+        setup_failing: config(b"replica-setup-failing"),
+        data_failing: config(b"replica-data-failing"),
     }
+}
+
+/// [`workspace`] with a source file holding the lint's finding line.
+fn planted_workspace() -> WorkspaceBytes {
+    let mut tree = unpack_tree(workspace().as_bytes()).expect("a packed tree");
+    tree.insert(
+        TreePath::from(path("src/a.ts")),
+        b"lint-finding
+"
+        .to_vec(),
+    );
+    WorkspaceBytes::new(pack_tree(&tree))
 }
 
 /// A workspace holding the files the cases name, as a packed tree.
@@ -1593,6 +1639,7 @@ fn memory_adopt() {
             &Adoption {
                 minimums: vec![(String::from("unit"), 2)],
                 egress: Vec::new(),
+                checks: Vec::new(),
             },
         )
         .expect("adopted");
@@ -1609,6 +1656,7 @@ fn memory_adopt() {
         &Adoption {
             minimums: vec![(String::from("unit"), 2)],
             egress: Vec::new(),
+            checks: Vec::new(),
         },
     );
     assert_eq!(again, Ok(adopted));
@@ -1621,7 +1669,103 @@ fn memory_adopt() {
             vec![String::from("example.org:443")],
         ),
     ] {
-        let got = a.adopt(&config(b"replica"), &Adoption { minimums, egress });
+        let adoption = Adoption {
+            minimums,
+            egress,
+            checks: Vec::new(),
+        };
+        let got = a.adopt(&config(b"replica"), &adoption);
         assert!(matches!(got, Err(ReplicaError::Config { .. })), "{got:?}");
     }
+}
+
+/// The probe's stand-in checks (ADR-078): a check that finds the shipped
+/// plant reports it only in its scope, an input-ignoring one ends as it
+/// is told on every workspace, and a probe of a script without checks
+/// creates no pod.
+#[test]
+fn memory_probe_stand_ins() {
+    let check = |check, scope: &[&str], finds_plants, ignores_input, otherwise| ScriptCheck {
+        check,
+        failure_exit: 1,
+        otherwise,
+        after_setup: false,
+        scope: scope.iter().map(|s| String::from(*s)).collect(),
+        finds_plants,
+        ignores_input,
+    };
+    let honest = ReplicaScript {
+        checks: vec![
+            check(
+                CodeCheck::Lint,
+                &["src/"],
+                true,
+                false,
+                CodeCheckOutcome::Clean,
+            ),
+            check(
+                CodeCheck::Typecheck,
+                &[],
+                true,
+                false,
+                CodeCheckOutcome::Clean,
+            ),
+        ],
+        ..script(3)
+    };
+    let ignoring = ReplicaScript {
+        checks: vec![check(
+            CodeCheck::Lint,
+            &[],
+            true,
+            true,
+            CodeCheckOutcome::Findings,
+        )],
+        ..script(3)
+    };
+    let a = MemoryReplica::new(vec![
+        (b"honest".to_vec(), honest),
+        (b"ignoring".to_vec(), ignoring),
+        (b"plain".to_vec(), script(3)),
+    ]);
+    let with = |file: &str, check| {
+        let mut tree = unpack_tree(workspace().as_bytes()).expect("a tree");
+        let content = boneli_app::planted("export const a = 1;\n", check);
+        tree.insert(TreePath::from(path(file)), content.into_bytes());
+        WorkspaceBytes::new(pack_tree(&tree))
+    };
+    let outcomes = |bytes: &[u8], ws: &WorkspaceBytes| {
+        let prepared = a
+            .prepare(&config(bytes), &workspace(), Some(broker("egress")))
+            .result
+            .expect("prepared");
+        let runs = a.probe_checks(&prepared, ws).expect("probe_checks");
+        runs.iter().map(|r| r.outcome).collect::<Vec<_>>()
+    };
+    use CodeCheckOutcome::{Clean, Findings};
+    assert_eq!(
+        outcomes(b"honest", &with("src/x.ts", CodeCheck::Lint)),
+        [Findings, Clean]
+    );
+    assert_eq!(
+        outcomes(b"honest", &with("lib/x.ts", CodeCheck::Lint)),
+        [Clean, Clean]
+    );
+    assert_eq!(
+        outcomes(b"honest", &with("lib/x.ts", CodeCheck::Typecheck)),
+        [Clean, Findings]
+    );
+    assert_eq!(
+        outcomes(b"ignoring", &with("src/x.ts", CodeCheck::Lint)),
+        [Findings]
+    );
+    assert_eq!(outcomes(b"ignoring", &workspace()), [Findings]);
+    let prepared = a
+        .prepare(&config(b"plain"), &workspace(), Some(broker("egress")))
+        .result
+        .expect("prepared");
+    let pods = a.pods_created();
+    assert_eq!(a.probe_checks(&prepared, &workspace()), Ok(Vec::new()));
+    assert_eq!(a.pods_created(), pods);
+    assert_eq!(a.open_pods(), 0);
 }

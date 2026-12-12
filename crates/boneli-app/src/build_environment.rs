@@ -537,7 +537,7 @@ fn fnv(parts: &[&[u8]]) -> u64 {
 }
 
 /// The index `fnv(parts) mod n`, for `n` > 0.
-fn pick(parts: &[&[u8]], n: usize) -> usize {
+pub(crate) fn pick(parts: &[&[u8]], n: usize) -> usize {
     let n64 = u64::try_from(n).unwrap_or(u64::MAX).max(1);
     usize::try_from(fnv(parts) % n64).unwrap_or(0)
 }
@@ -545,7 +545,7 @@ fn pick(parts: &[&[u8]], n: usize) -> usize {
 /// The suite a file name goes to and the suffix that sends it there: the
 /// first suite with a suffix it ends with, as the format routes test files
 /// (ADR-058, D7).
-fn route<'s>(name: &str, suites: &'s [SuiteInfo]) -> Option<(usize, &'s String)> {
+pub(crate) fn route<'s>(name: &str, suites: &'s [SuiteInfo]) -> Option<(usize, &'s String)> {
     suites.iter().enumerate().find_map(|(k, s)| {
         s.suffixes
             .iter()
@@ -2269,9 +2269,17 @@ impl BuildEnvironment<'_> {
         egress: Vec<String>,
     ) -> Result<Produced, String> {
         let config = self.config(session, reference)?;
+        // An agent's configuration declares no code check yet (ADR-075,
+        // D4): the loader refuses one until the probe judges them
+        // (ADR-078), so there is none to keep.
+        let adoption = Adoption {
+            minimums,
+            egress,
+            checks: Vec::new(),
+        };
         let adopted = self
             .replica
-            .adopt(&config, &Adoption { minimums, egress })
+            .adopt(&config, &adoption)
             .map_err(|e| format!("adopting the configuration failed: {e}"))?;
         let stored = self
             .put(&adopted.bytes)

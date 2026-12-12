@@ -28,6 +28,11 @@
 //! and copy it into a sealed directory, which a `Verify` pod then reads.
 //! It prints the time of every placement exec.
 //!
+//! `check_probe_shapes` probes three shapes of a code check (a vacuous
+//! one, one that exits 0 on what it finds, honest stand-ins) in the
+//! code-check probe's pods L and T on `node:22` alone (#281, ADR-078,
+//! `check_probe.rs`) and pins the raw runs.
+//!
 //! `jest_fixture_end_to_end` runs jest and jest-junit on the fixture
 //! project under `fixtures/replica-jest/` (#205, ADR-077), with no service
 //! and no data (`jest_fixture.rs`).
@@ -61,6 +66,7 @@ use boneli_sandbox_linux::{
 };
 
 mod cal;
+mod check_probe;
 mod code_checks;
 mod documenso;
 pub(crate) mod driver;
@@ -1504,4 +1510,12 @@ fn artifact_placement() {
         "replica acceptance: artifact_placement in {:.1} s",
         total.elapsed().as_secs_f64()
     );
+}
+
+/// The code-check probe's pods on three shapes of a check (#281,
+/// ADR-078): their raw runs in pods L and T.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
+fn check_probe_shapes() {
+    check_probe::check_probe_shapes();
 }

@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use boneli_app::{
-    Adoption, CatalogueImage, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PodLimits,
+    Adoption, CatalogueImage, CodeCheck, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PodLimits,
     ReplicaConfig, ReplicaError,
 };
 
@@ -281,6 +281,7 @@ fn adoption(pairs: &[(&str, u64)], egress: &[&str]) -> Adoption {
     Adoption {
         minimums: minimums(pairs),
         egress: egress.iter().map(|e| String::from(*e)).collect(),
+        checks: Vec::new(),
     }
 }
 
@@ -293,10 +294,13 @@ fn adopt_sets_minimums_and_egress() {
     let before = load(&input, &policy).expect("Cal.diy");
     let got = adopt(
         &input,
-        &adoption(
-            &[("unit", 4104), ("timezone", 61), ("integration", 112)],
-            &["binaries.prisma.sh:443"],
-        ),
+        &Adoption {
+            checks: vec![CodeCheck::Typecheck, CodeCheck::Lint],
+            ..adoption(
+                &[("unit", 4104), ("timezone", 61), ("integration", 112)],
+                &["binaries.prisma.sh:443"],
+            )
+        },
         &policy,
     )
     .expect("adopted");
@@ -319,13 +323,10 @@ fn adopt_sets_minimums_and_egress() {
         &policy,
     )
     .expect("adopted");
-    assert!(
-        load(&none, &policy)
-            .expect("loads")
-            .prepare
-            .egress
-            .is_empty()
-    );
+    let none = load(&none, &policy).expect("loads");
+    assert!(none.prepare.egress.is_empty());
+    // No check kept: both tables are gone (ADR-078, D6).
+    assert_eq!(none.checks.declared().count(), 0);
 }
 
 /// An agent's configuration stays an agent's and passes the agent rules

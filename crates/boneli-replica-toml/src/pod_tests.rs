@@ -565,7 +565,24 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         ],
         checks_first: checks_first(),
         agent_checks: with_check_tables(&check_table("lint", "\"--exit=0\"", 1)),
+        planted_workspace: WorkspaceBytes::new(b"boneli-workspace 1\nlint-finding\n".to_vec()),
+        setup_failing: with_head_checks(&HEAD.replacen(
+            r#""--exit=0", "setup-1""#,
+            r#""--exit=4", "setup-1""#,
+            1,
+        )),
+        data_failing: with_head_checks(&HEAD.replacen(
+            r#""--exit=0", "seed""#,
+            r#""--exit=3", "seed""#,
+            1,
+        )),
     }
+}
+
+/// [`with_checks`]'s tables on `head`, which must differ from [`HEAD`].
+fn with_head_checks(head: &str) -> ReplicaConfig {
+    assert_ne!(head, HEAD, "the edit did not apply");
+    operator(&format!("{head}{}{}", green_suites(), checks_tables()))
 }
 
 /// One `[checks.<kind>]` of `/fake/check` with `args` and `failure_exit`
@@ -597,9 +614,14 @@ fn with_check_tables(tables: &str) -> ReplicaConfig {
 /// [`green`] with a clean lint and a typecheck that exits its failure exit
 /// 2.
 fn with_checks() -> ReplicaConfig {
-    with_check_tables(
-        &(check_table("lint", "\"--exit=0\"", 1) + &check_table("typecheck", "\"--exit=2\"", 2)),
-    )
+    with_check_tables(&checks_tables())
+}
+
+/// [`with_checks`]'s tables: the lint exits 1 on a workspace holding
+/// `lint-finding` (ADR-078, D3).
+fn checks_tables() -> String {
+    check_table("lint", "\"--exit=0\", \"--when=lint-finding:1\"", 1)
+        + &check_table("typecheck", "\"--exit=2\"", 2)
 }
 
 /// [`green`] with lint before open and typecheck after it, both exiting 0
@@ -3254,6 +3276,7 @@ fn suites_and_adopt_take_the_adapters_rules() {
     let adoption = boneli_app::Adoption {
         minimums: vec![(String::from("unit"), 2), (String::from("integration"), 1)],
         egress: Vec::new(),
+        checks: Vec::new(),
     };
     assert!(matches!(
         rig.pods.adopt(&reserved, &adoption),
@@ -3704,4 +3727,148 @@ fn code_checks_run_at_their_time() {
     assert!(at("check lint") < at("service"), "{order:?}");
     assert!(at("setup-2") < at("check typecheck"), "{order:?}");
     assert!(at("check typecheck") < at("seed"), "{order:?}");
+}
+
+// ------------------------------------------------ check probe (ADR-078)
+
+/// The words of the `/fake/step` execs after the last create, in order.
+fn step_words(rig: &Rig) -> Vec<String> {
+    let calls = rig.sandbox.calls();
+    let last = calls
+        .iter()
+        .rposition(|c| matches!(c, Call::Create(_)))
+        .expect("a create");
+    calls[last..]
+        .iter()
+        .filter_map(|c| match c {
+            Call::Exec { command, .. } if command.program == "/fake/step" => {
+                command.args.last().cloned()
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A probe of checks that run after setup runs the services and setup
+/// steps, then the checks, and no data step; the pod is destroyed and the
+/// layer free.
+#[test]
+fn probe_checks_stops_after_the_last_check() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&checks_first()).expect("prepare");
+    let runs = rig
+        .pods
+        .probe_checks(&prepared, &workspace())
+        .expect("probe_checks");
+    let summary: Vec<_> = runs.iter().map(|r| (r.check, r.outcome)).collect();
+    assert_eq!(
+        summary,
+        [
+            (CodeCheck::Lint, CodeCheckOutcome::Clean),
+            (CodeCheck::Typecheck, CodeCheckOutcome::Findings)
+        ]
+    );
+    assert_eq!(step_words(&rig), ["setup-1", "setup-2"]);
+    assert!(rig.data().loads.is_empty(), "no template database");
+    assert!(
+        rig.sandbox
+            .calls()
+            .last()
+            .is_some_and(|c| matches!(c, Call::Destroy(_))),
+        "the pod is destroyed last"
+    );
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    assert_eq!(rig.pods.release(&prepared), Ok(()));
+}
+
+/// A probe of checks that all run before setup starts no service and
+/// runs no step at all.
+#[test]
+fn probe_checks_before_setup_runs_no_step() {
+    let rig = Rig::new();
+    let config = with_check_tables(&check_table_at("lint", "\"--exit=0\"", 1, false));
+    let prepared = rig.prepare(&config).expect("prepare");
+    let creates = rig.sandbox.creates();
+    let runs = rig
+        .pods
+        .probe_checks(&prepared, &workspace())
+        .expect("probe_checks");
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(rig.sandbox.creates(), creates + 1);
+    assert!(step_words(&rig).is_empty());
+    assert!(
+        !rig.sandbox
+            .calls()
+            .iter()
+            .skip_while(|c| !matches!(c, Call::Create(spec) if spec.phase == Phase::Verify))
+            .any(|c| matches!(c, Call::Start { .. })),
+        "no service"
+    );
+    assert_eq!(rig.sandbox.live_pods(), 0);
+}
+
+/// A probe whose pod cannot be destroyed is `Failed` naming it, and the
+/// layer is not left in use, as `close` leaves it.
+#[test]
+fn probe_checks_destroy_failure_is_failed() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&with_checks()).expect("prepare");
+    rig.sandbox.set(|k| k.destroy_fails = true);
+    let got = rig.pods.probe_checks(&prepared, &workspace());
+    assert!(
+        matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("probe's pod")),
+        "{got:?}"
+    );
+    rig.sandbox.set(|k| k.destroy_fails = false);
+    assert_eq!(rig.pods.release(&prepared), Ok(()));
+}
+
+/// An unknown layer is `UnknownPrepared`, with no pod.
+#[test]
+fn probe_checks_of_unknown_layer() {
+    let rig = Rig::new();
+    let creates = rig.sandbox.creates();
+    let got = rig.pods.probe_checks(
+        &boneli_app::PreparedId::new(String::from("none")),
+        &workspace(),
+    );
+    assert_eq!(got, Err(ReplicaError::UnknownPrepared));
+    assert_eq!(rig.sandbox.creates(), creates);
+}
+
+/// `adopt` keeps the check tables it is told to keep, drops the others,
+/// and the result reloads to what `code_checks` reports.
+#[test]
+fn adopt_keeps_only_kept_checks() {
+    let rig = Rig::new();
+    let suites = rig.pods.suites(&with_checks()).expect("suites");
+    for kept in [
+        vec![CodeCheck::Lint],
+        vec![CodeCheck::Typecheck],
+        Vec::new(),
+        vec![CodeCheck::Typecheck, CodeCheck::Lint],
+    ] {
+        let adoption = boneli_app::Adoption {
+            minimums: suites
+                .iter()
+                .map(|s| (s.name.clone(), s.min_passed))
+                .collect(),
+            egress: rig.pods.egress(&with_checks()).expect("egress"),
+            checks: kept.clone(),
+        };
+        let adopted = rig.pods.adopt(&with_checks(), &adoption).expect("adopted");
+        let text = String::from_utf8(adopted.bytes.clone()).expect("UTF-8");
+        assert_eq!(
+            text.contains("[checks.lint]"),
+            kept.contains(&CodeCheck::Lint)
+        );
+        assert_eq!(
+            text.contains("[checks.typecheck]"),
+            kept.contains(&CodeCheck::Typecheck)
+        );
+        let prepared = rig.prepare(&adopted).expect("prepare");
+        let mut want = kept.clone();
+        want.sort();
+        assert_eq!(rig.pods.code_checks(&prepared), Ok(want));
+    }
 }

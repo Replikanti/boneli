@@ -22,8 +22,8 @@
 use std::fmt::Write as _;
 
 use boneli_app::{
-    Adoption, MAX_ADOPTED_CONFIG_BYTES, ReplicaConfig, ReplicaError, SuiteInfo, adopted_values,
-    cap_detail,
+    Adoption, CodeCheck, MAX_ADOPTED_CONFIG_BYTES, ReplicaConfig, ReplicaError, SuiteInfo,
+    adopted_values, cap_detail,
 };
 
 use crate::config::{
@@ -306,9 +306,10 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// `Replica::adopt` of the format (ADR-072, D5): loads `config` under
-/// `policy`, checks the adoption with [`adopted_values`], replaces every
-/// suite's `min_passed` and the prepare egress, and renders the result,
+/// `Replica::adopt` of the format (ADR-072, D5; ADR-078, D6): loads
+/// `config` under `policy`, checks the adoption with [`adopted_values`],
+/// replaces every suite's `min_passed` and the prepare egress, drops every
+/// `[checks.*]` table the adoption does not keep, and renders the result,
 /// which keeps the input's origin. A result over
 /// [`MAX_ADOPTED_CONFIG_BYTES`] is `Config`. The result is loaded again
 /// under the same policy and must equal the replaced configuration; if it
@@ -320,12 +321,23 @@ pub fn adopt(
     policy: &LoadPolicy,
 ) -> Result<ReplicaConfig, ReplicaError> {
     let mut replaced = load(config, policy)?;
-    let (minimums, egress) =
-        adopted_values(&suite_infos(&replaced), &replaced.prepare.egress, adoption)?;
-    for (suite, minimum) in replaced.tests.suites.iter_mut().zip(minimums) {
+    let declared: Vec<CodeCheck> = replaced.checks.declared().map(|(c, _)| c).collect();
+    let adopted = adopted_values(
+        &suite_infos(&replaced),
+        &replaced.prepare.egress,
+        &declared,
+        adoption,
+    )?;
+    for (suite, minimum) in replaced.tests.suites.iter_mut().zip(adopted.minimums) {
         suite.min_passed = minimum;
     }
-    replaced.prepare.egress = egress;
+    replaced.prepare.egress = adopted.egress;
+    if !adopted.checks.contains(&CodeCheck::Lint) {
+        replaced.checks.lint = None;
+    }
+    if !adopted.checks.contains(&CodeCheck::Typecheck) {
+        replaced.checks.typecheck = None;
+    }
     let text = render(&replaced);
     #[cfg(test)]
     let text = match WRITER_FAULT.with(std::cell::Cell::get) {

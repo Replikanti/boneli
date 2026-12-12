@@ -1,0 +1,280 @@
+# ADR-078: The code-check probe
+
+- Status: proposed
+- Date: 2026-12-12
+
+#281. ADR-075 D4 lets only the operator declare `[checks.lint]` and
+`[checks.typecheck]`: a check an agent wrote is a command nobody checked,
+and the fix gate would take its "passed" into a pull request. This ADR lets
+the environment builder keep a check an agent declared only after a probe
+showed that the check reacts to its input: it reports a known finding
+planted into a copy of the commit and stays clean on a copy with the other
+check's plant. A check that fails the probe is dropped from the adopted
+configuration, so the fix gate reports it `NotConfigured`, as for a replica
+without it.
+
+The issue lands in two pull requests (#281 STOP 1). Part 1 (this ADR as
+`proposed`) adds the port operation, the adapters, the places and plant
+texts, the contract clauses, and the pod evidence on Cal.diy and on three
+shapes of a check; nothing changes for a build, since the loader still
+refuses `[checks]` in an agent's configuration. Part 2 adds the judge, the
+state machine, the use case, the build log and the relaxed loader, and
+accepts this ADR with its numbers.
+
+It amends, without editing them, ADR-075 D2 (one more port operation, D3)
+and D4 (agent checks, D7), and ADR-072 D2 (D7), D5 (D6), D6 and D9 (D5) and
+D10 (D8).
+
+## Context
+
+A check command an agent proposes can be wrong in ways that make the fix
+gate's `passed` worthless:
+
+- T1, vacuous: `/bin/true`, `tool || true`, a script the repository
+  defines as `exit 0`. Clean on every tree.
+- T2, blind to its input: always exits its failure exit, or checks a fixed
+  file nothing touches. The same on every tree.
+- T3, keyed on the change itself (`git diff --quiet`, "a new file").
+- T4, keyed on the plant's text or length.
+- T5, partial coverage: the command checks some of the tree.
+- T6, a fix that switches a check off through a file its `config_paths`
+  do not list.
+
+The probe closes T1 to T3 at build time: both probe pods change the same
+files at the same places, so a check that does not read what changed
+reports the same in both and fails one of the two requirements. T4 needs
+the plants in the agent's context or an incentive to game them; T5 and T6
+are outside a build-time probe's reach (known limits 1 and 2).
+
+The probe decides only the two optional fields of the adoption. The
+builder agent gains nothing toward `Ready` by passing it.
+
+## Decision
+
+### D1. Places
+
+The candidates are the commit's tracked regular files (`Git::files`'
+`files`; never a symlink or gitlink) with a TypeScript extension (`.ts`,
+`.tsx`, `.mts`, `.cts`) when a typecheck is declared and the tree has one,
+otherwise also a JavaScript one (`.js`, `.jsx`, `.mjs`, `.cjs`), and none
+of: a declaration file (`.d.ts`, `.d.mts`, `.d.cts`), a path component
+starting with `.`, a `node_modules` component, `.config.` in the file name,
+a file a suite routes (`route` over `Replica::suites`), a file at or
+beneath a runner path (`Replica::runner_paths`, which holds each check's
+`config_paths` and the paths its command names), a path over 1,024 bytes.
+They are sorted by bytes.
+
+The runner reads them in an order drawn from a fresh `Ids` value without
+replacement (draw `k` takes `pick(id, k)` of the indexes left), skips a
+file over 1,048,576 bytes, one that is not UTF-8 (never converted lossily)
+and one holding any of `@ts-nocheck`, `@ts-ignore`, `@ts-expect-error`,
+`eslint-disable`, `biome-ignore`, `oxlint-disable` (a byte match, so a
+comment or string that only names one is skipped too), keeps the first
+**8** it accepts and stops after **32** reads. No place means every
+declared check fails the probe (J8).
+
+- *1,048,576 B* is Biome's documented default `files.maxSize`: above it a
+  default Biome skips the file, so the place would be blind. Cal.diy's
+  `biome.json` raises it to 2,097,152; the smaller bound keeps every place
+  inside every Biome's default.
+- *Why 8:* computed from Cal.diy at its pinned commit (tree listing, 4,520
+  candidates by the rules above without the content skip): `biome lint`'s
+  11 paths cover 3,328 (73.6 %), the typecheck's 7 project directories at
+  least 2,325 by path prefix (51.4 %, a lower bound: `tsc` also follows
+  imports). With k places an honest check fails the probe only when every
+  place falls outside its scope: 0.264^k (lint) and at most 0.486^k
+  (typecheck). k = 8 is the smallest k with 0.5^k ≤ 0.5 % (0.5^7 = 0.78 %,
+  0.5^8 = 0.39 %), giving 2.4e-5 (lint) and at most 0.31 % (typecheck). A
+  check that covers one file passes with probability about 8 / 4,520 =
+  0.18 %, one that covers 10 % of the candidates with 1 − 0.9^8 = 57 %
+  (T5, known limit 1).
+- *Why 32:* 4 × 8. If half the candidates were skipped, fewer than 8 would
+  be accepted with probability P(Bin(32, 0.5) < 8) = 0.11 % and none with
+  2^-32; the probe then runs with the places it has. The share the skip
+  drops on Cal.diy is measured below (Record).
+
+### D2. Plants
+
+The file's content with its trailing whitespace removed, two line ends,
+the plant, one line end; an empty or blank file gets the plant and one line
+end only. The line end is CRLF when the file's first line end is, else LF.
+Statements end in `;` when at least one line of the file does, else they
+have none, so a formatter-aware lint finds no style finding in the other
+pod. A UTF-8 byte order mark stays where it is.
+
+- Lint plant: `debugger`, a `switch (Math.random())` with two `case 1:`
+  labels (on separate lines, so it parses without semicolons), and
+  `const {} = {}`. These are `no-debugger`, `no-duplicate-case` and
+  `no-empty-pattern` in ESLint's recommended set, `noDebugger`,
+  `noDuplicateCase` and `noEmptyPattern` in Biome's, and the same names in
+  oxlint's default set, as each tool documents them; so one rule switched
+  off still leaves two. None is a TypeScript error.
+- Type plant: `Math.max(true)`, TypeScript's TS2345 (a boolean where a
+  number goes), valid JavaScript with no side effect, which no rule of
+  those sets flags.
+- Every plant line starts with a keyword or an identifier, so it never
+  continues the statement before it, also after a last line without `;`.
+- Both plants are harmless if setup imports the file.
+
+Whether Cal.diy's Biome 2.3.10 reports each rule of the lint plant at
+`--diagnostic-level=error`, whether its tsc 5.9.3 reports the type plant as
+TS2345, and that each plant leaves the other check clean, is measured by
+part 1 in `replica-acceptance` (Record).
+
+The helpers are pure, in `boneli_app::check_probe`: `candidates`,
+`place_order`, `accepted`, `places` (with a read callback, so the caller
+reads through `Git::read`), `planted` and `holds_plant` (what a stand-in
+that recognises the plants looks for).
+
+### D3. The port: `Replica::probe_checks`
+
+`probe_checks(&PreparedId, &WorkspaceBytes) -> Result<Vec<CodeCheckRun>,
+ReplicaError>` runs `open_checked`'s sequence on the given workspace up to
+and including the last declared check: the checks with `after_setup =
+false`, then the services and setup only when a check has `after_setup =
+true`, then those checks. No data step, no template database, no copy, no
+broker. The pod is destroyed before it returns, on `Ok` and on `Err`, and
+the layer is free again either way (as `close` frees it). A layer with no
+check gives `Ok(vec![])` and creates no pod. The errors are
+`open_checked`'s.
+
+Why not `open_checked` and `close`: the data steps run the tree's own code
+after the checks, so a seed that type-checks itself would fail on pod T's
+tree and lose the runs; and they cost time the probe does not need.
+
+Contract clauses, each with a mutant that fails it and no other:
+
+| Clause | What it pins | Mutant |
+|---|---|---|
+| `probe-checks-runs-what-open-checked-runs` | the probe's (check, exit, outcome) equal `open_checked`'s on a configuration without checks, with lint only, with both, and with a check before and one after setup | drops its last run |
+| `probe-checks-sees-the-workspace` | on a layer prepared from the workspace, the lint is `Clean` on it and `Findings` on the planted workspace | probes the workspace of the last `prepare` |
+| `probe-checks-runs-no-data-step` | on a configuration whose data steps fail, `open_checked` fails and the probe gives the runs | is `open_checked` and `close` |
+| `probe-checks-leaves-no-pod` (`after-runs`, `after-error`, `without-checks`) | the layer releases after runs and after an error, and no pod is created without checks | one per sub-check: keeps a pod after runs; keeps one after an error; opens and closes one without checks |
+
+The plan named the third clause `probe-checks-takes-no-copy`; what it pins
+is that no data step runs (no copy can exist without one), so it carries
+that name.
+
+### D4. The judge (part 2)
+
+A pure function in `boneli-domain::build_judge`, one verdict per declared
+check, the first failing rule named, after ADR-072 D7's J1 to J7:
+
+- **J8 Probed:** at least one place, and each of pods L and T holds exactly
+  one observation of the check, a run (not refused).
+- **J9 Finds its plant:** `Findings` in its own pod (lint in L, typecheck
+  in T).
+- **J10 Clean without it:** `Clean` in the other pod.
+
+The outcome is re-checked against the exit as ADR-075 D3's gate does. The
+run's tail is recorded, not required to name a place: a dishonest command
+can print any path, and an honest tool's last 4,096 B may hold only its
+summary. A lint that also type-checks reports pod T's plant and fails J10,
+and the report names it.
+
+### D5. State machine and use case (part 2)
+
+An agent build's third green run emits `ProbeChecks`; `ChecksProbed`
+carries the declared checks, the places and the observations; the plants
+of ADR-072 D4 follow, and `Adopt` carries the kept checks. An operator
+build is unchanged. The probe runs on the layer the plants use, before
+them, so ADR-072 D9's release rule is untouched. The two workspaces are
+made from the plain commit with `Git::with_files` and a snapshot, pods L
+then T, one at a time (Cal.diy's typecheck keeps 8 GiB, ADR-075 D5).
+
+### D6. Adoption
+
+`Adoption` gains `checks: Vec<CodeCheck>`. `adopted_values` takes the
+declared checks and refuses a kept check the configuration does not
+declare, or one named twice (`Config`); it returns an `Adopted` (minimums
+in the suites' order, egress in the configuration's order, checks lint
+first). `adopt` drops every `[checks.*]` table the adoption does not keep,
+and the reload-equal check covers that. Contract clause
+`adopt-keeps-only-kept-checks`, sub-checks `one-kept`, `none-kept`,
+`undeclared-refused`, `twice-refused`, each with its mutant (drops every
+check; keeps every declared check when told none; drops an undeclared
+check instead of refusing; keeps a twice-named check once).
+
+### D7. The loader (part 2)
+
+`[checks]` in an agent's configuration loads; each check's `wall_ms` and
+`output_bytes` must not exceed the policy's `max_command`. Every other
+check rule of ADR-075 D1 applies to both origins.
+
+### D8. The build log (part 2)
+
+Event kind `checks-probed`; at most 1 + 6 × 32 + 1 = 194 events per build
+(162 before). The largest line: 8 paths × 1,024 B × 6 (worst JSON escape)
++ 4 observations × (4,096 B tail × 2 + 4,096 B detail × 6) = 180,224 B,
+far below the 8 MiB line. The format goes to version 2; a version 1 log
+is refused by name.
+
+## Record
+
+### Part 1
+
+- Contract: the `Replica` suite has 50 clauses (45 before); the whole
+  table counts 162 clauses and 211 mutant cases, each killed at its own
+  clause case (`every_clause_is_killed`).
+- `replica::check_probe_shapes` (`oci-acceptance`, both legs; dev host
+  x86_64 first): on `node:22` alone, 3 places on the TypeScript family, 4
+  on the lint-only one (the routed test file never one), 6 probe pods of
+  about 0.1 s each:
+  - vacuous (`/bin/true`, `sh -c 'exit 2'`): L and T alike, lint `Clean`,
+    typecheck `Findings`;
+  - exit-zero (lists the files holding `debugger`, exits 0): `Clean` in
+    both, its tail naming all 4 places in L;
+  - honest (`grep` for the plants, exit with the failure exit): lint
+    `Findings` in L and `Clean` in T, typecheck the other way round.
+- Cal.diy (`replica::cal_diy`, `replica-acceptance`): measurements
+  pending, filled in from the part's runs.
+
+## Consequences
+
+- An agent's lint or typecheck reaches the fix gate only after it found
+  its own plant and missed the other's (part 2).
+- `Replica` has one more method, so every adapter and wrapper implements
+  it.
+- A probe costs two pods per build attempt that reaches it: on Cal.diy at
+  most 2 × 222.8 s (ADR-075 D5's slowest `open_checked`, which also ran
+  the data steps the probe skips), until part 1's runs measure it.
+- **Known limits.**
+  1. **Partial coverage (T5) and a fix that switches a check off through
+     a file its `config_paths` do not list (T6)** pass a build-time
+     probe; ADR-075 known limit 3 is the same gap from the operator's
+     side. Closure: the per-fix probe in the fix gate, #296.
+  2. **A check that recognises the plants' text (T4)** passes. Nothing in
+     part 1 gives the plants to an agent; part 2 pins that the next
+     request after a probe holds none of the plant texts, places or tails
+     (`propose_request_carries_no_probe_data`), so a builder agent has
+     neither the text nor an incentive.
+  3. **A place a check reads under another configuration** (a Biome
+     `overrides` entry that turns a rule off for one directory, a
+     `tsconfig` that excludes a file) is a blind place for that check. It
+     can only make the probe fail an honest check, never keep a dishonest
+     one; 8 places make an honest check's failure unlikely (D1).
+
+## Alternatives considered
+
+- **`open_checked` and `close` instead of a new operation.** Runs the data
+  steps on a planted tree, which can fail and lose the runs, and costs
+  their time (D3).
+- **One place.** 26.4 % (lint) and up to 48.6 % (typecheck) of honest
+  checks on Cal.diy would fail the probe (D1).
+- **A plant in a new file instead of an existing one.** A new file is
+  outside a check whose scope is a list of files or a `tsconfig`'s
+  `include`, and a check keyed on "a new file" (T3) would pass.
+- **Requiring the tail to name a place.** A dishonest command prints any
+  path; an honest tool's tail may hold its summary only (D4).
+
+## Accept when
+
+Part 2 lands the judge, the state machine, the use case, the build log
+and the loader as D4 to D8 describe; part 1's Cal.diy runs in
+`replica-acceptance` show on both legs that Biome 2.3.10 reports the lint
+plant at `--diagnostic-level=error` (each rule's count recorded; a rule it
+does not report is recorded and the plant keeps the others), that tsc
+5.9.3 reports the type plant as TS2345, that the typecheck stays `Clean`
+in pod L and the lint in pod T, and the share the content skip drops; and
+`scripted_fixture` in `oci-acceptance` keeps a grep stand-in lint and
+reports a `/bin/true` typecheck `NotConfigured` with J9 named.

@@ -23,16 +23,25 @@
 //!   report as `Findings` with the planted file in its tail.
 //! - **Pod G**: the base with the guarded link replaced by a file, whose
 //!   open must fail at the guard step and leave no pod.
+//! - **Pods L and T** of the code-check probe (#281, ADR-078): the base
+//!   with the lint plant (L) or the type plant (T) appended to the 8
+//!   places a fixed id draws, each through the port's `probe_checks`; the
+//!   lint must report L and stay clean on T, the typecheck the other way
+//!   round. Before them: the candidates and the share the content skip
+//!   drops (printed), and at the end of the main pod Biome on the places
+//!   with the lint plant, per rule (printed).
 //!
-//! Pods K, P and G open only while no other pod of the test is open.
+//! Pods K, P, G, L and T open only while no other pod of the test is open.
 
 use std::collections::BTreeSet;
 use std::fs;
 
 use boneli_app::{
-    CodeCheck, CodeCheckOutcome, CodeCheckRun, Command, ExitStatus, Limits, PreparedId, Replica,
-    ReplicaError, ReplicaPodId, Sandbox, TreePath, WorkspaceBytes,
+    CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, Command, ExitStatus, Git, Limits, Place,
+    PreparedId, RelativePath, Replica, ReplicaError, ReplicaPodId, Sandbox, SuiteInfo, TreePath,
+    WorkspaceBytes, candidates, places, planted,
 };
+use boneli_git_cli::GitCli;
 use boneli_replica_toml::Config;
 use boneli_workspace::DEFAULT_MAX_NODES;
 
@@ -55,6 +64,10 @@ pub(crate) struct CodeCheckProbes {
     /// The passed cases per suite measured before the checks, printed
     /// next to the baseline's.
     pub passed_before: &'static [(&'static str, u64)],
+    /// The directories of the typecheck's projects, by which a place is
+    /// printed as inside one or not (a lower bound: `tsc` also follows
+    /// imports).
+    pub typecheck_projects: &'static [&'static str],
 }
 
 /// The name rule of ADR-075 D1 as `boneli-verifier-replica` applies it
@@ -707,4 +720,276 @@ pub(super) fn pod_g(
         Ok((pod, runs)) => panic!("pod G opened: {pod:?}, {runs:?}"),
     }
     assert_eq!(pod_cgroups(), before, "pod G left a pod behind");
+}
+
+/// The fresh id the probe's places are drawn with here: fixed, so every
+/// run of the acceptance plants the same files (ADR-078, D1).
+const PROBE_ID: &str = "replica-acceptance-probe";
+
+/// The places of the probe on the checkout, drawn as the build draws them
+/// (ADR-078, D1), with the candidates they came from. Prints the
+/// candidates, the share of them the content skip drops, by reason, and
+/// each place with whether a lint path or a typecheck project holds it.
+pub(super) fn probe_places(
+    git: &GitCli,
+    checkout: &CheckoutId,
+    loaded: &Config,
+    runner_paths: &[String],
+    probes: &CodeCheckProbes,
+) -> Vec<Place> {
+    let declared: Vec<CodeCheck> = loaded.checks.declared().map(|(c, _)| c).collect();
+    let suites: Vec<SuiteInfo> = loaded
+        .tests
+        .suites
+        .iter()
+        .map(|s| SuiteInfo {
+            name: s.name.clone(),
+            suffixes: s.suffixes.clone(),
+            min_passed: s.min_passed,
+        })
+        .collect();
+    let runner: Vec<RelativePath> = runner_paths
+        .iter()
+        .map(|p| RelativePath::parse(p).expect("a runner path"))
+        .collect();
+    let tree = git.files(checkout).expect("the checkout's files");
+    let found = candidates(&tree, &declared, &suites, &runner);
+    // The content skip over every candidate, by reason (ADR-078, D1).
+    let (mut large, mut binary, mut suppressed) = (0usize, 0usize, 0usize);
+    for path in &found.files {
+        let content = git
+            .read(checkout, path)
+            .expect("read")
+            .expect("a tracked file");
+        if content.len() > boneli_app::check_probe::MAX_PLACE_BYTES {
+            large += 1;
+        } else if std::str::from_utf8(&content).is_err() {
+            binary += 1;
+        } else if boneli_app::check_probe::accepted(&content).is_none() {
+            suppressed += 1;
+        }
+    }
+    let total = found.files.len();
+    let skipped = large + binary + suppressed;
+    println!(
+        "replica acceptance: probe candidates: {total} of {} tracked files ({:?}); the content \
+         skip drops {skipped} ({:.2} %): {large} over {} B, {binary} not UTF-8, {suppressed} \
+         holding a suppression",
+        tree.files.len(),
+        found.family,
+        100.0 * skipped as f64 / total.max(1) as f64,
+        boneli_app::check_probe::MAX_PLACE_BYTES
+    );
+    let picked = places(&found.files, PROBE_ID, |p| git.read(checkout, p)).expect("the places");
+    assert_eq!(
+        picked.len(),
+        boneli_app::PROBE_PLACES,
+        "8 places on Cal.diy"
+    );
+    let lint_paths = lint_paths(loaded);
+    let (mut in_lint, mut in_project) = (0, 0);
+    for place in &picked {
+        let path = place.path.as_str();
+        let lint = lint_paths.iter().any(|r| beneath(path, r));
+        let project = probes.typecheck_projects.iter().any(|r| beneath(path, r));
+        in_lint += usize::from(lint);
+        in_project += usize::from(project);
+        println!(
+            "replica acceptance: probe place {path}: {} B, under a lint path: {lint}, in a \
+             typecheck project: {project}",
+            place.content.len()
+        );
+    }
+    println!(
+        "replica acceptance: probe places under a lint path: {in_lint} of {}, in a typecheck \
+         project: {in_project} of {}",
+        picked.len(),
+        picked.len()
+    );
+    picked
+}
+
+/// The paths the lint command names: its arguments after `lint` that are
+/// no flag.
+fn lint_paths(loaded: &Config) -> Vec<String> {
+    let spec = loaded.checks.get(CodeCheck::Lint).expect("a lint check");
+    let args: Vec<String> = spec.run.args.iter().filter_map(|a| a.literal()).collect();
+    let at = args.iter().position(|a| a == "lint").expect("biome lint");
+    args[at + 1..]
+        .iter()
+        .filter(|a| !a.starts_with('-'))
+        .cloned()
+        .collect()
+}
+
+/// The rules of the lint plant, as Biome names them in a diagnostic's
+/// header (ADR-078, D2).
+const LINT_PLANT_RULES: [&str; 3] = [
+    "lint/suspicious/noDebugger",
+    "lint/suspicious/noDuplicateCase",
+    "lint/correctness/noEmptyPattern",
+];
+
+/// Biome at `--diagnostic-level=error` on the places under a lint path,
+/// each holding the lint plant as pod L holds it, in the main pod (last,
+/// after the trace): the diagnostics per rule of the plant, printed. A
+/// rule whose count is below the number of places is one Biome does not
+/// report at error level there (ADR-078, D2).
+pub(super) fn biome_per_rule(pods: &Pods, pod: &ReplicaPodId, loaded: &Config, picked: &[Place]) {
+    let lint_paths = lint_paths(loaded);
+    let linted: Vec<&Place> = picked
+        .iter()
+        .filter(|p| lint_paths.iter().any(|r| beneath(p.path.as_str(), r)))
+        .collect();
+    assert!(!linted.is_empty(), "no place under a lint path");
+    for place in &linted {
+        // The file cut to its content without trailing whitespace, then
+        // the rest of what `planted` writes: byte for byte pod L's file.
+        let kept = place.content.trim_end().len();
+        let full = planted(&place.content, CodeCheck::Lint);
+        let (status, text) = sh(
+            pods,
+            pod,
+            "cd /workspace && truncate -s \"$2\" -- \"$1\" && printf '%s' \"$3\" >> \"$1\"",
+            &[place.path.as_str(), &kept.to_string(), &full[kept..]],
+        );
+        assert_eq!(
+            status,
+            ExitStatus::Code(0),
+            "planting {}: {text}",
+            place.path.as_str()
+        );
+    }
+    let mut args = vec![
+        "/workspace/node_modules/@biomejs/biome/bin/biome",
+        "lint",
+        "--colors=off",
+        "--diagnostic-level=error",
+        "--max-diagnostics=200",
+    ];
+    args.extend(linted.iter().map(|p| p.path.as_str()));
+    let (status, text) = sh(
+        pods,
+        pod,
+        "cd /workspace && exec /usr/local/bin/node \"$@\"",
+        &args,
+    );
+    let counts: Vec<(&str, usize)> = LINT_PLANT_RULES
+        .iter()
+        .map(|rule| (*rule, text.lines().filter(|l| l.contains(rule)).count()))
+        .collect();
+    println!(
+        "replica acceptance: biome on {} place(s) with the lint plant: {status:?}; \
+         diagnostics per rule at --diagnostic-level=error: {counts:?}",
+        linted.len()
+    );
+    let other: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains(" lint/") && !LINT_PLANT_RULES.iter().any(|r| l.contains(r)))
+        .collect();
+    println!(
+        "replica acceptance: biome diagnostics of other rules ({}): {other:?}",
+        other.len()
+    );
+}
+
+/// The TypeScript error codes in a tail (`error TS<n>:`), with counts.
+fn ts_codes(tail: &str) -> Vec<(String, usize)> {
+    let mut codes: Vec<(String, usize)> = Vec::new();
+    for at in tail
+        .match_indices("error TS")
+        .map(|(i, _)| i + "error TS".len())
+    {
+        let code: String = tail[at..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        match codes.iter_mut().find(|(c, _)| *c == code) {
+            Some((_, n)) => *n += 1,
+            None => codes.push((code, 1)),
+        }
+    }
+    codes
+}
+
+/// Pods L and T (ADR-078, D3): the base with the lint plant, then the type
+/// plant, at `picked`, each through `probe_checks`, timed. The lint must
+/// give `Findings` in L and `Clean` in T, the typecheck `Clean` in L and
+/// `Findings` in T, each with its exit; the TypeScript codes of T's tail
+/// are printed. Neither leaves a pod.
+pub(super) fn probe_pods(
+    pods: &Pods,
+    git: &GitCli,
+    checkout: &CheckoutId,
+    held: &Held<'_, Pods>,
+    prepared: &PreparedId,
+    loaded: &Config,
+    picked: &[Place],
+) {
+    assert!(held.open.is_empty(), "pods L and T open alone");
+    for (pod, plant) in [("pod L", CodeCheck::Lint), ("pod T", CodeCheck::Typecheck)] {
+        let files: Vec<(RelativePath, Vec<u8>)> = picked
+            .iter()
+            .map(|p| (p.path.clone(), planted(&p.content, plant).into_bytes()))
+            .collect();
+        let changed = git
+            .with_files(checkout, &files)
+            .expect("the planted checkout");
+        let workspace = WorkspaceBytes::new(git.snapshot(&changed).expect("the snapshot"));
+        let before = pod_cgroups();
+        let started = std::time::Instant::now();
+        let runs = pods
+            .probe_checks(prepared, &workspace)
+            .unwrap_or_else(|e| panic!("probe_checks ({pod}): {e}"));
+        println!(
+            "replica acceptance: probe_checks ({pod}): {:.1} s",
+            started.elapsed().as_secs_f64()
+        );
+        assert_eq!(pod_cgroups(), before, "{pod} left a pod behind");
+        for run in &runs {
+            println!(
+                "replica acceptance: probe check {} ({pod}): {:?}, {:?}, tail {} B",
+                run.check,
+                run.status,
+                run.outcome,
+                run.tail.len()
+            );
+            if run.check == CodeCheck::Typecheck {
+                println!(
+                    "replica acceptance: TypeScript codes in the typecheck's tail ({pod}): {:?}",
+                    ts_codes(&run.tail)
+                );
+            }
+            if run.outcome != CodeCheckOutcome::Clean {
+                println!(
+                    "replica acceptance: --- tail of probe check {} ({pod})\n{}",
+                    run.check, run.tail
+                );
+            }
+        }
+        let declared: Vec<CodeCheck> = loaded.checks.declared().map(|(c, _)| c).collect();
+        assert_eq!(
+            runs.iter().map(|r| r.check).collect::<Vec<_>>(),
+            declared,
+            "{pod}"
+        );
+        for run in &runs {
+            let spec = loaded.checks.get(run.check).expect("a declared check");
+            let want = if run.check == plant {
+                (
+                    CodeCheckOutcome::Findings,
+                    ExitStatus::Code(spec.failure_exit),
+                )
+            } else {
+                (CodeCheckOutcome::Clean, ExitStatus::Code(0))
+            };
+            assert_eq!(
+                (run.outcome, run.status),
+                want,
+                "check {} ({pod}): {}",
+                run.check,
+                run.tail
+            );
+        }
+    }
 }

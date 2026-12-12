@@ -639,6 +639,15 @@ impl Replica for Timing {
         }
         out
     }
+    fn probe_checks(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
+        self.time(String::from("probe_checks"), None, || {
+            self.inner.probe_checks(prepared, workspace)
+        })
+    }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
         self.inner.run_data(pod, run)
     }
