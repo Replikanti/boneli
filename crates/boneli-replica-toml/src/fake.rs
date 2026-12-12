@@ -37,7 +37,9 @@
 //!   or ends with `--signal=<n>` or `--timeout`; it writes `--stdout=<n>`
 //!   bytes counting up from `0` to `9` and again, and `check said <n>` on
 //!   stderr unless `--quiet`; `--refused` reports one refused call. A file planted at
-//!   `/workspace/check-exit` overrides the exit with the number it holds.
+//!   `/workspace/check-exit` overrides the exit with the number it holds;
+//!   with `--when=<text>:<n>` it exits `<n>` when the pod's workspace
+//!   bytes hold `<text>`, as a check that reads its input (ADR-078).
 //! - `/fake/health`: fails until the pod's health tries pass
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
 //! - `/fake/postgres`: a service; it is only started.
@@ -632,8 +634,19 @@ impl FakeSandbox {
                     .files
                     .get("/workspace/check-exit")
                     .and_then(|b| std::str::from_utf8(b).ok()?.trim().parse().ok());
-                let code =
-                    planted.unwrap_or_else(|| i32::try_from(number(args, "--exit=")).unwrap_or(0));
+                let seen = flag(args, "--when=")
+                    .and_then(|when| when.rsplit_once(':'))
+                    .filter(|(text, _)| {
+                        pod.spec
+                            .workspace
+                            .as_bytes()
+                            .windows(text.len().max(1))
+                            .any(|w| w == text.as_bytes())
+                    })
+                    .and_then(|(_, code)| code.parse().ok());
+                let code = planted
+                    .or(seen)
+                    .unwrap_or_else(|| i32::try_from(number(args, "--exit=")).unwrap_or(0));
                 let stdout = (0..number(args, "--stdout="))
                     .map(|k| b"0123456789"[k % 10])
                     .collect();

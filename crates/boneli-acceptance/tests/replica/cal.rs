@@ -87,6 +87,17 @@ pub(super) fn cal_diy() {
                 traced_step: "generate",
                 // ADR-058 D10, ADR-071: before the checks.
                 passed_before: &[("timezone", 62), ("integration", 114), ("unit", 4_128)],
+                // The projects of the typecheck's loop in `cal-diy.toml`.
+                typecheck_projects: &[
+                    "packages/trpc",
+                    "apps/web",
+                    "packages/app-store",
+                    "packages/ui",
+                    "packages/coss-ui",
+                    "packages/embeds/embed-core",
+                    "packages/embeds/embed-react",
+                    "packages/embeds/embed-snippet",
+                ],
             }),
         },
     );

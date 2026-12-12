@@ -33,6 +33,7 @@ pub mod agent;
 pub mod build_bounds;
 pub mod build_environment;
 pub mod build_store;
+pub mod check_probe;
 pub mod clock;
 pub mod contract;
 pub mod data;
@@ -66,6 +67,10 @@ pub use build_environment::{
     BuildEnvironment, BuildEnvironmentError, BuildReport, BuildRequest, RunnerPlants, Source,
 };
 pub use build_store::{BuildLog, BuildStart, BuildStore, replay_build};
+pub use check_probe::{
+    Candidates, Family, PROBE_PLACES, PROBE_READS, Place, candidates, holds_plant, place_order,
+    places, planted,
+};
 pub use clock::Clock;
 pub use data::{DataError, DataSnapshot, DatabaseCopy, SnapshotId, SnapshotSource};
 pub use debug_ticket::{
@@ -87,8 +92,8 @@ pub use job::{JobFailure, MAX_DETAIL_BYTES, cap_detail, cap_text};
 pub use onboard_repo::{OnboardRepo, OnboardRequest, Onboarded};
 pub use path::{RelativePath, TreePath, TreePathProblem, Uncitable};
 pub use replica::{
-    Adoption, AgentPolicy, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome, CatalogueImage,
-    CodeCheck, CodeCheckOutcome, CodeCheckRun, ExcludedFiles, FailureKind,
+    Adopted, Adoption, AgentPolicy, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome,
+    CatalogueImage, CodeCheck, CodeCheckOutcome, CodeCheckRun, ExcludedFiles, FailureKind,
     MAX_ADOPTED_CONFIG_BYTES, MAX_ADOPTED_MIN_PASSED, MAX_PLANT_BYTES, PrepareReport, PreparedId,
     PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Selection,
     SuiteInfo, SuiteRun, TestCase, TestReport, adopted_values, plant_problem,

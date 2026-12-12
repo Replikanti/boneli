@@ -4014,6 +4014,30 @@ enum ReplicaBug {
     AdoptAsOperator,
     /// A refused `adopt` gives the input back.
     AdoptAcceptsPartial,
+    /// `probe_checks` drops its last run (ADR-078, D3).
+    ProbeDropsLastRun,
+    /// `probe_checks` runs the checks on the workspace the last `prepare`
+    /// was given, not on its own.
+    ProbeOnPreparedWorkspace,
+    /// `probe_checks` is `open_checked` and `close`, so it runs the data
+    /// steps.
+    ProbeRunsData,
+    /// `probe_checks` leaves a pod open after its runs.
+    ProbeKeepsPod,
+    /// A failed `probe_checks` leaves a pod open.
+    ProbeKeepsPodOnError,
+    /// `probe_checks` of a configuration without checks opens and closes
+    /// a pod.
+    ProbePodWithoutChecks,
+    /// `adopt` drops every code check (ADR-078, D6).
+    AdoptDropsChecks,
+    /// `adopt` keeps every declared check when it is told to keep none.
+    AdoptKeepsAllWhenNone,
+    /// `adopt` drops a kept check the configuration does not declare
+    /// instead of refusing it.
+    AdoptSkipsUndeclared,
+    /// `adopt` keeps a check named twice once instead of refusing it.
+    AdoptDedupsChecks,
 }
 
 struct ReplicaMutant {
@@ -4028,6 +4052,9 @@ struct ReplicaMutant {
     last_prepared: Mutex<Option<PreparedId>>,
     /// The code checks run so far (`CopyPerCheck`).
     check_runs: Mutex<u64>,
+    /// The workspace the last `prepare` was given
+    /// (`ProbeOnPreparedWorkspace`).
+    prepared_workspace: Mutex<Option<WorkspaceBytes>>,
 }
 
 impl ReplicaMutant {
@@ -4115,6 +4142,11 @@ impl Replica for ReplicaMutant {
                         Some(prepared.clone());
                 }
                 report
+            }
+            ReplicaBug::ProbeOnPreparedWorkspace => {
+                *Mutex::lock(&self.prepared_workspace).expect("not poisoned") =
+                    Some(workspace.clone());
+                self.inner.prepare(config, workspace, egress)
             }
             _ => self.inner.prepare(config, workspace, egress),
         }
@@ -4234,6 +4266,63 @@ impl Replica for ReplicaMutant {
             _ => {}
         }
         Ok((pod, runs))
+    }
+
+    fn probe_checks(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
+        // A pod on an empty workspace, left open where its open succeeds
+        // (a configuration whose data steps fail opens none).
+        let leak = || {
+            let empty = WorkspaceBytes::new(Vec::new());
+            let _ = self.inner.open(prepared, Phase::Verify, &empty, Vec::new());
+        };
+        match self.bug {
+            ReplicaBug::ProbeDropsLastRun => {
+                let mut runs = self.inner.probe_checks(prepared, workspace)?;
+                runs.pop();
+                Ok(runs)
+            }
+            ReplicaBug::ProbeOnPreparedWorkspace => {
+                let given = Mutex::lock(&self.prepared_workspace)
+                    .expect("not poisoned")
+                    .clone()
+                    .unwrap_or_else(|| workspace.clone());
+                self.inner.probe_checks(prepared, &given)
+            }
+            ReplicaBug::ProbeRunsData => {
+                let (pod, runs) = self.inner.open_checked(prepared, workspace)?;
+                self.inner.close(&pod)?;
+                Ok(runs)
+            }
+            ReplicaBug::ProbeKeepsPod => {
+                let runs = self.inner.probe_checks(prepared, workspace)?;
+                if !runs.is_empty() {
+                    leak();
+                }
+                Ok(runs)
+            }
+            ReplicaBug::ProbeKeepsPodOnError => {
+                let got = self.inner.probe_checks(prepared, workspace);
+                if got.is_err() {
+                    leak();
+                }
+                got
+            }
+            ReplicaBug::ProbePodWithoutChecks => {
+                let runs = self.inner.probe_checks(prepared, workspace)?;
+                if runs.is_empty() {
+                    let pod = self
+                        .inner
+                        .open(prepared, Phase::Verify, workspace, Vec::new())?;
+                    self.inner.close(&pod)?;
+                }
+                Ok(runs)
+            }
+            _ => self.inner.probe_checks(prepared, workspace),
+        }
     }
 
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
@@ -4485,8 +4574,51 @@ impl Replica for ReplicaMutant {
                 let kept = Adoption {
                     minimums,
                     egress: adoption.egress.clone(),
+                    checks: adoption.checks.clone(),
                 };
                 self.inner.adopt(config, &kept)
+            }
+            ReplicaBug::AdoptDropsChecks => {
+                let none = Adoption {
+                    checks: Vec::new(),
+                    ..adoption.clone()
+                };
+                self.inner.adopt(config, &none)
+            }
+            ReplicaBug::AdoptKeepsAllWhenNone if adoption.checks.is_empty() => {
+                // The widest set the configuration declares.
+                let sets = [
+                    CodeCheck::ALL.to_vec(),
+                    vec![CodeCheck::Lint],
+                    vec![CodeCheck::Typecheck],
+                ];
+                sets.into_iter()
+                    .map(|checks| {
+                        let all = Adoption {
+                            checks,
+                            ..adoption.clone()
+                        };
+                        self.inner.adopt(config, &all)
+                    })
+                    .find(Result::is_ok)
+                    .unwrap_or_else(|| self.inner.adopt(config, adoption))
+            }
+            ReplicaBug::AdoptSkipsUndeclared if !adoption.checks.is_empty() => {
+                match self.inner.adopt(config, adoption) {
+                    Err(ReplicaError::Config { .. }) => {
+                        let none = Adoption {
+                            checks: Vec::new(),
+                            ..adoption.clone()
+                        };
+                        self.inner.adopt(config, &none)
+                    }
+                    got => got,
+                }
+            }
+            ReplicaBug::AdoptDedupsChecks => {
+                let mut once = adoption.clone();
+                once.checks.dedup();
+                self.inner.adopt(config, &once)
             }
             ReplicaBug::AdoptAsOperator => {
                 self.inner
@@ -4646,6 +4778,8 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         uncovered: Vec::new(),
         command_suffixes: Vec::new(),
         checks: Vec::new(),
+        setup_fails_on: None,
+        data_fails: false,
     }
 }
 
@@ -4947,6 +5081,20 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                 ),
                 (b"replica-checks".to_vec(), replica_checks_script()),
                 (
+                    b"replica-setup-failing".to_vec(),
+                    ReplicaScript {
+                        setup_fails_on: Some(String::from("test")),
+                        ..replica_checks_script()
+                    },
+                ),
+                (
+                    b"replica-data-failing".to_vec(),
+                    ReplicaScript {
+                        data_fails: true,
+                        ..replica_checks_script()
+                    },
+                ),
+                (
                     b"replica-checks-first".to_vec(),
                     replica_checks_first_script(),
                 ),
@@ -4980,6 +5128,7 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             first: Mutex::new(None),
             last_prepared: Mutex::new(None),
             check_runs: Mutex::new(0),
+            prepared_workspace: Mutex::new(None),
         },
         config: replica_config(b"replica"),
         refused: replica_config(b"format = 2"),
@@ -5056,6 +5205,13 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         with_checks_runner_paths: replica_checks_script().runner_paths,
         checks_first: replica_config(b"replica-checks-first"),
         agent_checks: replica_config(REPLICA_AGENT_CHECKS),
+        planted_workspace: {
+            let mut tree = unpack_tree(replica_workspace().as_bytes()).expect("a packed tree");
+            tree.insert(TreePath::from(path("src/a.ts")), b"lint-finding\n".to_vec());
+            WorkspaceBytes::new(pack_tree(&tree))
+        },
+        setup_failing: replica_config(b"replica-setup-failing"),
+        data_failing: replica_config(b"replica-data-failing"),
     }
 }
 
@@ -5078,12 +5234,18 @@ fn replica_checks_script() -> ReplicaScript {
                 failure_exit: 1,
                 otherwise: CodeCheckOutcome::Clean,
                 after_setup: true,
+                scope: Vec::new(),
+                finds_plants: false,
+                ignores_input: false,
             },
             ScriptCheck {
                 check: CodeCheck::Typecheck,
                 failure_exit: REPLICA_TYPE_FAILURE_EXIT,
                 otherwise: CodeCheckOutcome::Findings,
                 after_setup: true,
+                scope: Vec::new(),
+                finds_plants: false,
+                ignores_input: false,
             },
         ],
         runner_paths,
@@ -5099,6 +5261,9 @@ fn replica_broken_check_script() -> ReplicaScript {
             failure_exit: 1,
             otherwise: CodeCheckOutcome::Broken,
             after_setup: true,
+            scope: Vec::new(),
+            finds_plants: false,
+            ignores_input: false,
         }],
         ..replica_script(3)
     }
@@ -5115,12 +5280,18 @@ fn replica_checks_first_script() -> ReplicaScript {
                 failure_exit: 1,
                 otherwise: CodeCheckOutcome::Clean,
                 after_setup: false,
+                scope: Vec::new(),
+                finds_plants: false,
+                ignores_input: false,
             },
             ScriptCheck {
                 check: CodeCheck::Typecheck,
                 failure_exit: REPLICA_TYPE_FAILURE_EXIT,
                 otherwise: CodeCheckOutcome::Clean,
                 after_setup: true,
+                scope: Vec::new(),
+                finds_plants: false,
+                ignores_input: false,
             },
         ],
         setup_writes: vec![(
@@ -5514,6 +5685,16 @@ pub fn mutants() -> Vec<Mutant> {
             move || contract::replica::run(|| replicas(bug), &ReplicaPods),
         )
     };
+    let replica_probe_pod = |sub, bug| {
+        sub_mutant("Replica", "probe-checks-leaves-no-pod", sub, move || {
+            contract::replica::run(|| replicas(bug), &ReplicaPods)
+        })
+    };
+    let replica_adopt_check = |sub, bug| {
+        sub_mutant("Replica", "adopt-keeps-only-kept-checks", sub, move || {
+            contract::replica::run(|| replicas(bug), &ReplicaPods)
+        })
+    };
     all.extend([
         sandbox("distinct-ids", SandboxBug::SameId),
         sandbox("copy-out-after-write", SandboxBug::Truncates),
@@ -5658,6 +5839,18 @@ pub fn mutants() -> Vec<Mutant> {
             ReplicaBug::ChecksAfterSetup,
         ),
         replica(
+            "probe-checks-runs-what-open-checked-runs",
+            ReplicaBug::ProbeDropsLastRun,
+        ),
+        replica(
+            "probe-checks-sees-the-workspace",
+            ReplicaBug::ProbeOnPreparedWorkspace,
+        ),
+        replica("probe-checks-runs-no-data-step", ReplicaBug::ProbeRunsData),
+        replica_probe_pod("after-runs", ReplicaBug::ProbeKeepsPod),
+        replica_probe_pod("after-error", ReplicaBug::ProbeKeepsPodOnError),
+        replica_probe_pod("without-checks", ReplicaBug::ProbePodWithoutChecks),
+        replica(
             "agent-config-declares-no-code-check",
             ReplicaBug::AgentChecks,
         ),
@@ -5721,6 +5914,10 @@ pub fn mutants() -> Vec<Mutant> {
             "adopt-refuses-partial-minimums",
             ReplicaBug::AdoptAcceptsPartial,
         ),
+        replica_adopt_check("one-kept", ReplicaBug::AdoptDropsChecks),
+        replica_adopt_check("none-kept", ReplicaBug::AdoptKeepsAllWhenNone),
+        replica_adopt_check("undeclared-refused", ReplicaBug::AdoptSkipsUndeclared),
+        replica_adopt_check("twice-refused", ReplicaBug::AdoptDedupsChecks),
     ]);
     let build_store = |clause, bug| {
         mutant("BuildStore", clause, move || {
