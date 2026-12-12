@@ -269,6 +269,37 @@ fn pid_file(n: usize) -> String {
 /// `RESTARTING`, a SIGTERM), which the guard must not take for a crash.
 const LOW_LIMIT: &str = "--workerIdleMemoryLimit=1000";
 
+/// Where [`IDLE`] writes the pid of each worker it holds.
+const IDLE_MARKER: &str = "/tmp/boneli-idle-workers";
+
+/// A preload for every process of the fresh pod (`NODE_OPTIONS`, review
+/// run 1 of #295, F2): in a jest-worker child that is told to end
+/// (`CHILD_MESSAGE_END`, 2) without having been sent a call
+/// (`CHILD_MESSAGE_CALL`, 1), it writes its pid to [`IDLE_MARKER`] and
+/// spins for 3 s, six times jest-worker's `FORCE_EXIT_DELAY`, so jest
+/// force-exits a worker that ran no test file. A child that was sent a
+/// call ends as it would: the listener goes on the end message in every
+/// child, as one left on the channel keeps a child from exiting.
+const IDLE: &str = r#"if (process.send) {
+  let called = false;
+  const on = (m) => {
+    called ||= Array.isArray(m) && m[0] === 1;
+    if (Array.isArray(m) && m[0] === 2) {
+      process.removeListener("message", on);
+    }
+    if (Array.isArray(m) && m[0] === 2 && !called) {
+      require("fs").appendFileSync("/tmp/boneli-idle-workers", `${process.pid}\n`);
+      const end = Date.now() + 3000;
+      while (Date.now() < end) {}
+    }
+  };
+  process.on("message", on);
+}
+"#;
+
+/// The fresh pod's addition to the suite's variables: [`IDLE`] preloaded.
+const IDLE_OPTIONS: &str = "NODE_OPTIONS = \"--require=/workspace/scratch/idle.cjs\", ";
+
 /// The spellings jest's argument parser reads as `--runInBand` or
 /// `--detectOpenHandles`, either of which runs jest's test files in its
 /// own process, beside the reporters (ADR-077, D4): each argument's name
@@ -953,6 +984,7 @@ pub(super) fn end_to_end() {
     held.prepared.clear();
 
     memory_restarts(&pods, &egress, &text, &workspace);
+    fresh_workers(&pods, &egress, &text, &workspace);
     tools_dir_taken_fails_prepare(&pods, &scratch, &egress, &text, &workspace);
     egress_checked(&egress);
     drop(held);
@@ -1407,6 +1439,74 @@ fn memory_restarts(pods: &Pods, egress: &Egress, text: &str, workspace: &Workspa
     );
     assert!(file.green, "{}", shown(&file));
     green_single(pods, &pod, &names[1], " pid 2");
+    timed("close", || pods.close(&pod)).expect("close");
+    timed("release", || pods.release(&prepared)).expect("release");
+}
+
+/// A run the guard fails: exit 1 beside a report whose cases passed,
+/// which the verdict refuses as a disagreement (ADR-077, D4).
+fn refused(got: &Result<TestReport, ReplicaError>, what: &str) {
+    assert!(
+        matches!(got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        "{what}: {}",
+        outcome_text(got)
+    );
+}
+
+/// The guard counts a forced exit only for a worker that was sent a test
+/// file since it started (ADR-077, D4; review run 1 of #295, F2): the
+/// configuration again with [`IDLE`] preloaded in the suite's processes,
+/// so a worker that ran no file outlives jest-worker's force-exit delay.
+/// A single test runs one file on two workers: the idle one is
+/// force-exited, [`IDLE_MARKER`] shows it, and the run is green. The file
+/// of [`LATE`] in the same pod is force-exited after running its file,
+/// and that run is not green.
+fn fresh_workers(pods: &Pods, egress: &Egress, text: &str, workspace: &WorkspaceBytes) {
+    assert_eq!(text.matches("TZ = \"UTC\", ").count(), 1);
+    let fresh = text.replace("TZ = \"UTC\", ", &format!("TZ = \"UTC\", {IDLE_OPTIONS}"));
+    let prepared = timed("prepare (the fresh pod)", || {
+        pods.prepare(&operator(&fresh), workspace, Some(egress.broker()))
+            .result
+    })
+    .unwrap_or_else(|e| panic!("prepare: {e}"));
+    let opened = workspace_plus(
+        workspace,
+        vec![
+            ("scratch/idle.cjs", IDLE.as_bytes().to_vec()),
+            ("scratch/late.test.js", LATE.as_bytes().to_vec()),
+        ],
+    );
+    let pod = timed("open (the fresh pod)", || {
+        pods.open(&prepared, Phase::Verify, &opened, vec![])
+    })
+    .unwrap_or_else(|e| panic!("open: {e}"));
+    let idle = |pods: &Pods| {
+        exec(
+            pods,
+            &pod,
+            "app",
+            "/bin/sh",
+            &[
+                "-c",
+                "cat -- \"$1\" 2>/dev/null | wc -l",
+                "idle",
+                IDLE_MARKER,
+            ],
+        )
+    };
+    green_single(pods, &pod, "test/unit.test.js", " top level first");
+    let held = idle(pods);
+    println!("replica acceptance: idle workers held past the force-exit delay: {held}");
+    assert_ne!(held, "0", "no worker ran idle, so nothing was force-exited");
+    exec(pods, &pod, "app", "/bin/rm", &["-f", IDLE_MARKER]);
+    let late = timed("file scratch/late.test.js in the fresh pod", || {
+        pods.test(&pod, &run("r6"), &whole("scratch/late.test.js"))
+    });
+    println!(
+        "replica acceptance: file scratch/late.test.js in the fresh pod: {}",
+        outcome_text(&late)
+    );
+    refused(&late, "file scratch/late.test.js in the fresh pod");
     timed("close", || pods.close(&pod)).expect("close");
     timed("release", || pods.release(&prepared)).expect("release");
 }

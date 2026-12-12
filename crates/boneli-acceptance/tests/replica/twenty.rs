@@ -470,12 +470,11 @@ mod.syncBuiltinESMExports();
 /// Where [`TRACE_HOOK`] writes.
 const TRACE_LOG: &str = "/tmp/boneli-trace.log";
 
-/// One line of the trace log: kind, step, pid, `w` for a jest worker,
-/// and the workspace path from the root.
+/// One line of the trace log: kind, step, `w` for a jest worker, and the
+/// workspace path from the root.
 struct Traced {
     kind: String,
     step: String,
-    pid: String,
     worker: bool,
     path: String,
 }
@@ -486,7 +485,7 @@ fn traced(log: &str) -> (Vec<Traced>, BTreeSet<String>) {
     let mut hooks = BTreeSet::new();
     for line in log.lines() {
         let mut parts = line.splitn(5, ' ');
-        let (Some(kind), Some(step), Some(pid), Some(role), Some(file)) = (
+        let (Some(kind), Some(step), Some(_), Some(role), Some(file)) = (
             parts.next(),
             parts.next(),
             parts.next(),
@@ -505,7 +504,6 @@ fn traced(log: &str) -> (Vec<Traced>, BTreeSet<String>) {
         lines.push(Traced {
             kind: kind.to_owned(),
             step: step.to_owned(),
-            pid: pid.to_owned(),
             worker: role == "w",
             path: rel.to_owned(),
         });
@@ -573,6 +571,38 @@ fn executed(lines: &[Traced], keep: impl Fn(&Traced) -> bool) -> BTreeSet<String
         .collect()
 }
 
+/// The trace log, cut down in the pod to what [`traced`] keeps: the hook
+/// lines, then every distinct line of a workspace file outside
+/// `node_modules` with its process id dropped; and the number of distinct
+/// processes that wrote a line. Read through the sandbox port with a cap
+/// of 16 MiB, never printed.
+fn trace_log(check: &PodCheck<'_>) -> (Vec<Traced>, BTreeSet<String>, usize) {
+    let script = "set -eu; f=$1; \
+         cut -d' ' -f3 \"$f\" | sort -u | wc -l; \
+         awk '$1 == \"hooks\" || ($5 ~ /^[/]workspace[/]/ && $0 !~ /[/]node_modules[/]/) \
+         { $3 = \"-\"; print }' \"$f\" | sort -u";
+    let (status, stdout, _) = run_raw(
+        check,
+        "/bin/sh",
+        vec![
+            "-c".to_owned(),
+            script.to_owned(),
+            "trace".to_owned(),
+            TRACE_LOG.to_owned(),
+        ],
+        Vec::new(),
+        60_000,
+    );
+    let text = String::from_utf8_lossy(&stdout).into_owned();
+    check.out.check(status == ExitStatus::Code(0), || {
+        format!("the trace log: {status:?}")
+    });
+    let (count, rest) = text.split_once('\n').unwrap_or((text.as_str(), ""));
+    let pids = count.trim().parse().unwrap_or(0);
+    let (lines, hooks) = traced(rest);
+    (lines, hooks, pids)
+}
+
 /// `setup_trace` (F3 of #205's review): every setup step again with the
 /// trace hook, then what the steps executed and looked up in the
 /// workspace outside the sealed trees: per step and per workspace, which
@@ -612,15 +642,12 @@ fn setup_trace(check: &PodCheck<'_>) {
             format!("setup trace: setup.step[{n}]: {status:?}")
         });
     }
-    let log = sh(check, "exec cat -- \"$1\"", &[TRACE_LOG]);
-    let (lines, hooks) = traced(&log);
-    let pids: BTreeSet<&str> = lines.iter().map(|l| l.pid.as_str()).collect();
+    let (lines, hooks, pids) = trace_log(check);
     out.say(format!(
-        "setup trace: {} step(s) again in {:.1} s, hooks {hooks:?}, {} process(es) with a \
-         workspace line, {} workspace line(s)",
+        "setup trace: {} step(s) again in {:.1} s, hooks {hooks:?}, {pids} process(es) \
+         traced, {} distinct workspace line(s) outside node_modules",
         check.config.setup.len(),
         started.elapsed().as_secs_f64(),
-        pids.len(),
         lines.len()
     ));
     let all = executed(&lines, |_| true);
@@ -726,8 +753,7 @@ fn test_trace(check: &PodCheck<'_>) {
         environment,
         suite.limits.wall_ms,
     );
-    let log = sh(check, "exec cat -- \"$1\"", &[TRACE_LOG]);
-    let (lines, hooks) = traced(&log);
+    let (lines, hooks, _) = trace_log(check);
     let parent: Vec<Traced> = lines.into_iter().filter(|l| !l.worker).collect();
     let runner: Vec<String> = check
         .config
@@ -821,9 +847,9 @@ fn in_pod(check: &PodCheck<'_>) {
     properties_probe(check);
     swcrc_probe(check);
     marked_probe(check);
+    memory_probe(check);
     setup_trace(check);
     test_trace(check);
-    memory_probe(check);
 }
 
 pub(super) fn twenty() {
