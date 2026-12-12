@@ -48,8 +48,9 @@ use boneli_sandbox_linux::SHIM_PATH;
 
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
 use crate::support::env_builder::{
-    ATTEMPTS, BUILD_COST_MICRO_USD, BUILD_DURATION_MS, Rig, accept, build_lines, check_lines,
-    counted_cost_line, print_block, raw_texts, tree_bytes, tree_problems,
+    ATTEMPTS, BUILD_COST_MICRO_USD, BUILD_DURATION_MS, Rig, RigRepository, accept,
+    acceptance_policy, budget, build_lines, check_lines, counted_cost_line, print_block, raw_texts,
+    tree_bytes, tree_problems,
 };
 use crate::support::{
     AGENT_USER, BINARY_VAR, SHIM_VAR, Scratch, agent_sandbox, hex, name, named_binary, node_image,
@@ -276,6 +277,9 @@ fn fixture() {
         sandbox,
         scratch,
         &egress_binary,
+        RigRepository::Fixture,
+        acceptance_policy(),
+        budget(),
     );
     let problems = tree_problems(&rig.tree());
     assert!(
@@ -1081,6 +1085,7 @@ mod judge_evidence {
         CheckRun {
             green: true,
             files: BTreeMap::from([("test/unit.test.js".to_owned(), 5)]),
+            files_from: "per-file pods",
             suites: vec![("node".to_owned(), 5)],
             wall_ms: 1,
             baseline_ms: 1,

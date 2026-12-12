@@ -89,7 +89,7 @@ use crate::replica::{
     pull_images, shim_copy, shown, timed,
 };
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
-use crate::support::{NODE, Scratch, TreeRule, fixture_git, host_git, platform};
+use crate::support::{NODE, Scratch, TreeRule, fixture_git, host_git};
 
 /// The excluded test file.
 const EXCLUDED: &str = "test/excluded.test.js";
@@ -862,14 +862,8 @@ fn gates_end_to_end() {
         pod: Arc::clone(&linux),
         created: Mutex::new(Vec::new()),
     });
-    let db = ImageRef {
-        name: "library/postgres".to_owned(),
-        digest: POSTGRES.to_owned(),
-        platform: platform().to_owned(),
-        origin: ImageOrigin::Operator,
-    };
     let pods: Pods =
-        ReplicaPods::new(parts(Arc::clone(&recording), &linux, &store, db)).expect("the parts");
+        ReplicaPods::new(parts(Arc::clone(&recording), &linux, &store)).expect("the parts");
     // The verifier holds its ports in `Arc`s (ADR-065, the adapter), and
     // the pod adapter is not `Sync` (its data factory is a boxed closure);
     // this test runs on one thread.
