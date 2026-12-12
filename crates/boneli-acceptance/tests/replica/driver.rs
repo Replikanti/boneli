@@ -311,22 +311,44 @@ const JEST_FORCE_EXIT: &str = "A worker process has failed to exit gracefully";
 /// The prefix of every message of the guard (ADR-077, D4).
 const GUARD: &str = "boneli jest guard: ";
 
+/// The guard's counts in one suite command's standard error (ADR-077,
+/// D4): workers that ran a test file and were force-exited at the end, and
+/// those restarted for memory after a test file.
+#[derive(Clone, Copy, Default)]
+struct GuardCounts {
+    forced: u64,
+    restarted: u64,
+}
+
+/// The guard's counts in a command's standard error: workers force-exited
+/// after a test file, and workers restarted for memory after one.
+pub(super) fn guard_counts(stderr: &[u8]) -> (u64, u64) {
+    let (_, counts) = guard_kinds(stderr);
+    (counts.forced, counts.restarted)
+}
+
 /// The guard's lines in a command's standard error, each as its kind (the
-/// numbers in it cut), and the workers it counted force-exited.
-fn guard_kinds(stderr: &[u8]) -> (BTreeMap<String, usize>, u64) {
+/// numbers in it cut), and its counts.
+fn guard_kinds(stderr: &[u8]) -> (BTreeMap<String, usize>, GuardCounts) {
     let text = String::from_utf8_lossy(stderr);
     let mut kinds: BTreeMap<String, usize> = BTreeMap::new();
-    let mut forced = 0_u64;
+    let mut counts = GuardCounts::default();
     for line in text.lines() {
         let Some((_, message)) = line.split_once(GUARD) else {
             continue;
         };
-        if message.contains("force-exited at the end of the run") {
-            forced += message
+        let leading = || {
+            message
                 .split(' ')
                 .next()
                 .and_then(|n| n.parse::<u64>().ok())
-                .unwrap_or(0);
+                .unwrap_or(0)
+        };
+        if message.contains("force-exited at the end of the run") {
+            counts.forced += leading();
+        }
+        if message.contains("restarted for memory after a test file") {
+            counts.restarted += leading();
         }
         let kind: String = message
             .chars()
@@ -335,7 +357,7 @@ fn guard_kinds(stderr: &[u8]) -> (BTreeMap<String, usize>, u64) {
             .collect();
         *kinds.entry(kind).or_default() += 1;
     }
-    (kinds, forced)
+    (kinds, counts)
 }
 
 /// One exec as the recorder saw it.
@@ -762,9 +784,9 @@ pub(crate) struct Recorder {
     /// pod's command output is not printed in redacted mode (R1), and a
     /// pod's `memory.peak` is printed as it is destroyed.
     pods: Mutex<BTreeMap<String, (Phase, Option<PathBuf>)>>,
-    /// The workers the guard counted force-exited, per suite command run
-    /// (ADR-077, D4), and the runs whose standard error held jest's notice.
-    forced: Mutex<Vec<(String, u64, usize)>>,
+    /// The guard's counts per suite command run (ADR-077, D4), and the
+    /// times its standard error held jest's notice.
+    forced: Mutex<Vec<(String, GuardCounts, usize)>>,
     /// The last report the adapter read (`cat --`), for a refused one.
     report: Mutex<Vec<u8>>,
     /// The disk charge of every layer sealed, as the seal counted it
@@ -924,7 +946,7 @@ impl Recorder {
     }
 
     /// The guard's counts per suite command run so far.
-    fn forced(&self) -> Vec<(String, u64, usize)> {
+    fn forced(&self) -> Vec<(String, GuardCounts, usize)> {
         self.forced
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -1011,19 +1033,19 @@ impl Sandbox for Recorder {
             && self.jest
             && (seen.what.starts_with("baseline ") || seen.what.starts_with("single "))
         {
-            let (kinds, forced) = guard_kinds(&got.stderr);
+            let (kinds, counts) = guard_kinds(&got.stderr);
             let notice = String::from_utf8_lossy(&got.stderr)
                 .matches(JEST_FORCE_EXIT)
                 .count();
             self.out.say(format!(
-                "{}: workers the guard counted force-exited {forced}, jest's force-exit \
-                 notice {notice} time(s), guard messages by kind {kinds:?}",
-                seen.what
+                "{}: workers the guard counted force-exited {}, restarted for memory {}, \
+                 jest's force-exit notice {notice} time(s), guard messages by kind {kinds:?}",
+                seen.what, counts.forced, counts.restarted
             ));
             self.forced
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push((seen.what.clone(), forced, notice));
+                .push((seen.what.clone(), counts, notice));
         }
         if let Ok(got) = &result
             && !quiet
@@ -3054,17 +3076,24 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     }
     if runner == Runner::Jest {
         let forced = recorder.forced();
-        let baseline: Vec<&(String, u64, usize)> = forced
+        let baseline: Vec<&GuardCounts> = forced
             .iter()
             .filter(|(what, _, _)| what.starts_with("baseline "))
+            .map(|(_, c, _)| c)
             .collect();
         out.say(format!(
             "force-exited workers (ADR-077, D4): baseline {:?}; every suite command run {} \
              run(s), {} worker(s) in all, jest's notice in {} run(s)",
-            baseline.iter().map(|(_, n, _)| n).collect::<Vec<_>>(),
+            baseline.iter().map(|c| c.forced).collect::<Vec<_>>(),
             forced.len(),
-            forced.iter().map(|(_, n, _)| n).sum::<u64>(),
+            forced.iter().map(|(_, c, _)| c.forced).sum::<u64>(),
             forced.iter().filter(|(_, _, n)| *n > 0).count()
+        ));
+        out.say(format!(
+            "workers restarted for memory after a test file (ADR-077, D4): baseline {:?}; \
+             every suite command run {} worker(s) in all",
+            baseline.iter().map(|c| c.restarted).collect::<Vec<_>>(),
+            forced.iter().map(|(_, c, _)| c.restarted).sum::<u64>()
         ));
     }
     df(out, "after", &[&scratch.path(""), Path::new("/tmp")]);

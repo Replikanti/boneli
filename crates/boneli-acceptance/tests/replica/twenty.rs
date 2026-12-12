@@ -9,14 +9,17 @@
 //! Every path and case name below is of an unmarked file of the pinned
 //! commit or of our own scratch files (ADR-077, D7, R4).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::Instant;
 
-use boneli_app::{CaseOutcome, Replica, TestCase, TestReport};
-use boneli_replica_toml::config::Step;
+use boneli_app::{
+    CaseOutcome, Command, ExitStatus, Limits, Replica, Sandbox, TestCase, TestReport,
+};
+use boneli_replica_toml::config::{Environment, Step};
 use boneli_replica_toml::{LoadPolicy, load};
 
-use super::driver::{Checks, PodCheck, Runner, end_to_end, exec_in, summary};
+use super::driver::{Checks, PodCheck, Runner, end_to_end, exec_in, guard_counts, summary};
 use super::jest_fixture::in_band_flags;
 use super::redact::Out;
 use super::{file as whole, operator, run, single};
@@ -351,12 +354,476 @@ fn report_ends(check: &PodCheck<'_>) {
     ));
 }
 
+/// One command in the pod with `environment`: its status, standard output
+/// and standard error. Nothing of the output is printed here (ADR-077,
+/// D7, R1); the callers print counts and screened paths only.
+fn run_raw(
+    check: &PodCheck<'_>,
+    program: &str,
+    args: Vec<String>,
+    environment: Vec<(String, String)>,
+    wall_ms: u64,
+) -> (ExitStatus, Vec<u8>, Vec<u8>) {
+    let out = check.out;
+    let id = out.must_replica(check.pods.sandbox(check.pod), "the pod's sandbox");
+    let got = out.must(
+        check.pods.sandbox_port().exec(
+            &id,
+            &Command {
+                container: crate::name("app"),
+                program: program.to_owned(),
+                args,
+                environment,
+            },
+            &Limits {
+                wall_ms,
+                output_bytes: 16 << 20,
+            },
+        ),
+        &format!("exec {program}"),
+    );
+    (got.status, got.stdout, got.stderr)
+}
+
+/// A configuration's variables with `{junit}` given `junit`.
+fn variables(environment: &Environment, junit: &str) -> Vec<(String, String)> {
+    environment
+        .0
+        .iter()
+        .map(|(k, v)| (k.clone(), v.literal().unwrap_or_else(|| junit.to_owned())))
+        .collect()
+}
+
+/// The trace's hook (`--require` through `NODE_OPTIONS`), on Node 26's
+/// `module.registerHooks`: every CommonJS and ES module a process loads,
+/// by its resolved file; for vite's bundled configuration under
+/// `.cache/vite-temp`, every file the bundle holds (vite writes each one's
+/// name into it as `__vite_injected_original_filename`); every workspace
+/// file read through `fs`, and every workspace name looked up and missing
+/// (`exists`, `stat`, `access`, `readFile`), which shows the names a tool
+/// searches for. Each line carries the step, the process id and whether
+/// the process is a jest worker. Written to a file, never to the output.
+const TRACE_HOOK: &str = r#""use strict";
+const fs = require("fs");
+const path = require("path");
+const { fileURLToPath } = require("url");
+const mod = require("module");
+const append = fs.appendFileSync;
+const tag = `${process.env.BONELI_TRACE_STEP || "?"} ${process.pid} ${process.env.JEST_WORKER_ID ? "w" : "p"}`;
+const log = (kind, file) => { try { append("/tmp/boneli-trace.log", `${kind} ${tag} ${file}\n`); } catch {} };
+const INJECTED = /__vite_injected_original_filename\s*=\s*("(?:[^"\\]|\\.)*")/g;
+const read = fs.readFileSync;
+if (typeof mod.registerHooks === "function") {
+  mod.registerHooks({ load(url, context, next) {
+    const result = next(url, context);
+    if (url.startsWith("file:")) {
+      const file = fileURLToPath(url);
+      log("load", file);
+      if (file.includes("/vite-temp/")) {
+        let source = result.source;
+        if (source == null) { try { source = read(file); } catch { source = ""; } }
+        for (const m of String(source).matchAll(INJECTED)) { try { log("bundled", JSON.parse(m[1])); } catch {} }
+      }
+    }
+    return result;
+  } });
+  log("hooks", "registerHooks");
+} else {
+  const load = mod.prototype.load;
+  mod.prototype.load = function (filename) { log("load", filename); return load.apply(this, arguments); };
+  log("hooks", "load");
+}
+const where = (p) => { try { const s = typeof p === "string" ? p : p instanceof URL ? fileURLToPath(p) : Buffer.isBuffer(p) ? p.toString() : null; return s === null ? null : path.resolve(s); } catch { return null; } };
+const mine = (f) => f !== null && f.startsWith("/workspace/");
+for (const name of ["readFileSync", "existsSync", "statSync", "lstatSync", "accessSync"]) {
+  const old = fs[name];
+  fs[name] = function (p, ...rest) {
+    const f = where(p);
+    try {
+      const r = old.call(this, p, ...rest);
+      if (mine(f)) { if (name === "readFileSync") { log("read", f); } else if (r === false || r === undefined && name !== "accessSync") { log("missing", f); } }
+      return r;
+    } catch (e) { if (mine(f) && e && e.code === "ENOENT") { log("missing", f); } throw e; }
+  };
+}
+for (const name of ["readFile", "stat", "lstat", "access"]) {
+  const old = fs.promises[name];
+  fs.promises[name] = async function (p, ...rest) {
+    const f = where(p);
+    try { const r = await old.call(this, p, ...rest); if (mine(f) && name === "readFile") { log("read", f); } return r; }
+    catch (e) { if (mine(f) && e && e.code === "ENOENT") { log("missing", f); } throw e; }
+  };
+  const cb = fs[name];
+  fs[name] = function (p, ...rest) {
+    const f = where(p);
+    const done = rest[rest.length - 1];
+    if (typeof done !== "function") { return cb.call(this, p, ...rest); }
+    return cb.call(this, p, ...rest.slice(0, -1), (e, ...r) => {
+      if (mine(f)) { if (e && e.code === "ENOENT") { log("missing", f); } else if (!e && name === "readFile") { log("read", f); } }
+      done(e, ...r);
+    });
+  };
+}
+mod.syncBuiltinESMExports();
+"#;
+
+/// Where [`TRACE_HOOK`] writes.
+const TRACE_LOG: &str = "/tmp/boneli-trace.log";
+
+/// One line of the trace log: kind, step, pid, `w` for a jest worker,
+/// and the workspace path from the root.
+struct Traced {
+    kind: String,
+    step: String,
+    pid: String,
+    worker: bool,
+    path: String,
+}
+
+/// The trace log's lines whose file is in the workspace.
+fn traced(log: &str) -> (Vec<Traced>, BTreeSet<String>) {
+    let mut lines = Vec::new();
+    let mut hooks = BTreeSet::new();
+    for line in log.lines() {
+        let mut parts = line.splitn(5, ' ');
+        let (Some(kind), Some(step), Some(pid), Some(role), Some(file)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        if kind == "hooks" {
+            hooks.insert(file.to_owned());
+            continue;
+        }
+        let Some(rel) = file.strip_prefix("/workspace/") else {
+            continue;
+        };
+        lines.push(Traced {
+            kind: kind.to_owned(),
+            step: step.to_owned(),
+            pid: pid.to_owned(),
+            worker: role == "w",
+            path: rel.to_owned(),
+        });
+    }
+    (lines, hooks)
+}
+
+/// Whether a path runs through a `node_modules` folder: sealed, so no fix
+/// changes it.
+fn sealed(path: &str) -> bool {
+    path.split('/').any(|c| c == "node_modules")
+}
+
+/// Whether `path` is a runner path or beneath one.
+fn covered(path: &str, runner: &[String]) -> bool {
+    runner.iter().any(|r| {
+        path == r
+            || path
+                .strip_prefix(r.as_str())
+                .is_some_and(|rest| rest.starts_with('/'))
+    })
+}
+
+/// A name a tool may look up to load as code or configuration: a dot
+/// file, an `rc` file, a `config` name, or a script outside `src/`.
+fn config_like(path: &str) -> bool {
+    let last = path.rsplit('/').next().unwrap_or(path);
+    let script = [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".json"]
+        .iter()
+        .any(|e| last.ends_with(e));
+    last.starts_with('.')
+        || last.contains("config")
+        || last.contains("rc.")
+        || last.ends_with("rc")
+        || (script && !path.split('/').any(|c| c == "src"))
+}
+
+/// The workspace a path is in: `packages/<name>`, or the root.
+fn workspace_of(path: &str) -> String {
+    let mut parts = path.split('/');
+    match (parts.next(), parts.next()) {
+        (Some("packages"), Some(name)) => format!("packages/{name}"),
+        _ => "(root)".to_owned(),
+    }
+}
+
+/// Prints `paths` screened: a marked file is counted, never named.
+fn show(out: &Out, what: &str, paths: &BTreeSet<String>) {
+    let marked = paths.iter().filter(|p| out.is_marked_file(p)).count();
+    let named: Vec<&String> = paths.iter().filter(|p| !out.is_marked_file(p)).collect();
+    out.say(format!(
+        "{what}: {} path(s), {marked} of marked files (not named): {named:?}",
+        paths.len()
+    ));
+}
+
+/// The executed paths of a trace outside the sealed trees: modules loaded
+/// and files a vite configuration bundle holds, without the bundle itself.
+fn executed(lines: &[Traced], keep: impl Fn(&Traced) -> bool) -> BTreeSet<String> {
+    lines
+        .iter()
+        .filter(|l| (l.kind == "load" || l.kind == "bundled") && keep(l))
+        .map(|l| l.path.clone())
+        .filter(|p| !sealed(p) && !p.starts_with(".cache/"))
+        .collect()
+}
+
+/// `setup_trace` (F3 of #205's review): every setup step again with the
+/// trace hook, then what the steps executed and looked up in the
+/// workspace outside the sealed trees: per step and per workspace, which
+/// of it is a runner path, which is under a `src/` folder, the names read
+/// or looked up and missing that a tool may load, all screened.
+fn setup_trace(check: &PodCheck<'_>) {
+    let out = check.out;
+    sh(
+        check,
+        "rm -f \"$2\" && printf '%s' \"$1\" > /tmp/boneli-trace.cjs",
+        &[TRACE_HOOK, TRACE_LOG],
+    );
+    let runner: Vec<String> = check
+        .config
+        .tests
+        .runner_paths()
+        .iter()
+        .map(|p| p.as_str().to_owned())
+        .collect();
+    let started = Instant::now();
+    for (n, step) in check.config.setup.iter().enumerate() {
+        let args: Vec<String> = step.run.args.iter().filter_map(|a| a.literal()).collect();
+        let mut environment = variables(&step.environment, "/tmp/boneli-trace-junit.xml");
+        environment.push((
+            "NODE_OPTIONS".to_owned(),
+            "--require=/tmp/boneli-trace.cjs".to_owned(),
+        ));
+        environment.push(("BONELI_TRACE_STEP".to_owned(), n.to_string()));
+        let (status, _, _) = run_raw(
+            check,
+            &step.run.program,
+            args,
+            environment,
+            step.limits.wall_ms,
+        );
+        out.check(status == ExitStatus::Code(0), || {
+            format!("setup trace: setup.step[{n}]: {status:?}")
+        });
+    }
+    let log = sh(check, "exec cat -- \"$1\"", &[TRACE_LOG]);
+    let (lines, hooks) = traced(&log);
+    let pids: BTreeSet<&str> = lines.iter().map(|l| l.pid.as_str()).collect();
+    out.say(format!(
+        "setup trace: {} step(s) again in {:.1} s, hooks {hooks:?}, {} process(es) with a \
+         workspace line, {} workspace line(s)",
+        check.config.setup.len(),
+        started.elapsed().as_secs_f64(),
+        pids.len(),
+        lines.len()
+    ));
+    let all = executed(&lines, |_| true);
+    let uncovered: BTreeSet<String> = all
+        .iter()
+        .filter(|p| !covered(p, &runner))
+        .cloned()
+        .collect();
+    let sources: BTreeSet<String> = all
+        .iter()
+        .filter(|p| p.split('/').any(|c| c == "src"))
+        .cloned()
+        .collect();
+    out.say(format!(
+        "setup trace: {} executed path(s) outside the sealed trees, {} not a runner path, {} \
+         under a src/ folder",
+        all.len(),
+        uncovered.len(),
+        sources.len()
+    ));
+    for (n, step) in check.config.setup.iter().enumerate() {
+        let here = executed(&lines, |l| l.step == n.to_string());
+        if here.is_empty() {
+            continue;
+        }
+        let what = step
+            .run
+            .args
+            .last()
+            .and_then(|a| a.literal())
+            .unwrap_or_default();
+        let mut by_workspace: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for p in &here {
+            let e = by_workspace.entry(workspace_of(p)).or_default();
+            e.0 += 1;
+            if p.split('/').any(|c| c == "src") {
+                e.1 += 1;
+            }
+        }
+        out.say(format!(
+            "setup trace: setup.step[{n}] ({}): executed per workspace (paths, of them under \
+             src/) {by_workspace:?}",
+            what.chars().take(120).collect::<String>()
+        ));
+        show(
+            out,
+            &format!("setup trace: setup.step[{n}] executed"),
+            &here,
+        );
+    }
+    let looked: BTreeSet<String> = lines
+        .iter()
+        .filter(|l| l.kind == "missing" && !sealed(&l.path) && config_like(&l.path))
+        .map(|l| l.path.clone())
+        .collect();
+    let read: BTreeSet<String> = lines
+        .iter()
+        .filter(|l| l.kind == "read" && !sealed(&l.path) && config_like(&l.path))
+        .map(|l| l.path.clone())
+        .filter(|p| !all.contains(p) && !p.starts_with(".cache/"))
+        .collect();
+    show(out, "setup trace: configuration-like names read", &read);
+    show(
+        out,
+        "setup trace: configuration-like names looked up and missing",
+        &looked,
+    );
+    show(
+        out,
+        "setup trace: executed and not a runner path",
+        &uncovered,
+    );
+}
+
+/// `test_trace` (F3 of #205's review): the suite's baseline command on
+/// the top-level pick alone with the trace hook; what jest's own process
+/// (no `JEST_WORKER_ID`) executed, read and looked up in the workspace
+/// outside the sealed trees, screened. Workers run the test files.
+fn test_trace(check: &PodCheck<'_>) {
+    let out = check.out;
+    sh(check, "rm -f \"$1\"", &[TRACE_LOG]);
+    let suite = &check.config.tests.suites[0];
+    let mut args: Vec<String> = suite
+        .baseline
+        .args
+        .iter()
+        .filter_map(|a| a.literal())
+        .collect();
+    out.check(args.len() == suite.baseline.args.len(), || {
+        "the baseline command is literal".to_owned()
+    });
+    args.insert(1, PICK.to_owned());
+    let mut environment = variables(&suite.environment, "/tmp/boneli-trace-junit.xml");
+    environment.push((
+        "NODE_OPTIONS".to_owned(),
+        "--require=/tmp/boneli-trace.cjs".to_owned(),
+    ));
+    environment.push(("BONELI_TRACE_STEP".to_owned(), "test".to_owned()));
+    let (status, _, _) = run_raw(
+        check,
+        &suite.baseline.program,
+        args,
+        environment,
+        suite.limits.wall_ms,
+    );
+    let log = sh(check, "exec cat -- \"$1\"", &[TRACE_LOG]);
+    let (lines, hooks) = traced(&log);
+    let parent: Vec<Traced> = lines.into_iter().filter(|l| !l.worker).collect();
+    let runner: Vec<String> = check
+        .config
+        .tests
+        .runner_paths()
+        .iter()
+        .map(|p| p.as_str().to_owned())
+        .collect();
+    let ran = executed(&parent, |_| true);
+    let uncovered: BTreeSet<String> = ran
+        .iter()
+        .filter(|p| !covered(p, &runner))
+        .cloned()
+        .collect();
+    let read: BTreeSet<String> = parent
+        .iter()
+        .filter(|l| l.kind == "read" && !sealed(&l.path))
+        .map(|l| l.path.clone())
+        .collect();
+    let looked: BTreeSet<String> = parent
+        .iter()
+        .filter(|l| l.kind == "missing" && !sealed(&l.path) && config_like(&l.path))
+        .map(|l| l.path.clone())
+        .collect();
+    out.say(format!(
+        "test trace: the pick with the hook: {status:?}, hooks {hooks:?}"
+    ));
+    show(out, "test trace: jest's process executed", &ran);
+    show(out, "test trace: jest's process read", &read);
+    show(
+        out,
+        "test trace: jest's process looked up and missing",
+        &looked,
+    );
+    show(
+        out,
+        "test trace: executed and not a runner path",
+        &uncovered,
+    );
+}
+
+/// `memory_probe` (F1 of #205's review, a measurement): the baseline
+/// command again with an idle limit no heap reaches (16 GB, above the
+/// pod's memory), so jest-worker restarts no worker: its status, time and
+/// the guard's counts; the exec line above it prints the pod's
+/// `memory.peak` after it.
+fn memory_probe(check: &PodCheck<'_>) {
+    let out = check.out;
+    let suite = &check.config.tests.suites[0];
+    let mut args: Vec<String> = suite
+        .baseline
+        .args
+        .iter()
+        .filter_map(|a| a.literal())
+        .collect();
+    let at = out.some(
+        args.iter()
+            .position(|a| a.starts_with("--workerIdleMemoryLimit=")),
+        "the idle limit",
+    );
+    args[at] = "--workerIdleMemoryLimit=16GB".to_owned();
+    let environment = variables(&suite.environment, "/tmp/boneli-probe-junit.xml");
+    let started = Instant::now();
+    let (status, _, stderr) = run_raw(
+        check,
+        &suite.baseline.program,
+        args,
+        environment,
+        suite.limits.wall_ms,
+    );
+    let (forced, restarted) = guard_counts(&stderr);
+    let cases = sh(
+        check,
+        "grep -o '<testcase ' /tmp/boneli-probe-junit.xml | wc -l; \
+         grep -c '<failure\\|<error' /tmp/boneli-probe-junit.xml || true; \
+         rm -f /tmp/boneli-probe-junit.xml",
+        &[],
+    );
+    out.say(format!(
+        "memory probe: the baseline at --workerIdleMemoryLimit=16GB: {status:?} in {:.1} s, \
+         workers force-exited {forced}, restarted for memory {restarted}, cases and failure \
+         lines {:?}",
+        started.elapsed().as_secs_f64(),
+        cases.split_whitespace().collect::<Vec<_>>()
+    ));
+}
+
 fn in_pod(check: &PodCheck<'_>) {
     report_ends(check);
     ambiguous_names(check);
     properties_probe(check);
     swcrc_probe(check);
     marked_probe(check);
+    setup_trace(check);
+    test_trace(check);
+    memory_probe(check);
 }
 
 pub(super) fn twenty() {

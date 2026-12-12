@@ -179,6 +179,8 @@ fn forbidden() -> Vec<String> {
         "assert_eq",
         "assert_ne",
         "debug_assert",
+        "debug_assert_eq",
+        "debug_assert_ne",
         "unreachable",
         "todo",
         "unimplemented",
@@ -187,9 +189,37 @@ fn forbidden() -> Vec<String> {
     .map(|m| bang(m))
     .collect();
     words.push(format!(".{}(", "expect"));
+    words.push(format!(".{}(", "expect_err"));
     words.push(format!(".{}()", "unwrap"));
+    words.push(format!(".{}()", "unwrap_err"));
+    words.push(format!("::{}(", "unwrap"));
+    words.push(format!("::{}(", "expect"));
     words.push(format!("{}()", "stderr"));
+    words.push(format!("{}(", "panic_any"));
+    words.push(format!("{}(", "resume_unwind"));
     words
+}
+
+/// The one use of a forbidden word R5 allows: `Out::fail` raises its
+/// screened text with `panic_any` in `redact.rs`.
+fn allowed(file: &str, word: &str) -> usize {
+    usize::from(file == "redact.rs" && word == format!("{}(", "panic_any"))
+}
+
+/// How often `word` occurs in `line` as a word of its own: a word that
+/// starts with a letter not right after a letter, a digit or `_`, so
+/// `println!` is not taken inside `eprintln!`; a word that starts with
+/// `.` or `::` anywhere, as it follows the receiver or the type. Every
+/// word is its own entry, so a longer word that contains a shorter one
+/// fails both.
+fn hits(line: &str, word: &str) -> usize {
+    let bounded = word.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+    line.match_indices(word)
+        .filter(|(at, _)| {
+            let before = line[..*at].chars().next_back();
+            !bounded || !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+        .count()
 }
 
 /// R5: `driver.rs`, `twenty.rs` and `redact.rs` print and fail only
@@ -201,16 +231,16 @@ fn driver_prints_only_through_out() {
     for file in ["driver.rs", "twenty.rs", "redact.rs"] {
         let text = std::fs::read_to_string(dir.join(file)).expect("read a replica test file");
         for word in forbidden() {
-            for (n, line) in text.lines().enumerate() {
-                // `println!` must not match inside `eprintln!` alone; every
-                // word is its own entry, so a plain search suffices, and a
-                // longer word that contains a shorter one fails both.
-                let hit = line.match_indices(word.as_str()).any(|(at, _)| {
-                    let before = line[..at].chars().next_back();
-                    !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
-                });
-                assert!(!hit, "{file}:{}: {word} in {line:?}", n + 1);
-            }
+            let found: Vec<usize> = text
+                .lines()
+                .enumerate()
+                .filter(|(_, line)| hits(line, &word) > 0)
+                .map(|(n, _)| n + 1)
+                .collect();
+            assert!(
+                found.len() <= allowed(file, &word),
+                "{file}: {word} at line(s) {found:?}"
+            );
         }
         if file != "redact.rs" {
             assert!(
@@ -218,5 +248,47 @@ fn driver_prints_only_through_out() {
                 "{file}: writes to stdout itself"
             );
         }
+    }
+}
+
+/// The scan's table (F4 of #205's review): each form R5 forbids, written
+/// as code would spell it, is a hit for its word, and the near misses
+/// that are no such call are not.
+#[test]
+fn scan_catches_every_form() {
+    let words = forbidden();
+    let word = |w: &str| {
+        words
+            .iter()
+            .find(|x| x.as_str() == w)
+            .unwrap_or_else(|| panic!("{w} is not in the list"))
+            .clone()
+    };
+    let caught = [
+        ("    debug_assert_eq!(a, b);", "debug_assert_eq!"),
+        ("    debug_assert_ne!(a, b);", "debug_assert_ne!"),
+        ("    debug_assert!(a);", "debug_assert!"),
+        ("    let x = Option::unwrap(found);", "::unwrap("),
+        ("    let x = Result::unwrap(found);", "::unwrap("),
+        ("    let x = Result::expect(found, \"why\");", "::expect("),
+        ("    let e = got.unwrap_err();", ".unwrap_err()"),
+        ("    let e = got.expect_err(\"why\");", ".expect_err("),
+        ("    std::panic::panic_any(text);", "panic_any("),
+        ("    panic::resume_unwind(payload);", "resume_unwind("),
+        ("    let x = got.unwrap();", ".unwrap()"),
+        ("    let x = got.expect(\"why\");", ".expect("),
+        ("    io::stderr().write_all(b);", "stderr()"),
+    ];
+    for (line, w) in caught {
+        assert_eq!(hits(line, &word(w)), 1, "{w} in {line:?}");
+    }
+    let missed = [
+        ("    let x = got.unwrap_or_else(f);", ".unwrap()"),
+        ("    let x = got.unwrap_or_default();", "::unwrap("),
+        ("    out.check(a == b, f);", "assert_eq!"),
+        ("    my_debug_assert_eq!(a, b);", "debug_assert_eq!"),
+    ];
+    for (line, w) in missed {
+        assert_eq!(hits(line, &word(w)), 0, "{w} in {line:?}");
     }
 }
