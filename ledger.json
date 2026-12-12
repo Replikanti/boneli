@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "e7bfafcd",
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-12T00:00:14+00:00",
+   "updated_at": "2026-12-12T00:23:38+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3036,14 +3036,6 @@
  "log": [
   {
    "at": "2026-12-10T22:34:30+00:00",
-   "issue": 248,
-   "from": "ready",
-   "to": "claimed",
-   "by": "1a8fea98",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-10T22:34:30+00:00",
    "issue": 279,
    "from": "ready",
    "to": "claimed",
@@ -3433,6 +3425,14 @@
    "to": "claimed",
    "by": "e7bfafcd",
    "note": ""
+  },
+  {
+   "at": "2026-12-12T00:23:38+00:00",
+   "issue": 15,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "e7bfafcd",
+   "note": null
   }
  ],
  "open": [
@@ -3457,7 +3457,7 @@
   288
  ],
  "xopen": [],
- "updated_at": "2026-12-12T00:00:14+00:00",
+ "updated_at": "2026-12-12T00:23:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
