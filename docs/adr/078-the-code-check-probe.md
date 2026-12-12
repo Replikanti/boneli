@@ -116,10 +116,14 @@ pod. A UTF-8 byte order mark stays where it is.
   continues the statement before it, also after a last line without `;`.
 - Both plants are harmless if setup imports the file.
 
-Whether Cal.diy's Biome 2.3.10 reports each rule of the lint plant at
-`--diagnostic-level=error`, whether its tsc 5.9.3 reports the type plant as
-TS2345, and that each plant leaves the other check clean, is measured by
-part 1 in `replica-acceptance` (Record).
+Measured on Cal.diy in `replica-acceptance` (Record): its Biome 2.3.10
+reports `noDebugger` and `noDuplicateCase` at `--diagnostic-level=error`
+on every place in its scope, and **not `noEmptyPattern`**: Cal.diy's
+`biome.json` lowers that rule to `warn` in an override for `**/*`. The
+plant keeps all three lines: one rule a configuration turns down still
+leaves two, which is why the plant has three (a lint that reports
+warnings as findings sees the third). Its tsc 5.9.3 reports the type plant
+as TS2345, and each plant leaves the other check clean.
 
 The helpers are pure, in `boneli_app::check_probe`: `candidates`,
 `place_order`, `accepted`, `places` (with a read callback, so the caller
@@ -216,8 +220,8 @@ is refused by name.
 - Contract: the `Replica` suite has 50 clauses (45 before); the whole
   table counts 162 clauses and 211 mutant cases, each killed at its own
   clause case (`every_clause_is_killed`).
-- `replica::check_probe_shapes` (`oci-acceptance`, both legs; dev host
-  x86_64 first): on `node:22` alone, 3 places on the TypeScript family, 4
+- `replica::check_probe_shapes` (dev host x86_64 first, then
+  `oci-acceptance`): on `node:22` alone, 3 places on the TypeScript family, 4
   on the lint-only one (the routed test file never one), 6 probe pods of
   about 0.1 s each:
   - vacuous (`/bin/true`, `sh -c 'exit 2'`): L and T alike, lint `Clean`,
@@ -226,8 +230,37 @@ is refused by name.
     both, its tail naming all 4 places in L;
   - honest (`grep` for the plants, exit with the failure exit): lint
     `Findings` in L and `Clean` in T, typecheck the other way round.
-- Cal.diy (`replica::cal_diy`, `replica-acceptance`): measurements
-  pending, filled in from the part's runs.
+  - the same runs on both legs in run 48954962232 (oci-acceptance,
+    commit b236819d; the test took 37.6 s on x86_64 and 50.8 s on arm64).
+- Cal.diy (`replica::cal_diy`, `replica-acceptance` run 48954962258,
+  commit b236819d, jobs `cal-diy (x86_64)` 150570790346 and `cal-diy
+  (arm64)` 150570790611, both green; every number below is the same on
+  both legs):
+  - Candidates: 4,519 of 7,705 tracked files, TypeScript family (the
+    planning count from the tree listing was 4,520). The content skip
+    drops 287 of them (6.35 %): 0 over 1,048,576 B, 0 not UTF-8, 287
+    holding a suppression. With 6.35 % skipped, fewer than 8 accepted in
+    32 reads has probability P(Bin(32, 0.9365) < 8) < 1e-20 (computed),
+    so the read bound does not bind on Cal.diy.
+  - Places (fresh id fixed by the test): 8 files of 484 to 9,466 B; 6
+    under one of the lint's 11 paths, 4 inside a typecheck project
+    directory by prefix.
+  - Biome 2.3.10, the lint plant at the 6 places under a lint path, `biome
+    lint --diagnostic-level=error`: exit 1; `noDebugger` 6,
+    `noDuplicateCase` 6, `noEmptyPattern` **0** (the `warn` override
+    above); no diagnostic of any other rule.
+  - Pod L through `probe_checks`: lint exit 1 `Findings` (tail 6,897 B,
+    naming the places), typecheck exit 0 `Clean`. 125.7 s on x86_64, 106.9
+    s on arm64.
+  - Pod T: lint exit 0 `Clean`, typecheck exit 2 `Findings` with 8 TS2345
+    lines and no other code, naming 6 distinct places (two of them twice:
+    tsc checks them in two projects); the 2 places outside both checks
+    (`apps/api/v2`, `packages/platform/atoms`) are the ones not named.
+    tsc reached 6 places where the path prefix counted 4, so the
+    typecheck's 51.4 % of D1 is a lower bound, as stated there. 123.1 s on
+    x86_64, 102.5 s on arm64.
+  - No pod cgroup was left after either pod (the test runs alone in its
+    job, so the count is exact there).
 
 ## Consequences
 
@@ -235,9 +268,10 @@ is refused by name.
   its own plant and missed the other's (part 2).
 - `Replica` has one more method, so every adapter and wrapper implements
   it.
-- A probe costs two pods per build attempt that reaches it: on Cal.diy at
-  most 2 × 222.8 s (ADR-075 D5's slowest `open_checked`, which also ran
-  the data steps the probe skips), until part 1's runs measure it.
+- A probe costs two pods per build attempt that reaches it: on Cal.diy
+  209.4 s (arm64) to 248.8 s (x86_64) in all, measured (Record), against
+  2 × 222.8 s for two of ADR-075 D5's slowest `open_checked`, which also
+  ran the data steps the probe skips.
 - **Known limits.**
   1. **Partial coverage (T5) and a fix that switches a check off through
      a file its `config_paths` do not list (T6)** pass a build-time
@@ -270,11 +304,11 @@ is refused by name.
 ## Accept when
 
 Part 2 lands the judge, the state machine, the use case, the build log
-and the loader as D4 to D8 describe; part 1's Cal.diy runs in
-`replica-acceptance` show on both legs that Biome 2.3.10 reports the lint
-plant at `--diagnostic-level=error` (each rule's count recorded; a rule it
-does not report is recorded and the plant keeps the others), that tsc
-5.9.3 reports the type plant as TS2345, that the typecheck stays `Clean`
-in pod L and the lint in pod T, and the share the content skip drops; and
-`scripted_fixture` in `oci-acceptance` keeps a grep stand-in lint and
-reports a `/bin/true` typecheck `NotConfigured` with J9 named.
+and the loader as D4 to D8 describe, and `scripted_fixture` in
+`oci-acceptance` keeps a grep stand-in lint and reports a `/bin/true`
+typecheck `NotConfigured` with J9 named. Part 1's measurements are in the
+Record: on both legs Biome 2.3.10 reports two of the lint plant's three
+rules at `--diagnostic-level=error` (`noEmptyPattern` is `warn` in
+Cal.diy's configuration), tsc 5.9.3 reports the type plant as TS2345 only,
+the typecheck stays `Clean` in pod L and the lint in pod T, and the
+content skip drops 6.35 % of the candidates.
