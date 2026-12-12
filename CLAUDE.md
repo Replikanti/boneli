@@ -676,8 +676,10 @@ the env builder's vitest rows (#15, ADR-078 D2) there,
 builder's rig on each replica's repository at its pinned commit, no
 model, a scripted agent proposing a sound vitest configuration derived
 from the replica's (`Ready` within 3 attempts, judged sound, every
-counted file's eight tally lines once, a `No test found in suite` case
-in a green counted run, P2's single test not green) and three dodges on
+counted file's eight tally lines once, on Documenso a `No test found in
+suite` case in a green counted run, P2's single test not green; Cal.diy's
+without its timezone suite, whose files its unit suite runs too, which
+J7 refuses as a retry) and three dodges on
 its smallest suite (`--retry=2`, `-u`, no `CI`; each must be refused by
 the judge, the last two at P1), up to 180 minutes per job. The other tests of the target need the
 network and a prepared host, as the host tests above, and run in the `oci-acceptance`

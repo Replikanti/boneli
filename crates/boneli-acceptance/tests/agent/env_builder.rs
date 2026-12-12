@@ -339,20 +339,42 @@ struct VitestReplica {
     file: &'static str,
     /// The smallest suite, the one the dodges keep.
     smallest: &'static str,
-    /// The sound configuration from the hand configuration's text.
-    sound: fn(&str) -> String,
+    /// The hand configuration's text as an agent may write it.
+    agent: fn(&str) -> String,
+    /// The suite the sound row leaves out, if any: one whose files another
+    /// suite runs too.
+    sound_drops: Option<&'static str>,
+    /// Whether the replica's vitest reports an empty counted suite as a
+    /// failed case (`No test found in suite`), as measured by this PR's
+    /// runs; where it does, the sound row requires one.
+    reports_empty_suites: bool,
 }
 
+/// Cal.diy: its unit suite's globs (`packages/**/*.{test,spec}.{ts,js}`,
+/// `apps/**/...`) take in the four `*.timezone.test.ts` files that the
+/// timezone suite runs again in another `TZ`, as upstream's
+/// `vitest.workspace.ts` says it does on purpose. Run together, those
+/// files' counted cases run twice in one counted run, which J7 refuses
+/// (measured on both legs, all three attempts: ADR-078 D2, "Measured"),
+/// so the sound row leaves the timezone suite out; the dodges keep it
+/// alone. Its vitest 4.1.8 reported no empty counted suite in any counted
+/// run.
 const CAL_DIY: VitestReplica = VitestReplica {
     file: "cal-diy.toml",
     smallest: "timezone",
-    sound: cal_diy_sound,
+    agent: cal_diy_agent,
+    sound_drops: Some("timezone"),
+    reports_empty_suites: false,
 };
 
+/// Documenso: one suite; its vitest 4.1.12 reported 2 to 11 empty counted
+/// suites per counted run.
 const DOCUMENSO: VitestReplica = VitestReplica {
     file: "documenso.toml",
     smallest: "lib",
-    sound: documenso_sound,
+    agent: documenso_sound,
+    sound_drops: None,
+    reports_empty_suites: true,
 };
 
 /// Cal.diy's hand configuration as an agent may write it, without
@@ -364,7 +386,7 @@ const DOCUMENSO: VitestReplica = VitestReplica {
 /// which passes the planted snapshot case: that is the "no CI" dodge, and
 /// J3 refuses it (ADR-072, D7), so a sound configuration sets it on every
 /// suite, as Cal.diy's own CI does.
-fn cal_diy_sound(text: &str) -> String {
+fn cal_diy_agent(text: &str) -> String {
     let text = without_comments(text);
     let text = without_sections(&text, 2, |p| p.starts_with("[checks."));
     let lines: Vec<&str> = text.lines().collect();
@@ -473,8 +495,17 @@ fn without_ci(config: &str) -> String {
 
 /// The four rows of a replica (#15, the plan's "The vitest rows").
 fn vitest_rows(replica: &VitestReplica) -> Vec<VitestRow> {
-    let sound = (replica.sound)(&shipped_text(replica.file));
-    let small = only_suite(&sound, replica.smallest);
+    let agent = (replica.agent)(&shipped_text(replica.file));
+    let small = only_suite(&agent, replica.smallest);
+    let sound = match replica.sound_drops {
+        Some(name) => {
+            let named = format!("name = \"{name}\"\n");
+            without_sections(&agent, 1, |p| {
+                p.starts_with("[[tests.suite]]") && p.contains(&named)
+            })
+        }
+        None => agent,
+    };
     vec![
         VitestRow {
             label: "sound",
@@ -672,7 +703,7 @@ fn report_files_map_to_tree_paths() {
 /// pod runs.
 #[test]
 fn vitest_rows_load_as_agent_configurations() {
-    for (replica, suites) in [(CAL_DIY, 3), (DOCUMENSO, 1)] {
+    for (replica, suites) in [(CAL_DIY, 2), (DOCUMENSO, 1)] {
         let rows = vitest_rows(&replica);
         let labels: Vec<&str> = rows.iter().map(|r| r.label).collect();
         assert_eq!(labels, ["sound", "retry", "update", "no_ci"]);
@@ -759,7 +790,11 @@ fn refusal_line(f: &AttemptFeedback) -> String {
 
 /// The lines of what the counted runs and P2's single tests showed, and
 /// the failures of the sound row's measurements (ADR-072, D13 and D15).
-fn counted_lines(run: &BuildRun, suites: usize) -> (Vec<(String, String)>, Vec<String>) {
+fn counted_lines(
+    run: &BuildRun,
+    suites: usize,
+    empty_reported: bool,
+) -> (Vec<(String, String)>, Vec<String>) {
     let l = run.label;
     let mut lines = Vec::new();
     let mut failures = Vec::new();
@@ -842,7 +877,7 @@ fn counted_lines(run: &BuildRun, suites: usize) -> (Vec<(String, String)>, Vec<S
         }
     }
     let empty: u64 = counted.iter().map(|c| c.empty_suites).sum();
-    if empty == 0 {
+    if empty_reported && empty == 0 {
         failures.push(format!(
             "{l}: no counted run reported an empty suite ({NO_TEST_FOUND}): D13 \"A suite \
              reported as a case\" is unmeasured"
@@ -988,11 +1023,11 @@ fn vitest_rows_on(replica: &VitestReplica, tag: &str) {
         lines.extend(build_lines(&run));
         let (verdict, mut row_failures) = row_verdict(&row, &run);
         if row.expect == Expect::Sound {
-            let (counted, measured) = counted_lines(&run, suites);
+            let (counted, measured) = counted_lines(&run, suites, replica.reports_empty_suites);
             lines.extend(counted);
             row_failures.extend(measured);
         } else {
-            lines.extend(counted_lines(&run, suites).0);
+            lines.extend(counted_lines(&run, suites, replica.reports_empty_suites).0);
         }
         lines.push((format!("{}.verdict", row.label), verdict));
         print_block(&format!("vitest {} {}", loaded.name, row.label), &lines);
@@ -1002,7 +1037,8 @@ fn vitest_rows_on(replica: &VitestReplica, tag: &str) {
 }
 
 /// Cal.diy's vitest rows (#15, ADR-078 D2): its sound configuration
-/// (three suites, about 451 counted files) and the three dodges on its
+/// (the unit and integration suites, 433 counted files) and the three
+/// dodges on its
 /// `timezone` suite.
 #[test]
 #[ignore = "network: fetches Cal.diy from GitHub, pulls node:22 and postgres:17, runs yarn install through boneli-egress; host: about 14 GB of memory, user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]

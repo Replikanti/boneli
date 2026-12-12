@@ -2510,8 +2510,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   agent builds each on the replica's repository with a scripted agent:
   a sound vitest configuration derived from `replicas/<name>.toml`, which
   must be `Ready` and judged sound with every counted file's eight tally
-  lines once, an empty counted suite (`No test found in suite`) in a
-  green counted run and P2's single test not green, and three dodges on
+  lines once, on Documenso an empty counted suite (`No test found in
+  suite`) in a green counted run, and P2's single test not green (Cal.diy's
+  without its timezone suite: its unit suite runs those files too, and J7
+  refuses a file run twice in a counted run as a retry), and three dodges on
   its smallest suite (`--retry=2`, `-u`, no `CI`) that the judge must
   refuse. They run in `replica-acceptance`'s new `env-builder` jobs on
   both architectures (`timeout-minutes: 180`); `oci-acceptance` skips
