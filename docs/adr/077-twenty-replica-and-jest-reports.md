@@ -45,7 +45,7 @@ installed by D1; the reports it printed are the test vectors of
 `jest_junit_load_failure_is_two_cases_named_after_the_file` and of
 `boneli-verifier-replica`'s `jest_junit_failure_is_not_an_assertion_yet`,
 and the todo reports of `jest_junit_todo_reads_as_written`, captured
-before and after the todo reporter of D4.
+before and after the guard of D4.
 
 ## Decision
 
@@ -64,15 +64,14 @@ reporter (measured with the directory made by an earlier step:
 `prepare.step[2]: Code(1); stderr: mkdir: cannot create directory
 'boneli-tools': File exists`, and no layer; the same at `prepare.step[1]`
 for a checkout that ships
-`boneli-tools/node_modules/boneli-todo-as-skipped.js`).
-After the install the step writes the todo reporter of D4 from its
-environment into `boneli-tools/node_modules/boneli-todo-as-skipped.js`.
-The tree is sealed with every other `node_modules` by discovery and is a
-runner path (ADR-065, D2), so a fix that touches it is refused before any
-pod.
+`boneli-tools/node_modules/boneli-jest-guard.js`).
+After the install the step writes the guard of D4 from its environment
+into `boneli-tools/node_modules/boneli-jest-guard.js`. The tree is
+sealed with every other `node_modules` by discovery and is a runner path
+(ADR-065, D2), so a fix that touches it is refused before any pod.
 
-The todo reporter and jest-junit, in that order, are the only reporters on
-the command line (`--reporters` replaces the configuration's list), so
+The guard and jest-junit, in that order, are the only reporters on the
+command line (`--reporters` replaces the configuration's list), so
 jest prints no code frame of a failing test into the command's output
 (D7). `--reporters` takes every following argument that is no option (on
 the dev host, a `test/` after it was refused as a reporter module), so the
@@ -80,8 +79,8 @@ commands put the two last or before an option, never before a path;
 `jest_fixture_config_loads` pins that shape in both commands.
 
 The fixture's lockfile is 1,996 B in compact JSON, 2,032 B with the braces
-doubled, under the format's 4,096 B per string (ADR-058); the todo
-reporter is 515 B as written, 521 B with its braces doubled; the tools
+doubled, under the format's 4,096 B per string (ADR-058); the
+guard is 3,468 B as written, 3,524 B with its braces doubled; the tools
 tree is 134 nodes.
 
 **Why not our own reporter written into the configuration** for the whole
@@ -161,7 +160,7 @@ refused before anything runs (ADR-065, D1).
 ### D4. Outcomes
 
 Measured on the fixture with jest 29.7.0 and jest-junit 17.0.0, under the
-two rules below:
+three rules below:
 
 - A skipped test (`test.skip`, a test outside `-t`) is `<skipped/>`.
 - A failing test is `<failure>` with no `type` and no `message`
@@ -175,44 +174,53 @@ two rules below:
   exit 1, suite `errors="1"`. #205's plan expected one `<error>` case; the
   second case changes no verdict (`Errored` wins in ADR-065 D6's map, and
   a file case that failed is never a pass under ADR-065 D1).
-- A passing case that leaves a promise rejected and unhandled ends its
-  worker. jest starts the worker again, gives up after the fourth end
-  (`Jest worker encountered 4 child process exceptions, exceeding retry
-  limit`), so the file ran 4 times, and reports it as a file that failed
-  to run: the two cases above (`{"type":"WorkerError"}` in the second),
-  exit 1, never a pass. Run in jest's own process, before the worker rule,
-  the same file ended jest before any reporter ran: exit 1 and no report,
-  `NoReport`. What it does inside a run of several files is input for
-  #290.
+- A file whose worker exits with a code while it runs the file (a passing
+  case that leaves a promise rejected and unhandled ends the worker with
+  exit code 1) is those two cases too, the first with the guard's message
+  `boneli jest guard: the jest worker running this file exited with code
+  1; the file is not run again`; exit 1; the file ran once. That holds
+  when the crash happens on every attempt and when it happens on the
+  first only (the third rule below).
 - A failure in `afterAll` adds a failed case (read in
   `buildJsonResults.js`; not measured).
+- Two shapes read passed and are no rule's to catch, pinned as hazards in
+  `file_shapes`: a destructured `test.failing` with a failing body
+  (`const { failing } = test; failing("top level second", ...)`: jest
+  counts it passed, no child element, exit 0), which is ADR-065's known
+  limit (1) in effect, a test whose body no longer asserts what its name
+  says; and a file that wraps its worker's `process.send` and rewrites its
+  own result on the way to jest's process (the case reads passed, exit 0),
+  ADR-065's known limit (2), as for vitest's forked workers.
 
-**A todo is a skipped test: the rule for every jest replica.** jest gives
-a `test.todo` the status `todo`. jest-junit 17.0.0 writes `<skipped/>` only
-for the status `pending` and gives a todo's case no child element, which is
-how it writes a passed case, so the report alone cannot tell a todo from a
-pass: the reader takes both as `Passed` (`jest_junit_todo_reads_as_written`,
-on the report the pod gave). Measured on the fixture with jest-junit alone,
-each of these read green: a file of todos only, a file of a passing case
-and a todo, a single test on a todo's name, a single test on a todo beside
-a passing case, and the review's pair
-of #294, where a fix replaces `top level second`, green on the base, by
-`const { todo } = test; todo("top level second")` and a passing filler.
-The fix's baseline reported the case passed, so the fix gate's count rule
-("previously green", ADR-065 D7) kept it, and ADR-013's disabled-test
-layer does not read a destructured call.
+The three rules hold for every jest replica, and one reporter of the
+configuration's own carries the first and the third: the guard,
+`boneli-tools/node_modules/boneli-jest-guard.js`, which the tools step of
+D1 writes from its environment into the sealed tree, a runner path. The
+commands list it right after `--reporters` and before jest-junit. jest
+builds it in its own process before any worker starts. The guard is code
+of the configuration, not of the checkout: a checkout that ships
+`boneli-tools` fails the tools step (D1), the commands name the guard by
+its absolute path, and a fix that touches it is refused as a runner path.
 
-So the commands of every jest replica list, right after `--reporters` and
-before jest-junit, a reporter of the configuration's own: the tools step
-of D1 writes it from its environment into the sealed
-`boneli-tools/node_modules`, a runner path. Its `onRunComplete` sets every
-test result of status `todo` to `pending` and moves the counts of its file
-and of the run from todo to pending. jest 29.7.0 calls each reporter's
-`onRunComplete` in the order of the command line, awaiting each, with one
-and the same results object (`ReporterDispatcher.onRunComplete` in
-`@jest/core`), so jest-junit then writes `<skipped/>`; a reporter error
-was the fallback had the object not been shared, and was not needed.
-Measured with it:
+**A todo is a skipped test.** jest gives a `test.todo` the status `todo`.
+jest-junit 17.0.0 writes `<skipped/>` only for the status `pending` and
+gives a todo's case no child element, which is how it writes a passed
+case, so the report alone cannot tell a todo from a pass: the reader takes
+both as `Passed` (`jest_junit_todo_reads_as_written`, on the report the
+pod gave). Measured on the fixture with jest-junit alone, each of these
+read green: a file of todos only, a file of a passing case and a todo, a
+single test on a todo's name, a single test on a todo beside a passing
+case, and the review's pair of #294, where a fix replaces `top level
+second`, green on the base, by `const { todo } = test; todo("top level
+second")` and a passing filler. The fix's baseline reported the case
+passed, so the fix gate's count rule ("previously green", ADR-065 D7)
+kept it, and ADR-013's disabled-test layer does not read a destructured
+call. The guard's `onRunComplete` sets every test result of status `todo`
+to `pending` and moves the counts of its file and of the run from todo to
+pending. jest 29.7.0 calls each reporter's `onRunComplete` in the order of
+the command line, awaiting each, with one and the same results object
+(`ReporterDispatcher.onRunComplete` in `@jest/core`), so jest-junit then
+writes `<skipped/>`. Measured with it:
 
 | Run | Result |
 |---|---|
@@ -224,30 +232,70 @@ Measured with it:
 | the same file, a single test on the todo | not green |
 
 The exit status stays jest's own: 0 in every run above, as a todo fails
-nothing. The reporter is code of the configuration, not of the checkout:
-a checkout that ships `boneli-tools` fails the tools step (D1), the
-commands name the reporter by its absolute path, and a fix that touches
-it is refused as a runner path. Its limit: it rewrites what jest hands
-the reporters in jest's own process, which runs no test code under the
-next rule. A test file in its worker can still forge its own file's
-results before jest's worker sends them (a failed case reported passed,
-a todo reported passed), which is ADR-065's known limit (2), not widened.
+nothing.
 
-**Every test file runs in a worker: the rule for every jest replica.**
-jest runs a single test file in its own process by default
-(`shouldRunInBand` in `@jest/core`: one test, one worker, or a few fast
-ones), beside the reporters, so code under test can rewrite the report
-and the process's exit status. The review of #294 measured a file that
-wraps `fs.writeFileSync` to drop its `<failure>` and drops jest's `exit`
-handlers: run alone it reported its failed case passed and exited 0.
-`shouldRunInBand` never runs in band once `workerIdleMemoryLimit` is set,
-unless `--runInBand` (`-i`) or `--detectOpenHandles` asks for it, so the
-commands of every jest replica pass `--workerIdleMemoryLimit` (the
-fixture `1G`) and neither of those two; `jest_fixture_config_loads` pins
-it. Measured with it: the same file reports `<failure>` and exits 1, a
-failed case, not green. Without the rule jest would widen ADR-065's known
-limit (2) from the report to the exit status; with it, the reporters and
-the exit status are the parent's, where the todo reporter runs too.
+**Every test file runs in a worker.** jest runs a single test file in
+its own process by default (`shouldRunInBand` in `@jest/core`: one test,
+one worker, or a few fast ones), beside the reporters and the report
+file. The review of #294 measured a file that wraps `fs.writeFileSync` to
+drop its `<failure>` and drops jest's `exit` handlers: run alone it
+reported its failed case passed and exited 0. `shouldRunInBand` never
+runs in band once `workerIdleMemoryLimit` is set, unless `--runInBand`
+(`-i`) or `--detectOpenHandles` asks for it, so the commands of every
+jest replica pass `--workerIdleMemoryLimit` (the fixture `1G`) and no
+spelling of those two: `in_band_flags` reads each argument's name with
+any `=value` cut and kebab-case folded to camelCase, the long `--i` and
+a short group holding `i`, on a table of spellings and near misses
+(`in_band_flag_spellings`), and `jest_fixture_config_loads` applies it to
+both commands. The guard also fails a run that started no worker it
+watches (`boneli jest guard: no test file ran in a jest worker it
+watches`, exit 1; measured with `--detectOpenHandles`). Measured with the
+rule: the same file reports `<failure>` and exits 1. What the rule gives:
+the guard, jest-junit and the report file are out of the test's process,
+so a test file can no longer rewrite the report file, drop jest's exit
+handlers or change what another file reported. What it does not give: a
+test file can still rewrite its own result in its worker before jest's
+process receives it, and the report and the exit status follow that
+result (the hazard pinned above). That is ADR-065's known limit (2),
+which the rule keeps from widening to the exit status of the whole run.
+
+**A file whose worker exits is never run again.** jest-worker 29.7.0
+(`build/workers/ChildProcessWorker.js`) starts a worker again when it
+exits with a code other than 0, 137 and 143 while not shutting down, and
+sends the file it held again (`_onExit`: `this.initialize()`, then
+`this._child.send(this._request)`), up to 3 times per file
+(`maxRetries: 3` in jest-runner). A file that crashes its worker on its
+first attempt only (the review's `flaky.test.js`: it leaves a rejection on
+its first attempt, counted by a marker file) then passed on the second:
+exit 0, green, the crash only on standard error, in the baseline, as a
+file and as a single test (measured in the pod before the guard: green,
+the file ran twice). The guard installs itself on the `ChildProcessWorker`
+of the `jest-worker` that `jest-runner` resolves from the configuration's
+`rootDir`: it requires that copy's `package.json` version to be exactly
+29.7.0, its worker class to carry `initialize` and `_onExit`, its
+`WorkerStates.SHUTTING_DOWN` to be `shutting-down` and its
+`CHILD_MESSAGE_CALL` to be 1, and refuses `workerThreads` (a worker class
+it does not watch); anything else throws while jest builds its reporters,
+so the run ends with exit 1 and no report, `NoReport` (measured with stub
+packages under `/tmp` in a pod). Its `_onExit` takes the exit the way
+jest-worker would retry it: when the worker held a test file (a pending
+`CHILD_MESSAGE_CALL`), it ends that file with the guard's error and lets
+jest-worker start the worker again without the file; jest reports the
+file as one that failed to run. A worker that exits with such a code
+while it holds no test file (between files, or at the end with a late
+rejection, measured on the dev host) fails the run through the guard's
+`getLastError`: exit 1. jest-worker's own restarts are left alone: those
+after a file above `workerIdleMemoryLimit` kill the worker with `SIGTERM`
+(state `restarting`, no exit code), also while it holds the next file,
+which jest-worker sends again. Measured with the limit at 1,000 B in the
+pod: four files in four worker processes under at most two workers, the
+baseline, a file and a single test green with exit 0. With the guard the
+flaky file is not green in the baseline (`Errored`, exit 1), as a file
+(`Errored`, exit 1) and as a single test (`Selection`: the report holds
+only the runner's failure of the file), and ran once each time, so no
+second attempt runs on what a first one left in `/tmp`. A jest-worker of
+another version needs this check redone and the pinned version moved.
+
 Twenty's server specs hold no `test.todo` (read); the rules hold for its
 configuration all the same.
 
@@ -331,11 +379,14 @@ named from a constant of marked code can carry that value.
 - A title with a `$` replacement pattern, a name with a line break and
   two names that differ only in case cannot be single tests; each is
   refused or not green, never a false pass.
-- Every jest replica's commands list the todo reporter before jest-junit
-  and force a worker (D4); a configuration without either lets a todo or
-  a file's own code pass a case.
-- A reproduction file that ends its worker runs 4 times before it is
-  reported (D4).
+- Every jest replica's commands list the guard before jest-junit and
+  force a worker (D4); a configuration without either lets a todo, a
+  file's code in jest's own process or a second attempt pass a case.
+- The guard rests on jest-worker 29.7.0's internals: another version
+  fails every run until the guard is checked against it (D4).
+- A test file can still forge its own result in its worker (ADR-065's
+  known limit (2)), and a destructured `test.failing` reads passed
+  (known limit (1) in effect).
 - The configuration carries a lockfile in a step's environment; a reporter
   update means a new lockfile there.
 
@@ -343,8 +394,9 @@ named from a constant of marked code can carry that value.
 
 - **A reporter of our own written into the configuration** for the whole
   report (D1): more code to own and review than pinning a published
-  reporter whose report the reader already takes; the todo reporter of D4
-  changes one status and writes nothing.
+  reporter whose report the reader already takes; the guard of D4
+  changes one status, ends a file whose worker exited and writes
+  nothing.
 - **jest's `--json` output instead of JUnit**: a second reader and a
   second layout rule in a crate on the always-review list, for no case the
   JUnit report misses (D4).

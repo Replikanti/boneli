@@ -1927,7 +1927,7 @@ Received: 1
 </testsuites>
 "##;
 
-    /// The same file with the todo reporter listed before jest-junit.
+    /// The same file with the guard reporter listed before jest-junit.
     const JEST_TODO_SKIPPED: &str = r##"
 <?xml version="1.0" encoding="UTF-8"?>
 <testsuites name="jest tests" tests="2" failures="0" errors="0" time="0.446">
@@ -1944,7 +1944,7 @@ Received: 1
 
     /// jest-junit writes a todo with no child element, the form of a
     /// passed case, so the report alone cannot tell a todo from a pass
-    /// (ADR-077, D4): both todos read `Passed`. With the todo reporter of
+    /// (ADR-077, D4): both todos read `Passed`. With the guard reporter of
     /// the configuration listed before jest-junit, each is `<skipped/>`.
     #[test]
     fn jest_junit_todo_reads_as_written() {

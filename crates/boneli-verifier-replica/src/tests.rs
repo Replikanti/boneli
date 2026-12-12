@@ -4455,7 +4455,7 @@ fn compare(b: &TestReport, a: &TestReport) -> CheckStatus {
 /// the base by a `test.todo` of the same name and a passing filler. The
 /// cases are those the jest fixture's pod test read from the base's
 /// baseline and the fix's. jest-junit alone writes the todo as a passed
-/// case, so the count rule keeps it (`Passed`, the hazard); with the todo
+/// case, so the count rule keeps it (`Passed`, the hazard); with the guard
 /// reporter before jest-junit it is skipped, so the case the base passed
 /// is passed fewer times and the check fails.
 #[test]

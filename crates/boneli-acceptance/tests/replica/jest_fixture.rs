@@ -17,15 +17,23 @@
 //! directory, and requires that none of them changes the report or runs,
 //! nor keeps a file that does not parse out of the report. A second
 //! `Verify` pod ([`todo_shapes`]) holds the review's todo pair and two
-//! todo files: with the todo reporter of ADR-077 D4 a todo is a skipped
+//! todo files: with the guard reporter of ADR-077 D4 a todo is a skipped
 //! test, so neither a single test on it, a file of todos nor a todo in
-//! place of a test green on the base is green or kept. A third holds
-//! scratch files of the File shapes, each run as `Selection::File` with
-//! its report printed whole, a file that rewrites the report and drops
-//! jest's exit handlers among them (it runs in a worker, ADR-077 D4).
-//! Last, [`tools_dir_taken_fails_prepare`] prepares again with
-//! `boneli-tools` made by an earlier step and with the todo reporter's
-//! file in the checkout: the tools step must fail and leave no layer.
+//! place of a test green on the base is green or kept. A third
+//! ([`worker_exits`]) holds a file that crashes its worker on its first
+//! attempt only: the guard ends the file there, so it is not green in the
+//! baseline, as a file or as a single test, and runs once; it also checks
+//! that the guard refuses what it cannot watch. A fourth holds scratch
+//! files of the File shapes, each run as `Selection::File` with its report
+//! printed whole: a file that rewrites the report file and drops jest's
+//! exit handlers among them (it runs in a worker, ADR-077 D4), and two
+//! hazards pinned as they read, passed. Then [`memory_restarts`] prepares
+//! the configuration with a worker memory limit of 1,000 bytes: jest
+//! restarts every worker after every file, and the baseline, a file and a
+//! single test stay green. Last, [`tools_dir_taken_fails_prepare`]
+//! prepares again with `boneli-tools` made by an earlier step and with the
+//! guard reporter's file in the checkout: the tools step must fail and
+//! leave no layer.
 //! It prints the wall time of every command, the egress records, the
 //! sealed nodes and the versions in the pod.
 
@@ -116,7 +124,7 @@ const SINGLES: [(&str, &str); 4] = [
 /// syntax error, a missing `require`, a file with no test, a name with a
 /// line break, a `test.todo` beside a passing case, and a passing case
 /// that leaves a promise rejected and unhandled.
-const JEST_SCRATCH: [(&str, &str); 9] = [
+const JEST_SCRATCH: [(&str, &str); 11] = [
     (
         "scratch/assert.test.js",
         "describe(\"shape\", () => {\n  test(\"passes first\", () => {\n    expect(1).toBe(1);\n  });\n\n  \
@@ -150,6 +158,8 @@ const JEST_SCRATCH: [(&str, &str); 9] = [
          Promise.reject(new Error(\"rejected after the case\"));\n    expect(1).toBe(1);\n  });\n});\n",
     ),
     ("scratch/forge.test.js", FORGE),
+    ("scratch/forge2.test.js", FORGE2),
+    ("scratch/failing.test.js", FAILING),
 ];
 
 /// A failing test whose file rewrites what the reporter writes and drops
@@ -169,6 +179,150 @@ const FORGE: &str = "const fs = require(\"fs\");\n\
      const on = realProcess.on;\n\
      realProcess.on = function (ev, fn) { return ev === \"exit\" ? this : on.call(this, ev, fn); };\n\
      describe(\"shape\", () => {\n  test(\"fails an expect\", () => {\n    expect(1).toBe(2);\n  });\n});\n";
+
+/// A failing test whose file rewrites its own result on its way from the
+/// worker to jest's process (review round 2 of #294): the worker's
+/// `process.send`, reached through another realm, makes every case passed.
+/// The report and the exit status follow the forged result: ADR-065's
+/// known limit (2), pinned as a hazard (ADR-077, D4).
+const FORGE2: &str = r#"const fs = require("fs");
+const p = fs.writeFileSync.constructor("return process")();
+const send = p.send;
+p.send = function (msg, ...rest) {
+  if (Array.isArray(msg) && msg[0] === 0 && msg[1] && Array.isArray(msg[1].testResults)) {
+    const r = msg[1];
+    for (const t of r.testResults) { t.status = "passed"; t.failureMessages = []; t.failureDetails = []; }
+    r.numPassingTests += r.numFailingTests; r.numFailingTests = 0; r.failureMessage = null;
+  }
+  return send.call(this, msg, ...rest);
+};
+describe("shape", () => {
+  test("fails an expect", () => { expect(1).toBe(2); });
+});
+"#;
+
+/// `test.failing` reached through a destructured name, with a body that
+/// fails (review round 2 of #294): jest counts the case passed, and
+/// jest-junit writes it so. ADR-065's known limit (1) in effect, pinned
+/// as a hazard (ADR-077, D4).
+const FAILING: &str = r#"const { failing } = test;
+failing("top level second", () => { expect(Number("2")).toBe(3); });
+"#;
+
+/// The marker of [`FLAKY`]: one byte per attempt, under the pod's `/tmp`.
+const FLAKY_MARKER: &str = "/tmp/boneli-flaky-attempts";
+
+/// A file that crashes its worker on its first attempt only (review round
+/// 2 of #294): it appends to [`FLAKY_MARKER`], and on the first attempt
+/// its test leaves a promise rejected and unhandled, which ends the
+/// worker with exit code 1. jest-worker 29.7.0 runs the file again, and
+/// the second attempt passes; the guard reporter makes the first attempt's
+/// end the file's result instead (ADR-077, D4).
+const FLAKY: &str = r#"const fs = require("fs");
+fs.appendFileSync("/tmp/boneli-flaky-attempts", "x");
+const n = fs.readFileSync("/tmp/boneli-flaky-attempts", "utf8").length;
+describe("shape", () => {
+  test("passes", () => {
+    if (n === 1) Promise.reject(new Error("first attempt only"));
+    expect(1).toBe(1);
+  });
+});
+"#;
+
+/// Where the files of the memory pod write their worker's pid.
+const PIDS: &str = "/tmp/boneli-worker-pids";
+
+/// A passing file that appends its worker's pid to [`PIDS`].
+fn pid_file(n: usize) -> String {
+    format!(
+        "require(\"fs\").appendFileSync(\"{PIDS}\", `${{process.pid}}\\n`);\n\
+         test(\"pid {n}\", () => {{\n  expect(1).toBe(1);\n}});\n"
+    )
+}
+
+/// The memory pod's idle limit: 1,000 bytes, below any worker's, so
+/// jest-worker restarts every worker after every file (its own
+/// `RESTARTING`, a SIGTERM), which the guard must not take for a crash.
+const LOW_LIMIT: &str = "--workerIdleMemoryLimit=1000";
+
+/// The spellings jest's argument parser reads as `--runInBand` or
+/// `--detectOpenHandles`, either of which runs jest's test files in its
+/// own process, beside the reporters (ADR-077, D4): each argument's name
+/// with any `=value` cut and kebab-case folded to camelCase, the long
+/// alias `--i`, and a short group holding `i`. An empty list: none.
+pub(super) fn in_band_flags(args: &[String]) -> Vec<String> {
+    args.iter()
+        .filter(|arg| {
+            if let Some(long) = arg.strip_prefix("--") {
+                let name = long.split('=').next().unwrap_or("");
+                let mut camel = String::new();
+                let mut upper = false;
+                for c in name.chars() {
+                    if c == '-' {
+                        upper = true;
+                    } else if upper {
+                        camel.extend(c.to_uppercase());
+                        upper = false;
+                    } else {
+                        camel.push(c);
+                    }
+                }
+                matches!(camel.as_str(), "runInBand" | "detectOpenHandles" | "i")
+            } else if let Some(short) = arg.strip_prefix('-') {
+                short.split('=').next().unwrap_or("").contains('i')
+            } else {
+                false
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+/// [`in_band_flags`] on a table: every spelling that runs in band is
+/// refused, and the options next to them pass.
+#[test]
+fn in_band_flag_spellings() {
+    for refused in [
+        "--runInBand",
+        "--runInBand=true",
+        "--runInBand=false",
+        "--run-in-band",
+        "--run-in-band=true",
+        "--detectOpenHandles",
+        "--detectOpenHandles=true",
+        "--detect-open-handles",
+        "--detect-open-handles=1",
+        "-i",
+        "-ci",
+        "-ic",
+        "-i=true",
+        "--i",
+    ] {
+        assert_eq!(in_band_flags(&[refused.to_owned()]), [refused], "{refused}");
+    }
+    for passes in [
+        "--ci",
+        "--config",
+        "jest.config.js",
+        "--maxWorkers=2",
+        "--maxWorkers=1",
+        "--workerIdleMemoryLimit=1G",
+        "--cacheDirectory=/tmp/jest-cache",
+        "--runTestsByPath",
+        "--detectLeaks",
+        "--reporters",
+        "-t",
+        "-c",
+        "--no-cache",
+        "--runInBandX",
+        "--no-run-in-band",
+        "--detect-open",
+        "test/unit.test.js",
+        "^ ?top level$",
+    ] {
+        assert!(in_band_flags(&[passes.to_owned()]).is_empty(), "{passes}");
+    }
+}
 
 /// The files of the todo pod (ADR-077, D4), beside the fixture's tests
 /// with `test/unit.test.js` changed by [`unit_with_todo`]: a passing case
@@ -412,12 +566,12 @@ fn jest_fixture_config_loads() {
             "jest.config.js",
             "boneli-tools",
             "node_modules/jest/bin/jest.js",
-            "boneli-tools/node_modules/boneli-todo-as-skipped.js",
+            "boneli-tools/node_modules/boneli-jest-guard.js",
             "boneli-tools/node_modules/jest-junit",
         ]
     );
     // The argument shape (ADR-077, D1 and D4): `--reporters` takes every
-    // argument after it that is no option, so each command lists the todo
+    // argument after it that is no option, so each command lists the guard
     // reporter, then jest-junit, then nothing or an option; and each forces
     // a worker and never asks for jest's own process.
     let suite = &config.tests.suites[0];
@@ -444,7 +598,7 @@ fn jest_fixture_config_loads() {
         assert_eq!(
             listed,
             [
-                "/workspace/boneli-tools/node_modules/boneli-todo-as-skipped.js",
+                "/workspace/boneli-tools/node_modules/boneli-jest-guard.js",
                 "/workspace/boneli-tools/node_modules/jest-junit",
             ],
             "{what}: {args:?}"
@@ -458,10 +612,9 @@ fn jest_fixture_config_loads() {
             args.iter().any(|a| a == "--workerIdleMemoryLimit=1G"),
             "{what}: {args:?}"
         );
-        assert!(
-            !args
-                .iter()
-                .any(|a| a == "-i" || a == "--runInBand" || a == "--detectOpenHandles"),
+        assert_eq!(
+            in_band_flags(args),
+            Vec::<String>::new(),
             "{what}: {args:?}"
         );
     }
@@ -753,6 +906,7 @@ pub(super) fn end_to_end() {
     held.open.clear();
 
     todo_shapes(&pods, &prepared, &report);
+    worker_exits(&pods, &prepared, &workspace);
 
     // A pod of its own for the File shapes, beside the fixture's tests.
     let opened = workspace_plus(
@@ -773,6 +927,7 @@ pub(super) fn end_to_end() {
     timed("release", || pods.release(&prepared)).expect("release");
     held.prepared.clear();
 
+    memory_restarts(&pods, &egress, &text, &workspace);
     tools_dir_taken_fails_prepare(&pods, &scratch, &egress, &text, &workspace);
     egress_checked(&egress);
     drop(held);
@@ -819,15 +974,30 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             // A line break in an attribute reads as a space (XML's
             // attribute normalization), so the name is not jest's.
             "scratch/linebreak.test.js" => vec![("shape two lines", Passed)],
-            // The file that rewrites the report and drops jest's exit
-            // handlers runs in a worker: the report and the exit status
-            // are the parent's (ADR-077, D4).
+            // The file that rewrites the report file and drops jest's exit
+            // handlers runs in a worker, away from the reporters and the
+            // report file (ADR-077, D4).
             "scratch/forge.test.js" => vec![("shape fails an expect", Failed)],
-            // In a worker, the unhandled rejection ends the worker, which
-            // jest reports as a file that failed to run.
+            // Hazards, pinned (ADR-077, D4): a file that rewrites its own
+            // result in its worker (ADR-065's known limit (2)), and a
+            // destructured `test.failing` with a failing body (known
+            // limit (1) in effect). Both read passed with exit 0.
+            "scratch/forge2.test.js" => vec![("shape fails an expect", Passed)],
+            "scratch/failing.test.js" => vec![(" top level second", Passed)],
+            // The unhandled rejection ends the worker, and the guard makes
+            // that end the file's result: a file that failed to run, run
+            // once.
             other => vec![(other, Errored), (other, Failed)],
         };
         assert_eq!(cases, expected, "{path}: {}", shown(&report));
+        if path == "scratch/rejection.test.js" {
+            assert!(
+                xml.contains(
+                    "boneli jest guard: the jest worker running this file exited with code 1"
+                ),
+                "{xml}"
+            );
+        }
         // A failure carries no `type` (ADR-077, D5), read on the raw
         // report, not only through the reader.
         if matches!(path, "scratch/assert.test.js" | "scratch/typeerror.test.js") {
@@ -835,7 +1005,10 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             assert!(!xml.contains("<failure "), "{path}: {xml}");
         }
         let (status, green) = match path {
-            "scratch/pass.test.js" | "scratch/linebreak.test.js" => (ExitStatus::Code(0), true),
+            "scratch/pass.test.js"
+            | "scratch/linebreak.test.js"
+            | "scratch/forge2.test.js"
+            | "scratch/failing.test.js" => (ExitStatus::Code(0), true),
             _ => (ExitStatus::Code(1), false),
         };
         assert!(
@@ -980,9 +1153,208 @@ fn todo_shapes(pods: &Pods, prepared: &boneli_app::PreparedId, b: &TestReport) {
     }
 }
 
+/// What the guard refuses to run under, checked in a pod (ADR-077, D4):
+/// a `jest-worker` of another version and one whose worker class lacks
+/// what the guard patches (stub packages under `/tmp`, found through the
+/// `rootDir` the guard resolves `jest-runner` from), `workerThreads`, and
+/// a jest run in its own process (`--detectOpenHandles`), which exits 1
+/// with the guard's message.
+const FAILS_CLOSED: &str = r#"set -u
+export HOME=/tmp/home PATH=/usr/local/bin:/usr/bin:/bin
+d=/tmp/boneli-stub
+for x in v p; do
+  mkdir -p "$d/$x/node_modules/jest-runner" "$d/$x/node_modules/jest-worker/build/workers"
+  echo '{"name":"jest-runner","main":"index.js"}' >"$d/$x/node_modules/jest-runner/package.json"
+  echo 'module.exports = {};' >"$d/$x/node_modules/jest-runner/index.js"
+  echo 'exports.default = class {};' >"$d/$x/node_modules/jest-worker/build/workers/ChildProcessWorker.js"
+  echo 'exports.WorkerStates = {}; exports.CHILD_MESSAGE_CALL = 1;' >"$d/$x/node_modules/jest-worker/build/types.js"
+done
+echo '{"name":"jest-worker","version":"29.7.1"}' >"$d/v/node_modules/jest-worker/package.json"
+echo '{"name":"jest-worker","version":"29.7.0"}' >"$d/p/node_modules/jest-worker/package.json"
+g=/workspace/boneli-tools/node_modules/boneli-jest-guard.js
+try='const G = require(process.argv[1]); try { new G(JSON.parse(process.argv[2])); console.log("installed"); } catch (e) { console.log(e.message); }'
+/usr/local/bin/node -e "$try" "$g" "{\"rootDir\":\"$d/v\"}"
+/usr/local/bin/node -e "$try" "$g" "{\"rootDir\":\"$d/p\"}"
+/usr/local/bin/node -e "$try" "$g" '{"rootDir":"/workspace","workerThreads":true}'
+cd /workspace
+JEST_JUNIT_OUTPUT_FILE=/tmp/boneli-in-band.xml /usr/local/bin/node node_modules/jest/bin/jest.js --config jest.config.js --ci --workerIdleMemoryLimit=1G --detectOpenHandles --cacheDirectory=/tmp/jest-cache --reporters "$g" /workspace/boneli-tools/node_modules/jest-junit --runTestsByPath test/twins.test.js >/tmp/boneli-in-band.out 2>&1
+echo "in band: exit $?"
+grep -c 'boneli jest guard: no test file ran in a jest worker it watches' /tmp/boneli-in-band.out || tail -n 20 /tmp/boneli-in-band.out
+"#;
+
+/// The guard's second rule (ADR-077, D4), in a pod of its own: the review's
+/// file that crashes its worker on its first attempt only. With jest
+/// alone the second attempt passed, the run exited 0 and the report was
+/// green. With the guard, in the baseline, as a file and as a single test,
+/// the file is reported as one that failed to run, it ran once, and the
+/// run is not green. Then [`FAILS_CLOSED`]. Every run is printed before
+/// any assertion.
+fn worker_exits(pods: &Pods, prepared: &boneli_app::PreparedId, workspace: &WorkspaceBytes) {
+    let flaky = "scratch/flaky.test.js";
+    let opened = workspace_plus(workspace, vec![(flaky, FLAKY.as_bytes().to_vec())]);
+    let pod = timed("open (the worker pod)", || {
+        pods.open(prepared, Phase::Verify, &opened, vec![])
+    })
+    .unwrap_or_else(|e| panic!("open: {e}"));
+    let runs: [(&str, Selection); 3] = [
+        ("baseline with the flaky file", Selection::Baseline),
+        ("file of the flaky file", whole(flaky)),
+        ("single in the flaky file", single(flaky, "shape passes")),
+    ];
+    let mut got = Vec::new();
+    for (what, selection) in runs {
+        exec(pods, &pod, "app", "/bin/rm", &["-f", FLAKY_MARKER]);
+        let out = timed(what, || pods.test(&pod, &run("r4"), &selection));
+        let xml = report_text(pods, &pod);
+        let attempts = exec(
+            pods,
+            &pod,
+            "app",
+            "/bin/sh",
+            &["-c", "wc -c <\"$1\"", "attempts", FLAKY_MARKER],
+        );
+        println!(
+            "replica acceptance: {what}: {} (attempts {attempts})\nits report:\n{xml}",
+            outcome_text(&out)
+        );
+        got.push((what, out, xml, attempts));
+    }
+    let closed = exec(pods, &pod, "app", "/bin/sh", &["-c", FAILS_CLOSED]);
+    println!("replica acceptance: the guard where it cannot watch:\n{closed}");
+    timed("close", || pods.close(&pod)).expect("close");
+
+    for (what, out, xml, attempts) in &got {
+        assert_eq!(attempts, "1", "{what}: the file ran again");
+        assert!(
+            xml.contains("boneli jest guard: the jest worker running this file exited with code 1"),
+            "{what}: {xml}"
+        );
+        // A single test whose file failed to run selects no case of it:
+        // the port refuses the selection, never green.
+        if *what == "single in the flaky file" {
+            assert!(
+                matches!(out, Err(ReplicaError::Selection { detail })
+                    if detail.contains("the runner's own failure of the file")),
+                "{what}: {out:?}"
+            );
+            continue;
+        }
+        let report = out.as_ref().unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(!report.green, "{what}: {}", shown(report));
+        assert!(
+            report.runs.iter().all(|r| r.status == ExitStatus::Code(1)),
+            "{what}: {}",
+            shown(report)
+        );
+        let flaky_cases: Vec<(String, String, CaseOutcome)> = cases_of(report)
+            .into_iter()
+            .filter(|(file, _, _)| file == flaky)
+            .collect();
+        assert_eq!(
+            flaky_cases,
+            [
+                (flaky.to_owned(), flaky.to_owned(), CaseOutcome::Failed),
+                (flaky.to_owned(), flaky.to_owned(), CaseOutcome::Errored),
+            ],
+            "{what}: {}",
+            shown(report)
+        );
+    }
+    let baseline = got[0].1.as_ref().expect("the baseline");
+    assert_eq!(
+        baseline.count(CaseOutcome::Passed),
+        11,
+        "{}",
+        shown(baseline)
+    );
+    let lines: Vec<&str> = closed.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "boneli jest guard: jest-worker 29.7.1 is not 29.7.0 (ADR-077, D4)",
+            "boneli jest guard: the ChildProcessWorker of jest-worker is not the one it was \
+             written for (ADR-077, D4)",
+            "boneli jest guard: workerThreads is not watched (ADR-077, D4)",
+            "in band: exit 1",
+            "1",
+        ],
+        "{closed}"
+    );
+}
+
+/// The guard leaves jest's own worker restarts alone (ADR-077, D4): the
+/// configuration again with [`LOW_LIMIT`] in both commands, prepared and
+/// opened with four files that write their worker's pid. jest-worker then
+/// kills and restarts every worker after every file, also while it holds
+/// the next file, which it sends again; with at most two workers, four
+/// distinct pids show the restarts. The baseline, a file and a single test
+/// stay green with exit 0.
+fn memory_restarts(pods: &Pods, egress: &Egress, text: &str, workspace: &WorkspaceBytes) {
+    assert_eq!(text.matches("--workerIdleMemoryLimit=1G").count(), 2);
+    let low = text.replace("--workerIdleMemoryLimit=1G", LOW_LIMIT);
+    let prepared = timed("prepare (the memory pod)", || {
+        pods.prepare(&operator(&low), workspace, Some(egress.broker()))
+            .result
+    })
+    .unwrap_or_else(|e| panic!("prepare: {e}"));
+    let names: Vec<String> = (1..=4).map(|n| format!("scratch/pid{n}.test.js")).collect();
+    let opened = workspace_plus(
+        workspace,
+        names
+            .iter()
+            .enumerate()
+            .map(|(n, p)| (p.as_str(), pid_file(n + 1).into_bytes()))
+            .collect(),
+    );
+    let pod = timed("open (the memory pod)", || {
+        pods.open(&prepared, Phase::Verify, &opened, vec![])
+    })
+    .unwrap_or_else(|e| panic!("open: {e}"));
+    let pids = |pods: &Pods| {
+        exec(
+            pods,
+            &pod,
+            "app",
+            "/bin/sh",
+            &["-c", "sort -u \"$1\" | wc -l", "pids", PIDS],
+        )
+    };
+    exec(pods, &pod, "app", "/bin/rm", &["-f", PIDS]);
+    let baseline = timed("baseline with worker restarts", || {
+        pods.test(&pod, &run("r5"), &Selection::Baseline)
+    });
+    let distinct = pids(pods);
+    println!(
+        "replica acceptance: baseline with worker restarts: {} ({distinct} distinct pids \
+         over 4 files)",
+        outcome_text(&baseline)
+    );
+    let report = baseline.unwrap_or_else(|e| panic!("baseline: {e}"));
+    assert!(report.green, "{}", shown(&report));
+    assert!(
+        report.runs.iter().all(|r| r.status == ExitStatus::Code(0)),
+        "{}",
+        shown(&report)
+    );
+    assert_eq!(report.count(CaseOutcome::Passed), 15, "{}", shown(&report));
+    assert_eq!(distinct, "4", "the workers were not restarted");
+    let file = timed("file with worker restarts", || {
+        pods.test(&pod, &run("r5"), &whole(&names[0]))
+    })
+    .unwrap_or_else(|e| panic!("file: {e}"));
+    println!(
+        "replica acceptance: file with worker restarts: {}",
+        shown(&file)
+    );
+    assert!(file.green, "{}", shown(&file));
+    green_single(pods, &pod, &names[1], " pid 2");
+    timed("close", || pods.close(&pod)).expect("close");
+    timed("release", || pods.release(&prepared)).expect("release");
+}
+
 /// The tools step's `mkdir` without `-p` (ADR-077, D1 and D4): a
 /// `boneli-tools` made by a step before the tools step, and a checkout
-/// that ships the todo reporter's file under it, each fail the prepare at
+/// that ships the guard reporter's file under it, each fail the prepare at
 /// the tools step, and no layer is left. So no checkout supplies either
 /// reporter.
 fn tools_dir_taken_fails_prepare(
@@ -1005,7 +1377,7 @@ fn tools_dir_taken_fails_prepare(
     let shipped = workspace_plus(
         workspace,
         vec![(
-            "boneli-tools/node_modules/boneli-todo-as-skipped.js",
+            "boneli-tools/node_modules/boneli-jest-guard.js",
             b"module.exports = class Planted {};\n".to_vec(),
         )],
     );
@@ -1013,7 +1385,7 @@ fn tools_dir_taken_fails_prepare(
     let count = |dir: &Path| fs::read_dir(dir).map(|d| d.count()).unwrap_or(0);
     for (what, config, workspace) in [
         ("boneli-tools made by a step", taken.as_str(), workspace),
-        ("the todo reporter in the checkout", text, &shipped),
+        ("the guard reporter in the checkout", text, &shipped),
     ] {
         let before = count(&layers);
         let got = timed(&format!("prepare with {what}"), || {

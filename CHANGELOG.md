@@ -2458,10 +2458,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   configuration carries, `mkdir` without `-p`; all 20 jest-junit
   variables set, the properties directories pointed at a sealed directory
   without such files; the single command maps a leading `^ ` to `^ ?`;
-  a reporter of the configuration's own, listed before jest-junit, makes
-  every `test.todo` a skipped test, since jest-junit writes a todo as a
-  passed case; `--workerIdleMemoryLimit` runs every test file in a
-  worker, so no test file shares a process with the reporters).
+  a guard reporter of the configuration's own, listed before jest-junit,
+  makes every `test.todo` a skipped test, since jest-junit writes a todo
+  as a passed case, and ends a file whose jest worker exited with a code
+  instead of letting jest-worker run it again; `--workerIdleMemoryLimit`
+  runs every test file in a worker, so no test file shares a process with
+  the reporters, and the guard fails a run with no worker).
   `replica::jest_fixture_end_to_end` prepares it through the real egress
   and checks, in `Verify` pods with no service and no data, the baseline
   and its layout (`file` relative to the workspace on every case, a
@@ -2469,13 +2471,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   selections that are not green (names that differ only in case, a `$&`
   title, a name with a line break), whole files, the File shapes (a load
   failure is two cases named after the file, `<error>` then `<failure>`,
-  and so is an unhandled rejection, which ends the worker; a file that
-  rewrites the report and drops jest's exit handlers still fails), a todo
+  and so is an unhandled rejection, which ends the worker, reported once;
+  a file that rewrites the report and drops jest's exit handlers still
+  fails; a file that rewrites its own result in its worker and a
+  destructured `test.failing` read passed, pinned as hazards), a todo
   pod (a todo in place of a test green on the base, a single test on a
-  todo and a file of todos are neither green nor kept), that a checkout's
+  todo and a file of todos are neither green nor kept), a worker pod (a
+  file that crashes its worker on its first attempt only is not green in
+  the baseline, as a file or as a single test, and runs once; a guard
+  that cannot install fails the run), a memory pod (with jest-worker
+  restarting every worker after every file, the baseline, a file and a
+  single test stay green), that a checkout's
   `package.json["jest-junit"]` and properties files take no effect, and
   that a prepare whose `boneli-tools` exists, or whose checkout ships the
-  todo reporter's file, fails with no layer. The reader's
+  guard's file, fails with no layer. `in_band_flag_spellings` pins the
+  check of the commands against every spelling of `--runInBand` and
+  `--detectOpenHandles`. The reader's
   `jest_junit_report_reads` and
   `jest_junit_load_failure_is_two_cases_named_after_the_file` read
   reports captured from it, and the verifier's
