@@ -27,6 +27,10 @@
 //! `mkdir` and `base64`; its steps check the placed file with `sha256sum`
 //! and copy it into a sealed directory, which a `Verify` pod then reads.
 //! It prints the time of every placement exec.
+//!
+//! `jest_fixture_end_to_end` runs jest and jest-junit on the fixture
+//! project under `fixtures/replica-jest/` (#205, ADR-077), with no service
+//! and no data (`jest_fixture.rs`).
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -60,6 +64,7 @@ mod cal;
 mod code_checks;
 mod documenso;
 pub(crate) mod driver;
+mod jest_fixture;
 
 use super::{
     NODE, OciRootfs, POSTGRES, Scratch, USER, dial, environment, parent, platform, workspace_plus,
@@ -103,6 +108,12 @@ fn with_baseline_files(files: &str) -> ReplicaConfig {
 /// The fixture's workspace: every file under the fixture directory but
 /// the configuration, in sorted order.
 fn fixture_workspace() -> WorkspaceBytes {
+    workspace_of_dir(&fixture_dir())
+}
+
+/// Every file under the fixture directory `root` but its `replica.toml`,
+/// in sorted order, as a workspace.
+pub(crate) fn workspace_of_dir(root: &Path) -> WorkspaceBytes {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
         for entry in fs::read_dir(dir).expect("read the fixture") {
             let path = entry.expect("an entry").path();
@@ -121,9 +132,8 @@ fn fixture_workspace() -> WorkspaceBytes {
             }
         }
     }
-    let root = fixture_dir();
     let mut files = Vec::new();
-    walk(&root, &root, &mut files);
+    walk(root, root, &mut files);
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     super::workspace_of(files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect())
 }
@@ -1140,6 +1150,18 @@ fn cal_diy() {
 #[ignore = "network: GitHub, Docker Hub, registry.npmjs.org and binaries.prisma.sh; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn documenso() {
     documenso::documenso();
+}
+
+/// jest 29.7.0 and jest-junit 17.0.0 on the fixture project under
+/// `fixtures/replica-jest/` (#205, ADR-077): the reporter installed by a
+/// step of the configuration's own through the egress, then the report
+/// layout, single tests, the File shapes and the reporter's lookups in
+/// offline `Verify` pods (`jest_fixture.rs`). `oci-acceptance` runs it
+/// with the other pod tests.
+#[test]
+#[ignore = "network: pulls node:22 from Docker Hub and jest and jest-junit through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn jest_fixture_end_to_end() {
+    jest_fixture::end_to_end();
 }
 
 // ------------------------------------------------- artifacts (ADR-070, D4)

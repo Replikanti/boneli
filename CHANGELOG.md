@@ -2450,6 +2450,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   prints `no code checks`. The pod-order chain opens pod B through
   `open_checked` when the configuration declares a check, and the
   workflow's Cal.diy shard count follows ADR-075 D6's rule.
+- jest's reports through the replica format, part 1 of #205 (ADR-077,
+  proposed): a fixture project of our own,
+  `crates/boneli-acceptance/fixtures/replica-jest/` (jest 29.7.0 from its
+  lockfile; jest-junit 17.0.0 installed by a prepare step of the
+  configuration's own into `boneli-tools/` from a lockfile the
+  configuration carries, `mkdir` without `-p`; all 20 jest-junit
+  variables set, the properties directories pointed at a sealed directory
+  without such files; the single command maps a leading `^ ` to `^ ?`).
+  `replica::jest_fixture_end_to_end` prepares it through the real egress
+  and checks, in `Verify` pods with no service and no data, the baseline
+  and its layout (`file` relative to the workspace on every case, a
+  top-level name with one leading space), four single tests, the
+  selections that are not green (names that differ only in case, a `$&`
+  title, a name with a line break), whole files, the File shapes (a load
+  failure is two cases named after the file, `<error>` then `<failure>`;
+  `test.todo` reads `Passed`; an unhandled rejection in a single file
+  leaves no report), that a checkout's `package.json["jest-junit"]` and
+  properties files take no effect, and that a prepare whose
+  `boneli-tools` exists fails with no layer. The reader's
+  `jest_junit_report_reads` and
+  `jest_junit_load_failure_is_two_cases_named_after_the_file` read
+  reports captured from it, and the verifier's
+  `jest_junit_failure_is_not_an_assertion_yet` pins that a jest
+  failure, which carries no `type`, is `Errored` until #290.
 
 ### Changed
 

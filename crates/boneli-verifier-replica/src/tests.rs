@@ -24,8 +24,8 @@ use boneli_domain::{
 use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree};
 
 use crate::outcome::{
-    FixRuns, Later, agree, file_status, file_status_against, fix_status, later_status,
-    passes_alike, reproduces_alike,
+    Ended, FixRuns, Later, agree, failure_ended, file_status, file_status_against, fix_status,
+    later_status, passes_alike, reproduces_alike,
 };
 use crate::previously_green::{Side, clean, previously_green};
 use crate::{ReplicaVerifier, VerifierConfig};
@@ -2608,6 +2608,68 @@ fn reproduction_failure_types_table() {
         assert_eq!(status, Ok(want));
         assert!(matches!(reproduction_gate(want), GateOutcome::Fail(_)));
     }
+}
+
+/// jest-junit 17.0.0's `<failure>` for a failed `expect(1).toBe(2)` under
+/// jest 29.7.0, as the reader gives it: no `type`, no `message`, jest's
+/// message and stack as the text (captured from the fixture's
+/// `scratch/assert.test.js` by `replica::jest_fixture_end_to_end`, #205).
+fn jest_assertion() -> CaseFailure {
+    failure(
+        None,
+        None,
+        r#"
+Error: expect(received).toBe(expected) // Object.is equality
+
+Expected: 2
+Received: 1
+    at Object.<anonymous> (/workspace/scratch/assert.test.js:7:15)
+    at Promise.then.completed (/workspace/node_modules/jest-circus/build/utils.js:298:28)
+    at new Promise (<anonymous>)
+    at callAsyncCircusFn (/workspace/node_modules/jest-circus/build/utils.js:231:10)
+    at _callCircusTest (/workspace/node_modules/jest-circus/build/run.js:316:40)
+    at processTicksAndRejections (node:internal/process/task_queues:103:5)
+    at _runTest (/workspace/node_modules/jest-circus/build/run.js:252:3)
+    at _runTestsForDescribeBlock (/workspace/node_modules/jest-circus/build/run.js:126:9)
+    at _runTestsForDescribeBlock (/workspace/node_modules/jest-circus/build/run.js:121:9)
+    at run (/workspace/node_modules/jest-circus/build/run.js:71:3)
+    at runAndTransformResultsToJestFormat (/workspace/node_modules/jest-circus/build/legacy-code-todo-rewrite/jestAdapterInit.js:122:21)
+    at jestAdapter (/workspace/node_modules/jest-circus/build/legacy-code-todo-rewrite/jestAdapter.js:79:19)
+    at runTestInternal (/workspace/node_modules/jest-runner/build/runTest.js:367:16)
+    at runTest (/workspace/node_modules/jest-runner/build/runTest.js:444:34)"#
+        .trim_start(),
+    )
+}
+
+/// A failed jest assertion is not an assertion to the map yet (ADR-077,
+/// D5): jest-junit writes its `<failure>` without a `type`, which ADR-065
+/// D6 reads as "other", so the file is `Errored` and the reproduction gate
+/// fails every jest reproduction, closed. Follow-up #290 gives jest's
+/// failures rows of their own and flips this test on purpose.
+#[test]
+fn jest_junit_failure_is_not_an_assertion_yet() {
+    use CaseOutcome::Passed;
+    use ExitStatus::Code;
+    let failure = jest_assertion();
+    assert_eq!(failure_ended(&failure), Ended::Other);
+    let cases = vec![
+        case(REPRO, "shape passes first", Passed),
+        failed_with("shape fails an expect", vec![failure]),
+    ];
+    assert_eq!(
+        file_status(&report(Code(1), cases.clone()), &rel(REPRO)),
+        TestStatus::Errored
+    );
+    let v = verifier(
+        TestGit::new(&base_files()),
+        TreeReplica::new(&[]).serving(Ok(report(Code(1), cases))),
+    );
+    let status = v.check_reproduction(&sha(BASE), &repro_test());
+    assert_eq!(status, Ok(TestStatus::Errored));
+    assert!(matches!(
+        reproduction_gate(TestStatus::Errored),
+        GateOutcome::Fail(_)
+    ));
 }
 
 /// ADR-065 D1: a run of the file on base plus a fix counts as passed only
