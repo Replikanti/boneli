@@ -2495,6 +2495,31 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `jest_todo_in_place_of_a_green_test_fails_previously_green` and the
   reader's `jest_junit_todo_reads_as_written` pin the todo rule on the
   measured cases and reports.
+- Twenty as the third shipped replica, part 2 of #205 (ADR-077, now
+  accepted): `replicas/twenty.toml` at a pinned commit, node:26.13.1
+  alone, a `yarn workspaces focus` on the eight workspaces the server's
+  tests import through registry.yarnpkg.com (2,471 connections, none
+  refused), the setup builds of those workspaces in every pod, never
+  sealed, and the server's jest unit suite, all 2,257 spec files: 15,942
+  cases, 15,927 passed and 15 skipped in every run on both legs, so
+  `min_passed` 15,927 exact, no exclusion; the Prepare pod peaked at
+  11.04-11.30 GB of 13 GiB and the run pod at 6.89-8.47 GB of 10 GiB.
+  The guard reporter now fails a run in which jest-worker force-exits a
+  worker (0 in 68 runs on Twenty, so ADR-077 D4's known limit is closed;
+  the fixture's `scratch/late.test.js` pins it) and writes U+FFFD for
+  every character XML 1.0 cannot hold before jest-junit writes the
+  report (Twenty's case names hold NUL; the fixture's
+  `scratch/control.test.js` pins it). The acceptance driver takes jest
+  and a replica without `[data]`. `replica::twenty` prints only through
+  the redacted output of `tests/replica/redact.rs` (ADR-077, D7): no
+  command output of a `Verify` pod, no failure text, only the kind of an
+  adapter error whose detail holds command output, a count for the
+  failing cases of files marked `@license Enterprise`, and every text that
+  names such a file or one of its case names withheld; its marked probe
+  checks that, and `redact::tests::driver_prints_only_through_out` keeps
+  the driver from printing another way. `replica-acceptance` runs the
+  three replicas on both architectures; `oci-acceptance` skips
+  `replica::twenty`, whose Prepare pod takes 13 GiB.
 
 ### Changed
 

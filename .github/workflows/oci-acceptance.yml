@@ -286,7 +286,8 @@ jobs:
       # to 5 minutes with its artifact fetch and seed, and a 4 GB prepare
       # pod. Cal.diy (`replica::cal_diy`, #13
       # part 4) is skipped: it needs about 14 GB and 10 minutes, which
-      # replica-acceptance.yml has. The 1 GiB at-size test
+      # replica-acceptance.yml has, and so is Twenty (`replica::twenty`,
+      # #205), for the same reason: its prepare pod takes 13 GiB. The 1 GiB at-size test
       # (`postgres_data_registered_dump_at_size`) is skipped too: it runs
       # alone in the job `at-size` below (#271). The pod-order
       # measurement (`pod_order::*`, #285, ADR-076) is skipped as well: it
@@ -304,7 +305,7 @@ jobs:
             BONELI_CLAUDE_CODE_BINARY="$BONELI_CLAUDE_CODE_BINARY" \
             BONELI_EGRESS_BINARY=target/release/boneli-egress \
             cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture \
-            --exact --skip replica::cal_diy --skip postgres_data_registered_dump_at_size \
+            --exact --skip replica::cal_diy --skip replica::twenty --skip postgres_data_registered_dump_at_size \
             --skip pod_order::fixture --skip pod_order::fixture_control --skip pod_order::cal_diy \
             --skip pod_order::summary
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's

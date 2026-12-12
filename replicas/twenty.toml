@@ -1,0 +1,302 @@
+# Twenty as a replica (#205, ADR-077), written by hand from the
+# repository's own files at the pinned commit: `.nvmrc`, `.yarnrc.yml`, the
+# lockfile, the root and workspace `package.json` and `project.json`
+# files, `packages/twenty-server/jest.config.mjs` and its `.swcrc`. No file
+# of the repository is copied here, and nothing names a file marked
+# `@license Enterprise` (ADR-077, D7): every one of the server's spec files
+# runs, and the acceptance prints only a count for a failing case in a
+# marked file. The commit is main on 2026-12-11, the commit #205 was
+# planned on, not a bug's base.
+#
+# The baseline is the server's jest unit suite, which upstream runs
+# without services: one container, no service, no `[data]` (ADR-077, D6;
+# the integration suite with its services is #292). Known limit (ADR-077,
+# D5): jest-junit writes no failure type, so every failing jest case is
+# `Errored` and the reproduction gate passes none of them until #290.
+format = 1
+name = "twenty"
+
+[repository]
+url = "https://github.com/twentyhq/twenty"
+commit = "ba6719924e59decbf1aac5b7714f9eea66768477"
+
+# node:26.13.1, the version `.nvmrc` names, by index digest (amd64 and
+# arm64 manifests).
+[[container]]
+name = "app"
+image = "library/node"
+digest = "sha256:f8e5d4bb28fa55c74f1345166a082a10b7c68f22304350c1ce0d18358ae94996"
+
+# The Prepare pod (one container): the focused install's tree on the
+# workspace's tmpfs, Yarn's cache under /tmp. Derived in ADR-077 D6 from
+# the plan's samples; measured on both legs (ADR-077, D6): the pod's
+# memory.peak 11.04-11.30 GB of the 13 GiB, the sealed tree 218,374-218,376
+# nodes of the 400,000 inodes and 2.63-2.65 GB in 4 KiB pages of the
+# 4 GiB workspace.
+[limits.prepare]
+memory_bytes = 13958643712
+processes = 1024
+cpu_millis = 4000
+workspace_bytes = 4294967296
+workspace_inodes = 400000
+tmp_bytes = 7516192768
+shm_bytes = 67108864
+
+# The run pods: the dependency layers are mounted, not copied, so the
+# workspace holds the checkout and the setup builds' output (661-672 MB
+# exported after setup); /tmp holds jest's cache and the report (6.75-6.77
+# MB). The pod running the baseline peaked at 6.89-8.47 GB of the 10 GiB
+# on both legs (ADR-077, D6).
+[limits.run]
+# Temporary, for the measurement of review run 1's F1 on PR #295: the
+# run pod at the prepare pod's 13 GiB for one probe run.
+memory_bytes = 13958643712
+processes = 1024
+cpu_millis = 4000
+workspace_bytes = 1073741824
+workspace_inodes = 100000
+tmp_bytes = 1073741824
+shm_bytes = 67108864
+
+# `.yarnrc.yml` names no registry, so Yarn's default host; every
+# resolution of the lockfile is an npm one, none from git or a URL. The
+# tools step uses the same host. GitHub stays refused (ADR-058, D3).
+[prepare]
+egress = ["registry.yarnpkg.com:443"]
+egress_port = 61000
+
+# The install, focused on the eight workspaces the server's tests need
+# (ADR-077, D6): the whole install peaked above what one pod of a 16 GB
+# runner gets. The checkout's own Yarn release, no install script, Yarn's
+# default linking as upstream has it.
+[[prepare.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/.yarn/releases/yarn-4.18.1.cjs", "workspaces", "focus", "twenty-monorepo", "twenty-server", "twenty-shared", "twenty-emails", "twenty-client-sdk", "twenty-sdk", "twenty-ui", "twenty-oxlint-rules"]
+wall_ms = 1800000
+output_bytes = 16777216
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", YARN_ENABLE_SCRIPTS = "false", YARN_ENABLE_IMMUTABLE_INSTALLS = "true", YARN_ENABLE_GLOBAL_CACHE = "false", YARN_CACHE_FOLDER = "/tmp/yarn-cache", YARN_ENABLE_TELEMETRY = "false", YARN_ENABLE_PROGRESS_BARS = "false", YARN_TASK_POOL_CONCURRENCY = "2", HUSKY = "0" }
+
+# The reporter and the guard (ADR-077, D1 and D4), as in the jest fixture:
+# jest-junit 17.0.0 from a lockfile with sha512 integrity for all 6
+# packages, written from the environment (braces doubled, the format's
+# literal brace) and installed without scripts; npm sends the lockfile's
+# registry.npmjs.org URLs to the configured registry. The guard makes
+# every todo a skipped test, ends a file whose worker exits with a code
+# instead of running it again, fails a run in which a worker is
+# force-exited at its end, and writes U+FFFD for every character XML 1.0
+# cannot hold (a few of Twenty's case names hold NUL). `mkdir` without
+# `-p`: a checkout that ships `boneli-tools` fails the step instead of
+# supplying either reporter.
+[[prepare.step]]
+container = "app"
+run = ["/bin/sh", "-c", "mkdir boneli-tools && cd boneli-tools && printf %s \"$TOOLS_PACKAGE\" >package.json && printf %s \"$TOOLS_LOCK\" >package-lock.json && /usr/local/bin/node /usr/local/lib/node_modules/npm/bin/npm-cli.js ci --ignore-scripts --no-audit --no-fund --cache /tmp/npm-cache --registry https://registry.yarnpkg.com/ && printf %s%s \"$TOOLS_GUARD\" \"$TOOLS_GUARD_2\" >node_modules/boneli-jest-guard.js"]
+wall_ms = 600000
+output_bytes = 1048576
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", NPM_CONFIG_UPDATE_NOTIFIER = "false", TOOLS_GUARD = '/* boneli jest guard (ADR-077, D4), written by the configuration. */ "use strict"; const path = require("path"); const seen = {{ started: 0, idle: 0, forced: 0, fresh: 0, restarted: 0, stuck: 0 }}; const text = (m) => `boneli jest guard: ${{m}} (ADR-077, D4)`; const fail = (m) => new Error(text(m)); const BAD = /[\u0000-\u0008\u000b\u000c\u000e-\u001f￾￿]|[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g; function clean(v, d) {{ if (!v || typeof v !== "object" || d > 7) {{ return; }} for (const k of Object.keys(v)) {{ const s = v[k]; if (typeof s !== "string") {{ clean(s, d + 1); }} else {{ const c = s.replace(BAD, "�"); if (c !== s) {{ v[k] = c; }} }} }} }} function install(rootDir) {{ const runner = require.resolve("jest-runner", {{ paths: [rootDir] }}); const dir = path.dirname(require.resolve("jest-worker/package.json", {{ paths: [path.dirname(runner)] }})); const version = require(path.join(dir, "package.json")).version; if (version !== "29.7.0") {{ throw fail(`jest-worker ${{version}} is not 29.7.0`); }} const types = require(path.join(dir, "build", "types.js")); const states = types.WorkerStates; const proto = require(path.join(dir, "build", "workers", "ChildProcessWorker.js")).default?.prototype; if (!proto || ["initialize", "send", "_onExit", "_performRestartIfRequired", "forceExit", "killChild", "checkMemoryUsage"].some((n) => typeof proto[n] !== "function") || states?.SHUTTING_DOWN !== "shutting-down" || states.RESTARTING !== "restarting" || types.CHILD_MESSAGE_CALL !== 1 || types.CHILD_MESSAGE_END !== 2) {{ throw fail("the ChildProcessWorker of jest-worker is not the one it was written for"); }} if (proto.boneliGuard) {{ return; }} proto.boneliGuard = true; const wrap = (name, f) => {{ const old = proto[name]; proto[name] = function (...a) {{ return f.call(this, (...b) => old.apply(this, b), ...a); }}; }}; const ran = (r) => Array.isArray(r) && r[0] === types.CHILD_MESSAGE_CALL; wrap("initialize", function (old, ...a) {{ seen.started += 1; this.boneliRan = false; return old(...a); }}); const release = (w) => {{ const q = w.boneliHold || []; w.boneliHold = null; for (const a of q) {{ w.send(...a); }} }}; wrap("checkMemoryUsage", function (old) {{ this.boneliHold = []; return old(); }}); wrap("send", function (old, ...a) {{ if (this.boneliHold) {{ this.boneliHold.push(a); return; }} this.boneliRan ||= ran(a[0]); return old(...a); }}); wrap("_performRestartIfRequired", function (old) {{ const before = this.state; this.boneliJudge = true; const out = old(); this.boneliJudge = false; if (before !== states.RESTARTING && this.state === states.RESTARTING) {{ if (this.boneliRan) {{ seen.restarted += 1; }} }} else {{ release(this); }} return out; }}); wrap("killChild", function (old) {{ if (!this.boneliJudge) {{ return old(); }} const child = this._child; child.send([types.CHILD_MESSAGE_END, false]); return setTimeout(() => {{ if (this._child === child) {{ seen.stuck += 1; old(); }} }}, 500); }});', TOOLS_GUARD_2 = ' wrap("forceExit", function (old) {{ seen[this.boneliRan ? "forced" : "fresh"] += 1; return old(); }}); wrap("_onExit", function (old, code, signal) {{ if (code === 0 || code === null || code === 137 || code === 143 || this.state === states.SHUTTING_DOWN) {{ return old(code, signal); }} if (!ran(this._request)) {{ seen.idle += 1; return old(code, signal); }} const end = this._onProcessEnd; this._request = null; this._onProcessEnd = () => {{}}; const out = old(code, signal); end(fail(`the jest worker running this file exited with code ${{code}}; the file is not run again`), null); return out; }}); wrap("_onExit", function (old, ...a) {{ const out = old(...a); release(this); return out; }}); }} const say = (m) => process.stderr.write(`${{text(m)}}\n`); module.exports = class BoneliJestGuard {{ constructor(globalConfig) {{ if (globalConfig.workerThreads) {{ throw fail("workerThreads is not watched"); }} install(globalConfig.rootDir); }} onRunComplete(contexts, results) {{ for (const file of results.testResults) {{ clean(file, 0); for (const test of file.testResults) {{ if (test.status === "todo") {{ test.status = "pending"; file.numTodoTests -= 1; file.numPendingTests += 1; results.numTodoTests -= 1; results.numPendingTests += 1; }} }} }} const m = results.numTotalTestSuites > 0 && seen.started === 0 ? "no test file ran in a jest worker it watches" : seen.idle > 0 ? `${{seen.idle}} jest worker(s) exited with a code while it held no test file` : seen.stuck > 0 ? `${{seen.stuck}} jest worker(s) restarted for memory did not exit within the force-exit delay` : seen.forced > 0 ? `${{seen.forced}} jest worker(s) force-exited at the end of the run` : ""; if (seen.restarted > 0) {{ say(`${{seen.restarted}} jest worker(s) restarted for memory after a test file`); }} if (seen.fresh > 0) {{ say(`${{seen.fresh}} jest worker(s) that ran no test file stopped by force, not counted`); }} if (m) {{ this.error = fail(m); say(m); }} }} getLastError() {{ return this.error; }} }};', TOOLS_PACKAGE = '{{"name":"boneli-tools","version":"1.0.0","private":true,"dependencies":{{"jest-junit":"17.0.0"}}}}', TOOLS_LOCK = '{{"name":"boneli-tools","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{{"":{{"name":"boneli-tools","version":"1.0.0","dependencies":{{"jest-junit":"17.0.0"}}}},"node_modules/ansi-regex":{{"version":"5.0.1","resolved":"https://registry.npmjs.org/ansi-regex/-/ansi-regex-5.0.1.tgz","integrity":"sha512-quJQXlTSUGL2LH9SUXo8VwsY4soanhgo6LNSm84E1LBcE8s3O0wpdiRzyR9z/ZZJMlMWv37qOOb9pdJlMUEKFQ==","license":"MIT","engines":{{"node":">=8"}}}},"node_modules/jest-junit":{{"version":"17.0.0","resolved":"https://registry.npmjs.org/jest-junit/-/jest-junit-17.0.0.tgz","integrity":"sha512-RYWCkq4j59gUXj5DsgbIE7xFBZzu1gtibPhyjSjMmGaOTLnqlXhg7x9zuGCwgbCuMAyoyvk0Mi8wSrRR5uOeLA==","license":"Apache-2.0","dependencies":{{"mkdirp":"^1.0.4","strip-ansi":"^6.0.1","uuid":"^14.0.0","xml":"^1.0.1"}},"engines":{{"node":">=20.0.0"}}}},"node_modules/mkdirp":{{"version":"1.0.4","resolved":"https://registry.npmjs.org/mkdirp/-/mkdirp-1.0.4.tgz","integrity":"sha512-vVqVZQyf3WLx2Shd0qJ9xuvqgAyKPLAiqITEtqW0oIUjzo3PePDd6fW9iFz30ef7Ysp/oiWqbhszeGWW2T6Gzw==","license":"MIT","bin":{{"mkdirp":"bin/cmd.js"}},"engines":{{"node":">=10"}}}},"node_modules/strip-ansi":{{"version":"6.0.1","resolved":"https://registry.npmjs.org/strip-ansi/-/strip-ansi-6.0.1.tgz","integrity":"sha512-Y38VPSHcqkFrCpFnQ9vuSXmquuv5oXOKpGeT6aGrr3o3Gc9AlVa6JBfUSOCnbxGGZF+/0ooI7KrPuUSztUdU5A==","license":"MIT","dependencies":{{"ansi-regex":"^5.0.1"}},"engines":{{"node":">=8"}}}},"node_modules/uuid":{{"version":"14.0.3","resolved":"https://registry.npmjs.org/uuid/-/uuid-14.0.3.tgz","integrity":"sha512-Sc5u1VVln93y1Xnz4R+CunOZc7R9LUcTmhj7Rc7Eg3HVcf7rVn2FOoa812fe0W8p3jD7xeoGSYbfqCGGH2B6xw==","funding":["https://github.com/sponsors/broofa","https://github.com/sponsors/ctavan"],"license":"MIT","bin":{{"uuid":"dist-node/bin/uuid"}}}},"node_modules/xml":{{"version":"1.0.1","resolved":"https://registry.npmjs.org/xml/-/xml-1.0.1.tgz","integrity":"sha512-huCv9IH9Tcf95zuYCsQraZtWnJvBtLVE0QHMOs8bWyZAFZNDcYjsPq1nEx8jKA9y+Beo9v+7OBPRisQTjinQMw==","license":"MIT"}}}}}}' }
+
+# The sealed `node_modules` is read-only in a run pod: vite writes each
+# bundled configuration under `node_modules/.vite-temp` and twenty-emails'
+# build its swc plugin cache under `node_modules/.vite`, the only writes
+# of the setup builds below a `node_modules` (ADR-077, D6). Both names
+# point under `.cache` in the workspace, a name the checkout's
+# `.gitignore` ignores, so what they hold is no change to the tree.
+[[prepare.step]]
+container = "app"
+run = ["/bin/ln", "-s", "../.cache/vite-temp", "node_modules/.vite-temp"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {}
+
+[[prepare.step]]
+container = "app"
+run = ["/bin/ln", "-s", "../.cache/vite", "node_modules/.vite"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {}
+
+# Every entry point the setup steps and the suite's commands name is in
+# the install, and the jest-worker that jest-runner resolves from the
+# server's `rootDir` is the 29.7.0 the guard was written for (ADR-077,
+# D4): a missing one fails the prepare here, where the output is printed,
+# not in a run pod. Prints the versions.
+[[prepare.step]]
+container = "app"
+run = ["/usr/local/bin/node", "-e", "const fs = require(\"fs\"); const path = require(\"path\"); const v = (p) => {{ try {{ return require(path.join(\"/workspace/node_modules\", p, \"package.json\")).version; }} catch (e) {{ return \"absent\"; }} }}; const runner = require.resolve(\"jest-runner\", {{ paths: [\"/workspace/packages/twenty-server\"] }}); const worker = require(require.resolve(\"jest-worker/package.json\", {{ paths: [path.dirname(runner)] }})).version; console.log([\"jest\", \"@swc/jest\", \"@swc/core\", \"vite\", \"esbuild\", \"@typescript/native-preview\", \"tsc-alias\"].map((p) => p + \" \" + v(p)).concat(\"jest-worker \" + worker + \" (jest-runner \" + path.relative(\"/workspace\", runner) + \")\").join(\", \")); const missing = process.argv.slice(1).filter((f) => !fs.existsSync(f)); if (missing.length > 0) {{ console.error(\"missing: \" + missing.join(\" \")); process.exit(1); }} if (worker !== \"29.7.0\") {{ console.error(\"jest-worker \" + worker + \" is not 29.7.0 (ADR-077, D4)\"); process.exit(1); }}", "node_modules/jest/bin/jest.js", "node_modules/vite/bin/vite.js", "node_modules/@typescript/native-preview/bin/tsgo.js", "node_modules/tsc-alias/dist/bin/index.js", "node_modules/esbuild/bin/esbuild", "boneli-tools/node_modules/boneli-jest-guard.js", "boneli-tools/node_modules/jest-junit/index.js"]
+wall_ms = 60000
+output_bytes = 65536
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[prepare.seal]
+paths = []
+discover = "node_modules"
+
+# Offline in every run pod: the JS of the workspaces the server's tests
+# import, built from the checkout's own sources in dependency order, as
+# upstream's build targets do (ADR-077, D6). Never sealed: a fix can change
+# these sources, and a sealed build would run the fix gate's tests against
+# the base's code. Left out: `generateBarrels` (its outputs are committed)
+# and the declarations of every workspace but twenty-shared, which one
+# server spec reads through `twenty-shared`'s `types` exports.
+[[setup.step]]
+container = "app"
+run = ["/bin/mkdir", "-p", "/workspace/.cache/vite-temp", "/workspace/.cache/vite", "/tmp/home"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {}
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-shared && exec /usr/local/bin/node /workspace/node_modules/vite/bin/vite.js build"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-emails && exec /usr/local/bin/node /workspace/node_modules/vite/bin/vite.js build"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-client-sdk && exec /usr/local/bin/node /workspace/node_modules/vite/bin/vite.js build"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", NODE_ENV = "production" }
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-client-sdk && exec /usr/local/bin/node /workspace/node_modules/vite/bin/vite.js build -c vite.metadata.config.ts"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", NODE_ENV = "production" }
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-sdk && exec /usr/local/bin/node /workspace/node_modules/vite/bin/vite.js build -c vite.config.node.ts"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-sdk && exec /usr/local/bin/node /workspace/node_modules/vite/bin/vite.js build -c vite.config.define.ts"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-sdk && exec /usr/local/bin/node /workspace/node_modules/vite/bin/vite.js build -c vite.config.billing.ts"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-sdk && exec /usr/local/bin/node /workspace/node_modules/vite/bin/vite.js build -c vite.config.email.ts"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-sdk && exec /usr/local/bin/node /workspace/node_modules/vite/bin/vite.js build -c vite.config.front-component.ts"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-sdk && exec /usr/local/bin/node /workspace/node_modules/vite/bin/vite.js build -c vite.config.logic-function.ts"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-sdk && exec /usr/local/bin/node /workspace/node_modules/vite/bin/vite.js build -c vite.config.utils.ts"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-sdk && exec /usr/local/bin/node /workspace/node_modules/vite/bin/vite.js build -c vite.config.browser.ts"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-ui && exec /usr/local/bin/node /workspace/node_modules/vite/bin/vite.js build"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+# twenty-oxlint-rules' bundle with upstream's arguments, from the root.
+[[setup.step]]
+container = "app"
+run = ["/usr/local/bin/node", "/workspace/node_modules/esbuild/bin/esbuild", "packages/twenty-oxlint-rules/oxlint-plugin.ts", "--bundle", "--format=esm", "--platform=node", "--outfile=packages/twenty-oxlint-rules/dist/oxlint-plugin.mjs", "--define:__filename='\"[plugin]\"'", "--define:__dirname='\"[plugin]\"'", "--banner:js=import {{ createRequire }} from 'module'; const require = createRequire(import.meta.url);"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+# twenty-shared's declarations, as its build target makes them.
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-shared && exec /usr/local/bin/node /workspace/node_modules/@typescript/native-preview/bin/tsgo.js -p tsconfig.lib.json --declaration --emitDeclarationOnly --noEmit false --outDir dist --rootDir src"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "cd packages/twenty-shared && exec /usr/local/bin/node /workspace/node_modules/tsc-alias/dist/bin/index.js -p tsconfig.lib.json --outDir dist"]
+wall_ms = 600000
+output_bytes = 8388608
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+# The report is 6.75-6.77 MB on both legs, under 16 MiB.
+[tests]
+junit = "/tmp/junit.xml"
+report_bytes = 16777216
+failure_exit = 1
+# The paths the runner loads besides the tests (ADR-065, D2), read from
+# the repository at the pinned commit and from jest 29.7.0 and @swc/jest
+# 0.2.39: jest's configuration (named by `--config`, so jest looks for no
+# other name), its `setupFilesAfterEnv` file, the reporter the
+# configuration lists under `CI=true` (the suite never sets `CI`, and
+# `--reporters` replaces the configuration's list; listed because ADR-065
+# D2 lists repository-local reporters), swc's configuration in the
+# server's package and at the root (absent at the commit, a name that
+# would join), and the reporter's tree. The commands add jest's entry,
+# the guard and jest-junit.
+runner_paths = ["packages/twenty-server/jest.config.mjs", "packages/twenty-server/setupTests.ts", "packages/twenty-server/.swcrc", ".swcrc", "packages/twenty-server/jest-failures-only-reporter.js", "boneli-tools"]
+
+# The server's unit suite with upstream's `test:ci` flags, its cache in
+# `/tmp`, run from the workspace root so that the report's `file`, the
+# single test's file and a diff's paths are all paths from the root. The
+# two reporters of ADR-077 D1 and D4, in this order, after `--reporters`
+# and before nothing or an option; `--workerIdleMemoryLimit` runs every
+# test file in a worker, and no argument asks for jest's own process
+# (ADR-077, D4). jest-junit's 20 variables are each set non-empty
+# (ADR-077, D2). The single command maps a leading `^ ` of the pattern to
+# `^ ?` (ADR-077, D3). `CI` stays unset: `--ci` gives jest's own CI
+# behaviour (no snapshot written), and the configuration's reporter under
+# `CI=true` is not wanted. `.integration-spec.ts` does not end with the
+# suffix, so the integration suite is no file of this one.
+# Measured on both legs (ADR-077, D6): 15,942 cases in 2,257 files,
+# 15,927 passed, 0 failed, 15 skipped in every run, 223-424 s with 3
+# workers, its output at most 68 kB; no exclusion. `min_passed` is that
+# count, exact (Documenso's rule: equal in at least 3 runs per leg).
+[[tests.suite]]
+name = "unit"
+suffixes = [".spec.ts"]
+baseline = ["/usr/local/bin/node", "/workspace/node_modules/jest/bin/jest.js", "--config", "packages/twenty-server/jest.config.mjs", "--ci", "--maxWorkers=3", "--workerIdleMemoryLimit=1GB", "--cacheDirectory=/tmp/jest-cache", "--reporters", "/workspace/boneli-tools/node_modules/boneli-jest-guard.js", "/workspace/boneli-tools/node_modules/jest-junit"]
+single = ["/bin/sh", "-c", "q=$2; case $q in '^ '*) q=\"^ ?${{q#'^ '}}\";; esac; exec /usr/local/bin/node /workspace/node_modules/jest/bin/jest.js --config packages/twenty-server/jest.config.mjs --ci --maxWorkers=3 --workerIdleMemoryLimit=1GB --cacheDirectory=/tmp/jest-cache --reporters /workspace/boneli-tools/node_modules/boneli-jest-guard.js /workspace/boneli-tools/node_modules/jest-junit --runTestsByPath \"$1\" -t \"$q\"", "single", "{test_file}", "{test_name_pattern}"]
+wall_ms = 3600000
+output_bytes = 4194304
+min_passed = 15927
+environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", JEST_SUITE_NAME = "jest tests", JEST_JUNIT_OUTPUT_DIR = "/tmp", JEST_JUNIT_OUTPUT_NAME = "junit.xml", JEST_JUNIT_OUTPUT_FILE = "{junit}", JEST_JUNIT_UNIQUE_OUTPUT_NAME = "false", JEST_JUNIT_CLASSNAME = "{{classname}} {{title}}", JEST_JUNIT_TITLE = "{{classname}} {{title}}", JEST_JUNIT_SUITE_NAME = "{{filepath}}", JEST_JUNIT_ANCESTOR_SEPARATOR = " ", JEST_JUNIT_ADD_FILE_ATTRIBUTE = "true", JEST_JUNIT_FILE_PATH_PREFIX = "./", JEST_JUNIT_INCLUDE_CONSOLE_OUTPUT = "false", JEST_JUNIT_INCLUDE_SHORT_CONSOLE_OUTPUT = "false", JEST_JUNIT_REPORT_TEST_SUITE_ERRORS = "true", JEST_JUNIT_NO_STACK_TRACE = "false", JEST_USE_PATH_FOR_SUITE_NAME = "false", JEST_JUNIT_TEST_CASE_PROPERTIES_JSON_FILE = "junitTestCaseProperties.js", JEST_JUNIT_TEST_CASE_PROPERTIES_DIR = "/workspace/boneli-tools/node_modules", JEST_JUNIT_TEST_SUITE_PROPERTIES_JSON_FILE = "junitProperties.js", JEST_JUNIT_TEST_SUITE_PROPERTIES_DIR = "/workspace/boneli-tools/node_modules" }

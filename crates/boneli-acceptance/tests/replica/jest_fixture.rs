@@ -29,8 +29,12 @@
 //! exit handlers among them (it runs in a worker, ADR-077 D4), and two
 //! hazards pinned as they read, passed. Then [`memory_restarts`] prepares
 //! the configuration with a worker memory limit of 1,000 bytes: jest
-//! restarts every worker after every file, and the baseline, a file and a
-//! single test stay green. Last, [`tools_dir_taken_fails_prepare`]
+//! restarts every worker after every file, the guard ends each one as at
+//! the end of the run, the baseline, a file and a single test stay green,
+//! and a file whose rejection a kill would have hidden is not.
+//! [`fresh_workers`] preloads a hold in workers that ran no file: such a
+//! worker's forced exit leaves a single test green, a forced exit after a
+//! file does not. Last, [`tools_dir_taken_fails_prepare`]
 //! prepares again with `boneli-tools` made by an earlier step and with the
 //! guard reporter's file in the checkout: the tools step must fail and
 //! leave no layer.
@@ -123,9 +127,10 @@ const SINGLES: [(&str, &str); 4] = [
 /// passing case and its passing twin of one test, a thrown `TypeError`, a
 /// syntax error, a missing `require`, a file with no test, a name with a
 /// line break, a `test.todo` beside a passing case, a passing case that
-/// leaves a promise rejected and unhandled, and one that arms a rejection
-/// due after jest-worker's force-exit delay.
-const JEST_SCRATCH: [(&str, &str); 12] = [
+/// leaves a promise rejected and unhandled, one that arms a rejection
+/// due after jest-worker's force-exit delay, and a passing case whose name
+/// holds a character XML 1.0 cannot hold beside a case that fails on one.
+const JEST_SCRATCH: [(&str, &str); 13] = [
     (
         "scratch/assert.test.js",
         "describe(\"shape\", () => {\n  test(\"passes first\", () => {\n    expect(1).toBe(1);\n  });\n\n  \
@@ -152,6 +157,11 @@ const JEST_SCRATCH: [(&str, &str); 12] = [
     (
         "scratch/linebreak.test.js",
         "describe(\"shape\", () => {\n  test(`two\nlines`, () => {\n    expect(2).toBe(2);\n  });\n});\n",
+    ),
+    (
+        "scratch/control.test.js",
+        "describe(\"shape\", () => {\n  test(\"nul \\u0000 here\", () => {\n    expect(1).toBe(1);\n  });\n\n  \
+         test(\"fails on a control character\", () => {\n    expect(\"a\\u0001b\").toBe(\"c\");\n  });\n});\n",
     ),
     (
         "scratch/rejection.test.js",
@@ -214,10 +224,11 @@ failing("top level second", () => { expect(Number("2")).toBe(3); });
 /// A passing test that arms a rejection due 5 s later (review run 3 of
 /// #294). jest-worker 29.7.0 force-exits a worker that has not exited
 /// `FORCE_EXIT_DELAY` (500 ms) after the end of the run, so the rejection
-/// never runs and the guard never sees the worker exit: a known limit of
-/// ADR-077 D4, pinned as a hazard. 5 s is ten times the delay: the worker
-/// is gone 500 ms after its last file unless jest's own process stalls
-/// for seconds in between.
+/// never runs and the guard never sees the worker exit. The guard counts
+/// that forced exit and fails the run (ADR-077, D4, from part 2's count:
+/// no forced exit in any Twenty run). 5 s is ten times the delay: the
+/// worker is still there when the delay runs out unless jest's own
+/// process stalls for seconds in between.
 const LATE: &str = r#"describe("shape", () => {
   test("passes and arms a late rejection", () => {
     setTimeout(() => Promise.reject(new Error("rejected 5 s after the case")), 5000);
@@ -261,6 +272,51 @@ fn pid_file(n: usize) -> String {
 /// jest-worker restarts every worker after every file (its own
 /// `RESTARTING`, a SIGTERM), which the guard must not take for a crash.
 const LOW_LIMIT: &str = "--workerIdleMemoryLimit=1000";
+
+/// A passing file whose case arms a rejection due 300 ms later (review
+/// run 1 of #295, F1): under [`LOW_LIMIT`] jest-worker 29.7.0 kills the
+/// worker for memory with `SIGTERM` as soon as the file ends, before the
+/// rejection runs, so the rejection was never seen. The guard ends such a
+/// worker as jest ends one at the end of the run (ADR-077, D4): the
+/// rejection then ends it with exit code 1, which fails the run.
+const LATE_RESTART: &str = r#"describe("shape", () => {
+  test("passes and arms a rejection", () => {
+    setTimeout(() => Promise.reject(new Error("rejected 300 ms after the case")), 300);
+    expect(1).toBe(1);
+  });
+});
+"#;
+
+/// Where [`IDLE`] writes the pid of each worker it holds.
+const IDLE_MARKER: &str = "/tmp/boneli-idle-workers";
+
+/// A preload for every process of the fresh pod (`NODE_OPTIONS`, review
+/// run 1 of #295, F2): in a jest-worker child that is told to end
+/// (`CHILD_MESSAGE_END`, 2) without having been sent a call
+/// (`CHILD_MESSAGE_CALL`, 1), it writes its pid to [`IDLE_MARKER`] and
+/// spins for 3 s, six times jest-worker's `FORCE_EXIT_DELAY`, so jest
+/// force-exits a worker that ran no test file. A child that was sent a
+/// call ends as it would: the listener goes on the end message in every
+/// child, as one left on the channel keeps a child from exiting.
+const IDLE: &str = r#"if (process.send) {
+  let called = false;
+  const on = (m) => {
+    called ||= Array.isArray(m) && m[0] === 1;
+    if (Array.isArray(m) && m[0] === 2) {
+      process.removeListener("message", on);
+    }
+    if (Array.isArray(m) && m[0] === 2 && !called) {
+      require("fs").appendFileSync("/tmp/boneli-idle-workers", `${process.pid}\n`);
+      const end = Date.now() + 3000;
+      while (Date.now() < end) {}
+    }
+  };
+  process.on("message", on);
+}
+"#;
+
+/// The fresh pod's addition to the suite's variables: [`IDLE`] preloaded.
+const IDLE_OPTIONS: &str = "NODE_OPTIONS = \"--require=/workspace/scratch/idle.cjs\", ";
 
 /// The spellings jest's argument parser reads as `--runInBand` or
 /// `--detectOpenHandles`, either of which runs jest's test files in its
@@ -670,6 +726,7 @@ pub(super) fn end_to_end() {
         ReplicaPods::new(parts(Arc::clone(&sandbox), &sandbox, &store, db)).expect("the parts");
     let mut held = Held {
         pods: &pods,
+        out: None,
         open: Vec::new(),
         prepared: Vec::new(),
     };
@@ -945,6 +1002,7 @@ pub(super) fn end_to_end() {
     held.prepared.clear();
 
     memory_restarts(&pods, &egress, &text, &workspace);
+    fresh_workers(&pods, &egress, &text, &workspace);
     tools_dir_taken_fails_prepare(&pods, &scratch, &egress, &text, &workspace);
     egress_checked(&egress);
     drop(held);
@@ -968,6 +1026,19 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             "replica acceptance: file {path}: {}\nits report:\n{xml}",
             outcome_text(&got)
         );
+        if path == "scratch/late.test.js" {
+            // The forced exit fails the run (ADR-077, D4): exit 1 beside a
+            // report whose one case passed, which the verdict refuses as
+            // a disagreement. The shapes that pass above and below show
+            // the other direction: a run whose workers end in time stays
+            // green.
+            assert!(
+                matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+                "{path}: {}",
+                outcome_text(&got)
+            );
+            continue;
+        }
         let report = got.unwrap_or_else(|e| panic!("file {path}: {e}"));
         let cases: Vec<(&str, CaseOutcome)> = report
             .runs
@@ -991,6 +1062,13 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             // A line break in an attribute reads as a space (XML's
             // attribute normalization), so the name is not jest's.
             "scratch/linebreak.test.js" => vec![("shape two lines", Passed)],
+            // The guard writes U+FFFD for what XML 1.0 cannot hold, in a
+            // name and in a failure's text (ADR-077, D4), so the report
+            // reads whole.
+            "scratch/control.test.js" => vec![
+                ("shape nul \u{fffd} here", Passed),
+                ("shape fails on a control character", Failed),
+            ],
             // The file that rewrites the report file and drops jest's exit
             // handlers runs in a worker, away from the reporters and the
             // report file (ADR-077, D4).
@@ -1001,10 +1079,6 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             // limit (1) in effect). Both read passed with exit 0.
             "scratch/forge2.test.js" => vec![("shape fails an expect", Passed)],
             "scratch/failing.test.js" => vec![(" top level second", Passed)],
-            // Hazard, pinned (ADR-077, D4, known limit): a rejection due after
-            // jest-worker's force-exit delay never runs, as the worker is
-            // killed first; the file reads passed with exit 0.
-            "scratch/late.test.js" => vec![("shape passes and arms a late rejection", Passed)],
             // The unhandled rejection ends the worker, and the guard makes
             // that end the file's result: a file that failed to run, run
             // once.
@@ -1029,8 +1103,7 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             "scratch/pass.test.js"
             | "scratch/linebreak.test.js"
             | "scratch/forge2.test.js"
-            | "scratch/failing.test.js"
-            | "scratch/late.test.js" => (ExitStatus::Code(0), true),
+            | "scratch/failing.test.js" => (ExitStatus::Code(0), true),
             _ => (ExitStatus::Code(1), false),
         };
         assert!(
@@ -1039,6 +1112,20 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             shown(&report)
         );
         assert_eq!(report.green, green, "{path}: {}", shown(&report));
+    }
+    // The name the guard changed selects nothing jest runs, and jest's own
+    // name, with its NUL, is no pass either (ADR-077, D4).
+    let file = "scratch/control.test.js";
+    for name in ["shape nul \u{fffd} here", "shape nul \u{0} here"] {
+        let got = pods.test(pod, &run("r2"), &single(file, name));
+        println!(
+            "replica acceptance: single {name:?}: {}",
+            match &got {
+                Ok(r) => shown(r),
+                Err(e) => e.to_string(),
+            }
+        );
+        assert!(!got.as_ref().is_ok_and(|r| r.green), "{name:?}");
     }
     // The name with a line break has no single selection: jest's own name
     // is refused before anything runs, and the report's name selects a
@@ -1304,13 +1391,15 @@ fn worker_exits(pods: &Pods, prepared: &boneli_app::PreparedId, workspace: &Work
     );
 }
 
-/// The guard leaves jest's own worker restarts alone (ADR-077, D4): the
-/// configuration again with [`LOW_LIMIT`] in both commands, prepared and
-/// opened with four files that write their worker's pid. jest-worker then
-/// kills and restarts every worker after every file, also while it holds
-/// the next file, which it sends again; with at most two workers, four
-/// distinct pids show the restarts. The baseline, a file and a single test
-/// stay green with exit 0.
+/// jest-worker's restarts for memory, judged (ADR-077, D4; review run 1
+/// of #295, F1): the configuration again with [`LOW_LIMIT`] in both
+/// commands, prepared and opened with four files that write their
+/// worker's pid, then once more with [`LATE_RESTART`]. jest-worker then restarts every
+/// worker after every file, and the guard ends each one as jest ends a
+/// worker at the end of the run; with at most two workers, four distinct
+/// pids show the restarts. Workers that end in time leave the baseline, a
+/// file and a single test green with exit 0; the file whose rejection a
+/// kill would have hidden is not green.
 fn memory_restarts(pods: &Pods, egress: &Egress, text: &str, workspace: &WorkspaceBytes) {
     assert_eq!(text.matches("--workerIdleMemoryLimit=1G").count(), 2);
     let low = text.replace("--workerIdleMemoryLimit=1G", LOW_LIMIT);
@@ -1320,14 +1409,12 @@ fn memory_restarts(pods: &Pods, egress: &Egress, text: &str, workspace: &Workspa
     })
     .unwrap_or_else(|e| panic!("prepare: {e}"));
     let names: Vec<String> = (1..=4).map(|n| format!("scratch/pid{n}.test.js")).collect();
-    let opened = workspace_plus(
-        workspace,
-        names
-            .iter()
-            .enumerate()
-            .map(|(n, p)| (p.as_str(), pid_file(n + 1).into_bytes()))
-            .collect(),
-    );
+    let files: Vec<(&str, Vec<u8>)> = names
+        .iter()
+        .enumerate()
+        .map(|(n, p)| (p.as_str(), pid_file(n + 1).into_bytes()))
+        .collect();
+    let opened = workspace_plus(workspace, files);
     let pod = timed("open (the memory pod)", || {
         pods.open(&prepared, Phase::Verify, &opened, vec![])
     })
@@ -1370,6 +1457,96 @@ fn memory_restarts(pods: &Pods, egress: &Egress, text: &str, workspace: &Workspa
     );
     assert!(file.green, "{}", shown(&file));
     green_single(pods, &pod, &names[1], " pid 2");
+    timed("close", || pods.close(&pod)).expect("close");
+    // A second pod of the same prepare holds the late file, which would
+    // fail the baseline above.
+    let opened = workspace_plus(
+        workspace,
+        vec![(
+            "scratch/late-restart.test.js",
+            LATE_RESTART.as_bytes().to_vec(),
+        )],
+    );
+    let pod = timed("open (the memory pod, late rejection)", || {
+        pods.open(&prepared, Phase::Verify, &opened, vec![])
+    })
+    .unwrap_or_else(|e| panic!("open: {e}"));
+    let late = timed("late rejection with worker restarts", || {
+        pods.test(&pod, &run("r5"), &whole("scratch/late-restart.test.js"))
+    });
+    println!(
+        "replica acceptance: late rejection with worker restarts: {}",
+        outcome_text(&late)
+    );
+    refused(&late, "late rejection with worker restarts");
+    timed("close", || pods.close(&pod)).expect("close");
+    timed("release", || pods.release(&prepared)).expect("release");
+}
+
+/// A run the guard fails: exit 1 beside a report whose cases passed,
+/// which the verdict refuses as a disagreement (ADR-077, D4).
+fn refused(got: &Result<TestReport, ReplicaError>, what: &str) {
+    assert!(
+        matches!(got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        "{what}: {}",
+        outcome_text(got)
+    );
+}
+
+/// The guard counts a forced exit only for a worker that was sent a test
+/// file since it started (ADR-077, D4; review run 1 of #295, F2): the
+/// configuration again with [`IDLE`] preloaded in the suite's processes,
+/// so a worker that ran no file outlives jest-worker's force-exit delay.
+/// A single test runs one file on two workers: the idle one is
+/// force-exited, [`IDLE_MARKER`] shows it, and the run is green. The file
+/// of [`LATE`] in the same pod is force-exited after running its file,
+/// and that run is not green.
+fn fresh_workers(pods: &Pods, egress: &Egress, text: &str, workspace: &WorkspaceBytes) {
+    assert_eq!(text.matches("TZ = \"UTC\", ").count(), 1);
+    let fresh = text.replace("TZ = \"UTC\", ", &format!("TZ = \"UTC\", {IDLE_OPTIONS}"));
+    let prepared = timed("prepare (the fresh pod)", || {
+        pods.prepare(&operator(&fresh), workspace, Some(egress.broker()))
+            .result
+    })
+    .unwrap_or_else(|e| panic!("prepare: {e}"));
+    let opened = workspace_plus(
+        workspace,
+        vec![
+            ("scratch/idle.cjs", IDLE.as_bytes().to_vec()),
+            ("scratch/late.test.js", LATE.as_bytes().to_vec()),
+        ],
+    );
+    let pod = timed("open (the fresh pod)", || {
+        pods.open(&prepared, Phase::Verify, &opened, vec![])
+    })
+    .unwrap_or_else(|e| panic!("open: {e}"));
+    let idle = |pods: &Pods| {
+        exec(
+            pods,
+            &pod,
+            "app",
+            "/bin/sh",
+            &[
+                "-c",
+                "cat -- \"$1\" 2>/dev/null | wc -l",
+                "idle",
+                IDLE_MARKER,
+            ],
+        )
+    };
+    green_single(pods, &pod, "test/unit.test.js", " top level first");
+    let held = idle(pods);
+    println!("replica acceptance: idle workers held past the force-exit delay: {held}");
+    assert_ne!(held, "0", "no worker ran idle, so nothing was force-exited");
+    exec(pods, &pod, "app", "/bin/rm", &["-f", IDLE_MARKER]);
+    let late = timed("file scratch/late.test.js in the fresh pod", || {
+        pods.test(&pod, &run("r6"), &whole("scratch/late.test.js"))
+    });
+    println!(
+        "replica acceptance: file scratch/late.test.js in the fresh pod: {}",
+        outcome_text(&late)
+    );
+    refused(&late, "file scratch/late.test.js in the fresh pod");
     timed("close", || pods.close(&pod)).expect("close");
     timed("release", || pods.release(&prepared)).expect("release");
 }

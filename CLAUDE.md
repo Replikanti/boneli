@@ -614,6 +614,35 @@ Documenso's own seed (its guard checked on the real image), the whole
 vitest suite of `packages/lib` with no exclusion, single tests and the
 data copies; it prints the fetch, the placement and the data-step time
 of every `open`; `oci-acceptance` runs it too (about 4 to 5 minutes). Its
+`replica::jest_fixture_end_to_end` runs jest 29.7.0 with jest-junit
+17.0.0 on the fixture project `fixtures/replica-jest` (#205, ADR-077):
+the reporter and the guard reporter installed by a prepare step of the
+configuration's own through the egress, then in `Verify` pods with no
+service and no data the report layout, single tests, the selections
+that are not green, whole files, the File shapes, todos, a worker that
+exits, a worker force-exited at the end, which fails the run, a case
+name with control characters, jest-worker's memory restarts and the
+checkout's jest-junit
+settings and properties files, which take no effect; `oci-acceptance`
+runs it too. Its `replica::twenty` runs the shipped
+`replicas/twenty.toml` (Twenty at a pinned commit, ADR-077) on the same
+driver: node:26.13.1 alone, a `yarn workspaces focus` on the eight
+workspaces the server's tests import and the reporter's tools install
+through registry.yarnpkg.com, the setup builds of those workspaces in
+every pod, and the server's jest unit suite, all 2,257 spec files, with
+single tests and the File shapes. Its output is redacted (ADR-077, D7,
+`tests/replica/redact.rs`): every line goes through `Out`, which
+withholds a text naming a file marked `@license Enterprise`, and it
+prints no command output of a `Verify` pod, no failure text, only the
+kind of an adapter error whose detail holds command output, and a count
+for the failing cases of marked files, which its own marked probe
+checks (`marked_probe_prints_a_count_only`);
+`redact::tests::driver_prints_only_through_out` keeps `driver.rs`,
+`twenty.rs` and `redact.rs` from printing or failing another way. A red
+run is read again by hand on a prepared host with 16 GB or more and
+`BONELI_REPLICA_KEEP_OUTPUT=<dir>`, which keeps every exec's output on
+that host's disk. Its prepare pod takes 13 GiB, so `oci-acceptance`
+skips it, and the dev host never runs it. Its
 `verifier::gates_end_to_end` runs `boneli-verifier-replica` (ADR-065) on
 the real `boneli-git-cli` over a `file://` scratch repository (the host's
 `git`) and the pod adapter: the fixture project plus a planted
@@ -666,7 +695,7 @@ verifier and support tests, `tests/sandbox.rs`, the fixture project,
 the dev host only the fixture runs, in `heavy.slice` with a delegated
 scope (`BONELI_POD_ORDER_CYCLES=3 BONELI_POD_ORDER_WARMUP=1`, `--exact
 pod_order::fixture`); Cal.diy never does. The
-`replica-acceptance` workflow runs both replicas on both architectures, one job each, weekly and
+`replica-acceptance` workflow runs the three replicas on both architectures, one job each, weekly and
 on every PR that touches `replicas/**`,
 `crates/boneli-replica-toml/**`, `tests/replica/` or `tests/sandbox.rs`
 of `boneli-acceptance`. The other tests of the target need the

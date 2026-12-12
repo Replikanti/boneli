@@ -1,6 +1,6 @@
 # ADR-077: Twenty as the third replica, and jest's reports through the replica format
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-12
 
 #205. Twenty becomes the third shipped replica, `replicas/twenty.toml`.
@@ -11,7 +11,7 @@ how it is configured so the checkout cannot change the report, what jest's
 reports hold and how the existing rules (ADR-058 D6 and D7, ADR-065 D1 and
 D6) read them, and the numbers of Twenty's configuration.
 
-The work lands in two PRs. Part 1 (this ADR, proposed) adds a fixture
+The work lands in two PRs. Part 1 (this ADR, proposed there) adds a fixture
 project of our own under `crates/boneli-acceptance/fixtures/replica-jest/`
 (jest 29.7.0, Twenty's version), its pod test
 `replica::jest_fixture_end_to_end` and test vectors captured from it; no
@@ -80,8 +80,9 @@ commands put the two last or before an option, never before a path;
 
 The fixture's lockfile is 1,996 B in compact JSON, 2,032 B with the braces
 doubled, under the format's 4,096 B per string (ADR-058); the
-guard is 3,468 B as written, 3,524 B with its braces doubled; the tools
-tree is 134 nodes.
+guard is 3,786 B as written, 3,860 B with its braces doubled (3,468 B and
+3,524 B in part 1, before it failed forced exits and cleaned the results,
+D4); the tools tree is 134 nodes.
 
 **Why not our own reporter written into the configuration** for the whole
 report: code to own and review per runner, while jest-junit's report
@@ -272,7 +273,8 @@ file and as a single test (measured in the pod before the guard: green,
 the file ran twice). The guard installs itself on the `ChildProcessWorker`
 of the `jest-worker` that `jest-runner` resolves from the configuration's
 `rootDir`: it requires that copy's `package.json` version to be exactly
-29.7.0, its worker class to carry `initialize` and `_onExit`, its
+29.7.0, its worker class to carry `initialize`, `_onExit` and
+`forceExit`, its
 `WorkerStates.SHUTTING_DOWN` to be `shutting-down` and its
 `CHILD_MESSAGE_CALL` to be 1, and refuses `workerThreads` (a worker class
 it does not watch); anything else throws while jest builds its reporters,
@@ -291,13 +293,22 @@ file's result failing the run, and one due later passing it: once the
 delay has run out, `end()` calls `forceExit`, which sets the state
 `shutting-down` and sends `SIGTERM`, so a rejection that has not fired
 by then never runs, and jest prints that a worker failed to exit
-gracefully, exit 0, green. **Known limit of D4**, pinned as a hazard in
-`file_shapes` (`scratch/late.test.js`, a rejection 5 s after its passing
-case: passed, exit 0). Flagging the forced exit would close it and would
-also turn every run that leaves a handle open red, which a suite may do
-in every run. Part 2 counts on the Twenty baseline whether its workers
-are force-exited and decides from that count whether the guard can flag
-the forced exit; until then the limit stands. jest-worker's own
+gracefully, exit 0, green. **A forced exit fails the run.** The guard
+wraps `forceExit` of the same worker class, counts the workers it ends
+and, when that count is not 0, fails the run through `getLastError`
+(`boneli jest guard: N jest worker(s) force-exited at the end of the
+run`, exit 1). On the fixture `scratch/late.test.js`, a rejection 5 s
+after its passing case, reads passed in a report beside exit 1, which the
+verdict refuses as a disagreement (`NoReport`), and the shapes whose
+workers end in time stay green with exit 0 (`file_shapes`). Part 1 left
+this a known limit: flagging the forced exit turns every run that leaves
+a handle open red, which a suite may do in every run. Part 2 counted the
+forced exits on Twenty: 0 workers in every run of the suite's commands,
+68 runs in all over seven baselines (four on arm64, three on x86_64, D6),
+and jest's own notice of a worker that failed to exit gracefully in none,
+so the guard flags it and the limit is closed. A suite that leaves a
+handle open past the delay is red under this guard; its configuration
+needs the handle closed, not the rule lifted. jest-worker's own
 restarts are left alone: those
 after a file above `workerIdleMemoryLimit` kill the worker with `SIGTERM`
 (state `restarting`, no exit code), also while it holds the next file,
@@ -309,6 +320,24 @@ flaky file is not green in the baseline (`Errored`, exit 1), as a file
 only the runner's failure of the file), and ran once each time, so no
 second attempt runs on what a first one left in `/tmp`. A jest-worker of
 another version needs this check redone and the pinned version moved.
+
+**What XML 1.0 cannot hold becomes U+FFFD.** jest-junit 17.0.0 writes a
+case name, a class name and a failure text as jest gives them, and the
+`xml` package escapes markup but not characters XML 1.0 has no place for.
+Twenty's first baseline on arm64 (run 48939309582) was green with exit 0
+and its report was refused: `a character outside XML 1.0's characters at
+byte 3017440`, from case names that hold NUL (an `it.each` title built
+from a table, in unmarked files). The reader refusing such a report is
+right (ADR-058, D6), so the guard's `onRunComplete` replaces, in every
+string of each file's results down to depth 7, every C0 control but tab,
+line feed and carriage return, U+FFFE, U+FFFF and every lone surrogate by
+U+FFFD before jest-junit writes, and writes only the strings it changed
+(a frozen or getter-only property keeps its value). A selection on such a
+name cannot match the report's name, so it is not green, never a false
+pass: on the fixture `scratch/control.test.js` reads `shape nul \uFFFD
+here` passed and `shape fails on a control character` failed, and single
+tests on the name with U+FFFD or with NUL are both not green. Twenty's
+reports are read whole on both legs since.
 
 Twenty's server specs hold no `test.todo` (read); the rules hold for its
 configuration all the same.
@@ -325,47 +354,67 @@ shapes as ADR-065 did for vitest and Node and flips that test.
 
 ### D6. Twenty
 
-Measured by #205's plan, to be confirmed on both legs by part 2:
+Derived from #205's plan, measured in `replica-acceptance` on both legs
+(runs 48939309582, 48941067378, 48942246269, 48943145330 and
+48944299919 of PR #295; the ranges below are over every run that reached
+the step, arm64 and x86_64 apart where they differ):
 
 - **Scope**: the server's unit suite only; no service, no `[data]`, no
-  integration suite (its planned closure is #292). One container.
+  integration suite (its planned closure is follow-up #292). One container.
 - **Install**: `yarn workspaces focus` on `twenty-monorepo twenty-server
   twenty-shared twenty-emails twenty-client-sdk twenty-sdk twenty-ui
-  twenty-oxlint-rules`: 2,471 packages, 218,235 nodes in 4 `node_modules`
-  roots, 2,071,793,668 file bytes (2,735,706,112 B in 4 KiB pages), 74 s.
-  The full install measured above 16 GB in pod terms, more than a hosted
-  runner of 16 GB gives one pod. If a leg runs short of memory: first
-  `YARN_NM_MODE=hardlinks-local` (cut the full install's `node_modules` from
-  3,715,058,667 to 2,865,698,657 file bytes, measured), then the install in
-  two processes, the fetch under `YARN_NODE_LINKER=pnp` and the link from
-  the cache in a second (estimated at about 9.9 GB at its peak).
+  twenty-oxlint-rules`. Measured: 2,471 connections to
+  registry.yarnpkg.com:443 and none refused, 431.6 MB down on arm64 and
+  437.1 MB on x86_64; the step 23.5-35.0 s on arm64 and 30.0-40.3 s on
+  x86_64; the whole prepare (install, tools, seal) 41.1-55.1 s on arm64
+  and 48.2-63.3 s on x86_64. The full
+  install measured above 16 GB in pod terms on the dev host, more than a
+  hosted runner of 16 GB gives one pod; the focused one held on both legs,
+  so neither fallback of the plan (`YARN_NM_MODE=hardlinks-local`, a
+  two-process install) was needed.
 - **Setup builds** in every pod, never sealed: they compile checkout
   sources a fix can change, so a sealed build would run the fix gate's
-  server tests against the base's `twenty-shared`. 94.1 s, measured.
-- **Prepare pod**: workspace = checkout 576,311,296 + `node_modules`
-  2,735,706,112 + tools 544,768 (133 nodes in 4 KiB pages) + setup output
-  17,971,237 = 3,330,533,413 B, so 4 GiB leaves 964,433,883 B; `/tmp` peak
-  6,068,161,511 B, so 7 GiB leaves 1,448,031,257 B; inodes 61,325 checkout
-  + 218,368 sealed = 279,693, so 400,000; memory: the storage check needs
-  4 GiB + 7 GiB + 64 MiB = 11,878,268,928 B and the worst sum of the
-  sampled peaks is 2,970,324,992 + 6,068,161,511 + 3,330,533,413 =
-  12,369,019,916 B, so 13 GiB (13,958,643,712 B) leaves 1,589,623,796 B.
-- **Seal**: 218,368 nodes of ADR-057's 1,000,000 (21.8 %), 2,071,956,107 B
-  of 4,553,967,296 (45.5 %); disk charge (ADR-064) about 3,624,989,440 B
-  (estimated from the dev host's `st_blocks`; extents not counted), 28.1 %
-  of 12 GiB per layer.
-- **Run pod**: workspace = checkout 576,311,296 + `dist` 20,167,210 +
-  8,080 `dist` nodes at up to 4 KiB of slack + the swc plugin cache
-  9,831,640 = 639,405,826 B at most, so 1 GiB leaves 434,335,998 B; `/tmp`
-  = jest's cache 301,427,645 + the report 6,773,818 = 308,201,463 B, so
-  1 GiB leaves 765,540,361 B; inodes 61,325 + 8,080 + a few, so 100,000;
-  memory 6,563,074,048 (anonymous peak) + 308,201,463 + 639,405,826 =
-  7,510,681,337 B, so 10 GiB leaves 3,226,736,903 B.
-- **`min_passed`**: the passed count, exact, if it is equal in every run
-  of part 2 on both legs (at least 3 runs per leg, Documenso's rule);
-  else 99 % of the lowest count rounded down (Cal.diy's rule). With N
-  passed cases that is at most N - ceil(N / 100). Part 2 writes the counts
-  here.
+  server tests against the base's `twenty-shared`. Measured: the `open`
+  38.6-56.6 s on arm64, 44.0-55.7 s on x86_64 (twenty-ui's vite build
+  the longest, 28.4-42.8 s); the workspace after setup 661,350,453 to
+  672,431,330 B.
+- **Prepare pod**: the plan's derivation, which the limits keep:
+  workspace = checkout 576,311,296 + `node_modules` 2,735,706,112 + tools
+  544,768 + setup output 17,971,237 = 3,330,533,413 B, so 4 GiB; `/tmp`
+  peak 6,068,161,511 B (dev host), so 7 GiB; inodes 61,325 checkout +
+  218,368 sealed = 279,693, so 400,000; memory: 4 GiB + 7 GiB + 64 MiB =
+  11,878,268,928 B for the storage check and the worst sum of the sampled
+  peaks 12,369,019,916 B, so 13 GiB (13,958,643,712 B). Measured:
+  memory.peak 11,178,815,488-11,295,076,352 B on arm64 and
+  11,036,909,568-11,107,991,552 B on x86_64, at most 80.9 % of the 13 GiB;
+  the checkout's workspace 631,045,947-641,724,540 B.
+- **Seal**: measured 218,374 nodes on arm64 and 218,376 on x86_64 (21.8 %
+  of ADR-057's 1,000,000 and 54.6 % of the 400,000 inodes);
+  2,066,805,121-2,066,805,259 B and 2,088,732,715 B (45.4 % and 45.9 % of
+  4,553,967,296), 2,625,515,520 B and 2,647,457,792 B in 4 KiB pages
+  (61.1 % and 61.6 % of the 4 GiB workspace); disk charge (ADR-064)
+  3,777,804,160-3,777,812,096 B and 3,800,435,072-3,800,471,936 B, 29.3 %
+  and 29.5 % of 12 GiB per layer, against the plan's estimate of about
+  3,624,989,440 B.
+- **Run pod**: the plan's derivation, which the limits keep: workspace at
+  most 639,405,826 B, so 1 GiB; `/tmp` = jest's cache 301,427,645 + the
+  report 6,773,818 = 308,201,463 B, so 1 GiB; inodes 61,325 + 8,080 + a
+  few, so 100,000; memory 7,510,681,337 B, so 10 GiB. Measured: the pod
+  running the baseline peaked at 7,078,633,472-8,408,625,152 B on arm64
+  and 6,891,016,192-8,472,600,576 B on x86_64, at most 78.9 % of the
+  10 GiB; the scratch files' pod at 2,598,821,888-2,621,505,536 B; the
+  report 6,751,440-6,765,028 B of 16 MiB; the baseline's output at most
+  67,761 B of 4 MiB.
+- **Baseline**: 15,942 cases in 2,257 files, 15,927 passed, 0 failed,
+  0 errored, 15 skipped, exit 0, in every run read whole: arm64 runs 2,
+  3 and 5 (390.5, 223.1 and 385.6 s) and x86_64 runs 2, 4 and 5 (336.4,
+  323.1 and 424.4 s); run 1 on arm64 (406.7 s) was green and its report
+  refused (D4). 559 cases in 85 marked files, none failed. The plan's 4
+  failures on the dev host did not recur in a pod; no exclusion on either
+  leg. Forced exits (D4): 0 in all 68 suite runs.
+- **`min_passed`**: 15,927, exact: equal in 3 runs per leg on both legs
+  (Documenso's rule), not 99 % of the lowest count (Cal.diy's rule, which
+  only applies when the counts differ).
 
 ### D7. Licence
 
@@ -399,9 +448,13 @@ named from a constant of marked code can carry that value.
 - The guard rests on jest-worker 29.7.0's internals: another version
   fails every run until the guard is checked against it (D4).
 - A test file can still forge its own result in its worker (ADR-065's
-  known limit (2)), a destructured `test.failing` reads passed
-  (known limit (1) in effect), and a rejection due after jest-worker's
-  force-exit delay never runs (D4's known limit, until part 2's count).
+  known limit (2)), and a destructured `test.failing` reads passed
+  (known limit (1) in effect).
+- A run in which jest-worker force-exits a worker is red (D4): a jest
+  replica whose suite leaves a handle open past the delay needs that
+  handle closed. Twenty's runs force-exited none.
+- A case name with a character XML 1.0 cannot hold reads with U+FFFD in
+  its place, so a single test on it is not green (D4).
 - The configuration carries a lockfile in a step's environment; a reporter
   update means a new lockfile there.
 
@@ -410,8 +463,8 @@ named from a constant of marked code can carry that value.
 - **A reporter of our own written into the configuration** for the whole
   report (D1): more code to own and review than pinning a published
   reporter whose report the reader already takes; the guard of D4
-  changes one status, ends a file whose worker exited and writes
-  nothing.
+  changes one status, replaces characters XML 1.0 cannot hold, ends a
+  file whose worker exited, fails a forced exit and writes no file.
 - **jest's `--json` output instead of JUnit**: a second reader and a
   second layout rule in a crate on the always-review list, for no case the
   JUnit report misses (D4).

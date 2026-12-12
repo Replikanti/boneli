@@ -50,8 +50,8 @@
 //! `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
 //! `crates/boneli-replica-toml/**`, `crates/boneli-verifier-replica/**`,
 //! `crates/boneli-shim/**` or `crates/boneli-acceptance/**`; `postgres_data_registered_dump_at_size`
-//! runs alone there, in a job of its own (#271). `replica::cal_diy` runs
-//! only in the `replica-acceptance` workflow, weekly and on every pull
+//! runs alone there, in a job of its own (#271). `replica::cal_diy` and
+//! `replica::twenty` run only in the `replica-acceptance` workflow, weekly and on every pull
 //! request that touches that workflow, `replicas/**`,
 //! `crates/boneli-replica-toml/**`, `tests/replica/` or this file.
 #![doc(test(attr(forbid(unsafe_code))))]

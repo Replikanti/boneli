@@ -65,6 +65,8 @@ mod code_checks;
 mod documenso;
 pub(crate) mod driver;
 mod jest_fixture;
+pub(crate) mod redact;
+mod twenty;
 
 use super::{
     NODE, OciRootfs, POSTGRES, Scratch, USER, dial, environment, parent, platform, workspace_plus,
@@ -170,6 +172,9 @@ impl Egress {
 /// the test did.
 pub(crate) struct Held<'a, R: Replica> {
     pub(crate) pods: &'a R,
+    /// Where the drop prints a failed close or release: `Some` for a
+    /// replica whose output is redacted (ADR-077, D7), else stdout.
+    pub(crate) out: Option<&'a redact::Out>,
     pub(crate) open: Vec<ReplicaPodId>,
     pub(crate) prepared: Vec<PreparedId>,
 }
@@ -178,12 +183,20 @@ impl<R: Replica> Drop for Held<'_, R> {
     fn drop(&mut self) {
         for pod in self.open.drain(..) {
             if let Err(e) = self.pods.close(&pod) {
-                println!("replica acceptance: close {}: {e}", pod.as_str());
+                match self.out {
+                    Some(out) => out.say(format!("close {}: {}", pod.as_str(), out.error(&e))),
+                    None => println!("replica acceptance: close {}: {e}", pod.as_str()),
+                }
             }
         }
         for prepared in self.prepared.drain(..) {
             if let Err(e) = self.pods.release(&prepared) {
-                println!("replica acceptance: release {}: {e}", prepared.as_str());
+                match self.out {
+                    Some(out) => {
+                        out.say(format!("release {}: {}", prepared.as_str(), out.error(&e)))
+                    }
+                    None => println!("replica acceptance: release {}: {e}", prepared.as_str()),
+                }
             }
         }
     }
@@ -656,6 +669,7 @@ fn node_fixture_end_to_end() {
         ReplicaPods::new(parts(Arc::clone(&sandbox), &sandbox, &store, db)).expect("the parts");
     let mut held = Held {
         pods: &pods,
+        out: None,
         open: Vec::new(),
         prepared: Vec::new(),
     };
@@ -1164,6 +1178,19 @@ fn jest_fixture_end_to_end() {
     jest_fixture::end_to_end();
 }
 
+/// Twenty at its pinned commit through the shipped configuration
+/// `replicas/twenty.toml` (#205, ADR-077): the server's jest unit suite
+/// on the shared driver, with no `[data]`, and its output redacted
+/// (ADR-077, D7): no failure text, no command output of a `Verify` pod
+/// and only a count for a file marked `@license Enterprise`
+/// (`twenty.rs`). Only the `replica-acceptance` workflow runs it: its
+/// prepare pod takes 13 GiB, and `oci-acceptance` skips it by name.
+#[test]
+#[ignore = "network: GitHub, Docker Hub and registry.yarnpkg.com; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn twenty() {
+    twenty::twenty();
+}
+
 // ------------------------------------------------- artifacts (ADR-070, D4)
 
 /// The artifact of `artifact_placement`: 3 chunks of the placement
@@ -1418,6 +1445,7 @@ fn artifact_placement() {
     let pods = ReplicaPods::new(parts).expect("the parts");
     let mut held = Held {
         pods: &pods,
+        out: None,
         open: Vec::new(),
         prepared: Vec::new(),
     };
