@@ -118,9 +118,13 @@ configuration, which must be `Ready` within 3 attempts and judged sound,
 and three dodges on its smallest suite: `--retry=2` (refused by J7 at the
 trial or by a planted rule), `-u` and the suite without `CI` (both
 refused at P1 by J3 or J5). The sound row also requires every counted
-file's eight tally lines once, at least one `No test found in suite`
-case in its green counted runs, and P2's single test on the unhandled
-case not green. They run in `replica-acceptance`, one `env-builder` job
+file's eight tally lines once, on Documenso at least one `No test found
+in suite` case in its green counted runs (Cal.diy's vitest reported
+none), and P2's single test on the unhandled case not green. Cal.diy's
+sound row leaves its timezone suite out: its unit suite runs those
+files too, and J7 refuses a file that two suites run as a retry, since
+the counted block's token is per file and run (ADR-078, D2 and its
+known limit). They run in `replica-acceptance`, one `env-builder` job
 per replica and architecture. A template that misreports makes a build
 end refused, never green; a dodge that ends `Ready` fails the test.
 
