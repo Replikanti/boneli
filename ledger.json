@@ -2935,7 +2935,7 @@
    "title": "Patch policy: refuse suppression directives a fix adds (@ts-ignore, @ts-expect-error, eslint-disable, biome-ignore)",
    "epic": null,
    "order": 115,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "52b751e2",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2944,7 +2944,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-12T02:50:14+00:00",
+   "updated_at": "2026-12-12T10:00:09+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3138,14 +3138,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-11T10:26:24+00:00",
-   "issue": 233,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "da66793e",
-   "note": "PR 1 merged (#284, ADR-075); PR 2 next: Cal.diy [checks] lint+typecheck, setup files in typecheck config_paths (STOP 2 choice a), measurement x86_64+arm64"
-  },
   {
    "at": "2026-12-11T11:51:25+00:00",
    "issue": 233,
@@ -3537,6 +3529,14 @@
    "to": "pr-review",
    "by": "fa21e3b3",
    "note": null
+  },
+  {
+   "at": "2026-12-12T10:00:09+00:00",
+   "issue": 282,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "52b751e2",
+   "note": null
   }
  ],
  "open": [
@@ -3564,7 +3564,7 @@
   296
  ],
  "xopen": [],
- "updated_at": "2026-12-12T09:56:39+00:00",
+ "updated_at": "2026-12-12T10:00:09+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
