@@ -1,0 +1,9 @@
+{
+  "name": "replica-jest-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "jest": "29.7.0"
+  }
+}

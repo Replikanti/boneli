@@ -1770,6 +1770,343 @@ Error: boom\n\
         );
     }
 
+    /// Reports of the jest fixture (`fixtures/replica-jest` of
+    /// `boneli-acceptance`, #205), as jest 29.7.0 and jest-junit 17.0.0
+    /// wrote them in a `Verify` pod of the pinned `node:22` image under the
+    /// configuration's variables (ADR-077, D2), captured by
+    /// `replica::jest_fixture_end_to_end` and kept whole.
+    const JEST_BASELINE: &str = r##"
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="jest tests" tests="12" failures="0" errors="0" time="0.728">
+  <testsuite name="test/twins.test.js" errors="0" failures="0" skipped="0" timestamp="2026-12-12T02:05:08" time="0.483" tests="2">
+    <testcase classname="twins Adds" name="twins Adds" time="0.06" file="test/twins.test.js">
+    </testcase>
+    <testcase classname="twins adds" name="twins adds" time="0.001" file="test/twins.test.js">
+    </testcase>
+  </testsuite>
+  <testsuite name="test/unit.test.js" errors="0" failures="0" skipped="1" timestamp="2026-12-12T02:05:08" time="0.489" tests="9">
+    <testcase classname="outer middle inner deepest case" name="outer middle inner deepest case" time="0.008" file="test/unit.test.js">
+    </testcase>
+    <testcase classname="outer middle middle case" name="outer middle middle case" time="0.001" file="test/unit.test.js">
+    </testcase>
+    <testcase classname="outer row 1" name="outer row 1" time="0" file="test/unit.test.js">
+    </testcase>
+    <testcase classname="outer row 2" name="outer row 2" time="0.001" file="test/unit.test.js">
+    </testcase>
+    <testcase classname="outer row 3" name="outer row 3" time="0.001" file="test/unit.test.js">
+    </testcase>
+    <testcase classname="outer keeps &amp; &lt; &quot; &apos; in its name" name="outer keeps &amp; &lt; &quot; &apos; in its name" time="0.001" file="test/unit.test.js">
+    </testcase>
+    <testcase classname="outer skipped one" name="outer skipped one" time="0" file="test/unit.test.js">
+      <skipped/>
+    </testcase>
+    <testcase classname=" top level first" name=" top level first" time="0" file="test/unit.test.js">
+    </testcase>
+    <testcase classname=" top level second" name=" top level second" time="0.001" file="test/unit.test.js">
+    </testcase>
+  </testsuite>
+  <testsuite name="test/dollar.test.js" errors="0" failures="0" skipped="0" timestamp="2026-12-12T02:05:08" time="0.036" tests="1">
+    <testcase classname="dollar costs {title} more" name="dollar costs {title} more" time="0.001" file="test/dollar.test.js">
+    </testcase>
+  </testsuite>
+</testsuites>
+"##;
+
+    /// The fixture's `scratch/assert.test.js` as a file: a passing case,
+    /// then a failed `expect(1).toBe(2)`.
+    const JEST_ASSERT: &str = r##"
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="jest tests" tests="2" failures="1" errors="0" time="0.254">
+  <testsuite name="scratch/assert.test.js" errors="0" failures="1" skipped="0" timestamp="2026-12-12T02:05:18" time="0.197" tests="2">
+    <testcase classname="shape passes first" name="shape passes first" time="0.003" file="scratch/assert.test.js">
+    </testcase>
+    <testcase classname="shape fails an expect" name="shape fails an expect" time="0.003" file="scratch/assert.test.js">
+      <failure>Error: expect(received).toBe(expected) // Object.is equality
+
+Expected: 2
+Received: 1
+    at Object.&lt;anonymous&gt; (/workspace/scratch/assert.test.js:7:15)
+    at Promise.then.completed (/workspace/node_modules/jest-circus/build/utils.js:298:28)
+    at new Promise (&lt;anonymous&gt;)
+    at callAsyncCircusFn (/workspace/node_modules/jest-circus/build/utils.js:231:10)
+    at _callCircusTest (/workspace/node_modules/jest-circus/build/run.js:316:40)
+    at processTicksAndRejections (node:internal/process/task_queues:103:5)
+    at _runTest (/workspace/node_modules/jest-circus/build/run.js:252:3)
+    at _runTestsForDescribeBlock (/workspace/node_modules/jest-circus/build/run.js:126:9)
+    at _runTestsForDescribeBlock (/workspace/node_modules/jest-circus/build/run.js:121:9)
+    at run (/workspace/node_modules/jest-circus/build/run.js:71:3)
+    at runAndTransformResultsToJestFormat (/workspace/node_modules/jest-circus/build/legacy-code-todo-rewrite/jestAdapterInit.js:122:21)
+    at jestAdapter (/workspace/node_modules/jest-circus/build/legacy-code-todo-rewrite/jestAdapter.js:79:19)
+    at runTestInternal (/workspace/node_modules/jest-runner/build/runTest.js:367:16)
+    at runTest (/workspace/node_modules/jest-runner/build/runTest.js:444:34)</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+"##;
+
+    /// A file that does not parse, and one that registers no test.
+    const JEST_SYNTAX: &str = r##"
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="jest tests" tests="0" failures="0" errors="1" time="0.212">
+  <testsuite name="scratch/syntax.test.js" errors="1" failures="0" skipped="0" timestamp="1970-01-01T00:00:00" time="0" tests="0">
+    <testcase classname="Test suite failed to run" name="scratch/syntax.test.js" time="0" file="scratch/syntax.test.js">
+      <error>  ● Test suite failed to run
+
+    Jest encountered an unexpected token
+
+    Jest failed to parse a file. This happens e.g. when your code or its dependencies use non-standard JavaScript syntax, or when Jest is not configured to support such syntax.
+
+    Out of the box Jest supports Babel, which will be used to transform your files into valid JS based on your Babel configuration.
+
+    By default &quot;node_modules&quot; folder is ignored by transformers.
+
+    Here&apos;s what you can do:
+     • If you are trying to use ECMAScript Modules, see https://jestjs.io/docs/ecmascript-modules for how to enable it.
+     • If you are trying to use TypeScript, see https://jestjs.io/docs/getting-started#using-typescript
+     • To have some of your &quot;node_modules&quot; files transformed, you can specify a custom &quot;transformIgnorePatterns&quot; in your config.
+     • If you need a custom transformation specify a &quot;transform&quot; option in your config.
+     • If you simply want to mock your non-JS modules (e.g. binary assets) you can stub them out with the &quot;moduleNameMapper&quot; config option.
+
+    You&apos;ll find more details and examples of these config options in the docs:
+    https://jestjs.io/docs/configuration
+    For information about custom transformations, see:
+    https://jestjs.io/docs/code-transformation
+
+    Details:
+
+    /workspace/scratch/syntax.test.js:4
+    }});
+    ^
+
+    SyntaxError: missing ) after argument list
+
+      at Runtime.createScriptFromCode (node_modules/jest-runtime/build/index.js:1505:14)
+</error>
+    </testcase>
+    <testcase classname="Test suite failed to run" name="scratch/syntax.test.js" time="0" file="scratch/syntax.test.js">
+      <failure>{}</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+"##;
+
+    const JEST_NONE: &str = r##"
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="jest tests" tests="0" failures="0" errors="1" time="0.212">
+  <testsuite name="scratch/none.test.js" errors="1" failures="0" skipped="0" timestamp="1970-01-01T00:00:00" time="0" tests="0">
+    <testcase classname="Test suite failed to run" name="scratch/none.test.js" time="0" file="scratch/none.test.js">
+      <error>  ● Test suite failed to run
+
+    Your test suite must contain at least one test.
+
+      at onResult (node_modules/@jest/core/build/TestScheduler.js:133:18)
+      at node_modules/@jest/core/build/TestScheduler.js:254:19
+      at node_modules/emittery/index.js:363:13
+          at Array.map (&lt;anonymous&gt;)
+      at Emittery.emit (node_modules/emittery/index.js:361:23)
+</error>
+    </testcase>
+    <testcase classname="Test suite failed to run" name="scratch/none.test.js" time="0" file="scratch/none.test.js">
+      <failure>{&quot;message&quot;:&quot;Your test suite must contain at least one test.&quot;,&quot;stack&quot;:&quot;Error: Your test suite must contain at least one test.\n    at onResult (/workspace/node_modules/@jest/core/build/TestScheduler.js:133:18)\n    at /workspace/node_modules/@jest/core/build/TestScheduler.js:254:19\n    at /workspace/node_modules/emittery/index.js:363:13\n    at Array.map (&lt;anonymous&gt;)\n    at Emittery.emit (/workspace/node_modules/emittery/index.js:361:23)&quot;}</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+"##;
+
+    /// A file of two `test.todo`s as jest-junit 17.0.0 writes it alone:
+    /// no child element in either case.
+    const JEST_TODO_ALONE: &str = r##"
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="jest tests" tests="0" failures="0" errors="0" time="0.212">
+  <testsuite name="scratch/onlytodo.test.js" errors="0" failures="0" skipped="0" timestamp="2026-12-12T03:08:21" time="0.149" tests="0">
+    <testcase classname=" one later" name=" one later" time="0" file="scratch/onlytodo.test.js">
+    </testcase>
+    <testcase classname=" two later" name=" two later" time="0" file="scratch/onlytodo.test.js">
+    </testcase>
+  </testsuite>
+</testsuites>
+"##;
+
+    /// The same file with the guard reporter listed before jest-junit.
+    const JEST_TODO_SKIPPED: &str = r##"
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="jest tests" tests="2" failures="0" errors="0" time="0.446">
+  <testsuite name="scratch/onlytodo.test.js" errors="0" failures="0" skipped="2" timestamp="2026-12-12T03:10:48" time="0.265" tests="2">
+    <testcase classname=" one later" name=" one later" time="0" file="scratch/onlytodo.test.js">
+      <skipped/>
+    </testcase>
+    <testcase classname=" two later" name=" two later" time="0" file="scratch/onlytodo.test.js">
+      <skipped/>
+    </testcase>
+  </testsuite>
+</testsuites>
+"##;
+
+    /// jest-junit writes a todo with no child element, the form of a
+    /// passed case, so the report alone cannot tell a todo from a pass
+    /// (ADR-077, D4): both todos read `Passed`. With the guard reporter of
+    /// the configuration listed before jest-junit, each is `<skipped/>`.
+    #[test]
+    fn jest_junit_todo_reads_as_written() {
+        let file = "scratch/onlytodo.test.js";
+        for (report, outcome) in [
+            (JEST_TODO_ALONE, CaseOutcome::Passed),
+            (JEST_TODO_SKIPPED, CaseOutcome::Skipped),
+        ] {
+            assert_eq!(
+                read_str(report.trim_start()),
+                Ok(vec![
+                    tc(file, " one later", outcome),
+                    tc(file, " two later", outcome),
+                ])
+            );
+        }
+    }
+
+    /// jest-junit's layout under ADR-077 D2: every case carries `file`,
+    /// relative to the workspace, which wins over its `classname`; a name
+    /// is jest's ancestors and title joined by one space, so a top-level
+    /// test's name starts with a space; entities are decoded; `<skipped/>`
+    /// is the one skipped case. A failed `expect` is a `<failure>` with no
+    /// `type` and no `message`, its text jest's message and stack.
+    #[test]
+    fn jest_junit_report_reads() {
+        let unit = "test/unit.test.js";
+        assert_eq!(
+            read_str(JEST_BASELINE.trim_start()),
+            Ok(vec![
+                tc("test/twins.test.js", "twins Adds", CaseOutcome::Passed),
+                tc("test/twins.test.js", "twins adds", CaseOutcome::Passed),
+                tc(unit, "outer middle inner deepest case", CaseOutcome::Passed),
+                tc(unit, "outer middle middle case", CaseOutcome::Passed),
+                tc(unit, "outer row 1", CaseOutcome::Passed),
+                tc(unit, "outer row 2", CaseOutcome::Passed),
+                tc(unit, "outer row 3", CaseOutcome::Passed),
+                tc(
+                    unit,
+                    "outer keeps & < \" ' in its name",
+                    CaseOutcome::Passed
+                ),
+                tc(unit, "outer skipped one", CaseOutcome::Skipped),
+                tc(unit, " top level first", CaseOutcome::Passed),
+                tc(unit, " top level second", CaseOutcome::Passed),
+                tc(
+                    "test/dollar.test.js",
+                    "dollar costs {title} more",
+                    CaseOutcome::Passed
+                ),
+            ])
+        );
+        let cases = read_str(JEST_ASSERT.trim_start()).expect("the assert report");
+        let file = "scratch/assert.test.js";
+        assert_eq!(cases.len(), 2);
+        assert_eq!(
+            cases[0],
+            tc(file, "shape passes first", CaseOutcome::Passed)
+        );
+        let failed = &cases[1];
+        assert_eq!(
+            (failed.file.as_str(), failed.name.as_str(), failed.outcome),
+            (file, "shape fails an expect", CaseOutcome::Failed)
+        );
+        assert_eq!(failed.failures.len(), 1);
+        let f = &failed.failures[0];
+        assert_eq!(
+            (f.kind, f.type_name.as_deref(), f.message.as_deref()),
+            (FailureKind::Failure, None, None)
+        );
+        assert!(
+            f.text.starts_with(
+                "Error: expect(received).toBe(expected) // Object.is equality\n\nExpected: 2\n\
+                 Received: 1\n    at Object.<anonymous> (/workspace/scratch/assert.test.js:7:15)\n"
+            ),
+            "{}",
+            f.text
+        );
+        assert!(
+            f.text
+                .ends_with("(/workspace/node_modules/jest-runner/build/runTest.js:444:34)"),
+            "{}",
+            f.text
+        );
+    }
+
+    /// A case of a load failure: file, name, outcome and each failure's
+    /// kind, `type` and `message`.
+    type LoadCase<'a> = (
+        &'a str,
+        &'a str,
+        CaseOutcome,
+        Vec<(FailureKind, Option<&'a str>, Option<&'a str>)>,
+    );
+
+    /// A file that does not load or registers no test is two cases named
+    /// after the file (ADR-077, D4): jest-junit's `<error>` with jest's
+    /// message (class `Test suite failed to run`), then a `<failure>` whose
+    /// text is the suite's execution error as JSON (`{}` for a syntax
+    /// error). The suite's `errors="1"` matches the one errored case.
+    #[test]
+    fn jest_junit_load_failure_is_two_cases_named_after_the_file() {
+        for (report, file, error_start, failure_start) in [
+            (
+                JEST_SYNTAX,
+                "scratch/syntax.test.js",
+                "  ● Test suite failed to run\n\n    Jest encountered an unexpected token\n",
+                "{}",
+            ),
+            (
+                JEST_NONE,
+                "scratch/none.test.js",
+                "  ● Test suite failed to run\n\n    Your test suite must contain at least one test.\n",
+                "{\"message\":\"Your test suite must contain at least one test.\",",
+            ),
+        ] {
+            let cases = read_str(report.trim_start()).expect(file);
+            let got: Vec<LoadCase<'_>> = cases
+                .iter()
+                .map(|c| {
+                    (
+                        c.file.as_str(),
+                        c.name.as_str(),
+                        c.outcome,
+                        c.failures
+                            .iter()
+                            .map(|f| (f.kind, f.type_name.as_deref(), f.message.as_deref()))
+                            .collect(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                got,
+                vec![
+                    (
+                        file,
+                        file,
+                        CaseOutcome::Errored,
+                        vec![(FailureKind::Error, None, None)]
+                    ),
+                    (
+                        file,
+                        file,
+                        CaseOutcome::Failed,
+                        vec![(FailureKind::Failure, None, None)]
+                    ),
+                ],
+                "{file}"
+            );
+            assert!(
+                cases[0].failures[0].text.starts_with(error_start),
+                "{}",
+                cases[0].failures[0].text
+            );
+            assert!(
+                cases[1].failures[0].text.starts_with(failure_start),
+                "{}",
+                cases[1].failures[0].text
+            );
+        }
+    }
+
     /// A suite that counts more failures and errors than its failed and
     /// errored cases saw one outside them: refused, never read as the
     /// cases alone (review of #13 part 2, finding 2).

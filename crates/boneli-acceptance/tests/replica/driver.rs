@@ -864,17 +864,17 @@ pub(crate) type Pods =
     ReplicaPods<OciImageStore, Recorder, boneli_data_postgres::PostgresData<LinuxSandbox>>;
 
 /// The sealed layers as [`sealed`] counts them.
-struct Sealed {
+pub(super) struct Sealed {
     /// Every file and symlink, and every directory above one once.
-    nodes: u64,
+    pub(super) nodes: u64,
     /// 17 bytes, the path and the data or link target per file or symlink.
-    bytes: u64,
+    pub(super) bytes: u64,
     /// The files and symlinks.
-    files: u64,
+    pub(super) files: u64,
     /// The regular files' data, each rounded up to a 4 KiB page: what the
     /// install's tree took of the prepare pod's workspace tmpfs, which
     /// keeps a file in whole pages.
-    pages: u64,
+    pub(super) pages: u64,
     /// The files and symlinks named `wanted`, wherever they lie: from
     /// the layer root, and on the host.
     found: Vec<(PathBuf, PathBuf)>,
@@ -941,7 +941,7 @@ fn extent_classes(layers: &Path) {
 /// The nodes and bytes of the sealed layers under `layers`, counted as
 /// the seal's walk counts them (ADR-057, D1; ADR-042, D5), and the
 /// files named `wanted`.
-fn sealed(layers: &Path, wanted: Option<&str>) -> Sealed {
+pub(super) fn sealed(layers: &Path, wanted: Option<&str>) -> Sealed {
     let (mut nodes, mut bytes, mut files, mut pages) = (0_u64, 0_u64, 0_u64, 0_u64);
     let mut found = Vec::new();
     for layer in fs::read_dir(layers).expect("the layer directory") {
