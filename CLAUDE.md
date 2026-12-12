@@ -620,7 +620,9 @@ the reporter and the guard reporter installed by a prepare step of the
 configuration's own through the egress, then in `Verify` pods with no
 service and no data the report layout, single tests, the selections
 that are not green, whole files, the File shapes, todos, a worker that
-exits, jest-worker's memory restarts and the checkout's jest-junit
+exits, a worker force-exited at the end, which fails the run, a case
+name with control characters, jest-worker's memory restarts and the
+checkout's jest-junit
 settings and properties files, which take no effect; `oci-acceptance`
 runs it too. Its `replica::twenty` runs the shipped
 `replicas/twenty.toml` (Twenty at a pinned commit, ADR-077) on the same

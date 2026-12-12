@@ -220,10 +220,11 @@ failing("top level second", () => { expect(Number("2")).toBe(3); });
 /// A passing test that arms a rejection due 5 s later (review run 3 of
 /// #294). jest-worker 29.7.0 force-exits a worker that has not exited
 /// `FORCE_EXIT_DELAY` (500 ms) after the end of the run, so the rejection
-/// never runs and the guard never sees the worker exit: a known limit of
-/// ADR-077 D4, pinned as a hazard. 5 s is ten times the delay: the worker
-/// is gone 500 ms after its last file unless jest's own process stalls
-/// for seconds in between.
+/// never runs and the guard never sees the worker exit. The guard counts
+/// that forced exit and fails the run (ADR-077, D4, from part 2's count:
+/// no forced exit in any Twenty run). 5 s is ten times the delay: the
+/// worker is still there when the delay runs out unless jest's own
+/// process stalls for seconds in between.
 const LATE: &str = r#"describe("shape", () => {
   test("passes and arms a late rejection", () => {
     setTimeout(() => Promise.reject(new Error("rejected 5 s after the case")), 5000);
@@ -975,6 +976,19 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             "replica acceptance: file {path}: {}\nits report:\n{xml}",
             outcome_text(&got)
         );
+        if path == "scratch/late.test.js" {
+            // The forced exit fails the run (ADR-077, D4): exit 1 beside a
+            // report whose one case passed, which the verdict refuses as
+            // a disagreement. The shapes that pass above and below show
+            // the other direction: a run whose workers end in time stays
+            // green.
+            assert!(
+                matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+                "{path}: {}",
+                outcome_text(&got)
+            );
+            continue;
+        }
         let report = got.unwrap_or_else(|e| panic!("file {path}: {e}"));
         let cases: Vec<(&str, CaseOutcome)> = report
             .runs
@@ -1015,10 +1029,6 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             // limit (1) in effect). Both read passed with exit 0.
             "scratch/forge2.test.js" => vec![("shape fails an expect", Passed)],
             "scratch/failing.test.js" => vec![(" top level second", Passed)],
-            // Hazard, pinned (ADR-077, D4, known limit): a rejection due after
-            // jest-worker's force-exit delay never runs, as the worker is
-            // killed first; the file reads passed with exit 0.
-            "scratch/late.test.js" => vec![("shape passes and arms a late rejection", Passed)],
             // The unhandled rejection ends the worker, and the guard makes
             // that end the file's result: a file that failed to run, run
             // once.
@@ -1043,8 +1053,7 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             "scratch/pass.test.js"
             | "scratch/linebreak.test.js"
             | "scratch/forge2.test.js"
-            | "scratch/failing.test.js"
-            | "scratch/late.test.js" => (ExitStatus::Code(0), true),
+            | "scratch/failing.test.js" => (ExitStatus::Code(0), true),
             _ => (ExitStatus::Code(1), false),
         };
         assert!(
