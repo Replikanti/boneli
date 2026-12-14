@@ -1763,6 +1763,46 @@ fn memory_adopt() {
     }
 }
 
+/// A place the workspace does not hold (ADR-080, D3), as in the pod
+/// adapter: `Failed` when a check runs before setup, since the plant is
+/// written there first; skipped when every check runs after setup.
+#[test]
+fn memory_probe_of_a_missing_place() {
+    let after_only = ReplicaScript {
+        checks: checks_first_script()
+            .checks
+            .into_iter()
+            .map(|c| ScriptCheck {
+                after_setup: true,
+                ..c
+            })
+            .collect(),
+        setup_writes: Vec::new(),
+        ..checks_first_script()
+    };
+    let a = MemoryReplica::new(vec![
+        (b"both-sides".to_vec(), checks_first_script()),
+        (b"after-only".to_vec(), after_only),
+    ]);
+    let missing = [probe_file("src/none.ts", "type-finding")];
+    let probe = |bytes: &[u8]| {
+        let prepared = a
+            .prepare(&config(bytes), &workspace(), Some(broker("egress")))
+            .result
+            .expect("prepare");
+        a.probe_checks(&prepared, &workspace(), &missing)
+    };
+    let got = probe(b"both-sides");
+    assert!(
+        matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("src/none.ts")),
+        "{got:?}"
+    );
+    let got = probe(b"after-only").expect("the place is skipped");
+    assert_eq!(got.skipped, [path("src/none.ts")]);
+    let outcomes: Vec<_> = got.runs.iter().map(|r| r.outcome).collect();
+    assert_eq!(outcomes, [CodeCheckOutcome::Clean, CodeCheckOutcome::Clean]);
+}
+
 /// The probe's stand-in checks (ADR-080): a check that finds the shipped
 /// plant reports it only in its scope, an input-ignoring one ends as it
 /// is told on every workspace, and a probe of a script without checks

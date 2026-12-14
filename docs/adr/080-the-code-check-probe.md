@@ -185,21 +185,30 @@ bytes, is skipped: nothing is written, the checks run on what setup left,
 and `skipped` names the place, so part 2's report can say why a check
 found no plant. Skipping is not a failure, and the runs from before setup
 are kept. Every other trouble stays `Failed`: a read that fails, a write
-or a read-back that fails after a place was found unchanged, a place that
-is missing or a link when the pod opens, where no code of the repository
-has run yet, and one that a check before setup removed.
+or a read-back that fails after a place was found unchanged, and, when a
+check runs before setup, a place that is missing or a link when the pod
+opens, where no code of the repository has run yet, or that such a check
+removed. When every check runs after setup, the read after setup is the
+first, and it skips a place that was missing from the start too.
 
 *What it costs an honest check.* With `s` places skipped an after-setup
 check has `8 - s` left to find its plant in. On Cal.diy's numbers (D1) an
 honest one then fails with 0.264^(8-s) (lint) or at most 0.486^(8-s)
 (typecheck): with 4 skipped 0.49 % and 5.6 %, with 7 skipped 26.4 % and
-48.6 %. With all skipped both pods are the same tree, no check reports a
-plant, and J9 refuses it: closed, and the fix gate reports the check
-`NotConfigured`. A repository whose setup formats every file loses its
-after-setup checks this way; the same check before setup is not affected.
-On Cal.diy setup changes none of the 8 places (`replica::cal_diy` asserts
-it). A dishonest check gains nothing: a skipped place can only take a
-finding away.
+48.6 %. With all skipped the check had no plant to find, and J8 refuses
+it: closed, and the fix gate reports the check `NotConfigured`. A
+repository whose setup formats every file loses its after-setup checks
+this way; the same check before setup is not affected. On Cal.diy setup
+changes none of the 8 places (`replica::cal_diy` asserts it).
+
+*What a skip could give a dishonest check.* A skip takes a plant away, and
+J10 asks for no findings, so a skip in the other pod helps it. Setup can
+differ between the pods: it can draw a random number, or read a file a
+check before setup left in the pod (only the places are written back). A
+setup that rewrites every place on a coin flip and then touches a marker,
+with the check "a file is newer than the marker", is `Clean` in a pod that
+skips all and `Findings` in one that skips none. So J8 compares `skipped`
+between the pods (D4).
 
 **Shape.** The port takes the base workspace and the files, each with
 both its base and its planted bytes. It does not take a planted workspace
@@ -279,10 +288,20 @@ A pure function in `boneli-domain::build_judge`, one verdict per declared
 check, the first failing rule named, after ADR-072 D7's J1 to J7:
 
 - **J8 Probed:** at least one place, and each of pods L and T holds exactly
-  one observation of the check, a run (not refused).
+  one observation of the check, a run (not refused). For a check after
+  setup also: `skipped` is the same in L and T, and at least one place is
+  not skipped.
 - **J9 Finds its plant:** `Findings` in its own pod (lint in L, typecheck
   in T).
 - **J10 Clean without it:** `Clean` in the other pod.
+
+J8's equality costs an honest check its place in the gate when setup is
+nondeterministic: one that changes a place in one pod and not in the other
+(a timestamp in a generated file does not, since that place differs from
+the base in both) has its after-setup checks refused, however many places
+are left. It closes the route through the skips only. A check that draws
+its own outcome at random passes J9 and J10 in one probe of four; what it
+can do is in known limit 2.
 
 The outcome is re-checked against the exit as ADR-075 D3's gate does. The
 run's tail is recorded, not required to name a place: a dishonest command
@@ -293,8 +312,8 @@ and the report names it.
 ### D5. State machine and use case (part 2)
 
 An agent build's third green run emits `ProbeChecks`; `ChecksProbed`
-carries the declared checks, the places and the observations; the plants
-of ADR-072 D4 follow, and `Adopt` carries the kept checks. An operator
+carries the declared checks, the places, the observations and each pod's
+`skipped`; the plants of ADR-072 D4 follow, and `Adopt` carries the kept checks. An operator
 build is unchanged. The probe runs on the layer the plants use, before
 them, so ADR-072 D9's release rule is untouched. Both pods take the plain
 commit's workspace and the places' base and planted bytes (D3), pods L
@@ -323,8 +342,9 @@ check rule of ADR-075 D1 applies to both origins.
 
 Event kind `checks-probed`; at most 1 + 6 × 32 + 1 = 194 events per build
 (162 before). The largest line: 8 paths × 1,024 B × 6 (worst JSON escape)
-+ 4 observations × (4,096 B tail × 2 + 4,096 B detail × 6) = 180,224 B,
-far below the 8 MiB line. The format goes to version 2; a version 1 log
+= 49,152 B, + 2 pods × 8 skipped paths × 1,024 B × 6 = 98,304 B, + 4
+observations × (4,096 B tail × 2 + 4,096 B detail × 6) = 131,072 B, in all
+278,528 B, far below the 8 MiB line. The format goes to version 2; a version 1 log
 is refused by name.
 
 ## Record
@@ -425,7 +445,8 @@ is refused by name.
      a file its `config_paths` do not list (T6)** pass a build-time
      probe; ADR-075 known limit 3 is the same gap from the operator's
      side. Closure: the per-fix probe in the fix gate, #296.
-  2. **A check built for the plants (T4)** passes. The plant texts are
+  2. **A check built for the plants (T4)** passes, and one that draws its
+     outcome at random does in one probe of four (D4). The plant texts are
      public: they are in this repository. A command that implements
      exactly the plants' rules is a small linter, and it passes. So does
      a command that recognises the text. The probe cannot close this.
@@ -473,7 +494,10 @@ is refused by name.
 Part 2 lands the judge, the state machine, the use case, the build log
 and the loader as D4 to D8 describe, and `scripted_fixture` in
 `oci-acceptance` keeps a grep stand-in lint and reports a `/bin/true`
-typecheck `NotConfigured` with J9 named. Part 1's measurements are in the
+typecheck `NotConfigured` with J9 named. The judge's tests include, each
+with observations that pass J9 and J10: pod L skipping every place and pod
+T none is refused at J8, and both pods skipping every place is refused at
+J8. Part 1's measurements are in the
 Record: on both legs Biome 2.3.10 reports two of the lint plant's three
 rules at `--diagnostic-level=error` (`noEmptyPattern` is `warn` in
 Cal.diy's configuration), tsc 5.9.3 reports the type plant as TS2345 only,

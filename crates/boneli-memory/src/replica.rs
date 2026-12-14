@@ -1862,9 +1862,15 @@ impl Replica for MemoryReplica {
         state.pods_created = state.pods_created.saturating_add(1);
         // The pod starts from the base; the planted bytes are written
         // over it around the check runs only, so setup sees the base, and
-        // never over what setup changed (ADR-080, D3).
+        // never over what setup changed (ADR-080, D3). Nothing is written
+        // before setup when no check runs there.
+        let written: &[ProbeFile] = if script.checks.iter().any(|c| !c.after_setup) {
+            files
+        } else {
+            &[]
+        };
         let given = unpack_tree(workspace.as_bytes()).ok();
-        let before = files_of(planted_over(given, files)?.as_ref(), workspace.as_bytes());
+        let before = files_of(planted_over(given, written)?.as_ref(), workspace.as_bytes());
         let (after, skipped) = if script.checks.iter().any(|c| c.after_setup) {
             let tree = set_up(&script, workspace)?;
             let (kept, skipped) = left_by_setup(tree.as_ref(), files);

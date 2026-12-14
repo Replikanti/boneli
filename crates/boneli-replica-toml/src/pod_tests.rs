@@ -4095,8 +4095,10 @@ fn probe_checks_leaves_what_setup_changed() {
 
 /// Only a file setup changed is skipped (ADR-080, D3): a look that fails
 /// (a missing `head`, or `head`'s own error), a write after setup that
-/// fails, and a place that is missing before any setup ran are `Failed`
-/// naming the file, and no pod is left.
+/// fails, and a place that is missing before a check before setup are
+/// `Failed` naming the file, and no pod is left. With every check after
+/// setup the look is the first to read the place, so a missing one is
+/// skipped.
 #[test]
 fn probe_checks_failure_is_no_skip() {
     type Fault = fn(&mut Knobs);
@@ -4131,6 +4133,18 @@ fn probe_checks_failure_is_no_skip() {
         assert_eq!(rig.sandbox.live_pods(), 0);
         assert_eq!(rig.pods.release(&prepared), Ok(()));
     }
+    let rig = probe_rig();
+    let prepared = rig
+        .prepare(&probe_config_at(&[], &[], true))
+        .expect("prepare");
+    rig.sandbox.set(|k| k.workspace_files.clear());
+    let got = rig
+        .pods
+        .probe_checks(&prepared, &workspace(), &probe_files("type-finding"))
+        .expect("the place is skipped");
+    assert_eq!(got.skipped, [path("src/a.ts")]);
+    let outcomes: Vec<_> = got.runs.iter().map(|r| r.outcome).collect();
+    assert_eq!(outcomes, [CodeCheckOutcome::Clean, CodeCheckOutcome::Clean]);
 }
 
 /// One run of a probe line on the host's own `/bin/sh`, bounded as
