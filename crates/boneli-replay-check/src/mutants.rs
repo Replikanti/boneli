@@ -2972,6 +2972,13 @@ enum GitBug {
     /// `changes_between` drops repository metadata, as `diff` does, so a
     /// `.git/config` an open planted is not seen (ADR-079, D3).
     ChangesDropMetadata,
+    /// `changes_between` reports repository metadata the second workspace
+    /// rewrote as added, so a `.git/config` an open rewrote passes a rule on
+    /// changed paths (ADR-079, D2 and D3).
+    ChangesMetadataAsAdded,
+    /// `changes_between` does not report repository metadata the second
+    /// workspace lacks, so a deleted `.git/index` is not seen (ADR-079, D3).
+    ChangesKeepRemovedMetadata,
     /// `changes_between` reports the first changed path only (ADR-079, D3).
     ChangesFirstChanged,
     /// `changes_between` reports the first removed path only (ADR-079, D3).
@@ -3340,6 +3347,19 @@ impl Git for GitMutant {
                 ] {
                     list.retain(|p| !p.is_repository_metadata());
                 }
+                Ok(changes)
+            }
+            (GitBug::ChangesMetadataAsAdded, Ok(mut changes)) => {
+                let (metadata, content) = core::mem::take(&mut changes.changed)
+                    .into_iter()
+                    .partition(TreePath::is_repository_metadata);
+                changes.changed = content;
+                changes.added = [changes.added, metadata].concat();
+                changes.added.sort();
+                Ok(changes)
+            }
+            (GitBug::ChangesKeepRemovedMetadata, Ok(mut changes)) => {
+                changes.removed.retain(|p| !p.is_repository_metadata());
                 Ok(changes)
             }
             (GitBug::ChangesFirstChanged, Ok(mut changes)) => {
@@ -5991,6 +6011,14 @@ pub fn regression_mutants() -> Vec<Mutant> {
         }),
         mutant("Git", "changes-agree-with-patch", || {
             git_suite(GitBug::ChangesDropTail)
+        }),
+        // Review run 2 of #301: metadata reported on the wrong side, or on
+        // none when it is gone.
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesMetadataAsAdded)
+        }),
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesKeepRemovedMetadata)
         }),
         // Review run 1 of #147: broken adapters that passed the 18 clauses.
         sandbox("unknown-container", SandboxBug::KnownInFirst),

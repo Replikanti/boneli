@@ -2506,7 +2506,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   compares its unpacked trees (`boneli_memory::tree_changes`). Three
   `Git` contract clauses, each with a mutant
   (`changes-of-a-workspace-to-itself-are-empty`,
-  `changes-agree-with-patch` with five regression mutants, among them one
+  `changes-agree-with-patch` with seven regression mutants, among them one
   that follows a `.gitignore` and one that drops repository metadata, as
   `diff` does, `changes-refuse-an-unreadable-workspace`): 160 clauses and
   204 mutant cases. No gate calls it yet; the post-open

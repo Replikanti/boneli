@@ -4930,7 +4930,8 @@ pub mod git {
     /// `.gitignore` of `*` with a file it would ignore, an added `.env`,
     /// every second file whose content the suite knows edited and the others
     /// removed, and an edit of each uncitable path. Then the fixture's
-    /// repository metadata, planted in `S`: see [`metadata_is_reported`]. A
+    /// repository metadata, planted, rewritten and taken away: see
+    /// [`metadata_is_reported`]. A
     /// diff may follow `.gitignore` (`GitCli`'s does), so
     /// `A` may lack the ignored files; `changes_between` never drops them,
     /// which the first check pins. A patch with a path that is not UTF-8 is
@@ -5099,38 +5100,73 @@ pub mod git {
         metadata_is_reported(r, edit, &snapshot)
     }
 
-    /// The metadata case of `changes-agree-with-patch` (ADR-079, D3): the
-    /// fixture's repository metadata planted in the base's `snapshot` is
-    /// reported, each path once, as changed or added, and nothing else. Not
-    /// which of the two: a snapshot may carry metadata of its own
-    /// (`GitCli`'s has a generated `.git/config`, `MemoryGit`'s none), and
-    /// only the adapter knows its format. There is no patch to compare with,
-    /// because a diff drops metadata (`workspace-metadata-inert`, which also
-    /// refuses a fixture without any).
+    /// The metadata case of `changes-agree-with-patch` (ADR-079, D3):
+    /// repository metadata is reported like any other path. Three
+    /// workspaces, all made with `edit` from the base's `snapshot`: `W0`
+    /// without the fixture's metadata paths, `W1` with them, `W2` with
+    /// their contents altered. From `W0` to `W1` exactly those paths are
+    /// added, from `W1` to `W2` changed, and from `W1` to `W0` removed. `W0`
+    /// is not the snapshot itself, because a snapshot may carry metadata of
+    /// its own (`GitCli`'s has a generated `.git/config`, `MemoryGit`'s
+    /// none), and only the adapter knows its format. There is no patch to
+    /// compare with, because a diff drops metadata
+    /// (`workspace-metadata-inert`, which also refuses a fixture without
+    /// any).
     fn metadata_is_reported<G: Git>(
         r: &Repository<G>,
         edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
         snapshot: &[u8],
     ) -> Result<(), Violation> {
-        let workspace = r.metadata.iter().fold(snapshot.to_vec(), |w, (p, c)| {
-            edit(&w, &tree(p), Some(c.as_slice()))
-        });
-        let mut want: Vec<TreePath> = r.metadata.iter().map(|(p, _)| tree(p)).collect();
-        want.sort();
-        let got = r.adapter.changes_between(snapshot, &workspace);
-        let reported = got.as_ref().is_ok_and(|c| {
-            let mut paths: Vec<&TreePath> = c.changed.iter().chain(&c.added).collect();
-            paths.sort();
-            c.removed.is_empty() && paths.into_iter().eq(&want)
-        });
-        ensure(reported, PORT, AGREE, || {
-            format!(
-                "repository metadata planted in the base's snapshot gives {}, expected the {} \
-                 planted paths, each changed or added, and none removed",
-                counts(&got),
-                want.len()
-            )
-        })
+        let set = |workspace: &[u8], content: &dyn Fn(&[u8]) -> Option<Vec<u8>>| {
+            r.metadata.iter().fold(workspace.to_vec(), |w, (p, c)| {
+                edit(&w, &tree(p), content(c).as_deref())
+            })
+        };
+        let without = set(snapshot, &|_| None);
+        let planted = set(&without, &|c| Some(c.to_vec()));
+        let rewritten = set(&planted, &|c| Some(altered(c)));
+        let mut paths: Vec<TreePath> = r.metadata.iter().map(|(p, _)| tree(p)).collect();
+        paths.sort();
+        let none = WorkspaceChanges::default();
+        for (what, from, to, want) in [
+            (
+                "planted",
+                &without,
+                &planted,
+                WorkspaceChanges {
+                    added: paths.clone(),
+                    ..none.clone()
+                },
+            ),
+            (
+                "rewritten",
+                &planted,
+                &rewritten,
+                WorkspaceChanges {
+                    changed: paths.clone(),
+                    ..none.clone()
+                },
+            ),
+            (
+                "taken away",
+                &planted,
+                &without,
+                WorkspaceChanges {
+                    removed: paths.clone(),
+                    ..none.clone()
+                },
+            ),
+        ] {
+            let got = r.adapter.changes_between(from, to);
+            ensure(got.as_ref() == Ok(&want), PORT, AGREE, || {
+                format!(
+                    "repository metadata {what} gives {}, expected {}",
+                    counts(&got),
+                    counts(&Ok(want.clone()))
+                )
+            })?;
+        }
+        Ok(())
     }
 
     /// Bytes that are not a workspace are an error, never a list

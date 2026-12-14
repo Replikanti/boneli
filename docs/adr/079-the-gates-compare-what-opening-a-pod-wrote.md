@@ -88,7 +88,8 @@ From replica-acceptance run 48807260211 and the earlier runs
 - Cal.diy's base open writes 1,176 files outside `node_modules`, none of
   them tracked.
 - The acceptance step "export and diff against the commit" is empty on
-  both replicas.
+  both replicas. It goes through `Git::diff`, so it says nothing about
+  `.git`.
 - Cal.diy has 7 base symlinks; one, `packages/prisma/.env ->
   ../../.env`, resolves to the runner path `.env`. Documenso has none at
   its pin (GitHub tree API, response not truncated).
@@ -110,7 +111,7 @@ for (alternative C2).
 After `open` or `open_checked` returns and before the first run, the
 gate exports the pod's workspace (`Replica::export`), compares it with
 the workspace it opened the pod from through `Git::changes_between`
-(D3), lists the pod's checkout with `Git::files`, and judges the changes
+(D3), lists the paths of the workspace it opened, and judges the changes
 by D2. That covers every pod of the fix gate (B, T, F, T2, F2) and the
 reproduction gate's pod. A pod the check refuses is closed with no run
 started; a failed close is named next to the refusal, as `in_pod` does
@@ -123,22 +124,23 @@ With `C = changes_between(opened, exported)`:
 - **R1, every pod**: `C.changed` or `C.removed` not empty is a
   `JobFailure`. A tracked path the open rewrote, removed or changed in
   kind (mode, symlink) means the runs would see a tree that is not the
-  one under verification.
+  one under verification. It covers every path of the opened workspace,
+  so its generated `.git` too (see "The generated `.git`" below).
 - **R2, every pod**: an added path at, above or beneath a runner path
   (the relation `runner_paths::check` already uses) is a `JobFailure`.
   It covers absent runner paths such as `vitest.config.ts`.
 - **R3, every pod**: an added path at a babel-plugin-macros name
   (ADR-065 D5) is a `JobFailure`, with one exception: an added
-  `package.json` in a folder that holds no path of the pod's checkout
-  (`Git::files`) passes. It can configure the plugin only for files
+  `package.json` in a folder beneath which the opened workspace has no
+  path passes. It can configure the plugin only for files
   beneath it, and those are all generated. Documenso's Prisma client
   output, `tmp/.prisma/client/package.json` (Documenso tracks nothing
   under `tmp/`), is the expected case; that the generator writes this
   file is an assumption the second pull request's print confirms.
 - **R4, pods T, F, T2 and F2**: an added path passes only if pod B's
   open added the same path, or if it lies beneath a folder `d` (not the
-  root) such that B's open added a path beneath `d` and the pod's own
-  checkout has no path beneath `d`. Anything else is a `JobFailure`.
+  root) such that B's open added a path beneath `d` and the workspace
+  the pod was opened from has no path beneath `d`. Anything else is a `JobFailure`.
   This closes caches and shadow modules in the workspace by
   construction: at open no test has run, so the base's open fills no
   runner cache. A fix whose open adds a path in a tracked folder that
@@ -156,6 +158,39 @@ recommended): a replica whose base open writes a tracked file or a
 runner path then cannot verify any fix. The measured base writes 0
 tracked files on both replicas, and ADR-072 J2 already requires that
 setup and the data steps change no tracked file.
+
+**The generated `.git`.** The workspace a pod is opened from is
+`Git::snapshot`'s: the checkout's files and a generated `.git` of one
+commit (`HEAD`, `config`, `index`, `shallow`, `refs/heads/main` and one
+pack with its index, ADR-010). Two things follow.
+
+- **An open that runs git can make R1 refuse every gate on a replica.**
+  The generated index has zeroed stat data, so even a bare `git status`
+  refreshes it and rewrites `.git/index` (seen with plain git on an index
+  made by `read-tree`, not in a pod). Then `C.changed` is not empty in
+  any pod, pod B included, and no fix of that replica can be verified.
+  Cal.diy's measured 0 covers this: its print compares the files written
+  since setup began with the opened workspace's entries, `.git` included.
+  Documenso's evidence does not: it is the empty `Git::diff`, which drops
+  repository metadata. M2 (D5) measures it on both replicas, with the
+  `.git` paths listed.
+- **R3 and R4 ask the opened workspace, not the checkout, whether a
+  folder is generated.** The checkout's listing (`Git::files`) is the
+  commit's tree and never holds `.git`. Judged by it, `.git` would count
+  as a generated folder as soon as pod B's open added one path beneath
+  it, and every later pod could then add anything there
+  (`.git/hooks/...`, `.git/commondir`). The opened workspace holds paths
+  beneath `.git`, so such an addition passes only if B's open made the
+  same one. A folder the generated `.git` lacks, such as `.git/hooks`,
+  is still judged as any other folder: it counts as generated if B's
+  open adds a path in it. M2's list shows whether a shipped replica does
+  that.
+
+With this the check needs no call of `Git::files`, which the approved
+plan had: no rule reads the checkout's listing. It needs the opened
+workspace's paths instead. No port method lists them today, and only the
+`Git` adapter knows the format, so the second pull request adds that
+listing.
 
 ### D3. `Git::changes_between`
 
@@ -199,13 +234,16 @@ Three contract clauses, each with a mutant in `boneli-replay-check`:
   added `.gitignore` of `*` with a file it ignores, an added `.env`,
   several paths changed and several removed at once, and an edit of each
   uncitable path (ADR-018). In a last case the fixture's repository
-  metadata is planted in `S`, and each planted path must be reported, as
-  changed or added: `GitCli`'s snapshot carries a generated `.git`
-  (ADR-010), `MemoryGit`'s none. Mutant
-  `ChangesNone` (no change ever), and five regression mutants:
+  metadata is planted in `S` without those paths, rewritten, and taken
+  away again, and must be exactly added, changed and removed. `S` itself
+  is not the start, because `GitCli`'s snapshot carries a generated
+  `.git` (ADR-010) and `MemoryGit`'s none. Mutant
+  `ChangesNone` (no change ever), and seven regression mutants:
   `ChangesHonourIgnore` follows a `.gitignore` in `to` as `diff` does
   (alternative C2), `ChangesDropMetadata` drops repository metadata as
-  `diff` does, `ChangesFirstChanged` and `ChangesFirstRemoved` cut their
+  `diff` does, `ChangesMetadataAsAdded` reports rewritten metadata as
+  added, `ChangesKeepRemovedMetadata` does not report metadata that is
+  gone, `ChangesFirstChanged` and `ChangesFirstRemoved` cut their
   list to one path, and `ChangesDropTail` loses the removed paths past
   the last path of `to`. Mode changes and symlinks
   cannot be made through the suite's `edit` hook, which writes file
@@ -274,15 +312,17 @@ D5).
 
 The second pull request measures, in its own replica-acceptance run:
 
-- **M1, the time of one check** (export, `changes_between`, `files` and
-  the judgement) on Cal.diy, both architectures. Pass: at most 6.4 s per
+- **M1, the time of one check** (export, `changes_between`, the listing
+  of the opened workspace's paths and the judgement) on Cal.diy, both architectures. Pass: at most 6.4 s per
   pod. Derivation: a budget of 5 % of the shortest gate, 0.05 × 642.3 =
   32.1 s, over 5 checks = 6.42 s. The 5 % budget is the planner's
   choice, not derived from a measurement: it keeps the check small next
   to the run time that decides the gate's verdict.
 - **M2, determinism**: two base opens of each replica add the same set
-  of paths, on both architectures. If they do not, R4 refuses every gate
-  on that replica.
+  of paths and change and remove none, on both architectures, with the
+  paths beneath `.git` listed on their own. If the added sets differ, R4
+  refuses every gate on that replica; if a path is changed or removed,
+  `.git/index` included, R1 does (D2).
 - **Memory**, derived: about 1.38 GB transient on the runner during a
   Cal.diy check, from 338,453,925 B (the opened workspace, held for the
   pod's life) + 353,343,854 B (the export), plus a decoded copy of each.
@@ -316,6 +356,8 @@ outside the gates. ADR-065 known limit 2 is unchanged.
   Cal.diy's generators write fixed names in tracked folders
   (`tsbuildinfo`, `packages/kysely/types.ts`), an assumption the M2 print
   shows.
+- A replica whose base open runs git in the workspace can fail every
+  gate by R1, because git rewrites the generated `.git/index` (D2).
 - A replica whose base open writes random names fails every gate by R4;
   M2 is the check for the shipped replicas, and a new replica's
   acceptance prints the same lists.
@@ -414,7 +456,7 @@ outside the gates. ADR-065 known limit 2 is unchanged.
 The second pull request lands the check in the gates and the base-link
 rule, and its replica-acceptance run shows M1 at most 6.4 s per pod on
 Cal.diy on both architectures and M2 (equal added sets over two base
-opens) on both replicas and both architectures, with the gates' unit
+opens, nothing changed or removed, `.git` included) on both replicas and both architectures, with the gates' unit
 tests and `verifier::gates_end_to_end` green and the pod check of known
 limit 3 (a FIFO and an empty folder at an absent runner path) giving no
 pass. The measurements, the generated-folder lists of known limit 2 and
