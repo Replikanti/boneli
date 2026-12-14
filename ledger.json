@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "e7bfafcd",
-   "pr": null,
+   "pr": 297,
    "note": "plan approved 2026-12-12; PR A of 4 (DataPlan image, vitest rows in CI, ADR-077 proposed)",
-   "updated_at": "2026-12-12T07:48:27+00:00",
+   "updated_at": "2026-12-14T18:12:13+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3165,14 +3165,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-11T14:29:40+00:00",
-   "issue": 233,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "681d6050",
-   "note": null
-  },
-  {
    "at": "2026-12-11T15:42:40+00:00",
    "issue": 233,
    "from": "pr-review",
@@ -3563,6 +3555,14 @@
    "to": "pr-review",
    "by": "878622e0",
    "note": null
+  },
+  {
+   "at": "2026-12-14T18:12:13+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "e7bfafcd",
+   "note": null
   }
  ],
  "open": [
@@ -3591,7 +3591,7 @@
   299
  ],
  "xopen": [],
- "updated_at": "2026-12-14T17:53:27+00:00",
+ "updated_at": "2026-12-14T18:12:13+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
