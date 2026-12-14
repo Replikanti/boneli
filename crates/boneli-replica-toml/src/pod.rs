@@ -175,7 +175,7 @@ printf %s \"$C\" > \"$t\" || exit 1; \
 if [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$1\" -ef \"$t\" ]; then exit 0; fi; \
 echo \"$0: $1 is not the planted file\" >&2; exit 1";
 
-/// The start line of a probe file's write (ADR-079, D3): `$1`, its
+/// The start line of a probe file's write (ADR-080, D3): `$1`, its
 /// absolute path under `/workspace`, must be a regular file and no link,
 /// and is emptied in place; [`crate::placement::PLACE_APPEND`] then writes
 /// its bytes. The file is one of the commit's, so it exists in the base;
@@ -1366,7 +1366,7 @@ where
     /// new sandbox, and the runs come back with the pod, lint first
     /// (ADR-075, D3); with [`Opening::Probe`] the same checks run, the pod
     /// stops after the last one and is destroyed before this returns, so
-    /// no handle comes back (ADR-079, D3).
+    /// no handle comes back (ADR-080, D3).
     fn open_pod(
         &self,
         prepared: &PreparedId,
@@ -1536,7 +1536,7 @@ where
             Ok::<_, ReplicaError>(())
         };
         // The probe's pod starts from the base, and the planted bytes are
-        // there only while checks run (ADR-079, D3): written before the
+        // there only while checks run (ADR-080, D3): written before the
         // checks before setup and the base written back when a check
         // after setup follows, so services and setup run on the base, then
         // written again after setup. It stops after its last check:
@@ -1855,7 +1855,7 @@ where
     }
 
     /// Writes each probe file's planted or base bytes at its path in the
-    /// first container's workspace and reads it back (ADR-079, D3): the
+    /// first container's workspace and reads it back (ADR-080, D3): the
     /// start line [`PROBE_START`] empties the file, which must be a
     /// regular file and no link, then one [`PLACE_APPEND`] per chunk of
     /// the bytes in base64 (ADR-070, D4's transport), then `cat` of the
@@ -1997,7 +1997,7 @@ enum Opening<'a> {
     Checked,
     /// `probe_checks`: the declared checks up to the last one, with these
     /// files' planted bytes written around the check runs only, then the
-    /// pod is destroyed (ADR-079, D3).
+    /// pod is destroyed (ADR-080, D3).
     Probe(&'a [ProbeFile]),
 }
 

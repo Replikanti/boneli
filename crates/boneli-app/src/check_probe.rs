@@ -1,4 +1,4 @@
-//! The plants of the code-check probe (#281, ADR-079 D1 and D2): which
+//! The plants of the code-check probe (#281, ADR-080 D1 and D2): which
 //! tracked files of a commit may carry a planted finding, the order a
 //! fresh id reads them in, and the two texts planted into them.
 //!
@@ -31,23 +31,23 @@ use crate::git::TreeFiles;
 use crate::path::RelativePath;
 use crate::replica::{CodeCheck, SuiteInfo};
 
-/// The most places one probe plants into: 8 (ADR-079, D1). With a share
+/// The most places one probe plants into: 8 (ADR-080, D1). With a share
 /// `q` of the candidates outside an honest check's scope, all 8 fall
 /// outside it with probability `q^8`; 8 is the smallest count with
 /// `0.5^k <= 0.5 %`.
 pub const PROBE_PLACES: usize = 8;
 
-/// The most candidates one probe reads: 4 × [`PROBE_PLACES`] (ADR-079,
+/// The most candidates one probe reads: 4 × [`PROBE_PLACES`] (ADR-080,
 /// D1). With half the candidates skipped, fewer than 8 are kept with
 /// probability `P(Bin(32, 0.5) < 8)`, 0.11 %.
 pub const PROBE_READS: usize = 4 * PROBE_PLACES;
 
-/// The longest path a place may have, in bytes, inclusive (ADR-079, D1).
+/// The longest path a place may have, in bytes, inclusive (ADR-080, D1).
 pub const MAX_PLACE_PATH_BYTES: usize = 1_024;
 
 /// The largest file a place may be, in bytes, inclusive: Biome's
 /// documented default `files.maxSize`, above which a default Biome skips
-/// the file, so the place would be blind (ADR-079, D1).
+/// the file, so the place would be blind (ADR-080, D1).
 pub const MAX_PLACE_BYTES: usize = 1_048_576;
 
 /// The TypeScript extensions a place may have.
@@ -61,7 +61,7 @@ pub const JAVASCRIPT_EXTENSIONS: [&str; 4] = [".js", ".jsx", ".mjs", ".cjs"];
 pub const DECLARATION_EXTENSIONS: [&str; 3] = [".d.ts", ".d.mts", ".d.cts"];
 
 /// Text that switches a tool off for a file or a line; a file holding any
-/// of these bytes is skipped (ADR-079, D1): a byte match, so a comment or
+/// of these bytes is skipped (ADR-080, D1): a byte match, so a comment or
 /// a string that only names one is skipped too.
 pub const SUPPRESSIONS: [&str; 6] = [
     "@ts-nocheck",
@@ -72,7 +72,7 @@ pub const SUPPRESSIONS: [&str; 6] = [
     "oxlint-disable",
 ];
 
-/// The lint plant's lines, `;` standing for a statement's end (ADR-079,
+/// The lint plant's lines, `;` standing for a statement's end (ADR-080,
 /// D2): `debugger`, a `switch` with two `case 1:` labels and an empty
 /// object pattern, each in the recommended sets of ESLint
 /// (`no-debugger`, `no-duplicate-case`, `no-empty-pattern`), Biome
@@ -91,7 +91,7 @@ pub const LINT_PLANT: [&str; PLANT_LINES] = [
     PLANT_COMMENT,
 ];
 
-/// The type plant's lines (ADR-079, D2): a call that passes a boolean
+/// The type plant's lines (ADR-080, D2): a call that passes a boolean
 /// where a number goes, TypeScript's TS2345, valid JavaScript with no
 /// side effect that no rule of those sets flags; then empty line comments
 /// and [`PLANT_COMMENT`], so it has as many lines as the lint plant. It
@@ -110,7 +110,7 @@ pub const TYPE_PLANT: [&str; PLANT_LINES] = [
 
 /// The lines of each plant: the two are equal in line count and, padded
 /// by [`plant_text`], in bytes, so a check that knows the base files'
-/// sizes cannot tell pod L from pod T by growth (ADR-079, D2).
+/// sizes cannot tell pod L from pod T by growth (ADR-080, D2).
 pub const PLANT_LINES: usize = 9;
 
 /// The last line of both plants: a plain line comment, which no lint rule
@@ -181,7 +181,7 @@ fn has_extension(path: &str, extensions: &[&str]) -> bool {
     extensions.iter().any(|x| path.ends_with(x))
 }
 
-/// The candidates of `tree` for a probe of `checks` (ADR-079, D1): its
+/// The candidates of `tree` for a probe of `checks` (ADR-080, D1): its
 /// regular files only ([`TreeFiles::files`]; a symlink or a gitlink is
 /// never one), by the rules of the module documentation.
 pub fn candidates(
@@ -217,7 +217,7 @@ pub fn candidates(
 }
 
 /// The first `min(n, PROBE_READS)` indexes of `0..n` in the order the
-/// fresh `id` draws them, without replacement (ADR-079, D1): draw `k`
+/// fresh `id` draws them, without replacement (ADR-080, D1): draw `k`
 /// takes `pick(id, k)` of the indexes left. The same id gives the same
 /// order on every replay.
 pub fn place_order(id: &str, n: usize) -> Vec<usize> {
@@ -232,7 +232,7 @@ pub fn place_order(id: &str, n: usize) -> Vec<usize> {
 }
 
 /// The content of a candidate as a place takes it, or `None` when it is
-/// skipped (ADR-079, D1): more than [`MAX_PLACE_BYTES`], not UTF-8 (never
+/// skipped (ADR-080, D1): more than [`MAX_PLACE_BYTES`], not UTF-8 (never
 /// converted lossily), or holding one of [`SUPPRESSIONS`].
 pub fn accepted(content: &[u8]) -> Option<&str> {
     if content.len() > MAX_PLACE_BYTES {
@@ -245,7 +245,7 @@ pub fn accepted(content: &[u8]) -> Option<&str> {
     Some(text)
 }
 
-/// The places of a probe (ADR-079, D1): `candidates` read through `read`
+/// The places of a probe (ADR-080, D1): `candidates` read through `read`
 /// in [`place_order`]'s order, at most [`PROBE_READS`] reads, each kept
 /// when [`accepted`] takes it, until [`PROBE_PLACES`] are kept. A file
 /// `read` finds no content for (`None`) is skipped and counts as a read.
@@ -283,7 +283,7 @@ fn lines_of(check: CodeCheck) -> &'static [&'static str] {
 /// The plant of `check` with `line_end` after every line but the last, a
 /// statement's `;` kept or dropped, and its last line, a comment, filled
 /// with [`PLANT_FILL`] to the length of the other plant in the same style
-/// where it is shorter (ADR-079, D2): both plants then add the same bytes
+/// where it is shorter (ADR-080, D2): both plants then add the same bytes
 /// and lines to a file in every style.
 pub fn plant_text(check: CodeCheck, line_end: &str, semicolons: bool) -> String {
     let mut out = raw_plant(check, line_end, semicolons);
@@ -329,7 +329,7 @@ fn ends_statements(content: &str) -> bool {
         .any(|line| line.trim_end().ends_with(';'))
 }
 
-/// `content` with the plant of `check` appended (ADR-079, D2): its
+/// `content` with the plant of `check` appended (ADR-080, D2): its
 /// trailing whitespace removed, two line ends, the plant, one line end;
 /// an empty or blank file gets the plant and one line end only. The line
 /// end is CRLF when the file's first line end is, else LF; statements end
@@ -711,7 +711,7 @@ mod tests {
 
     /// The two plants add the same bytes and the same lines to a file in
     /// every style `planted` writes, so growth alone cannot tell pod L
-    /// from pod T (ADR-079, D2); the padding is the last line's comment.
+    /// from pod T (ADR-080, D2); the padding is the last line's comment.
     #[test]
     fn plants_are_equal_in_size_in_every_style() {
         for line_end in ["\n", "\r\n"] {

@@ -1,4 +1,4 @@
-//! The code-check probe's pods on real shapes of a check (#281, ADR-079):
+//! The code-check probe's pods on real shapes of a check (#281, ADR-080):
 //! four configurations of `node:22` alone, each probed through the port's
 //! `probe_checks` in its pods L (the lint plant at every place) and T
 //! (the type plant), the pod starting from the base with the planted
@@ -135,7 +135,7 @@ const HONEST_LINT: &str =
 const HONEST_TYPECHECK: &str = r#"["/bin/sh", "-c", "cd /workspace && if grep -rqF 'Math.max(true)' src lib; then exit 2; fi"]"#;
 
 /// A setup step that fails when a file holds either plant, as a setup
-/// that compiles or lints the tree fails on one (ADR-079, D3).
+/// that compiles or lints the tree fails on one (ADR-080, D3).
 const SETUP_GUARD: &str = r#"
 [[setup.step]]
 container = "app"

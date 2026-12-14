@@ -1,4 +1,4 @@
-# ADR-079: The code-check probe
+# ADR-080: The code-check probe
 
 - Status: proposed
 - Date: 2026-12-12
@@ -42,9 +42,10 @@ gate's `passed` worthless:
 
 The probe closes T1 to T3 at build time: both probe pods change the same
 files at the same places, so a check that does not read what changed
-reports the same in both and fails one of the two requirements. T4 needs
-the plants in the agent's context or an incentive to game them; T5 and T6
-are outside a build-time probe's reach (known limits 1 and 2).
+reports the same in both and fails one of the two requirements. T4
+passes it, since the plant texts are public; known limit 2 says what
+closes it. T5 and T6 are outside a build-time probe's reach (known
+limit 1).
 
 The probe decides only the two optional fields of the adoption. The
 builder agent gains nothing toward `Ready` by passing it.
@@ -297,14 +298,14 @@ is refused by name.
     honest, so setup saw neither plant. With the pod adapter changed to
     write the planted bytes back instead of the base ones before setup, it
     fails at `setup.step[0]` ("setup saw a plant", dev host).
-  - the same runs on both legs in oci-acceptance: pending this change's CI
-    run.
-- Cal.diy (`replica::cal_diy`, `replica-acceptance` run 48954962258,
-  commit b236819d, jobs `cal-diy (x86_64)` 150570790346 and `cal-diy
-  (arm64)` 150570790611, both green; every number below is the same on
-  both legs). That run probed planted workspaces, so setup saw the
-  plants; it is re-measured with D3's writes, pending this change's CI
-  run:
+  - the same runs on both legs in `oci-acceptance` run 49338086274
+    (commit 075588fe; the test took 48.1 s on x86_64 and 39.4 s on arm64).
+- Cal.diy (`replica::cal_diy`, `replica-acceptance` run 49338086361,
+  commit 075588fe, jobs `cal-diy (x86_64)` 151825373910 and `cal-diy
+  (arm64)` 151825373008, both green; every number below but the times is
+  the same on both legs):
+  - Versions, printed by the tools in the pod: Biome `Version: 2.3.10`,
+    tsc `Version 5.9.3`.
   - Candidates: 4,519 of 7,705 tracked files, TypeScript family (the
     planning count from the tree listing was 4,520). The content skip
     drops 287 of them (6.35 %): 0 over 1,048,576 B, 0 not UTF-8, 287
@@ -319,15 +320,34 @@ is refused by name.
     `noDuplicateCase` 6, `noEmptyPattern` **0** (the `warn` override
     above); no diagnostic of any other rule.
   - Pod L through `probe_checks`: lint exit 1 `Findings` (tail 6,897 B,
-    naming the places), typecheck exit 0 `Clean`. 125.7 s on x86_64, 106.9
-    s on arm64.
+    naming the places), typecheck exit 0 `Clean`.
   - Pod T: lint exit 0 `Clean`, typecheck exit 2 `Findings` with 8 TS2345
     lines and no other code, naming 6 distinct places (two of them twice:
     tsc checks them in two projects); the 2 places outside both checks
     (`apps/api/v2`, `packages/platform/atoms`) are the ones not named.
     tsc reached 6 places where the path prefix counted 4, so the
-    typecheck's 51.4 % of D1 is a lower bound, as stated there. 123.1 s on
-    x86_64, 102.5 s on arm64.
+    typecheck's 51.4 % of D1 is a lower bound, as stated there.
+  - The same two pods with the last place replaced by
+    `packages/platform/types/api.ts`, which the setup step `tsc --build
+    --force packages/platform/types/tsconfig.json` compiles (its `include`
+    is the whole directory): no setup error; lint and typecheck as above,
+    with 6 TS2345 lines at 5 places (the replaced place had two of the
+    eight lines).
+  - Writes (D3): 72 execs per pod (24 start, 24 append, 24 read-back),
+    6.37 to 6.66 s per pod on x86_64 and 3.65 to 4.07 s on arm64, 2.2 to
+    3.6 % of the pod's time.
+  - Times of the pods, by run. They depend on the runner: the same
+    typecheck command in the pods without a plant took 106.3 to 107.4 s
+    (x86_64) and 92.6 to 94.5 s (arm64) in the first run, 133.7 to 135.7 s
+    and 150.5 to 151.8 s in the second, 153.6 to 156.5 s and 151.4 to
+    152.7 s in the third.
+
+    | Run (commit) | Setup on | x86_64: L, T, both | arm64: L, T, both |
+    |---|---|---|---|
+    | 48954962258 (b236819d) | the planted tree | 125.7, 123.1, 248.8 s | 106.9, 102.5, 209.4 s |
+    | 48957237862 (2fb0c6dc) | the planted tree | 156.9, 151.5, 308.4 s | 166.5, 167.2, 333.7 s |
+    | 49338086361 (075588fe) | the base (D3) | 186.0, 185.0, 371.0 s | 174.9, 168.9, 343.8 s |
+    | the same, a place setup compiles | the base (D3) | 191.0, 185.1, 376.1 s | 175.8, 174.8, 350.6 s |
   - No pod cgroup was left after either pod (the test runs alone in its
     job, so the count is exact there).
 
@@ -338,9 +358,9 @@ is refused by name.
 - `Replica` has one more method, so every adapter and wrapper implements
   it.
 - A probe costs two pods per build attempt that reaches it: on Cal.diy
-  209.4 s (arm64) to 248.8 s (x86_64) in all, measured (Record), against
-  2 × 222.8 s for two of ADR-075 D5's slowest `open_checked`, which also
-  ran the data steps the probe skips.
+  209.4 to 376.1 s in all over three runs, depending on the runner
+  (Record), each below 2 × 222.8 = 445.6 s, two of ADR-075 D5's slowest
+  `open_checked`, which also ran the data steps the probe skips.
 - **Known limits.**
   1. **Partial coverage (T5) and a fix that switches a check off through
      a file its `config_paths` do not list (T6)** pass a build-time
@@ -358,8 +378,11 @@ is refused by name.
        tails (`propose_request_carries_no_probe_data`).
      - The adopted commands are stored in the configuration the operator
        reads (D6).
-     - Until #296 adds the per-fix probe, an adopted check's gate outcome
-       equals `NotConfigured`'s.
+     - Until #296 adds the per-fix probe, the fix gate passes a fix the
+       same way for `Passed` and for `NotConfigured`, so a check that
+       always passes lets no fix through that the gate would refuse
+       without it. What it can do is make the report say `Passed` for a
+       check that checked nothing.
 
      Randomized plant variants would not change this. A command that
      matches a pattern over the variants replaces one that matches a

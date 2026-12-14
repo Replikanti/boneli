@@ -2511,7 +2511,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `diff` does, `changes-refuse-an-unreadable-workspace`): 160 clauses and
   204 mutant cases. No gate calls it yet; the post-open
   check of the gates follows in part 2.
-- The code-check probe, part 1 of 2 for #281 (ADR-079, proposed): the
+- The code-check probe, part 1 of 2 for #281 (ADR-080, proposed): the
   `Replica` port's `probe_checks`, which takes the base workspace and the
   places as `ProbeFile`s (path, base bytes, planted bytes), starts the
   pod from the base and writes the planted bytes only around the check
@@ -2544,7 +2544,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `replica::cal_diy` prints the probe's candidates and content-skip
   share, the Biome and tsc versions, Biome per rule of the lint plant,
   and pods L and T on Cal.diy's checks, also with one place in a package
-  setup compiles. Measurements are in ADR-079's Record. An agent's
+  setup compiles. Measurements are in ADR-080's Record. An agent's
   configuration still declares no check.
 
 ### Changed

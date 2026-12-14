@@ -302,10 +302,10 @@ pub struct ReplicaScript {
     pub checks: Vec<ScriptCheck>,
     /// Lines on which setup fails: an `open`, and a `probe_checks` that
     /// runs setup, of a workspace with a file holding one is `Setup`
-    /// (ADR-079, D3).
+    /// (ADR-080, D3).
     pub setup_fails_on: Vec<String>,
     /// Whether the data steps fail: every `open` is `Data` after setup;
-    /// `probe_checks` runs no data step (ADR-079, D3).
+    /// `probe_checks` runs no data step (ADR-080, D3).
     pub data_fails: bool,
 }
 
@@ -316,7 +316,7 @@ pub struct ReplicaScript {
 /// `lint-finding` (`type-finding`) and reports findings, else it ends as
 /// [`ScriptCheck::otherwise`]. So the base and the fix of one gate can
 /// differ, and two configurations can differ on one workspace. The probe's
-/// stand-ins (ADR-079) narrow what it reads ([`ScriptCheck::scope`]),
+/// stand-ins (ADR-080) narrow what it reads ([`ScriptCheck::scope`]),
 /// make it find the shipped plant ([`ScriptCheck::finds_plants`]), or
 /// make it ignore its input ([`ScriptCheck::ignores_input`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -475,7 +475,7 @@ fn set_up(
 }
 
 /// `tree` with each file's planted bytes written at its path, which must
-/// be a file of it (ADR-079, D3); no files leave any workspace as it is.
+/// be a file of it (ADR-080, D3); no files leave any workspace as it is.
 fn planted_over(tree: Option<Tree>, files: &[ProbeFile]) -> Result<Option<Tree>, ReplicaError> {
     if files.is_empty() {
         return Ok(tree);
@@ -1838,7 +1838,7 @@ impl Replica for MemoryReplica {
         state.pods_created = state.pods_created.saturating_add(1);
         // The pod starts from the base; the planted bytes are written
         // over it around the check runs only, so setup sees the base
-        // (ADR-079, D3).
+        // (ADR-080, D3).
         let given = unpack_tree(workspace.as_bytes()).ok();
         let before = files_of(planted_over(given, files)?.as_ref(), workspace.as_bytes());
         let after = if script.checks.iter().any(|c| c.after_setup) {

@@ -23,7 +23,7 @@
 //!   report as `Findings` with the planted file in its tail.
 //! - **Pod G**: the base with the guarded link replaced by a file, whose
 //!   open must fail at the guard step and leave no pod.
-//! - **Pods L and T** of the code-check probe (#281, ADR-079): each from
+//! - **Pods L and T** of the code-check probe (#281, ADR-080): each from
 //!   the base, with the lint plant (L) or the type plant (T) written into
 //!   the 8 places a fixed id draws around the check runs only, through the
 //!   port's `probe_checks`; the lint must report L and stay clean on T,
@@ -727,7 +727,7 @@ pub(super) fn pod_g(
 }
 
 /// The fresh id the probe's places are drawn with here: fixed, so every
-/// run of the acceptance plants the same files (ADR-079, D1).
+/// run of the acceptance plants the same files (ADR-080, D1).
 const PROBE_ID: &str = "replica-acceptance-probe";
 
 /// A package setup compiles (`tsc --build --force`, `replicas/cal-diy.toml`
@@ -735,14 +735,14 @@ const PROBE_ID: &str = "replica-acceptance-probe";
 const SETUP_COMPILED: &str = "packages/platform/types/";
 
 /// The probe's places: the 8 a fixed id draws, then the same with the last
-/// one replaced by a place in [`SETUP_COMPILED`] (ADR-079, D3).
+/// one replaced by a place in [`SETUP_COMPILED`] (ADR-080, D3).
 pub(super) struct ProbePlaces {
     pub(super) drawn: Vec<Place>,
     pub(super) setup_compiled: Vec<Place>,
 }
 
 /// The places of the probe on the checkout, drawn as the build draws them
-/// (ADR-079, D1), with the candidates they came from. Prints the
+/// (ADR-080, D1), with the candidates they came from. Prints the
 /// candidates, the share of them the content skip drops, by reason, and
 /// each place with whether a lint path or a typecheck project holds it.
 /// The second set moves the last place into the first acceptable
@@ -771,7 +771,7 @@ pub(super) fn probe_places(
         .collect();
     let tree = git.files(checkout).expect("the checkout's files");
     let found = candidates(&tree, &declared, &suites, &runner);
-    // The content skip over every candidate, by reason (ADR-079, D1).
+    // The content skip over every candidate, by reason (ADR-080, D1).
     let (mut large, mut binary, mut suppressed) = (0usize, 0usize, 0usize);
     for path in &found.files {
         let content = git
@@ -866,7 +866,7 @@ fn lint_paths(loaded: &Config) -> Vec<String> {
 }
 
 /// The rules of the lint plant, as Biome names them in a diagnostic's
-/// header (ADR-079, D2).
+/// header (ADR-080, D2).
 const LINT_PLANT_RULES: [&str; 3] = [
     "lint/suspicious/noDebugger",
     "lint/suspicious/noDuplicateCase",
@@ -877,7 +877,7 @@ const LINT_PLANT_RULES: [&str; 3] = [
 /// each holding the lint plant as pod L holds it, in the main pod (last,
 /// after the trace): the diagnostics per rule of the plant, printed. A
 /// rule whose count is below the number of places is one Biome does not
-/// report at error level there (ADR-079, D2).
+/// report at error level there (ADR-080, D2).
 pub(super) fn biome_per_rule(pods: &Pods, pod: &ReplicaPodId, loaded: &Config, picked: &[Place]) {
     // The tools' own versions, as the pod runs them: the measurements are
     // about these.
@@ -972,7 +972,7 @@ fn ts_codes(tail: &str) -> Vec<(String, usize)> {
     codes
 }
 
-/// Pods L and T (ADR-079, D3): from the base `workspace`, with the lint
+/// Pods L and T (ADR-080, D3): from the base `workspace`, with the lint
 /// plant, then the type plant, written at the places around the check
 /// runs, each through `probe_checks`, timed, for the drawn places and for
 /// those with one place setup compiles. The lint must give `Findings` in

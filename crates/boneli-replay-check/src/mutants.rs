@@ -4109,7 +4109,7 @@ enum ReplicaBug {
     AdoptAsOperator,
     /// A refused `adopt` gives the input back.
     AdoptAcceptsPartial,
-    /// `probe_checks` drops its last run (ADR-079, D3).
+    /// `probe_checks` drops its last run (ADR-080, D3).
     ProbeDropsLastRun,
     /// `probe_checks` runs setup on the planted tree: the files are
     /// written before the pod starts, not around the check runs.
@@ -4132,7 +4132,7 @@ enum ReplicaBug {
     /// `probe_checks` of a configuration without checks opens and closes
     /// a pod.
     ProbePodWithoutChecks,
-    /// `adopt` drops every code check (ADR-079, D6).
+    /// `adopt` drops every code check (ADR-080, D6).
     AdoptDropsChecks,
     /// `adopt` keeps every declared check when it is told to keep none.
     AdoptKeepsAllWhenNone,
@@ -5458,7 +5458,7 @@ fn replica_checks_first_script() -> ReplicaScript {
 
 /// [`replica_checks_first_script`] without setup's writes and with a
 /// setup that fails on either check's finding line: a build that compiles
-/// or lints the tree (ADR-079, D3).
+/// or lints the tree (ADR-080, D3).
 fn replica_probe_script() -> ReplicaScript {
     ReplicaScript {
         setup_writes: Vec::new(),
@@ -5468,7 +5468,7 @@ fn replica_probe_script() -> ReplicaScript {
 }
 
 /// [`replica_checks_first_script`]'s lint alone, before setup, with a
-/// setup that fails on [`replica_workspace`] (ADR-079, D3).
+/// setup that fails on [`replica_workspace`] (ADR-080, D3).
 fn replica_before_setup_failing_script() -> ReplicaScript {
     ReplicaScript {
         checks: replica_checks_first_script()
@@ -5501,7 +5501,7 @@ fn replica_after_setup_checks(bytes: &[u8]) -> Vec<CodeCheck> {
 }
 
 /// A file of [`replica_workspace`] with a check's finding line planted
-/// after its own bytes (ADR-079, D3).
+/// after its own bytes (ADR-080, D3).
 fn replica_probe_files(line: &str) -> Vec<ProbeFile> {
     vec![ProbeFile {
         path: path("src/a.test.ts"),

@@ -35,7 +35,7 @@
 //!   a setup program of the workspace could rewrite what a check reads;
 //!   `--fail-when=<a>,<b>,...` exits 1 when the pod's workspace bytes or a
 //!   file written under `/workspace/` hold one of the texts, as a setup
-//!   that compiles or lints the tree fails on a plant (ADR-079).
+//!   that compiles or lints the tree fails on a plant (ADR-080).
 //! - `/fake/check`: a code check (ADR-075). It exits with `--exit=<n>`,
 //!   or ends with `--signal=<n>` or `--timeout`; it writes `--stdout=<n>`
 //!   bytes counting up from `0` to `9` and again, and `check said <n>` on
@@ -43,7 +43,7 @@
 //!   `/workspace/check-exit` overrides the exit with the number it holds;
 //!   with `--when=<text>:<n>` it exits `<n>` when the pod's workspace
 //!   bytes or a file written under `/workspace/` hold `<text>`, as a check
-//!   that reads its input (ADR-079).
+//!   that reads its input (ADR-080).
 //! - `/fake/health`: fails until the pod's health tries pass
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
 //! - `/fake/postgres`: a service; it is only started.

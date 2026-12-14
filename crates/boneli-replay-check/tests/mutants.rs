@@ -38,7 +38,7 @@ fn every_clause_is_killed() {
 /// `transcript-stored` per operation and job end (ADR-069),
 /// `tampered-refused` and `exemption-reported` per pull,
 /// `probe-checks-sees-the-workspace`, `probe-checks-leaves-no-pod` and
-/// `adopt-keeps-only-kept-checks` per sub-check (ADR-079),
+/// `adopt-keeps-only-kept-checks` per sub-check (ADR-080),
 /// `workspace-metadata-inert`,
 /// `uncitable-paths-carried` and `patch-uncitable-paths` per sub-check, and
 /// every clause of the isolation suite per sub-check (ADR-055).

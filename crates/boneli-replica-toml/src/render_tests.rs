@@ -325,7 +325,7 @@ fn adopt_sets_minimums_and_egress() {
     .expect("adopted");
     let none = load(&none, &policy).expect("loads");
     assert!(none.prepare.egress.is_empty());
-    // No check kept: both tables are gone (ADR-079, D6).
+    // No check kept: both tables are gone (ADR-080, D6).
     assert_eq!(none.checks.declared().count(), 0);
 }
 

@@ -593,7 +593,7 @@ fn replicas() -> contract::replica::Replicas<Pods> {
 /// [`green`] with a lint before setup that exits 1 on a workspace holding
 /// `lint-finding`, a typecheck after setup that exits 2 on one holding
 /// `type-finding`, and a first setup step that fails when it sees either:
-/// a build that compiles or lints the tree (ADR-079, D3).
+/// a build that compiles or lints the tree (ADR-080, D3).
 fn probe_config() -> ReplicaConfig {
     let head = HEAD.replacen(
         r#""--exit=0", "setup-1""#,
@@ -662,7 +662,7 @@ fn with_checks() -> ReplicaConfig {
 }
 
 /// [`with_checks`]'s tables: the lint exits 1 on a workspace holding
-/// `lint-finding` (ADR-079, D3).
+/// `lint-finding` (ADR-080, D3).
 fn checks_tables() -> String {
     check_table("lint", "\"--exit=0\", \"--when=lint-finding:1\"", 1)
         + &check_table("typecheck", "\"--exit=2\"", 2)
@@ -3773,7 +3773,7 @@ fn code_checks_run_at_their_time() {
     assert!(at("check typecheck") < at("seed"), "{order:?}");
 }
 
-// ------------------------------------------------ check probe (ADR-079)
+// ------------------------------------------------ check probe (ADR-080)
 
 /// The words of the `/fake/step` execs after the last create, in order.
 fn step_words(rig: &Rig) -> Vec<String> {
@@ -3854,7 +3854,7 @@ fn probe_checks_before_setup_runs_no_step() {
 /// The probe writes the planted bytes before the check before setup,
 /// the base bytes before the services and setup, and the planted bytes
 /// again before the check after setup, each write read back; setup, which
-/// fails on a plant, sees none (ADR-079, D3).
+/// fails on a plant, sees none (ADR-080, D3).
 #[test]
 fn probe_checks_writes_around_the_checks() {
     let rig = Rig::new();

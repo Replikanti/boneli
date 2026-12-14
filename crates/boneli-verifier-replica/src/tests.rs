@@ -509,7 +509,7 @@ impl Replica for TreeReplica {
         Ok((pod, runs))
     }
 
-    /// The gates never probe the checks (ADR-079 is the build's step), so
+    /// The gates never probe the checks (ADR-080 is the build's step), so
     /// a call fails the test that made it.
     fn probe_checks(
         &self,

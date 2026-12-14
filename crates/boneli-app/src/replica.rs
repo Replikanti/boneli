@@ -213,7 +213,7 @@ pub struct ExcludedFiles {
 /// What [`Replica::adopt`] replaces in a configuration (ADR-072, D5): every
 /// suite's minimum of passed cases, by suite name, the prepare egress
 /// entries the configuration keeps, and the code checks it keeps
-/// (ADR-079, D6).
+/// (ADR-080, D6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Adoption {
     /// One minimum per suite of the configuration, by name, each in
@@ -224,7 +224,7 @@ pub struct Adoption {
     pub egress: Vec<String>,
     /// The code checks to keep, each one the configuration declares; any
     /// order, each once. A declared check left out is dropped from the
-    /// result, so the fix gate reports it `NotConfigured` (ADR-079, D6).
+    /// result, so the fix gate reports it `NotConfigured` (ADR-080, D6).
     pub checks: Vec<CodeCheck>,
 }
 
@@ -280,7 +280,7 @@ pub fn plant_problem(files: &[(RelativePath, Vec<u8>)]) -> Option<String> {
 }
 
 /// The adoption checked against a configuration's suites, declared
-/// egress and declared code checks (ADR-072, D5; ADR-079, D6): every
+/// egress and declared code checks (ADR-072, D5; ADR-080, D6): every
 /// suite's minimum, in the suites' order, the egress entries to keep, in
 /// the configuration's order, and the checks to keep, lint first. Each of
 /// the following is `Config`: a suite of the configuration without a
@@ -668,7 +668,7 @@ impl fmt::Display for ReplicaError {
 
 impl core::error::Error for ReplicaError {}
 
-/// A file the code-check probe changes in its pod (ADR-079, D3): the
+/// A file the code-check probe changes in its pod (ADR-080, D3): the
 /// bytes it holds in the base workspace and the bytes with a plant. The
 /// caller reads both from the commit; the adapter writes back exactly the
 /// base bytes it is given, so it needs no decoder of the workspace.
@@ -788,7 +788,7 @@ pub trait Replica {
     /// Runs every declared code check in a pod of its own on `workspace`
     /// with `files` written over it around the check runs only, as
     /// [`Replica::open_checked`] runs the checks, and destroys the pod
-    /// before it returns, on success and on error (ADR-079, D3). The pod
+    /// before it returns, on success and on error (ADR-080, D3). The pod
     /// starts from `workspace`, the base. When a check needs no setup
     /// output, each file's [`ProbeFile::planted`] bytes are written at its
     /// path, those checks run, and, when a check after setup follows, each
@@ -858,7 +858,7 @@ pub trait Replica {
     /// The configuration in the adapter's canonical form with every
     /// suite's minimum of passed cases and the prepare egress replaced,
     /// only the kept code checks left, and its origin kept (ADR-072, D5;
-    /// ADR-079, D6). The adoption is checked by [`adopted_values`]; a
+    /// ADR-080, D6). The adoption is checked by [`adopted_values`]; a
     /// configuration `check` refuses, and a result longer than
     /// [`MAX_ADOPTED_CONFIG_BYTES`], are `Config`. Nothing but the three
     /// replaced fields may differ from the input as the adapter reads
@@ -1090,7 +1090,7 @@ mod tests {
     }
 
     /// A kept check the configuration does not declare, or one kept
-    /// twice, is `Config` (ADR-079, D6).
+    /// twice, is `Config` (ADR-080, D6).
     #[test]
     fn adoption_check_refusals_are_config() {
         let suites = [info("unit", 3)];

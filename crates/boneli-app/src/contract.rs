@@ -5871,15 +5871,15 @@ pub mod replica {
 
     /// The two sub-checks of `probe-checks-sees-the-workspace`, one per
     /// side of setup; each violation detail starts with its name
-    /// (ADR-079, D3).
+    /// (ADR-080, D3).
     pub const PROBE_SIDE_CHECKS: &[&str] = &["before-setup", "after-setup"];
 
     /// The three sub-checks of `probe-checks-leaves-no-pod`; each
-    /// violation detail starts with its name (ADR-079, D3).
+    /// violation detail starts with its name (ADR-080, D3).
     pub const PROBE_POD_CHECKS: &[&str] = &["after-runs", "after-error", "without-checks"];
 
     /// The four sub-checks of `adopt-keeps-only-kept-checks`; each
-    /// violation detail starts with its name (ADR-079, D6).
+    /// violation detail starts with its name (ADR-080, D6).
     pub const ADOPT_CHECK_CHECKS: &[&str] = &[
         "one-kept",
         "none-kept",
@@ -6090,7 +6090,7 @@ pub mod replica {
         /// and whose setup fails on a tree that holds either of
         /// [`Replicas::lint_plants`]' or [`Replicas::type_plants`]' planted
         /// bytes: setup stands for a build that compiles or lints the tree
-        /// (ADR-079, D3).
+        /// (ADR-080, D3).
         pub probe_config: ReplicaConfig,
         /// Files of [`Replicas::workspace`] whose planted bytes make the
         /// lint of [`Replicas::probe_config`] report `Findings` and leave
@@ -6103,19 +6103,19 @@ pub mod replica {
         pub type_plants: Vec<ProbeFile>,
         /// An `Operator` configuration `check` accepts, with the egress of
         /// [`Replicas::config`], whose every code check runs before setup
-        /// and whose setup fails on [`Replicas::workspace`] (ADR-079, D3).
+        /// and whose setup fails on [`Replicas::workspace`] (ADR-080, D3).
         pub checks_before_setup_failing: ReplicaConfig,
         /// An `Operator` configuration `check` accepts, with the egress of
         /// [`Replicas::config`], that declares a code check that reads what
         /// setup writes, and whose setup fails on [`Replicas::workspace`]:
-        /// `open_checked` and `probe_checks` of it are errors (ADR-079,
+        /// `open_checked` and `probe_checks` of it are errors (ADR-080,
         /// D3).
         pub setup_failing: ReplicaConfig,
         /// An `Operator` configuration `check` accepts, with the egress of
         /// [`Replicas::config`], that declares the checks of
         /// [`Replicas::with_checks`] with the same outcomes on
         /// [`Replicas::workspace`], and whose data steps fail:
-        /// `open_checked` of it is an error (ADR-079, D3).
+        /// `open_checked` of it is an error (ADR-080, D3).
         pub data_failing: ReplicaConfig,
     }
 
@@ -6968,7 +6968,7 @@ pub mod replica {
     }
 
     /// `probe_checks` runs what `open_checked` runs, at the same times
-    /// (ADR-079, D3): on [`Replicas::config`] nothing, on
+    /// (ADR-080, D3): on [`Replicas::config`] nothing, on
     /// [`Replicas::broken_check`] the lint, on [`Replicas::with_checks`]
     /// both, and on [`Replicas::checks_first`] the lint before setup and
     /// the typecheck after it, each with the exit and the outcome
@@ -7010,7 +7010,7 @@ pub mod replica {
     }
 
     /// `probe_checks` runs setup on the base, never on a planted tree
-    /// (ADR-079, D3): on [`Replicas::probe_config`], whose setup fails on
+    /// (ADR-080, D3): on [`Replicas::probe_config`], whose setup fails on
     /// a tree holding a plant, the probe with [`Replicas::lint_plants`] and
     /// with [`Replicas::type_plants`] gives one run per declared check. A
     /// setup that compiles or lints the tree would otherwise fail on the
@@ -7040,7 +7040,7 @@ pub mod replica {
     }
 
     /// `probe_checks` runs services and setup only when a declared check
-    /// runs after setup (ADR-079, D3): on
+    /// runs after setup (ADR-080, D3): on
     /// [`Replicas::checks_before_setup_failing`], whose every check runs
     /// before setup and whose setup fails, the probe gives one run per
     /// declared check, as `open_checked` gives them before it fails. A
@@ -7070,7 +7070,7 @@ pub mod replica {
     }
 
     /// `probe_checks` runs every check on the workspace it is given with
-    /// the files written over it, on both sides of setup (ADR-079, D3): on
+    /// the files written over it, on both sides of setup (ADR-080, D3): on
     /// [`Replicas::probe_config`], without files both checks are `Clean`;
     /// with [`Replicas::lint_plants`] the lint before setup is `Findings`
     /// and the typecheck after it `Clean`; with [`Replicas::type_plants`]
@@ -7134,7 +7134,7 @@ pub mod replica {
         Ok(())
     }
 
-    /// `probe_checks` runs no data step (ADR-079, D3): on
+    /// `probe_checks` runs no data step (ADR-080, D3): on
     /// [`Replicas::data_failing`], whose data steps fail, `open_checked`
     /// fails and `probe_checks` gives the runs
     /// [`Replicas::with_checks`] gives. The data steps run the tree's own
@@ -7166,7 +7166,7 @@ pub mod replica {
         })
     }
 
-    /// `probe_checks` leaves no pod (ADR-079, D3): after runs and after an
+    /// `probe_checks` leaves no pod (ADR-080, D3): after runs and after an
     /// error (the setup of [`Replicas::setup_failing`] fails) the layer can
     /// be released, so no pod uses it, and on [`Replicas::config`], which
     /// declares no check, it gives no run and creates no pod. A probe runs
@@ -8372,7 +8372,7 @@ pub mod replica {
     }
 
     /// `adopt` keeps the code checks it is told to keep and no other
-    /// (ADR-079, D6): [`Replicas::with_checks`] adopted with the lint
+    /// (ADR-080, D6): [`Replicas::with_checks`] adopted with the lint
     /// alone prepares to a layer whose `code_checks` is the lint, and with
     /// none to one with none; a kept check the configuration does not
     /// declare (the typecheck of [`Replicas::broken_check`]) and one kept

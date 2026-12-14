@@ -517,7 +517,7 @@ impl Recorder {
             let kind = if words.len() == 5 { "start" } else { "append" };
             return format!("artifact {kind}");
         }
-        // The code-check probe's writes (ADR-079, D3): the start line and
+        // The code-check probe's writes (ADR-080, D3): the start line and
         // the appends under the name `boneli-probe`, then a `cat` of the
         // workspace file.
         if words.first() == Some(&"/bin/sh") && words.get(3) == Some(&"boneli-probe") {
@@ -1587,7 +1587,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             ))
         }
     };
-    // The probe's places (#281, ADR-079 D1), drawn from the checkout.
+    // The probe's places (#281, ADR-080 D1), drawn from the checkout.
     let probe_places = checks
         .code_checks
         .as_ref()
@@ -2226,7 +2226,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         );
         code_checks::pod_g(pods, recorder, &mut held, prepared, workspace, probes);
     }
-    // Pods L and T of the code-check probe (#281, ADR-079), each alone.
+    // Pods L and T of the code-check probe (#281, ADR-080), each alone.
     if let Some(places) = &probe_places {
         code_checks::probe_pods(pods, recorder, &held, prepared, workspace, loaded, places);
     }

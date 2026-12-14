@@ -581,7 +581,7 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
 }
 
 /// A file of [`workspace`] with a check's finding line planted after its
-/// own bytes (ADR-079, D3).
+/// own bytes (ADR-080, D3).
 fn probe_files(line: &str) -> Vec<ProbeFile> {
     vec![ProbeFile {
         path: path("src/a.test.ts"),
@@ -1701,7 +1701,7 @@ fn memory_adopt() {
     }
 }
 
-/// The probe's stand-in checks (ADR-079): a check that finds the shipped
+/// The probe's stand-in checks (ADR-080): a check that finds the shipped
 /// plant reports it only in its scope, an input-ignoring one ends as it
 /// is told on every workspace, and a probe of a script without checks
 /// creates no pod.
