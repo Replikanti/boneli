@@ -19,7 +19,7 @@ use boneli_app::{
 use boneli_replica_toml::config::{Environment, Step};
 use boneli_replica_toml::{LoadPolicy, load};
 
-use super::driver::{Checks, PodCheck, Runner, end_to_end, exec_in, guard_counts, summary};
+use super::driver::{Checks, PodCheck, Runner, end_to_end, exec_in, summary};
 use super::jest_fixture::in_band_flags;
 use super::redact::Out;
 use super::{file as whole, operator, run, single};
@@ -409,8 +409,9 @@ fn variables(environment: &Environment, junit: &str) -> Vec<(String, String)> {
 /// The trace's hook (`--require` through `NODE_OPTIONS`), on Node 26's
 /// `module.registerHooks`: every CommonJS and ES module a process loads,
 /// by its resolved file; for vite's bundled configuration under
-/// `.cache/vite-temp`, every file the bundle holds (vite writes each one's
-/// name into it as `__vite_injected_original_filename`); every workspace
+/// `.cache/vite-temp`, every file the bundle holds, by the sources of the
+/// source map vite 8 writes into it (only their names are kept); every
+/// workspace
 /// file read through `fs`, and every workspace name looked up and missing
 /// (`exists`, `stat`, `access`, `readFile`), which shows the names a tool
 /// searches for. Each line carries the step, the process id and whether
@@ -423,7 +424,8 @@ const mod = require("module");
 const append = fs.appendFileSync;
 const tag = `${process.env.BONELI_TRACE_STEP || "?"} ${process.pid} ${process.env.JEST_WORKER_ID ? "w" : "p"}`;
 const log = (kind, file) => { try { append("/tmp/boneli-trace.log", `${kind} ${tag} ${file}\n`); } catch {} };
-const INJECTED = /__vite_injected_original_filename\s*=\s*("(?:[^"\\]|\\.)*")/g;
+const MAP = /sourceMappingURL=data:application\/json;(?:charset=utf-8;)?base64,([A-Za-z0-9+\/=]+)/g;
+const sources = (text) => { const last = [...text.matchAll(MAP)].pop(); return last ? JSON.parse(Buffer.from(last[1], "base64").toString("utf8")).sources || [] : []; };
 const read = fs.readFileSync;
 if (typeof mod.registerHooks === "function") {
   mod.registerHooks({ load(url, context, next) {
@@ -431,10 +433,14 @@ if (typeof mod.registerHooks === "function") {
     if (url.startsWith("file:")) {
       const file = fileURLToPath(url);
       log("load", file);
-      if (file.includes("/vite-temp/")) {
-        let source = result.source;
-        if (source == null) { try { source = read(file); } catch { source = ""; } }
-        for (const m of String(source).matchAll(INJECTED)) { try { log("bundled", JSON.parse(m[1])); } catch {} }
+      if (file.includes("vite-temp/") || /[.]timestamp-\d/.test(file)) {
+        try {
+          let source = result.source;
+          if (source == null) { source = read(file); }
+          for (const s of sources(Buffer.isBuffer(source) ? source.toString("utf8") : String(source))) {
+            log("bundled", s.startsWith("file:") ? fileURLToPath(s) : path.resolve(path.dirname(file), s));
+          }
+        } catch { log("bundled", "/workspace/(source map unread)"); }
       }
     }
     return result;
@@ -543,6 +549,9 @@ fn covered(path: &str, runner: &[String]) -> bool {
 /// file, an `rc` file, a `config` name, or a script outside `src/`.
 fn config_like(path: &str) -> bool {
     let last = path.rsplit('/').next().unwrap_or(path);
+    if path.split('/').any(|c| c == "dist") || last == "package.json" {
+        return false;
+    }
     let script = [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".json"]
         .iter()
         .any(|e| last.ends_with(e));
@@ -586,11 +595,12 @@ fn executed(lines: &[Traced], keep: impl Fn(&Traced) -> bool) -> BTreeSet<String
 /// The trace log, cut down in the pod to what [`traced`] keeps: the hook
 /// lines, then every distinct line of a workspace file outside
 /// `node_modules` with its process id dropped; and the number of distinct
-/// processes that wrote a line. Read through the sandbox port with a cap
+/// processes (step and pid: each exec has a pid namespace of its own)
+/// that wrote a line. Read through the sandbox port with a cap
 /// of 16 MiB, never printed.
 fn trace_log(check: &PodCheck<'_>) -> (Vec<Traced>, BTreeSet<String>, usize) {
     let script = "set -eu; f=$1; \
-         cut -d' ' -f3 \"$f\" | sort -u | wc -l; \
+         cut -d' ' -f2,3 \"$f\" | sort -u | wc -l; \
          awk '$1 == \"hooks\" || ($5 ~ /^[/]workspace[/]/ && $0 !~ /[/]node_modules[/]/) \
          { $3 = \"-\"; print }' \"$f\" | sort -u";
     let (status, stdout, _) = run_raw(
@@ -710,23 +720,40 @@ fn setup_trace(check: &PodCheck<'_>) {
             &here,
         );
     }
-    let looked: BTreeSet<String> = lines
-        .iter()
-        .filter(|l| l.kind == "missing" && !sealed(&l.path) && config_like(&l.path))
-        .map(|l| l.path.clone())
-        .collect();
     let read: BTreeSet<String> = lines
         .iter()
         .filter(|l| l.kind == "read" && !sealed(&l.path) && config_like(&l.path))
         .map(|l| l.path.clone())
         .filter(|p| !all.contains(p) && !p.starts_with(".cache/"))
         .collect();
-    show(out, "setup trace: configuration-like names read", &read);
     show(
         out,
-        "setup trace: configuration-like names looked up and missing",
-        &looked,
+        "setup trace: configuration-like files read, not loaded as modules (lingui's \
+         configuration runs through jiti)",
+        &read,
     );
+    let looked: Vec<(&str, &str)> = lines
+        .iter()
+        .filter(|l| l.kind == "missing" && !sealed(&l.path) && config_like(&l.path))
+        .filter_map(|l| l.path.rsplit_once('/').or(Some(("", l.path.as_str()))))
+        .collect();
+    let names: BTreeSet<&str> = looked.iter().map(|(_, n)| *n).collect();
+    let folders: BTreeSet<&str> = looked.iter().map(|(d, _)| *d).collect();
+    let scripts: BTreeSet<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| {
+            [".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"]
+                .iter()
+                .any(|e| n.ends_with(e))
+        })
+        .collect();
+    out.say(format!(
+        "setup trace: names looked up and missing that a tool may load: {} distinct in {} \
+         folder(s), of them scripts {scripts:?}",
+        names.len(),
+        folders.len()
+    ));
     show(
         out,
         "setup trace: executed and not a runner path",
@@ -807,69 +834,6 @@ fn test_trace(check: &PodCheck<'_>) {
     );
 }
 
-/// `memory_probe` (F1 of #205's review, a measurement): the baseline
-/// command again with an idle limit no heap reaches (16 GB, above the
-/// pod's memory), so jest-worker restarts no worker: its status, time and
-/// the guard's counts; the exec line above it prints the pod's
-/// `memory.peak` after it.
-fn memory_probe(check: &PodCheck<'_>) {
-    let out = check.out;
-    let suite = &check.config.tests.suites[0];
-    let mut args: Vec<String> = suite
-        .baseline
-        .args
-        .iter()
-        .filter_map(|a| a.literal())
-        .collect();
-    let at = out.some(
-        args.iter()
-            .position(|a| a.starts_with("--workerIdleMemoryLimit=")),
-        "the idle limit",
-    );
-    args[at] = "--workerIdleMemoryLimit=16GB".to_owned();
-    let environment = variables(&suite.environment, "/tmp/boneli-probe-junit.xml");
-    let started = Instant::now();
-    let got = run_try(
-        check,
-        &suite.baseline.program,
-        args,
-        environment,
-        suite.limits.wall_ms,
-    );
-    let took = started.elapsed().as_secs_f64();
-    let got = match got {
-        Ok(got) => got,
-        Err(e) => {
-            // Only the kind: the probe's pod is gone after an OOM kill.
-            let kind = if e.to_string().contains("OOM kill") {
-                "an OOM kill of the pod"
-            } else {
-                "a sandbox error"
-            };
-            out.say(format!(
-                "memory probe: the baseline at --workerIdleMemoryLimit=16GB: {kind} after \
-                 {took:.1} s"
-            ));
-            return;
-        }
-    };
-    let (forced, restarted) = guard_counts(&got.stderr);
-    let cases = sh(
-        check,
-        "grep -o '<testcase ' /tmp/boneli-probe-junit.xml | wc -l; \
-         grep -c '<failure\\|<error' /tmp/boneli-probe-junit.xml || true; \
-         rm -f /tmp/boneli-probe-junit.xml",
-        &[],
-    );
-    out.say(format!(
-        "memory probe: the baseline at --workerIdleMemoryLimit=16GB: {:?} in {took:.1} s, \
-         workers force-exited {forced}, restarted for memory {restarted}, cases and failure \
-         lines {:?}",
-        got.status,
-        cases.split_whitespace().collect::<Vec<_>>()
-    ));
-}
-
 fn in_pod(check: &PodCheck<'_>) {
     report_ends(check);
     ambiguous_names(check);
@@ -878,7 +842,6 @@ fn in_pod(check: &PodCheck<'_>) {
     marked_probe(check);
     setup_trace(check);
     test_trace(check);
-    memory_probe(check);
 }
 
 pub(super) fn twenty() {

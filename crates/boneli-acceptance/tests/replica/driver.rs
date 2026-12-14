@@ -318,17 +318,9 @@ const GUARD: &str = "boneli jest guard: ";
 struct GuardCounts {
     forced: u64,
     restarted: u64,
-    /// Restarted workers that exited after the force-exit delay, the
-    /// slowest exit in ms, and those not out within 10 s (a measurement
-    /// for review run 1 of #295, F1).
-    slow: [u64; 3],
-}
-
-/// The guard's counts in a command's standard error: workers force-exited
-/// after a test file, and workers restarted for memory after one.
-pub(super) fn guard_counts(stderr: &[u8]) -> (u64, u64) {
-    let (_, counts) = guard_kinds(stderr);
-    (counts.forced, counts.restarted)
+    /// The slowest exit of a worker that ran a test file, in ms: in a
+    /// restart for memory, and at the end of the run.
+    slowest: [u64; 2],
 }
 
 /// The guard's lines in a command's standard error, each as its kind (the
@@ -354,13 +346,13 @@ fn guard_kinds(stderr: &[u8]) -> (BTreeMap<String, usize>, GuardCounts) {
         if message.contains("restarted for memory after a test file") {
             counts.restarted += leading();
         }
-        if message.contains("exited after the force-exit delay") {
+        if message.contains("restarted for memory after a test file, the slowest exit") {
             let numbers: Vec<u64> = message
                 .split(|c: char| !c.is_ascii_digit())
                 .filter_map(|n| n.parse().ok())
                 .collect();
-            for (at, n) in numbers.iter().take(3).enumerate() {
-                counts.slow[at] += n;
+            for (at, n) in numbers.iter().skip(1).take(2).enumerate() {
+                counts.slowest[at] = counts.slowest[at].max(*n);
             }
         }
         let kind: String = message
@@ -1052,9 +1044,9 @@ impl Sandbox for Recorder {
                 .count();
             self.out.say(format!(
                 "{}: workers the guard counted force-exited {}, restarted for memory {}, \
-                 of them exited after the force-exit delay, slowest ms, not out in 10 s {:?}, \
-                 jest's force-exit notice {notice} time(s), guard messages by kind {kinds:?}",
-                seen.what, counts.forced, counts.restarted, counts.slow
+                 the slowest exit in a restart and at the end {:?} ms, jest's force-exit \
+                 notice {notice} time(s), guard messages by kind {kinds:?}",
+                seen.what, counts.forced, counts.restarted, counts.slowest
             ));
             self.forced
                 .lock()
@@ -3105,9 +3097,20 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         ));
         out.say(format!(
             "workers restarted for memory after a test file (ADR-077, D4): baseline {:?}; \
-             every suite command run {} worker(s) in all",
+             every suite command run {} worker(s) in all; the slowest exit in a restart {} \
+             ms and at the end of a run {} ms",
             baseline.iter().map(|c| c.restarted).collect::<Vec<_>>(),
-            forced.iter().map(|(_, c, _)| c.restarted).sum::<u64>()
+            forced.iter().map(|(_, c, _)| c.restarted).sum::<u64>(),
+            forced
+                .iter()
+                .map(|(_, c, _)| c.slowest[0])
+                .max()
+                .unwrap_or(0),
+            forced
+                .iter()
+                .map(|(_, c, _)| c.slowest[1])
+                .max()
+                .unwrap_or(0)
         ));
     }
     df(out, "after", &[&scratch.path(""), Path::new("/tmp")]);
