@@ -3010,16 +3010,16 @@
    "title": "Fix gate: open-time code of the fix runs before the test runs (ADR-065)",
    "epic": null,
    "order": 118,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "878622e0",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 301,
    "note": "",
-   "updated_at": "2026-12-12T10:20:16+00:00",
+   "updated_at": "2026-12-14T17:53:27+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3164,14 +3164,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-11T12:17:25+00:00",
-   "issue": 233,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "681d6050",
-   "note": "Part 2 plan addendum approved (prisma .env: option A guard step). PR 2 = code + pod-order harness, PR 3 = docs/Closes"
-  },
   {
    "at": "2026-12-11T14:29:40+00:00",
    "issue": 233,
@@ -3563,6 +3555,14 @@
    "to": "pr-review",
    "by": "52b751e2",
    "note": null
+  },
+  {
+   "at": "2026-12-14T17:53:27+00:00",
+   "issue": 288,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "878622e0",
+   "note": null
   }
  ],
  "open": [
@@ -3591,7 +3591,7 @@
   299
  ],
  "xopen": [],
- "updated_at": "2026-12-14T16:03:10+00:00",
+ "updated_at": "2026-12-14T17:53:27+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
