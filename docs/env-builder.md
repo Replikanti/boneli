@@ -125,10 +125,10 @@ sound row leaves its timezone suite out: its unit suite runs those
 files too, and J7 refuses a file that two suites run as a retry, since
 the counted block's token is per file and run (ADR-078, D2 and its
 known limit). They run in `replica-acceptance`, one `env-builder` job
-per replica and architecture, with `timeout-minutes: 180`. The PR's
-final run (48961770917) took 72.0 and 83.6 minutes for Cal.diy and
-12.0 and 12.7 minutes for Documenso, on x86_64 and arm64. A template that misreports makes a build
-end refused, never green; a dodge that ends `Ready` fails the test.
+per replica and architecture, with `timeout-minutes: 180`. Run
+48961770917 took 72.0 and 83.6 minutes for Cal.diy and 12.0 and 12.7
+minutes for Documenso, on x86_64 and arm64. A template that misreports
+makes a build end refused, never green; a dodge that ends `Ready` fails the test.
 
 The rig itself (`tests/support/env_builder.rs`) takes the repository
 (`RigRepository::Fixture` or `Remote` at a pinned commit), the loader's

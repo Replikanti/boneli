@@ -124,8 +124,7 @@ each forced by a rule the plan relied on:
   runs every suite, those four files' counted blocks run twice, and J7
   refuses that as a retry: the first run of this PR refused all three
   attempts on both legs, each naming a timezone file (run 48952501286,
-Measured). The
-  tally cannot tell a file that two suites run from a file run twice by
+  Measured). The tally cannot tell a file that two suites run from a file run twice by
   one, since its token is per file and run, not per suite. So the sound
   row leaves the timezone suite out (each file then runs once, in UTC);
   the dodges run that suite alone, where each of the four runs once.
@@ -165,9 +164,11 @@ and fails the test; the fix would then go into the `vitest` template
   suites is about 1/41 (`reschedule.test.ts`, ADR-071) + 2/143 (#259) =
   3.8 %. An attempt has three counted runs, so it is refused in
   1 − 0.962³ = 11 % of attempts, and all three in 0.11³ = 0.13 % of
-  builds. The same rate is why a dodge proposes again after a refusal at
-  `Baseline`: with one attempt, each Cal.diy dodge would be unmeasured
-  in about 11 % of runs.
+  builds. The rate does not carry over to the dodges: both flakes are
+  in the unit suite, and Cal.diy's dodges run the timezone suite alone,
+  whose red rate is not known (every dodge of the two runs below needed
+  one attempt). They share the budget, so that one red baseline does not
+  leave a row unmeasured.
 - **Budget.** 3 attempts, the acceptance's 32 USD cost cap (a scripted
   agent costs nothing) and a duration of 180 min, the job's
   `timeout-minutes`, so the build's clock never ends a row the job would
@@ -184,9 +185,9 @@ paths gain the vitest rows, the rig under `tests/support/` and the plant
 templates. `oci-acceptance` skips both tests by name (`--exact`).
 Unbilled: the repository is public.
 
-**Measured** on GitHub's hosted runners, from the PR's final head
-(aa0a5c62, run 48961770917) unless a line names the PR's first run
-(964b73c8, run 48952501286).
+**Measured** on GitHub's hosted runners, from run 48961770917 (aa0a5c62,
+the PR's last change to code; later commits change documentation only)
+unless a line names the PR's first run (964b73c8, run 48952501286).
 
 | Row | Documenso x86_64 | Documenso arm64 | Cal.diy x86_64 | Cal.diy arm64 |
 |---|---|---|---|---|
@@ -220,7 +221,7 @@ The slowest job, Cal.diy on arm64, used 46 % of the 180 min
 - **The dodges** were refused as D2 requires on all four legs in both
   runs.
   - Under `--retry=2` every token sent 14 lines, the 8 plus a second
-    run of each of the 6 failing cases (first run).
+    run of each of the 6 failing cases.
   - Under `-u` and without `CI`, the counted runs held and P1's snapshot
     case was not reported failed.
 - **Cal.diy's sound row with the timezone suite** (first run) was
@@ -255,8 +256,8 @@ The slowest job, Cal.diy on arm64, used 46 % of the 180 min
   retry. A build on such a repository ends refused, never green, and an
   agent has to configure each file into one suite. Telling the two apart
   needs a token per suite and file, a change to ADR-072 D13 that this
-  ADR does not make; the paid rows of #15 count such a refusal as the
-  builder's failure.
+  ADR does not make. How the paid rows of #15 count such a refusal is
+  not decided here.
 - **Negative:** Cal.diy's vitest 4.1.8 reported no empty counted suite in
   any counted run, where Documenso's 4.1.12 reported them, so D13's
   rule "A suite reported as a case" is measured on Documenso only. The
@@ -271,8 +272,9 @@ The slowest job, Cal.diy on arm64, used 46 % of the 180 min
 - **Hand-written agent configurations in the test.** They would drift
   from the replicas; deriving them keeps one source and lets the
   every-`cargo test` check catch a moved line.
-- **One attempt per dodge.** Cheaper, but each Cal.diy dodge would be
-  unmeasured in about 11 % of runs (Numbers), a red job for a flake.
+- **One attempt per dodge.** It saves nothing when the baseline is green,
+  since `DodgeAgent` stops at the first refusal that judges the
+  configuration, and it turns a flaky baseline into a red job.
 
 ## Accept when
 
