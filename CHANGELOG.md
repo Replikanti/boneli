@@ -2495,6 +2495,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `jest_todo_in_place_of_a_green_test_fails_previously_green` and the
   reader's `jest_junit_todo_reads_as_written` pin the todo rule on the
   measured cases and reports.
+- `Git::changes_between` (#288 part 1, ADR-079, proposed): what differs
+  between two workspaces in the snapshot format, as `WorkspaceChanges`
+  (changed, removed and added paths, each ascending), with nothing
+  ignored: no `.gitignore` applies and repository metadata is reported,
+  unlike `Git::diff`. It reads the two byte strings only, no process and
+  no scratch directory, and bytes it cannot decode or a workspace over
+  the node cap are `Failed`, never a partial list. `GitCli` decodes both
+  sides with the strict codec under `max_workspace_nodes`; `MemoryGit`
+  compares its unpacked trees (`boneli_memory::tree_changes`). Three
+  `Git` contract clauses, each with a mutant
+  (`changes-of-a-workspace-to-itself-are-empty`,
+  `changes-agree-with-patch` with a regression mutant that follows a
+  `.gitignore` as `diff` does, `changes-refuse-an-unreadable-workspace`):
+  160 clauses and 204 mutant cases. No gate calls it yet; the post-open
+  check of the gates follows in part 2.
 
 ### Changed
 

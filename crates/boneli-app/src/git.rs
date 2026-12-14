@@ -7,7 +7,9 @@
 //! (ADR-014, D1): [`Git::push`] commits a checkout's tree on top of its
 //! base and creates a [`BranchName`] under [`BRANCH_PREFIX`] with it,
 //! never moving a branch that exists. #68 adds [`Git::patch_between`], the
-//! patch policy's input from two checkouts (ADR-023, D4).
+//! patch policy's input from two checkouts (ADR-023, D4). #288 adds
+//! [`Git::changes_between`], what differs between two workspaces with
+//! nothing ignored (ADR-079, D3).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -203,6 +205,27 @@ pub struct TreeFiles {
     pub others: Vec<TreePath>,
 }
 
+/// What differs between two workspaces, as [`Git::changes_between`] gives
+/// it (ADR-079, D3). Each list is in strictly ascending byte order of the
+/// paths, and no path is in two lists.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkspaceChanges {
+    /// Every path both workspaces hold whose entry differs in kind (file,
+    /// executable, symlink) or in bytes.
+    pub changed: Vec<TreePath>,
+    /// Every path only the first workspace holds.
+    pub removed: Vec<TreePath>,
+    /// Every path only the second workspace holds.
+    pub added: Vec<TreePath>,
+}
+
+impl WorkspaceChanges {
+    /// Whether the two workspaces hold the same entries.
+    pub fn is_empty(&self) -> bool {
+        self.changed.is_empty() && self.removed.is_empty() && self.added.is_empty()
+    }
+}
+
 /// The repository, rebuilt from the base commit only.
 pub trait Git {
     /// Fetches the base commit and nothing else, and checks it out.
@@ -257,6 +280,25 @@ pub trait Git {
     /// the diff, nothing it names (a hook, `core.fsmonitor`) runs, and no
     /// later operation follows its config (ADR-010, D1).
     fn diff(&self, checkout: &CheckoutId, workspace: &[u8]) -> Result<Vec<u8>, GitError>;
+
+    /// What differs from workspace `from` to workspace `to`, both in the
+    /// snapshot format, path by path (ADR-079, D3): `changed` holds every
+    /// path whose entry differs in kind or bytes, `removed` every path only
+    /// `from` holds and `added` every path only `to` holds, each list in
+    /// strictly ascending byte order. A file that became a directory is the
+    /// file removed and the paths beneath it added.
+    ///
+    /// Nothing is ignored, unlike in [`Git::diff`]: no `.gitignore` applies,
+    /// and repository metadata is reported like any other path. A gate
+    /// compares the workspace a pod was opened from with what the pod's
+    /// workspace holds after its setup and data steps ran, and an ignored
+    /// file or an added `.gitignore` of `*` must not hide a write there.
+    ///
+    /// It reads the two byte strings only: no process starts, nothing is
+    /// written, and no checkout is involved. Bytes that are not a workspace
+    /// in the snapshot format, or a workspace of more nodes than the
+    /// adapter's cap, give [`GitError::Failed`], never a partial list.
+    fn changes_between(&self, from: &[u8], to: &[u8]) -> Result<WorkspaceChanges, GitError>;
 
     /// Applies a diff to the checkout and returns a new checkout; the one
     /// it was applied to does not change. A diff that does not apply to

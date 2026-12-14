@@ -35,6 +35,10 @@
 //!   of both trees by raw path bytes, so gitlinks are seen, and reads only
 //!   the changed blobs and the base's link targets, each side from its
 //!   own store.
+//! - `changes_between` (ADR-079, D3) decodes both workspaces with the
+//!   strict codec under the node cap, keeps their repository metadata and
+//!   merge-joins the entries by raw path bytes; no process starts and
+//!   nothing is written.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -48,6 +52,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use boneli_app::{
     BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl, TreeFiles, TreePath,
+    WorkspaceChanges,
 };
 use boneli_domain::{BaseLink, Change, CommitSha, Entry, EntryKind, Patch, UnreadablePath};
 
@@ -427,6 +432,40 @@ fn join(base: &[Listed], after: &[Listed]) -> Vec<Joined> {
         out.push(joined);
     }
     out
+}
+
+/// What differs from `from` to `to` (ADR-079, D3): the merge join of the
+/// two workspaces' entries, which both iterate in byte order of the paths,
+/// so each list is ascending. A path in both is changed when its kind or
+/// its bytes differ. Repository metadata is an entry like any other.
+fn workspace_changes(from: &Workspace, to: &Workspace) -> WorkspaceChanges {
+    let mut changes = WorkspaceChanges::default();
+    let mut left = from.iter().peekable();
+    let mut right = to.iter().peekable();
+    loop {
+        match (left.peek(), right.peek()) {
+            (None, None) => break,
+            (Some((a, _, _)), b) if b.is_none_or(|(b, _, _)| a < b) => {
+                changes
+                    .removed
+                    .extend(left.next().map(|(p, _, _)| p.clone()));
+            }
+            (a, Some((b, _, _))) if a.is_none_or(|(a, _, _)| b < a) => {
+                changes
+                    .added
+                    .extend(right.next().map(|(p, _, _)| p.clone()));
+            }
+            _ => {
+                if let (Some((path, kind, data)), Some((_, now_kind, now))) =
+                    (left.next(), right.next())
+                    && (kind, data) != (now_kind, now)
+                {
+                    changes.changed.push(path.clone());
+                }
+            }
+        }
+    }
+    changes
 }
 
 /// One side of a change: a gitlink's data is its commit id in hex, any
@@ -1351,6 +1390,17 @@ impl Git for GitCli {
         )
     }
 
+    fn changes_between(&self, from: &[u8], to: &[u8]) -> Result<WorkspaceChanges, GitError> {
+        // Without `without_metadata`: a `.git` an open wrote is a write too.
+        let decode = |bytes: &[u8], which: &str| {
+            Workspace::decode(bytes, self.max_nodes)
+                .map_err(|e| failed(format!("the {which} workspace is refused: {e}")))
+        };
+        let before = decode(from, "first")?;
+        let after = decode(to, "second")?;
+        Ok(workspace_changes(&before, &after))
+    }
+
     fn apply(&self, id: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {
         let c = self.checkout(id)?;
         if diff.is_empty() {
@@ -1691,5 +1741,134 @@ mod tests {
         // A ref name is not an id.
         let named = format!("1111111111111111111111111111111111111111\trefs/heads/{a}\n");
         assert!(!advertises(named.as_bytes(), a));
+    }
+
+    /// A workspace of `entries`, given in any order.
+    fn workspace(entries: &[(&[u8], Kind, &[u8])]) -> Workspace {
+        let mut list: Vec<(TreePath, Kind, Vec<u8>)> = entries
+            .iter()
+            .map(|(p, kind, data)| {
+                (
+                    TreePath::parse(p).expect("a tree path"),
+                    *kind,
+                    data.to_vec(),
+                )
+            })
+            .collect();
+        list.sort_by(|a, b| a.0.cmp(&b.0));
+        Workspace::from_sorted(list, usize::MAX).expect("a workspace")
+    }
+
+    fn paths(list: &[&[u8]]) -> Vec<TreePath> {
+        list.iter()
+            .map(|p| TreePath::parse(p).expect("a tree path"))
+            .collect()
+    }
+
+    fn changes(changed: &[&[u8]], removed: &[&[u8]], added: &[&[u8]]) -> WorkspaceChanges {
+        WorkspaceChanges {
+            changed: paths(changed),
+            removed: paths(removed),
+            added: paths(added),
+        }
+    }
+
+    /// A file that becomes a folder is the file removed and the path beneath
+    /// it added, and back the other way (ADR-079, D3). `a-c` sorts between
+    /// `a` and `a/b` (`-` is 0x2D, `/` 0x2F), so the walk must interleave.
+    #[test]
+    fn changes_between_file_to_folder() {
+        let file = workspace(&[
+            (b"a", Kind::File, b"x"),
+            (b"a-c", Kind::File, b"c"),
+            (b"z", Kind::File, b"z"),
+        ]);
+        let folder = workspace(&[
+            (b"a-c", Kind::File, b"c"),
+            (b"a/b", Kind::File, b"x"),
+            (b"z", Kind::File, b"z"),
+        ]);
+        assert_eq!(
+            workspace_changes(&file, &folder),
+            changes(&[], &[b"a"], &[b"a/b"])
+        );
+        assert_eq!(
+            workspace_changes(&folder, &file),
+            changes(&[], &[b"a/b"], &[b"a"])
+        );
+        assert!(workspace_changes(&file, &file).is_empty());
+    }
+
+    /// Repository metadata is reported like any other path, unlike in
+    /// `diff`: an added `.git/config` and a changed nested `sub/.git/HEAD`
+    /// (ADR-079, D3).
+    #[test]
+    fn changes_between_reports_repository_metadata() {
+        let from = workspace(&[
+            (b"src/a.ts", Kind::File, b"a"),
+            (b"sub/.git/HEAD", Kind::File, b"ref: refs/heads/main\n"),
+        ]);
+        let to = workspace(&[
+            (b".git/config", Kind::File, b"[core]\n\tfsmonitor = x\n"),
+            (b"src/a.ts", Kind::File, b"a"),
+            (b"sub/.git/HEAD", Kind::File, b"ref: refs/heads/other\n"),
+        ]);
+        assert_eq!(
+            workspace_changes(&from, &to),
+            changes(&[b"sub/.git/HEAD"], &[], &[b".git/config"])
+        );
+    }
+
+    /// A path whose kind alone changes is changed: a mode flip with the same
+    /// bytes, a file turned into a symlink whose target is the file's old
+    /// content, and a symlink retargeted (ADR-079, D3).
+    #[test]
+    fn changes_between_reports_kind_changes() {
+        let from = workspace(&[
+            (b"link", Kind::Symlink, b"a"),
+            (b"run.sh", Kind::File, b"echo\n"),
+            (b"same", Kind::Executable, b"x"),
+            (b"to-link", Kind::File, b"target"),
+        ]);
+        let to = workspace(&[
+            (b"link", Kind::Symlink, b"b"),
+            (b"run.sh", Kind::Executable, b"echo\n"),
+            (b"same", Kind::Executable, b"x"),
+            (b"to-link", Kind::Symlink, b"target"),
+        ]);
+        assert_eq!(
+            workspace_changes(&from, &to),
+            changes(&[b"link", b"run.sh", b"to-link"], &[], &[])
+        );
+    }
+
+    /// Paths compare by their bytes, with no normalisation: a zero-width
+    /// space, a Cyrillic `е` (U+0435), a trailing space and another case
+    /// are other paths, and so is a name that is not UTF-8 next to its
+    /// U+FFFD rendering (ADR-079, D3).
+    #[test]
+    fn changes_between_is_byte_exact() {
+        let original: &[u8] = b"vitest.config.mts";
+        let lookalikes: [&[u8]; 4] = [
+            "vitest.config.mts\u{200B}".as_bytes(),
+            "vit\u{0435}st.config.mts".as_bytes(),
+            b"vitest.config.mts ",
+            b"Vitest.config.mts",
+        ];
+        let from = workspace(&[(original, Kind::File, b"export {}\n")]);
+        for lookalike in lookalikes {
+            let to = workspace(&[(lookalike, Kind::File, b"export {}\n")]);
+            assert_eq!(
+                workspace_changes(&from, &to),
+                changes(&[], &[original], &[lookalike]),
+                "{lookalike:?}"
+            );
+        }
+        let raw = workspace(&[(b"x\xff", Kind::File, b"x")]);
+        let rendered = workspace(&[("x\u{FFFD}".as_bytes(), Kind::File, b"x")]);
+        assert_eq!(
+            workspace_changes(&raw, &rendered),
+            changes(&[], &[b"x\xff"], &["x\u{FFFD}".as_bytes()])
+        );
     }
 }

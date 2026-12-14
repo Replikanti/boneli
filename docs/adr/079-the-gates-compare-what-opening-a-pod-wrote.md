@@ -1,0 +1,378 @@
+# ADR-079: The gates compare what opening a pod wrote
+
+- Status: proposed
+- Date: 2026-12-12
+
+#288. Before a gate's first run in a `Verify` pod, the pod's setup steps
+and data steps run in the first container, where `/workspace` is the
+pod's writable copy of the tree under verification and the uid is the
+one the test runs use (ADR-007 D1). They run code of that tree: in the
+fix gate's pods F and F2, the fix's own version of it. ADR-065 D5
+refuses a diff that touches a runner path, but it judges the diff only,
+so code that runs at open can still rewrite a runner path, the selected
+test file or any tracked file before the first run, and the runs then
+see a tree that is not the one the gate verifies. This ADR adds a check
+after every open: the gate reads the pod's workspace back and compares
+it, path by path and with nothing ignored, with the workspace it opened
+the pod from.
+
+It is written in two pull requests. The first adds the `Git` port
+method the check reads through, `Git::changes_between` (D3), with its
+contract clauses and mutants; nothing in the gates changes yet. The
+second adds the check to the gates (D1, D2), the base-link rule (D4)
+and the measurements this ADR waits for (D5, Accept when).
+
+It closes the two items ADR-075 known limit 4 deferred to #288 (see
+"Relation to ADR-075 and ADR-065") and leaves ADR-065 known limit 2 as
+it is.
+
+## Context
+
+### The open order
+
+`ReplicaPods::open_in` (`boneli-replica-toml`) runs, in this order: the
+code checks declared without `after_setup`, the services, the setup
+steps, the code checks declared with `after_setup`, the data steps.
+Every step is an exec in the first container.
+
+### Code of the tree that runs at open
+
+- Cal.diy (`replicas/cal-diy.toml`): setup's `prisma generate` loads the
+  schema, the enum generator and the files ADR-075 known limit 4 lists,
+  all of them check paths since #233, so a fix cannot change them. The
+  four `tsc --build` steps compile and execute nothing. `prisma migrate
+  deploy` runs the migrations' SQL in the database container. The seed,
+  `ts-node --transpile-only scripts/seed.ts`, imports most of the
+  repository (ADR-075, alternative 8).
+- Documenso (`replicas/documenso.toml`): `prisma generate` in setup,
+  `migrate deploy` and `tsx ./seed-database.ts`.
+
+### The pods
+
+The fix gate opens B (the base), T (the base with the test), F (the base
+with the fix), and, when T and F would pass, T2 and F2 (ADR-074). The
+reproduction gate opens one pod, the base with the test. In F and F2
+the open runs the fix's version of everything setup and the data steps
+load, the seed included.
+
+### What an open can do before the first run, and what it cannot
+
+It can rewrite `vitest.config.mts` or `packages/testing/src/setupVitest.ts`
+(both runner paths of Cal.diy), add the absent `vitest.config.ts`, which
+vitest 4.1.8 reads before the `.mts` file, rewrite the selected test file,
+plant `src/foo.js` beside a tracked `src/foo.ts` (vite tries `.js` first)
+or fill a runner cache. None of this is refused today.
+
+What a fix gains: a fix that changes only the seed can turn "R and C
+fail, A and A' pass" into `Passed`, and both the patch policy and D5 of
+ADR-065 pass such a fix. An honest fix whose open writes a tracked file
+makes the gate verify a tree that is not the pull request's. Against a
+hostile fix whose code the test imports, the open adds nothing that
+ADR-065 known limit 2 does not already allow: that code runs in the
+runner's process anyway. The new power is for a fix whose changed code
+the test never imports (the seed, a generator), plus the drift case.
+
+It cannot leave a process running (each exec is PID 1 of its own PID
+namespace, ADR-050, and its orphans die with it), write the dependency
+layers (read-only, `SandboxSpec::dependencies`), or reach `/workspace`
+from the database container, which does not have it. What it writes
+outside the workspace (the app container's `/tmp`, which holds
+`HOME=/tmp/home` of every suite, and `/dev/shm`, both kept for the pod's
+life) is not in `Sandbox::export` (known limit 1).
+
+### Measured base behaviour
+
+From replica-acceptance run 48807260211 and the earlier runs
+48758783156, 48789894746 and 48796109815, both architectures:
+
+- Cal.diy's base open writes 1,176 files outside `node_modules`, none of
+  them tracked.
+- The acceptance step "export and diff against the commit" is empty on
+  both replicas.
+- Cal.diy has 7 base symlinks; one, `packages/prisma/.env ->
+  ../../.env`, resolves to the runner path `.env`. Documenso has none at
+  its pin (GitHub tree API, response not truncated).
+
+### Why not `Git::diff`
+
+The existing `Git::diff` compares a workspace with a checkout, but
+`GitCli` runs `git add -A`, which honours `.gitignore`: Cal.diy ignores
+`.env` and `.env.*` at its pin (`.gitignore` lines 4 and 41), which are
+runner paths, and an added `.gitignore` of `*` hides every addition,
+itself included. `diff` also drops repository metadata by design
+(ADR-010 D1). A check through it would miss exactly the writes it is
+for (alternative C2).
+
+## Decision
+
+### D1. One check per `Verify` pod a gate opens, after the open
+
+After `open` or `open_checked` returns and before the first run, the
+gate exports the pod's workspace (`Replica::export`), compares it with
+the workspace it opened the pod from through `Git::changes_between`
+(D3), lists the pod's checkout with `Git::files`, and judges the changes
+by D2. That covers every pod of the fix gate (B, T, F, T2, F2) and the
+reproduction gate's pod. A pod the check refuses is closed with no run
+started; a failed close is named next to the refusal, as `in_pod` does
+today. Lands in the second pull request.
+
+### D2. The rules
+
+With `C = changes_between(opened, exported)`:
+
+- **R1, every pod**: `C.changed` or `C.removed` not empty is a
+  `JobFailure`. A tracked path the open rewrote, removed or changed in
+  kind (mode, symlink) means the runs would see a tree that is not the
+  one under verification.
+- **R2, every pod**: an added path at, above or beneath a runner path
+  (the relation `runner_paths::check` already uses) is a `JobFailure`.
+  It covers absent runner paths such as `vitest.config.ts`.
+- **R3, every pod**: an added path at a babel-plugin-macros name
+  (ADR-065 D5) is a `JobFailure`, with one exception: an added
+  `package.json` in a folder that holds no path of the pod's checkout
+  (`Git::files`) passes. It can configure the plugin only for files
+  beneath it, and those are all generated. Documenso's Prisma client
+  output, `tmp/.prisma/client/package.json` (Documenso tracks nothing
+  under `tmp/`), is the expected case; that the generator writes this
+  file is an assumption the second pull request's print confirms.
+- **R4, pods T, F, T2 and F2**: an added path passes only if pod B's
+  open added the same path, or if it lies beneath a folder `d` (not the
+  root) such that B's open added a path beneath `d` and the pod's own
+  checkout has no path beneath `d`. Anything else is a `JobFailure`.
+  This closes caches and shadow modules in the workspace by
+  construction: at open no test has run, so the base's open fills no
+  runner cache. A fix whose open adds a path in a tracked folder that
+  the base's open does not make is refused (operator decision 2 at
+  STOP 1; its rate is unmeasured, see Consequences).
+- **R5, every pod**: an added path that is not UTF-8 is a `JobFailure`.
+  R2 and R3 compare text, so this fails closed.
+
+The `JobFailure` names the pod, the rule, the count and, for R2, the
+operator's runner path. It never echoes path bytes an agent chose, as
+`runner_paths::check` does not.
+
+The base pods are checked too (operator decision 3, as the planner
+recommended): a replica whose base open writes a tracked file or a
+runner path then cannot verify any fix. The measured base writes 0
+tracked files on both replicas, and ADR-072 J2 already requires that
+setup and the data steps change no tracked file.
+
+### D3. `Git::changes_between`
+
+`changes_between(from, to)` takes two workspaces in the snapshot format
+and returns `WorkspaceChanges { changed, removed, added }`:
+
+- `changed` holds every path both hold whose entry differs in kind
+  (file, executable, symlink) or bytes, `removed` every path only `from`
+  holds, `added` every path only `to` holds; each list in strictly
+  ascending byte order. A file that became a folder is the file removed
+  and the paths beneath it added.
+- Nothing is ignored: no `.gitignore`, and repository metadata is
+  reported like any other path, unlike `Git::diff`.
+- It reads the two byte strings only: no process, no scratch directory,
+  no checkout. Paths compare as bytes with no normalisation, as the pod's
+  tmpfs and the runners' loaders do (`Vitest.config.mts`, a trailing
+  space, U+200B or a Cyrillic `е` are other paths).
+- Bytes that are not a workspace in the snapshot format, or a workspace
+  of more nodes than the adapter's cap, give `GitError::Failed`, never a
+  partial list.
+
+`GitCli` decodes both sides with the strict codec under its node cap
+(`Workspace::decode`, ADR-010 D2, `max_workspace_nodes`, in production
+`DEFAULT_MAX_NODES`), without `without_metadata`, and merge-joins the
+entries. No new codec API: the decoder `diff` already trusts with
+agent-written bytes is the one this method uses. `MemoryGit` merge-joins
+its two unpacked trees; it has no node cap.
+
+Three contract clauses, each with a mutant in `boneli-replay-check`:
+
+- `changes-of-a-workspace-to-itself-are-empty`: the base's snapshot and
+  the snapshot of an edited checkout, each against itself. Mutant
+  `ChangesPhantom` (a path neither holds).
+- `changes-agree-with-patch`: for each case the suite edits the base's
+  snapshot `S` into `W`; `changes_between(S, W)` is exactly the suite's
+  edits split by side, and, with `A` the checkout `W` diffs and applies
+  to, `changes_between(S, snapshot(A))` holds the paths of
+  `patch_between(base, A)` split by side. The cases: an edit, the first
+  path of the base's tree in byte order removed, a path after its last
+  added, a path beneath a new folder added, an added `.gitignore` of `*`
+  with a file it ignores, an added `.env`, and an edit of each uncitable
+  path (ADR-018). Mutant `ChangesNone` (no change ever), and the
+  regression mutant `ChangesHonourIgnore`, which follows a `.gitignore`
+  in `to` as `diff` does (alternative C2). Mode changes and symlinks
+  cannot be made through the suite's `edit` hook, which writes file
+  content only; `GitCli`'s own tests cover them
+  (`changes_between_reports_kind_changes`).
+- `changes-refuse-an-unreadable-workspace`: the base's snapshot cut by
+  its last byte, on either side, is `Failed`. Mutant
+  `ChangesUnreadableIsEmpty` (undecodable bytes read as no change).
+
+They take the counts to 160 clauses and 204 mutant cases over all ports
+(157 and 201 before; `mutant_table_covers_every_clause` prints them).
+
+### D4. The base-link rule
+
+ADR-075 known limit 4 deferred a general rule for base symlinks into a
+runner path to this issue; it lands in `runner_paths::check` with the
+second pull request. For every base link whose target resolves at,
+above or beneath a runner path, every change at, above or beneath the
+link's path is refused. Resolution is lexical: start from the link's
+folder, take the target's components in order (`""` and `.` skipped,
+`..` pops), and replace a prefix that is itself a base link by its
+target, at most 40 times. A target at the root (`.` at top level) is
+above every runner path; a target that leaves the root resolves outside
+the workspace and passes. An absolute target, a target that is not
+UTF-8, one over 4,095 bytes and a 41st substitution fail closed: they
+count as related to every runner path, so with no runner paths nothing
+is refused.
+
+The two limits are the domain's patch-policy limits
+(`boneli_domain::patch`, `MAX_HOPS` and `MAX_TARGET`, made public in the
+second pull request). Their reason holds here as it does there: the
+runners in the pod resolve these links through Linux, which follows at
+most 40 links in one resolution (`ELOOP` past that) and stores no
+symlink target of 4,096 bytes or more (`ENAMETOOLONG`, ADR-013 D6). A
+higher hop limit would follow a chain the kernel never follows; a lower
+one would fail closed on a chain the kernel resolves, which refuses a
+fix needlessly. A longer target cannot exist in the pod's tree at all.
+
+On Cal.diy only `packages/prisma/.env` qualifies, and ADR-075 measured 0
+of the 4,986 fix commits changing it, so the rule's refusal rate there is
+0 of 4,986. The guard setup step stays: it covers pods outside the gates
+(the agent's, the environment builder's) at one exec per pod.
+
+### D5. Cost
+
+The proxy is the acceptance step "export and diff against the commit",
+16 values over the four runs above: Cal.diy 1.4, 1.6, 1.8 and 1.4 s on
+x86_64, 1.6, 1.6, 1.2 and 1.6 s on arm64; Documenso 0.7-1.0 s and
+0.6-0.7 s. It includes a `git add -A` the check does not run and leaves
+out the decode the check does run, so it is an estimate. A fix gate
+checks 3 pods (B, T, F) or 5 (with T2 and F2): at most 5 × 1.8 = 9.0 s,
+1.40 % of the shortest Cal.diy fix gate with checks (642.3 s, ADR-075
+D5).
+
+The second pull request measures, in its own replica-acceptance run:
+
+- **M1, the time of one check** (export, `changes_between`, `files` and
+  the judgement) on Cal.diy, both architectures. Pass: at most 6.4 s per
+  pod. Derivation: a budget of 5 % of the shortest gate, 0.05 × 642.3 =
+  32.1 s, over 5 checks = 6.42 s. The 5 % budget is the planner's
+  choice, not derived from a measurement: it keeps the check small next
+  to the run time that decides the gate's verdict.
+- **M2, determinism**: two base opens of each replica add the same set
+  of paths, on both architectures. If they do not, R4 refuses every gate
+  on that replica.
+- **Memory**, derived: about 1.38 GB transient on the runner during a
+  Cal.diy check, from 338,453,925 B (the opened workspace, held for the
+  pod's life) + 353,343,854 B (the export), plus a decoded copy of each.
+  The second pull request prints the runner's `VmHWM` before and after.
+
+If M1 or M2 fails, the gates change does not merge.
+
+### D6. No check before later runs in a pod
+
+Runs after the first in a pod are ADR-065 known limit 2: the code under
+test runs in the runner's process and can write anything. A check
+before each later run would cost about 1.2-1.8 s per run (the proxy
+above) and would refuse honest tests that write tracked files. Operator
+decision 4 at STOP 1, as the planner recommended.
+
+## Relation to ADR-075 and ADR-065
+
+ADR-075 known limit 4 deferred two items to #288: the general base-link
+rule (D4 here) and the exposure of the test runs to open-time code (D2
+here). The guard setup step for `packages/prisma/.env` stays for pods
+outside the gates. ADR-065 known limit 2 is unchanged.
+
+## Consequences
+
+- The fix gate costs up to about 9 s more (D5, proxy), and the runner
+  holds both workspaces of a pod for the check (about 1.4 GB on Cal.diy,
+  derived).
+- **R4 can refuse an honest fix** whose open makes a new path in a
+  tracked folder. No history measurement can show this short of running
+  gates, so the rate is unmeasured; the operator accepted it at STOP 1.
+  Cal.diy's generators write fixed names in tracked folders
+  (`tsbuildinfo`, `packages/kysely/types.ts`), an assumption the M2 print
+  shows.
+- A replica whose base open writes random names fails every gate by R4;
+  M2 is the check for the shipped replicas, and a new replica's
+  acceptance prints the same lists.
+- Every `Git` adapter implements one more method; the contract runs on
+  `GitCli` and `MemoryGit`. No app code calls it, so the replay gate is
+  unaffected.
+- The environment builder's integrity check A (ADR-072 J2) still
+  compares through `Git::diff` and so has C2's `.gitignore` blind spot;
+  moving it is a separate change.
+- **Known limits.**
+  1. **Writes outside the workspace** (`/tmp`, which holds every suite's
+     `HOME`, and `/dev/shm`) are not in the export, so the check does not
+     see them. Planned closure: #299, which uses the second pull
+     request's listing of what the base open leaves there. It is needed
+     before a replica whose runner keeps a cache in the operating
+     system's temporary folder gets a fix gate; Jest's documentation
+     says it does by default (not checked in this session), which
+     matters for Twenty (#205).
+  2. **The contents of additions R4 allows.** R4 lets through an added
+     path only where the base's own open adds it, or beneath a folder
+     the base's open generates and the checkout does not track, and it
+     does not compare contents there. So a fix that changes only
+     open-time code (a seed, a generator) can still place code in such a
+     folder, and a test that imports from it runs that code. This is
+     narrowed, not closed: it is narrowed to what ADR-065 known limit 2
+     already allows, code that is visible in the diff under review,
+     because the code that writes there is the fix's own open-time code,
+     in the pull request a human merges. The paths themselves are
+     generated output the runs reach only by importing it. The second
+     pull request lists the generated folders of both shipped replicas
+     from the M2 print (expected: the Prisma output, platform `dist`
+     folders, kysely types, `tsbuildinfo`, which only `tsc` reads and
+     before the data steps), so a runner cache the base's open warms
+     would show there; a new replica's acceptance prints the same list.
+  3. **Empty folders** are not in the snapshot format, so an empty
+     folder an open makes is not seen. That is safe: an empty folder at
+     a runner file path holds no bytes to load, so the read fails
+     (`EISDIR`) and never yields content.
+
+## Alternatives considered
+
+1. **C2: the same check through `Git::diff`.** No port change. Rejected:
+   `diff` honours `.gitignore` and drops repository metadata (Context),
+   so ignored runner paths (`.env*` on Cal.diy) and anything hidden by
+   an added `.gitignore` pass.
+2. **C3: run setup and the data steps on the base, then place the fix's
+   files.** A placement operation in the `Replica` port; the fix is at
+   most 25 files and 42,000 B (patch policy), so one chunk of 98,301 B
+   per file. Rejected: generated code and data then come from the base,
+   so every fix that changes what the open reads (the seed, migrations,
+   the schema) is verified on a tree no pull request produces. On
+   Cal.diy `schema.prisma` is 59 of 4,986 fixes (1.18 %, already refused
+   there as a check path); seed and migrations are unmeasured.
+3. **C4: refuse every fix that touches a file the open executes.** Needs
+   a module-load trace of the seed, as ADR-075 traced `prisma generate`,
+   and a pass over the 4,986 fix commits (about one replica-acceptance
+   job of 20-30 min and 14 GB, plus a local pass); not run. Rejected:
+   the seed imports most of the repository, so the refusal rate is
+   expected high, while D2 refuses only fixes whose open actually writes
+   something the rules forbid.
+4. **C5: a read-only workspace for the data steps.** A new `Sandbox`
+   exec option, which touches the sandbox adapter and the isolation
+   suite. Rejected: setup still writes generated output, so the check is
+   needed anyway.
+5. **C6: record the limit in an ADR, no code.** Free. Rejected: ADR-065
+   D5 stays bypassable through the seed and drift stays unseen.
+6. **A new codec API or a lenient decoder for the export.** Rejected:
+   `Workspace::decode` is the strict decoder `diff` already uses on
+   agent-written bytes; a second one is a second thing to get right.
+
+## Accept when
+
+The second pull request lands the check in the gates and the base-link
+rule, and its replica-acceptance run shows M1 at most 6.4 s per pod on
+Cal.diy on both architectures and M2 (equal added sets over two base
+opens) on both replicas and both architectures, with the gates' unit
+tests and `verifier::gates_end_to_end` green. The measurements and the
+generated-folder lists of known limit 2 are then recorded here and the
+status flips to accepted. If M1 or M2 fails, the change goes back to
+the operator with the numbers.

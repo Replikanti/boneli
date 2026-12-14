@@ -15,6 +15,7 @@
 mod support;
 
 mod apply;
+mod changes;
 mod contract;
 mod credentials;
 mod diff;

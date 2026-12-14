@@ -30,7 +30,7 @@ use boneli_app::{
     RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
     ServiceRefusals, SnapshotId, SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally,
     TallyError, TallyRecord, TallySession, TallySessionId, TestCase, TestReport, TreePath,
-    TriageReport, TriageRequest, Verifier, WorkspaceBytes, Written,
+    TriageReport, TriageRequest, Verifier, WorkspaceBytes, WorkspaceChanges, Written,
 };
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, Change, Citation, CitationStatus, CommitSha, Entry,
@@ -2959,6 +2959,19 @@ enum GitBug {
     /// tree, so a counted run's workspace holds no counted case (ADR-072,
     /// D13).
     WithFilesIgnored,
+    /// `changes_between` reports a path neither workspace holds, so a gate
+    /// would refuse every pod (ADR-079, D3).
+    ChangesPhantom,
+    /// `changes_between` reports no change at all, so a gate would take a
+    /// pod whose open rewrote anything (ADR-079, D3).
+    ChangesNone,
+    /// `changes_between` follows a `.gitignore` the second workspace holds,
+    /// as `diff` does, so an added `.gitignore` of `*` hides every addition:
+    /// the comparison ADR-079 rejects (alternative C2).
+    ChangesHonourIgnore,
+    /// `changes_between` reads bytes it cannot decode as no change
+    /// (ADR-079, D3).
+    ChangesUnreadableIsEmpty,
 }
 
 const HEADER: &[u8] = b"diff\n";
@@ -3284,6 +3297,33 @@ impl Git for GitMutant {
             }
             _ => diff,
         })
+    }
+
+    fn changes_between(&self, from: &[u8], to: &[u8]) -> Result<WorkspaceChanges, GitError> {
+        match (self.bug, self.inner.changes_between(from, to)) {
+            (GitBug::ChangesUnreadableIsEmpty, Err(GitError::Failed { .. }))
+            | (GitBug::ChangesNone, Ok(_)) => Ok(WorkspaceChanges::default()),
+            (GitBug::ChangesPhantom, Ok(mut changes)) => {
+                changes.added.push(tpath(b"phantom"));
+                changes.added.sort();
+                changes.added.dedup();
+                Ok(changes)
+            }
+            (GitBug::ChangesHonourIgnore, Ok(mut changes)) => {
+                let tree = unpack_tree(to).unwrap_or_default();
+                if let Some(rules) = tree.get(&tpath(b".gitignore")) {
+                    let lines: Vec<&[u8]> = rules
+                        .split(|b| *b == b'\n')
+                        .filter(|line| !line.is_empty())
+                        .collect();
+                    changes
+                        .added
+                        .retain(|p| !lines.iter().any(|l| *l == b"*" || *l == p.as_bytes()));
+                }
+                Ok(changes)
+            }
+            (_, got) => got,
+        }
     }
 
     fn apply(&self, checkout: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {
@@ -5586,6 +5626,15 @@ pub fn mutants() -> Vec<Mutant> {
         git("patch-unknown-checkout", GitBug::PatchUnknownEmpty),
         git_patch_uncitable("uncitable-carried", GitBug::PatchDropsUncitable),
         git_patch_uncitable("unreadable-refused", GitBug::PatchLossyPaths),
+        git(
+            "changes-of-a-workspace-to-itself-are-empty",
+            GitBug::ChangesPhantom,
+        ),
+        git("changes-agree-with-patch", GitBug::ChangesNone),
+        git(
+            "changes-refuse-an-unreadable-workspace",
+            GitBug::ChangesUnreadableIsEmpty,
+        ),
         git("with-files-extends-the-tree", GitBug::WithFilesIgnored),
         image("pull-idempotent", ImageBug::NewRootfsPerPull),
         image("missing-image", ImageBug::MissingIsEmpty),
@@ -5889,6 +5938,11 @@ pub fn regression_mutants() -> Vec<Mutant> {
         // #64: a snapshot that renders a path that is not UTF-8 lossily.
         sub_mutant("Git", "uncitable-paths-carried", "snapshot-carries", || {
             git_suite(GitBug::LossyUncitable)
+        }),
+        // #288: the comparison through `diff` that ADR-079 rejects (C2): a
+        // `.gitignore` the open added hides what it ignores.
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesHonourIgnore)
         }),
         // Review run 1 of #147: broken adapters that passed the 18 clauses.
         sandbox("unknown-container", SandboxBug::KnownInFirst),

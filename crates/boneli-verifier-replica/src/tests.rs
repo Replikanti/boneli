@@ -169,6 +169,14 @@ impl Git for TestGit {
         self.inner.diff(checkout, workspace)
     }
 
+    fn changes_between(
+        &self,
+        from: &[u8],
+        to: &[u8],
+    ) -> Result<boneli_app::WorkspaceChanges, GitError> {
+        self.inner.changes_between(from, to)
+    }
+
     fn apply(&self, checkout: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {
         self.record(format!("apply {}", checkout.as_str()));
         match &self.faults.apply {
