@@ -172,6 +172,10 @@ pub(super) struct Checks {
     /// What the code checks' pods plant and replace (#233, ADR-075):
     /// `Some` exactly when the configuration declares a check.
     pub code_checks: Option<CodeCheckProbes>,
+    /// A test file, its path and content, that makes the suite's runner
+    /// load a runner path no file of the control run does, run next to it
+    /// on the names the export skips (ADR-079, known limit 3).
+    pub skipped_probe: Option<(&'static str, &'static str)>,
 }
 
 /// Where [`rejection_probe`] plants its file: the suite whose baseline
@@ -2241,10 +2245,18 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     let (suite, _) = file_test(&loaded.tests, &path).expect("a suite takes the file");
     let mut command = plain_baseline(suite);
     command.extend(["--reporter=dot".to_owned(), control.file.clone()]);
+    command.extend(checks.skipped_probe.map(|(file, _)| file.to_owned()));
     let mut environment = literal_environment(suite);
     environment.push(("NO_COLOR".to_owned(), "1".to_owned()));
     timed("the runner on names the export skips", || {
-        open_check::skipped_names(pods, &pod, loaded, &environment, &command)
+        open_check::skipped_names(
+            pods,
+            &pod,
+            loaded,
+            &environment,
+            &command,
+            checks.skipped_probe,
+        )
     });
 
     // Last in the main pod: the trace of setup's inputs, the exposure

@@ -88,6 +88,8 @@ pub(super) fn cal_diy() {
                 // ADR-058 D10, ADR-071: before the checks.
                 passed_before: &[("timezone", 62), ("integration", 114), ("unit", 4_128)],
             }),
+            // Every run loads the configuration.
+            skipped_probe: None,
         },
     );
 }

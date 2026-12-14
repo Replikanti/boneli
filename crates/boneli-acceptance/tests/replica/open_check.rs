@@ -293,14 +293,25 @@ const SKIPPED_WALL: Duration = Duration::from_secs(60);
 /// configuration declares and the pod lacks, made a FIFO and then an empty
 /// folder, with `command` (one green test file) run on each. The names,
 /// the exit and the time are printed next to the control's, which must
-/// pass before and after. The pod is left as it was.
+/// pass before and after. A name of a script is also made a file that
+/// throws, so a run that passes with it never read the name. `probe` is a
+/// test file to plant for these runs, which `command` names. The pod is
+/// left as it was.
 pub(super) fn skipped_names(
     pods: &Pods,
     pod: &ReplicaPodId,
     loaded: &Config,
     environment: &[(String, String)],
     command: &[String],
+    probe: Option<(&str, &str)>,
 ) {
+    let short = Duration::from_secs(60);
+    if let Some((file, content)) = probe {
+        let place = "/bin/mkdir -- \"${1%/*}\" && printf '%s' \"$2\" > \"$1\"";
+        let args = [format!("/workspace/{file}"), content.to_owned()];
+        let (status, text) = sh(pods, pod, &[], place, &args, short);
+        assert_eq!(status, ExitStatus::Code(0), "plant {file}: {text}");
+    }
     let run = |what: &str| -> ExitStatus {
         let started = Instant::now();
         let (status, text) = sh(
@@ -320,11 +331,10 @@ pub(super) fn skipped_names(
         status
     };
     assert_eq!(run("nothing planted"), ExitStatus::Code(0), "the control");
-    let mut passed = Vec::new();
+    let (mut passed, mut unread) = (Vec::new(), Vec::new());
     for path in &loaded.tests.listed_runner_paths {
         let path = path.as_str();
         let at = [format!("/workspace/{path}")];
-        let short = Duration::from_secs(60);
         let absent = "[ ! -e \"$1\" ] && [ ! -L \"$1\" ]";
         if sh(pods, pod, &[], absent, &at, short).0 != ExitStatus::Code(0) {
             continue;
@@ -349,10 +359,27 @@ pub(super) fn skipped_names(
             let (status, text) = sh(pods, pod, &[], remove, &at, short);
             assert_eq!(status, ExitStatus::Code(0), "remove {path}: {text}");
         }
+        if [".ts", ".js", ".cjs"].iter().any(|e| path.ends_with(e)) {
+            let throws = "printf 'throw new Error(\"boneli: the name is read\");' > \"$1\"";
+            let (status, text) = sh(pods, pod, &[], throws, &at, short);
+            assert_eq!(status, ExitStatus::Code(0), "{path}: {text}");
+            if run(&format!("{path} as a file that throws")) == ExitStatus::Code(0) {
+                unread.push(path);
+            }
+            let (status, text) = sh(pods, pod, &[], "/bin/rm -- \"$1\"", &at, short);
+            assert_eq!(status, ExitStatus::Code(0), "remove {path}: {text}");
+        }
     }
     println!(
-        "replica acceptance: skipped names: the runner passes the file with {} of them: {passed:?}",
+        "replica acceptance: skipped names: the runner passes the file with {} of them: \
+         {passed:?}; script names it does not read in these runs: {unread:?}",
         passed.len()
     );
     assert_eq!(run("nothing left"), ExitStatus::Code(0), "the control");
+    if let Some((file, _)) = probe {
+        let args = [format!("/workspace/{file}")];
+        let remove = "/bin/rm -- \"$1\" && /bin/rmdir -- \"${1%/*}\"";
+        let (status, text) = sh(pods, pod, &[], remove, &args, short);
+        assert_eq!(status, ExitStatus::Code(0), "remove {file}: {text}");
+    }
 }
