@@ -49,8 +49,10 @@ name: replica-acceptance
 # tests themselves (`tests/replica/`, the vitest rows in
 # `tests/agent/env_builder.rs`, the rig under `tests/support/` and the
 # target's entry file `tests/sandbox.rs`, which pins the image digests),
-# the plant templates the vitest rows judge with
-# (`crates/boneli-app/src/environment.rs`) and this file (GitHub
+# what the vitest rows judge with (the plant templates and the use case
+# in `crates/boneli-app/src/environment.rs` and `build_environment.rs`,
+# the judge and the build machine in `crates/boneli-domain/src/`
+# `build_judge.rs` and `build.rs`) and this file (GitHub
 # dispatches `workflow_dispatch` only for workflows already on the
 # default branch, so the PR that adds or edits this file runs it before
 # merge).
@@ -79,6 +81,9 @@ on:
       - crates/boneli-acceptance/tests/agent/env_builder.rs
       - crates/boneli-acceptance/tests/support/**
       - crates/boneli-app/src/environment.rs
+      - crates/boneli-app/src/build_environment.rs
+      - crates/boneli-domain/src/build.rs
+      - crates/boneli-domain/src/build_judge.rs
 
 concurrency:
   group: replica-acceptance-${{ github.ref }}

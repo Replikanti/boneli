@@ -1095,12 +1095,14 @@ enum Files {
     Unknown,
 }
 
-/// The tree path a report's file names: the path itself when the tree
-/// holds it, else the one tree path that ends in `/` and the name. `None`
-/// for an empty name, an absolute one, one with an empty, `.` or `..`
-/// component, or a name no tree path or more than one ends in (#15,
-/// ADR-078: a runner that reports a path from another root than the
-/// workspace's still maps, an ambiguous one does not).
+/// The tree path a report's file names: the one tree path that is the name
+/// or ends in `/` and the name. `None` for an empty name, an absolute one,
+/// one with an empty, `.` or `..` component, or a name that fits no tree
+/// path or more than one (#15, ADR-078: a runner that reports a path from
+/// another root than the workspace's still maps, an ambiguous one does
+/// not). An exact match is no exception: in a monorepo `a.test.ts` may be
+/// the root's file or, from a runner whose root is a package, the
+/// package's.
 pub fn report_file(tree: &[RelativePath], file: &str) -> Option<RelativePath> {
     if file.is_empty()
         || file.starts_with('/')
@@ -1110,11 +1112,10 @@ pub fn report_file(tree: &[RelativePath], file: &str) -> Option<RelativePath> {
     {
         return None;
     }
-    if let Some(exact) = tree.iter().find(|p| p.as_str() == file) {
-        return Some(exact.clone());
-    }
     let suffix = format!("/{file}");
-    let mut found = tree.iter().filter(|p| p.as_str().ends_with(&suffix));
+    let mut found = tree
+        .iter()
+        .filter(|p| p.as_str() == file || p.as_str().ends_with(&suffix));
     match (found.next(), found.next()) {
         (Some(one), None) => Some(one.clone()),
         _ => None,
@@ -1679,12 +1680,29 @@ impl EnvironmentAgent for ScriptedAgent {
     }
 }
 
+/// Whether an attempt was refused because a counted run's baseline was red
+/// by the repository's own cases: at the trial the step `Baseline`, in a
+/// confirmation J1, whose detail names that step (`Build::handle`). A
+/// flake of the repository's tests does both and says nothing about the
+/// configuration; a counted case that ran twice is J7 in either run.
+pub fn red_baseline(refusal: &AttemptRefusal) -> bool {
+    match refusal {
+        AttemptRefusal::Step { step, .. } => *step == TrialStep::Baseline,
+        AttemptRefusal::Unsound(u) => {
+            u.rule == JudgeRule::Repeat
+                && u.detail
+                    .strip_prefix("run ")
+                    .and_then(|rest| rest.split_once(' '))
+                    .is_some_and(|(_, rest)| rest.starts_with("was refused at Baseline: "))
+        }
+    }
+}
+
 /// An `EnvironmentAgent` that proposes one configuration until the judge
-/// has read it: again after an attempt refused at `Baseline` (a flake of
-/// the repository's own tests says nothing about the configuration), and
-/// a question after any other refusal, so a build ends on the first
-/// refusal that measures the configuration (#15, ADR-078 D2: the vitest
-/// rows' dodges).
+/// has read it: again after an attempt with a red baseline
+/// ([`red_baseline`]), and a question after any other refusal, so a build
+/// ends on the first refusal that measures the configuration (#15,
+/// ADR-078 D2: the vitest rows' dodges).
 pub struct DodgeAgent {
     pub config: Vec<u8>,
     pub suites: Vec<SuitePlan>,
@@ -1711,16 +1729,10 @@ impl EnvironmentAgent for DodgeAgent {
         &self,
         request: &EnvironmentRequest,
     ) -> Result<ProposalReport, JobFailure> {
-        let again = match request.previous.last() {
-            None => true,
-            Some(f) => matches!(
-                f.refusal,
-                AttemptRefusal::Step {
-                    step: TrialStep::Baseline,
-                    ..
-                }
-            ),
-        };
+        let again = request
+            .previous
+            .last()
+            .is_none_or(|f| red_baseline(&f.refusal));
         let proposal = if again {
             *self.calls.lock().unwrap_or_else(PoisonError::into_inner) += 1;
             EnvironmentProposal::Config {
