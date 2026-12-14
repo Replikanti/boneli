@@ -2505,11 +2505,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `min_passed` 15,927 exact, no exclusion; the Prepare pod peaked at
   11.04-11.30 GB of 13 GiB and the run pod at 6.89-8.47 GB of 10 GiB.
   The guard reporter now fails a run in which jest-worker force-exits a
-  worker that was sent a test file ({FORCED_SHORT} on Twenty, so ADR-077 D4's
+  worker that was sent a test file (0 in 116 runs on Twenty, so ADR-077 D4's
   known limit is closed; the fixture's `scratch/late.test.js` pins it),
   ends a worker jest-worker restarts for memory after a file as at the
   end of a run and fails the run if it exits with a code or is still there
-  after 10 s ({RESTARTS} such restarts per Twenty baseline; the fixture's
+  after 10 s (50 to 52 such restarts per Twenty baseline; the fixture's
   `memory_restarts`), and writes U+FFFD for
   every character XML 1.0 cannot hold before jest-junit writes the
   report (Twenty's case names hold NUL; the fixture's

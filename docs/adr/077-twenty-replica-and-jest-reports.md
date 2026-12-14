@@ -315,8 +315,9 @@ outlives the delay when it is told to end: the single test in that run is
 green, and in the same pod a file force-exited after it ran is not. Part 1
 left this a known limit: flagging the forced exit turns every run that
 leaves a handle open red, which a suite may do in every run. Part 2
-counted the forced exits on Twenty: {FORCED}, so the guard flags it and
-the limit is closed. A suite that leaves a handle open past the delay is
+counted the forced exits on Twenty: 0 in 116 suite runs, 4 baselines among
+them (replica-acceptance runs 49345748736 and 49349497071, first attempts,
+one job per leg), so the guard flags it and the limit is closed. A suite that leaves a handle open past the delay is
 red under this guard; its configuration needs the handle closed, not the
 rule lifted.
 
@@ -324,14 +325,13 @@ rule lifted.
 whose heap is over `workerIdleMemoryLimit` after a file: it kills the
 child with `SIGTERM` (state `restarting`, no exit code), also while the
 child holds the next file, which it sends again to the new one. A
-rejection the last file left unhandled was then never seen, and the
-restart is frequent on Twenty: {RESTARTS} workers restarted after a test
-file per baseline at the suite's `--workerIdleMemoryLimit=1GB`
-(review run 1 of #295). Never restarting a worker that ran a file does not
+rejection the last file left unhandled was then never seen (review run 1
+of #295), and the restart is frequent on Twenty: 50 to 52 workers per
+baseline at the suite's `--workerIdleMemoryLimit=1GB` (runs 49345748736
+and 49349497071). Never restarting a worker that ran a file does not
 fit: with an idle limit no heap reaches (16 GB) the baseline was
 OOM-killed at the run pod's 10 GiB on both legs (run 48959668739), and at
-13 GiB, the prepare pod's limit and as much as a hosted runner of 16 GB
-gives one pod, it was OOM-killed on arm64 and peaked at 13,764,411,392 B
+13 GiB, the prepare pod's limit, it was OOM-killed on arm64 and peaked at 13,764,411,392 B
 on x86_64 with a worker force-exited at the end (run 49337866106). So the
 guard judges the restart. While jest-worker checks a worker's memory, the
 guard holds back the next file for it. When jest-worker decides to
@@ -346,14 +346,18 @@ than 10 s; with a grace of 500 ms the baseline failed on both legs (run
 the child with a code, and a child kept alive past it fails the run. An
 end message that arrives while a memory check is open is passed on at
 once, and a worker that jest would force-exit while its restart is being
-judged is left to that judgement. Since the rule, {JUDGED}. The guard
-prints the slowest exit in a restart and at the end of the run with the
+judged is left to that judgement. In runs 49345748736 and
+49349497071 all 205 restarts over 4 baselines ended in time and without a
+code, the slowest after 727 ms, and the slowest exit at the end of a run
+took 224 ms. The guard prints the slowest exit in a restart and at the end of the run with the
 restart count, and the driver prints both per suite command, so the margin
 to the 10 s and to the 500 ms of the end of the run is in every run's log.
 On the fixture, with the limit at 1,000 B in the pod: four files in four
 worker processes under at most two workers, the baseline, a file and a
 single test green with exit 0, and a file that passes and rejects 300 ms
-later, which the kill hid, not green (`memory_restarts`). With the guard the
+later, which the kill hid, not green (`memory_restarts`).
+
+With the guard the
 flaky file is not green in the baseline (`Errored`, exit 1), as a file
 (`Errored`, exit 1) and as a single test (`Selection`: the report holds
 only the runner's failure of the file), and ran once each time, so no
