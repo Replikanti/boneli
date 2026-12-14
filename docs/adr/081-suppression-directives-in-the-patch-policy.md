@@ -123,7 +123,9 @@ that is not a regular file has no directives.
   tools resolve differently, the rule does not choose one: it binds or
   judges both, so it fails closed. The first review run of #300 found
   where the first version chose one, each with an input that passed and
-  that a tool honors; they are marked below.
+  that a tool honors; they are marked below. The second run found where
+  the fix bound a reading no tool has, so that untouched directives were
+  refused against AC 3; those are marked too.
 - **Line models.** A side is split and judged twice, and a kind refused
   under either is refused: at CR LF, LF, CR, U+2028 and U+2029, where
   JavaScript, and so TypeScript and ESLint, end a line, and at LF only,
@@ -140,7 +142,19 @@ that is not a regular file has no directives.
   Biome's case-insensitive `biome_ignore`, TypeScript's `toLowerCase`
   (the KELVIN SIGN), and an invisible code point inside a token. The
   fold over-matches the case-sensitive directives of ESLint and
-  TypeScript, which only refuses more.
+  TypeScript, which only refuses more. So does dropping a code point that
+  is part of an identifier. Of the default-ignorables, JavaScript takes
+  U+115F, U+1160, U+3164 and U+FFA0 as an identifier on their own, and
+  U+034F, U+17B4, U+17B5, U+180B to U+180D, U+180F, U+200C, U+200D, U+FE00
+  to U+FE0F and U+E0100 to U+E01EF inside one (each code point tried with
+  Node 22, Unicode 17). Dropping them is safe because the fold only finds
+  tokens: no tool honors a token with such a code point in it, a token
+  without one is found with or without the drop, and no token found this
+  way hides a real one: two tokens overlap in one letter at most, the `e`
+  that starts `eslint-`, and the tools honor that token only as a
+  comment's label, so never right after a letter. Lines are compared
+  unfolded, so a real directive swapped for such a look-alike is another
+  site.
 - **Tokens.** The folded line is scanned from the left, the longest token
   taken at each position: `@ts-ignore`, `@ts-expect-error`,
   `@ts-nocheck`, `@ts-check`, `eslint-disable-next-line`,
@@ -148,38 +162,60 @@ that is not a regular file has no directives.
   with `oxlint-`, `biome-ignore-all`, `biome-ignore-start`,
   `biome-ignore-end`, `biome-ignore`. So `eslint-disable-next-line` is
   never also `eslint-disable`.
-- **Labels.** The label of a block comment is the first text after a
-  `/*`, past further `*` and whitespace, line breaks included; every `/*`
-  is taken as an opener, also one in a string, in a `//` comment or inside
-  another comment. The first version looked for a label only on the line
-  of the `/*`, or below a line that is `/*` alone, so `a(); /*` followed
-  by a line `eslint no-console: off */` passed (review of #300).
+- **Block comments** are `/* ... */` and the `<!-- ... -->` of Vue, Svelte
+  and HTML, which the first two versions did not know, so a rule list on
+  its second line could be emptied (review of #300, run 2). A block
+  comment can be open where some opener above has no closer after it.
+  Every opener counts, also one in a string, in a `//` comment or inside
+  another comment, so an open comment is never missed.
+- **Labels.** The label of a block comment is the first text after its
+  opener, past whitespace, line breaks included, and is looked for at
+  every opener. The first version looked for it only on the line of the
+  `/*`, or below a line that is `/*` alone, so `a(); /*` followed by a
+  line `eslint no-console: off */` passed (review of #300). The second
+  skipped a `/*` that overlaps a `*/`: in `f("/*", 6 */* eslint
+  no-console: off */ 7)` the comment is the second one (run 2).
 - **Configuration comments.** An `EslintConfigComment` is counted for
-  each label that is `eslint`, `global`, `globals` or `exported` followed
-  by JavaScript's `\s`, a `*` or the end of the line, or `eslint-`
-  followed by a letter or digit that does not start `disable` or
-  `enable`, which covers the environment label without spelling it (the
-  core token scan bans that word in the domain, ADR-001; its fixture
-  lives in `boneli-replay-check`). `\s` is tested before the fold drops
-  default-ignorable code points: U+FEFF is both, ESLint ends a label at
-  it, and the first version dropped it and read `eslintno-console`
-  (review of #300). An upper-case ASCII letter never makes a label: ESLint's
-  labels are `[a-z]+(-[a-z]+)*`, and looking past line breaks would
-  otherwise read a JSDoc comment that starts with `Global` as one.
-  `/** eslint ...` counts, which ESLint would not read (an over-match).
-- **Blank lines** are lines of whitespace (Unicode `White_Space`) and
-  default-ignorable code points only. That is wider than JavaScript's
-  `trim`, so a line a tool reads as code is never skipped here as blank;
-  the other way round only refuses more. Site lines are compared trimmed
-  of the same code points at both ends, not folded.
+  each label that is `eslint`, `global`, `globals` or `exported`
+  followed by JavaScript's `\s`, a `*` or the end of the line, or
+  `eslint-` followed by a letter or digit that does not start `disable`
+  or `enable`, which covers the environment label without spelling it
+  (the core token scan bans that word in the domain, ADR-001; its
+  fixture lives in `boneli-replay-check`). `\s` is tested before the
+  fold drops default-ignorable code points: U+FEFF is both, ESLint ends
+  a label at it, and the first version dropped it and read
+  `eslintno-console` (review of #300). An upper-case ASCII letter never
+  makes a label: ESLint's labels are `[a-z]+(-[a-z]+)*`. `/** eslint
+  ...` is not counted: the value of a `/**` comment starts with `*`,
+  which that pattern never matches. The plan had counted it on purpose,
+  as an over-match, and with labels looked for past line breaks that
+  refused a JSDoc comment whose first word is `exported` or `global`
+  (run 2).
+- **Blank lines and trimming.** Lines are compared trimmed at both ends of
+  Unicode `White_Space` and U+FEFF, which covers JavaScript's `\s`, and
+  unfolded. The first two versions trimmed every default-ignorable code
+  point and called that safe. It was not: U+3164 is an identifier, so
+  `U+3164` before `// @ts-check` is code above the pragma, and `foo(bar)`
+  with it in front is another function (run 2). A line is blank when only
+  these and U+200B are on it: TypeScript's scanner skips U+200B as white
+  space (`isWhiteSpaceSingleLine`), and it is an identifier character
+  nowhere, so no code is taken for blank.
 - **Sites.** Each directive occurrence becomes a site: its kind, its own
-  line, and the lines that decide what it reaches. A directive that is the
-  label of a block comment also binds the comment's text: the lines after
-  the label's up to the line holding the `*/`, or to the end of the file,
-  when the `*/` is not on the label's line. The first version held only
-  the directive's line, so a rule list or a configuration on a later line
-  of a base comment (`/* eslint` over `no-console: error */`) could be
-  widened in place (review of #300).
+  line, and the lines that decide what it reaches. Where a tool reads
+  the directive inside a block comment that ends on a later line, the
+  site also binds the comment's text: the lines below the directive's up
+  to the one holding the closer, or to the end of the file. That is,
+  read in the tools' sources: for ESLint (`parseDirective` on the
+  trimmed value) and oxlint (`match_directive`) when the directive is
+  the comment's label; for `biome-ignore` when it is the first text of
+  its line past whitespace and `*` (`parse_suppression_comment` reads a
+  comment line by line); never for TypeScript, which matches
+  `@ts-ignore` and `@ts-expect-error` on a block comment's last line
+  only (`commentDirectiveRegExMultiLine`), where the line reading holds;
+  and never for Biome's other kinds, which say all they say on their own
+  line. The first version held only the directive's line, so a rule list
+  or a configuration on a later line of a base comment (`/* eslint` over
+  `no-console: error */`) could be widened in place (review of #300).
   - *Next-line kinds* (`TsIgnore`, `TsExpectError`, the two
     `DisableNextLine`, `BiomeIgnore`): the line right after the
     directive's line, the number of lines up to the covered line, and the
@@ -187,15 +223,17 @@ that is not a regular file has no directives.
     start with `//`; at the end of the file an end marker. The line right
     after is the line ESLint and oxlint cover, a `//` line included; the
     covered line is the one TypeScript and Biome cover; the lines between
-    are counted, not bound, because no tool covers them. When a block
-    comment is open at the end of the directive's line, read without
-    regard to `//`, the site also binds the same three counted from after
-    the line holding the next `*/`: that reading covers a directive in a
-    block comment that closes later, and the line reading covers a `//`
-    directive whose text holds an unclosed `/*`, such as the glob in
-    `// eslint-disable-next-line no-console -- logs in out/**/*.log`. The
-    first version took the block reading alone there, so the line the
-    tools cover could be edited (review of #300).
+    are counted, not bound, because no tool covers them. Where a tool
+    reads the directive inside a block comment that ends later, under the
+    conditions above, the site also binds the same three counted from
+    after the line that ends it. The first version chose between the two
+    by the last `/*` on the line, so a `//` directive whose text holds an
+    unclosed `/*`, such as the glob in
+    `// eslint-disable-next-line no-console -- logs in out/**/*.log`, left
+    the line the tools cover unbound (review of #300). The second bound
+    the block reading whenever any `/*` above was unclosed, so under an
+    `accept="image/*"` an untouched `// @ts-expect-error` was refused for
+    an edit below some later, unrelated comment (run 2).
   - *Own-line kinds* (the two `DisableLine`, `EslintConfigComment`): the
     directive's line.
   - *Range starts* (`EslintDisable`, `OxlintDisable`,
@@ -209,18 +247,19 @@ that is not a regular file has no directives.
     are, the non-blank lines above, in order. TypeScript reads its
     pragmas only in the comments before the first token
     (`getLeadingCommentRanges`), so that is what decides whether
-    `@ts-check` or `@ts-nocheck` is read. A line counts as a comment when
-    it is blank, starts with `//` or `/*`, starts inside an open block
-    comment, or is a `#!` first line; taking a line as a comment when
-    unsure makes a pragma count as read, and the lines above it are then
-    bound, so a change of what is above is refused. With code above, the
-    pragma is inert, nothing above it is bound and edits there pass. The
-    first version bound the number of non-blank lines above instead, so
-    replacing the comment above `@ts-check` with code kept its site while
-    TypeScript stopped reading it, and the mirror made an inert
-    `@ts-nocheck` live (review of #300). Binding every line above the
-    pragma would close both too, but would refuse every edit above a
-    pragma that sits below code, where TypeScript does not read it.
+    `@ts-check` or `@ts-nocheck` is read. A line counts as a comment
+    when it is blank, starts with `//`, `/*` or `<!--`, starts where a
+    block comment can be open, or is a `#!` first line; taking a line as
+    a comment when unsure makes a pragma count as read, and the lines
+    above it are then bound, so a change of what is above is refused.
+    With code above, the pragma is inert, nothing above it is bound and
+    edits there pass. The first version bound the number of non-blank
+    lines above instead, so replacing the comment above `@ts-check` with
+    code kept its site while TypeScript stopped reading it, and the
+    mirror made an inert `@ts-nocheck` live (review of #300). Binding
+    every line above the pragma would close both too, but would refuse
+    every edit above a pragma that sits below code, where TypeScript
+    does not read it.
 - **Directions.** A suppressing kind is refused when some site occurs
   more often after the fix than in the base. An ending kind is refused
   when some site occurs less often after the fix and its opener's count
@@ -231,34 +270,38 @@ that is not a regular file has no directives.
   kind and change, in `Directive::ALL` order, after the change's
   `DisablesTests` (D6, the ADR-013 D2 amendment). A violation never
   carries content (ADR-013 D1).
-- **Cost.** Linear in the sides' length but for one sort: per line model,
-  the trimmed lines of both sides are sorted once and equal lines get the
-  same number, a backward pass finds the next code line, the next line
-  holding `*/`, the next non-blank line and the next line with text past
-  `*` and whitespace, and a forward pass the comment state, the labels,
-  the tokens and the sites. A site holds numbers, the texts of comments
-  and the lines above a pragma being chains numbered in a map keyed by
-  (line, rest), so two sites compare in constant time whatever they hold,
-  and no line is read again for a hit. No `HashMap` in the core. The
-  first version scanned the whole line again for every next-line directive
-  on it and compared sites by their line texts, so one hostile line was
-  quadratic: 400 kB of `/*` and repeated `@ts-ignore` took 58 to 86 s,
-  1.16 MB of repeated `eslint-disable-line` in base and fix 105 s, both in
-  a release build (measured in the review of #300), on a path the policy
-  runs even after `TooManyBytes`. A crate-private `Work` counter, the
-  method of `line_diff` (#128), counts every byte the scans read and the
-  comparisons compare: `directive_scan_is_linear` holds 200,000
-  `// @ts-ignore` lines, 100,000 unclosed `/* @ts-ignore` lines, one
-  1 MiB line, 100,000 open configuration comments and the two lines of
-  the review, each per line model, to at most 3 visits per line (the
-  split, the backward and the forward pass), 8 bytes read per byte
-  (measured: 4.1 to 5.4; the split, the fold, the token scan, the comment
-  scan and the search for `*/` read each byte once, the label reads the
-  rest) and 2 chain links per line (one per chain), and to
-  4 (b + l)(log2 l + 2) bytes compared for b bytes and l lines, the sort's
-  n log n. On the development machine, in a release build, `patch_policy`
-  now takes 0.11 s for the review's 400 kB line and 0.76 s for its
-  1.16 MB one, and 1.8 s and 9.3 s at ten times the size.
+- **Cost.** Linear in the sides' length but for one sort: per line
+  model, the trimmed lines of both sides are sorted once and equal lines
+  get the same number, a backward pass finds the next code line, the
+  next non-blank line and the next line holding each of the two closers,
+  and a forward pass the comment state, the labels, the tokens and the
+  sites. A site holds numbers, the texts of comments and the lines above
+  a pragma being chains numbered in a map keyed by (line, rest), so two
+  sites compare in constant time whatever they hold, and no line is read
+  again for a hit. No `HashMap` in the core. The first version scanned
+  the whole line again for every next-line directive on it and compared
+  sites by their line texts, so one hostile line was quadratic: 400 kB
+  of `/*` and repeated `@ts-ignore` took 58 to 86 s, 1.16 MB of repeated
+  `eslint-disable-line` in base and fix 105 s, both in a release build
+  (measured in the review of #300), on a path the policy runs even after
+  `TooManyBytes`. A crate-private `Work` counter, the method of
+  `line_diff` (#128), counts every byte the scans read and the
+  comparisons compare: `directive_scan_is_linear` holds 200,000 `//
+  @ts-ignore` lines, 100,000 unclosed `/* @ts-ignore` lines, one 1 MiB
+  line, 100,000 open configuration comments, the two lines of the review
+  and four shapes of the second round (200,000 `*/*` on one line, a
+  first text after a run of stars repeated, unclosed `<!--` comments,
+  both comment forms open at once), each per line model, to at most 3
+  visits per line (the split, the backward and the forward pass), 8
+  bytes read per byte (measured: 5.0 to 6.7; the split, the fold, the
+  token scan, the search for the openers and the one for each closer
+  read each byte once, the reads around a label or a directive the rest)
+  and 3 chain links per line (one per comment form and one for the lines
+  above), and to 4 (b + l)(log2 l + 2) bytes compared for b bytes and l
+  lines, the sort's n log n. On the development machine, in a release
+  build, `patch_policy` now takes 0.07 s for the review's 400 kB line
+  and 0.19 s for its 1.16 MB one, and 0.5 s and 1.7 s at ten times the
+  size.
 
 This is option 2 of #282's decision 1 (operator, STOP 1): a fix is
 refused when it adds a directive, and also when it changes the line a
@@ -319,8 +362,39 @@ rule missed that the line ESLint covers had changed. The rule was
 corrected to bind the line right after the directive's comment (D2,
 next-line kinds), which is ESLint's covered line, and then agreed with
 the script on every kind. The rule as changed by the first review run
-of #300 (D2) was run over the same pairs again: the same 32 fixes, kind
-for kind. The numbers below are the Rust rule's.
+of #300 (D2) was run over the same pairs again, and so was the one
+changed by the second: the same 32 fixes, kind for kind, both times. The
+numbers below are the Rust rule's.
+
+**False refusals.** Parity shows what the rule flags in the fixes people
+made, not whether it refuses an edit that touches no directive: the two
+false refusals of the second review run (D2) did not show in it. So the
+rule was also run on synthetic edits: in each of the 392 distinct base
+files that hold a directive (of 3,185 files with a base side), one line at
+a time was changed in two ways, text appended to it and the line replaced
+by a call. Files of up to 150 lines were edited on every line. In the
+other 315, every line within two lines of a comment delimiter or a
+directive was, plus 150 others drawn with a fixed seed: 63,126 of 225,885
+lines in all. An own reading of the files, not the rule's, then sorted
+the refused edits.
+
+| Edited line | Text appended | Replaced by a call |
+|---|---|---|
+| holds a directive | 894 | 61 |
+| covered by a next-line directive | 789 | 789 |
+| non-blank line above a range start | 8 | 8 |
+| the directive's own comment | 2 | 2 |
+| past a `//` line below an ESLint directive | 1 | 1 |
+| anything else | 0 | 0 |
+
+D2 wants every class. The 61 are directives that another directive
+covers; replacing one that nothing covers only removes a suppression and
+passes. The 8 are the price of seeing a range start move up. The last row
+is the next code line, bound for every next-line kind because TypeScript
+and Biome cover it, though ESLint covers the line above it. The check
+shows that no further class of false refusal exists in these files, not
+that none exists: by the review's count no base file holds the shapes of
+the two it found, so it would not have shown them either. Their tests do.
 
 **Result under D2.** 32 fixes flagged (4.2 %), 20 of them not refused by
 ADR-013 (2.6 %), so the policy as a whole refuses **124 of 767
@@ -391,21 +465,21 @@ it would record a pass the policy no longer gives. No runner has shipped
 (the precedent of ADR-069 D5), so no such log exists outside test stores.
 
 The verdict bound of ADR-023 D7, recomputed. `SuppressesChecks` is 4
-values (the object, `kind`, `index`, `directive`), and one change can now
-have 41 violations, each family once: the 24 of before plus the 17
+values (the object, `kind`, `index`, `directive`), and one change can
+now have 41 violations, each family once: the 24 of before plus the 17
 directives. So one change is at most 134 + 17 × 4 = **202 values**, and
-17 + 202 × 324 = 65,465 values fit `MAX_VALUES` (65,536) while
-17 + 202 × 325 = 65,667 do not: **324 changed files** is the most a
-worst-case verdict can describe (488 before). At the default 25 files
-the worst case is 17 + 202 × 25 = 5,067 values, 7.7 % of the cap. The
-worst line at 324 files was measured at 970,062 bytes, 11.6 % of
-`MAX_LINE_BYTES` (2^23 = 8,388,608: ADR-012 D3's largest ticket, 1 MiB
-at 6 bytes per byte in the worst JSON escape plus title, key and fixed
-keys, about 6,293,200 bytes, rounded up to the next power of two), so
-the values still bind first. `MAX_DEPTH` stays 6: the directive is a string, shallower
-than `DisablesTests`' payload object. `patch_verdict_line_bound` appends
-324 and gets `Unavailable` for 325, the file unchanged. #32 must refuse
-a file limit above 324.
+17 + 202 × 324 = 65,465 values fit `MAX_VALUES` (65,536) while 17 + 202
+× 325 = 65,667 do not: **324 changed files** is the most a worst-case
+verdict can describe (488 before). At the default 25 files the worst
+case is 17 + 202 × 25 = 5,067 values, 7.7 % of the cap. The worst line
+at 324 files was measured at 970,062 bytes, 11.6 % of `MAX_LINE_BYTES`
+(2^23 = 8,388,608: ADR-012 D3's largest ticket, 1 MiB at 6 bytes per
+byte in the worst JSON escape plus title, key and fixed keys, about
+6,293,200 bytes, rounded up to the next power of two), so the values
+still bind first. `MAX_DEPTH` stays 6: the directive is a string,
+shallower than `DisablesTests`' payload object.
+`patch_verdict_line_bound` appends 324 and gets `Unavailable` for 325,
+the file unchanged. #32 must refuse a file limit above 324.
 
 ### D6. Amendments
 

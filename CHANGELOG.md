@@ -2508,7 +2508,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or changed; Biome `biome-ignore`, `-all`, `-start` and a removed or moved
   `-end`. Raw tokens after a fold, in every file type, strings included,
   judged under JavaScript's line ends and under LF alone; each occurrence is
-  bound to the lines it reaches and to the text of its block comment, so a
+  bound to the lines it reaches and to the text of the block comment
+  (`/* */`, `<!-- -->`) a tool reads it in, so a
   fix that adds one, moves one onto other code or edits the line a base one
   covers is refused, and one kept with its code passes. Measured on the 767
   merged human fixes of ADR-013 D8's corpus: 32 flagged, 20 beyond ADR-013,

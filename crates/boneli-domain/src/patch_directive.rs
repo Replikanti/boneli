@@ -9,11 +9,12 @@
 //! string (ADR-081, D3).
 //!
 //! Every occurrence of a directive becomes a *site*: its own line plus the
-//! lines that decide what it reaches ([`Reach`]), and for the label of a
-//! block comment the comment's text up to its `*/`. Where a text has two
-//! readings (a `//` comment holding an unclosed `/*`; CR and U+2028 as
-//! line ends or not), the site holds both or both are judged, so the rule
-//! fails closed. A suppressing site that occurs more often after the fix
+//! lines that decide what it reaches ([`Reach`]), and where a tool reads it
+//! inside a block comment ([`InComment`]) the comment's text up to its end
+//! and the line below that. Where a text has two readings (a directive in
+//! a `//` or in a block comment; CR and U+2028 as line ends or not), the
+//! site holds both or both are judged, so the rule fails closed. A
+//! suppressing site that occurs more often after the fix
 //! than in the base is refused, and so is an ending site (`@ts-check`,
 //! `eslint-enable`, ...) that occurs less often while its opener's count
 //! did not drop. A directive the base already has, kept with the code it
@@ -36,7 +37,6 @@ use core::cmp::Ordering;
 
 use crate::patch::{Entry, EntryKind};
 use crate::patch_path::fold_char;
-use crate::values::is_default_ignorable;
 
 /// The number of [`Directive`]s.
 pub const DIRECTIVES: usize = 17;
@@ -95,7 +95,7 @@ enum Reach {
     RangeStart,
     /// Up to here: the nearest non-blank line below.
     RangeEnd,
-    /// The whole file: the number of non-blank lines above.
+    /// The whole file: whether only comments are above, and those lines.
     File,
 }
 
@@ -202,6 +202,51 @@ impl Directive {
     }
 }
 
+/// Where in a block comment of several lines the tools read a directive:
+/// only there the comment's end decides what it covers (ADR-081, D2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InComment {
+    /// As the comment's label, its first text past white space: ESLint
+    /// (`parseDirective` on the trimmed value) and oxlint
+    /// (`match_directive`). Not after `/**`, whose value starts with `*`.
+    Label,
+    /// As the first text of any line, past white space and `*`: Biome
+    /// (`parse_suppression_comment`).
+    FirstText,
+    /// On no line but the last, which the line reading covers: TypeScript
+    /// (`commentDirectiveRegExMultiLine` on the last line); and Biome's
+    /// file and range kinds, which each hold all they say on their line.
+    Never,
+}
+
+impl Directive {
+    fn in_comment(self) -> InComment {
+        match self {
+            Directive::EslintDisable
+            | Directive::EslintDisableLine
+            | Directive::EslintDisableNextLine
+            | Directive::EslintEnable
+            | Directive::EslintConfigComment
+            | Directive::OxlintDisable
+            | Directive::OxlintDisableLine
+            | Directive::OxlintDisableNextLine
+            | Directive::OxlintEnable => InComment::Label,
+            Directive::BiomeIgnore => InComment::FirstText,
+            Directive::TsIgnore
+            | Directive::TsExpectError
+            | Directive::TsNocheck
+            | Directive::TsCheck
+            | Directive::BiomeIgnoreAll
+            | Directive::BiomeIgnoreStart
+            | Directive::BiomeIgnoreEnd => InComment::Never,
+        }
+    }
+}
+
+/// The two block comments: `/* */`, and `<!-- -->` of Vue, Svelte and HTML
+/// (review of #300, finding 11). The first is index 0 of every pair below.
+const FENCES: [(&str, &str); 2] = [("/*", "*/"), ("<!--", "-->")];
+
 /// The tokens, matched on the folded line, longest first where one is a
 /// prefix of another; the scan takes the longest token at each position,
 /// so `eslint-disable-next-line` is never also `eslint-disable`.
@@ -233,8 +278,9 @@ pub(crate) struct Work {
     /// line.
     pub(crate) lines: usize,
     /// Bytes read by the per-line scans: the split, the fold, the token
-    /// scan (one per folded position), the comment scan, the `*/` and
-    /// `/*` searches and the label reads.
+    /// scan (one per folded position), the searches for the two closers,
+    /// the search for the openers, and the reads around a directive or a
+    /// label.
     pub(crate) scanned: usize,
     /// Comparisons: the bytes compared while the lines of both sides are
     /// sorted into identities, plus one per comparison of two sites.
@@ -290,23 +336,24 @@ fn lines(text: &str, model: Model) -> Vec<&str> {
     out
 }
 
-/// Whitespace in the widest sense the tools use, plus the code points that
-/// render as nothing: a line of only these is blank, and lines are
-/// compared without them at either end. Wider than JavaScript's `trim`, so
-/// a line a tool reads as code is never skipped as blank here; the other
-/// way round only refuses more (ADR-081, D2).
+/// What is trimmed from a line before it is compared, and what ends an
+/// ESLint label: JavaScript's `\s`, so Unicode `White_Space` and U+FEFF.
+/// No other code point that renders as nothing: U+115F, U+1160, U+3164 and
+/// U+FFA0 are JavaScript identifiers, so a line that starts with one is
+/// another line (review of #300, finding 10).
 fn is_space(c: char) -> bool {
-    c.is_whitespace() || is_default_ignorable(c)
+    c.is_whitespace() || c == '\u{FEFF}'
 }
 
 fn trim(line: &str) -> &str {
     line.trim_matches(is_space)
 }
 
-/// JavaScript's `\s`: Unicode `White_Space` and U+FEFF, which ends an
-/// ESLint label although the fold drops it (review of #300, finding 1).
-fn is_script_space(c: char) -> bool {
-    c.is_whitespace() || c == '\u{FEFF}'
+/// The line past leading white space as TypeScript's scanner sees it,
+/// which skips U+200B too; nothing is left of a blank line. U+200B is an
+/// identifier character nowhere, so no code is taken for blank.
+fn lead(line: &str) -> &str {
+    line.trim_start_matches(|c| is_space(c) || c == '\u{200B}')
 }
 
 /// The fold of one line: [`fold_char`] (default-ignorables dropped, the
@@ -352,22 +399,20 @@ fn tokens(folded: &str, work: &mut Work, found: &mut Vec<(usize, Directive)>) {
 const LABEL_BYTES: usize = 16;
 
 /// Whether an ESLint configuration comment's label starts `text`, the
-/// comment's text past `/*` and further `*` and whitespace: `eslint`,
+/// comment's text past `/*` and whitespace: `eslint`,
 /// `global`, `globals` or `exported` ended by JavaScript's `\s`, a `*` or
 /// the end of the line, or `eslint-` followed by a letter or digit that
 /// does not start `disable` or `enable`, which covers the environment
 /// label (deprecated in ESLint 9, still read by 8) without naming it. The
 /// word is folded code point by code point after the separator test, so
 /// U+FEFF ends it as it ends ESLint's; an upper-case ASCII letter is kept,
-/// so it never makes a label: ESLint's labels are `[a-z]+(-[a-z]+)*`, and
-/// a JSDoc comment that starts with `Global` stays prose now that the
-/// label is looked for past line breaks.
+/// so it never makes a label: ESLint's labels are `[a-z]+(-[a-z]+)*`.
 fn label_at(text: &str, work: &mut Work) -> bool {
     let mut word = String::new();
     let mut ended = true;
     for c in text.chars() {
         count(&mut work.scanned, 1);
-        if is_script_space(c) || c == '*' {
+        if is_space(c) || c == '*' {
             break;
         }
         if word.len() >= LABEL_BYTES {
@@ -398,22 +443,41 @@ const END: usize = usize::MAX;
 const START: usize = usize::MAX - 1;
 const NONE: usize = usize::MAX - 2;
 
+/// What a site binds of a block comment that ends below the directive:
+/// the chain of the comment's lines below the directive's, up to the one
+/// that ends it or the end of the side (finding 2), and for a next-line
+/// kind the same three as under the line reading, counted from after that
+/// line (finding 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Block {
+    text: usize,
+    next: usize,
+    skipped: usize,
+    covered: usize,
+}
+
+impl Block {
+    const NONE: Block = Block {
+        text: NONE,
+        next: NONE,
+        skipped: 0,
+        covered: NONE,
+    };
+}
+
 /// One occurrence of a directive. Every line is held as its identity, the
 /// same for equal trimmed lines of both sides, and a run of lines as the
 /// identity of its chain, so comparing two sites costs the same whatever
 /// the lines hold (review of #300, finding 6).
 ///
 /// - `line`: the directive's own line.
-/// - `text`: for a directive that is the label of a block comment (the
-///   first text after a `/*`) whose `*/` is on a later line, the chain of
-///   the lines up to the `*/` or the end (finding 2); else [`NONE`].
-/// - Next-line kinds: under the line reading the line right after the
-///   directive's line (the line ESLint and oxlint cover, even a `//`
+/// - `next`, `skipped`, `covered`, next-line kinds: the line right after
+///   the directive's line (the line ESLint and oxlint cover, even a `//`
 ///   line), the number of lines up to the next code line and that line
-///   (the line TypeScript and Biome cover); under the block reading, when
-///   a block comment is open at the end of the directive's line, the same
-///   three after the line holding the next `*/` (finding 3); else
-///   [`NONE`].
+///   (the line TypeScript and Biome cover).
+/// - `blocks`: what a block comment of each of [`FENCES`] adds when it
+///   holds the directive where its tool reads it ([`InComment`]) and ends
+///   on a later line, else [`Block::NONE`].
 /// - Range starts: the nearest non-blank line above, or [`START`]. Range
 ///   ends: the nearest non-blank line below, or [`END`].
 /// - File kinds: whether only comments are above (TypeScript reads its
@@ -423,13 +487,10 @@ const NONE: usize = usize::MAX - 2;
 struct Site {
     directive: Directive,
     line: usize,
-    text: usize,
     next: usize,
     skipped: usize,
     covered: usize,
-    block_next: usize,
-    block_skipped: usize,
-    block_covered: usize,
+    blocks: [Block; 2],
     near: usize,
     leading: bool,
     above: usize,
@@ -495,10 +556,14 @@ impl Chains {
 struct Side<'t> {
     trimmed: Vec<&'t str>,
     ids: Vec<usize>,
-    /// The chain of the lines from here to the next line holding `*/`
-    /// (that line included) or to the end, once asked for.
-    text_from: Vec<Option<usize>>,
+    /// Per fence, the chain of the lines from here to the next line
+    /// holding its closer (that line included) or to the end, once asked
+    /// for.
+    text_from: [Vec<Option<usize>>; 2],
 }
+
+/// One slot per fence.
+type Pair<T> = [T; 2];
 
 impl<'t> Side<'t> {
     fn new(text: &'t str, model: Model, work: &mut Work) -> Side<'t> {
@@ -510,7 +575,7 @@ impl<'t> Side<'t> {
         Side {
             trimmed,
             ids: Vec::new(),
-            text_from: vec![None; n],
+            text_from: [vec![None; n], vec![None; n]],
         }
     }
 
@@ -518,12 +583,28 @@ impl<'t> Side<'t> {
         self.ids.get(k).copied().unwrap_or(END)
     }
 
-    /// The chain of lines `from` up to the next line holding `*/` or the
-    /// end, [`END`] past the end; each line is linked once per side.
+    /// What a next-line directive covers from line `from` on: that line,
+    /// the number of lines up to the next code line, and that one.
+    fn covered(&self, from: usize, next_code: &[Option<usize>]) -> (usize, usize, usize) {
+        let next = if from < self.trimmed.len() {
+            self.id(from)
+        } else {
+            END
+        };
+        match next_code.get(from).copied().flatten() {
+            Some(covered) => (next, covered - from, self.id(covered)),
+            None => (next, 0, END),
+        }
+    }
+
+    /// The chain of lines `from` up to the next line holding the closer of
+    /// `fence` or the end, [`END`] past the end; each line is linked once
+    /// per side and fence.
     fn text_chain(
         &mut self,
+        fence: usize,
         from: usize,
-        holds_close: &[bool],
+        last_close: &[Pair<Option<usize>>],
         chains: &mut Chains,
         work: &mut Work,
     ) -> usize {
@@ -531,23 +612,33 @@ impl<'t> Side<'t> {
         if from >= n {
             return END;
         }
+        let closes = |k: usize| {
+            last_close
+                .get(k)
+                .and_then(|pair| pair.get(fence))
+                .is_none_or(Option::is_some)
+        };
+        let known = |side: &Side<'_>, k: usize| {
+            let slots = side.text_from.get(fence)?;
+            slots.get(k).copied().flatten()
+        };
         let mut path = Vec::new();
         let mut at = from;
         let mut tail = END;
         loop {
-            if let Some(known) = self.text_from.get(at).copied().flatten() {
-                tail = known;
+            if let Some(chain) = known(self, at) {
+                tail = chain;
                 break;
             }
             path.push(at);
-            if holds_close.get(at).copied().unwrap_or(true) || at + 1 >= n {
+            if closes(at) || at + 1 >= n {
                 break;
             }
             at += 1;
         }
         for k in path.into_iter().rev() {
             tail = chains.link(true, self.id(k), tail, work);
-            if let Some(slot) = self.text_from.get_mut(k) {
+            if let Some(slot) = self.text_from.get_mut(fence).and_then(|f| f.get_mut(k)) {
                 *slot = Some(tail);
             }
         }
@@ -555,58 +646,70 @@ impl<'t> Side<'t> {
     }
 }
 
-/// The offset of the first code point of `line` from `from` on that is
-/// neither `*` nor JavaScript whitespace.
+/// The offset of the first code point of `line` from `from` on that is not
+/// white space.
 fn solid_from(line: &str, from: usize, work: &mut Work) -> Option<usize> {
     let rest = line.get(from..)?;
     for (offset, c) in rest.char_indices() {
         count(&mut work.scanned, 1);
-        if c != '*' && !is_script_space(c) {
+        if !is_space(c) {
             return Some(from + offset);
         }
     }
     None
 }
 
+/// The fences a Biome directive at `offset` can be in as a line's first
+/// text: the one whose opener is right before it, past `*` and white
+/// space, or with nothing before it those open at the line's start.
+fn first_text_in(line: &str, offset: usize, open: Pair<bool>, work: &mut Work) -> Pair<bool> {
+    let before = line.get(..offset).unwrap_or("");
+    let head = before.trim_end_matches(|c| c == '*' || is_space(c));
+    count(&mut work.scanned, before.len() - head.len() + 1);
+    if head.is_empty() {
+        return open;
+    }
+    let starred = before
+        .get(head.len()..)
+        .is_some_and(|rest| rest.starts_with('*'));
+    [head.ends_with('/') && starred, head.ends_with("<!--")]
+}
+
 /// The sites of one side: one backward pass (the next code line, the next
-/// line holding `*/`, the next non-blank line, the next line with text
-/// that is not `*` or whitespace) and one forward pass (block comment
-/// state, labels, fold, tokens, sites).
+/// non-blank line, the next line holding each closer) and one forward pass
+/// (block comment state, labels, fold, tokens, sites).
 fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
     let n = side.trimmed.len();
     let mut next_code = vec![None; n + 1];
-    let mut next_close = vec![None; n + 1];
     let mut next_filled = vec![None; n + 1];
-    let mut next_solid: Vec<Option<(usize, usize)>> = vec![None; n + 1];
-    let mut holds_close = vec![false; n];
-    let mut last_close = vec![None; n];
+    let mut next_close: Vec<Pair<Option<usize>>> = vec![[None; 2]; n + 1];
+    let mut last_close: Vec<Pair<Option<usize>>> = vec![[None; 2]; n];
     for k in (0..n).rev() {
         count(&mut work.lines, 1);
         let line = side.trimmed.get(k).copied().unwrap_or("");
-        count(&mut work.scanned, line.len());
-        let close = line.rfind("*/");
-        let code = !line.is_empty() && !line.starts_with("//");
-        let (c, x, f, s) = (
-            next_code.get(k + 1).copied().flatten(),
-            next_close.get(k + 1).copied().flatten(),
-            next_filled.get(k + 1).copied().flatten(),
-            next_solid.get(k + 1).copied().flatten(),
-        );
+        let lead = lead(line);
+        let below = |next: &[Option<usize>]| next.get(k + 1).copied().flatten();
+        let (code, filled) = (below(&next_code), below(&next_filled));
         if let Some(slot) = next_code.get_mut(k) {
-            *slot = if code { Some(k) } else { c };
-        }
-        if let Some(slot) = next_close.get_mut(k) {
-            *slot = if close.is_some() { Some(k) } else { x };
+            *slot = if lead.is_empty() || lead.starts_with("//") {
+                code
+            } else {
+                Some(k)
+            };
         }
         if let Some(slot) = next_filled.get_mut(k) {
-            *slot = if line.is_empty() { f } else { Some(k) };
+            *slot = if lead.is_empty() { filled } else { Some(k) };
         }
-        let solid = solid_from(line, 0, work).map(|offset| (k, offset));
-        if let Some(slot) = next_solid.get_mut(k) {
-            *slot = solid.or(s);
+        count(&mut work.scanned, 2 * line.len());
+        let close = FENCES.map(|(_, closer)| line.rfind(closer));
+        let mut next = next_close.get(k + 1).copied().unwrap_or([None; 2]);
+        for (slot, here) in next.iter_mut().zip(close) {
+            if here.is_some() {
+                *slot = Some(k);
+            }
         }
-        if let Some(slot) = holds_close.get_mut(k) {
-            *slot = close.is_some();
+        if let Some(slot) = next_close.get_mut(k) {
+            *slot = next;
         }
         if let Some(slot) = last_close.get_mut(k) {
             *slot = close;
@@ -617,15 +720,17 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
     let mut folded = String::new();
     let mut at = Vec::new();
     let mut found = Vec::new();
-    let mut hits: Vec<(Directive, bool)> = Vec::new();
-    // Labels: the line and offset of the first text after a `/*`, queued
-    // for the line they are on, which is never above the `/*`.
-    let mut labels: Vec<(usize, usize)> = Vec::new();
+    let mut hits: Vec<(Directive, Pair<bool>)> = Vec::new();
+    // Labels: the line and offset of the first text after an opener, and
+    // the fence, queued for the line they are on, which is never above the
+    // opener.
+    let mut labels: Vec<(usize, usize, usize)> = Vec::new();
     let mut label_next = 0usize;
-    let mut here: Vec<usize> = Vec::new();
-    // Block comment state, every `/*` and `*/` read as a delimiter (the
-    // block reading: a `//` does not hide them).
-    let mut open = false;
+    let mut here: Vec<(usize, usize)> = Vec::new();
+    // Whether a block comment can be open: some opener above has no closer
+    // after it. Every opener counts, also one in a string or in another
+    // comment, so this never misses an open comment.
+    let mut open: Pair<bool> = [false; 2];
     // Whether only comments are above, and the chain of the non-blank
     // lines above while they are.
     let mut leading = true;
@@ -634,57 +739,67 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
     for k in 0..n {
         count(&mut work.lines, 1);
         let line = side.trimmed.get(k).copied().unwrap_or("");
+        let close = last_close.get(k).copied().unwrap_or([None; 2]);
         let open_at_start = open;
-        // The comment scan and the labels of this line's `/*`s.
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            count(&mut work.scanned, 1);
-            let pair = bytes.get(i..i + 2);
-            if open {
-                if pair == Some(b"*/") {
-                    open = false;
-                    i += 2;
-                    continue;
-                }
-            } else if pair == Some(b"/*") {
-                open = true;
-            }
-            if pair == Some(b"/*") {
-                let label = match solid_from(line, i + 2, work) {
-                    Some(offset) => Some((k, offset)),
-                    None => next_solid.get(k + 1).copied().flatten(),
-                };
-                if let Some(label) = label
-                    && labels.last() != Some(&label)
-                {
-                    labels.push(label);
-                }
-                i += 2;
+        // The openers, at every position: one that overlaps a closer opens
+        // a comment when the closer ends nothing (finding 7).
+        count(&mut work.scanned, line.len());
+        let mut last_open: Pair<Option<usize>> = [None; 2];
+        for (i, byte) in line.bytes().enumerate() {
+            let fence = match byte {
+                b'/' => 0,
+                b'<' => 1,
+                _ => continue,
+            };
+            let Some((opener, _)) = FENCES.get(fence) else {
+                continue;
+            };
+            if !line.get(i..).is_some_and(|rest| rest.starts_with(opener)) {
                 continue;
             }
-            i += 1;
+            if let Some(slot) = last_open.get_mut(fence) {
+                *slot = Some(i + opener.len());
+            }
+            let label = match solid_from(line, i + opener.len(), work) {
+                Some(offset) => Some((k, offset, fence)),
+                None => next_filled
+                    .get(k + 1)
+                    .copied()
+                    .flatten()
+                    .map(|m| (m, 0, fence)),
+            };
+            if let Some(label) = label
+                && labels.last() != Some(&label)
+            {
+                labels.push(label);
+            }
+        }
+        for ((state, opened), closed) in open.iter_mut().zip(last_open).zip(close) {
+            *state = match opened {
+                Some(from) => closed.is_none_or(|c| c < from),
+                None => *state && closed.is_none(),
+            };
         }
         here.clear();
-        while let Some(&(m, offset)) = labels.get(label_next) {
+        while let Some(&(m, offset, fence)) = labels.get(label_next) {
             if m > k {
                 break;
             }
             if m == k {
-                here.push(offset);
+                here.push((offset, fence));
             }
             label_next += 1;
         }
         here.sort_unstable();
         here.dedup();
-        // Text of a block comment past its label line: bound when the
-        // comment does not close on that line after the label.
-        let closes_here = |offset: usize| {
-            last_close
-                .get(k)
-                .copied()
-                .flatten()
-                .is_some_and(|c| c >= offset)
+        // Of the fences a directive at `offset` is in, those that end on a
+        // later line.
+        let continues = |offset: usize, within: Pair<bool>| -> Pair<bool> {
+            let mut out = within;
+            for (slot, closed) in out.iter_mut().zip(close) {
+                *slot = *slot && closed.is_none_or(|c| c < offset);
+            }
+            out
         };
         // The fold and the tokens.
         fold(line, &mut folded, &mut at);
@@ -695,65 +810,69 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
         let mut cursor = 0usize;
         for &(position, directive) in &found {
             let offset = at.get(position).copied().unwrap_or(usize::MAX);
-            while here.get(cursor).is_some_and(|&l| l < offset) {
+            while here.get(cursor).is_some_and(|&(l, _)| l < offset) {
                 cursor += 1;
             }
-            let labelled = here.get(cursor) == Some(&offset);
-            hits.push((directive, labelled && !closes_here(offset)));
+            let within = match directive.in_comment() {
+                InComment::Label => match here.get(cursor) {
+                    Some(&(l, fence)) if l == offset => [fence == 0, fence == 1],
+                    _ => [false; 2],
+                },
+                InComment::FirstText => first_text_in(line, offset, open_at_start, work),
+                InComment::Never => [false; 2],
+            };
+            hits.push((directive, continues(offset, within)));
         }
-        for &offset in &here {
-            if label_at(line.get(offset..).unwrap_or(""), work) {
-                hits.push((Directive::EslintConfigComment, !closes_here(offset)));
+        for &(offset, fence) in &here {
+            if fence == 0 && label_at(line.get(offset..).unwrap_or(""), work) {
+                hits.push((
+                    Directive::EslintConfigComment,
+                    continues(offset, [true, false]),
+                ));
             }
         }
         // Whether this line can be a comment under some reading.
-        let comment_like = line.is_empty()
-            || line.starts_with("//")
-            || line.starts_with("/*")
-            || open_at_start
+        let lead = lead(line);
+        let blank = lead.is_empty();
+        let comment_like = blank
+            || lead.starts_with("//")
+            || lead.starts_with("/*")
+            || lead.starts_with("<!--")
+            || open_at_start.contains(&true)
             || (k == 0 && line.starts_with("#!"));
         let leading_here = leading && comment_like;
         for (directive, continues) in hits.drain(..) {
             if let Some(slot) = counts.get_mut(directive.index()) {
                 *slot += 1;
             }
-            let text = if continues {
-                side.text_chain(k + 1, &holds_close, chains, work)
-            } else {
-                NONE
-            };
             let mut site = Site {
                 directive,
                 line: side.id(k),
-                text,
                 next: NONE,
                 skipped: 0,
                 covered: NONE,
-                block_next: NONE,
-                block_skipped: 0,
-                block_covered: NONE,
+                blocks: [Block::NONE; 2],
                 near: NONE,
                 leading: false,
                 above: NONE,
             };
+            let next_line = directive.reach() == Reach::NextLine;
+            for (fence, slot) in site.blocks.iter_mut().enumerate() {
+                if !continues.get(fence).copied().unwrap_or(false) {
+                    continue;
+                }
+                slot.text = side.text_chain(fence, k + 1, &last_close, chains, work);
+                if next_line {
+                    let from = next_close
+                        .get(k + 1)
+                        .and_then(|pair| pair.get(fence).copied().flatten())
+                        .map_or(n, |close| close + 1);
+                    (slot.next, slot.skipped, slot.covered) = side.covered(from, &next_code);
+                }
+            }
             match directive.reach() {
                 Reach::NextLine => {
-                    let reading = |from: usize| -> (usize, usize, usize) {
-                        let next = if from < n { side.id(from) } else { END };
-                        match next_code.get(from).copied().flatten() {
-                            Some(covered) => (next, covered - from, side.id(covered)),
-                            None => (next, 0, END),
-                        }
-                    };
-                    (site.next, site.skipped, site.covered) = reading(k + 1);
-                    if open {
-                        let from = next_close
-                            .get(k + 1)
-                            .copied()
-                            .flatten()
-                            .map_or(n, |close| close + 1);
-                        (site.block_next, site.block_skipped, site.block_covered) = reading(from);
-                    }
+                    (site.next, site.skipped, site.covered) = side.covered(k + 1, &next_code);
                 }
                 Reach::OwnLine => {}
                 Reach::RangeStart => site.near = last_filled.map_or(START, |p| side.id(p)),
@@ -774,10 +893,10 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
         if !comment_like {
             leading = false;
         }
-        if leading && !line.is_empty() {
-            above = chains.link(false, above, side.id(k), work);
-        }
-        if !line.is_empty() {
+        if !blank {
+            if leading {
+                above = chains.link(false, above, side.id(k), work);
+            }
             last_filled = Some(k);
         }
     }
@@ -1567,17 +1686,22 @@ mod tests {
 
     #[test]
     fn open_block_comment_covers_after_its_end() {
-        let base = "/* @ts-ignore\n  reason\n  more */\nfoo()\nbar()\n";
+        let open = "/* eslint-disable-next-line\n  no-console\n  -- why */\n";
+        let base = format!("{open}foo()\nbar()\n");
         assert_eq!(
-            kinds(base, "/* @ts-ignore\n  reason\n  more */\nfoo(1)\nbar()\n"),
-            vec![D::TsIgnore]
+            kinds(&base, &format!("{open}foo(1)\nbar()\n")),
+            vec![D::EslintDisableNextLine]
         );
+        assert_eq!(kinds(&base, &format!("{open}foo()\nbar(1)\n")), vec![]);
+        // Never closed: the rest of the side is the comment's text.
         assert_eq!(
-            kinds(base, "/* @ts-ignore\n  reason\n  more */\nfoo()\nbar(1)\n"),
-            vec![]
+            kinds(
+                "/* eslint-disable-next-line\na()\nb()\n",
+                "/* eslint-disable-next-line\na()\nb(1)\n"
+            ),
+            vec![D::EslintDisableNextLine]
         );
-        // Never closed: the rest of the side is the comment's text, and
-        // under the line reading `a()` is the covered line; both bind it.
+        // Under the line reading `a()` is the covered line.
         assert_eq!(
             kinds("/* @ts-ignore\na()\n", "/* @ts-ignore\na(1)\n"),
             vec![D::TsIgnore]
@@ -1623,7 +1747,6 @@ mod tests {
             "/* exported x */\na()\n",
             "/*\neslint no-console: off\n*/\na()\n",
             "/* eslint-foo bar */\na()\n",
-            "/** eslint no-console: off */\na()\n",
             "/*\u{A0}eslint no-console: off */\na()\n",
         ] {
             assert_eq!(added(text), vec![D::EslintConfigComment], "{text:?}");
@@ -1767,6 +1890,213 @@ mod tests {
         assert_eq!(kinds(base, after), vec![]);
     }
 
+    /// Review of #300, finding 7: a `/*` right after a `*` that closes an
+    /// earlier, unreal opener (one in a string or a `//` comment) starts a
+    /// comment too, so labels are looked for at every `/*`.
+    #[test]
+    fn config_comment_overlapping_a_close() {
+        for after in [
+            "f(\"/*\", 6 */* eslint no-console: off */ 7)\na()\n",
+            "// see src/**\nconst n = 6 */* eslint no-console: off */ 7\na()\n",
+            "const n = 6 */* eslint no-console: off */ 7\na()\n",
+        ] {
+            assert_eq!(
+                kinds("a()\n", after),
+                vec![D::EslintConfigComment],
+                "{after:?}"
+            );
+        }
+    }
+
+    /// Review of #300, finding 8: a `/*` in a string or a glob opens no
+    /// comment the directive is in, so the line below some later `*/` is
+    /// not its line.
+    #[test]
+    fn unrelated_block_opener_above_a_directive_binds_nothing() {
+        let upload = |sig: &str| {
+            format!(
+                "export const Up = () => <input type=\"file\" accept=\"image/*\" />\n\n// @ts-expect-error untyped\nfoo(bar)\n\n/** Adds two numbers. */\nexport function add({sig}) {{\n  return 1\n}}\n"
+            )
+        };
+        let view = |title: &str, rule: &str| {
+            format!(
+                "const files = import.meta.glob('./pages/*.tsx')\n// {rule}\nconsole.log(files)\nfunction V() {{\n  return <div>\n    {{/* header */}}\n    <H title={title} />\n  </div>\n}}\n"
+            )
+        };
+        assert_eq!(kinds(&upload("a"), &upload("a, b")), vec![]);
+        for rule in [
+            "eslint-disable-next-line no-console",
+            "oxlint-disable-next-line no-console",
+            "biome-ignore lint/suspicious/noConsole: r",
+            "@ts-ignore",
+        ] {
+            assert_eq!(
+                kinds(&view("{1}", rule), &view("{2}", rule)),
+                vec![],
+                "{rule}"
+            );
+        }
+        // TypeScript reads a block comment's last line only, and ESLint
+        // and oxlint a comment's label only.
+        for (base, after) in [
+            (
+                "/* @ts-ignore\n  reason */\nfoo()\n",
+                "/* @ts-ignore\n  reason */\nfoo(1)\n",
+            ),
+            (
+                "/* see eslint-disable-next-line\n  for more */\nfoo()\n",
+                "/* see eslint-disable-next-line\n  for more */\nfoo(1)\n",
+            ),
+        ] {
+            assert_eq!(kinds(base, after), vec![], "{after:?}");
+        }
+    }
+
+    /// The other side of finding 8: where a tool reads the directive
+    /// inside a block comment, the line below its end is bound, and the
+    /// rest of the line that ends it.
+    #[test]
+    fn directive_inside_a_block_comment_binds_below_its_end() {
+        let cases = [
+            (
+                "a()\n/*\n  eslint-disable-next-line no-console\n  -- why */\nfoo()\nz()\n",
+                D::EslintDisableNextLine,
+            ),
+            (
+                "a() /* oxlint-disable-next-line no-console\n */ foo()\nz()\n",
+                D::OxlintDisableNextLine,
+            ),
+            (
+                "/** biome-ignore lint/x: r\n * more\n */\nfoo()\nz()\n",
+                D::BiomeIgnore,
+            ),
+            (
+                "/*\n * note\n * biome-ignore lint/x: r\n * more\n */\nfoo()\nz()\n",
+                D::BiomeIgnore,
+            ),
+            (
+                "/*\n * note\n * biome-ignore lint/x: r\n * more\n */ foo()\nz()\n",
+                D::BiomeIgnore,
+            ),
+        ];
+        for (base, want) in cases {
+            assert_eq!(
+                kinds(base, &base.replace("foo()", "foo(bad)")),
+                vec![want],
+                "{base:?}"
+            );
+        }
+        let base = "/*\n * biome-ignore lint/x: r\n * more\n */\nfoo()\nz()\n";
+        assert_eq!(kinds(base, &base.replace("z()", "z(1)")), vec![]);
+    }
+
+    /// Review of #300, finding 9: the value of a `/**` comment starts with
+    /// `*`, which ESLint's label pattern never matches, so a JSDoc comment
+    /// is never a configuration comment.
+    #[test]
+    fn jsdoc_starting_with_a_label_word_passes() {
+        for comment in [
+            "/**\n * exported for testing only\n */\n",
+            "/**\n * global rate limit, per minute\n */\n",
+            "/** global rate limit */\n",
+            "/** eslint no-console: off */\n",
+            "/*\n * exported for testing only\n */\n",
+        ] {
+            assert_eq!(
+                kinds(
+                    "export const a = 1\n",
+                    &format!("{comment}export const a = 2\n")
+                ),
+                vec![],
+                "{comment:?}"
+            );
+        }
+    }
+
+    /// Review of #300, finding 10: U+3164 and three more code points that
+    /// render as nothing are JavaScript identifiers, so a line of one is
+    /// code and a line that starts with one is another line.
+    #[test]
+    fn invisible_identifiers_are_code() {
+        for id in ["\u{3164}", "\u{115F}", "\u{1160}", "\u{FFA0}"] {
+            let checked = "// @ts-check\nconst a = 1\n";
+            for after in [
+                format!("{id}// @ts-check\n:;\nconst a = 1\n"),
+                format!("{id}\n// @ts-check\n:;\nconst a = 1\n"),
+            ] {
+                assert_eq!(kinds(checked, &after), vec![D::TsCheck], "{after:?}");
+            }
+            assert_eq!(
+                kinds(
+                    "// @ts-expect-error x\nfoo(bar)\n",
+                    &format!("// @ts-expect-error x\n{id}foo(bar)\n")
+                ),
+                vec![D::TsExpectError],
+                "{id:?}"
+            );
+        }
+        // U+200B is white space to TypeScript's scanner and an identifier
+        // nowhere, so a line of it does not end the leading comments.
+        assert_eq!(
+            kinds(
+                "x()\n\u{200B}\n// @ts-nocheck\nconst a = 1\n",
+                "// x()\n\u{200B}\n// @ts-nocheck\nconst a = 1\n"
+            ),
+            vec![D::TsNocheck]
+        );
+    }
+
+    /// Review of #300, finding 11: `<!-- ... -->` is the block comment of
+    /// Vue, Svelte and HTML, read as `/* ... */` is.
+    #[test]
+    fn html_comment_is_a_block_comment() {
+        let cases = [
+            (
+                "<!-- biome-ignore lint/a11y/x: r\n  more -->\n<Foo />\n",
+                "<!-- biome-ignore lint/a11y/x: r\n  more -->\n<Foo bad />\n",
+                D::BiomeIgnore,
+            ),
+            (
+                "<!--\n  note\n  biome-ignore lint/a11y/x: r\n  more -->\n<Foo />\n",
+                "<!--\n  note\n  biome-ignore lint/a11y/x: r\n  more -->\n<Foo bad />\n",
+                D::BiomeIgnore,
+            ),
+            (
+                "<!-- eslint-disable\n  vue/no-x -->\n<Foo />\n",
+                "<!-- eslint-disable\n  -->\n<Foo />\n",
+                D::EslintDisable,
+            ),
+            (
+                "<!-- eslint-disable-next-line\n  vue/no-x -->\n<Foo />\n",
+                "<!-- eslint-disable-next-line\n  vue/no-x -->\n<Foo bad />\n",
+                D::EslintDisableNextLine,
+            ),
+            (
+                "<p />\n<!-- biome-ignore-all lint: r -->\n",
+                "<!-- <p /> -->\n<!-- biome-ignore-all lint: r -->\n",
+                D::BiomeIgnoreAll,
+            ),
+        ];
+        for (base, after, want) in cases {
+            assert_eq!(
+                kinds_at("src/a.vue", Some(base), Some(after)),
+                vec![want],
+                "{after:?}"
+            );
+        }
+        // A closed comment binds the next line, not one below a later
+        // `-->`.
+        let base = "<!-- eslint-disable-next-line vue/no-x -->\n<Foo />\n<!-- b -->\n<Bar />\n";
+        assert_eq!(
+            kinds_at(
+                "src/a.vue",
+                Some(base),
+                Some(&base.replace("<Bar />", "<Bar b />"))
+            ),
+            vec![]
+        );
+    }
+
     /// The bound of the comparisons: every line compared byte for byte
     /// while the lines of both sides are sorted, n log n in all.
     fn compare_bound(bytes: usize, lines: usize) -> usize {
@@ -1775,13 +2105,13 @@ mod tests {
     }
 
     /// The scan is linear, the comparisons n log n: hostile sides cost at
-    /// most 3 line visits, 8 bytes read per input byte and 2 chain steps,
+    /// most 3 line visits, 8 bytes read per input byte and 3 chain steps,
     /// each per line and line model, and give the verdict. The last two
     /// shapes are the review's of #300 (finding 6): an open comment and a
     /// directive repeated on one line, quadratic before.
     #[test]
     fn directive_scan_is_linear() {
-        let cases: [(String, Vec<Directive>); 6] = [
+        let cases: [(String, Vec<Directive>); 10] = [
             ("// @ts-ignore\n".repeat(200_000), vec![D::TsIgnore]),
             ("/* @ts-ignore\n".repeat(100_000), vec![D::TsIgnore]),
             (
@@ -1799,6 +2129,21 @@ mod tests {
             (
                 format!("{}\n", "a() // eslint-disable-line x ".repeat(40_000)),
                 vec![D::EslintDisableLine],
+            ),
+            // Openers, stars and closers on one line; a first text after
+            // a long run of stars, repeated; HTML comments never closed.
+            (format!("{}\n", "*/*".repeat(200_000)), vec![]),
+            (
+                format!("/*{}\n", " * * * biome-ignore".repeat(40_000)),
+                vec![D::BiomeIgnore],
+            ),
+            (
+                "<!-- eslint-disable-next-line\n".repeat(50_000),
+                vec![D::EslintDisableNextLine],
+            ),
+            (
+                format!("/*\n<!--\n{}", "* biome-ignore x\n".repeat(60_000)),
+                vec![D::BiomeIgnore],
             ),
         ];
         for (text, want) in &cases {
@@ -1823,7 +2168,7 @@ mod tests {
                 "{} bytes compared, {bytes} bytes, {lines} lines",
                 work.compared
             );
-            assert!(work.chained <= 2 * lines, "{} chain steps", work.chained);
+            assert!(work.chained <= 3 * lines, "{} chain steps", work.chained);
             // Both sides the same: the base is scanned too, and passes.
             let mut work = Work::default();
             assert_eq!(refused(after.as_ref(), after.as_ref(), &mut work), vec![]);
@@ -1834,7 +2179,7 @@ mod tests {
                 "{} bytes compared",
                 work.compared
             );
-            assert!(work.chained <= 4 * lines, "{} chain steps", work.chained);
+            assert!(work.chained <= 6 * lines, "{} chain steps", work.chained);
         }
     }
 }
