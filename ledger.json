@@ -2935,16 +2935,16 @@
    "title": "Patch policy: refuse suppression directives a fix adds (@ts-ignore, @ts-expect-error, eslint-disable, biome-ignore)",
    "epic": null,
    "order": 115,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "52b751e2",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 300,
    "note": "",
-   "updated_at": "2026-12-12T10:00:09+00:00",
+   "updated_at": "2026-12-14T16:03:10+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3164,14 +3164,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-11T12:12:12+00:00",
-   "issue": 233,
-   "from": "implementing",
-   "to": "plan-review",
-   "by": "681d6050",
-   "note": "Part 2 addendum posted (PR 2 code + pod-order harness, PR 3 docs/Closes); 1 decision: packages/prisma/.env base symlink (guard step A recommended)"
-  },
   {
    "at": "2026-12-11T12:17:25+00:00",
    "issue": 233,
@@ -3563,6 +3555,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-14T16:03:10+00:00",
+   "issue": 282,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "52b751e2",
+   "note": null
   }
  ],
  "open": [
@@ -3591,7 +3591,7 @@
   299
  ],
  "xopen": [],
- "updated_at": "2026-12-12T10:21:41+00:00",
+ "updated_at": "2026-12-14T16:03:10+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3601,7 +3601,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797061707,
+  "at": 1797264190,
   "private": false
  },
  "schema": 2,
