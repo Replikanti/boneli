@@ -23,7 +23,7 @@
 //!
 //! [`patch_policy`] judges a fix diff before it is verified: size,
 //! forbidden paths, binaries, symlinks and disabled tests (ADR-013), and
-//! the suppression directives a fix adds or ends (ADR-079). The
+//! the suppression directives a fix adds or ends (ADR-081). The
 //! run asks for it with `CheckPatch` after `FixWritten` and gates on the
 //! `PatchChecked` result (ADR-023).
 //!

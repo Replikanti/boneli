@@ -21,7 +21,7 @@
 //! that does not decode; nothing then modifies the file. Error details
 //! name the file and the line, never content (ADR-008, D9).
 //!
-//! Versions (ADR-069, D5; ADR-079, D5): `create` writes version 4 of the
+//! Versions (ADR-069, D5; ADR-081, D5): `create` writes version 4 of the
 //! run log, the one version `load` and `append` read. A log of version 1
 //! or 2 (ADR-012, ADR-023 D7), whose events name no transcript, and one of
 //! version 3, whose patch checks did not judge suppression directives,

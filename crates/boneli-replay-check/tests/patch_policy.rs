@@ -1,7 +1,7 @@
 //! The patch policy on inputs the domain's own tests cannot hold
 //! (ADR-013): the core token scan covers every file of the domain
 //! package, so realistic JavaScript (`async`, `await`, `process.env`),
-//! ESLint's environment comment (ADR-079) and the one timing test, which
+//! ESLint's environment comment (ADR-081) and the one timing test, which
 //! needs a clock, live here.
 
 use std::collections::BTreeMap;
@@ -223,7 +223,7 @@ fn realistic_js_fixtures() {
     );
 }
 
-/// ESLint's environment comment is a configuration comment (ADR-079, D1);
+/// ESLint's environment comment is a configuration comment (ADR-081, D1);
 /// the core token scan bans its label in domain sources, which match it as
 /// `eslint-` followed by a word.
 #[test]
@@ -254,7 +254,7 @@ fn eslint_environment_comment_is_refused() {
 }
 
 /// A realistic async React component with the shapes the measurement of
-/// ADR-079 found in human fixes: a rule-specific
+/// ADR-081 found in human fixes: a rule-specific
 /// `eslint-disable-next-line` over a hook's dependency array added, and a
 /// JSX `@ts-expect-error` over a component's props kept while the line it
 /// covers is edited. An edit elsewhere passes.
@@ -491,14 +491,14 @@ fn random_patch(rng: &mut Rng) -> (Patch, PatchLimits) {
     )
 }
 
-/// 10,000 pseudo-random patches never panic, always give the same verdict
+/// 20,000 pseudo-random patches never panic, always give the same verdict
 /// twice, and a pass respects the limits.
 #[test]
 fn policy_never_panics() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let mut passes = 0;
     let mut judged = 0;
-    for _ in 0..10_000 {
+    for _ in 0..20_000 {
         let (patch, limits) = random_patch(&mut rng);
         let verdict = patch_policy(&patch, &limits);
         assert_eq!(verdict, patch_policy(&patch, &limits), "{patch:?}");

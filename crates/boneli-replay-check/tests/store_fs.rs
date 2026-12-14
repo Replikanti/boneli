@@ -207,7 +207,7 @@ fn rerun_after_restart_reads_questions_from_disk() {
 }
 
 /// A run logged before version 4 that ended with questions does not
-/// answer a re-run (ADR-069, D5; ADR-079, D5): its header is rewritten to
+/// answer a re-run (ADR-069, D5; ADR-081, D5): its header is rewritten to
 /// version 1, 2 or 3 before the store reopens, and the re-run fails closed
 /// with `Store(Unavailable)` before a run id is taken, so the next run gets
 /// `run-2` and the agent sees no second triage request for the re-run.

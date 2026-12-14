@@ -1,5 +1,5 @@
 //! The run log format, version 4 (ADR-012, D3; ADR-023, D7; ADR-069, D5;
-//! ADR-079, D5):
+//! ADR-081, D5):
 //! one JSON object per line, encoded and decoded by hand over
 //! `boneli_json::Value` (ADR-008).
 //!
@@ -22,7 +22,7 @@
 //! Logs of versions 1 and 2 are refused (ADR-069, D5): their agent events
 //! name no transcript, and reading them would need a value that says "not
 //! recorded", which the domain would then have to accept on events where
-//! no model ran. Logs of version 3 are refused too (ADR-079, D5): a
+//! no model ran. Logs of version 3 are refused too (ADR-081, D5): a
 //! `PatchChecked` pass in one was judged without suppression directives,
 //! so reading it would record a pass the policy no longer gives. No such
 //! log exists outside tests: nothing but the replay gate writes run logs
@@ -61,7 +61,7 @@ pub const MAX_LINE_BYTES: usize = 8_388_608;
 /// → `verdict` → `violations` → violation → `problem` (ADR-023, D7; 3 in
 /// version 1, ADR-012 D3). A transcript object adds depth 2 only, so
 /// version 3 keeps the limit (ADR-069, D5), and so does version 4, whose
-/// `SuppressesChecks` names its directive as a string (ADR-079, D5).
+/// `SuppressesChecks` names its directive as a string (ADR-081, D5).
 pub const MAX_DEPTH: usize = 6;
 
 /// The most values in one line: 2^16, where the per-value memory term of
@@ -74,7 +74,7 @@ pub const MAX_VALUES: usize = 65_536;
 /// The `format` of the header.
 const FORMAT: &str = "boneli-run-log";
 
-/// The one version this store reads and writes (ADR-069, D5; ADR-079, D5).
+/// The one version this store reads and writes (ADR-069, D5; ADR-081, D5).
 const VERSION: u64 = 4;
 
 /// Why a line does not decode. Only static text, so no content of the line
@@ -1981,7 +1981,7 @@ mod tests {
 
     /// Headers of versions 1 to 3 are refused with static text, and so is
     /// every other version; version 4 is the one read (ADR-069, D5;
-    /// ADR-079, D5).
+    /// ADR-081, D5).
     #[test]
     fn headers_before_version_4_are_refused() {
         let header = |version: &str| {
@@ -2297,7 +2297,7 @@ mod tests {
     }
 
     /// A directive is named by its exact variant name: a look-alike or a
-    /// differently cased name is an unknown variant (ADR-079, D5).
+    /// differently cased name is an unknown variant (ADR-081, D5).
     #[test]
     fn unknown_directive_name_is_refused() {
         let line = |directive: &str| {

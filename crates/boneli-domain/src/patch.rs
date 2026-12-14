@@ -260,7 +260,7 @@ pub enum PatchViolation {
         reason: TestDisabling,
     },
     /// The change adds a suppression directive, moves one onto other
-    /// code, or removes an ending one (ADR-079).
+    /// code, or removes an ending one (ADR-081).
     SuppressesChecks {
         /// The change.
         index: usize,
@@ -297,7 +297,7 @@ pub enum PatchVerdict {
 ///    `Gitlink`, `NotText`, `Link`, then `DisablesTests` for each marker
 ///    in [`Marker`] order, `DeletedTestFile`, `TestsRemoved` and
 ///    `TestConfigChanged`, then `SuppressesChecks` for each refused
-///    directive in [`Directive`] order (ADR-079).
+///    directive in [`Directive`] order (ADR-081).
 /// 6. No violation: `Pass`.
 ///
 /// No input panics: arithmetic is checked or saturating, and indexing goes
@@ -2293,7 +2293,7 @@ mod tests {
     }
 
     /// `SuppressesChecks` comes after every `DisablesTests` of its change,
-    /// in directive order, and changes stay in index order (ADR-079).
+    /// in directive order, and changes stay in index order (ADR-081).
     #[test]
     fn violations_follow_disabled_tests_in_order() {
         let suppresses = |index, directive| PatchViolation::SuppressesChecks { index, directive };

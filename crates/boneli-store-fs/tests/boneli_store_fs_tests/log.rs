@@ -552,7 +552,7 @@ fn make_version(path: &Path, version: u8) {
 /// Logs of versions 1 and 2, whose events name no transcript, and of
 /// version 3, whose patch checks did not judge suppression directives, are
 /// refused at `load` and at `append` with the file unchanged (ADR-069, D5;
-/// ADR-079, D5), with and without event lines, and versions 1 and 2 with
+/// ADR-081, D5), with and without event lines, and versions 1 and 2 with
 /// the event lines of their own version.
 #[test]
 fn logs_before_version_4_are_refused() {
@@ -616,7 +616,7 @@ fn fix_and_patch_check_load() {
 /// for each of `files` changes, the most violations one change can have
 /// (`Forbidden`, `Gitlink`, `NotText`, `Link` with a payload, every
 /// marker and the three other test families, and every suppression
-/// directive, ADR-079), each at its most values.
+/// directive, ADR-081), each at its most values.
 fn worst_case_check(files: usize) -> RunEvent {
     let mut violations = vec![PatchViolation::TooManyLines { limit: u32::MAX }];
     for index in 0..files {
@@ -662,7 +662,7 @@ fn worst_case_check(files: usize) -> RunEvent {
     }
 }
 
-/// The log-line bound of a verdict (ADR-023, D7; ADR-079, D5): 17 values
+/// The log-line bound of a verdict (ADR-023, D7; ADR-081, D5): 17 values
 /// for the event and the size violation, 202 per change (134 before, plus
 /// 17 `SuppressesChecks` of 4 values each), so 324 changes are 65,465
 /// values and append, and 325 are 65,667, above `MAX_VALUES`, and are
