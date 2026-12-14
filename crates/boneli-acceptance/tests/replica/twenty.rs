@@ -409,8 +409,9 @@ fn variables(environment: &Environment, junit: &str) -> Vec<(String, String)> {
 /// The trace's hook (`--require` through `NODE_OPTIONS`), on Node 26's
 /// `module.registerHooks`: every CommonJS and ES module a process loads,
 /// by its resolved file; for vite's bundled configuration under
-/// `.cache/vite-temp`, every file the bundle holds, by the sources of the
-/// source map vite 8 writes into it (only their names are kept); every
+/// `.cache/vite-temp`, or compiled from memory where the package is
+/// CommonJS, every file the bundle holds, by the sources of the source
+/// map vite 8 writes into it (only their names are kept); every
 /// workspace
 /// file read through `fs`, and every workspace name looked up and missing
 /// (`exists`, `stat`, `access`, `readFile`), which shows the names a tool
@@ -446,6 +447,14 @@ if (typeof mod.registerHooks === "function") {
     return result;
   } });
   log("hooks", "registerHooks");
+  const compile = mod.prototype._compile;
+  mod.prototype._compile = function (content, filename, ...rest) {
+    if (typeof filename === "string" && filename.startsWith("/workspace/")) {
+      log("load", filename);
+      try { for (const s of sources(String(content))) { log("bundled", s.startsWith("file:") ? fileURLToPath(s) : path.resolve(path.dirname(filename), s)); } } catch { log("bundled", "/workspace/(source map unread)"); }
+    }
+    return compile.call(this, content, filename, ...rest);
+  };
 } else {
   const load = mod.prototype.load;
   mod.prototype.load = function (filename) { log("load", filename); return load.apply(this, arguments); };
