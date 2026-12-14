@@ -187,8 +187,8 @@ pub mod event_store {
     use super::*;
     use crate::store::{EventStore, RunLog, RunStart, StoreError};
     use boneli_domain::{
-        ChangeProblem, CitationProblem, ForbiddenClass, LinkProblem, Marker, NotText, PatchCheck,
-        PatchLimits, PatchVerdict, PatchViolation, RunEvent, TestDisabling, Transcript,
+        ChangeProblem, CitationProblem, Directive, ForbiddenClass, LinkProblem, Marker, NotText,
+        PatchCheck, PatchLimits, PatchVerdict, PatchViolation, RunEvent, TestDisabling, Transcript,
         TriageVerdict, UnreadablePath, Usage,
     };
     use core::num::NonZeroU32;
@@ -397,6 +397,10 @@ pub mod event_store {
             PatchViolation::DisablesTests {
                 index: usize::MAX,
                 reason: TestDisabling::Marker(Marker::Fcontext),
+            },
+            PatchViolation::SuppressesChecks {
+                index: usize::MAX,
+                directive: Directive::BiomeIgnoreEnd,
             },
         ]
     }

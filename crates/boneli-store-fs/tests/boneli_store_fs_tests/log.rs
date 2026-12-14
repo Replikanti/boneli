@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use boneli_app::{EventStore, RunLog, RunStart, StoreError};
 use boneli_domain::{
-    Budget, CommitSha, EvidenceRef, ForbiddenClass, LinkProblem, Marker, NotText, PatchCheck,
-    PatchLimits, PatchVerdict, PatchViolation, RunEvent, RunId, TestDisabling, Ticket,
+    Budget, CommitSha, Directive, EvidenceRef, ForbiddenClass, LinkProblem, Marker, NotText,
+    PatchCheck, PatchLimits, PatchVerdict, PatchViolation, RunEvent, RunId, TestDisabling, Ticket,
     TicketSource, Transcript, TriageVerdict, Usage,
 };
 use boneli_store_fs::{FsStore, MAX_DEPTH, MAX_LINE_BYTES, MAX_VALUES};
@@ -21,7 +21,7 @@ const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 /// The header line `create` writes for [`start`], without its `\n`.
 fn header_line(run: &str) -> String {
     format!(
-        "{{\"format\":\"boneli-run-log\",\"version\":3,\"run\":\"{run}\",\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}},\"previous\":null}}"
+        "{{\"format\":\"boneli-run-log\",\"version\":4,\"run\":\"{run}\",\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}},\"previous\":null}}"
     )
 }
 
@@ -172,11 +172,11 @@ fn unknown_format_or_version_fails_closed() {
     let path = log_path(fresh.store.root(), &run);
     let good = header_line("run-1");
     for header in [
-        good.replace("\"version\":3", "\"version\":4"),
-        good.replace("\"version\":3", "\"version\":0"),
-        good.replace("\"version\":3", "\"version\":3.0"),
-        good.replace("\"version\":3", "\"version\":\"3\""),
-        good.replace("\"version\":3", "\"version\":1.0"),
+        good.replace("\"version\":4", "\"version\":5"),
+        good.replace("\"version\":4", "\"version\":0"),
+        good.replace("\"version\":4", "\"version\":4.0"),
+        good.replace("\"version\":4", "\"version\":\"4\""),
+        good.replace("\"version\":4", "\"version\":1.0"),
         good.replace("boneli-run-log", "boneli-run-log2"),
         good.replace(",\"previous\":null}", ",\"previous\":null,\"extra\":0}"),
         good.replace(",\"previous\":null}", "}"),
@@ -544,28 +544,34 @@ fn with_transcripts() -> Vec<RunEvent> {
 fn make_version(path: &Path, version: u8) {
     let text = std::fs::read_to_string(path).expect("read");
     let (header, rest) = text.split_once('\n').expect("a header line");
-    assert!(header.contains("\"version\":3,"), "{header}");
-    let header = header.replace("\"version\":3,", &format!("\"version\":{version},"));
+    assert!(header.contains("\"version\":4,"), "{header}");
+    let header = header.replace("\"version\":4,", &format!("\"version\":{version},"));
     std::fs::write(path, format!("{header}\n{rest}")).expect("write");
 }
 
-/// Logs of versions 1 and 2, whose events name no transcript, are refused
-/// at `load` and at `append` with the file unchanged (ADR-069, D5), with
-/// and without event lines, and with the event lines of their own
-/// version.
+/// Logs of versions 1 and 2, whose events name no transcript, and of
+/// version 3, whose patch checks did not judge suppression directives, are
+/// refused at `load` and at `append` with the file unchanged (ADR-069, D5;
+/// ADR-079, D5), with and without event lines, and versions 1 and 2 with
+/// the event lines of their own version.
 #[test]
-fn logs_before_version_3_are_refused() {
-    for version in [1, 2] {
-        let fresh = Fresh::new("before-v3");
+fn logs_before_version_4_are_refused() {
+    for version in [1, 2, 3] {
+        let fresh = Fresh::new("before-v4");
         let run = id("run-1");
         fresh.create(&run, &start()).expect("create");
         let path = log_path(fresh.store.root(), &run);
         make_version(&path, version);
         assert_fails_closed(&fresh, &run, &path, Some(1), "an old header alone");
         let detail = unavailable_detail(fresh.load(&run));
-        assert!(detail.contains("before version 3"), "{detail}");
+        let before = if version == 3 {
+            "before version 4"
+        } else {
+            "before version 3"
+        };
+        assert!(detail.contains(before), "{detail}");
 
-        let fresh = Fresh::new("before-v3-events");
+        let fresh = Fresh::new("before-v4-events");
         fresh.create(&run, &start()).expect("create");
         for event in with_transcripts() {
             fresh.append(&run, &event).expect("append");
@@ -591,7 +597,7 @@ fn patch_checked() -> RunEvent {
     }
 }
 
-/// `PatchChecked` after a `FixWritten` loads in version 3.
+/// `PatchChecked` after a `FixWritten` loads in version 4.
 #[test]
 fn fix_and_patch_check_load() {
     let fresh = Fresh::new("fix-patch");
@@ -609,7 +615,8 @@ fn fix_and_patch_check_load() {
 /// The worst-case `PatchChecked` line of ADR-023 D7: a size violation and,
 /// for each of `files` changes, the most violations one change can have
 /// (`Forbidden`, `Gitlink`, `NotText`, `Link` with a payload, every
-/// marker and the three other test families), each at its most values.
+/// marker and the three other test families, and every suppression
+/// directive, ADR-079), each at its most values.
 fn worst_case_check(files: usize) -> RunEvent {
     let mut violations = vec![PatchViolation::TooManyLines { limit: u32::MAX }];
     for index in 0..files {
@@ -639,6 +646,9 @@ fn worst_case_check(files: usize) -> RunEvent {
         ] {
             violations.push(PatchViolation::DisablesTests { index, reason });
         }
+        for directive in Directive::ALL {
+            violations.push(PatchViolation::SuppressesChecks { index, directive });
+        }
     }
     RunEvent::PatchChecked {
         check: PatchCheck::Judged {
@@ -652,21 +662,23 @@ fn worst_case_check(files: usize) -> RunEvent {
     }
 }
 
-/// The log-line bound of a verdict (ADR-023, D7): 17 values for the event
-/// and the size violation, 134 per change, so 488 changes are 65,409
-/// values and append, and 489 are 65,543, above `MAX_VALUES`, and are
+/// The log-line bound of a verdict (ADR-023, D7; ADR-079, D5): 17 values
+/// for the event and the size violation, 202 per change (134 before, plus
+/// 17 `SuppressesChecks` of 4 values each), so 324 changes are 65,465
+/// values and append, and 325 are 65,667, above `MAX_VALUES`, and are
 /// refused before the file is touched. The worst case nests at
 /// `MAX_DEPTH`.
 #[test]
 fn patch_verdict_line_bound() {
     assert_eq!((MAX_VALUES, MAX_DEPTH), (65_536, 6));
-    assert_eq!(17 + 134 * 488, 65_409);
-    assert_eq!(17 + 134 * 489, 65_543);
+    assert_eq!(134 + 17 * 4, 202);
+    assert_eq!(17 + 202 * 324, 65_465);
+    assert_eq!(17 + 202 * 325, 65_667);
     let (fresh, run, path) = one_run("verdict-bound");
-    let fits = worst_case_check(488);
-    fresh.append(&run, &fits).expect("488 changes fit");
+    let fits = worst_case_check(324);
+    fresh.append(&run, &fits).expect("324 changes fit");
     let before = std::fs::read(&path).expect("read");
-    let refused = unwritable_detail(fresh.append(&run, &worst_case_check(489)));
+    let refused = unwritable_detail(fresh.append(&run, &worst_case_check(325)));
     assert!(refused.contains("TooManyValues"), "{refused}");
     assert_eq!(std::fs::read(&path).expect("read"), before);
     assert_eq!(fresh.load(&run), Ok(log_of(vec![marker(1), fits])));

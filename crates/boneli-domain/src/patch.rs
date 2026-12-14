@@ -4,9 +4,9 @@
 //! [`patch_policy`] is a pure function over a [`Patch`], the changed paths
 //! with their full before and after entries and the base tree's symlinks.
 //! The domain computes everything itself: the line edit distance, the path
-//! classes, the symlink walks and the JS/TS markers, so the verdict never
-//! rests on a number an adapter computed, and the replay gate covers it
-//! (`patch_corpus`). It is deterministic and fails closed: what the policy
+//! classes, the symlink walks, the JS/TS markers and the suppression
+//! directives, so the verdict never rests on a number an adapter
+//! computed, and the replay gate covers it (`patch_corpus`). It is deterministic and fails closed: what the policy
 //! cannot judge (a gitlink, a binary, a link through a link) is refused.
 
 use alloc::collections::BTreeMap;
@@ -17,6 +17,7 @@ use core::num::NonZeroU32;
 
 use crate::gate::{CitationProblem, path_problem};
 use crate::line_diff::{Cost, Over, cost, line_count};
+use crate::patch_directive::{self, Directive};
 use crate::patch_js::{
     Marker, after_declarations, base_declarations, base_marker_counts, has_test_key, marker_counts,
 };
@@ -258,6 +259,14 @@ pub enum PatchViolation {
         /// How.
         reason: TestDisabling,
     },
+    /// The change adds a suppression directive, moves one onto other
+    /// code, or removes an ending one (ADR-079).
+    SuppressesChecks {
+        /// The change.
+        index: usize,
+        /// Which kind.
+        directive: Directive,
+    },
 }
 
 /// The policy's decision.
@@ -287,7 +296,8 @@ pub enum PatchVerdict {
 /// 5. Per change, in index order, each family once: `Forbidden`,
 ///    `Gitlink`, `NotText`, `Link`, then `DisablesTests` for each marker
 ///    in [`Marker`] order, `DeletedTestFile`, `TestsRemoved` and
-///    `TestConfigChanged`.
+///    `TestConfigChanged`, then `SuppressesChecks` for each refused
+///    directive in [`Directive`] order (ADR-079).
 /// 6. No violation: `Pass`.
 ///
 /// No input panics: arithmetic is checked or saturating, and indexing goes
@@ -1148,6 +1158,10 @@ fn judge_change(
     };
     if is_test_config(&change.path, test_key) || guards.contains(&Guard::TestConfig) {
         disables(TestDisabling::TestConfigChanged);
+    }
+    let mut work = patch_directive::Work::default();
+    for directive in patch_directive::refused(before, after, &mut work) {
+        out.push(PatchViolation::SuppressesChecks { index, directive });
     }
 }
 
@@ -2275,6 +2289,43 @@ mod tests {
                 "export default { 'test': { exclude: ['**'] } }\n"
             ),
             changed
+        );
+    }
+
+    /// `SuppressesChecks` comes after every `DisablesTests` of its change,
+    /// in directive order, and changes stay in index order (ADR-079).
+    #[test]
+    fn violations_follow_disabled_tests_in_order() {
+        let suppresses = |index, directive| PatchViolation::SuppressesChecks { index, directive };
+        let verdict = judge(vec![
+            change(
+                "a.test.ts",
+                file(SUITE),
+                file(&format!(
+                    "{SUITE}// eslint-disable-next-line @ts-expect-error\nit.skip('x', f)\n"
+                )),
+            ),
+            change(
+                "b.ts",
+                file("b()\n"),
+                file("// biome-ignore lint: x\nb()\n"),
+            ),
+            change(
+                "jest.config.ts",
+                file("a\n"),
+                file("/* eslint-disable */\na\n"),
+            ),
+        ]);
+        assert_eq!(
+            verdict,
+            reject(vec![
+                disables(0, TestDisabling::Marker(Marker::Skip)),
+                suppresses(0, Directive::TsExpectError),
+                suppresses(0, Directive::EslintDisableNextLine),
+                suppresses(1, Directive::BiomeIgnore),
+                disables(2, TestDisabling::TestConfigChanged),
+                suppresses(2, Directive::EslintDisable),
+            ])
         );
     }
 

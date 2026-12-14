@@ -206,18 +206,18 @@ fn rerun_after_restart_reads_questions_from_disk() {
     assert_eq!(second.run.id(), &RunId::new(String::from("run-2")));
 }
 
-/// A run logged before version 3 that ended with questions does not
-/// answer a re-run (ADR-069, D5): its header is rewritten to version 1 or
-/// 2 before the store reopens, and the re-run fails closed with
-/// `Store(Unavailable)` before a run id is taken, so the next run gets
+/// A run logged before version 4 that ended with questions does not
+/// answer a re-run (ADR-069, D5; ADR-079, D5): its header is rewritten to
+/// version 1, 2 or 3 before the store reopens, and the re-run fails closed
+/// with `Store(Unavailable)` before a run id is taken, so the next run gets
 /// `run-2` and the agent sees no second triage request for the re-run.
 #[test]
-fn rerun_on_a_log_before_version_3_is_refused() {
+fn rerun_on_a_log_before_version_4_is_refused() {
     let scenario = hand_written()
         .into_iter()
         .find(|s| s.name == "rerun-after-questions")
         .expect("the scenario");
-    for version in [1, 2] {
+    for version in [1, 2, 3] {
         let tmp = TempDir::new("rerun-old");
         let root = tmp.0.join("store");
         let jobs = Jobs::of(&scenario);
@@ -234,14 +234,19 @@ fn rerun_on_a_log_before_version_3_is_refused() {
             panic!("one log expected: {logs:?}");
         };
         let text = std::fs::read_to_string(log).expect("read");
-        assert!(text.starts_with("{\"format\":\"boneli-run-log\",\"version\":3,"));
-        let text = text.replacen("\"version\":3,", &format!("\"version\":{version},"), 1);
+        assert!(text.starts_with("{\"format\":\"boneli-run-log\",\"version\":4,"));
+        let text = text.replacen("\"version\":4,", &format!("\"version\":{version},"), 1);
         std::fs::write(log, text).expect("write");
         let store = FsStore::open(&root).expect("reopen");
         let refused = jobs.run(&store, scenario.requests[1].clone());
         match refused {
             Err(DebugTicketError::Store(StoreError::Unavailable { detail })) => {
-                assert!(detail.contains("before version 3"), "{detail}");
+                let before = if version == 3 {
+                    "before version 4"
+                } else {
+                    "before version 3"
+                };
+                assert!(detail.contains(before), "{detail}");
             }
             other => panic!("version {version}: {other:?}"),
         }

@@ -22,7 +22,8 @@
 //! wrote (D7).
 //!
 //! [`patch_policy`] judges a fix diff before it is verified: size,
-//! forbidden paths, binaries, symlinks and disabled tests (ADR-013). The
+//! forbidden paths, binaries, symlinks and disabled tests (ADR-013), and
+//! the suppression directives a fix adds or ends (ADR-079). The
 //! run asks for it with `CheckPatch` after `FixWritten` and gates on the
 //! `PatchChecked` result (ADR-023).
 //!
@@ -52,6 +53,7 @@ pub mod gate;
 pub mod line_diff;
 pub mod patch;
 pub mod patch_corpus;
+pub mod patch_directive;
 pub mod patch_js;
 pub mod patch_path;
 pub mod run;
@@ -80,6 +82,7 @@ pub use patch::{
     BaseLink, Change, ChangeProblem, Entry, EntryKind, LinkProblem, NotText, Patch, PatchLimits,
     PatchVerdict, PatchViolation, TestDisabling, UnreadablePath, patch_policy,
 };
+pub use patch_directive::Directive;
 pub use patch_js::Marker;
 pub use patch_path::ForbiddenClass;
 pub use run::{AgentOutputProblem, JobTranscript, Outcome, Run, Stage};

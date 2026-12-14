@@ -2498,6 +2498,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The patch policy refuses suppression directives (#282, ADR-079,
+  accepted; amends ADR-013 D2 and D7, ADR-023 D5 and D7, ADR-012 D3 and
+  ADR-069 D5). New family `PatchViolation::SuppressesChecks { index,
+  directive }` after `DisablesTests`, with `boneli_domain::Directive`'s
+  17 kinds: TypeScript `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`
+  and a removed `@ts-check`; ESLint and oxlint `-disable`,
+  `-disable-line`, `-disable-next-line` and a removed or moved `-enable`;
+  ESLint configuration comments added, removed or changed; Biome
+  `biome-ignore`, `-all`, `-start` and a removed or moved `-end`. Raw
+  tokens after a fold, in every file type, strings included; each
+  occurrence is bound to the lines it reaches, so a fix that adds one,
+  moves one onto other code or edits the line a base one covers is
+  refused, and one kept with its code passes. Measured on the 767 merged
+  human fixes of ADR-013 D8's corpus: 32 flagged, 20 beyond ADR-013, the
+  policy refuses 124 (16.2 %, was 13.6 %); casts stay out. The run log is
+  format version 4 (`{"kind":"SuppressesChecks","index":n,"directive":s}`);
+  logs of version 3 are refused like those of versions 1 and 2. One
+  change can now carry 202 log values, so the most changed files a
+  worst-case verdict can describe falls from 488 to 324, the file limit
+  #32 must refuse above.
+
 - Lint and typecheck in the fix gate, part 3 of 3 (#233, ADR-075
   accepted; docs only): the full `pod-order` run with Cal.diy's checks in
   pod B (run 48816601857, commit 777b3143, size full, probes 2, all 16

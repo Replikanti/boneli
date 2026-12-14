@@ -1,15 +1,16 @@
 //! The patch policy on inputs the domain's own tests cannot hold
 //! (ADR-013): the core token scan covers every file of the domain
-//! package, so realistic JavaScript (`async`, `await`, `process.env`) and
-//! the one timing test, which needs a clock, live here.
+//! package, so realistic JavaScript (`async`, `await`, `process.env`),
+//! ESLint's environment comment (ADR-079) and the one timing test, which
+//! needs a clock, live here.
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use boneli_domain::{
-    BaseLink, Change, ChangeProblem, Entry, EntryKind, ForbiddenClass, Marker, Patch, PatchLimits,
-    PatchVerdict, PatchViolation, TestDisabling, patch_policy,
+    BaseLink, Change, ChangeProblem, Directive, Entry, EntryKind, ForbiddenClass, Marker, Patch,
+    PatchLimits, PatchVerdict, PatchViolation, TestDisabling, patch_policy,
 };
 
 /// A bound on hostile shapes in a debug build, for `link_walk_is_bounded`
@@ -222,6 +223,90 @@ fn realistic_js_fixtures() {
     );
 }
 
+/// ESLint's environment comment is a configuration comment (ADR-079, D1);
+/// the core token scan bans its label in domain sources, which match it as
+/// `eslint-` followed by a word.
+#[test]
+fn eslint_environment_comment_is_refused() {
+    let base = "describe('totals', () => {\n  it('adds', () => expect(1).toBe(1))\n})\n";
+    let refused = PatchVerdict::Reject(vec![PatchViolation::SuppressesChecks {
+        index: 0,
+        directive: Directive::EslintConfigComment,
+    }]);
+    for comment in [
+        "/* eslint-env jest */\n",
+        "/* eslint-env node, browser */\n",
+        "/*eslint-env mocha*/\n",
+        "/*\neslint-env jest\n*/\n",
+    ] {
+        let after = format!("{comment}{base}");
+        let (verdict, _) = judge(
+            vec![change("src/totals.test.ts", file(base), file(&after))],
+            Vec::new(),
+        );
+        assert_eq!(verdict, refused, "{comment:?} added");
+        let (verdict, _) = judge(
+            vec![change("src/totals.test.ts", file(&after), file(base))],
+            Vec::new(),
+        );
+        assert_eq!(verdict, refused, "{comment:?} removed");
+    }
+}
+
+/// A realistic async React component with the shapes the measurement of
+/// ADR-079 found in human fixes: a rule-specific
+/// `eslint-disable-next-line` over a hook's dependency array added, and a
+/// JSX `@ts-expect-error` over a component's props kept while the line it
+/// covers is edited. An edit elsewhere passes.
+#[test]
+fn realistic_jsx_directives() {
+    let base = r#"import { useEffect, useState } from 'react'
+
+export function Invoice({ id }: { id: string }) {
+  const [total, setTotal] = useState<number | null>(null)
+  useEffect(() => {
+    const load = async () => {
+      const response = await fetch(`/api/invoices/${id}`)
+      setTotal((await response.json()).total)
+    }
+    void load()
+  }, [id])
+  return (
+    <section>
+      {/* @ts-expect-error the provider's props lag behind its types */}
+      <Provider locale="en" />
+      <p>{total ?? '-'}</p>
+    </section>
+  )
+}
+"#;
+    let path = "apps/web/components/Invoice.tsx";
+    let one = |directive| {
+        PatchVerdict::Reject(vec![PatchViolation::SuppressesChecks {
+            index: 0,
+            directive,
+        }])
+    };
+    let hook = base.replace(
+        "  }, [id])
+",
+        "    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
+",
+    );
+    let (verdict, _) = judge(vec![change(path, file(base), file(&hook))], Vec::new());
+    assert_eq!(verdict, one(Directive::EslintDisableNextLine));
+    let props = base.replace(
+        r#"<Provider locale="en" />"#,
+        r#"<Provider locale="en" fallback={null} />"#,
+    );
+    let (verdict, _) = judge(vec![change(path, file(base), file(&props))], Vec::new());
+    assert_eq!(verdict, one(Directive::TsExpectError));
+    let elsewhere = base.replace("total ?? '-'", "total ?? '0'");
+    let (verdict, _) = judge(vec![change(path, file(base), file(&elsewhere))], Vec::new());
+    assert_eq!(verdict, PatchVerdict::Pass { files: 1, lines: 2 });
+}
+
 /// xorshift64*, so the run is the same on every machine.
 struct Rng(u64);
 
@@ -289,6 +374,9 @@ const SNIPPETS: &[&str] = &[
     "\u{A0}",
     "test:",
     "x",
+    "@ts-ignore",
+    "eslint-disable",
+    "/* global",
 ];
 
 const TARGET_PARTS: &[&str] = &[
