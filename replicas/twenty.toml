@@ -80,9 +80,12 @@ environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", YARN_
 # literal brace) and installed without scripts; npm sends the lockfile's
 # registry.npmjs.org URLs to the configured registry. The guard makes
 # every todo a skipped test, ends a file whose worker exits with a code
-# instead of running it again, fails a run in which a worker is
-# force-exited at its end, and writes U+FFFD for every character XML 1.0
-# cannot hold (a few of Twenty's case names hold NUL). `mkdir` without
+# instead of running it again, fails a run in which a worker that ran a
+# file is force-exited at its end, ends a worker restarted for memory as
+# at the end of a run and fails the run if it exits with a code or is
+# still there after 10 s, and writes U+FFFD for every character XML 1.0
+# cannot hold (a few of Twenty's case names hold NUL). It takes two
+# strings: the format allows 4,096 B in one. `mkdir` without
 # `-p`: a checkout that ships `boneli-tools` fails the step instead of
 # supplying either reporter.
 [[prepare.step]]

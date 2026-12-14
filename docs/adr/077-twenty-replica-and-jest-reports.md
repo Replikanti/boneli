@@ -80,9 +80,10 @@ commands put the two last or before an option, never before a path;
 
 The fixture's lockfile is 1,996 B in compact JSON, 2,032 B with the braces
 doubled, under the format's 4,096 B per string (ADR-058); the
-guard is 3,786 B as written, 3,860 B with its braces doubled (3,468 B and
-3,524 B in part 1, before it failed forced exits and cleaned the results,
-D4); the tools tree is 134 nodes.
+guard is 5,607 B as written and needs two strings, 3,380 B and 2,351 B
+with the braces doubled, which the step writes one after the other (3,468
+B in part 1, one string, before it failed forced exits, judged memory
+restarts and cleaned the results, D4); the tools tree is 134 nodes.
 
 **Why not our own reporter written into the configuration** for the whole
 report: code to own and review per runner, while jest-junit's report
@@ -273,10 +274,11 @@ file and as a single test (measured in the pod before the guard: green,
 the file ran twice). The guard installs itself on the `ChildProcessWorker`
 of the `jest-worker` that `jest-runner` resolves from the configuration's
 `rootDir`: it requires that copy's `package.json` version to be exactly
-29.7.0, its worker class to carry `initialize`, `_onExit` and
-`forceExit`, its
-`WorkerStates.SHUTTING_DOWN` to be `shutting-down` and its
-`CHILD_MESSAGE_CALL` to be 1, and refuses `workerThreads` (a worker class
+29.7.0, its worker class to carry `initialize`, `send`, `_onExit`,
+`_performRestartIfRequired`, `forceExit`, `killChild` and
+`checkMemoryUsage`, its `WorkerStates` `SHUTTING_DOWN` and `RESTARTING`
+to be `shutting-down` and `restarting`, its `CHILD_MESSAGE_CALL` to be 1
+and its `CHILD_MESSAGE_END` to be 2, and refuses `workerThreads` (a worker class
 it does not watch); anything else throws while jest builds its reporters,
 so the run ends with exit 1 and no report, `NoReport` (measured with stub
 packages under `/tmp` in a pod). Its `_onExit` takes the exit the way
@@ -294,27 +296,64 @@ delay has run out, `end()` calls `forceExit`, which sets the state
 `shutting-down` and sends `SIGTERM`, so a rejection that has not fired
 by then never runs, and jest prints that a worker failed to exit
 gracefully, exit 0, green. **A forced exit fails the run.** The guard
-wraps `forceExit` of the same worker class, counts the workers it ends
-and, when that count is not 0, fails the run through `getLastError`
+wraps `forceExit` of the same worker class and counts the workers it ends
+whose child was sent a test file since it started; when that count is not
+0, the run fails through `getLastError`
 (`boneli jest guard: N jest worker(s) force-exited at the end of the
-run`, exit 1). On the fixture `scratch/late.test.js`, a rejection 5 s
-after its passing case, reads passed in a report beside exit 1, which the
-verdict refuses as a disagreement (`NoReport`), and the shapes whose
-workers end in time stay green with exit 0 (`file_shapes`). Part 1 left
-this a known limit: flagging the forced exit turns every run that leaves
-a handle open red, which a suite may do in every run. Part 2 counted the
-forced exits on Twenty: 0 workers in every run of the suite's commands,
-68 runs in all over seven baselines (four on arm64, three on x86_64, D6),
-and jest's own notice of a worker that failed to exit gracefully in none,
-so the guard flags it and the limit is closed. A suite that leaves a
-handle open past the delay is red under this guard; its configuration
-needs the handle closed, not the rule lifted. jest-worker's own
-restarts are left alone: those
-after a file above `workerIdleMemoryLimit` kill the worker with `SIGTERM`
-(state `restarting`, no exit code), also while it holds the next file,
-which jest-worker sends again. Measured with the limit at 1,000 B in the
-pod: four files in four worker processes under at most two workers, the
-baseline, a file and a single test green with exit 0. With the guard the
+run`, exit 1). A worker whose child was sent no file ran no test code, so
+its end can hide nothing: it is reported (`N jest worker(s) that ran no
+test file stopped by force, not counted`) and not counted. jest starts as
+many workers as `--maxWorkers` allows and a run of fewer files leaves one
+of them without a file; review run 1 of #295 found that the first version
+of the rule counted such a worker, so a slow idle one failed a healthy
+run. On the fixture `scratch/late.test.js`, a rejection 5 s after its
+passing case, reads passed in a report beside exit 1, which the verdict
+refuses as a disagreement (`NoReport`), and the shapes whose workers end
+in time stay green with exit 0 (`file_shapes`). `fresh_workers` preloads
+a hold into every jest process of a pod, so a worker that was sent no file
+outlives the delay when it is told to end: the single test in that run is
+green, and in the same pod a file force-exited after it ran is not. Part 1
+left this a known limit: flagging the forced exit turns every run that
+leaves a handle open red, which a suite may do in every run. Part 2
+counted the forced exits on Twenty: {FORCED}, so the guard flags it and
+the limit is closed. A suite that leaves a handle open past the delay is
+red under this guard; its configuration needs the handle closed, not the
+rule lifted.
+
+**A worker restarted for memory is judged.** jest-worker restarts a worker
+whose heap is over `workerIdleMemoryLimit` after a file: it kills the
+child with `SIGTERM` (state `restarting`, no exit code), also while the
+child holds the next file, which it sends again to the new one. A
+rejection the last file left unhandled was then never seen, and the
+restart is frequent on Twenty: {RESTARTS} workers restarted after a test
+file per baseline at the suite's `--workerIdleMemoryLimit=1GB`
+(review run 1 of #295). Never restarting a worker that ran a file does not
+fit: with an idle limit no heap reaches (16 GB) the baseline was
+OOM-killed at the run pod's 10 GiB on both legs (run 48959668739), and at
+13 GiB, the prepare pod's limit and as much as a hosted runner of 16 GB
+gives one pod, it was OOM-killed on arm64 and peaked at 13,764,411,392 B
+on x86_64 with a worker force-exited at the end (run 49337866106). So the
+guard judges the restart. While jest-worker checks a worker's memory, the
+guard holds back the next file for it. When jest-worker decides to
+restart the worker, the guard sends its child the end message jest sends
+at the end of a run in place of the kill, and the held file goes to the
+new child. A child that exits with a code in that time (the rejection)
+fails the run, and so does one that is still there after 10 s. The grace
+comes from run 49337866106, which waited up to 10 s and counted: 2 of 105
+restarted workers took longer than 500 ms (546 and 607 ms), none longer
+than 10 s; with a grace of 500 ms the baseline failed on both legs (run
+48963422028). Longer grace weakens nothing: a rejection due within it ends
+the child with a code, and a child kept alive past it fails the run. An
+end message that arrives while a memory check is open is passed on at
+once, and a worker that jest would force-exit while its restart is being
+judged is left to that judgement. Since the rule, {JUDGED}. The guard
+prints the slowest exit in a restart and at the end of the run with the
+restart count, and the driver prints both per suite command, so the margin
+to the 10 s and to the 500 ms of the end of the run is in every run's log.
+On the fixture, with the limit at 1,000 B in the pod: four files in four
+worker processes under at most two workers, the baseline, a file and a
+single test green with exit 0, and a file that passes and rejects 300 ms
+later, which the kill hid, not green (`memory_restarts`). With the guard the
 flaky file is not green in the baseline (`Errored`, exit 1), as a file
 (`Errored`, exit 1) and as a single test (`Selection`: the report holds
 only the runner's failure of the file), and ran once each time, so no
@@ -377,7 +416,11 @@ the step, arm64 and x86_64 apart where they differ):
   server tests against the base's `twenty-shared`. Measured: the `open`
   38.6-56.6 s on arm64, 44.0-55.7 s on x86_64 (twenty-ui's vite build
   the longest, 28.4-42.8 s); the workspace after setup 661,350,453 to
-  672,431,330 B.
+  672,431,330 B. Two links the prepare puts into the root `node_modules`,
+  `.vite-temp` and `.vite`, point at `../.cache/vite-temp` and
+  `../.cache/vite`, not at the plan's `../.vite-temp` and `../.vite`: the
+  checkout's `.gitignore` ignores `.cache`, so what vite writes there is
+  no change to the tree.
 - **Prepare pod**: the plan's derivation, which the limits keep:
   workspace = checkout 576,311,296 + `node_modules` 2,735,706,112 + tools
   544,768 + setup output 17,971,237 = 3,330,533,413 B, so 4 GiB; `/tmp`
@@ -431,6 +474,9 @@ carries no failure text and nothing of a marked file but counts: part 2's
 redacted output prints no command output of a `Verify` pod, only the
 variant of an adapter error whose detail holds such output, no failure
 text of any report, and a count line for failed cases in marked files.
+The list of marked files is made on the runner from the fetched checkout
+before anything runs, not in a pod as the plan had it: the screen needs it
+before the first line a pod's work could print.
 Residual: case names of unmarked files are printed, and an `it.each` row
 named from a constant of marked code can carry that value.
 

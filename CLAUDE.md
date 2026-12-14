@@ -621,7 +621,9 @@ configuration's own through the egress, then in `Verify` pods with no
 service and no data the report layout, single tests, the selections
 that are not green, whole files, the File shapes, todos, a worker that
 exits, a worker force-exited at the end, which fails the run, a case
-name with control characters, jest-worker's memory restarts and the
+name with control characters, jest-worker's memory restarts, each judged
+as the end of a run, a late rejection behind one, which fails the run, a
+worker that ran no file and outlives the end, which does not, and the
 checkout's jest-junit
 settings and properties files, which take no effect; `oci-acceptance`
 runs it too. Its `replica::twenty` runs the shipped

@@ -57,9 +57,13 @@ environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", NPM_C
 # 29.7.0 worker exits with a code fail to run instead of running again,
 # and fails a run where such an exit happens with no file or where no
 # worker it watches ran; (3) fails a run in which jest-worker force-exits
-# a worker at its end; (4) writes U+FFFD for every character XML 1.0
-# cannot hold in the results before jest-junit writes them. What it
-# cannot install fails the run. `mkdir` without
+# at its end a worker that was sent a test file; (4) ends a worker
+# restarted for memory after a file as jest ends one at the end of a run,
+# and fails the run if it exits with a code or is still there after 10 s;
+# (5) writes U+FFFD for every character XML 1.0 cannot hold in the
+# results before jest-junit writes them. What it cannot install fails
+# the run. It is two strings, as one holds at most 4,096 B. `mkdir`
+# without
 # `-p`: a checkout that ships `boneli-tools` fails the step instead of
 # supplying either reporter.
 [[prepare.step]]
