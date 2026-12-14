@@ -19,8 +19,8 @@ use crate::fake::{
 };
 use crate::fake_http::{FakeHttp, Reply, Shared};
 use crate::pod::{
-    ArtifactFetch, CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS,
-    PROBE_START, Parts, PartsProblem, RM, ReplicaPods,
+    ArtifactFetch, CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS, PROBE_LOOK,
+    PROBE_NOT_LEFT, PROBE_START, Parts, PartsProblem, RM, ReplicaPods,
 };
 use crate::template::MATCH_ALL;
 use crate::{LoadPolicy, readback};
@@ -466,7 +466,7 @@ fn replicas() -> contract::replica::Replicas<Pods> {
     let images = FakeImages::default();
     images.exempt("library/node");
     contract::replica::Replicas {
-        adapter: Rig::with(knobs(), images, "linux/amd64").pods,
+        adapter: Rig::with(probe_knobs(), images, "linux/amd64").pods,
         config: green(),
         refused: operator(&format!(
             "{}{}",
@@ -568,6 +568,15 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         probe_config: probe_config(),
         lint_plants: probe_files("lint-finding"),
         type_plants: probe_files("type-finding"),
+        probe_after_only: probe_after_only(),
+        probe_unguarded: probe_config_after(&[], &[]),
+        findings_workspace: WorkspaceBytes::new(
+            b"boneli-workspace 1\nlint-finding\ntype-finding\n".to_vec(),
+        ),
+        setup_rewrites: setup_rewrites(),
+        rewritten: probe_file("src/gen.ts", "type-finding"),
+        removed: probe_file("src/old.ts", "type-finding"),
+        kept: probe_file("src/a.ts", "type-finding"),
         checks_before_setup_failing: {
             let head = HEAD.replacen(r#""--exit=0", "setup-1""#, r#""--exit=4", "setup-1""#, 1);
             assert_ne!(head, HEAD, "the fixture has no setup-1 step");
@@ -590,21 +599,57 @@ fn replicas() -> contract::replica::Replicas<Pods> {
     }
 }
 
+/// [`probe_config_after`] with a first setup step that fails when it sees
+/// either finding, or when the file of [`probe_files`] does not hold
+/// exactly its base bytes: a build that compiles or lints the tree
+/// (ADR-080, D3).
+fn probe_config() -> ReplicaConfig {
+    probe_config_after(&PROBE_GUARD, &[])
+}
+
+/// The first setup step's arguments of [`probe_config`].
+const PROBE_GUARD: [&str; 2] = [
+    "--fail-when=lint-finding,type-finding",
+    "--needs=src/a.ts:export const a = 1;",
+];
+
+/// [`probe_config`] with the lint after setup too.
+fn probe_after_only() -> ReplicaConfig {
+    probe_config_at(&PROBE_GUARD, &[], true)
+}
+
+/// [`probe_config_after`] with a setup that writes other bytes into
+/// `src/gen.ts` and removes `src/old.ts` (ADR-080, D3).
+fn setup_rewrites() -> ReplicaConfig {
+    probe_config_after(&["--write=src/gen.ts:generated"], &["--remove=src/old.ts"])
+}
+
 /// [`green`] with a lint before setup that exits 1 on a workspace holding
 /// `lint-finding`, a typecheck after setup that exits 2 on one holding
-/// `type-finding`, and a first setup step that fails when it sees either:
-/// a build that compiles or lints the tree (ADR-080, D3).
-fn probe_config() -> ReplicaConfig {
-    let head = HEAD.replacen(
-        r#""--exit=0", "setup-1""#,
-        r#""--exit=0", "--fail-when=lint-finding,type-finding", "setup-1""#,
-        1,
-    );
-    assert_ne!(head, HEAD, "the fixture has no setup-1 step");
+/// `type-finding`, and `first` and `second` as arguments of the two setup
+/// steps.
+fn probe_config_after(first: &[&str], second: &[&str]) -> ReplicaConfig {
+    probe_config_at(first, second, false)
+}
+
+/// [`probe_config_after`] with the lint after setup when `lint_after`.
+fn probe_config_at(first: &[&str], second: &[&str], lint_after: bool) -> ReplicaConfig {
+    let with = |head: &str, step: &str, args: &[&str]| {
+        let found = format!(r#""--exit=0", "{step}""#);
+        assert!(head.contains(&found), "the fixture has no {step} step");
+        let args: String = args.iter().map(|a| format!("{a:?}, ")).collect();
+        head.replacen(&found, &format!(r#""--exit=0", {args}"{step}""#), 1)
+    };
+    let head = with(&with(HEAD, "setup-1", first), "setup-2", second);
     operator(&format!(
         "{head}{}{}{}",
         green_suites(),
-        check_table_at("lint", "\"--exit=0\", \"--when=lint-finding:1\"", 1, false),
+        check_table_at(
+            "lint",
+            "\"--exit=0\", \"--when=lint-finding:1\"",
+            1,
+            lint_after
+        ),
         check_table_at(
             "typecheck",
             "\"--exit=0\", \"--when=type-finding:2\"",
@@ -614,13 +659,40 @@ fn probe_config() -> ReplicaConfig {
     ))
 }
 
+/// The bytes of every file of [`PROBE_PATHS`].
+const PROBE_BASE: &str = "export const a = 1;\n";
+
+/// The files the probe's pods find in their workspace.
+const PROBE_PATHS: [&str; 4] = ["src/a.ts", "src/gen.ts", "src/link.ts", "src/old.ts"];
+
 /// A file with a check's finding line planted after its base bytes.
+fn probe_file(at: &str, line: &str) -> ProbeFile {
+    assert!(PROBE_PATHS.contains(&at), "{at}");
+    ProbeFile {
+        path: path(at),
+        base: PROBE_BASE.as_bytes().to_vec(),
+        planted: format!("{PROBE_BASE}{line}\n").into_bytes(),
+    }
+}
+
 fn probe_files(line: &str) -> Vec<ProbeFile> {
-    vec![ProbeFile {
-        path: path("src/a.ts"),
-        base: b"export const a = 1;\n".to_vec(),
-        planted: format!("export const a = 1;\n{line}\n").into_bytes(),
-    }]
+    vec![probe_file("src/a.ts", line)]
+}
+
+/// [`knobs`] with [`PROBE_PATHS`] in every pod's workspace.
+fn probe_knobs() -> Knobs {
+    Knobs {
+        workspace_files: PROBE_PATHS
+            .iter()
+            .map(|p| (format!("/workspace/{p}"), PROBE_BASE.as_bytes().to_vec()))
+            .collect(),
+        ..knobs()
+    }
+}
+
+/// A rig on [`probe_knobs`].
+fn probe_rig() -> Rig {
+    Rig::with(probe_knobs(), FakeImages::default(), "linux/amd64")
 }
 
 /// [`with_checks`]'s tables on `head`, which must differ from [`HEAD`].
@@ -3224,7 +3296,9 @@ fn plant_writes_through_one_shell_exec() {
 /// write runs nothing after it.
 #[test]
 fn plant_refusals() {
-    let rig = Rig::knobs(|k| k.workspace_files = vec![String::from("/workspace/t/a.test.js")]);
+    let rig = Rig::knobs(|k| {
+        k.workspace_files = vec![(String::from("/workspace/t/a.test.js"), Vec::new())];
+    });
     let pod = rig.open(&green()).expect("open");
     let ok = |p: &str| (path(p), b"pass x\n".to_vec());
     for (files, written, why) in [
@@ -3793,6 +3867,33 @@ fn step_words(rig: &Rig) -> Vec<String> {
         .collect()
 }
 
+/// What the last pod ran, in order: the probe's lines and read-backs,
+/// services, setup steps and checks.
+fn probe_order(rig: &Rig) -> Vec<&'static str> {
+    let calls = rig.sandbox.calls();
+    let last = calls
+        .iter()
+        .rposition(|c| matches!(c, Call::Create(_)))
+        .expect("a create");
+    calls[last..]
+        .iter()
+        .filter_map(|c| match c {
+            Call::Start { .. } => Some("service"),
+            Call::Exec { command, .. } => match command.program.as_str() {
+                "/fake/step" => Some("step"),
+                "/fake/check" => Some("check"),
+                CAT => Some("read"),
+                _ => match command.args.get(1).map(String::as_str) {
+                    Some(PROBE_START) => Some("write"),
+                    Some(PROBE_LOOK) => Some("look"),
+                    _ => None,
+                },
+            },
+            _ => None,
+        })
+        .collect()
+}
+
 /// A probe of checks that run after setup runs the services and setup
 /// steps, then the checks, and no data step; the pod is destroyed and the
 /// layer free.
@@ -3803,7 +3904,8 @@ fn probe_checks_stops_after_the_last_check() {
     let runs = rig
         .pods
         .probe_checks(&prepared, &workspace(), &[])
-        .expect("probe_checks");
+        .expect("probe_checks")
+        .runs;
     let summary: Vec<_> = runs.iter().map(|r| (r.check, r.outcome)).collect();
     assert_eq!(
         summary,
@@ -3836,7 +3938,8 @@ fn probe_checks_before_setup_runs_no_step() {
     let runs = rig
         .pods
         .probe_checks(&prepared, &workspace(), &[])
-        .expect("probe_checks");
+        .expect("probe_checks")
+        .runs;
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(rig.sandbox.creates(), creates + 1);
     assert!(step_words(&rig).is_empty());
@@ -3854,11 +3957,30 @@ fn probe_checks_before_setup_runs_no_step() {
 /// The probe writes the planted bytes before the check before setup,
 /// the base bytes before the services and setup, and the planted bytes
 /// again before the check after setup, each write read back; setup, which
-/// fails on a plant, sees none (ADR-080, D3).
+/// fails on a plant, sees none (ADR-080, D3). With both checks after
+/// setup nothing is written before it.
 #[test]
 fn probe_checks_writes_around_the_checks() {
-    let rig = Rig::new();
-    let prepared = rig.prepare(&probe_config()).expect("prepare");
+    probe_writes(
+        &probe_config(),
+        &[
+            "write", "read", "check", "write", "read", "service", "step", "step", "look", "write",
+            "read", "check",
+        ],
+    );
+    probe_writes(
+        &probe_after_only(),
+        &[
+            "service", "step", "step", "look", "write", "read", "check", "check",
+        ],
+    );
+}
+
+/// Each check of `config` finds its own plant only, and the pod ran
+/// `want_order`.
+fn probe_writes(config: &ReplicaConfig, want_order: &[&str]) {
+    let rig = probe_rig();
+    let prepared = rig.prepare(config).expect("prepare");
     for (line, want) in [
         (
             "lint-finding",
@@ -3869,41 +3991,14 @@ fn probe_checks_writes_around_the_checks() {
             [CodeCheckOutcome::Clean, CodeCheckOutcome::Findings],
         ),
     ] {
-        let runs = rig
+        let probed = rig
             .pods
             .probe_checks(&prepared, &workspace(), &probe_files(line))
             .expect("probe_checks");
-        let got: Vec<_> = runs.iter().map(|r| r.outcome).collect();
+        assert_eq!(probed.skipped, []);
+        let got: Vec<_> = probed.runs.iter().map(|r| r.outcome).collect();
         assert_eq!(got, want, "{line}");
-        let calls = rig.sandbox.calls();
-        let last = calls
-            .iter()
-            .rposition(|c| matches!(c, Call::Create(_)))
-            .expect("a create");
-        let order: Vec<&str> = calls[last..]
-            .iter()
-            .filter_map(|c| match c {
-                Call::Start { .. } => Some("service"),
-                Call::Exec { command, .. } => match command.program.as_str() {
-                    "/fake/step" => Some("step"),
-                    "/fake/check" => Some("check"),
-                    CAT => Some("read"),
-                    _ if command.args.get(1).map(String::as_str) == Some(PROBE_START) => {
-                        Some("write")
-                    }
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            order,
-            [
-                "write", "read", "check", "write", "read", "service", "step", "step", "write",
-                "read", "check"
-            ],
-            "{line}"
-        );
+        assert_eq!(probe_order(&rig), want_order, "{line}");
     }
     assert_eq!(rig.sandbox.live_pods(), 0);
     assert_eq!(rig.pods.release(&prepared), Ok(()));
@@ -3913,7 +4008,7 @@ fn probe_checks_writes_around_the_checks() {
 /// file, and no pod is left.
 #[test]
 fn probe_checks_write_is_read_back() {
-    let rig = Rig::new();
+    let rig = probe_rig();
     let prepared = rig.prepare(&probe_config()).expect("prepare");
     rig.sandbox.set(|k| k.place_corrupt_at = Some(3));
     let got = rig
@@ -3926,6 +4021,211 @@ fn probe_checks_write_is_read_back() {
     );
     assert_eq!(rig.sandbox.live_pods(), 0);
     assert_eq!(rig.pods.release(&prepared), Ok(()));
+}
+
+/// What setup changed stays as it left it (ADR-080, D3): a file it
+/// regenerated, one it appended to, one it made a link and one it removed
+/// get no write after setup and are named in the order given, with both
+/// runs given; a file it left alone beside them is planted, so the
+/// typecheck finds that plant and nothing where all were changed.
+#[test]
+fn probe_checks_leaves_what_setup_changed() {
+    let appended = format!("--write=src/gen.ts:{PROBE_BASE}more");
+    for (setup, changed) in [
+        ("--write=src/gen.ts:generated", "src/gen.ts"),
+        (appended.as_str(), "src/gen.ts"),
+        ("--link=src/link.ts", "src/link.ts"),
+        ("--remove=src/old.ts", "src/old.ts"),
+    ] {
+        let rig = probe_rig();
+        let config = probe_config_after(&[setup], &[]);
+        let prepared = rig.prepare(&config).expect("prepare");
+        let kept = probe_file("src/a.ts", "type-finding");
+        let gone = probe_file(changed, "type-finding");
+        for (files, typecheck, writes_after) in [
+            (
+                vec![gone.clone(), kept.clone()],
+                CodeCheckOutcome::Findings,
+                1,
+            ),
+            (vec![gone.clone()], CodeCheckOutcome::Clean, 0),
+        ] {
+            let probed = rig
+                .pods
+                .probe_checks(&prepared, &workspace(), &files)
+                .expect("probe_checks");
+            assert_eq!(probed.skipped, [path(changed)], "{setup}");
+            let got: Vec<_> = probed.runs.iter().map(|r| (r.check, r.outcome)).collect();
+            assert_eq!(
+                got,
+                [
+                    (CodeCheck::Lint, CodeCheckOutcome::Clean),
+                    (CodeCheck::Typecheck, typecheck)
+                ],
+                "{setup}"
+            );
+            let order = probe_order(&rig);
+            let setup_done = order.iter().rposition(|w| *w == "step").expect("setup ran");
+            let after = &order[setup_done..];
+            let count = |word: &str| after.iter().filter(|w| **w == word).count();
+            assert_eq!(count("look"), files.len(), "{setup}");
+            assert_eq!(count("write"), writes_after, "{setup}");
+        }
+        assert_eq!(rig.pods.release(&prepared), Ok(()));
+    }
+    // Every place changed at once.
+    let rig = probe_rig();
+    let config = probe_config_after(
+        &["--write=src/gen.ts:generated", "--link=src/link.ts"],
+        &["--remove=src/old.ts"],
+    );
+    let prepared = rig.prepare(&config).expect("prepare");
+    let files = ["src/old.ts", "src/gen.ts", "src/link.ts"].map(|p| probe_file(p, "type-finding"));
+    let probed = rig
+        .pods
+        .probe_checks(&prepared, &workspace(), &files)
+        .expect("probe_checks");
+    assert_eq!(
+        probed.skipped,
+        ["src/old.ts", "src/gen.ts", "src/link.ts"].map(path)
+    );
+    let got: Vec<_> = probed.runs.iter().map(|r| r.outcome).collect();
+    assert_eq!(got, [CodeCheckOutcome::Clean, CodeCheckOutcome::Clean]);
+}
+
+/// Only a file setup changed is skipped (ADR-080, D3): a look that fails
+/// (a missing `head`, or `head`'s own error), a write after setup that
+/// fails, and a place that is missing before any setup ran are `Failed`
+/// naming the file, and no pod is left.
+#[test]
+fn probe_checks_failure_is_no_skip() {
+    type Fault = fn(&mut Knobs);
+    let cases: [(&str, Fault); 5] = [
+        ("reading what setup left of probe file 0", |k| {
+            k.look_exit = Some(127);
+        }),
+        ("reading what setup left of probe file 0", |k| {
+            k.look_exit = Some(1);
+        }),
+        // Appends 0 and 1 are the writes before the lint and before setup.
+        ("writing the planted bytes of probe file 0", |k| {
+            k.append_fails_at = Some(2);
+        }),
+        ("writing the base bytes of probe file 0", |k| {
+            k.append_fails_at = Some(1);
+        }),
+        ("no regular file", |k| k.workspace_files.clear()),
+    ];
+    for (want, fault) in cases {
+        let rig = probe_rig();
+        let prepared = rig.prepare(&probe_config()).expect("prepare");
+        rig.sandbox.set(fault);
+        let got = rig
+            .pods
+            .probe_checks(&prepared, &workspace(), &probe_files("lint-finding"));
+        assert!(
+            matches!(&got, Err(ReplicaError::Failed { detail })
+                if detail.contains(want) && detail.contains("src/a.ts")),
+            "{want}: {got:?}"
+        );
+        assert_eq!(rig.sandbox.live_pods(), 0);
+        assert_eq!(rig.pods.release(&prepared), Ok(()));
+    }
+}
+
+/// One run of a probe line on the host's own `/bin/sh`, bounded as
+/// [`plant_on_a_real_shell`] is, under a `PATH` the line must not use.
+fn probe_line(script: &str, path: &std::path::Path, extra: &[&str]) -> std::process::Output {
+    std::process::Command::new("/usr/bin/timeout")
+        .args(["10", crate::placement::SHELL, "-c", script])
+        .arg(crate::pod::PROBE_NAME)
+        .arg(path)
+        .args(extra)
+        .env_clear()
+        .env("PATH", "/nowhere")
+        .output()
+        .expect("timeout and sh run")
+}
+
+/// The probe's two lines on the host's own shell (ADR-080, D3). On a
+/// regular file the look gives its first bytes and the start empties it in
+/// place, the same inode with the same mode. On a missing file, a link to
+/// a regular file, a dangling link, a directory, a FIFO and a file without
+/// read or write permission the look ends with [`PROBE_NOT_LEFT`] and
+/// prints nothing; on all but the last the start ends with 1; and no line
+/// changes what is there.
+#[test]
+fn probe_lines_on_a_real_shell() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("boneli-replica-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let scratch = Scratch(dir);
+    let at = |name: &str| scratch.0.join(name);
+    let mode = |path: &std::path::Path, mode: u32| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+
+    let place = at("a $(true) `x` \"q\".ts");
+    let base = b"export const a = 1;\n";
+    std::fs::write(&place, base).expect("place");
+    mode(&place, 0o640);
+    let inode = std::fs::metadata(&place).expect("place").ino();
+    for (first, want) in [("21", &base[..]), ("20", &base[..]), ("6", &b"export"[..])] {
+        let out = probe_line(PROBE_LOOK, &place, &[first]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(out.stdout, want);
+    }
+    let out = probe_line(PROBE_START, &place, &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let meta = std::fs::metadata(&place).expect("place");
+    assert_eq!((meta.len(), meta.ino()), (0, inode));
+    assert_eq!(meta.permissions().mode() & 0o777, 0o640);
+
+    std::fs::write(at("tracked.ts"), base).expect("tracked");
+    symlink(at("tracked.ts"), at("link.ts")).expect("link");
+    symlink(at("nowhere"), at("dangling.ts")).expect("dangling link");
+    std::fs::create_dir(at("directory.ts")).expect("directory");
+    let fifo = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(at("fifo.ts"))
+        .status()
+        .expect("mkfifo runs");
+    assert!(fifo.success());
+    for name in [
+        "missing.ts",
+        "link.ts",
+        "dangling.ts",
+        "directory.ts",
+        "fifo.ts",
+    ] {
+        let path = at(name);
+        let before = entry_at(&path);
+        let look = probe_line(PROBE_LOOK, &path, &["100"]);
+        assert_eq!(look.status.code(), Some(PROBE_NOT_LEFT), "{name}: {look:?}");
+        assert!(look.stdout.is_empty(), "{name}: {look:?}");
+        let start = probe_line(PROBE_START, &path, &[]);
+        assert_eq!(start.status.code(), Some(1), "{name}: {start:?}");
+        assert_eq!(entry_at(&path), before, "{name}: the path changed");
+    }
+    assert_eq!(std::fs::read(at("tracked.ts")).expect("tracked"), base);
+    assert!(std::fs::symlink_metadata(at("nowhere")).is_err());
+    // Root reads and writes past the mode bits.
+    if std::fs::metadata(&scratch.0).expect("scratch").uid() != 0 {
+        for bits in [0o444, 0o222] {
+            mode(&at("tracked.ts"), bits);
+            let look = probe_line(PROBE_LOOK, &at("tracked.ts"), &["100"]);
+            assert_eq!(look.status.code(), Some(PROBE_NOT_LEFT), "{bits:o}");
+            assert!(look.stdout.is_empty());
+        }
+        mode(&at("tracked.ts"), 0o644);
+        assert_eq!(std::fs::read(at("tracked.ts")).expect("tracked"), base);
+    }
 }
 
 /// A probe whose pod cannot be destroyed is `Failed` naming it, and the

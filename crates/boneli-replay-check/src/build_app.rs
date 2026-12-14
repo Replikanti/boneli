@@ -511,7 +511,7 @@ impl Replica for Recording<'_, MemoryReplica> {
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
         files: &[ProbeFile],
-    ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
+    ) -> Result<boneli_app::ProbedChecks, ReplicaError> {
         self.inner.probe_checks(prepared, workspace, files)
     }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
@@ -926,6 +926,7 @@ pub fn sound() -> ReplicaScript {
         command_suffixes: Vec::new(),
         checks: Vec::new(),
         setup_fails_on: Vec::new(),
+        setup_needs: Vec::new(),
         data_fails: false,
     }
 }

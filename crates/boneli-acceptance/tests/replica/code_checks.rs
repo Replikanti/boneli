@@ -42,8 +42,8 @@ use std::fs;
 
 use boneli_app::{
     CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, Command, ExitStatus, Git, Limits, Place,
-    PreparedId, ProbeFile, RelativePath, Replica, ReplicaError, ReplicaPodId, Sandbox, SuiteInfo,
-    TreePath, WorkspaceBytes, candidates, places, planted,
+    PreparedId, ProbeFile, ProbedChecks, RelativePath, Replica, ReplicaError, ReplicaPodId,
+    Sandbox, SuiteInfo, TreePath, WorkspaceBytes, candidates, places, planted,
 };
 use boneli_git_cli::GitCli;
 use boneli_replica_toml::Config;
@@ -977,7 +977,7 @@ fn ts_codes(tail: &str) -> Vec<(String, usize)> {
 /// runs, each through `probe_checks`, timed, for the drawn places and for
 /// those with one place setup compiles. The lint must give `Findings` in
 /// L and `Clean` in T, the typecheck `Clean` in L and `Findings` in T,
-/// each with its exit; no setup error. The TypeScript codes of T's tail
+/// each with its exit; no setup error and no place setup changed. The TypeScript codes of T's tail
 /// and the writes' execs and seconds per pod are printed. None leaves a
 /// pod.
 pub(super) fn probe_pods(
@@ -1034,7 +1034,7 @@ fn probe_pod(
         let before = pod_cgroups();
         let mark = recorder.seen().len();
         let started = std::time::Instant::now();
-        let runs = pods
+        let ProbedChecks { runs, skipped } = pods
             .probe_checks(prepared, workspace, &files)
             .unwrap_or_else(|e| panic!("probe_checks ({pod}): {e}"));
         println!(
@@ -1047,10 +1047,11 @@ fn probe_pod(
             .cloned()
             .collect();
         println!(
-            "replica acceptance: probe writes ({pod}): {} execs in {:.2} s ({} start, {} append, \
-             {} read-back)",
+            "replica acceptance: probe writes ({pod}): {} execs in {:.2} s ({} look, {} start, \
+             {} append, {} read-back)",
             writes.len(),
             writes.iter().map(|s| s.millis).sum::<u64>() as f64 / 1_000.0,
+            writes.iter().filter(|s| s.what == "probe look").count(),
             writes.iter().filter(|s| s.what == "probe start").count(),
             writes.iter().filter(|s| s.what == "probe append").count(),
             writes
@@ -1059,6 +1060,7 @@ fn probe_pod(
                 .count()
         );
         assert_eq!(pod_cgroups(), before, "{pod} left a pod behind");
+        assert_eq!(skipped, [], "{pod}: setup changes no place");
         for run in &runs {
             println!(
                 "replica acceptance: probe check {} ({pod}): {:?}, {:?}, tail {} B",

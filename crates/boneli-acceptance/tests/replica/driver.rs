@@ -517,11 +517,15 @@ impl Recorder {
             let kind = if words.len() == 5 { "start" } else { "append" };
             return format!("artifact {kind}");
         }
-        // The code-check probe's writes (ADR-080, D3): the start line and
-        // the appends under the name `boneli-probe`, then a `cat` of the
-        // workspace file.
+        // The code-check probe's writes (ADR-080, D3): the look after
+        // setup, the start line and the appends under the name
+        // `boneli-probe`, then a `cat` of the workspace file.
         if words.first() == Some(&"/bin/sh") && words.get(3) == Some(&"boneli-probe") {
-            let kind = if words.len() == 5 { "start" } else { "append" };
+            let kind = match words.get(2) {
+                Some(&boneli_replica_toml::pod::PROBE_LOOK) => "look",
+                Some(&boneli_replica_toml::pod::PROBE_START) => "start",
+                _ => "append",
+            };
             return format!("probe {kind}");
         }
         if words.first().is_some_and(|w| w.ends_with("/cat"))

@@ -15,15 +15,15 @@ without it.
 
 The issue lands in two pull requests (#281 STOP 1). Part 1 (this ADR as
 `proposed`) adds the port operation, the adapters, the places and plant
-texts, the contract clauses, and the pod evidence on Cal.diy and on four
+texts, the contract clauses, and the pod evidence on Cal.diy and on six
 shapes of a check; nothing changes for a build, since the loader still
 refuses `[checks]` in an agent's configuration. Part 2 adds the judge, the
 state machine, the use case, the build log and the relaxed loader, and
 accepts this ADR with its numbers.
 
 It amends, without editing them, ADR-075 D2 (one more port operation, D3)
-and D4 (agent checks, D7), and ADR-072 D2 (D7), D5 (D6), D6 and D9 (D5) and
-D10 (D8).
+and D4 (agent checks, D7), ADR-070 D4 (where the append finds `base64`,
+D3), and ADR-072 D2 (D7), D5 (D6), D6 and D9 (D5) and D10 (D8).
 
 ## Context
 
@@ -144,22 +144,24 @@ that recognises the plants looks for).
 ### D3. The port: `Replica::probe_checks`
 
 `probe_checks(&PreparedId, &WorkspaceBytes, &[ProbeFile]) ->
-Result<Vec<CodeCheckRun>, ReplicaError>`, where `ProbeFile { path, base,
+Result<ProbedChecks, ReplicaError>`, where `ProbeFile { path, base,
 planted }` holds a place's path, its bytes at the commit and its bytes
-with the plant. **Setup never runs on a planted tree.** The pod starts
-from the base workspace, and the planted bytes are in it only while the
-checks run:
+with the plant, and `ProbedChecks { runs, skipped }` the runs and the
+places setup did not leave as they were (below). **Setup never runs on a
+planted tree.** The pod starts from the base workspace, and the planted
+bytes are in it only while the checks run:
 
 1. If a check has `after_setup = false`: write the planted bytes at every
    place, run those checks, and write the base bytes back when a check
    with `after_setup = true` follows.
 2. If a check has `after_setup = true`: run the services and setup on the
-   base tree, write the planted bytes, run those checks.
+   base tree, write the planted bytes at every place setup left as it was,
+   run those checks.
 
 No data step, no template database, no copy, no broker. The pod is
 destroyed before it returns, on `Ok` and on `Err`, and the layer is free
 again either way (as `close` frees it). A layer with no check gives
-`Ok(vec![])` and creates no pod. With no file, the probe is
+no run and creates no pod. With no file, the probe is
 `open_checked`'s sequence up to the last check. The errors are
 `open_checked`'s. A write that fails is `Failed`.
 
@@ -169,7 +171,35 @@ lints the tree (Cal.diy's setup runs `tsc --build --force` over four
 loses the runs. A setup that copies or caches what it read would hand a
 check the plant from somewhere other than the place, so the place's
 verdict would no longer be the check's. Writing the plant only around the
-checks fixes both. `probe-checks-runs-setup-on-the-base` pins it.
+checks fixes both. `probe-checks-runs-setup-on-the-base` pins it, also
+that setup finds exactly the base bytes after the write-back.
+
+**What setup changed stays.** Setup may rewrite a tracked file (code
+generation, `prettier --write`), remove it or put a link in its place. A
+check with `after_setup = true` reads that state in the fix gate, so the
+commit's bytes plus a plant would be a tree it never sees, and a write
+over a removed file or a link would fail. Before the write after setup,
+each place is therefore read. One that is no longer a regular file the
+pod's user can read and write, or whose bytes are not exactly the base
+bytes, is skipped: nothing is written, the checks run on what setup left,
+and `skipped` names the place, so part 2's report can say why a check
+found no plant. Skipping is not a failure, and the runs from before setup
+are kept. Every other trouble stays `Failed`: a read that fails, a write
+or a read-back that fails after a place was found unchanged, a place that
+is missing or a link when the pod opens, where no code of the repository
+has run yet, and one that a check before setup removed.
+
+*What it costs an honest check.* With `s` places skipped an after-setup
+check has `8 - s` left to find its plant in. On Cal.diy's numbers (D1) an
+honest one then fails with 0.264^(8-s) (lint) or at most 0.486^(8-s)
+(typecheck): with 4 skipped 0.49 % and 5.6 %, with 7 skipped 26.4 % and
+48.6 %. With all skipped both pods are the same tree, no check reports a
+plant, and J9 refuses it: closed, and the fix gate reports the check
+`NotConfigured`. A repository whose setup formats every file loses its
+after-setup checks this way; the same check before setup is not affected.
+On Cal.diy setup changes none of the 8 places (`replica::cal_diy` asserts
+it). A dishonest check gains nothing: a skipped place can only take a
+finding away.
 
 **Shape.** The port takes the base workspace and the files, each with
 both its base and its planted bytes. It does not take a planted workspace
@@ -185,13 +215,33 @@ the same shape with one more snapshot per pod.
 **Transport.** The writes reuse ADR-070 D4's in-pod placement in the
 first container: a start line (`/bin/sh`, name `boneli-probe`) that
 empties the file and refuses one that is not a regular file or is a link,
-then one append per base64 chunk of 98,301 B (`/usr/bin/base64 -d`), then
-a `/bin/cat --` read-back that must give exactly the bytes. Each exec
+then one append per base64 chunk of 98,301 B (`base64 -d`), then
+a `/bin/cat --` read-back that must give exactly the bytes. The look after
+setup is one more line of that shell: a regular file, no link, readable
+and writable, then `head -c` of one byte more than the base, so a longer
+file differs without running into the output limit. Its own exit 3 means
+"not left in place"; any exit but 0 and 3 is `Failed`. Each exec
 has a 120 s wall limit. A place is at most 1 MiB (D1), so it takes at
 most 11 chunks. On Cal.diy every place is one chunk, so a write is 3
 execs per place and 24 for 8 places, and a pod with checks on both sides
-of setup makes 3 writes (planted, base, planted), 72 execs. The image
-needs `/bin/sh`, `/usr/bin/base64` and `/bin/cat`, as artifacts do.
+of setup makes 3 writes (planted, base, planted) and 8 looks, 80 execs.
+
+**Where the tools are.** The image needs `/bin/sh`, `/bin/cat`, `base64`
+and `head`. The append named `/usr/bin/base64` (ADR-070 D4), which an
+image without a merged `/usr` need not have: Alpine's published root
+filesystems 3.20.10, 3.22.8 and 3.23.8 (x86_64, checksums verified,
+archives listed) have `/bin/base64` and `/usr/bin/head`, both links to
+BusyBox, and no `/usr/bin/base64`. So both lines set
+`PATH=/usr/bin:/bin` themselves and look the tool up there. The
+assignment is in the fixed script and not in the exec's environment, so
+neither the image's nor the configuration's `PATH` picks the program.
+Artifacts use the same append line and gain the same: ADR-070 D4's
+requirement is now `base64` in `/usr/bin` or `/bin`. On an image that has
+`/usr/bin/base64` it runs the same program as before, since that directory
+comes first. `append_finds_base64_in_either_directory` runs the line with
+the tool in the second directory only. The lines have not been run under
+BusyBox; that its `base64 -d` and `head -c` behave alike there is an
+assumption.
 
 **Limits.** A write holds at most 5 tasks at once (`PEAK_TASKS`: anchor,
 exec first stage, `sh`, the pipe's subshell, `base64`). The after-setup
@@ -213,9 +263,10 @@ Contract clauses, each with a mutant that fails it and no other:
 |---|---|---|
 | `probe-checks-runs-what-open-checked-runs` | without files, the probe's (check, exit, outcome) equal `open_checked`'s on a configuration without checks, with lint only, with both, and with a check before and one after setup | drops its last run |
 | `probe-checks-runs-no-data-step` | on a configuration whose data steps fail, `open_checked` fails and the probe gives the runs | is `open_checked` and `close` |
-| `probe-checks-runs-setup-on-the-base` | on a configuration whose setup fails on either plant, with a lint before setup and a typecheck after it, the probe gives both runs for the lint plant's files and for the type plant's | writes the files into the workspace and probes that |
+| `probe-checks-runs-setup-on-the-base` (`both-sides`, `only-after-setup`) | on a configuration whose setup fails on either plant and on a place without exactly its base bytes, with a lint before setup and a typecheck after it, and on the same with both after it, the probe gives both runs for the lint plant's files and for the type plant's | one per sub-check: writes the files into the workspace and probes that; does so only when no check runs before setup. As a regression mutant, empties the files before setup |
 | `probe-checks-skips-setup-without-a-later-check` | on a configuration whose checks all run before its failing setup, the probe gives one run per check | also runs services and setup after the runs, and fails with setup's error |
-| `probe-checks-sees-the-workspace` (`before-setup`, `after-setup`) | without files both checks are `Clean`. With the lint plant's files the lint (before setup) is `Findings` and the typecheck (after) `Clean`, and the other way round with the type plant's | one per sub-check: the checks on that side of setup run without the files |
+| `probe-checks-sees-the-workspace` (`before-setup`, `after-setup`, `given-before-setup`, `given-after-setup`) | without files both checks are `Clean`. With the lint plant's files the lint (before setup) is `Findings` and the typecheck (after) `Clean`, and the other way round with the type plant's. On a layer prepared from a workspace without findings, a probe of another workspace that holds both is `Findings` for both | one per sub-check: the checks on that side of setup run without the files; they run on the workspace the layer was prepared from |
+| `probe-checks-leaves-what-setup-changed` (`changed`, `removed`, `kept`, `named`) | on a configuration whose setup rewrites one place and removes another: with either alone both runs are given and the typecheck after setup is `Clean`; a third place setup left alone still gets its plant; `skipped` is exactly the two, in the order given | one per sub-check: plants over the rewritten place; fails on the removed one; plants nowhere once one changed; names none |
 | `probe-checks-leaves-no-pod` (`after-runs`, `after-error`, `without-checks`) | the layer releases after runs and after an error, and no pod is created without checks | one per sub-check: keeps a pod after runs; keeps one after an error; opens and closes one without checks |
 
 The plan named the third clause `probe-checks-takes-no-copy`; what it pins
@@ -280,8 +331,8 @@ is refused by name.
 
 ### Part 1
 
-- Contract: the `Replica` suite has 52 clauses (45 before); the whole
-  table counts 164 clauses and 214 mutant cases, each killed at its own
+- Contract: the `Replica` suite has 53 clauses (45 before); the whole
+  table counts 165 clauses and 221 mutant cases, each killed at its own
   clause case (`every_clause_is_killed`).
 - `replica::check_probe_shapes` (dev host x86_64 first, then
   `oci-acceptance`): on `node:22` alone, 3 places on the TypeScript family, 4
@@ -300,6 +351,13 @@ is refused by name.
     fails at `setup.step[0]` ("setup saw a plant", dev host).
   - the same runs on both legs in `oci-acceptance` run 49338086274
     (commit 075588fe; the test took 48.1 s on x86_64 and 39.4 s on arm64).
+  - setup-rewrites and setup-rewrites-all, added after that run (the
+    honest pair, the typecheck after setup): setup writes other bytes into
+    one place, puts a link in the second's place and, in the second shape,
+    removes the third. The lint before setup finds its plant in L in both.
+    The typecheck finds the type plant in T with one place left and is
+    `Clean` with none, and `skipped` names the two and the three places
+    (dev host x86_64).
 - Cal.diy (`replica::cal_diy`, `replica-acceptance` run 49338086361,
   commit 075588fe, jobs `cal-diy (x86_64)` 151825373910 and `cal-diy
   (arm64)` 151825373008, both green; every number below but the times is
@@ -333,7 +391,8 @@ is refused by name.
     is the whole directory): no setup error; lint and typecheck as above,
     with 6 TS2345 lines at 5 places (the replaced place had two of the
     eight lines).
-  - Writes (D3): 72 execs per pod (24 start, 24 append, 24 read-back),
+  - Writes (D3), before the look after setup was added, which makes 8
+    more: 72 execs per pod (24 start, 24 append, 24 read-back),
     6.37 to 6.66 s per pod on x86_64 and 3.65 to 4.07 s on arm64, 2.2 to
     3.6 % of the pod's time.
   - Times of the pods, by run. They depend on the runner: the same

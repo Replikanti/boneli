@@ -2518,6 +2518,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   runs: before the checks before setup (and the base bytes back when a
   check after setup follows), and after services and setup, which run on
   the base tree and only for a check after setup; never the data steps.
+  A place setup changed, removed or replaced is left as it is and named in
+  `ProbedChecks.skipped`.
   Each write goes through the in-pod placement transport with a
   `cat` read-back of the exact bytes, and a failed write is `Failed`. It
   destroys the pod before it returns, and a layer without checks gets
@@ -2532,19 +2534,24 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   drawn from a fresh id, at most 32 reads, files over 1,048,576 B, not
   UTF-8 or holding a suppression skipped) and the two plants in the
   file's line end and semicolon style, equal in bytes and lines in every
-  style. Seven contract clauses, each case with its mutant:
+  style. Eight contract clauses, each case with its mutant:
   `probe-checks-runs-what-open-checked-runs`,
-  `probe-checks-runs-no-data-step`, `probe-checks-runs-setup-on-the-base`,
+  `probe-checks-runs-no-data-step`, `probe-checks-runs-setup-on-the-base`
+  (2 sub-checks),
   `probe-checks-skips-setup-without-a-later-check`,
-  `probe-checks-sees-the-workspace` (before and after setup),
+  `probe-checks-sees-the-workspace` (4 sub-checks),
+  `probe-checks-leaves-what-setup-changed` (4),
   `probe-checks-leaves-no-pod` (3 sub-checks) and
   `adopt-keeps-only-kept-checks` (4).
-  `replica::check_probe_shapes` pins the raw runs of four check shapes in
-  real pods, one with a setup that fails when it sees a plant.
+  `replica::check_probe_shapes` pins the raw runs of six check shapes in
+  real pods, one with a setup that fails when it sees a plant and two
+  whose setup rewrites places.
   `replica::cal_diy` prints the probe's candidates and content-skip
   share, the Biome and tsc versions, Biome per rule of the lint plant,
   and pods L and T on Cal.diy's checks, also with one place in a package
-  setup compiles. Measurements are in ADR-080's Record. An agent's
+  setup compiles. Measurements are in ADR-080's Record. The append line
+  that artifacts share now finds `base64` in `/usr/bin` or `/bin`, so an
+  image without a merged `/usr` (Alpine) has the tools too. An agent's
   configuration still declares no check.
 
 ### Changed

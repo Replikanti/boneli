@@ -35,7 +35,11 @@
 //!   a setup program of the workspace could rewrite what a check reads;
 //!   `--fail-when=<a>,<b>,...` exits 1 when the pod's workspace bytes or a
 //!   file written under `/workspace/` hold one of the texts, as a setup
-//!   that compiles or lints the tree fails on a plant (ADR-080).
+//!   that compiles or lints the tree fails on a plant (ADR-080);
+//!   `--needs=<path>:<line>` exits 1 unless the file of the workspace at
+//!   that path holds exactly `<line>` and a line end; and
+//!   `--write=<path>:<line>`, `--remove=<path>` and `--link=<path>` write
+//!   such a file, remove it, or put a link in its place, each once.
 //! - `/fake/check`: a code check (ADR-075). It exits with `--exit=<n>`,
 //!   or ends with `--signal=<n>` or `--timeout`; it writes `--stdout=<n>`
 //!   bytes counting up from `0` to `9` and again, and `check said <n>` on
@@ -52,9 +56,10 @@
 //!   [`PLANT_SCRIPT`] over [`Knobs::workspace_files`], refusing any entry
 //!   at the path, and the placement's [`PLACE_START`] and
 //!   [`PLACE_APPEND`] on the pod's `/tmp` files, with their faults in [`Knobs`],
-//!   and the probe's [`PROBE_START`], which empties or creates the file,
-//!   with the appends after it). `find` prints
-//!   [`Knobs::discovery_before`] until a `/fake/step` ran in the pod and
+//!   and the probe's [`PROBE_LOOK`] and [`PROBE_START`], which take a
+//!   regular file of the pod only, with the appends after them; a missing
+//!   file or a link is refused as `probe_lines_on_a_real_shell` pins it).
+//!   `find` prints [`Knobs::discovery_before`] until a `/fake/step` ran in the pod and
 //!   [`Knobs::discovery`] after.
 //!
 //! With [`Knobs::exec_ms`] every exec moves the fake clock. As in a real
@@ -80,7 +85,8 @@ use boneli_domain::RunId;
 use crate::junit::{write_node_shape, write_vitest_shape};
 use crate::placement::{PLACE_APPEND, PLACE_START, decode};
 use crate::pod::{
-    CAT, FIND, PLANT_SCRIPT, PLANT_VARIABLE, PROBE_START, PSQL_SCRIPT, RM, STAT_SCRIPT, Timer,
+    CAT, FIND, PLANT_SCRIPT, PLANT_VARIABLE, PROBE_LOOK, PROBE_NOT_LEFT, PROBE_START, PSQL_SCRIPT,
+    RM, STAT_SCRIPT, Timer,
 };
 use crate::template::{MATCH_ALL, name_from_pattern};
 
@@ -159,6 +165,8 @@ pub(crate) enum Call {
 struct FakePod {
     spec: SandboxSpec,
     files: BTreeMap<String, Vec<u8>>,
+    /// The paths that hold a link: entries, and no regular files.
+    links: BTreeSet<String>,
     health_tries: u64,
     /// A `/fake/step` ran in the pod.
     stepped: bool,
@@ -211,8 +219,11 @@ pub(crate) struct Knobs {
     /// costs more than its wall limit times out at that limit.
     pub(crate) exec_ms: u64,
     /// The files a pod's workspace holds when it is created, by absolute
-    /// path under `/workspace/`, empty: what a planted file finds there.
-    pub(crate) workspace_files: Vec<String>,
+    /// path under `/workspace/`: what a planted file, and the probe, find
+    /// there.
+    pub(crate) workspace_files: Vec<(String, Vec<u8>)>,
+    /// [`PROBE_LOOK`] ends with this exit instead.
+    pub(crate) look_exit: Option<i32>,
 }
 
 #[derive(Debug, Default)]
@@ -355,7 +366,7 @@ impl FakeSandbox {
             return result(2, Vec::new(), "sh: C: parameter not set");
         };
         let beneath = |dir: &str| pod.files.keys().any(|k| k.starts_with(&format!("{dir}/")));
-        if pod.files.contains_key(path) || beneath(path) {
+        if pod.files.contains_key(path) || pod.links.contains(path) || beneath(path) {
             return result(
                 1,
                 Vec::new(),
@@ -601,8 +612,29 @@ impl FakeSandbox {
                     }
                 } else if script == PROBE_START {
                     let path = args.get(3).cloned().unwrap_or_default();
-                    pod.files.insert(path, Vec::new());
-                    result(0, Vec::new(), "")
+                    match pod.files.get_mut(&path) {
+                        Some(file) => {
+                            file.clear();
+                            result(0, Vec::new(), "")
+                        }
+                        None => result(1, Vec::new(), "is no regular file"),
+                    }
+                } else if script == PROBE_LOOK {
+                    let path = args.get(3).cloned().unwrap_or_default();
+                    let first = args
+                        .get(4)
+                        .and_then(|n| n.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    match (knobs.look_exit, pod.files.get(&path)) {
+                        (Some(exit), _) => result(exit, Vec::new(), "head: not found"),
+                        (None, Some(bytes)) => {
+                            let end = first.min(bytes.len());
+                            result(0, bytes[..end].to_vec(), "")
+                        }
+                        (None, None) => {
+                            result(PROBE_NOT_LEFT, Vec::new(), "setup did not leave it")
+                        }
+                    }
                 } else if script == PLACE_APPEND {
                     let n = pod.appends;
                     pod.appends += 1;
@@ -653,6 +685,27 @@ impl FakeSandbox {
                         .any(|text| Self::workspace_holds(pod, text))
                 {
                     return Ok(result(1, Vec::new(), "step saw a plant\n"));
+                }
+                let at = |path: &str| format!("/workspace/{path}");
+                let file = |name: &str| {
+                    flag(args, name)
+                        .and_then(|v| v.split_once(':'))
+                        .map(|(path, line)| (at(path), format!("{line}\n").into_bytes()))
+                };
+                if let Some((path, bytes)) = file("--needs=")
+                    && pod.files.get(&path) != Some(&bytes)
+                {
+                    return Ok(result(1, Vec::new(), "step misses a file of the base\n"));
+                }
+                if let Some((path, bytes)) = file("--write=") {
+                    pod.files.insert(path, bytes);
+                }
+                if let Some(path) = flag(args, "--remove=") {
+                    pod.files.remove(&at(path));
+                }
+                if let Some(path) = flag(args, "--link=") {
+                    pod.files.remove(&at(path));
+                    pod.links.insert(at(path));
                 }
                 if let Some(exit) = flag(args, "--check-exit=") {
                     pod.files.insert(
@@ -769,17 +822,13 @@ impl Sandbox for FakeSandbox {
         }
         inner.next += 1;
         let id = format!("fake-{}", inner.next);
-        let files = inner
-            .knobs
-            .workspace_files
-            .iter()
-            .map(|p| (p.clone(), Vec::new()))
-            .collect();
+        let files = inner.knobs.workspace_files.iter().cloned().collect();
         inner.pods.insert(
             id.clone(),
             FakePod {
                 spec: spec.clone(),
                 files,
+                links: BTreeSet::new(),
                 health_tries: 0,
                 stepped: false,
                 appends: 0,

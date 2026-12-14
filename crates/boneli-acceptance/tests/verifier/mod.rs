@@ -644,7 +644,7 @@ impl Replica for Timing {
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
         files: &[ProbeFile],
-    ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
+    ) -> Result<boneli_app::ProbedChecks, ReplicaError> {
         self.time(String::from("probe_checks"), None, || {
             self.inner.probe_checks(prepared, workspace, files)
         })

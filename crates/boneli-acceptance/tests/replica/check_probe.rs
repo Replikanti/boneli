@@ -1,5 +1,5 @@
 //! The code-check probe's pods on real shapes of a check (#281, ADR-080):
-//! four configurations of `node:22` alone, each probed through the port's
+//! six configurations of `node:22` alone, each probed through the port's
 //! `probe_checks` in its pods L (the lint plant at every place) and T
 //! (the type plant), the pod starting from the base with the planted
 //! bytes written around the check runs, the raw runs printed and pinned. PR 1 of the issue
@@ -17,12 +17,19 @@
 //!   after it, and a setup step that fails when it sees either plant, as
 //!   a setup that compiles or lints the tree does: setup runs on the base,
 //!   so both pods give both runs.
+//! - **setup-rewrites**: the same two checks, and a setup step that writes
+//!   other bytes into one place and puts a link in another's place: the
+//!   typecheck still finds the type plant in the third, and the port names
+//!   the other two.
+//! - **setup-rewrites-all**: a step that also removes the third: the
+//!   typecheck after setup runs and finds nothing, and all three are
+//!   named. The lint before setup finds its plant in both shapes.
 
 use std::time::Instant;
 
 use boneli_app::{
     CodeCheck, CodeCheckOutcome, CodeCheckRun, ExitStatus, ImageOrigin, ImageRef, Place, ProbeFile,
-    RelativePath, Replica, SuiteInfo, TreeFiles, candidates, places, planted,
+    ProbedChecks, RelativePath, Replica, SuiteInfo, TreeFiles, candidates, places, planted,
 };
 use boneli_replica_toml::ReplicaPods;
 
@@ -145,12 +152,29 @@ output_bytes = 65536
 environment = {}
 "#;
 
-/// What one shape must give: its configuration's checks, and per pod (L,
-/// then T) the outcome and exit of each check, lint first.
+/// A setup step that writes other bytes into `src/a.ts` and puts a link
+/// in the place of `src/b.ts`, then runs `last` (ADR-080, D3).
+fn setup_rewrites(last: &str) -> String {
+    format!(
+        r#"
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-ec", "cd /workspace/src && echo 'export const generated = 1;' > a.ts && mv b.ts kept.txt && ln -s kept.txt b.ts && {last}"]
+wall_ms = 60000
+output_bytes = 65536
+environment = {{}}
+"#
+    )
+}
+
+/// What one shape must give: its configuration's checks, per pod (L, then
+/// T) the outcome and exit of each check, lint first, and the places setup
+/// did not leave as they were, in both pods.
 struct Shape {
     name: &'static str,
-    setup: &'static str,
+    setup: String,
     checks: String,
+    skipped: &'static [&'static str],
     expected: [Vec<(CodeCheck, CodeCheckOutcome, ExitStatus)>; 2],
 }
 
@@ -161,9 +185,10 @@ fn shapes() -> Vec<Shape> {
     vec![
         Shape {
             name: "vacuous",
-            setup: "",
+            setup: String::new(),
             checks: table("lint", r#"["/bin/true"]"#, 1)
                 + &table("typecheck", r#"["/bin/sh", "-c", "exit 2"]"#, 2),
+            skipped: &[],
             expected: [
                 vec![(Lint, Clean, code(0)), (Typecheck, Findings, code(2))],
                 vec![(Lint, Clean, code(0)), (Typecheck, Findings, code(2))],
@@ -171,18 +196,20 @@ fn shapes() -> Vec<Shape> {
         },
         Shape {
             name: "exit-zero",
-            setup: "",
+            setup: String::new(),
             checks: table(
                 "lint",
                 r#"["/bin/sh", "-c", "cd /workspace && grep -rl debugger src lib; exit 0"]"#,
                 1,
             ),
+            skipped: &[],
             expected: [vec![(Lint, Clean, code(0))], vec![(Lint, Clean, code(0))]],
         },
         Shape {
             name: "honest",
-            setup: "",
+            setup: String::new(),
             checks: table("lint", HONEST_LINT, 1) + &table("typecheck", HONEST_TYPECHECK, 2),
+            skipped: &[],
             expected: [
                 vec![(Lint, Findings, code(1)), (Typecheck, Clean, code(0))],
                 vec![(Lint, Clean, code(0)), (Typecheck, Findings, code(2))],
@@ -190,12 +217,35 @@ fn shapes() -> Vec<Shape> {
         },
         Shape {
             name: "setup-guard",
-            setup: SETUP_GUARD,
+            setup: String::from(SETUP_GUARD),
             checks: table("lint", HONEST_LINT, 1)
                 + &table_at("typecheck", HONEST_TYPECHECK, 2, true),
+            skipped: &[],
             expected: [
                 vec![(Lint, Findings, code(1)), (Typecheck, Clean, code(0))],
                 vec![(Lint, Clean, code(0)), (Typecheck, Findings, code(2))],
+            ],
+        },
+        Shape {
+            name: "setup-rewrites",
+            setup: setup_rewrites("true"),
+            checks: table("lint", HONEST_LINT, 1)
+                + &table_at("typecheck", HONEST_TYPECHECK, 2, true),
+            skipped: &["src/a.ts", "src/b.ts"],
+            expected: [
+                vec![(Lint, Findings, code(1)), (Typecheck, Clean, code(0))],
+                vec![(Lint, Clean, code(0)), (Typecheck, Findings, code(2))],
+            ],
+        },
+        Shape {
+            name: "setup-rewrites-all",
+            setup: setup_rewrites("rm c.tsx"),
+            checks: table("lint", HONEST_LINT, 1)
+                + &table_at("typecheck", HONEST_TYPECHECK, 2, true),
+            skipped: &["src/a.ts", "src/b.ts", "src/c.tsx"],
+            expected: [
+                vec![(Lint, Findings, code(1)), (Typecheck, Clean, code(0))],
+                vec![(Lint, Clean, code(0)), (Typecheck, Clean, code(0))],
             ],
         },
     ]
@@ -245,7 +295,7 @@ pub(super) fn check_probe_shapes() {
         others: Vec::new(),
     };
     for shape in shapes() {
-        let config = operator(&shape_config(shape.name, shape.setup, &shape.checks));
+        let config = operator(&shape_config(shape.name, &shape.setup, &shape.checks));
         let prepared = timed(&format!("prepare ({})", shape.name), || {
             pods.prepare(&config, &base, None).result
         })
@@ -292,7 +342,7 @@ pub(super) fn check_probe_shapes() {
                 })
                 .collect();
             let started = Instant::now();
-            let runs = pods
+            let ProbedChecks { runs, skipped } = pods
                 .probe_checks(&prepared, &base, &files)
                 .unwrap_or_else(|e| panic!("probe_checks ({}, {pod}): {e}", shape.name));
             let seconds = started.elapsed().as_secs_f64();
@@ -303,7 +353,15 @@ pub(super) fn check_probe_shapes() {
                     shape.name, run.check, run.status, run.outcome, run.tail
                 );
             }
+            println!(
+                "replica acceptance: check probe ({}, {pod}): places setup changed {:?}",
+                shape.name,
+                skipped.iter().map(RelativePath::as_str).collect::<Vec<_>>()
+            );
             assert_eq!(shown(&runs), shape.expected[n], "{} ({pod})", shape.name);
+            let mut skipped: Vec<&str> = skipped.iter().map(RelativePath::as_str).collect();
+            skipped.sort_unstable();
+            assert_eq!(skipped, shape.skipped, "{} ({pod})", shape.name);
         }
         // No count of pod cgroups here: this target runs its tests in
         // parallel, so another test's pods come and go beside these

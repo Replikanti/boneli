@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use boneli_app::{
     Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, ExcludedFiles,
     ExitStatus, FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PLANT_TOKEN_MARK,
-    PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile, PulledExemption,
-    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId,
-    Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport, TreePath, WorkspaceBytes,
-    adopted_values, holds_plant, plant_problem,
+    PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
+    PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
+    RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport,
+    TreePath, WorkspaceBytes, adopted_values, holds_plant, plant_problem,
 };
 use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun};
 use boneli_domain::RunId;
@@ -304,6 +304,10 @@ pub struct ReplicaScript {
     /// runs setup, of a workspace with a file holding one is `Setup`
     /// (ADR-080, D3).
     pub setup_fails_on: Vec<String>,
+    /// Files setup needs as they are: an `open`, and a `probe_checks` that
+    /// runs setup, of a workspace where one is missing or holds other
+    /// bytes is `Setup` (ADR-080, D3).
+    pub setup_needs: Vec<(RelativePath, Vec<u8>)>,
     /// Whether the data steps fail: every `open` is `Data` after setup;
     /// `probe_checks` runs no data step (ADR-080, D3).
     pub data_fails: bool,
@@ -453,6 +457,14 @@ fn set_up(
             });
         }
     }
+    for (path, bytes) in &script.setup_needs {
+        let at = TreePath::from(path);
+        if tree.as_ref().and_then(|t| t.get(&at)) != Some(bytes) {
+            return Err(ReplicaError::Setup {
+                detail: format!("setup needs {:?} with its own bytes", path.as_str()),
+            });
+        }
+    }
     let writes = &script.setup_writes;
     if !writes.is_empty() {
         let Some(tree) = tree.as_mut() else {
@@ -472,6 +484,18 @@ fn set_up(
         }
     }
     Ok(tree)
+}
+
+/// `files` split by what setup left of them in `tree`: those it left as
+/// they were, and the paths of those it changed or removed (ADR-080, D3).
+fn left_by_setup(tree: Option<&Tree>, files: &[ProbeFile]) -> (Vec<ProbeFile>, Vec<RelativePath>) {
+    let (kept, changed): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|f| {
+        tree.is_none_or(|t| {
+            t.get(&TreePath::from(&f.path))
+                .is_some_and(|bytes| *bytes == f.base)
+        })
+    });
+    (kept, changed.into_iter().map(|f| f.path).collect())
 }
 
 /// `tree` with each file's planted bytes written at its path, which must
@@ -1824,30 +1848,35 @@ impl Replica for MemoryReplica {
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
         files: &[ProbeFile],
-    ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
+    ) -> Result<ProbedChecks, ReplicaError> {
         let mut state = lock(&self.state);
         let Some(index) = state.prepared.get(prepared).copied() else {
             return Err(ReplicaError::UnknownPrepared);
         };
         let script = self.entry(&state, index).clone();
         if script.checks.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ProbedChecks::default());
         }
         // A pod is created and destroyed before this returns: none is
         // kept, so `release` never finds one.
         state.pods_created = state.pods_created.saturating_add(1);
         // The pod starts from the base; the planted bytes are written
-        // over it around the check runs only, so setup sees the base
-        // (ADR-080, D3).
+        // over it around the check runs only, so setup sees the base, and
+        // never over what setup changed (ADR-080, D3).
         let given = unpack_tree(workspace.as_bytes()).ok();
         let before = files_of(planted_over(given, files)?.as_ref(), workspace.as_bytes());
-        let after = if script.checks.iter().any(|c| c.after_setup) {
+        let (after, skipped) = if script.checks.iter().any(|c| c.after_setup) {
             let tree = set_up(&script, workspace)?;
-            files_of(planted_over(tree, files)?.as_ref(), workspace.as_bytes())
+            let (kept, skipped) = left_by_setup(tree.as_ref(), files);
+            let tree = planted_over(tree, &kept)?;
+            (files_of(tree.as_ref(), workspace.as_bytes()), skipped)
         } else {
-            before.clone()
+            (before.clone(), Vec::new())
         };
-        Ok(check_runs(&script.checks, &before, &after))
+        Ok(ProbedChecks {
+            runs: check_runs(&script.checks, &before, &after),
+            skipped,
+        })
     }
 
     fn open(

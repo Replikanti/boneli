@@ -583,10 +583,12 @@ Prepare pod of 5 processes, the loader's minimum with artifacts
 (ADR-070, D5), with the image's own `sh`, `mkdir` and `base64`, checks
 it with `sha256sum` in a step and reads the sealed copy in a `Verify`
 pod (ADR-070, D4); it prints the time of every placement exec. Its
-`replica::check_probe_shapes` probes four shapes of a code check on
+`replica::check_probe_shapes` probes six shapes of a code check on
 `node:22` alone through `probe_checks` (#281, ADR-080): a vacuous pair,
-a lint that exits 0 on what it finds, honest `grep` stand-ins, and the
-honest pair around a setup step that fails when it sees a plant, each
+a lint that exits 0 on what it finds, honest `grep` stand-ins, the
+honest pair around a setup step that fails when it sees a plant, and the
+same pair around setups that rewrite, link or remove some or all of the
+places, which the probe then leaves alone and names, each
 in pod L (the lint plant at every place) and pod T (the type plant),
 the pod starting from the base with the plant written around the check
 runs only, and pins the raw runs. Its

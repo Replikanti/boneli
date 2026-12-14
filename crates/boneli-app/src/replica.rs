@@ -682,6 +682,17 @@ pub struct ProbeFile {
     pub planted: Vec<u8>,
 }
 
+/// What a code-check probe gives (ADR-080, D3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProbedChecks {
+    /// One run per declared check, lint before typecheck.
+    pub runs: Vec<CodeCheckRun>,
+    /// The files setup did not leave as the base has them, in the order
+    /// given: the checks after setup ran on what setup left there, without
+    /// the planted bytes. Always empty when no check runs after setup.
+    pub skipped: Vec<RelativePath>,
+}
+
 /// Replicas of a repository: prepared once, opened per job, with one copy
 /// of the data per run.
 pub trait Replica {
@@ -795,9 +806,14 @@ pub trait Replica {
     /// file's [`ProbeFile::base`] bytes are written back. When a declared
     /// check reads what setup writes, the services and the setup steps run
     /// on the base tree, then the planted bytes are written and those
-    /// checks run. Setup never sees a planted byte. Every write is read
-    /// back and compared; a file that is not at its path as a regular file
-    /// when it is written fails the call. No data step runs, no template
+    /// checks run. Setup never sees a planted byte, and what setup left is
+    /// never overwritten: a file that is no longer a regular file with
+    /// exactly its [`ProbeFile::base`] bytes after setup (setup changed,
+    /// removed or replaced it) gets no planted bytes and is named in
+    /// [`ProbedChecks::skipped`]; with every file skipped the checks run
+    /// all the same. Every write is read back and compared; a write or a
+    /// read that fails for any other reason fails the call. No data step
+    /// runs, no template
     /// database is built, no copy is taken and no broker is given. Returns
     /// one run per declared check, lint before typecheck; a configuration
     /// that declares none gives none, and no pod is created. The errors of
@@ -813,7 +829,7 @@ pub trait Replica {
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
         files: &[ProbeFile],
-    ) -> Result<Vec<CodeCheckRun>, ReplicaError>;
+    ) -> Result<ProbedChecks, ReplicaError>;
 
     /// The run's own data: made on the run's first use, the same on every
     /// later one, and never another run's (ADR-048, D5). A run past the

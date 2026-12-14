@@ -516,7 +516,7 @@ impl Replica for TreeReplica {
         _prepared: &PreparedId,
         _workspace: &WorkspaceBytes,
         _files: &[ProbeFile],
-    ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
+    ) -> Result<boneli_app::ProbedChecks, ReplicaError> {
         Err(ReplicaError::Failed {
             detail: String::from("the verifier called probe_checks"),
         })

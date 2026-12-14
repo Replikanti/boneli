@@ -447,7 +447,7 @@ impl Replica for Metered<'_> {
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
         files: &[boneli_app::ProbeFile],
-    ) -> Result<Vec<boneli_app::CodeCheckRun>, ReplicaError> {
+    ) -> Result<boneli_app::ProbedChecks, ReplicaError> {
         self.timed("probe_checks", || {
             self.inner.probe_checks(prepared, workspace, files)
         })

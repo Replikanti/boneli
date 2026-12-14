@@ -64,11 +64,12 @@
 //! **What the first container must have**: `/bin/rm` and `/bin/cat` (the
 //! report path), `/usr/bin/find` when the configuration discovers
 //! (ADR-058, D9), `/bin/sh`, `/bin/mktemp` and `/bin/ln` to plant files
-//! (ADR-072, D4), and `/bin/mkdir`
-//! and `/usr/bin/base64` when it declares artifacts (ADR-070, D4); a
-//! missing one fails the first exec that needs it, named in the detail. The database container must have the shell the data
-//! adapter is built with, and `psql` and `stat` on the data environment's
-//! `PATH`.
+//! (ADR-072, D4), `/bin/sh`, `/bin/mkdir` and `base64` when it declares
+//! artifacts (ADR-070, D4), and `/bin/sh`, `base64` and `head` when its
+//! code checks are probed (ADR-080, D3); `base64` and `head` in `/usr/bin`
+//! or `/bin`. A missing one fails the first exec that needs it, named in
+//! the detail. The database container must have the shell the data adapter
+//! is built with, and `psql` and `stat` on the data environment's `PATH`.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -79,8 +80,8 @@ use boneli_app::{
     Adoption, AgentPolicy, Broker, CODE_CHECK_TAIL_BYTES, CodeCheck, CodeCheckOutcome,
     CodeCheckRun, Command, ContainerName, ContainerSpec, DataSnapshot, DatabaseCopy, ExcludedFiles,
     ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits,
-    Phase, PrepareReport, PreparedId, ProbeFile, PulledExemption, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
+    Phase, PrepareReport, PreparedId, ProbeFile, ProbedChecks, PulledExemption, RelativePath,
+    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
     SandboxSpec, Selection, SnapshotId, SnapshotSource, SuiteInfo, TestReport, WorkspaceBytes,
     cap_detail, overlapping_paths, plant_problem,
 };
@@ -179,10 +180,28 @@ echo \"$0: $1 is not the planted file\" >&2; exit 1";
 /// absolute path under `/workspace`, must be a regular file and no link,
 /// and is emptied in place; [`crate::placement::PLACE_APPEND`] then writes
 /// its bytes. The file is one of the commit's, so it exists in the base;
-/// one that setup removed or replaced fails the line, and the probe with
-/// it.
+/// after setup [`PROBE_LOOK`] comes first, and only a file setup left as
+/// it was is written. Anything else at the path fails the line, and the
+/// probe with it: never a write through a link or into a new file.
 pub const PROBE_START: &str = "if [ -f \"$1\" ] && [ ! -L \"$1\" ]; then : > \"$1\"; \
 else echo \"$0: $1 is no regular file\" >&2; exit 1; fi";
+
+/// Reads what setup left of a probe file (ADR-080, D3): the first `$2`
+/// bytes of `$1`, its absolute path, when that is a regular file and no
+/// link that the pod's user can read and write; else
+/// [`PROBE_NOT_LEFT`], since setup removed it or put something else there.
+/// With `$2` one more than the base bytes, a longer file differs from them
+/// without passing the output limit, which would be a failed exec. `head`
+/// is looked up as [`crate::placement::PLACE_APPEND`] looks up `base64`.
+pub const PROBE_LOOK: &str = "PATH=/usr/bin:/bin; \
+if [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ -r \"$1\" ] && [ -w \"$1\" ]; \
+then exec head -c \"$2\" \"$1\"; fi; \
+echo \"$0: setup did not leave $1 a regular file\" >&2; exit 3";
+
+/// [`PROBE_LOOK`]'s exit for a file setup did not leave in place: no exit
+/// of `head` (0 or 1) nor of a shell that could not run it (2, 126, 127),
+/// so a read that fails is never taken for a file setup changed.
+pub const PROBE_NOT_LEFT: i32 = 3;
 
 /// The name a probe file's shell runs under (`$0`).
 pub const PROBE_NAME: &str = "boneli-probe";
@@ -1374,7 +1393,7 @@ where
         workspace: &WorkspaceBytes,
         brokers: Vec<Broker>,
         opening: Opening<'_>,
-    ) -> Result<(Option<ReplicaPodId>, Vec<CodeCheckRun>), ReplicaError> {
+    ) -> Result<(Option<ReplicaPodId>, ProbedChecks), ReplicaError> {
         match phase {
             Phase::Prepare => {
                 return Err(ReplicaError::Config {
@@ -1520,11 +1539,12 @@ where
         id: &SandboxId,
         config: &Config,
         opening: Opening<'_>,
-    ) -> Result<(Option<PodData<D>>, Vec<CodeCheckRun>), ReplicaError> {
+    ) -> Result<(Option<PodData<D>>, ProbedChecks), ReplicaError> {
         // Each declared check at its time (ADR-075, D3): before any
         // service, setup or data step, when nothing of the workspace has
         // run yet, or right after setup and before the data steps.
         let mut runs = Vec::new();
+        let mut skipped = Vec::new();
         let at = |after_setup: bool, runs: &mut Vec<CodeCheckRun>| {
             if opening != Opening::Plain {
                 for (check, spec) in config.checks.declared() {
@@ -1539,24 +1559,25 @@ where
         // there only while checks run (ADR-080, D3): written before the
         // checks before setup and the base written back when a check
         // after setup follows, so services and setup run on the base, then
-        // written again after setup. It stops after its last check:
+        // written again after setup, where setup left the base bytes: what
+        // it changed stays as it left it. It stops after its last check:
         // services and setup only when a check reads what setup writes,
         // never the data steps.
-        let files = match opening {
-            Opening::Probe(files) => Some(files),
+        let files: Option<Vec<(usize, &ProbeFile)>> = match opening {
+            Opening::Probe(files) => Some(files.iter().enumerate().collect()),
             _ => None,
         };
         let before = config.checks.declared().any(|(_, spec)| !spec.after_setup);
         let after = config.checks.declared().any(|(_, spec)| spec.after_setup);
-        if let Some(files) = files
+        if let Some(files) = &files
             && before
         {
             self.write_probe_files(id, config, files, Written::Planted)?;
         }
         at(false, &mut runs)?;
-        if let Some(files) = files {
+        if let Some(files) = &files {
             if !after {
-                return Ok((None, runs));
+                return Ok((None, ProbedChecks { runs, skipped }));
             }
             if before {
                 self.write_probe_files(id, config, files, Written::Base)?;
@@ -1564,20 +1585,28 @@ where
         }
         self.services(id, config)?;
         self.setup(id, config)?;
-        if let Some(files) = files {
-            self.write_probe_files(id, config, files, Written::Planted)?;
+        if let Some(files) = &files {
+            let mut kept = Vec::with_capacity(files.len());
+            for (n, file) in files {
+                if self.left_by_setup(id, config, *n, file)? {
+                    kept.push((*n, *file));
+                } else {
+                    skipped.push(file.path.clone());
+                }
+            }
+            self.write_probe_files(id, config, &kept, Written::Planted)?;
         }
         at(true, &mut runs)?;
         if files.is_some() {
             runs.sort_by_key(|r| r.check);
-            return Ok((None, runs));
+            return Ok((None, ProbedChecks { runs, skipped }));
         }
         let data = match &config.data {
             Some(data) => Some(self.data(id, data)?),
             None => None,
         };
         runs.sort_by_key(|r| r.check);
-        Ok((data, runs))
+        Ok((data, ProbedChecks { runs, skipped }))
     }
 
     // ------------------------------------------------------------------ tests
@@ -1854,6 +1883,47 @@ where
         Ok(())
     }
 
+    /// Whether setup left a probe file as the base has it: a regular file
+    /// with exactly its base bytes ([`PROBE_LOOK`], ADR-080, D3). An exec
+    /// that fails, or that ends in any way but `head`'s 0 and
+    /// [`PROBE_NOT_LEFT`], is `Failed`.
+    fn left_by_setup(
+        &self,
+        id: &SandboxId,
+        config: &Config,
+        n: usize,
+        file: &ProbeFile,
+    ) -> Result<bool, ReplicaError> {
+        let at = format!(
+            "reading what setup left of probe file {n} at {:?}",
+            escape_for_detail(file.path.as_str())
+        );
+        // One byte past the base tells a longer file from an equal one.
+        let first = file.base.len().saturating_add(1);
+        let args = vec![
+            String::from("-c"),
+            String::from(PROBE_LOOK),
+            String::from(PROBE_NAME),
+            format!("{WORKSPACE_PREFIX}{}", file.path.as_str()),
+            first.to_string(),
+        ];
+        let limits = Limits {
+            wall_ms: TOOL_WALL_MS,
+            output_bytes: u64::try_from(first)
+                .unwrap_or(u64::MAX)
+                .max(SMALL_OUTPUT_BYTES),
+        };
+        let container = &config.containers[0].name;
+        let out = self
+            .exec(id, container, placement::SHELL, args, Vec::new(), limits)
+            .map_err(|e| failed(format!("{at}: {e}")))?;
+        match out.status {
+            ExitStatus::Code(0) => Ok(out.stdout == file.base),
+            ExitStatus::Code(PROBE_NOT_LEFT) => Ok(false),
+            _ => Err(failed(format!("{at}: {}", ended(&out)))),
+        }
+    }
+
     /// Writes each probe file's planted or base bytes at its path in the
     /// first container's workspace and reads it back (ADR-080, D3): the
     /// start line [`PROBE_START`] empties the file, which must be a
@@ -1865,7 +1935,7 @@ where
         &self,
         id: &SandboxId,
         config: &Config,
-        files: &[ProbeFile],
+        files: &[(usize, &ProbeFile)],
         written: Written,
     ) -> Result<(), ReplicaError> {
         let first = &config.containers[0].name;
@@ -1873,7 +1943,7 @@ where
             wall_ms: TOOL_WALL_MS,
             output_bytes: SMALL_OUTPUT_BYTES,
         };
-        for (n, file) in files.iter().enumerate() {
+        for (n, file) in files {
             let bytes = match written {
                 Written::Planted => &file.planted,
                 Written::Base => &file.base,
@@ -2089,7 +2159,7 @@ where
             Vec::new(),
             Opening::Checked,
         )? {
-            (Some(pod), runs) => Ok((pod, runs)),
+            (Some(pod), probed) => Ok((pod, probed.runs)),
             (None, _) => Err(failed(String::from("opening the pod gave no handle"))),
         }
     }
@@ -2099,7 +2169,7 @@ where
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
         files: &[ProbeFile],
-    ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
+    ) -> Result<ProbedChecks, ReplicaError> {
         let declared = {
             let state = self.state();
             let p = state
@@ -2109,7 +2179,7 @@ where
             p.config.checks.declared().count()
         };
         if declared == 0 {
-            return Ok(Vec::new());
+            return Ok(ProbedChecks::default());
         }
         self.open_pod(
             prepared,
@@ -2118,7 +2188,7 @@ where
             Vec::new(),
             Opening::Probe(files),
         )
-        .map(|(_, runs)| runs)
+        .map(|(_, probed)| probed)
     }
 
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
