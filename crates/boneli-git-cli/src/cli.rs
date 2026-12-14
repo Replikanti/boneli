@@ -1799,6 +1799,18 @@ mod tests {
         assert!(workspace_changes(&file, &file).is_empty());
     }
 
+    /// The walk goes by the bytes of the whole path, the order of the
+    /// entries, not by path components, where `a/b` comes before `a-c`: a
+    /// walk in that order reports the unchanged `a/b` as added and removed
+    /// (ADR-079, D3).
+    #[test]
+    fn changes_between_walks_in_byte_order() {
+        let both = workspace(&[(b"a-c", Kind::File, b"c"), (b"a/b", Kind::File, b"x")]);
+        let one = workspace(&[(b"a/b", Kind::File, b"x")]);
+        assert_eq!(workspace_changes(&both, &one), changes(&[], &[b"a-c"], &[]));
+        assert_eq!(workspace_changes(&one, &both), changes(&[], &[], &[b"a-c"]));
+    }
+
     /// Repository metadata is reported like any other path, unlike in
     /// `diff`: an added `.git/config` and a changed nested `sub/.git/HEAD`
     /// (ADR-079, D3).

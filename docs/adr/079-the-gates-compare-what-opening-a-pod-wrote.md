@@ -194,12 +194,20 @@ Three contract clauses, each with a mutant in `boneli-replay-check`:
   edits split by side, and, with `A` the checkout `W` diffs and applies
   to, `changes_between(S, snapshot(A))` holds the paths of
   `patch_between(base, A)` split by side. The cases: an edit, the first
-  path of the base's tree in byte order removed, a path after its last
-  added, a path beneath a new folder added, an added `.gitignore` of `*`
-  with a file it ignores, an added `.env`, and an edit of each uncitable
-  path (ADR-018). Mutant `ChangesNone` (no change ever), and the
-  regression mutant `ChangesHonourIgnore`, which follows a `.gitignore`
-  in `to` as `diff` does (alternative C2). Mode changes and symlinks
+  path of the base's tree in byte order removed, its last path removed,
+  a path after its last added, a path beneath a new folder added, an
+  added `.gitignore` of `*` with a file it ignores, an added `.env`,
+  several paths changed and several removed at once, and an edit of each
+  uncitable path (ADR-018). In a last case the fixture's repository
+  metadata is planted in `S`, and each planted path must be reported, as
+  changed or added: `GitCli`'s snapshot carries a generated `.git`
+  (ADR-010), `MemoryGit`'s none. Mutant
+  `ChangesNone` (no change ever), and five regression mutants:
+  `ChangesHonourIgnore` follows a `.gitignore` in `to` as `diff` does
+  (alternative C2), `ChangesDropMetadata` drops repository metadata as
+  `diff` does, `ChangesFirstChanged` and `ChangesFirstRemoved` cut their
+  list to one path, and `ChangesDropTail` loses the removed paths past
+  the last path of `to`. Mode changes and symlinks
   cannot be made through the suite's `edit` hook, which writes file
   content only; `GitCli`'s own tests cover them
   (`changes_between_reports_kind_changes`).
@@ -208,7 +216,8 @@ Three contract clauses, each with a mutant in `boneli-replay-check`:
   `ChangesUnreadableIsEmpty` (undecodable bytes read as no change).
 
 They take the counts to 160 clauses and 204 mutant cases over all ports
-(157 and 201 before; `mutant_table_covers_every_clause` prints them).
+(157 and 201 before; `mutant_table_covers_every_clause` prints them, and
+regression mutants are not in that count).
 
 ### D4. The base-link rule
 
@@ -220,11 +229,22 @@ link's path is refused. Resolution is lexical: start from the link's
 folder, take the target's components in order (`""` and `.` skipped,
 `..` pops), and replace a prefix that is itself a base link by its
 target, at most 40 times. A target at the root (`.` at top level) is
-above every runner path; a target that leaves the root resolves outside
-the workspace and passes. An absolute target, a target that is not
+above every runner path. A `..` with nothing left to pop (a target that
+leaves the root, at any step), an absolute target, a target that is not
 UTF-8, one over 4,095 bytes and a 41st substitution fail closed: they
 count as related to every runner path, so with no runner paths nothing
 is refused.
+
+A target that leaves the root fails closed because it can come back in:
+the pod mounts the tree at `/workspace`, so the base link
+`packages/x/cfg -> ../../../workspace/.env` reads the runner path
+`.env`, as the absolute target `/workspace/.env` does. The resolution
+knows the checkout only, not where a pod mounts it or what else is in
+the container, so it cannot tell such a target from one that stays
+outside. The approved plan let these targets pass; review of the first
+pull request found the way back in. It costs the shipped replicas
+nothing: none of Cal.diy's 7 base links leaves the root (their targets
+read at the pin), and Documenso has no link.
 
 The two limits are the domain's patch-policy limits
 (`boneli_domain::patch`, `MAX_HOPS` and `MAX_TARGET`, made public in the
@@ -330,10 +350,33 @@ outside the gates. ADR-065 known limit 2 is unchanged.
      folders, kysely types, `tsbuildinfo`, which only `tsc` reads and
      before the data steps), so a runner cache the base's open warms
      would show there; a new replica's acceptance prints the same list.
-  3. **Empty folders** are not in the snapshot format, so an empty
-     folder an open makes is not seen. That is safe: an empty folder at
-     a runner file path holds no bytes to load, so the read fails
-     (`EISDIR`) and never yields content.
+  3. **Names the export skips.** The snapshot format holds files and
+     symlinks only, and the pod's export skips empty folders, FIFOs,
+     sockets and devices (`boneli-sandbox-linux`, `src/tree.rs`). One of
+     these in the place of a tracked file shows as that file removed
+     (R1). One an open adds at a new name is not seen, so an open can
+     make an absent runner path such as `vitest.config.ts` exist without
+     R2 refusing the pod. What a reader of that name gets, tried on a
+     `nodev` tmpfs in a user namespace (Linux 7.3) and not in a pod:
+     - an empty folder: the read fails (`EISDIR`);
+     - a FIFO: opening it for reading blocks until a writer opens it, and
+       no process of the open is left to write (Context), so the run
+       should end at its time limit; a reader that opens it with
+       `O_NONBLOCK` reads an empty file. A FIFO keeps no bytes once
+       nobody holds it open;
+     - a socket: opening it fails (`ENXIO`);
+     - a device: only the 0:0 whiteout can be made without
+       `CAP_MKNOD`, and opening it fails (`EACCES`, the workspace's tmpfs
+       is `nodev`).
+
+     So none of them can carry content the open chose, but a runner that
+     only looks whether the name exists takes it over a tracked file it
+     would have read next. The expected effect is a run that fails or
+     times out, never a pass; that is not proven. The second pull request
+     checks it: an open that plants a FIFO and an empty folder at an
+     absent runner path, in real pods, with the gate's verdict recorded
+     here. If such a pod can give a pass, the check must learn of the
+     skipped names before the gates change merges.
 
 ## Alternatives considered
 
@@ -372,7 +415,9 @@ The second pull request lands the check in the gates and the base-link
 rule, and its replica-acceptance run shows M1 at most 6.4 s per pod on
 Cal.diy on both architectures and M2 (equal added sets over two base
 opens) on both replicas and both architectures, with the gates' unit
-tests and `verifier::gates_end_to_end` green. The measurements and the
-generated-folder lists of known limit 2 are then recorded here and the
-status flips to accepted. If M1 or M2 fails, the change goes back to
-the operator with the numbers.
+tests and `verifier::gates_end_to_end` green and the pod check of known
+limit 3 (a FIFO and an empty folder at an absent runner path) giving no
+pass. The measurements, the generated-folder lists of known limit 2 and
+the verdicts of that pod check are then recorded here and the status
+flips to accepted. If one of them fails, the change goes back to the
+operator with the numbers.

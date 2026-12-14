@@ -4925,10 +4925,13 @@ pub mod git {
     ///   before side only removed, the after side only added.
     ///
     /// The cases: an edit of the fixture's file, a removal of the first
-    /// path of the base's tree in byte order, an addition after its last
-    /// path, an addition beneath a new folder, an added `.gitignore` of
-    /// `*` with a file it would ignore, an added `.env`, and an edit of each
-    /// uncitable path. A diff may follow `.gitignore` (`GitCli`'s does), so
+    /// path of the base's tree in byte order and of the last, an addition
+    /// after the last, an addition beneath a new folder, an added
+    /// `.gitignore` of `*` with a file it would ignore, an added `.env`,
+    /// every second file whose content the suite knows edited and the others
+    /// removed, and an edit of each uncitable path. Then the fixture's
+    /// repository metadata, planted in `S`: see [`metadata_is_reported`]. A
+    /// diff may follow `.gitignore` (`GitCli`'s does), so
     /// `A` may lack the ignored files; `changes_between` never drops them,
     /// which the first check pins. A patch with a path that is not UTF-8 is
     /// an `UnreadablePath`; the second check then wants such a path among
@@ -4995,12 +4998,34 @@ pub mod git {
                 )));
             }
         }
+        // The base's files whose content the suite knows, in path order:
+        // every second one edited, the others removed, so the walk meets
+        // both kinds in turn.
+        let mut known: Vec<(TreePath, Vec<u8>)> = r
+            .uncitable
+            .iter()
+            .map(|(path, content)| (path.clone(), altered(content)))
+            .chain([(tree(&r.path), r.edited.clone())])
+            .collect();
+        known.sort();
+        if known.len() < 4 {
+            return Err(agree_fixture(format!(
+                "the suite knows the content of {} files, too few to change two and remove two",
+                known.len()
+            )));
+        }
+        let several: Edits = known
+            .into_iter()
+            .enumerate()
+            .map(|(k, (path, content))| (path, (k % 2 == 0).then_some(content)))
+            .collect();
         let mut cases: Vec<(String, Edits)> = vec![
             (
                 String::from("an edit of the fixture's file"),
                 vec![(tree(&r.path), Some(r.edited.clone()))],
             ),
             (String::from("the first path removed"), vec![(first, None)]),
+            (String::from("the last path removed"), vec![(last, None)]),
             (
                 String::from("a path after the last one added"),
                 vec![(after_last, Some(b"after the last path\n".to_vec()))],
@@ -5019,6 +5044,10 @@ pub mod git {
             (
                 String::from("an added dotenv file"),
                 vec![(dot_env, Some(b"SECRET=value\n".to_vec()))],
+            ),
+            (
+                String::from("several paths changed and several removed"),
+                several,
             ),
         ];
         for (k, (path, content)) in r.uncitable.iter().enumerate() {
@@ -5067,7 +5096,41 @@ pub mod git {
                 )
             })?;
         }
-        Ok(())
+        metadata_is_reported(r, edit, &snapshot)
+    }
+
+    /// The metadata case of `changes-agree-with-patch` (ADR-079, D3): the
+    /// fixture's repository metadata planted in the base's `snapshot` is
+    /// reported, each path once, as changed or added, and nothing else. Not
+    /// which of the two: a snapshot may carry metadata of its own
+    /// (`GitCli`'s has a generated `.git/config`, `MemoryGit`'s none), and
+    /// only the adapter knows its format. There is no patch to compare with,
+    /// because a diff drops metadata (`workspace-metadata-inert`, which also
+    /// refuses a fixture without any).
+    fn metadata_is_reported<G: Git>(
+        r: &Repository<G>,
+        edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
+        snapshot: &[u8],
+    ) -> Result<(), Violation> {
+        let workspace = r.metadata.iter().fold(snapshot.to_vec(), |w, (p, c)| {
+            edit(&w, &tree(p), Some(c.as_slice()))
+        });
+        let mut want: Vec<TreePath> = r.metadata.iter().map(|(p, _)| tree(p)).collect();
+        want.sort();
+        let got = r.adapter.changes_between(snapshot, &workspace);
+        let reported = got.as_ref().is_ok_and(|c| {
+            let mut paths: Vec<&TreePath> = c.changed.iter().chain(&c.added).collect();
+            paths.sort();
+            c.removed.is_empty() && paths.into_iter().eq(&want)
+        });
+        ensure(reported, PORT, AGREE, || {
+            format!(
+                "repository metadata planted in the base's snapshot gives {}, expected the {} \
+                 planted paths, each changed or added, and none removed",
+                counts(&got),
+                want.len()
+            )
+        })
     }
 
     /// Bytes that are not a workspace are an error, never a list

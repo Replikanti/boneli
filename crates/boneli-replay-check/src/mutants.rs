@@ -2969,6 +2969,16 @@ enum GitBug {
     /// as `diff` does, so an added `.gitignore` of `*` hides every addition:
     /// the comparison ADR-079 rejects (alternative C2).
     ChangesHonourIgnore,
+    /// `changes_between` drops repository metadata, as `diff` does, so a
+    /// `.git/config` an open planted is not seen (ADR-079, D3).
+    ChangesDropMetadata,
+    /// `changes_between` reports the first changed path only (ADR-079, D3).
+    ChangesFirstChanged,
+    /// `changes_between` reports the first removed path only (ADR-079, D3).
+    ChangesFirstRemoved,
+    /// `changes_between` stops at the end of the second workspace, so the
+    /// removed paths past its last one are not reported (ADR-079, D3).
+    ChangesDropTail,
     /// `changes_between` reads bytes it cannot decode as no change
     /// (ADR-079, D3).
     ChangesUnreadableIsEmpty,
@@ -3320,6 +3330,30 @@ impl Git for GitMutant {
                         .added
                         .retain(|p| !lines.iter().any(|l| *l == b"*" || *l == p.as_bytes()));
                 }
+                Ok(changes)
+            }
+            (GitBug::ChangesDropMetadata, Ok(mut changes)) => {
+                for list in [
+                    &mut changes.changed,
+                    &mut changes.removed,
+                    &mut changes.added,
+                ] {
+                    list.retain(|p| !p.is_repository_metadata());
+                }
+                Ok(changes)
+            }
+            (GitBug::ChangesFirstChanged, Ok(mut changes)) => {
+                changes.changed.truncate(1);
+                Ok(changes)
+            }
+            (GitBug::ChangesFirstRemoved, Ok(mut changes)) => {
+                changes.removed.truncate(1);
+                Ok(changes)
+            }
+            (GitBug::ChangesDropTail, Ok(mut changes)) => {
+                let tree = unpack_tree(to).unwrap_or_default();
+                let end = tree.keys().next_back();
+                changes.removed.retain(|p| end.is_some_and(|end| p < end));
                 Ok(changes)
             }
             (_, got) => got,
@@ -5943,6 +5977,20 @@ pub fn regression_mutants() -> Vec<Mutant> {
         // `.gitignore` the open added hides what it ignores.
         mutant("Git", "changes-agree-with-patch", || {
             git_suite(GitBug::ChangesHonourIgnore)
+        }),
+        // Review run 1 and QA of #301: comparisons that passed the clause's
+        // first cases.
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesDropMetadata)
+        }),
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesFirstChanged)
+        }),
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesFirstRemoved)
+        }),
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesDropTail)
         }),
         // Review run 1 of #147: broken adapters that passed the 18 clauses.
         sandbox("unknown-container", SandboxBug::KnownInFirst),
