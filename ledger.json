@@ -3010,16 +3010,16 @@
    "title": "Fix gate: open-time code of the fix runs before the test runs (ADR-065)",
    "epic": null,
    "order": 118,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "878622e0",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 301,
-   "note": "PR 1 (#301) merged; PR 2 (gates, ADR-079 accepted) in progress",
-   "updated_at": "2026-12-14T22:34:38+00:00",
+   "pr": 302,
+   "note": "PR #302 open",
+   "updated_at": "2026-12-14T23:25:15+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3164,14 +3164,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-11T19:15:37+00:00",
-   "issue": 14,
-   "from": "pr-review",
-   "to": "done",
-   "by": "dcfe580b",
-   "note": "9 PRs merged (#268, #273-#276, #278 + earlier); ADR-072 accepted; reqs posted on #15/#32; playbook v0 boneli-cloud#17"
-  },
   {
    "at": "2026-12-11T19:15:40+00:00",
    "issue": 15,
@@ -3563,6 +3555,14 @@
    "to": "implementing",
    "by": "878622e0",
    "note": "PR 1 (#301) merged; PR 2 (gates, ADR-079 accepted) in progress"
+  },
+  {
+   "at": "2026-12-14T23:25:15+00:00",
+   "issue": 288,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #302 open"
   }
  ],
  "open": [
@@ -3591,7 +3591,7 @@
   299
  ],
  "xopen": [],
- "updated_at": "2026-12-14T22:34:38+00:00",
+ "updated_at": "2026-12-14T23:25:15+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
