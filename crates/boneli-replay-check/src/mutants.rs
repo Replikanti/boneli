@@ -30,7 +30,7 @@ use boneli_app::{
     RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
     ServiceRefusals, SnapshotId, SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally,
     TallyError, TallyRecord, TallySession, TallySessionId, TestCase, TestReport, TreePath,
-    TriageReport, TriageRequest, Verifier, WorkspaceBytes, Written,
+    TriageReport, TriageRequest, Verifier, WorkspaceBytes, WorkspaceChanges, Written,
 };
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, Change, Citation, CitationStatus, CommitSha, Entry,
@@ -2959,6 +2959,36 @@ enum GitBug {
     /// tree, so a counted run's workspace holds no counted case (ADR-072,
     /// D13).
     WithFilesIgnored,
+    /// `changes_between` reports a path neither workspace holds, so a gate
+    /// would refuse every pod (ADR-079, D3).
+    ChangesPhantom,
+    /// `changes_between` reports no change at all, so a gate would take a
+    /// pod whose open rewrote anything (ADR-079, D3).
+    ChangesNone,
+    /// `changes_between` follows a `.gitignore` the second workspace holds,
+    /// as `diff` does, so an added `.gitignore` of `*` hides every addition:
+    /// the comparison ADR-079 rejects (alternative C2).
+    ChangesHonourIgnore,
+    /// `changes_between` drops repository metadata, as `diff` does, so a
+    /// `.git/config` an open planted is not seen (ADR-079, D3).
+    ChangesDropMetadata,
+    /// `changes_between` reports repository metadata the second workspace
+    /// rewrote as added, so a `.git/config` an open rewrote passes a rule on
+    /// changed paths (ADR-079, D2 and D3).
+    ChangesMetadataAsAdded,
+    /// `changes_between` does not report repository metadata the second
+    /// workspace lacks, so a deleted `.git/index` is not seen (ADR-079, D3).
+    ChangesKeepRemovedMetadata,
+    /// `changes_between` reports the first changed path only (ADR-079, D3).
+    ChangesFirstChanged,
+    /// `changes_between` reports the first removed path only (ADR-079, D3).
+    ChangesFirstRemoved,
+    /// `changes_between` stops at the end of the second workspace, so the
+    /// removed paths past its last one are not reported (ADR-079, D3).
+    ChangesDropTail,
+    /// `changes_between` reads bytes it cannot decode as no change
+    /// (ADR-079, D3).
+    ChangesUnreadableIsEmpty,
 }
 
 const HEADER: &[u8] = b"diff\n";
@@ -3284,6 +3314,70 @@ impl Git for GitMutant {
             }
             _ => diff,
         })
+    }
+
+    fn changes_between(&self, from: &[u8], to: &[u8]) -> Result<WorkspaceChanges, GitError> {
+        match (self.bug, self.inner.changes_between(from, to)) {
+            (GitBug::ChangesUnreadableIsEmpty, Err(GitError::Failed { .. }))
+            | (GitBug::ChangesNone, Ok(_)) => Ok(WorkspaceChanges::default()),
+            (GitBug::ChangesPhantom, Ok(mut changes)) => {
+                changes.added.push(tpath(b"phantom"));
+                changes.added.sort();
+                changes.added.dedup();
+                Ok(changes)
+            }
+            (GitBug::ChangesHonourIgnore, Ok(mut changes)) => {
+                let tree = unpack_tree(to).unwrap_or_default();
+                if let Some(rules) = tree.get(&tpath(b".gitignore")) {
+                    let lines: Vec<&[u8]> = rules
+                        .split(|b| *b == b'\n')
+                        .filter(|line| !line.is_empty())
+                        .collect();
+                    changes
+                        .added
+                        .retain(|p| !lines.iter().any(|l| *l == b"*" || *l == p.as_bytes()));
+                }
+                Ok(changes)
+            }
+            (GitBug::ChangesDropMetadata, Ok(mut changes)) => {
+                for list in [
+                    &mut changes.changed,
+                    &mut changes.removed,
+                    &mut changes.added,
+                ] {
+                    list.retain(|p| !p.is_repository_metadata());
+                }
+                Ok(changes)
+            }
+            (GitBug::ChangesMetadataAsAdded, Ok(mut changes)) => {
+                let (metadata, content) = core::mem::take(&mut changes.changed)
+                    .into_iter()
+                    .partition(TreePath::is_repository_metadata);
+                changes.changed = content;
+                changes.added = [changes.added, metadata].concat();
+                changes.added.sort();
+                Ok(changes)
+            }
+            (GitBug::ChangesKeepRemovedMetadata, Ok(mut changes)) => {
+                changes.removed.retain(|p| !p.is_repository_metadata());
+                Ok(changes)
+            }
+            (GitBug::ChangesFirstChanged, Ok(mut changes)) => {
+                changes.changed.truncate(1);
+                Ok(changes)
+            }
+            (GitBug::ChangesFirstRemoved, Ok(mut changes)) => {
+                changes.removed.truncate(1);
+                Ok(changes)
+            }
+            (GitBug::ChangesDropTail, Ok(mut changes)) => {
+                let tree = unpack_tree(to).unwrap_or_default();
+                let end = tree.keys().next_back();
+                changes.removed.retain(|p| end.is_some_and(|end| p < end));
+                Ok(changes)
+            }
+            (_, got) => got,
+        }
     }
 
     fn apply(&self, checkout: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {
@@ -5586,6 +5680,15 @@ pub fn mutants() -> Vec<Mutant> {
         git("patch-unknown-checkout", GitBug::PatchUnknownEmpty),
         git_patch_uncitable("uncitable-carried", GitBug::PatchDropsUncitable),
         git_patch_uncitable("unreadable-refused", GitBug::PatchLossyPaths),
+        git(
+            "changes-of-a-workspace-to-itself-are-empty",
+            GitBug::ChangesPhantom,
+        ),
+        git("changes-agree-with-patch", GitBug::ChangesNone),
+        git(
+            "changes-refuse-an-unreadable-workspace",
+            GitBug::ChangesUnreadableIsEmpty,
+        ),
         git("with-files-extends-the-tree", GitBug::WithFilesIgnored),
         image("pull-idempotent", ImageBug::NewRootfsPerPull),
         image("missing-image", ImageBug::MissingIsEmpty),
@@ -5889,6 +5992,33 @@ pub fn regression_mutants() -> Vec<Mutant> {
         // #64: a snapshot that renders a path that is not UTF-8 lossily.
         sub_mutant("Git", "uncitable-paths-carried", "snapshot-carries", || {
             git_suite(GitBug::LossyUncitable)
+        }),
+        // #288: the comparison through `diff` that ADR-079 rejects (C2): a
+        // `.gitignore` the open added hides what it ignores.
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesHonourIgnore)
+        }),
+        // Review run 1 and QA of #301: comparisons that passed the clause's
+        // first cases.
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesDropMetadata)
+        }),
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesFirstChanged)
+        }),
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesFirstRemoved)
+        }),
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesDropTail)
+        }),
+        // Review run 2 of #301: metadata reported on the wrong side, or on
+        // none when it is gone.
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesMetadataAsAdded)
+        }),
+        mutant("Git", "changes-agree-with-patch", || {
+            git_suite(GitBug::ChangesKeepRemovedMetadata)
         }),
         // Review run 1 of #147: broken adapters that passed the 18 clauses.
         sandbox("unknown-container", SandboxBug::KnownInFirst),

@@ -52,7 +52,9 @@ pub use egress::MemoryEgress;
 pub use environment::MemoryEnvironmentAgent;
 pub use evidence::MemoryEvidence;
 pub use forge::{ForgeRequest, ForgeScript, MemoryForge};
-pub use git::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, tree_patch, unpack_tree};
+pub use git::{
+    GitCommit, MemoryGit, Tree, pack_diff, pack_tree, tree_changes, tree_patch, unpack_tree,
+};
 pub use image::MemoryImageStore;
 pub use replica::{
     MEMORY_BROKEN_EXIT, MEMORY_FAILURE_EXIT, MemoryReplica, Pipeline, Racy, ReplicaScript, Rerun,

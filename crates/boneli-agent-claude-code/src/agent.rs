@@ -476,6 +476,13 @@ pub(crate) mod tests {
         fn diff(&self, checkout: &CheckoutId, workspace: &[u8]) -> Result<Vec<u8>, GitError> {
             self.0.diff(checkout, workspace)
         }
+        fn changes_between(
+            &self,
+            from: &[u8],
+            to: &[u8],
+        ) -> Result<boneli_app::WorkspaceChanges, GitError> {
+            self.0.changes_between(from, to)
+        }
         fn apply(&self, checkout: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {
             if diff == b"test" {
                 let test = pack_diff(&[(tree_path(TEST_PATH), Some(b"assert\n".to_vec()))]);
@@ -2098,6 +2105,13 @@ pub(crate) mod tests {
             let mut diff = self.inner.diff(checkout, workspace)?;
             diff.extend_from_slice(&self.extra);
             Ok(diff)
+        }
+        fn changes_between(
+            &self,
+            from: &[u8],
+            to: &[u8],
+        ) -> Result<boneli_app::WorkspaceChanges, GitError> {
+            self.inner.changes_between(from, to)
         }
         fn apply(&self, checkout: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {
             self.inner.apply(checkout, diff)
