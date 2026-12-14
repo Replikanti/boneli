@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use boneli_app::{
     Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, ExcludedFiles,
     ExitStatus, FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PLANT_TOKEN_MARK,
-    PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, PulledExemption, Refusals,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId,
+    PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile, PulledExemption,
+    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId,
     Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport, TreePath, WorkspaceBytes,
     adopted_values, holds_plant, plant_problem,
 };
@@ -300,12 +300,12 @@ pub struct ReplicaScript {
     /// gives them lint first. A script with any is refused as a
     /// configuration an agent wrote (ADR-075, D4).
     pub checks: Vec<ScriptCheck>,
-    /// A line on which setup fails: an `open`, and a `probe_checks` that
-    /// runs setup, of a workspace with a file holding it is `Setup`
-    /// (ADR-078, D3).
-    pub setup_fails_on: Option<String>,
+    /// Lines on which setup fails: an `open`, and a `probe_checks` that
+    /// runs setup, of a workspace with a file holding one is `Setup`
+    /// (ADR-079, D3).
+    pub setup_fails_on: Vec<String>,
     /// Whether the data steps fail: every `open` is `Data` after setup;
-    /// `probe_checks` runs no data step (ADR-078, D3).
+    /// `probe_checks` runs no data step (ADR-079, D3).
     pub data_fails: bool,
 }
 
@@ -316,7 +316,7 @@ pub struct ReplicaScript {
 /// `lint-finding` (`type-finding`) and reports findings, else it ends as
 /// [`ScriptCheck::otherwise`]. So the base and the fix of one gate can
 /// differ, and two configurations can differ on one workspace. The probe's
-/// stand-ins (ADR-078) narrow what it reads ([`ScriptCheck::scope`]),
+/// stand-ins (ADR-079) narrow what it reads ([`ScriptCheck::scope`]),
 /// make it find the shipped plant ([`ScriptCheck::finds_plants`]), or
 /// make it ignore its input ([`ScriptCheck::ignores_input`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -437,7 +437,7 @@ fn check_runs(declared: &[ScriptCheck], before: &Files, after: &Files) -> Vec<Co
 }
 
 /// The workspace as a tree once setup ran: `Setup` when a file holds
-/// [`ReplicaScript::setup_fails_on`], else the tree with
+/// a line of [`ReplicaScript::setup_fails_on`], else the tree with
 /// [`ReplicaScript::setup_writes`] applied; `None` when the workspace is
 /// no packed tree and setup writes nothing.
 fn set_up(
@@ -445,7 +445,7 @@ fn set_up(
     workspace: &WorkspaceBytes,
 ) -> Result<Option<Tree>, ReplicaError> {
     let mut tree = unpack_tree(workspace.as_bytes()).ok();
-    if let Some(line) = &script.setup_fails_on {
+    for line in &script.setup_fails_on {
         let files = files_of(tree.as_ref(), workspace.as_bytes());
         if files.iter().any(|(_, content)| holds_line(content, line)) {
             return Err(ReplicaError::Setup {
@@ -472,6 +472,30 @@ fn set_up(
         }
     }
     Ok(tree)
+}
+
+/// `tree` with each file's planted bytes written at its path, which must
+/// be a file of it (ADR-079, D3); no files leave any workspace as it is.
+fn planted_over(tree: Option<Tree>, files: &[ProbeFile]) -> Result<Option<Tree>, ReplicaError> {
+    if files.is_empty() {
+        return Ok(tree);
+    }
+    let Some(mut tree) = tree else {
+        return Err(failed(
+            "the probe writes files into the workspace, which is not a packed tree",
+        ));
+    };
+    for file in files {
+        let at = TreePath::from(&file.path);
+        if !tree.contains_key(&at) {
+            return Err(failed(format!(
+                "the probe's file {:?} is no file of the workspace",
+                file.path.as_str()
+            )));
+        }
+        tree.insert(at, file.planted.clone());
+    }
+    Ok(Some(tree))
 }
 
 /// The exit code `MemoryReplica`'s suites use for failed tests.
@@ -1799,6 +1823,7 @@ impl Replica for MemoryReplica {
         &self,
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
+        files: &[ProbeFile],
     ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
         let mut state = lock(&self.state);
         let Some(index) = state.prepared.get(prepared).copied() else {
@@ -1811,11 +1836,14 @@ impl Replica for MemoryReplica {
         // A pod is created and destroyed before this returns: none is
         // kept, so `release` never finds one.
         state.pods_created = state.pods_created.saturating_add(1);
+        // The pod starts from the base; the planted bytes are written
+        // over it around the check runs only, so setup sees the base
+        // (ADR-079, D3).
         let given = unpack_tree(workspace.as_bytes()).ok();
-        let before = files_of(given.as_ref(), workspace.as_bytes());
+        let before = files_of(planted_over(given, files)?.as_ref(), workspace.as_bytes());
         let after = if script.checks.iter().any(|c| c.after_setup) {
             let tree = set_up(&script, workspace)?;
-            files_of(tree.as_ref(), workspace.as_bytes())
+            files_of(planted_over(tree, files)?.as_ref(), workspace.as_bytes())
         } else {
             before.clone()
         };

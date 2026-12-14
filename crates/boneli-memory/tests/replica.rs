@@ -5,8 +5,8 @@ use boneli_app::contract;
 use boneli_app::{
     Adoption, AgentPolicy, Broker, BrokerName, CaseFailure, CaseOutcome, CatalogueImage, CodeCheck,
     CodeCheckOutcome, ContainerName, ExcludedFiles, ExitStatus, FailureKind, ImageExemption,
-    ImageOrigin, Limits, Phase, PodLimits, PulledExemption, Refusals, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteRun, TestCase, TreePath,
+    ImageOrigin, Limits, Phase, PodLimits, ProbeFile, PulledExemption, Refusals, RelativePath,
+    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteRun, TestCase, TreePath,
     WorkspaceBytes,
 };
 use boneli_domain::RunId;
@@ -100,7 +100,7 @@ fn script(min_passed: u64) -> ReplicaScript {
         uncovered: Vec::new(),
         command_suffixes: Vec::new(),
         checks: Vec::new(),
-        setup_fails_on: None,
+        setup_fails_on: Vec::new(),
         data_fails: false,
     }
 }
@@ -464,7 +464,7 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
         (
             b"replica-setup-failing".to_vec(),
             ReplicaScript {
-                setup_fails_on: Some(String::from("test")),
+                setup_fails_on: vec![String::from("test")],
                 ..checks_script()
             },
         ),
@@ -473,6 +473,27 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
             ReplicaScript {
                 data_fails: true,
                 ..checks_script()
+            },
+        ),
+        (
+            b"replica-before-setup-failing".to_vec(),
+            ReplicaScript {
+                checks: checks_first_script()
+                    .checks
+                    .into_iter()
+                    .filter(|c| !c.after_setup)
+                    .collect(),
+                setup_writes: Vec::new(),
+                setup_fails_on: vec![String::from("test")],
+                ..checks_first_script()
+            },
+        ),
+        (
+            b"replica-probe".to_vec(),
+            ReplicaScript {
+                setup_writes: Vec::new(),
+                setup_fails_on: vec![String::from("lint-finding"), String::from("type-finding")],
+                ..checks_first_script()
             },
         ),
     ]
@@ -550,22 +571,23 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         with_checks_runner_paths: checks_script().runner_paths,
         checks_first: config(b"replica-checks-first"),
         agent_checks: config(b"replica-agent-checks"),
-        planted_workspace: planted_workspace(),
+        probe_config: config(b"replica-probe"),
+        lint_plants: probe_files("lint-finding"),
+        type_plants: probe_files("type-finding"),
+        checks_before_setup_failing: config(b"replica-before-setup-failing"),
         setup_failing: config(b"replica-setup-failing"),
         data_failing: config(b"replica-data-failing"),
     }
 }
 
-/// [`workspace`] with a source file holding the lint's finding line.
-fn planted_workspace() -> WorkspaceBytes {
-    let mut tree = unpack_tree(workspace().as_bytes()).expect("a packed tree");
-    tree.insert(
-        TreePath::from(path("src/a.ts")),
-        b"lint-finding
-"
-        .to_vec(),
-    );
-    WorkspaceBytes::new(pack_tree(&tree))
+/// A file of [`workspace`] with a check's finding line planted after its
+/// own bytes (ADR-079, D3).
+fn probe_files(line: &str) -> Vec<ProbeFile> {
+    vec![ProbeFile {
+        path: path("src/a.test.ts"),
+        base: b"test".to_vec(),
+        planted: format!("test\n{line}\n").into_bytes(),
+    }]
 }
 
 /// A workspace holding the files the cases name, as a packed tree.
@@ -1679,7 +1701,7 @@ fn memory_adopt() {
     }
 }
 
-/// The probe's stand-in checks (ADR-078): a check that finds the shipped
+/// The probe's stand-in checks (ADR-079): a check that finds the shipped
 /// plant reports it only in its scope, an input-ignoring one ends as it
 /// is told on every workspace, and a probe of a script without checks
 /// creates no pod.
@@ -1728,18 +1750,30 @@ fn memory_probe_stand_ins() {
         (b"ignoring".to_vec(), ignoring),
         (b"plain".to_vec(), script(3)),
     ]);
-    let with = |file: &str, check| {
+    // The base holds both sources; the probe plants into one of them.
+    const SOURCE: &str = "export const a = 1;\n";
+    let base = {
         let mut tree = unpack_tree(workspace().as_bytes()).expect("a tree");
-        let content = boneli_app::planted("export const a = 1;\n", check);
-        tree.insert(TreePath::from(path(file)), content.into_bytes());
+        for file in ["src/x.ts", "lib/x.ts"] {
+            tree.insert(TreePath::from(path(file)), SOURCE.as_bytes().to_vec());
+        }
         WorkspaceBytes::new(pack_tree(&tree))
     };
-    let outcomes = |bytes: &[u8], ws: &WorkspaceBytes| {
+    let with = |file: &str, check| {
+        vec![ProbeFile {
+            path: path(file),
+            base: SOURCE.as_bytes().to_vec(),
+            planted: boneli_app::planted(SOURCE, check).into_bytes(),
+        }]
+    };
+    let outcomes = |bytes: &[u8], files: &[ProbeFile]| {
         let prepared = a
-            .prepare(&config(bytes), &workspace(), Some(broker("egress")))
+            .prepare(&config(bytes), &base, Some(broker("egress")))
             .result
             .expect("prepared");
-        let runs = a.probe_checks(&prepared, ws).expect("probe_checks");
+        let runs = a
+            .probe_checks(&prepared, &base, files)
+            .expect("probe_checks");
         runs.iter().map(|r| r.outcome).collect::<Vec<_>>()
     };
     use CodeCheckOutcome::{Clean, Findings};
@@ -1759,13 +1793,13 @@ fn memory_probe_stand_ins() {
         outcomes(b"ignoring", &with("src/x.ts", CodeCheck::Lint)),
         [Findings]
     );
-    assert_eq!(outcomes(b"ignoring", &workspace()), [Findings]);
+    assert_eq!(outcomes(b"ignoring", &[]), [Findings]);
     let prepared = a
         .prepare(&config(b"plain"), &workspace(), Some(broker("egress")))
         .result
         .expect("prepared");
     let pods = a.pods_created();
-    assert_eq!(a.probe_checks(&prepared, &workspace()), Ok(Vec::new()));
+    assert_eq!(a.probe_checks(&prepared, &workspace(), &[]), Ok(Vec::new()));
     assert_eq!(a.pods_created(), pods);
     assert_eq!(a.open_pods(), 0);
 }

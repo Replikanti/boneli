@@ -2271,7 +2271,7 @@ impl BuildEnvironment<'_> {
         let config = self.config(session, reference)?;
         // An agent's configuration declares no code check yet (ADR-075,
         // D4): the loader refuses one until the probe judges them
-        // (ADR-078), so there is none to keep.
+        // (ADR-079), so there is none to keep.
         let adoption = Adoption {
             minimums,
             egress,

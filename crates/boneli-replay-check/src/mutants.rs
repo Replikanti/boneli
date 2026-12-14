@@ -11,6 +11,7 @@
 //! detail that held an address or other nondeterministic text would fail
 //! the replay like run data does.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
@@ -24,7 +25,7 @@ use boneli_app::{
     EnvironmentAgent, EnvironmentRequest, EventStore, Evidence, EvidenceError, ExcludedFiles,
     ExecResult, ExitStatus, FailureKind, FixRequest, Forge, ForgeRef, Git, GitError, Ids,
     ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef, Limits,
-    MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport, PreparedId, ProposalReport,
+    MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile, ProposalReport,
     PullRequest, Pulled, PulledExemption, Refusal, Refusals, RelativePath, Replica, ReplicaConfig,
     ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest, RootCauseReport, RootCauseRequest,
     RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
@@ -4108,11 +4109,19 @@ enum ReplicaBug {
     AdoptAsOperator,
     /// A refused `adopt` gives the input back.
     AdoptAcceptsPartial,
-    /// `probe_checks` drops its last run (ADR-078, D3).
+    /// `probe_checks` drops its last run (ADR-079, D3).
     ProbeDropsLastRun,
-    /// `probe_checks` runs the checks on the workspace the last `prepare`
-    /// was given, not on its own.
-    ProbeOnPreparedWorkspace,
+    /// `probe_checks` runs setup on the planted tree: the files are
+    /// written before the pod starts, not around the check runs.
+    ProbeSetupOnPlanted,
+    /// `probe_checks` runs setup whether or not a check runs after it.
+    ProbeRunsSetupAlways,
+    /// `probe_checks` runs the checks before setup on the workspace
+    /// without the files.
+    ProbeBeforeSetupIgnoresFiles,
+    /// `probe_checks` runs the checks after setup on the workspace
+    /// without the files.
+    ProbeAfterSetupIgnoresFiles,
     /// `probe_checks` is `open_checked` and `close`, so it runs the data
     /// steps.
     ProbeRunsData,
@@ -4123,7 +4132,7 @@ enum ReplicaBug {
     /// `probe_checks` of a configuration without checks opens and closes
     /// a pod.
     ProbePodWithoutChecks,
-    /// `adopt` drops every code check (ADR-078, D6).
+    /// `adopt` drops every code check (ADR-079, D6).
     AdoptDropsChecks,
     /// `adopt` keeps every declared check when it is told to keep none.
     AdoptKeepsAllWhenNone,
@@ -4146,9 +4155,9 @@ struct ReplicaMutant {
     last_prepared: Mutex<Option<PreparedId>>,
     /// The code checks run so far (`CopyPerCheck`).
     check_runs: Mutex<u64>,
-    /// The workspace the last `prepare` was given
-    /// (`ProbeOnPreparedWorkspace`).
-    prepared_workspace: Mutex<Option<WorkspaceBytes>>,
+    /// The configuration bytes of each layer `prepare` gave
+    /// (`ProbeBeforeSetupIgnoresFiles`, `ProbeAfterSetupIgnoresFiles`).
+    prepared_bytes: Mutex<BTreeMap<String, Vec<u8>>>,
 }
 
 impl ReplicaMutant {
@@ -4237,10 +4246,14 @@ impl Replica for ReplicaMutant {
                 }
                 report
             }
-            ReplicaBug::ProbeOnPreparedWorkspace => {
-                *Mutex::lock(&self.prepared_workspace).expect("not poisoned") =
-                    Some(workspace.clone());
-                self.inner.prepare(config, workspace, egress)
+            ReplicaBug::ProbeBeforeSetupIgnoresFiles | ReplicaBug::ProbeAfterSetupIgnoresFiles => {
+                let report = self.inner.prepare(config, workspace, egress);
+                if let Ok(prepared) = &report.result {
+                    Mutex::lock(&self.prepared_bytes)
+                        .expect("not poisoned")
+                        .insert(String::from(prepared.as_str()), config.bytes.clone());
+                }
+                report
             }
             _ => self.inner.prepare(config, workspace, egress),
         }
@@ -4366,6 +4379,7 @@ impl Replica for ReplicaMutant {
         &self,
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
+        files: &[ProbeFile],
     ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
         // A pod on an empty workspace, left open where its open succeeds
         // (a configuration whose data steps fail opens none).
@@ -4375,16 +4389,58 @@ impl Replica for ReplicaMutant {
         };
         match self.bug {
             ReplicaBug::ProbeDropsLastRun => {
-                let mut runs = self.inner.probe_checks(prepared, workspace)?;
+                let mut runs = self.inner.probe_checks(prepared, workspace, files)?;
                 runs.pop();
                 Ok(runs)
             }
-            ReplicaBug::ProbeOnPreparedWorkspace => {
-                let given = Mutex::lock(&self.prepared_workspace)
+            ReplicaBug::ProbeSetupOnPlanted => {
+                let mut tree =
+                    unpack_tree(workspace.as_bytes()).map_err(|_| ReplicaError::Failed {
+                        detail: String::from("the workspace is no packed tree"),
+                    })?;
+                for file in files {
+                    tree.insert(TreePath::from(&file.path), file.planted.clone());
+                }
+                let planted = WorkspaceBytes::new(pack_tree(&tree));
+                self.inner.probe_checks(prepared, &planted, &[])
+            }
+            ReplicaBug::ProbeRunsSetupAlways => {
+                let runs = self.inner.probe_checks(prepared, workspace, files)?;
+                if !runs.is_empty() {
+                    // `open` runs services and setup: its setup error is
+                    // the probe's; a later step's error is not.
+                    match self
+                        .inner
+                        .open(prepared, Phase::Verify, workspace, Vec::new())
+                    {
+                        Ok(pod) => self.inner.close(&pod)?,
+                        Err(e @ ReplicaError::Setup { .. }) => return Err(e),
+                        Err(_) => {}
+                    }
+                }
+                Ok(runs)
+            }
+            ReplicaBug::ProbeBeforeSetupIgnoresFiles | ReplicaBug::ProbeAfterSetupIgnoresFiles => {
+                let wrong_side = matches!(self.bug, ReplicaBug::ProbeAfterSetupIgnoresFiles);
+                let bytes = Mutex::lock(&self.prepared_bytes)
                     .expect("not poisoned")
-                    .clone()
-                    .unwrap_or_else(|| workspace.clone());
-                self.inner.probe_checks(prepared, &given)
+                    .get(prepared.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                let after_setup = replica_after_setup_checks(&bytes);
+                let with = self.inner.probe_checks(prepared, workspace, files)?;
+                let without = self.inner.probe_checks(prepared, workspace, &[])?;
+                Ok(with
+                    .into_iter()
+                    .zip(without)
+                    .map(|(w, o)| {
+                        if after_setup.contains(&w.check) == wrong_side {
+                            o
+                        } else {
+                            w
+                        }
+                    })
+                    .collect())
             }
             ReplicaBug::ProbeRunsData => {
                 let (pod, runs) = self.inner.open_checked(prepared, workspace)?;
@@ -4392,21 +4448,21 @@ impl Replica for ReplicaMutant {
                 Ok(runs)
             }
             ReplicaBug::ProbeKeepsPod => {
-                let runs = self.inner.probe_checks(prepared, workspace)?;
+                let runs = self.inner.probe_checks(prepared, workspace, files)?;
                 if !runs.is_empty() {
                     leak();
                 }
                 Ok(runs)
             }
             ReplicaBug::ProbeKeepsPodOnError => {
-                let got = self.inner.probe_checks(prepared, workspace);
+                let got = self.inner.probe_checks(prepared, workspace, files);
                 if got.is_err() {
                     leak();
                 }
                 got
             }
             ReplicaBug::ProbePodWithoutChecks => {
-                let runs = self.inner.probe_checks(prepared, workspace)?;
+                let runs = self.inner.probe_checks(prepared, workspace, files)?;
                 if runs.is_empty() {
                     let pod = self
                         .inner
@@ -4415,7 +4471,7 @@ impl Replica for ReplicaMutant {
                 }
                 Ok(runs)
             }
-            _ => self.inner.probe_checks(prepared, workspace),
+            _ => self.inner.probe_checks(prepared, workspace, files),
         }
     }
 
@@ -4872,7 +4928,7 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         uncovered: Vec::new(),
         command_suffixes: Vec::new(),
         checks: Vec::new(),
-        setup_fails_on: None,
+        setup_fails_on: Vec::new(),
         data_fails: false,
     }
 }
@@ -5177,7 +5233,7 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                 (
                     b"replica-setup-failing".to_vec(),
                     ReplicaScript {
-                        setup_fails_on: Some(String::from("test")),
+                        setup_fails_on: vec![String::from("test")],
                         ..replica_checks_script()
                     },
                 ),
@@ -5191,6 +5247,11 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                 (
                     b"replica-checks-first".to_vec(),
                     replica_checks_first_script(),
+                ),
+                (b"replica-probe".to_vec(), replica_probe_script()),
+                (
+                    b"replica-before-setup-failing".to_vec(),
+                    replica_before_setup_failing_script(),
                 ),
                 (
                     b"replica-broken-check".to_vec(),
@@ -5222,7 +5283,7 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             first: Mutex::new(None),
             last_prepared: Mutex::new(None),
             check_runs: Mutex::new(0),
-            prepared_workspace: Mutex::new(None),
+            prepared_bytes: Mutex::new(BTreeMap::new()),
         },
         config: replica_config(b"replica"),
         refused: replica_config(b"format = 2"),
@@ -5299,11 +5360,10 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         with_checks_runner_paths: replica_checks_script().runner_paths,
         checks_first: replica_config(b"replica-checks-first"),
         agent_checks: replica_config(REPLICA_AGENT_CHECKS),
-        planted_workspace: {
-            let mut tree = unpack_tree(replica_workspace().as_bytes()).expect("a packed tree");
-            tree.insert(TreePath::from(path("src/a.ts")), b"lint-finding\n".to_vec());
-            WorkspaceBytes::new(pack_tree(&tree))
-        },
+        probe_config: replica_config(b"replica-probe"),
+        lint_plants: replica_probe_files("lint-finding"),
+        type_plants: replica_probe_files("type-finding"),
+        checks_before_setup_failing: replica_config(b"replica-before-setup-failing"),
         setup_failing: replica_config(b"replica-setup-failing"),
         data_failing: replica_config(b"replica-data-failing"),
     }
@@ -5394,6 +5454,60 @@ fn replica_checks_first_script() -> ReplicaScript {
         )],
         ..replica_script(3)
     }
+}
+
+/// [`replica_checks_first_script`] without setup's writes and with a
+/// setup that fails on either check's finding line: a build that compiles
+/// or lints the tree (ADR-079, D3).
+fn replica_probe_script() -> ReplicaScript {
+    ReplicaScript {
+        setup_writes: Vec::new(),
+        setup_fails_on: vec![String::from("lint-finding"), String::from("type-finding")],
+        ..replica_checks_first_script()
+    }
+}
+
+/// [`replica_checks_first_script`]'s lint alone, before setup, with a
+/// setup that fails on [`replica_workspace`] (ADR-079, D3).
+fn replica_before_setup_failing_script() -> ReplicaScript {
+    ReplicaScript {
+        checks: replica_checks_first_script()
+            .checks
+            .into_iter()
+            .filter(|c| !c.after_setup)
+            .collect(),
+        setup_writes: Vec::new(),
+        setup_fails_on: vec![String::from("test")],
+        ..replica_checks_first_script()
+    }
+}
+
+/// The checks of a fixture configuration that run after setup, by its
+/// bytes: what the probe mutants that ignore the files on one side of
+/// setup read.
+fn replica_after_setup_checks(bytes: &[u8]) -> Vec<CodeCheck> {
+    let script = match bytes {
+        b"replica-probe" => replica_probe_script(),
+        b"replica-checks-first" => replica_checks_first_script(),
+        b"replica-checks" => replica_checks_script(),
+        _ => return Vec::new(),
+    };
+    script
+        .checks
+        .iter()
+        .filter(|c| c.after_setup)
+        .map(|c| c.check)
+        .collect()
+}
+
+/// A file of [`replica_workspace`] with a check's finding line planted
+/// after its own bytes (ADR-079, D3).
+fn replica_probe_files(line: &str) -> Vec<ProbeFile> {
+    vec![ProbeFile {
+        path: path("src/a.test.ts"),
+        base: b"test".to_vec(),
+        planted: format!("test\n{line}\n").into_bytes(),
+    }]
 }
 
 /// A workspace of the files the baseline's cases name, as a packed tree,
@@ -5779,6 +5893,14 @@ pub fn mutants() -> Vec<Mutant> {
             move || contract::replica::run(|| replicas(bug), &ReplicaPods),
         )
     };
+    let replica_probe_side = |sub, bug| {
+        sub_mutant(
+            "Replica",
+            "probe-checks-sees-the-workspace",
+            sub,
+            move || contract::replica::run(|| replicas(bug), &ReplicaPods),
+        )
+    };
     let replica_probe_pod = |sub, bug| {
         sub_mutant("Replica", "probe-checks-leaves-no-pod", sub, move || {
             contract::replica::run(|| replicas(bug), &ReplicaPods)
@@ -5946,9 +6068,15 @@ pub fn mutants() -> Vec<Mutant> {
             ReplicaBug::ProbeDropsLastRun,
         ),
         replica(
-            "probe-checks-sees-the-workspace",
-            ReplicaBug::ProbeOnPreparedWorkspace,
+            "probe-checks-runs-setup-on-the-base",
+            ReplicaBug::ProbeSetupOnPlanted,
         ),
+        replica(
+            "probe-checks-skips-setup-without-a-later-check",
+            ReplicaBug::ProbeRunsSetupAlways,
+        ),
+        replica_probe_side("before-setup", ReplicaBug::ProbeBeforeSetupIgnoresFiles),
+        replica_probe_side("after-setup", ReplicaBug::ProbeAfterSetupIgnoresFiles),
         replica("probe-checks-runs-no-data-step", ReplicaBug::ProbeRunsData),
         replica_probe_pod("after-runs", ReplicaBug::ProbeKeepsPod),
         replica_probe_pod("after-error", ReplicaBug::ProbeKeepsPodOnError),

@@ -2511,36 +2511,41 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `diff` does, `changes-refuse-an-unreadable-workspace`): 160 clauses and
   204 mutant cases. No gate calls it yet; the post-open
   check of the gates follows in part 2.
-- The code-check probe, part 1 of 2 for #281 (ADR-078, proposed): the
-  `Replica` port's `probe_checks`, which runs `open_checked`'s sequence
-  up to the last declared check (services and setup only for a check
-  after setup, never the data steps) and destroys the pod before it
-  returns, no pod for a layer without checks; in the pod adapter, the
-  in-memory adapter (with stand-in checks that read only a scope, find
-  the shipped plants or ignore their input, a setup that fails on a line
-  and data steps that fail) and every wrapper. `Adoption.checks` keeps
-  only the code checks it names: `adopted_values` refuses an undeclared
-  or twice-named one and returns `Adopted`, and the format's `adopt`
-  drops the other `[checks.*]` tables. `boneli_app::check_probe` holds
-  the places (candidates by extension, path and runner rules, 8 places
-  in an order drawn from a fresh id, at most 32 reads, files over
-  1,048,576 B, not UTF-8 or holding a suppression skipped) and the two
-  plants in the file's line end and semicolon style. Five contract
-  clauses (`probe-checks-runs-what-open-checked-runs`,
-  `probe-checks-sees-the-workspace`, `probe-checks-runs-no-data-step`,
-  `probe-checks-leaves-no-pod` with 3 sub-checks,
-  `adopt-keeps-only-kept-checks` with 4), each case with its mutant.
-  `replica::check_probe_shapes` pins the raw runs of three check shapes
-  in real pods; `replica::cal_diy` prints the probe's candidates and
-  content-skip share, Biome per rule of the lint plant and pods L and T
-  on Cal.diy's checks. Measured on both legs (`replica-acceptance` run
-  48954962258): Biome 2.3.10 reports `noDebugger` and `noDuplicateCase`
-  on all 6 places under a lint path at `--diagnostic-level=error` and not
-  `noEmptyPattern`, which Cal.diy's `biome.json` lowers to `warn`; tsc
-  5.9.3 reports the type plant as TS2345 only; the lint is `Findings` in
-  pod L and `Clean` in pod T, the typecheck the other way round; the
-  content skip drops 287 of 4,519 candidates (6.35 %, all for a
-  suppression). An agent's configuration still declares no check.
+- The code-check probe, part 1 of 2 for #281 (ADR-079, proposed): the
+  `Replica` port's `probe_checks`, which takes the base workspace and the
+  places as `ProbeFile`s (path, base bytes, planted bytes), starts the
+  pod from the base and writes the planted bytes only around the check
+  runs: before the checks before setup (and the base bytes back when a
+  check after setup follows), and after services and setup, which run on
+  the base tree and only for a check after setup; never the data steps.
+  Each write goes through the in-pod placement transport with a
+  `cat` read-back of the exact bytes, and a failed write is `Failed`. It
+  destroys the pod before it returns, and a layer without checks gets
+  no pod. Implemented in the pod adapter, the in-memory adapter (with
+  stand-in checks that read only a scope, find the shipped plants or
+  ignore their input, a setup that fails on given lines and data steps
+  that fail) and every wrapper. `Adoption.checks` keeps only the code
+  checks it names: `adopted_values` refuses an undeclared or twice-named
+  one and returns `Adopted`, and the format's `adopt` drops the other
+  `[checks.*]` tables. `boneli_app::check_probe` holds the places
+  (candidates by extension, path and runner rules, 8 places in an order
+  drawn from a fresh id, at most 32 reads, files over 1,048,576 B, not
+  UTF-8 or holding a suppression skipped) and the two plants in the
+  file's line end and semicolon style, equal in bytes and lines in every
+  style. Seven contract clauses, each case with its mutant:
+  `probe-checks-runs-what-open-checked-runs`,
+  `probe-checks-runs-no-data-step`, `probe-checks-runs-setup-on-the-base`,
+  `probe-checks-skips-setup-without-a-later-check`,
+  `probe-checks-sees-the-workspace` (before and after setup),
+  `probe-checks-leaves-no-pod` (3 sub-checks) and
+  `adopt-keeps-only-kept-checks` (4).
+  `replica::check_probe_shapes` pins the raw runs of four check shapes in
+  real pods, one with a setup that fails when it sees a plant.
+  `replica::cal_diy` prints the probe's candidates and content-skip
+  share, the Biome and tsc versions, Biome per rule of the lint plant,
+  and pods L and T on Cal.diy's checks, also with one place in a package
+  setup compiles. Measurements are in ADR-079's Record. An agent's
+  configuration still declares no check.
 
 ### Changed
 

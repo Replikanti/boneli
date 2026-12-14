@@ -79,10 +79,10 @@ use boneli_app::{
     Adoption, AgentPolicy, Broker, CODE_CHECK_TAIL_BYTES, CodeCheck, CodeCheckOutcome,
     CodeCheckRun, Command, ContainerName, ContainerSpec, DataSnapshot, DatabaseCopy, ExcludedFiles,
     ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits,
-    Phase, PrepareReport, PreparedId, PulledExemption, RelativePath, Replica, ReplicaConfig,
-    ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
-    SnapshotId, SnapshotSource, SuiteInfo, TestReport, WorkspaceBytes, cap_detail,
-    overlapping_paths, plant_problem,
+    Phase, PrepareReport, PreparedId, ProbeFile, PulledExemption, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
+    SandboxSpec, Selection, SnapshotId, SnapshotSource, SuiteInfo, TestReport, WorkspaceBytes,
+    cap_detail, overlapping_paths, plant_problem,
 };
 use boneli_domain::RunId;
 use boneli_https::{Dial, Sha256};
@@ -174,6 +174,36 @@ printf %s \"$C\" > \"$t\" || exit 1; \
 /bin/ln -- \"$t\" \"$1\" || exit 1; \
 if [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$1\" -ef \"$t\" ]; then exit 0; fi; \
 echo \"$0: $1 is not the planted file\" >&2; exit 1";
+
+/// The start line of a probe file's write (ADR-079, D3): `$1`, its
+/// absolute path under `/workspace`, must be a regular file and no link,
+/// and is emptied in place; [`crate::placement::PLACE_APPEND`] then writes
+/// its bytes. The file is one of the commit's, so it exists in the base;
+/// one that setup removed or replaced fails the line, and the probe with
+/// it.
+pub const PROBE_START: &str = "if [ -f \"$1\" ] && [ ! -L \"$1\" ]; then : > \"$1\"; \
+else echo \"$0: $1 is no regular file\" >&2; exit 1; fi";
+
+/// The name a probe file's shell runs under (`$0`).
+pub const PROBE_NAME: &str = "boneli-probe";
+
+/// Which bytes of a probe file a write puts in the pod.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Written {
+    /// The planted bytes, around the check runs.
+    Planted,
+    /// The base bytes, before setup.
+    Base,
+}
+
+impl Written {
+    fn name(self) -> &'static str {
+        match self {
+            Written::Planted => "planted",
+            Written::Base => "base",
+        }
+    }
+}
 
 /// The variable [`PLANT_SCRIPT`] reads the content from.
 pub const PLANT_VARIABLE: &str = "C";
@@ -1336,14 +1366,14 @@ where
     /// new sandbox, and the runs come back with the pod, lint first
     /// (ADR-075, D3); with [`Opening::Probe`] the same checks run, the pod
     /// stops after the last one and is destroyed before this returns, so
-    /// no handle comes back (ADR-078, D3).
+    /// no handle comes back (ADR-079, D3).
     fn open_pod(
         &self,
         prepared: &PreparedId,
         phase: Phase,
         workspace: &WorkspaceBytes,
         brokers: Vec<Broker>,
-        opening: Opening,
+        opening: Opening<'_>,
     ) -> Result<(Option<ReplicaPodId>, Vec<CodeCheckRun>), ReplicaError> {
         match phase {
             Phase::Prepare => {
@@ -1459,7 +1489,7 @@ where
                 return Err(self.abandon(&id, e));
             }
         };
-        if opening == Opening::Probe {
+        if matches!(opening, Opening::Probe(_)) {
             // No data step ran, so no copy exists: the sandbox is all
             // there is to destroy, and the layer is free again either way,
             // as `close` frees it.
@@ -1489,7 +1519,7 @@ where
         &self,
         id: &SandboxId,
         config: &Config,
-        opening: Opening,
+        opening: Opening<'_>,
     ) -> Result<(Option<PodData<D>>, Vec<CodeCheckRun>), ReplicaError> {
         // Each declared check at its time (ADR-075, D3): before any
         // service, setup or data step, when nothing of the workspace has
@@ -1505,18 +1535,40 @@ where
             }
             Ok::<_, ReplicaError>(())
         };
+        // The probe's pod starts from the base, and the planted bytes are
+        // there only while checks run (ADR-079, D3): written before the
+        // checks before setup and the base written back when a check
+        // after setup follows, so services and setup run on the base, then
+        // written again after setup. It stops after its last check:
+        // services and setup only when a check reads what setup writes,
+        // never the data steps.
+        let files = match opening {
+            Opening::Probe(files) => Some(files),
+            _ => None,
+        };
+        let before = config.checks.declared().any(|(_, spec)| !spec.after_setup);
+        let after = config.checks.declared().any(|(_, spec)| spec.after_setup);
+        if let Some(files) = files
+            && before
+        {
+            self.write_probe_files(id, config, files, Written::Planted)?;
+        }
         at(false, &mut runs)?;
-        // The probe stops after its last check (ADR-078, D3): services and
-        // setup only when a check reads what setup writes, never the data
-        // steps.
-        let probe = opening == Opening::Probe;
-        if probe && !config.checks.declared().any(|(_, spec)| spec.after_setup) {
-            return Ok((None, runs));
+        if let Some(files) = files {
+            if !after {
+                return Ok((None, runs));
+            }
+            if before {
+                self.write_probe_files(id, config, files, Written::Base)?;
+            }
         }
         self.services(id, config)?;
         self.setup(id, config)?;
+        if let Some(files) = files {
+            self.write_probe_files(id, config, files, Written::Planted)?;
+        }
         at(true, &mut runs)?;
-        if probe {
+        if files.is_some() {
             runs.sort_by_key(|r| r.check);
             return Ok((None, runs));
         }
@@ -1802,6 +1854,83 @@ where
         Ok(())
     }
 
+    /// Writes each probe file's planted or base bytes at its path in the
+    /// first container's workspace and reads it back (ADR-079, D3): the
+    /// start line [`PROBE_START`] empties the file, which must be a
+    /// regular file and no link, then one [`PLACE_APPEND`] per chunk of
+    /// the bytes in base64 (ADR-070, D4's transport), then `cat` of the
+    /// path, whose output must be the bytes. Every exec has
+    /// [`TOOL_WALL_MS`]; the first that fails ends the probe as `Failed`.
+    fn write_probe_files(
+        &self,
+        id: &SandboxId,
+        config: &Config,
+        files: &[ProbeFile],
+        written: Written,
+    ) -> Result<(), ReplicaError> {
+        let first = &config.containers[0].name;
+        let small = Limits {
+            wall_ms: TOOL_WALL_MS,
+            output_bytes: SMALL_OUTPUT_BYTES,
+        };
+        for (n, file) in files.iter().enumerate() {
+            let bytes = match written {
+                Written::Planted => &file.planted,
+                Written::Base => &file.base,
+            };
+            let destination = format!("{WORKSPACE_PREFIX}{}", file.path.as_str());
+            let at = format!(
+                "writing the {} bytes of probe file {n} at {:?}",
+                written.name(),
+                escape_for_detail(file.path.as_str())
+            );
+            let run = |script: &str, extra: Option<String>, what: &str| {
+                let mut args = vec![
+                    String::from("-c"),
+                    String::from(script),
+                    String::from(PROBE_NAME),
+                    destination.clone(),
+                ];
+                args.extend(extra);
+                let out = self
+                    .exec(id, first, placement::SHELL, args, Vec::new(), small)
+                    .map_err(|e| failed(format!("{at}: {what}: {e}")))?;
+                if out.status == ExitStatus::Code(0) {
+                    Ok(())
+                } else {
+                    Err(failed(format!("{at}: {what}: {}", ended(&out))))
+                }
+            };
+            run(PROBE_START, None, "the start")?;
+            for (k, chunk) in placement::chunks(bytes).enumerate() {
+                run(
+                    PLACE_APPEND,
+                    Some(placement::encode(chunk)),
+                    &format!("chunk {k}"),
+                )?;
+            }
+            let limits = Limits {
+                wall_ms: TOOL_WALL_MS,
+                output_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX).max(1),
+            };
+            let args = vec![String::from("--"), destination.clone()];
+            let out = self
+                .exec(id, first, CAT, args, Vec::new(), limits)
+                .map_err(|e| failed(format!("{at}: reading it back: {e}")))?;
+            if out.status != ExitStatus::Code(0) {
+                return Err(failed(format!("{at}: reading it back: {}", ended(&out))));
+            }
+            if out.stdout != *bytes {
+                return Err(failed(format!(
+                    "{at}: the file holds {} bytes in the pod that are not the {} written",
+                    out.stdout.len(),
+                    bytes.len()
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// One exec of a declared check in the first container, as the
     /// configuration writes it: no report removed or read, no copy taken
     /// (ADR-075, D2). The exit is classified by the check's failure exit.
@@ -1860,15 +1989,16 @@ where
 
 /// What [`ReplicaPods::open_pod`] runs in a new pod.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Opening {
+enum Opening<'a> {
     /// `open`: services, setup and the data steps.
     Plain,
     /// `open_checked`: the same with every declared check at its time
     /// (ADR-075, D3).
     Checked,
-    /// `probe_checks`: the declared checks up to the last one, then the
-    /// pod is destroyed (ADR-078, D3).
-    Probe,
+    /// `probe_checks`: the declared checks up to the last one, with these
+    /// files' planted bytes written around the check runs only, then the
+    /// pod is destroyed (ADR-079, D3).
+    Probe(&'a [ProbeFile]),
 }
 
 impl<I, S, D> Replica for ReplicaPods<I, S, D>
@@ -1968,6 +2098,7 @@ where
         &self,
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
+        files: &[ProbeFile],
     ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
         let declared = {
             let state = self.state();
@@ -1985,7 +2116,7 @@ where
             Phase::Verify,
             workspace,
             Vec::new(),
-            Opening::Probe,
+            Opening::Probe(files),
         )
         .map(|(_, runs)| runs)
     }

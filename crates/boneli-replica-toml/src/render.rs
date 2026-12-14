@@ -306,7 +306,7 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
-/// `Replica::adopt` of the format (ADR-072, D5; ADR-078, D6): loads
+/// `Replica::adopt` of the format (ADR-072, D5; ADR-079, D6): loads
 /// `config` under `policy`, checks the adoption with [`adopted_values`],
 /// replaces every suite's `min_passed` and the prepare egress, drops every
 /// `[checks.*]` table the adoption does not keep, and renders the result,

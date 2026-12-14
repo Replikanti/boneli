@@ -7,8 +7,8 @@ use boneli_app::contract;
 use boneli_app::{
     Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseOutcome, CatalogueImage, CodeCheck,
     CodeCheckOutcome, CodeCheckRun, ContainerName, ExcludedFiles, ExitStatus, ImageExemption,
-    ImageOrigin, Limits, Phase, PodLimits, PulledExemption, RelativePath, Replica, ReplicaConfig,
-    ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
+    ImageOrigin, Limits, Phase, PodLimits, ProbeFile, PulledExemption, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
@@ -19,8 +19,8 @@ use crate::fake::{
 };
 use crate::fake_http::{FakeHttp, Reply, Shared};
 use crate::pod::{
-    ArtifactFetch, CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS, Parts,
-    PartsProblem, RM, ReplicaPods,
+    ArtifactFetch, CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS,
+    PROBE_START, Parts, PartsProblem, RM, ReplicaPods,
 };
 use crate::template::MATCH_ALL;
 use crate::{LoadPolicy, readback};
@@ -565,7 +565,18 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         ],
         checks_first: checks_first(),
         agent_checks: with_check_tables(&check_table("lint", "\"--exit=0\"", 1)),
-        planted_workspace: WorkspaceBytes::new(b"boneli-workspace 1\nlint-finding\n".to_vec()),
+        probe_config: probe_config(),
+        lint_plants: probe_files("lint-finding"),
+        type_plants: probe_files("type-finding"),
+        checks_before_setup_failing: {
+            let head = HEAD.replacen(r#""--exit=0", "setup-1""#, r#""--exit=4", "setup-1""#, 1);
+            assert_ne!(head, HEAD, "the fixture has no setup-1 step");
+            operator(&format!(
+                "{head}{}{}",
+                green_suites(),
+                check_table_at("lint", "\"--exit=0\"", 1, false)
+            ))
+        },
         setup_failing: with_head_checks(&HEAD.replacen(
             r#""--exit=0", "setup-1""#,
             r#""--exit=4", "setup-1""#,
@@ -577,6 +588,39 @@ fn replicas() -> contract::replica::Replicas<Pods> {
             1,
         )),
     }
+}
+
+/// [`green`] with a lint before setup that exits 1 on a workspace holding
+/// `lint-finding`, a typecheck after setup that exits 2 on one holding
+/// `type-finding`, and a first setup step that fails when it sees either:
+/// a build that compiles or lints the tree (ADR-079, D3).
+fn probe_config() -> ReplicaConfig {
+    let head = HEAD.replacen(
+        r#""--exit=0", "setup-1""#,
+        r#""--exit=0", "--fail-when=lint-finding,type-finding", "setup-1""#,
+        1,
+    );
+    assert_ne!(head, HEAD, "the fixture has no setup-1 step");
+    operator(&format!(
+        "{head}{}{}{}",
+        green_suites(),
+        check_table_at("lint", "\"--exit=0\", \"--when=lint-finding:1\"", 1, false),
+        check_table_at(
+            "typecheck",
+            "\"--exit=0\", \"--when=type-finding:2\"",
+            2,
+            true
+        )
+    ))
+}
+
+/// A file with a check's finding line planted after its base bytes.
+fn probe_files(line: &str) -> Vec<ProbeFile> {
+    vec![ProbeFile {
+        path: path("src/a.ts"),
+        base: b"export const a = 1;\n".to_vec(),
+        planted: format!("export const a = 1;\n{line}\n").into_bytes(),
+    }]
 }
 
 /// [`with_checks`]'s tables on `head`, which must differ from [`HEAD`].
@@ -618,7 +662,7 @@ fn with_checks() -> ReplicaConfig {
 }
 
 /// [`with_checks`]'s tables: the lint exits 1 on a workspace holding
-/// `lint-finding` (ADR-078, D3).
+/// `lint-finding` (ADR-079, D3).
 fn checks_tables() -> String {
     check_table("lint", "\"--exit=0\", \"--when=lint-finding:1\"", 1)
         + &check_table("typecheck", "\"--exit=2\"", 2)
@@ -3729,7 +3773,7 @@ fn code_checks_run_at_their_time() {
     assert!(at("check typecheck") < at("seed"), "{order:?}");
 }
 
-// ------------------------------------------------ check probe (ADR-078)
+// ------------------------------------------------ check probe (ADR-079)
 
 /// The words of the `/fake/step` execs after the last create, in order.
 fn step_words(rig: &Rig) -> Vec<String> {
@@ -3758,7 +3802,7 @@ fn probe_checks_stops_after_the_last_check() {
     let prepared = rig.prepare(&checks_first()).expect("prepare");
     let runs = rig
         .pods
-        .probe_checks(&prepared, &workspace())
+        .probe_checks(&prepared, &workspace(), &[])
         .expect("probe_checks");
     let summary: Vec<_> = runs.iter().map(|r| (r.check, r.outcome)).collect();
     assert_eq!(
@@ -3791,7 +3835,7 @@ fn probe_checks_before_setup_runs_no_step() {
     let creates = rig.sandbox.creates();
     let runs = rig
         .pods
-        .probe_checks(&prepared, &workspace())
+        .probe_checks(&prepared, &workspace(), &[])
         .expect("probe_checks");
     assert_eq!(runs.len(), 1, "{runs:?}");
     assert_eq!(rig.sandbox.creates(), creates + 1);
@@ -3807,6 +3851,83 @@ fn probe_checks_before_setup_runs_no_step() {
     assert_eq!(rig.sandbox.live_pods(), 0);
 }
 
+/// The probe writes the planted bytes before the check before setup,
+/// the base bytes before the services and setup, and the planted bytes
+/// again before the check after setup, each write read back; setup, which
+/// fails on a plant, sees none (ADR-079, D3).
+#[test]
+fn probe_checks_writes_around_the_checks() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&probe_config()).expect("prepare");
+    for (line, want) in [
+        (
+            "lint-finding",
+            [CodeCheckOutcome::Findings, CodeCheckOutcome::Clean],
+        ),
+        (
+            "type-finding",
+            [CodeCheckOutcome::Clean, CodeCheckOutcome::Findings],
+        ),
+    ] {
+        let runs = rig
+            .pods
+            .probe_checks(&prepared, &workspace(), &probe_files(line))
+            .expect("probe_checks");
+        let got: Vec<_> = runs.iter().map(|r| r.outcome).collect();
+        assert_eq!(got, want, "{line}");
+        let calls = rig.sandbox.calls();
+        let last = calls
+            .iter()
+            .rposition(|c| matches!(c, Call::Create(_)))
+            .expect("a create");
+        let order: Vec<&str> = calls[last..]
+            .iter()
+            .filter_map(|c| match c {
+                Call::Start { .. } => Some("service"),
+                Call::Exec { command, .. } => match command.program.as_str() {
+                    "/fake/step" => Some("step"),
+                    "/fake/check" => Some("check"),
+                    CAT => Some("read"),
+                    _ if command.args.get(1).map(String::as_str) == Some(PROBE_START) => {
+                        Some("write")
+                    }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [
+                "write", "read", "check", "write", "read", "service", "step", "step", "write",
+                "read", "check"
+            ],
+            "{line}"
+        );
+    }
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    assert_eq!(rig.pods.release(&prepared), Ok(()));
+}
+
+/// A write whose read-back differs from the bytes is `Failed` naming the
+/// file, and no pod is left.
+#[test]
+fn probe_checks_write_is_read_back() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&probe_config()).expect("prepare");
+    rig.sandbox.set(|k| k.place_corrupt_at = Some(3));
+    let got = rig
+        .pods
+        .probe_checks(&prepared, &workspace(), &probe_files("lint-finding"));
+    assert!(
+        matches!(&got, Err(ReplicaError::Failed { detail })
+            if detail.contains("probe file 0") && detail.contains("not the")),
+        "{got:?}"
+    );
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    assert_eq!(rig.pods.release(&prepared), Ok(()));
+}
+
 /// A probe whose pod cannot be destroyed is `Failed` naming it, and the
 /// layer is not left in use, as `close` leaves it.
 #[test]
@@ -3814,7 +3935,7 @@ fn probe_checks_destroy_failure_is_failed() {
     let rig = Rig::new();
     let prepared = rig.prepare(&with_checks()).expect("prepare");
     rig.sandbox.set(|k| k.destroy_fails = true);
-    let got = rig.pods.probe_checks(&prepared, &workspace());
+    let got = rig.pods.probe_checks(&prepared, &workspace(), &[]);
     assert!(
         matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("probe's pod")),
         "{got:?}"
@@ -3831,6 +3952,7 @@ fn probe_checks_of_unknown_layer() {
     let got = rig.pods.probe_checks(
         &boneli_app::PreparedId::new(String::from("none")),
         &workspace(),
+        &[],
     );
     assert_eq!(got, Err(ReplicaError::UnknownPrepared));
     assert_eq!(rig.sandbox.creates(), creates);

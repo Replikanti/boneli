@@ -23,13 +23,17 @@
 //!   report as `Findings` with the planted file in its tail.
 //! - **Pod G**: the base with the guarded link replaced by a file, whose
 //!   open must fail at the guard step and leave no pod.
-//! - **Pods L and T** of the code-check probe (#281, ADR-078): the base
-//!   with the lint plant (L) or the type plant (T) appended to the 8
-//!   places a fixed id draws, each through the port's `probe_checks`; the
-//!   lint must report L and stay clean on T, the typecheck the other way
-//!   round. Before them: the candidates and the share the content skip
-//!   drops (printed), and at the end of the main pod Biome on the places
-//!   with the lint plant, per rule (printed).
+//! - **Pods L and T** of the code-check probe (#281, ADR-079): each from
+//!   the base, with the lint plant (L) or the type plant (T) written into
+//!   the 8 places a fixed id draws around the check runs only, through the
+//!   port's `probe_checks`; the lint must report L and stay clean on T,
+//!   the typecheck the other way round. Then the same two pods with one
+//!   place moved into `packages/platform/types`, which setup compiles
+//!   with `tsc --build --force`: setup must still pass. The writes' execs
+//!   and seconds are printed per pod. Before them: the candidates and the
+//!   share the content skip drops (printed), and at the end of the main
+//!   pod the Biome and tsc versions and Biome on the places with the lint
+//!   plant, per rule (printed).
 //!
 //! Pods K, P, G, L and T open only while no other pod of the test is open.
 
@@ -38,8 +42,8 @@ use std::fs;
 
 use boneli_app::{
     CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, Command, ExitStatus, Git, Limits, Place,
-    PreparedId, RelativePath, Replica, ReplicaError, ReplicaPodId, Sandbox, SuiteInfo, TreePath,
-    WorkspaceBytes, candidates, places, planted,
+    PreparedId, ProbeFile, RelativePath, Replica, ReplicaError, ReplicaPodId, Sandbox, SuiteInfo,
+    TreePath, WorkspaceBytes, candidates, places, planted,
 };
 use boneli_git_cli::GitCli;
 use boneli_replica_toml::Config;
@@ -723,20 +727,33 @@ pub(super) fn pod_g(
 }
 
 /// The fresh id the probe's places are drawn with here: fixed, so every
-/// run of the acceptance plants the same files (ADR-078, D1).
+/// run of the acceptance plants the same files (ADR-079, D1).
 const PROBE_ID: &str = "replica-acceptance-probe";
 
+/// A package setup compiles (`tsc --build --force`, `replicas/cal-diy.toml`
+/// setup steps): a place there is one setup's own tsc would read.
+const SETUP_COMPILED: &str = "packages/platform/types/";
+
+/// The probe's places: the 8 a fixed id draws, then the same with the last
+/// one replaced by a place in [`SETUP_COMPILED`] (ADR-079, D3).
+pub(super) struct ProbePlaces {
+    pub(super) drawn: Vec<Place>,
+    pub(super) setup_compiled: Vec<Place>,
+}
+
 /// The places of the probe on the checkout, drawn as the build draws them
-/// (ADR-078, D1), with the candidates they came from. Prints the
+/// (ADR-079, D1), with the candidates they came from. Prints the
 /// candidates, the share of them the content skip drops, by reason, and
 /// each place with whether a lint path or a typecheck project holds it.
+/// The second set moves the last place into the first acceptable
+/// candidate of [`SETUP_COMPILED`].
 pub(super) fn probe_places(
     git: &GitCli,
     checkout: &CheckoutId,
     loaded: &Config,
     runner_paths: &[String],
     probes: &CodeCheckProbes,
-) -> Vec<Place> {
+) -> ProbePlaces {
     let declared: Vec<CodeCheck> = loaded.checks.declared().map(|(c, _)| c).collect();
     let suites: Vec<SuiteInfo> = loaded
         .tests
@@ -754,7 +771,7 @@ pub(super) fn probe_places(
         .collect();
     let tree = git.files(checkout).expect("the checkout's files");
     let found = candidates(&tree, &declared, &suites, &runner);
-    // The content skip over every candidate, by reason (ADR-078, D1).
+    // The content skip over every candidate, by reason (ADR-079, D1).
     let (mut large, mut binary, mut suppressed) = (0usize, 0usize, 0usize);
     for path in &found.files {
         let content = git
@@ -806,7 +823,33 @@ pub(super) fn probe_places(
         picked.len(),
         picked.len()
     );
-    picked
+    let compiled = found
+        .files
+        .iter()
+        .filter(|p| p.as_str().starts_with(SETUP_COMPILED))
+        .filter(|p| !picked.iter().any(|q| q.path == **p))
+        .find_map(|p| {
+            let content = git.read(checkout, p).expect("read")?;
+            let text = boneli_app::check_probe::accepted(&content)?.to_owned();
+            Some(Place {
+                path: p.clone(),
+                content: text,
+            })
+        })
+        .expect("a candidate setup compiles");
+    println!(
+        "replica acceptance: probe place setup compiles: {} ({} B), in place of {}",
+        compiled.path.as_str(),
+        compiled.content.len(),
+        picked.last().map_or("", |p| p.path.as_str())
+    );
+    let mut setup_compiled = picked.clone();
+    setup_compiled.pop();
+    setup_compiled.push(compiled);
+    ProbePlaces {
+        drawn: picked,
+        setup_compiled,
+    }
 }
 
 /// The paths the lint command names: its arguments after `lint` that are
@@ -823,7 +866,7 @@ fn lint_paths(loaded: &Config) -> Vec<String> {
 }
 
 /// The rules of the lint plant, as Biome names them in a diagnostic's
-/// header (ADR-078, D2).
+/// header (ADR-079, D2).
 const LINT_PLANT_RULES: [&str; 3] = [
     "lint/suspicious/noDebugger",
     "lint/suspicious/noDuplicateCase",
@@ -834,8 +877,25 @@ const LINT_PLANT_RULES: [&str; 3] = [
 /// each holding the lint plant as pod L holds it, in the main pod (last,
 /// after the trace): the diagnostics per rule of the plant, printed. A
 /// rule whose count is below the number of places is one Biome does not
-/// report at error level there (ADR-078, D2).
+/// report at error level there (ADR-079, D2).
 pub(super) fn biome_per_rule(pods: &Pods, pod: &ReplicaPodId, loaded: &Config, picked: &[Place]) {
+    // The tools' own versions, as the pod runs them: the measurements are
+    // about these.
+    for tool in [
+        "/workspace/node_modules/@biomejs/biome/bin/biome",
+        "/workspace/node_modules/typescript/bin/tsc",
+    ] {
+        let (status, text) = sh(
+            pods,
+            pod,
+            "cd /workspace && exec /usr/local/bin/node \"$@\"",
+            &[tool, "--version"],
+        );
+        println!(
+            "replica acceptance: {tool} --version: {status:?}, {:?}",
+            text.trim()
+        );
+    }
     let lint_paths = lint_paths(loaded);
     let linted: Vec<&Place> = picked
         .iter()
@@ -912,38 +972,91 @@ fn ts_codes(tail: &str) -> Vec<(String, usize)> {
     codes
 }
 
-/// Pods L and T (ADR-078, D3): the base with the lint plant, then the type
-/// plant, at `picked`, each through `probe_checks`, timed. The lint must
-/// give `Findings` in L and `Clean` in T, the typecheck `Clean` in L and
-/// `Findings` in T, each with its exit; the TypeScript codes of T's tail
-/// are printed. Neither leaves a pod.
+/// Pods L and T (ADR-079, D3): from the base `workspace`, with the lint
+/// plant, then the type plant, written at the places around the check
+/// runs, each through `probe_checks`, timed, for the drawn places and for
+/// those with one place setup compiles. The lint must give `Findings` in
+/// L and `Clean` in T, the typecheck `Clean` in L and `Findings` in T,
+/// each with its exit; no setup error. The TypeScript codes of T's tail
+/// and the writes' execs and seconds per pod are printed. None leaves a
+/// pod.
 pub(super) fn probe_pods(
     pods: &Pods,
-    git: &GitCli,
-    checkout: &CheckoutId,
+    recorder: &Recorder,
     held: &Held<'_, Pods>,
     prepared: &PreparedId,
+    workspace: &WorkspaceBytes,
     loaded: &Config,
-    picked: &[Place],
+    places: &ProbePlaces,
 ) {
     assert!(held.open.is_empty(), "pods L and T open alone");
-    for (pod, plant) in [("pod L", CodeCheck::Lint), ("pod T", CodeCheck::Typecheck)] {
-        let files: Vec<(RelativePath, Vec<u8>)> = picked
+    let sets = [
+        ("", &places.drawn),
+        (", a place setup compiles", &places.setup_compiled),
+    ];
+    for (set, picked) in sets {
+        for (letter, plant) in [("L", CodeCheck::Lint), ("T", CodeCheck::Typecheck)] {
+            probe_pod(
+                pods,
+                recorder,
+                prepared,
+                workspace,
+                loaded,
+                picked,
+                &format!("pod {letter}{set}"),
+                plant,
+            );
+        }
+    }
+}
+
+/// One probe pod of [`probe_pods`].
+#[allow(clippy::too_many_arguments)]
+fn probe_pod(
+    pods: &Pods,
+    recorder: &Recorder,
+    prepared: &PreparedId,
+    workspace: &WorkspaceBytes,
+    loaded: &Config,
+    picked: &[Place],
+    pod: &str,
+    plant: CodeCheck,
+) {
+    {
+        let files: Vec<ProbeFile> = picked
             .iter()
-            .map(|p| (p.path.clone(), planted(&p.content, plant).into_bytes()))
+            .map(|p| ProbeFile {
+                path: p.path.clone(),
+                base: p.content.as_bytes().to_vec(),
+                planted: planted(&p.content, plant).into_bytes(),
+            })
             .collect();
-        let changed = git
-            .with_files(checkout, &files)
-            .expect("the planted checkout");
-        let workspace = WorkspaceBytes::new(git.snapshot(&changed).expect("the snapshot"));
         let before = pod_cgroups();
+        let mark = recorder.seen().len();
         let started = std::time::Instant::now();
         let runs = pods
-            .probe_checks(prepared, &workspace)
+            .probe_checks(prepared, workspace, &files)
             .unwrap_or_else(|e| panic!("probe_checks ({pod}): {e}"));
         println!(
             "replica acceptance: probe_checks ({pod}): {:.1} s",
             started.elapsed().as_secs_f64()
+        );
+        let writes: Vec<_> = recorder.seen()[mark..]
+            .iter()
+            .filter(|s| s.what.starts_with("probe "))
+            .cloned()
+            .collect();
+        println!(
+            "replica acceptance: probe writes ({pod}): {} execs in {:.2} s ({} start, {} append, \
+             {} read-back)",
+            writes.len(),
+            writes.iter().map(|s| s.millis).sum::<u64>() as f64 / 1_000.0,
+            writes.iter().filter(|s| s.what == "probe start").count(),
+            writes.iter().filter(|s| s.what == "probe append").count(),
+            writes
+                .iter()
+                .filter(|s| s.what == "probe read-back")
+                .count()
         );
         assert_eq!(pod_cgroups(), before, "{pod} left a pod behind");
         for run in &runs {

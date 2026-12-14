@@ -32,14 +32,18 @@
 //!   one (ADR-072, D15).
 //! - `/fake/step`: exits with `--exit=<n>` and says so on stderr;
 //!   `--check-exit=<n>` writes `<n>` to `/workspace/check-exit` first, as
-//!   a setup program of the workspace could rewrite what a check reads.
+//!   a setup program of the workspace could rewrite what a check reads;
+//!   `--fail-when=<a>,<b>,...` exits 1 when the pod's workspace bytes or a
+//!   file written under `/workspace/` hold one of the texts, as a setup
+//!   that compiles or lints the tree fails on a plant (ADR-079).
 //! - `/fake/check`: a code check (ADR-075). It exits with `--exit=<n>`,
 //!   or ends with `--signal=<n>` or `--timeout`; it writes `--stdout=<n>`
 //!   bytes counting up from `0` to `9` and again, and `check said <n>` on
 //!   stderr unless `--quiet`; `--refused` reports one refused call. A file planted at
 //!   `/workspace/check-exit` overrides the exit with the number it holds;
 //!   with `--when=<text>:<n>` it exits `<n>` when the pod's workspace
-//!   bytes hold `<text>`, as a check that reads its input (ADR-078).
+//!   bytes or a file written under `/workspace/` hold `<text>`, as a check
+//!   that reads its input (ADR-079).
 //! - `/fake/health`: fails until the pod's health tries pass
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
 //! - `/fake/postgres`: a service; it is only started.
@@ -47,7 +51,9 @@
 //!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`],
 //!   [`PLANT_SCRIPT`] over [`Knobs::workspace_files`], refusing any entry
 //!   at the path, and the placement's [`PLACE_START`] and
-//!   [`PLACE_APPEND`] on the pod's `/tmp` files, with their faults in [`Knobs`]). `find` prints
+//!   [`PLACE_APPEND`] on the pod's `/tmp` files, with their faults in [`Knobs`],
+//!   and the probe's [`PROBE_START`], which empties or creates the file,
+//!   with the appends after it). `find` prints
 //!   [`Knobs::discovery_before`] until a `/fake/step` ran in the pod and
 //!   [`Knobs::discovery`] after.
 //!
@@ -73,7 +79,9 @@ use boneli_domain::RunId;
 
 use crate::junit::{write_node_shape, write_vitest_shape};
 use crate::placement::{PLACE_APPEND, PLACE_START, decode};
-use crate::pod::{CAT, FIND, PLANT_SCRIPT, PLANT_VARIABLE, PSQL_SCRIPT, RM, STAT_SCRIPT, Timer};
+use crate::pod::{
+    CAT, FIND, PLANT_SCRIPT, PLANT_VARIABLE, PROBE_START, PSQL_SCRIPT, RM, STAT_SCRIPT, Timer,
+};
 use crate::template::{MATCH_ALL, name_from_pattern};
 
 /// The shim's path in the fake pods.
@@ -320,6 +328,21 @@ impl FakeSandbox {
     /// device is pinned on a real shell, `plant_script_on_a_real_shell`),
     /// and `mktemp` needs its parent to be `/workspace` or a directory
     /// some file of the pod lies beneath.
+    /// Whether the pod's workspace bytes, or a file written under
+    /// `/workspace/`, hold `text`.
+    fn workspace_holds(pod: &FakePod, text: &str) -> bool {
+        let holds = |bytes: &[u8]| {
+            bytes
+                .windows(text.len().max(1))
+                .any(|w| w == text.as_bytes())
+        };
+        holds(pod.spec.workspace.as_bytes())
+            || pod
+                .files
+                .iter()
+                .any(|(path, bytes)| path.starts_with("/workspace/") && holds(bytes))
+    }
+
     fn plant(pod: &mut FakePod, args: &[String], environment: &[(String, String)]) -> ExecResult {
         let Some(path) = args.get(3) else {
             return result(2, Vec::new(), "sh: no path");
@@ -576,6 +599,10 @@ impl FakeSandbox {
                         pod.files.insert(path, Vec::new());
                         result(0, Vec::new(), "")
                     }
+                } else if script == PROBE_START {
+                    let path = args.get(3).cloned().unwrap_or_default();
+                    pod.files.insert(path, Vec::new());
+                    result(0, Vec::new(), "")
                 } else if script == PLACE_APPEND {
                     let n = pod.appends;
                     pod.appends += 1;
@@ -620,6 +647,13 @@ impl FakeSandbox {
             "/fake/runner" => Self::runner(pod, args),
             "/fake/step" => {
                 pod.stepped = true;
+                if let Some(texts) = flag(args, "--fail-when=")
+                    && texts
+                        .split(',')
+                        .any(|text| Self::workspace_holds(pod, text))
+                {
+                    return Ok(result(1, Vec::new(), "step saw a plant\n"));
+                }
                 if let Some(exit) = flag(args, "--check-exit=") {
                     pod.files.insert(
                         String::from("/workspace/check-exit"),
@@ -636,13 +670,7 @@ impl FakeSandbox {
                     .and_then(|b| std::str::from_utf8(b).ok()?.trim().parse().ok());
                 let seen = flag(args, "--when=")
                     .and_then(|when| when.rsplit_once(':'))
-                    .filter(|(text, _)| {
-                        pod.spec
-                            .workspace
-                            .as_bytes()
-                            .windows(text.len().max(1))
-                            .any(|w| w == text.as_bytes())
-                    })
+                    .filter(|(text, _)| Self::workspace_holds(pod, text))
                     .and_then(|(_, code)| code.parse().ok());
                 let code = planted
                     .or(seen)

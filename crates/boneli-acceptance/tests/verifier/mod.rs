@@ -65,9 +65,9 @@ use std::time::Instant;
 use boneli_app::{
     Adoption, AgentPolicy, Broker, CheckoutId, CodeCheck, CodeCheckRun, Command, ExcludedFiles,
     ExecResult, Git, ImageOrigin, ImageRef, LayerRef, Limits, Phase, PrepareReport, PreparedId,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData, Sandbox,
-    SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SuiteInfo, TestReport,
-    TreePath, Verifier, WorkspaceBytes,
+    ProbeFile, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData,
+    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SuiteInfo,
+    TestReport, TreePath, Verifier, WorkspaceBytes,
 };
 use boneli_data_postgres::PostgresData;
 use boneli_domain::gate::{fix_gate, reproduction_gate};
@@ -643,9 +643,10 @@ impl Replica for Timing {
         &self,
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
+        files: &[ProbeFile],
     ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
         self.time(String::from("probe_checks"), None, || {
-            self.inner.probe_checks(prepared, workspace)
+            self.inner.probe_checks(prepared, workspace, files)
         })
     }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {

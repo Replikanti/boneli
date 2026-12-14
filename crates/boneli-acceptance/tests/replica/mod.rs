@@ -30,7 +30,7 @@
 //!
 //! `check_probe_shapes` probes three shapes of a code check (a vacuous
 //! one, one that exits 0 on what it finds, honest stand-ins) in the
-//! code-check probe's pods L and T on `node:22` alone (#281, ADR-078,
+//! code-check probe's pods L and T on `node:22` alone (#281, ADR-079,
 //! `check_probe.rs`) and pins the raw runs.
 //!
 //! `jest_fixture_end_to_end` runs jest and jest-junit on the fixture
@@ -1513,7 +1513,7 @@ fn artifact_placement() {
 }
 
 /// The code-check probe's pods on three shapes of a check (#281,
-/// ADR-078): their raw runs in pods L and T.
+/// ADR-079): their raw runs in pods L and T.
 #[test]
 #[ignore = "network: pulls node:22 from Docker Hub; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY"]
 fn check_probe_shapes() {

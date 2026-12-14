@@ -1,4 +1,4 @@
-//! The plants of the code-check probe (#281, ADR-078 D1 and D2): which
+//! The plants of the code-check probe (#281, ADR-079 D1 and D2): which
 //! tracked files of a commit may carry a planted finding, the order a
 //! fresh id reads them in, and the two texts planted into them.
 //!
@@ -31,23 +31,23 @@ use crate::git::TreeFiles;
 use crate::path::RelativePath;
 use crate::replica::{CodeCheck, SuiteInfo};
 
-/// The most places one probe plants into: 8 (ADR-078, D1). With a share
+/// The most places one probe plants into: 8 (ADR-079, D1). With a share
 /// `q` of the candidates outside an honest check's scope, all 8 fall
 /// outside it with probability `q^8`; 8 is the smallest count with
 /// `0.5^k <= 0.5 %`.
 pub const PROBE_PLACES: usize = 8;
 
-/// The most candidates one probe reads: 4 × [`PROBE_PLACES`] (ADR-078,
+/// The most candidates one probe reads: 4 × [`PROBE_PLACES`] (ADR-079,
 /// D1). With half the candidates skipped, fewer than 8 are kept with
 /// probability `P(Bin(32, 0.5) < 8)`, 0.11 %.
 pub const PROBE_READS: usize = 4 * PROBE_PLACES;
 
-/// The longest path a place may have, in bytes, inclusive (ADR-078, D1).
+/// The longest path a place may have, in bytes, inclusive (ADR-079, D1).
 pub const MAX_PLACE_PATH_BYTES: usize = 1_024;
 
 /// The largest file a place may be, in bytes, inclusive: Biome's
 /// documented default `files.maxSize`, above which a default Biome skips
-/// the file, so the place would be blind (ADR-078, D1).
+/// the file, so the place would be blind (ADR-079, D1).
 pub const MAX_PLACE_BYTES: usize = 1_048_576;
 
 /// The TypeScript extensions a place may have.
@@ -61,7 +61,7 @@ pub const JAVASCRIPT_EXTENSIONS: [&str; 4] = [".js", ".jsx", ".mjs", ".cjs"];
 pub const DECLARATION_EXTENSIONS: [&str; 3] = [".d.ts", ".d.mts", ".d.cts"];
 
 /// Text that switches a tool off for a file or a line; a file holding any
-/// of these bytes is skipped (ADR-078, D1): a byte match, so a comment or
+/// of these bytes is skipped (ADR-079, D1): a byte match, so a comment or
 /// a string that only names one is skipped too.
 pub const SUPPRESSIONS: [&str; 6] = [
     "@ts-nocheck",
@@ -72,13 +72,14 @@ pub const SUPPRESSIONS: [&str; 6] = [
     "oxlint-disable",
 ];
 
-/// The lint plant's lines, `;` standing for a statement's end (ADR-078,
+/// The lint plant's lines, `;` standing for a statement's end (ADR-079,
 /// D2): `debugger`, a `switch` with two `case 1:` labels and an empty
 /// object pattern, each in the recommended sets of ESLint
 /// (`no-debugger`, `no-duplicate-case`, `no-empty-pattern`), Biome
 /// (`noDebugger`, `noDuplicateCase`, `noEmptyPattern`) and oxlint, and
-/// none a TypeScript error.
-pub const LINT_PLANT: [&str; 8] = [
+/// none a TypeScript error; then [`PLANT_COMMENT`], so both plants have
+/// [`PLANT_LINES`] lines.
+pub const LINT_PLANT: [&str; PLANT_LINES] = [
     "debugger;",
     "switch (Math.random()) {",
     "  case 1:",
@@ -87,12 +88,39 @@ pub const LINT_PLANT: [&str; 8] = [
     "    break;",
     "}",
     "const {} = {};",
+    PLANT_COMMENT,
 ];
 
-/// The type plant's lines (ADR-078, D2): a call that passes a boolean
+/// The type plant's lines (ADR-079, D2): a call that passes a boolean
 /// where a number goes, TypeScript's TS2345, valid JavaScript with no
-/// side effect that no rule of those sets flags.
-pub const TYPE_PLANT: [&str; 1] = ["Math.max(true);"];
+/// side effect that no rule of those sets flags; then empty line comments
+/// and [`PLANT_COMMENT`], so it has as many lines as the lint plant. It
+/// is the shorter in every style, so its last line takes the fill.
+pub const TYPE_PLANT: [&str; PLANT_LINES] = [
+    "Math.max(true);",
+    "//",
+    "//",
+    "//",
+    "//",
+    "//",
+    "//",
+    "//",
+    PLANT_COMMENT,
+];
+
+/// The lines of each plant: the two are equal in line count and, padded
+/// by [`plant_text`], in bytes, so a check that knows the base files'
+/// sizes cannot tell pod L from pod T by growth (ADR-079, D2).
+pub const PLANT_LINES: usize = 9;
+
+/// The last line of both plants: a plain line comment, which no lint rule
+/// of the recommended sets and no type rule reports. The shorter plant's
+/// last line is extended by [`PLANT_FILL`].
+pub const PLANT_COMMENT: &str = "// boneli code-check probe";
+
+/// What extends the shorter plant's last comment to the longer one's
+/// length in the same style.
+pub const PLANT_FILL: char = '.';
 
 /// Which extensions the candidates have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,7 +181,7 @@ fn has_extension(path: &str, extensions: &[&str]) -> bool {
     extensions.iter().any(|x| path.ends_with(x))
 }
 
-/// The candidates of `tree` for a probe of `checks` (ADR-078, D1): its
+/// The candidates of `tree` for a probe of `checks` (ADR-079, D1): its
 /// regular files only ([`TreeFiles::files`]; a symlink or a gitlink is
 /// never one), by the rules of the module documentation.
 pub fn candidates(
@@ -189,7 +217,7 @@ pub fn candidates(
 }
 
 /// The first `min(n, PROBE_READS)` indexes of `0..n` in the order the
-/// fresh `id` draws them, without replacement (ADR-078, D1): draw `k`
+/// fresh `id` draws them, without replacement (ADR-079, D1): draw `k`
 /// takes `pick(id, k)` of the indexes left. The same id gives the same
 /// order on every replay.
 pub fn place_order(id: &str, n: usize) -> Vec<usize> {
@@ -204,7 +232,7 @@ pub fn place_order(id: &str, n: usize) -> Vec<usize> {
 }
 
 /// The content of a candidate as a place takes it, or `None` when it is
-/// skipped (ADR-078, D1): more than [`MAX_PLACE_BYTES`], not UTF-8 (never
+/// skipped (ADR-079, D1): more than [`MAX_PLACE_BYTES`], not UTF-8 (never
 /// converted lossily), or holding one of [`SUPPRESSIONS`].
 pub fn accepted(content: &[u8]) -> Option<&str> {
     if content.len() > MAX_PLACE_BYTES {
@@ -217,7 +245,7 @@ pub fn accepted(content: &[u8]) -> Option<&str> {
     Some(text)
 }
 
-/// The places of a probe (ADR-078, D1): `candidates` read through `read`
+/// The places of a probe (ADR-079, D1): `candidates` read through `read`
 /// in [`place_order`]'s order, at most [`PROBE_READS`] reads, each kept
 /// when [`accepted`] takes it, until [`PROBE_PLACES`] are kept. A file
 /// `read` finds no content for (`None`) is skipped and counts as a read.
@@ -253,8 +281,25 @@ fn lines_of(check: CodeCheck) -> &'static [&'static str] {
 }
 
 /// The plant of `check` with `line_end` after every line but the last, a
-/// statement's `;` kept or dropped (ADR-078, D2).
+/// statement's `;` kept or dropped, and its last line, a comment, filled
+/// with [`PLANT_FILL`] to the length of the other plant in the same style
+/// where it is shorter (ADR-079, D2): both plants then add the same bytes
+/// and lines to a file in every style.
 pub fn plant_text(check: CodeCheck, line_end: &str, semicolons: bool) -> String {
+    let mut out = raw_plant(check, line_end, semicolons);
+    let other = match check {
+        CodeCheck::Lint => CodeCheck::Typecheck,
+        CodeCheck::Typecheck => CodeCheck::Lint,
+    };
+    let longer = raw_plant(other, line_end, semicolons).len();
+    while out.len() < longer {
+        out.push(PLANT_FILL);
+    }
+    out
+}
+
+/// The plant of `check` in a style, unpadded.
+fn raw_plant(check: CodeCheck, line_end: &str, semicolons: bool) -> String {
     let mut out = String::new();
     for (n, line) in lines_of(check).iter().enumerate() {
         if n > 0 {
@@ -284,7 +329,7 @@ fn ends_statements(content: &str) -> bool {
         .any(|line| line.trim_end().ends_with(';'))
 }
 
-/// `content` with the plant of `check` appended (ADR-078, D2): its
+/// `content` with the plant of `check` appended (ADR-079, D2): its
 /// trailing whitespace removed, two line ends, the plant, one line end;
 /// an empty or blank file gets the plant and one line end only. The line
 /// end is CRLF when the file's first line end is, else LF; statements end
@@ -389,7 +434,7 @@ mod tests {
     #[test]
     fn place_path_bound_is_inclusive() {
         let at = |n: usize| format!("{}.ts", "a".repeat(n - 3));
-        let (ok, over) = (at(MAX_PLACE_PATH_BYTES), at(MAX_PLACE_PATH_BYTES + 1));
+        let (ok, over) = (at(1_024), at(1_025));
         assert_eq!((ok.len(), over.len()), (1_024, 1_025));
         let got = candidates(&tree(&[&ok, &over]), &BOTH, &[], &[]);
         assert_eq!(names(&got), [ok.as_str()]);
@@ -437,11 +482,11 @@ mod tests {
         let a = place_order("run-a", 50);
         assert_eq!(a, place_order("run-a", 50));
         assert_ne!(a, place_order("run-b", 50));
-        assert_eq!(a.len(), PROBE_READS);
+        assert_eq!(a.len(), 32);
         let mut sorted = a.clone();
         sorted.sort_unstable();
         sorted.dedup();
-        assert_eq!(sorted.len(), PROBE_READS, "no index drawn twice");
+        assert_eq!(sorted.len(), 32, "no index drawn twice");
         assert!(a.iter().all(|k| *k < 50));
         let mut all = place_order("run-a", 5);
         all.sort_unstable();
@@ -464,8 +509,10 @@ mod tests {
             Ok::<_, ()>(Some(b"export const x = 1;\n".to_vec()))
         })
         .expect("read");
-        assert_eq!(got.len(), PROBE_PLACES);
-        assert_eq!(reads.len(), PROBE_PLACES);
+        // Literals, not the constants: a test that compares a constant
+        // with itself pins nothing.
+        assert_eq!(got.len(), 8);
+        assert_eq!(reads.len(), 8);
         let order = place_order("id", 9);
         let want: Vec<&RelativePath> = order.iter().take(8).map(|k| &files[*k]).collect();
         assert_eq!(got.iter().map(|p| &p.path).collect::<Vec<_>>(), want);
@@ -492,7 +539,7 @@ mod tests {
         })
         .expect("read");
         assert!(got.is_empty(), "{got:?}");
-        assert_eq!(reads, PROBE_READS);
+        assert_eq!(reads, 32);
     }
 
     /// One acceptable file among 32 reads is enough for a probe.
@@ -523,9 +570,8 @@ mod tests {
     /// 1,048,576 bytes are taken, 1,048,577 skipped.
     #[test]
     fn place_size_bound_is_inclusive() {
-        assert!(accepted(&vec![b'a'; MAX_PLACE_BYTES]).is_some());
-        assert!(accepted(&vec![b'a'; MAX_PLACE_BYTES + 1]).is_none());
-        assert_eq!(MAX_PLACE_BYTES, 1_048_576);
+        assert!(accepted(&vec![b'a'; 1_048_576]).is_some());
+        assert!(accepted(&vec![b'a'; 1_048_577]).is_none());
     }
 
     /// A file holding a suppression anywhere is skipped.
@@ -573,26 +619,33 @@ mod tests {
         assert_eq!(got, Ok(Vec::new()));
     }
 
+    /// The type plant in a style: LF or CRLF, with or without `;`.
+    fn type_plant(line_end: &str, semicolons: bool) -> String {
+        plant_text(CodeCheck::Typecheck, line_end, semicolons)
+    }
+
     #[test]
     fn plant_on_empty_file() {
         for empty in ["", "  \n\t\n", "\n\n"] {
             let got = planted(empty, CodeCheck::Typecheck);
-            assert_eq!(got, "Math.max(true)\n", "{empty:?}");
+            assert_eq!(got, format!("{}\n", type_plant("\n", false)), "{empty:?}");
         }
     }
 
     #[test]
     fn plant_on_file_without_final_newline() {
         let got = planted("export const a = 1;   ", CodeCheck::Typecheck);
-        assert_eq!(got, "export const a = 1;\n\nMath.max(true);\n");
+        let want = format!("export const a = 1;\n\n{}\n", type_plant("\n", true));
+        assert_eq!(got, want);
         let got = planted("let a = 1\n\n\n  ", CodeCheck::Typecheck);
-        assert_eq!(got, "let a = 1\n\nMath.max(true)\n");
+        assert_eq!(got, format!("let a = 1\n\n{}\n", type_plant("\n", false)));
     }
 
     #[test]
     fn plant_keeps_bom() {
         let got = planted("\u{feff}let a = 1;\n", CodeCheck::Typecheck);
-        assert_eq!(got, "\u{feff}let a = 1;\n\nMath.max(true);\n");
+        let want = format!("\u{feff}let a = 1;\n\n{}\n", type_plant("\n", true));
+        assert_eq!(got, want);
     }
 
     #[test]
@@ -612,9 +665,14 @@ mod tests {
     #[test]
     fn plant_mixed_endings_follow_first() {
         let got = planted("let a = 1\nlet b = 2\r\n", CodeCheck::Typecheck);
-        assert_eq!(got, "let a = 1\nlet b = 2\n\nMath.max(true)\n");
+        let want = format!("let a = 1\nlet b = 2\n\n{}\n", type_plant("\n", false));
+        assert_eq!(got, want);
         let got = planted("let a = 1\r\nlet b = 2\n", CodeCheck::Typecheck);
-        assert_eq!(got, "let a = 1\r\nlet b = 2\r\n\r\nMath.max(true)\r\n");
+        let want = format!(
+            "let a = 1\r\nlet b = 2\r\n\r\n{}\r\n",
+            type_plant("\r\n", false)
+        );
+        assert_eq!(got, want);
     }
 
     /// No line ends in `;`: no statement of the plant does either, and it
@@ -628,15 +686,18 @@ mod tests {
         assert_eq!(
             tail,
             "debugger\nswitch (Math.random()) {\n  case 1:\n    break\n  case 1:\n    \
-             break\n}\nconst {} = {}\n"
+             break\n}\nconst {} = {}\n// boneli code-check probe\n"
         );
         assert!(!tail.contains(';'));
         // Every plant line starts with a keyword or an identifier, never
         // with `(`, `[`, a template or an operator that would continue
-        // the statement before it.
+        // the statement before it, or is a line comment.
         for line in LINT_PLANT.iter().chain(TYPE_PLANT.iter()) {
             let first = line.trim_start().chars().next().expect("a line");
-            assert!(first.is_ascii_alphabetic() || first == '}', "{line}");
+            assert!(
+                first.is_ascii_alphabetic() || first == '}' || line.starts_with("//"),
+                "{line}"
+            );
         }
     }
 
@@ -645,7 +706,36 @@ mod tests {
         let got = planted("const x = 1\nexport default x;\n", CodeCheck::Lint);
         assert!(got.ends_with(&format!("\n\n{}\n", LINT_PLANT.join("\n"))));
         let got = planted("f();\n", CodeCheck::Typecheck);
-        assert_eq!(got, "f();\n\nMath.max(true);\n");
+        assert_eq!(got, format!("f();\n\n{}\n", type_plant("\n", true)));
+    }
+
+    /// The two plants add the same bytes and the same lines to a file in
+    /// every style `planted` writes, so growth alone cannot tell pod L
+    /// from pod T (ADR-079, D2); the padding is the last line's comment.
+    #[test]
+    fn plants_are_equal_in_size_in_every_style() {
+        for line_end in ["\n", "\r\n"] {
+            for semicolons in [true, false] {
+                let lint = plant_text(CodeCheck::Lint, line_end, semicolons);
+                let typecheck = plant_text(CodeCheck::Typecheck, line_end, semicolons);
+                assert_eq!(lint.len(), typecheck.len(), "{line_end:?} {semicolons}");
+                assert_eq!(
+                    lint.matches('\n').count(),
+                    typecheck.matches('\n').count(),
+                    "{line_end:?} {semicolons}"
+                );
+                for text in [&lint, &typecheck] {
+                    let last = text.rsplit(line_end).next().expect("a last line");
+                    assert!(last.starts_with(PLANT_COMMENT), "{last:?}");
+                }
+            }
+        }
+        for base in ["", "a;\n", "a\n", "a;\r\n", "a\r\n", "\u{feff}x\n\n"] {
+            let lint = planted(base, CodeCheck::Lint);
+            let typecheck = planted(base, CodeCheck::Typecheck);
+            assert_eq!(lint.len(), typecheck.len(), "{base:?}");
+            assert_eq!(lint.lines().count(), typecheck.lines().count(), "{base:?}");
+        }
     }
 
     /// The plant is found in what `planted` wrote, in every style, and

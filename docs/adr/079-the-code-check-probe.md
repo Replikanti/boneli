@@ -1,4 +1,4 @@
-# ADR-078: The code-check probe
+# ADR-079: The code-check probe
 
 - Status: proposed
 - Date: 2026-12-12
@@ -15,7 +15,7 @@ without it.
 
 The issue lands in two pull requests (#281 STOP 1). Part 1 (this ADR as
 `proposed`) adds the port operation, the adapters, the places and plant
-texts, the contract clauses, and the pod evidence on Cal.diy and on three
+texts, the contract clauses, and the pod evidence on Cal.diy and on four
 shapes of a check; nothing changes for a build, since the loader still
 refuses `[checks]` in an agent's configuration. Part 2 adds the judge, the
 state machine, the use case, the build log and the relaxed loader, and
@@ -112,9 +112,19 @@ pod. A UTF-8 byte order mark stays where it is.
 - Type plant: `Math.max(true)`, TypeScript's TS2345 (a boolean where a
   number goes), valid JavaScript with no side effect, which no rule of
   those sets flags.
-- Every plant line starts with a keyword or an identifier, so it never
-  continues the statement before it, also after a last line without `;`.
-- Both plants are harmless if setup imports the file.
+- Every plant line starts with a keyword, an identifier or `//`, so it
+  never continues the statement before it, also after a last line
+  without `;`.
+- **Equal size.** Both plants have 9 lines: the lint plant's 8 code lines
+  and the comment `// boneli code-check probe`; the type plant's call,
+  seven empty `//` comments and the same comment. The type plant is the
+  shorter in every style, so its last comment is padded with `.` to the
+  lint plant's byte length in that style (semicolons or not, LF or CRLF).
+  A planted file then has the same size and line count in pods L and T,
+  so a check that compares sizes or counts lines cannot tell the pods
+  apart. `plants_are_equal_in_size_in_every_style` pins all four styles.
+- Setup never sees a plant (D3), so whether setup imports or compiles a
+  place does not matter.
 
 Measured on Cal.diy in `replica-acceptance` (Record): its Biome 2.3.10
 reports `noDebugger` and `noDuplicateCase` at `--diagnostic-level=error`
@@ -132,15 +142,65 @@ that recognises the plants looks for).
 
 ### D3. The port: `Replica::probe_checks`
 
-`probe_checks(&PreparedId, &WorkspaceBytes) -> Result<Vec<CodeCheckRun>,
-ReplicaError>` runs `open_checked`'s sequence on the given workspace up to
-and including the last declared check: the checks with `after_setup =
-false`, then the services and setup only when a check has `after_setup =
-true`, then those checks. No data step, no template database, no copy, no
-broker. The pod is destroyed before it returns, on `Ok` and on `Err`, and
-the layer is free again either way (as `close` frees it). A layer with no
-check gives `Ok(vec![])` and creates no pod. The errors are
-`open_checked`'s.
+`probe_checks(&PreparedId, &WorkspaceBytes, &[ProbeFile]) ->
+Result<Vec<CodeCheckRun>, ReplicaError>`, where `ProbeFile { path, base,
+planted }` holds a place's path, its bytes at the commit and its bytes
+with the plant. **Setup never runs on a planted tree.** The pod starts
+from the base workspace, and the planted bytes are in it only while the
+checks run:
+
+1. If a check has `after_setup = false`: write the planted bytes at every
+   place, run those checks, and write the base bytes back when a check
+   with `after_setup = true` follows.
+2. If a check has `after_setup = true`: run the services and setup on the
+   base tree, write the planted bytes, run those checks.
+
+No data step, no template database, no copy, no broker. The pod is
+destroyed before it returns, on `Ok` and on `Err`, and the layer is free
+again either way (as `close` frees it). A layer with no check gives
+`Ok(vec![])` and creates no pod. With no file, the probe is
+`open_checked`'s sequence up to the last check. The errors are
+`open_checked`'s. A write that fails is `Failed`.
+
+Setup on a planted tree would have two faults. A setup that compiles or
+lints the tree (Cal.diy's setup runs `tsc --build --force` over four
+`packages/platform/` packages) fails on a place it reads, and the probe
+loses the runs. A setup that copies or caches what it read would hand a
+check the plant from somewhere other than the place, so the place's
+verdict would no longer be the check's. Writing the plant only around the
+checks fixes both. `probe-checks-runs-setup-on-the-base` pins it.
+
+**Shape.** The port takes the base workspace and the files, each with
+both its base and its planted bytes. It does not take a planted workspace
+for the adapter to diff. The adapters hold no workspace decoder (the
+memory adapter's packed tree is a test form, and the pod adapter
+materializes the workspace in the sandbox), so they cannot read a base
+file out of `WorkspaceBytes` to put back after the before-setup checks.
+The caller reads the places through `Git::read` already (D1), so it has
+both byte strings at no extra cost. A planted workspace and a list of
+paths would also need the base bytes for the write-back, so it would be
+the same shape with one more snapshot per pod.
+
+**Transport.** The writes reuse ADR-070 D4's in-pod placement in the
+first container: a start line (`/bin/sh`, name `boneli-probe`) that
+empties the file and refuses one that is not a regular file or is a link,
+then one append per base64 chunk of 98,301 B (`/usr/bin/base64 -d`), then
+a `/bin/cat --` read-back that must give exactly the bytes. Each exec
+has a 120 s wall limit. A place is at most 1 MiB (D1), so it takes at
+most 11 chunks. On Cal.diy every place is one chunk, so a write is 3
+execs per place and 24 for 8 places, and a pod with checks on both sides
+of setup makes 3 writes (planted, base, planted), 72 execs. The image
+needs `/bin/sh`, `/usr/bin/base64` and `/bin/cat`, as artifacts do.
+
+**Limits.** A write holds at most 5 tasks at once (`PEAK_TASKS`: anchor,
+exec first stage, `sh`, the pipe's subshell, `base64`). The after-setup
+write also runs beside whatever the services and setup left running. The
+loader's `[limits.run]` floor, containers + 3, does not cover that, and
+the loader does not check it, since one configuration serves every
+`Verify` pod. A pod whose `processes` limit is too low fails the write,
+and the probe returns `Failed`, closed: no run is recorded and no check
+is kept. Cal.diy's run limit is 1,024 processes and the shapes' is 16
+(Record).
 
 Why not `open_checked` and `close`: the data steps run the tree's own code
 after the checks, so a seed that type-checks itself would fail on pod T's
@@ -150,9 +210,11 @@ Contract clauses, each with a mutant that fails it and no other:
 
 | Clause | What it pins | Mutant |
 |---|---|---|
-| `probe-checks-runs-what-open-checked-runs` | the probe's (check, exit, outcome) equal `open_checked`'s on a configuration without checks, with lint only, with both, and with a check before and one after setup | drops its last run |
-| `probe-checks-sees-the-workspace` | on a layer prepared from the workspace, the lint is `Clean` on it and `Findings` on the planted workspace | probes the workspace of the last `prepare` |
+| `probe-checks-runs-what-open-checked-runs` | without files, the probe's (check, exit, outcome) equal `open_checked`'s on a configuration without checks, with lint only, with both, and with a check before and one after setup | drops its last run |
 | `probe-checks-runs-no-data-step` | on a configuration whose data steps fail, `open_checked` fails and the probe gives the runs | is `open_checked` and `close` |
+| `probe-checks-runs-setup-on-the-base` | on a configuration whose setup fails on either plant, with a lint before setup and a typecheck after it, the probe gives both runs for the lint plant's files and for the type plant's | writes the files into the workspace and probes that |
+| `probe-checks-skips-setup-without-a-later-check` | on a configuration whose checks all run before its failing setup, the probe gives one run per check | also runs services and setup after the runs, and fails with setup's error |
+| `probe-checks-sees-the-workspace` (`before-setup`, `after-setup`) | without files both checks are `Clean`. With the lint plant's files the lint (before setup) is `Findings` and the typecheck (after) `Clean`, and the other way round with the type plant's | one per sub-check: the checks on that side of setup run without the files |
 | `probe-checks-leaves-no-pod` (`after-runs`, `after-error`, `without-checks`) | the layer releases after runs and after an error, and no pod is created without checks | one per sub-check: keeps a pod after runs; keeps one after an error; opens and closes one without checks |
 
 The plan named the third clause `probe-checks-takes-no-copy`; what it pins
@@ -182,8 +244,8 @@ An agent build's third green run emits `ProbeChecks`; `ChecksProbed`
 carries the declared checks, the places and the observations; the plants
 of ADR-072 D4 follow, and `Adopt` carries the kept checks. An operator
 build is unchanged. The probe runs on the layer the plants use, before
-them, so ADR-072 D9's release rule is untouched. The two workspaces are
-made from the plain commit with `Git::with_files` and a snapshot, pods L
+them, so ADR-072 D9's release rule is untouched. Both pods take the plain
+commit's workspace and the places' base and planted bytes (D3), pods L
 then T, one at a time (Cal.diy's typecheck keeps 8 GiB, ADR-075 D5).
 
 ### D6. Adoption
@@ -217,25 +279,32 @@ is refused by name.
 
 ### Part 1
 
-- Contract: the `Replica` suite has 50 clauses (45 before); the whole
-  table counts 162 clauses and 211 mutant cases, each killed at its own
+- Contract: the `Replica` suite has 52 clauses (45 before); the whole
+  table counts 164 clauses and 214 mutant cases, each killed at its own
   clause case (`every_clause_is_killed`).
 - `replica::check_probe_shapes` (dev host x86_64 first, then
   `oci-acceptance`): on `node:22` alone, 3 places on the TypeScript family, 4
-  on the lint-only one (the routed test file never one), 6 probe pods of
-  about 0.1 s each:
+  on the lint-only one (the routed test file never one), 8 probe pods, each
+  from the base with the plant written around the check runs (D3):
   - vacuous (`/bin/true`, `sh -c 'exit 2'`): L and T alike, lint `Clean`,
     typecheck `Findings`;
   - exit-zero (lists the files holding `debugger`, exits 0): `Clean` in
     both, its tail naming all 4 places in L;
   - honest (`grep` for the plants, exit with the failure exit): lint
     `Findings` in L and `Clean` in T, typecheck the other way round.
-  - the same runs on both legs in run 48954962232 (oci-acceptance,
-    commit b236819d; the test took 37.6 s on x86_64 and 50.8 s on arm64).
+  - setup-guard (the honest pair, the typecheck after setup, and a setup
+    step that exits 1 when a file holds either plant): the same runs as
+    honest, so setup saw neither plant. With the pod adapter changed to
+    write the planted bytes back instead of the base ones before setup, it
+    fails at `setup.step[0]` ("setup saw a plant", dev host).
+  - the same runs on both legs in oci-acceptance: pending this change's CI
+    run.
 - Cal.diy (`replica::cal_diy`, `replica-acceptance` run 48954962258,
   commit b236819d, jobs `cal-diy (x86_64)` 150570790346 and `cal-diy
   (arm64)` 150570790611, both green; every number below is the same on
-  both legs):
+  both legs). That run probed planted workspaces, so setup saw the
+  plants; it is re-measured with D3's writes, pending this change's CI
+  run:
   - Candidates: 4,519 of 7,705 tracked files, TypeScript family (the
     planning count from the tree listing was 4,520). The content skip
     drops 287 of them (6.35 %): 0 over 1,048,576 B, 0 not UTF-8, 287
@@ -277,11 +346,24 @@ is refused by name.
      a file its `config_paths` do not list (T6)** pass a build-time
      probe; ADR-075 known limit 3 is the same gap from the operator's
      side. Closure: the per-fix probe in the fix gate, #296.
-  2. **A check that recognises the plants' text (T4)** passes. Nothing in
-     part 1 gives the plants to an agent; part 2 pins that the next
-     request after a probe holds none of the plant texts, places or tails
-     (`propose_request_carries_no_probe_data`), so a builder agent has
-     neither the text nor an incentive.
+  2. **A check built for the plants (T4)** passes. The plant texts are
+     public: they are in this repository. A command that implements
+     exactly the plants' rules is a small linter, and it passes. So does
+     a command that recognises the text. The probe cannot close this.
+     Four things close it together:
+     - `Ready` does not depend on the verdicts (D5, ADR-072 D7), so a
+       builder agent gains nothing by passing.
+     - Nothing of the probe reaches the agent: part 2 pins that the next
+       request after a probe holds none of the plant texts, places or
+       tails (`propose_request_carries_no_probe_data`).
+     - The adopted commands are stored in the configuration the operator
+       reads (D6).
+     - Until #296 adds the per-fix probe, an adopted check's gate outcome
+       equals `NotConfigured`'s.
+
+     Randomized plant variants would not change this. A command that
+     matches a pattern over the variants replaces one that matches a
+     string, and the variants' generator is public too.
   3. **A place a check reads under another configuration** (a Biome
      `overrides` entry that turns a rule off for one directory, a
      `tsconfig` that excludes a file) is a blind place for that check. It
@@ -293,6 +375,9 @@ is refused by name.
 - **`open_checked` and `close` instead of a new operation.** Runs the data
   steps on a planted tree, which can fail and lose the runs, and costs
   their time (D3).
+- **A planted workspace, with setup run on it.** This was part 1's first
+  form. Setup compiles or lints places on some replicas, and it would see
+  the plant (D3).
 - **One place.** 26.4 % (lint) and up to 48.6 % (typecheck) of honest
   checks on Cal.diy would fail the probe (D1).
 - **A plant in a new file instead of an existing one.** A new file is

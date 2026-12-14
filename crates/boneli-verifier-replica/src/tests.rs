@@ -10,9 +10,9 @@ use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
     Adoption, AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckoutId, CodeCheck,
     CodeCheckOutcome, CodeCheckRun, CommitInfo, ExcludedFiles, ExitStatus, FailureKind, Git,
-    GitError, Limits, Phase, PodLimits, PrepareReport, PreparedId, Refusals, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData, SandboxId, Selection, SuiteInfo,
-    SuiteRun, TestCase, TestReport, TreePath, Verifier, WorkspaceBytes,
+    GitError, Limits, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile, Refusals,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData, SandboxId,
+    Selection, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, Verifier, WorkspaceBytes,
 };
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::patch::patch_policy;
@@ -509,12 +509,13 @@ impl Replica for TreeReplica {
         Ok((pod, runs))
     }
 
-    /// The gates never probe the checks (ADR-078 is the build's step), so
+    /// The gates never probe the checks (ADR-079 is the build's step), so
     /// a call fails the test that made it.
     fn probe_checks(
         &self,
         _prepared: &PreparedId,
         _workspace: &WorkspaceBytes,
+        _files: &[ProbeFile],
     ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
         Err(ReplicaError::Failed {
             detail: String::from("the verifier called probe_checks"),

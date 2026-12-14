@@ -213,7 +213,7 @@ pub struct ExcludedFiles {
 /// What [`Replica::adopt`] replaces in a configuration (ADR-072, D5): every
 /// suite's minimum of passed cases, by suite name, the prepare egress
 /// entries the configuration keeps, and the code checks it keeps
-/// (ADR-078, D6).
+/// (ADR-079, D6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Adoption {
     /// One minimum per suite of the configuration, by name, each in
@@ -224,7 +224,7 @@ pub struct Adoption {
     pub egress: Vec<String>,
     /// The code checks to keep, each one the configuration declares; any
     /// order, each once. A declared check left out is dropped from the
-    /// result, so the fix gate reports it `NotConfigured` (ADR-078, D6).
+    /// result, so the fix gate reports it `NotConfigured` (ADR-079, D6).
     pub checks: Vec<CodeCheck>,
 }
 
@@ -280,7 +280,7 @@ pub fn plant_problem(files: &[(RelativePath, Vec<u8>)]) -> Option<String> {
 }
 
 /// The adoption checked against a configuration's suites, declared
-/// egress and declared code checks (ADR-072, D5; ADR-078, D6): every
+/// egress and declared code checks (ADR-072, D5; ADR-079, D6): every
 /// suite's minimum, in the suites' order, the egress entries to keep, in
 /// the configuration's order, and the checks to keep, lint first. Each of
 /// the following is `Config`: a suite of the configuration without a
@@ -668,6 +668,20 @@ impl fmt::Display for ReplicaError {
 
 impl core::error::Error for ReplicaError {}
 
+/// A file the code-check probe changes in its pod (ADR-079, D3): the
+/// bytes it holds in the base workspace and the bytes with a plant. The
+/// caller reads both from the commit; the adapter writes back exactly the
+/// base bytes it is given, so it needs no decoder of the workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeFile {
+    /// Its path in the workspace, a regular file there.
+    pub path: RelativePath,
+    /// Its bytes in the base workspace.
+    pub base: Vec<u8>,
+    /// Its bytes with the plant.
+    pub planted: Vec<u8>,
+}
+
 /// Replicas of a repository: prepared once, opened per job, with one copy
 /// of the data per run.
 pub trait Replica {
@@ -771,25 +785,34 @@ pub trait Replica {
         workspace: &WorkspaceBytes,
     ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError>;
 
-    /// Runs every declared code check on `workspace` in a pod of its own,
-    /// as [`Replica::open_checked`] runs them, and destroys the pod before
-    /// it returns, on success and on error (ADR-078, D3): the checks that
-    /// need no setup output first, then, only when a declared check reads
-    /// what setup writes, the services and the setup steps, then those
-    /// checks. No data step runs, no template database is built, no copy
-    /// is taken and no broker is given. Returns one run per declared
-    /// check, lint before typecheck; a configuration that declares none
-    /// gives none, and no pod is created. The errors of `open_checked`
-    /// are its errors.
+    /// Runs every declared code check in a pod of its own on `workspace`
+    /// with `files` written over it around the check runs only, as
+    /// [`Replica::open_checked`] runs the checks, and destroys the pod
+    /// before it returns, on success and on error (ADR-079, D3). The pod
+    /// starts from `workspace`, the base. When a check needs no setup
+    /// output, each file's [`ProbeFile::planted`] bytes are written at its
+    /// path, those checks run, and, when a check after setup follows, each
+    /// file's [`ProbeFile::base`] bytes are written back. When a declared
+    /// check reads what setup writes, the services and the setup steps run
+    /// on the base tree, then the planted bytes are written and those
+    /// checks run. Setup never sees a planted byte. Every write is read
+    /// back and compared; a file that is not at its path as a regular file
+    /// when it is written fails the call. No data step runs, no template
+    /// database is built, no copy is taken and no broker is given. Returns
+    /// one run per declared check, lint before typecheck; a configuration
+    /// that declares none gives none, and no pod is created. The errors of
+    /// `open_checked` are its errors; a write that fails is `Failed`.
     ///
-    /// The code-check probe plants a known finding into the workspace and
-    /// requires each check to report it and to stay clean without it; the
-    /// data steps would run the planted tree's code after the checks and
-    /// could fail on it, which would lose the runs.
+    /// The code-check probe plants a known finding into a copy of the
+    /// commit and requires each check to report it and to stay clean
+    /// without it. The workspace's own code (setup, the data steps) runs
+    /// only on the base: a setup that compiles or lints the tree would
+    /// fail on a plant and lose the runs.
     fn probe_checks(
         &self,
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
+        files: &[ProbeFile],
     ) -> Result<Vec<CodeCheckRun>, ReplicaError>;
 
     /// The run's own data: made on the run's first use, the same on every
@@ -835,7 +858,7 @@ pub trait Replica {
     /// The configuration in the adapter's canonical form with every
     /// suite's minimum of passed cases and the prepare egress replaced,
     /// only the kept code checks left, and its origin kept (ADR-072, D5;
-    /// ADR-078, D6). The adoption is checked by [`adopted_values`]; a
+    /// ADR-079, D6). The adoption is checked by [`adopted_values`]; a
     /// configuration `check` refuses, and a result longer than
     /// [`MAX_ADOPTED_CONFIG_BYTES`], are `Config`. Nothing but the three
     /// replaced fields may differ from the input as the adapter reads
@@ -1067,7 +1090,7 @@ mod tests {
     }
 
     /// A kept check the configuration does not declare, or one kept
-    /// twice, is `Config` (ADR-078, D6).
+    /// twice, is `Config` (ADR-079, D6).
     #[test]
     fn adoption_check_refusals_are_config() {
         let suites = [info("unit", 3)];

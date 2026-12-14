@@ -8,8 +8,8 @@
 //! JavaScript ones.
 
 use boneli_app::{
-    Adoption, Broker, Ids, Phase, PrepareReport, PreparedId, Replica, ReplicaError, ReplicaPodId,
-    RunData, SandboxId, Selection, SuiteInfo, TestReport, WorkspaceBytes,
+    Adoption, Broker, Ids, Phase, PrepareReport, PreparedId, ProbeFile, Replica, ReplicaError,
+    ReplicaPodId, RunData, SandboxId, Selection, SuiteInfo, TestReport, WorkspaceBytes,
 };
 use boneli_app::{
     AgentPolicy, BranchName, BuildEnvironment, BuildEnvironmentError, BuildReport, BuildRequest,
@@ -175,7 +175,7 @@ fn sound() -> ReplicaScript {
         uncovered: Vec::new(),
         command_suffixes: Vec::new(),
         checks: Vec::new(),
-        setup_fails_on: None,
+        setup_fails_on: Vec::new(),
         data_fails: false,
     }
 }
@@ -1521,8 +1521,9 @@ impl Replica for Faulty<'_> {
         &self,
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
+        files: &[ProbeFile],
     ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
-        self.inner.probe_checks(prepared, workspace)
+        self.inner.probe_checks(prepared, workspace, files)
     }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
         self.inner.run_data(pod, run)
@@ -2821,8 +2822,9 @@ impl Replica for Bloated<'_> {
         &self,
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
+        files: &[ProbeFile],
     ) -> Result<Vec<CodeCheckRun>, ReplicaError> {
-        self.inner.probe_checks(prepared, workspace)
+        self.inner.probe_checks(prepared, workspace, files)
     }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
         self.inner.run_data(pod, run)
