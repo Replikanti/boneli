@@ -3010,7 +3010,7 @@
    "title": "Fix gate: open-time code of the fix runs before the test runs (ADR-065)",
    "epic": null,
    "order": 118,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "878622e0",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3018,8 +3018,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 301,
-   "note": "",
-   "updated_at": "2026-12-14T17:53:27+00:00",
+   "note": "PR 1 (#301) merged; PR 2 (gates, ADR-079 accepted) in progress",
+   "updated_at": "2026-12-14T22:34:38+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3164,14 +3164,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-11T15:42:40+00:00",
-   "issue": 233,
-   "from": "pr-review",
-   "to": "accepting",
-   "by": "681d6050",
-   "note": "PR 2 merged (#289, 777b3143); pod-order full/probes 2 running on main (run 48816601857, ~5.5 h); then PR 3 docs: record result under ADR-076 D3/D5, ADR-075 accepted, Closes #233"
-  },
   {
    "at": "2026-12-11T19:15:37+00:00",
    "issue": 14,
@@ -3563,6 +3555,14 @@
    "to": "pr-review",
    "by": "e7bfafcd",
    "note": null
+  },
+  {
+   "at": "2026-12-14T22:34:38+00:00",
+   "issue": 288,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "878622e0",
+   "note": "PR 1 (#301) merged; PR 2 (gates, ADR-079 accepted) in progress"
   }
  ],
  "open": [
@@ -3591,7 +3591,7 @@
   299
  ],
  "xopen": [],
- "updated_at": "2026-12-14T18:12:13+00:00",
+ "updated_at": "2026-12-14T22:34:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3601,7 +3601,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797264190,
+  "at": 1797287678,
   "private": false
  },
  "schema": 2,
