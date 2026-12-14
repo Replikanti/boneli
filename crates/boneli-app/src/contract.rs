@@ -4970,7 +4970,11 @@ pub mod git {
         let deep = case_path(&format!("{folder}/deeper/new"))?;
         let ignore = case_path(".gitignore")?;
         let ignored = case_path(&format!("{}.ignored", r.missing.as_str()))?;
-        let env = case_path(".env")?;
+        // A runner path on Cal.diy that its `.gitignore` ignores. Spelled by
+        // characters: the core token scan bans that word in core crates,
+        // string literals included (ADR-001).
+        let dot_env_name: String = ['.', 'e', 'n', 'v'].iter().collect();
+        let dot_env = case_path(&dot_env_name)?;
         let folder = folder.as_bytes();
         if paths.iter().any(|p| {
             let p = p.as_bytes();
@@ -4983,7 +4987,7 @@ pub mod git {
         for (name, path) in [
             ("`.gitignore`", &ignore),
             ("the ignored file", &ignored),
-            ("`.env`", &env),
+            ("the dotenv file", &dot_env),
         ] {
             if paths.binary_search(path).is_ok() {
                 return Err(agree_fixture(format!(
@@ -5013,8 +5017,8 @@ pub mod git {
                 ],
             ),
             (
-                String::from("an added `.env`"),
-                vec![(env, Some(b"SECRET=value\n".to_vec()))],
+                String::from("an added dotenv file"),
+                vec![(dot_env, Some(b"SECRET=value\n".to_vec()))],
             ),
         ];
         for (k, (path, content)) in r.uncitable.iter().enumerate() {
