@@ -2509,8 +2509,26 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `changes-agree-with-patch` with seven regression mutants, among them one
   that follows a `.gitignore` and one that drops repository metadata, as
   `diff` does, `changes-refuse-an-unreadable-workspace`): 160 clauses and
-  204 mutant cases. No gate calls it yet; the post-open
-  check of the gates follows in part 2.
+  204 mutant cases.
+- The gates judge what opening a pod wrote (#288 part 2, ADR-079): after
+  every open, and before the first run, `boneli-verifier-replica` exports
+  the pod's workspace and compares it with the one it was opened from
+  (`open_writes::judge_open`). A path the open changed or removed, one it
+  added at, above or beneath a runner path, at a babel-plugin-macros name
+  (a `package.json` in a generated folder passes) or with a name that is
+  not UTF-8 is a `JobFailure` in any pod, the reproduction gate's
+  included; in pods T, F, T2 and F2 so is an added path pod B's open did
+  not add, unless it lies in a folder pod B's open generated and the
+  checkout does not track. Repository metadata passes only at the same
+  path as in pod B. The refused pod is closed with no run in it. The fix
+  gate also refuses, before any pod, a change at, above or beneath a base
+  symlink whose target resolves at, above or beneath a runner path; a
+  target the resolution cannot follow (absolute, out of the root, not
+  UTF-8, too long, over 40 links) counts as one. `boneli_domain::patch`'s
+  `MAX_HOPS` and `MAX_TARGET` are public for it. The replica acceptance
+  judges three opens of each shipped replica the same way, and
+  `verifier::gates_end_to_end` gains three fixes that change only what
+  runs at open.
 
 ### Changed
 

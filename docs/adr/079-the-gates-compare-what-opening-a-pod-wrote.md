@@ -111,11 +111,12 @@ for (alternative C2).
 After `open` or `open_checked` returns and before the first run, the
 gate exports the pod's workspace (`Replica::export`), compares it with
 the workspace it opened the pod from through `Git::changes_between`
-(D3), lists the paths of the workspace it opened, and judges the changes
-by D2. That covers every pod of the fix gate (B, T, F, T2, F2) and the
-reproduction gate's pod. A pod the check refuses is closed with no run
-started; a failed close is named next to the refusal, as `in_pod` does
-today. Lands in the second pull request.
+(D3), lists the checkout the workspace came from once per checkout
+(`Git::files`), and judges the changes by D2. That covers every pod of
+the fix gate (B, T, F, T2, F2) and the reproduction gate's pod. A pod
+the check refuses is closed with no run started; a failed close is named
+next to the refusal, as `in_pod` does today. Lands in the second pull
+request.
 
 ### D2. The rules
 
@@ -132,15 +133,17 @@ With `C = changes_between(opened, exported)`:
 - **R3, every pod**: an added path at a babel-plugin-macros name
   (ADR-065 D5) is a `JobFailure`, with one exception: an added
   `package.json` in a folder beneath which the opened workspace has no
-  path passes. It can configure the plugin only for files
-  beneath it, and those are all generated. Documenso's Prisma client
-  output, `tmp/.prisma/client/package.json` (Documenso tracks nothing
-  under `tmp/`), is the expected case; that the generator writes this
-  file is an assumption the second pull request's print confirms.
+  path, and which is not repository metadata, passes. It can configure
+  the plugin only for files beneath it, and those are all generated.
+  Documenso's Prisma client output, `tmp/.prisma/client/package.json`
+  (Documenso tracks nothing under `tmp/`), is the expected case; that
+  the generator writes this file is an assumption the second pull
+  request's print confirms.
 - **R4, pods T, F, T2 and F2**: an added path passes only if pod B's
   open added the same path, or if it lies beneath a folder `d` (not the
   root) such that B's open added a path beneath `d` and the workspace
-  the pod was opened from has no path beneath `d`. Anything else is a `JobFailure`.
+  the pod was opened from has no path beneath `d`; a path of repository
+  metadata has only the first way. Anything else is a `JobFailure`.
   This closes caches and shadow modules in the workspace by
   construction: at open no test has run, so the base's open fills no
   runner cache. A fix whose open adds a path in a tracked folder that
@@ -174,23 +177,30 @@ pack with its index, ADR-010). Two things follow.
   Documenso's evidence does not: it is the empty `Git::diff`, which drops
   repository metadata. M2 (D5) measures it on both replicas, with the
   `.git` paths listed.
-- **R3 and R4 ask the opened workspace, not the checkout, whether a
-  folder is generated.** The checkout's listing (`Git::files`) is the
-  commit's tree and never holds `.git`. Judged by it, `.git` would count
-  as a generated folder as soon as pod B's open added one path beneath
-  it, and every later pod could then add anything there
-  (`.git/hooks/...`, `.git/commondir`). The opened workspace holds paths
-  beneath `.git`, so such an addition passes only if B's open made the
-  same one. A folder the generated `.git` lacks, such as `.git/hooks`,
-  is still judged as any other folder: it counts as generated if B's
-  open adds a path in it. M2's list shows whether a shipped replica does
-  that.
+- **R3 and R4 make no folder exemption for repository metadata.** Both
+  let a path through when its folder is generated, and both ask the
+  checkout's listing (`Git::files`) whether the opened workspace has a
+  path beneath that folder. The listing is the commit's tree and never
+  holds `.git`. Judged by it alone, `.git` would count as a generated
+  folder as soon as pod B's open added one path beneath it, and every
+  later pod could then add anything there (`.git/hooks/...`,
+  `.git/commondir`). So an added path of repository metadata
+  (`TreePath::is_repository_metadata`: some component is exactly `.git`)
+  never gets an exemption: under R3 a `package.json` there is a
+  `JobFailure`, and under R4 the path passes only if pod B's open added
+  the same path. This holds for a folder the generated `.git` lacks too,
+  such as `.git/hooks`.
 
-With this the check needs no call of `Git::files`, which the approved
-plan had: no rule reads the checkout's listing. It needs the opened
-workspace's paths instead. No port method lists them today, and only the
-`Git` adapter knows the format, so the second pull request adds that
-listing.
+For every other path `Git::files` gives the right answer: a snapshot is
+the commit's tree without its gitlinks, plus the generated `.git` at the
+root, and `GitCli` refuses a tree that holds repository metadata itself
+(`snapshot_is_the_listed_tree_and_a_generated_git` pins this on the real
+adapter, with a symlink, a gitlink and a path that is not UTF-8). A
+gitlink is in the listing and not in the workspace, so a folder that
+holds only a gitlink counts as tracked: that refuses more, never less.
+The first pull request's text asked the opened workspace instead and
+planned a port method that lists its paths; with the metadata rule no
+such method is needed, and none was added.
 
 ### D3. `Git::changes_between`
 
@@ -261,17 +271,17 @@ regression mutants are not in that count).
 
 ADR-075 known limit 4 deferred a general rule for base symlinks into a
 runner path to this issue; it lands in `runner_paths::check` with the
-second pull request. For every base link whose target resolves at,
-above or beneath a runner path, every change at, above or beneath the
-link's path is refused. Resolution is lexical: start from the link's
-folder, take the target's components in order (`""` and `.` skipped,
-`..` pops), and replace a prefix that is itself a base link by its
-target, at most 40 times. A target at the root (`.` at top level) is
-above every runner path. A `..` with nothing left to pop (a target that
-leaves the root, at any step), an absolute target, a target that is not
-UTF-8, one over 4,095 bytes and a 41st substitution fail closed: they
-count as related to every runner path, so with no runner paths nothing
-is refused.
+second pull request. For every base link whose target resolves at, above
+or beneath a runner path, every change at, above or beneath the link's
+path is refused. Resolution is lexical: start from the link's folder,
+take the target's components in order (`""` and `.` skipped, `..` pops),
+and replace a prefix that is itself a base link by its target, at most
+40 times, the link's own target being the first. A target at the root
+(`.` at top level) is above every runner path. A `..` with nothing left
+to pop (a target that leaves the root, at any step), an absolute target,
+a target that is not UTF-8, one over 4,095 bytes and a 41st substitution
+fail closed: they count as related to every runner path, so with no
+runner paths nothing is refused.
 
 A target that leaves the root fails closed because it can come back in:
 the pod mounts the tree at `/workspace`, so the base link
@@ -312,12 +322,12 @@ D5).
 
 The second pull request measures, in its own replica-acceptance run:
 
-- **M1, the time of one check** (export, `changes_between`, the listing
-  of the opened workspace's paths and the judgement) on Cal.diy, both architectures. Pass: at most 6.4 s per
-  pod. Derivation: a budget of 5 % of the shortest gate, 0.05 × 642.3 =
-  32.1 s, over 5 checks = 6.42 s. The 5 % budget is the planner's
-  choice, not derived from a measurement: it keeps the check small next
-  to the run time that decides the gate's verdict.
+- **M1, the time of one check** (export, `changes_between`, `Git::files`
+  and the judgement) on Cal.diy, both architectures. Pass: at most 6.4 s
+  per pod. Derivation: a budget of 5 % of the shortest gate, 0.05 ×
+  642.3 = 32.1 s, over 5 checks = 6.42 s. The 5 % budget is the
+  planner's choice, not derived from a measurement: it keeps the check
+  small next to the run time that decides the gate's verdict.
 - **M2, determinism**: two base opens of each replica add the same set
   of paths and change and remove none, on both architectures, with the
   paths beneath `.git` listed on their own. If the added sets differ, R4

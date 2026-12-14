@@ -656,7 +656,8 @@ ADR is accepted on that evidence.
        fix ends the gate with a `JobFailure`, never `Passed`; it guards
        the data steps' Prisma commands too. Its cost is one exec per pod.
        The general rule, a change at a base link whose target is a
-       runner path, refused for every replica, is #288's.
+       runner path, refused for every replica, is #288's, and ADR-079 D4
+       decides it.
      - The generators look up configuration by name in the working
        folder `/workspace`, read from their sources as Prisma's lookups
        were. `prisma-kysely` 2.2.0 formats its output through
@@ -706,7 +707,7 @@ ADR is accepted on that evidence.
      open-time code runs before every test run of ADR-065 (a seed
      program could rewrite `vitest.config.mts` in the pod), which ADR-065
      known limit 2 does not name; that exposure of the test runs is
-     #288.
+     #288, and ADR-079 D2 decides it.
   5. **An agent's configuration declares no check** (D4) until #281.
 
 ## Alternatives considered

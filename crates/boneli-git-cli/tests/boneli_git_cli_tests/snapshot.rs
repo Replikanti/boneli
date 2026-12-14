@@ -378,3 +378,41 @@ fn gitlinks_are_kept_and_closed() {
         Vec::<String>::new()
     );
 }
+
+/// What the gates' rules rest on when they ask `files` whether the
+/// workspace a pod was opened from has a path beneath a folder (ADR-079,
+/// D2): the snapshot's paths are those `files` lists, both lists together,
+/// without the gitlinks, plus a generated `.git` at the root, which every
+/// path of repository metadata in it belongs to.
+#[test]
+fn snapshot_is_the_listed_tree_and_a_generated_git() {
+    let tmp = TempDir::new("listed");
+    let source = Source::new(&tmp, "src", false);
+    source.write("a", b"a", false);
+    source.write("bin/run", b"#!/bin/sh\n", true);
+    source.link("dir/link", "../a");
+    source.gitlink("vendor/mod", "1234567890123456789012345678901234567890");
+    source.write_bytes(b"src/x\xff", b"not utf-8", false);
+    let base = source.commit("base");
+    let git = cli(&tmp);
+    let c = git.fetch_base(&source.url(), &sha(&base)).expect("fetch");
+    let listed = git.files(&c).expect("files");
+    let mut listed: Vec<Vec<u8>> = listed
+        .files
+        .iter()
+        .map(|p| p.as_str().as_bytes().to_vec())
+        .chain(listed.others.iter().map(|p| p.as_bytes().to_vec()))
+        .filter(|p| p != b"vendor/mod")
+        .collect();
+    listed.sort();
+    assert_eq!(listed.len(), 4);
+    let workspace = decode(&git.snapshot(&c).expect("snapshot"));
+    let (metadata, files): (Vec<_>, Vec<_>) = workspace
+        .iter()
+        .map(|(p, _, _)| p)
+        .partition(|p| p.is_repository_metadata());
+    let files: Vec<Vec<u8>> = files.iter().map(|p| p.as_bytes().to_vec()).collect();
+    assert_eq!(files, listed);
+    assert!(!metadata.is_empty());
+    assert!(metadata.iter().all(|p| p.as_bytes().starts_with(b".git/")));
+}

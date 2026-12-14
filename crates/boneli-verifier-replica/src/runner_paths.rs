@@ -10,6 +10,10 @@
 //!   path makes the runner load the link's target, which a diff could
 //!   change without touching the listed path, so it refuses the run; the
 //!   operator lists the target instead.
+//!   A base link elsewhere whose target resolves at, above or beneath a
+//!   runner path leaves the base as it is, but a change at, above or
+//!   beneath such a link is refused: it puts other content where a reader
+//!   of the link found the runner path (ADR-079, D4).
 //! - **babel-plugin-macros names** (ADR-065 D2's requirement): the plugin
 //!   runs in vitest's own process, reads its configuration from the folder
 //!   of every file that uses a macro and every folder above it, and loads
@@ -31,8 +35,11 @@
 //! rule, the change's index and the operator's runner path, never the
 //! agent's path or bytes.
 
+use std::collections::BTreeMap;
+
 use boneli_app::{JobFailure, RelativePath};
 use boneli_domain::Patch;
+use boneli_domain::patch::{MAX_HOPS, MAX_TARGET};
 
 use crate::failure;
 
@@ -122,7 +129,7 @@ fn check_config_name(path: &str) -> Option<&'static str> {
 }
 
 /// Whether `path` is `runner`, beneath it or above it.
-fn related(path: &str, runner: &str) -> bool {
+pub(crate) fn related(path: &str, runner: &str) -> bool {
     let beneath = |long: &str, short: &str| {
         long.strip_prefix(short)
             .is_some_and(|rest| rest.starts_with('/'))
@@ -139,7 +146,7 @@ fn related(path: &str, runner: &str) -> bool {
 /// exists), or it holds `.macro.` (`x.macro.cjs`, `x.macro.test.ts`).
 /// Exact, as the plugin's pattern and Linux's module resolution are:
 /// `Macro` is another name.
-fn macro_component(component: &str) -> bool {
+pub(crate) fn macro_component(component: &str) -> bool {
     let stem = component
         .rsplit_once('.')
         .map_or(component, |(stem, _)| stem);
@@ -154,7 +161,7 @@ fn macro_component(component: &str) -> bool {
 }
 
 /// Why `path` is a name babel-plugin-macros loads, if it is.
-fn macro_name(path: &str) -> Option<&'static str> {
+pub(crate) fn macro_name(path: &str) -> Option<&'static str> {
     let last = path.rsplit('/').next().unwrap_or(path);
     if MACRO_CONFIG_NAMES.contains(&last) {
         return Some("a babel-plugin-macros configuration name");
@@ -165,8 +172,63 @@ fn macro_name(path: &str) -> Option<&'static str> {
     None
 }
 
+/// The path from the root that the base link at `path` leads to, `""` for
+/// the root, resolved by the names alone (ADR-079, D4): from the link's
+/// folder, the target's components in order, `..` dropping the last one,
+/// and every prefix that is itself one of `links` replaced by its target.
+///
+/// `None` is a link the checkout cannot resolve, which fails closed: an
+/// absolute target or a `..` with nothing left to drop (the pod mounts the
+/// tree at a folder of its own, so either can lead back into it), a target
+/// that is not UTF-8 or longer than [`MAX_TARGET`], and a link past the
+/// [`MAX_HOPS`] a resolution on Linux follows, the first one included.
+fn resolve_base_link(path: &str, links: &BTreeMap<&str, &[u8]>) -> Option<String> {
+    let components = |target| -> Option<Vec<&str>> {
+        let target: &[u8] = target;
+        if target.len() > MAX_TARGET || target.starts_with(b"/") {
+            return None;
+        }
+        // The next component last.
+        Some(
+            core::str::from_utf8(target)
+                .ok()?
+                .split('/')
+                .rev()
+                .collect(),
+        )
+    };
+    let parent = |at: &mut String| at.truncate(at.rfind('/').unwrap_or(0));
+    let mut at = String::from(path);
+    parent(&mut at);
+    let mut pending = components(links.get(path)?)?;
+    let mut hops = 1;
+    while let Some(component) = pending.pop() {
+        match component {
+            "" | "." => {}
+            ".." if at.is_empty() => return None,
+            ".." => parent(&mut at),
+            name => {
+                if !at.is_empty() {
+                    at.push('/');
+                }
+                at.push_str(name);
+                if let Some(target) = links.get(at.as_str()) {
+                    hops += 1;
+                    if hops > MAX_HOPS {
+                        return None;
+                    }
+                    pending.extend(components(target)?);
+                    parent(&mut at);
+                }
+            }
+        }
+    }
+    Some(at)
+}
+
 /// Checks every change and every base link of `patch` (the diff called
-/// `diff` in the detail) against the runner paths and the macro names.
+/// `diff` in the detail) against the runner paths and the macro names, and
+/// every change against the base links that lead to a runner path.
 pub(crate) fn check(diff: &str, patch: &Patch, runner: &[RelativePath]) -> Result<(), JobFailure> {
     for (index, change) in patch.changes.iter().enumerate() {
         if let Some(r) = runner.iter().find(|r| related(&change.path, r.as_str())) {
@@ -212,6 +274,43 @@ pub(crate) fn check(diff: &str, patch: &Patch, runner: &[RelativePath]) -> Resul
             ));
         }
     }
+    let links: BTreeMap<&str, &[u8]> = patch
+        .base_links
+        .iter()
+        .map(|l| (l.path.as_str(), l.target.as_slice()))
+        .collect();
+    for (number, link) in patch.base_links.iter().enumerate() {
+        let target = resolve_base_link(&link.path, &links);
+        // The root is above every runner path, and a link that cannot be
+        // resolved counts as leading to each of them.
+        let leads_to = |r: &&RelativePath| match target.as_deref() {
+            None | Some("") => true,
+            Some(target) => related(target, r.as_str()),
+        };
+        let Some(r) = runner.iter().find(leads_to) else {
+            continue;
+        };
+        if let Some(index) = patch
+            .changes
+            .iter()
+            .position(|c| related(&c.path, &link.path))
+        {
+            return Err(failure(
+                diff,
+                &format!(
+                    "change {index} is at, above or beneath symlink {number} of the base, which \
+                     {} the runner path {:?}, so no diff under verification may touch it \
+                     (ADR-079, D4)",
+                    if target.is_some() {
+                        "leads to"
+                    } else {
+                        "cannot be resolved within the checkout and so may lead to"
+                    },
+                    r.as_str()
+                ),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -246,6 +345,8 @@ pub(crate) fn check_config_names(diff: &str, patch: &Patch) -> Result<(), JobFai
 
 #[cfg(test)]
 mod tests {
+    use boneli_domain::{BaseLink, Change};
+
     use super::*;
 
     #[test]
@@ -285,6 +386,273 @@ mod tests {
         ] {
             assert!(!macro_component(no), "{no}");
         }
+    }
+
+    /// `check` on one change at `path` of a base that holds `links`, with
+    /// the runner paths `runner`.
+    fn at(path: &str, links: &[(&str, &[u8])], runner: &[&str]) -> Result<(), String> {
+        let mut base_links: Vec<BaseLink> = links
+            .iter()
+            .map(|(path, target)| BaseLink {
+                path: String::from(*path),
+                target: target.to_vec(),
+            })
+            .collect();
+        base_links.sort_by(|a, b| a.path.cmp(&b.path));
+        let patch = Patch {
+            changes: vec![change("aa/first.ts"), change(path), change("zz/last.ts")],
+            base_links,
+        };
+        let runner: Vec<RelativePath> = runner
+            .iter()
+            .map(|p| RelativePath::parse(p).expect("fixed path"))
+            .collect();
+        check("the fix", &patch, &runner).map_err(|f| String::from(f.detail()))
+    }
+
+    fn change(path: &str) -> Change {
+        Change {
+            path: String::from(path),
+            before: None,
+            after: None,
+        }
+    }
+
+    /// Refused by the base-link rule: the change's index, the link's and
+    /// the runner path are named, the agent's path is not.
+    fn refused(path: &str, links: &[(&str, &[u8])], runner: &[&str]) {
+        let detail = at(path, links, runner).expect_err("refused");
+        assert!(detail.starts_with("the fix: change 1 is at"), "{detail}");
+        assert!(detail.contains("(ADR-079, D4)"), "{detail}");
+        assert!(detail.contains(&format!("{:?}", runner[0])), "{detail}");
+    }
+
+    /// Cal.diy's own link and its runner path.
+    const ENV_LINK: (&str, &[u8]) = ("packages/prisma/.env", b"../../.env");
+
+    #[test]
+    fn change_at_a_base_link_into_a_runner_path_is_refused() {
+        refused("packages/prisma/.env", &[ENV_LINK], &[".env"]);
+        // Beneath it (the link replaced by a folder) and above it (its
+        // folder replaced by a file or a link).
+        refused("packages/prisma/.env/x", &[ENV_LINK], &[".env"]);
+        refused("packages/prisma", &[ENV_LINK], &[".env"]);
+        // Beside it, and a name that starts with it.
+        for beside in ["packages/prisma/schema.prisma", "packages/prisma/.env2"] {
+            assert_eq!(at(beside, &[ENV_LINK], &[".env"]), Ok(()), "{beside}");
+        }
+        // The link's target above and beneath a runner path.
+        refused("x/cfg", &[("x/cfg", b"../setup")], &["setup/vitest.ts"]);
+        refused("x/cfg", &[("x/cfg", b"../.config/a/b")], &[".config"]);
+    }
+
+    /// Cal.diy's other six links resolve to no runner path.
+    #[test]
+    fn change_at_an_unrelated_base_link_passes() {
+        for (link, target) in [
+            (".claude/rules", &b"../agents/rules"[..]),
+            (".claude/skills", b"../agents/skills"),
+            (".cursor/rules", b"../agents/rules"),
+            (".cursor/skills", b"../agents/skills"),
+            ("CLAUDE.md", b"AGENTS.md"),
+            ("specs/_templates/CLAUDE.md", b"AGENTS.md"),
+        ] {
+            assert_eq!(
+                at(
+                    link,
+                    &[ENV_LINK, (link, target)],
+                    &[".env", "vitest.config.ts"]
+                ),
+                Ok(()),
+                "{link}"
+            );
+        }
+    }
+
+    #[test]
+    fn base_link_rule_with_no_runner_paths_refuses_nothing() {
+        for target in [
+            &b"../../.env"[..],
+            b"/workspace/.env",
+            b"\xff",
+            b"../../../x",
+            b".",
+        ] {
+            let links = [("packages/prisma/.env", target)];
+            assert_eq!(at("packages/prisma/.env", &links, &[]), Ok(()));
+        }
+    }
+
+    #[test]
+    fn lookalike_link_target_is_not_a_runner_path() {
+        let links = [("packages/prisma/.env", "../../.e\u{200B}nv".as_bytes())];
+        assert_eq!(at("packages/prisma/.env", &links, &[".env"]), Ok(()));
+        let links = [("packages/prisma/.env", &b"../../.env "[..])];
+        assert_eq!(at("packages/prisma/.env", &links, &[".env"]), Ok(()));
+    }
+
+    #[test]
+    fn base_link_target_forms_normalize() {
+        for target in [
+            "./.env",
+            ".//.env",
+            "x/../.env",
+            ".env/",
+            "./x/y/../.././.env//",
+        ] {
+            refused("link", &[("link", target.as_bytes())], &[".env"]);
+        }
+    }
+
+    #[test]
+    fn base_link_to_the_root_is_above_every_runner_path() {
+        refused("here", &[("here", b".")], &["setup/vitest.ts"]);
+        refused("a/b/up", &[("a/b/up", b"../..")], &["setup/vitest.ts"]);
+        refused("a/b/up", &[("a/b/up", b"../../")], &["setup/vitest.ts"]);
+    }
+
+    /// A `..` with nothing left to pop may come back in (the pod mounts
+    /// the tree at `/workspace`), so it fails closed, at the first
+    /// component, after others and through another link.
+    #[test]
+    fn base_link_escaping_the_root_fails_closed() {
+        let runner = &["setup/vitest.ts"];
+        for target in ["../../../workspace/.env", "../../../x", "x/../../../.."] {
+            refused(
+                "packages/x/cfg",
+                &[("packages/x/cfg", target.as_bytes())],
+                runner,
+            );
+        }
+        refused("top", &[("top", b"..")], runner);
+        refused("a/l", &[("a/l", b"../m/y"), ("m", b"../out")], runner);
+    }
+
+    #[test]
+    fn base_link_with_absolute_target_fails_closed() {
+        refused("a/l", &[("a/l", b"/workspace/.env")], &["setup/vitest.ts"]);
+        refused(
+            "a/l",
+            &[("a/l", b"../m"), ("m", b"/etc")],
+            &["setup/vitest.ts"],
+        );
+    }
+
+    #[test]
+    fn base_link_with_non_utf8_target_fails_closed() {
+        refused("a/l", &[("a/l", b"x\xff")], &["setup/vitest.ts"]);
+        refused(
+            "a/l",
+            &[("a/l", b"../m"), ("m", b"\xff")],
+            &["setup/vitest.ts"],
+        );
+    }
+
+    #[test]
+    fn base_link_target_over_4095_bytes_fails_closed() {
+        // `./` repeated, then a name: the same path at any length.
+        let target = |bytes: usize| {
+            let mut t = "./".repeat((bytes - 5) / 2);
+            t.push_str(if bytes.is_multiple_of(2) {
+                "x.txt"
+            } else {
+                "other"
+            });
+            while t.len() < bytes {
+                t.push('x');
+            }
+            t
+        };
+        let (fits, long) = (target(4095), target(4096));
+        assert_eq!((fits.len(), long.len()), (4095, 4096));
+        let runner = &["setup/vitest.ts"];
+        assert_eq!(at("link", &[("link", fits.as_bytes())], runner), Ok(()));
+        refused("link", &[("link", long.as_bytes())], runner);
+        refused("l", &[("l", b"m"), ("m", long.as_bytes())], runner);
+    }
+
+    /// Every link of a chain resolves where the last one does.
+    #[test]
+    fn base_link_chain_is_followed() {
+        let links = [
+            ("a/one", &b"../b/two"[..]),
+            ("b/two", b"three"),
+            ("b/three", b"../.env"),
+        ];
+        for (link, _) in links {
+            refused(link, &links, &[".env"]);
+        }
+        assert_eq!(at("b/four", &links, &[".env"]), Ok(()));
+    }
+
+    /// A folder on the way that is a link: `cfg/x` is `real/x`, and a `..`
+    /// after it leaves `real`, not the folder the link is in.
+    #[test]
+    fn base_link_through_a_linked_folder_is_followed() {
+        let links = [("cfg", &b"deep/real"[..]), ("l", b"cfg/x.ts")];
+        refused("l", &links, &["deep/real/x.ts"]);
+        assert_eq!(at("l", &links, &["cfg2/x.ts"]), Ok(()));
+        let links = [("cfg", &b"deep/real"[..]), ("l", b"cfg/../x.ts")];
+        refused("l", &links, &["deep/x.ts"]);
+        assert_eq!(at("l", &links, &["x.ts"]), Ok(()));
+    }
+
+    /// `n` links, `l00 -> l01 -> ... -> other.txt`.
+    fn chain(n: usize) -> Vec<(String, String)> {
+        (0..n)
+            .map(|i| {
+                let target = if i + 1 == n {
+                    String::from("other.txt")
+                } else {
+                    format!("l{:02}", i + 1)
+                };
+                (format!("l{i:02}"), target)
+            })
+            .collect()
+    }
+
+    /// Linux follows 40 links in one resolution and gives ELOOP at the
+    /// 41st, the first link included.
+    #[test]
+    fn base_link_chain_of_40_resolves_41_fails_closed() {
+        let runner = &["setup/vitest.ts"];
+        for (n, resolves) in [(39, true), (40, true), (41, false)] {
+            let chain = chain(n);
+            let links: Vec<(&str, &[u8])> = chain
+                .iter()
+                .map(|(l, t)| (l.as_str(), t.as_bytes()))
+                .collect();
+            if resolves {
+                assert_eq!(at("l00", &links, runner), Ok(()), "{n}");
+            } else {
+                refused("l00", &links, runner);
+                // The second link's own chain is 40 long.
+                assert_eq!(at("l01", &links, runner), Ok(()), "{n}");
+            }
+        }
+    }
+
+    #[test]
+    fn base_link_loop_fails_closed() {
+        let runner = &["setup/vitest.ts"];
+        let links = [("a", &b"b"[..]), ("b", b"a")];
+        refused("a", &links, runner);
+        refused("b", &links, runner);
+        refused("self", &[("self", b"self")], runner);
+    }
+
+    /// A long chain of long targets costs its bytes, not their square.
+    #[test]
+    fn base_link_resolution_is_bounded() {
+        let deep = "d/".repeat(2_000);
+        let chain: Vec<(String, String)> = (0..40)
+            .map(|i| (format!("l{i:02}"), format!("l{:02}/{deep}x", i + 1)))
+            .collect();
+        let links: Vec<(&str, &[u8])> = chain
+            .iter()
+            .map(|(l, t)| (l.as_str(), t.as_bytes()))
+            .collect();
+        assert_eq!(at("l00", &links, &["setup/vitest.ts"]), Ok(()));
     }
 
     #[test]
