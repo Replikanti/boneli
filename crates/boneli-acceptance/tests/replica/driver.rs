@@ -318,6 +318,10 @@ const GUARD: &str = "boneli jest guard: ";
 struct GuardCounts {
     forced: u64,
     restarted: u64,
+    /// Restarted workers that exited after the force-exit delay, the
+    /// slowest exit in ms, and those not out within 10 s (a measurement
+    /// for review run 1 of #295, F1).
+    slow: [u64; 3],
 }
 
 /// The guard's counts in a command's standard error: workers force-exited
@@ -349,6 +353,15 @@ fn guard_kinds(stderr: &[u8]) -> (BTreeMap<String, usize>, GuardCounts) {
         }
         if message.contains("restarted for memory after a test file") {
             counts.restarted += leading();
+        }
+        if message.contains("exited after the force-exit delay") {
+            let numbers: Vec<u64> = message
+                .split(|c: char| !c.is_ascii_digit())
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            for (at, n) in numbers.iter().take(3).enumerate() {
+                counts.slow[at] += n;
+            }
         }
         let kind: String = message
             .chars()
@@ -1039,8 +1052,9 @@ impl Sandbox for Recorder {
                 .count();
             self.out.say(format!(
                 "{}: workers the guard counted force-exited {}, restarted for memory {}, \
+                 of them exited after the force-exit delay, slowest ms, not out in 10 s {:?}, \
                  jest's force-exit notice {notice} time(s), guard messages by kind {kinds:?}",
-                seen.what, counts.forced, counts.restarted
+                seen.what, counts.forced, counts.restarted, counts.slow
             ));
             self.forced
                 .lock()
