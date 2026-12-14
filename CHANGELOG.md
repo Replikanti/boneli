@@ -2574,7 +2574,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   refuses a file run twice in a counted run as a retry), and three dodges on
   its smallest suite (`--retry=2`, `-u`, no `CI`) that the judge must
   refuse. They run in `replica-acceptance`'s new `env-builder` jobs on
-  both architectures (`timeout-minutes: 180`); `oci-acceptance` skips
+  both architectures (`timeout-minutes: 180`; 12.0 to 83.6 minutes
+  measured, run 48961770917); `oci-acceptance` skips
   them by name. `vitest_rows_load_as_agent_configurations` loads every
   row's configuration in every `cargo test`.
 

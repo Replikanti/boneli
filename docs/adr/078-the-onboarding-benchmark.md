@@ -123,7 +123,8 @@ each forced by a rule the plan relied on:
   `vitest.workspace.ts` says it does on purpose. In a counted run, which
   runs every suite, those four files' counted blocks run twice, and J7
   refuses that as a retry: the first run of this PR refused all three
-  attempts on both legs, each naming a timezone file (Measured). The
+  attempts on both legs, each naming a timezone file (run 48952501286,
+Measured). The
   tally cannot tell a file that two suites run from a file run twice by
   one, since its token is per file and run, not per suite. So the sound
   row leaves the timezone suite out (each file then runs once, in UTC);
@@ -183,37 +184,51 @@ paths gain the vitest rows, the rig under `tests/support/` and the plant
 templates. `oci-acceptance` skips both tests by name (`--exact`).
 Unbilled: the repository is public.
 
-**Measured** (this PR's runs): run 48952501286, the PR's first, on GitHub's hosted runners.
+**Measured** on GitHub's hosted runners, from the PR's final head
+(aa0a5c62, run 48961770917) unless a line names the PR's first run
+(964b73c8, run 48952501286).
 
 | Row | Documenso x86_64 | Documenso arm64 | Cal.diy x86_64 | Cal.diy arm64 |
 |---|---|---|---|---|
-| sound | `Ready`, attempt 1, 215 s | `Ready`, attempt 1, 275 s | J7 on all 3 attempts, 3,054 s | J7 on all 3 attempts, 3,574 s |
-| retry | J7 at the trial, 92 s | J7, 125 s | J7, 208 s | J7, 306 s |
-| update | J3 at P1, 170 s | J3, 201 s | J3, 418 s | J3, 578 s |
-| no CI | J3 at P1, 170 s | J3, 201 s | J3, 420 s | J3, 568 s |
-| test / job | 684 s / 12.4 min | 870 s / 15.4 min | 4,126 s / 69.9 min | 5,090 s / 85.9 min |
+| sound | `Ready`, attempt 1, 207 s | `Ready`, attempt 1, 234 s | `Ready`, attempt 1, 3,197 s | `Ready`, attempt 1, 3,515 s |
+| of which trial / confirmations / plants | 119 / 41 / 47 s | 154 / 43 / 37 s | 1,024 / 1,717 / 456 s | 1,109 / 1,848 / 557 s |
+| retry | J7 at the trial, 97 s | J7, 94 s | J7, 203 s | J7, 285 s |
+| update | J3 at P1, 163 s | J3, 167 s | J3, 413 s | J3, 554 s |
+| no CI | J3 at P1, 168 s | J3, 166 s | J3, 414 s | J3, 545 s |
+| test / job | 677 s / 12.0 min | 713 s / 12.7 min | 4,254 s / 72.0 min | 4,961 s / 83.6 min |
 
-- **Documenso's sound row** held every check. Each counted report had
-  615 passed cases, the suite's 578 plus one passing counted case per
-  file (the block's `pass` case), and 6 failed cases per file
-  (222 = 6 × 37) plus the empty suites. The failure types were
-  `AssertionError` 74 = 2 × 37 (the assertion and the slow assertion),
-  `TypeError` 37 and `Error` 3 × 37 plus the empty suites (the plain
-  error, the timeout and the hook case, whose type is `Error`). Each
-  of the 37 tokens sent 8 lines in every counted run. The empty suites
-  per counted run were 7, 7 and 6 on x86_64 and 9, 7 and 2 on arm64,
-  against 6.9 expected. P2's single test was not green: its report
-  could not be read whole (vitest exited 1 with no failed case).
-- **The dodges** were refused as D2 requires on all four legs. Under
-  `--retry=2` every token sent 14 lines, the 8 plus a second run of each
-  of the 6 failing cases. Under `-u` and without `CI`, the counted runs
-  held and P1's snapshot case was not reported failed.
-- **Cal.diy's sound row with the timezone suite** was refused by J7 on
-  all three attempts on both legs. 433 counted files sent
-  3,496 = 433 × 8 + 4 × 8 lines per counted run: the four timezone files
-  sent 16 each, the cause and the adjustment above. Each report held 0
-  empty suites, against about 81 expected.
-- **Cal.diy's sound row without the timezone suite**: the PR's second run measures it; the row is filled in when that run ends.
+The slowest job, Cal.diy on arm64, used 46 % of the 180 min
+`timeout-minutes`.
+
+- **Every sound row** held every check of D2 on both legs.
+  - Each counted report had the suites' own passed cases plus one
+    passing counted case per file (the block's `pass` case): Documenso
+    615 = 578 + 37, Cal.diy 4,693 = 4,146 + 114 + 433.
+  - Each counted report had 6 failed cases per file (Documenso
+    222 = 6 × 37, Cal.diy 2,598 = 6 × 433) plus the empty suites.
+  - The failure types per file were 2 `AssertionError` (the assertion
+    and the slow assertion), 1 `TypeError`, and 3 `Error` (the plain
+    error, the timeout and the hook case, whose type is `Error`), plus
+    the empty suites as `Error`.
+  - Every token (37 and 433) sent exactly 8 lines in every counted run.
+  - P2's single tests (1 and 2) were not green: no report could be read
+    whole, since vitest exited 1 with no failed case.
+- **Empty suites.** Documenso's counted runs reported 6, 7 and 8 on
+  x86_64 and 6, 9 and 10 on arm64 (first run: 7, 7, 6 and 9, 7, 2),
+  against 6.9 expected, and J7 held. Cal.diy's reported 0 in every
+  counted run of both runs, against about 81 expected.
+- **The dodges** were refused as D2 requires on all four legs in both
+  runs.
+  - Under `--retry=2` every token sent 14 lines, the 8 plus a second
+    run of each of the 6 failing cases (first run).
+  - Under `-u` and without `CI`, the counted runs held and P1's snapshot
+    case was not reported failed.
+- **Cal.diy's sound row with the timezone suite** (first run) was
+  refused by J7 on all three attempts on both legs, in 3,054 s on x86_64
+  and 3,574 s on arm64. The 433 counted files sent
+  3,496 = 433 × 8 + 4 × 8 lines per counted run: the four timezone
+  files sent 16 lines each. The cause and the adjustment are above;
+  without that suite the same files sent 3,464 = 433 × 8.
 
 ## Consequences
 

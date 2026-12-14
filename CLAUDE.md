@@ -697,7 +697,9 @@ suite` case in a green counted run, P2's single test not green; Cal.diy's
 without its timezone suite, whose files its unit suite runs too, which
 J7 refuses as a retry) and three dodges on
 its smallest suite (`--retry=2`, `-u`, no `CI`; each must be refused by
-the judge, the last two at P1), up to 180 minutes per job. The other tests of the target need the
+the judge, the last two at P1), up to 180 minutes per job (Cal.diy 72.0
+and 83.6 minutes, Documenso 12.0 and 12.7 on x86_64 and arm64, run
+48961770917). The other tests of the target need the
 network and a prepared host, as the host tests above, and run in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
 `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
