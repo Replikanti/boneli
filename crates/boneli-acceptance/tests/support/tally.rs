@@ -444,20 +444,35 @@ fn serve(listener: UnixListener, woken: UnixStream, accepted: &AtomicU64) -> Tal
 #[cfg(test)]
 mod tests {
     use std::io::Write;
+    use std::os::fd::AsFd;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::atomic::AtomicU64;
+    use std::time::{Duration, Instant};
+
+    use boneli_sys::init::{Events, PollFd, poll};
 
     use super::{Connection, Kept, serve};
 
     /// QA survivor T5 of #276: a connection whose read fails delivered
     /// less than it sent, so the record is not whole. The peer closes with
-    /// bytes of ours unread, so the next read after its line is
-    /// `ECONNRESET`.
+    /// bytes of ours unread, so the read after its line is `ECONNRESET`.
+    ///
+    /// The kernel resets our end only when the last descriptor of the
+    /// peer's socket is closed, not when `theirs` is dropped: a child
+    /// that another test thread of this binary forked and that has not
+    /// reached its `exec` yet (the fixture `git` runs) holds a copy of
+    /// every descriptor until `exec` closes it. The test holds such a
+    /// copy itself (`held`), so the read while it lives finds the line
+    /// and then nothing, not an end, and the record still whole. Once
+    /// the copy is closed it waits for the reset with `poll`, as `serve`
+    /// does, and the read then ends the connection through its error and
+    /// marks the record.
     #[test]
     fn a_failed_read_marks_the_record() {
         let (ours, mut theirs) = UnixStream::pair().expect("a pair");
         (&ours).write_all(b"unread\n").expect("write to the peer");
         theirs.write_all(b"tok load\n").expect("write a line");
+        let held = theirs.try_clone().expect("a copy of the peer");
         drop(theirs);
         ours.set_nonblocking(true).expect("nonblocking");
         let mut kept = Kept {
@@ -469,7 +484,22 @@ mod tests {
             line: Vec::new(),
             over: false,
         };
-        assert!(connection.read(&mut kept), "the connection ended");
+        assert!(!connection.read(&mut kept), "an open peer read as ended");
+        assert_eq!(kept.lines, ["tok load"]);
+        assert!(kept.complete, "an open peer marked the record");
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            assert!(!left.is_zero(), "the reset connection never ended");
+            let mut fds = [PollFd::new(connection.stream.as_fd(), Events::READ)];
+            poll(&mut fds, Some(left)).expect("poll");
+            if !fds[0].found().is_empty() {
+                break;
+            }
+        }
+        // Nothing but the reset can wake the poll: the line is read.
+        assert!(connection.read(&mut kept), "the reset read as no end");
         assert_eq!(kept.lines, ["tok load"]);
         assert!(!kept.complete, "a reset connection left the record whole");
     }

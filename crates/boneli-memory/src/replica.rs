@@ -6,10 +6,10 @@ use std::sync::{Arc, Mutex};
 use boneli_app::{
     Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, ExcludedFiles,
     ExitStatus, FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PLANT_TOKEN_MARK,
-    PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, PulledExemption, Refusals,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId,
-    Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport, TreePath, WorkspaceBytes,
-    adopted_values, plant_problem,
+    PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
+    PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
+    RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport,
+    TreePath, WorkspaceBytes, adopted_values, holds_plant, plant_problem,
 };
 use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun};
 use boneli_domain::RunId;
@@ -300,6 +300,17 @@ pub struct ReplicaScript {
     /// gives them lint first. A script with any is refused as a
     /// configuration an agent wrote (ADR-075, D4).
     pub checks: Vec<ScriptCheck>,
+    /// Lines on which setup fails: an `open`, and a `probe_checks` that
+    /// runs setup, of a workspace with a file holding one is `Setup`
+    /// (ADR-080, D3).
+    pub setup_fails_on: Vec<String>,
+    /// Files setup needs as they are: an `open`, and a `probe_checks` that
+    /// runs setup, of a workspace where one is missing or holds other
+    /// bytes is `Setup` (ADR-080, D3).
+    pub setup_needs: Vec<(RelativePath, Vec<u8>)>,
+    /// Whether the data steps fail: every `open` is `Data` after setup;
+    /// `probe_checks` runs no data step (ADR-080, D3).
+    pub data_fails: bool,
 }
 
 /// One code check of a [`ReplicaScript`] and what its command does on a
@@ -308,7 +319,10 @@ pub struct ReplicaScript {
 /// they are no packed tree) and breaks, else a line
 /// `lint-finding` (`type-finding`) and reports findings, else it ends as
 /// [`ScriptCheck::otherwise`]. So the base and the fix of one gate can
-/// differ, and two configurations can differ on one workspace.
+/// differ, and two configurations can differ on one workspace. The probe's
+/// stand-ins (ADR-080) narrow what it reads ([`ScriptCheck::scope`]),
+/// make it find the shipped plant ([`ScriptCheck::finds_plants`]), or
+/// make it ignore its input ([`ScriptCheck::ignores_input`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptCheck {
     /// Which check.
@@ -321,6 +335,15 @@ pub struct ScriptCheck {
     /// ([`ReplicaScript::setup_writes`]); else on the workspace as given
     /// (ADR-075, D3).
     pub after_setup: bool,
+    /// The path prefixes of the files it reads, each a directory with its
+    /// trailing `/` or a file; empty, every file. Workspace bytes that are
+    /// no packed tree have no path, so a check with a scope reads none.
+    pub scope: Vec<String>,
+    /// Whether a file holding this check's plant as
+    /// [`boneli_app::planted`] writes it is a finding too.
+    pub finds_plants: bool,
+    /// Whether it ends as [`ScriptCheck::otherwise`] on every workspace.
+    pub ignores_input: bool,
 }
 
 impl ScriptCheck {
@@ -354,14 +377,44 @@ fn holds_line(bytes: &[u8], line: &str) -> bool {
     bytes.split(|b| *b == b'\n').any(|l| l == line.as_bytes())
 }
 
-/// The run of `declared` on a workspace of `files`: every file of a
-/// packed tree, else the workspace's bytes as they came.
-fn judge(declared: &ScriptCheck, files: &[&[u8]]) -> CodeCheckRun {
+/// A workspace's files with their paths: every file of a packed tree,
+/// else the workspace's bytes as they came, with no path.
+type Files = Vec<(Option<Vec<u8>>, Vec<u8>)>;
+
+/// The files of a workspace whose tree is `tree` and bytes `bytes`.
+fn files_of(tree: Option<&Tree>, bytes: &[u8]) -> Files {
+    match tree {
+        Some(tree) => tree
+            .iter()
+            .map(|(path, content)| (Some(path.as_bytes().to_vec()), content.clone()))
+            .collect(),
+        None => vec![(None, bytes.to_vec())],
+    }
+}
+
+/// The run of `declared` on a workspace of `files`.
+fn judge(declared: &ScriptCheck, files: &Files) -> CodeCheckRun {
     let word = declared.word();
-    let holds = |line: String| files.iter().any(|f| holds_line(f, &line));
-    let outcome = if holds(format!("{word}-broken")) {
+    let seen: Vec<&[u8]> = files
+        .iter()
+        .filter(|(path, _)| {
+            declared.scope.is_empty()
+                || path.as_ref().is_some_and(|p| {
+                    declared
+                        .scope
+                        .iter()
+                        .any(|prefix| p.starts_with(prefix.as_bytes()))
+                })
+        })
+        .map(|(_, content)| content.as_slice())
+        .collect();
+    let holds = |line: String| seen.iter().any(|f| holds_line(f, &line));
+    let plant = || declared.finds_plants && seen.iter().any(|f| holds_plant(f, declared.check));
+    let outcome = if declared.ignores_input {
+        declared.otherwise
+    } else if holds(format!("{word}-broken")) {
         CodeCheckOutcome::Broken
-    } else if holds(format!("{word}-finding")) {
+    } else if holds(format!("{word}-finding")) || plant() {
         CodeCheckOutcome::Findings
     } else {
         declared.otherwise
@@ -375,6 +428,98 @@ fn judge(declared: &ScriptCheck, files: &[&[u8]]) -> CodeCheckRun {
         tail: format!("{check}: {outcome:?}"),
         refusals: Refusals::none(),
     }
+}
+
+/// The runs of `declared`, lint first: a check before setup on `before`,
+/// one after it on `after` (ADR-075, D3).
+fn check_runs(declared: &[ScriptCheck], before: &Files, after: &Files) -> Vec<CodeCheckRun> {
+    CodeCheck::ALL
+        .into_iter()
+        .filter_map(|c| declared.iter().find(|d| d.check == c))
+        .map(|d| judge(d, if d.after_setup { after } else { before }))
+        .collect()
+}
+
+/// The workspace as a tree once setup ran: `Setup` when a file holds
+/// a line of [`ReplicaScript::setup_fails_on`], else the tree with
+/// [`ReplicaScript::setup_writes`] applied; `None` when the workspace is
+/// no packed tree and setup writes nothing.
+fn set_up(
+    script: &ReplicaScript,
+    workspace: &WorkspaceBytes,
+) -> Result<Option<Tree>, ReplicaError> {
+    let mut tree = unpack_tree(workspace.as_bytes()).ok();
+    for line in &script.setup_fails_on {
+        let files = files_of(tree.as_ref(), workspace.as_bytes());
+        if files.iter().any(|(_, content)| holds_line(content, line)) {
+            return Err(ReplicaError::Setup {
+                detail: format!("setup fails on a file holding the line {line:?}"),
+            });
+        }
+    }
+    for (path, bytes) in &script.setup_needs {
+        let at = TreePath::from(path);
+        if tree.as_ref().and_then(|t| t.get(&at)) != Some(bytes) {
+            return Err(ReplicaError::Setup {
+                detail: format!("setup needs {:?} with its own bytes", path.as_str()),
+            });
+        }
+    }
+    let writes = &script.setup_writes;
+    if !writes.is_empty() {
+        let Some(tree) = tree.as_mut() else {
+            return Err(failed(
+                "setup writes into the workspace, which is not a packed tree",
+            ));
+        };
+        for (path, content) in writes {
+            match content {
+                Some(bytes) => {
+                    tree.insert(TreePath::from(path), bytes.clone());
+                }
+                None => {
+                    tree.remove(&TreePath::from(path));
+                }
+            }
+        }
+    }
+    Ok(tree)
+}
+
+/// `files` split by what setup left of them in `tree`: those it left as
+/// they were, and the paths of those it changed or removed (ADR-080, D3).
+fn left_by_setup(tree: Option<&Tree>, files: &[ProbeFile]) -> (Vec<ProbeFile>, Vec<RelativePath>) {
+    let (kept, changed): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|f| {
+        tree.is_none_or(|t| {
+            t.get(&TreePath::from(&f.path))
+                .is_some_and(|bytes| *bytes == f.base)
+        })
+    });
+    (kept, changed.into_iter().map(|f| f.path).collect())
+}
+
+/// `tree` with each file's planted bytes written at its path, which must
+/// be a file of it (ADR-080, D3); no files leave any workspace as it is.
+fn planted_over(tree: Option<Tree>, files: &[ProbeFile]) -> Result<Option<Tree>, ReplicaError> {
+    if files.is_empty() {
+        return Ok(tree);
+    }
+    let Some(mut tree) = tree else {
+        return Err(failed(
+            "the probe writes files into the workspace, which is not a packed tree",
+        ));
+    };
+    for file in files {
+        let at = TreePath::from(&file.path);
+        if !tree.contains_key(&at) {
+            return Err(failed(format!(
+                "the probe's file {:?} is no file of the workspace",
+                file.path.as_str()
+            )));
+        }
+        tree.insert(at, file.planted.clone());
+    }
+    Ok(Some(tree))
 }
 
 /// The exit code `MemoryReplica`'s suites use for failed tests.
@@ -1692,25 +1837,52 @@ impl Replica for MemoryReplica {
         // Before setup: the workspace as given. After setup: the pod's
         // tree with setup's writes, nothing planted yet.
         let given = unpack_tree(workspace.as_bytes()).ok();
-        let files = |tree: &Option<Tree>, bytes: &[u8]| -> Vec<Vec<u8>> {
-            match tree {
-                Some(tree) => tree.values().cloned().collect(),
-                None => vec![bytes.to_vec()],
-            }
-        };
-        let before = files(&given, workspace.as_bytes());
-        let after = files(&entry.tree, &entry.workspace);
-        let declared = &self.entry(&state, index).checks;
-        let runs = CodeCheck::ALL
-            .into_iter()
-            .filter_map(|c| declared.iter().find(|d| d.check == c))
-            .map(|d| {
-                let seen = if d.after_setup { &after } else { &before };
-                let seen: Vec<&[u8]> = seen.iter().map(Vec::as_slice).collect();
-                judge(d, &seen)
-            })
-            .collect();
+        let before = files_of(given.as_ref(), workspace.as_bytes());
+        let after = files_of(entry.tree.as_ref(), &entry.workspace);
+        let runs = check_runs(&self.entry(&state, index).checks, &before, &after);
         Ok((pod, runs))
+    }
+
+    fn probe_checks(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+        files: &[ProbeFile],
+    ) -> Result<ProbedChecks, ReplicaError> {
+        let mut state = lock(&self.state);
+        let Some(index) = state.prepared.get(prepared).copied() else {
+            return Err(ReplicaError::UnknownPrepared);
+        };
+        let script = self.entry(&state, index).clone();
+        if script.checks.is_empty() {
+            return Ok(ProbedChecks::default());
+        }
+        // A pod is created and destroyed before this returns: none is
+        // kept, so `release` never finds one.
+        state.pods_created = state.pods_created.saturating_add(1);
+        // The pod starts from the base; the planted bytes are written
+        // over it around the check runs only, so setup sees the base, and
+        // never over what setup changed (ADR-080, D3). Nothing is written
+        // before setup when no check runs there.
+        let written: &[ProbeFile] = if script.checks.iter().any(|c| !c.after_setup) {
+            files
+        } else {
+            &[]
+        };
+        let given = unpack_tree(workspace.as_bytes()).ok();
+        let before = files_of(planted_over(given, written)?.as_ref(), workspace.as_bytes());
+        let (after, skipped) = if script.checks.iter().any(|c| c.after_setup) {
+            let tree = set_up(&script, workspace)?;
+            let (kept, skipped) = left_by_setup(tree.as_ref(), files);
+            let tree = planted_over(tree, &kept)?;
+            (files_of(tree.as_ref(), workspace.as_bytes()), skipped)
+        } else {
+            (before.clone(), Vec::new())
+        };
+        Ok(ProbedChecks {
+            runs: check_runs(&script.checks, &before, &after),
+            skipped,
+        })
     }
 
     fn open(
@@ -1738,26 +1910,20 @@ impl Replica for MemoryReplica {
             }
             Phase::Agent | Phase::Verify => {}
         }
-        let writes = &self.entry(&state, index).setup_writes;
-        let mut tree = unpack_tree(workspace.as_bytes()).ok();
-        if !writes.is_empty() {
-            let Some(tree) = tree.as_mut() else {
-                return Err(failed(
-                    "setup writes into the workspace, which is not a packed tree",
-                ));
-            };
-            for (path, content) in writes {
-                match content {
-                    Some(bytes) => {
-                        tree.insert(TreePath::from(path), bytes.clone());
-                    }
-                    None => {
-                        tree.remove(&TreePath::from(path));
-                    }
-                }
-            }
+        let script = self.entry(&state, index);
+        let written = !script.setup_writes.is_empty();
+        let data_fails = script.data_fails;
+        let set = set_up(script, workspace);
+        if matches!(set, Err(ReplicaError::Setup { .. })) || (set.is_ok() && data_fails) {
+            // The pod was created; a failed setup or data step destroys it.
+            state.pods_created = state.pods_created.saturating_add(1);
         }
-        let written = !writes.is_empty();
+        let tree = set?;
+        if data_fails {
+            return Err(ReplicaError::Data {
+                detail: String::from("the script's data steps fail"),
+            });
+        }
         let setup_copy = match self.entry(&state, index).pipeline.setup_copy {
             None => None,
             Some(SetupCopy::Whole) => tree.clone(),
@@ -1901,7 +2067,12 @@ impl Replica for MemoryReplica {
         let mut state = lock(&self.state);
         let index = self.script(&state, config)?;
         let mut script = self.entry(&state, index).clone();
-        let (minimums, egress) = adopted_values(&suites_of(&script), &script.egress, adoption)?;
+        let declared: Vec<CodeCheck> = CodeCheck::ALL
+            .into_iter()
+            .filter(|c| script.checks.iter().any(|d| d.check == *c))
+            .collect();
+        let adopted = adopted_values(&suites_of(&script), &script.egress, &declared, adoption)?;
+        let (minimums, egress) = (adopted.minimums, adopted.egress);
         let mut bytes = b"adopted min_passed".to_vec();
         for m in &minimums {
             bytes.extend_from_slice(format!(" {m}").as_bytes());
@@ -1910,6 +2081,15 @@ impl Replica for MemoryReplica {
         for e in &egress {
             bytes.extend_from_slice(format!(" {e}").as_bytes());
         }
+        // Only a configuration with checks names those it keeps, so the
+        // bytes of every other adoption stay as they were.
+        if !declared.is_empty() {
+            bytes.extend_from_slice(b" checks");
+            for c in &adopted.checks {
+                bytes.extend_from_slice(format!(" {c}").as_bytes());
+            }
+        }
+        script.checks.retain(|d| adopted.checks.contains(&d.check));
         bytes.extend_from_slice(b" of ");
         bytes.extend_from_slice(&config.bytes);
         if bytes.len() > MAX_ADOPTED_CONFIG_BYTES {

@@ -2541,6 +2541,48 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pod adapter refuses a `Verify` pod of a configuration with a service
   in the first container, which holds the workspace and would outlive
   the check.
+- The code-check probe, part 1 of 2 for #281 (ADR-080, proposed): the
+  `Replica` port's `probe_checks`, which takes the base workspace and the
+  places as `ProbeFile`s (path, base bytes, planted bytes), starts the
+  pod from the base and writes the planted bytes only around the check
+  runs: before the checks before setup (and the base bytes back when a
+  check after setup follows), and after services and setup, which run on
+  the base tree and only for a check after setup; never the data steps.
+  A place setup changed, removed or replaced is left as it is and named in
+  `ProbedChecks.skipped`.
+  Each write goes through the in-pod placement transport with a
+  `cat` read-back of the exact bytes, and a failed write is `Failed`. It
+  destroys the pod before it returns, and a layer without checks gets
+  no pod. Implemented in the pod adapter, the in-memory adapter (with
+  stand-in checks that read only a scope, find the shipped plants or
+  ignore their input, a setup that fails on given lines and data steps
+  that fail) and every wrapper. `Adoption.checks` keeps only the code
+  checks it names: `adopted_values` refuses an undeclared or twice-named
+  one and returns `Adopted`, and the format's `adopt` drops the other
+  `[checks.*]` tables. `boneli_app::check_probe` holds the places
+  (candidates by extension, path and runner rules, 8 places in an order
+  drawn from a fresh id, at most 32 reads, files over 1,048,576 B, not
+  UTF-8 or holding a suppression skipped) and the two plants in the
+  file's line end and semicolon style, equal in bytes and lines in every
+  style. Eight contract clauses, each case with its mutant:
+  `probe-checks-runs-what-open-checked-runs`,
+  `probe-checks-runs-no-data-step`, `probe-checks-runs-setup-on-the-base`
+  (2 sub-checks),
+  `probe-checks-skips-setup-without-a-later-check`,
+  `probe-checks-sees-the-workspace` (4 sub-checks),
+  `probe-checks-leaves-what-setup-changed` (4),
+  `probe-checks-leaves-no-pod` (3 sub-checks) and
+  `adopt-keeps-only-kept-checks` (4).
+  `replica::check_probe_shapes` pins the raw runs of six check shapes in
+  real pods, one with a setup that fails when it sees a plant and two
+  whose setup rewrites places.
+  `replica::cal_diy` prints the probe's candidates and content-skip
+  share, the Biome and tsc versions, Biome per rule of the lint plant,
+  and pods L and T on Cal.diy's checks, also with one place in a package
+  setup compiles. Measurements are in ADR-080's Record. The append line
+  that artifacts share now finds `base64` in `/usr/bin` or `/bin`, so an
+  image without a merged `/usr` (Alpine) has the tools too. An agent's
+  configuration still declares no check.
 
 ### Changed
 
@@ -3075,6 +3117,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   part 9 now.
 
 ### Fixed
+
+- `boneli-acceptance` test `support::tally::tests::a_failed_read_marks_the_record`
+  (#306) no longer fails beside the tests that run the fixture `git`.
+  It dropped the peer of a socket pair and expected the next read to
+  end in `ECONNRESET`, but the kernel resets our end only when the last
+  descriptor of the peer's socket closes, and a child that another test
+  thread forked holds a copy of every descriptor until its `exec`. The
+  read then found `WouldBlock` and the assertion `the connection ended`
+  failed (13 of 1,000 runs of the whole `boneli_acceptance_claude_code`
+  binary). The test now holds such a copy itself: while it lives, the
+  read keeps the line, reports no end and leaves the record whole; once
+  it closes, the test waits for the reset with `poll` (60 s deadline)
+  and the read marks the record. 0 of 1,000 runs, interleaved with the
+  main runs. Test-only.
 
 - `boneli-agent-claude-code` (part 3 of #216, ADR-062 accepted): claude's
   exec runs under the shim's `--relay-output`. A command claude runs, or
