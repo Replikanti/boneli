@@ -304,22 +304,41 @@ refusal. Resolution is lexical: start from the link's folder,
 take the target's components in order (`""` and `.` skipped, `..` pops),
 and replace a prefix that is itself a base link by its target, at most
 40 times, the link's own target being the first. A target at the root
-(`.` at top level) is above every runner path. A `..` with nothing left
-to pop (a target that leaves the root, at any step), an absolute target,
-a target that is not UTF-8, one over 4,095 bytes and a 41st substitution
-fail closed: they count as related to every runner path, so with no
-runner paths nothing is refused.
+(`.` at top level) is above every runner path.
 
-A target that leaves the root fails closed because it can come back in:
-the pod mounts the tree at `/workspace`, so the base link
-`packages/x/cfg -> ../../../workspace/.env` reads the runner path
-`.env`, as the absolute target `/workspace/.env` does. The resolution
-knows the checkout only, not where a pod mounts it or what else is in
-the container, so it cannot tell such a target from one that stays
-outside. The approved plan let these targets pass; review of the first
-pull request found the way back in. It costs the shipped replicas
-nothing: none of Cal.diy's 7 base links leaves the root (their targets
-read at the pin), and Documenso has no link.
+The resolution goes on where the pod would: the pod mounts the tree at
+`/workspace` in the first container (`contract::isolation::WORKSPACE`,
+the folder the adapter binds the workspace at), so a resolution that
+leaves the root stands in the container's root. An absolute target puts
+it there, and so does a `..` with nothing left to pop, at any step. In
+the container's root, `""`, `.` and `..` stay there, and the component
+`workspace`, compared exactly, enters the tree again at its root; from
+there the resolution goes on as inside the root, and every path it then
+enters is protected as above. So `p/q/l -> /workspace/cfg/../.env` and
+`p/q/l -> ../../../workspace/cfg/../.env` enter `cfg` as
+`p/q/l -> ../../cfg/../.env` does, and with the base link `cfg -> real`
+and the runner path `.env`, a fix that sends `cfg` to `evil/sub` and adds
+`evil/.env` is refused (review run 2 of the second pull request: before,
+such a target failed closed without protecting `cfg`). `/workspace` itself
+is the root, above every runner path.
+
+Any other step in the container's root (a name other than `workspace`,
+such as `/etc`, `/workspace2`, `/Workspace` or `/proc/self/cwd`, or a
+target that ends there) fails closed, and so do a target that is not
+UTF-8, one over 4,095 bytes and a 41st substitution: such a link counts
+as related to every runner path, so every change at, above or beneath
+the link's path or a path its resolution entered before it failed is
+refused, and with no runner paths nothing is refused. Targets outside
+the workspace are known limit 1 (#299): what such a link reads there
+(`/tmp`, `/dev/shm`) is outside the export, and a route that comes back
+into the workspace through `/proc` (`/proc/self/cwd`,
+`/proc/self/root/workspace`) is not followed, so the paths it enters
+after `/proc` are not protected.
+
+The resolution knows the checkout and the mount point only, not what
+else is in the container. It costs the shipped replicas nothing: none of
+Cal.diy's 7 base links leaves the root (their targets read at the pin),
+and Documenso has no link.
 
 The two limits are the domain's patch-policy limits
 (`boneli_domain::patch`, `MAX_HOPS` and `MAX_TARGET`, made public in the
@@ -533,7 +552,10 @@ outside the gates. ADR-065 known limit 2 is unchanged.
      before a replica whose runner keeps a cache in the operating
      system's temporary folder gets a fix gate; Jest's documentation
      says it does by default (not checked in this session), which
-     matters for Twenty (#205).
+     matters for Twenty (#205). The same holds for base links whose
+     target leaves the workspace by any name but `workspace` (D4): what
+     they read outside is not in the export, and a way back in through
+     `/proc` is not followed.
   2. **The contents of additions R4 allows.** R4 lets through an added
      path only where the base's own open adds it, or beneath a folder
      the base's open generates and the checkout does not track, and it

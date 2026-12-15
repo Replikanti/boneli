@@ -39,6 +39,7 @@
 
 use std::collections::BTreeMap;
 
+use boneli_app::contract::isolation::WORKSPACE;
 use boneli_app::{JobFailure, RelativePath};
 use boneli_domain::Patch;
 use boneli_domain::patch::{MAX_HOPS, MAX_TARGET};
@@ -174,10 +175,23 @@ pub(crate) fn macro_name(path: &str) -> Option<&'static str> {
     None
 }
 
+/// The name of the folder the pod mounts the workspace at, in the
+/// container's root: `contract::isolation::WORKSPACE` without its `/`.
+fn workspace_name() -> &'static str {
+    WORKSPACE.strip_prefix('/').unwrap_or(WORKSPACE)
+}
+
 /// The path from the root that the base link at `path` leads to, `""` for
 /// the root, resolved by the names alone (ADR-079, D4): from the link's
 /// folder, the target's components in order, `..` dropping the last one,
 /// and every prefix that is itself one of `links` replaced by its target.
+///
+/// The pod mounts the tree at [`WORKSPACE`], so a resolution that leaves
+/// the root (a `..` with nothing left to drop, or an absolute target)
+/// stands in the container's root, where `..` stays put and the name of
+/// the workspace's folder enters the tree again at its root. The
+/// resolution then goes on as before: `/workspace/cfg/../.env` and
+/// `../../../workspace/cfg/../.env` enter `cfg` as `cfg/../.env` does.
 ///
 /// Every path the resolution enters, a folder it later leaves with `..`
 /// and a link it replaces by its target included, is given to `entered`
@@ -185,58 +199,74 @@ pub(crate) fn macro_name(path: &str) -> Option<&'static str> {
 /// reader of the link elsewhere. Nothing keeps them, so a long chain of
 /// long targets costs its bytes, not their square.
 ///
-/// `None` is a link the checkout cannot resolve, which fails closed: an
-/// absolute target or a `..` with nothing left to drop (the pod mounts the
-/// tree at a folder of its own, so either can lead back into it), a target
-/// that is not UTF-8 or longer than [`MAX_TARGET`], and a link past the
-/// [`MAX_HOPS`] a resolution on Linux follows, the first one included.
+/// `None` is a link the checkout cannot resolve, which fails closed: one
+/// that takes any other name in the container's root or ends there (it
+/// reads outside the workspace, where the checkout says nothing of what
+/// it finds: known limit 1, #299), a target that is not UTF-8 or longer
+/// than [`MAX_TARGET`], and a link past the [`MAX_HOPS`] a resolution on
+/// Linux follows, the first one included. The paths it entered before
+/// were given to `entered` all the same.
 fn resolve_base_link(
     path: &str,
     links: &BTreeMap<&str, &[u8]>,
     mut entered: impl FnMut(&str),
 ) -> Option<String> {
-    let components = |target| -> Option<Vec<&str>> {
+    // Whether the target is absolute, and its components, the next last.
+    let components = |target| -> Option<(bool, Vec<&str>)> {
         let target: &[u8] = target;
-        if target.len() > MAX_TARGET || target.starts_with(b"/") {
+        if target.len() > MAX_TARGET {
             return None;
         }
-        // The next component last.
-        Some(
-            core::str::from_utf8(target)
-                .ok()?
-                .split('/')
-                .rev()
-                .collect(),
-        )
+        let text = core::str::from_utf8(target).ok()?;
+        Some((text.starts_with('/'), text.split('/').rev().collect()))
     };
     let parent = |at: &mut String| at.truncate(at.rfind('/').unwrap_or(0));
-    let mut at = String::from(path);
-    parent(&mut at);
-    let mut pending = components(links.get(path)?)?;
+    // `None` is the container's root, above the workspace.
+    let mut at = Some(String::from(path));
+    if let Some(at) = at.as_mut() {
+        parent(at);
+    }
+    let (absolute, mut pending) = components(links.get(path)?)?;
+    if absolute {
+        at = None;
+    }
     let mut hops = 1;
     while let Some(component) = pending.pop() {
+        let Some(inside) = at.as_mut() else {
+            match component {
+                "" | "." | ".." => {}
+                name if name == workspace_name() => at = Some(String::new()),
+                _ => return None,
+            }
+            continue;
+        };
         match component {
             "" | "." => {}
-            ".." if at.is_empty() => return None,
-            ".." => parent(&mut at),
+            ".." if inside.is_empty() => at = None,
+            ".." => parent(inside),
             name => {
-                if !at.is_empty() {
-                    at.push('/');
+                if !inside.is_empty() {
+                    inside.push('/');
                 }
-                at.push_str(name);
-                entered(&at);
-                if let Some(target) = links.get(at.as_str()) {
+                inside.push_str(name);
+                entered(inside);
+                if let Some(target) = links.get(inside.as_str()) {
                     hops += 1;
                     if hops > MAX_HOPS {
                         return None;
                     }
-                    pending.extend(components(target)?);
-                    parent(&mut at);
+                    let (absolute, more) = components(target)?;
+                    pending.extend(more);
+                    if absolute {
+                        at = None;
+                    } else {
+                        parent(inside);
+                    }
                 }
             }
         }
     }
-    Some(at)
+    at
 }
 
 /// Checks every change and every base link of `patch` (the diff called
@@ -327,7 +357,7 @@ pub(crate) fn check(diff: &str, patch: &Patch, runner: &[RelativePath]) -> Resul
                     if target.is_some() {
                         "leads to"
                     } else {
-                        "cannot be resolved within the checkout and so may lead to"
+                        "cannot be resolved within the workspace and so may lead to"
                     },
                     r.as_str()
                 ),
@@ -540,7 +570,7 @@ mod tests {
     #[test]
     fn base_link_escaping_the_root_fails_closed() {
         let runner = &["setup/vitest.ts"];
-        for target in ["../../../workspace/.env", "../../../x", "x/../../../.."] {
+        for target in ["../../../x", "x/../../../..", "../../../workspace/../x"] {
             refused(
                 "packages/x/cfg",
                 &[("packages/x/cfg", target.as_bytes())],
@@ -553,12 +583,129 @@ mod tests {
 
     #[test]
     fn base_link_with_absolute_target_fails_closed() {
-        refused("a/l", &[("a/l", b"/workspace/.env")], &["setup/vitest.ts"]);
+        refused("a/l", &[("a/l", b"/etc/.env")], &["setup/vitest.ts"]);
+        refused("a/l", &[("a/l", b"/workspace2/.env")], &["setup/vitest.ts"]);
         refused(
             "a/l",
             &[("a/l", b"../m"), ("m", b"/etc")],
             &["setup/vitest.ts"],
         );
+    }
+
+    /// The links of the review's case: `cfg` a link of the base, and a
+    /// link that comes back into the workspace and goes through it.
+    fn reentering(target: &'static [u8]) -> [(&'static str, &'static [u8]); 2] {
+        [("cfg", b"real"), ("p/q/l", target)]
+    }
+
+    /// The forms that leave the root and come back in at the workspace.
+    const REENTERING: [&[u8]; 5] = [
+        b"/workspace/cfg/../.env",
+        b"../../../workspace/cfg/../.env",
+        b"//workspace/./cfg/../.env",
+        b"../../../../../workspace/cfg/../.env",
+        b"/../workspace/cfg/../.env",
+    ];
+
+    #[test]
+    fn base_link_reentering_the_workspace_is_followed() {
+        for target in REENTERING {
+            let links = reentering(target);
+            let shown = String::from_utf8_lossy(target);
+            // A fix that sends `cfg` elsewhere and adds a file beside the
+            // new target changes what the link reads.
+            refused("cfg", &links, &[".env"]);
+            refused("real", &links, &[".env"]);
+            // Where it leads is known: only a change on its way is refused.
+            assert_eq!(at("other", &links, &[".env"]), Ok(()), "{shown}");
+            assert_eq!(at("cfg", &links, &["setup/vitest.ts"]), Ok(()), "{shown}");
+            let mut entered = Vec::new();
+            let links = links.into_iter().collect();
+            let target = resolve_base_link("p/q/l", &links, |p| entered.push(p.to_owned()));
+            assert_eq!(target.as_deref(), Some(".env"), "{shown}");
+            assert_eq!(entered, ["cfg", "real", ".env"], "{shown}");
+        }
+    }
+
+    #[test]
+    fn review_case_with_a_retargeted_link_is_refused() {
+        // The base links of the review, and the fix it describes: `cfg`
+        // sent to `evil/sub` and `evil/.env` added.
+        for target in REENTERING {
+            let base = reentering(target);
+            let patch = Patch {
+                changes: vec![change("cfg"), change("evil/.env")],
+                base_links: base
+                    .iter()
+                    .map(|(path, target)| BaseLink {
+                        path: String::from(*path),
+                        target: target.to_vec(),
+                    })
+                    .collect(),
+            };
+            let runner = [RelativePath::parse(".env").expect("fixed path")];
+            let detail = check("the fix", &patch, &runner).expect_err("refused");
+            let detail = detail.detail();
+            assert!(
+                detail.starts_with("the fix: change 0 is at, above or beneath symlink 1"),
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_itself_is_the_root() {
+        for target in [&b"/workspace"[..], b"/workspace/", b"../../../workspace"] {
+            refused("p/q/l", &[("p/q/l", target)], &["setup/vitest.ts"]);
+            let links = [("p/q/l", target)].into_iter().collect();
+            assert_eq!(
+                resolve_base_link("p/q/l", &links, |_| {}).as_deref(),
+                Some("")
+            );
+        }
+    }
+
+    #[test]
+    fn escape_after_a_reentry_protects_what_it_entered() {
+        // In through the workspace, through `cfg`, out again past it.
+        for target in [&b"/workspace/cfg/../../etc"[..], b"/workspace/cfg/../.."] {
+            let links = reentering(target);
+            refused("cfg", &links, &["setup/vitest.ts"]);
+            refused("real", &links, &["setup/vitest.ts"]);
+            assert_eq!(at("other", &links, &["setup/vitest.ts"]), Ok(()));
+            let mut entered = Vec::new();
+            let links = links.into_iter().collect();
+            assert_eq!(
+                resolve_base_link("p/q/l", &links, |p| entered.push(p.to_owned())),
+                None
+            );
+            assert_eq!(entered, ["cfg", "real"]);
+        }
+    }
+
+    #[test]
+    fn other_names_in_the_container_root_fail_closed() {
+        for target in [
+            &b"/workspace2/cfg"[..],
+            b"/Workspace/cfg",
+            b"/proc/self/cwd/cfg",
+            b"../../../tmp/workspace/cfg",
+            b"../../../workspace.d/cfg",
+        ] {
+            let links = reentering(target);
+            let shown = String::from_utf8_lossy(target);
+            let mut entered = Vec::new();
+            let resolved: BTreeMap<_, _> = links.into_iter().collect();
+            assert_eq!(
+                resolve_base_link("p/q/l", &resolved, |p| entered.push(p.to_owned())),
+                None,
+                "{shown}"
+            );
+            assert!(entered.is_empty(), "{shown}: {entered:?}");
+            // Nothing entered, so only the link itself is protected.
+            refused("p/q/l", &links, &["setup/vitest.ts"]);
+            assert_eq!(at("cfg", &links, &["setup/vitest.ts"]), Ok(()), "{shown}");
+        }
     }
 
     #[test]
