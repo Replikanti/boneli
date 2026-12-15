@@ -3267,7 +3267,7 @@
    "title": "Patch policy: base tokens no tool reads and a bare end over two starts still hide a widened range (ADR-083 known limits 2 and 6)",
    "epic": null,
    "order": 128,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "8ca03d53",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3276,7 +3276,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-15T17:14:11+00:00",
+   "updated_at": "2026-12-15T19:56:37+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3290,14 +3290,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-12T07:48:31+00:00",
-   "issue": 281,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "fa21e3b3",
-   "note": null
-  },
   {
    "at": "2026-12-12T07:58:38+00:00",
    "issue": 296,
@@ -3689,6 +3681,14 @@
    "to": "claimed",
    "by": "8ca03d53",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-15T19:56:37+00:00",
+   "issue": 313,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "8ca03d53",
+   "note": null
   }
  ],
  "open": [
@@ -3718,7 +3718,7 @@
   313
  ],
  "xopen": [],
- "updated_at": "2026-12-15T17:14:44+00:00",
+ "updated_at": "2026-12-15T19:56:37+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3728,7 +3728,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797335322,
+  "at": 1797364597,
   "private": false
  },
  "schema": 2,
