@@ -2630,8 +2630,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   moved down to an equal neighbour line is refused, also past a
   commented-out copy of the start, and so is an end made inert next to
   an identical live end added lower, while a range moved with its code
-  passes. A fix that adds a start above base code, removes an end, makes
-  an end inert or a start live now also names the start kinds. On the 767 merged human
+  passes. In the fix's balances an end counts only as one of the base's
+  copies of its site, the last ones in the file, so an end token no tool
+  reads (prose, a string) added below a widened range no longer lowers
+  the balance again, and an end the fix adds, which only narrows a range,
+  passes. A fix that adds a start above base code, removes or changes an
+  end, makes an end inert or a start live now also names the start
+  kinds. A start token the base holds where no tool reads one still
+  counts as a start (ADR-083 known limit 6). On the 767 merged human
   fixes of ADR-013 D8 the policy refuses 124 before and after, the same
   kinds for every fix; seven synthetic edits per sampled line of the base
   files holding such directives add 70 refusals on the 767's files and

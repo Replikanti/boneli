@@ -146,6 +146,37 @@ nowhere; the raw balance still binds it. With the live balance, a fix
 that makes a base end inert, or a start live, also names the tool's
 start kind next to the kind D1 names.
 
+The fix's ends count only as copies of the base's. Both balances read
+raw tokens, so an end token no tool reads (prose in a comment, a string,
+JSX text, a template literal) would count as an end, and a fix that
+widens a range could add such a line below it to lower the balance again
+(review run 2 of #310, finding 1: `// note: eslint-enable is not needed
+here` or `const tag = "eslint-enable";` below a start moved up, `//
+eslint-enable happens later` left where an end was moved down from, the
+token on the note line of an end made inert; on the first two, ESLint 9
+in the review flagged a console call in the base and nothing in the
+fix). So per end key, the
+end's own line and the line below it (D1's key, `open` cleared), the
+fix's copies count in the raw balance at most as many times as the base
+holds that key, and the copies that count are the last ones in the file;
+in the live balance the same with the fix's live copies against the
+base's live count. The base's ends all count. An end the fix adds can
+only narrow a range, so leaving it out never hides a widening, and a fix
+that adds an end sees its balances unchanged and passes. Counting the
+last copies gives every line the highest balance any choice of copies
+would give, so the choice fails closed. An end whose own line or bound
+neighbour the fix changes has a key the base lacks and counts in neither
+balance: ADR-081 already refuses that end as removed or moved, and the
+balance now also names the start kinds. The rule reads no position, so a
+string that holds a whole comment (`"/* eslint-enable */"`), a `//`
+comment whose first text is the token but names other rules, a copy of
+the end line in a template literal and an exact copy of an end line with
+another neighbour all count in neither balance alike. Its cost: an
+identical end with the same neighbour added below the base's copy, and a
+commented-out copy of a live end made live below it, count in place of
+the upper copy, so the lines between rise and the fix is refused though
+ESLint reads no change (`identical_end_added_below_its_copy_is_refused`).
+
 A range moved with its code keeps every line's balance (ADR-081 D2's
 "moved with its code passes"). A fix that adds a start above base code,
 or removes or moves down an end, also raises the balance of the base
@@ -315,28 +346,64 @@ for every fix), and no synthetic edit: 70 added on the 767's files and
 306 at the heads, the same sets as before, 11 of the 306 naming the start
 kinds too. So the live balance costs no measured refusal.
 
+**Review run 2 of #310.** Both balances still counted every end token,
+and a decoy end added below a widened range passed (seven pairs of the
+review, for `eslint-`, `oxlint-` and Biome ends). Three rules were run
+on those pairs and on 16 more decoys and controls written for this
+round: the review's, counting an end only where its tool reads one (the
+label of a block comment, or the first text of a `//` comment); the
+count of the base's copies above; and both together.
+
+| Rule | Decoy pairs refused (23) | Honest controls (5) | 40 inputs | 767 | Synthetic added, 767's files / heads |
+|---|---|---|---|---|---|
+| label position | 14 | pass | the same verdicts | 32, 124, same kinds | 70 / 306, the same sets |
+| **count of the base's copies (this ADR)** | **23** | **pass** | **the same verdicts** | **32, 124, same kinds** | **70 / 306, the same sets** |
+| both | 23 | pass | the same verdicts | 32, 124, same kinds | 70 / 306, the same sets |
+
+The label rule leaves open a string holding a whole comment
+(`"/* eslint-enable */"`, `"// eslint-enable"`), a `//` comment whose
+first text is the token, a copy of the end line inside a template
+literal, an exact end line with another neighbour, and these next to an
+end moved down and to run 1's commented-out start copy. The count rule
+and both rules give the same verdict on every pair and every measured
+edit, so the simpler one, the count alone, is taken. The honest controls
+(an end added inside a range, a range removed whole, an inner range
+removed whole, an end made inert or moved with its start removed) pass
+under all three; the count rule refuses the cost pair above, the label
+rule does not. Against round 1 the count rule changes no verdict of the
+40 inputs, the 767 or the synthetic edits; it names the start kinds next
+to the end kind on 2 inputs and 39 edits at the heads that main already
+refuses, each an end whose own line or bound neighbour the edit changes.
+
 ### D4. Cost
 
 D1 adds no pass: the comment state exists, and the label queue carries
-two more fields, the opener's line and its state. D2's balance is updated
-in the forward pass from each line's own range hits, so there is no extra
-line visit. Then each non-blank line gives, for each tool present on
-either side, one tuple `(identity, slot, side, balance)` per balance, so
-at most 6 per line (3 tools, raw and live), and a tool absent on both
-sides gives none; one sort of the tuples, n log n, groups them. A
-crate-private `Work` counter `balanced` counts one per tuple and one per
-sort comparison, so t plus the sort's n log n for t tuples; the tests
-bound it by 4 t (log2 t + 2) with t = 6 × the lines of both line models
-and both sides, the 6 being the tuples a line can give at most
-(`directive_scan_is_linear`, and
-`directive_pairs_are_n_log_n` on a start moved up over 200,000 distinct
-lines, 100,000 unclosed `/*` lines inserted between a start and its end,
-and 200,000 lines of `}` between alternating starts and ends). Measured,
-the worst of them, the start moved over 200,000 lines, takes 98 steps per
-line against a bound of 576 per line there (4 tuples per line, so about
-24.5 steps per tuple, 1.1 log2 t). The test also requires at
-least 6 per line on those pairs (measured 22 to 98): an ESLint range
-gives 4 tuples per line, so a sort that is not counted fails it. ADR-081's four counters and their bounds do not change.
+two more fields, the opener's line and its state. The forward pass
+records each range directive with its line, its live state and its key.
+After the merge, which gives the base's count and live count of every
+end key, the fix's ends are sorted by key once (n log n) and matched to
+those counts, and one pass per side over its lines sums the balances.
+Then each non-blank line gives, for each tool present on either side,
+one tuple `(identity, slot, side, balance)` per balance, so at most 6
+per line (3 tools, raw and live), and a tool absent on both sides gives
+none; one sort of the tuples, n log n, groups them. A crate-private
+`Work` counter `balanced` counts one per line of the summing pass, one
+per tuple, one per end of the fix and per base key passed, and one per
+comparison of either sort. With e ends, at most bytes / 13 (`eslint-enable`,
+the shortest end token, has 13 bytes), that is t = 7 lines + e steps
+plus two n log n sorts; the tests bound it by 4 t (log2 t + 2) with
+t = 7 × the lines of both line models and both sides + their bytes / 13
+(`directive_scan_is_linear`, with 40,000 ends of one key on one line,
+and `directive_pairs_are_n_log_n` on a start moved up over 200,000
+distinct lines, 100,000 unclosed `/*` lines inserted between a start and
+its end, 200,000 lines of `}` between alternating starts and ends, and a
+start moved up over 100,000 added decoy ends). Measured, the worst of
+them, the start moved over 200,000 lines, takes 99 steps per line
+against a bound of 742 per line there, and the 40,000 ends on one line
+take 160,018. The test also requires at least 6 per line on the pairs
+(measured 23 to 99): an ESLint range gives 4 tuples per line, so a tuple
+sort that is not counted fails it. ADR-081's four counters and their
+bounds do not change.
 Files without range directives pay nothing but the empty tuple list. The
 prototype's wall time on six hostile shapes of up to 400,000 lines was
 1.1 to 2.4 times main's on a shared, loaded host, with arrays this rule
@@ -370,7 +437,8 @@ kinds too (D2).
   removes a repeated start, and so is one that moves a range start up or
   an end down onto another equal neighbour, also past an inert copy of
   the start, or splits ends, swaps starts or moves code into a base range
-  by moving lines.
+  by moving lines, also when it adds an end token no tool reads below the
+  widened range.
 - The 767 human fixes are judged as before: 124 refused, the same kinds.
 - Honest edits refused in the synthetic check: 70 of 12,327 on the 767's
   files and 306 of 37,128 at the replica heads, concentrated on a `/*`
@@ -389,9 +457,13 @@ kinds too (D2).
   either side. None of the added synthetic refusals is an E0, E1 or E3
   edit (text appended, a line replaced, a line deleted), so the sampled
   files gave no such case.
+- Honest edits refused that the count of the base's end copies adds: an
+  identical end with the same neighbour added below the base's copy, and
+  a commented-out copy of a live end made live below it. The synthetic
+  edits add no end, so they hold none.
 - A fix that adds a range start above base code, removes or moves down
-  an end, makes an end inert or makes a start live now also names the
-  tool's start kind: `eslint-` forms name `EslintDisable` and
+  an end, changes an end's own line or the line below it, makes an end
+  inert or makes a start live now also names the tool's start kind: `eslint-` forms name `EslintDisable` and
   `OxlintDisable`. The violations are the same family, at most one per
   kind, so the log format and its bound stay. D1's count still refuses a
   start made live just below an identical live start, which the live
@@ -440,10 +512,36 @@ kinds too (D2).
      comment around it passes (D1, left out): 136 measured added refusals
      to close it, 130 of them an honest doc comment under a glob string.
      `next_line_directive_made_live_passes` pins it.
+  6. **A start token the base holds where no tool reads one** (prose in a
+     comment, a string) counts as a start in both balances, so a fix that
+     removes it and moves a real start up to its place keeps every
+     balance and passes (review run 2 of #310, the mirror of its finding
+     1). It needs a base holding such a token above code a range of that
+     tool could reach, the real start's bound neighbour equal at the new
+     place, and a deliberate edit. The count of D2 has no base copies to
+     count a base's own starts against, and counting starts only where a
+     tool reads one would still count a string that holds a whole comment.
+     Exposure, by a text scan of all files: no start token outside a
+     position a tool reads in the 51,605 files at the replica heads or in
+     the 3,639 base files of the 767's fixes; a start inside a comment
+     held in a string in 4 files at the heads (three vendored Yarn
+     releases and one mock-data script) and none in the 767's. Open,
+     measured; `base_decoy_start_replaced_by_a_real_start_passes` pins
+     it.
 
 ## Alternatives considered
 
 Each on its rows of D3's tables:
+
+- **Counting an end only where its tool reads one** (review run 2's
+  proposal: the label of a block comment, the first text of a `//`
+  comment): 14 of 23 decoy pairs refused; a string holding a whole
+  comment, a `//` comment whose first text is the token, and a copy of
+  the end line in a template literal or with another neighbour still
+  lower the balance.
+- **That rule and the count of the base's copies together**: the same
+  verdict as the count alone on every pair and every measured edit, with
+  a second reading to keep.
 
 - **The span between a start and its end** (a line count or a non-blank
   count): 6 more refusals on the 767 (code added under a line-1 start),
