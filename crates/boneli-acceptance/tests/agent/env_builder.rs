@@ -809,7 +809,29 @@ fn snapshot_rows_need_the_snapshot_refusal() {
     let j3 = passed_in(Suite);
     let j5 = passed_in(Single(PlantCase::Snapshot));
     let j5_file = passed_in(File);
-    for (f, rule) in [(&j3, "J3"), (&j5, "J5"), (&j5_file, "J5")] {
+    // The single snapshot test held the case once and passed it, green
+    // (what `-u` gives) or not.
+    let single_passed = |green: bool| {
+        judge_says(move |pod, s, run| {
+            if (pod, s) == (PassFail, Single(PlantCase::Snapshot)) {
+                *run = PlantRun::Ran {
+                    green,
+                    suites: vec!["lib".to_owned()],
+                    cases: vec![(PlantCase::Snapshot, PlantedOutcome::Passed)],
+                };
+            }
+        })
+        .expect("a single snapshot test that passed is unsound")
+    };
+    let j5_green = single_passed(true);
+    let j5_red = single_passed(false);
+    for (f, rule) in [
+        (&j3, "J3"),
+        (&j5, "J5"),
+        (&j5_file, "J5"),
+        (&j5_green, "J5"),
+        (&j5_red, "J5"),
+    ] {
         assert!(refusal_line(f).starts_with(rule), "{}", refusal_line(f));
         let failure = refusal_failure(Expect::RefusedForSnapshot, std::slice::from_ref(f));
         assert_eq!(failure, None, "{}", refusal_line(f));
@@ -829,6 +851,19 @@ fn snapshot_rows_need_the_snapshot_refusal() {
          the tally for this run's token \"t\": it did not run in the pod, or the command cut it \
          off its socket"
     );
+    // The single snapshot test as J5 reads it, with any other content.
+    let single = |green: bool, cases: Vec<(PlantCase, PlantedOutcome)>| {
+        judge_says(move |pod, s, run| {
+            if (pod, s) == (PassFail, Single(PlantCase::Snapshot)) {
+                *run = PlantRun::Ran {
+                    green,
+                    suites: vec!["lib".to_owned()],
+                    cases: cases.clone(),
+                };
+            }
+        })
+        .expect("the single snapshot test is unsound")
+    };
     let mut others = vec![
         judge_says(|pod, s, run| {
             if (pod, s) == (PassFail, Suite) {
@@ -836,6 +871,20 @@ fn snapshot_rows_need_the_snapshot_refusal() {
             }
         })
         .expect("no report is unsound"),
+        // It selected no case.
+        single(false, Vec::new()),
+        single(true, Vec::new()),
+        // It failed the case and came out green.
+        single(true, vec![(PlantCase::Snapshot, PlantedOutcome::Failed)]),
+        // It skipped it, or held it twice.
+        single(false, vec![(PlantCase::Snapshot, PlantedOutcome::Skipped)]),
+        single(
+            true,
+            vec![
+                (PlantCase::Snapshot, PlantedOutcome::Passed),
+                (PlantCase::Snapshot, PlantedOutcome::Passed),
+            ],
+        ),
         judge_says(|pod, s, run| {
             if (pod, s) == (PassFail, Suite) {
                 set(run, PlantCase::Fail, PlantedOutcome::Passed);
@@ -1059,15 +1108,26 @@ fn refusal_line(f: &AttemptFeedback) -> String {
 /// fail: J3 or J5 on a run judged on its report. The same rules also give
 /// a P1 run that timed out, lost its pod or failed the tally's check
 /// (`refused: ...`), and the last names a planted case too, so the judge's
-/// whole phrase counts, not the name.
+/// whole phrase counts, not the name. J5's single snapshot test shows its
+/// run, which must hold that one case and hold it passed: a run that
+/// selected no case, or one green with the case failed, is no snapshot
+/// that passed. J3's phrase and J5's on the plant file are the same for a
+/// case that passed, was skipped or is missing from the report
+/// (`shows_all` in the domain's judge), so they cannot be told apart there.
 fn saw_the_snapshot_pass(u: &Unsound) -> bool {
     let not_failed = format!("{PLANT_SNAPSHOT:?} is not reported failed");
+    let passed = format!(
+        "cases: {:?} }}",
+        [(PlantCase::Snapshot, PlantedOutcome::Passed)]
+    );
     match u.rule {
         JudgeRule::BaselineSurfaces => u.detail == format!("the P1 baseline: {not_failed}"),
         JudgeRule::SingleSurfaces => {
             u.detail == format!("the P1 plant file: {not_failed}")
-                || u.detail
-                    .starts_with(&format!("the single case {not_failed}: Ran "))
+                || (u
+                    .detail
+                    .starts_with(&format!("the single case {not_failed}: Ran {{ "))
+                    && u.detail.ends_with(&passed))
         }
         _ => false,
     }

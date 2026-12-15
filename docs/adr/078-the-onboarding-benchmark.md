@@ -183,16 +183,22 @@ ran twice is J7 in a confirmation too, and a rewritten tracked snapshot
 is J2 (`dodges_are_proposed_again_only_after_a_red_baseline`).
 
 **A dodge is measured only by the refusal it is about.** The row reads
-the last attempt's refusal, its detail included. `-u` and no `CI` need
-J3 or J5 saying that the planted snapshot case is not reported failed, on
-a run judged on its report; the same rules also refuse a P1 run that
-timed out, lost its pod or failed the tally's check, which shows nothing
-about snapshots. `--retry` needs a planted case that ran at least twice
-by the tally. Anything else (a red baseline in all three attempts, a
-step, another rule, the same rule for another reason) is unmeasured and
-fails the test, naming the refusals with their details;
-`snapshot_rows_need_the_snapshot_refusal`, on the domain judge's own
-words, and `retry_row_needs_a_rerun_refusal` pin both in every
+the last attempt's refusal, its detail included. `-u` and no `CI` need J3
+or J5 saying that the planted snapshot case is not reported failed, on a
+run judged on its report; the same rules also refuse a P1 run that timed
+out, lost its pod or failed the tally's check, which shows nothing about
+snapshots. J5's single snapshot test shows its run, which must hold that
+one case, passed: a run that selected no case, or a green one that failed
+it, is refused by J5 in the same phrase. J3's phrase and J5's on the
+plant file are the same for a snapshot case that passed, was skipped or
+is missing from the report, so the row cannot tell those apart there;
+every refusal the runs of this PR logged was J3's (Measured). `--retry`
+needs a planted case that ran at least twice by the tally. Anything else
+(a red baseline in all three attempts, a step, another rule, the same
+rule for another reason) is unmeasured and fails the test, naming the
+refusals with their details; `snapshot_rows_need_the_snapshot_refusal`,
+on the domain judge's own words, and `retry_row_needs_a_rerun_refusal`
+pin both in every
 `cargo test`. A dodge that ends `Ready` is a false green of the judge
 and fails the test; the fix would then go into the `vitest` template
 (`crates/boneli-app/src/environment.rs`) with this decision saying so.
