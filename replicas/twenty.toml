@@ -30,7 +30,7 @@ digest = "sha256:f8e5d4bb28fa55c74f1345166a082a10b7c68f22304350c1ce0d18358ae9499
 # The Prepare pod (one container): the focused install's tree on the
 # workspace's tmpfs, Yarn's cache under /tmp. Derived in ADR-077 D6 from
 # the plan's samples; measured on both legs (ADR-077, D6): the pod's
-# memory.peak 11.04-11.30 GB of the 13 GiB, the sealed tree 218,374-218,376
+# memory.peak 11.04-11.40 GB of the 13 GiB, the sealed tree 218,374-218,376
 # nodes of the 400,000 inodes and 2.63-2.65 GB in 4 KiB pages of the
 # 4 GiB workspace.
 [limits.prepare]
@@ -43,9 +43,9 @@ tmp_bytes = 7516192768
 shm_bytes = 67108864
 
 # The run pods: the dependency layers are mounted, not copied, so the
-# workspace holds the checkout and the setup builds' output (661-672 MB
-# exported after setup); /tmp holds jest's cache and the report (6.75-6.77
-# MB). The pod running the baseline peaked at 6.89-8.47 GB of the 10 GiB
+# workspace holds the checkout and the setup builds' output (661-668 MB
+# exported after setup); /tmp holds jest's cache and the report (6.75-6.76
+# MB). The pod running the baseline peaked at 7.54-8.51 GB of the 10 GiB
 # on both legs (ADR-077, D6).
 [limits.run]
 memory_bytes = 10737418240
@@ -259,7 +259,7 @@ wall_ms = 600000
 output_bytes = 8388608
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
 
-# The report is 6.75-6.77 MB on both legs, under 16 MiB.
+# The report is 6.75-6.76 MB on both legs, under 16 MiB.
 [tests]
 junit = "/tmp/junit.xml"
 report_bytes = 16777216
@@ -301,8 +301,8 @@ runner_paths = ["packages/twenty-server/jest.config.mjs", "packages/twenty-serve
 # `CI=true` is not wanted. `.integration-spec.ts` does not end with the
 # suffix, so the integration suite is no file of this one.
 # Measured on both legs (ADR-077, D6): 15,942 cases in 2,257 files,
-# 15,927 passed, 0 failed, 15 skipped in every run, 223-424 s with 3
-# workers, its output at most 68 kB; no exclusion. `min_passed` is that
+# 15,927 passed, 0 failed, 15 skipped in every run, 219-423 s with 3
+# workers, its output at most 69 kB; no exclusion. `min_passed` is that
 # count, exact (Documenso's rule: equal in at least 3 runs per leg).
 [[tests.suite]]
 name = "unit"

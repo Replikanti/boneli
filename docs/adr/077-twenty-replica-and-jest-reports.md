@@ -398,9 +398,11 @@ shapes as ADR-065 did for vitest and Node and flips that test.
 ### D6. Twenty
 
 Derived from #205's plan, measured in `replica-acceptance` on both legs
-(runs 48939309582, 48941067378, 48942246269, 48943145330 and
-48944299919 of PR #295; the ranges below are over every run that reached
-the step, arm64 and x86_64 apart where they differ):
+(the first measurement: runs 48939309582, 48941067378, 48942246269,
+48943145330 and 48944299919 of PR #295; the ranges below are over the
+runs after review fix round 1, 4 per leg: run 49472464059, attempts 1
+and 2, at `4ab6d027`, and run 49493751597, attempts 1 and 2, at its
+merge of main `630cfd4c`; arm64 and x86_64 apart where they differ):
 
 - **Scope**: the server's unit suite only; no service, no `[data]`, no
   integration suite (its planned closure is follow-up #292). One container.
@@ -408,9 +410,9 @@ the step, arm64 and x86_64 apart where they differ):
   twenty-shared twenty-emails twenty-client-sdk twenty-sdk twenty-ui
   twenty-oxlint-rules`. Measured: 2,471 connections to
   registry.yarnpkg.com:443 and none refused, 431.6 MB down on arm64 and
-  437.1 MB on x86_64; the step 23.5-35.0 s on arm64 and 30.0-40.3 s on
-  x86_64; the whole prepare (install, tools, seal) 41.1-55.1 s on arm64
-  and 48.2-63.3 s on x86_64. The full
+  437.1 MB on x86_64; the step 23.4-36.8 s on arm64 and 27.8-38.2 s on
+  x86_64; the whole prepare (install, tools, seal) 40.9-58.0 s on arm64
+  and 46.8-59.9 s on x86_64. The full
   install measured above 16 GB in pod terms on the dev host, more than a
   hosted runner of 16 GB gives one pod; the focused one held on both legs,
   so neither fallback of the plan (`YARN_NM_MODE=hardlinks-local`, a
@@ -418,9 +420,9 @@ the step, arm64 and x86_64 apart where they differ):
 - **Setup builds** in every pod, never sealed: they compile checkout
   sources a fix can change, so a sealed build would run the fix gate's
   server tests against the base's `twenty-shared`. Measured: the `open`
-  38.6-56.6 s on arm64, 44.0-55.7 s on x86_64 (twenty-ui's vite build
-  the longest, 28.4-42.8 s); the workspace after setup 661,350,453 to
-  672,431,330 B. Two links the prepare puts into the root `node_modules`,
+  36.5-58.9 s on arm64, 39.2-52.5 s on x86_64 (twenty-ui's vite build
+  the longest, 25.7-46.0 s); the workspace after setup 661,354,588 to
+  668,296,699 B. Two links the prepare puts into the root `node_modules`,
   `.vite-temp` and `.vite`, point at `../.cache/vite-temp` and
   `../.cache/vite`, not at the plan's `../.vite-temp` and `../.vite`: the
   checkout's `.gitignore` ignores `.cache`, so what vite writes there is
@@ -476,7 +478,8 @@ the step, arm64 and x86_64 apart where they differ):
   the project and loads only its configuration, which the reads show.
   Code that runs at open can still write the tree; the gates' check of
   what opening a pod wrote comes on top of this list, see #288
-  (ADR-079).
+  (ADR-079). In the 8 runs above, every one of the 17 steps traced on
+  both legs, 0 paths uncovered.
 - **Prepare pod**: the plan's derivation, which the limits keep:
   workspace = checkout 576,311,296 + `node_modules` 2,735,706,112 + tools
   544,768 + setup output 17,971,237 = 3,330,533,413 B, so 4 GiB; `/tmp`
@@ -484,33 +487,44 @@ the step, arm64 and x86_64 apart where they differ):
   218,368 sealed = 279,693, so 400,000; memory: 4 GiB + 7 GiB + 64 MiB =
   11,878,268,928 B for the storage check and the worst sum of the sampled
   peaks 12,369,019,916 B, so 13 GiB (13,958,643,712 B). Measured:
-  memory.peak 11,178,815,488-11,295,076,352 B on arm64 and
-  11,036,909,568-11,107,991,552 B on x86_64, at most 80.9 % of the 13 GiB;
-  the checkout's workspace 631,045,947-641,724,540 B.
+  memory.peak 11,059,027,968-11,180,589,056 B on arm64 and
+  11,035,353,088-11,395,637,248 B on x86_64, at most 81.6 % of the 13 GiB;
+  the checkout's workspace 631,049,213-637,991,324 B.
 - **Seal**: measured 218,374 nodes on arm64 and 218,376 on x86_64 (21.8 %
   of ADR-057's 1,000,000 and 54.6 % of the 400,000 inodes);
-  2,066,805,121-2,066,805,259 B and 2,088,732,715 B (45.4 % and 45.9 % of
-  4,553,967,296), 2,625,515,520 B and 2,647,457,792 B in 4 KiB pages
+  2,066,806,848 B and 2,088,734,304 B (45.4 % and 45.9 % of
+  4,553,967,296), 2,625,519,616 B and 2,647,461,888 B in 4 KiB pages
   (61.1 % and 61.6 % of the 4 GiB workspace); disk charge (ADR-064)
-  3,777,804,160-3,777,812,096 B and 3,800,435,072-3,800,471,936 B, 29.3 %
+  3,777,812,096-3,777,814,784 B and 3,800,450,816-3,800,473,984 B, 29.3 %
   and 29.5 % of 12 GiB per layer, against the plan's estimate of about
   3,624,989,440 B.
 - **Run pod**: the plan's derivation, which the limits keep: workspace at
   most 639,405,826 B, so 1 GiB; `/tmp` = jest's cache 301,427,645 + the
   report 6,773,818 = 308,201,463 B, so 1 GiB; inodes 61,325 + 8,080 + a
   few, so 100,000; memory 7,510,681,337 B, so 10 GiB. Measured: the pod
-  running the baseline peaked at 7,078,633,472-8,408,625,152 B on arm64
-  and 6,891,016,192-8,472,600,576 B on x86_64, at most 78.9 % of the
-  10 GiB; the scratch files' pod at 2,598,821,888-2,621,505,536 B; the
-  report 6,751,440-6,765,028 B of 16 MiB; the baseline's output at most
-  67,761 B of 4 MiB.
+  running the baseline peaked at 7,989,030,912-8,508,514,304 B on arm64
+  and 7,537,827,840-8,330,571,776 B on x86_64, at most 79.2 % of the
+  10 GiB; the scratch files' pod at 2,599,993,344-2,714,828,800 B; the
+  report 6,751,351-6,763,929 B of 16 MiB; the baseline's output at most
+  68,814 B of 4 MiB.
 - **Baseline**: 15,942 cases in 2,257 files, 15,927 passed, 0 failed,
-  0 errored, 15 skipped, exit 0, in every run read whole: arm64 runs 2,
-  3 and 5 (390.5, 223.1 and 385.6 s) and x86_64 runs 2, 4 and 5 (336.4,
-  323.1 and 424.4 s); run 1 on arm64 (406.7 s) was green and its report
-  refused (D4). 559 cases in 85 marked files, none failed. The plan's 4
-  failures on the dev host did not recur in a pod; no exclusion on either
-  leg. Forced exits (D4): 0 in all 68 suite runs.
+  0 errored, 15 skipped, exit 0, in every run, read whole: 218.5-423.0 s
+  on arm64 and 304.9-409.9 s on x86_64, with 51-57 memory restarts (D4)
+  each. In the first measurement the same counts held in every run read
+  whole, and run 1 on arm64 was green and its report refused (D4). 559
+  cases in 85 marked files, none failed. The plan's 4 failures on the dev
+  host did not recur in a pod; no exclusion on either leg. Forced exits
+  (D4): 0 in all 232 suite runs (29 per run). The other steps: a
+  `File` run 1.3-2.5 s, the slowest single test 6.8-12.2 s, a `close`
+  0.1-0.3 s.
+- **The fix gate's time**, an estimate from those step times (no gate
+  ran on Twenty): pods B, T, F, T2 and F2 (ADR-074) are 5 opens, 2
+  baselines (B and F), 6 `File` runs (R and C on T, A and A' on F, T2,
+  F2) and 5 closes, with no data copy and no excluded file: 5 × 36.5 +
+  2 × 218.5 + 6 × 1.3 + 5 × 0.1 = 627.8 s to 5 × 58.9 + 2 × 423.0 + 6 ×
+  2.5 + 5 × 0.3 = 1,157.0 s, 10.5 to 19.3 minutes on a fix that passes,
+  against 7.6-15.1 for Cal.diy (ADR-074, D4). The baselines are 70-73 %
+  of it, the opens' setup builds 25-29 %.
 - **`min_passed`**: 15,927, exact: equal in 3 runs per leg on both legs
   (Documenso's rule), not 99 % of the lowest count (Cal.diy's rule, which
   only applies when the counts differ).
