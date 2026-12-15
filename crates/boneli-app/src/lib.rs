@@ -61,10 +61,12 @@ pub use agent::{
 pub use build_bounds::{
     MAX_BUILD_NAME_BYTES, MAX_BUILD_SUITES, MAX_CUT_NAME_BYTES, MAX_EGRESS_HOSTS,
     MAX_EVIDENCE_REF_BYTES, MAX_EXEMPTION_FIELD_BYTES, MAX_EXEMPTIONS, MAX_HOST_BYTES,
-    MAX_PLANT_DETAIL_BYTES, MAX_PLANT_SUITES, MAX_PLANTED_PAIRS, MAX_REFUSED_HOSTS,
+    MAX_PLANT_DETAIL_BYTES, MAX_PLANT_SUITES, MAX_PLANTED_PAIRS, MAX_PROBE_TEXT_BYTES,
+    MAX_REFUSED_HOSTS,
 };
 pub use build_environment::{
-    BuildEnvironment, BuildEnvironmentError, BuildReport, BuildRequest, RunnerPlants, Source,
+    AgentCheck, BuildEnvironment, BuildEnvironmentError, BuildReport, BuildRequest, RunnerPlants,
+    Source,
 };
 pub use build_store::{BuildLog, BuildStart, BuildStore, replay_build};
 pub use check_probe::{
@@ -95,10 +97,11 @@ pub use onboard_repo::{OnboardRepo, OnboardRequest, Onboarded};
 pub use path::{RelativePath, TreePath, TreePathProblem, Uncitable};
 pub use replica::{
     Adopted, Adoption, AgentPolicy, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome,
-    CatalogueImage, CodeCheck, CodeCheckOutcome, CodeCheckRun, ExcludedFiles, FailureKind,
-    MAX_ADOPTED_CONFIG_BYTES, MAX_ADOPTED_MIN_PASSED, MAX_PLANT_BYTES, PrepareReport, PreparedId,
-    ProbeFile, ProbedChecks, PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-    RunData, Selection, SuiteInfo, SuiteRun, TestCase, TestReport, adopted_values, plant_problem,
+    CatalogueImage, CheckCommand, CodeCheck, CodeCheckOutcome, CodeCheckRun, ExcludedFiles,
+    FailureKind, MAX_ADOPTED_CONFIG_BYTES, MAX_ADOPTED_MIN_PASSED, MAX_PLANT_BYTES, PrepareReport,
+    PreparedId, ProbeFile, ProbedChecks, PulledExemption, Replica, ReplicaConfig, ReplicaError,
+    ReplicaPodId, RunData, Selection, SuiteInfo, SuiteRun, TestCase, TestReport, adopted_values,
+    plant_problem,
 };
 pub use sandbox::{
     BROKER_DIR, Broker, BrokerName, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus,

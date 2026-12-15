@@ -1,9 +1,9 @@
-//! The build log format, version 1 (ADR-072, D10): one JSON object per
+//! The build log format, version 2 (ADR-072, D10; ADR-080, D8): one JSON object per
 //! line under the run log's rules (ADR-012, D3; the parent module), with a
 //! header of its own so that neither kind of log reads as the other.
 //!
 //! Line 1 is the header,
-//! `{"format":"boneli-build-log","version":1,"build":s,"limits":{"attempts":n,"budget":{"cost_micro_usd":n,"duration_ms":n}}}`;
+//! `{"format":"boneli-build-log","version":2,"build":s,"limits":{"attempts":n,"budget":{"cost_micro_usd":n,"duration_ms":n}}}`;
 //! every further line is one event, `{"event":"<BuildEvent variant>", ...}`
 //! with the variant's fields in declaration order and named as in
 //! `boneli_domain`. As in the run log, enums without data are their
@@ -14,7 +14,10 @@
 //! name and a count is an object with both named:
 //! `{"suite":s,"runner":s}` for a suite plan, `{"suite":s,"passed":n}` for a
 //! suite's passed cases, `{"host":s,"connections":n}` for an egress host,
-//! `{"case":s,"outcome":s}` for a planted case as a report gave it.
+//! `{"case":s,"outcome":s}` for a planted case as a report gave it. A
+//! probe's exit status is `{"kind":"Code","code":n}`, `{"kind":"Signal",
+//! "signal":n}` or `{"kind":"TimedOut"}`, its numbers the domain's `i32`s
+//! (signed lexemes); version 1, without `ChecksProbed`, is refused.
 //!
 //! The run log's limits hold for every line (D10 derives what fits): the
 //! deepest line is a planted case inside a `PlantsFinished` event, event →
@@ -25,9 +28,10 @@
 
 use boneli_app::BuildStart;
 use boneli_domain::{
-    Budget, BuildBudget, BuildEvent, BuildEventKind, BuildId, BuildSource, EgressSummary,
-    ExemptionRecord, PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection,
-    PlantedOutcome, Proposal, SuitePlan, TrialResult, TrialStep,
+    Budget, BuildBudget, BuildEvent, BuildEventKind, BuildId, BuildSource, CodeCheck,
+    CodeCheckOutcome, DeclaredCheck, EgressSummary, ExemptionRecord, ExitStatus, PlantCase,
+    PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome, ProbeObservation,
+    ProbePod, ProbeRun, Proposal, SuitePlan, TrialResult, TrialStep,
 };
 use boneli_json::{Object, Value};
 
@@ -41,8 +45,9 @@ use super::{
 /// loads as a build's and a build log never as a run's.
 const FORMAT: &str = "boneli-build-log";
 
-/// The one version this store reads and writes.
-const VERSION: u64 = 1;
+/// The one version this store reads and writes: 2 adds `ChecksProbed`
+/// (ADR-080, D8); a version 1 log is refused by its version.
+const VERSION: u64 = 2;
 
 /// Every trial step, in declaration order.
 pub(super) const TRIAL_STEPS: [TrialStep; 6] = [
@@ -65,6 +70,13 @@ pub(super) const PLANTED_OUTCOMES: [PlantedOutcome; 4] = [
     PlantedOutcome::Skipped,
 ];
 
+/// Every outcome of a code check, in declaration order.
+pub(super) const CHECK_OUTCOMES: [CodeCheckOutcome; 3] = [
+    CodeCheckOutcome::Clean,
+    CodeCheckOutcome::Findings,
+    CodeCheckOutcome::Broken,
+];
+
 // ------------------------------------------------------------- Encoding
 
 fn kind_name(kind: BuildEventKind) -> &'static str {
@@ -73,6 +85,7 @@ fn kind_name(kind: BuildEventKind) -> &'static str {
         BuildEventKind::ProposalWritten => "ProposalWritten",
         BuildEventKind::TrialFinished => "TrialFinished",
         BuildEventKind::ConfirmationFinished => "ConfirmationFinished",
+        BuildEventKind::ChecksProbed => "ChecksProbed",
         BuildEventKind::PlantsFinished => "PlantsFinished",
         BuildEventKind::Adopted => "Adopted",
         BuildEventKind::JobFailed => "JobFailed",
@@ -275,6 +288,84 @@ fn observation_value(observation: &PlantObservation) -> Value {
     Value::Object(o)
 }
 
+fn code_check_name(check: CodeCheck) -> &'static str {
+    match check {
+        CodeCheck::Lint => "Lint",
+        CodeCheck::Typecheck => "Typecheck",
+    }
+}
+
+fn probe_pod_name(pod: ProbePod) -> &'static str {
+    match pod {
+        ProbePod::L => "L",
+        ProbePod::T => "T",
+    }
+}
+
+fn check_outcome_name(outcome: CodeCheckOutcome) -> &'static str {
+    match outcome {
+        CodeCheckOutcome::Clean => "Clean",
+        CodeCheckOutcome::Findings => "Findings",
+        CodeCheckOutcome::Broken => "Broken",
+    }
+}
+
+fn declared_value(declared: &DeclaredCheck) -> Value {
+    let mut o = Object::with_capacity(2);
+    o.insert("check", code_check_name(declared.check));
+    o.insert("after_setup", declared.after_setup);
+    Value::Object(o)
+}
+
+/// `{"kind":"Code","code":n}`, `{"kind":"Signal","signal":n}` or
+/// `{"kind":"TimedOut"}`; the numbers are the `i32`s the domain holds.
+fn exit_value(status: ExitStatus) -> Value {
+    let mut o = Object::with_capacity(2);
+    match status {
+        ExitStatus::Code(code) => {
+            o.insert("kind", "Code");
+            o.insert("code", i64::from(code));
+        }
+        ExitStatus::Signal(signal) => {
+            o.insert("kind", "Signal");
+            o.insert("signal", i64::from(signal));
+        }
+        ExitStatus::TimedOut => {
+            o.insert("kind", "TimedOut");
+        }
+    }
+    Value::Object(o)
+}
+
+fn probe_run_value(run: &ProbeRun) -> Value {
+    let mut o = Object::with_capacity(4);
+    match run {
+        ProbeRun::Refused { detail } => {
+            o.insert("kind", "Refused");
+            o.insert("detail", detail.as_str());
+        }
+        ProbeRun::Ran {
+            status,
+            outcome,
+            tail,
+        } => {
+            o.insert("kind", "Ran");
+            o.insert("status", exit_value(*status));
+            o.insert("outcome", check_outcome_name(*outcome));
+            o.insert("tail", tail.as_str());
+        }
+    }
+    Value::Object(o)
+}
+
+fn probe_observation_value(observation: &ProbeObservation) -> Value {
+    let mut o = Object::with_capacity(3);
+    o.insert("check", code_check_name(observation.check));
+    o.insert("pod", probe_pod_name(observation.pod));
+    o.insert("run", probe_run_value(&observation.run));
+    Value::Object(o)
+}
+
 /// The header of a build's log.
 pub(crate) fn encode_header(id: &BuildId, start: &BuildStart) -> Value {
     let mut b = Object::with_capacity(2);
@@ -294,7 +385,7 @@ pub(crate) fn encode_header(id: &BuildId, start: &BuildStart) -> Value {
 /// One build event. The match is exhaustive, so a new `BuildEvent`
 /// variant does not compile until it has an encoding.
 pub(crate) fn encode_event(event: &BuildEvent) -> Value {
-    let mut o = Object::with_capacity(5);
+    let mut o = Object::with_capacity(7);
     o.insert("event", kind_name(event.kind()));
     match event {
         BuildEvent::Requested { commit, source } => {
@@ -327,6 +418,27 @@ pub(crate) fn encode_event(event: &BuildEvent) -> Value {
         BuildEvent::ConfirmationFinished { run, result, usage } => {
             o.insert("run", u64::from(*run));
             o.insert("result", trial_result_value(result));
+            o.insert("usage", usage_value(usage));
+        }
+        BuildEvent::ChecksProbed {
+            declared,
+            places,
+            skipped_l,
+            skipped_t,
+            observations,
+            usage,
+        } => {
+            o.insert(
+                "declared",
+                Value::Array(declared.iter().map(declared_value).collect()),
+            );
+            o.insert("places", strings(places));
+            o.insert("skipped_l", strings(skipped_l));
+            o.insert("skipped_t", strings(skipped_t));
+            o.insert(
+                "observations",
+                Value::Array(observations.iter().map(probe_observation_value).collect()),
+            );
             o.insert("usage", usage_value(usage));
         }
         BuildEvent::PlantsFinished {
@@ -527,7 +639,69 @@ fn observation(value: &Value) -> Decoded<PlantObservation> {
     })
 }
 
-/// The header: the build id and how the build started, in version 1.
+fn declared_check(value: &Value) -> Decoded<DeclaredCheck> {
+    let o = object(value, "declared", &["check", "after_setup"])?;
+    Ok(DeclaredCheck {
+        check: named(o, "check", &CodeCheck::ALL, code_check_name)?,
+        after_setup: boolean(o, "after_setup")?,
+    })
+}
+
+/// An `i32` at `key`: what an exit code or a signal number is in the
+/// domain.
+fn number_i32(o: &Object, key: &'static str) -> Decoded<i32> {
+    member(o, key)?
+        .as_number()
+        .and_then(|n| n.as_i64())
+        .and_then(|n| i32::try_from(n).ok())
+        .ok_or(Malformed::Field(key, "not a 32-bit integer"))
+}
+
+fn exit_status(value: &Value) -> Decoded<ExitStatus> {
+    match kind_of(value, "status")? {
+        "Code" => {
+            let o = object(value, "status", &["kind", "code"])?;
+            Ok(ExitStatus::Code(number_i32(o, "code")?))
+        }
+        "Signal" => {
+            let o = object(value, "status", &["kind", "signal"])?;
+            Ok(ExitStatus::Signal(number_i32(o, "signal")?))
+        }
+        "TimedOut" => object(value, "status", &["kind"]).map(|_| ExitStatus::TimedOut),
+        _ => Err(UNKNOWN_KIND),
+    }
+}
+
+fn probe_run(value: &Value) -> Decoded<ProbeRun> {
+    match kind_of(value, "run")? {
+        "Refused" => {
+            let o = object(value, "run", &["kind", "detail"])?;
+            Ok(ProbeRun::Refused {
+                detail: string(o, "detail")?,
+            })
+        }
+        "Ran" => {
+            let o = object(value, "run", &["kind", "status", "outcome", "tail"])?;
+            Ok(ProbeRun::Ran {
+                status: exit_status(member(o, "status")?)?,
+                outcome: named(o, "outcome", &CHECK_OUTCOMES, check_outcome_name)?,
+                tail: string(o, "tail")?,
+            })
+        }
+        _ => Err(UNKNOWN_KIND),
+    }
+}
+
+fn probe_observation(value: &Value) -> Decoded<ProbeObservation> {
+    let o = object(value, "observations", &["check", "pod", "run"])?;
+    Ok(ProbeObservation {
+        check: named(o, "check", &CodeCheck::ALL, code_check_name)?,
+        pod: named(o, "pod", &ProbePod::ALL, probe_pod_name)?,
+        run: probe_run(member(o, "run")?)?,
+    })
+}
+
+/// The header: the build id and how the build started, in version 2.
 pub(crate) fn decode_header(value: &Value) -> Decoded<(BuildId, BuildStart)> {
     let o = value
         .as_object()
@@ -538,7 +712,7 @@ pub(crate) fn decode_header(value: &Value) -> Decoded<(BuildId, BuildStart)> {
     if o.get("version")
         .and_then(Value::as_number)
         .map(|n| n.as_str())
-        != Some("1")
+        != Some("2")
     {
         return Err(Malformed::Line("an unsupported build log version"));
     }
@@ -615,6 +789,29 @@ pub(crate) fn decode_event(value: &Value) -> Decoded<BuildEvent> {
             BuildEvent::ConfirmationFinished {
                 run: number_u32(o, "run")?,
                 result: trial_result(member(o, "result")?)?,
+                usage: usage(o)?,
+            }
+        }
+        BuildEventKind::ChecksProbed => {
+            let o = object(
+                value,
+                "event",
+                &[
+                    "event",
+                    "declared",
+                    "places",
+                    "skipped_l",
+                    "skipped_t",
+                    "observations",
+                    "usage",
+                ],
+            )?;
+            BuildEvent::ChecksProbed {
+                declared: array(o, "declared", declared_check)?,
+                places: string_list(o, "places")?,
+                skipped_l: string_list(o, "skipped_l")?,
+                skipped_t: string_list(o, "skipped_t")?,
+                observations: array(o, "observations", probe_observation)?,
                 usage: usage(o)?,
             }
         }
@@ -736,7 +933,8 @@ mod tests {
             BuildEventKind::Requested => Some(BuildEventKind::ProposalWritten),
             BuildEventKind::ProposalWritten => Some(BuildEventKind::TrialFinished),
             BuildEventKind::TrialFinished => Some(BuildEventKind::ConfirmationFinished),
-            BuildEventKind::ConfirmationFinished => Some(BuildEventKind::PlantsFinished),
+            BuildEventKind::ConfirmationFinished => Some(BuildEventKind::ChecksProbed),
+            BuildEventKind::ChecksProbed => Some(BuildEventKind::PlantsFinished),
             BuildEventKind::PlantsFinished => Some(BuildEventKind::Adopted),
             BuildEventKind::Adopted => Some(BuildEventKind::JobFailed),
             BuildEventKind::JobFailed => None,
@@ -778,6 +976,66 @@ mod tests {
             PlantedOutcome::Errored => Some(PlantedOutcome::Skipped),
             PlantedOutcome::Skipped => None,
         })
+    }
+
+    fn every_check() -> Vec<CodeCheck> {
+        chain(CodeCheck::Lint, |c| match c {
+            CodeCheck::Lint => Some(CodeCheck::Typecheck),
+            CodeCheck::Typecheck => None,
+        })
+    }
+
+    fn every_probe_pod() -> Vec<ProbePod> {
+        chain(ProbePod::L, |p| match p {
+            ProbePod::L => Some(ProbePod::T),
+            ProbePod::T => None,
+        })
+    }
+
+    fn every_check_outcome() -> Vec<CodeCheckOutcome> {
+        chain(CodeCheckOutcome::Clean, |o| match o {
+            CodeCheckOutcome::Clean => Some(CodeCheckOutcome::Findings),
+            CodeCheckOutcome::Findings => Some(CodeCheckOutcome::Broken),
+            CodeCheckOutcome::Broken => None,
+        })
+    }
+
+    /// Every exit status, each number at its edges.
+    fn every_status() -> Vec<ExitStatus> {
+        let mut all = Vec::new();
+        for n in [0, 1, -1, i32::MAX, i32::MIN] {
+            all.push(ExitStatus::Code(n));
+            all.push(ExitStatus::Signal(n));
+        }
+        all.push(ExitStatus::TimedOut);
+        // The chain matches every variant, so a new one does not compile
+        // until it is here.
+        for status in &all {
+            match status {
+                ExitStatus::Code(_) | ExitStatus::Signal(_) | ExitStatus::TimedOut => {}
+            }
+        }
+        all
+    }
+
+    /// Every shape of a probe run: refused with every text, ran with every
+    /// status, every outcome and every text.
+    fn every_probe_run() -> Vec<ProbeRun> {
+        let mut all: Vec<ProbeRun> = texts()
+            .into_iter()
+            .map(|detail| ProbeRun::Refused { detail })
+            .collect();
+        let t = texts();
+        for (k, status) in every_status().into_iter().enumerate() {
+            for outcome in every_check_outcome() {
+                all.push(ProbeRun::Ran {
+                    status,
+                    outcome,
+                    tail: t[k % t.len()].clone(),
+                });
+            }
+        }
+        all
     }
 
     /// Every selection: `Suite`, `Single` of every case, `File`.
@@ -969,6 +1227,43 @@ mod tests {
             observations: vec![],
             usage: zero,
         });
+        let mut probes = Vec::new();
+        let runs = every_probe_run();
+        let mut k = 0;
+        for check in every_check() {
+            for pod in every_probe_pod() {
+                for run in &runs {
+                    probes.push(ProbeObservation {
+                        check,
+                        pod,
+                        run: run.clone(),
+                    });
+                    k += 1;
+                }
+            }
+        }
+        assert!(k > 0);
+        events.push(BuildEvent::ChecksProbed {
+            declared: every_check()
+                .into_iter()
+                .flat_map(|check| {
+                    [true, false].map(|after_setup| DeclaredCheck { check, after_setup })
+                })
+                .collect(),
+            places: t.clone(),
+            skipped_l: t.clone(),
+            skipped_t: vec![],
+            observations: probes,
+            usage: max,
+        });
+        events.push(BuildEvent::ChecksProbed {
+            declared: vec![],
+            places: vec![],
+            skipped_l: vec![],
+            skipped_t: t.clone(),
+            observations: vec![],
+            usage: zero,
+        });
         events.push(BuildEvent::Adopted {
             config: reference("sha256:adopted"),
             usage: small,
@@ -989,6 +1284,9 @@ mod tests {
         assert_eq!(PlantCase::ALL.to_vec(), every_case());
         assert_eq!(PLANTED_OUTCOMES.to_vec(), every_outcome());
         assert_eq!(every_selection().len(), 7);
+        assert_eq!(CodeCheck::ALL.to_vec(), every_check());
+        assert_eq!(ProbePod::ALL.to_vec(), every_probe_pod());
+        assert_eq!(CHECK_OUTCOMES.to_vec(), every_check_outcome());
         let events = every_event();
         for kind in every_kind() {
             assert!(events.iter().any(|e| e.kind() == kind), "{kind:?}");
@@ -1029,10 +1327,10 @@ mod tests {
         }
     }
 
-    /// The on-disk format of version 1, pinned: a hand-written log of every
+    /// The on-disk format of version 2, pinned: a hand-written log of every
     /// event kind decodes to known events, and encoding them gives the
     /// bytes back exactly.
-    /// QA of #274: every leaf name of version 1, spelled out here and not
+    /// QA of #274: every leaf name of version 2, spelled out here and not
     /// by the codec's own name functions, so a consistent swap of two
     /// names (which a round trip cannot see) fails: each value is written
     /// as these exact bytes and these bytes read as it.
@@ -1171,12 +1469,96 @@ mod tests {
                 );
             }
         }
+        // The probe's names (ADR-080, D8).
+        let checks = [
+            (CodeCheck::Lint, "Lint"),
+            (CodeCheck::Typecheck, "Typecheck"),
+        ];
+        let probe_pods = [(ProbePod::L, "L"), (ProbePod::T, "T")];
+        let check_outcomes = [
+            (CodeCheckOutcome::Clean, "Clean"),
+            (CodeCheckOutcome::Findings, "Findings"),
+            (CodeCheckOutcome::Broken, "Broken"),
+        ];
+        let statuses = [
+            (ExitStatus::Code(-1), r#"{"kind":"Code","code":-1}"#),
+            (ExitStatus::Signal(9), r#"{"kind":"Signal","signal":9}"#),
+            (ExitStatus::TimedOut, r#"{"kind":"TimedOut"}"#),
+        ];
+        assert_eq!(checks.map(|(v, _)| v).to_vec(), every_check());
+        assert_eq!(probe_pods.map(|(v, _)| v).to_vec(), every_probe_pod());
+        assert_eq!(
+            check_outcomes.map(|(v, _)| v).to_vec(),
+            every_check_outcome()
+        );
+        let probed = |declared: Vec<DeclaredCheck>, observations: Vec<ProbeObservation>| {
+            BuildEvent::ChecksProbed {
+                declared,
+                places: vec![String::from("p")],
+                skipped_l: vec![],
+                skipped_t: vec![String::from("p")],
+                observations,
+                usage: Usage::default(),
+            }
+        };
+        let probe_line = |declared: &str, observations: &str| {
+            format!(
+                r#"{{"event":"ChecksProbed","declared":[{declared}],"places":["p"],"skipped_l":[],"skipped_t":["p"],"observations":[{observations}],{usage}}}"#
+            )
+        };
+        for (check, name) in checks {
+            for (pod, pod_name) in probe_pods {
+                for (outcome, said) in check_outcomes {
+                    for (status, status_said) in statuses {
+                        pinned(
+                            probed(
+                                vec![DeclaredCheck {
+                                    check,
+                                    after_setup: true,
+                                }],
+                                vec![ProbeObservation {
+                                    check,
+                                    pod,
+                                    run: ProbeRun::Ran {
+                                        status,
+                                        outcome,
+                                        tail: String::from("t"),
+                                    },
+                                }],
+                            ),
+                            probe_line(
+                                &format!(r#"{{"check":"{name}","after_setup":true}}"#),
+                                &format!(
+                                    r#"{{"check":"{name}","pod":"{pod_name}","run":{{"kind":"Ran","status":{status_said},"outcome":"{said}","tail":"t"}}}}"#
+                                ),
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        pinned(
+            probed(
+                vec![],
+                vec![ProbeObservation {
+                    check: CodeCheck::Lint,
+                    pod: ProbePod::T,
+                    run: ProbeRun::Refused {
+                        detail: String::from("d"),
+                    },
+                }],
+            ),
+            probe_line(
+                "",
+                r#"{"check":"Lint","pod":"T","run":{"kind":"Refused","detail":"d"}}"#,
+            ),
+        );
     }
 
     #[test]
     fn golden_build_log() {
         let golden = concat!(
-            r#"{"format":"boneli-build-log","version":1,"build":"build-7","limits":{"attempts":16,"budget":{"cost_micro_usd":1000000,"duration_ms":600000}}}"#,
+            r#"{"format":"boneli-build-log","version":2,"build":"build-7","limits":{"attempts":16,"budget":{"cost_micro_usd":1000000,"duration_ms":600000}}}"#,
             "\n",
             r#"{"event":"Requested","commit":"0123456789abcdef0123456789abcdef01234567","source":{"kind":"Agent"}}"#,
             "\n",
@@ -1187,6 +1569,8 @@ mod tests {
             r#"{"event":"TrialFinished","exemptions":[],"egress":null,"result":{"kind":"Green","passed":[{"suite":"unit","passed":62}]},"usage":{"cost_micro_usd":0,"duration_ms":40}}"#,
             "\n",
             r#"{"event":"ConfirmationFinished","run":2,"result":{"kind":"Green","passed":[{"suite":"unit","passed":61}]},"usage":{"cost_micro_usd":0,"duration_ms":50}}"#,
+            "\n",
+            r#"{"event":"ChecksProbed","declared":[{"check":"Lint","after_setup":false},{"check":"Typecheck","after_setup":true}],"places":["src/a.ts","lib/b.ts"],"skipped_l":["lib/b.ts"],"skipped_t":["lib/b.ts"],"observations":[{"check":"Lint","pod":"L","run":{"kind":"Ran","status":{"kind":"Code","code":1},"outcome":"Findings","tail":"src/a.ts:1 lint"}},{"check":"Lint","pod":"T","run":{"kind":"Ran","status":{"kind":"Code","code":0},"outcome":"Clean","tail":""}},{"check":"Typecheck","pod":"L","run":{"kind":"Ran","status":{"kind":"TimedOut"},"outcome":"Broken","tail":"..."}},{"check":"Typecheck","pod":"T","run":{"kind":"Refused","detail":"no pod T"}}],"usage":{"cost_micro_usd":0,"duration_ms":55}}"#,
             "\n",
             r#"{"event":"PlantsFinished","observations":[{"suite":"unit","pod":"PassFail","selection":{"kind":"Single","case":"Flaky"},"run":{"kind":"Ran","green":false,"suites":["unit"],"cases":[{"case":"Flaky","outcome":"Failed"}]}},{"suite":"unit","pod":"Unhandled","selection":{"kind":"File"},"run":{"kind":"NoReport"}},{"suite":"unit","pod":"PassFail","selection":{"kind":"Suite"},"run":{"kind":"Refused","detail":"no pod"}}],"usage":{"cost_micro_usd":0,"duration_ms":60}}"#,
             "\n",
@@ -1251,6 +1635,58 @@ mod tests {
                     passed: vec![(String::from("unit"), 61)],
                 },
                 usage: usage(0, 50),
+            },
+            BuildEvent::ChecksProbed {
+                declared: vec![
+                    DeclaredCheck {
+                        check: CodeCheck::Lint,
+                        after_setup: false,
+                    },
+                    DeclaredCheck {
+                        check: CodeCheck::Typecheck,
+                        after_setup: true,
+                    },
+                ],
+                places: vec![String::from("src/a.ts"), String::from("lib/b.ts")],
+                skipped_l: vec![String::from("lib/b.ts")],
+                skipped_t: vec![String::from("lib/b.ts")],
+                observations: vec![
+                    ProbeObservation {
+                        check: CodeCheck::Lint,
+                        pod: ProbePod::L,
+                        run: ProbeRun::Ran {
+                            status: ExitStatus::Code(1),
+                            outcome: CodeCheckOutcome::Findings,
+                            tail: String::from("src/a.ts:1 lint"),
+                        },
+                    },
+                    ProbeObservation {
+                        check: CodeCheck::Lint,
+                        pod: ProbePod::T,
+                        run: ProbeRun::Ran {
+                            status: ExitStatus::Code(0),
+                            outcome: CodeCheckOutcome::Clean,
+                            tail: String::new(),
+                        },
+                    },
+                    ProbeObservation {
+                        check: CodeCheck::Typecheck,
+                        pod: ProbePod::L,
+                        run: ProbeRun::Ran {
+                            status: ExitStatus::TimedOut,
+                            outcome: CodeCheckOutcome::Broken,
+                            tail: String::from("..."),
+                        },
+                    },
+                    ProbeObservation {
+                        check: CodeCheck::Typecheck,
+                        pod: ProbePod::T,
+                        run: ProbeRun::Refused {
+                            detail: String::from("no pod T"),
+                        },
+                    },
+                ],
+                usage: usage(0, 55),
             },
             BuildEvent::PlantsFinished {
                 observations: vec![
@@ -1334,8 +1770,26 @@ mod tests {
                 r#"{{"suite":"s","pod":"PassFail","selection":{selection},"run":{run}}}"#
             ))
         };
+        let probed = |declared: &str, observation: &str| {
+            format!(
+                r#"{{"event":"ChecksProbed","declared":[{declared}],"places":["p"],"skipped_l":[],"skipped_t":[],"observations":[{observation}],{u}}}"#
+            )
+        };
+        let ran = |status: &str, outcome: &str| {
+            format!(
+                r#"{{"check":"Lint","pod":"L","run":{{"kind":"Ran","status":{status},"outcome":"{outcome}","tail":""}}}}"#
+            )
+        };
         let suite = r#"{"kind":"Suite"}"#;
         let good = [
+            probed(
+                r#"{"check":"Typecheck","after_setup":true}"#,
+                &ran(r#"{"kind":"Code","code":-2147483648}"#, "Broken"),
+            ),
+            probed(
+                "",
+                &ran(r#"{"kind":"Signal","signal":2147483647}"#, "Findings"),
+            ),
             trial(r#"{"kind":"Refused","step":"Check","detail":"d"}"#),
             trial(r#"{"kind":"Green","passed":[{"suite":"s","passed":0}]}"#),
             obs(
@@ -1442,19 +1896,57 @@ mod tests {
             plants(r#"{"suite":"s","selection":{"kind":"Suite"},"run":{"kind":"NoReport"}}"#),
             format!(r#"{{"event":"Adopted","config":"",{u}}}"#),
             String::from(r#"{"event":"Adopted","config":"c"}"#),
+            probed(r#"{"check":"Lint","after_setup":"no"}"#, ""),
+            probed(r#"{"check":"Format","after_setup":true}"#, ""),
+            probed(r#"{"check":"Lint"}"#, ""),
+            probed(r#""Lint""#, ""),
+            probed(
+                "",
+                r#"{"check":"Lint","pod":"P","run":{"kind":"Refused","detail":"d"}}"#,
+            ),
+            probed(
+                "",
+                r#"{"check":"Lint","run":{"kind":"Refused","detail":"d"}}"#,
+            ),
+            probed("", r#"{"check":"Lint","pod":"L","run":{"kind":"Refused"}}"#),
+            probed(
+                "",
+                r#"{"check":"Lint","pod":"L","run":{"kind":"Lost","detail":"d"}}"#,
+            ),
+            probed("", &ran(r#"{"kind":"Code","code":2147483648}"#, "Clean")),
+            probed("", &ran(r#"{"kind":"Code","code":-2147483649}"#, "Clean")),
+            probed("", &ran(r#"{"kind":"Code","code":1.5}"#, "Clean")),
+            probed("", &ran(r#"{"kind":"Code"}"#, "Clean")),
+            probed("", &ran(r#"{"kind":"Code","signal":1}"#, "Clean")),
+            probed("", &ran(r#"{"kind":"TimedOut","code":1}"#, "Clean")),
+            probed("", &ran(r#"{"kind":"Killed"}"#, "Clean")),
+            probed("", &ran(r#""TimedOut""#, "Clean")),
+            probed("", &ran(r#"{"kind":"TimedOut"}"#, "Passed")),
+            probed(
+                "",
+                r#"{"check":"Lint","pod":"L","run":{"kind":"Ran","status":{"kind":"TimedOut"},"outcome":"Clean"}}"#,
+            ),
+            format!(
+                r#"{{"event":"ChecksProbed","declared":[],"places":[],"skipped_l":[],"observations":[],{u}}}"#
+            ),
+            format!(
+                r#"{{"event":"ChecksProbed","declared":[],"places":[1],"skipped_l":[],"skipped_t":[],"observations":[],{u}}}"#
+            ),
             format!(r#"{{"event":"JobFailed","detail":"d",{u},"transcript":{{"kind":"NotRun"}}}}"#),
         ];
         for text in &bad {
             assert!(read_event(text.as_bytes()).is_err(), "{text}");
         }
-        let header = r#"{"format":"boneli-build-log","version":1,"build":"b","limits":{"attempts":1,"budget":{"cost_micro_usd":1,"duration_ms":1}}}"#;
+        let header = r#"{"format":"boneli-build-log","version":2,"build":"b","limits":{"attempts":1,"budget":{"cost_micro_usd":1,"duration_ms":1}}}"#;
         assert!(read_header(header.as_bytes()).is_ok());
         for text in [
             header.replace("\"b\"", "\"\""),
             header.replace("\"b\"", "\"\u{200B}\""),
             header.replace(":1,\"budget\"", ":4294967296,\"budget\""),
             header.replace("\"attempts\":1,", ""),
-            header.replace("\"version\":1", "\"version\":2"),
+            // Version 1, from before the probe (ADR-080, D8), and the next.
+            header.replace("\"version\":2", "\"version\":1"),
+            header.replace("\"version\":2", "\"version\":3"),
             header.replace("boneli-build-log", "boneli-run-log"),
         ] {
             assert!(read_header(text.as_bytes()).is_err(), "{text}");

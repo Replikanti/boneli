@@ -22,6 +22,9 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
+
+use crate::values::ExitStatus;
 
 /// The name of the planted case that passes.
 pub const PLANT_PASS: &str = "boneli plant pass";
@@ -493,6 +496,331 @@ pub fn adopted_minimum(passed: &[u64]) -> u64 {
     // 0.99 × u64::MAX, and the remainder's part is below 99.
     let floor = (lowest / 100) * 99 + (lowest % 100) * 99 / 100;
     floor.clamp(1, MAX_ADOPTED_MINIMUM)
+}
+
+// ------------------------------------------- The code-check probe (ADR-080)
+
+/// A check of the code a configuration may declare besides its tests
+/// (ADR-075, D1): the repository's linter or its type checker, one
+/// command each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CodeCheck {
+    /// The linter (`[checks.lint]` in the TOML format).
+    Lint,
+    /// The type checker (`[checks.typecheck]`).
+    Typecheck,
+}
+
+impl CodeCheck {
+    /// Both, in the order the fix gate runs them and `FixChecks` holds
+    /// them: lint first.
+    pub const ALL: [CodeCheck; 2] = [CodeCheck::Lint, CodeCheck::Typecheck];
+}
+
+impl fmt::Display for CodeCheck {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            CodeCheck::Lint => "lint",
+            CodeCheck::Typecheck => "typecheck",
+        })
+    }
+}
+
+/// How a code check's command ended, by its exit alone (ADR-075, D2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CodeCheckOutcome {
+    /// It exited 0: no finding.
+    Clean,
+    /// It exited with the check's own failure exit: findings.
+    Findings,
+    /// Anything else: another code, a signal or its wall limit. The tool
+    /// broke, so it says nothing about the code.
+    Broken,
+}
+
+impl CodeCheckOutcome {
+    /// The outcome of an exit under a check whose failure exit is
+    /// `failure_exit` (1 to 255 in the TOML format): `Clean` for
+    /// `Code(0)`, `Findings` for `Code(failure_exit)`, `Broken` for any
+    /// other code, any signal and `TimedOut`.
+    pub fn of(status: ExitStatus, failure_exit: i32) -> CodeCheckOutcome {
+        match status {
+            ExitStatus::Code(0) => CodeCheckOutcome::Clean,
+            ExitStatus::Code(code) if code == failure_exit => CodeCheckOutcome::Findings,
+            _ => CodeCheckOutcome::Broken,
+        }
+    }
+
+    /// The outcome as the fix gate takes it (ADR-075, D3), so the probe
+    /// judges what the gate would see (ADR-080, D4): `Clean` only with
+    /// `Code(0)`, `Findings` only with a code that is not 0; any other
+    /// pair, an adapter's outcome that contradicts its exit, is `Broken`.
+    pub fn checked(self, status: ExitStatus) -> CodeCheckOutcome {
+        match (self, status) {
+            (CodeCheckOutcome::Clean, ExitStatus::Code(0)) => CodeCheckOutcome::Clean,
+            (CodeCheckOutcome::Findings, ExitStatus::Code(code)) if code != 0 => {
+                CodeCheckOutcome::Findings
+            }
+            _ => CodeCheckOutcome::Broken,
+        }
+    }
+}
+
+/// The rules of the code-check probe (ADR-080, D4), after the judge's J1
+/// to J7. They never refuse an attempt: a check that breaks one is left
+/// out of the adopted configuration, so the fix gate reports it
+/// `NotConfigured`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProbeRule {
+    /// J8: at least one place, and each of pods L and T holds exactly one
+    /// run of the check; for a check after setup also the same skipped
+    /// places in both pods and at least one place left.
+    Probed,
+    /// J9: `Findings` in its own pod (lint in L, typecheck in T).
+    FindsItsPlant,
+    /// J10: `Clean` in the other pod.
+    CleanWithoutIt,
+}
+
+/// The two pods of the probe (ADR-080, D1): the same places in both, with
+/// the lint plant in L and the type plant in T.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ProbePod {
+    /// Pod L: the lint plant at every place.
+    L,
+    /// Pod T: the type plant at every place.
+    T,
+}
+
+impl ProbePod {
+    /// Both, in the order the probe opens them.
+    pub const ALL: [ProbePod; 2] = [ProbePod::L, ProbePod::T];
+
+    /// The pod whose plant `check` must report.
+    pub fn own(check: CodeCheck) -> ProbePod {
+        match check {
+            CodeCheck::Lint => ProbePod::L,
+            CodeCheck::Typecheck => ProbePod::T,
+        }
+    }
+
+    /// The pod whose plant is the other check's.
+    pub fn other(self) -> ProbePod {
+        match self {
+            ProbePod::L => ProbePod::T,
+            ProbePod::T => ProbePod::L,
+        }
+    }
+}
+
+/// A check the configuration under probe declares, and when it runs
+/// (ADR-075, D3): after setup, or before any service, setup or data step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeclaredCheck {
+    /// The check.
+    pub check: CodeCheck,
+    /// Whether it reads what setup writes.
+    pub after_setup: bool,
+}
+
+/// What one probe pod gave for one check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeRun {
+    /// The pod's probe failed, so no run of it shows anything (J8). The
+    /// detail must not be blank.
+    Refused {
+        /// What the port said.
+        detail: String,
+    },
+    /// The check ran.
+    Ran {
+        /// How its command ended.
+        status: ExitStatus,
+        /// What the adapter read that exit as.
+        outcome: CodeCheckOutcome,
+        /// The end of its output, escaped (`CodeCheckRun::tail`): kept
+        /// for the report, never required to name a place (ADR-080, D4).
+        tail: String,
+    },
+}
+
+/// One run of the probe: the check, the pod and what it gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeObservation {
+    /// The check.
+    pub check: CodeCheck,
+    /// The pod.
+    pub pod: ProbePod,
+    /// What it gave.
+    pub run: ProbeRun,
+}
+
+/// What the probe kept of a declared check (ADR-080, D4 and D6).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CheckVerdict {
+    /// It found its plant and missed the other's: the adoption keeps it.
+    Kept,
+    /// It broke a rule: the adoption drops it, so the fix gate reports it
+    /// `NotConfigured`.
+    NotConfigured {
+        /// The first rule it broke.
+        rule: ProbeRule,
+        /// The pod, the exit and the outcome, and the run's tail.
+        detail: String,
+    },
+}
+
+/// J8 to J10 over one probe (ADR-080, D4): one verdict per entry of
+/// `declared`, in its order. `places` are the files both pods planted
+/// into, `skipped_l` and `skipped_t` the places each pod left without a
+/// plant because setup changed them (D3), and `observations` every run.
+///
+/// Every declared check is refused at J8 when a check is declared twice,
+/// when an observation is of a check `declared` does not hold (an adapter
+/// that ran something it was not asked for shows nothing about what it
+/// was asked for), and when there is no place. A check is then judged
+/// alone: J8 on its two runs and, after setup, on the skips, J9 on its
+/// own pod and J10 on the other, each outcome taken as the gate takes it
+/// ([`CodeCheckOutcome::checked`]).
+pub fn judge_checks(
+    declared: &[DeclaredCheck],
+    places: &[String],
+    skipped_l: &[String],
+    skipped_t: &[String],
+    observations: &[ProbeObservation],
+) -> Vec<(CodeCheck, CheckVerdict)> {
+    let every = |detail: String| -> Vec<(CodeCheck, CheckVerdict)> {
+        declared
+            .iter()
+            .map(|d| (d.check, not_configured(ProbeRule::Probed, detail.clone())))
+            .collect()
+    };
+    if let Some((_, d)) = declared
+        .iter()
+        .enumerate()
+        .find(|(k, d)| declared[..*k].iter().any(|e| e.check == d.check))
+    {
+        return every(format!("the {} check is declared twice", d.check));
+    }
+    if let Some(o) = observations
+        .iter()
+        .find(|o| !declared.iter().any(|d| d.check == o.check))
+    {
+        return every(format!(
+            "pod {:?} holds a run of the {} check, which is not declared",
+            o.pod, o.check
+        ));
+    }
+    if places.is_empty() {
+        return every(String::from(
+            "no place: the commit has no file the probe could plant into, so no check could \
+             show that it reads its input",
+        ));
+    }
+    declared
+        .iter()
+        .map(|d| {
+            let verdict = match judge_one(*d, places, skipped_l, skipped_t, observations) {
+                Ok(()) => CheckVerdict::Kept,
+                Err((rule, detail)) => not_configured(rule, detail),
+            };
+            (d.check, verdict)
+        })
+        .collect()
+}
+
+fn not_configured(rule: ProbeRule, detail: String) -> CheckVerdict {
+    CheckVerdict::NotConfigured { rule, detail }
+}
+
+/// One declared check: the first rule it breaks, with the detail.
+fn judge_one(
+    d: DeclaredCheck,
+    places: &[String],
+    skipped_l: &[String],
+    skipped_t: &[String],
+    observations: &[ProbeObservation],
+) -> Result<(), (ProbeRule, String)> {
+    let probed = |detail: String| Err((ProbeRule::Probed, detail));
+    let mut runs: Vec<(ProbePod, ExitStatus, CodeCheckOutcome, &str)> = Vec::new();
+    for pod in ProbePod::ALL {
+        let mut matching = observations
+            .iter()
+            .filter(|o| o.check == d.check && o.pod == pod);
+        match (matching.next(), matching.next()) {
+            (None, _) => return probed(format!("pod {pod:?} holds no run of the {}", d.check)),
+            (Some(_), Some(_)) => {
+                return probed(format!(
+                    "pod {pod:?} holds more than one run of the {}",
+                    d.check
+                ));
+            }
+            (Some(o), None) => match &o.run {
+                ProbeRun::Refused { detail } => {
+                    return probed(format!("pod {pod:?} was refused: {detail}"));
+                }
+                ProbeRun::Ran {
+                    status,
+                    outcome,
+                    tail,
+                } => runs.push((pod, *status, *outcome, tail.as_str())),
+            },
+        }
+    }
+    if d.after_setup {
+        if skipped_l != skipped_t {
+            return probed(format!(
+                "the {} runs after setup, and setup left other places in the two pods: pod L \
+                 skipped {skipped_l:?}, pod T {skipped_t:?}",
+                d.check
+            ));
+        }
+        if !places.iter().any(|p| !skipped_l.contains(p)) {
+            return probed(format!(
+                "the {} runs after setup, and setup changed every place, so no plant was \
+                 written: skipped {skipped_l:?}",
+                d.check
+            ));
+        }
+    }
+    let own = ProbePod::own(d.check);
+    let shown = |want: ProbePod| {
+        runs.iter()
+            .find(|(pod, ..)| *pod == want)
+            .map(|(pod, status, outcome, tail)| {
+                let read = outcome.checked(*status);
+                (
+                    read,
+                    format!(
+                        "pod {pod:?}: exit {status:?}, given as {outcome:?}, read as {read:?}; \
+                         output tail: {tail}"
+                    ),
+                )
+            })
+    };
+    match shown(own) {
+        Some((CodeCheckOutcome::Findings, _)) => {}
+        Some((_, detail)) => {
+            return Err((
+                ProbeRule::FindsItsPlant,
+                format!("the {} did not report its own plant: {detail}", d.check),
+            ));
+        }
+        None => return probed(format!("pod {own:?} holds no run of the {}", d.check)),
+    }
+    let other = own.other();
+    match shown(other) {
+        Some((CodeCheckOutcome::Clean, _)) => Ok(()),
+        Some((_, detail)) => Err((
+            ProbeRule::CleanWithoutIt,
+            format!(
+                "the {} is not clean in pod {other:?}, which holds the other check's plant \
+                 only: {detail}",
+                d.check
+            ),
+        )),
+        None => probed(format!("pod {other:?} holds no run of the {}", d.check)),
+    }
 }
 
 #[cfg(test)]
@@ -1033,5 +1361,431 @@ mod tests {
                 "{case:?}"
             );
         }
+    }
+
+    // ------------------------------------------------ The probe (ADR-080)
+
+    const LINT_FAILURE: i32 = 1;
+    const TYPE_FAILURE: i32 = 2;
+
+    fn decl(check: CodeCheck, after_setup: bool) -> DeclaredCheck {
+        DeclaredCheck { check, after_setup }
+    }
+
+    fn failure_exit(check: CodeCheck) -> i32 {
+        match check {
+            CodeCheck::Lint => LINT_FAILURE,
+            CodeCheck::Typecheck => TYPE_FAILURE,
+        }
+    }
+
+    /// A run that exited `code`, read as the adapter reads it.
+    fn exited(check: CodeCheck, pod: ProbePod, code: i32) -> ProbeObservation {
+        let status = ExitStatus::Code(code);
+        ProbeObservation {
+            check,
+            pod,
+            run: ProbeRun::Ran {
+                status,
+                outcome: CodeCheckOutcome::of(status, failure_exit(check)),
+                tail: s("tail"),
+            },
+        }
+    }
+
+    fn refused(check: CodeCheck, pod: ProbePod) -> ProbeObservation {
+        ProbeObservation {
+            check,
+            pod,
+            run: ProbeRun::Refused {
+                detail: s("setup failed"),
+            },
+        }
+    }
+
+    /// Honest checks: each finds its own plant and nothing else.
+    fn honest() -> Vec<ProbeObservation> {
+        vec![
+            exited(CodeCheck::Lint, ProbePod::L, LINT_FAILURE),
+            exited(CodeCheck::Typecheck, ProbePod::L, 0),
+            exited(CodeCheck::Lint, ProbePod::T, 0),
+            exited(CodeCheck::Typecheck, ProbePod::T, TYPE_FAILURE),
+        ]
+    }
+
+    fn both(after_setup: bool) -> Vec<DeclaredCheck> {
+        vec![
+            decl(CodeCheck::Lint, after_setup),
+            decl(CodeCheck::Typecheck, after_setup),
+        ]
+    }
+
+    fn places() -> Vec<String> {
+        vec![s("src/a.ts"), s("src/b.ts")]
+    }
+
+    fn rules(verdicts: &[(CodeCheck, CheckVerdict)]) -> Vec<(CodeCheck, Option<ProbeRule>)> {
+        verdicts
+            .iter()
+            .map(|(check, verdict)| match verdict {
+                CheckVerdict::Kept => (*check, None),
+                CheckVerdict::NotConfigured { rule, detail } => {
+                    assert!(!detail.is_empty(), "{check}: blank detail");
+                    (*check, Some(*rule))
+                }
+            })
+            .collect()
+    }
+
+    fn judged(
+        declared: &[DeclaredCheck],
+        obs: &[ProbeObservation],
+    ) -> Vec<(CodeCheck, Option<ProbeRule>)> {
+        rules(&judge_checks(declared, &places(), &[], &[], obs))
+    }
+
+    #[test]
+    fn probe_honest_check_is_kept() {
+        assert_eq!(
+            judged(&both(false), &honest()),
+            vec![(CodeCheck::Lint, None), (CodeCheck::Typecheck, None)]
+        );
+        assert_eq!(
+            judged(&both(true), &honest()),
+            vec![(CodeCheck::Lint, None), (CodeCheck::Typecheck, None)]
+        );
+    }
+
+    #[test]
+    fn probe_true_check_is_refused_by_j9() {
+        // `/bin/true` exits 0 everywhere: it never reports its plant.
+        let mut obs = honest();
+        obs[3] = exited(CodeCheck::Typecheck, ProbePod::T, 0);
+        assert_eq!(
+            judged(&both(false), &obs),
+            vec![
+                (CodeCheck::Lint, None),
+                (CodeCheck::Typecheck, Some(ProbeRule::FindsItsPlant))
+            ]
+        );
+    }
+
+    #[test]
+    fn probe_always_failing_check_is_refused_by_j10() {
+        // A check that exits its failure code on any input reports both
+        // plants; a lint that also type-checks is the same case.
+        let mut obs = honest();
+        obs[2] = exited(CodeCheck::Lint, ProbePod::T, LINT_FAILURE);
+        assert_eq!(
+            judged(&both(false), &obs),
+            vec![
+                (CodeCheck::Lint, Some(ProbeRule::CleanWithoutIt)),
+                (CodeCheck::Typecheck, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn lint_reporting_type_plant_is_j10() {
+        let mut obs = honest();
+        obs[2] = exited(CodeCheck::Lint, ProbePod::T, LINT_FAILURE);
+        let verdicts = judge_checks(&both(false), &places(), &[], &[], &obs);
+        let CheckVerdict::NotConfigured { rule, detail } = &verdicts[0].1 else {
+            panic!("kept: {verdicts:?}");
+        };
+        assert_eq!(*rule, ProbeRule::CleanWithoutIt);
+        assert!(detail.contains("pod T"), "{detail}");
+    }
+
+    #[test]
+    fn probe_broken_run_is_refused() {
+        // A signal, a timeout or another code is `Broken` in either pod.
+        for status in [
+            ExitStatus::Signal(9),
+            ExitStatus::TimedOut,
+            ExitStatus::Code(3),
+        ] {
+            let mut obs = honest();
+            obs[0] = ProbeObservation {
+                check: CodeCheck::Lint,
+                pod: ProbePod::L,
+                run: ProbeRun::Ran {
+                    status,
+                    outcome: CodeCheckOutcome::Broken,
+                    tail: s(""),
+                },
+            };
+            assert_eq!(
+                judged(&both(false), &obs)[0],
+                (CodeCheck::Lint, Some(ProbeRule::FindsItsPlant)),
+                "{status:?}"
+            );
+            let mut obs = honest();
+            obs[2] = ProbeObservation {
+                check: CodeCheck::Lint,
+                pod: ProbePod::T,
+                run: ProbeRun::Ran {
+                    status,
+                    outcome: CodeCheckOutcome::Broken,
+                    tail: s(""),
+                },
+            };
+            assert_eq!(
+                judged(&both(false), &obs)[0],
+                (CodeCheck::Lint, Some(ProbeRule::CleanWithoutIt)),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_exit_contradicting_outcome_is_broken() {
+        // The exit is the failure exit, the adapter says `Clean`: J9.
+        let mut obs = honest();
+        obs[0] = ProbeObservation {
+            check: CodeCheck::Lint,
+            pod: ProbePod::L,
+            run: ProbeRun::Ran {
+                status: ExitStatus::Code(LINT_FAILURE),
+                outcome: CodeCheckOutcome::Clean,
+                tail: s(""),
+            },
+        };
+        assert_eq!(
+            judged(&both(false), &obs)[0],
+            (CodeCheck::Lint, Some(ProbeRule::FindsItsPlant))
+        );
+        // Exit 0 given as `Findings` in its own pod: J9; a non-zero exit
+        // given as `Clean` in the other pod: J10.
+        let mut obs = honest();
+        obs[3] = ProbeObservation {
+            check: CodeCheck::Typecheck,
+            pod: ProbePod::T,
+            run: ProbeRun::Ran {
+                status: ExitStatus::Code(0),
+                outcome: CodeCheckOutcome::Findings,
+                tail: s(""),
+            },
+        };
+        obs[1] = ProbeObservation {
+            check: CodeCheck::Typecheck,
+            pod: ProbePod::L,
+            run: ProbeRun::Ran {
+                status: ExitStatus::Code(TYPE_FAILURE),
+                outcome: CodeCheckOutcome::Clean,
+                tail: s(""),
+            },
+        };
+        assert_eq!(
+            judged(&both(false), &obs)[1],
+            (CodeCheck::Typecheck, Some(ProbeRule::FindsItsPlant))
+        );
+        obs[3] = exited(CodeCheck::Typecheck, ProbePod::T, TYPE_FAILURE);
+        assert_eq!(
+            judged(&both(false), &obs)[1],
+            (CodeCheck::Typecheck, Some(ProbeRule::CleanWithoutIt))
+        );
+        // `checked` itself: every pair.
+        use CodeCheckOutcome::{Broken, Clean, Findings};
+        for (outcome, status, want) in [
+            (Clean, ExitStatus::Code(0), Clean),
+            (Clean, ExitStatus::Code(1), Broken),
+            (Findings, ExitStatus::Code(1), Findings),
+            (Findings, ExitStatus::Code(-1), Findings),
+            (Findings, ExitStatus::Code(0), Broken),
+            (Findings, ExitStatus::Signal(1), Broken),
+            (Clean, ExitStatus::TimedOut, Broken),
+            (Broken, ExitStatus::Code(0), Broken),
+        ] {
+            assert_eq!(outcome.checked(status), want, "{outcome:?} {status:?}");
+        }
+    }
+
+    #[test]
+    fn no_place_refuses_every_check() {
+        let verdicts = judge_checks(&both(false), &[], &[], &[], &[]);
+        assert_eq!(
+            rules(&verdicts),
+            vec![
+                (CodeCheck::Lint, Some(ProbeRule::Probed)),
+                (CodeCheck::Typecheck, Some(ProbeRule::Probed))
+            ]
+        );
+        // Even runs that look honest show nothing without a place.
+        assert_eq!(
+            rules(&judge_checks(&both(false), &[], &[], &[], &honest())),
+            vec![
+                (CodeCheck::Lint, Some(ProbeRule::Probed)),
+                (CodeCheck::Typecheck, Some(ProbeRule::Probed))
+            ]
+        );
+    }
+
+    #[test]
+    fn one_place_is_enough() {
+        let one = vec![s("src/a.ts")];
+        assert_eq!(
+            rules(&judge_checks(&both(true), &one, &[], &[], &honest())),
+            vec![(CodeCheck::Lint, None), (CodeCheck::Typecheck, None)]
+        );
+    }
+
+    #[test]
+    fn probe_pod_error_refuses_that_pods_checks() {
+        // Pod T's call failed: every declared check holds a refused run
+        // there, so every one is J8, never a partial verdict.
+        let obs = vec![
+            exited(CodeCheck::Lint, ProbePod::L, LINT_FAILURE),
+            exited(CodeCheck::Typecheck, ProbePod::L, 0),
+            refused(CodeCheck::Lint, ProbePod::T),
+            refused(CodeCheck::Typecheck, ProbePod::T),
+        ];
+        assert_eq!(
+            judged(&both(false), &obs),
+            vec![
+                (CodeCheck::Lint, Some(ProbeRule::Probed)),
+                (CodeCheck::Typecheck, Some(ProbeRule::Probed))
+            ]
+        );
+    }
+
+    #[test]
+    fn probe_setup_failing_on_planted_tree_refuses() {
+        // An after-setup check whose setup fails on the planted tree: the
+        // pod is refused, so J8.
+        let obs = vec![
+            refused(CodeCheck::Lint, ProbePod::L),
+            refused(CodeCheck::Typecheck, ProbePod::L),
+            exited(CodeCheck::Lint, ProbePod::T, 0),
+            exited(CodeCheck::Typecheck, ProbePod::T, TYPE_FAILURE),
+        ];
+        assert_eq!(
+            judged(&both(true), &obs),
+            vec![
+                (CodeCheck::Lint, Some(ProbeRule::Probed)),
+                (CodeCheck::Typecheck, Some(ProbeRule::Probed))
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_or_doubled_run_is_j8() {
+        let mut missing = honest();
+        missing.remove(1);
+        assert_eq!(
+            judged(&both(false), &missing),
+            vec![
+                (CodeCheck::Lint, None),
+                (CodeCheck::Typecheck, Some(ProbeRule::Probed))
+            ]
+        );
+        let mut doubled = honest();
+        doubled.push(exited(CodeCheck::Lint, ProbePod::T, 0));
+        assert_eq!(
+            judged(&both(false), &doubled),
+            vec![
+                (CodeCheck::Lint, Some(ProbeRule::Probed)),
+                (CodeCheck::Typecheck, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn undeclared_or_doubly_declared_check_refuses_every_check() {
+        // Only the lint is declared, and a typecheck run shows up.
+        assert_eq!(
+            judged(&[decl(CodeCheck::Lint, false)], &honest()),
+            vec![(CodeCheck::Lint, Some(ProbeRule::Probed))]
+        );
+        let twice = vec![decl(CodeCheck::Lint, false), decl(CodeCheck::Lint, false)];
+        assert_eq!(
+            judged(&twice, &honest()[..1]),
+            vec![
+                (CodeCheck::Lint, Some(ProbeRule::Probed)),
+                (CodeCheck::Lint, Some(ProbeRule::Probed))
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_declared_gives_no_verdict() {
+        assert!(judge_checks(&[], &places(), &[], &[], &[]).is_empty());
+        assert!(judge_checks(&[], &[], &[], &[], &[]).is_empty());
+    }
+
+    /// STOP 2: pod L skipped every place while pod T skipped none, so the
+    /// lint's run in L saw no plant (ADR-080, D3 and J8).
+    #[test]
+    fn after_setup_unequal_skips_are_j8() {
+        let all = places();
+        let verdicts = judge_checks(&both(true), &all, &all, &[], &honest());
+        assert_eq!(
+            rules(&verdicts),
+            vec![
+                (CodeCheck::Lint, Some(ProbeRule::Probed)),
+                (CodeCheck::Typecheck, Some(ProbeRule::Probed))
+            ]
+        );
+        // One place apart is enough to refuse.
+        let verdicts = judge_checks(&both(true), &all, &all[..1], &all[1..], &honest());
+        assert_ne!(verdicts[0].1, CheckVerdict::Kept);
+        // A check before setup is not affected: it never sees setup's
+        // changes, so the skips say nothing about its runs.
+        let verdicts = judge_checks(&both(false), &all, &all, &[], &honest());
+        assert_eq!(
+            rules(&verdicts),
+            vec![(CodeCheck::Lint, None), (CodeCheck::Typecheck, None)]
+        );
+    }
+
+    /// STOP 2: both pods skipped every place, so no plant was written.
+    #[test]
+    fn after_setup_every_place_skipped_is_j8() {
+        let all = places();
+        let verdicts = judge_checks(&both(true), &all, &all, &all, &honest());
+        assert_eq!(
+            rules(&verdicts),
+            vec![
+                (CodeCheck::Lint, Some(ProbeRule::Probed)),
+                (CodeCheck::Typecheck, Some(ProbeRule::Probed))
+            ]
+        );
+        // Equal skips with one place left are fine.
+        let verdicts = judge_checks(&both(true), &all, &all[..1], &all[..1], &honest());
+        assert_eq!(
+            rules(&verdicts),
+            vec![(CodeCheck::Lint, None), (CodeCheck::Typecheck, None)]
+        );
+        // Mixed: the before-setup lint is kept, the after-setup typecheck
+        // refused.
+        let mixed = vec![
+            decl(CodeCheck::Lint, false),
+            decl(CodeCheck::Typecheck, true),
+        ];
+        assert_eq!(
+            rules(&judge_checks(&mixed, &all, &all, &all, &honest())),
+            vec![
+                (CodeCheck::Lint, None),
+                (CodeCheck::Typecheck, Some(ProbeRule::Probed))
+            ]
+        );
+    }
+
+    #[test]
+    fn code_check_outcome_of_reads_the_exit() {
+        use CodeCheckOutcome::{Broken, Clean, Findings};
+        for (status, want) in [
+            (ExitStatus::Code(0), Clean),
+            (ExitStatus::Code(2), Findings),
+            (ExitStatus::Code(1), Broken),
+            (ExitStatus::Signal(2), Broken),
+            (ExitStatus::TimedOut, Broken),
+        ] {
+            assert_eq!(CodeCheckOutcome::of(status, 2), want, "{status:?}");
+        }
+        assert_eq!(ProbePod::own(CodeCheck::Lint), ProbePod::L);
+        assert_eq!(ProbePod::own(CodeCheck::Typecheck), ProbePod::T);
+        assert_eq!(ProbePod::L.other(), ProbePod::T);
+        assert_eq!(ProbePod::T.other(), ProbePod::L);
     }
 }

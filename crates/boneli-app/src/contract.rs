@@ -5804,10 +5804,10 @@ pub mod replica {
     use crate::image::ImageOrigin;
     use crate::path::RelativePath;
     use crate::replica::{
-        Adoption, CaseOutcome, CatalogueImage, CodeCheck, CodeCheckOutcome, CodeCheckRun,
-        ExcludedFiles, FailureKind, MAX_ADOPTED_MIN_PASSED, PreparedId, ProbeFile, ProbedChecks,
-        PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteInfo,
-        TestCase, TestReport,
+        Adoption, CaseOutcome, CatalogueImage, CheckCommand, CodeCheck, CodeCheckOutcome,
+        CodeCheckRun, ExcludedFiles, FailureKind, MAX_ADOPTED_MIN_PASSED, PreparedId, ProbeFile,
+        ProbedChecks, PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
+        Selection, SuiteInfo, TestCase, TestReport,
     };
     use crate::sandbox::{Broker, ExitStatus, Phase, WorkspaceBytes};
 
@@ -5825,10 +5825,11 @@ pub mod replica {
         "runner-paths-are-declared",
         "excluded-files-are-declared",
         "code-checks-are-declared",
+        "check-commands-are-the-declared-checks",
         "code-check-paths-are-runner-paths",
         "open-checked-runs-the-declared-checks",
         "code-check-outcome-follows-exit",
-        "agent-config-declares-no-code-check",
+        "agent-checks-within-policy",
         "run-data-is-per-run",
         "live-copies-are-bounded",
         "code-checks-take-no-copy",
@@ -5894,6 +5895,10 @@ pub mod replica {
     /// The three sub-checks of `probe-checks-leaves-no-pod`; each
     /// violation detail starts with its name (ADR-080, D3).
     pub const PROBE_POD_CHECKS: &[&str] = &["after-runs", "after-error", "without-checks"];
+
+    /// The two sub-checks of `agent-checks-within-policy`; each violation
+    /// detail starts with its name (ADR-080, D7).
+    pub const AGENT_CHECK_CHECKS: &[&str] = &["within-accepted", "over-refused"];
 
     /// The four sub-checks of `adopt-keeps-only-kept-checks`; each
     /// violation detail starts with its name (ADR-080, D6).
@@ -6096,11 +6101,19 @@ pub mod replica {
         /// changes the workspace so that neither exits 0 once setup ran:
         /// setup stands for the workspace's own code that runs at open.
         pub checks_first: ReplicaConfig,
-        /// An `Operator` configuration `check` accepts, otherwise within
-        /// `agent_policy` as [`Replicas::over_pod`] is, that declares a
-        /// code check. The same bytes with the origin `Agent` must be
-        /// refused (ADR-075, D4).
+        /// What `check_commands` of [`Replicas::checks_first`] gives: its
+        /// lint before setup and its typecheck after it, lint first, each
+        /// with its command and configuration paths (ADR-080, D4).
+        pub checks_first_commands: Vec<CheckCommand>,
+        /// An `Operator` configuration `check` accepts, within
+        /// `agent_policy`, that declares a code check within its
+        /// `max_command`. The same bytes with the origin `Agent` must be
+        /// accepted too (ADR-080, D7).
         pub agent_checks: ReplicaConfig,
+        /// [`Replicas::agent_checks`] with the check's wall time or output
+        /// bound above `max_command`. The same bytes with the origin
+        /// `Agent` must be refused (ADR-080, D7).
+        pub agent_check_over_command: ReplicaConfig,
         /// An `Operator` configuration `check` accepts, with the egress of
         /// [`Replicas::config`], whose lint runs before setup and whose
         /// typecheck runs after it, both `Clean` on [`Replicas::workspace`],
@@ -6178,10 +6191,11 @@ pub mod replica {
         runner_paths_are_declared(&make())?;
         excluded_files_are_declared(&make())?;
         code_checks_are_declared(&make())?;
+        check_commands_are_the_declared_checks(&make())?;
         code_check_paths_are_runner_paths(&make())?;
         open_checked_runs_the_declared_checks(&make())?;
         code_check_outcome_follows_exit(&make())?;
-        agent_config_declares_no_code_check(&make(), probe)?;
+        agent_checks_within_policy(&make(), probe)?;
         run_data_is_per_run(&make())?;
         live_copies_are_bounded(&make())?;
         code_checks_take_no_copy(&make())?;
@@ -7372,52 +7386,80 @@ pub mod replica {
         )
     }
 
-    /// A configuration an agent wrote declares no code check (ADR-075,
-    /// D4): the bytes of an operator's configuration that does, otherwise
-    /// within `agent_policy`, are `Config` with a detail in `check`,
-    /// `egress` and `prepare` once their origin is `Agent`, and that
-    /// `prepare` creates no pod. The loader checks a command's shape, not
-    /// what it checks, so an agent's `/bin/true` would put "lint passed"
-    /// into a pull request with nothing checked.
-    fn agent_config_declares_no_code_check<R: Replica>(
+    /// A configuration an agent wrote may declare code checks within the
+    /// policy's `max_command` (ADR-080, D7): the probe decides which the
+    /// adoption keeps, so the loader admits them. `within-accepted`: the
+    /// bytes of an operator's configuration that declares a check,
+    /// otherwise within `agent_policy`, are accepted by `check` and
+    /// `egress` once their origin is `Agent`. `over-refused`: those of one
+    /// whose check's wall time or output bound is above `max_command` are
+    /// `Config` with a detail in `check`, `egress` and `prepare`, and that
+    /// `prepare` creates no pod.
+    fn agent_checks_within_policy<R: Replica>(
         r: &Replicas<R>,
         probe: &impl Probe<R>,
     ) -> Result<(), Violation> {
-        let clause = "agent-config-declares-no-code-check";
-        ensure(
-            r.agent_checks.origin == ImageOrigin::Operator,
-            PORT,
-            clause,
-            || {
-                String::from(
-                    "fixture: the configuration with a code check is not the operator's; the \
-                     clause needs one",
+        let clause = "agent-checks-within-policy";
+        let [within, over] = AGENT_CHECK_CHECKS else {
+            return Err(violation(PORT, clause, String::from("two sub-checks")));
+        };
+        for (fixture, what) in [
+            (&r.agent_checks, "with a code check"),
+            (
+                &r.agent_check_over_command,
+                "with a code check over max_command",
+            ),
+        ] {
+            ensure(
+                fixture.origin == ImageOrigin::Operator,
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "fixture: the configuration {what} is not the operator's; the clause needs one"
+                    )
+                },
+            )?;
+            let accepted = r.adapter.check(fixture);
+            ensure(accepted.is_ok(), PORT, clause, || {
+                format!(
+                    "fixture: check of the operator's configuration {what} gave {accepted:?}; \
+                     the clause needs one check accepts"
                 )
-            },
-        )?;
-        let accepted = r.adapter.check(&r.agent_checks);
-        ensure(accepted.is_ok(), PORT, clause, || {
-            format!(
-                "fixture: check of the operator's configuration with a code check gave \
-                 {accepted:?}; the clause needs one check accepts"
-            )
-        })?;
-        let agent = ReplicaConfig {
-            bytes: r.agent_checks.bytes.clone(),
+            })?;
+        }
+        let as_agent = |config: &ReplicaConfig| ReplicaConfig {
+            bytes: config.bytes.clone(),
             origin: ImageOrigin::Agent,
         };
+        let agent = as_agent(&r.agent_checks);
+        let checked = r.adapter.check(&agent);
+        ensure(checked.is_ok(), PORT, clause, || {
+            format!(
+                "{within}: check of an agent's configuration with a code check within the \
+                 policy gave {checked:?}, expected it accepted"
+            )
+        })?;
+        let egress = r.adapter.egress(&agent);
+        ensure(egress.is_ok(), PORT, clause, || {
+            format!(
+                "{within}: egress of an agent's configuration with a code check within the \
+                 policy gave {egress:?}, expected it accepted"
+            )
+        })?;
+        let agent = as_agent(&r.agent_check_over_command);
         let checked = r.adapter.check(&agent);
         ensure(refused_with_detail(&checked), PORT, clause, || {
             format!(
-                "check of an agent's configuration with a code check gave {checked:?}, expected \
-                 Config with a detail"
+                "{over}: check of an agent's configuration with a code check over max_command \
+                 gave {checked:?}, expected Config with a detail"
             )
         })?;
         let egress = r.adapter.egress(&agent);
         ensure(refused_with_detail(&egress), PORT, clause, || {
             format!(
-                "egress of an agent's configuration with a code check gave {egress:?}, expected \
-                 Config with a detail"
+                "{over}: egress of an agent's configuration with a code check over max_command \
+                 gave {egress:?}, expected Config with a detail"
             )
         })?;
         let before = pods(r, probe, clause)?;
@@ -7427,17 +7469,78 @@ pub mod replica {
             .result;
         ensure(refused_with_detail(&got), PORT, clause, || {
             format!(
-                "prepare of an agent's configuration with a code check gave {got:?}, expected \
-                 Config with a detail"
+                "{over}: prepare of an agent's configuration with a code check over \
+                 max_command gave {got:?}, expected Config with a detail"
             )
         })?;
         let after = pods(r, probe, clause)?;
         ensure(after == before, PORT, clause, || {
             format!(
-                "prepare of an agent's configuration with a code check created {} pods",
+                "{over}: prepare of an agent's configuration with a code check over \
+                 max_command created {} pods",
                 after.saturating_sub(before)
             )
         })
+    }
+
+    /// `check_commands` is `code_checks` with each check's time, command
+    /// and configuration paths as the configuration states them (ADR-080,
+    /// D4 and D6): the probe judges a check after setup by its skips (J8),
+    /// and the build's report shows the commands an agent declared. A
+    /// configuration without checks gives none, and a released layer is
+    /// `UnknownPrepared`.
+    fn check_commands_are_the_declared_checks<R: Replica>(
+        r: &Replicas<R>,
+    ) -> Result<(), Violation> {
+        let clause = "check-commands-are-the-declared-checks";
+        ensure(
+            r.checks_first_commands.iter().any(|c| c.after_setup)
+                && r.checks_first_commands.iter().any(|c| !c.after_setup),
+            PORT,
+            clause,
+            || {
+                String::from(
+                    "fixture: the commands of the configuration with checks on both sides of \
+                     setup do not have one check on each side; the clause needs them",
+                )
+            },
+        )?;
+        let plain = prepare(r, clause, &r.config)?;
+        let got = r.adapter.check_commands(&plain);
+        ensure(got.as_ref().is_ok_and(Vec::is_empty), PORT, clause, || {
+            format!("check_commands of the configuration without checks gave {got:?}, expected []")
+        })?;
+        let both = prepare(r, clause, &r.checks_first)?;
+        let got = r.adapter.check_commands(&both);
+        ensure(
+            got.as_ref() == Ok(&r.checks_first_commands),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "check_commands of the configuration with checks on both sides of setup gave \
+                 {got:?}, expected {:?}",
+                    r.checks_first_commands
+                )
+            },
+        )?;
+        let listed = r.adapter.code_checks(&both);
+        let checks: Vec<CodeCheck> = r.checks_first_commands.iter().map(|c| c.check).collect();
+        ensure(listed.as_ref() == Ok(&checks), PORT, clause, || {
+            format!("code_checks of the same layer gave {listed:?}, its commands {checks:?}")
+        })?;
+        call(clause, "release", r.adapter.release(&both))?;
+        let gone = r.adapter.check_commands(&both);
+        ensure(
+            gone == Err(ReplicaError::UnknownPrepared),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "check_commands of a released layer gave {gone:?}, expected UnknownPrepared"
+                )
+            },
+        )
     }
 
     /// Every run has its own data, and the same run gets the same data
@@ -9393,6 +9496,74 @@ pub mod build_store {
                 observations: vec![],
                 usage: zero,
             },
+            // The probe (ADR-080, D8): every check, pod, outcome and exit
+            // kind, a refused pod, and one with nothing declared.
+            BuildEvent::ChecksProbed {
+                declared: vec![
+                    boneli_domain::DeclaredCheck {
+                        check: boneli_domain::CodeCheck::Lint,
+                        after_setup: false,
+                    },
+                    boneli_domain::DeclaredCheck {
+                        check: boneli_domain::CodeCheck::Typecheck,
+                        after_setup: true,
+                    },
+                ],
+                places: vec![text(0), text(1), all.clone()],
+                skipped_l: vec![text(1)],
+                skipped_t: vec![text(1), all.clone()],
+                observations: vec![
+                    probe_ran(
+                        boneli_domain::CodeCheck::Lint,
+                        boneli_domain::ProbePod::L,
+                        boneli_domain::ExitStatus::Code(1),
+                        boneli_domain::CodeCheckOutcome::Findings,
+                        text(2),
+                    ),
+                    probe_ran(
+                        boneli_domain::CodeCheck::Lint,
+                        boneli_domain::ProbePod::T,
+                        boneli_domain::ExitStatus::Code(0),
+                        boneli_domain::CodeCheckOutcome::Clean,
+                        String::new(),
+                    ),
+                    probe_ran(
+                        boneli_domain::CodeCheck::Typecheck,
+                        boneli_domain::ProbePod::L,
+                        boneli_domain::ExitStatus::Signal(i32::MAX),
+                        boneli_domain::CodeCheckOutcome::Broken,
+                        all.clone(),
+                    ),
+                    probe_ran(
+                        boneli_domain::CodeCheck::Typecheck,
+                        boneli_domain::ProbePod::T,
+                        boneli_domain::ExitStatus::TimedOut,
+                        boneli_domain::CodeCheckOutcome::Broken,
+                        text(3),
+                    ),
+                    boneli_domain::ProbeObservation {
+                        check: boneli_domain::CodeCheck::Typecheck,
+                        pod: boneli_domain::ProbePod::T,
+                        run: boneli_domain::ProbeRun::Refused { detail: text(4) },
+                    },
+                    probe_ran(
+                        boneli_domain::CodeCheck::Lint,
+                        boneli_domain::ProbePod::L,
+                        boneli_domain::ExitStatus::Code(i32::MIN),
+                        boneli_domain::CodeCheckOutcome::Broken,
+                        text(5),
+                    ),
+                ],
+                usage: max,
+            },
+            BuildEvent::ChecksProbed {
+                declared: vec![],
+                places: vec![],
+                skipped_l: vec![],
+                skipped_t: vec![],
+                observations: vec![],
+                usage: zero,
+            },
             BuildEvent::Adopted {
                 config: reference(TEXTS[5])?,
                 usage: zero,
@@ -9403,6 +9574,25 @@ pub mod build_store {
             },
         ]);
         Ok(events)
+    }
+
+    /// A probe observation of a run.
+    fn probe_ran(
+        check: boneli_domain::CodeCheck,
+        pod: boneli_domain::ProbePod,
+        status: boneli_domain::ExitStatus,
+        outcome: boneli_domain::CodeCheckOutcome,
+        tail: String,
+    ) -> boneli_domain::ProbeObservation {
+        boneli_domain::ProbeObservation {
+            check,
+            pod,
+            run: boneli_domain::ProbeRun::Ran {
+                status,
+                outcome,
+                tail,
+            },
+        }
     }
 
     fn round_trip(store: &dyn BuildStore) -> Result<(), Violation> {

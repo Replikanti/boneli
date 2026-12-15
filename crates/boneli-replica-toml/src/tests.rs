@@ -211,7 +211,7 @@ fn valid_max_pod() -> PodLimits {
 
 /// [`VALID`]'s longest command (the suite's 2,400,000 ms) and largest
 /// bound (`report_bytes`, 32 MiB).
-fn valid_max_command() -> Limits {
+pub(crate) fn valid_max_command() -> Limits {
     Limits {
         wall_ms: 2_400_000,
         output_bytes: 33_554_432,
@@ -3546,15 +3546,9 @@ fn cal_diy_and_fixture_pass_agent_rules_as_agent() {
     let fixture = read("crates/boneli-acceptance/fixtures/replica-node/replica.toml");
     load(&agent(&fixture), &policy).expect("the fixture as an agent's");
     let shipped = read("replicas/cal-diy.toml");
-    // The checks first (ADR-075, D4), before any other agent rule; then
-    // the exclusions, with the two `[checks.*]` tables taken out.
-    let checks = agent_refused_at(&shipped, &policy, "checks");
-    assert!(checks.contains("only the operator"), "{checks}");
-    let cal = without_checks(&shipped);
-    assert!(
-        load(&operator(&cal), &LoadPolicy::default())
-            .is_ok_and(|c| c.checks.declared().count() == 0)
-    );
+    // The exclusions; its two code checks are within the policy's
+    // `max_command`, so they load as an agent's (ADR-080, D7).
+    let cal = shipped;
     let excluded = agent_refused_at(&cal, &policy, "tests.suite[2].exclude_amd64");
     assert!(excluded.contains("agent"), "{excluded}");
     let lines: Vec<&str> = cal.lines().collect();
@@ -3571,6 +3565,7 @@ fn cal_diy_and_fixture_pass_agent_rules_as_agent() {
         "two exclusion lines and two excluded-file lines"
     );
     let loaded = load(&agent(&without.join("\n")), &policy).expect("Cal.diy as an agent's");
+    assert_eq!(loaded.checks.declared().count(), 2);
     assert!(
         loaded
             .tests
@@ -3578,24 +3573,6 @@ fn cal_diy_and_fixture_pass_agent_rules_as_agent() {
             .iter()
             .all(|s| s.exclude.iter().all(Vec::is_empty))
     );
-}
-
-/// `text` without its `[checks.*]` tables: every line from a `[checks.`
-/// header up to the next header of another table.
-fn without_checks(text: &str) -> String {
-    let mut out = String::new();
-    let mut inside = false;
-    for line in text.lines() {
-        if line.starts_with('[') {
-            inside = line.starts_with("[checks.");
-        }
-        if !inside {
-            out.push_str(line);
-            out.push('\n');
-        }
-    }
-    assert!(out.len() < text.len(), "no [checks.*] table");
-    out
 }
 
 /// The 11 lint scopes of Cal.diy at the pinned commit: the packages whose

@@ -510,6 +510,12 @@ impl Replica for Metered<'_> {
     ) -> Result<Vec<boneli_app::CodeCheck>, ReplicaError> {
         self.timed("code_checks", || self.inner.code_checks(prepared))
     }
+    fn check_commands(
+        &self,
+        prepared: &PreparedId,
+    ) -> Result<Vec<boneli_app::CheckCommand>, ReplicaError> {
+        self.timed("check_commands", || self.inner.check_commands(prepared))
+    }
     fn open(
         &self,
         prepared: &PreparedId,

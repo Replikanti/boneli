@@ -131,6 +131,10 @@ fn mutant_table_covers_every_clause() {
                     contract::replica::PROBE_POD_CHECKS,
                 ),
                 (
+                    "agent-checks-within-policy",
+                    contract::replica::AGENT_CHECK_CHECKS,
+                ),
+                (
                     "adopt-keeps-only-kept-checks",
                     contract::replica::ADOPT_CHECK_CHECKS,
                 ),

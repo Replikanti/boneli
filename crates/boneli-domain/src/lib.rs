@@ -68,8 +68,9 @@ pub use build::{
 };
 pub use build_event::{BuildCommand, BuildEvent, BuildEventKind, Proposal};
 pub use build_judge::{
-    JudgeRule, PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome,
-    Unsound, adopted_minimum, judge,
+    CheckVerdict, CodeCheck, CodeCheckOutcome, DeclaredCheck, JudgeRule, PlantCase,
+    PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome, ProbeObservation,
+    ProbePod, ProbeRule, ProbeRun, Unsound, adopted_minimum, judge, judge_checks,
 };
 pub use command::RunCommand;
 pub use error::DomainError;
@@ -87,5 +88,6 @@ pub use patch_js::Marker;
 pub use patch_path::ForbiddenClass;
 pub use run::{AgentOutputProblem, JobTranscript, Outcome, Run, Stage};
 pub use values::{
-    Citation, CommitSha, EvidenceRef, RunId, Ticket, TicketField, TicketSource, Transcript,
+    Citation, CommitSha, EvidenceRef, ExitStatus, RunId, Ticket, TicketField, TicketSource,
+    Transcript,
 };

@@ -6,7 +6,7 @@ use alloc::string::String;
 use boneli_domain::{BuildBudget, BuildEventKind, BuildId, BuildOutcome, BuildStage, CommitSha};
 
 use crate::build_environment::{
-    BuildEnvironment, BuildEnvironmentError, BuildRequest, RunnerPlants, Source,
+    AgentCheck, BuildEnvironment, BuildEnvironmentError, BuildRequest, RunnerPlants, Source,
 };
 use crate::git::RepoUrl;
 use crate::replica::ReplicaConfig;
@@ -43,6 +43,9 @@ pub struct Onboarded {
     pub config: Option<ReplicaConfig>,
     /// Each suite's lowest and highest pass count of a `Ready` build.
     pub passed: Vec<(String, u64, u64)>,
+    /// The code checks an agent declared, with their commands and what
+    /// the probe kept of each ([`crate::BuildReport::checks`]).
+    pub checks: Vec<AgentCheck>,
     /// What could not be cleaned up after the build ended
     /// ([`crate::BuildReport::cleanup`]): a layer that may be left behind.
     pub cleanup: Vec<String>,
@@ -83,6 +86,7 @@ impl OnboardRepo<'_> {
             outcome,
             config: report.config,
             passed,
+            checks: report.checks,
             cleanup: report.cleanup,
         })
     }

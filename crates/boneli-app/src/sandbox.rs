@@ -572,17 +572,9 @@ pub struct Limits {
     pub output_bytes: u64,
 }
 
-/// How a command ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExitStatus {
-    /// It exited with this code.
-    Code(i32),
-    /// A signal with this number ended it.
-    Signal(i32),
-    /// The sandbox killed it at its wall limit. Not a `Signal(9)`, which
-    /// the workload can raise itself.
-    TimedOut,
-}
+/// How a command ended; the domain's type, so a probe's exit is in the
+/// build log as the sandbox gave it (ADR-080, D8).
+pub use boneli_domain::ExitStatus;
 
 /// One kind of call the sandbox refused a process, and how often: a rule
 /// and, where the rule covers several, the value it tells them apart by,

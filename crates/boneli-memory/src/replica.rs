@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use boneli_app::{
-    Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, ExcludedFiles,
-    ExitStatus, FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PLANT_TOKEN_MARK,
-    PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
-    PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-    RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport,
-    TreePath, WorkspaceBytes, adopted_values, holds_plant, plant_problem,
+    Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, CheckCommand,
+    ExcludedFiles, ExitStatus, FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES,
+    PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile,
+    ProbedChecks, PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError,
+    ReplicaPodId, RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase,
+    TestReport, TreePath, WorkspaceBytes, adopted_values, holds_plant, plant_problem,
 };
 use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun};
 use boneli_domain::RunId;
@@ -297,8 +297,8 @@ pub struct ReplicaScript {
     /// configuration routes); empty for the declared ones.
     pub command_suffixes: Vec<Vec<String>>,
     /// The code checks it declares (ADR-075), each once; `code_checks`
-    /// gives them lint first. A script with any is refused as a
-    /// configuration an agent wrote (ADR-075, D4).
+    /// gives them lint first. A configuration an agent wrote may declare
+    /// them within the policy's `max_command` (ADR-080, D7).
     pub checks: Vec<ScriptCheck>,
     /// Lines on which setup fails: an `open`, and a `probe_checks` that
     /// runs setup, of a workspace with a file holding one is `Setup`
@@ -344,6 +344,9 @@ pub struct ScriptCheck {
     pub finds_plants: bool,
     /// Whether it ends as [`ScriptCheck::otherwise`] on every workspace.
     pub ignores_input: bool,
+    /// Its wall time and output bounds: an agent's configuration holds
+    /// them to the policy's `max_command` (ADR-080, D7).
+    pub limits: Limits,
 }
 
 impl ScriptCheck {
@@ -903,18 +906,13 @@ impl MemoryReplica {
 }
 
 /// The policy's rules for a configuration an agent wrote (ADR-072, D2):
-/// no code check (ADR-075, D4), its images in the catalogue, no exclusion, its egress hosts in the
-/// policy's list, and no limit above the maxima; a limit at its maximum
-/// passes.
+/// its images in the catalogue, no exclusion, its egress hosts in the
+/// policy's list, and no limit above the maxima, a code check's own
+/// included (ADR-080, D7); a limit at its maximum passes.
 fn agent_rules(script: &ReplicaScript, policy: &AgentPolicy) -> Result<(), ReplicaError> {
     let refuse = |detail: String| ReplicaError::Config {
         detail: format!("{detail} for configurations an agent wrote"),
     };
-    if !script.checks.is_empty() {
-        return Err(refuse(String::from(
-            "a [checks] table is not allowed; only the operator declares a code check",
-        )));
-    }
     if let Some(outside) = script
         .images
         .iter()
@@ -969,7 +967,31 @@ fn agent_rules(script: &ReplicaScript, policy: &AgentPolicy) -> Result<(), Repli
             )));
         }
     }
+    for check in &script.checks {
+        for (key, value, max) in [
+            ("wall_ms", check.limits.wall_ms, most.wall_ms),
+            ("output_bytes", check.limits.output_bytes, most.output_bytes),
+        ] {
+            if value > max {
+                return Err(refuse(format!(
+                    "checks.{}.{key} {value} is above the operator's maximum {max}",
+                    check.check
+                )));
+            }
+        }
+    }
     Ok(())
+}
+
+/// A script check's command as `check_commands` gives it: the program
+/// `memory-check` with the check's marker word, and no configuration path.
+pub fn script_command(check: &ScriptCheck) -> CheckCommand {
+    CheckCommand {
+        check: check.check,
+        after_setup: check.after_setup,
+        run: vec![String::from("memory-check"), String::from(check.word())],
+        config_paths: Vec::new(),
+    }
 }
 
 fn suites_of(script: &ReplicaScript) -> Vec<SuiteInfo> {
@@ -1822,6 +1844,21 @@ impl Replica for MemoryReplica {
         Ok(CodeCheck::ALL
             .into_iter()
             .filter(|c| declared.iter().any(|d| d.check == *c))
+            .collect())
+    }
+
+    fn check_commands(&self, prepared: &PreparedId) -> Result<Vec<CheckCommand>, ReplicaError> {
+        let state = lock(&self.state);
+        let index = state
+            .prepared
+            .get(prepared)
+            .copied()
+            .ok_or(ReplicaError::UnknownPrepared)?;
+        let declared = &self.entry(&state, index).checks;
+        Ok(CodeCheck::ALL
+            .into_iter()
+            .filter_map(|c| declared.iter().find(|d| d.check == c))
+            .map(script_command)
             .collect())
     }
 

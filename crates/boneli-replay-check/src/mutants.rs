@@ -19,19 +19,20 @@ use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
 use boneli_app::contract::{self, SilentFailure, Violation};
 use boneli_app::{
     Adoption, Agent, AgentPolicy, BranchName, Broker, BrokerName, BuildLog, BuildStart, BuildStore,
-    CaseFailure, CaseOutcome, CatalogueImage, CheckoutId, Clock, CodeCheck, CodeCheckOutcome,
-    CodeCheckRun, Command as SandboxCommand, CommitInfo, ContainerName, ContainerSpec, DataError,
-    DataSnapshot, DatabaseCopy, Egress, EgressError, EgressRecord, EgressSession, EgressSessionId,
-    EnvironmentAgent, EnvironmentRequest, EventStore, Evidence, EvidenceError, ExcludedFiles,
-    ExecResult, ExitStatus, FailureKind, FixRequest, Forge, ForgeRef, Git, GitError, Ids,
-    ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef, Limits,
-    MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
-    ProposalReport, PullRequest, Pulled, PulledExemption, Refusal, Refusals, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest, RootCauseReport,
-    RootCauseRequest, RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError, SandboxId,
-    SandboxSpec, Selection, ServiceRefusals, SnapshotId, SnapshotSource, StoreError, SuiteInfo,
-    SuiteRun, Tally, TallyError, TallyRecord, TallySession, TallySessionId, TestCase, TestReport,
-    TreePath, TriageReport, TriageRequest, Verifier, WorkspaceBytes, WorkspaceChanges, Written,
+    CaseFailure, CaseOutcome, CatalogueImage, CheckCommand, CheckoutId, Clock, CodeCheck,
+    CodeCheckOutcome, CodeCheckRun, Command as SandboxCommand, CommitInfo, ContainerName,
+    ContainerSpec, DataError, DataSnapshot, DatabaseCopy, Egress, EgressError, EgressRecord,
+    EgressSession, EgressSessionId, EnvironmentAgent, EnvironmentRequest, EventStore, Evidence,
+    EvidenceError, ExcludedFiles, ExecResult, ExitStatus, FailureKind, FixRequest, Forge, ForgeRef,
+    Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure,
+    LayerRef, Limits, MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport, PreparedId,
+    ProbeFile, ProbedChecks, ProposalReport, PullRequest, Pulled, PulledExemption, Refusal,
+    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
+    ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart,
+    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId,
+    SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession,
+    TallySessionId, TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier,
+    WorkspaceBytes, WorkspaceChanges, Written,
 };
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, Change, Citation, CitationStatus, CommitSha, Entry,
@@ -43,8 +44,8 @@ use boneli_memory::{
     MemoryDataSnapshot, MemoryEgress, MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence,
     MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica, MemorySandbox, MemoryTally,
     MemoryVerifier, Pipeline, Program, ReplicaScript, Response, ScriptCheck, ScriptedFailure,
-    SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, tree_patch,
-    unpack_tree,
+    SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, script_command,
+    tree_patch, unpack_tree,
 };
 
 use crate::isolation;
@@ -4037,9 +4038,14 @@ enum ReplicaBug {
     /// writes, the one that needs no setup output included.
     ChecksAfterSetup,
     /// `check`, `egress` and `prepare` serve the fixture's configuration
-    /// with a code check as the operator's whatever its origin, so an
-    /// agent's checks pass (ADR-075, D4).
+    /// with a code check over `max_command` as the operator's whatever its
+    /// origin, so an agent's check skips the policy (ADR-080, D7).
     AgentChecks,
+    /// `check`, `egress` and `prepare` refuse an agent's configuration
+    /// with a code check within the policy, as before ADR-080 D7.
+    RefusesAgentChecks,
+    /// `check_commands` gives every check as one that runs before setup.
+    CommandsBeforeSetup,
     /// Every run of every pod gets the first run's data.
     SharedRunData,
     /// `run_data` makes a copy for every run, past the bound.
@@ -4184,19 +4190,36 @@ struct ReplicaMutant {
 impl ReplicaMutant {
     /// The configuration as the inner adapter judges it: the operator's
     /// under [`ReplicaBug::AgentArtifacts`], and the fixture with a code
-    /// check as the operator's under [`ReplicaBug::AgentChecks`], else as
-    /// it is.
+    /// check over `max_command` as the operator's under
+    /// [`ReplicaBug::AgentChecks`], else as it is.
     fn judged(&self, config: &ReplicaConfig) -> ReplicaConfig {
         match self.bug {
             ReplicaBug::AgentArtifacts => ReplicaConfig {
                 bytes: config.bytes.clone(),
                 origin: ImageOrigin::Operator,
             },
-            ReplicaBug::AgentChecks if config.bytes == REPLICA_AGENT_CHECKS => ReplicaConfig {
+            ReplicaBug::AgentChecks if config.bytes == REPLICA_AGENT_CHECK_OVER => ReplicaConfig {
                 bytes: config.bytes.clone(),
                 origin: ImageOrigin::Operator,
             },
             _ => config.clone(),
+        }
+    }
+
+    /// `Config` for an agent's configuration with a code check under
+    /// [`ReplicaBug::RefusesAgentChecks`].
+    fn refuses_agent_checks(&self, config: &ReplicaConfig) -> Result<(), ReplicaError> {
+        match self.bug {
+            ReplicaBug::RefusesAgentChecks
+                if config.origin == ImageOrigin::Agent && config.bytes == REPLICA_AGENT_CHECKS =>
+            {
+                Err(ReplicaError::Config {
+                    detail: String::from(
+                        "a [checks] table is not allowed for configurations an agent wrote",
+                    ),
+                })
+            }
+            _ => Ok(()),
         }
     }
 
@@ -4214,10 +4237,12 @@ impl ReplicaMutant {
 
 impl Replica for ReplicaMutant {
     fn check(&self, config: &ReplicaConfig) -> Result<(), ReplicaError> {
+        self.refuses_agent_checks(config)?;
         self.inner.check(&self.judged(config))
     }
 
     fn egress(&self, config: &ReplicaConfig) -> Result<Vec<String>, ReplicaError> {
+        self.refuses_agent_checks(config)?;
         let config = &self.judged(config);
         match (self.bug, self.inner.egress(config)) {
             (ReplicaBug::EgressEmptyForRefused, Err(ReplicaError::Config { .. })) => Ok(Vec::new()),
@@ -4320,6 +4345,16 @@ impl Replica for ReplicaMutant {
             return self.inner.code_checks(last.as_ref().unwrap_or(prepared));
         }
         self.inner.code_checks(prepared)
+    }
+
+    fn check_commands(&self, prepared: &PreparedId) -> Result<Vec<CheckCommand>, ReplicaError> {
+        let mut commands = self.inner.check_commands(prepared)?;
+        if let ReplicaBug::CommandsBeforeSetup = self.bug {
+            for command in &mut commands {
+                command.after_setup = false;
+            }
+        }
+        Ok(commands)
     }
 
     fn excluded_files(&self, prepared: &PreparedId) -> Result<Vec<ExcludedFiles>, ReplicaError> {
@@ -5382,6 +5417,16 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                         ..replica_agent_script(replica_node(), false)
                     },
                 ),
+                (REPLICA_AGENT_CHECK_OVER.to_vec(), {
+                    let mut script = ReplicaScript {
+                        checks: replica_broken_check_script().checks,
+                        ..replica_agent_script(replica_node(), false)
+                    };
+                    for check in &mut script.checks {
+                        check.limits.wall_ms = replica_policy().max_command.wall_ms + 1;
+                    }
+                    script
+                }),
                 (b"replica-exclusion".to_vec(), {
                     // The mutant's loader does not see the keys.
                     let skips = matches!(bug, ReplicaBug::SkipsExclusions);
@@ -5477,7 +5522,13 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         broken_check: replica_config(b"replica-broken-check"),
         with_checks_runner_paths: replica_checks_script().runner_paths,
         checks_first: replica_config(b"replica-checks-first"),
+        checks_first_commands: replica_checks_first_script()
+            .checks
+            .iter()
+            .map(script_command)
+            .collect(),
         agent_checks: replica_config(REPLICA_AGENT_CHECKS),
+        agent_check_over_command: replica_config(REPLICA_AGENT_CHECK_OVER),
         probe_config: replica_config(b"replica-probe"),
         lint_plants: replica_probe_files("lint-finding"),
         type_plants: replica_probe_files("type-finding"),
@@ -5494,9 +5545,13 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
     }
 }
 
-/// The bytes of the fixture an agent may not write: a configuration with
-/// a code check (ADR-075, D4).
+/// The bytes of the fixture an agent may write: a configuration with a
+/// code check within the policy (ADR-080, D7).
 const REPLICA_AGENT_CHECKS: &[u8] = b"replica-agent-checks";
+
+/// The bytes of the fixture an agent may not write: the same with the
+/// check's wall time above `max_command`.
+const REPLICA_AGENT_CHECK_OVER: &[u8] = b"replica-agent-check-over";
 
 /// The failure exit of [`replica_checks_script`]'s typecheck.
 const REPLICA_TYPE_FAILURE_EXIT: i32 = 2;
@@ -5516,6 +5571,7 @@ fn replica_checks_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                limits: replica_policy().max_command,
             },
             ScriptCheck {
                 check: CodeCheck::Typecheck,
@@ -5525,6 +5581,7 @@ fn replica_checks_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                limits: replica_policy().max_command,
             },
         ],
         runner_paths,
@@ -5543,6 +5600,7 @@ fn replica_broken_check_script() -> ReplicaScript {
             scope: Vec::new(),
             finds_plants: false,
             ignores_input: false,
+            limits: replica_policy().max_command,
         }],
         ..replica_script(3)
     }
@@ -5562,6 +5620,7 @@ fn replica_checks_first_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                limits: replica_policy().max_command,
             },
             ScriptCheck {
                 check: CodeCheck::Typecheck,
@@ -5571,6 +5630,7 @@ fn replica_checks_first_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                limits: replica_policy().max_command,
             },
         ],
         setup_writes: vec![(
@@ -6097,6 +6157,11 @@ pub fn mutants() -> Vec<Mutant> {
             contract::replica::run(|| replicas(bug), &ReplicaPods)
         })
     };
+    let replica_agent_check = |sub, bug| {
+        sub_mutant("Replica", "agent-checks-within-policy", sub, move || {
+            contract::replica::run(|| replicas(bug), &ReplicaPods)
+        })
+    };
     let replica_adopt_check = |sub, bug| {
         sub_mutant("Replica", "adopt-keeps-only-kept-checks", sub, move || {
             contract::replica::run(|| replicas(bug), &ReplicaPods)
@@ -6238,6 +6303,10 @@ pub fn mutants() -> Vec<Mutant> {
             ReplicaBug::CodeChecksOfLastPrepared,
         ),
         replica(
+            "check-commands-are-the-declared-checks",
+            ReplicaBug::CommandsBeforeSetup,
+        ),
+        replica(
             "code-check-paths-are-runner-paths",
             ReplicaBug::CheckPathsDropped,
         ),
@@ -6279,10 +6348,8 @@ pub fn mutants() -> Vec<Mutant> {
         replica_probe_pod("after-runs", ReplicaBug::ProbeKeepsPod),
         replica_probe_pod("after-error", ReplicaBug::ProbeKeepsPodOnError),
         replica_probe_pod("without-checks", ReplicaBug::ProbePodWithoutChecks),
-        replica(
-            "agent-config-declares-no-code-check",
-            ReplicaBug::AgentChecks,
-        ),
+        replica_agent_check("within-accepted", ReplicaBug::RefusesAgentChecks),
+        replica_agent_check("over-refused", ReplicaBug::AgentChecks),
         replica("run-data-is-per-run", ReplicaBug::SharedRunData),
         replica("live-copies-are-bounded", ReplicaBug::UnboundedCopies),
         replica("empty-selection-is-never-green", ReplicaBug::EmptyIsGreen),
