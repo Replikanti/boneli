@@ -3267,16 +3267,16 @@
    "title": "Patch policy: base tokens no tool reads and a bare end over two starts still hide a widened range (ADR-083 known limits 2 and 6)",
    "epic": null,
    "order": 128,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "8ca03d53",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-15T17:13:47+00:00",
+   "note": "",
+   "updated_at": "2026-12-15T17:14:11+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3290,14 +3290,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-12T07:48:27+00:00",
-   "issue": 15,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "e7bfafcd",
-   "note": "plan approved 2026-12-12; PR A of 4 (DataPlan image, vitest rows in CI, ADR-077 proposed)"
-  },
   {
    "at": "2026-12-12T07:48:31+00:00",
    "issue": 281,
@@ -3689,6 +3681,14 @@
    "to": "ready",
    "by": "sync",
    "note": "added"
+  },
+  {
+   "at": "2026-12-15T17:14:11+00:00",
+   "issue": 313,
+   "from": "ready",
+   "to": "claimed",
+   "by": "8ca03d53",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3718,7 +3718,7 @@
   313
  ],
  "xopen": [],
- "updated_at": "2026-12-15T17:13:47+00:00",
+ "updated_at": "2026-12-15T17:14:11+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
