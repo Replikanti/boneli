@@ -3211,41 +3211,59 @@
     "env-builder"
    ],
    "manual": false
+  },
+  {
+   "issue": 306,
+   "title": "Flaky test support::tally::tests::a_failed_read_marks_the_record",
+   "epic": null,
+   "order": 126,
+   "state": "claimed",
+   "owner": "49df66eb",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-15T03:34:17+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 305,
+   "title": "Gates: the pod export skips empty folders, FIFOs, sockets and devices, so the open-time check cannot see them",
+   "epic": null,
+   "order": 127,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-15T03:34:17+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [
+    288
+   ],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-11T19:19:26+00:00",
-   "issue": 16,
-   "from": "claimed",
-   "to": "stopped",
-   "by": "2ff591ff",
-   "note": "scout RESCOPE: size::large, proposes sub-issues (ADR + format types, builder, bench harness) before a plan; operator to choose between a plan under #16 with a PR split and a split into sub-issues first"
-  },
-  {
-   "at": "2026-12-11T19:19:33+00:00",
-   "issue": 205,
-   "from": "ready",
-   "to": "claimed",
-   "by": "b171e29d",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-11T20:19:08+00:00",
-   "issue": 205,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "b171e29d",
-   "note": null
-  },
-  {
-   "at": "2026-12-11T20:49:00+00:00",
-   "issue": 233,
-   "from": "accepting",
-   "to": "implementing",
-   "by": "681d6050",
-   "note": "pod-order full run 48816601857 green; PR 3 docs (record, ADR-075 accepted, Closes #233) in progress"
-  },
   {
    "at": "2026-12-11T20:50:20+00:00",
    "issue": 233,
@@ -3613,6 +3631,38 @@
    "to": "claimed",
    "by": "2c0e0f6e",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-15T03:34:17+00:00",
+   "issue": 306,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-15T03:34:17+00:00",
+   "issue": 305,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-15T03:34:17+00:00",
+   "issue": 305,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-15T03:34:17+00:00",
+   "issue": 306,
+   "from": "ready",
+   "to": "claimed",
+   "by": "49df66eb",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3640,10 +3690,12 @@
   296,
   299,
   303,
-  304
+  304,
+  305,
+  306
  ],
  "xopen": [],
- "updated_at": "2026-12-15T03:24:32+00:00",
+ "updated_at": "2026-12-15T03:34:17+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
