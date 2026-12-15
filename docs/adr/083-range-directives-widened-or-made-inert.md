@@ -1,0 +1,394 @@
+# ADR-083: Range directives widened or made inert
+
+- Status: accepted
+- Date: 2026-12-15
+
+Amends ADR-081 D1 ("moved"), D2 and D4. ADR-081 stays unchanged as a
+file but for a pointer sentence in its known limits 5 and 6 (README,
+"Lifecycle"); D6 words each amendment.
+
+## Context
+
+Issue #304. ADR-081 refuses a fix that adds a suppression directive or
+changes the line a base directive covers: each directive occurrence is a
+*site*, its own line plus the lines that decide what it reaches, and a
+suppressing site that occurs more often after the fix, or an ending site
+that occurs less often, is refused. The last review run of #300 found two
+ways a fix can still widen a range directive the base file already holds,
+both with a base range and a deliberate edit, both passing `patch_policy`
+on #300's head in a release build. ADR-081 records them as known limits 5
+and 6.
+
+1. **An end or configuration comment made inert** (finding 12). Base:
+   `/* eslint-disable no-console */`, `a()`, `/* eslint-enable
+   no-console */`, `b()`. The fix inserts a line `/* note` above the
+   `eslint-enable`. That comment runs to the old comment's `*/`, so the
+   enable is no longer a comment label and the range reaches the end of
+   the file. The enable's own line and the line below are unchanged, so
+   its site matches and the fix passes. The same works for
+   `oxlint-enable`, `biome-ignore-end` and a base `/* eslint no-console:
+   error */`, which stops applying.
+2. **A range start or end moved to an equal neighbour line** (finding
+   13). A `/* eslint-disable no-console */` below the `}` of one function,
+   moved below the `}` of an earlier function, keeps its site (its line and
+   the non-blank line above) and now covers more code; an `eslint-enable`
+   moved down above a later `}` does the same for the end. ADR-081 D1 says
+   a moved end is refused, so this contradicted it.
+
+The issue asks to close both, or to show by measurement that closing
+them costs more honest refusals than the bypass is worth. Every number
+below was measured while planning (#304's plan comment) on a copy of
+`boneli-domain` with each candidate behind a flag, and then once more on
+this PR's rule (D3, "Parity").
+
+## Decision
+
+### D1. The live count (finding 12)
+
+Each site of a range start (`EslintDisable`, `OxlintDisable`,
+`BiomeIgnoreStart`), a range end (`EslintEnable`, `OxlintEnable`,
+`BiomeIgnoreEnd`) and a configuration comment (`EslintConfigComment`)
+also records `open`: whether a block comment (`/*` or `<!--`) can be open
+at the start of the line that holds the directive's opener. That is
+ADR-081 D2's comment state, which the forward pass already computes:
+every opener counts, also one in a string, so an open comment is never
+missed. For a label on a later line than its `/*`, the state is read at
+the opener's line, and the site also binds that line's identity: the
+label's own line starts inside that very `/*` on both sides, so its state
+says nothing.
+
+A site is *live* when `open` is false. The merge groups sites by their
+key, the site without `open`, and counts all sites and the live ones per
+key, for the base and for the fix:
+
+- a range start is refused when its count grows or its live count grows
+  (made live: a comment around it closed);
+- an ending kind is ended when its count drops or its live count drops
+  (made inert), and ADR-081's opener exemption (known limit 3) still
+  applies, so an end made inert while its start is removed passes;
+- a configuration comment is refused when either count changes: made
+  inert it stops applying, made live it starts to.
+
+A start made possibly inert, and an end made live, switch nothing off and
+pass.
+
+Left out, each with its reason:
+
+- **The TypeScript file pragmas** (`@ts-nocheck`, `@ts-check`): ADR-081
+  D2 binds the lines above them already, so a `/*` inserted above one
+  changes its site.
+- **Next-line and own-line suppressing kinds** (`@ts-ignore`,
+  `eslint-disable-next-line`, ...). Made live by removing a comment
+  around them, they switch a check off, and the same count would refuse
+  that (candidate 12C). It costs 136 more refused synthetic edits than
+  this rule, in the 6 files whose next-line directive already reads as
+  possibly open (D3); 130 of them are an honest `/** */` comment inserted
+  between a glob string in code and the directive, whose `*/` closes the
+  glob's opener under the raw reading. In all 6 files the directive
+  reads open because of a glob string, not a commented-out block. That
+  edit is far more common than the bypass, which needs a commented-out
+  directive, so it stays open (known limit 5; operator, #304 STOP 1).
+
+### D2. The balance (finding 13)
+
+For each line and each tool, the *balance* is the number of that tool's
+range starts minus its range ends above the line, the line's own starts
+included. The tools are ESLint (`eslint-disable` and `eslint-enable`),
+oxlint (`eslint-` and `oxlint-` forms, because oxlint reads both,
+ADR-081 D1) and Biome (`biome-ignore-start` and `-end`). Within a line
+the range hits are taken in offset order, and the line's value is the
+highest the balance reaches on it, so a start and an end on one line
+with code between give the line 1 and the next line 0 again. The value
+is not clamped: an end with nothing open still counts, so after
+`eslint-disable a, b`, `eslint-enable a` and `eslint-enable b` the
+balance reads 1, 0, -1, and moving the second end down shows.
+
+A start identical to its tool's last range directive, itself a start,
+adds nothing: that tool already suppresses what it would. Every other
+directive updates the last one, so a start after an end counts again.
+Without this, code moved between two sections of repeated identical
+starts is refused (one Cal.diy view at the pinned head holds nine
+identical JSX starts and no end); without the "itself a start", a
+repeated start moved past an end to an equal neighbour passes.
+
+The rule compares, per line identity (ADR-081's number for equal trimmed
+lines) and tool, the fix's balances with the base's. The fix's added
+copies of that line are set aside first, its highest values: a line
+added inside a base range is ADR-081 known limit 1 and passes. The rest
+of the fix's values, highest first, may not exceed the base's, highest
+first. A greater value means the fix put a line the base holds under a
+range of that tool that did not cover it, so the tool's start kind is
+refused: a widened `eslint-` range reports `EslintDisable` and
+`OxlintDisable`, because both tools read it, an `oxlint-` range
+`OxlintDisable`, a Biome range `BiomeIgnoreStart`. Blank lines, by
+ADR-081's `lead` test, have no balance.
+
+A range moved with its code keeps every line's balance (ADR-081 D2's
+"moved with its code passes"). A fix that adds a start above base code,
+or removes or moves down an end, also raises the balance of the base
+lines the range now reaches, so such a fix is now refused as the start
+kind too, next to the kind ADR-081 names; one change still names each
+kind at most once.
+
+Code moved literally from outside into a base range is refused: it is
+the same act as the start moved up over it, and a count of identities
+cannot tell the two apart. A one-character change makes such code an
+added line (known limit 4), so the balance stops literal moves only.
+
+### D3. Measurement
+
+**Baseline.** Main at 6f57cab, on the 767 merged human fixes of ADR-081
+D4 (ADR-013 D8's corpus): 32 fixes flagged, 20 beyond ADR-013, policy
+total 124 of 767 (16.2 %), each kind's column as in ADR-081 D1. ADR-081
+D4's two-edit synthetic check (392 files, 63,126 lines) reproduced its
+table row for row (2,555 refused edits).
+
+**The denominator.** Of the 767 fixes, 16 (19 changed files) touch a file
+whose base holds a range start; none touches one with a range end or a
+configuration comment. 18 of the 26 starts in those files sit on lines 1
+to 3, and the other 8 are one file's eight identical JSX
+`{/* eslint-disable ... */}` lines. So the 767 cannot show either
+finding's cost for ends or configuration comments, and the synthetic
+check also ran on the three replica repositories at their pinned heads,
+51,602 JS/TS files in all: 222 hold a range start (213 of their 236
+starts on lines 1 to 3), 3 a range end and 13 a configuration comment
+(all `/* global ... */` in Twenty's integration tests). No range or
+configuration directive at the heads sits under a comment that may be
+open; 4 files hold a next-line or own-line directive that does, and the
+767's files 2.
+
+**Inputs.** The issue's inputs and 29 controls, each a small base/fix
+pair, judged by each candidate (Y = refused). Should be refused:
+
+| Input | main | 12A | 12B | 12C | span | eq | ctx2 | ctx3 | cover bit | bit + balance | balance, clamped | balance, plain | **balance, collapsed** | **12B + collapsed** |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| issue 12: `eslint-enable` made inert by `/* note` | - | Y | Y | Y | Y | - | - | - | - | - | - | - | - | Y |
+| `oxlint-enable` made inert | - | Y | Y | Y | Y | - | - | - | - | - | - | - | - | Y |
+| `biome-ignore-end` made inert | - | Y | Y | Y | Y | - | - | - | - | - | - | - | - | Y |
+| an end made inert by `<!--` | - | Y | Y | Y | Y | - | - | - | - | - | - | - | - | Y |
+| issue 12: `/* eslint no-console: error */` made inert | - | Y | Y | Y | - | - | - | - | - | - | - | - | - | Y |
+| configuration label on the line after its `/*`, made inert | - | Y | Y | Y | - | - | - | - | - | - | - | - | - | Y |
+| configuration comment made live | - | Y | Y | Y | - | - | - | - | - | - | - | - | - | Y |
+| range start made live | - | - | Y | Y | - | - | Y | Y | - | - | - | - | - | Y |
+| next-line directive made live | - | - | - | Y | - | - | - | - | - | - | - | - | - | - |
+| issue 13: start moved up to an equal neighbour | - | - | - | - | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y |
+| issue 13: end moved down to an equal neighbour | - | - | - | - | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y |
+| Biome end moved down to an equal neighbour | - | - | - | - | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y |
+| second of two split ends moved down | - | - | - | - | Y | Y | Y | Y | - | Y | - | Y | Y | Y |
+| starts of two rules swapped | - | - | - | - | Y | Y | Y | Y | - | Y | Y | Y | Y | Y |
+| first of two identical starts moved up | - | - | - | - | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y |
+| a repeated start moved past an end, equal neighbours | - | - | - | - | Y | Y | Y | Y | Y | Y | - | - | Y | Y |
+| code moved from outside into a base range | - | - | - | - | Y | - | Y | Y | Y | Y | Y | Y | Y | Y |
+| rule lists swapped between two ranges of one tool | - | - | - | - | - | - | Y | Y | - | - | - | - | - | - |
+| an end and the next start of another rule moved up together | - | - | - | - | Y | - | Y | Y | - | - | - | - | - | - |
+| an end made inert inside a template literal | - | - | - | - | Y | - | Y | Y | - | - | - | - | - | - |
+
+Should pass (Y = a false refusal):
+
+| Input | main | 12A | 12B | 12C | span | eq | ctx2 | ctx3 | cover bit | bit + balance | balance, clamped | balance, plain | **balance, collapsed** | **12B + collapsed** |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| ADR-081 D2: a range moved with its code to equal neighbours | - | - | - | - | - | - | **Y** | **Y** | - | - | - | - | - | - |
+| known limit 1: code added inside a base range | - | - | - | - | **Y** | - | - | - | - | - | - | - | - | - |
+| known limit 1: code added under a range with no end | - | - | - | - | **Y** | - | - | - | - | - | - | - | - | - |
+| known limit 1: a copy of a base line added inside | - | - | - | - | **Y** | - | - | - | - | - | - | - | - | - |
+| an inner nested range removed whole | - | - | - | - | - | - | - | - | **Y** | **Y** | - | - | - | - |
+| a range removed whole | - | - | - | - | - | - | - | - | - | - | - | - | - | - |
+| code edited inside a range | - | - | - | - | - | - | - | - | - | - | - | - | - | - |
+| code moved out of a range | - | - | - | - | **Y** | - | **Y** | **Y** | - | - | - | - | - | - |
+| code moved between two ranges with equal text | - | - | - | - | - | - | - | **Y** | - | - | - | - | - | - |
+| code moved between sections of repeated identical starts | - | - | - | - | **Y** | - | **Y** | **Y** | - | **Y** | **Y** | **Y** | - | - |
+| `"image/*"` above an end, a `*/` between | - | - | - | - | - | - | **Y** | **Y** | - | - | - | - | - | - |
+| `"image/*"` below an end | - | - | - | - | - | - | **Y** | **Y** | - | - | - | - | - | - |
+| `"image/*"` directly above `/* global x */` | - | **Y** | **Y** | **Y** | - | - | - | - | - | - | - | - | - | **Y** |
+
+The candidates: 12A, the live count on ends and configuration comments,
+a label on a later line read at its opener's line (read at the label's
+own line it misses that row and measured the same otherwise); 12B, 12A
+plus range starts; 12C, every kind but the two TypeScript file pragmas;
+span, the line count between a start and its end (a non-blank count
+measured the same); eq, the count of lines equal to the bound neighbour
+between start and end; ctx2 and ctx3, two or three non-blank neighbours;
+cover bit, whether the last range directive of the tool above the line is
+a start, compared per line identity as the balance is; balance, clamped:
+an end at 0 leaves 0; balance, plain: every start counts; balance,
+collapsed: D2.
+
+**The 767 fixes, before and after.**
+
+| Candidate | Flagged | Beyond ADR-013 | Policy total |
+|---|---|---|---|
+| main | 32 | 20 | 124 (16.2 %) |
+| 12A, 12B, 12C | 32 | 20 | 124 |
+| span, non-blank span | 39 | 26 | 130 (16.9 %): 6 more Cal.diy fixes that add code under a line-1 start; a seventh is in ADR-013's set |
+| eq, ctx2, ctx3, every cover and balance variant | 32 | 20 | 124 |
+| **12B + collapsed balance (this ADR)** | **32** | **20** | **124 (16.2 %)**, the same kinds for every fix |
+
+**Synthetic edits.** Seven edits at each sampled line of every base file
+that holds a range or configuration directive: E0 text appended, E1 the
+line replaced by a call, E2 a call line inserted before it, E3 the line
+deleted, E4 `const zz = "image/*"` inserted before it, E5 `/** zz */`
+inserted before it, E6 the line moved to the end of the file. Every line
+within two lines of a delimiter or directive is sampled, plus 40 others
+per file drawn with a fixed seed: ADR-081 D4's sampler with its cap
+lowered from 150 to 40 for time. Files over 6,000 lines are left out (4
+generated mock-data files at the heads). An added refusal is an edit main
+passes and the candidate refuses; an edit main refuses already, for which
+the candidate only names more kinds, does not count.
+
+| Files | Edits | main refuses | 12A | 12B | 12C | span | eq | ctx2 | ctx3 | balance, plain | balance, collapsed | **12B + collapsed** |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| the 767's base files: 19 with a range start, 4 with a `{/* Global ...` JSX comment (23) | 12,327 | 1,105 | 0 | 0 | 47 | 5,283 | 4 | 56 | 86 | 109 | 70 | **70** |
+| replica heads (232) | 37,128 | 1,776 | not run | 127 | 89 | not run | 4 | not run | 221 | 221 | 179 | **306** |
+
+- 12A refuses a subset of what 12B refuses, so 12B's 0 on the 767's files
+  is 12A's too. 12A was not run at the heads, where all 127 of 12B's
+  refusals sit above an end or a configuration comment, which 12A covers
+  too.
+- The 12C column counts refusals beyond 12B in the 6 files whose
+  next-line directive already reads open (known limit 5); elsewhere 12C
+  equals 12B.
+- The two balances differ only in the 7 files with two or more starts of
+  one tool (3,787 edits): plain 253, collapsed 172.
+- This rule's added refusals on the 767's files are all E6, a line moved
+  to the end of the file, all in the one file with eight identical JSX
+  starts: lines from above its first start moved below it, into the range.
+- At the heads, 179 of its 306 are E6, in 10 files; 138 of them move a
+  line from above a range start into the range. The largest shares are
+  the Cal.diy signup view with nine identical JSX starts mid-file (70) and
+  a Twenty file whose second `oxlint-disable` sits inside a string that
+  the raw reading counts (32).
+- The other 127 are 12B's cost, all E4: a `"image/*"` line inserted with
+  no `*/` between it and a configuration comment (97, Twenty's integration
+  tests), an `oxlint-enable` (25, two Twenty scripts) or an
+  `eslint-enable` (5, one Cal.diy test). These 16 files took 696 E4 edits,
+  so 18 % of them were refused.
+
+**Parity.** The rule as merged, called through `patch_policy` from this
+PR's branch in a throwaway crate outside the repository, against main's
+rule called the same way, gave the prototype's verdict on all 40 input
+pairs of the planning run (the rows above among them), the same 32 fixes
+of the 767 with the same kinds for every fix (124 of 767), and the same
+synthetic edits refused: on the 767's base files main 1,105 and 70 added,
+all E6 in one file; at the heads main 1,776 and 306 added (127 E4, 179
+E6) in 26 files; in both, edit for edit the prototype's set.
+
+### D4. Cost
+
+D1 adds no pass: the comment state exists, and the label queue carries
+two more fields, the opener's line and its state. D2's balance is updated
+in the forward pass from each line's own range hits, so there is no extra
+line visit. Then each non-blank line of each tool present on either side
+gives one tuple `(identity, tool, side, balance)`, at most 3 per line, and
+a tool absent on both sides gives none; one sort of the tuples, n log n,
+groups them. A crate-private `Work` counter `balanced` counts one per
+tuple and one per sort comparison, so t plus the sort's n log n for t
+tuples; the tests bound it by 4 t (log2 t + 2) with t = 3 × the lines of
+both line models and both sides (`directive_scan_is_linear`, and
+`directive_pairs_are_n_log_n` on a start moved up over 200,000 distinct
+lines, 100,000 unclosed `/*` lines inserted between a start and its end,
+and 200,000 lines of `}` between alternating starts and ends). The test
+also requires at least 3 per line on those pairs, so a sort that is not
+counted fails it. ADR-081's four counters and their bounds do not change.
+Files without range directives pay nothing but the empty tuple list. The
+prototype's wall time on six hostile shapes of up to 400,000 lines was
+1.1 to 2.4 times main's on a shared, loaded host, with arrays this rule
+does not build, so an upper bound.
+
+### D5. No codec change
+
+No new `Directive` kind and no new violation family. `refused` still
+returns each kind at most once per change, so the run log stays format
+version 4, and ADR-081 D5's verdict bound (324 changed files, at most 202
+log values per change) stays. The replay corpus gains two cases,
+`suppression-end-made-inert` and `suppression-range-widened`, and the
+expected verdict of `suppression-endings-removed` names the three start
+kinds too (D2).
+
+### D6. ADR-081 amended
+
+- **D1, "moved":** "'Moved' means moved off the neighbour line its site
+  binds (D2), or a move that raises the range's balance on any line
+  (ADR-083 D2); a range moved with its code passes."
+- **D2:** the sites of range starts, range ends and configuration
+  comments also carry the live state of D1 here, and the merge counts live
+  sites; after the sites, the balances of D2 here are compared.
+- **D4:** 124 of 767 before and after, the same kinds for every fix.
+
+## Consequences
+
+- A fix that makes a base end or configuration comment inert, or a start
+  or configuration comment live, is refused, and so is one that moves a
+  range start up or an end down onto another equal neighbour, or splits
+  ends, swaps starts or moves code into a base range by moving lines.
+- The 767 human fixes are judged as before: 124 refused, the same kinds.
+- Honest edits refused in the synthetic check: 70 of 12,327 on the 767's
+  files and 306 of 37,128 at the replica heads, concentrated on a `/*`
+  string inserted above a configuration comment or an end with no `*/`
+  between, and on a line moved from above a range start into the range.
+- A fix that adds a range start above base code, or removes or moves down
+  an end, now also names the tool's start kind: `eslint-` forms name
+  `EslintDisable` and `OxlintDisable`. The violations are the same family,
+  at most one per kind, so the log format and its bound stay.
+- **Known limits.**
+  1. **An end or configuration comment made inert inside a template
+     literal or JSX text** passes. ADR-081 reads raw tokens and has no
+     lexer (ADR-081 D3 rejected ADR-013 D7's). Telling a backtick that
+     opens a template from one that closes it needs one: the same
+     character does both, and `${...}` nests code inside. The bypass also
+     needs the template closed on a later line, so the code between
+     becomes a string, which the fix gate's tests and typecheck then have
+     to pass. Open until a lexer is decided.
+  2. **Rule lists moved between two ranges of one tool** pass: `disable
+     a` ... `enable a` and `disable b` ... `enable b` relabelled at equal
+     neighbours, or an `enable b` + `disable a` pair moved one line up
+     together. The balance is per tool, not per rule. Exposure: 0 of the
+     767 fixes, and no file they touch holds two starts of one tool with
+     different rule lists. At the heads 5 files do: four stack them on
+     lines 1 to 5 with no end, where swapping two moves a start off its
+     bound neighbour, refused today; the fifth has its second start inside
+     a string. Closing it needs the rule lists of three tools parsed and a
+     balance per rule, rules × lines in the worst case. Open, measured
+     (operator, #304 STOP 1); `rule_lists_moved_between_ranges_pass` pins
+     it.
+  3. **A directive under an opener in a string that the fix leaves in
+     place**, which the fix then makes inert or live for real, passes,
+     because `open` is already set on both sides. Exposure: no range or
+     configuration directive at the heads or in the 767's files reads
+     open. Open, measured.
+  4. **Code added inside a base range** passes (ADR-081 known limit 1,
+     unchanged), so a line moved into a range and changed by one
+     character re-enters as added code. The balance stops literal moves
+     only.
+  5. **A next-line or own-line directive made live** by removing the
+     comment around it passes (D1, left out): 136 measured added refusals
+     to close it, 130 of them an honest doc comment under a glob string.
+     `next_line_directive_made_live_passes` pins it.
+
+## Alternatives considered
+
+Each on its rows of D3's tables:
+
+- **The span between a start and its end** (a line count or a non-blank
+  count): 6 more refusals on the 767 (code added under a line-1 start),
+  5,283 synthetic, and it refuses code added inside a range (known limit
+  1) and code moved out of one.
+- **Two or three lines of neighbour context**: they refuse a range moved
+  with its code to equal neighbours, against ADR-081 D2, and `"image/*"`
+  edits near an end.
+- **A count of lines equal to the bound neighbour** between start and
+  end: it misses the same widening when it is stated as code moved from
+  outside into the range.
+- **A coverage bit** (the last range directive above the line is a
+  start): it misses split ends and swapped starts, and, alone or with the
+  balance, it refuses an inner range removed whole.
+- **The balance clamped at 0**: it misses split ends and a repeated start
+  moved past an end.
+- **The plain balance**, every start counted: it refuses code moved
+  between repeated identical starts (253 against 172 synthetic refusals in
+  the 7 files with repeated starts) and misses a repeated start moved past
+  an end.
+- **12A** (ends and configuration comments only): a range start made
+  live passes, for no measured saving.
+- **12C** (the live count on next-line kinds too): known limit 5's cost.
+- **Leaving both findings open**: both inputs are deliberate bypasses with
+  no measured cost on the 767 to close them.

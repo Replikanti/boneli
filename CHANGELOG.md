@@ -2614,6 +2614,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ChecksProbed`, and a version 1 log is refused by its version. A build
   log holds at most 194 events (162 before), and the longest
   `ChecksProbed` line is bounded by 278,528 B.
+- The patch policy refuses a fix that widens a base range directive or
+  makes one live or inert (#304, ADR-083, accepted; amends ADR-081 D1, D2
+  and D4). A range start, a range end or an ESLint configuration comment
+  now also counts as live when no block comment can be open at the start
+  of its opener's line: one made live (a start, a configuration comment)
+  or inert (an end, a configuration comment) is refused, so an unclosed
+  `/*` inserted above an `eslint-enable` no longer lets the range reach
+  the end of the file. And per tool (ESLint; oxlint, which reads the
+  `eslint-` forms too; Biome) every line has a balance of range starts
+  minus ends above it, a repeated identical start not counted: a fix that
+  raises the balance of a line the base holds, its added copies set
+  aside, is refused as that tool's start, so a start moved up or an end
+  moved down to an equal neighbour line is refused while a range moved
+  with its code passes. A fix that adds a start above base code or
+  removes an end now also names the start kinds. On the 767 merged human
+  fixes of ADR-013 D8 the policy refuses 124 before and after, the same
+  kinds for every fix; seven synthetic edits per sampled line of the base
+  files holding such directives add 70 refusals on the 767's files and
+  306 at the replica heads. Rule lists moved between two ranges of one
+  tool still pass (ADR-083 known limit 2). The log format (version 4)
+  and the verdict bound (324 changed files) stay.
 - The patch policy refuses suppression directives (#282, ADR-081, accepted;
   amends ADR-013 D2 and D7, ADR-023 D5 and D7, ADR-012 D3 and ADR-069 D5).
   New family `PatchViolation::SuppressesChecks { index, directive }` after
