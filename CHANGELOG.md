@@ -2606,7 +2606,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   each case with its mutant: 169 clauses and 226 mutant cases. `replica::check_probe_shapes` pins
   the verdict of each shape, and `scripted_fixture`'s agent declares a
   `grep` lint, which is kept, and a `/bin/true` typecheck, which J9
-  drops; the node fixture gains `lib/sum.js`, its one place.
+  drops; the node fixture gains `util/greet.js`, its one place.
 
 ### Changed
 

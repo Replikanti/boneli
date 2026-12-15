@@ -129,11 +129,11 @@ fn egress_process_passes_contract() {
 }
 
 /// The code checks the scripted agent declares (ADR-080): a lint that
-/// finds the lint plant's first line in `lib/`, where the fixture's one
+/// finds the lint plant's first line in `util/`, where the fixture's one
 /// place is, and a typecheck that reads nothing.
 const AGENT_CHECKS: &str = r#"
 [checks.lint]
-run = ["/bin/sh", "-c", "cd /workspace && if grep -rqE '^debugger;?$' lib; then exit 1; fi"]
+run = ["/bin/sh", "-c", "cd /workspace && if grep -rqE '^debugger;?$' util; then exit 1; fi"]
 failure_exit = 1
 after_setup = false
 wall_ms = 60000

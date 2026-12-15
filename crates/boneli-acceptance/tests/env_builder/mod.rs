@@ -799,7 +799,7 @@ mod repository {
         let files = repository_files();
         assert!(files.iter().all(|(p, _)| !left_out(p)), "{files:?}");
         for want in [
-            "lib/sum.js",
+            "util/greet.js",
             "package.json",
             "package-lock.json",
             "test/db.test.js",
@@ -820,11 +820,11 @@ mod repository {
         assert_eq!(
             paths,
             [
-                "lib/sum.js",
                 "package-lock.json",
                 "package.json",
                 "test/db.test.js",
-                "test/unit.test.js"
+                "test/unit.test.js",
+                "util/greet.js"
             ]
         );
     }
