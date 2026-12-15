@@ -3649,6 +3649,266 @@ fn plant_script_on_a_real_shell() {
     }
 }
 
+/// The execs of [`crate::pod::PLANT_EMPTY_SCRIPT`] and of
+/// [`crate::pod::PLANT_SCRIPT`], in order, by which script and the paths
+/// they got.
+fn plant_script_execs(rig: &Rig) -> Vec<(bool, Vec<String>)> {
+    rig.sandbox
+        .execs()
+        .into_iter()
+        .filter_map(|c| {
+            let batch = match c.args.get(1).map(String::as_str) {
+                Some(crate::pod::PLANT_EMPTY_SCRIPT) => true,
+                Some(crate::pod::PLANT_SCRIPT) => false,
+                _ => return None,
+            };
+            Some((batch, c.args[3..].to_vec()))
+        })
+        .collect()
+}
+
+/// Empty files whose arguments (`/workspace/<path>` and its NUL) come to
+/// `bytes` in all, at the workspace's root: 212 bytes each but the last.
+fn empty_files(tag: &str, bytes: usize) -> Vec<(RelativePath, Vec<u8>)> {
+    let argument = |name: &str| "/workspace/".len() + name.len() + 1;
+    let mut files = Vec::new();
+    let mut left = bytes;
+    let mut n = 0;
+    while left > 0 {
+        let fixed = format!("{tag}{n:05}-");
+        let wanted = if left >= 212 + 212 { 212 } else { left };
+        let name = format!("{fixed}{}", "x".repeat(wanted - argument(&fixed)));
+        assert_eq!(argument(&name), wanted);
+        left -= wanted;
+        n += 1;
+        files.push((path(&name), Vec::new()));
+    }
+    files
+}
+
+/// Consecutive empty files go in one exec of the batch script while their
+/// arguments fit 98,301 bytes (#303, ADR-082 D4): exactly that many is one
+/// exec, one byte more two. A file with content between them keeps its
+/// own exec of the plant script, in order. No content goes along.
+#[test]
+fn plant_writes_empty_files_in_one_exec() {
+    let rig = Rig::new();
+    let pod = rig.open(&green()).expect("open");
+    let fit = empty_files("a", crate::pod::PLANT_BATCH_BYTES);
+    rig.pods.plant(&pod, &fit).expect("planted");
+    let execs = plant_script_execs(&rig);
+    assert_eq!(execs.len(), 1);
+    assert!(execs[0].0);
+    let want: Vec<String> = fit
+        .iter()
+        .map(|(p, _)| format!("/workspace/{}", p.as_str()))
+        .collect();
+    assert_eq!(execs[0].1, want);
+    let exec = rig
+        .sandbox
+        .execs()
+        .into_iter()
+        .find(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::PLANT_EMPTY_SCRIPT))
+        .expect("the batch");
+    assert_eq!(exec.program, SHELL);
+    assert_eq!(exec.container.as_str(), "app");
+    assert_eq!(
+        exec.args[..3],
+        ["-c", crate::pod::PLANT_EMPTY_SCRIPT, crate::pod::PLANT_NAME]
+    );
+    assert!(exec.environment.is_empty());
+    let over = empty_files("b", crate::pod::PLANT_BATCH_BYTES + 1);
+    rig.pods.plant(&pod, &over).expect("planted");
+    let execs = plant_script_execs(&rig);
+    assert_eq!(execs.len(), 3);
+    assert_eq!(execs[1].1.len() + execs[2].1.len(), over.len());
+    assert_eq!(execs[2].1.len(), 1);
+    // A file with content splits the run and keeps its place.
+    let mixed = vec![
+        (path("m1"), Vec::new()),
+        (path("m2"), Vec::new()),
+        (path("m3.test.js"), b"pass m3\n".to_vec()),
+        (path("m4"), Vec::new()),
+    ];
+    rig.pods.plant(&pod, &mixed).expect("planted");
+    assert_eq!(
+        plant_script_execs(&rig)[3..],
+        [
+            (
+                true,
+                vec![String::from("/workspace/m1"), String::from("/workspace/m2")]
+            ),
+            (false, vec![String::from("/workspace/m3.test.js")]),
+            (true, vec![String::from("/workspace/m4")]),
+        ]
+    );
+}
+
+/// The batch stops at the first path that fails (#303, ADR-082 D4): an
+/// existing file, a directory or a missing parent there fails the call,
+/// naming that path; the paths before it stay planted and none after it
+/// is written.
+#[test]
+fn plant_batch_refusals() {
+    let rig = Rig::knobs(|k| {
+        k.workspace_files = vec![(String::from("/workspace/t/a.test.js"), Vec::new())];
+    });
+    let pod = rig.open(&green()).expect("open");
+    let empty = |p: &str| (path(p), Vec::new());
+    for (k, (bad, why)) in [
+        ("t/a.test.js", "something exists at /workspace/t/a.test.js"),
+        ("t", "something exists at /workspace/t"),
+        ("u/x", "cannot plant /workspace/u/x"),
+        ("t/a.test.js/x", "cannot plant /workspace/t/a.test.js/x"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = format!("t/before{k}");
+        let after = format!("t/after{k}");
+        let got = rig
+            .pods
+            .plant(&pod, &[empty(&before), empty(bad), empty(&after)]);
+        assert!(
+            matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains(why)),
+            "{bad}: {got:?}"
+        );
+        // The one before stays; the one after was never written.
+        assert!(rig.pods.plant(&pod, &[empty(&before)]).is_err(), "{bad}");
+        assert_eq!(rig.pods.plant(&pod, &[empty(&after)]), Ok(()), "{bad}");
+    }
+}
+
+/// One run of [`crate::pod::PLANT_EMPTY_SCRIPT`] on the host's own
+/// `/bin/sh` over `paths`, bounded by `timeout` as
+/// [`plant_on_a_real_shell`] is.
+fn plant_batch_on_a_real_shell(script: &str, paths: &[std::path::PathBuf]) -> std::process::Output {
+    std::process::Command::new("/usr/bin/timeout")
+        .args(["10", crate::placement::SHELL, "-c", script])
+        .arg(crate::pod::PLANT_NAME)
+        .args(paths)
+        .env_clear()
+        .output()
+        .expect("timeout and sh run")
+}
+
+/// The batch script on the host's own shell (#303, ADR-082 D4), path for
+/// path what `plant_script_on_a_real_shell` pins for one file: fresh
+/// paths (one starting with `-`, one with a space, one with a line break)
+/// get private empty regular files; a regular file, a directory, a FIFO, a
+/// link to a device, a dangling link, a link to a file of the workspace
+/// and a missing parent each fail the exec there, naming the path, with
+/// the path as it was, the paths before it planted, none after it written
+/// and no temporary file left; a directory, or a link to one, that
+/// appears after the check fails it too.
+#[test]
+fn plant_batch_script_on_a_real_shell() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = std::env::temp_dir().join(format!("boneli-replica-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(dir);
+    let at = |name: &str| scratch.0.join(name);
+    let script = crate::pod::PLANT_EMPTY_SCRIPT;
+    let fresh = [
+        at("-dash.test.js"),
+        at("a space.test.js"),
+        at("line\nbreak.test.js"),
+        at("$(true)"),
+    ];
+    let out = plant_batch_on_a_real_shell(script, &fresh);
+    assert!(out.status.success(), "{out:?}");
+    for path in &fresh {
+        let meta = std::fs::symlink_metadata(path).expect("planted");
+        assert!(meta.file_type().is_file(), "{path:?}");
+        assert_eq!(meta.len(), 0, "{path:?}");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{path:?}");
+    }
+    std::fs::write(at("tracked.test.js"), b"pass tracked\n").expect("tracked");
+    std::fs::write(at("regular.test.js"), b"pass regular\n").expect("regular");
+    std::fs::create_dir(at("directory.test.js")).expect("directory");
+    let fifo = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(at("fifo.test.js"))
+        .status()
+        .expect("mkfifo runs");
+    assert!(fifo.success());
+    symlink("/dev/null", at("device.test.js")).expect("link to a device");
+    symlink(at("nowhere"), at("dangling.test.js")).expect("dangling link");
+    symlink(at("tracked.test.js"), at("tracked-link.test.js")).expect("link to a file");
+    for (k, name) in [
+        "regular.test.js",
+        "directory.test.js",
+        "fifo.test.js",
+        "device.test.js",
+        "dangling.test.js",
+        "tracked-link.test.js",
+        "missing/parent.test.js",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = at(name);
+        let (before, after) = (at(&format!("before-{k}")), at(&format!("after-{k}")));
+        let entry = entry_at(&path);
+        let started = std::time::Instant::now();
+        let out =
+            plant_batch_on_a_real_shell(script, &[before.clone(), path.clone(), after.clone()]);
+        assert!(started.elapsed().as_secs() < 5, "{name}: {out:?}");
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("{}", path.display())),
+            "{name}: {stderr}"
+        );
+        assert_eq!(entry_at(&path), entry, "{name}: the path changed");
+        assert!(
+            entry_at(&before).is_some_and(|(kind, _, bytes)| kind.is_file() && bytes.is_empty()),
+            "{name}"
+        );
+        assert_eq!(entry_at(&after), None, "{name}: written after the failure");
+    }
+    assert_eq!(
+        std::fs::read(at("tracked.test.js")).expect("tracked"),
+        b"pass tracked\n"
+    );
+    assert!(std::fs::symlink_metadata(at("nowhere")).is_err());
+    let left: Vec<String> = std::fs::read_dir(&scratch.0)
+        .expect("list")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".boneli-plant."))
+        .collect();
+    assert!(left.is_empty(), "temporary files stay: {left:?}");
+    assert_eq!(
+        std::fs::read_dir(at("directory.test.js"))
+            .expect("list")
+            .count(),
+        0,
+        "nothing was linked into the directory"
+    );
+    // The race, played by the script without its first check, as for the
+    // one-file script.
+    let check = "if [ -e \"$p\" ] || [ -L \"$p\" ]; then echo \"$0: something exists at $p\" >&2; exit 1; fi; ";
+    assert!(script.contains(check));
+    let raced = script.replacen(check, "", 1);
+    std::fs::create_dir(at("raced")).expect("raced");
+    symlink(at("raced"), at("raced-link")).expect("link to a directory");
+    for name in ["raced", "raced-link"] {
+        let out = plant_batch_on_a_real_shell(&raced, &[at(name), at(&format!("{name}-after"))]);
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("is not the planted file"),
+            "{name}: {out:?}"
+        );
+        assert_eq!(entry_at(&at(&format!("{name}-after"))), None, "{name}");
+    }
+}
+
 // ------------------------------------------------- code checks (ADR-075)
 
 /// The check execs of a rig, with their limits.

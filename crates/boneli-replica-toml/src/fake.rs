@@ -54,7 +54,8 @@
 //! - `/bin/rm`, `/bin/cat`, `/usr/bin/find`, the shim, and the shell with
 //!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`],
 //!   [`PLANT_SCRIPT`] over [`Knobs::workspace_files`], refusing any entry
-//!   at the path, and the placement's [`PLACE_START`] and
+//!   at the path, [`PLANT_EMPTY_SCRIPT`] the same way path by path, and
+//!   the placement's [`PLACE_START`] and
 //!   [`PLACE_APPEND`] on the pod's `/tmp` files, with their faults in [`Knobs`],
 //!   and the probe's [`PROBE_LOOK`] and [`PROBE_START`], which take a
 //!   regular file of the pod only, with the appends after them; a missing
@@ -85,8 +86,8 @@ use boneli_domain::RunId;
 use crate::junit::{write_node_shape, write_vitest_shape};
 use crate::placement::{PLACE_APPEND, PLACE_START, decode};
 use crate::pod::{
-    CAT, FIND, PLANT_SCRIPT, PLANT_VARIABLE, PROBE_LOOK, PROBE_NOT_LEFT, PROBE_START, PSQL_SCRIPT,
-    RM, STAT_SCRIPT, Timer,
+    CAT, FIND, PLANT_EMPTY_SCRIPT, PLANT_SCRIPT, PLANT_VARIABLE, PROBE_LOOK, PROBE_NOT_LEFT,
+    PROBE_START, PSQL_SCRIPT, RM, STAT_SCRIPT, Timer,
 };
 use crate::template::{MATCH_ALL, name_from_pattern};
 
@@ -365,6 +366,26 @@ impl FakeSandbox {
         else {
             return result(2, Vec::new(), "sh: C: parameter not set");
         };
+        Self::plant_at(pod, path, content)
+    }
+
+    /// [`PLANT_EMPTY_SCRIPT`]: [`PLANT_SCRIPT`]'s rule on each path from
+    /// `$1` on, with no content, up to the first that fails, which its
+    /// error names.
+    fn plant_empty(pod: &mut FakePod, args: &[String]) -> ExecResult {
+        for path in args.iter().skip(3) {
+            let out = Self::plant_at(pod, path, Vec::new());
+            if out.status != ExitStatus::Code(0) {
+                let mut stderr = out.stderr;
+                stderr.extend_from_slice(format!("\nboneli-plant: cannot plant {path}").as_bytes());
+                return ExecResult { stderr, ..out };
+            }
+        }
+        result(0, Vec::new(), "")
+    }
+
+    /// One path under [`PLANT_SCRIPT`]'s rule.
+    fn plant_at(pod: &mut FakePod, path: &str, content: Vec<u8>) -> ExecResult {
         let beneath = |dir: &str| pod.files.keys().any(|k| k.starts_with(&format!("{dir}/")));
         if pod.files.contains_key(path) || pod.links.contains(path) || beneath(path) {
             return result(
@@ -388,7 +409,7 @@ impl FakeSandbox {
                 "mktemp: failed to create file: No such file or directory",
             );
         }
-        pod.files.insert(path.clone(), content);
+        pod.files.insert(String::from(path), content);
         result(0, Vec::new(), "")
     }
 
@@ -664,6 +685,8 @@ impl FakeSandbox {
                     result(0, Vec::new(), "")
                 } else if script == PLANT_SCRIPT {
                     Self::plant(pod, args, environment)
+                } else if script == PLANT_EMPTY_SCRIPT {
+                    Self::plant_empty(pod, args)
                 } else if script == STAT_SCRIPT {
                     let at = args.get(3).map(String::as_str);
                     let stat = knobs

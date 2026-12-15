@@ -1251,9 +1251,10 @@ fn counted_lines(
         lines.push((
             format!("{l}.counted.{}", k + 1),
             format!(
-                "attempt {}, report green {}, passed {}, failed {}, errored {}, skipped {}, \
-                 empty suites {}, joined names {}, failure types {:?}",
+                "attempt {}, {} suite report(s), report green {}, passed {}, failed {}, \
+                 errored {}, skipped {}, empty suites {}, joined names {}, failure types {:?}",
                 c.attempt,
+                c.suites,
                 c.green,
                 c.passed,
                 c.failed,
@@ -1294,7 +1295,8 @@ fn counted_lines(
     }
     let last = run.proposals;
     // The judged attempt's counted runs: the trial and both confirmations,
-    // each a baseline report and a tally session, before P1's session.
+    // each its suites' reports merged and a tally session, before P1's
+    // session (#303, ADR-082 D1).
     let counted: Vec<_> = run
         .meter
         .counted
@@ -1303,9 +1305,19 @@ fn counted_lines(
         .collect();
     if counted.len() != 3 {
         failures.push(format!(
-            "{l}: {} counted baseline(s) in the judged attempt, 3 expected",
+            "{l}: {} counted run(s) in the judged attempt, 3 expected",
             counted.len()
         ));
+    }
+    // Each counted run runs every suite in its own call (#303, ADR-082
+    // D1), so each merges one report per suite.
+    for c in &counted {
+        if usize::try_from(c.suites).ok() != Some(suites) {
+            failures.push(format!(
+                "{l}: counted run {} merged {} suite report(s), {suites} expected",
+                c.run, c.suites
+            ));
+        }
     }
     let judged_sessions: Vec<_> = sessions.iter().filter(|s| s.0 == last).collect();
     if judged_sessions.len() < JUDGED_TALLY_SESSIONS {
@@ -1393,7 +1405,8 @@ fn row_verdict(row: &VitestRow, run: &BuildRun) -> (String, Vec<String>) {
 /// One check run of the sound row's adopted configuration and what it
 /// must show: the plain baseline green, its passes per file read from the
 /// report ([`report_files`]), as many files as the trial's tally has
-/// tokens (one per test file that ran), and as many passes as the suites
+/// tokens (one per test file and suite that ran it, #303), and as many
+/// passes as the suites
 /// and the build's three counted runs gave.
 fn check_failures(run: &BuildRun, check: &CheckRun) -> Vec<String> {
     let l = run.label;
@@ -1420,6 +1433,9 @@ fn check_failures(run: &BuildRun, check: &CheckRun) -> Vec<String> {
         .flat_map(|(record, _)| &record.lines)
         .filter_map(|line| line.split_once(' ').map(|(token, _)| token))
         .collect();
+    if tokens.is_empty() {
+        failures.push(format!("{l}: the trial's tally session holds no token"));
+    }
     if check.files.len() != tokens.len() {
         failures.push(format!(
             "{l}: the check run's report names {} file(s), the trial ran {}",

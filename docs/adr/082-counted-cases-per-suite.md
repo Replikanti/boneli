@@ -1,0 +1,228 @@
+# ADR-082: Counted cases per suite
+
+- Status: proposed
+- Date: 2026-12-15
+
+Amends ADR-072 D13 (a counted run's tokens, its runs and J7) and the plant
+pods of ADR-072 D7 (J3-J6) and D9; adds a batched plant to the pod adapter
+of ADR-058 and ADR-072 D4. ADR-072 stays unchanged as a file (README,
+"Lifecycle"); this ADR words each amendment.
+
+## Context
+
+Issue #303. ADR-072 D13 gives every counted file one token per counted
+run and expects each of the eight tally words exactly once under it. A
+configuration whose suites run one test file twice, each once (Cal.diy's
+`timezone` suite runs `*.timezone.test.ts`, which its `unit` suite runs
+again), therefore sends every word twice under that token, and J7 refuses
+a sound configuration: Cal.diy's sound row stopped at J7 with 16 lines
+under each of its four timezone files (replica-acceptance run
+48952501286).
+
+Summing the expected lines over the suites whose report holds the file
+does not do: marks belong to a token, so only the first suite's execution
+fails its counted cases, every counted case passes in a later suite, and a
+retry there (`--retry`, a failure-count rule) reruns nothing counted and
+still totals 2 x 8 lines (Alternatives, (a)).
+
+Two further things break under overlap. The plant pods of ADR-072 D7 hold
+every suite's plant file in one pod and run each suite there, so a suite
+whose files include another suite's plant name (Cal.diy's `unit` runs
+`boneli-plant.timezone.test.ts`) reports it twice, which J6 refuses; this
+is inferred from `plants()` and Cal.diy's pinned workspace, since that run
+stopped at J7 first. And the counted blocks wait with `setTimeout`, so a
+test file that turns fake timers on at its top and leaves them on
+(Node's `mock.timers`, vitest's `vi.useFakeTimers()`) holds the waits and
+the uncaught error: measured on Node 22.22.2, the timeout and uncaught
+cases then end `cancelledByParent` within about 10 ms instead of failing
+by their kinds, which the operator added to the scope.
+
+## Decision
+
+### D1. A token per (file, suite), planted between the suites
+
+A counted run no longer makes one `Selection::Baseline` call. It runs
+each suite with `Selection::Suite`, in configuration order, on the same
+run id and data copy, and concatenates the runs into one report, green
+only when every suite is green. `Suite` runs the same `baseline_on(arch)`
+argument list judged by the same verdict as the suite's part of
+`Baseline`, so the split changes no command.
+
+Each counted file gets one token per suite,
+`<file>-run-RR-SS-<id>-<n>`: `RR` the run, `SS` the suite's index in two
+digits (00 to 15, since `MAX_BUILD_SUITES` is 16, so `09` sorts before
+`10` byte for byte), `<id>` a fresh `Ids::run_id()` per suite and `<n>`
+the file's number in the run. Suite 0's tokens go into the commit as in
+ADR-072 D13. Before suite k >= 1 the runner plants suite k's tokens with
+one `Replica::plant` call, empty files, after suite k-1's call returned.
+The counted block keeps its rule, the newest sorted name beside its file
+that starts with `<file>-run-` and does not end in `.seen`, which in
+suite k is suite k's token: the block does not change.
+
+Nothing of suite k-1 runs at the boundary: every exec is PID 1 of its own
+PID namespace (ADR-042 D3, ADR-050 D1), so the kernel ends what it left
+when it exits. Services live on across suites (D2).
+
+The tally-line bound of ADR-072 D12 (`token + 1 + "assertion"` at most
+`MAX_TALLY_LINE_BYTES`, 256) and the commit-path collision check apply to
+every suite's token. A failed plant refuses the attempt at
+`TrialStep::Planted` and a failed suite at `Baseline`, which ends the run;
+the agent sees a count of the runner's own files, never a token name.
+Integrity B additionally requires each later token as an added empty
+regular file in the workspace's changes (`before` none, `after` a file
+with no bytes), else it refuses at `Integrity` with a count.
+
+### D2. J7 per cell
+
+J7 reads each tally line by its token, so by its cell (file f, suite s),
+never by the report it came with. Per cell:
+
+- every word is sent exactly once, or none is;
+- if suite s's report holds f's counted cases: exactly one execution under
+  T(f, s), each counted case exactly once with its first execution's
+  outcome, and T(f, s)'s marks for every failing word;
+- if it does not: no line under T(f, s).
+
+The per-suite rules of ADR-072 D13 stay (at least one counted case per
+suite, no exit 0 with a counted case failed), and so does the total over
+the run. `--retry`, an in-process retry, a failure-count rule or a second
+command each put a second execution into the rerunning suite's own cell,
+whatever another suite does with the file. A suite that runs f too few
+times leaves its cell empty against its report, and another suite's
+surplus never makes up for it, since it sits in that suite's cell.
+
+What a suite can do to another's lines: a later suite's token does not
+exist before its boundary and carries an id the pod has not seen; an
+earlier token is newest only if the newer one was hidden, which integrity
+B refuses and which leaves two executions or lines against a report
+without f in the earlier cell. The broker keeps lines outside the pod,
+so a suite can neither take one back nor replay one into another cell. A
+service started before the run lands its executions in the cell of the
+suite running at the time, which refuses them as a second execution or as
+lines without report cases; a service that waits for a token and writes
+lines itself names the plants' channel, ADR-072's residual 1. ADR-072's
+residuals 1 to 5 are unchanged; residual 2 (a retry by repository test
+name in the process) applies per suite as it applied per run.
+
+`covered[k]`, the places a plant may go for suite k, becomes the places
+of files routed to k that ran in suite k; ADR-072 counted any suite.
+
+### D3. Plant groups
+
+The suites of an attempt fall into plant groups. An edge {U, T} joins two
+suites when the trial saw suite U run a file routed to T, or when T's
+plant name `boneli-plant<suffix>` ends with one of U's declared suffixes.
+Groups are formed first fit in suite order: a suite joins the first group
+with none of its edges, else opens a new one. Each group gets its own
+pod P1 (an `Agent` pod with a tally session of its own) and pod P2 (a
+`Verify` pod) holding only its suites' plant files; the run tags are `p1`
+and `p2` for the first group and `p1-g<g>` and `p2-g<g>` for group g >= 1.
+Every suite is in exactly one group, so the observations combine as
+before. Without overlap there is one group, the pods ADR-072 opens.
+
+Cal.diy's suites [timezone, integration, unit] give {timezone,
+integration} and {unit}: `.test.ts` matches
+`boneli-plant.timezone.test.ts` and not `boneli-plant.integration-test.ts`.
+Its plant pods go from 2 to 4. Documenso (every token exactly 8 lines in
+its sound row) and the fixture keep one group. A suite whose command runs
+a group-mate's plant file through a glob of its own is still refused by
+J6: a refusal, never a pass, of ADR-072's residual 3's class.
+
+### D4. Empty plants in one exec
+
+`plant` in the pod adapter writes consecutive empty files with one exec
+of `PLANT_EMPTY_SCRIPT`, `PLANT_SCRIPT`'s rule for each path argument in
+order with no content: nothing at the path, an empty `mktemp` file beside
+it, `ln` to the path, the path a regular file that is that file. The first
+path that fails ends the exec and is named in its error; the paths before
+it stay planted and none after it is written, as with one exec per file.
+Non-empty files keep `PLANT_SCRIPT` in order; the port's contract does
+not change.
+
+One exec takes at most 98,301 bytes of path arguments, each
+`/workspace/<path>` with its NUL: the artifact placement's chunk
+(ADR-070 D4). Linux gives an exec's arguments and environment at least
+32 pages, 131,072 bytes, whatever the stack limit (`fs/exec.c`); the
+paths, one 8-byte pointer per path (a path is at least 12 bytes with its
+NUL, so at most 8,192 paths and 65,536 bytes of pointers) and the
+script's few hundred bytes stay inside that. Without it a boundary costs
+one exec per counted file: 451 test files at Cal.diy's pinned commit,
+counted from the commit's tree by the suffixes and vitest's default
+names. Their token paths come to 52,478 bytes with a 26-character id, so
+one exec per boundary.
+
+### D5. Waits that call no timer function
+
+The `node:test` counted block waits with
+`Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms).value`,
+which no fake timer replaces, and keeps a `MessagePort` of
+`node:worker_threads` with a listener open until the wait ends, since a
+pending `waitAsync` alone does not keep a `node --test` process alive. Its
+uncaught case throws from `process.nextTick`, which `mock.timers` does not
+fake. Measured on Node 22.22.2 with `mock.timers.enable()` at the top of
+the file (setTimeout, setInterval, setImmediate and Date faked): the slow
+case `testCodeFailure` after about 405 ms, the timeout case
+`testTimeoutFailure` at about 400 ms, the uncaught case
+`uncaughtException`, the hook case `hookFailed`, each tally word once;
+the file and a plain one in 1,453 ms. Today's forms gave
+`cancelledByParent` for every failing case. The block grows from 4,188 to
+4,591 bytes, inside the 65,536-byte plant bound.
+
+Vitest's block changes the same way in the second part of #303, with the
+Cal.diy run that measures it: vitest's default fakes also patch the
+`timers` modules, and its own test timeout keeps timers saved before the
+file loaded, as Node's does.
+
+## Consequences
+
+- **Positive:** a configuration whose suites run one file each once is
+  judged, and a rerun in any suite is refused in that suite's cell, in
+  either suite order. Counted cases fail by their kinds under a file's
+  fake timers in `node:test`.
+- **Negative:** a counted run plants `suites - 1` times, one exec each at
+  Cal.diy's size, and a configuration with overlap opens two more plant
+  pods per extra group (Cal.diy: +2 pods per attempt, each about one
+  suite run). The tally session of a counted run still caps at 512
+  counted executions (`MAX_COUNTED_FILES`, 4,096 lines / 8 words), now
+  over all suites; Cal.diy has 437 with its timezone suite, Documenso 37,
+  the fixture 4 with the overlap file. A run over the cap is refused as
+  an incomplete record, never green.
+- **Unchanged:** an `Operator` build's runs, the commit's checkout, the
+  adopted configuration and ADR-072's residuals.
+- **Edge case, no limit:** a file that mocks a module the block imports
+  (`node:worker_threads` through Node's module mocks, which Node 22 runs
+  only under `--experimental-test-module-mocks`) makes the wait throw,
+  so the counted cases fail by a `TypeError` instead of their own kinds.
+  They still fail and still send their lines once, so J7's verdict does
+  not change.
+
+## Alternatives considered
+
+- **(a) One token per file, the expected lines summed over the suites
+  whose report holds it.** Rejected: marks are per token, so a later
+  suite meets no counted failure; a retry there reruns nothing counted,
+  and a replayed report beside a suite that ran the file twice also
+  totals 2 x 8 (#303, plan Design 4).
+- **(b) A suite identity in the exec environment, every token planted up
+  front.** Rejected: a new channel through the adapter, both templates
+  and the memory adapter, and a task runner that passes only declared
+  variables (turbo's strict mode) would hide it and refuse sound
+  configurations. Planting between suites needs no channel.
+- **(c) Epochs in the tally broker.** Rejected: the tally is one-way, so a
+  block cannot learn its epoch for its marks, and attributing lines by
+  arrival races with lines still queued when an exec ends.
+- **One pod pair per suite for the plants.** Rejected: Cal.diy would open
+  6 plant pods per attempt instead of 4, and suites without overlap gain
+  nothing from their own pods.
+- **Vitest's internal timers.** Rejected as a wait for the block: they are
+  vitest's private API, change between versions, and are no more out of
+  reach of a module mock than `Atomics`.
+
+## Accept when
+
+The second part of #303 runs Cal.diy's sound row with its timezone suite
+`Ready` and its rerun rows refused by J7 on x86_64 and arm64 in
+`replica-acceptance`, with vitest's block on the timer-free wait and the
+counted cases failing by their kinds; and this part's
+`agent::env_builder_overlap` tests are green on both legs of
+`oci-acceptance`.

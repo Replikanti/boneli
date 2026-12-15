@@ -32,8 +32,8 @@ use boneli_app::{
     CaseOutcome, CatalogueImage, Clock, EgressRecord, EnvironmentAgent, Git, Ids, ImageOrigin,
     Limits, OnboardRepo, OnboardRequest, Onboarded, PLANT_TEMPLATES, Phase, PodLimits,
     PrepareReport, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
-    RunData, RunnerPlants, SandboxId, Selection, SuiteInfo, Tally, TallyError, TallyRecord,
-    TallySession, TestReport, TreeFiles, WorkspaceBytes, replay_build,
+    RunData, RunnerPlants, SandboxId, Selection, SuiteInfo, SuiteRun, Tally, TallyError,
+    TallyRecord, TallySession, TestReport, TreeFiles, WorkspaceBytes, replay_build,
 };
 use boneli_app::{
     Egress as EgressPort, EnvironmentProposal, EnvironmentRequest, ExcludedFiles, ImageStore,
@@ -156,10 +156,28 @@ pub fn tree_problems(tree: &TreeFiles) -> Vec<String> {
 /// The repository in `scratch`: [`repository_files`] in one commit on
 /// `main`, its `GitCli` over a `file://` URL, the URL and the commit.
 pub fn fixture_repo(scratch: &Scratch) -> (GitCli, RepoUrl, CommitSha) {
+    fixture_repo_with(scratch, &[])
+}
+
+/// [`fixture_repo`] with `extra` files beside the fixture's, by path
+/// (#303: a test file a second suite runs too). An extra path the fixture
+/// already has fails the setup.
+pub fn fixture_repo_with(
+    scratch: &Scratch,
+    extra: &[(&str, &[u8])],
+) -> (GitCli, RepoUrl, CommitSha) {
     let source = scratch.path("repo");
     fs::create_dir(&source).expect("mkdir repo");
     fixture_git(&source, &["init", "-q", "-b", "main", "."]);
-    for (path, bytes) in repository_files() {
+    let mut files = repository_files();
+    for (path, bytes) in extra {
+        assert!(
+            files.iter().all(|(p, _)| p != path),
+            "the fixture has {path} already"
+        );
+        files.push(((*path).to_owned(), bytes.to_vec()));
+    }
+    for (path, bytes) in files {
         let at = source.join(&path);
         fs::create_dir_all(at.parent().expect("a parent")).expect("mkdir -p");
         fs::write(&at, bytes).expect("a repository file");
@@ -352,21 +370,34 @@ pub struct Meter {
     pub opened: BTreeMap<String, u64>,
     /// Each export's bytes.
     pub export_bytes: Vec<u64>,
-    /// What each `Selection::Baseline` report held, in call order: in an
-    /// agent's build these are the counted runs, the trial and both
-    /// confirmations (ADR-072, D13).
+    /// One report per counted run (#303, ADR-082 D1), in call order: the
+    /// `Suite` reports of a run id ending in `-r<k>` merged into one, so
+    /// in an agent's build these are the trial and both confirmations
+    /// (ADR-072, D13). A run whose suite call failed is left out; P1 and
+    /// P2 run under other ids.
     pub counted: Vec<CountedReport>,
     /// Each single test on the planted unhandled case, P2's (ADR-072, D7
     /// and D15), in call order.
     pub unhandled_singles: Vec<(u32, String)>,
+    /// The counted runs (#303, ADR-082 D1): per run id ending in `-r<k>`,
+    /// the summed time of its `Suite` calls, one per suite in order.
+    pub counted_runs: BTreeMap<String, u64>,
+    /// Every suite run a `test` call reported, by its run id, in call
+    /// order.
+    pub suite_runs: Vec<(String, SuiteRun)>,
 }
 
-/// The counts of one baseline report, as the build saw it before the
-/// judge: the counted block's failing cases are in it.
+/// The counts of one counted run's reports, its suites' merged, as the
+/// build saw them before the judge: the counted block's failing cases are
+/// in them.
 #[derive(Clone, Debug, Default)]
 pub struct CountedReport {
     /// The proposal it belongs to (1 for the first attempt).
     pub attempt: u32,
+    /// The counted run's id, `<build>-a<attempt>-r<k>`.
+    pub run: String,
+    /// How many `Suite` reports are merged into it: one per suite.
+    pub suites: u64,
     /// The report's own green, before J7: false whenever a counted case
     /// failed, which every counted run has.
     pub green: bool,
@@ -388,9 +419,11 @@ pub struct CountedReport {
 }
 
 impl CountedReport {
-    fn of(attempt: u32, report: &TestReport) -> CountedReport {
+    fn of(attempt: u32, run: &str, report: &TestReport) -> CountedReport {
         let mut out = CountedReport {
             attempt,
+            run: run.to_owned(),
+            suites: 1,
             green: report.green,
             ..CountedReport::default()
         };
@@ -423,6 +456,22 @@ impl CountedReport {
             }
         }
         out
+    }
+
+    /// Adds a later suite's report of the same run: green only when both
+    /// are, every count summed.
+    fn add(&mut self, other: &CountedReport) {
+        self.suites += other.suites;
+        self.green &= other.green;
+        self.passed += other.passed;
+        self.failed += other.failed;
+        self.errored += other.errored;
+        self.skipped += other.skipped;
+        self.empty_suites += other.empty_suites;
+        self.joined += other.joined;
+        for (kind, n) in &other.failure_types {
+            *self.failure_types.entry(kind.clone()).or_default() += n;
+        }
     }
 }
 
@@ -581,12 +630,26 @@ impl Replica for Metered<'_> {
             Selection::File { .. } => "test.file",
             Selection::Suite { .. } => "test.suite",
         };
+        let started = Instant::now();
         let out = self.timed(method, || self.inner.test(pod, run, selection));
+        let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let attempt = self.attempt();
+        let counted = matches!(selection, Selection::Suite { .. }) && is_counted_run(run.as_str());
         let mut meter = self.meter.lock().unwrap_or_else(PoisonError::into_inner);
+        if counted {
+            let total = meter
+                .counted_runs
+                .entry(run.as_str().to_owned())
+                .or_default();
+            *total = total.saturating_add(ms);
+        }
         match (selection, &out) {
-            (Selection::Baseline, Ok(report)) => {
-                meter.counted.push(CountedReport::of(attempt, report));
+            (Selection::Suite { .. }, Ok(report)) if counted => {
+                let seen = CountedReport::of(attempt, run.as_str(), report);
+                match meter.counted.last_mut() {
+                    Some(last) if last.run == seen.run => last.add(&seen),
+                    _ => meter.counted.push(seen),
+                }
             }
             (Selection::Single { name, .. }, _) if name == PLANT_UNHANDLED => {
                 let seen = match &out {
@@ -602,6 +665,13 @@ impl Replica for Metered<'_> {
                 meter.unhandled_singles.push((attempt, seen));
             }
             _ => {}
+        }
+        if let Ok(report) = &out {
+            for suite in &report.runs {
+                meter
+                    .suite_runs
+                    .push((run.as_str().to_owned(), suite.clone()));
+            }
         }
         drop(meter);
         out
@@ -716,6 +786,10 @@ pub enum RigRepository {
     /// The `file://` repository made from `fixtures/replica-node`, with its
     /// `replica.toml` as the hand configuration ([`fixture_repo`]).
     Fixture,
+    /// The fixture's repository with more files beside its own, by path
+    /// from the repository's root ([`fixture_repo_with`]), and the same
+    /// hand configuration.
+    FixtureWith(Vec<(String, Vec<u8>)>),
     /// A repository on GitHub at a pinned commit, fetched over HTTPS as the
     /// runner fetches a base, and its hand configuration's text.
     Remote {
@@ -817,10 +891,21 @@ impl Rig {
         let sandbox = Arc::new(sandbox);
         let pods =
             ReplicaPods::new(parts(&sandbox, &image.store, policy)).expect("the replica parts");
-        let fixture = matches!(repository, RigRepository::Fixture);
+        let fixture = matches!(
+            repository,
+            RigRepository::Fixture | RigRepository::FixtureWith(_)
+        );
         let (git, repo, commit, hand_text) = match repository {
             RigRepository::Fixture => {
                 let (git, repo, commit) = fixture_repo(&scratch);
+                (git, repo, commit, hand_config())
+            }
+            RigRepository::FixtureWith(extra) => {
+                let extra: Vec<(&str, &[u8])> = extra
+                    .iter()
+                    .map(|(path, bytes)| (path.as_str(), bytes.as_slice()))
+                    .collect();
+                let (git, repo, commit) = fixture_repo_with(&scratch, &extra);
                 (git, repo, commit, hand_config())
             }
             RigRepository::Remote { url, commit, hand } => {
@@ -1428,22 +1513,29 @@ pub fn check_lines(label: &str, run: &CheckRun) -> Vec<(String, String)> {
     ]
 }
 
+/// Whether a run id is a counted run's, `<build>-a<attempt>-r<k>`
+/// (#303): plant pods' runs end in `-p1`, `-p2` or a group's tag.
+pub fn is_counted_run(run: &str) -> bool {
+    run.rsplit_once("-r")
+        .is_some_and(|(_, k)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// What the counted cases add to a baseline, like for like (ADR-072,
-/// D14): the mean baseline of the agent build's counted runs (the trial
-/// and both confirmations, every test file with its block, `Agent` pods
-/// with the tally broker) against the plain baseline of the same adopted
-/// configuration in the check run (no block, a `Verify` pod). The pod
-/// kinds still differ by the broker socket, and each side is one host's
-/// few runs.
+/// D14): the mean of the agent build's counted runs (the trial and both
+/// confirmations, every test file with its block, `Agent` pods with the
+/// tally broker), each the sum of its `Suite` calls with the plants
+/// between them left out (#303, ADR-082 D1), against the plain baseline
+/// of the same adopted configuration in the check run (no block, a
+/// `Verify` pod). The pod kinds still differ by the broker socket, and
+/// each side is one host's few runs.
 pub fn counted_cost_line(agent: &BuildRun, check: &CheckRun) -> (String, String) {
-    let counted = agent.meter.methods.get("test.baseline");
-    let value = match counted {
-        Some(t) if t.calls > 0 => {
-            let mean = t.total_ms / t.calls;
+    let runs = &agent.meter.counted_runs;
+    let value = match u64::try_from(runs.len()) {
+        Ok(n) if n > 0 => {
+            let mean = runs.values().sum::<u64>() / n;
             format!(
-                "counted baselines {mean} ms mean of {} run(s), plain baseline of the same \
+                "counted baselines {mean} ms mean of {n} run(s), plain baseline of the same \
                  configuration {} ms: {} ms more",
-                t.calls,
                 check.baseline_ms,
                 i128::from(mean) - i128::from(check.baseline_ms)
             )
