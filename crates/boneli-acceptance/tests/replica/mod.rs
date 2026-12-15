@@ -71,6 +71,7 @@ mod code_checks;
 mod documenso;
 pub(crate) mod driver;
 mod jest_fixture;
+mod open_check;
 
 use super::{
     NODE, OciRootfs, POSTGRES, Scratch, USER, dial, environment, parent, platform, workspace_plus,

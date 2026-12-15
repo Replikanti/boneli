@@ -539,11 +539,13 @@ fn not_text(data: &[u8]) -> Option<NotText> {
 }
 
 /// The longest symlink target Linux stores: 4,096 bytes fail with
-/// ENAMETOOLONG (ADR-013, D6).
-const MAX_TARGET: usize = 4095;
+/// ENAMETOOLONG (ADR-013, D6). Public for the gates' base-link rule
+/// (ADR-079, D4).
+pub const MAX_TARGET: usize = 4095;
 
 /// The most links one resolution follows, as Linux's ELOOP limit (40).
-const MAX_HOPS: usize = 40;
+/// Public for the gates' base-link rule (ADR-079, D4).
+pub const MAX_HOPS: usize = 40;
 
 /// The most walk states one protected link's resolution visits before the
 /// policy gives up and protects every path (ADR-013, D6).

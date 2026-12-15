@@ -967,7 +967,10 @@ reports the first failure.
   both layers: whether the new body asserts less is a semantic
   question, and a human merges. (2) Code under test can detect the test
   environment or rewrite its report while it runs: the runner and the
-  tested code share a uid and a process tree (ADR-007 D1). (3) Runner
+  tested code share a uid and a process tree (ADR-007 D1). What the
+  pod's setup and data steps write before the first run is judged since
+  ADR-079 (#288): the gates compare the workspace after every open with
+  the one it was opened from. (3) Runner
   paths and excluded files are as complete as the configuration; at a
   later base a glob can keep out a file the list does not name, and the
   replica acceptance checks the list at the pinned commit only. Test

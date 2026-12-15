@@ -125,7 +125,9 @@ environment = {}
 # typecheck reads the tree. The link cannot be a check path: a runner
 # path at a base link refuses every gate (ADR-065, D5). So the open
 # fails unless the link is still the base's, and a fix that changes it
-# ends the gate with a job failure, never a pass.
+# ends the gate with a job failure, never a pass. The fix gate refuses
+# such a fix before any pod since ADR-079, D4; this step covers the pods
+# outside the gates.
 [[setup.step]]
 container = "app"
 run = ["/bin/sh", "-c", "[ -L packages/prisma/.env ] && [ \"$(readlink packages/prisma/.env)\" = ../../.env ] || (echo 'packages/prisma/.env is not the base link to ../../.env' >&2; exit 1)"]

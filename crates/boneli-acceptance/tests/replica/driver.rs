@@ -25,6 +25,10 @@
 //! that fail in four ways, one whose test name holds a line break and
 //! one with no test. The runner paths (ADR-065, D2) come through the
 //! port, and the ones the replica names as present must be in the pod.
+//!
+//! What every open wrote into its workspace is judged as the gates judge it
+//! (ADR-079, `open_check.rs`): in two pods on the base, whose opens must
+//! add the same paths, and in the scratch files' pod.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -59,6 +63,7 @@ use boneli_sandbox_linux::{
 };
 
 use super::code_checks::{self, CodeCheckProbes};
+use super::open_check::{self, Judge};
 use super::{
     EGRESS_BUILD, EGRESS_VAR, Egress, Held, exec, file as whole, image_store, linux_sandbox,
     named_binary, operator, parts, psql, pull_images, run, shim_copy, single, timed,
@@ -167,6 +172,10 @@ pub(super) struct Checks {
     /// What the code checks' pods plant and replace (#233, ADR-075):
     /// `Some` exactly when the configuration declares a check.
     pub code_checks: Option<CodeCheckProbes>,
+    /// A test file, its path and content, that makes the suite's runner
+    /// load a runner path no file of the control run does, run next to it
+    /// on the names the export skips (ADR-079, known limit 3).
+    pub skipped_probe: Option<(&'static str, &'static str)>,
 }
 
 /// Where [`rejection_probe`] plants its file: the suite whose baseline
@@ -1565,18 +1574,42 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         checks.code_checks.is_none(),
         "the replica's probes against the declared checks {declared:?}"
     );
+    // What each open wrote into the workspace, judged as the gates do
+    // (ADR-079): in a first pod on the base, the main pod and the scratch
+    // files' pod.
+    let judge = Judge {
+        pods,
+        git,
+        checkout,
+        runner: pods.runner_paths(prepared).expect("the runner paths"),
+    };
+    let mut first_added = Vec::new();
+    let mut first_outside = std::collections::BTreeSet::new();
+    let mut first_open = |pod: &ReplicaPodId| {
+        first_added = judge.check(pod, "the first base pod", workspace, &[], None);
+        first_outside = open_check::outside_workspace(pods, pod, "the first base pod");
+    };
     // Pod K: the checks on the base in a pod of their own, before the
-    // main pod, whose runs must equal them.
+    // main pod, whose runs must equal them. Without checks the first pod on
+    // the base is a plain one.
     let pod_k = match &checks.code_checks {
         None => {
             println!("replica acceptance: no code checks");
+            let pod = timed("open (the first base pod)", || {
+                pods.open(prepared, Phase::Verify, workspace, vec![])
+            })
+            .unwrap_or_else(|e| panic!("open the first base pod: {e}"));
+            held.open.push(pod.clone());
+            first_open(&pod);
+            timed("close (the first base pod)", || pods.close(&pod)).expect("close");
+            held.open.clear();
             None
         }
         Some(_) => {
             println!("replica acceptance: code checks {declared:?}");
             code_checks::base_links(workspace, runner_paths);
             Some(code_checks::pod_k(
-                pods, recorder, &mut held, prepared, workspace, &declared,
+                pods, recorder, &mut held, prepared, workspace, &declared, first_open,
             ))
         }
     };
@@ -1614,10 +1647,26 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
                 statuses(k),
                 "the main pod's checks against pod K's"
             );
-            code_checks::after_open(pods, &pod, loaded, workspace, runner_paths);
             pod
         }
     };
+    // M2 (ADR-079): the same open again, judged against the first one's
+    // additions as the gate judges its later pods.
+    let added = judge.check(&pod, "the main pod", workspace, &[], Some(&first_added));
+    judge.same_paths(&first_added, &added);
+    let outside = open_check::outside_workspace(pods, &pod, "the main pod");
+    println!(
+        "replica acceptance: outside the workspace: {} entries in one base open and not in the \
+         other: {:?}",
+        outside.symmetric_difference(&first_outside).count(),
+        outside
+            .symmetric_difference(&first_outside)
+            .take(50)
+            .collect::<Vec<_>>()
+    );
+    if checks.code_checks.is_some() {
+        code_checks::after_open(pods, &pod, loaded, workspace, runner_paths);
+    }
     let (each, millis) = data_steps(&recorder.seen()[mark..]);
     println!(
         "replica acceptance: data steps of this open: {each}; {:.1} s in all",
@@ -2198,6 +2247,31 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         });
     }
 
+    // Known limit 3 of ADR-079 on the replica's own runner: the first of
+    // the replica's own single tests' files, green above, with each absent
+    // runner path made a name the export skips.
+    let (_, control) = picks
+        .iter()
+        .find(|(why, _)| checks.singles.iter().any(|(own, _)| own == why))
+        .expect("a single test of the replica's own");
+    let path = RelativePath::parse(&control.file).expect("a path");
+    let (suite, _) = file_test(&loaded.tests, &path).expect("a suite takes the file");
+    let mut command = plain_baseline(suite);
+    command.extend(["--reporter=dot".to_owned(), control.file.clone()]);
+    command.extend(checks.skipped_probe.map(|(file, _)| file.to_owned()));
+    let mut environment = literal_environment(suite);
+    environment.push(("NO_COLOR".to_owned(), "1".to_owned()));
+    timed("the runner on names the export skips", || {
+        open_check::skipped_names(
+            pods,
+            &pod,
+            loaded,
+            &environment,
+            &command,
+            checks.skipped_probe,
+        )
+    });
+
     // Last in the main pod: the trace of setup's inputs, the exposure
     // probe and the tools' exit codes (#233).
     if let Some(probes) = &checks.code_checks {
@@ -2243,6 +2317,16 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     })
     .unwrap_or_else(|e| panic!("open the scratch pod: {e}"));
     held.open.push(spod.clone());
+    // As the gates judge pods T and F: opened without the code checks, from
+    // the base with new files.
+    let extra: Vec<&str> = scratch_files.iter().map(|(p, _)| p.as_str()).collect();
+    judge.check(
+        &spod,
+        "the scratch files' pod",
+        &scratch_workspace,
+        &extra,
+        Some(&first_added),
+    );
     let (each, millis) = data_steps(&recorder.seen()[mark..]);
     println!(
         "replica acceptance: data steps of this open: {each}; {:.1} s in all",

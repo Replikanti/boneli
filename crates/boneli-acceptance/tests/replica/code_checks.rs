@@ -6,7 +6,8 @@
 //!
 //! - **Pod K** and the driver's main pod both open through `open_checked`
 //!   on the base: every run must be `Clean` with `Code(0)`, with equal
-//!   statuses in both (the determinism evidence).
+//!   statuses in both (the determinism evidence). What each open wrote into
+//!   the workspace is judged in both (`open_check.rs`, ADR-079).
 //! - In the main pod, before any test: the workspace's bytes and inodes
 //!   against `[limits.run]`, and the tracked files written since setup
 //!   began, each of which must be a runner path.
@@ -274,8 +275,8 @@ pub(super) fn assert_clean(runs: &[CodeCheckRun], declared: &[CodeCheck], which:
     }
 }
 
-/// Pod K: a checked pod on the base before the main pod, closed again.
-/// Its runs, for the main pod's to equal.
+/// Pod K: a checked pod on the base before the main pod, closed again
+/// after `opened` looked at it. Its runs, for the main pod's to equal.
 pub(super) fn pod_k(
     pods: &Pods,
     recorder: &Recorder,
@@ -283,11 +284,13 @@ pub(super) fn pod_k(
     prepared: &PreparedId,
     workspace: &WorkspaceBytes,
     declared: &[CodeCheck],
+    opened: impl FnOnce(&ReplicaPodId),
 ) -> Vec<CodeCheckRun> {
     assert!(held.open.is_empty(), "pod K opens alone");
     let (pod, runs) = open_checked(pods, recorder, held, prepared, workspace, "pod K")
         .unwrap_or_else(|e| panic!("open_checked (pod K): {e}"));
     assert_clean(&runs, declared, "pod K");
+    opened(&pod);
     super::timed("close (pod K)", || pods.close(&pod)).expect("close pod K");
     held.open.clear();
     runs
