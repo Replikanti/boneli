@@ -3167,16 +3167,16 @@
    "title": "Patch policy: a fix can widen a base range directive (ADR-081 known limits 5 and 6)",
    "epic": null,
    "order": 124,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "102a2835",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 310,
    "note": "",
-   "updated_at": "2026-12-15T06:23:28+00:00",
+   "updated_at": "2026-12-15T08:40:08+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3264,14 +3264,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-12T01:47:58+00:00",
-   "issue": 233,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #293 open"
-  },
   {
    "at": "2026-12-12T01:49:24+00:00",
    "issue": 205,
@@ -3663,6 +3655,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #308 open"
+  },
+  {
+   "at": "2026-12-15T08:40:08+00:00",
+   "issue": 304,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "102a2835",
+   "note": null
   }
  ],
  "open": [
@@ -3693,7 +3693,7 @@
   305
  ],
  "xopen": [],
- "updated_at": "2026-12-15T08:20:09+00:00",
+ "updated_at": "2026-12-15T08:40:08+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
