@@ -3193,7 +3193,7 @@
    "title": "J7: count planted cases per suite when two suites run the same test file",
    "epic": null,
    "order": 125,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "2c0e0f6e",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3201,8 +3201,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 309,
-   "note": "PR 1 of 2 (#309): review run 2 approve, QA recheck ok; second rebase over #308; PR 2 = vitest block, Cal.diy timezone row, J3/J5 details",
-   "updated_at": "2026-12-15T14:38:40+00:00",
+   "note": "PR 1 (#309) merged 3b5a6f4b; PR 2 = vitest block, Cal.diy timezone row, J3/J5 details, ADR-082 accepted",
+   "updated_at": "2026-12-15T16:40:18+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -3264,14 +3264,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-12T02:31:56+00:00",
-   "issue": 288,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "878622e0",
-   "note": null
-  },
   {
    "at": "2026-12-12T02:50:14+00:00",
    "issue": 282,
@@ -3663,6 +3655,14 @@
    "to": "plan-review",
    "by": "2f4c2e89",
    "note": null
+  },
+  {
+   "at": "2026-12-15T16:40:18+00:00",
+   "issue": 303,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "2c0e0f6e",
+   "note": "PR 1 (#309) merged 3b5a6f4b; PR 2 = vitest block, Cal.diy timezone row, J3/J5 details, ADR-082 accepted"
   }
  ],
  "open": [
@@ -3692,7 +3692,7 @@
   305
  ],
  "xopen": [],
- "updated_at": "2026-12-15T14:44:15+00:00",
+ "updated_at": "2026-12-15T16:40:18+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
