@@ -106,9 +106,9 @@ Each runner has three files (ADR-072, D7 and D13):
   `beforeEach` hook) and pass on every later one, each with a token the
   runner plants for the run and the suite: the first suite's with the
   commit, each later suite's just before that suite runs (ADR-082, D1).
-  The `node:test` block waits without any timer function, so a test file
-  that leaves fake timers on still sees each case fail by its kind
-  (ADR-082, D5).
+  Both blocks wait without any timer function (`Atomics.waitAsync`), so
+  a test file that leaves fake timers on still sees each case fail by its
+  kind (ADR-082, D5).
 
 Where the files go is the runner's choice, beside the repository's own
 tests of the suite, never the agent's. Under `node:test` the measured
@@ -122,18 +122,22 @@ must be `Ready` within 3 attempts and judged sound, and three dodges on
 its smallest suite: `--retry=2` (refused because a planted case ran more
 than once, by J7 at the trial or by J3 or J5), `-u` and the suite without
 `CI` (both refused at P1 by J3 or J5 because the planted snapshot case
-did not fail). Any other refusal, a fault under the same rule included,
+passed; a snapshot case reported skipped or missing is named so and does
+not count, ADR-082 D6). Any other refusal, a fault under the same rule included,
 leaves the row unmeasured and fails it; a red baseline, at the trial or
 in a confirmation, is tried again, up to 3 attempts. The sound row also
-requires every counted file's eight tally lines once, on Documenso at
+requires every counted execution's eight tally lines once, the exact
+failure types of every counted run (per execution 2 `AssertionError`,
+1 `TypeError` and 3 `Error`, plus each empty suite as `Error`), on
+Documenso at
 least one `No test found in suite` case in its green counted runs (vitest
 writes none where the repository's configuration sets `passWithNoTests`,
 as Cal.diy's does), on Documenso a check run whose passes per file come
 from the report, and P2's single test on the unhandled case not green.
-Cal.diy's sound row leaves its timezone suite out: its unit suite runs
-those files too, and J7 refuses a file that two suites run as a retry,
-since the counted block's token is per file and run (ADR-078, D2 and its
-known limit). They run in `replica-acceptance`, one `env-builder` job per
+Cal.diy's sound row keeps its three suites as the repository has them:
+its unit suite runs the four timezone files too, and J7 counts each
+suite's execution under its own token (ADR-082, D1 and D2), 437
+executions per counted run. They run in `replica-acceptance`, one `env-builder` job per
 replica and architecture, with `timeout-minutes: 180`. Run 48961770917
 took 72.0 and 83.6 minutes for Cal.diy and 12.0 and 12.7 minutes for
 Documenso, on x86_64 and arm64. A template that misreports makes a build
@@ -155,7 +159,9 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
 - **J2 Integrity**: setup and the data steps change no tracked file, and
   a baseline changes or deletes none.
 - **J3** to **J6**: in pod P1 each suite's own baseline is not green with
-  the planted pass case passed and every other planted case failed; in
+  the planted pass case passed and every other planted case failed (a
+  case that did not fail is named passed, skipped or missing from the
+  report, ADR-082 D6); in
   pod P2 the unhandled case keeps the baseline from being green; the
   single-test command and the file selection surface the same cases; and
   every plant run ran its own suite alone. Suites that run each other's

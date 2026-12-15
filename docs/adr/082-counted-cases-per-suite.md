@@ -39,7 +39,15 @@ test file that turns fake timers on at its top and leaves them on
 (Node's `mock.timers`, vitest's `vi.useFakeTimers()`) holds the waits and
 the uncaught error: measured on Node 22.22.2, the timeout and uncaught
 cases then end `cancelledByParent` within about 10 ms instead of failing
-by their kinds, which the operator added to the scope.
+by their kinds, which the operator added to the scope. Under vitest the
+same wait held the slow case of four Cal.diy files until Cal.diy's
+`testTimeout` of 500,000 ms, so it failed as an `Error` instead of by its
+assertion and every counted Cal.diy run took at least 500 s (ADR-078,
+Measured). The operator's third addition (comment of 2026-12-15 on
+#303): J3's detail and J5's on the plant file used one phrase, "is not
+reported failed", for a planted case that passed, was skipped or is
+missing from the report, so the snapshot dodges' rows of ADR-078 could
+not tell a written snapshot from a skipped one.
 
 ## Decision
 
@@ -214,10 +222,39 @@ the file and a plain one in 1,453 ms. Today's forms gave
 `cancelledByParent` for every failing case. The block grows from 4,188 to
 4,591 bytes, inside the 65,536-byte plant bound.
 
-Vitest's block changes the same way in the second part of #303, with the
-Cal.diy run that measures it: vitest's default fakes also patch the
-`timers` modules, and its own test timeout keeps timers saved before the
-file loaded, as Node's does.
+The `vitest` block waits with the same
+`Atomics.waitAsync(...).value` (the second part of #303, with the
+Cal.diy run that measures it): `vi.useFakeTimers()` fakes every timer but
+`nextTick` and `queueMicrotask` and patches the `timers` and
+`timers/promises` modules too (the fake-timers copy vendored in vitest
+4.1.8), so importing those does not help, and vitest's own test timeout
+keeps timers saved before the file loaded, as Node's does, so the
+timeout case still ends by its own 400 ms limit. It keeps no port: a
+vitest worker is held alive by vitest's own channel while a case runs,
+and the runs of the Record show every slow case failing by its
+assertion, so no worker exited early. Its uncaught case already threw
+inside the test, with no timer. The block grows from 3,396 to 3,592
+bytes.
+
+### D6. J3 and J5 name a planted case's outcome
+
+`shows_all`, the check behind J3 (P1's baseline) and J5 on P1's plant
+file, names a case of `P1_FAILING` that did not fail by what the report
+gave it: `"<case>" is reported passed, not failed`, `is reported
+skipped, not failed` or `is missing from the report` (a case reported
+twice is J6's, read first). The vitest rows' snapshot dodges (ADR-078
+D2) then take only "reported passed" on every path, so `-u` and a run
+without `CI` are measured by what they do to the snapshot case, and a
+skip or a report that dropped the case fails the row as unmeasured.
+
+The agent sees J3's and J5's details as the build records them; only
+J7's is replaced by one sentence (ADR-072 D13, "What the agent sees"),
+because it names the counted cases' files, tokens and marks. The new
+words name a P1 plant case, whose name the detail held before, and its
+outcome in a P1 run, which J5's detail on the single test already
+printed whole (the run with every case and its outcome); nothing of a
+counted case, token or mark. So the agent learns nothing ADR-072
+withholds.
 
 ## Consequences
 

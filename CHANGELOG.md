@@ -2653,6 +2653,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   no longer cancel its counted cases. Fixture runs
   `agent::env_builder_overlap::scripted_overlap` and
   `scripted_overlap_rerun` in `oci-acceptance`.
+- Counted cases per suite, part 2 (#303, ADR-082 accepted): the `vitest`
+  counted block waits with `Atomics.waitAsync` too, so a file that leaves
+  `vi.useFakeTimers()` on no longer holds its slow case until the
+  repository's test timeout; Cal.diy's sound vitest row keeps its
+  timezone suite (437 counted executions per counted run) and asserts
+  the exact failure types of every counted run on both replicas; J3's
+  detail and J5's on the plant file name a planted case that did not
+  fail as reported passed, reported skipped or missing from the report,
+  and the snapshot dodges' rows require "passed".
 
 ### Changed
 
