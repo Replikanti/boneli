@@ -2529,13 +2529,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (named, never a tree), the configurations read, the 165 names
   setup's tools look for and the names a resolver finds before a file
   setup executes (the bare name first, then the extensions before its
-  own), 343 entries in all; `replica::twenty` traces every setup step and
+  own), 348 entries in all; `replica::twenty` traces every setup step and
   fails on a path no runner path covers or a name found before an
   executed file, and `twenty_runner_paths_cover_setup_inputs` pins the
   list without a host. `boneli-verifier-replica` refuses, on every
   replica, a change or a base link at a name swc or svgr reads its
   configuration from (`.swcrc`, svgr's cosmiconfig search places, a
-  `.config` name) at any depth, in the reproduction test and the fix
+  `.config` name) or a TypeScript configuration name (`tsconfig.json`,
+  `tsconfig.<name>.json`, `jsconfig.json`), which vite's library build
+  takes from the nearest folder, at any depth, in the reproduction test and the fix
   before any pod (ADR-077, D6).
   `replica-acceptance` runs the three replicas on both architectures
   (its timeout 150 minutes, about 4 times the slowest job, Cal.diy on

@@ -4173,6 +4173,23 @@ fn twenty_runner_paths_cover_setup_inputs() {
             assert!(covered(&shadow), "{shadow}");
         }
     }
+    // Every source file the list names, which setup compiles and then
+    // executes (twenty-ui's `isDefined.ts` and twenty-shared's 4
+    // translations sources, built into the `dist` files lingui loads):
+    // the names a resolver finds before it, whatever its importer writes.
+    // The trace cannot see these, since the library build's lookups are
+    // native; a source a pin bump adds to the build is found by reading
+    // its imports again (ADR-077, D6).
+    let sources: Vec<&String> = runner
+        .iter()
+        .filter(|r| r.contains("/src/") && r.ends_with(".ts"))
+        .collect();
+    assert_eq!(sources.len(), 5, "{sources:?}");
+    for source in sources {
+        for shadow in resolver_shadows(source) {
+            assert!(covered(&shadow), "{shadow}, before {source}");
+        }
+    }
     for path in [
         "packages/twenty-shared/src/translations/index.ts",
         "packages/twenty-shared/dist/translations/index.cjs",

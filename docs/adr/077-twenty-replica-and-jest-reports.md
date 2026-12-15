@@ -470,26 +470,35 @@ limit; PR #295 names the runs at its final head:
   bundles a vite configuration; `.mjs`, `.js` and `.mts` in vite's,
   which builds a library; 36 for the 9 modules imported so), vite's
   default configuration names before `vite.config.ts` in the 4 packages
-  that use the default (8), and 94 names a resolver finds first (review
+  that use the default (8), and 99 names a resolver finds first (review
   run 2 of #295): rolldown 1.1.5 (native, so no `fs` hook sees it),
   vite's `tryCleanFsResolve` and Node's `require` all try the bare name
   of an import without an extension before any extension, so a fix that
-  adds an extensionless file beside one of the 9 replaces it. The 94 are
-  the bare names of the 9, and for every other file setup executes, were
-  it imported without an extension, its bare name and the names with an
+  adds an extensionless file beside one of the 9 replaces it. The 99 are
+  the bare names of the 9, and for every other file setup executes or
+  compiles and executes (the 5 sources), were it imported without an
+  extension, its bare name and the names with an
   extension before its own in rolldown's order (`.tsx`, `.ts`, `.jsx`,
   `.js`, `.json`), vite's `DEFAULT_EXTENSIONS` (`.mjs`, `.js`, `.mts`,
   `.ts`, `.jsx`, `.tsx`, `.json`) or Node's (`.js`, `.json`, `.node`):
   more than an import needs, since which imports name no extension is
-  not traced, and none of them a name a fix needs. 337 entries, 343
+  not traced, and none of them a name a fix needs. 342 entries, 348
   with the 6 of the test runner. A `package.json` needs none: the patch
   policy refuses it in every fix (ADR-013). No source tree is listed:
   every other file of the five packages stays open to a fix, and the
   format's `twenty_runner_paths_cover_setup_inputs` checks the list by
   name, each vite step against its configuration and the names found
   before it, the bare names and the other names found before each of the
-  9, and that no listed entry is a folder (a name without an extension
-  is the bare name of a listed file). Cost: a fix that touches one of the 5 sources is refused
+  9 and of each listed source, and that no listed entry is a folder (a
+  name without an extension is the bare name of a listed file). The
+  library build's lookups are native, so neither the trace nor the pin
+  test sees a source an upstream import adds to what setup compiles and
+  executes: a pin bump reads the imports of the 5 sources again
+  (`isDefined.ts`'s importers in twenty-ui's build and the 4
+  `src/translations` files built into the `dist` lingui loads), adds
+  each new extensionless import to `TWENTY_EXTENSIONLESS` and each new
+  source with its names to `runner_paths`, where the pin test derives
+  the rest. Cost: a fix that touches one of the 5 sources is refused
   before any pod, as one touching any runner path is (ADR-065, D2). At
   the pin, `isDefined.ts` has 1 commit in its history and
   `src/translations` 8 since 2025-03 (GitHub's commit list for the path
@@ -540,7 +549,27 @@ limit; PR #295 names the runs at its final head:
   runs through swc without any `.swcrc` the configuration names. The
   base's own `.swcrc` files (the server's, and twenty-emails', which swc
   takes for that workspace's built files the specs import) stay read;
-  a fix cannot change them.
+  a fix cannot change them. TypeScript's configuration names are
+  refused the same way (review run 3 of #295): vite 8.1.6's library
+  build compiles each file with the `tsconfig.json` nearest to it
+  (rolldown 1.1.5, natively, so the trace cannot see the lookup), and
+  one added beside a source that setup builds and lingui's configuration
+  loads, with `verbatimModuleSyntax` on, keeps a type-only import, so a
+  file no runner path names (twenty-shared's
+  `src/translations/types/TextDirection.ts`) is built into `dist` and
+  executed in setup, code a fix chose. `tsconfig.json`, `jsconfig.json`
+  and `tsconfig.<name>.json` (another name can be the nearest file's
+  `extends`) are refused at any depth on every replica, as the code
+  checks already refused them on a replica that declares checks
+  (ADR-075). Cost: an honest fix that adds or changes a TypeScript
+  configuration at any depth is refused, on any replica; one that needs
+  it is a build change rather than a bug fix. The other configurations setup's
+  tools find near a file were checked on the pinned versions in review
+  run 3: svgr's JSX step runs babel with `babelrc: false` and
+  `configFile: false`, no `.swcrc` or inline swc options set `env`, so
+  swc reads no browserslist configuration, and postcss's and
+  browserslist's lookups go through `fs`, where the trace saw them only
+  in the 8 folders the 165 names cover.
 - **Prepare pod**: the plan's derivation, which the limits keep:
   workspace = checkout 576,311,296 + `node_modules` 2,735,706,112 + tools
   544,768 + setup output 17,971,237 = 3,330,533,413 B, so 4 GiB; `/tmp`

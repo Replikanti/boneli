@@ -17,9 +17,11 @@
 //!   holds those folders, so a change at such a name is refused by name,
 //!   on every replica, and so is a base link under such a name.
 //! - **Transform and build tool configuration names** (ADR-077, D6): swc
-//!   takes the `.swcrc` nearest to each file it transforms, and svgr
+//!   takes the `.swcrc` nearest to each file it transforms, svgr
 //!   searches for its configuration from the folder of each SVG it
-//!   builds and every folder above it, loading a JavaScript one as code.
+//!   builds and every folder above it, loading a JavaScript one as code,
+//!   and vite's library build compiles each file with the `tsconfig.json`
+//!   nearest to it, which decides whether a type-only import is kept.
 //!   A fix that adds such a file at any depth changes how the tests'
 //!   code is transformed or runs code in setup, and no fixed list of
 //!   paths names a file the base does not hold, so a change at such a
@@ -102,12 +104,33 @@ pub(crate) const TOOL_CONFIG_DIR_NAMES: [&str; 8] = [
     "svgrrc.mjs",
 ];
 
+/// Why `path` is a TypeScript configuration name, if it is:
+/// `tsconfig.json`, `jsconfig.json` or `tsconfig.<name>.json` (ADR-077,
+/// D6). vite 8.1.6's library build compiles each file with the
+/// `tsconfig.json` nearest to it (rolldown 1.1.5, natively), so one added
+/// beside a source turns `verbatimModuleSyntax` on there and a type-only
+/// import into a real one; another name can be that file's `extends`.
+/// The code checks refuse the same names (`check_config_name`).
+fn typescript_config_name(last: &str) -> bool {
+    last == "tsconfig.json"
+        || last == "jsconfig.json"
+        || last
+            .strip_prefix("tsconfig.")
+            .and_then(|rest| rest.strip_suffix(".json"))
+            .is_some_and(|middle| !middle.is_empty())
+}
+
 /// Why `path` is a name a transform or build tool reads its
 /// configuration from, if it is. Exact, as Linux compares names.
 fn tool_config_name(path: &str) -> Option<&'static str> {
     let mut parts = path.rsplit('/');
     let last = parts.next().unwrap_or(path);
     let parent = parts.next();
+    if typescript_config_name(last) {
+        return Some(
+            "a TypeScript configuration name, which a build compiles the files beside it with",
+        );
+    }
     if TOOL_CONFIG_NAMES.contains(&last)
         || last == ".config"
         || (parent == Some(".config") && TOOL_CONFIG_DIR_NAMES.contains(&last))
@@ -402,6 +425,11 @@ mod tests {
             "a/.config/svgrrc.mjs",
             "a/.config",
             ".config",
+            "tsconfig.json",
+            "packages/x/src/translations/utils/tsconfig.json",
+            "a/jsconfig.json",
+            "a/tsconfig.lib.json",
+            "a/tsconfig.app.spec.json",
         ] {
             assert!(tool_config_name(yes).is_some(), "{yes}");
         }
@@ -418,6 +446,12 @@ mod tests {
             "a/.config.js",
             "a/x.config",
             "a/b.ts",
+            "a/tsconfig..json",
+            "a/tsconfig.json5",
+            "a/TSConfig.json",
+            "a/tsconfig.tsbuildinfo",
+            "a/my-tsconfig.json",
+            "a/tsconfig.json/x.ts",
         ] {
             assert!(tool_config_name(no).is_none(), "{no}");
         }

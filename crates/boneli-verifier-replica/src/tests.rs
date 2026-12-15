@@ -2061,6 +2061,11 @@ fn reproduction_tool_config_names_table() {
         ("a/.config/svgrrc.ts", true),
         ("a/.config", true),
         ("a/.swcrc.json", false),
+        ("packages/x/src/utils/tsconfig.json", true),
+        ("tsconfig.json", true),
+        ("a/jsconfig.json", true),
+        ("a/tsconfig.lib.json", true),
+        ("a/tsconfig.tsbuildinfo", false),
         ("a/.svgrrc.toml", false),
         ("a/.config/other.json", false),
         ("a/svgr.config.json", false),
@@ -2068,7 +2073,10 @@ fn reproduction_tool_config_names_table() {
         let (got, opens) = with_runner_paths(&[], None, &add(path, MARK.as_bytes()));
         if refused {
             let detail = got.expect_err(path);
-            assert!(detail.contains("swc or svgr"), "{path}: {detail}");
+            assert!(
+                detail.contains("swc or svgr") || detail.contains("TypeScript configuration"),
+                "{path}: {detail}"
+            );
             assert!(!detail.contains(MARK), "{path}: {detail}");
             assert!(!detail.contains(path), "{path}: {detail}");
             assert_eq!(opens, 0, "{path}");
@@ -2080,6 +2088,7 @@ fn reproduction_tool_config_names_table() {
         ("a/.swcrc", true),
         ("a/.svgrrc.js", true),
         ("a/.config", true),
+        ("a/tsconfig.json", true),
         ("a/swc", false),
     ] {
         let links = vec![BaseLink {
@@ -2090,7 +2099,9 @@ fn reproduction_tool_config_names_table() {
         let (got, _) = with_runner_paths(&[], Some(patch(vec![one], links)), &repro_test());
         match got {
             Err(detail) => assert!(
-                refused && detail.contains("swc or svgr"),
+                refused
+                    && (detail.contains("swc or svgr")
+                        || detail.contains("TypeScript configuration")),
                 "{link}: {detail}"
             ),
             Ok(status) => assert!(!refused, "{link}: {status:?}"),
@@ -5287,6 +5298,33 @@ fn fix_tool_config_name_changed_is_job_failure() {
             !detail.contains(path),
             "{path}: the agent's path is not named"
         );
+        assert_eq!(v.replica.opens(), 0, "{path}");
+    }
+}
+
+/// vite's library build compiles each file with the nearest
+/// `tsconfig.json`, so a fix may not add or change one at any depth, on a
+/// replica without code checks too (review run 3 of #205's part 2;
+/// ADR-077, D6).
+#[test]
+fn fix_typescript_config_changed_is_job_failure() {
+    for path in [
+        "lib/tsconfig.json",
+        "lib/deep/jsconfig.json",
+        "tsconfig.build.json",
+    ] {
+        let gate = Gate::new().fixing(
+            path,
+            Some(b"{\"compilerOptions\":{\"verbatimModuleSyntax\":true}}\n"),
+        );
+        let (got, v) = gate.verify(gate.replica());
+        let detail = got.expect_err(path);
+        assert!(detail.starts_with("the fix: "), "{path}: {detail}");
+        assert!(
+            detail.contains("TypeScript configuration"),
+            "{path}: {detail}"
+        );
+        assert!(!detail.contains(path), "{path}: {detail}");
         assert_eq!(v.replica.opens(), 0, "{path}");
     }
 }
