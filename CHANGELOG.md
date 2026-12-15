@@ -2503,15 +2503,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sealed, and the server's jest unit suite, all 2,257 spec files: 15,942
   cases, 15,927 passed and 15 skipped in every run on both legs, so
   `min_passed` 15,927 exact, no exclusion; the Prepare pod peaked at
-  11.04-11.40 GB of 13 GiB and the run pod at 7.54-8.51 GB of 10 GiB
-  (4 runs per leg after review fix round 1); a fix gate on Twenty is
-  estimated at 10.5 to 19.3 minutes.
+  11.02-11.40 GB of 13 GiB and the run pod at 7.25-8.51 GB of 10 GiB
+  (7 runs per leg after review fix round 1); a fix gate on Twenty is
+  estimated at 10.5 to 23.4 minutes.
   The guard reporter now fails a run in which jest-worker force-exits a
-  worker that was sent a test file (0 in 232 runs on Twenty, so ADR-077 D4's
+  worker that was sent a test file (0 in 406 runs on Twenty, so ADR-077 D4's
   known limit is closed; the fixture's `scratch/late.test.js` pins it),
   ends a worker jest-worker restarts for memory after a file as at the
   end of a run and fails the run if it exits with a code or is still there
-  after 10 s (51 to 57 such restarts per Twenty baseline; the fixture's
+  after 10 s (49 to 57 such restarts per Twenty baseline; the fixture's
   `memory_restarts`), and writes U+FFFD for
   every character XML 1.0 cannot hold before jest-junit writes the
   report (Twenty's case names hold NUL; the fixture's
@@ -2526,12 +2526,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the driver from printing another way. What setup executes, reads or
   looks up by name is a runner path (ADR-077, D6): the vite
   configurations and their helpers, the 5 source files they load
-  (named, never a tree), the configurations read and the 165 names
-  setup's tools look for, 249 entries in all; `replica::twenty` traces
-  every setup step and fails on a path no runner path covers, and
-  `twenty_runner_paths_cover_setup_inputs` pins the list without a host.
+  (named, never a tree), the configurations read, the 165 names
+  setup's tools look for and the names a resolver finds before a file
+  setup executes (the bare name first, then the extensions before its
+  own), 343 entries in all; `replica::twenty` traces every setup step and
+  fails on a path no runner path covers or a name found before an
+  executed file, and `twenty_runner_paths_cover_setup_inputs` pins the
+  list without a host. `boneli-verifier-replica` refuses, on every
+  replica, a change or a base link at a name swc or svgr reads its
+  configuration from (`.swcrc`, svgr's cosmiconfig search places, a
+  `.config` name) at any depth, in the reproduction test and the fix
+  before any pod (ADR-077, D6).
   `replica-acceptance` runs the three replicas on both architectures
-  (its timeout 150 minutes, about 10 times Twenty's slowest job); `oci-acceptance` skips
+  (its timeout 150 minutes, about 4 times the slowest job, Cal.diy on
+  arm64 at 35 min 52 s; Twenty's at most 17 min 13 s); `oci-acceptance` skips
   `replica::twenty`, whose Prepare pod takes 13 GiB.
 - `Git::changes_between` (#288 part 1, ADR-079, proposed): what differs
   between two workspaces in the snapshot format, as `WorkspaceChanges`

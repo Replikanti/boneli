@@ -400,9 +400,14 @@ shapes as ADR-065 did for vitest and Node and flips that test.
 Derived from #205's plan, measured in `replica-acceptance` on both legs
 (the first measurement: runs 48939309582, 48941067378, 48942246269,
 48943145330 and 48944299919 of PR #295; the ranges below are over the
-runs after review fix round 1, 4 per leg: run 49472464059, attempts 1
-and 2, at `4ab6d027`, and run 49493751597, attempts 1 and 2, at its
-merge of main `630cfd4c`; arm64 and x86_64 apart where they differ):
+runs after review fix round 1, 7 per leg: run 49472464059, attempts 1
+and 2, at `4ab6d027`; run 49493751597, attempts 1 and 2, at its merge
+of main `630cfd4c`; and run 49526497129, attempts 1, 2 and 4 on x86_64
+and 1, 3 and 5 on arm64, at the merge of main `55e408e3`. The runs at
+`55e408e3` went past the ranges first given over the other 4 on x86_64
+(the baseline up to 535.6 s, the prepare up to 70.6 s, an open up to
+62.6 s), so every range is restated over all 7; arm64 and x86_64 apart
+where they differ):
 
 - **Scope**: the server's unit suite only; no service, no `[data]`, no
   integration suite (its planned closure is follow-up #292). One container.
@@ -410,17 +415,17 @@ merge of main `630cfd4c`; arm64 and x86_64 apart where they differ):
   twenty-shared twenty-emails twenty-client-sdk twenty-sdk twenty-ui
   twenty-oxlint-rules`. Measured: 2,471 connections to
   registry.yarnpkg.com:443 and none refused, 431.6 MB down on arm64 and
-  437.1 MB on x86_64; the step 23.4-36.8 s on arm64 and 27.8-38.2 s on
-  x86_64; the whole prepare (install, tools, seal) 40.9-58.0 s on arm64
-  and 46.8-59.9 s on x86_64. The full
+  437.1 MB on x86_64; the step 23.4-38.1 s on arm64 and 27.8-46.1 s on
+  x86_64; the whole prepare (install, tools, seal) 40.9-60.5 s on arm64
+  and 46.8-70.6 s on x86_64. The full
   install measured above 16 GB in pod terms on the dev host, more than a
   hosted runner of 16 GB gives one pod; the focused one held on both legs,
   so neither fallback of the plan (`YARN_NM_MODE=hardlinks-local`, a
   two-process install) was needed.
 - **Setup builds** in every pod, never sealed: they compile checkout
   sources a fix can change, so a sealed build would run the fix gate's
-  server tests against the base's `twenty-shared`. Measured: the `open`
-  36.5-58.9 s on arm64, 39.2-52.5 s on x86_64 (twenty-ui's vite build
+  server tests against the base's `twenty-shared`. Measured: an `open`
+  36.5-59.4 s on arm64, 39.2-62.6 s on x86_64 (twenty-ui's vite build
   the longest, 25.7-46.0 s); the workspace after setup 661,354,588 to
   668,296,699 B. Two links the prepare puts into the root `node_modules`,
   `.vite-temp` and `.vite`, point at `../.cache/vite-temp` and
@@ -457,29 +462,79 @@ merge of main `630cfd4c`; arm64 and x86_64 apart where they differ):
   their 4 built files, the 7, the 165, the names an extensionless import
   resolves to before `.ts` (`.tsx` in rolldown's default order, which
   bundles a vite configuration; `.mjs`, `.js` and `.mts` in vite's,
-  which builds a library; 36 for the 9 modules imported so), and vite's
+  which builds a library; 36 for the 9 modules imported so), vite's
   default configuration names before `vite.config.ts` in the 4 packages
-  that use the default (8): 243 entries, 249 with the 6 of the test
-  runner. A `package.json` needs none: the patch policy refuses it in
-  every fix (ADR-013). No source tree is listed: every other file of the
-  five packages stays open to a fix, and the format's
-  `twenty_runner_paths_cover_setup_inputs` checks the list by name, each
-  vite step against its configuration, and that no listed entry is a
-  folder. Cost: a fix that touches one of the 5 sources is refused
+  that use the default (8), and 94 names a resolver finds first (review
+  run 2 of #295): rolldown 1.1.5 (native, so no `fs` hook sees it),
+  vite's `tryCleanFsResolve` and Node's `require` all try the bare name
+  of an import without an extension before any extension, so a fix that
+  adds an extensionless file beside one of the 9 replaces it. The 94 are
+  the bare names of the 9, and for every other file setup executes, were
+  it imported without an extension, its bare name and the names with an
+  extension before its own in rolldown's order (`.tsx`, `.ts`, `.jsx`,
+  `.js`, `.json`), vite's `DEFAULT_EXTENSIONS` (`.mjs`, `.js`, `.mts`,
+  `.ts`, `.jsx`, `.tsx`, `.json`) or Node's (`.js`, `.json`, `.node`):
+  more than an import needs, since which imports name no extension is
+  not traced, and none of them a name a fix needs. 337 entries, 343
+  with the 6 of the test runner. A `package.json` needs none: the patch
+  policy refuses it in every fix (ADR-013). No source tree is listed:
+  every other file of the five packages stays open to a fix, and the
+  format's `twenty_runner_paths_cover_setup_inputs` checks the list by
+  name, each vite step against its configuration and the names found
+  before it, the bare names and the other names found before each of the
+  9, and that no listed entry is a folder (a name without an extension
+  is the bare name of a listed file). Cost: a fix that touches one of the 5 sources is refused
   before any pod, as one touching any runner path is (ADR-065, D2). At
   the pin, `isDefined.ts` has 1 commit in its history and
   `src/translations` 8 since 2025-03 (GitHub's commit list for the path
   at the pinned commit). The trace makes the test fail when setup
   executes, reads, finds or looks up and misses a configuration-like
-  path, or jest's own process executes or looks up and misses one, that
-  no runner path covers, naming each (screened, D7), so an import that
-  an upstream bump adds fails the replica's acceptance before it ships.
-  What jest's process finds is not judged: its crawl stats every file of
-  the project and loads only its configuration, which the reads show.
-  Code that runs at open can still write the tree; the gates' check of
-  what opening a pod wrote comes on top of this list, see #288
-  (ADR-079). In the 8 runs above, every one of the 17 steps traced on
-  both legs, 0 paths uncovered.
+  path, or a name a resolver finds before a file setup executed (the
+  same derivation as above, also for a lookup vite makes through `fs`),
+  or jest's own process executes or looks up and misses a
+  configuration-like path, that no runner path covers, naming each
+  (screened, D7), so an import that an upstream bump adds fails the
+  replica's acceptance before it ships. What jest's process finds is not
+  judged: its crawl stats every file of the project and loads only its
+  configuration, which the reads show. Its workers' lines are not judged
+  either: a worker runs the test files and the code under test, which a
+  fix may change by design, and what it reads as configuration by name
+  is the transform's, `@swc/jest`'s `.swcrc` at the working directory
+  (the root, listed) and swc's own lookup of the `.swcrc` nearest to
+  each file it transforms, which is native, so the trace cannot see it;
+  jest's configuration reaches a worker from jest's process. A fix that
+  adds a `.swcrc` at any depth (in `packages/twenty-server/src/`, it
+  would override the server's for every spec beneath) is refused by name
+  instead, below. Code that runs at open can still write the tree; the
+  gates' check of what opening a pod wrote comes on top of this list,
+  see #288 (ADR-079). In the 14 runs above, every one of the 17 steps
+  traced on both legs, 0 paths uncovered.
+- **Configuration names swc and svgr look up are refused by name**, on
+  every replica (review run 2 of #295). swc (`@swc/core` under
+  `@swc/jest` 0.2.39, which calls `transformSync` without `swcrc:
+  false`) merges the `.swcrc` nearest to each file it transforms, so a
+  new one in a folder of specs changes how they are compiled, and svgr
+  (`@svgr/core` 8.1.0) calls cosmiconfig 8.3.6's `search` from the folder
+  of every SVG it builds, so a new folder holding an SVG and a
+  `.svgrrc.js` that twenty-ui's sources import runs code in setup's
+  build. Neither name can be listed: a runner path names a file, and
+  these may be added in any folder. So the verifier refuses, in the
+  reproduction test and in the fix before any pod, a change at
+  `.swcrc`, at svgr's search places (`.svgrrc` without and with `.json`,
+  `.yaml`, `.yml`, `.js`, `.ts`, `.cjs`, `.mjs`; `svgr.config.js`,
+  `.ts`, `.cjs`, `.mjs`; and beneath a `.config` folder `svgrrc` with the
+  same eight forms) or at a `.config` name itself, at any depth, and a
+  base symlink there (`runner_paths.rs`, `TOOL_CONFIG_NAMES`), as it
+  refuses babel-plugin-macros's names (ADR-065, D5). svgr's
+  `package.json` key needs nothing: a `package.json` is refused already.
+  On every replica, not only those whose setup runs swc or svgr: these
+  are names only those tools read, so a fix that needs one adds tool
+  configuration rather than fixing a bug, and a condition on the
+  replica would leave open a repository whose tests a jest transform
+  runs through swc without any `.swcrc` the configuration names. The
+  base's own `.swcrc` files (the server's, and twenty-emails', which swc
+  takes for that workspace's built files the specs import) stay read;
+  a fix cannot change them.
 - **Prepare pod**: the plan's derivation, which the limits keep:
   workspace = checkout 576,311,296 + `node_modules` 2,735,706,112 + tools
   544,768 + setup output 17,971,237 = 3,330,533,413 B, so 4 GiB; `/tmp`
@@ -487,44 +542,48 @@ merge of main `630cfd4c`; arm64 and x86_64 apart where they differ):
   218,368 sealed = 279,693, so 400,000; memory: 4 GiB + 7 GiB + 64 MiB =
   11,878,268,928 B for the storage check and the worst sum of the sampled
   peaks 12,369,019,916 B, so 13 GiB (13,958,643,712 B). Measured:
-  memory.peak 11,059,027,968-11,180,589,056 B on arm64 and
-  11,035,353,088-11,395,637,248 B on x86_64, at most 81.6 % of the 13 GiB;
+  memory.peak 11,043,475,456-11,234,394,112 B on arm64 and
+  11,016,282,112-11,395,637,248 B on x86_64, at most 81.6 % of the 13 GiB;
   the checkout's workspace 631,049,213-637,991,324 B.
 - **Seal**: measured 218,374 nodes on arm64 and 218,376 on x86_64 (21.8 %
   of ADR-057's 1,000,000 and 54.6 % of the 400,000 inodes);
   2,066,806,848 B and 2,088,734,304 B (45.4 % and 45.9 % of
   4,553,967,296), 2,625,519,616 B and 2,647,461,888 B in 4 KiB pages
   (61.1 % and 61.6 % of the 4 GiB workspace); disk charge (ADR-064)
-  3,777,812,096-3,777,814,784 B and 3,800,450,816-3,800,473,984 B, 29.3 %
+  3,777,811,584-3,777,814,784 B and 3,800,450,816-3,800,473,984 B, 29.3 %
   and 29.5 % of 12 GiB per layer, against the plan's estimate of about
   3,624,989,440 B.
-- **Run pod**: the plan's derivation, which the limits keep: workspace at
-  most 639,405,826 B, so 1 GiB; `/tmp` = jest's cache 301,427,645 + the
+- **Run pod**: the plan's derivation, which the limits keep: workspace
+  639,405,826 B, so 1 GiB; `/tmp` = jest's cache 301,427,645 + the
   report 6,773,818 = 308,201,463 B, so 1 GiB; inodes 61,325 + 8,080 + a
-  few, so 100,000; memory 7,510,681,337 B, so 10 GiB. Measured: the pod
-  running the baseline peaked at 7,989,030,912-8,508,514,304 B on arm64
-  and 7,537,827,840-8,330,571,776 B on x86_64, at most 79.2 % of the
-  10 GiB; the scratch files' pod at 2,599,993,344-2,714,828,800 B; the
-  report 6,751,351-6,763,929 B of 16 MiB; the baseline's output at most
-  68,814 B of 4 MiB.
+  few, so 100,000; memory 7,510,681,337 B, so 10 GiB. Measured: the
+  workspace after setup 661,354,588-668,296,699 B, above the derivation
+  (the setup builds' output) and at most 62.2 % of the 1 GiB, so the
+  limit holds; the pod running the baseline peaked at
+  7,252,627,456-8,508,514,304 B on arm64 and
+  7,537,827,840-8,330,571,776 B on x86_64, at most 79.2 % of the 10 GiB;
+  the scratch files' pod at 2,579,709,952-2,714,828,800 B; the report
+  6,751,351-6,766,931 B of 16 MiB; the baseline's output at most 68,814 B
+  of 4 MiB.
 - **Baseline**: 15,942 cases in 2,257 files, 15,927 passed, 0 failed,
   0 errored, 15 skipped, exit 0, in every run, read whole: 218.5-423.0 s
-  on arm64 and 304.9-409.9 s on x86_64, with 51-57 memory restarts (D4)
-  each. In the first measurement the same counts held in every run read
+  on arm64 and 304.9-535.6 s on x86_64, with 49-57 memory restarts (D4)
+  each, the slowest restart's exit 1,207 ms and the slowest at the end
+  of a run 184 ms. In the first measurement the same counts held in every run read
   whole, and run 1 on arm64 was green and its report refused (D4). 559
   cases in 85 marked files, none failed. The plan's 4 failures on the dev
   host did not recur in a pod; no exclusion on either leg. Forced exits
-  (D4): 0 in all 232 suite runs (29 per run). The other steps: a
-  `File` run 1.3-2.5 s, the slowest single test 6.8-12.2 s, a `close`
-  0.1-0.3 s.
+  (D4): 0 in all 406 suite runs (29 per run). The other steps: a
+  `File` run 1.3-2.6 s, the slowest single test 6.8-12.2 s, a `close`
+  0.1-0.4 s.
 - **The fix gate's time**, an estimate from those step times (no gate
   ran on Twenty): pods B, T, F, T2 and F2 (ADR-074) are 5 opens, 2
   baselines (B and F), 6 `File` runs (R and C on T, A and A' on F, T2,
   F2) and 5 closes, with no data copy and no excluded file: 5 × 36.5 +
-  2 × 218.5 + 6 × 1.3 + 5 × 0.1 = 627.8 s to 5 × 58.9 + 2 × 423.0 + 6 ×
-  2.5 + 5 × 0.3 = 1,157.0 s, 10.5 to 19.3 minutes on a fix that passes,
-  against 7.6-15.1 for Cal.diy (ADR-074, D4). The baselines are 70-73 %
-  of it, the opens' setup builds 25-29 %.
+  2 × 218.5 + 6 × 1.3 + 5 × 0.1 = 627.8 s to 5 × 62.6 + 2 × 535.6 + 6 ×
+  2.6 + 5 × 0.4 = 1,401.8 s, 10.5 to 23.4 minutes on a fix that passes,
+  against 7.6-15.1 for Cal.diy (ADR-074, D4). The baselines are 70-76 %
+  of it, the opens' setup builds 22-29 %.
 - **`min_passed`**: 15,927, exact: equal in 3 runs per leg on both legs
   (Documenso's rule), not 99 % of the lowest count (Cal.diy's rule, which
   only applies when the counts differ).

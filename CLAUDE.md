@@ -651,7 +651,9 @@ through registry.yarnpkg.com, the setup builds of those workspaces in
 every pod, and the server's jest unit suite, all 2,257 spec files, with
 single tests and the File shapes. It runs every setup step again under
 a trace hook and fails when setup executes, reads or looks up by name a
-workspace path no runner path covers (ADR-077, D6). Its output is
+workspace path no runner path covers, or when a name a resolver finds
+before a file setup executes (its bare name first) is not one (ADR-077,
+D6). Its output is
 redacted (ADR-077, D7,
 `tests/replica/redact.rs`): every line goes through `Out`, which
 withholds a text naming a file marked `@license Enterprise`, and it

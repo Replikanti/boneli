@@ -2045,6 +2045,59 @@ fn reproduction_macro_names_table() {
     }
 }
 
+/// swc takes the `.swcrc` nearest to each file and svgr searches for its
+/// configuration from each SVG's folder up (ADR-077, D6), so those names
+/// are refused by name in every diff, on every replica, and so is a base
+/// link at one.
+#[test]
+fn reproduction_tool_config_names_table() {
+    for (path, refused) in [
+        ("packages/twenty-server/src/.swcrc", true),
+        (".swcrc", true),
+        ("packages/twenty-ui/src/icons/new/.svgrrc.js", true),
+        ("a/.svgrrc", true),
+        ("a/.svgrrc.mjs", true),
+        ("a/svgr.config.cjs", true),
+        ("a/.config/svgrrc.ts", true),
+        ("a/.config", true),
+        ("a/.swcrc.json", false),
+        ("a/.svgrrc.toml", false),
+        ("a/.config/other.json", false),
+        ("a/svgr.config.json", false),
+    ] {
+        let (got, opens) = with_runner_paths(&[], None, &add(path, MARK.as_bytes()));
+        if refused {
+            let detail = got.expect_err(path);
+            assert!(detail.contains("swc or svgr"), "{path}: {detail}");
+            assert!(!detail.contains(MARK), "{path}: {detail}");
+            assert!(!detail.contains(path), "{path}: {detail}");
+            assert_eq!(opens, 0, "{path}");
+        } else {
+            assert_eq!(got, Ok(TestStatus::FailedOnAssertion), "{path}");
+        }
+    }
+    for (link, refused) in [
+        ("a/.swcrc", true),
+        ("a/.svgrrc.js", true),
+        ("a/.config", true),
+        ("a/swc", false),
+    ] {
+        let links = vec![BaseLink {
+            path: String::from(link),
+            target: b"real.js".to_vec(),
+        }];
+        let one = change(REPRO, None, Some(file_entry(EntryKind::File, b"x")));
+        let (got, _) = with_runner_paths(&[], Some(patch(vec![one], links)), &repro_test());
+        match got {
+            Err(detail) => assert!(
+                refused && detail.contains("swc or svgr"),
+                "{link}: {detail}"
+            ),
+            Ok(status) => assert!(!refused, "{link}: {status:?}"),
+        }
+    }
+}
+
 #[test]
 fn reproduction_replica_errors_are_job_failures() {
     let errors = || {
@@ -5210,6 +5263,26 @@ fn fix_macro_name_changed_is_job_failure() {
         let detail = got.expect_err(path);
         assert!(detail.starts_with("the fix: "), "{path}: {detail}");
         assert!(detail.contains("babel-plugin-macros"), "{path}: {detail}");
+        assert!(
+            !detail.contains(path),
+            "{path}: the agent's path is not named"
+        );
+        assert_eq!(v.replica.opens(), 0, "{path}");
+    }
+}
+
+#[test]
+fn fix_tool_config_name_changed_is_job_failure() {
+    for path in [
+        "lib/.swcrc",
+        "lib/icons/.svgrrc.js",
+        "lib/.config/svgrrc.cjs",
+    ] {
+        let gate = Gate::new().fixing(path, Some(b"{}\n"));
+        let (got, v) = gate.verify(gate.replica());
+        let detail = got.expect_err(path);
+        assert!(detail.starts_with("the fix: "), "{path}: {detail}");
+        assert!(detail.contains("swc or svgr"), "{path}: {detail}");
         assert!(
             !detail.contains(path),
             "{path}: the agent's path is not named"

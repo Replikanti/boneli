@@ -576,6 +576,44 @@ fn config_like(path: &str) -> bool {
         || (script && !path.split('/').any(|c| c == "src"))
 }
 
+/// The extensions a resolver tries for an import without one, in its
+/// order, each after the bare name (ADR-077, D6): rolldown's default
+/// (`['.tsx', '.ts', '.jsx', '.js', '.json']`), which bundles a vite
+/// configuration (vite 8.1.6 gives it no list of its own); vite's
+/// `DEFAULT_EXTENSIONS`, for the modules of a library build; and Node's
+/// CommonJS `require`.
+const RESOLVER_ORDERS: [&[&str]; 3] = [
+    &[".tsx", ".ts", ".jsx", ".js", ".json"],
+    &[".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"],
+    &[".js", ".json", ".node"],
+];
+
+/// The names a resolver finds before `path` when an import names it
+/// without an extension: the bare name, which every resolver tries first,
+/// and each name whose extension comes before `path`'s in an order that
+/// holds it. rolldown's and Node's lookups are native and never reach the
+/// trace, so these come from what setup executed, whatever the import
+/// says, and must be runner paths (review run 2 of #205's part 2).
+fn shadows(path: &str) -> BTreeSet<String> {
+    let last = path.rsplit('/').next().unwrap_or(path);
+    let mut found = BTreeSet::new();
+    let Some(dot) = last.rfind('.').filter(|&at| at > 0) else {
+        return found;
+    };
+    let extension = &last[dot..];
+    let stem = &path[..path.len() - extension.len()];
+    for order in RESOLVER_ORDERS {
+        let Some(at) = order.iter().position(|e| *e == extension) else {
+            continue;
+        };
+        found.insert(stem.to_owned());
+        for before in &order[..at] {
+            found.insert(format!("{stem}{before}"));
+        }
+    }
+    found
+}
+
 /// The workspace a path is in: `packages/<name>`, or the root.
 fn workspace_of(path: &str) -> String {
     let mut parts = path.split('/');
@@ -645,8 +683,9 @@ fn trace_log(check: &PodCheck<'_>) -> (Vec<Traced>, BTreeSet<String>, usize) {
 /// of it is a runner path, which is under a `src/` folder, the names read
 /// or looked up and missing that a tool may load, all screened. Returns
 /// how many of the executed, read and missing paths no runner path
-/// covers, each named (screened) in the output: a fix could change or
-/// add any of them and setup would execute it (ADR-077, D6).
+/// covers, each named (screened) in the output, and of the names a
+/// resolver finds before an executed file ([`shadows`]): a fix could
+/// change or add any of them and setup would execute it (ADR-077, D6).
 fn setup_trace(check: &PodCheck<'_>) -> usize {
     let out = check.out;
     sh(
@@ -751,9 +790,14 @@ fn setup_trace(check: &PodCheck<'_>) -> usize {
          (lingui's configuration runs through jiti)",
         &read,
     );
+    let shadowed: BTreeSet<String> = all.iter().flat_map(|p| shadows(p)).collect();
     let missing: BTreeSet<String> = lines
         .iter()
-        .filter(|l| l.kind == "missing" && !sealed(&l.path) && config_like(&l.path))
+        .filter(|l| {
+            l.kind == "missing"
+                && !sealed(&l.path)
+                && (config_like(&l.path) || shadowed.contains(&l.path))
+        })
         .map(|l| l.path.clone())
         .filter(|p| !p.starts_with(".cache/"))
         .collect();
@@ -803,7 +847,21 @@ fn setup_trace(check: &PodCheck<'_>) -> usize {
         "setup trace: looked up, missing and not a runner path",
         &missing_uncovered,
     );
-    uncovered.len() + read_uncovered.len() + missing_uncovered.len()
+    let shadowed_uncovered: BTreeSet<String> = shadowed
+        .iter()
+        .filter(|p| !covered(p, &runner))
+        .cloned()
+        .collect();
+    out.say(format!(
+        "setup trace: {} name(s) a resolver finds before an executed file",
+        shadowed.len()
+    ));
+    show(
+        out,
+        "setup trace: found by a resolver before an executed file and not a runner path",
+        &shadowed_uncovered,
+    );
+    uncovered.len() + read_uncovered.len() + missing_uncovered.len() + shadowed_uncovered.len()
 }
 
 /// `test_trace` (F3 of #205's review): the suite's baseline command on
@@ -996,6 +1054,40 @@ fn tools(out: &Out, steps: &[Step]) -> Vec<(String, String)> {
 /// in both commands the guard then jest-junit after `--reporters`,
 /// upstream's `--workerIdleMemoryLimit=1GB` and no in-band flag (D1,
 /// D4); and jest-junit's 20 variables, each non-empty (D2).
+/// The names before an executed file, per resolver order: the bare name
+/// first, then the extensions before its own; an extension no order holds
+/// (`.cjs` is reached only by its full name) and a dot file give none.
+#[test]
+fn shadows_follow_the_resolver_orders() {
+    let out = Out::plain();
+    for (path, want) in [
+        (
+            "a/b/x.ts",
+            &["a/b/x", "a/b/x.js", "a/b/x.mjs", "a/b/x.mts", "a/b/x.tsx"][..],
+        ),
+        ("x.tsx", &["x", "x.js", "x.jsx", "x.mjs", "x.mts", "x.ts"]),
+        ("x.mts", &["x", "x.js", "x.mjs"]),
+        ("x.js", &["x", "x.jsx", "x.mjs", "x.ts", "x.tsx"]),
+        ("x.mjs", &["x"]),
+        (
+            "a.b/vite.config.billing.ts",
+            &[
+                "a.b/vite.config.billing",
+                "a.b/vite.config.billing.js",
+                "a.b/vite.config.billing.mjs",
+                "a.b/vite.config.billing.mts",
+                "a.b/vite.config.billing.tsx",
+            ],
+        ),
+        ("dist/index.cjs", &[]),
+        ("a/.swcrc", &[]),
+        ("a/Makefile", &[]),
+    ] {
+        let got: Vec<String> = shadows(path).into_iter().collect();
+        out.check(got == want, || format!("{path}: {got:?}"));
+    }
+}
+
 #[test]
 fn twenty_config_loads() {
     let out = Out::plain();

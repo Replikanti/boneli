@@ -11,7 +11,8 @@
 //! - **The reproduction gate**: the reproduction test is exactly one new
 //!   regular file (D4, [`shape`]); neither it nor any change of a diff may
 //!   touch a path the test runner loads, nor a name babel-plugin-macros
-//!   loads as code (D5, [`runner_paths`]); the file runs whole
+//!   loads as code (D5, [`runner_paths`]), nor a name swc or svgr reads
+//!   its configuration from (ADR-077, D6); the file runs whole
 //!   (`Selection::File`, D1) in a `Verify` pod with no broker, opened from
 //!   `Git::snapshot` of the base with the test applied and nothing else;
 //!   and its report maps to a `TestStatus` (D6, [`outcome`]).
