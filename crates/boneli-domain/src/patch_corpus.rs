@@ -304,6 +304,32 @@ pub fn cases() -> Vec<PatchCase> {
             )],
             Vec::new(),
         ),
+        // ADR-083 D1: an unclosed `/*` above a base end makes it inert.
+        case(
+            "suppression-end-made-inert",
+            vec![change(
+                "src/a.ts",
+                file("/* eslint-disable no-console */\na()\n/* eslint-enable no-console */\nb()\n"),
+                file(
+                    "/* eslint-disable no-console */\na()\n/* note\n/* eslint-enable no-console */\nb()\n",
+                ),
+            )],
+            Vec::new(),
+        ),
+        // ADR-083 D2: a start moved up to an equal neighbour line.
+        case(
+            "suppression-range-widened",
+            vec![change(
+                "src/a.ts",
+                file(
+                    "function a() {\n  return 1\n}\nfunction b() {\n  return 2\n}\n/* eslint-disable no-console */\nfunction c() {\n  console.log(3)\n}\n",
+                ),
+                file(
+                    "function a() {\n  return 1\n}\n/* eslint-disable no-console */\nfunction b() {\n  return 2\n}\nfunction c() {\n  console.log(3)\n}\n",
+                ),
+            )],
+            Vec::new(),
+        ),
     ]
 }
 
@@ -523,16 +549,37 @@ mod tests {
             ),
             (
                 "suppression-endings-removed",
+                // Each removed end also widens its range over the line
+                // below it, refused as the start of every tool that reads
+                // it (ADR-083 D2).
                 reject(vec![
                     suppresses(0, Directive::TsCheck),
+                    suppresses(0, Directive::EslintDisable),
                     suppresses(0, Directive::EslintEnable),
+                    suppresses(0, Directive::OxlintDisable),
                     suppresses(0, Directive::OxlintEnable),
+                    suppresses(0, Directive::BiomeIgnoreStart),
                     suppresses(0, Directive::BiomeIgnoreEnd),
                 ]),
             ),
             (
                 "pass-suppression-moved-with-its-line",
                 PatchVerdict::Pass { files: 1, lines: 2 },
+            ),
+            (
+                "suppression-end-made-inert",
+                reject(vec![
+                    suppresses(0, Directive::EslintDisable),
+                    suppresses(0, Directive::EslintEnable),
+                    suppresses(0, Directive::OxlintDisable),
+                ]),
+            ),
+            (
+                "suppression-range-widened",
+                reject(vec![
+                    suppresses(0, Directive::EslintDisable),
+                    suppresses(0, Directive::OxlintDisable),
+                ]),
             ),
         ]
     }
