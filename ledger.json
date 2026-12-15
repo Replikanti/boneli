@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "e7bfafcd",
-   "pr": 297,
+   "pr": 311,
    "note": "PR A #297 merged; next PR B (harness); live run waits on #303",
-   "updated_at": "2026-12-15T09:51:00+00:00",
+   "updated_at": "2026-12-15T11:48:42+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3265,14 +3265,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-12T01:52:22+00:00",
-   "issue": 288,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-12-12T01:52:32+00:00",
    "issue": 282,
    "from": "ready",
@@ -3663,6 +3655,14 @@
    "to": "pr-review",
    "by": "2c0e0f6e",
    "note": "PR 1 of 2 (#309): fix round 1 + rebase over merged #297; PR 2 = vitest block, Cal.diy timezone row, J3/J5 details"
+  },
+  {
+   "at": "2026-12-15T11:48:42+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "e7bfafcd",
+   "note": null
   }
  ],
  "open": [
@@ -3693,7 +3693,7 @@
   305
  ],
  "xopen": [],
- "updated_at": "2026-12-15T11:21:49+00:00",
+ "updated_at": "2026-12-15T11:48:42+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3703,7 +3703,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797313080,
+  "at": 1797335322,
   "private": false
  },
  "schema": 2,
