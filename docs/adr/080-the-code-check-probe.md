@@ -352,7 +352,8 @@ is refused by name.
 ### Part 1
 
 - Contract: the `Replica` suite has 53 clauses (45 before); the whole
-  table counts 165 clauses and 221 mutant cases, each killed at its own
+  table counts 168 clauses and 224 mutant cases, with the three `Git`
+  clauses of ADR-079 that main gained first, each killed at its own
   clause case (`every_clause_is_killed`).
 - `replica::check_probe_shapes` (dev host x86_64 first, then
   `oci-acceptance`): on `node:22` alone, 3 places on the TypeScript family, 4
