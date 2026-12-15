@@ -2961,16 +2961,16 @@
    "title": "Replica checks in agent-written configurations: a planted finding proves each check before an agent may declare it",
    "epic": null,
    "order": 116,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "fa21e3b3",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 298,
-   "note": "PR 1 #298 merged; PR 2 (judge J8-J10, state machine, report) in progress",
-   "updated_at": "2026-12-15T06:13:36+00:00",
+   "pr": 308,
+   "note": "PR #308 open",
+   "updated_at": "2026-12-15T08:20:09+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3264,14 +3264,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-12T01:42:29+00:00",
-   "issue": 290,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-12T01:47:58+00:00",
    "issue": 233,
@@ -3663,6 +3655,14 @@
    "to": "done",
    "by": "49df66eb",
    "note": null
+  },
+  {
+   "at": "2026-12-15T08:20:09+00:00",
+   "issue": 281,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #308 open"
   }
  ],
  "open": [
@@ -3693,7 +3693,7 @@
   305
  ],
  "xopen": [],
- "updated_at": "2026-12-15T07:52:36+00:00",
+ "updated_at": "2026-12-15T08:20:09+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
