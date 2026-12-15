@@ -442,9 +442,9 @@ run 49423508927, same results on both legs):
 (Run 49418863888 ran Documenso's control file alone, which loads no
 Lingui macro, and every name passed, and had no file that throws; the
 table is run 49423508927, which adds a test file with a Lingui macro.
-`.env.` and `.env..local` are what Cal.diy's derivation of the
-mode-named files gives for an empty mode; they are absent like the
-others.)
+`.env.` and `.env..local` are the names Cal.diy's configuration reads
+through `loadEnv("", cwd, "")`, its empty mode (`cal-diy.toml`); they
+are absent like the others.)
 
 So a runner that takes the name blocks on the FIFO or fails on the
 folder where it reads the name as a file, but **such pods do pass**: 22
