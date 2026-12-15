@@ -568,7 +568,11 @@ mod tests {
             ),
             (
                 "suppression-end-made-inert",
-                reject(vec![suppresses(0, Directive::EslintEnable)]),
+                reject(vec![
+                    suppresses(0, Directive::EslintDisable),
+                    suppresses(0, Directive::EslintEnable),
+                    suppresses(0, Directive::OxlintDisable),
+                ]),
             ),
             (
                 "suppression-range-widened",

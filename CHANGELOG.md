@@ -2623,12 +2623,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `/*` inserted above an `eslint-enable` no longer lets the range reach
   the end of the file. And per tool (ESLint; oxlint, which reads the
   `eslint-` forms too; Biome) every line has a balance of range starts
-  minus ends above it, a repeated identical start not counted: a fix that
-  raises the balance of a line the base holds, its added copies set
+  minus ends above it, a repeated identical start not counted, once over
+  every range directive and once over the live ones only: a fix that
+  raises either balance of a line the base holds, its added copies set
   aside, is refused as that tool's start, so a start moved up or an end
-  moved down to an equal neighbour line is refused while a range moved
-  with its code passes. A fix that adds a start above base code or
-  removes an end now also names the start kinds. On the 767 merged human
+  moved down to an equal neighbour line is refused, also past a
+  commented-out copy of the start, and so is an end made inert next to
+  an identical live end added lower, while a range moved with its code
+  passes. A fix that adds a start above base code, removes an end, makes
+  an end inert or a start live now also names the start kinds. On the 767 merged human
   fixes of ADR-013 D8 the policy refuses 124 before and after, the same
   kinds for every fix; seven synthetic edits per sampled line of the base
   files holding such directives add 70 refusals on the 767's files and

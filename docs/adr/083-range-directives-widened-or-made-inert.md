@@ -65,12 +65,16 @@ key, for the base and for the fix:
   (made live: a comment around it closed);
 - an ending kind is ended when its count drops or its live count drops
   (made inert), and ADR-081's opener exemption (known limit 3) still
-  applies, so an end made inert while its start is removed passes;
+  applies, so an end made inert while its start is removed passes here;
+  where the base repeats that start, so one copy still opens the range,
+  the live balance of D2 refuses it;
 - a configuration comment is refused when either count changes: made
   inert it stops applying, made live it starts to.
 
 A start made possibly inert, and an end made live, switch nothing off and
-pass.
+pass. The count is per key, so it alone misses an end made inert next to
+an identical live end added at another equal neighbour (review run 1 of
+#310); D2's live balance closes that.
 
 Left out, each with its reason:
 
@@ -93,9 +97,11 @@ Left out, each with its reason:
 
 For each line and each tool, the *balance* is the number of that tool's
 range starts minus its range ends above the line, the line's own starts
-included. The tools are ESLint (`eslint-disable` and `eslint-enable`),
-oxlint (`eslint-` and `oxlint-` forms, because oxlint reads both,
-ADR-081 D1) and Biome (`biome-ignore-start` and `-end`). Within a line
+included. Each tool has two: the *raw* balance counts every range
+directive, the *live* balance only the live ones (D1). The tools are
+ESLint (`eslint-disable` and `eslint-enable`), oxlint (`eslint-` and
+`oxlint-` forms, because oxlint reads both, ADR-081 D1) and Biome
+(`biome-ignore-start` and `-end`). Within a line
 the range hits are taken in offset order, and the line's value is the
 highest the balance reaches on it, so a start and an end on one line
 with code between give the line 1 and the next line 0 again. The value
@@ -103,17 +109,20 @@ is not clamped: an end with nothing open still counts, so after
 `eslint-disable a, b`, `eslint-enable a` and `eslint-enable b` the
 balance reads 1, 0, -1, and moving the second end down shows.
 
-A start identical to its tool's last range directive, itself a start,
-adds nothing: that tool already suppresses what it would. Every other
-directive updates the last one, so a start after an end counts again.
+A start identical to the last range directive its balance read, itself
+a start, adds nothing: that tool already suppresses what it would. Every
+other directive updates the last one, so a start after an end counts
+again. Each balance keeps its own last directive, so in the live balance
+a commented-out copy of a start never absorbs a live start below it.
 Without this, code moved between two sections of repeated identical
 starts is refused (one Cal.diy view at the pinned head holds nine
 identical JSX starts and no end); without the "itself a start", a
 repeated start moved past an end to an equal neighbour passes.
 
 The rule compares, per line identity (ADR-081's number for equal trimmed
-lines) and tool, the fix's balances with the base's. The fix's added
-copies of that line are set aside first, its highest values: a line
+lines), tool and balance, the fix's balances with the base's, and
+neither balance may rise. The fix's added copies of that line are set
+aside first, its highest values: a line
 added inside a base range is ADR-081 known limit 1 and passes. The rest
 of the fix's values, highest first, may not exceed the base's, highest
 first. A greater value means the fix put a line the base holds under a
@@ -123,6 +132,20 @@ refused: a widened `eslint-` range reports `EslintDisable` and
 `OxlintDisable`, a Biome range `BiomeIgnoreStart`. Blank lines, by
 ADR-081's `lead` test, have no balance.
 
+Both balances are needed. The raw one alone, as #310 first committed it,
+reads an end made inert as an end and a commented-out start as a start:
+an end made inert while an identical live end is added at a later equal
+neighbour, a live start moved up below an inert copy of itself (the copy
+absorbs it in the collapse), a live start traded for an inert one, and a
+repeated start removed while the end is made inert all passed (review
+run 1 of #310, findings 1, 2 and 4; ESLint 9 reported one console call
+more in each base than in its fix). In the live balance each of these
+raises the lines the range now reaches. The live one alone would let a
+directive that reads open on both sides move freely, since it counts
+nowhere; the raw balance still binds it. With the live balance, a fix
+that makes a base end inert, or a start live, also names the tool's
+start kind next to the kind D1 names.
+
 A range moved with its code keeps every line's balance (ADR-081 D2's
 "moved with its code passes"). A fix that adds a start above base code,
 or removes or moves down an end, also raises the balance of the base
@@ -130,10 +153,13 @@ lines the range now reaches, so such a fix is now refused as the start
 kind too, next to the kind ADR-081 names; one change still names each
 kind at most once.
 
-Code moved literally from outside into a base range is refused: it is
-the same act as the start moved up over it, and a count of identities
-cannot tell the two apart. A one-character change makes such code an
-added line (known limit 4), so the balance stops literal moves only.
+Code moved literally from outside into a base range is refused when
+nothing else in the fix shares its text: it is the same act as the start
+moved up over it, and a count of identities cannot tell the two apart. A
+one-character change makes such code an added line, and so does a copy
+of the line left behind in a comment where it was, since the added copy
+is set aside from the top, the moved one (known limit 4). The balance
+stops plain literal moves only.
 
 ### D3. Measurement
 
@@ -272,23 +298,45 @@ synthetic edits refused: on the 767's base files main 1,105 and 70 added,
 all E6 in one file; at the heads main 1,776 and 306 added (127 E4, 179
 E6) in 26 files; in both, edit for edit the prototype's set.
 
+**Review run 1 of #310.** The rule above, as first committed, had the raw
+balance only, and passed four bypasses: an end made inert with an
+identical live end added at a later equal neighbour (for `eslint-`,
+`oxlint-` and Biome ends, and under CR LF), a live start moved up past a
+commented-out copy of itself, a live start traded for an inert one, and
+a repeated start removed while the end is made inert. With the live
+balance of D2 each is refused, as the tool's start kinds. A copy inside
+a template literal still absorbs a live start (known limit 1), and a
+line moved into a range with a commented-out copy left where it was
+still passes (known limit 4). The live balance changed no verdict of the
+40 input pairs (it names the start kinds next to the end or start kind
+on the five rows where an end is made inert or a start made live), none
+of the 767 (32 flagged, 20 beyond ADR-013, 124 of 767, the same kinds
+for every fix), and no synthetic edit: 70 added on the 767's files and
+306 at the heads, the same sets as before, 11 of the 306 naming the start
+kinds too. So the live balance costs no measured refusal.
+
 ### D4. Cost
 
 D1 adds no pass: the comment state exists, and the label queue carries
 two more fields, the opener's line and its state. D2's balance is updated
 in the forward pass from each line's own range hits, so there is no extra
-line visit. Then each non-blank line of each tool present on either side
-gives one tuple `(identity, tool, side, balance)`, at most 3 per line, and
-a tool absent on both sides gives none; one sort of the tuples, n log n,
-groups them. A crate-private `Work` counter `balanced` counts one per
-tuple and one per sort comparison, so t plus the sort's n log n for t
-tuples; the tests bound it by 4 t (log2 t + 2) with t = 3 × the lines of
-both line models and both sides (`directive_scan_is_linear`, and
+line visit. Then each non-blank line gives, for each tool present on
+either side, one tuple `(identity, slot, side, balance)` per balance, so
+at most 6 per line (3 tools, raw and live), and a tool absent on both
+sides gives none; one sort of the tuples, n log n, groups them. A
+crate-private `Work` counter `balanced` counts one per tuple and one per
+sort comparison, so t plus the sort's n log n for t tuples; the tests
+bound it by 4 t (log2 t + 2) with t = 6 × the lines of both line models
+and both sides, the 6 being the tuples a line can give at most
+(`directive_scan_is_linear`, and
 `directive_pairs_are_n_log_n` on a start moved up over 200,000 distinct
 lines, 100,000 unclosed `/*` lines inserted between a start and its end,
-and 200,000 lines of `}` between alternating starts and ends). The test
-also requires at least 3 per line on those pairs, so a sort that is not
-counted fails it. ADR-081's four counters and their bounds do not change.
+and 200,000 lines of `}` between alternating starts and ends). Measured,
+the worst of them, the start moved over 200,000 lines, takes 98 steps per
+line against a bound of 576 per line there (4 tuples per line, so about
+24.5 steps per tuple, 1.1 log2 t). The test also requires at
+least 6 per line on those pairs (measured 22 to 98): an ESLint range
+gives 4 tuples per line, so a sort that is not counted fails it. ADR-081's four counters and their bounds do not change.
 Files without range directives pay nothing but the empty tuple list. The
 prototype's wall time on six hostile shapes of up to 400,000 lines was
 1.1 to 2.4 times main's on a shared, loaded host, with arrays this rule
@@ -317,18 +365,38 @@ kinds too (D2).
 ## Consequences
 
 - A fix that makes a base end or configuration comment inert, or a start
-  or configuration comment live, is refused, and so is one that moves a
-  range start up or an end down onto another equal neighbour, or splits
-  ends, swaps starts or moves code into a base range by moving lines.
+  or configuration comment live, is refused, also when it adds an
+  identical live end elsewhere, trades a live start for an inert one or
+  removes a repeated start, and so is one that moves a range start up or
+  an end down onto another equal neighbour, also past an inert copy of
+  the start, or splits ends, swaps starts or moves code into a base range
+  by moving lines.
 - The 767 human fixes are judged as before: 124 refused, the same kinds.
 - Honest edits refused in the synthetic check: 70 of 12,327 on the 767's
   files and 306 of 37,128 at the replica heads, concentrated on a `/*`
   string inserted above a configuration comment or an end with no `*/`
   between, and on a line moved from above a range start into the range.
-- A fix that adds a range start above base code, or removes or moves down
-  an end, now also names the tool's start kind: `eslint-` forms name
-  `EslintDisable` and `OxlintDisable`. The violations are the same family,
-  at most one per kind, so the log format and its bound stay.
+- Honest edits refused that no synthetic edit produced (review run 1 of
+  #310), each passed by main: deleting a one-line `/** */` comment that
+  sits between a glob string in code and an end or a configuration
+  comment, or turning it into a `//` comment, removes the `*/` that closed
+  the string's raw opener, so the directive reads as made inert; editing
+  the code on the line that holds the `/*` of a directive whose label is
+  on a later line changes the line the site binds (D1), and for a range
+  end the end's kind is named although the end is untouched; moving code
+  up across an end that closes nothing raises that code's raw balance
+  from -1 to 0, so the start kinds are named though nothing covers it on
+  either side. None of the added synthetic refusals is an E0, E1 or E3
+  edit (text appended, a line replaced, a line deleted), so the sampled
+  files gave no such case.
+- A fix that adds a range start above base code, removes or moves down
+  an end, makes an end inert or makes a start live now also names the
+  tool's start kind: `eslint-` forms name `EslintDisable` and
+  `OxlintDisable`. The violations are the same family, at most one per
+  kind, so the log format and its bound stay. D1's count still refuses a
+  start made live just below an identical live start, which the live
+  balance reads as no change (`directive_made_live_is_refused`, third
+  row): it fails closed on a start that adds nothing.
 - **Known limits.**
   1. **An end or configuration comment made inert inside a template
      literal or JSX text** passes. ADR-081 reads raw tokens and has no
@@ -337,7 +405,12 @@ kinds too (D2).
      character does both, and `${...}` nests code inside. The bypass also
      needs the template closed on a later line, so the code between
      becomes a string, which the fix gate's tests and typecheck then have
-     to pass. Open until a lexer is decided.
+     to pass. Open until a lexer is decided. The same reading lets a copy
+     of a start inside a template literal absorb a live start below it:
+     the copy reads live, so both balances collapse the live start into
+     it, and moving that start up to an equal neighbour passes (review
+     run 1 of #310); `start_copy_in_a_template_literal_absorbs_a_live_one`
+     pins it.
   2. **Rule lists moved between two ranges of one tool** pass: `disable
      a` ... `enable a` and `disable b` ... `enable b` relabelled at equal
      neighbours, or an `enable b` + `disable a` pair moved one line up
@@ -357,7 +430,11 @@ kinds too (D2).
      open. Open, measured.
   4. **Code added inside a base range** passes (ADR-081 known limit 1,
      unchanged), so a line moved into a range and changed by one
-     character re-enters as added code. The balance stops literal moves
+     character re-enters as added code. So does a line moved literally
+     into a range while a copy of it stays where it was inside a comment:
+     the fix holds one more copy of that line than the base, and the
+     added copy is set aside from the top, which is the moved one (review
+     run 1 of #310, finding 3). The balance stops plain literal moves
      only.
   5. **A next-line or own-line directive made live** by removing the
      comment around it passes (D1, left out): 136 measured added refusals
