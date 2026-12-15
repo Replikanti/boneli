@@ -1,6 +1,6 @@
 # ADR-079: The gates compare what opening a pod wrote
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-12
 
 #288. Before a gate's first run in a `Verify` pod, the pod's setup steps
@@ -72,8 +72,12 @@ ADR-065 known limit 2 does not already allow: that code runs in the
 runner's process anyway. The new power is for a fix whose changed code
 the test never imports (the seed, a generator), plus the drift case.
 
-It cannot leave a process running (each exec is PID 1 of its own PID
-namespace, ADR-050, and its orphans die with it), write the dependency
+A setup or data step cannot leave a process running (each exec is PID 1
+of its own PID namespace, ADR-050, and its orphans die with it). A
+service can: it is started before setup and runs until the pod is
+destroyed (`Sandbox::start`), so a service in the first container could
+write `/workspace` after the check. D1 refuses such a configuration in
+the gates. The open cannot write the dependency
 layers (read-only, `SandboxSpec::dependencies`), or reach `/workspace`
 from the database container, which does not have it. What it writes
 outside the workspace (the app container's `/tmp`, which holds
@@ -111,11 +115,24 @@ for (alternative C2).
 After `open` or `open_checked` returns and before the first run, the
 gate exports the pod's workspace (`Replica::export`), compares it with
 the workspace it opened the pod from through `Git::changes_between`
-(D3), lists the paths of the workspace it opened, and judges the changes
-by D2. That covers every pod of the fix gate (B, T, F, T2, F2) and the
-reproduction gate's pod. A pod the check refuses is closed with no run
-started; a failed close is named next to the refusal, as `in_pod` does
-today. Lands in the second pull request.
+(D3), lists the checkout the workspace came from once per checkout
+(`Git::files`), and judges the changes by D2. That covers every pod of
+the fix gate (B, T, F, T2, F2) and the reproduction gate's pod. A pod
+the check refuses is closed with no run started; a failed close is named
+next to the refusal, as `in_pod` does today. Lands in the second pull
+request.
+
+The check reads the workspace once, so nothing of the open may outlive
+it beside the workspace. A `[[service]]` runs until the pod is
+destroyed, so the pod adapter refuses to open a `Verify` pod of a
+configuration with a service in the first container, the one that holds
+`/workspace` (`ReplicaError::Config` before the pod exists; the gates
+end with a `JobFailure` at the open of their first pod). `Agent` pods
+are not affected. Both shipped replicas and the acceptance fixture run
+their only service, PostgreSQL, in `db`. This also closes review
+finding 2 of the second pull request: such a service could otherwise
+rewrite the test file once the export is done, or write into a FIFO the
+open left at a runner path.
 
 ### D2. The rules
 
@@ -132,15 +149,18 @@ With `C = changes_between(opened, exported)`:
 - **R3, every pod**: an added path at a babel-plugin-macros name
   (ADR-065 D5) is a `JobFailure`, with one exception: an added
   `package.json` in a folder beneath which the opened workspace has no
-  path passes. It can configure the plugin only for files
-  beneath it, and those are all generated. Documenso's Prisma client
-  output, `tmp/.prisma/client/package.json` (Documenso tracks nothing
-  under `tmp/`), is the expected case; that the generator writes this
-  file is an assumption the second pull request's print confirms.
+  path, and which is not repository metadata, passes. It can configure
+  the plugin only for files beneath it, and those are all generated.
+  Documenso's Prisma client output, `tmp/.prisma/client/package.json`
+  (Documenso tracks nothing under `tmp/`), is the expected case, and the
+  one `package.json` its base open adds (a `replica::documenso` run on
+  the development host, x86_64; the CI print of "Measured" below counts
+  the 18 paths beneath `tmp` without naming them).
 - **R4, pods T, F, T2 and F2**: an added path passes only if pod B's
   open added the same path, or if it lies beneath a folder `d` (not the
   root) such that B's open added a path beneath `d` and the workspace
-  the pod was opened from has no path beneath `d`. Anything else is a `JobFailure`.
+  the pod was opened from has no path beneath `d`; a path of repository
+  metadata has only the first way. Anything else is a `JobFailure`.
   This closes caches and shadow modules in the workspace by
   construction: at open no test has run, so the base's open fills no
   runner cache. A fix whose open adds a path in a tracked folder that
@@ -174,23 +194,30 @@ pack with its index, ADR-010). Two things follow.
   Documenso's evidence does not: it is the empty `Git::diff`, which drops
   repository metadata. M2 (D5) measures it on both replicas, with the
   `.git` paths listed.
-- **R3 and R4 ask the opened workspace, not the checkout, whether a
-  folder is generated.** The checkout's listing (`Git::files`) is the
-  commit's tree and never holds `.git`. Judged by it, `.git` would count
-  as a generated folder as soon as pod B's open added one path beneath
-  it, and every later pod could then add anything there
-  (`.git/hooks/...`, `.git/commondir`). The opened workspace holds paths
-  beneath `.git`, so such an addition passes only if B's open made the
-  same one. A folder the generated `.git` lacks, such as `.git/hooks`,
-  is still judged as any other folder: it counts as generated if B's
-  open adds a path in it. M2's list shows whether a shipped replica does
-  that.
+- **R3 and R4 make no folder exemption for repository metadata.** Both
+  let a path through when its folder is generated, and both ask the
+  checkout's listing (`Git::files`) whether the opened workspace has a
+  path beneath that folder. The listing is the commit's tree and never
+  holds `.git`. Judged by it alone, `.git` would count as a generated
+  folder as soon as pod B's open added one path beneath it, and every
+  later pod could then add anything there (`.git/hooks/...`,
+  `.git/commondir`). So an added path of repository metadata
+  (`TreePath::is_repository_metadata`: some component is exactly `.git`)
+  never gets an exemption: under R3 a `package.json` there is a
+  `JobFailure`, and under R4 the path passes only if pod B's open added
+  the same path. This holds for a folder the generated `.git` lacks too,
+  such as `.git/hooks`.
 
-With this the check needs no call of `Git::files`, which the approved
-plan had: no rule reads the checkout's listing. It needs the opened
-workspace's paths instead. No port method lists them today, and only the
-`Git` adapter knows the format, so the second pull request adds that
-listing.
+For every other path `Git::files` gives the right answer: a snapshot is
+the commit's tree without its gitlinks, plus the generated `.git` at the
+root, and `GitCli` refuses a tree that holds repository metadata itself
+(`snapshot_is_the_listed_tree_and_a_generated_git` pins this on the real
+adapter, with a symlink, a gitlink and a path that is not UTF-8). A
+gitlink is in the listing and not in the workspace, so a folder that
+holds only a gitlink counts as tracked: that refuses more, never less.
+The first pull request's text asked the opened workspace instead and
+planned a port method that lists its paths; with the metadata rule no
+such method is needed, and none was added.
 
 ### D3. `Git::changes_between`
 
@@ -261,28 +288,80 @@ regression mutants are not in that count).
 
 ADR-075 known limit 4 deferred a general rule for base symlinks into a
 runner path to this issue; it lands in `runner_paths::check` with the
-second pull request. For every base link whose target resolves at,
-above or beneath a runner path, every change at, above or beneath the
-link's path is refused. Resolution is lexical: start from the link's
-folder, take the target's components in order (`""` and `.` skipped,
-`..` pops), and replace a prefix that is itself a base link by its
-target, at most 40 times. A target at the root (`.` at top level) is
-above every runner path. A `..` with nothing left to pop (a target that
-leaves the root, at any step), an absolute target, a target that is not
-UTF-8, one over 4,095 bytes and a 41st substitution fail closed: they
-count as related to every runner path, so with no runner paths nothing
-is refused.
+second pull request. For every base link whose target resolves at, above
+or beneath a runner path, every change at, above or beneath the link's
+path, or at, above or beneath any path its resolution enters, is
+refused. The paths it enters are every prefix it builds, a folder it
+leaves again with `..` and a link it replaces by its target included:
+with the base links `cfg -> deep/real` and `l -> cfg/../x.ts` and the
+runner path `deep/x.ts`, retargeting `cfg` sends a reader of `l`
+elsewhere though `cfg` is neither `l` nor related to `deep/x.ts`, and so
+does replacing a real folder `d` by a link under `l -> d/../.env`
+(review finding 1 of the second pull request). A path beneath a folder
+the resolution only passes through is refused too, though only the next
+entered path matters there: the rule is kept simple and errs towards a
+refusal. Resolution is lexical: start from the link's folder,
+take the target's components in order (`""` and `.` skipped, `..` pops),
+and replace a prefix that is itself a base link by its target, at most
+40 times, the link's own target being the first. A target at the root
+(`.` at top level) is above every runner path.
 
-A target that leaves the root fails closed because it can come back in:
-the pod mounts the tree at `/workspace`, so the base link
-`packages/x/cfg -> ../../../workspace/.env` reads the runner path
-`.env`, as the absolute target `/workspace/.env` does. The resolution
-knows the checkout only, not where a pod mounts it or what else is in
-the container, so it cannot tell such a target from one that stays
-outside. The approved plan let these targets pass; review of the first
-pull request found the way back in. It costs the shipped replicas
-nothing: none of Cal.diy's 7 base links leaves the root (their targets
-read at the pin), and Documenso has no link.
+The resolution goes on where the pod would: the pod mounts the tree at
+`/workspace` in the first container (`contract::isolation::WORKSPACE`,
+the folder the adapter binds the workspace at), so a resolution that
+leaves the root stands in the container's root. An absolute target puts
+it there, and so does a `..` with nothing left to pop, at any step. In
+the container's root, `""`, `.` and `..` stay there, and the component
+`workspace`, compared exactly, enters the tree again at its root; from
+there the resolution goes on as inside the root, and every path it then
+enters is protected as above. So `p/q/l -> /workspace/cfg/../.env` and
+`p/q/l -> ../../../workspace/cfg/../.env` enter `cfg` as
+`p/q/l -> ../../cfg/../.env` does, and with the base link `cfg -> real`
+and the runner path `.env`, a fix that sends `cfg` to `evil/sub` and adds
+`evil/.env` is refused (review run 2 of the second pull request: before,
+such a target failed closed without protecting `cfg`). `/workspace` itself
+is the root, above every runner path.
+
+Any other step in the container's root (a name other than `workspace`,
+such as `/etc`, `/workspace2`, `/Workspace` or `/proc/self/cwd`, or a
+target that ends there) is not followed, and neither is a target that is
+not UTF-8, one over 4,095 bytes or a 41st substitution. At that step the
+rule reads every component still to resolve: the rest of the target
+being resolved, the rest of every outer target of the chain, and the
+target that is not followed, as bytes split at `/`.
+
+- If one of them is `..` or `workspace`, the link may come back into the
+  workspace at a path the check cannot name: `/tmp/../workspace/cfg`,
+  `/etc/../workspace/cfg` and `../../../tmp/../workspace/cfg` read `cfg`
+  in the pod, and so may `/tmp/workspace/cfg` and `/opt/app/../cfg`
+  where the image has a link there. Then no fix on this base can be
+  judged: `check` refuses every diff, one that changes nothing included,
+  naming the link, and the gates turn that into a `JobFailure` (review run
+  3 of the second pull request, operator at STOP 2). With no runner paths
+  nothing is refused, as everywhere in this rule.
+- Otherwise the link fails closed: it counts as related to every runner
+  path, so every change at, above or beneath the link's path or a path
+  its resolution entered before that step is refused. `/usr/lib/x` is
+  such a target.
+
+Following such a target lexically outside the tree was rejected: a
+folder of the image may itself be a link (`/var/run` is one to `../run`
+on the Fedora 44 dev host; no image was read for this), so `x/..` outside
+the tree need not be the folder above `x`,
+and depth counting would follow a path the kernel does not. The image is
+not part of the checkout, so the check cannot resolve those folders.
+
+Targets outside the workspace are known limit 1 (#299): what such a link
+reads there (`/tmp`, `/dev/shm`) is outside the export, and a way back
+into the workspace without a `..` or `workspace` component after the
+step (`/proc/self/cwd/cfg`, or a link the image holds under another
+name) is not seen, so the paths it enters after that step are not
+protected.
+
+The resolution knows the checkout and the mount point only, not what
+else is in the container. It costs the shipped replicas nothing: none of
+Cal.diy's 7 base links leaves the root (their targets read at the pin),
+and Documenso has no link.
 
 The two limits are the domain's patch-policy limits
 (`boneli_domain::patch`, `MAX_HOPS` and `MAX_TARGET`, made public in the
@@ -296,7 +375,12 @@ fix needlessly. A longer target cannot exist in the pod's tree at all.
 
 On Cal.diy only `packages/prisma/.env` qualifies, and ADR-075 measured 0
 of the 4,986 fix commits changing it, so the rule's refusal rate there is
-0 of 4,986. The guard setup step stays: it covers pods outside the gates
+0 of 4,986. Its resolution enters only `.env` (from `packages/prisma`,
+`..` twice, then `.env`), which is a runner path that every change at,
+above or beneath is refused for already, so the entered paths add no
+refusal on Cal.diy and the 0 of 4,986 stands
+(`change_at_a_base_link_into_a_runner_path_is_refused` and
+`change_at_an_unrelated_base_link_passes` pin the 7 links). The guard setup step stays: it covers pods outside the gates
 (the agent's, the environment builder's) at one exec per pod.
 
 ### D5. Cost
@@ -312,12 +396,12 @@ D5).
 
 The second pull request measures, in its own replica-acceptance run:
 
-- **M1, the time of one check** (export, `changes_between`, the listing
-  of the opened workspace's paths and the judgement) on Cal.diy, both architectures. Pass: at most 6.4 s per
-  pod. Derivation: a budget of 5 % of the shortest gate, 0.05 × 642.3 =
-  32.1 s, over 5 checks = 6.42 s. The 5 % budget is the planner's
-  choice, not derived from a measurement: it keeps the check small next
-  to the run time that decides the gate's verdict.
+- **M1, the time of one check** (export, `changes_between`, `Git::files`
+  and the judgement) on Cal.diy, both architectures. Pass: at most 6.4 s
+  per pod. Derivation: a budget of 5 % of the shortest gate, 0.05 ×
+  642.3 = 32.1 s, over 5 checks = 6.42 s. The 5 % budget is the
+  planner's choice, not derived from a measurement: it keeps the check
+  small next to the run time that decides the gate's verdict.
 - **M2, determinism**: two base opens of each replica add the same set
   of paths and change and remove none, on both architectures, with the
   paths beneath `.git` listed on their own. If the added sets differ, R4
@@ -337,6 +421,122 @@ test runs in the runner's process and can write anything. A check
 before each later run would cost about 1.2-1.8 s per run (the proxy
 above) and would refuse honest tests that write tracked files. Operator
 decision 4 at STOP 1, as the planner recommended.
+
+### Measured
+
+From this pull request's own `replica-acceptance` runs: run
+49418863888 (commit 41300459), all four jobs green, and run
+49423508927 (commit 4c3a18f9), which added the readers' controls of
+known limit 3. Each driver judges a first pod on the base (Cal.diy's
+pod K, opened through `open_checked`), the main pod on the base against
+it, and the scratch files' pod as a later pod. Times are the driver's
+`Instant` around each step on the runner.
+
+**M1**, one check (export, `changes_between`, `Git::files`, judgement),
+run 49418863888 (run 49423508927 in brackets where it ran the pod):
+
+| Replica, leg | first base pod | main pod | scratch pod |
+|---|---|---|---|
+| Cal.diy x86_64 | 0.69 s (0.56 s) | 0.67 s (0.54 s) | 0.66 s (0.53 s) |
+| Cal.diy arm64 | 0.63 s (0.64 s) | 0.62 s (0.64 s) | 0.61 s (0.63 s) |
+| Documenso x86_64 | 0.28 s (0.35 s) | 0.26 s (0.33 s) | 0.24 s (0.33 s) |
+| Documenso arm64 | 0.29 s (0.31 s) | 0.29 s (0.29 s) | 0.29 s (0.28 s) |
+
+Every Cal.diy value is under the 6.4 s pass line, the largest at
+10.8 % of it. Split on Cal.diy x86_64's first pod: export 0.28 s of
+353,343,854 B, `changes_between` 0.37 s, `files` 0.02 s of 7,712 paths,
+judgement 0.004 s. A fix gate of five pods so spends 5 × 0.69 = 3.45 s
+(derived), 0.54 % of the shortest Cal.diy fix gate (642.3 s); D5's
+proxy estimated up to 9.0 s.
+
+**M2**, run 49418863888 and again in run 49423508927, both legs:
+
+- Cal.diy: both base opens changed 0 paths, removed 0 and added the same
+  1,176 paths (none only in one of them), 0 of them beneath `.git`.
+- Documenso: the same with 177 paths, 0 beneath `.git`.
+- So no shipped replica's open runs git in the workspace, and R4 judges
+  the later pods against a stable set. The scratch files' pod passed R4
+  on both replicas and both legs (Cal.diy 780 additions, 1,176 less the
+  396 of `packages/trpc/types`: that pod is opened without the code
+  checks, which write them).
+
+**Memory**: the runner's `VmHWM` around the first Cal.diy check rose
+from 1,147,736 kB to 1,382,464 kB on x86_64 (+229 MiB) and from
+1,181,352 kB to 1,377,704 kB on arm64 (+192 MiB); `VmRSS` rose by
+about 390 MiB on both. D5 derived about 1.38 GB transient; the
+measured rise is smaller, and what makes the difference (the opened
+workspace was already held before the check) is not measured apart.
+
+**Known limit 2**, what the base opens add, beside the folders they
+generate (count of added paths in brackets):
+
+- Cal.diy, both legs: `packages/platform/constants/dist` (13),
+  `packages/platform/enums/dist` (40), `packages/platform/types/dist`
+  (343), `packages/platform/utils/dist` (10), `packages/prisma/enums`
+  (1), `packages/prisma/generated` (110), `packages/prisma/zod` (262),
+  `packages/trpc/types` (396, the typecheck's `tsc --build` output in
+  `open_checked`); and one path in a tracked folder,
+  `packages/kysely/types.ts`.
+- Documenso, both legs: `packages/prisma/generated` (159) and `tmp`
+  (18, the Prisma client).
+
+None of these is a runner cache: the runs of a later pod reach them only
+by importing them, as the base's runs do.
+
+**Known limit 1**, what the base opens leave in `/tmp` and `/dev/shm` of
+the app container (the same in both base opens of each replica, 0
+entries differ):
+
+- Cal.diy: 13 folders and 6 files of 7,493,918 to 7,494,126 B over the
+  pods and legs of both runs (the paths are the same): Node's compile cache
+  (`/tmp/node-compile-cache/...`, 2 files) and v8-compile-cache blobs of
+  `ts-node`'s entry and the enum generator's runner
+  (`/tmp/v8-compile-cache-999/...`, 4 files).
+- Documenso: 8 folders and 518 files of 4,044,262 B in every pod of
+  both runs: 516 transpiled
+  modules of `tsx` (`/tmp/tsx-999/...`), the seed log and Prisma's
+  `last-generate` marker under `HOME=/tmp/home`.
+
+Both are compile caches of the open's own tools and stay for the pod's
+life, so a later run in the pod that starts the same tools can take
+code from them. That is #299's input.
+
+**Known limit 3**, on the shipped runners (`replica::*` main pod, after
+the open, one green test file of the replica's own run directly with
+each absent runner path made a FIFO, an empty folder and, for a name of
+a script, a file that throws; a run's limit 60 s; run 49418863888 and
+run 49423508927, same results on both legs):
+
+| Replica | name | FIFO | empty folder | file that throws |
+|---|---|---|---|---|
+| Cal.diy | `vitest.config.ts` | `TimedOut` (60 s) | `Code(1)` | `Code(1)` |
+| Cal.diy | `.env`, `.env.local`, `.env.`, `.env..local`, `.env.test`, `.env.test.local` | `Code(0)` | `Code(0)` | not run |
+| Documenso | `lingui.config.js`, `lingui.config.cjs` | `TimedOut` (60 s) | `Code(0)` | `Code(1)` |
+| Documenso | `.env`, `.env.local`, `.env.test`, `.env.test.local` | `Code(0)` | `Code(0)` | not run |
+
+(Run 49418863888 ran Documenso's control file alone, which loads no
+Lingui macro, and every name passed, and had no file that throws; the
+table is run 49423508927, which adds a test file with a Lingui macro.
+`.env.` and `.env..local` are the names Cal.diy's configuration reads
+through `loadEnv("", cwd, "")`, its empty mode (`cal-diy.toml`); they
+are absent like the others.)
+
+So 22 of the 26 FIFO and folder cells give `Code(0)`, each the same
+result as the control run with the name absent; a FIFO or an empty
+folder holds no bytes the open chose. The other 4 differ from the
+control only by failing: a runner that reads the name as a file blocks
+on the FIFO or fails on the folder. Why the passing runs pass is not
+shown: for an empty folder at `lingui.config.js` the macro still
+compiled, so the Lingui loader went on to another name or to its
+defaults (not measured which). In the fixture gate
+(`verifier::gates_end_to_end`, oci-acceptance run 49418863927 on both
+legs and the development host) the FIFO fix got
+`Fail(FixCheckFailed(ReproductionTest))`, the verdict the same fix gets
+with the name absent (its only change does nothing then), and the folder
+fix a `JobFailure`.
+
+The operator accepted known limit 3 on these measurements, with #305
+as its planned closure.
 
 ## Relation to ADR-075 and ADR-065
 
@@ -375,7 +575,14 @@ outside the gates. ADR-065 known limit 2 is unchanged.
      before a replica whose runner keeps a cache in the operating
      system's temporary folder gets a fix gate; Jest's documentation
      says it does by default (not checked in this session), which
-     matters for Twenty (#205).
+     matters for Twenty (#205). The same holds for base links whose
+     target leaves the workspace by any name but `workspace` (D4): what
+     they read outside is not in the export, and a way back in with no
+     `..` or `workspace` component after that name (`/proc/self/cwd/...`,
+     a link of the image under another name) is not seen. One with such
+     a component refuses every fix on the base instead, since following
+     it lexically outside the tree is not sound where the image's folders
+     are links (`/var/run`).
   2. **The contents of additions R4 allows.** R4 lets through an added
      path only where the base's own open adds it, or beneath a folder
      the base's open generates and the checkout does not track, and it
@@ -411,14 +618,17 @@ outside the gates. ADR-065 known limit 2 is unchanged.
        `CAP_MKNOD`, and opening it fails (`EACCES`, the workspace's tmpfs
        is `nodev`).
 
-     So none of them can carry content the open chose, but a runner that
-     only looks whether the name exists takes it over a tracked file it
-     would have read next. The expected effect is a run that fails or
-     times out, never a pass; that is not proven. The second pull request
-     checks it: an open that plants a FIFO and an empty folder at an
-     absent runner path, in real pods, with the gate's verdict recorded
-     here. If such a pod can give a pass, the check must learn of the
-     skipped names before the gates change merges.
+     So none of them can carry content the open chose, and nothing of the
+     open is left to write into a FIFO: a step's processes die with it,
+     and D1 refuses a service beside the workspace. A runner that reads
+     the name as a file blocks on a FIFO or fails on a folder; a runner
+     that only tests whether the name exists, and then reads a tracked
+     file instead, could behave otherwise, and no such reader is
+     measured. Measured on the shipped runners and the fixture gate
+     ("Measured" above): no result differs from the control run with
+     the name absent, other than a run that fails or times out. Planned
+     closure: #305, where the export reports empty folders, FIFOs,
+     sockets and devices and the gates refuse an added one.
 
 ## Alternatives considered
 
@@ -456,10 +666,15 @@ outside the gates. ADR-065 known limit 2 is unchanged.
 The second pull request lands the check in the gates and the base-link
 rule, and its replica-acceptance run shows M1 at most 6.4 s per pod on
 Cal.diy on both architectures and M2 (equal added sets over two base
-opens, nothing changed or removed, `.git` included) on both replicas and both architectures, with the gates' unit
-tests and `verifier::gates_end_to_end` green and the pod check of known
-limit 3 (a FIFO and an empty folder at an absent runner path) giving no
-pass. The measurements, the generated-folder lists of known limit 2 and
-the verdicts of that pod check are then recorded here and the status
-flips to accepted. If one of them fails, the change goes back to the
-operator with the numbers.
+opens, nothing changed or removed, `.git` included) on both replicas
+and both architectures, with the gates' unit tests and
+`verifier::gates_end_to_end` green, and the pod check of known limit 3
+(a FIFO and an empty folder at an absent runner path) giving no result
+that differs from the control run with the name absent, other than a
+run that fails or times out. The measurements, the generated-folder
+lists of known limit 2 and the verdicts of that pod check are then
+recorded here and the status flips to accepted. If one of them fails,
+the change goes back to the operator with the numbers.
+
+Met by runs 49418863888 and 49423508927 ("Measured" above); the
+pull request's last commit ran the same checks again.

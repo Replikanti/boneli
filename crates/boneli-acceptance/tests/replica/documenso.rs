@@ -169,6 +169,14 @@ fn seed_guard(check: &PodCheck<'_>) {
     }
 }
 
+/// A test file that uses a Lingui macro, whose compilation loads the
+/// Lingui configuration in the runner's process: the only reader of
+/// `lingui.config.js`, `.cjs` and `.ts` (`documenso.toml`).
+const LINGUI_PROBE: &str = "import { msg } from '@lingui/core/macro';\n\
+import { expect, test } from 'vitest';\n\n\
+test('boneli probe: a compiled macro', () => {\n  \
+expect(typeof msg`Boneli`.id).toBe('string');\n});\n";
+
 pub(super) fn documenso() {
     end_to_end(
         "documenso.toml",
@@ -213,6 +221,7 @@ pub(super) fn documenso() {
             rejection_probe: None,
             // No code check declared: the driver asserts it.
             code_checks: None,
+            skipped_probe: Some(("packages/lib/boneli-skipped/lingui.test.ts", LINGUI_PROBE)),
         },
     );
 }

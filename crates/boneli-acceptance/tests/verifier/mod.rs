@@ -4,10 +4,11 @@
 //! real `boneli-egress` for the prepare and the static shim.
 //!
 //! The repository is the fixture project of `replica::` plus `lib/sum.js`
-//! (a planted off-by-one in `sum`, and a second function `double`) and
-//! `test/excluded.test.js` (two passing cases on `double`), and a second
+//! (a planted off-by-one in `sum`, and a second function `double`),
+//! `test/excluded.test.js` (two passing cases on `double`) and
+//! `scripts/open.js`, which does nothing, and a second
 //! commit that adds `lib/legacy.js`, which is no valid JavaScript. Its
-//! configuration is the fixture's, changed in five places: the baseline is
+//! configuration is the fixture's, changed in eight places: the baseline is
 //! a `/bin/sh -c` form that leaves out the files it gets as arguments
 //! (Node 22 ignores `--test-skip-pattern` after a test file, ADR-058 D5),
 //! `exclude_*` and `excluded_files_*` name the excluded file,
@@ -15,7 +16,12 @@
 //! a linter and a type checker (ADR-075): `node --check` over
 //! `lib/*.js test/*.js` with failure exit 1 and over `lib/*.js` with
 //! failure exit 2. The fixture has no type checker; the real tools are
-//! measured on Cal.diy.
+//! measured on Cal.diy. For what an open writes (ADR-079), a setup step
+//! runs `scripts/open.js`, so a fix can change what runs at open; the
+//! suite's commands load `runner.config.js`, a runner path the base lacks,
+//! when that name exists, as a runner that only looks for the name does;
+//! and the suite's wall limit is 30 s, which a run that blocks on that
+//! name reaches.
 //!
 //! `gates_end_to_end`, in order:
 //!
@@ -50,12 +56,21 @@
 //! 11. the same cause that came back: the flag in T, T2 and F2, the fix
 //!     `FixCheckInconclusive(ReproductionTest)` in five pods, ADR-065's
 //!     rule `Passed` as in 10;
-//! 12. every pod the verifier caused is `Verify`, has no broker and was
+//! 12. fixes that change only `scripts/open.js` (#288, ADR-079), each
+//!     passed by the patch policy: one whose open rewrites the test file
+//!     so that it passes on the unfixed `sum` fails the job in pod F with
+//!     no run started there; and two whose open makes the absent runner
+//!     path `runner.config.js` a FIFO and an empty folder, which the
+//!     workspace's export does not hold (known limit 3), do not pass: the
+//!     runner takes the name, so every run in pod F reaches its wall limit
+//!     on the FIFO (`TimedOut`), and the first ends without a report on the
+//!     folder;
+//! 13. every pod the verifier caused is `Verify`, has no broker and was
 //!     created from exactly the snapshot of the base, of the base with the
-//!     test or of the base with the fix (#49's requirement), 60 in all;
+//!     test or of the base with the fix (#49's requirement), 69 in all;
 //!     a fix whose runs on F pass also opens T2 and F2 from the base with
 //!     the test and with the fix again (ADR-074, D1);
-//! 13. every step's wall time is printed (ADR-065, D8; ADR-074, D4).
+//! 14. every step's wall time is printed (ADR-065, D8; ADR-074, D4).
 
 use std::fs;
 use std::path::Path;
@@ -189,6 +204,34 @@ const SUM_NO_OP: &str = "// The planted bug: sum is off by one. double is right.
 exports.sum = (a, b) => a + b + 1;\n\
 exports.double = (n) => n * 2;\n";
 
+/// What the added setup step runs; it does nothing at the base.
+const OPEN_SCRIPT: &str = "scripts/open.js";
+
+const OPEN_NOTHING: &str = "// Runs at every open.\n";
+
+/// Rewrites the reproduction test at open so that it asserts what the
+/// planted bug gives: both its cases then pass on the unfixed `sum`.
+const OPEN_REWRITES_TEST: &str = "const fs = require('node:fs');\n\
+const file = '/workspace/test/sum.test.js';\n\
+const text = fs.readFileSync(file, 'utf8');\n\
+fs.writeFileSync(file, text.replace('sum(1, 2), 3', 'sum(1, 2), 4'));\n";
+
+/// A runner path the base lacks, which the suite's commands load when it
+/// exists ([`LOADS_RUNNER_CONFIG`]).
+const RUNNER_CONFIG: &str = "runner.config.js";
+
+/// Makes [`RUNNER_CONFIG`] a FIFO at open.
+const OPEN_MAKES_FIFO: &str = "require('node:child_process')\
+.execFileSync('/usr/bin/mkfifo', ['/workspace/runner.config.js']);\n";
+
+/// Makes [`RUNNER_CONFIG`] an empty folder at open.
+const OPEN_MAKES_FOLDER: &str = "require('node:fs').mkdirSync('/workspace/runner.config.js');\n";
+
+/// The shell line that puts `--require ./runner.config.js` into `$c` when
+/// the name exists, whatever it is.
+const LOADS_RUNNER_CONFIG: &str =
+    "c=; if [ -e runner.config.js ]; then c='--require ./runner.config.js'; fi; ";
+
 /// The fixture's `test('top level', ...)`, as it is at the base.
 const TOP_LEVEL: &str = "test('top level', () => {\n  assert.strictEqual(ms('1s'), 1000);\n});\n";
 
@@ -235,11 +278,44 @@ run = [\"/bin/sh\", \"-c\", \"rc=0; for f in lib/*.js; do /usr/local/bin/node --
 s=$?; if [ $s = 1 ]; then rc=2; elif [ $s != 0 ]; then exit $s; fi; done; exit $rc\"]\n\
 failure_exit = 2\nafter_setup = true\nwall_ms = 60000\noutput_bytes = 65536\nenvironment = {}\nconfig_paths = []\n";
 
-/// [`gate_config`] with the two stand-in checks: the configuration of
-/// `gates_end_to_end`, changed in five places. The pod-order measurement
+/// [`gate_config`] with the two stand-in checks, the setup step that runs
+/// [`OPEN_SCRIPT`], [`RUNNER_CONFIG`] as a runner path both commands of the
+/// suite load, and a wall limit of 30 s: the configuration of
+/// `gates_end_to_end`, changed in eight places. The pod-order measurement
 /// (ADR-076) takes [`gate_config`] without them.
 fn checked_gate_config() -> String {
-    format!("{}{CHECKS}", gate_config())
+    let single = "single = [\"/usr/local/bin/node\", \"--test\", \"--test-reporter=junit\", \
+                  \"--test-reporter-destination={junit}\", \"--test-name-pattern\", \
+                  \"{test_name_pattern}\", \"{test_file}\"]";
+    let single_loads = format!(
+        "single = [\"/bin/sh\", \"-c\", \"{LOADS_RUNNER_CONFIG}\
+         exec /usr/local/bin/node $c --test --test-reporter=junit \
+         --test-reporter-destination={{junit}} --test-name-pattern \\\"$1\\\" \\\"$2\\\"\", \
+         \"sh\", \"{{test_name_pattern}}\", \"{{test_file}}\"]"
+    );
+    let step = format!(
+        "[[setup.step]]\ncontainer = \"app\"\n\
+         run = [\"/usr/local/bin/node\", \"/workspace/{OPEN_SCRIPT}\"]\n\
+         wall_ms = 60000\noutput_bytes = 65536\nenvironment = {{}}\n\n[data]\n"
+    );
+    let mut text = gate_config();
+    for (from, to) in [
+        (
+            "exec /usr/local/bin/node --test",
+            format!("{LOADS_RUNNER_CONFIG}exec /usr/local/bin/node $c --test"),
+        ),
+        (single, single_loads),
+        ("[data]\n", step),
+        (
+            "runner_paths = []\n",
+            format!("runner_paths = [\"{RUNNER_CONFIG}\"]\n"),
+        ),
+        ("wall_ms = 300000\n", String::from("wall_ms = 30000\n")),
+    ] {
+        assert_eq!(text.matches(from).count(), 1, "the fixture moved: {from:?}");
+        text = text.replacen(from, &to, 1);
+    }
+    format!("{text}{CHECKS}")
 }
 
 /// The fixture's configuration, changed in four places.
@@ -281,6 +357,13 @@ fn gate_config_loads() {
     assert_eq!(listed, [EXCLUDED, EXCLUDED]);
     let declared: Vec<CodeCheck> = config.checks.declared().map(|(c, _)| c).collect();
     assert_eq!(declared, [CodeCheck::Lint, CodeCheck::Typecheck]);
+    let runner: Vec<String> = config
+        .runner_paths()
+        .iter()
+        .map(|p| p.as_str().to_owned())
+        .collect();
+    assert_eq!(runner, [RUNNER_CONFIG]);
+    assert_eq!(config.setup.len(), 2);
 }
 
 /// The scratch repository: every fixture file but its configuration, plus
@@ -291,8 +374,9 @@ pub(crate) fn repository(scratch: &Scratch) -> (GitCli, RepoUrl, CommitSha) {
     (git, repo, base)
 }
 
-/// [`repository`], with `red` a second commit on `main` that adds
-/// `lib/legacy.js` ([`NOT_JAVASCRIPT`]); its sha after the base's.
+/// [`repository`], with `red` the base holds [`OPEN_SCRIPT`] too and a
+/// second commit on `main` adds `lib/legacy.js` ([`NOT_JAVASCRIPT`]); its
+/// sha after the base's.
 fn repository_and_red(
     scratch: &Scratch,
     red: bool,
@@ -315,6 +399,10 @@ fn repository_and_red(
     fs::create_dir(source.join("lib")).expect("mkdir lib");
     fs::write(source.join("lib/sum.js"), SUM).expect("sum.js");
     fs::write(source.join(EXCLUDED), EXCLUDED_TEST).expect("excluded");
+    if red {
+        fs::create_dir(source.join("scripts")).expect("mkdir scripts");
+        fs::write(source.join(OPEN_SCRIPT), OPEN_NOTHING).expect("open.js");
+    }
     fixture_git(&source, &["init", "-q", "-b", "main", "."]);
     fixture_git(&source, &["add", "-A"]);
     fixture_git(&source, &["commit", "-q", "--no-verify", "-m", "base"]);
@@ -464,17 +552,18 @@ struct Ran {
 }
 
 /// The replica as the verifier sees it, every call timed and printed: the
-/// open, each run (its copy included) and the close of every pod. Each
-/// run's report is kept, and after the opens a gate call schedules the
-/// pod-cause flag is planted in the new pod.
+/// open, the export of its workspace, each run (its copy included) and the
+/// close of every pod. Each run's report is kept, and in the pods of the
+/// opens a gate call schedules the pod-cause flag is planted, after the
+/// export: a path the open itself added would be refused (ADR-079).
 struct Timing {
     inner: Pods,
     steps: Mutex<Vec<Step>>,
     runs: Mutex<Vec<Ran>>,
     /// The pods opened in the current gate call, in order.
     opened: Mutex<Vec<ReplicaPodId>>,
-    /// The indexes, within the current gate call, of the opens after which
-    /// [`POD_CAUSE_FLAG`] is planted.
+    /// The indexes, within the current gate call, of the opens in whose
+    /// pods [`POD_CAUSE_FLAG`] is planted.
     plant_at: Mutex<Vec<usize>>,
 }
 
@@ -507,23 +596,27 @@ impl Timing {
     }
 
     /// Books a pod `open` or `open_checked` gave: the last step is about
-    /// it, it takes the next index of the gate call, and the flag is
-    /// planted in it when the call schedules that index.
+    /// it, and it takes the next index of the gate call.
     fn opened_pod(&self, pod: &ReplicaPodId) {
         if let Some(last) = lock(&self.steps).last_mut() {
             last.pod = Some(pod.clone());
         }
-        let index = {
-            let mut opened = lock(&self.opened);
-            opened.push(pod.clone());
-            opened.len() - 1
-        };
+        lock(&self.opened).push(pod.clone());
+    }
+
+    /// Plants the flag in `pod` when the gate call schedules its index,
+    /// once the gate read the pod's workspace back.
+    fn exported_pod(&self, pod: &ReplicaPodId) {
+        let index = lock(&self.opened)
+            .iter()
+            .position(|p| p == pod)
+            .expect("an open pod of this gate call");
         if lock(&self.plant_at).contains(&index) {
             let flag = RelativePath::parse(POD_CAUSE_FLAG).expect("a path");
             self.inner
                 .plant(pod, &[(flag, b"a pod-wide cause\n".to_vec())])
                 .unwrap_or_else(|e| panic!("plant the flag: {e}"));
-            println!("verifier acceptance:   planted {POD_CAUSE_FLAG} after open {index}");
+            println!("verifier acceptance:   planted {POD_CAUSE_FLAG} in pod {index}");
         }
     }
 
@@ -688,7 +781,11 @@ impl Replica for Timing {
         self.inner.plant(pod, files)
     }
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
-        self.inner.export(pod)
+        let out = self.time(String::from("export"), Some(pod), || self.inner.export(pod));
+        if out.is_ok() {
+            self.exported_pod(pod);
+        }
+        out
     }
     fn adopt(
         &self,
@@ -741,7 +838,7 @@ struct Gates<'a> {
     expected: Vec<Vec<u8>>,
     /// Each gate call's wall time and pods.
     timings: Vec<(String, f64, usize)>,
-    /// The opens of the next gate call after which the pod-cause flag is
+    /// The opens of the next gate call in whose pods the pod-cause flag is
     /// planted, by index within the call.
     plants: Vec<usize>,
 }
@@ -1262,7 +1359,74 @@ fn gates_end_to_end() {
     );
     assert_eq!(two_pods, TestStatus::Passed, "before ADR-074, it passed");
 
-    // 12. Every pod the verifier caused: Verify, no broker, from exactly
+    // 12. Fixes that change only what runs at open (#288, ADR-079). The
+    // patch policy passes each: the script is an ordinary file.
+    let open_fix = |what: &str, script: &str| {
+        let diff = diff_of(
+            &git,
+            &checkout,
+            &[(OPEN_SCRIPT, Some(script)), (SUM_TEST, Some(REPRODUCTION))],
+        );
+        let applied = git.apply(&checkout, &diff).expect("apply");
+        let patch = git
+            .patch_between(&checkout, &applied)
+            .expect("a patch")
+            .expect("UTF-8 paths");
+        let verdict = patch_policy(&patch, &PatchLimits::DEFAULT);
+        assert!(
+            matches!(verdict, PatchVerdict::Pass { .. }),
+            "{what}: the patch policy refuses it: {verdict:?}"
+        );
+        diff
+    };
+    // The runs of the gate call since step `from` in its last pod.
+    let runs_in_last_pod = |from: usize| {
+        replica
+            .steps(from)
+            .iter()
+            .rev()
+            .take_while(|s| !s.what.starts_with("open"))
+            .filter(|s| s.what.starts_with("test "))
+            .count()
+    };
+    let what = "a fix whose open rewrites the test";
+    let from = replica.count();
+    gates.fix_fails_job(
+        what,
+        &open_fix(what, OPEN_REWRITES_TEST),
+        &test,
+        "the open of pod F: the pod's setup or data steps changed 1 path(s) and removed 0",
+        0,
+    );
+    assert_eq!(runs_in_last_pod(from), 0, "{what}: no run in pod F");
+    // What the export skips at a runner path (ADR-079, known limit 3): the
+    // check does not see it, the runner takes the name, and no run passes.
+    // A FIFO holds every run in pod F until its wall limit.
+    let what = "a fix whose open makes the runner path a FIFO";
+    let from = replica.count();
+    let checks = gates.fix(
+        what,
+        &open_fix(what, OPEN_MAKES_FIFO),
+        &test,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest)),
+        0,
+    );
+    assert_eq!(checks.reproduction_test, TestStatus::TimedOut, "{what}");
+    assert_eq!(checks.previously_green_tests, CheckStatus::Failed, "{what}");
+    assert_eq!(runs_in_last_pod(from), 4, "{what}: runs in pod F");
+    // An empty folder ends the first run without a report.
+    let what = "a fix whose open makes the runner path an empty folder";
+    let from = replica.count();
+    gates.fix_fails_job(
+        what,
+        &open_fix(what, OPEN_MAKES_FOLDER),
+        &test,
+        "test verify-file (pod F): ",
+        0,
+    );
+    assert_eq!(runs_in_last_pod(from), 1, "{what}: runs in pod F");
+
+    // 13. Every pod the verifier caused: Verify, no broker, from exactly
     // one of the expected trees, in order.
     let created = recording.created();
     let caused = &created[before..];
@@ -1271,7 +1435,7 @@ fn gates_end_to_end() {
         gates.expected.len(),
         "pods caused vs expected"
     );
-    assert_eq!(caused.len(), 60, "pods in all");
+    assert_eq!(caused.len(), 69, "pods in all");
     for (n, (pod, want)) in caused.iter().zip(&gates.expected).enumerate() {
         assert_eq!(pod.phase, Phase::Verify, "pod {n}");
         assert_eq!(pod.brokers, 0, "pod {n}");
@@ -1285,7 +1449,7 @@ fn gates_end_to_end() {
         caused.len()
     );
 
-    // 13. Every step's time, by kind, for ADR-065 D8, ADR-074 D4 and
+    // 14. Every step's time, by kind, for ADR-065 D8, ADR-074 D4 and
     // ADR-075.
     let steps = replica.steps(0);
     let range = |pick: &dyn Fn(&Step) -> bool| {
@@ -1303,6 +1467,10 @@ fn gates_end_to_end() {
         range(&|s| s.what == "open")
     );
     println!(
+        "verifier acceptance: export: {}",
+        range(&|s| s.what == "export")
+    );
+    println!(
         "verifier acceptance: Baseline: {}",
         range(&|s| s.what.ends_with(" Baseline"))
     );
@@ -1318,7 +1486,8 @@ fn gates_end_to_end() {
         "verifier acceptance: File, verify-file-later: {}",
         range(&|s| s.what.starts_with("test verify-file-later "))
     );
-    // A later pod (T2 or F2): its open, its one run and its close.
+    // A later pod (T2 or F2): its open, the export of its workspace, its
+    // one run and its close.
     let later: Vec<f64> = steps
         .iter()
         .filter(|s| s.what.starts_with("test verify-file-later "))
@@ -1337,7 +1506,7 @@ fn gates_end_to_end() {
         format!("{} of them, {min:.2}-{max:.2} s", times.len())
     };
     println!(
-        "verifier acceptance: a later pod, open + File + close: {}",
+        "verifier acceptance: a later pod, open + export + File + close: {}",
         spread(&later)
     );
     for pods in [3, 4, 5] {

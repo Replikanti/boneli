@@ -32,6 +32,13 @@
 //! before the data steps (ADR-075, D3). Every check has run before any
 //! test. T comes from `Replica::open`.
 //!
+//! Every pod's workspace is read back once after its open and before its
+//! first run, and an open that changed the tree under verification, added
+//! a path where the test runner loads code or, in the pods after B, added
+//! a path B's open does not make ends the gate with a [`JobFailure`]
+//! ([`open_writes`], ADR-079). The listing of each checkout, which that
+//! check needs, is taken with the checkout's first snapshot.
+//!
 //! - `reproduction_test`: [`outcome::fix_status`] of R, C and what ran on
 //!   F: nothing for a fix with no change outside the test's path (it fixed
 //!   nothing), else A and A' when F holds the test file. A `Passed` there
@@ -62,10 +69,12 @@
 
 use boneli_app::{
     CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, Git, JobFailure, Phase, PreparedId,
-    RelativePath, Replica, ReplicaPodId, Selection, TestReport, WorkspaceBytes,
+    RelativePath, Replica, ReplicaPodId, Selection, TestReport, TreeFiles, TreePath,
+    WorkspaceBytes,
 };
 use boneli_domain::{CheckStatus, EntryKind, FixChecks, Patch, RunId, TestStatus};
 
+use crate::open_writes::{self, Opened};
 use crate::outcome::{FixRuns, Later};
 use crate::previously_green::{Side, previously_green};
 use crate::reproduction::FILE_RUN;
@@ -173,19 +182,40 @@ fn declared<R: Replica + ?Sized>(
         .collect())
 }
 
-/// Opens a `Verify` pod with no broker from `workspace`, runs `observe` in
-/// it and closes it on every path. With `checks_first` the pod comes from
-/// `open_checked`, and `observe` gets the runs of the code checks it ran
-/// (ADR-075, D3); else from `open`, with none. A close that fails discards
-/// what `observe` gave and names both errors.
-fn in_pod<R: Replica + ?Sized, T>(
+/// A pod of the gate: its name, the checkout it is opened from with its
+/// workspace and its listing, and what pod B's open added, for the pods
+/// after B (ADR-079, R4).
+struct Pod<'a> {
+    name: &'a str,
+    workspace: Vec<u8>,
+    tree: &'a TreeFiles,
+    base_added: Option<&'a [TreePath]>,
+    /// Opened with the declared code checks (ADR-075, D3).
+    checks_first: bool,
+}
+
+/// Opens a `Verify` pod with no broker from the workspace, judges what the
+/// open wrote into it ([`open_writes`]), runs `observe` in it and closes it
+/// on every path. With `checks_first` the pod comes from `open_checked`,
+/// and `observe` gets the runs of the code checks it ran (ADR-075, D3);
+/// else from `open`, with none. A refused open runs nothing in the pod. A
+/// close that fails discards what `observe` gave and names both errors.
+/// Gives what `observe` gave and the paths the open added.
+fn in_pod<G: Git + ?Sized, R: Replica + ?Sized, T>(
+    git: &G,
     replica: &R,
     prepared: &PreparedId,
-    name: &str,
-    workspace: Vec<u8>,
-    checks_first: bool,
+    runner: &[RelativePath],
+    pod: Pod<'_>,
     observe: impl FnOnce(&ReplicaPodId, &[CodeCheckRun]) -> Result<T, JobFailure>,
-) -> Result<T, JobFailure> {
+) -> Result<(T, Vec<TreePath>), JobFailure> {
+    let Pod {
+        name,
+        workspace,
+        tree,
+        base_added,
+        checks_first,
+    } = pod;
     let workspace = WorkspaceBytes::new(workspace);
     let (pod, first) = if checks_first {
         replica
@@ -197,7 +227,15 @@ fn in_pod<R: Replica + ?Sized, T>(
             .map_err(|e| replica_failure(&format!("open (pod {name})"), &e))?;
         (pod, Vec::new())
     };
-    let observed = observe(&pod, &first);
+    let opened = Opened {
+        name,
+        workspace: &workspace,
+        tree,
+        base_added,
+        runner,
+    };
+    let observed = open_writes::check(git, replica, &pod, &opened)
+        .and_then(|added| Ok((observe(&pod, &first)?, added)));
     let closed = replica.close(&pod);
     match (observed, closed) {
         (Ok(observed), Ok(())) => Ok(observed),
@@ -329,13 +367,22 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
     let workspace = git
         .snapshot(base)
         .map_err(|e| git_failure("snapshot (the base)", &e))?;
+    let base_tree = git
+        .files(base)
+        .map_err(|e| git_failure("files (the base)", &e))?;
     let checks_first = !checks.is_empty();
-    let (b_checks, b_baseline, b_files) = in_pod(
+    let ((b_checks, b_baseline, b_files), base_added) = in_pod(
+        git,
         replica,
         prepared,
-        "B",
-        workspace,
-        checks_first,
+        &runner,
+        Pod {
+            name: "B",
+            workspace,
+            tree: &base_tree,
+            base_added: None,
+            checks_first,
+        },
         |pod, first| {
             let checked = check_outcomes("B", &checks, first)?;
             let baseline = run(replica, pod, "B", BASELINE_RUN, &Selection::Baseline)?;
@@ -346,22 +393,42 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
     let workspace = git
         .snapshot(&with_test)
         .map_err(|e| git_failure("snapshot (the test)", &e))?;
+    let test_tree = git
+        .files(&with_test)
+        .map_err(|e| git_failure("files (the test)", &e))?;
     let selection = Selection::File { file: file.clone() };
-    let (r, c) = in_pod(replica, prepared, "T", workspace, false, |pod, _| {
-        let r = run(replica, pod, "T", FILE_RUN, &selection)?;
-        let c = run(replica, pod, "T", AGAIN_RUN, &selection)?;
-        Ok((r, c))
-    })?;
+    let after_b = |name, workspace, tree, checks_first| Pod {
+        name,
+        workspace,
+        tree,
+        base_added: Some(&base_added),
+        checks_first,
+    };
+    let ((r, c), _) = in_pod(
+        git,
+        replica,
+        prepared,
+        &runner,
+        after_b("T", workspace, &test_tree, false),
+        |pod, _| {
+            let r = run(replica, pod, "T", FILE_RUN, &selection)?;
+            let c = run(replica, pod, "T", AGAIN_RUN, &selection)?;
+            Ok((r, c))
+        },
+    )?;
     // Pod F: the base with the fix.
     let workspace = git
         .snapshot(&with_fix)
         .map_err(|e| git_failure("snapshot (the fix)", &e))?;
-    let (f_checks, a, a_baseline, a_files) = in_pod(
+    let fix_tree = git
+        .files(&with_fix)
+        .map_err(|e| git_failure("files (the fix)", &e))?;
+    let ((f_checks, a, a_baseline, a_files), _) = in_pod(
+        git,
         replica,
         prepared,
-        "F",
-        workspace,
-        checks_first,
+        &runner,
+        after_b("F", workspace, &fix_tree, checks_first),
         |pod, first| {
             let checked = check_outcomes("F", &checks, first)?;
             let a = if fix_runs_test {
@@ -402,16 +469,26 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
             let workspace = git
                 .snapshot(&with_test)
                 .map_err(|e| git_failure("snapshot (the test, again)", &e))?;
-            let r2 = in_pod(replica, prepared, "T2", workspace, false, |pod, _| {
-                run(replica, pod, "T2", LATER_RUN, &selection)
-            })?;
+            let (r2, _) = in_pod(
+                git,
+                replica,
+                prepared,
+                &runner,
+                after_b("T2", workspace, &test_tree, false),
+                |pod, _| run(replica, pod, "T2", LATER_RUN, &selection),
+            )?;
             let later = if outcome::reproduces_alike(&r, &r2, &file) {
                 let workspace = git
                     .snapshot(&with_fix)
                     .map_err(|e| git_failure("snapshot (the fix, again)", &e))?;
-                let a2 = in_pod(replica, prepared, "F2", workspace, false, |pod, _| {
-                    run(replica, pod, "F2", LATER_RUN, &selection)
-                })?;
+                let (a2, _) = in_pod(
+                    git,
+                    replica,
+                    prepared,
+                    &runner,
+                    after_b("F2", workspace, &fix_tree, false),
+                    |pod, _| run(replica, pod, "F2", LATER_RUN, &selection),
+                )?;
                 Some(a2)
             } else {
                 None

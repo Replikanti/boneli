@@ -15,7 +15,8 @@
 //!   its configuration from (ADR-077, D6); the file runs whole
 //!   (`Selection::File`, D1) in a `Verify` pod with no broker, opened from
 //!   `Git::snapshot` of the base with the test applied and nothing else;
-//!   and its report maps to a `TestStatus` (D6, [`outcome`]).
+//!   the open left that tree as it was (below); and its report maps to a
+//!   `TestStatus` (D6, [`outcome`]).
 //! - **The fix gate** (D7 and ADR-074, [`fix`]): the patches, the
 //!   unchanged test and the runner-path rule on both the test and the fix
 //!   before any pod; then up to five `Verify` pods with no broker, one
@@ -39,6 +40,15 @@
 //!   anything else is `Unknown` ([`code_checks`]); a check not declared is
 //!   `NotConfigured`.
 //!
+//! - **What an open writes** (ADR-079, [`open_writes`]): in every pod of
+//!   both gates, after the open and before the first run, the pod's
+//!   workspace is read back (`Replica::export`) and compared with the one
+//!   the pod was opened from (`Git::changes_between`). An open that
+//!   changed or removed a path of it, added one at a runner path or a
+//!   babel-plugin-macros name, or in the fix gate's later pods added one
+//!   the base's own open does not make, is a [`JobFailure`] with no run
+//!   started.
+//!
 //! Every call fetches the base itself, so calls are stateless and none
 //! trusts an earlier one. The verifier spends no provider budget: every
 //! failure costs 0 µUSD.
@@ -47,6 +57,7 @@
 mod citations;
 mod code_checks;
 mod fix;
+pub mod open_writes;
 pub mod outcome;
 mod previously_green;
 mod reproduction;

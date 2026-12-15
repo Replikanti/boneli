@@ -464,8 +464,8 @@ limit; PR #295 names the runs at its final head:
   configuration names looked up and missing in 8 folders: postcss,
   prettier, browserslist and svgr configurations, `.env` files,
   `.config.*`, `lerna.json` and `deno.json`, 92 of them scripts.
-  `runner_paths` lists all of them by name: the 18, the 5 sources and
-  their 4 built files, the 7, the 165, the names an extensionless import
+  `runner_paths` lists all of them by name but the 4 built files: the
+  18, the 5 sources, the 7, the 165, the names an extensionless import
   resolves to before `.ts` (`.tsx` in rolldown's default order, which
   bundles a vite configuration; `.mjs`, `.js` and `.mts` in vite's,
   which builds a library; 36 for the 9 modules imported so), vite's
@@ -482,8 +482,16 @@ limit; PR #295 names the runs at its final head:
   `.js`, `.json`), vite's `DEFAULT_EXTENSIONS` (`.mjs`, `.js`, `.mts`,
   `.ts`, `.jsx`, `.tsx`, `.json`) or Node's (`.js`, `.json`, `.node`):
   more than an import needs, since which imports name no extension is
-  not traced, and none of them a name a fix needs. 342 entries, 348
-  with the 6 of the test runner. A `package.json` needs none: the patch
+  not traced, and none of them a name a fix needs. 338 entries, 344
+  with the 6 of the test runner. The 4 built files are setup's own
+  output in every pod, so they are no runner path: the gates refuse an
+  open that adds a path at one (ADR-079, R2), and judge what the open
+  wrote instead: a fix that plants a file at such a path fails before
+  any run, as the build rewrites or removes it (R1), and so does one
+  whose open adds a path the base's open does not (R4). The trace
+  counts a path the pod's open wrote as judged by that check, not as
+  uncovered, and the pin test refuses a runner path beneath a `dist`
+  folder. A `package.json` needs none: the patch
   policy refuses it in every fix (ADR-013). No source tree is listed:
   every other file of the five packages stays open to a fix, and the
   format's `twenty_runner_paths_cover_setup_inputs` checks the list by
@@ -569,7 +577,15 @@ limit; PR #295 names the runs at its final head:
   `configFile: false`, no `.swcrc` or inline swc options set `env`, so
   swc reads no browserslist configuration, and postcss's and
   browserslist's lookups go through `fs`, where the trace saw them only
-  in the 8 folders the 165 names cover.
+  in the 8 folders the 165 names cover. The same names bind what a
+  pod's open writes (ADR-079, rule R6 in `open_writes.rs`, next to its
+  R1 to R5): the gates refuse an open that adds one beside files of the
+  checkout, in every pod, B included, since setup's own write there
+  configures the code beneath as a fix's would; one in a folder the
+  checkout has no path beneath (for a name in `.config/`, the folder
+  above it) passes, as R3 lets a generated `package.json` pass, since
+  it configures generated files only, and after pod B R4 still requires
+  the path of B's open.
 - **Prepare pod**: the plan's derivation, which the limits keep:
   workspace = checkout 576,311,296 + `node_modules` 2,735,706,112 + tools
   544,768 + setup output 17,971,237 = 3,330,533,413 B, so 4 GiB; `/tmp`

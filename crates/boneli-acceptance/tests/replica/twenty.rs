@@ -683,7 +683,8 @@ fn trace_log(check: &PodCheck<'_>) -> (Vec<Traced>, BTreeSet<String>, usize) {
 /// of it is a runner path, which is under a `src/` folder, the names read
 /// or looked up and missing that a tool may load, all screened. Returns
 /// how many of the executed, read and missing paths no runner path
-/// covers, each named (screened) in the output, and of the names a
+/// covers and the pod's open did not write itself (those the gates judge
+/// by ADR-079), each named (screened) in the output, and of the names a
 /// resolver finds before an executed file ([`shadows`]): a fix could
 /// change or add any of them and setup would execute it (ADR-077, D6).
 fn setup_trace(check: &PodCheck<'_>) -> usize {
@@ -729,11 +730,30 @@ fn setup_trace(check: &PodCheck<'_>) -> usize {
         lines.len()
     ));
     let all = executed(&lines, |_| true);
-    let uncovered: BTreeSet<String> = all
+    // What the pod's open wrote itself, the setup builds' output: no runner
+    // path, as the gates refuse an open that adds one (ADR-079, R2); they
+    // judge it instead, refusing an open that changes or removes a path of
+    // the opened workspace (R1), so a fix that plants a file there fails
+    // before any run, and one whose open adds a path the base's does not
+    // (R4).
+    let generated: BTreeSet<String> = check
+        .added
         .iter()
-        .filter(|p| !covered(p, &runner))
-        .cloned()
+        .filter_map(|p| core::str::from_utf8(p.as_bytes()).ok())
+        .map(str::to_owned)
         .collect();
+    let judged = |p: &String| covered(p, &runner) || generated.contains(p);
+    let uncovered: BTreeSet<String> = all.iter().filter(|p| !judged(p)).cloned().collect();
+    show(
+        out,
+        "setup trace: executed or read, written by the open itself and judged by the gates' \
+         open check (ADR-079)",
+        &all.iter()
+            .chain(lines.iter().map(|l| &l.path))
+            .filter(|p| generated.contains(*p))
+            .cloned()
+            .collect(),
+    );
     let sources: BTreeSet<String> = all
         .iter()
         .filter(|p| p.split('/').any(|c| c == "src"))
@@ -827,11 +847,7 @@ fn setup_trace(check: &PodCheck<'_>) -> usize {
         "setup trace: executed and not a runner path",
         &uncovered,
     );
-    let read_uncovered: BTreeSet<String> = read
-        .iter()
-        .filter(|p| !covered(p, &runner))
-        .cloned()
-        .collect();
+    let read_uncovered: BTreeSet<String> = read.iter().filter(|p| !judged(p)).cloned().collect();
     show(
         out,
         "setup trace: read or found and not a runner path",
@@ -1026,6 +1042,7 @@ pub(super) fn twenty() {
             scratch_suffix: ".spec.ts",
             rejection_probe: None,
             code_checks: None,
+            skipped_probe: None,
         },
     );
 }

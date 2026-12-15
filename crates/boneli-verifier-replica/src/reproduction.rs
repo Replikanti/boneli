@@ -3,9 +3,12 @@
 //!
 //! In this order: apply the test to the fetched base, the shape rule (D4)
 //! on the patch between them, the runner-path rule (D5) on the same
-//! patch, the snapshot of the base with the test, one `Verify` pod opened
-//! from it with no broker, `Selection::File` of the test under the run
-//! `verify-file`, the close, and the outcome map (D6). Every port error is
+//! patch, the snapshot of the base with the test and the listing of its
+//! checkout, one `Verify` pod opened from it with no broker, the check of
+//! what the open wrote into the workspace ([`open_writes`], without R4:
+//! there is no earlier pod to compare with), `Selection::File` of the test
+//! under the run `verify-file`, the close, and the outcome map (D6). Every
+//! port error is
 //! a [`JobFailure`] that names its step. The pod is closed on every path
 //! once it is open, and a close that fails discards the observation: a
 //! status is never returned past a pod that may still hold the run.
@@ -15,6 +18,7 @@ use boneli_app::{
 };
 use boneli_domain::{RunId, TestStatus};
 
+use crate::open_writes::{self, Opened};
 use crate::{failure, git_failure, outcome, replica_failure, runner_paths, shape};
 
 /// The run id of every `File` selection the gates run (ADR-065, D6).
@@ -41,19 +45,29 @@ pub(crate) fn check<G: Git + ?Sized, R: Replica + ?Sized>(
     let workspace = git
         .snapshot(&with_test)
         .map_err(|e| git_failure("snapshot", &e))?;
+    let workspace = WorkspaceBytes::new(workspace);
+    let tree = git
+        .files(&with_test)
+        .map_err(|e| git_failure("files", &e))?;
     let pod = replica
-        .open(
-            prepared,
-            Phase::Verify,
-            &WorkspaceBytes::new(workspace),
-            Vec::new(),
-        )
+        .open(prepared, Phase::Verify, &workspace, Vec::new())
         .map_err(|e| replica_failure("open", &e))?;
-    let observed = replica.test(
-        &pod,
-        &RunId::new(String::from(FILE_RUN)),
-        &Selection::File { file: file.clone() },
-    );
+    let opened = Opened {
+        name: "reproduction",
+        workspace: &workspace,
+        tree: &tree,
+        base_added: None,
+        runner: &runner,
+    };
+    let observed = open_writes::check(git, replica, &pod, &opened).and_then(|_| {
+        replica
+            .test(
+                &pod,
+                &RunId::new(String::from(FILE_RUN)),
+                &Selection::File { file: file.clone() },
+            )
+            .map_err(|e| replica_failure("test", &e))
+    });
     let closed = replica.close(&pod);
     match (observed, closed) {
         (Ok(report), Ok(())) => Ok(outcome::file_status(&report, &file)),
@@ -64,7 +78,11 @@ pub(crate) fn check<G: Git + ?Sized, R: Replica + ?Sized>(
                 outcome::file_status(&report, &file)
             ),
         )),
-        (Err(test), Ok(())) => Err(replica_failure("test", &test)),
-        (Err(test), Err(close)) => Err(failure("test", &format!("{test}; close: {close}"))),
+        (Err(observed), Ok(())) => Err(observed),
+        (Err(observed), Err(close)) => Err(JobFailure::new(
+            &format!("{}; close: {close}", observed.detail()),
+            "",
+            0,
+        )),
     }
 }

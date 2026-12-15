@@ -222,13 +222,14 @@ fn hits(line: &str, word: &str) -> usize {
         .count()
 }
 
-/// R5: `driver.rs`, `twenty.rs` and `redact.rs` print and fail only
+/// R5: `driver.rs`, `twenty.rs`, `redact.rs` and `open_check.rs` (ADR-079's
+/// open check, which the driver runs on every replica) print and fail only
 /// through `Out`, and only `redact.rs` writes to stdout. A word in a
 /// comment counts too, so the files spell none of them.
 #[test]
 fn driver_prints_only_through_out() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/replica");
-    for file in ["driver.rs", "twenty.rs", "redact.rs"] {
+    for file in ["driver.rs", "twenty.rs", "redact.rs", "open_check.rs"] {
         let text = std::fs::read_to_string(dir.join(file)).expect("read a replica test file");
         for word in forbidden() {
             let found: Vec<usize> = text

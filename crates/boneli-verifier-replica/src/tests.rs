@@ -21,7 +21,7 @@ use boneli_domain::{
     FixChecks, GateFailure, GateOutcome, Patch, PatchLimits, PatchVerdict, RunId, TestStatus,
     UnreadablePath,
 };
-use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree};
+use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, unpack_tree};
 
 use crate::outcome::{
     Ended, FixRuns, Later, agree, failure_ended, file_status, file_status_against, fix_status,
@@ -83,6 +83,7 @@ struct GitFaults {
     apply: Option<GitError>,
     snapshot: Option<GitError>,
     read: Option<GitError>,
+    files: Option<GitError>,
     /// What `patch_between` answers instead of the trees' patch: the
     /// symlinks, executables, gitlinks and base links `MemoryGit` cannot
     /// hold.
@@ -143,8 +144,11 @@ impl Git for TestGit {
     }
 
     fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
-        self.record(String::from("files"));
-        self.inner.files(checkout)
+        self.record(format!("files {}", checkout.as_str()));
+        match &self.faults.files {
+            Some(e) => Err(e.clone()),
+            None => self.inner.files(checkout),
+        }
     }
 
     fn with_files(
@@ -174,6 +178,7 @@ impl Git for TestGit {
         from: &[u8],
         to: &[u8],
     ) -> Result<boneli_app::WorkspaceChanges, GitError> {
+        self.record(String::from("changes_between"));
         self.inner.changes_between(from, to)
     }
 
@@ -242,8 +247,14 @@ enum Call {
         run: String,
         selection: Selection,
     },
+    /// The read-back of the pod's workspace (ADR-079, D1).
+    Export(ReplicaPodId),
     Close(ReplicaPodId),
 }
+
+/// What an open writes into the pod's workspace: paths with their new
+/// content, `None` to remove one.
+type Writes = Vec<(TreePath, Option<Vec<u8>>)>;
 
 /// Reports scripted for one workspace and one selection, served in order;
 /// the last one is served again once the others are used.
@@ -277,11 +288,19 @@ struct TreeReplica {
     close_fault: Option<ReplicaError>,
     /// A close fault of the pod with this id only.
     close_fault_of: BTreeMap<String, ReplicaError>,
+    /// What the n-th open, counted from 1, writes into its pod's workspace
+    /// after the workspace is placed, as the setup and data steps may: B
+    /// is 1, T 2, F 3, T2 4 and F2 5.
+    open_writes: BTreeMap<usize, Writes>,
+    /// What `export` gives instead of the pod's workspace.
+    export_override: Option<Result<Vec<u8>, ReplicaError>>,
     /// The bound of live copies per pod: a run past it is `Data`, as the
     /// pod adapter answers (ADR-058, D8).
     max_copies: Option<usize>,
     calls: Mutex<Vec<Call>>,
     pods: Mutex<BTreeMap<ReplicaPodId, Vec<u8>>>,
+    /// Which open gave a pod, counted from 1.
+    nth: Mutex<BTreeMap<ReplicaPodId, usize>>,
     /// The runs that took a copy, per pod.
     copies: Mutex<BTreeMap<ReplicaPodId, BTreeSet<String>>>,
     opened: Mutex<usize>,
@@ -302,9 +321,12 @@ impl TreeReplica {
             open_fault_at: None,
             close_fault: None,
             close_fault_of: BTreeMap::new(),
+            open_writes: BTreeMap::new(),
+            export_override: None,
             max_copies: None,
             calls: Mutex::new(Vec::new()),
             pods: Mutex::new(BTreeMap::new()),
+            nth: Mutex::new(BTreeMap::new()),
             copies: Mutex::new(BTreeMap::new()),
             opened: Mutex::new(0),
         }
@@ -343,7 +365,19 @@ impl TreeReplica {
         let pod = ReplicaPodId::new(format!("pod-{opened}"));
         lock(&self.pods).insert(pod.clone(), workspace.as_bytes().to_vec());
         lock(&self.copies).insert(pod.clone(), BTreeSet::new());
+        lock(&self.nth).insert(pod.clone(), self.opens());
         Ok(pod)
+    }
+
+    /// The n-th open, counted from 1, sets each of `writes` (`None`
+    /// removes the path).
+    fn writing(mut self, nth: usize, writes: &[(&str, Option<&[u8]>)]) -> TreeReplica {
+        self.open_writes.entry(nth).or_default().extend(
+            writes
+                .iter()
+                .map(|(p, c)| (tree_path(p), c.map(<[u8]>::to_vec))),
+        );
+        self
     }
 
     /// The scripted answer of `check` on `workspace`, clean without one.
@@ -618,8 +652,30 @@ impl Replica for TreeReplica {
         Err(unused("plant"))
     }
 
-    fn export(&self, _pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
-        Err(unused("export"))
+    /// The workspace the pod was opened with, with what its open wrote.
+    fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
+        self.record(Call::Export(pod.clone()));
+        if let Some(answer) = &self.export_override {
+            return answer.clone();
+        }
+        let opened = lock(&self.pods)
+            .get(pod)
+            .cloned()
+            .ok_or(ReplicaError::UnknownPod)?;
+        let writes = lock(&self.nth)
+            .get(pod)
+            .and_then(|n| self.open_writes.get(n));
+        let Some(writes) = writes else {
+            return Ok(opened);
+        };
+        let mut tree = unpack_tree(&opened).expect("a packed tree");
+        for (path, content) in writes {
+            match content {
+                Some(content) => tree.insert(path.clone(), content.clone()),
+                None => tree.remove(path),
+            };
+        }
+        Ok(pack_tree(&tree))
     }
 
     fn adopt(
@@ -2893,6 +2949,7 @@ fn reproduction_pod_is_verify_without_brokers() {
                 brokers: 0,
                 workspace: pack_tree(&files),
             },
+            Call::Export(pod.clone()),
             Call::Test {
                 pod: pod.clone(),
                 run: String::from("verify-file"),
@@ -2902,7 +2959,8 @@ fn reproduction_pod_is_verify_without_brokers() {
         ]
     );
     // The Git side, in order: the base, the test on it, the patch between
-    // them and the snapshot of the tree with the test, nothing else.
+    // them, the snapshot and the listing of the tree with the test, and
+    // what the open changed in the snapshot, nothing else.
     assert_eq!(
         v.git.calls(),
         vec![
@@ -2910,6 +2968,8 @@ fn reproduction_pod_is_verify_without_brokers() {
             "apply checkout-1",
             "patch_between checkout-1 checkout-2",
             "snapshot checkout-2",
+            "files checkout-2",
+            "changes_between",
         ]
     );
     // Every call fetches again: a second call trusts nothing of the first.
@@ -2917,7 +2977,7 @@ fn reproduction_pod_is_verify_without_brokers() {
         v.check_reproduction(&sha(BASE), &test),
         Ok(TestStatus::FailedOnAssertion)
     );
-    assert_eq!(v.git.calls()[4], "fetch_base");
+    assert_eq!(v.git.calls()[6], "fetch_base");
     assert_eq!(v.replica.opens(), 2);
 }
 
@@ -4941,10 +5001,18 @@ fn fix_operation_order() {
             "patch_between checkout-1 checkout-3",
             "read test/excluded.test.js",
             "snapshot checkout-1",
+            "files checkout-1",
+            "changes_between",
             "snapshot checkout-2",
+            "files checkout-2",
+            "changes_between",
             "snapshot checkout-3",
+            "files checkout-3",
+            "changes_between",
             "snapshot checkout-2",
+            "changes_between",
             "snapshot checkout-3",
+            "changes_between",
         ]
     );
     let prepared = PreparedId::new(String::from("prepared-1"));
@@ -4967,23 +5035,28 @@ fn fix_operation_order() {
             Call::ExcludedFiles(prepared.clone()),
             Call::CodeChecks(prepared.clone()),
             open(gate.b()),
+            Call::Export(pod(1)),
             test(1, "verify-baseline", Selection::Baseline),
             test(1, "verify-excluded-0", file_of(EXCLUDED)),
             Call::Close(pod(1)),
             open(gate.t()),
+            Call::Export(pod(2)),
             test(2, "verify-file", file_of(REPRO)),
             test(2, "verify-file-again", file_of(REPRO)),
             Call::Close(pod(2)),
             open(gate.f()),
+            Call::Export(pod(3)),
             test(3, "verify-file", file_of(REPRO)),
             test(3, "verify-file-again", file_of(REPRO)),
             test(3, "verify-baseline", Selection::Baseline),
             test(3, "verify-excluded-0", file_of(EXCLUDED)),
             Call::Close(pod(3)),
             open(gate.t()),
+            Call::Export(pod(4)),
             test(4, "verify-file-later", file_of(REPRO)),
             Call::Close(pod(4)),
             open(gate.f()),
+            Call::Export(pod(5)),
             test(5, "verify-file-later", file_of(REPRO)),
             Call::Close(pod(5)),
         ]
@@ -5368,6 +5441,389 @@ fn fix_patch_errors_are_job_failures() {
         failure.detail()
     );
     assert_eq!(v.git.calls().len(), 3, "{:?}", v.git.calls());
+}
+
+// ------------------------------------------------- What an open wrote ---
+
+/// `gate` verified on a replica on which it passes, with what its opens
+/// write: the result, the verifier, and that every pod was closed.
+fn opened(
+    gate: &Gate,
+    replica: TreeReplica,
+) -> (
+    Result<FixChecks, String>,
+    ReplicaVerifier<TestGit, TreeReplica>,
+) {
+    let (got, v) = gate.verify(replica);
+    assert_eq!(closes(&v.replica.calls()), v.replica.opens(), "closed");
+    (got, v)
+}
+
+/// The detail of a gate that refused the open of pod `name`, the `n`-th,
+/// under `rule`: no run started in that pod and no later pod opened.
+fn refused_open(replica: TreeReplica, n: usize, name: &str, rule: &str) -> String {
+    let (got, v) = opened(&Gate::new(), replica);
+    let detail = got.expect_err(name);
+    assert!(
+        detail.starts_with(&format!("the open of pod {name}: ")),
+        "{detail}"
+    );
+    assert!(detail.contains(&format!("(ADR-079, {rule})")), "{detail}");
+    assert!(!detail.contains(MARK), "{detail}");
+    assert_eq!(v.replica.opens(), n, "{name}: no later pod");
+    let runs = runs_by_pod(&v.replica.calls());
+    assert!(runs[n - 1].is_empty(), "{name}: {runs:?}");
+    detail
+}
+
+/// AC 1 of #288: the fix's open rewrites the runner's configuration.
+#[test]
+fn fix_gate_open_rewriting_the_runner_config_is_a_job_failure() {
+    let replica = Gate::new()
+        .replica()
+        .writing(3, &[("setup/vitest.ts", Some(b"// AGENT-BYTES"))]);
+    refused_open(replica, 3, "F", "R1");
+}
+
+/// AC 1 of #288: the fix's open adds a runner path the base lacks.
+#[test]
+fn fix_gate_open_adding_an_absent_runner_path_is_a_job_failure() {
+    let mut replica = Gate::new()
+        .replica()
+        .writing(3, &[("vitest.config.ts", Some(b"// AGENT-BYTES"))]);
+    replica.runner_paths = Ok(vec![rel("setup/vitest.ts"), rel("vitest.config.ts")]);
+    let detail = refused_open(replica, 3, "F", "R2");
+    assert!(detail.contains("\"vitest.config.ts\""), "{detail}");
+}
+
+/// AC 2 of #288: the fix's open rewrites the selected test file.
+#[test]
+fn fix_gate_open_rewriting_the_test_file_is_a_job_failure() {
+    let replica = Gate::new()
+        .replica()
+        .writing(3, &[(REPRO, Some(b"// AGENT-BYTES"))]);
+    refused_open(replica, 3, "F", "R1");
+}
+
+/// Every pod of the gate is checked, each before its first run: 5 checks
+/// with T2 and F2, 3 without.
+#[test]
+fn fix_gate_checks_every_pod() {
+    for (n, name) in [(1, "B"), (2, "T"), (3, "F"), (4, "T2"), (5, "F2")] {
+        // A tracked path rewritten, and one removed.
+        for content in [Some(&b"x"[..]), None] {
+            let replica = Gate::new().replica().writing(n, &[(UNIT, content)]);
+            refused_open(replica, n, name, "R1");
+        }
+        // The name rules hold in every pod too, B included.
+        let replica = Gate::new()
+            .replica()
+            .writing(n, &[("setup/vitest.ts/x", Some(b"x"))]);
+        refused_open(replica, n, name, "R2");
+        let replica = Gate::new()
+            .replica()
+            .writing(n, &[("gen/x.macro.js", Some(b"x"))]);
+        refused_open(replica, n, name, "R3");
+        // And the configuration names of ADR-077 D6 beside the checkout.
+        for config in ["lib/tsconfig.json", "lib/.swcrc", "lib/.config/svgrrc"] {
+            let replica = Gate::new().replica().writing(n, &[(config, Some(b"{}"))]);
+            refused_open(replica, n, name, "R6");
+        }
+    }
+    let compares = |v: &ReplicaVerifier<TestGit, TreeReplica>| {
+        v.git
+            .calls()
+            .iter()
+            .filter(|c| *c == "changes_between")
+            .count()
+    };
+    let gate = Gate::new();
+    let (got, v) = opened(&gate, gate.replica());
+    assert_eq!(got, Ok(passing()));
+    assert_eq!(compares(&v), 5);
+    let replica = gate
+        .replica()
+        .on(&gate.f(), file_of(REPRO), vec![Ok(reproduced())]);
+    let (got, v) = opened(&gate, replica);
+    assert_eq!(
+        got.expect("observed").reproduction_test,
+        TestStatus::FailedOnAssertion
+    );
+    assert_eq!(compares(&v), 3);
+}
+
+/// With code checks the open is `open_checked`, judged the same way.
+#[test]
+fn checked_opens_are_judged() {
+    for (n, name) in [(1, "B"), (3, "F")] {
+        let replica = Gate::new()
+            .replica()
+            .checking(&CodeCheck::ALL)
+            .writing(n, &[(UNIT, Some(b"x"))]);
+        refused_open(replica, n, name, "R1");
+    }
+}
+
+/// What B's open added is what R4 allows in every later pod, unchanged:
+/// the same paths with any content, and paths beneath its generated
+/// folders.
+#[test]
+fn pod_b_additions_feed_r4_in_later_pods() {
+    let gate = Gate::new();
+    let base: &[(&str, Option<&[u8]>)] = &[
+        ("gen/client.js", Some(b"base")),
+        ("lib/gen.js", Some(b"base")),
+    ];
+    let later: &[(&str, Option<&[u8]>)] = &[
+        ("gen/client.js", Some(b"the fix's")),
+        ("gen/new.js", Some(b"x")),
+        ("lib/gen.js", Some(b"the fix's")),
+    ];
+    let mut replica = gate.replica().writing(1, base);
+    for n in 2..=5 {
+        replica = replica.writing(n, later);
+    }
+    let (got, v) = opened(&gate, replica);
+    assert_eq!(got, Ok(passing()));
+    assert_eq!(v.replica.opens(), 5);
+    // Without B's, each later pod is refused at the first of them; and an
+    // addition only a later pod makes in a tracked folder is refused in
+    // the pod that makes it, also where an earlier later pod made it too.
+    for (n, name) in [(2, "T"), (3, "F"), (4, "T2"), (5, "F2")] {
+        refused_open(gate.replica().writing(n, later), n, name, "R4");
+        refused_open(
+            gate.replica()
+                .writing(1, base)
+                .writing(n, &[("lib/other.js", Some(b"x"))]),
+            n,
+            name,
+            "R4",
+        );
+    }
+}
+
+/// The tree R4 asks is the pod's own checkout: a folder the fix puts a
+/// file into is tracked in F, though the base has no path there.
+#[test]
+fn folders_are_judged_by_the_pods_own_checkout() {
+    let gate = Gate::new().fixing("gen/tracked.js", Some(b"x"));
+    let writes: &[(&str, Option<&[u8]>)] = &[("gen/client.js", Some(b"x"))];
+    let replica = gate
+        .replica()
+        .writing(1, writes)
+        .writing(2, &[("gen/other.js", Some(b"x"))])
+        .writing(3, &[("gen/other.js", Some(b"x"))]);
+    let (got, v) = opened(&gate, replica);
+    let detail = got.expect_err("F");
+    assert!(detail.starts_with("the open of pod F: "), "{detail}");
+    assert_eq!(v.replica.opens(), 3, "T passed with the same addition");
+    let replica = gate
+        .replica()
+        .writing(1, writes)
+        .writing(5, &[("gen/other.js", Some(b"x"))]);
+    let detail = opened(&gate, replica).0.expect_err("F2");
+    assert!(detail.starts_with("the open of pod F2: "), "{detail}");
+    // And the folder of the test, where the base has no other file, is
+    // tracked in T and T2.
+    let mut gate = Gate::new();
+    gate.base.retain(|(p, _)| !p.starts_with("test/"));
+    for (n, name) in [(2, "T"), (4, "T2")] {
+        let replica = gate
+            .replica()
+            .writing(1, &[("test/client.js", Some(b"x"))])
+            .writing(n, &[("test/other.js", Some(b"x"))]);
+        let detail = opened(&gate, replica).0.expect_err(name);
+        assert!(
+            detail.starts_with(&format!("the open of pod {name}: ")),
+            "{detail}"
+        );
+    }
+}
+
+/// The reproduction gate's pod has no B: R1, R2, R3 and R5 hold, R4 does
+/// not.
+#[test]
+fn reproduction_open_is_judged_without_r4() {
+    let judged = |writes: &[(&str, Option<&[u8]>)]| {
+        let v = verifier(
+            TestGit::new(&base_files()),
+            TreeReplica::new(&["setup/vitest.ts", "vitest.config.ts"])
+                .serving(Ok(reproduced()))
+                .writing(1, writes),
+        );
+        let got = v
+            .check_reproduction(&sha(BASE), &repro_test())
+            .map_err(|f| String::from(f.detail()));
+        let calls = v.replica.calls();
+        assert_eq!(closes(&calls), 1, "closed");
+        (got, runs_by_pod(&calls)[0].len())
+    };
+    for (writes, rule) in [
+        ((REPRO, Some(&b"// AGENT-BYTES"[..])), "R1"),
+        ((UNIT, None), "R1"),
+        (("vitest.config.ts", Some(b"x")), "R2"),
+        (("lib/package.json", Some(b"{}")), "R3"),
+        (("lib/tsconfig.json", Some(b"{}")), "R6"),
+        (("lib/jsconfig.json", Some(b"{}")), "R6"),
+        (("lib/tsconfig.build.json", Some(b"{}")), "R6"),
+        (("lib/.svgrrc", Some(b"{}")), "R6"),
+    ] {
+        let (got, runs) = judged(&[writes]);
+        let detail = got.expect_err(rule);
+        assert!(
+            detail.starts_with("the open of pod reproduction: "),
+            "{detail}"
+        );
+        assert!(detail.contains(&format!("(ADR-079, {rule})")), "{detail}");
+        assert_eq!(runs, 0, "no run in a refused pod");
+    }
+    let (got, runs) = judged(&[
+        ("lib/gen.js", Some(b"x")),
+        ("gen/package.json", Some(b"{}")),
+        ("gen/tsconfig.json", Some(b"{}")),
+    ]);
+    assert_eq!(got, Ok(TestStatus::FailedOnAssertion));
+    assert_eq!(runs, 1);
+}
+
+/// A refused pod is closed with no run started, and a close that fails is
+/// named next to the refusal.
+#[test]
+fn refused_open_closes_the_pod() {
+    let destroy = || ReplicaError::Failed {
+        detail: String::from("destroy failed"),
+    };
+    let gate = Gate::new();
+    let mut replica = gate.replica().writing(3, &[(UNIT, Some(b"x"))]);
+    replica
+        .close_fault_of
+        .insert(String::from("pod-3"), destroy());
+    let (got, _) = opened(&gate, replica);
+    let detail = got.expect_err("F");
+    assert!(detail.starts_with("the open of pod F: "), "{detail}");
+    assert!(detail.contains("; close (pod F): "), "{detail}");
+    assert!(detail.contains("destroy failed"), "{detail}");
+    // The reproduction gate's pod.
+    let mut replica = TreeReplica::new(&[])
+        .serving(Ok(reproduced()))
+        .writing(1, &[(UNIT, Some(b"x"))]);
+    replica.close_fault = Some(destroy());
+    let v = verifier(TestGit::new(&base_files()), replica);
+    let failure = v
+        .check_reproduction(&sha(BASE), &repro_test())
+        .expect_err("refused");
+    let detail = failure.detail();
+    assert!(detail.starts_with("the open of pod repro"), "{detail}");
+    assert!(detail.contains("; close: "), "{detail}");
+    assert!(detail.contains("destroy failed"), "{detail}");
+    assert!(runs_by_pod(&v.replica.calls())[0].is_empty());
+    assert_eq!(closes(&v.replica.calls()), 1);
+}
+
+/// Both gates end with `answer` in place of the pod's workspace, the pod
+/// closed and no run started; the details.
+fn both_gates_with_export(answer: &Result<Vec<u8>, ReplicaError>) -> [String; 2] {
+    let gate = Gate::new();
+    let mut replica = gate.replica();
+    replica.export_override = Some(answer.clone());
+    let (got, v) = opened(&gate, replica);
+    assert!(runs_by_pod(&v.replica.calls())[0].is_empty());
+    let mut replica = TreeReplica::new(&[]).serving(Ok(reproduced()));
+    replica.export_override = Some(answer.clone());
+    let v = verifier(TestGit::new(&base_files()), replica);
+    let failure = v
+        .check_reproduction(&sha(BASE), &repro_test())
+        .expect_err("the reproduction gate");
+    assert!(runs_by_pod(&v.replica.calls())[0].is_empty());
+    assert_eq!(closes(&v.replica.calls()), 1);
+    [
+        got.expect_err("the fix gate"),
+        String::from(failure.detail()),
+    ]
+}
+
+#[test]
+fn export_failure_is_a_job_failure() {
+    let [fix, reproduction] = both_gates_with_export(&Err(ReplicaError::Failed {
+        detail: String::from("freeze timed out"),
+    }));
+    assert!(fix.starts_with("export (pod B): "), "{fix}");
+    assert!(
+        reproduction.starts_with("export (pod reproduction): "),
+        "{reproduction}"
+    );
+    for detail in [fix, reproduction] {
+        assert!(detail.contains("freeze timed out"), "{detail}");
+    }
+}
+
+/// Bytes `Git::changes_between` cannot read are no empty change.
+#[test]
+fn unreadable_export_is_a_job_failure() {
+    let mut cut = Gate::new().b();
+    cut.pop();
+    let [fix, reproduction] = both_gates_with_export(&Ok(cut));
+    assert!(fix.starts_with("changes_between (pod B): "), "{fix}");
+    assert!(
+        reproduction.starts_with("changes_between (pod reproduction): "),
+        "{reproduction}"
+    );
+}
+
+/// The checkout's listing comes before the pod, so its failure opens none.
+#[test]
+fn files_failure_is_a_job_failure() {
+    let fault = || {
+        Some(GitError::Failed {
+            detail: String::from("ls-tree failed"),
+        })
+    };
+    let gate = Gate::new();
+    let mut git = gate.git();
+    git.faults.files = fault();
+    let (got, v) = gate.verify_on(git, gate.replica());
+    let detail = got.expect_err("files");
+    assert!(detail.starts_with("files (the base): "), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
+    let mut git = TestGit::new(&base_files());
+    git.faults.files = fault();
+    let v = verifier(git, TreeReplica::new(&[]).serving(Ok(reproduced())));
+    let failure = v
+        .check_reproduction(&sha(BASE), &repro_test())
+        .expect_err("files");
+    assert!(
+        failure.detail().starts_with("files: "),
+        "{}",
+        failure.detail()
+    );
+    assert_eq!(v.replica.opens(), 0);
+}
+
+/// The base-link rule holds in the gate: a change at a base link into a
+/// runner path opens no pod.
+#[test]
+fn fix_change_at_a_base_link_into_a_runner_path_is_refused() {
+    let gate = Gate::new();
+    let mut git = gate.git();
+    git.faults.patch_to.insert(
+        String::from("checkout-3"),
+        Ok(patch(
+            vec![change(
+                "lib/link.ts",
+                Some(file_entry(EntryKind::Symlink, b"../setup/vitest.ts")),
+                Some(file_entry(EntryKind::File, b"x")),
+            )],
+            vec![BaseLink {
+                path: String::from("lib/link.ts"),
+                target: b"../setup/vitest.ts".to_vec(),
+            }],
+        )),
+    );
+    let (got, v) = gate.verify_on(git, gate.replica());
+    let detail = got.expect_err("the base link");
+    assert!(detail.starts_with("the fix: change 0 is at"), "{detail}");
+    assert!(detail.contains("(ADR-079, D4)"), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
 }
 
 // --------------------------------------------------------- Backstop ---

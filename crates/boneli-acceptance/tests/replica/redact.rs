@@ -11,8 +11,8 @@
 //! command output of a `Verify` pod (R1), only the kind of an adapter error
 //! whose detail holds such output (R2), no failure text of a report and a
 //! count line for marked files (R3), and picks only unmarked cases (R4).
-//! `tests::driver_prints_only_through_out` scans the three files for every
-//! other way to print or fail (R5).
+//! `tests::driver_prints_only_through_out` scans those files and
+//! `open_check.rs` for every other way to print or fail (R5).
 //!
 //! The marked files come from the checkout itself, before anything runs:
 //! every file whose bytes hold [`LICENCE_MARK`].

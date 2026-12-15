@@ -105,6 +105,8 @@ pub(super) fn cal_diy() {
                     "packages/embeds/embed-snippet",
                 ],
             }),
+            // Every run loads the configuration.
+            skipped_probe: None,
         },
     );
 }

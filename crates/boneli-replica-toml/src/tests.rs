@@ -4192,10 +4192,6 @@ fn twenty_runner_paths_cover_setup_inputs() {
     }
     for path in [
         "packages/twenty-shared/src/translations/index.ts",
-        "packages/twenty-shared/dist/translations/index.cjs",
-        "packages/twenty-shared/dist/translations/constants/AppLocales.cjs",
-        "packages/twenty-shared/dist/translations/constants/SourceLocale.cjs",
-        "packages/twenty-shared/dist/translations/utils/getLocaleTextDirection.cjs",
         "packages/twenty-emails/lingui.config.ts",
         "packages/twenty-shared/tsconfig.json",
         "packages/twenty-shared/tsconfig.lib.json",
@@ -4206,6 +4202,12 @@ fn twenty_runner_paths_cover_setup_inputs() {
         "packages/twenty-server/jest.config.mjs",
     ] {
         assert!(covered(path), "{path} in {runner:?}");
+    }
+    // What the setup builds write is no runner path: the gates refuse an
+    // open that adds one (ADR-079, R2) and judge that output by what the
+    // open changed or added instead (ADR-077, D6).
+    for r in &runner {
+        assert!(!r.split('/').any(|c| c == "dist"), "{r}: setup's output");
     }
     let mut lookups = 0;
     for (folder, names) in TWENTY_SETUP_LOOKUPS {

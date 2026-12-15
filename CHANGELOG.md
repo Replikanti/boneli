@@ -2529,16 +2529,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (named, never a tree), the configurations read, the 165 names
   setup's tools look for and the names a resolver finds before a file
   setup executes (the bare name first, then the extensions before its
-  own), 348 entries in all; `replica::twenty` traces every setup step and
-  fails on a path no runner path covers or a name found before an
-  executed file, and `twenty_runner_paths_cover_setup_inputs` pins the
+  own), 344 entries in all; setup's own output, such as the `dist` files
+  lingui loads, is judged by the gates' open check (ADR-079) instead;
+  `replica::twenty` traces every setup step and
+  fails on a path no runner path covers or the open did not write, or a
+  name found before an executed file, and `twenty_runner_paths_cover_setup_inputs` pins the
   list without a host. `boneli-verifier-replica` refuses, on every
   replica, a change or a base link at a name swc or svgr reads its
   configuration from (`.swcrc`, svgr's cosmiconfig search places, a
   `.config` name) or a TypeScript configuration name (`tsconfig.json`,
   `tsconfig.<name>.json`, `jsconfig.json`), which vite's library build
   takes from the nearest folder, at any depth, in the reproduction test and the fix
-  before any pod (ADR-077, D6).
+  before any pod, and a pod whose open adds one beside files of the
+  checkout (rule R6 next to ADR-079's open check) (ADR-077, D6). The
+  driver judges every replica's opens as the gates do on Twenty too,
+  printing through the redacted output.
   `replica-acceptance` runs the three replicas on both architectures
   (its timeout 150 minutes, about 4 times the slowest job, Cal.diy on
   arm64 at 35 min 52 s; Twenty's at most 17 min 13 s); `oci-acceptance` skips
@@ -2557,8 +2562,40 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `changes-agree-with-patch` with seven regression mutants, among them one
   that follows a `.gitignore` and one that drops repository metadata, as
   `diff` does, `changes-refuse-an-unreadable-workspace`): 160 clauses and
-  204 mutant cases. No gate calls it yet; the post-open
-  check of the gates follows in part 2.
+  204 mutant cases.
+- The gates judge what opening a pod wrote (#288 part 2, ADR-079): after
+  every open, and before the first run, `boneli-verifier-replica` exports
+  the pod's workspace and compares it with the one it was opened from
+  (`open_writes::judge_open`). A path the open changed or removed, one it
+  added at, above or beneath a runner path, at a babel-plugin-macros name
+  (a `package.json` in a generated folder passes) or with a name that is
+  not UTF-8 is a `JobFailure` in any pod, the reproduction gate's
+  included; in pods T, F, T2 and F2 so is an added path pod B's open did
+  not add, unless it lies in a folder pod B's open generated and the
+  checkout does not track. Repository metadata passes only at the same
+  path as in pod B. The refused pod is closed with no run in it. The fix
+  gate also refuses, before any pod, a change at, above or beneath a base
+  symlink whose target resolves at, above or beneath a runner path, or
+  at, above or beneath any path that symlink's resolution enters; a
+  target that leaves the root and comes back through `/workspace`, where
+  the pod mounts the tree, is followed back in, and a target the
+  resolution cannot follow (out of the workspace, not UTF-8, too long,
+  over 40 links) counts as one; when what is left of it at that step
+  holds a `..` or `workspace` (`/tmp/../workspace/cfg`), no fix on that
+  base is judged at all. `boneli_domain::patch`'s
+  `MAX_HOPS` and `MAX_TARGET` are public for it. The replica acceptance
+  judges three opens of each shipped replica the same way, and
+  `verifier::gates_end_to_end` gains three fixes that change only what
+  runs at open. Measured on both legs (ADR-079, "Measured"): one check
+  takes at most 0.69 s on Cal.diy, two base opens add the same paths and
+  change none on both replicas, and a FIFO or an empty folder at an
+  absent runner path, which the export does not hold, gives the result
+  of the run with the name absent in 22 of 26 runs of the shipped
+  runners and a failure in the other 4; the operator accepted that as
+  known limit 3 with #305 as its closure, and ADR-079 is accepted. The
+  pod adapter refuses a `Verify` pod of a configuration with a service
+  in the first container, which holds the workspace and would outlive
+  the check.
 - The code-check probe, part 1 of 2 for #281 (ADR-080, proposed): the
   `Replica` port's `probe_checks`, which takes the base workspace and the
   places as `ProbeFile`s (path, base bytes, planted bytes), starts the
