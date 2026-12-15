@@ -2527,7 +2527,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   target that leaves the root and comes back through `/workspace`, where
   the pod mounts the tree, is followed back in, and a target the
   resolution cannot follow (out of the workspace, not UTF-8, too long,
-  over 40 links) counts as one. `boneli_domain::patch`'s
+  over 40 links) counts as one; when what is left of it at that step
+  holds a `..` or `workspace` (`/tmp/../workspace/cfg`), no fix on that
+  base is judged at all. `boneli_domain::patch`'s
   `MAX_HOPS` and `MAX_TARGET` are public for it. The replica acceptance
   judges three opens of each shipped replica the same way, and
   `verifier::gates_end_to_end` gains three fixes that change only what

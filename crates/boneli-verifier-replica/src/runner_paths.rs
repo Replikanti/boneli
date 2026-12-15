@@ -181,6 +181,31 @@ fn workspace_name() -> &'static str {
     WORKSPACE.strip_prefix('/').unwrap_or(WORKSPACE)
 }
 
+/// Why [`resolve_base_link`] gave no path (ADR-079, D4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unresolved {
+    /// The link counts as leading to every runner path: every change at,
+    /// above or beneath it or a path its resolution entered is refused.
+    FailsClosed,
+    /// What is left of the target after the step the resolution does not
+    /// follow holds a `..` or the workspace's name, so the link may come
+    /// back into the workspace at a path the checkout cannot tell: no fix
+    /// on this base can be judged.
+    MayComeBack,
+}
+
+/// Whether the components left at a step the resolution does not follow
+/// could lead back into the workspace: a `..` (a folder outside the tree
+/// may itself be a link, such as `/var/run`, so `x/..` is not `.` there)
+/// or the workspace's name.
+fn may_come_back<'a>(mut rest: impl Iterator<Item = &'a [u8]>) -> Unresolved {
+    if rest.any(|c| c == b".." || c == workspace_name().as_bytes()) {
+        Unresolved::MayComeBack
+    } else {
+        Unresolved::FailsClosed
+    }
+}
+
 /// The path from the root that the base link at `path` leads to, `""` for
 /// the root, resolved by the names alone (ADR-079, D4): from the link's
 /// folder, the target's components in order, `..` dropping the last one,
@@ -199,18 +224,22 @@ fn workspace_name() -> &'static str {
 /// reader of the link elsewhere. Nothing keeps them, so a long chain of
 /// long targets costs its bytes, not their square.
 ///
-/// `None` is a link the checkout cannot resolve, which fails closed: one
-/// that takes any other name in the container's root or ends there (it
-/// reads outside the workspace, where the checkout says nothing of what
-/// it finds: known limit 1, #299), a target that is not UTF-8 or longer
-/// than [`MAX_TARGET`], and a link past the [`MAX_HOPS`] a resolution on
-/// Linux follows, the first one included. The paths it entered before
-/// were given to `entered` all the same.
+/// An `Err` is a link the checkout cannot resolve: one that takes any
+/// other name in the container's root or ends there (it reads outside the
+/// workspace, where the checkout says nothing of what it finds), a target
+/// that is not UTF-8 or longer than [`MAX_TARGET`], and a link past the
+/// [`MAX_HOPS`] a resolution on Linux follows, the first one included.
+/// The paths it entered before were given to `entered` all the same. It
+/// is [`Unresolved::MayComeBack`] when the components still to resolve at
+/// that step, those of the target that was not followed included, hold a
+/// `..` or the workspace's name (`/tmp/../workspace/cfg`), else
+/// [`Unresolved::FailsClosed`] (`/usr/lib/x`; `/proc/self/cwd/cfg` comes
+/// back too, but by no name the checkout can see: known limit 1, #299).
 fn resolve_base_link(
     path: &str,
     links: &BTreeMap<&str, &[u8]>,
     mut entered: impl FnMut(&str),
-) -> Option<String> {
+) -> Result<String, Unresolved> {
     // Whether the target is absolute, and its components, the next last.
     let components = |target| -> Option<(bool, Vec<&str>)> {
         let target: &[u8] = target;
@@ -220,13 +249,28 @@ fn resolve_base_link(
         let text = core::str::from_utf8(target).ok()?;
         Some((text.starts_with('/'), text.split('/').rev().collect()))
     };
+    // The components left when a target is not followed: those still
+    // pending and the target's own, read as bytes.
+    let rest = |pending: &[&str], target: &[u8]| {
+        may_come_back(
+            pending
+                .iter()
+                .map(|c| c.as_bytes())
+                .chain(target.split(|b| *b == b'/')),
+        )
+    };
     let parent = |at: &mut String| at.truncate(at.rfind('/').unwrap_or(0));
+    let Some(target) = links.get(path) else {
+        return Err(Unresolved::FailsClosed);
+    };
     // `None` is the container's root, above the workspace.
     let mut at = Some(String::from(path));
     if let Some(at) = at.as_mut() {
         parent(at);
     }
-    let (absolute, mut pending) = components(links.get(path)?)?;
+    let Some((absolute, mut pending)) = components(target) else {
+        return Err(rest(&[], target));
+    };
     if absolute {
         at = None;
     }
@@ -236,7 +280,7 @@ fn resolve_base_link(
             match component {
                 "" | "." | ".." => {}
                 name if name == workspace_name() => at = Some(String::new()),
-                _ => return None,
+                _ => return Err(rest(&pending, b"")),
             }
             continue;
         };
@@ -253,9 +297,11 @@ fn resolve_base_link(
                 if let Some(target) = links.get(inside.as_str()) {
                     hops += 1;
                     if hops > MAX_HOPS {
-                        return None;
+                        return Err(rest(&pending, target));
                     }
-                    let (absolute, more) = components(target)?;
+                    let Some((absolute, more)) = components(target) else {
+                        return Err(rest(&pending, target));
+                    };
                     pending.extend(more);
                     if absolute {
                         at = None;
@@ -266,7 +312,7 @@ fn resolve_base_link(
             }
         }
     }
-    at
+    at.ok_or(Unresolved::FailsClosed)
 }
 
 /// Checks every change and every base link of `patch` (the diff called
@@ -338,11 +384,27 @@ pub(crate) fn check(diff: &str, patch: &Patch, runner: &[RelativePath]) -> Resul
                 first = Some(index);
             }
         });
+        // A link that may come back into the workspace by a way the
+        // checkout cannot show leaves no fix on this base judgeable.
+        if let (Err(Unresolved::MayComeBack), Some(r)) = (&target, runner.first()) {
+            return Err(failure(
+                diff,
+                &format!(
+                    "symlink {number} of the base, {:?}, leaves the workspace by a name the \
+                     check does not follow, and the rest of its target holds `..` or {:?}, so \
+                     it may come back into the workspace and lead to the runner path {:?} by a \
+                     way the check cannot see; no diff on this base can be judged (ADR-079, D4)",
+                    link.path,
+                    workspace_name(),
+                    r.as_str()
+                ),
+            ));
+        }
         // The root is above every runner path, and a link that cannot be
         // resolved counts as leading to each of them.
         let leads_to = |r: &&RelativePath| match target.as_deref() {
-            None | Some("") => true,
-            Some(target) => related(target, r.as_str()),
+            Err(_) | Ok("") => true,
+            Ok(target) => related(target, r.as_str()),
         };
         let Some(r) = runner.iter().find(leads_to) else {
             continue;
@@ -354,7 +416,7 @@ pub(crate) fn check(diff: &str, patch: &Patch, runner: &[RelativePath]) -> Resul
                     "change {index} is at, above or beneath symlink {number} of the base or a \
                      path its resolution goes through, and the symlink {} the runner path {:?}, \
                      so no diff under verification may touch it (ADR-079, D4)",
-                    if target.is_some() {
+                    if target.is_ok() {
                         "leads to"
                     } else {
                         "cannot be resolved within the workspace and so may lead to"
@@ -622,7 +684,7 @@ mod tests {
             let mut entered = Vec::new();
             let links = links.into_iter().collect();
             let target = resolve_base_link("p/q/l", &links, |p| entered.push(p.to_owned()));
-            assert_eq!(target.as_deref(), Some(".env"), "{shown}");
+            assert_eq!(target.as_deref(), Ok(".env"), "{shown}");
             assert_eq!(entered, ["cfg", "real", ".env"], "{shown}");
         }
     }
@@ -660,7 +722,7 @@ mod tests {
             let links = [("p/q/l", target)].into_iter().collect();
             assert_eq!(
                 resolve_base_link("p/q/l", &links, |_| {}).as_deref(),
-                Some("")
+                Ok("")
             );
         }
     }
@@ -677,7 +739,7 @@ mod tests {
             let links = links.into_iter().collect();
             assert_eq!(
                 resolve_base_link("p/q/l", &links, |p| entered.push(p.to_owned())),
-                None
+                Err(Unresolved::FailsClosed)
             );
             assert_eq!(entered, ["cfg", "real"]);
         }
@@ -689,8 +751,9 @@ mod tests {
             &b"/workspace2/cfg"[..],
             b"/Workspace/cfg",
             b"/proc/self/cwd/cfg",
-            b"../../../tmp/workspace/cfg",
             b"../../../workspace.d/cfg",
+            b"/usr/lib/x",
+            b"../../../usr/lib/x/",
         ] {
             let links = reentering(target);
             let shown = String::from_utf8_lossy(target);
@@ -698,7 +761,7 @@ mod tests {
             let resolved: BTreeMap<_, _> = links.into_iter().collect();
             assert_eq!(
                 resolve_base_link("p/q/l", &resolved, |p| entered.push(p.to_owned())),
-                None,
+                Err(Unresolved::FailsClosed),
                 "{shown}"
             );
             assert!(entered.is_empty(), "{shown}: {entered:?}");
@@ -706,6 +769,117 @@ mod tests {
             refused("p/q/l", &links, &["setup/vitest.ts"]);
             assert_eq!(at("cfg", &links, &["setup/vitest.ts"]), Ok(()), "{shown}");
         }
+    }
+
+    /// Bases whose link `p/q/l` leaves the workspace by a name the check
+    /// does not follow and may come back into it after that name: the
+    /// review's three forms, `..` not first after the name, the
+    /// workspace's name alone, `..` alone, the rest of an outer target
+    /// after a link in the middle, and a target that is not UTF-8.
+    fn coming_back() -> Vec<Vec<(&'static str, &'static [u8])>> {
+        let base = |target: &'static [u8]| vec![("cfg", &b"real"[..]), ("p/q/l", target)];
+        vec![
+            base(b"/tmp/../workspace/cfg/../.env"),
+            base(b"/etc/../workspace/cfg/../.env"),
+            base(b"../../../tmp/../workspace/cfg/../.env"),
+            base(b"/tmp/x/../../workspace/cfg/../.env"),
+            base(b"../../../tmp/workspace/cfg"),
+            base(b"/opt/app/../cfg"),
+            base(b"/tmp/\xff/../workspace/cfg"),
+            vec![
+                ("cfg", b"real"),
+                ("m", b"/tmp"),
+                ("p/q/l", b"../../m/../workspace/cfg/../.env"),
+            ],
+            vec![
+                ("cfg", b"real"),
+                ("m", b"/tmp/\xff"),
+                ("p/q/l", b"../../m/../workspace/cfg/../.env"),
+            ],
+        ]
+    }
+
+    #[test]
+    fn rest_past_the_hop_limit_is_read_too() {
+        // `l` and 40 links `c01` .. `c40`: the 41st substitution is not
+        // followed, and `l`'s own `../workspace/cfg` is still to resolve.
+        let names: Vec<String> = (1..=41).map(|k| format!("c{k:02}")).collect();
+        let mut links: BTreeMap<&str, &[u8]> = names
+            .windows(2)
+            .map(|pair| (pair[0].as_str(), pair[1].as_bytes()))
+            .collect();
+        links.insert("p/q/l", b"../../c01/../workspace/cfg");
+        assert_eq!(
+            resolve_base_link("p/q/l", &links, |_| {}),
+            Err(Unresolved::MayComeBack)
+        );
+        links.insert("p/q/l", b"../../c01/x");
+        assert_eq!(
+            resolve_base_link("p/q/l", &links, |_| {}),
+            Err(Unresolved::FailsClosed)
+        );
+    }
+
+    #[test]
+    fn base_link_that_may_come_back_leaves_no_fix_judgeable() {
+        let runner = [RelativePath::parse(".env").expect("fixed path")];
+        for links in coming_back() {
+            let resolved: BTreeMap<_, _> = links.iter().copied().collect();
+            assert_eq!(
+                resolve_base_link("p/q/l", &resolved, |_| {}),
+                Err(Unresolved::MayComeBack),
+                "{links:?}"
+            );
+            let number = links.iter().position(|(p, _)| *p == "p/q/l").expect("l");
+            let base_links: Vec<BaseLink> = links
+                .iter()
+                .map(|(path, target)| BaseLink {
+                    path: String::from(*path),
+                    target: target.to_vec(),
+                })
+                .collect();
+            // Nothing near the link, and nothing at all.
+            for changes in [vec![change("zz/unrelated.ts")], Vec::new()] {
+                let patch = Patch {
+                    changes,
+                    base_links: base_links.clone(),
+                };
+                let detail = check("the fix", &patch, &runner).expect_err("refused");
+                let detail = detail.detail();
+                assert!(
+                    detail.starts_with(&format!(
+                        "the fix: symlink {number} of the base, \"p/q/l\", leaves the workspace"
+                    )),
+                    "{detail}"
+                );
+                assert!(
+                    detail.ends_with("no diff on this base can be judged (ADR-079, D4)"),
+                    "{detail}"
+                );
+            }
+            // With no runner paths nothing can be reached.
+            let patch = Patch {
+                changes: vec![change("cfg")],
+                base_links,
+            };
+            assert_eq!(
+                check("the fix", &patch, &[]).map_err(|f| String::from(f.detail())),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn may_come_back_reads_every_component_left() {
+        let rest = |parts: &[&str]| may_come_back(parts.iter().map(|p| p.as_bytes()));
+        assert_eq!(rest(&[]), Unresolved::FailsClosed);
+        assert_eq!(rest(&["", "lib", "x", "."]), Unresolved::FailsClosed);
+        assert_eq!(
+            rest(&["...", ".. ", "workspace2", "Workspace"]),
+            Unresolved::FailsClosed
+        );
+        assert_eq!(rest(&["a", "b", ".."]), Unresolved::MayComeBack);
+        assert_eq!(rest(&["a", "b", "workspace"]), Unresolved::MayComeBack);
     }
 
     #[test]

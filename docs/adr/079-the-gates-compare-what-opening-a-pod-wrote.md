@@ -324,16 +324,39 @@ is the root, above every runner path.
 
 Any other step in the container's root (a name other than `workspace`,
 such as `/etc`, `/workspace2`, `/Workspace` or `/proc/self/cwd`, or a
-target that ends there) fails closed, and so do a target that is not
-UTF-8, one over 4,095 bytes and a 41st substitution: such a link counts
-as related to every runner path, so every change at, above or beneath
-the link's path or a path its resolution entered before it failed is
-refused, and with no runner paths nothing is refused. Targets outside
-the workspace are known limit 1 (#299): what such a link reads there
-(`/tmp`, `/dev/shm`) is outside the export, and a route that comes back
-into the workspace through `/proc` (`/proc/self/cwd`,
-`/proc/self/root/workspace`) is not followed, so the paths it enters
-after `/proc` are not protected.
+target that ends there) is not followed, and neither is a target that is
+not UTF-8, one over 4,095 bytes or a 41st substitution. At that step the
+rule reads every component still to resolve: the rest of the target
+being resolved, the rest of every outer target of the chain, and the
+target that is not followed, as bytes split at `/`.
+
+- If one of them is `..` or `workspace`, the link may come back into the
+  workspace at a path the check cannot name: `/tmp/../workspace/cfg`,
+  `/etc/../workspace/cfg` and `../../../tmp/../workspace/cfg` read `cfg`
+  in the pod, and so may `/tmp/workspace/cfg` and `/opt/app/../cfg`
+  where the image has a link there. Then no fix on this base can be
+  judged: `check` refuses every diff, one that changes nothing included,
+  naming the link, and the gates turn that into a `JobFailure` (review run
+  3 of the second pull request, operator at STOP 2). With no runner paths
+  nothing is refused, as everywhere in this rule.
+- Otherwise the link fails closed: it counts as related to every runner
+  path, so every change at, above or beneath the link's path or a path
+  its resolution entered before that step is refused. `/usr/lib/x` is
+  such a target.
+
+Following such a target lexically outside the tree was rejected: a
+folder of the image may itself be a link (`/var/run` is one to `../run`
+on the Fedora 44 dev host; no image was read for this), so `x/..` outside
+the tree need not be the folder above `x`,
+and depth counting would follow a path the kernel does not. The image is
+not part of the checkout, so the check cannot resolve those folders.
+
+Targets outside the workspace are known limit 1 (#299): what such a link
+reads there (`/tmp`, `/dev/shm`) is outside the export, and a way back
+into the workspace without a `..` or `workspace` component after the
+step (`/proc/self/cwd/cfg`, or a link the image holds under another
+name) is not seen, so the paths it enters after that step are not
+protected.
 
 The resolution knows the checkout and the mount point only, not what
 else is in the container. It costs the shipped replicas nothing: none of
@@ -554,8 +577,12 @@ outside the gates. ADR-065 known limit 2 is unchanged.
      says it does by default (not checked in this session), which
      matters for Twenty (#205). The same holds for base links whose
      target leaves the workspace by any name but `workspace` (D4): what
-     they read outside is not in the export, and a way back in through
-     `/proc` is not followed.
+     they read outside is not in the export, and a way back in with no
+     `..` or `workspace` component after that name (`/proc/self/cwd/...`,
+     a link of the image under another name) is not seen. One with such
+     a component refuses every fix on the base instead, since following
+     it lexically outside the tree is not sound where the image's folders
+     are links (`/var/run`).
   2. **The contents of additions R4 allows.** R4 lets through an added
      path only where the base's own open adds it, or beneath a folder
      the base's open generates and the checkout does not track, and it
