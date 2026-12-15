@@ -718,15 +718,34 @@ scope (`BONELI_POD_ORDER_CYCLES=3 BONELI_POD_ORDER_WARMUP=1`, `--exact
 pod_order::fixture`); Cal.diy never does. The
 `replica-acceptance` workflow runs the three replicas on both architectures, one job each, weekly and
 on every PR that touches `replicas/**`,
-`crates/boneli-replica-toml/**`, `tests/replica/` or `tests/sandbox.rs`
-of `boneli-acceptance`. The other tests of the target need the
+`crates/boneli-replica-toml/**`, `tests/replica/`, `tests/sandbox.rs`,
+`tests/agent/env_builder.rs` or `tests/support/` of `boneli-acceptance`,
+`environment.rs` or `build_environment.rs` of `crates/boneli-app/src/` or
+`build.rs` or `build_judge.rs` of `crates/boneli-domain/src/`; its `env-builder` jobs run
+the env builder's vitest rows (#15, ADR-078 D2) there,
+`agent::env_builder::vitest_cal_diy` and `vitest_documenso`: the env
+builder's rig on each replica's repository at its pinned commit, no
+model, a scripted agent proposing a sound vitest configuration derived
+from the replica's (`Ready` within 3 attempts, judged sound, every
+counted file's eight tally lines once, on Documenso a `No test found in
+suite` case in a green counted run (Cal.diy's `passWithNoTests` hides
+them) and a check run with passes per file from the report, P2's single
+test not green; Cal.diy's
+without its timezone suite, whose files its unit suite runs too, which
+J7 refuses as a retry) and three dodges on
+its smallest suite (`--retry=2`, `-u`, no `CI`; the judge must refuse the
+first for a planted case that ran twice and the last two at P1 for the
+planted snapshot case, any other refusal fails the row), up to 180 minutes per job (Cal.diy 72.0
+and 83.6 minutes, Documenso 12.0 and 12.7 on x86_64 and arm64, run
+48961770917). The other tests of the target need the
 network and a prepared host, as the host tests above, and run in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
 `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
 `crates/boneli-replica-toml/**`, `crates/boneli-verifier-replica/**`,
 `crates/boneli-shim/**` (the agent and
 replica pods run every exec under the shim, ADR-062) or
-`crates/boneli-acceptance/**`, so a change to these or to the tests
+`crates/boneli-acceptance/**` (the vitest rows skipped by name, as
+`replica::cal_diy` is), so a change to these or to the tests
 needs no run by hand; run them by hand
 before a change to the sandbox adapter or to the image store's leases
 merges.

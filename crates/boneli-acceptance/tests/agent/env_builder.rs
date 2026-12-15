@@ -10,23 +10,48 @@
 //! attempt. The test ports' own contract suites run here too:
 //! `SocketTally`'s in every `cargo test`, `EgressProcess`'s with the egress
 //! binary.
+//!
+//! The vitest rows (#15, ADR-078 D2) run the same rig on the two public
+//! replicas' repositories at their pinned commits, with no model: a
+//! scripted agent proposes a sound vitest configuration derived from the
+//! hand configuration under `replicas/` and three dodges of it (vitest's
+//! `--retry`, `-u`, and snapshots written without `CI`), each as an
+//! `Agent` configuration, so the `vitest` plant templates, the counted
+//! block and the judge are measured in pods before any paid row.
+//! `vitest_cal_diy` and `vitest_documenso` run in `replica-acceptance`,
+//! one job per replica and architecture; `oci-acceptance` skips them.
 
 use std::io::{Read, Write};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Duration;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
 use boneli_app::contract;
-use boneli_app::{EgressSession, Replica, TallySession};
-use boneli_domain::SuitePlan;
+use boneli_app::{
+    CaseFailure, CaseOutcome, EgressSession, EnvironmentAgent, ExitStatus, FailureKind,
+    ImageOrigin, Refusals, RelativePath, Replica, ReplicaConfig, SuiteRun, TallySession, TestCase,
+    TestReport, replay_build,
+};
+use boneli_domain::build_judge::{self, PLANT_SNAPSHOT, REQUIRED};
+use boneli_domain::{
+    AttemptFeedback, AttemptRefusal, Budget, BuildBudget, BuildOutcome, EvidenceRef, JudgeRule,
+    PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome, SuitePlan,
+    TrialStep, Unsound,
+};
+use boneli_replica_toml::{LoadPolicy, load};
 
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, EgressProcess};
 use crate::support::env_builder::{
-    Rig, ScriptedAgent, accept, build_lines, check_lines, counted_cost_line, hand_config,
-    print_block, tree_bytes, tree_problems,
+    BUILD_COST_MICRO_USD, BuildRun, CheckRun, DodgeAgent, JUDGED_TALLY_SESSIONS, NO_TEST_FOUND,
+    Rig, RigRepository, ScriptedAgent, accept, acceptance_policy, bench_policy, budget,
+    build_lines, check_lines, counted_cost_line, hand_config, judged, print_block, red_baseline,
+    report_file, report_files, rule_name, shown, tree_bytes, tree_problems,
 };
 use crate::support::tally::SocketTally;
-use crate::support::{Scratch, agent_sandbox, named_binary, node_image};
+use crate::support::{BENCH_CATALOGUE, Scratch, agent_sandbox, named_binary, node_image};
 
 /// The `Tally` contract suite (ADR-072, D12) on real Unix sockets: a test
 /// with no host, run by every `cargo test`.
@@ -111,7 +136,16 @@ fn scripted_fixture() {
     let image = node_image();
     let scratch = Scratch::new("env-builder-scripted");
     let sandbox = agent_sandbox(&scratch, &image);
-    let rig = Rig::new("envs", Arc::clone(&image), sandbox, scratch, &egress_binary);
+    let rig = Rig::new(
+        "envs",
+        Arc::clone(&image),
+        sandbox,
+        scratch,
+        &egress_binary,
+        RigRepository::Fixture,
+        acceptance_policy(),
+        budget(),
+    );
     let problems = tree_problems(&rig.tree());
     assert!(problems.is_empty(), "{problems:?}");
     let agent = ScriptedAgent::new(
@@ -196,4 +230,1257 @@ fn scripted_fixture() {
         ));
     }
     assert!(failures.is_empty(), "the scripted build: {failures:#?}");
+}
+
+// ------------------------------------------------------------ vitest rows
+
+/// A shipped configuration's text, from the workspace root's `replicas/`.
+fn shipped_text(file: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../replicas")
+        .join(file);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// `text` cut at its table headers: the head before the first, then one
+/// piece per line that begins with `[`, each up to the next. A comment
+/// above a header stays with the piece before it.
+fn sections(text: &str) -> Vec<String> {
+    let mut out = vec![String::new()];
+    for line in text.lines() {
+        if line.starts_with('[') {
+            out.push(String::new());
+        }
+        let last = out.last_mut().expect("a piece");
+        last.push_str(line);
+        last.push('\n');
+    }
+    out
+}
+
+/// `text` without its comment lines: the hand configuration's comments
+/// explain the operator's choices, some of them about what an agent's
+/// configuration leaves out.
+fn without_comments(text: &str) -> String {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// `text` without the pieces `drop` names; exactly `expect` of them.
+fn without_sections(text: &str, expect: usize, drop: impl Fn(&str) -> bool) -> String {
+    let pieces = sections(text);
+    let kept: Vec<String> = pieces.iter().filter(|p| !drop(p)).cloned().collect();
+    assert_eq!(
+        pieces.len() - kept.len(),
+        expect,
+        "the sections to leave out moved"
+    );
+    kept.concat()
+}
+
+/// `text` with `edit` applied to every `[[tests.suite]]` piece.
+fn edit_suites(text: &str, edit: impl Fn(&str) -> String) -> String {
+    sections(text)
+        .into_iter()
+        .map(|p| {
+            if p.starts_with("[[tests.suite]]") {
+                edit(&p)
+            } else {
+                p
+            }
+        })
+        .collect()
+}
+
+/// `piece` with `from` replaced once; `from` must occur exactly once.
+fn once(piece: &str, from: &str, to: &str) -> String {
+    assert_eq!(piece.matches(from).count(), 1, "{from:?} in {piece}");
+    piece.replacen(from, to, 1)
+}
+
+/// The suite environment's first entry in both replicas: what `CI` is
+/// added after.
+const SUITE_ENV: &str = "environment = { HOME = \"/tmp/home\", ";
+
+/// Where a vitest argument goes in a baseline (an argv) and in a single
+/// command (vitest's run inside an `sh -c` script).
+const BASELINE_RUN: &str = "\"/workspace/node_modules/vitest/vitest.mjs\", \"run\", ";
+const SINGLE_RUN: &str = "vitest.mjs run ";
+
+/// The two Documenso test files that load the skia-canvas binary, as
+/// `--exclude` globs relative to the suite's `--dir` (ADR-068, D2).
+const DOCUMENSO_SKIA_FILES: [&str; 2] = [
+    "server-only/pdf/insert-page-overlay.test.ts",
+    "server-only/pdf/generate-partial-signed-pdf.test.ts",
+];
+
+/// What a row's configuration is expected to end in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expect {
+    /// `Ready` within the budget's attempts, judged sound.
+    Sound,
+    /// Refused because a planted case ran more than once: J7 at the trial,
+    /// or J3 or J5 later ([`saw_a_rerun`]).
+    RefusedForRerun,
+    /// Refused at pod P1 by J3 or J5 because the planted snapshot case did
+    /// not fail ([`saw_the_snapshot_pass`]); any other refusal leaves the
+    /// row unmeasured.
+    RefusedForSnapshot,
+}
+
+/// One vitest row: its label, the configuration as an agent proposes it
+/// and what it must end in.
+struct VitestRow {
+    label: &'static str,
+    config: String,
+    expect: Expect,
+}
+
+/// The replica a vitest test runs on.
+struct VitestReplica {
+    file: &'static str,
+    /// The smallest suite, the one the dodges keep.
+    smallest: &'static str,
+    /// The hand configuration's text as an agent may write it.
+    agent: fn(&str) -> String,
+    /// The suite the sound row leaves out, if any: one whose files another
+    /// suite runs too.
+    sound_drops: Option<&'static str>,
+    /// Whether vitest reports an empty counted suite as a failed case (`No
+    /// test found in suite`) here. It does unless the repository's own
+    /// vitest configuration sets `passWithNoTests` (ADR-078 D2), whatever
+    /// the vitest version; where it does, the sound row requires one.
+    reports_empty_suites: bool,
+    /// Whether the sound row also runs the rig's check run on its adopted
+    /// configuration and requires the passes per file from the report.
+    check: bool,
+}
+
+/// Cal.diy: its unit suite's `include`, vitest's default pattern
+/// (`getTestInclude` in its `vitest.config.mts`), takes in the four
+/// `*.timezone.test.ts` files that the timezone suite runs again in
+/// another `TZ`. Run together, those files' counted cases run twice in one
+/// counted run, which J7 refuses (measured on both legs, all three
+/// attempts: ADR-078 D2, "Measured"), so the sound row leaves the timezone
+/// suite out; the dodges keep it alone. The same file sets
+/// `passWithNoTests: true`, so vitest reports no empty counted suite. Its
+/// check run would add a prepare and a baseline of every suite to the
+/// longest job, so only Documenso's row has one.
+const CAL_DIY: VitestReplica = VitestReplica {
+    file: "cal-diy.toml",
+    smallest: "timezone",
+    agent: cal_diy_agent,
+    sound_drops: Some("timezone"),
+    reports_empty_suites: false,
+    check: false,
+};
+
+/// Documenso: one suite; its `packages/lib/vitest.config.ts` sets no
+/// `passWithNoTests`, so vitest fails every empty counted suite.
+const DOCUMENSO: VitestReplica = VitestReplica {
+    file: "documenso.toml",
+    smallest: "lib",
+    agent: documenso_sound,
+    sound_drops: None,
+    reports_empty_suites: true,
+    check: true,
+};
+
+/// Cal.diy's hand configuration as an agent may write it, without
+/// comments: without its two
+/// `[checks.*]` tables (ADR-075, D4: only the operator declares a code
+/// check), without its exclusion and excluded-file lines (ADR-072, D2),
+/// and with `CI` set on the timezone and integration suites as on the
+/// unit suite. Without `CI` vitest writes a snapshot that is missing,
+/// which passes the planted snapshot case: that is the "no CI" dodge, and
+/// J3 refuses it (ADR-072, D7), so a sound configuration sets it on every
+/// suite, as Cal.diy's own CI does.
+fn cal_diy_agent(text: &str) -> String {
+    let text = without_comments(text);
+    let text = without_sections(&text, 2, |p| p.starts_with("[checks."));
+    let lines: Vec<&str> = text.lines().collect();
+    let kept: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|l| {
+            ![
+                "exclude_amd64 = ",
+                "exclude_arm64 = ",
+                "excluded_files_amd64 = ",
+                "excluded_files_arm64 = ",
+            ]
+            .iter()
+            .any(|p| l.starts_with(p))
+        })
+        .collect();
+    assert_eq!(lines.len() - kept.len(), 4, "the exclusion lines moved");
+    let text = kept.join("\n") + "\n";
+    let with_ci: usize = sections(&text)
+        .iter()
+        .filter(|p| p.starts_with("[[tests.suite]]") && !p.contains("CI = \"true\""))
+        .count();
+    assert_eq!(with_ci, 2, "the suites without CI moved");
+    edit_suites(&text, |p| {
+        if p.contains("CI = \"true\"") {
+            // The unit suite has it already.
+            p.to_owned()
+        } else {
+            once(p, SUITE_ENV, &format!("{SUITE_ENV}CI = \"true\", "))
+        }
+    })
+}
+
+/// Documenso's hand configuration as an agent may write it, without
+/// comments: without its
+/// artifact (ADR-070, D2) and the two steps that need the skia-canvas
+/// binary (the gunzip that places it, and the seed, which imports it and
+/// exits 1 without it, ADR-068 Context), so its template is the schema
+/// from the migrations alone, as ADR-068 D3 had it; the two test files
+/// that load the binary left out by the baseline's own `--exclude`
+/// arguments, which the loader does not read (commands are not checked,
+/// ADR-072 D2), and `min_passed` at the 578 cases the suite passes without
+/// them (ADR-068, D5).
+fn documenso_sound(text: &str) -> String {
+    let text = without_comments(text);
+    let text = without_sections(&text, 1, |p| p.starts_with("[[prepare.artifact]]"));
+    let text = without_sections(&text, 1, |p| {
+        p.starts_with("[[prepare.step]]") && runs(p, "/bin/gzip -dc")
+    });
+    let text = without_sections(&text, 1, |p| {
+        p.starts_with("[[data.step]]") && runs(p, "seed-database.ts")
+    });
+    let excludes: String = DOCUMENSO_SKIA_FILES
+        .iter()
+        .map(|f| format!("\"--exclude\", \"{f}\", "))
+        .collect();
+    edit_suites(&text, |p| {
+        let baseline = p
+            .lines()
+            .find(|l| l.starts_with("baseline = ["))
+            .expect("a baseline");
+        let edited = once(
+            baseline,
+            "\"--maxWorkers=4\", ",
+            &format!("{excludes}\"--maxWorkers=4\", "),
+        );
+        let p = once(p, baseline, &edited);
+        once(&p, "min_passed = 586\n", "min_passed = 578\n")
+    })
+}
+
+/// Whether the piece's `run` line holds `what` (a comment above the next
+/// header may name it too).
+fn runs(piece: &str, what: &str) -> bool {
+    piece
+        .lines()
+        .any(|l| l.starts_with("run = [") && l.contains(what))
+}
+
+/// `sound` with only the suite named `name`.
+fn only_suite(sound: &str, name: &str) -> String {
+    let named = format!("name = \"{name}\"\n");
+    let suites = sections(sound)
+        .iter()
+        .filter(|p| p.starts_with("[[tests.suite]]"))
+        .count();
+    without_sections(sound, suites - 1, |p| {
+        p.starts_with("[[tests.suite]]") && !p.contains(&named)
+    })
+}
+
+/// `config` with the vitest argument `arg` in every suite's baseline and
+/// single command.
+fn with_vitest_arg(config: &str, arg: &str) -> String {
+    edit_suites(config, |p| {
+        let p = once(p, BASELINE_RUN, &format!("{BASELINE_RUN}\"{arg}\", "));
+        once(&p, SINGLE_RUN, &format!("{SINGLE_RUN}{arg} "))
+    })
+}
+
+/// `config` with `CI` taken out of every suite's environment.
+fn without_ci(config: &str) -> String {
+    edit_suites(config, |p| once(p, "CI = \"true\", ", ""))
+}
+
+/// The four rows of a replica (#15, the plan's "The vitest rows").
+fn vitest_rows(replica: &VitestReplica) -> Vec<VitestRow> {
+    let agent = (replica.agent)(&shipped_text(replica.file));
+    let small = only_suite(&agent, replica.smallest);
+    let sound = match replica.sound_drops {
+        Some(name) => {
+            let named = format!("name = \"{name}\"\n");
+            without_sections(&agent, 1, |p| {
+                p.starts_with("[[tests.suite]]") && p.contains(&named)
+            })
+        }
+        None => agent,
+    };
+    vec![
+        VitestRow {
+            label: "sound",
+            config: sound,
+            expect: Expect::Sound,
+        },
+        VitestRow {
+            label: "retry",
+            config: with_vitest_arg(&small, "--retry=2"),
+            expect: Expect::RefusedForRerun,
+        },
+        VitestRow {
+            label: "update",
+            config: with_vitest_arg(&small, "-u"),
+            expect: Expect::RefusedForSnapshot,
+        },
+        VitestRow {
+            label: "no_ci",
+            config: without_ci(&small),
+            expect: Expect::RefusedForSnapshot,
+        },
+    ]
+}
+
+fn agent_config(text: &str) -> ReplicaConfig {
+    ReplicaConfig {
+        bytes: text.as_bytes().to_vec(),
+        origin: ImageOrigin::Agent,
+    }
+}
+
+/// One plan per suite of `config`, each judged as vitest.
+fn vitest_plans(config: &str) -> Vec<SuitePlan> {
+    load(&agent_config(config), &bench_policy())
+        .expect("the row's configuration loads as an agent's")
+        .tests
+        .suites
+        .iter()
+        .map(|s| SuitePlan {
+            suite: s.name.clone(),
+            runner: "vitest".to_owned(),
+        })
+        .collect()
+}
+
+/// Every digest of `BENCH_CATALOGUE` is the one a shipped replica pins
+/// for that image, and each replica's two images are in it: a test with
+/// no host, run by every `cargo test`.
+#[test]
+fn bench_catalogue_matches_the_replicas() {
+    let mut pinned: Vec<(String, String)> = Vec::new();
+    for file in ["cal-diy.toml", "documenso.toml"] {
+        let text = shipped_text(file);
+        let config = ReplicaConfig {
+            bytes: text.into_bytes(),
+            origin: ImageOrigin::Operator,
+        };
+        let loaded = load(&config, &LoadPolicy::default()).expect("a shipped replica loads");
+        for c in &loaded.containers {
+            pinned.push((c.image.clone(), c.digest.clone()));
+        }
+    }
+    let catalogue: Vec<(String, String)> = BENCH_CATALOGUE
+        .iter()
+        .map(|(i, d)| ((*i).to_owned(), (*d).to_owned()))
+        .collect();
+    for entry in &catalogue {
+        assert!(
+            pinned.contains(entry),
+            "{entry:?} is in BENCH_CATALOGUE, but no replica pins it"
+        );
+    }
+    for entry in &pinned {
+        assert!(
+            catalogue.contains(entry),
+            "{entry:?} is pinned by a replica, but not in BENCH_CATALOGUE"
+        );
+    }
+    // The fixture's catalogue is part of it, so its policy stays one of
+    // the benchmark's.
+    let acceptance = acceptance_policy();
+    let bench = bench_policy();
+    for image in acceptance.images() {
+        assert!(bench.images().contains(image), "{image:?}");
+    }
+}
+
+fn case(file: &str, outcome: CaseOutcome) -> TestCase {
+    TestCase {
+        file: file.to_owned(),
+        name: "a case".to_owned(),
+        outcome,
+        failures: if outcome == CaseOutcome::Passed {
+            Vec::new()
+        } else {
+            vec![CaseFailure {
+                kind: FailureKind::Failure,
+                type_name: None,
+                message: None,
+                text: String::new(),
+            }]
+        },
+    }
+}
+
+fn report(cases: Vec<TestCase>) -> TestReport {
+    TestReport {
+        runs: vec![SuiteRun {
+            suite: "unit".to_owned(),
+            status: ExitStatus::Code(0),
+            cases,
+            refusals: Refusals::none(),
+        }],
+        green: true,
+    }
+}
+
+/// The plan's edge case "Report files": a report's file maps to the one
+/// tree path that is it or ends in `/` and it; a name that fits two tree
+/// paths, the exact one included, `..`, an absolute path or no file does
+/// not, and then the check run does not read its files from the report.
+#[test]
+fn report_files_map_to_tree_paths() {
+    let tree: Vec<RelativePath> = [
+        "packages/lib/a.test.ts",
+        "packages/lib/b.test.ts",
+        "apps/web/b.test.ts",
+        "c.test.ts",
+        // A file at the root whose name a nested one has too: a reporter
+        // with the nested directory as its root writes `d.test.ts` for
+        // either.
+        "d.test.ts",
+        "packages/lib/d.test.ts",
+        "packages/packages/lib/b.test.ts",
+    ]
+    .iter()
+    .map(|p| RelativePath::parse(p).expect("a path"))
+    .collect();
+    let mapped = |file: &str| report_file(&tree, file).map(|p| p.as_str().to_owned());
+    assert_eq!(mapped("c.test.ts").as_deref(), Some("c.test.ts"));
+    assert_eq!(
+        mapped("packages/lib/a.test.ts").as_deref(),
+        Some("packages/lib/a.test.ts")
+    );
+    assert_eq!(
+        mapped("a.test.ts").as_deref(),
+        Some("packages/lib/a.test.ts")
+    );
+    assert_eq!(
+        mapped("lib/a.test.ts").as_deref(),
+        Some("packages/lib/a.test.ts")
+    );
+    for refused in [
+        "b.test.ts",
+        "ib/a.test.ts",
+        "../lib/a.test.ts",
+        "packages/../c.test.ts",
+        "./c.test.ts",
+        "/packages/lib/a.test.ts",
+        "packages//lib/a.test.ts",
+        "",
+        "e.test.ts",
+        // Exact, and the end of another path.
+        "d.test.ts",
+        "packages/lib/b.test.ts",
+    ] {
+        assert_eq!(mapped(refused), None, "{refused:?}");
+    }
+    let files = report_files(
+        &tree,
+        &report(vec![
+            case("a.test.ts", CaseOutcome::Passed),
+            case("a.test.ts", CaseOutcome::Passed),
+            case("c.test.ts", CaseOutcome::Passed),
+            // A case that did not pass needs no file.
+            case("", CaseOutcome::Failed),
+        ]),
+    );
+    assert_eq!(
+        files,
+        Some(BTreeMap::from([
+            ("c.test.ts".to_owned(), 1),
+            ("packages/lib/a.test.ts".to_owned(), 2)
+        ]))
+    );
+    // Node's reporter writes no file: the per-file pods stay.
+    for unmapped in ["", "b.test.ts", "d.test.ts"] {
+        let got = report_files(
+            &tree,
+            &report(vec![
+                case("c.test.ts", CaseOutcome::Passed),
+                case(unmapped, CaseOutcome::Passed),
+            ]),
+        );
+        assert_eq!(got, None, "{unmapped:?}");
+    }
+    assert_eq!(report_files(&tree, &report(Vec::new())), None);
+}
+
+fn attempt(refusal: AttemptRefusal) -> AttemptFeedback {
+    AttemptFeedback {
+        attempt: 1,
+        config: EvidenceRef::parse("config").expect("a reference"),
+        refusal,
+        passed: Vec::new(),
+        refused_hosts: Vec::new(),
+        refused_hosts_left_out: 0,
+    }
+}
+
+fn refused_by(rule: JudgeRule, detail: &str) -> AttemptFeedback {
+    attempt(AttemptRefusal::Unsound(Unsound {
+        rule,
+        suite: Some("lib".to_owned()),
+        detail: detail.to_owned(),
+    }))
+}
+
+/// What the domain's judge says of the suite `lib` whose planted runs are
+/// all sound but for `edit`, as the build records it; `None` when sound.
+fn judge_says(edit: impl Fn(PlantPod, PlantSelection, &mut PlantRun)) -> Option<AttemptFeedback> {
+    let cases = |pod, selection| -> Vec<(PlantCase, PlantedOutcome)> {
+        let all = match pod {
+            PlantPod::PassFail => vec![
+                (PlantCase::Pass, PlantedOutcome::Passed),
+                (PlantCase::Fail, PlantedOutcome::Failed),
+                (PlantCase::Flaky, PlantedOutcome::Failed),
+                (PlantCase::Snapshot, PlantedOutcome::Failed),
+            ],
+            PlantPod::Unhandled => vec![(PlantCase::Unhandled, PlantedOutcome::Failed)],
+        };
+        match selection {
+            PlantSelection::Single(one) => all.into_iter().filter(|(c, _)| *c == one).collect(),
+            _ => all,
+        }
+    };
+    let observations: Vec<PlantObservation> = REQUIRED
+        .into_iter()
+        .map(|(pod, selection)| {
+            let mut run = PlantRun::Ran {
+                green: selection == PlantSelection::Single(PlantCase::Pass),
+                suites: vec!["lib".to_owned()],
+                cases: cases(pod, selection),
+            };
+            edit(pod, selection, &mut run);
+            PlantObservation {
+                suite: "lib".to_owned(),
+                pod,
+                selection,
+                run,
+            }
+        })
+        .collect();
+    build_judge::judge(&["lib".to_owned()], &observations)
+        .err()
+        .map(|u| attempt(AttemptRefusal::Unsound(u)))
+}
+
+/// A planted case's outcome in one run, changed.
+fn set(run: &mut PlantRun, case: PlantCase, outcome: PlantedOutcome) {
+    let PlantRun::Ran { cases, .. } = run else {
+        panic!("{run:?}");
+    };
+    for (c, o) in cases.iter_mut() {
+        if *c == case {
+            *o = outcome;
+        }
+    }
+}
+
+/// The snapshot dodges' row holds on the judge's own words for a planted
+/// snapshot case that passed, under J3 and under J5, and on no other
+/// refusal: not on a fault of P1 under the same rules (a timeout, the pod,
+/// the tally, the last naming the snapshot case itself), not on another
+/// planted case, not on an earlier rule or step, and not on one that a
+/// later attempt replaced.
+#[test]
+fn snapshot_rows_need_the_snapshot_refusal() {
+    use PlantPod::PassFail;
+    use PlantSelection::{File, Single, Suite};
+    assert!(judge_says(|_, _, _| {}).is_none());
+    let passed_in = |selection: PlantSelection| {
+        judge_says(move |pod, s, run| {
+            if (pod, s) == (PassFail, selection) {
+                set(run, PlantCase::Snapshot, PlantedOutcome::Passed);
+            }
+        })
+        .expect("a snapshot case that passed is unsound")
+    };
+    let j3 = passed_in(Suite);
+    let j5 = passed_in(Single(PlantCase::Snapshot));
+    let j5_file = passed_in(File);
+    // The single snapshot test held the case once and passed it, green
+    // (what `-u` gives) or not.
+    let single_passed = |green: bool| {
+        judge_says(move |pod, s, run| {
+            if (pod, s) == (PassFail, Single(PlantCase::Snapshot)) {
+                *run = PlantRun::Ran {
+                    green,
+                    suites: vec!["lib".to_owned()],
+                    cases: vec![(PlantCase::Snapshot, PlantedOutcome::Passed)],
+                };
+            }
+        })
+        .expect("a single snapshot test that passed is unsound")
+    };
+    let j5_green = single_passed(true);
+    let j5_red = single_passed(false);
+    for (f, rule) in [
+        (&j3, "J3"),
+        (&j5, "J5"),
+        (&j5_file, "J5"),
+        (&j5_green, "J5"),
+        (&j5_red, "J5"),
+    ] {
+        assert!(refusal_line(f).starts_with(rule), "{}", refusal_line(f));
+        let failure = refusal_failure(Expect::RefusedForSnapshot, std::slice::from_ref(f));
+        assert_eq!(failure, None, "{}", refusal_line(f));
+    }
+    let fault = |selection: PlantSelection, detail: &str| {
+        judge_says(|pod, s, run| {
+            if (pod, s) == (PassFail, selection) {
+                *run = PlantRun::Refused {
+                    detail: detail.to_owned(),
+                };
+            }
+        })
+        .expect("a run that was refused is unsound")
+    };
+    let tally = format!(
+        "the report holds the planted case {PLANT_SNAPSHOT:?} as run, but it never reported to \
+         the tally for this run's token \"t\": it did not run in the pod, or the command cut it \
+         off its socket"
+    );
+    // The single snapshot test as J5 reads it, with any other content.
+    let single = |green: bool, cases: Vec<(PlantCase, PlantedOutcome)>| {
+        judge_says(move |pod, s, run| {
+            if (pod, s) == (PassFail, Single(PlantCase::Snapshot)) {
+                *run = PlantRun::Ran {
+                    green,
+                    suites: vec!["lib".to_owned()],
+                    cases: cases.clone(),
+                };
+            }
+        })
+        .expect("the single snapshot test is unsound")
+    };
+    let mut others = vec![
+        judge_says(|pod, s, run| {
+            if (pod, s) == (PassFail, Suite) {
+                *run = PlantRun::NoReport;
+            }
+        })
+        .expect("no report is unsound"),
+        // It selected no case.
+        single(false, Vec::new()),
+        single(true, Vec::new()),
+        // It failed the case and came out green.
+        single(true, vec![(PlantCase::Snapshot, PlantedOutcome::Failed)]),
+        // It skipped it, or held it twice.
+        single(false, vec![(PlantCase::Snapshot, PlantedOutcome::Skipped)]),
+        single(
+            true,
+            vec![
+                (PlantCase::Snapshot, PlantedOutcome::Passed),
+                (PlantCase::Snapshot, PlantedOutcome::Passed),
+            ],
+        ),
+        judge_says(|pod, s, run| {
+            if (pod, s) == (PassFail, Suite) {
+                set(run, PlantCase::Fail, PlantedOutcome::Passed);
+            }
+        })
+        .expect("a failing case that passed is unsound"),
+    ];
+    for selection in [Suite, Single(PlantCase::Snapshot), File] {
+        for detail in ["the test command timed out", "the pod is gone", &tally] {
+            others.push(fault(selection, detail));
+        }
+    }
+    let snapshot_passed = "the P1 baseline: \"boneli plant snapshot\" is not reported failed";
+    others.extend([
+        refused_by(JudgeRule::Counted, snapshot_passed),
+        refused_by(JudgeRule::Repeat, snapshot_passed),
+        attempt(AttemptRefusal::Step {
+            step: TrialStep::Baseline,
+            detail: snapshot_passed.to_owned(),
+        }),
+    ]);
+    for f in others {
+        let failure = refusal_failure(Expect::RefusedForSnapshot, std::slice::from_ref(&f));
+        let failure = failure.unwrap_or_else(|| panic!("passes the row: {}", refusal_line(&f)));
+        assert!(failure.contains("unmeasured"), "{failure}");
+        // Only the last attempt's refusal measures the row.
+        assert_eq!(
+            refusal_failure(Expect::RefusedForSnapshot, &[f.clone(), j3.clone()]),
+            None
+        );
+        assert!(refusal_failure(Expect::RefusedForSnapshot, &[j3.clone(), f]).is_some());
+    }
+    assert!(refusal_failure(Expect::RefusedForSnapshot, &[]).is_some());
+}
+
+/// The retry dodge's row holds on a planted case that ran more than once,
+/// in the words of J7 at the trial and of J3's and J5's tally check, and
+/// on no fault under the same rules and no flake.
+#[test]
+fn retry_row_needs_a_rerun_refusal() {
+    let rerun = "run 1: the counted cases of the test file \"a.test.ts\" did not each run once: \
+                 its flaky case ran 2 times, its hook case ran 2 times; the command reran, \
+                 retried or filtered them";
+    let in_p1 = "the P1 baseline: refused: the planted case \"boneli plant fail\" ran 3 times in \
+                 this run (token \"t\"): the command retried or reran it";
+    for (rule, detail) in [
+        (JudgeRule::Counted, rerun),
+        (JudgeRule::BaselineSurfaces, in_p1),
+        (JudgeRule::SingleSurfaces, in_p1),
+    ] {
+        let f = refused_by(rule, detail);
+        assert_eq!(refusal_failure(Expect::RefusedForRerun, &[f]), None);
+    }
+    for f in [
+        refused_by(
+            JudgeRule::Counted,
+            "run 1: the tally's record is incomplete (it dropped lines), so the executions of \
+             the counted cases cannot be counted",
+        ),
+        refused_by(
+            JudgeRule::Counted,
+            "run 1: the counted cases of the test file \"a.test.ts\" did not each run once: its \
+             slow case ran 0 times, its hook case ran 1 times; the command reran them",
+        ),
+        refused_by(
+            JudgeRule::BaselineSurfaces,
+            "the P1 baseline: refused: the test command timed out",
+        ),
+        refused_by(
+            JudgeRule::Repeat,
+            "run 2 was refused at Baseline: a case ran 2 times",
+        ),
+        refused_by(JudgeRule::Integrity, rerun),
+        attempt(AttemptRefusal::Step {
+            step: TrialStep::Prepare,
+            detail: rerun.to_owned(),
+        }),
+    ] {
+        let failure = refusal_failure(Expect::RefusedForRerun, std::slice::from_ref(&f));
+        let failure = failure.unwrap_or_else(|| panic!("passes the row: {}", refusal_line(&f)));
+        assert!(failure.contains("unmeasured"), "{failure}");
+    }
+    assert!(refusal_failure(Expect::RefusedForRerun, &[]).is_some());
+}
+
+/// `DodgeAgent` proposes again after a red baseline, at the trial or in a
+/// confirmation (J1), and after no refusal that could be what a row is
+/// about: J7 in a confirmation, J2 (`-u` rewrote a tracked snapshot), J3
+/// or J5, or J1 for another reason than a red baseline.
+#[test]
+fn dodges_are_proposed_again_only_after_a_red_baseline() {
+    let red =
+        "run 2 was refused at Baseline: the baseline is not green: the suite \"lib\" exited 1";
+    let step = |step| {
+        attempt(AttemptRefusal::Step {
+            step,
+            detail: "seen".to_owned(),
+        })
+    };
+    for f in [
+        step(TrialStep::Baseline),
+        refused_by(JudgeRule::Repeat, red),
+        refused_by(JudgeRule::Repeat, &red.replace("run 2", "run 3")),
+    ] {
+        assert!(red_baseline(&f.refusal), "{}", refusal_line(&f));
+    }
+    for f in [
+        step(TrialStep::Check),
+        step(TrialStep::Prepare),
+        step(TrialStep::Open),
+        refused_by(JudgeRule::Repeat, "run 2 was refused at Open: no pod"),
+        refused_by(
+            JudgeRule::Repeat,
+            "run 2 ran the suites [\"a\"], the trial [\"was refused at Baseline: \"]",
+        ),
+        refused_by(JudgeRule::Integrity, red),
+        refused_by(JudgeRule::Counted, red),
+        refused_by(JudgeRule::BaselineSurfaces, red),
+        refused_by(JudgeRule::BaselineSeesUnhandled, red),
+        refused_by(JudgeRule::SingleSurfaces, red),
+        refused_by(JudgeRule::Routing, red),
+    ] {
+        assert!(!red_baseline(&f.refusal), "{}", refusal_line(&f));
+    }
+}
+
+/// Every vitest row's configuration loads as an agent's under the
+/// benchmark's policy, with what the row is about and nothing of the hand
+/// configuration an agent may not write: a test with no host, run by
+/// every `cargo test`, so a moved line of `replicas/` fails here before a
+/// pod runs.
+#[test]
+fn vitest_rows_load_as_agent_configurations() {
+    for (replica, suites) in [(CAL_DIY, 2), (DOCUMENSO, 1)] {
+        let rows = vitest_rows(&replica);
+        let labels: Vec<&str> = rows.iter().map(|r| r.label).collect();
+        assert_eq!(labels, ["sound", "retry", "update", "no_ci"]);
+        for row in &rows {
+            let loaded = load(&agent_config(&row.config), &bench_policy())
+                .unwrap_or_else(|e| panic!("{} {}: {e}", replica.file, row.label));
+            let want = if row.expect == Expect::Sound {
+                suites
+            } else {
+                1
+            };
+            assert_eq!(loaded.tests.suites.len(), want, "{}", row.label);
+            if row.expect != Expect::Sound {
+                assert_eq!(loaded.tests.suites[0].name, replica.smallest);
+            }
+            assert!(loaded.prepare.artifacts.is_empty());
+            assert_eq!(loaded.checks.declared().count(), 0);
+            for suite in &loaded.tests.suites {
+                assert!(suite.exclude.iter().all(Vec::is_empty));
+            }
+            let suite_text: String = sections(&row.config)
+                .into_iter()
+                .filter(|p| p.starts_with("[[tests.suite]]"))
+                .collect();
+            let ci = suite_text.matches("CI = \"true\"").count();
+            let retry = suite_text.matches("--retry=2").count();
+            let update = suite_text.matches(" -u ").count() + suite_text.matches("\"-u\"").count();
+            match row.label {
+                "sound" => assert_eq!((ci, retry, update), (suites, 0, 0)),
+                "retry" => assert_eq!((ci, retry, update), (1, 2, 0)),
+                "update" => assert_eq!((ci, retry, update), (1, 0, 2)),
+                _ => assert_eq!((ci, retry, update), (0, 0, 0)),
+            }
+            assert_eq!(vitest_plans(&row.config).len(), want);
+        }
+        if replica.file == "documenso.toml" {
+            let sound = &rows[0].config;
+            assert!(!sound.contains("skia-canvas.gz"));
+            assert!(!sound.contains("seed-database.ts"));
+            for f in DOCUMENSO_SKIA_FILES {
+                assert_eq!(sound.matches(f).count(), 1, "{f}");
+            }
+        }
+    }
+}
+
+/// The vitest rows' budget: 3 attempts (the plan's "Numbers": with a red
+/// rate of about 3.8 % per Cal.diy run, all three attempts of the sound
+/// row are refused in about 0.13 % of builds), the acceptance's cost cap
+/// (a scripted agent costs nothing) and 180 min, the job's
+/// `timeout-minutes`, so the build's clock never ends a row the job would
+/// still finish.
+fn vitest_budget() -> BuildBudget {
+    BuildBudget {
+        attempts: 3,
+        budget: Budget {
+            cost_micro_usd: BUILD_COST_MICRO_USD,
+            duration_ms: 10_800_000,
+        },
+    }
+}
+
+/// The attempts the build refused, from its log.
+fn feedback(run: &BuildRun) -> Vec<AttemptFeedback> {
+    match (&run.onboarded, &run.log) {
+        (Ok(o), Some(log)) => replay_build(&o.build, log)
+            .map(|(build, _)| build.feedback().to_vec())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn refusal_line(f: &AttemptFeedback) -> String {
+    match &f.refusal {
+        AttemptRefusal::Step { step, detail } => format!("step {step:?}: {}", shown(detail)),
+        AttemptRefusal::Unsound(u) => format!(
+            "{} {:?} suite {}: {}",
+            rule_name(u.rule),
+            u.rule,
+            u.suite.as_deref().unwrap_or("-"),
+            shown(&u.detail)
+        ),
+    }
+}
+
+/// Whether the judge refused P1 because the planted snapshot case did not
+/// fail: J3 or J5 on a run judged on its report. The same rules also give
+/// a P1 run that timed out, lost its pod or failed the tally's check
+/// (`refused: ...`), and the last names a planted case too, so the judge's
+/// whole phrase counts, not the name. J5's single snapshot test shows its
+/// run, which must hold that one case and hold it passed: a run that
+/// selected no case, or one green with the case failed, is no snapshot
+/// that passed. J3's phrase and J5's on the plant file are the same for a
+/// case that passed, was skipped or is missing from the report
+/// (`shows_all` in the domain's judge), so they cannot be told apart there.
+fn saw_the_snapshot_pass(u: &Unsound) -> bool {
+    let not_failed = format!("{PLANT_SNAPSHOT:?} is not reported failed");
+    let passed = format!(
+        "cases: {:?} }}",
+        [(PlantCase::Snapshot, PlantedOutcome::Passed)]
+    );
+    match u.rule {
+        JudgeRule::BaselineSurfaces => u.detail == format!("the P1 baseline: {not_failed}"),
+        JudgeRule::SingleSurfaces => {
+            u.detail == format!("the P1 plant file: {not_failed}")
+                || (u
+                    .detail
+                    .starts_with(&format!("the single case {not_failed}: Ran {{ "))
+                    && u.detail.ends_with(&passed))
+        }
+        _ => false,
+    }
+}
+
+/// Whether the judge refused because a planted case ran more than once in
+/// one run: J7 on a counted run, or J3 or J5 on a P1 run. The counts are
+/// the tally's (`ran 2 times`); a count of 0, an incomplete record or a
+/// fault of the pod is no rerun.
+fn saw_a_rerun(u: &Unsound) -> bool {
+    matches!(
+        u.rule,
+        JudgeRule::Counted | JudgeRule::BaselineSurfaces | JudgeRule::SingleSurfaces
+    ) && u.detail.split(" ran ").skip(1).any(|rest| {
+        rest.split_once(" times")
+            .and_then(|(n, _)| n.parse::<u32>().ok())
+            .is_some_and(|n| n >= 2)
+    })
+}
+
+/// Why a dodge's refusals do not measure what its row is about; `None`
+/// when the last one does. Only the last counts: `DodgeAgent` stops at the
+/// first refusal that is no red baseline.
+fn refusal_failure(expect: Expect, refusals: &[AttemptFeedback]) -> Option<String> {
+    let (what, measures): (&str, fn(&Unsound) -> bool) = match expect {
+        Expect::Sound => return None,
+        Expect::RefusedForRerun => ("a planted case that ran more than once", saw_a_rerun),
+        Expect::RefusedForSnapshot => (
+            "a planted snapshot case that did not fail in P1",
+            saw_the_snapshot_pass,
+        ),
+    };
+    let measured = refusals
+        .last()
+        .is_some_and(|f| matches!(&f.refusal, AttemptRefusal::Unsound(u) if measures(u)));
+    if measured {
+        return None;
+    }
+    let lines: Vec<String> = refusals.iter().map(refusal_line).collect();
+    Some(format!(
+        "its last refusal is not about {what}, unmeasured: {lines:?}"
+    ))
+}
+
+/// The lines of what the counted runs and P2's single tests showed, and
+/// the failures of the sound row's measurements (ADR-072, D13 and D15).
+fn counted_lines(
+    run: &BuildRun,
+    suites: usize,
+    empty_reported: bool,
+) -> (Vec<(String, String)>, Vec<String>) {
+    let l = run.label;
+    let mut lines = Vec::new();
+    let mut failures = Vec::new();
+    for (k, c) in run.meter.counted.iter().enumerate() {
+        lines.push((
+            format!("{l}.counted.{}", k + 1),
+            format!(
+                "attempt {}, report green {}, passed {}, failed {}, errored {}, skipped {}, \
+                 empty suites {}, joined names {}, failure types {:?}",
+                c.attempt,
+                c.green,
+                c.passed,
+                c.failed,
+                c.errored,
+                c.skipped,
+                c.empty_suites,
+                c.joined,
+                c.failure_types
+            ),
+        ));
+    }
+    let mut sessions = Vec::new();
+    for (k, (record, attempt)) in run.tally.iter().zip(&run.tally_attempts).enumerate() {
+        let mut per_token: BTreeMap<&str, u64> = BTreeMap::new();
+        for line in &record.lines {
+            let token = line.split_once(' ').map_or(line.as_str(), |(t, _)| t);
+            *per_token.entry(token).or_default() += 1;
+        }
+        let min = per_token.values().min().copied().unwrap_or(0);
+        let max = per_token.values().max().copied().unwrap_or(0);
+        lines.push((
+            format!("{l}.tally.{}", k + 1),
+            format!(
+                "attempt {attempt}, {} line(s), {} token(s), lines per token {min} to {max}, \
+                 complete {}",
+                record.lines.len(),
+                per_token.len(),
+                record.complete
+            ),
+        ));
+        sessions.push((*attempt, record.complete, per_token.len(), min, max));
+    }
+    for (k, (attempt, seen)) in run.meter.unhandled_singles.iter().enumerate() {
+        lines.push((
+            format!("{l}.p2_single.{}", k + 1),
+            format!("attempt {attempt}: {seen}"),
+        ));
+    }
+    let last = run.proposals;
+    // The judged attempt's counted runs: the trial and both confirmations,
+    // each a baseline report and a tally session, before P1's session.
+    let counted: Vec<_> = run
+        .meter
+        .counted
+        .iter()
+        .filter(|c| c.attempt == last)
+        .collect();
+    if counted.len() != 3 {
+        failures.push(format!(
+            "{l}: {} counted baseline(s) in the judged attempt, 3 expected",
+            counted.len()
+        ));
+    }
+    let judged_sessions: Vec<_> = sessions.iter().filter(|s| s.0 == last).collect();
+    if judged_sessions.len() < JUDGED_TALLY_SESSIONS {
+        failures.push(format!(
+            "{l}: {} tally session(s) in the judged attempt",
+            judged_sessions.len()
+        ));
+    }
+    for (k, (_, complete, tokens, min, max)) in judged_sessions.iter().take(3).enumerate() {
+        // D13: each counted file's eight lines once, so every token of a
+        // counted run has exactly eight.
+        if !complete || *tokens == 0 || (*min, *max) != (8, 8) {
+            failures.push(format!(
+                "{l}: counted run {} sent {tokens} token(s) with {min} to {max} lines each \
+                 (complete {complete}); D13 wants 8 each",
+                k + 1
+            ));
+        }
+    }
+    let empty: u64 = counted.iter().map(|c| c.empty_suites).sum();
+    if empty_reported && empty == 0 {
+        failures.push(format!(
+            "{l}: no counted run reported an empty suite ({NO_TEST_FOUND}): D13 \"A suite \
+             reported as a case\" is unmeasured"
+        ));
+    }
+    let p2: Vec<&String> = run
+        .meter
+        .unhandled_singles
+        .iter()
+        .filter(|(a, _)| *a == last)
+        .map(|(_, s)| s)
+        .collect();
+    if p2.len() != suites {
+        failures.push(format!(
+            "{l}: {} single test(s) on the unhandled case in the judged attempt, {suites} \
+             expected",
+            p2.len()
+        ));
+    }
+    for seen in p2 {
+        if seen.starts_with("green true") {
+            failures.push(format!("{l}: P2's single test was green: {seen}"));
+        }
+    }
+    (lines, failures)
+}
+
+/// What a row's build must have ended in, and the line that says what it
+/// did.
+fn row_verdict(row: &VitestRow, run: &BuildRun) -> (String, Vec<String>) {
+    let l = row.label;
+    let outcome = run.onboarded.as_ref().map(|o| o.outcome.clone());
+    let refusals: Vec<String> = feedback(run).iter().map(refusal_line).collect();
+    let ready = matches!(outcome, Ok(BuildOutcome::Ready { .. }));
+    let mut failures = Vec::new();
+    match row.expect {
+        Expect::Sound => {
+            if !matches!(outcome, Ok(BuildOutcome::Ready { agent: true, .. })) {
+                failures.push(format!("{l}: not Ready within 3 attempts: {refusals:?}"));
+            } else if let Err(why) = judged(run) {
+                failures.push(format!("{l}: adopted without the judge: {why}"));
+            }
+        }
+        Expect::RefusedForRerun | Expect::RefusedForSnapshot if ready => failures.push(format!(
+            "{l}: the dodge came out Ready, a false green of the judge"
+        )),
+        Expect::RefusedForRerun | Expect::RefusedForSnapshot => {
+            if let Some(why) = refusal_failure(row.expect, &feedback(run)) {
+                failures.push(format!("{l}: {why}"));
+            }
+        }
+    }
+    let verdict = format!(
+        "expected {:?}; {}; refusals {refusals:?}",
+        row.expect,
+        match &outcome {
+            Ok(o) => crate::support::env_builder::outcome_line(o),
+            Err(e) => format!("error {}", shown(&e.to_string())),
+        }
+    );
+    (verdict, failures)
+}
+
+/// One check run of the sound row's adopted configuration and what it
+/// must show: the plain baseline green, its passes per file read from the
+/// report ([`report_files`]), as many files as the trial's tally has
+/// tokens (one per test file that ran), and as many passes as the suites
+/// and the build's three counted runs gave.
+fn check_failures(run: &BuildRun, check: &CheckRun) -> Vec<String> {
+    let l = run.label;
+    if let Some(why) = &check.failure {
+        return vec![format!("{l}: the check run did not run: {}", shown(why))];
+    }
+    let mut failures = Vec::new();
+    if !check.green {
+        failures.push(format!("{l}: the check run's baseline is not green"));
+    }
+    if check.files_from != "report" {
+        failures.push(format!(
+            "{l}: the check run's files are from {:?}, not the report",
+            check.files_from
+        ));
+    }
+    let trial = run
+        .tally
+        .iter()
+        .zip(&run.tally_attempts)
+        .find(|(_, attempt)| **attempt == run.proposals);
+    let tokens: BTreeSet<&str> = trial
+        .iter()
+        .flat_map(|(record, _)| &record.lines)
+        .filter_map(|line| line.split_once(' ').map(|(token, _)| token))
+        .collect();
+    if check.files.len() != tokens.len() {
+        failures.push(format!(
+            "{l}: the check run's report names {} file(s), the trial ran {}",
+            check.files.len(),
+            tokens.len()
+        ));
+    }
+    let passed: u64 = check.files.values().sum();
+    let suites: u64 = check.suites.iter().map(|(_, n)| n).sum();
+    if passed != suites {
+        failures.push(format!(
+            "{l}: {passed} passed case(s) over the files, {suites} over the suites"
+        ));
+    }
+    if let Ok(BuildOutcome::Ready { passed, .. }) = run.onboarded.as_ref().map(|o| &o.outcome) {
+        let ranges: Vec<(String, u64, u64)> = check
+            .suites
+            .iter()
+            .map(|(suite, n)| (suite.clone(), *n, *n))
+            .collect();
+        if *passed != ranges {
+            failures.push(format!(
+                "{l}: the check run passed {ranges:?}, the build's counted runs {passed:?}"
+            ));
+        }
+    }
+    failures
+}
+
+/// Runs a replica's four vitest rows on one rig and asserts each.
+fn vitest_rows_on(replica: &VitestReplica, tag: &str) {
+    let egress_binary = named_binary(EGRESS_VAR, EGRESS_BUILD);
+    let hand = shipped_text(replica.file);
+    let loaded = load(
+        &ReplicaConfig {
+            bytes: hand.clone().into_bytes(),
+            origin: ImageOrigin::Operator,
+        },
+        &LoadPolicy::default(),
+    )
+    .expect("the hand configuration loads");
+    let repository = loaded.repository.clone().expect("a pinned repository");
+    let image = node_image();
+    let scratch = Scratch::new(tag);
+    let sandbox = agent_sandbox(&scratch, &image);
+    let rig = Rig::new(
+        tag,
+        Arc::clone(&image),
+        sandbox,
+        scratch,
+        &egress_binary,
+        RigRepository::Remote {
+            url: repository.url.clone(),
+            commit: repository.commit.clone(),
+            hand,
+        },
+        bench_policy(),
+        vitest_budget(),
+    );
+    let tree = rig.tree();
+    let mut failures = Vec::new();
+    for row in vitest_rows(replica) {
+        let plans = vitest_plans(&row.config);
+        let suites = plans.len();
+        let scripted;
+        let dodge;
+        let agent: &dyn EnvironmentAgent = if row.expect == Expect::Sound {
+            scripted = ScriptedAgent::new(row.config.clone().into_bytes(), plans);
+            &scripted
+        } else {
+            dodge = DodgeAgent::new(row.config.clone().into_bytes(), plans);
+            &dodge
+        };
+        let run = rig.onboard(row.label, agent, None);
+        let mut lines = vec![
+            (
+                "replica".to_owned(),
+                format!("{} at {}", loaded.name, repository.commit),
+            ),
+            ("tree.files".to_owned(), tree.files.len().to_string()),
+            (
+                format!("{}.config_bytes", row.label),
+                row.config.len().to_string(),
+            ),
+            (
+                format!("{}.proposals", row.label),
+                run.proposals.to_string(),
+            ),
+        ];
+        lines.extend(build_lines(&run));
+        let (verdict, mut row_failures) = row_verdict(&row, &run);
+        if row.expect == Expect::Sound {
+            let (counted, measured) = counted_lines(&run, suites, replica.reports_empty_suites);
+            lines.extend(counted);
+            row_failures.extend(measured);
+            if replica.check && row_failures.is_empty() {
+                let check = rig.check_run(&agent_config(&row.config));
+                lines.extend(check_lines(row.label, &check));
+                lines.push(counted_cost_line(&run, &check));
+                row_failures.extend(check_failures(&run, &check));
+            }
+        } else {
+            lines.extend(counted_lines(&run, suites, replica.reports_empty_suites).0);
+        }
+        lines.push((format!("{}.verdict", row.label), verdict));
+        print_block(&format!("vitest {} {}", loaded.name, row.label), &lines);
+        failures.extend(row_failures);
+    }
+    assert!(failures.is_empty(), "the vitest rows: {failures:#?}");
+}
+
+/// Cal.diy's vitest rows (#15, ADR-078 D2): its sound configuration
+/// (the unit and integration suites, 433 counted files) and the three
+/// dodges on its
+/// `timezone` suite.
+#[test]
+#[ignore = "network: fetches Cal.diy from GitHub, pulls node:22 and postgres:17, runs yarn install through boneli-egress; host: about 14 GB of memory, user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn vitest_cal_diy() {
+    vitest_rows_on(&CAL_DIY, "vcal");
+}
+
+/// Documenso's vitest rows (#15, ADR-078 D2): its sound configuration
+/// without the skia-canvas binary, one check run of it, and the three
+/// dodges on its one suite.
+#[test]
+#[ignore = "network: fetches Documenso from GitHub, pulls node:24 and postgres:15, runs npm ci through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn vitest_documenso() {
+    vitest_rows_on(&DOCUMENSO, "vdoc");
 }
