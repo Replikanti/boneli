@@ -505,57 +505,9 @@ impl TestReport {
     }
 }
 
-/// A check of the code a configuration may declare besides its tests
-/// (ADR-075, D1): the repository's linter or its type checker, one
-/// command each.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CodeCheck {
-    /// The linter (`[checks.lint]` in the TOML format).
-    Lint,
-    /// The type checker (`[checks.typecheck]`).
-    Typecheck,
-}
-
-impl CodeCheck {
-    /// Both, in the order the fix gate runs them and `FixChecks` holds
-    /// them: lint first.
-    pub const ALL: [CodeCheck; 2] = [CodeCheck::Lint, CodeCheck::Typecheck];
-}
-
-impl fmt::Display for CodeCheck {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            CodeCheck::Lint => "lint",
-            CodeCheck::Typecheck => "typecheck",
-        })
-    }
-}
-
-/// How a code check's command ended, by its exit alone (ADR-075, D2).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum CodeCheckOutcome {
-    /// It exited 0: no finding.
-    Clean,
-    /// It exited with the check's own failure exit: findings.
-    Findings,
-    /// Anything else: another code, a signal or its wall limit. The tool
-    /// broke, so it says nothing about the code.
-    Broken,
-}
-
-impl CodeCheckOutcome {
-    /// The outcome of an exit under a check whose failure exit is
-    /// `failure_exit` (1 to 255 in the TOML format): `Clean` for
-    /// `Code(0)`, `Findings` for `Code(failure_exit)`, `Broken` for any
-    /// other code, any signal and `TimedOut`.
-    pub fn of(status: ExitStatus, failure_exit: i32) -> CodeCheckOutcome {
-        match status {
-            ExitStatus::Code(0) => CodeCheckOutcome::Clean,
-            ExitStatus::Code(code) if code == failure_exit => CodeCheckOutcome::Findings,
-            _ => CodeCheckOutcome::Broken,
-        }
-    }
-}
+/// The code checks and how their commands ended are the domain's, so the
+/// probe's judge reads them (ADR-075 D1 and D2, ADR-080 D4).
+pub use boneli_domain::{CodeCheck, CodeCheckOutcome};
 
 /// The most bytes of a code check's output [`CodeCheckRun::tail`] keeps,
 /// from its end: 4 KiB, where both tools of the first replica write
@@ -682,6 +634,21 @@ pub struct ProbeFile {
     pub planted: Vec<u8>,
 }
 
+/// One declared code check as the configuration states it, for the probe
+/// and the build's report (ADR-080, D4 and D6): when it runs, its command
+/// and the configuration files it reads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckCommand {
+    /// Which check.
+    pub check: CodeCheck,
+    /// Whether it runs after setup, on what setup wrote (ADR-075, D3).
+    pub after_setup: bool,
+    /// Its program and arguments, as the configuration writes them.
+    pub run: Vec<String>,
+    /// The workspace paths of its configuration (`config_paths`).
+    pub config_paths: Vec<RelativePath>,
+}
+
 /// What a code-check probe gives (ADR-080, D3).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProbedChecks {
@@ -746,6 +713,13 @@ pub trait Replica {
     /// declares, each once, lint before typecheck; empty when it declares
     /// none (ADR-075, D2). An unknown handle is `UnknownPrepared`.
     fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError>;
+
+    /// The same checks as [`Replica::code_checks`], in its order, each
+    /// with when it runs, its command and its configuration paths, as the
+    /// configuration the layer was prepared from states them (ADR-080, D4
+    /// and D6). The build's probe needs when each runs (J8) and its report
+    /// shows the rest. An unknown handle is `UnknownPrepared`.
+    fn check_commands(&self, prepared: &PreparedId) -> Result<Vec<CheckCommand>, ReplicaError>;
 
     /// The test files the baseline leaves out on the platform the layer
     /// was prepared for, from its configuration (#17, ADR-065 D7): for

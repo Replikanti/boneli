@@ -2192,25 +2192,16 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
 }
 
 /// The rules an `Agent`-origin configuration meets beyond the format's
-/// (ADR-072, D2), each `Config` at the key that breaks it: no `[checks]`
-/// (ADR-075, D4); every
+/// (ADR-072, D2), each `Config` at the key that breaks it: every
 /// container's image and digest in the operator's catalogue, byte for
 /// byte; no exclusion arguments; no pod limit above `max_pod`'s; no
-/// command's wall time or health wait above `max_command.wall_ms`; no
-/// output or report bound above `max_command.output_bytes`. The prepare
+/// command's wall time or health wait above `max_command.wall_ms`, a
+/// code check's included (ADR-080, D7: `[checks]` loads, and the build's
+/// probe decides which checks the adoption keeps); no output or report
+/// bound above `max_command.output_bytes`. The prepare
 /// egress and the artifacts are checked where they are read (ADR-058 D3,
 /// ADR-070 D2).
 fn agent_rules(config: &Config, policy: &LoadPolicy) -> Res<()> {
-    // The table alone refuses it, before the images: the loader checks a
-    // check's shape, not what it checks, so an agent's `/bin/true` would
-    // report a lint that never ran as passed (ADR-075, D4).
-    if config.checks.declared().next().is_some() {
-        return Err(refuse(
-            "checks",
-            "a configuration an agent wrote declares no code check; only the operator does \
-             (ADR-075, D4)",
-        ));
-    }
     let why = "for configurations an agent wrote (ADR-072, D2)";
     for (n, c) in config.containers.iter().enumerate() {
         let named = CatalogueImage {
@@ -2321,6 +2312,20 @@ fn agent_rules(config: &Config, policy: &LoadPolicy) -> Res<()> {
             &format!("service[{n}].health_ms"),
             service.health_ms,
             command.wall_ms,
+        )?;
+    }
+    // An agent's code checks load within the command bounds: the
+    // build's probe decides which the adoption keeps (ADR-080, D7).
+    for (check, spec) in config.checks.declared() {
+        above(
+            &format!("checks.{check}.wall_ms"),
+            spec.limits.wall_ms,
+            command.wall_ms,
+        )?;
+        above(
+            &format!("checks.{check}.output_bytes"),
+            spec.limits.output_bytes,
+            command.output_bytes,
         )?;
     }
     for (n, suite) in config.tests.suites.iter().enumerate() {

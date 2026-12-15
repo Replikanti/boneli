@@ -488,6 +488,12 @@ impl Replica for Recording<'_, MemoryReplica> {
     fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
         self.inner.code_checks(prepared)
     }
+    fn check_commands(
+        &self,
+        prepared: &PreparedId,
+    ) -> Result<Vec<boneli_app::CheckCommand>, ReplicaError> {
+        self.inner.check_commands(prepared)
+    }
     fn open(
         &self,
         prepared: &PreparedId,

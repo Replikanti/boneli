@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::contract;
 use boneli_app::{
-    Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseOutcome, CatalogueImage, CodeCheck,
-    CodeCheckOutcome, CodeCheckRun, ContainerName, ExcludedFiles, ExitStatus, ImageExemption,
-    ImageOrigin, ImageRef, Limits, Phase, PodLimits, ProbeFile, PulledExemption, RelativePath,
-    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
+    Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseOutcome, CatalogueImage, CheckCommand,
+    CodeCheck, CodeCheckOutcome, CodeCheckRun, ContainerName, ExcludedFiles, ExitStatus,
+    ImageExemption, ImageOrigin, ImageRef, Limits, Phase, PodLimits, ProbeFile, PulledExemption,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
@@ -564,7 +564,33 @@ fn replicas() -> contract::replica::Replicas<Pods> {
             path("tsconfig.json"),
         ],
         checks_first: checks_first(),
+        checks_first_commands: vec![
+            CheckCommand {
+                check: CodeCheck::Lint,
+                after_setup: false,
+                run: vec![String::from("/fake/check"), String::from("--exit=0")],
+                config_paths: vec![path("biome.json")],
+            },
+            CheckCommand {
+                check: CodeCheck::Typecheck,
+                after_setup: true,
+                run: vec![
+                    String::from("/fake/check"),
+                    String::from("--exit=0"),
+                    String::from("/workspace/tsconfig.json"),
+                ],
+                config_paths: vec![path("biome.json")],
+            },
+        ],
         agent_checks: with_check_tables(&check_table("lint", "\"--exit=0\"", 1)),
+        // One millisecond over the policy's `max_command.wall_ms` of 60 s.
+        agent_check_over_command: with_check_tables(
+            &check_table("lint", "\"--exit=0\"", 1).replacen(
+                "wall_ms = 30000",
+                "wall_ms = 60001",
+                1,
+            ),
+        ),
         probe_config: probe_config(),
         lint_plants: probe_files("lint-finding"),
         type_plants: probe_files("type-finding"),

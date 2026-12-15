@@ -165,6 +165,25 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
   ran, every case of it as often as the tally says, with the run's
   tokens; a rerun or a retry shows as a second execution.
 
+An agent's configuration may declare `[checks.lint]` and
+`[checks.typecheck]`, each within the policy's `max_command` (ADR-080,
+D7). After the third green run two probe pods plant a lint finding
+(pod L) and a type error (pod T) into up to 8 tracked source files drawn
+with a fresh id, and the judge gives each declared check a verdict
+(ADR-080, D4):
+
+- **J8 Probed**: at least one place, one run of the check in each pod,
+  and for a check after setup the same places skipped in both pods with
+  at least one left.
+- **J9 Finds its plant**: `Findings` in its own pod.
+- **J10 Clean without it**: `Clean` in the other pod.
+
+A check that passes all three is `Kept` and stays in the adopted
+configuration; one that fails is `NotConfigured`, with the rule and a
+detail, and is dropped from it, so the fix gate reports it
+`NotConfigured`. The verdicts never decide `Ready`, and nothing of the
+probe goes back to the agent.
+
 Every refusal goes back to the agent with the step or the rule, the
 suite and a detail of at most 8,192 bytes (ADR-072, D11). What the judge
 cannot catch, a configuration written to recognize the planted files or
@@ -174,14 +193,17 @@ Consequences.
 ## The outcome and the record
 
 `OnboardRepo::run` returns `Onboarded { build, outcome, config, passed,
-cleanup }`:
+checks, cleanup }`:
 
 - **`Ready`**: a configuration passed. For an agent's, `config` is the
   adopted one: the proposal with every suite's `min_passed` written from
   the confirmations (`max(1, floor(99 × lowest / 100))`) and the egress
   cut to the hosts the trial used, in canonical form, origin `Agent`
-  (ADR-072, D5). `passed` holds each suite's lowest and highest pass
-  count of the three runs.
+  (ADR-072, D5), and only the code checks the probe kept. `passed` holds
+  each suite's lowest and highest pass count of the three runs. `checks`
+  holds each code check the agent declared, lint first: its command as
+  the configuration states it (`run`, `config_paths`) and its verdict
+  (ADR-080, D9); an operator's build has none.
 - **`Question`**: the agent asked; the text is at most 4,096 bytes.
 - **`Exhausted`**: every attempt was refused.
 - **`Failed`**: a job or a port call failed; the detail says which.

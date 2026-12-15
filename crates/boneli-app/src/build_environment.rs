@@ -16,18 +16,20 @@ use boneli_domain::build_judge::{
 use boneli_domain::values::is_blank;
 use boneli_domain::{
     AttemptFeedback, AttemptRefusal, Build, BuildBudget, BuildCommand, BuildEvent, BuildEventKind,
-    BuildId, BuildOutcome, BuildSource, BuildStage, Change, CommitSha, DomainError, EgressSummary,
-    EvidenceRef, ExemptionRecord, GREEN_RUNS, JudgeRule, PlantCase, PlantObservation, PlantPod,
-    PlantRun, PlantSelection, PlantedOutcome, Proposal, RunId, SuitePlan, Transcript, TrialResult,
+    BuildId, BuildOutcome, BuildSource, BuildStage, Change, CheckVerdict, CodeCheck, CommitSha,
+    DeclaredCheck, DomainError, EgressSummary, EvidenceRef, ExemptionRecord, GREEN_RUNS, JudgeRule,
+    PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome,
+    ProbeObservation, ProbePod, ProbeRun, Proposal, RunId, SuitePlan, Transcript, TrialResult,
     TrialStep, Usage,
 };
 
 use crate::build_bounds::{
     MAX_BUILD_NAME_BYTES, MAX_BUILD_SUITES, MAX_EGRESS_HOSTS, MAX_EVIDENCE_REF_BYTES,
     MAX_EXEMPTION_FIELD_BYTES, MAX_EXEMPTIONS, MAX_HOST_BYTES, cut_name, logged_plans,
-    logged_plant_run, logged_refused, plan_is_over, plant_detail, voided_detail,
+    logged_plant_run, logged_refused, plan_is_over, plant_detail, probe_text, voided_detail,
 };
 use crate::build_store::{BuildStart, BuildStore};
+use crate::check_probe::{Place as ProbePlace, candidates, places, planted};
 use crate::clock::Clock;
 use crate::egress::{Egress, EgressSession};
 use crate::environment::{
@@ -42,8 +44,9 @@ use crate::image::ImageOrigin;
 use crate::job::{cap_detail, cap_text};
 use crate::path::{RelativePath, TreePath};
 use crate::replica::{
-    Adoption, CaseOutcome, PreparedId, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-    Selection, SuiteInfo, TestCase, TestReport, plant_problem,
+    Adoption, CaseOutcome, CheckCommand, PreparedId, ProbeFile, ProbedChecks, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteInfo, TestCase, TestReport,
+    plant_problem,
 };
 use crate::sandbox::{ExitStatus, Phase, WorkspaceBytes};
 use crate::store::StoreError;
@@ -134,8 +137,26 @@ pub struct BuildReport {
     pub commands: Vec<BuildCommand>,
     /// The configuration of a `Ready` build.
     pub config: Option<ReplicaConfig>,
+    /// Each code check the adopted configuration of an agent's `Ready`
+    /// build was proposed with, lint first: the agent declared it, and
+    /// the report shows its command and configuration paths with what the
+    /// probe kept of it (ADR-080, D6). Empty for every other build.
+    pub checks: Vec<AgentCheck>,
     /// What could not be cleaned up after the build ended.
     pub cleanup: Vec<String>,
+}
+
+/// A code check an agent declared, as a build's report shows it (ADR-080,
+/// D6): its command as the configuration states it and the probe's
+/// verdict. A `Kept` check is in the adopted configuration; a
+/// `NotConfigured` one was dropped from it, so the fix gate reports it
+/// `NotConfigured`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentCheck {
+    /// The command, as declared.
+    pub command: CheckCommand,
+    /// What the probe kept of it.
+    pub verdict: CheckVerdict,
 }
 
 /// Why `BuildEnvironment` returned without a finished build.
@@ -638,6 +659,13 @@ enum Produced {
         run: u32,
         result: TrialResult,
     },
+    Probed {
+        declared: Vec<DeclaredCheck>,
+        places: Vec<String>,
+        skipped_l: Vec<String>,
+        skipped_t: Vec<String>,
+        observations: Vec<ProbeObservation>,
+    },
     Plants(Vec<PlantObservation>),
     Adopted(EvidenceRef),
 }
@@ -663,6 +691,20 @@ impl Produced {
             Produced::Confirmation { run, result } => {
                 BuildEvent::ConfirmationFinished { run, result, usage }
             }
+            Produced::Probed {
+                declared,
+                places,
+                skipped_l,
+                skipped_t,
+                observations,
+            } => BuildEvent::ChecksProbed {
+                declared,
+                places,
+                skipped_l,
+                skipped_t,
+                observations,
+                usage,
+            },
             Produced::Plants(observations) => BuildEvent::PlantsFinished {
                 observations,
                 usage,
@@ -699,6 +741,9 @@ struct Session {
     /// this attempt, by suite name (ADR-072, D13): where the
     /// confirmations and pods P1 and P2 plant theirs.
     covered: Option<(u32, Covered)>,
+    /// The code checks the probe of this attempt read, as the layer's
+    /// configuration states them (ADR-080, D6): what the report shows.
+    probed: Option<(u32, Vec<CheckCommand>)>,
 }
 
 fn refused(step: TrialStep, detail: String) -> TrialResult {
@@ -1008,6 +1053,7 @@ impl BuildEnvironment<'_> {
             cleanup: Vec::new(),
             last: None,
             covered: None,
+            probed: None,
         };
         let mut commands = first.clone();
         let driven = self.drive(&id, build, first, &mut session, &mut commands);
@@ -1036,10 +1082,22 @@ impl BuildEnvironment<'_> {
             BuildStage::Done(BuildOutcome::Ready { agent: false, .. }) => operator,
             _ => None,
         };
+        let checks = match (build.stage(), session.probed) {
+            (
+                BuildStage::Done(BuildOutcome::Ready {
+                    agent: true,
+                    checks,
+                    ..
+                }),
+                Some((_, declared)),
+            ) => agent_checks(declared, checks),
+            _ => Vec::new(),
+        };
         Ok(BuildReport {
             build,
             commands,
             config,
+            checks,
             cleanup,
         })
     }
@@ -1095,6 +1153,10 @@ impl BuildEnvironment<'_> {
             } => self.measured(session, |this, session| {
                 (0, this.confirmation(session, attempt, &config, run, &plans))
             }),
+            BuildCommand::ProbeChecks { attempt, config } => self
+                .measured(session, |this, session| {
+                    (0, this.probe(session, attempt, &config))
+                }),
             BuildCommand::Plant {
                 attempt,
                 config,
@@ -1106,8 +1168,9 @@ impl BuildEnvironment<'_> {
                 config,
                 minimums,
                 egress,
+                checks,
             } => self.measured(session, |this, session| {
-                (0, this.adoption(session, &config, minimums, egress))
+                (0, this.adoption(session, &config, minimums, egress, checks))
             }),
         }
     }
@@ -1919,6 +1982,142 @@ impl BuildEnvironment<'_> {
         }
     }
 
+    /// `ProbeChecks` (ADR-080, D5): the layer's declared checks, then,
+    /// when there are any, the places from the commit and pods L and T
+    /// through [`Replica::probe_checks`], one at a time, each on the
+    /// commit's snapshot with every place's lint or type plant. No check
+    /// declared opens no pod; no place opens none either, and J8 refuses
+    /// every check. A pod whose call fails, or whose runs or skips are not
+    /// what was asked ([`probe_problem`]), is `Refused` for every declared
+    /// check. What the probe cannot do without the runner (the layer, the
+    /// commit, the configuration's suites or runner paths, a read of a
+    /// place) fails the step.
+    fn probe(
+        &self,
+        session: &mut Session,
+        attempt: u32,
+        reference: &EvidenceRef,
+    ) -> Result<Produced, String> {
+        let config = self.config(session, reference)?;
+        let layer = Self::layer(session, attempt)?;
+        let commands = self
+            .replica
+            .check_commands(&layer)
+            .map_err(|e| format!("the configuration's check commands: {e}"))?;
+        let listed = self
+            .replica
+            .code_checks(&layer)
+            .map_err(|e| format!("the configuration's code checks: {e}"))?;
+        let checks: Vec<CodeCheck> = commands.iter().map(|c| c.check).collect();
+        let ordered = CodeCheck::ALL
+            .into_iter()
+            .filter(|c| checks.contains(c))
+            .collect::<Vec<_>>();
+        if checks != listed || checks != ordered {
+            return Err(format!(
+                "the replica lists the code checks {listed:?} and their commands as {checks:?}, \
+                 not each once, lint first"
+            ));
+        }
+        let declared: Vec<DeclaredCheck> = commands
+            .iter()
+            .map(|c| DeclaredCheck {
+                check: c.check,
+                after_setup: c.after_setup,
+            })
+            .collect();
+        session.probed = Some((attempt, commands));
+        let none = |declared: Vec<DeclaredCheck>, places: Vec<String>| Produced::Probed {
+            declared,
+            places,
+            skipped_l: Vec::new(),
+            skipped_t: Vec::new(),
+            observations: Vec::new(),
+        };
+        if declared.is_empty() {
+            return Ok(none(declared, Vec::new()));
+        }
+        let (base, workspace) = self.base(session)?;
+        let tree = self
+            .git
+            .files(&base)
+            .map_err(|e| format!("listing the commit's files failed: {e}"))?;
+        let suites = self
+            .replica
+            .suites(&config)
+            .map_err(|e| format!("the configuration's suites: {e}"))?;
+        let runner_paths = self
+            .replica
+            .runner_paths(&layer)
+            .map_err(|e| format!("the configuration's runner paths: {e}"))?;
+        let found = candidates(&tree, &checks, &suites, &runner_paths);
+        // A fresh id draws the places, so no proposal can know them
+        // (ADR-080, D1).
+        let id = hex(self.ids.run_id().as_str().as_bytes());
+        let drawn = places(&found.files, &id, |path| self.git.read(&base, path))
+            .map_err(|e| format!("reading a place of the probe failed: {e}"))?;
+        let names: Vec<String> = drawn
+            .iter()
+            .map(|p| String::from(p.path.as_str()))
+            .collect();
+        if drawn.is_empty() {
+            return Ok(none(declared, names));
+        }
+        let mut observations = Vec::new();
+        let mut skipped: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+        for (k, pod) in ProbePod::ALL.into_iter().enumerate() {
+            let plant = match pod {
+                ProbePod::L => CodeCheck::Lint,
+                ProbePod::T => CodeCheck::Typecheck,
+            };
+            let files = probe_files(&drawn, plant);
+            let probed = self
+                .replica
+                .probe_checks(&layer, &WorkspaceBytes::new(workspace.clone()), &files)
+                .map_err(|e| format!("the probe pod {pod:?} failed: {e}"))
+                .and_then(|probed| match probe_problem(&declared, &names, &probed) {
+                    Some(detail) => Err(format!("the probe pod {pod:?} {detail}")),
+                    None => Ok(probed),
+                });
+            match probed {
+                Ok(probed) => {
+                    skipped[k] = probed
+                        .skipped
+                        .iter()
+                        .map(|p| String::from(p.as_str()))
+                        .collect();
+                    observations.extend(probed.runs.into_iter().map(|run| ProbeObservation {
+                        check: run.check,
+                        pod,
+                        run: ProbeRun::Ran {
+                            status: run.status,
+                            outcome: run.outcome,
+                            tail: probe_text(run.tail),
+                        },
+                    }));
+                }
+                Err(detail) => {
+                    let detail = probe_text(detail);
+                    observations.extend(declared.iter().map(|d| ProbeObservation {
+                        check: d.check,
+                        pod,
+                        run: ProbeRun::Refused {
+                            detail: detail.clone(),
+                        },
+                    }));
+                }
+            }
+        }
+        let [skipped_l, skipped_t] = skipped;
+        Ok(Produced::Probed {
+            declared,
+            places: names,
+            skipped_l,
+            skipped_t,
+            observations,
+        })
+    }
+
     /// `Plant` (ADR-072, D7, D9): pod P1 with every suite's P1 file and its
     /// six runs, pod P2 with every P2 file and its three, then the layer's
     /// release. Before each P1 run a fresh token is planted beside the
@@ -2259,23 +2458,24 @@ impl BuildEnvironment<'_> {
         }
     }
 
-    /// `Adopt` (ADR-072, D5): the runner's minimums and egress written
-    /// into the configuration, which is stored as evidence.
+    /// `Adopt` (ADR-072, D5; ADR-080, D6): the runner's minimums and egress
+    /// and the checks the probe kept written into the configuration, which
+    /// is stored as evidence.
     fn adoption(
         &self,
         session: &mut Session,
         reference: &EvidenceRef,
         minimums: Vec<(String, u64)>,
         egress: Vec<String>,
+        checks: Vec<CodeCheck>,
     ) -> Result<Produced, String> {
         let config = self.config(session, reference)?;
-        // An agent's configuration declares no code check yet (ADR-075,
-        // D4): the loader refuses one until the probe judges them
-        // (ADR-080), so there is none to keep.
+        // Only the checks the probe kept (ADR-080, D6): `adopt` drops
+        // every other declared one from the configuration.
         let adoption = Adoption {
             minimums,
             egress,
-            checks: Vec::new(),
+            checks,
         };
         let adopted = self
             .replica
@@ -2619,6 +2819,72 @@ fn for_the_agent(mut feedback: AttemptFeedback) -> AttemptFeedback {
         );
     }
     feedback
+}
+
+/// The files of one probe pod (ADR-080, D3): every place with its base
+/// bytes and with `plant`'s plant appended.
+fn probe_files(places: &[ProbePlace], plant: CodeCheck) -> Vec<ProbeFile> {
+    places
+        .iter()
+        .map(|p| ProbeFile {
+            path: p.path.clone(),
+            base: p.content.as_bytes().to_vec(),
+            planted: planted(&p.content, plant).into_bytes(),
+        })
+        .collect()
+}
+
+/// What makes a pod's probe unusable (ADR-080, D8): not exactly one run
+/// per declared check in the declared order, or a skipped file that is
+/// not one of the places, a place named twice, or the places out of
+/// their order. So a `ChecksProbed` holds at most one observation per
+/// check and pod, and each pod's skips are places.
+fn probe_problem(
+    declared: &[DeclaredCheck],
+    places: &[String],
+    probed: &ProbedChecks,
+) -> Option<String> {
+    let ran: Vec<CodeCheck> = probed.runs.iter().map(|r| r.check).collect();
+    let asked: Vec<CodeCheck> = declared.iter().map(|d| d.check).collect();
+    if ran != asked {
+        return Some(format!(
+            "ran the checks {ran:?}, not the declared {asked:?} once each in order"
+        ));
+    }
+    let mut next = 0usize;
+    for path in &probed.skipped {
+        match places[next..].iter().position(|p| p == path.as_str()) {
+            Some(at) => next += at + 1,
+            None => {
+                return Some(format!(
+                    "named {:?} as skipped, which is not a place after the one before it",
+                    path.as_str()
+                ));
+            }
+        }
+    }
+    None
+}
+
+/// The report's checks of an agent's `Ready` build (ADR-080, D6): each
+/// declared command with its verdict, matched by check, in the verdicts'
+/// order, which is the declared order.
+fn agent_checks(
+    declared: Vec<CheckCommand>,
+    verdicts: Vec<(CodeCheck, CheckVerdict)>,
+) -> Vec<AgentCheck> {
+    verdicts
+        .into_iter()
+        .filter_map(|(check, verdict)| {
+            declared
+                .iter()
+                .find(|c| c.check == check)
+                .map(|command| AgentCheck {
+                    command: command.clone(),
+                    verdict,
+                })
+        })
+        .collect()
 }
 
 /// The build the commands left, if it is done: one that still waits for
