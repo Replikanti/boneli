@@ -3115,16 +3115,16 @@
    "title": "Fix gate: a per-fix probe proves each configured check reads the files the fix changes",
    "epic": null,
    "order": 122,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "2f4c2e89",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-15T14:17:56+00:00",
+   "note": "",
+   "updated_at": "2026-12-15T14:18:05+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3264,14 +3264,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-12T01:52:32+00:00",
-   "issue": 288,
-   "from": "ready",
-   "to": "claimed",
-   "by": "878622e0",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-12T02:26:51+00:00",
    "issue": 205,
@@ -3663,6 +3655,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-15T14:18:05+00:00",
+   "issue": 296,
+   "from": "ready",
+   "to": "claimed",
+   "by": "2f4c2e89",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3692,7 +3692,7 @@
   305
  ],
  "xopen": [],
- "updated_at": "2026-12-15T14:17:56+00:00",
+ "updated_at": "2026-12-15T14:18:05+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
