@@ -139,7 +139,10 @@ pod P1 (an `Agent` pod with a tally session of its own) and pod P2 (a
 `Verify` pod) holding only its suites' plant files; the run tags are `p1`
 and `p2` for the first group and `p1-g<g>` and `p2-g<g>` for group g >= 1.
 Every suite is in exactly one group, so the observations combine as
-before. Without overlap there is one group, the pods ADR-072 opens.
+before. Without overlap there is one group, the pods ADR-072 opens. The
+edges the trial saw and `covered` belong to the attempt and are kept
+through the code-check probe that runs between the third green run and
+the plants (ADR-080, D5).
 
 Cal.diy's suites [timezone, integration, unit] give {timezone,
 integration} and {unit}: `.test.ts` matches
