@@ -544,14 +544,17 @@ fn sealed(path: &str) -> bool {
     path.split('/').any(|c| c == "node_modules")
 }
 
-/// Whether `path` is a runner path or beneath one.
+/// Whether `path` is a runner path or beneath one, or a path the patch
+/// policy refuses in every fix (a dependency file such as a
+/// `package.json`), which no fix can change either (ADR-013).
 fn covered(path: &str, runner: &[String]) -> bool {
-    runner.iter().any(|r| {
-        path == r
-            || path
-                .strip_prefix(r.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+    boneli_domain::patch_path::forbidden_class(path).is_some()
+        || runner.iter().any(|r| {
+            path == r
+                || path
+                    .strip_prefix(r.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
 }
 
 /// A name a tool may look up to load as code or configuration: a dot
@@ -638,8 +641,11 @@ fn trace_log(check: &PodCheck<'_>) -> (Vec<Traced>, BTreeSet<String>, usize) {
 /// trace hook, then what the steps executed and looked up in the
 /// workspace outside the sealed trees: per step and per workspace, which
 /// of it is a runner path, which is under a `src/` folder, the names read
-/// or looked up and missing that a tool may load, all screened.
-fn setup_trace(check: &PodCheck<'_>) {
+/// or looked up and missing that a tool may load, all screened. Returns
+/// how many of the executed, read and missing paths no runner path
+/// covers, each named (screened) in the output: a fix could change or
+/// add any of them and setup would execute it (ADR-077, D6).
+fn setup_trace(check: &PodCheck<'_>) -> usize {
     let out = check.out;
     sh(
         check,
@@ -741,10 +747,15 @@ fn setup_trace(check: &PodCheck<'_>) {
          configuration runs through jiti)",
         &read,
     );
-    let looked: Vec<(&str, &str)> = lines
+    let missing: BTreeSet<String> = lines
         .iter()
         .filter(|l| l.kind == "missing" && !sealed(&l.path) && config_like(&l.path))
-        .filter_map(|l| l.path.rsplit_once('/').or(Some(("", l.path.as_str()))))
+        .map(|l| l.path.clone())
+        .filter(|p| !p.starts_with(".cache/"))
+        .collect();
+    let looked: Vec<(&str, &str)> = missing
+        .iter()
+        .filter_map(|p| p.rsplit_once('/').or(Some(("", p.as_str()))))
         .collect();
     let names: BTreeSet<&str> = looked.iter().map(|(_, n)| *n).collect();
     let folders: BTreeSet<&str> = looked.iter().map(|(d, _)| *d).collect();
@@ -768,13 +779,36 @@ fn setup_trace(check: &PodCheck<'_>) {
         "setup trace: executed and not a runner path",
         &uncovered,
     );
+    let read_uncovered: BTreeSet<String> = read
+        .iter()
+        .filter(|p| !covered(p, &runner))
+        .cloned()
+        .collect();
+    show(
+        out,
+        "setup trace: read and not a runner path",
+        &read_uncovered,
+    );
+    let missing_uncovered: BTreeSet<String> = missing
+        .iter()
+        .filter(|p| !covered(p, &runner))
+        .cloned()
+        .collect();
+    show(
+        out,
+        "setup trace: looked up, missing and not a runner path",
+        &missing_uncovered,
+    );
+    uncovered.len() + read_uncovered.len() + missing_uncovered.len()
 }
 
 /// `test_trace` (F3 of #205's review): the suite's baseline command on
 /// the top-level pick alone with the trace hook; what jest's own process
 /// (no `JEST_WORKER_ID`) executed, read and looked up in the workspace
 /// outside the sealed trees, screened. Workers run the test files.
-fn test_trace(check: &PodCheck<'_>) {
+/// Returns how many of the paths it executed or looked up and found
+/// missing no runner path covers.
+fn test_trace(check: &PodCheck<'_>) -> usize {
     let out = check.out;
     sh(check, "rm -f \"$1\"", &[TRACE_LOG]);
     let suite = &check.config.tests.suites[0];
@@ -841,6 +875,17 @@ fn test_trace(check: &PodCheck<'_>) {
         "test trace: executed and not a runner path",
         &uncovered,
     );
+    let looked_uncovered: BTreeSet<String> = looked
+        .iter()
+        .filter(|p| !covered(p, &runner))
+        .cloned()
+        .collect();
+    show(
+        out,
+        "test trace: looked up, missing and not a runner path",
+        &looked_uncovered,
+    );
+    uncovered.len() + looked_uncovered.len()
 }
 
 fn in_pod(check: &PodCheck<'_>) {
@@ -849,8 +894,15 @@ fn in_pod(check: &PodCheck<'_>) {
     properties_probe(check);
     swcrc_probe(check);
     marked_probe(check);
-    setup_trace(check);
-    test_trace(check);
+    let setup = setup_trace(check);
+    let test = test_trace(check);
+    check.out.check(setup + test == 0, || {
+        format!(
+            "{setup} path(s) setup executes, reads or looks up and {test} the test command's \
+             jest process does are not runner paths (ADR-077, D6): a fix could change or add \
+             them; the trace lines above name them"
+        )
+    });
 }
 
 pub(super) fn twenty() {
@@ -970,18 +1022,27 @@ fn twenty_config_loads() {
         .iter()
         .map(|p| p.as_str().to_owned())
         .collect();
-    let expected = [
+    // The test runner's paths first, the commands' last; between them the
+    // setup inputs, which `boneli-replica-toml`'s
+    // `twenty_runner_paths_cover_setup_inputs` pins (ADR-077, D6).
+    let test_side = [
         "packages/twenty-server/jest.config.mjs",
         "packages/twenty-server/setupTests.ts",
         "packages/twenty-server/.swcrc",
         ".swcrc",
         "packages/twenty-server/jest-failures-only-reporter.js",
         "boneli-tools",
+    ];
+    let commands = [
         "node_modules/jest/bin/jest.js",
         "boneli-tools/node_modules/boneli-jest-guard.js",
         "boneli-tools/node_modules/jest-junit",
     ];
-    out.check(runner == expected, || format!("runner paths {runner:?}"));
+    out.check(
+        runner.starts_with(&test_side.map(String::from))
+            && runner.ends_with(&commands.map(String::from)),
+        || format!("runner paths {runner:?}"),
+    );
     let (ours, theirs) = (
         tools(&out, &config.prepare.steps),
         tools(&out, &fixture.prepare.steps),

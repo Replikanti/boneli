@@ -3842,6 +3842,131 @@ fn cal_diy_runner_paths_cover_setup_inputs() {
     );
 }
 
+fn twenty() -> Config {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../replicas/twenty.toml");
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    load(
+        &ReplicaConfig {
+            bytes,
+            origin: ImageOrigin::Operator,
+        },
+        &LoadPolicy::default(),
+    )
+    .expect("the shipped twenty.toml loads")
+}
+
+/// The modules setup's vite builds import without an extension (ADR-077,
+/// D6, from the trace of replica-acceptance runs 49349497071 and
+/// 49377800816 and the files at the pin).
+const TWENTY_EXTENSIONLESS: [&str; 9] = [
+    "packages/twenty-client-sdk/vite.shared",
+    "packages/twenty-shared/vite.bundled-source-plugin",
+    "packages/twenty-ui/build-tools/twentyUiCascadeLayerName",
+    "packages/twenty-ui/build-tools/wrapInTwentyUiCascadeLayer",
+    "packages/twenty-ui/design-tokens/themeCssFileNameByScheme",
+    "packages/twenty-ui/src/utilities/utils/isDefined",
+    "packages/twenty-shared/src/translations/constants/AppLocales",
+    "packages/twenty-shared/src/translations/constants/SourceLocale",
+    "packages/twenty-shared/src/translations/utils/getLocaleTextDirection",
+];
+
+#[test]
+fn twenty_runner_paths_cover_setup_inputs() {
+    let config = twenty();
+    let runner: Vec<String> = config
+        .runner_paths()
+        .iter()
+        .map(|p| String::from(p.as_str()))
+        .collect();
+    let covered = |path: &str| {
+        runner.iter().any(|r| {
+            path == r
+                || path
+                    .strip_prefix(r.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+    // Every vite build of setup: its configuration, named by `-c` or
+    // vite's default name, and the default names vite tries before
+    // `vite.config.ts`.
+    let mut builds = 0;
+    for step in &config.setup {
+        let Some(script) = step.run.args.get(1).and_then(|a| a.literal()) else {
+            continue;
+        };
+        if !script.contains("vite/bin/vite.js build") {
+            continue;
+        }
+        builds += 1;
+        let package = script
+            .strip_prefix("cd ")
+            .and_then(|s| s.split_once(" && "))
+            .map(|(dir, _)| dir.to_owned())
+            .expect("a vite step starts in its package");
+        let named = script
+            .split_once(" build -c ")
+            .map(|(_, file)| file.trim().to_owned());
+        match named {
+            Some(file) => assert!(covered(&format!("{package}/{file}")), "{script}"),
+            None => {
+                for name in ["vite.config.js", "vite.config.mjs", "vite.config.ts"] {
+                    assert!(covered(&format!("{package}/{name}")), "{package}/{name}");
+                }
+            }
+        }
+    }
+    assert_eq!(builds, 13);
+    // What those configurations import, the sources setup executes and the
+    // names that resolve before `.ts`: rolldown's order for a bundled
+    // configuration (`.tsx` first) and vite's for a library build (`.mjs`,
+    // `.js`, `.mts` first).
+    for module in TWENTY_EXTENSIONLESS {
+        for extension in [".ts", ".tsx", ".mjs", ".js", ".mts"] {
+            assert!(
+                covered(&format!("{module}{extension}")),
+                "{module}{extension}"
+            );
+        }
+    }
+    for path in [
+        "packages/twenty-shared/src/translations/index.ts",
+        "packages/twenty-shared/dist/translations/index.cjs",
+        "packages/twenty-shared/dist/translations/constants/AppLocales.cjs",
+        "packages/twenty-shared/dist/translations/constants/SourceLocale.cjs",
+        "packages/twenty-shared/dist/translations/utils/getLocaleTextDirection.cjs",
+        "packages/twenty-emails/lingui.config.ts",
+        "packages/twenty-shared/tsconfig.json",
+        "packages/twenty-shared/tsconfig.lib.json",
+        "packages/twenty-ui/tsconfig.json",
+        "packages/twenty-ui/tsconfig.lib.json",
+        "packages/twenty-ui/src/assets/icons/.svgrrc.json",
+        "tsconfig.base.json",
+        "packages/twenty-server/jest.config.mjs",
+    ] {
+        assert!(covered(path), "{path} in {runner:?}");
+    }
+    // Named files, never a source tree: the rest of each package stays
+    // open to a fix.
+    for path in [
+        "packages/twenty-ui/src/index.ts",
+        "packages/twenty-ui/src/utilities/utils/isNull.ts",
+        "packages/twenty-shared/src/index.ts",
+        "packages/twenty-shared/src/translations/types/TextDirection.ts",
+        "packages/twenty-shared/src/utils/index.ts",
+        "packages/twenty-server/src/main.ts",
+    ] {
+        assert!(!covered(path), "{path} in {runner:?}");
+    }
+    for listed in &config.tests.listed_runner_paths {
+        let r = listed.as_str();
+        let last = r.rsplit('/').next().unwrap_or(r);
+        assert!(
+            r == "boneli-tools" || last.contains('.'),
+            "{r} names a folder"
+        );
+    }
+}
+
 // ------------------------------------- excluded files (#17, ADR-065 D7, D8)
 
 /// One architecture's exclusion arguments, whatever files they name: the
