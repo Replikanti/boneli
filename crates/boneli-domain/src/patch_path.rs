@@ -43,30 +43,39 @@ pub fn fold_component(component: &str) -> String {
     let cut = component.split(':').next().unwrap_or("");
     let mut out = String::with_capacity(cut.len());
     for c in cut.chars() {
-        if is_default_ignorable(c) {
-            continue;
-        }
-        let folded = match c {
-            '\u{130}' | '\u{131}' => "i",
-            '\u{17F}' => "s",
-            '\u{212A}' => "k",
-            '\u{DF}' | '\u{1E9E}' | '\u{1DF95}' => "ss",
-            '\u{FB00}' => "ff",
-            '\u{FB01}' => "fi",
-            '\u{FB02}' => "fl",
-            '\u{FB03}' => "ffi",
-            '\u{FB04}' => "ffl",
-            '\u{FB05}' | '\u{FB06}' => "st",
-            _ => {
-                out.push(c.to_ascii_lowercase());
-                continue;
-            }
-        };
-        out.push_str(folded);
+        fold_char(c, &mut out);
     }
     let kept = out.trim_end_matches(['.', ' ']).len();
     out.truncate(kept);
     out
+}
+
+/// One code point folded as [`fold_component`] folds it, appended to
+/// `out`: nothing for a default-ignorable code point, the ASCII letters of
+/// the code points listed there, and the code point ASCII-lowercased
+/// otherwise. The suppression-directive rule folds its lines with it too
+/// (`patch_directive`).
+pub(crate) fn fold_char(c: char, out: &mut String) {
+    if is_default_ignorable(c) {
+        return;
+    }
+    let folded = match c {
+        '\u{130}' | '\u{131}' => "i",
+        '\u{17F}' => "s",
+        '\u{212A}' => "k",
+        '\u{DF}' | '\u{1E9E}' | '\u{1DF95}' => "ss",
+        '\u{FB00}' => "ff",
+        '\u{FB01}' => "fi",
+        '\u{FB02}' => "fl",
+        '\u{FB03}' => "ffi",
+        '\u{FB04}' => "ffl",
+        '\u{FB05}' | '\u{FB06}' => "st",
+        _ => {
+            out.push(c.to_ascii_lowercase());
+            return;
+        }
+    };
+    out.push_str(folded);
 }
 
 /// The key under which a component aliases another on some file system,

@@ -1,26 +1,32 @@
-//! The run log format, version 3 (ADR-012, D3; ADR-023, D7; ADR-069, D5):
+//! The run log format, version 4 (ADR-012, D3; ADR-023, D7; ADR-069, D5;
+//! ADR-081, D5):
 //! one JSON object per line, encoded and decoded by hand over
 //! `boneli_json::Value` (ADR-008).
 //!
 //! Line 1 is the header,
-//! `{"format":"boneli-run-log","version":3,"run":s,"budget":{"cost_micro_usd":n,"duration_ms":n},"previous":null|s}`;
+//! `{"format":"boneli-run-log","version":4,"run":s,"budget":{"cost_micro_usd":n,"duration_ms":n},"previous":null|s}`;
 //! every further line is one event, `{"event":"<RunEvent variant>", ...}`
 //! with the variant's fields in declaration order and named as in
 //! `boneli_domain`. Enums without data are their variant names, numbers
 //! `u64` lexemes. Enums with data (the patch check, its verdict, its
 //! violations and their payloads) are objects, `{"kind":"<variant>", ...}`
 //! with the variant's fields in declaration order; a payload that is an
-//! enum without data is named for its type (`problem`, `class`, `marker`).
+//! enum without data is named for its type (`problem`, `class`, `marker`,
+//! `directive`).
 //! The transcript of the four agent results and `JobFailed` is their last
 //! key, `"transcript":{"kind":"Stored","reference":s}` or
 //! `{"kind":"NotProduced"}`, `{"kind":"NotRun"}`, `{"kind":"NotStored"}`.
 //!
 //! Version 2 added `PatchChecked` between `FixWritten` and `FixVerified`,
-//! version 3 the transcripts. Logs of versions 1 and 2 are refused
-//! (ADR-069, D5): their agent events name no transcript, and reading them
-//! would need a value that says "not recorded", which the domain would
-//! then have to accept on events where no model ran. No such log exists
-//! outside tests: nothing but the replay gate writes run logs yet.
+//! version 3 the transcripts, version 4 the violation `SuppressesChecks`.
+//! Logs of versions 1 and 2 are refused (ADR-069, D5): their agent events
+//! name no transcript, and reading them would need a value that says "not
+//! recorded", which the domain would then have to accept on events where
+//! no model ran. Logs of version 3 are refused too (ADR-081, D5): a
+//! `PatchChecked` pass in one was judged without suppression directives,
+//! so reading it would record a pass the policy no longer gives. No such
+//! log exists outside tests: nothing but the replay gate writes run logs
+//! yet.
 //!
 //! Decoding is strict and fails closed: a wrong type, a missing or unknown
 //! key, an unknown variant, a number that is not a `u64` (or a `u32` for a
@@ -40,9 +46,9 @@ use std::num::NonZeroU32;
 
 use boneli_domain::{
     Budget, ChangeProblem, CheckStatus, Citation, CitationProblem, CitationStatus, CommitSha,
-    EventKind, EvidenceRef, FixChecks, ForbiddenClass, LinkProblem, Marker, NotText, PatchCheck,
-    PatchLimits, PatchVerdict, PatchViolation, RunEvent, RunId, TestDisabling, TestStatus, Ticket,
-    TicketSource, Transcript, TriageVerdict, UnreadablePath, Usage,
+    Directive, EventKind, EvidenceRef, FixChecks, ForbiddenClass, LinkProblem, Marker, NotText,
+    PatchCheck, PatchLimits, PatchVerdict, PatchViolation, RunEvent, RunId, TestDisabling,
+    TestStatus, Ticket, TicketSource, Transcript, TriageVerdict, UnreadablePath, Usage,
 };
 use boneli_json::{Limits, Object, Value};
 
@@ -54,7 +60,8 @@ pub const MAX_LINE_BYTES: usize = 8_388_608;
 /// The deepest nesting of a line: the schema's own depth, event → `check`
 /// → `verdict` → `violations` → violation → `problem` (ADR-023, D7; 3 in
 /// version 1, ADR-012 D3). A transcript object adds depth 2 only, so
-/// version 3 keeps the limit (ADR-069, D5).
+/// version 3 keeps the limit (ADR-069, D5), and so does version 4, whose
+/// `SuppressesChecks` names its directive as a string (ADR-081, D5).
 pub const MAX_DEPTH: usize = 6;
 
 /// The most values in one line: 2^16, where the per-value memory term of
@@ -67,8 +74,8 @@ pub const MAX_VALUES: usize = 65_536;
 /// The `format` of the header.
 const FORMAT: &str = "boneli-run-log";
 
-/// The one version this store reads and writes (ADR-069, D5).
-const VERSION: u64 = 3;
+/// The one version this store reads and writes (ADR-069, D5; ADR-081, D5).
+const VERSION: u64 = 4;
 
 /// Why a line does not decode. Only static text, so no content of the line
 /// can reach an error detail.
@@ -268,6 +275,28 @@ fn marker_name(marker: Marker) -> &'static str {
     }
 }
 
+fn directive_name(directive: Directive) -> &'static str {
+    match directive {
+        Directive::TsIgnore => "TsIgnore",
+        Directive::TsExpectError => "TsExpectError",
+        Directive::TsNocheck => "TsNocheck",
+        Directive::TsCheck => "TsCheck",
+        Directive::EslintDisable => "EslintDisable",
+        Directive::EslintDisableLine => "EslintDisableLine",
+        Directive::EslintDisableNextLine => "EslintDisableNextLine",
+        Directive::EslintEnable => "EslintEnable",
+        Directive::EslintConfigComment => "EslintConfigComment",
+        Directive::OxlintDisable => "OxlintDisable",
+        Directive::OxlintDisableLine => "OxlintDisableLine",
+        Directive::OxlintDisableNextLine => "OxlintDisableNextLine",
+        Directive::OxlintEnable => "OxlintEnable",
+        Directive::BiomeIgnore => "BiomeIgnore",
+        Directive::BiomeIgnoreAll => "BiomeIgnoreAll",
+        Directive::BiomeIgnoreStart => "BiomeIgnoreStart",
+        Directive::BiomeIgnoreEnd => "BiomeIgnoreEnd",
+    }
+}
+
 /// The event's variant name, the value of its `event` key.
 fn kind_name(kind: EventKind) -> &'static str {
     match kind {
@@ -394,6 +423,11 @@ fn violation_value(violation: &PatchViolation) -> Value {
             o.insert("kind", "DisablesTests");
             o.insert("index", index_value(*index));
             o.insert("reason", test_disabling_value(*reason));
+        }
+        PatchViolation::SuppressesChecks { index, directive } => {
+            o.insert("kind", "SuppressesChecks");
+            o.insert("index", index_value(*index));
+            o.insert("directive", directive_name(*directive));
         }
     }
     Value::Object(o)
@@ -876,6 +910,13 @@ fn violation(value: &Value) -> Decoded<PatchViolation> {
                 reason: test_disabling(member(o, "reason")?, "reason")?,
             }
         }
+        "SuppressesChecks" => {
+            let o = with(&["kind", "index", "directive"])?;
+            PatchViolation::SuppressesChecks {
+                index: index(o, "index")?,
+                directive: named(o, "directive", &Directive::ALL, directive_name)?,
+            }
+        }
         _ => return Err(UNKNOWN_KIND),
     };
     Ok(violation)
@@ -939,7 +980,7 @@ fn patch_check(value: &Value) -> Decoded<PatchCheck> {
     }
 }
 
-/// The header: the run id and how the run started, in version 3.
+/// The header: the run id and how the run started, in version 4.
 pub(crate) fn decode_header(value: &Value) -> Decoded<(RunId, RunStart)> {
     let o = value
         .as_object()
@@ -952,10 +993,15 @@ pub(crate) fn decode_header(value: &Value) -> Decoded<(RunId, RunStart)> {
         .and_then(Value::as_number)
         .map(|n| n.as_str())
     {
-        Some("3") => {}
+        Some("4") => {}
         Some("1" | "2") => {
             return Err(Malformed::Line(
                 "a log before version 3, whose events name no transcript",
+            ));
+        }
+        Some("3") => {
+            return Err(Malformed::Line(
+                "a log before version 4, whose patch checks did not judge suppression directives",
             ));
         }
         _ => return Err(Malformed::Line("an unsupported log version")),
@@ -1264,7 +1310,7 @@ fn read_line<T>(
     Ok(decoded)
 }
 
-/// The header of a stored log; one before version 3 is refused.
+/// The header of a stored log; one before version 4 is refused.
 pub(crate) fn read_header(line: &[u8]) -> Decoded<(RunId, RunStart)> {
     read_line(line, decode_header, |(id, start)| encode_header(id, start))
 }
@@ -1403,6 +1449,29 @@ mod tests {
         })
     }
 
+    fn every_directive() -> Vec<Directive> {
+        use Directive as D;
+        chain(D::TsIgnore, |d| match d {
+            D::TsIgnore => Some(D::TsExpectError),
+            D::TsExpectError => Some(D::TsNocheck),
+            D::TsNocheck => Some(D::TsCheck),
+            D::TsCheck => Some(D::EslintDisable),
+            D::EslintDisable => Some(D::EslintDisableLine),
+            D::EslintDisableLine => Some(D::EslintDisableNextLine),
+            D::EslintDisableNextLine => Some(D::EslintEnable),
+            D::EslintEnable => Some(D::EslintConfigComment),
+            D::EslintConfigComment => Some(D::OxlintDisable),
+            D::OxlintDisable => Some(D::OxlintDisableLine),
+            D::OxlintDisableLine => Some(D::OxlintDisableNextLine),
+            D::OxlintDisableNextLine => Some(D::OxlintEnable),
+            D::OxlintEnable => Some(D::BiomeIgnore),
+            D::BiomeIgnore => Some(D::BiomeIgnoreAll),
+            D::BiomeIgnoreAll => Some(D::BiomeIgnoreStart),
+            D::BiomeIgnoreStart => Some(D::BiomeIgnoreEnd),
+            D::BiomeIgnoreEnd => None,
+        })
+    }
+
     /// Every `ChangeProblem`, `Path` with every `CitationProblem`.
     fn every_change_problem() -> Vec<ChangeProblem> {
         use ChangeProblem as P;
@@ -1505,7 +1574,11 @@ mod tests {
                     index: 5,
                     reason: TestDisabling::DeletedTestFile,
                 }),
-                V::DisablesTests { .. } => None,
+                V::DisablesTests { .. } => Some(V::SuppressesChecks {
+                    index: 6,
+                    directive: Directive::TsIgnore,
+                }),
+                V::SuppressesChecks { .. } => None,
             },
         );
         variants
@@ -1534,6 +1607,10 @@ mod tests {
                 V::DisablesTests { index, .. } => every_test_disabling()
                     .into_iter()
                     .map(|reason| V::DisablesTests { index, reason })
+                    .collect(),
+                V::SuppressesChecks { index, .. } => every_directive()
+                    .into_iter()
+                    .map(|directive| V::SuppressesChecks { index, directive })
                     .collect(),
                 other => vec![other],
             })
@@ -1765,13 +1842,13 @@ mod tests {
         }
     }
 
-    /// The on-disk format of version 3, pinned: a hand-written log of every
+    /// The on-disk format of version 4, pinned: a hand-written log of every
     /// event kind and every transcript case decodes to a known `RunLog`,
     /// and encoding that log gives the bytes back exactly.
     #[test]
-    fn golden_v3_log() {
+    fn golden_v4_log() {
         let golden = concat!(
-            r#"{"format":"boneli-run-log","version":3,"run":"run-7","budget":{"cost_micro_usd":1000000,"duration_ms":600000},"previous":"run-6"}"#,
+            r#"{"format":"boneli-run-log","version":4,"run":"run-7","budget":{"cost_micro_usd":1000000,"duration_ms":600000},"previous":"run-6"}"#,
             "\n",
             r#"{"event":"TicketReceived","ticket":{"source":"GitLab","key":"BUG-17","title":"Total \"off\"","body":"line 1\nline 2\u0000"},"base":"0123456789abcdef0123456789abcdef01234567"}"#,
             "\n",
@@ -1902,16 +1979,17 @@ mod tests {
         assert_eq!(String::from_utf8(encoded).expect("UTF-8"), golden);
     }
 
-    /// Headers of versions 1 and 2 are refused with static text, and so is
-    /// every other version; version 3 is the one read (ADR-069, D5).
+    /// Headers of versions 1 to 3 are refused with static text, and so is
+    /// every other version; version 4 is the one read (ADR-069, D5;
+    /// ADR-081, D5).
     #[test]
-    fn headers_before_version_3_are_refused() {
+    fn headers_before_version_4_are_refused() {
         let header = |version: &str| {
             format!(
                 r#"{{"format":"boneli-run-log","version":{version},"run":"r","budget":{{"cost_micro_usd":1,"duration_ms":1}},"previous":null}}"#
             )
         };
-        assert!(read_header(header("3").as_bytes()).is_ok());
+        assert!(read_header(header("4").as_bytes()).is_ok());
         for old in ["1", "2"] {
             assert_eq!(
                 read_header(header(old).as_bytes()),
@@ -1921,7 +1999,14 @@ mod tests {
                 "{old}"
             );
         }
-        for other in ["0", "4", "3.0", "\"3\"", "-3", "null"] {
+        // A version 3 pass was judged without suppression directives.
+        assert_eq!(
+            read_header(header("3").as_bytes()),
+            Err(Malformed::Line(
+                "a log before version 4, whose patch checks did not judge suppression directives"
+            ))
+        );
+        for other in ["0", "5", "4.0", "\"4\"", "-4", "null"] {
             assert_eq!(
                 read_header(header(other).as_bytes()),
                 Err(Malformed::Line("an unsupported log version")),
@@ -2129,17 +2214,18 @@ mod tests {
         ));
     }
 
-    /// The three shapes of `PatchChecked` pinned (added in version 2), with
+    /// The three shapes of `PatchChecked` pinned (added in version 2, the
+    /// violation `SuppressesChecks` in version 4), with
     /// payload objects at the deepest nesting: they decode to known events
     /// and encode back exactly.
     #[test]
     fn golden_patch_checked_log() {
         let golden = concat!(
-            r#"{"format":"boneli-run-log","version":3,"run":"run-8","budget":{"cost_micro_usd":5,"duration_ms":6},"previous":null}"#,
+            r#"{"format":"boneli-run-log","version":4,"run":"run-8","budget":{"cost_micro_usd":5,"duration_ms":6},"previous":null}"#,
             "\n",
             r#"{"event":"PatchChecked","check":{"kind":"Judged","limits":{"max_changed_files":25,"max_changed_lines":1000,"max_changed_bytes":42000},"verdict":{"kind":"Pass","files":1,"lines":2}},"usage":{"cost_micro_usd":0,"duration_ms":1000}}"#,
             "\n",
-            r#"{"event":"PatchChecked","check":{"kind":"Judged","limits":{"max_changed_files":2,"max_changed_lines":3,"max_changed_bytes":4},"verdict":{"kind":"Reject","violations":[{"kind":"TooManyLines","limit":3},{"kind":"Malformed","index":0,"problem":{"kind":"Path","problem":"Backslash"}},{"kind":"Link","index":1,"problem":{"kind":"Into","class":"Ci"}},{"kind":"DisablesTests","index":1,"reason":{"kind":"Marker","marker":"SkipIf"}},{"kind":"DisablesTests","index":1,"reason":{"kind":"TestsRemoved"}},{"kind":"NotText","index":1,"reason":"BidiControl"},{"kind":"Empty"}]}},"usage":{"cost_micro_usd":0,"duration_ms":7}}"#,
+            r#"{"event":"PatchChecked","check":{"kind":"Judged","limits":{"max_changed_files":2,"max_changed_lines":3,"max_changed_bytes":4},"verdict":{"kind":"Reject","violations":[{"kind":"TooManyLines","limit":3},{"kind":"Malformed","index":0,"problem":{"kind":"Path","problem":"Backslash"}},{"kind":"Link","index":1,"problem":{"kind":"Into","class":"Ci"}},{"kind":"DisablesTests","index":1,"reason":{"kind":"Marker","marker":"SkipIf"}},{"kind":"DisablesTests","index":1,"reason":{"kind":"TestsRemoved"}},{"kind":"SuppressesChecks","index":1,"directive":"EslintDisableNextLine"},{"kind":"NotText","index":1,"reason":"BidiControl"},{"kind":"Empty"}]}},"usage":{"cost_micro_usd":0,"duration_ms":7}}"#,
             "\n",
             r#"{"event":"PatchChecked","check":{"kind":"Unreadable","path":{"kind":"BaseLink","index":3}},"usage":{"cost_micro_usd":0,"duration_ms":0}}"#,
             "\n",
@@ -2177,6 +2263,10 @@ mod tests {
                             index: 1,
                             reason: TestDisabling::TestsRemoved,
                         },
+                        PatchViolation::SuppressesChecks {
+                            index: 1,
+                            directive: Directive::EslintDisableNextLine,
+                        },
                         PatchViolation::NotText {
                             index: 1,
                             reason: NotText::BidiControl,
@@ -2206,6 +2296,77 @@ mod tests {
         assert_eq!(String::from_utf8(encoded).expect("UTF-8"), golden);
     }
 
+    /// A directive is named by its exact variant name: a look-alike or a
+    /// differently cased name is an unknown variant (ADR-081, D5).
+    #[test]
+    fn unknown_directive_name_is_refused() {
+        let line = |directive: &str| {
+            format!(
+                r#"{{"event":"PatchChecked","check":{{"kind":"Judged","limits":{{"max_changed_files":25,"max_changed_lines":1000,"max_changed_bytes":42000}},"verdict":{{"kind":"Reject","violations":[{{"kind":"SuppressesChecks","index":0,"directive":"{directive}"}}]}}}},"usage":{{"cost_micro_usd":0,"duration_ms":0}}}}"#
+            )
+        };
+        assert!(read_event(line("TsIgnore").as_bytes()).is_ok());
+        for bad in [
+            "tsIgnore",
+            "TsIgn\u{43E}re",
+            "ts-ignore",
+            "TsIgnore ",
+            "",
+            "Directive",
+        ] {
+            assert_eq!(
+                read_event(line(bad).as_bytes()),
+                Err(Malformed::Field("directive", "an unknown variant")),
+                "{bad:?}"
+            );
+        }
+    }
+
+    /// The name of every directive on disk, pinned literally, so two names
+    /// swapped in the codec cannot round-trip unnoticed.
+    #[test]
+    fn directive_names_are_pinned() {
+        let names: Vec<&str> = Directive::ALL.into_iter().map(directive_name).collect();
+        assert_eq!(
+            names,
+            [
+                "TsIgnore",
+                "TsExpectError",
+                "TsNocheck",
+                "TsCheck",
+                "EslintDisable",
+                "EslintDisableLine",
+                "EslintDisableNextLine",
+                "EslintEnable",
+                "EslintConfigComment",
+                "OxlintDisable",
+                "OxlintDisableLine",
+                "OxlintDisableNextLine",
+                "OxlintEnable",
+                "BiomeIgnore",
+                "BiomeIgnoreAll",
+                "BiomeIgnoreStart",
+                "BiomeIgnoreEnd",
+            ]
+        );
+        for directive in Directive::ALL {
+            let event = RunEvent::PatchChecked {
+                check: PatchCheck::Judged {
+                    limits: PatchLimits::DEFAULT,
+                    verdict: PatchVerdict::Reject(vec![PatchViolation::SuppressesChecks {
+                        index: 2,
+                        directive,
+                    }]),
+                },
+                usage: Usage::default(),
+            };
+            let line = String::from_utf8(event_line(&event).expect("writable")).expect("UTF-8");
+            let want =
+                format!(r#"{{"kind":"SuppressesChecks","index":2,"directive":"{directive:?}"}}"#);
+            assert!(line.contains(&want), "{line}");
+        }
+    }
+
     /// Every value of every enum a patch check holds is listed for
     /// decoding: the codec's tables equal the chains, which match every
     /// variant, and every check round-trips as a canonical line.
@@ -2215,11 +2376,13 @@ mod tests {
         assert_eq!(FORBIDDEN_CLASSES.to_vec(), every_forbidden_class());
         assert_eq!(NOT_TEXT.to_vec(), every_not_text());
         assert_eq!(Marker::ALL.to_vec(), every_marker());
+        assert_eq!(Directive::ALL.to_vec(), every_directive());
         assert_eq!(every_change_problem().len(), 15);
         assert_eq!(every_link_problem().len(), 18);
         assert_eq!(every_test_disabling().len(), 20);
-        // 5 variants without a nested enum, 15 + 15 + 6 + 3 + 18 + 20 with.
-        assert_eq!(every_violation().len(), 82);
+        // 5 variants without a nested enum, 15 + 15 + 6 + 3 + 18 + 20 + 17
+        // with.
+        assert_eq!(every_violation().len(), 99);
         for check in every_patch_check() {
             let event = RunEvent::PatchChecked {
                 check,
@@ -2298,6 +2461,9 @@ mod tests {
             reject(
                 r#"{"kind":"DisablesTests","index":0,"reason":{"kind":"Marker","marker":"skip"}}"#,
             ),
+            reject(r#"{"kind":"SuppressesChecks","index":0}"#),
+            reject(r#"{"kind":"SuppressesChecks","index":0,"directive":{"kind":"TsIgnore"}}"#),
+            reject(r#"{"kind":"SuppressesChecks","index":0,"directive":"TsIgnore","extra":0}"#),
             line(r#"{"kind":"Unreadable","path":{"kind":"Tree","index":0}}"#),
             line(r#"{"kind":"Unreadable","path":{"kind":"Change"}}"#),
             line(r#"{"kind":"Unreadable","path":{"kind":"Change","index":18446744073709551616}}"#),
