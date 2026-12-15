@@ -934,6 +934,8 @@ pub fn sound() -> ReplicaScript {
         setup_fails_on: Vec::new(),
         setup_needs: Vec::new(),
         data_fails: false,
+        overlapping: false,
+        suite_pipelines: Vec::new(),
     }
 }
 

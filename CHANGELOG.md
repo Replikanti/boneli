@@ -2607,6 +2607,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the verdict of each shape, and `scripted_fixture`'s agent declares a
   `grep` lint, which is kept, and a `/bin/true` typecheck, which J9
   drops; the node fixture gains `util/greet.js`, its one place.
+- Counted cases per suite (#303 part 1, ADR-082, proposed): a counted
+  run of the env builder runs its suites one at a time, with a token per
+  test file and suite planted just before the suite, and J7 judges each
+  (file, suite) cell, so suites that run one file each once are judged
+  and a rerun in either is refused (but for a command that recognizes the
+  tokens, which can hide a suite's token for a rerun and put it back,
+  ADR-082 D2); plant pods per plant group when
+  suites run each other's files; the pod adapter plants consecutive
+  empty files in one exec (`PLANT_EMPTY_SCRIPT`) per 98,301 bytes of
+  paths, each with its NUL and its `argv` pointer; the `node:test`
+  counted block waits without timer functions, so a file's fake timers
+  no longer cancel its counted cases. Fixture runs
+  `agent::env_builder_overlap::scripted_overlap` and
+  `scripted_overlap_rerun` in `oci-acceptance`.
 
 ### Changed
 

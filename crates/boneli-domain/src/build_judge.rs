@@ -69,14 +69,19 @@ pub enum JudgeRule {
     /// file as a whole not green in either pod.
     SingleSurfaces,
     /// J6: the plant file routes to its own suite, and each planted name
-    /// occurs at most once in a report.
+    /// occurs at most once in a report. Suites that run each other's
+    /// files take their plants in separate pods (plant groups, ADR-082
+    /// D3), so a planted name of one group never reaches another's run.
     Routing,
     /// J7: every counted run (the trial and both confirmations) of an
     /// agent's configuration carries the flaky case beside the
     /// repository's own tests, and shows each planted file executed
     /// once: the flaky case failed by its own mark, the pass case passed,
     /// one tally line per planted case, and every repository case passed
-    /// (ADR-072, D13).
+    /// (ADR-072, D13). Judged per test file and suite: each suite runs
+    /// with its own token beside every file, and a file the suite's
+    /// report holds ran exactly once under that token, one it does not
+    /// hold not at all (ADR-082, D2).
     Counted,
 }
 

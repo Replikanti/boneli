@@ -34,8 +34,8 @@ use std::path::Path;
 use boneli_app::contract;
 use boneli_app::{
     CaseFailure, CaseOutcome, EgressSession, EnvironmentAgent, ExitStatus, FailureKind,
-    ImageOrigin, Refusals, RelativePath, Replica, ReplicaConfig, SuiteRun, TallySession, TestCase,
-    TestReport, replay_build,
+    ImageOrigin, PLANT_TOKEN_RUN, Refusals, RelativePath, Replica, ReplicaConfig, SuiteRun,
+    TallySession, TestCase, TestReport, replay_build,
 };
 use boneli_domain::build_judge::{self, PLANT_SNAPSHOT, REQUIRED};
 use boneli_domain::{
@@ -1251,9 +1251,10 @@ fn counted_lines(
         lines.push((
             format!("{l}.counted.{}", k + 1),
             format!(
-                "attempt {}, report green {}, passed {}, failed {}, errored {}, skipped {}, \
-                 empty suites {}, joined names {}, failure types {:?}",
+                "attempt {}, {} suite report(s), report green {}, passed {}, failed {}, \
+                 errored {}, skipped {}, empty suites {}, joined names {}, failure types {:?}",
                 c.attempt,
+                c.suites,
                 c.green,
                 c.passed,
                 c.failed,
@@ -1294,7 +1295,8 @@ fn counted_lines(
     }
     let last = run.proposals;
     // The judged attempt's counted runs: the trial and both confirmations,
-    // each a baseline report and a tally session, before P1's session.
+    // each its suites' reports merged and a tally session, before P1's
+    // session (#303, ADR-082 D1).
     let counted: Vec<_> = run
         .meter
         .counted
@@ -1303,9 +1305,19 @@ fn counted_lines(
         .collect();
     if counted.len() != 3 {
         failures.push(format!(
-            "{l}: {} counted baseline(s) in the judged attempt, 3 expected",
+            "{l}: {} counted run(s) in the judged attempt, 3 expected",
             counted.len()
         ));
+    }
+    // Each counted run runs every suite in its own call (#303, ADR-082
+    // D1), so each merges one report per suite.
+    for c in &counted {
+        if usize::try_from(c.suites).ok() != Some(suites) {
+            failures.push(format!(
+                "{l}: counted run {} merged {} suite report(s), {suites} expected",
+                c.run, c.suites
+            ));
+        }
     }
     let judged_sessions: Vec<_> = sessions.iter().filter(|s| s.0 == last).collect();
     if judged_sessions.len() < JUDGED_TALLY_SESSIONS {
@@ -1392,9 +1404,10 @@ fn row_verdict(row: &VitestRow, run: &BuildRun) -> (String, Vec<String>) {
 
 /// One check run of the sound row's adopted configuration and what it
 /// must show: the plain baseline green, its passes per file read from the
-/// report ([`report_files`]), as many files as the trial's tally has
-/// tokens (one per test file that ran), and as many passes as the suites
-/// and the build's three counted runs gave.
+/// report ([`report_files`]), as many files as the trial's tally counted
+/// ([`counted_files`]: its tokens are one per test file and suite that
+/// ran it, #303, so a file two suites run is one file), and as many
+/// passes as the suites and the build's three counted runs gave.
 fn check_failures(run: &BuildRun, check: &CheckRun) -> Vec<String> {
     let l = run.label;
     if let Some(why) = &check.failure {
@@ -1415,17 +1428,13 @@ fn check_failures(run: &BuildRun, check: &CheckRun) -> Vec<String> {
         .iter()
         .zip(&run.tally_attempts)
         .find(|(_, attempt)| **attempt == run.proposals);
-    let tokens: BTreeSet<&str> = trial
+    let lines: Vec<&str> = trial
         .iter()
         .flat_map(|(record, _)| &record.lines)
-        .filter_map(|line| line.split_once(' ').map(|(token, _)| token))
+        .map(String::as_str)
         .collect();
-    if check.files.len() != tokens.len() {
-        failures.push(format!(
-            "{l}: the check run's report names {} file(s), the trial ran {}",
-            check.files.len(),
-            tokens.len()
-        ));
+    if let Some(problem) = files_against_tally(&check.files, &lines) {
+        failures.push(format!("{l}: {problem}"));
     }
     let passed: u64 = check.files.values().sum();
     let suites: u64 = check.suites.iter().map(|(_, n)| n).sum();
@@ -1447,6 +1456,57 @@ fn check_failures(run: &BuildRun, check: &CheckRun) -> Vec<String> {
         }
     }
     failures
+}
+
+/// The test files a counted run's tally lines name (#303, ADR-082 D1):
+/// a token `<name>-run-RR-SS-<id>-<n>` counts file `n` of run `RR` in
+/// suite `SS`, so the file is `(name, n)` whatever the suite; a line
+/// whose token has no such form is `Err` with the token.
+fn counted_files<'a>(lines: &[&'a str]) -> Result<BTreeSet<(&'a str, &'a str)>, &'a str> {
+    let mut files = BTreeSet::new();
+    for line in lines {
+        let token = line.split_once(' ').map_or(*line, |(token, _)| token);
+        let file = token
+            .rsplit_once(PLANT_TOKEN_RUN)
+            .and_then(|(name, rest)| {
+                let (_, n) = rest.rsplit_once('-')?;
+                let mut parts = rest.splitn(3, '-');
+                let numbered = |p: &str| p.len() == 2 && p.bytes().all(|b| b.is_ascii_digit());
+                let (run, suite) = (parts.next()?, parts.next()?);
+                (numbered(run)
+                    && numbered(suite)
+                    && !n.is_empty()
+                    && n.bytes().all(|b| b.is_ascii_digit()))
+                .then_some((name, n))
+            })
+            .ok_or(token)?;
+        files.insert(file);
+    }
+    Ok(files)
+}
+
+/// Whether the check run's report names as many files as the trial's
+/// tally counted ([`counted_files`]); `None` when it does and the tally
+/// holds a token at all.
+fn files_against_tally(files: &BTreeMap<String, u64>, lines: &[&str]) -> Option<String> {
+    let counted = match counted_files(lines) {
+        Ok(counted) => counted,
+        Err(token) => {
+            return Some(format!(
+                "the trial's tally holds a token {token:?} of no file"
+            ));
+        }
+    };
+    if counted.is_empty() {
+        return Some("the trial's tally session holds no token".to_owned());
+    }
+    (files.len() != counted.len()).then(|| {
+        format!(
+            "the check run's report names {} file(s), the trial ran {}",
+            files.len(),
+            counted.len()
+        )
+    })
 }
 
 /// Runs a replica's four vitest rows on one rig and asserts each.
@@ -1548,4 +1608,51 @@ fn vitest_cal_diy() {
 #[ignore = "network: fetches Documenso from GitHub, pulls node:24 and postgres:15, runs npm ci through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn vitest_documenso() {
     vitest_rows_on(&DOCUMENSO, "vdoc");
+}
+
+/// Review run 2 of #303: a file two suites run sends its lines under two
+/// tokens, one per suite, and is still one file of the check run's
+/// report. The fixture's overlap shape, three files of which one runs in
+/// both suites: four tokens, three files, no problem; counting tokens
+/// would have found four. A report short of a file, a tally without a
+/// line and a token of no file are each a problem.
+#[test]
+fn check_run_files_count_a_file_once_over_its_suites() {
+    let line = |name: &str, suite: &str, n: u32| format!("{name}-run-01-{suite}-b0a1-{n} pass");
+    let lines = [
+        line("clock.timers.test.js", "00", 0),
+        line("clock.timers.test.js", "01", 0),
+        line("a.test.js", "01", 1),
+        line("b.test.js", "01", 2),
+    ];
+    let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let tokens: BTreeSet<&str> = lines
+        .iter()
+        .filter_map(|line| line.split_once(' ').map(|(token, _)| token))
+        .collect();
+    assert_eq!(tokens.len(), 4, "the comparison this replaces");
+    let files: BTreeMap<String, u64> = [
+        "test/clock.timers.test.js",
+        "test/a.test.js",
+        "test/b.test.js",
+    ]
+    .into_iter()
+    .map(|f| (f.to_owned(), 1))
+    .collect();
+    assert_eq!(files_against_tally(&files, &lines), None);
+    // Two files of one name in two directories stay two (their numbers).
+    let twins = [line("a.test.js", "00", 0), line("a.test.js", "00", 1)];
+    let twins: Vec<&str> = twins.iter().map(String::as_str).collect();
+    assert_eq!(counted_files(&twins).map(|f| f.len()), Ok(2));
+    let mut short = files.clone();
+    short.remove("test/b.test.js");
+    let problem = files_against_tally(&short, &lines).expect("a file short");
+    assert!(
+        problem.contains("names 2 file(s), the trial ran 3"),
+        "{problem}"
+    );
+    let none = files_against_tally(&files, &[]).expect("no token");
+    assert!(none.contains("holds no token"), "{none}");
+    let odd = files_against_tally(&files, &["a.test.js-run-1-00-b0a1-0 pass"]).expect("no file");
+    assert!(odd.contains("of no file"), "{odd}");
 }
