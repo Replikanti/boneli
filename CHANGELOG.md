@@ -2522,7 +2522,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   checkout does not track. Repository metadata passes only at the same
   path as in pod B. The refused pod is closed with no run in it. The fix
   gate also refuses, before any pod, a change at, above or beneath a base
-  symlink whose target resolves at, above or beneath a runner path; a
+  symlink whose target resolves at, above or beneath a runner path, or
+  at, above or beneath any path that symlink's resolution enters; a
   target the resolution cannot follow (absolute, out of the root, not
   UTF-8, too long, over 40 links) counts as one. `boneli_domain::patch`'s
   `MAX_HOPS` and `MAX_TARGET` are public for it. The replica acceptance
@@ -2531,8 +2532,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   runs at open. Measured on both legs (ADR-079, "Measured"): one check
   takes at most 0.69 s on Cal.diy, two base opens add the same paths and
   change none on both replicas, and a FIFO or an empty folder at an
-  absent runner path, which the export does not hold, still lets 22 of
-  26 runs of the shipped runners pass, so ADR-079 stays proposed.
+  absent runner path, which the export does not hold, gives the result
+  of the run with the name absent in 22 of 26 runs of the shipped
+  runners and a failure in the other 4; the operator accepted that as
+  known limit 3 with #305 as its closure, and ADR-079 is accepted. The
+  pod adapter refuses a `Verify` pod of a configuration with a service
+  in the first container, which holds the workspace and would outlive
+  the check.
 
 ### Changed
 

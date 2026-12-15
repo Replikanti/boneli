@@ -12,8 +12,10 @@
 //!   operator lists the target instead.
 //!   A base link elsewhere whose target resolves at, above or beneath a
 //!   runner path leaves the base as it is, but a change at, above or
-//!   beneath such a link is refused: it puts other content where a reader
-//!   of the link found the runner path (ADR-079, D4).
+//!   beneath such a link, or any path its resolution enters (a folder or
+//!   a link on the way, one it leaves again with `..` too), is refused: it
+//!   puts other content where a reader of the link found the runner path
+//!   (ADR-079, D4).
 //! - **babel-plugin-macros names** (ADR-065 D2's requirement): the plugin
 //!   runs in vitest's own process, reads its configuration from the folder
 //!   of every file that uses a macro and every folder above it, and loads
@@ -177,12 +179,22 @@ pub(crate) fn macro_name(path: &str) -> Option<&'static str> {
 /// folder, the target's components in order, `..` dropping the last one,
 /// and every prefix that is itself one of `links` replaced by its target.
 ///
+/// Every path the resolution enters, a folder it later leaves with `..`
+/// and a link it replaces by its target included, is given to `entered`
+/// as it is entered: another entry at one of them, or above one, sends a
+/// reader of the link elsewhere. Nothing keeps them, so a long chain of
+/// long targets costs its bytes, not their square.
+///
 /// `None` is a link the checkout cannot resolve, which fails closed: an
 /// absolute target or a `..` with nothing left to drop (the pod mounts the
 /// tree at a folder of its own, so either can lead back into it), a target
 /// that is not UTF-8 or longer than [`MAX_TARGET`], and a link past the
 /// [`MAX_HOPS`] a resolution on Linux follows, the first one included.
-fn resolve_base_link(path: &str, links: &BTreeMap<&str, &[u8]>) -> Option<String> {
+fn resolve_base_link(
+    path: &str,
+    links: &BTreeMap<&str, &[u8]>,
+    mut entered: impl FnMut(&str),
+) -> Option<String> {
     let components = |target| -> Option<Vec<&str>> {
         let target: &[u8] = target;
         if target.len() > MAX_TARGET || target.starts_with(b"/") {
@@ -212,6 +224,7 @@ fn resolve_base_link(path: &str, links: &BTreeMap<&str, &[u8]>) -> Option<String
                     at.push('/');
                 }
                 at.push_str(name);
+                entered(&at);
                 if let Some(target) = links.get(at.as_str()) {
                     hops += 1;
                     if hops > MAX_HOPS {
@@ -280,7 +293,21 @@ pub(crate) fn check(diff: &str, patch: &Patch, runner: &[RelativePath]) -> Resul
         .map(|l| (l.path.as_str(), l.target.as_slice()))
         .collect();
     for (number, link) in patch.base_links.iter().enumerate() {
-        let target = resolve_base_link(&link.path, &links);
+        // The first change at, above or beneath the link or a path its
+        // resolution enters.
+        let mut first = patch
+            .changes
+            .iter()
+            .position(|c| related(&c.path, &link.path));
+        let target = resolve_base_link(&link.path, &links, |on_the_way| {
+            let limit = first.unwrap_or(patch.changes.len());
+            if let Some(index) = patch.changes[..limit]
+                .iter()
+                .position(|c| related(&c.path, on_the_way))
+            {
+                first = Some(index);
+            }
+        });
         // The root is above every runner path, and a link that cannot be
         // resolved counts as leading to each of them.
         let leads_to = |r: &&RelativePath| match target.as_deref() {
@@ -290,17 +317,13 @@ pub(crate) fn check(diff: &str, patch: &Patch, runner: &[RelativePath]) -> Resul
         let Some(r) = runner.iter().find(leads_to) else {
             continue;
         };
-        if let Some(index) = patch
-            .changes
-            .iter()
-            .position(|c| related(&c.path, &link.path))
-        {
+        if let Some(index) = first {
             return Err(failure(
                 diff,
                 &format!(
-                    "change {index} is at, above or beneath symlink {number} of the base, which \
-                     {} the runner path {:?}, so no diff under verification may touch it \
-                     (ADR-079, D4)",
+                    "change {index} is at, above or beneath symlink {number} of the base or a \
+                     path its resolution goes through, and the symlink {} the runner path {:?}, \
+                     so no diff under verification may touch it (ADR-079, D4)",
                     if target.is_some() {
                         "leads to"
                     } else {
@@ -582,7 +605,10 @@ mod tests {
         for (link, _) in links {
             refused(link, &links, &[".env"]);
         }
-        assert_eq!(at("b/four", &links, &[".env"]), Ok(()));
+        // `b` is a folder the resolution enters, so a path beneath it is
+        // refused too, though only `b/two` and `b/three` are on the way.
+        refused("b/four", &links, &[".env"]);
+        assert_eq!(at("c/four", &links, &[".env"]), Ok(()));
     }
 
     /// A folder on the way that is a link: `cfg/x` is `real/x`, and a `..`
@@ -595,6 +621,62 @@ mod tests {
         let links = [("cfg", &b"deep/real"[..]), ("l", b"cfg/../x.ts")];
         refused("l", &links, &["deep/x.ts"]);
         assert_eq!(at("l", &links, &["x.ts"]), Ok(()));
+    }
+
+    /// Review run 1 of #288 part 2: a change at a path the resolution only
+    /// passes through sends the link elsewhere. Retargeting `cfg` to
+    /// `evil/sub` makes `l` read `evil/x.ts`; replacing the folder `d` by a
+    /// link makes `d/../.env` another file. Every path the resolution
+    /// enters is protected, at, above and beneath.
+    #[test]
+    fn change_on_the_way_of_a_base_link_is_refused() {
+        let links = [("cfg", &b"deep/real"[..]), ("l", b"cfg/../x.ts")];
+        let runner = &["deep/x.ts"];
+        for on_the_way in ["cfg", "deep/real", "deep/real/keep.ts"] {
+            refused(on_the_way, &links, runner);
+        }
+        // `deep` is above the runner path itself.
+        assert!(at("deep", &links, runner).is_err());
+        // Off the way, and the same change when `l` leads to no runner path.
+        assert_eq!(at("evil/x.ts", &links, runner), Ok(()));
+        assert_eq!(at("cfg", &links, &["x.ts"]), Ok(()));
+        // A real folder on the way, which the fix replaces by a link: the
+        // change is at `d`, whatever the new entry is.
+        let links = [("l", &b"d/../.env"[..])];
+        refused("d", &links, &[".env"]);
+        assert_eq!(at("e", &links, &[".env"]), Ok(()));
+        // A link in a chain, not only the first.
+        let links = [("a", &b"b"[..]), ("b", b"c/../.env"), ("c", b"real")];
+        for on_the_way in ["a", "b", "c", "real"] {
+            refused(on_the_way, &links, &[".env"]);
+        }
+    }
+
+    /// The detail names the first change on the way, not the one a later
+    /// path of the resolution meets.
+    #[test]
+    fn first_change_on_the_way_is_named() {
+        let base_links = vec![
+            BaseLink {
+                path: String::from("cfg"),
+                target: b"deep/real".to_vec(),
+            },
+            BaseLink {
+                path: String::from("l"),
+                target: b"cfg/../x.ts".to_vec(),
+            },
+        ];
+        let patch = Patch {
+            changes: vec![change("cfg"), change("deep/real/keep.ts")],
+            base_links,
+        };
+        let runner = [RelativePath::parse("deep/x.ts").expect("fixed path")];
+        let got = check("the fix", &patch, &runner).expect_err("refused");
+        assert!(
+            got.detail().starts_with("the fix: change 0 is at"),
+            "{}",
+            got.detail()
+        );
     }
 
     /// `n` links, `l00 -> l01 -> ... -> other.txt`.
@@ -626,8 +708,10 @@ mod tests {
                 assert_eq!(at("l00", &links, runner), Ok(()), "{n}");
             } else {
                 refused("l00", &links, runner);
-                // The second link's own chain is 40 long.
-                assert_eq!(at("l01", &links, runner), Ok(()), "{n}");
+                // The second link is on the way of the first, which fails
+                // closed; on its own its chain is 40 long.
+                refused("l01", &links, runner);
+                assert_eq!(at("l01", &links[1..], runner), Ok(()), "{n}");
             }
         }
     }

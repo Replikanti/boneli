@@ -3705,3 +3705,51 @@ fn code_checks_run_at_their_time() {
     assert!(at("setup-2") < at("check typecheck"), "{order:?}");
     assert!(at("check typecheck") < at("seed"), "{order:?}");
 }
+
+/// A service in the first container, which holds the workspace, outlives
+/// the gates' check of what the open wrote (ADR-079, D1): a `Verify` pod
+/// of such a configuration is refused before it exists, through `open`
+/// and `open_checked`; an `Agent` pod still opens, and the layer stays
+/// releasable.
+#[test]
+fn verify_pod_refuses_a_service_beside_the_workspace() {
+    let rig = Rig::new();
+    let config = edited(
+        "name = \"postgres\"\ncontainer = \"db\"",
+        "name = \"postgres\"\ncontainer = \"app\"",
+    );
+    let prepared = rig.prepare(&config).expect("prepare");
+    let creates = rig.sandbox.creates();
+    let refused = |got: Result<ReplicaPodId, ReplicaError>| {
+        assert!(
+            matches!(&got, Err(ReplicaError::Config { detail })
+                if detail.starts_with("service 0 runs in the container \"app\"")
+                    && detail.ends_with("(ADR-079, D1)")),
+            "{got:?}"
+        );
+    };
+    refused(
+        rig.pods
+            .open(&prepared, Phase::Verify, &workspace(), Vec::new()),
+    );
+    refused(
+        rig.pods
+            .open_checked(&prepared, &workspace())
+            .map(|(pod, _)| pod),
+    );
+    assert_eq!(rig.sandbox.creates(), creates, "no pod was created");
+    let pod = rig
+        .pods
+        .open(&prepared, Phase::Agent, &workspace(), Vec::new())
+        .expect("an Agent pod opens");
+    rig.pods.close(&pod).expect("close");
+    rig.pods.release(&prepared).expect("release");
+    assert_eq!(rig.sandbox.live_layers(), 0);
+    // The service in its own container: the Verify pod opens.
+    let prepared = rig.prepare(&green()).expect("prepare");
+    let pod = rig
+        .pods
+        .open(&prepared, Phase::Verify, &workspace(), Vec::new())
+        .expect("a Verify pod opens");
+    rig.pods.close(&pod).expect("close");
+}

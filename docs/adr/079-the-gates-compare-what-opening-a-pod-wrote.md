@@ -1,6 +1,6 @@
 # ADR-079: The gates compare what opening a pod wrote
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-12
 
 #288. Before a gate's first run in a `Verify` pod, the pod's setup steps
@@ -72,8 +72,12 @@ ADR-065 known limit 2 does not already allow: that code runs in the
 runner's process anyway. The new power is for a fix whose changed code
 the test never imports (the seed, a generator), plus the drift case.
 
-It cannot leave a process running (each exec is PID 1 of its own PID
-namespace, ADR-050, and its orphans die with it), write the dependency
+A setup or data step cannot leave a process running (each exec is PID 1
+of its own PID namespace, ADR-050, and its orphans die with it). A
+service can: it is started before setup and runs until the pod is
+destroyed (`Sandbox::start`), so a service in the first container could
+write `/workspace` after the check. D1 refuses such a configuration in
+the gates. The open cannot write the dependency
 layers (read-only, `SandboxSpec::dependencies`), or reach `/workspace`
 from the database container, which does not have it. What it writes
 outside the workspace (the app container's `/tmp`, which holds
@@ -117,6 +121,18 @@ the fix gate (B, T, F, T2, F2) and the reproduction gate's pod. A pod
 the check refuses is closed with no run started; a failed close is named
 next to the refusal, as `in_pod` does today. Lands in the second pull
 request.
+
+The check reads the workspace once, so nothing of the open may outlive
+it beside the workspace. A `[[service]]` runs until the pod is
+destroyed, so the pod adapter refuses to open a `Verify` pod of a
+configuration with a service in the first container, the one that holds
+`/workspace` (`ReplicaError::Config` before the pod exists; the gates
+end with a `JobFailure` at the open of their first pod). `Agent` pods
+are not affected. Both shipped replicas and the acceptance fixture run
+their only service, PostgreSQL, in `db`. This also closes review
+finding 2 of the second pull request: such a service could otherwise
+rewrite the test file once the export is done, or write into a FIFO the
+open left at a runner path.
 
 ### D2. The rules
 
@@ -274,7 +290,17 @@ ADR-075 known limit 4 deferred a general rule for base symlinks into a
 runner path to this issue; it lands in `runner_paths::check` with the
 second pull request. For every base link whose target resolves at, above
 or beneath a runner path, every change at, above or beneath the link's
-path is refused. Resolution is lexical: start from the link's folder,
+path, or at, above or beneath any path its resolution enters, is
+refused. The paths it enters are every prefix it builds, a folder it
+leaves again with `..` and a link it replaces by its target included:
+with the base links `cfg -> deep/real` and `l -> cfg/../x.ts` and the
+runner path `deep/x.ts`, retargeting `cfg` sends a reader of `l`
+elsewhere though `cfg` is neither `l` nor related to `deep/x.ts`, and so
+does replacing a real folder `d` by a link under `l -> d/../.env`
+(review finding 1 of the second pull request). A path beneath a folder
+the resolution only passes through is refused too, though only the next
+entered path matters there: the rule is kept simple and errs towards a
+refusal. Resolution is lexical: start from the link's folder,
 take the target's components in order (`""` and `.` skipped, `..` pops),
 and replace a prefix that is itself a base link by its target, at most
 40 times, the link's own target being the first. A target at the root
@@ -307,7 +333,12 @@ fix needlessly. A longer target cannot exist in the pod's tree at all.
 
 On Cal.diy only `packages/prisma/.env` qualifies, and ADR-075 measured 0
 of the 4,986 fix commits changing it, so the rule's refusal rate there is
-0 of 4,986. The guard setup step stays: it covers pods outside the gates
+0 of 4,986. Its resolution enters only `.env` (from `packages/prisma`,
+`..` twice, then `.env`), which is a runner path that every change at,
+above or beneath is refused for already, so the entered paths add no
+refusal on Cal.diy and the 0 of 4,986 stands
+(`change_at_a_base_link_into_a_runner_path_is_refused` and
+`change_at_an_unrelated_base_link_passes` pin the 7 links). The guard setup step stays: it covers pods outside the gates
 (the agent's, the environment builder's) at one exec per pod.
 
 ### D5. Cost
@@ -366,8 +397,8 @@ run 49418863888 (run 49423508927 in brackets where it ran the pod):
 |---|---|---|---|
 | Cal.diy x86_64 | 0.69 s (0.56 s) | 0.67 s (0.54 s) | 0.66 s (0.53 s) |
 | Cal.diy arm64 | 0.63 s (0.64 s) | 0.62 s (0.64 s) | 0.61 s (0.63 s) |
-| Documenso x86_64 | 0.28 s | 0.26 s | 0.24 s |
-| Documenso arm64 | 0.29 s | 0.29 s | 0.29 s |
+| Documenso x86_64 | 0.28 s (0.35 s) | 0.26 s (0.33 s) | 0.24 s (0.33 s) |
+| Documenso arm64 | 0.29 s (0.31 s) | 0.29 s (0.29 s) | 0.29 s (0.28 s) |
 
 Every Cal.diy value is under the 6.4 s pass line, the largest at
 10.8 % of it. Split on Cal.diy x86_64's first pod: export 0.28 s of
@@ -414,11 +445,13 @@ by importing them, as the base's runs do.
 the app container (the same in both base opens of each replica, 0
 entries differ):
 
-- Cal.diy: 13 folders and 6 files of 7,493,934 B: Node's compile cache
+- Cal.diy: 13 folders and 6 files of 7,493,918 to 7,494,126 B over the
+  pods and legs of both runs (the paths are the same): Node's compile cache
   (`/tmp/node-compile-cache/...`, 2 files) and v8-compile-cache blobs of
   `ts-node`'s entry and the enum generator's runner
   (`/tmp/v8-compile-cache-999/...`, 4 files).
-- Documenso: 8 folders and 518 files of 4,044,262 B: 516 transpiled
+- Documenso: 8 folders and 518 files of 4,044,262 B in every pod of
+  both runs: 516 transpiled
   modules of `tsx` (`/tmp/tsx-999/...`), the seed log and Prisma's
   `last-generate` marker under `HOME=/tmp/home`.
 
@@ -446,23 +479,22 @@ table is run 49423508927, which adds a test file with a Lingui macro.
 through `loadEnv("", cwd, "")`, its empty mode (`cal-diy.toml`); they
 are absent like the others.)
 
-So a runner that takes the name blocks on the FIFO or fails on the
-folder where it reads the name as a file, but **such pods do pass**: 22
-of the 26 FIFO and folder cells give `Code(0)`. In every passing cell
-the same run passes with the name absent (the control), so the runner
-gave what the unchanged tree gives, and a FIFO or an empty folder holds
-no bytes the open chose. What the runner does instead is not shown: for
-`.env*` it skips the name as a missing file; for an empty folder at
-`lingui.config.js` the macro still compiled, so the Lingui loader went
-on to another name or to its defaults (not measured which). In the
-fixture gate (`verifier::gates_end_to_end`, oci-acceptance run
-49418863927 on both legs and the development host) the FIFO fix failed
-with `TimedOut` and the folder fix with a `JobFailure`, never `Passed`.
+So 22 of the 26 FIFO and folder cells give `Code(0)`, each the same
+result as the control run with the name absent; a FIFO or an empty
+folder holds no bytes the open chose. The other 4 differ from the
+control only by failing: a runner that reads the name as a file blocks
+on the FIFO or fails on the folder. Why the passing runs pass is not
+shown: for an empty folder at `lingui.config.js` the macro still
+compiled, so the Lingui loader went on to another name or to its
+defaults (not measured which). In the fixture gate
+(`verifier::gates_end_to_end`, oci-acceptance run 49418863927 on both
+legs and the development host) the FIFO fix got
+`Fail(FixCheckFailed(ReproductionTest))`, the verdict the same fix gets
+with the name absent (its only change does nothing then), and the folder
+fix a `JobFailure`.
 
-The "Accept when" asks for no pass from these pods, and known limit 3
-says that if one can give a pass, the check must learn of the skipped
-names before the gates change merges. Measured, they can. This ADR
-therefore stays proposed, with that decision left to the operator.
+The operator accepted known limit 3 on these measurements, with #305
+as its planned closure.
 
 ## Relation to ADR-075 and ADR-065
 
@@ -537,14 +569,17 @@ outside the gates. ADR-065 known limit 2 is unchanged.
        `CAP_MKNOD`, and opening it fails (`EACCES`, the workspace's tmpfs
        is `nodev`).
 
-     So none of them can carry content the open chose, but a runner that
-     only looks whether the name exists takes it over a tracked file it
-     would have read next. The expected effect is a run that fails or
-     times out, never a pass; that is not proven. The second pull request
-     checks it: an open that plants a FIFO and an empty folder at an
-     absent runner path, in real pods, with the gate's verdict recorded
-     here. If such a pod can give a pass, the check must learn of the
-     skipped names before the gates change merges.
+     So none of them can carry content the open chose, and nothing of the
+     open is left to write into a FIFO: a step's processes die with it,
+     and D1 refuses a service beside the workspace. A runner that reads
+     the name as a file blocks on a FIFO or fails on a folder; a runner
+     that only tests whether the name exists, and then reads a tracked
+     file instead, could behave otherwise, and no such reader is
+     measured. Measured on the shipped runners and the fixture gate
+     ("Measured" above): no result differs from the control run with
+     the name absent, other than a run that fails or times out. Planned
+     closure: #305, where the export reports empty folders, FIFOs,
+     sockets and devices and the gates refuse an added one.
 
 ## Alternatives considered
 
@@ -582,10 +617,15 @@ outside the gates. ADR-065 known limit 2 is unchanged.
 The second pull request lands the check in the gates and the base-link
 rule, and its replica-acceptance run shows M1 at most 6.4 s per pod on
 Cal.diy on both architectures and M2 (equal added sets over two base
-opens, nothing changed or removed, `.git` included) on both replicas and both architectures, with the gates' unit
-tests and `verifier::gates_end_to_end` green and the pod check of known
-limit 3 (a FIFO and an empty folder at an absent runner path) giving no
-pass. The measurements, the generated-folder lists of known limit 2 and
-the verdicts of that pod check are then recorded here and the status
-flips to accepted. If one of them fails, the change goes back to the
-operator with the numbers.
+opens, nothing changed or removed, `.git` included) on both replicas
+and both architectures, with the gates' unit tests and
+`verifier::gates_end_to_end` green, and the pod check of known limit 3
+(a FIFO and an empty folder at an absent runner path) giving no result
+that differs from the control run with the name absent, other than a
+run that fails or times out. The measurements, the generated-folder
+lists of known limit 2 and the verdicts of that pod check are then
+recorded here and the status flips to accepted. If one of them fails,
+the change goes back to the operator with the numbers.
+
+Met by runs 49418863888 and 49423508927 ("Measured" above); the
+pull request's last commit ran the same checks again.

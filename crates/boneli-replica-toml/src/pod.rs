@@ -26,7 +26,9 @@
 //!   steps, loads it as the snapshot through `DataSnapshot`, drops the
 //!   seed and applies ADR-048's sizing rule to the file system of the
 //!   server's data directory before any copy. Any failure destroys the
-//!   pod. **open_checked** opens a `Verify` pod the same way and runs
+//!   pod. A `Verify` pod is refused, before it exists, when a service runs
+//!   in the first container, which holds the workspace (ADR-079, D1).
+//!   **open_checked** opens a `Verify` pod the same way and runs
 //!   every declared check at its time (ADR-075, D3): one with
 //!   `after_setup = false` right after the create, before any service
 //!   starts and before any setup or data step, so no code of the
@@ -424,6 +426,31 @@ fn database_name_ok(name: &str) -> bool {
             .bytes()
             .enumerate()
             .all(|(k, b)| b.is_ascii_lowercase() || b == b'_' || (k > 0 && b.is_ascii_digit()))
+}
+
+/// Refuses a `Verify` pod of a configuration with a service in the first
+/// container (ADR-079, D1). The gates judge the workspace once, after the
+/// open, and a service runs until the pod is destroyed: in that container
+/// it could rewrite `/workspace` after the check and before a run, or
+/// write into a FIFO the open left at a runner path.
+fn service_beside_workspace(config: &Config) -> Result<(), ReplicaError> {
+    let Some(first) = config.containers.first() else {
+        return Ok(());
+    };
+    match config
+        .services
+        .iter()
+        .position(|s| s.container == first.name)
+    {
+        Some(n) => Err(ReplicaError::Config {
+            detail: format!(
+                "service {n} runs in the container {:?}, which holds the workspace, and outlives \
+                 the check of what the open wrote, so no Verify pod opens with it (ADR-079, D1)",
+                first.name.as_str()
+            ),
+        }),
+        None => Ok(()),
+    }
 }
 
 fn failed(detail: String) -> ReplicaError {
@@ -1369,6 +1396,9 @@ where
                 .prepared
                 .get_mut(prepared.as_str())
                 .ok_or(ReplicaError::UnknownPrepared)?;
+            if phase == Phase::Verify {
+                service_beside_workspace(&p.config)?;
+            }
             p.open += 1;
             let at_prepare = Pulls {
                 containers: p.containers.clone(),
