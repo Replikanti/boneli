@@ -89,6 +89,8 @@ no longer type-checked), removing or moving an `eslint-enable`,
 `oxlint-enable` or `biome-ignore-end` (a range reaches further), and an
 ESLint configuration comment (`/* eslint no-console: off */` turns a rule
 off as surely as a disable, and `/* global x */` hides `no-undef`).
+"Moved" means moved off the neighbour line its site binds (D2); a move
+to another place with an equal neighbour line passes (known limit 6).
 oxlint is in because it reads the same forms under its own prefix. Every
 kind that flags nothing costs 0 human fixes, and leaving one out makes it
 the bypass of its sibling: a list without `eslint-disable-line` leaves
@@ -175,8 +177,11 @@ that is not a regular file has no directives.
   line `eslint no-console: off */` passed (review of #300). The second
   skipped a `/*` that overlaps a `*/`: in `f("/*", 6 */* eslint
   no-console: off */ 7)` the comment is the second one (run 2).
-- **Configuration comments.** An `EslintConfigComment` is counted for
-  each label that is `eslint`, `global`, `globals` or `exported`
+- **Configuration comments.** An `EslintConfigComment` is counted in
+  `/* */` comments only, never in `<!-- -->`: counting it there would
+  refuse prose such as `<!-- global banner -->`, so
+  `<!-- eslint no-alert: off -->` passes (review run 3). It is counted
+  for each label that is `eslint`, `global`, `globals` or `exported`
   followed by JavaScript's `\s`, a `*` or the end of the line, or
   `eslint-` followed by a letter or digit that does not start `disable`
   or `enable`, which covers the environment label without spelling it
@@ -528,6 +533,21 @@ the file unchanged. #32 must refuse a file limit above 324.
      range removed whole. The fix then also removes a suppression.
   4. **Other ecosystems and tools** (D1, out of the list): closed by the
      PR that declares their check.
+  5. **A base end or configuration comment made inert** passes: a fix
+     that inserts an unclosed `/*` line above a base `eslint-enable`,
+     `oxlint-enable` or `/* eslint ... */` makes that comment part of
+     the new one, so a range reaches the end of the file or a setting
+     stops applying, while the directive's own line and the line below,
+     its site, stay the same (review run 3 of #300). Binding whether a
+     comment can be open at the start of the line closes it, at the cost
+     of refusing an honest fix that adds an unclosed `/*` in a string
+     above such a directive. #304 measures that cost.
+  6. **A range start or end moved to an equal neighbour line** passes:
+     a `/* eslint-disable rule */` moved from below one `}` to below an
+     earlier one, or an `eslint-enable` moved down above a later `}`,
+     keeps its site and widens the range (review run 3). A longer
+     binding refuses honest edits nearby, and binding the position
+     breaks "moved with its code passes". #304 measures the candidates.
 
 ## Alternatives considered
 
