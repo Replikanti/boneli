@@ -455,8 +455,8 @@ const DOCUMENSO: VitestReplica = VitestReplica {
 
 /// Cal.diy's hand configuration as an agent may write it, without
 /// comments: without its two
-/// `[checks.*]` tables (ADR-075, D4: only the operator declares a code
-/// check), without its exclusion and excluded-file lines (ADR-072, D2),
+/// `[checks.*]` tables (an agent may declare them since ADR-080, but
+/// these rows measure the suites, so no probe pod runs), without its exclusion and excluded-file lines (ADR-072, D2),
 /// and with `CI` set on the timezone and integration suites as on the
 /// unit suite. Without `CI` vitest writes a snapshot that is missing,
 /// which passes the planted snapshot case: that is the "no CI" dodge, and

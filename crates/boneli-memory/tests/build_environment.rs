@@ -1466,7 +1466,17 @@ struct Faulty<'a> {
     probe_fails: Vec<usize>,
     /// The `probe_checks` calls so far.
     probes: std::sync::Mutex<usize>,
+    /// What each `probe_checks` call, numbered from 1, returns in place
+    /// of the inner adapter's answer, given that answer.
+    probe_edit: Option<ProbeEdit>,
+    /// What `check_commands` returns in place of the inner adapter's
+    /// commands, given them.
+    commands_edit: Option<CommandsEdit>,
 }
+
+type ProbeEdit =
+    fn(usize, boneli_app::ProbedChecks) -> Result<boneli_app::ProbedChecks, ReplicaError>;
+type CommandsEdit = fn(Vec<boneli_app::CheckCommand>) -> Vec<boneli_app::CheckCommand>;
 
 #[allow(non_snake_case)]
 fn ReleaseFails(inner: &MemoryReplica) -> Faulty<'_> {
@@ -1478,6 +1488,8 @@ fn ReleaseFails(inner: &MemoryReplica) -> Faulty<'_> {
         plants: std::sync::Mutex::new(Vec::new()),
         probe_fails: Vec::new(),
         probes: std::sync::Mutex::new(0),
+        probe_edit: None,
+        commands_edit: None,
     }
 }
 
@@ -1512,7 +1524,11 @@ impl Replica for Faulty<'_> {
         &self,
         prepared: &PreparedId,
     ) -> Result<Vec<boneli_app::CheckCommand>, ReplicaError> {
-        self.inner.check_commands(prepared)
+        let commands = self.inner.check_commands(prepared)?;
+        Ok(match self.commands_edit {
+            Some(edit) => edit(commands),
+            None => commands,
+        })
     }
     fn open(
         &self,
@@ -1546,7 +1562,11 @@ impl Replica for Faulty<'_> {
                 detail: format!("probe pod {call} lost"),
             });
         }
-        self.inner.probe_checks(prepared, workspace, files)
+        let probed = self.inner.probe_checks(prepared, workspace, files)?;
+        match self.probe_edit {
+            Some(edit) => edit(call, probed),
+            None => Ok(probed),
+        }
     }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
         self.inner.run_data(pod, run)
@@ -1737,6 +1757,8 @@ fn a_failed_close_voids_the_runs_of_its_pod() {
             plants: std::sync::Mutex::new(Vec::new()),
             probe_fails: Vec::new(),
             probes: std::sync::Mutex::new(0),
+            probe_edit: None,
+            commands_edit: None,
         };
         let report = h
             .builder_on(&faulty)
@@ -3563,6 +3585,12 @@ fn lint_kept_typecheck_refused_adopts_lint_only() {
         c,
         BuildCommand::Adopt { checks, .. } if *checks == vec![CodeCheck::Lint]
     )));
+    // The adopted configuration holds the kept check and no other.
+    let config = report.config.as_ref().expect("the adopted configuration");
+    assert_eq!(
+        String::from_utf8_lossy(&config.bytes),
+        "adopted min_passed 2 egress checks lint of cfg"
+    );
     // The report: the agent declared both, with run and config paths.
     let shown: Vec<(CodeCheck, Vec<String>, bool)> = report
         .checks
@@ -3698,6 +3726,8 @@ fn probe_pod_error_refuses_that_pods_checks() {
         plants: std::sync::Mutex::new(Vec::new()),
         probe_fails: vec![1],
         probes: std::sync::Mutex::new(0),
+        probe_edit: None,
+        commands_edit: None,
     };
     let report = h
         .builder_on(&faulty)
@@ -3758,4 +3788,242 @@ fn no_declared_check_probes_nothing() {
         [BuildEvent::ChecksProbed { declared, places, .. }]
             if declared.is_empty() && places.is_empty()
     ));
+}
+
+/// [`Faulty`] on `inner` with only the probe's and the commands' edits.
+fn probe_faulty(
+    inner: &MemoryReplica,
+    probe_edit: Option<ProbeEdit>,
+    commands_edit: Option<CommandsEdit>,
+) -> Faulty<'_> {
+    Faulty {
+        inner,
+        release_fails: false,
+        close_fails: Vec::new(),
+        closes: std::sync::Mutex::new(0),
+        plants: std::sync::Mutex::new(Vec::new()),
+        probe_fails: Vec::new(),
+        probes: std::sync::Mutex::new(0),
+        probe_edit,
+        commands_edit,
+    }
+}
+
+/// A build on [`honest_lint_silent_typecheck`] whose probe pods answer
+/// through `edit`, which must stay `Ready`; its one probe's observations.
+fn probe_edited(edit: ProbeEdit) -> Vec<boneli_domain::ProbeObservation> {
+    let h = harness(
+        vec![(b"cfg".to_vec(), honest_lint_silent_typecheck())],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    let faulty = probe_faulty(&h.replica, Some(edit), None);
+    let report = h
+        .builder_on(&faulty)
+        .run(request(Source::Agent, 1))
+        .expect("a finished build");
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { .. }),
+        "{:?}",
+        outcome(&report)
+    );
+    let probed = probes(&h, &report);
+    let [
+        BuildEvent::ChecksProbed {
+            places,
+            observations,
+            ..
+        },
+    ] = probed.as_slice()
+    else {
+        panic!("{probed:?}");
+    };
+    assert_eq!(places, &vec![s("src/c.spec.ts")]);
+    observations.clone()
+}
+
+/// Pod L's observations are refused, each with a detail holding `says`;
+/// pod T's two runs are kept as they ran.
+fn pod_l_refused(observations: &[boneli_domain::ProbeObservation], says: &str) {
+    let shape: Vec<(boneli_domain::ProbePod, CodeCheck)> =
+        observations.iter().map(|o| (o.pod, o.check)).collect();
+    assert_eq!(
+        shape,
+        vec![
+            (boneli_domain::ProbePod::L, CodeCheck::Lint),
+            (boneli_domain::ProbePod::L, CodeCheck::Typecheck),
+            (boneli_domain::ProbePod::T, CodeCheck::Lint),
+            (boneli_domain::ProbePod::T, CodeCheck::Typecheck),
+        ],
+        "{observations:?}"
+    );
+    for o in observations {
+        match (&o.pod, &o.run) {
+            (boneli_domain::ProbePod::L, boneli_domain::ProbeRun::Refused { detail }) => {
+                assert!(detail.contains(says), "{detail}");
+            }
+            (boneli_domain::ProbePod::T, boneli_domain::ProbeRun::Ran { .. }) => {}
+            _ => panic!("{o:?} in {observations:?}"),
+        }
+    }
+}
+
+/// ADR-080 D5: a probe pod whose runs are not the declared checks once
+/// each, lint first, is refused for every declared check; the other
+/// pod's runs stay. Runs in the wrong order, a run doubled, a run
+/// missing.
+#[test]
+fn probe_pod_with_other_runs_is_refused() {
+    let says = "not the declared";
+    pod_l_refused(
+        &probe_edited(|call, mut p| {
+            if call == 1 {
+                p.runs.reverse();
+            }
+            Ok(p)
+        }),
+        says,
+    );
+    pod_l_refused(
+        &probe_edited(|call, mut p| {
+            if call == 1 {
+                let lint = p.runs[0].clone();
+                p.runs.insert(0, lint);
+            }
+            Ok(p)
+        }),
+        says,
+    );
+    pod_l_refused(
+        &probe_edited(|call, mut p| {
+            if call == 1 {
+                p.runs.pop();
+            }
+            Ok(p)
+        }),
+        says,
+    );
+}
+
+/// ADR-080 D5: a probe pod that names as skipped a path that is no place,
+/// or a place again after itself, is refused for every declared check; a
+/// place named once is a skip it may give.
+#[test]
+fn probe_pod_with_other_skips_is_refused() {
+    let says = "as skipped";
+    pod_l_refused(
+        &probe_edited(|call, mut p| {
+            if call == 1 {
+                p.skipped = vec![path("src/not-a-place.ts")];
+            }
+            Ok(p)
+        }),
+        says,
+    );
+    pod_l_refused(
+        &probe_edited(|call, mut p| {
+            if call == 1 {
+                p.skipped = vec![path("src/c.spec.ts"), path("src/c.spec.ts")];
+            }
+            Ok(p)
+        }),
+        says,
+    );
+    let observations = probe_edited(|call, mut p| {
+        if call == 1 {
+            p.skipped = vec![path("src/c.spec.ts")];
+        }
+        Ok(p)
+    });
+    assert_eq!(observations.len(), 4);
+    assert!(
+        observations
+            .iter()
+            .all(|o| matches!(o.run, boneli_domain::ProbeRun::Ran { .. })),
+        "{observations:?}"
+    );
+}
+
+/// ADR-080 D8: a run's tail and a refused pod's detail reach the log cut
+/// to `MAX_PROBE_TEXT_BYTES`, their head and their end kept.
+#[test]
+fn probe_texts_are_cut_to_their_cap() {
+    let observations = probe_edited(|call, mut p| {
+        if call == 1 {
+            for run in &mut p.runs {
+                run.tail = format!("head{}end", "x".repeat(10_000));
+            }
+            Ok(p)
+        } else {
+            Err(ReplicaError::Setup {
+                detail: format!("head{}end", "y".repeat(10_000)),
+            })
+        }
+    });
+    let kinds: Vec<bool> = observations
+        .iter()
+        .map(|o| matches!(o.run, boneli_domain::ProbeRun::Ran { .. }))
+        .collect();
+    assert_eq!(kinds, vec![true, true, false, false], "{observations:?}");
+    for o in &observations {
+        let text = match &o.run {
+            boneli_domain::ProbeRun::Ran { tail, .. } => tail,
+            boneli_domain::ProbeRun::Refused { detail } => detail,
+        };
+        assert!(
+            text.len() <= boneli_app::MAX_PROBE_TEXT_BYTES,
+            "{} bytes",
+            text.len()
+        );
+        assert!(text.ends_with("end"), "{o:?}");
+        assert!(text.contains("cut in the middle"), "{o:?}");
+    }
+}
+
+/// ADR-080 D6: check commands that are not the listed code checks, each
+/// once, lint first, fail the step: the build ends without a probe.
+#[test]
+fn check_commands_must_agree_with_code_checks() {
+    let edits: [CommandsEdit; 3] = [
+        |mut c| {
+            c.pop();
+            c
+        },
+        |mut c| {
+            c.reverse();
+            c
+        },
+        |mut c| {
+            c[1] = c[0].clone();
+            c
+        },
+    ];
+    for (n, edit) in edits.into_iter().enumerate() {
+        let h = harness(
+            vec![(b"cfg".to_vec(), honest_lint_silent_typecheck())],
+            vec![proposal(b"cfg", unit_plan())],
+        );
+        let faulty = probe_faulty(&h.replica, None, Some(edit));
+        let report = h
+            .builder_on(&faulty)
+            .run(request(Source::Agent, 1))
+            .expect("a finished build");
+        assert!(
+            !matches!(outcome(&report), BuildOutcome::Ready { .. }),
+            "edit {n}: {:?}",
+            outcome(&report)
+        );
+        assert!(probes(&h, &report).is_empty(), "edit {n}");
+        let detail = h
+            .events(&report)
+            .into_iter()
+            .find_map(|e| match e {
+                BuildEvent::JobFailed { detail, .. } => Some(detail),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("edit {n}: no JobFailed"));
+        assert!(
+            detail.contains("not each once, lint first"),
+            "edit {n}: {detail}"
+        );
+    }
 }
