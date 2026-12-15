@@ -407,7 +407,13 @@ and 1, 3 and 5 on arm64, at the merge of main `55e408e3`. The runs at
 `55e408e3` went past the ranges first given over the other 4 on x86_64
 (the baseline up to 535.6 s, the prepare up to 70.6 s, an open up to
 62.6 s), so every range is restated over all 7; arm64 and x86_64 apart
-where they differ):
+where they differ). The hosted runners vary, so a range is what the
+named runs measured, not a bound: the first runs at `ca3e9c24` (run
+49579253414, attempt 1) went past them on both legs (a baseline of
+457.5 s on arm64, an `open` up to 64.8 s, the yarn step up to 47.1 s,
+58 memory restarts, the slowest single test 13.3 s, the workspace after
+setup 668,698,114 B, 62.3 % of the run pod's 1 GiB) and held every
+limit; PR #295 names the runs at its final head:
 
 - **Scope**: the server's unit suite only; no service, no `[data]`, no
   integration suite (its planned closure is follow-up #292). One container.
