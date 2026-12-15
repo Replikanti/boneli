@@ -2624,11 +2624,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the end of the file. And per tool (ESLint; oxlint, which reads the
   `eslint-` forms too; Biome) every line has a balance of range starts
   minus ends above it, a repeated identical start not counted, once over
-  every range directive and once over the live ones only: a fix that
-  raises either balance of a line the base holds, its added copies set
-  aside, is refused as that tool's start, so a start moved up or an end
-  moved down to an equal neighbour line is refused, also past a
-  commented-out copy of the start, and so is an end made inert next to
+  every range directive and once over the live ones only, each kept as
+  it is and clamped (an end adds nothing while the balance reads 0 or
+  less): a fix that raises any of the four balances of a line the base
+  holds, its added copies set aside, is refused as that tool's start, so
+  a start moved up or an end moved down to an equal neighbour line is
+  refused, also past a commented-out copy of the start, and so are a
+  start moved below its own end, an end moved above its start, and an
+  end of another rule moved down past code, and an end made inert next to
   an identical live end added lower, while a range moved with its code
   passes. In the fix's balances an end counts only as one of the base's
   copies of its site, the last ones in the file, so an end token no tool
@@ -2636,13 +2639,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the balance again, and an end the fix adds, which only narrows a range,
   passes. A fix that adds a start above base code, removes or changes an
   end, makes an end inert or a start live now also names the start
-  kinds. A start token the base holds where no tool reads one still
-  counts as a start (ADR-083 known limit 6). On the 767 merged human
+  kinds. A start or end token the base holds where no tool reads one
+  (prose, a string) still counts (ADR-083 known limit 6). On the 767 merged human
   fixes of ADR-013 D8 the policy refuses 124 before and after, the same
   kinds for every fix; seven synthetic edits per sampled line of the base
   files holding such directives add 70 refusals on the 767's files and
   306 at the replica heads. Rule lists moved between two ranges of one
-  tool still pass (ADR-083 known limit 2). The log format (version 4)
+  tool, and a start moved past a bare `eslint-enable` that closed two
+  open starts, still pass (ADR-083 known limit 2). The log format (version 4)
   and the verdict bound (324 changed files) stay.
 - The patch policy refuses suppression directives (#282, ADR-081, accepted;
   amends ADR-013 D2 and D7, ADR-023 D5 and D7, ADR-012 D3 and ADR-069 D5).

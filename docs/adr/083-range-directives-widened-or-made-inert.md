@@ -104,10 +104,24 @@ ESLint (`eslint-disable` and `eslint-enable`), oxlint (`eslint-` and
 (`biome-ignore-start` and `-end`). Within a line
 the range hits are taken in offset order, and the line's value is the
 highest the balance reaches on it, so a start and an end on one line
-with code between give the line 1 and the next line 0 again. The value
-is not clamped: an end with nothing open still counts, so after
-`eslint-disable a, b`, `eslint-enable a` and `eslint-enable b` the
-balance reads 1, 0, -1, and moving the second end down shows.
+with code between give the line 1 and the next line 0 again.
+
+Each of the two is kept twice, unclamped and clamped, so a tool has four
+balances. In the unclamped ones an end with nothing open still counts,
+so after `eslint-disable a, b`, `eslint-enable a` and `eslint-enable b`
+the balance reads 1, 0, -1, and moving the second end down shows: for
+ESLint `b` stays open after the first end, and the balance per tool
+cannot see that. In the clamped ones an end adds nothing while the
+balance reads 0 or less, as the tool reads an end with nothing open. The
+unclamped ones alone let a range start move below its own end, or the
+end above its start, to an equal neighbour: every site keeps its line
+and neighbour, and the end the move leaves with nothing open counts -1,
+so the lines the range now reaches read as before while the range runs
+to the end of the file (review run 3 of #310, item 1; on the start moved
+below its end, ESLint 9 in the review flagged the call in the base and
+nothing in the fix). The
+clamped ones read those lines 1. Each pair alone misses what the other
+sees (D3), so the rule takes all four: a fix may raise none of them.
 
 A start identical to the last range directive its balance read, itself
 a start, adds nothing: that tool already suppresses what it would. Every
@@ -120,8 +134,8 @@ identical JSX starts and no end); without the "itself a start", a
 repeated start moved past an end to an equal neighbour passes.
 
 The rule compares, per line identity (ADR-081's number for equal trimmed
-lines), tool and balance, the fix's balances with the base's, and
-neither balance may rise. The fix's added copies of that line are set
+lines), tool and balance, the fix's balances with the base's, and no
+balance may rise. The fix's added copies of that line are set
 aside first, its highest values: a line
 added inside a base range is ADR-081 known limit 1 and passes. The rest
 of the fix's values, highest first, may not exceed the base's, highest
@@ -374,6 +388,52 @@ rule does not. Against round 1 the count rule changes no verdict of the
 40 inputs, the 767 or the synthetic edits; it names the start kinds next
 to the end kind on 2 inputs and 39 edits at the heads that main already
 refuses, each an end whose own line or bound neighbour the edit changes.
+"Every pair" means the pairs of review runs 1 and 2 and this round's 25;
+none of them holds an end or start token in the base where no tool
+reads one, and the rules differ exactly there (known limit 6).
+
+**Review run 3 of #310.** A start moved below its own end, or an end
+moved above its start, passed (item 1, five pairs: `eslint-`, `oxlint-`,
+Biome, and below another whole range), and so did code moved down into a
+range below an end with nothing open. Three forms were run: the two
+unclamped balances (run 2's rule), the two clamped ones alone, and all
+four.
+
+| Balances | Item 1 pairs and the code moved down (6) | Issue input 13, split ends | Review run 1's honest h06 | 40 inputs | 767 | Synthetic added, 767's files / heads |
+|---|---|---|---|---|---|---|
+| unclamped (run 2) | 0 refused | refused | refused | the same verdicts | 32, 124, same kinds | 70 / 306 |
+| clamped alone | 6 refused | passes | passes | 1 verdict lost (input 13) | 32, 124, same kinds | 70 / 306, the same sets |
+| **all four (this ADR)** | **6 refused** | **refused** | **refused** | **the same verdicts** | **32, 124, same kinds** | **70 / 306, the same sets and kinds** |
+
+No synthetic edit changes its verdict or its kinds under the clamped
+balances. A clamped balance differs from the unclamped one only below an
+end with nothing open, and no base file of either set holds one (the
+heads hold three end tokens, each closing its own start, and the 767's
+base files none, known limit 6's scan), so only an edit that moves or
+removes one of those directives could show a difference, and none
+did.
+
+The clamped pair alone loses issue input 13, the second of split ends of
+another rule moved down, which ESLint reads as a widening of `b`; so the
+unclamped pair stays (`second_of_split_ends_moved_down_is_refused` pins
+it). Its cost stays too: review run 1's h06, a stray end moved down past
+code, is refused though nothing covers that code on either side
+(Consequences). All four refuse every item 1 pair and pass the honest
+controls written for this round (a range removed whole, a range moved
+with its code, a base that holds a stray end and gets an edit elsewhere,
+code added below it or a range moved below it, an end removed with its
+start), and keep every verdict of review runs 1 and 2 and of the decoy
+pairs. The review's differential fuzz (random edits of generated
+single-tool files, ESLint the oracle) found 20 widenings that pass run
+2's rule, all refused by the clamped pair, and 2 added refusals in 2,879
+edits ESLint reads as not widening, both real widenings over lines
+without a console call; its cases were not kept, so it was not re-run
+here. Raw and live agree on every item 1 pair, so two more rows tell the
+clamped pair's halves apart: `oxlint-` line directives behind a glob
+string all read open, and only the raw clamped balance rises; an inert
+copy of the start above the call already holds the raw balances at 1
+there in the base, and only the live clamped one rises (ESLint 9.39.4:
+the base flags the call, the fix nothing).
 
 ### D4. Cost
 
@@ -384,25 +444,27 @@ After the merge, which gives the base's count and live count of every
 end key, the fix's ends are sorted by key once (n log n) and matched to
 those counts, and one pass per side over its lines sums the balances.
 Then each non-blank line gives, for each tool present on either side,
-one tuple `(identity, slot, side, balance)` per balance, so at most 6
-per line (3 tools, raw and live), and a tool absent on both sides gives
-none; one sort of the tuples, n log n, groups them. A crate-private
+one tuple `(identity, slot, side, balance)` per balance, so at most 12
+per line (3 tools, raw and live, each unclamped and clamped), and a tool
+absent on both sides gives none; one sort of the tuples, n log n, groups
+them. A crate-private
 `Work` counter `balanced` counts one per line of the summing pass, one
 per tuple, one per end of the fix and per base key passed, and one per
 comparison of either sort. With e ends, at most bytes / 13 (`eslint-enable`,
-the shortest end token, has 13 bytes), that is t = 7 lines + e steps
+the shortest end token, has 13 bytes), that is t = 13 lines + e steps
 plus two n log n sorts; the tests bound it by 4 t (log2 t + 2) with
-t = 7 × the lines of both line models and both sides + their bytes / 13
+t = 13 × the lines of both line models and both sides + their bytes / 13
 (`directive_scan_is_linear`, with 40,000 ends of one key on one line,
 and `directive_pairs_are_n_log_n` on a start moved up over 200,000
 distinct lines, 100,000 unclosed `/*` lines inserted between a start and
 its end, 200,000 lines of `}` between alternating starts and ends, and a
 start moved up over 100,000 added decoy ends). Measured, the worst of
-them, the start moved over 200,000 lines, takes 99 steps per line
-against a bound of 742 per line there, and the 40,000 ends on one line
-take 160,018. The test also requires at least 6 per line on the pairs
-(measured 23 to 99): an ESLint range gives 4 tuples per line, so a tuple
-sort that is not counted fails it. ADR-081's four counters and their
+them, the start moved over 200,000 lines, takes 207 steps per line
+against a bound of 1,372 per line there (99 with two balances per tool),
+and the 40,000 ends on one line take 160,034 (bound 8,424,072). The
+test also requires at least 12 per line on the pairs (measured 44 to
+207): an ESLint range gives 8 tuples per line and the summing pass 1
+step, so a tuple sort that is not counted fails it. ADR-081's four counters and their
 bounds do not change.
 Files without range directives pay nothing but the empty tuple list. The
 prototype's wall time on six hostile shapes of up to 400,000 lines was
@@ -436,7 +498,8 @@ kinds too (D2).
   identical live end elsewhere, trades a live start for an inert one or
   removes a repeated start, and so is one that moves a range start up or
   an end down onto another equal neighbour, also past an inert copy of
-  the start, or splits ends, swaps starts or moves code into a base range
+  the start, or a start below its own end or an end above its start, or
+  splits ends, swaps starts or moves code into a base range
   by moving lines, also when it adds an end token no tool reads below the
   widened range.
 - The 767 human fixes are judged as before: 124 refused, the same kinds.
@@ -452,9 +515,10 @@ kinds too (D2).
   the code on the line that holds the `/*` of a directive whose label is
   on a later line changes the line the site binds (D1), and for a range
   end the end's kind is named although the end is untouched; moving code
-  up across an end that closes nothing raises that code's raw balance
-  from -1 to 0, so the start kinds are named though nothing covers it on
-  either side. None of the added synthetic refusals is an E0, E1 or E3
+  up across an end that closes nothing raises that code's unclamped
+  balance from -1 to 0, so the start kinds are named though nothing
+  covers it on either side; the unclamped balances stay for split ends
+  (D2, D3). None of the added synthetic refusals is an E0, E1 or E3
   edit (text appended, a line replaced, a line deleted), so the sampled
   files gave no such case.
 - Honest edits refused that the count of the base's end copies adds: an
@@ -494,7 +558,17 @@ kinds too (D2).
      a string. Closing it needs the rule lists of three tools parsed and a
      balance per rule, rules × lines in the worst case. Open, measured
      (operator, #304 STOP 1); `rule_lists_moved_between_ranges_pass` pins
-     it.
+     it. The same per-tool reading misses a bare `eslint-enable`, which
+     ends every open range while the balance takes off one: with two
+     starts open it still reads 1 below the end, so one start removed and
+     the other moved below the end to an equal neighbour keeps every
+     balance and passes (ESLint 9.39.4 reports the call in the base and
+     nothing in the fix; `bare_end_over_two_open_starts_passes`). It needs
+     two starts of one tool open at one bare end and a deliberate edit.
+     Exposure, by a text scan: no file at the heads or in the 767's base
+     files has a bare end with two or more read starts open (the 767's
+     base files hold no end at all, the heads three, each closing one
+     start with its own rule list).
   3. **A directive under an opener in a string that the fix leaves in
      place**, which the fix then makes inert or live for real, passes,
      because `open` is already set on both sides. Exposure: no range or
@@ -512,22 +586,30 @@ kinds too (D2).
      comment around it passes (D1, left out): 136 measured added refusals
      to close it, 130 of them an honest doc comment under a glob string.
      `next_line_directive_made_live_passes` pins it.
-  6. **A start token the base holds where no tool reads one** (prose in a
-     comment, a string) counts as a start in both balances, so a fix that
-     removes it and moves a real start up to its place keeps every
-     balance and passes (review run 2 of #310, the mirror of its finding
-     1). It needs a base holding such a token above code a range of that
-     tool could reach, the real start's bound neighbour equal at the new
-     place, and a deliberate edit. The count of D2 has no base copies to
-     count a base's own starts against, and counting starts only where a
-     tool reads one would still count a string that holds a whole comment.
-     Exposure, by a text scan of all files: no start token outside a
-     position a tool reads in the 51,605 files at the replica heads or in
-     the 3,639 base files of the 767's fixes; a start inside a comment
-     held in a string in 4 files at the heads (three vendored Yarn
-     releases and one mock-data script) and none in the 767's. Open,
-     measured; `base_decoy_start_replaced_by_a_real_start_passes` pins
-     it.
+  6. **A start or end token the base holds where no tool reads one**
+     (prose in a comment, a string) counts in every balance. A fix that
+     removes such a start token and moves a real start up to its place
+     keeps every balance and passes (review run 2 of #310, the mirror of
+     its finding 1), and so does a fix that moves such an end token up
+     next to a start moved up, both keeping their bound neighbours
+     (review run 3 of #310, item 2: `// eslint-enable mention` or
+     `const t = "eslint-enable";` moved with the start below an inner
+     `}`). Each needs a base holding such a token near code a range of
+     that tool could reach, the real directive's neighbour equal at the
+     new place, and a deliberate edit. The count of D2 binds only the
+     fix's ends, against the base's; the base's own tokens have nothing
+     to be counted against. The known way to narrow it is the
+     read-position rule for starts and ends in all balances (Alternatives),
+     which still counts a string that holds a whole comment and a
+     template-literal copy (known limit 1); it is not built here.
+     Exposure, by a text scan of all files: no start token and no end
+     token outside a position a tool reads in the 51,605 files at the
+     replica heads or in the 3,639 base files of the 767's fixes; a
+     start inside a comment held in a string in 4 files at the heads
+     (three vendored Yarn releases and one mock-data script), no end so
+     held, and none of either in the 767's. Open, measured;
+     `base_decoy_start_replaced_by_a_real_start_passes` and
+     `base_decoy_end_moved_up_with_a_start_passes` pin it.
 
 ## Alternatives considered
 
@@ -541,7 +623,13 @@ Each on its rows of D3's tables:
   lower the balance.
 - **That rule and the count of the base's copies together**: the same
   verdict as the count alone on every pair and every measured edit, with
-  a second reading to keep.
+  a second reading to keep. No measured pair held a token in the base
+  that no tool reads, and none of the measured files at the heads or in
+  the 767's does (known limit 6); that is where it would differ. The
+  same read-position rule applied to starts and ends in all balances is
+  the known way to narrow known limit 6, to strings that hold a whole
+  comment and template-literal copies (known limit 1); it is not built
+  here.
 
 - **The span between a start and its end** (a line count or a non-blank
   count): 6 more refusals on the 767 (code added under a line-1 start),
@@ -556,8 +644,11 @@ Each on its rows of D3's tables:
 - **A coverage bit** (the last range directive above the line is a
   start): it misses split ends and swapped starts, and, alone or with the
   balance, it refuses an inner range removed whole.
-- **The balance clamped at 0**: it misses split ends and a repeated start
-  moved past an end.
+- **The clamped balances alone** (two per tool; review run 3's
+  proposal was all four): they miss split ends of another rule (issue
+  input 13), so they are taken next to the unclamped ones, not instead.
+- **The unclamped balances alone** (run 2's rule): a start moved below
+  its own end, or an end above its start, passes (review run 3, item 1).
 - **The plain balance**, every start counted: it refuses code moved
   between repeated identical starts (253 against 172 synthetic refusals in
   the 7 files with repeated starts) and misses a repeated start moved past

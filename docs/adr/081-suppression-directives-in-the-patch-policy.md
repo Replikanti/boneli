@@ -551,8 +551,9 @@ the file unchanged. #32 must refuse a file limit above 324.
      binding refuses honest edits nearby, and binding the position
      breaks "moved with its code passes". #304 measures the candidates.
      Closed by ADR-083 D2 except rule lists moved between two ranges of
-     one tool and a start copy in a template literal (ADR-083, known
-     limits 2 and 1).
+     one tool or past a bare end, a start copy in a template literal, and
+     a start or end token in the base that no tool reads (ADR-083, known
+     limits 2, 1 and 6).
 
 ## Alternatives considered
 
