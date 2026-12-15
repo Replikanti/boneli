@@ -3161,33 +3161,59 @@
     "debugger"
    ],
    "manual": false
+  },
+  {
+   "issue": 304,
+   "title": "Patch policy: a fix can widen a base range directive (ADR-081 known limits 5 and 6)",
+   "epic": null,
+   "order": 124,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-15T03:23:58+00:00",
+   "priority": "P3",
+   "size": "medium",
+   "deps": [
+    282
+   ],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 303,
+   "title": "J7: count planted cases per suite when two suites run the same test file",
+   "epic": null,
+   "order": 125,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-15T03:23:58+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-11T19:15:40+00:00",
-   "issue": 15,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-11T19:15:49+00:00",
-   "issue": 15,
-   "from": "ready",
-   "to": "claimed",
-   "by": "e7bfafcd",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-11T19:15:49+00:00",
-   "issue": 16,
-   "from": "ready",
-   "to": "claimed",
-   "by": "2ff591ff",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-11T19:19:22+00:00",
    "issue": 15,
@@ -3563,6 +3589,30 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #302 open"
+  },
+  {
+   "at": "2026-12-15T03:23:58+00:00",
+   "issue": 304,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-15T03:23:58+00:00",
+   "issue": 303,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-15T03:23:58+00:00",
+   "issue": 304,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3588,10 +3638,12 @@
   291,
   292,
   296,
-  299
+  299,
+  303,
+  304
  ],
  "xopen": [],
- "updated_at": "2026-12-15T00:51:11+00:00",
+ "updated_at": "2026-12-15T03:23:58+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
