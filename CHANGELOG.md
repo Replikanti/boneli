@@ -3088,6 +3088,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-acceptance` test `support::tally::tests::a_failed_read_marks_the_record`
+  (#306) no longer fails beside the tests that run the fixture `git`.
+  It dropped the peer of a socket pair and expected the next read to
+  end in `ECONNRESET`, but the kernel resets our end only when the last
+  descriptor of the peer's socket closes, and a child that another test
+  thread forked holds a copy of every descriptor until its `exec`. The
+  read then found `WouldBlock` and the assertion `the connection ended`
+  failed (13 of 1,000 runs of the whole `boneli_acceptance_claude_code`
+  binary). The test now holds such a copy itself: while it lives, the
+  read keeps the line, reports no end and leaves the record whole; once
+  it closes, the test waits for the reset with `poll` (60 s deadline)
+  and the read marks the record. 0 of 1,000 runs, interleaved with the
+  main runs. Test-only.
+
 - `boneli-agent-claude-code` (part 3 of #216, ADR-062 accepted): claude's
   exec runs under the shim's `--relay-output`. A command claude runs, or
   code that command runs, could reopen claude's standard output pipe
