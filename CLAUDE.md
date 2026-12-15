@@ -808,7 +808,13 @@ token or a playbook text, then fails naming every criterion of ADR-072's
 place of the model runs in the sandbox target as
 `agent::env_builder::scripted_fixture` (in `oci-acceptance`; its agent
 also declares a `grep` lint, which the code-check probe keeps, and a
-`/bin/true` typecheck, which J9 drops, ADR-080), next to the
+`/bin/true` typecheck, which J9 drops, ADR-080), and so do
+`agent::env_builder_overlap::scripted_overlap` and
+`scripted_overlap_rerun` (#303, ADR-082) on the fixture plus a test file
+that leaves Node's fake timers on and that a second suite runs again:
+the first must end `Ready` on attempt 1 with two plant groups and every
+counted case of that file failing by its kind in both suites, the second,
+whose first suite runs the file twice, refused by J7 at the trial; next to the
 test ports' contract suites `socket_tally_passes_contract` (every `cargo
 test`) and `egress_process_passes_contract` (needs
 `BONELI_EGRESS_BINARY`). Setup and what each line means:

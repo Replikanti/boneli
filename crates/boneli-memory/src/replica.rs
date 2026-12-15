@@ -272,10 +272,12 @@ pub struct ReplicaScript {
     /// workspace: a file planted beneath one lands outside it, so `plant`
     /// succeeds and no runner collects the file.
     pub setup_links: Vec<RelativePath>,
-    /// What every whole baseline (`Selection::Baseline`) writes into the
-    /// pod's workspace once it ran, in order, as [`setup_writes`] does:
-    /// test outputs, or a tracked file it changes or removes (ADR-072, D7,
-    /// J2).
+    /// What every whole baseline writes into the pod's workspace once its
+    /// last suite ran, in order, as [`setup_writes`] does: test outputs, or
+    /// a tracked file it changes or removes (ADR-072, D7, J2). Written by
+    /// `Selection::Baseline` and by the `Selection::Suite` of the last
+    /// suite, so a baseline run suite by suite (#303) writes them once, at
+    /// its end.
     ///
     /// [`setup_writes`]: ReplicaScript::setup_writes
     pub baseline_writes: Vec<(RelativePath, Option<Vec<u8>>)>,
@@ -311,6 +313,15 @@ pub struct ReplicaScript {
     /// Whether the data steps fail: every `open` is `Data` after setup;
     /// `probe_checks` runs no data step (ADR-080, D3).
     pub data_fails: bool,
+    /// A suite's command runs every file one of its command suffixes
+    /// matches, not only the files that route to it first: suites whose
+    /// commands overlap, as Cal.diy's unit project runs its timezone files
+    /// too (#303). False is the first match only.
+    pub overlapping: bool,
+    /// The test runner of a suite's own command (`Baseline`, `Suite`), by
+    /// suite name, when it differs from [`pipeline`](ReplicaScript::pipeline):
+    /// a rerun or a retry in one suite only (#303).
+    pub suite_pipelines: Vec<(String, Pipeline)>,
 }
 
 /// One code check of a [`ReplicaScript`] and what its command does on a
@@ -595,7 +606,8 @@ impl State {
 /// is ever tolerated (ADR-058, D7).
 ///
 /// Planted files (ADR-072, D4) join the reports through the script's
-/// [`Pipeline`]: each goes to the first suite with a suffix it ends with,
+/// [`Pipeline`]: each goes to the first suite with a suffix it ends with
+/// (to every suite with one, under [`ReplicaScript::overlapping`]),
 /// its cases are appended to that suite's run and served to a single test
 /// or a file the script holds no case of, and a shown failure makes the
 /// run exit with [`MEMORY_FAILURE_EXIT`]. `adopt` makes a new known
@@ -744,6 +756,9 @@ impl MemoryReplica {
                 self.data_for(state, pod, run)?;
                 let entry = state.pods.get_mut(pod).ok_or(ReplicaError::UnknownPod)?;
                 let (run, green) = suite_run(script, entry, i)?;
+                if i + 1 == script.suites.len() {
+                    write_into(entry, &script.baseline_writes, "the baseline")?;
+                }
                 Ok(TestReport {
                     runs: vec![run],
                     green,
@@ -1195,7 +1210,7 @@ fn runnable(tree: &Tree) -> Vec<(String, Vec<u8>)> {
 
 /// One execution of the runner over `files`, those that `keep_file`
 /// takes and are routed to the suite at `index` (every suite when
-/// `None`), and of their cases that `keep_case` takes. A `flaky` line and
+/// `None`; with `overlapping`, those its suffixes match), and of their cases that `keep_case` takes. A `flaky` line and
 /// a failing counted line mark their token in `tree`, the workspace the
 /// execution runs on, when there is one. With `loads`, every file that
 /// holds a counted line sends `<token> load` first, as the counted block
@@ -1203,7 +1218,7 @@ fn runnable(tree: &Tree) -> Vec<(String, Vec<u8>)> {
 #[allow(clippy::too_many_arguments)]
 fn planted_cases(
     pipeline: &Pipeline,
-    suffixes: &[Vec<String>],
+    (suffixes, overlapping): (&[Vec<String>], bool),
     uncovered: &[String],
     files: &[(String, Vec<u8>)],
     mut tree: Option<&mut Tree>,
@@ -1234,11 +1249,18 @@ fn planted_cases(
     };
     for (file, content) in files {
         let file = file.as_str();
-        let routed = suffixes
-            .iter()
-            .position(|suffixes| suffixes.iter().any(|x| file.ends_with(x.as_str())));
+        let matches = |suffixes: &Vec<String>| suffixes.iter().any(|x| file.ends_with(x.as_str()));
+        let routed = suffixes.iter().position(matches);
+        // With `overlapping` a suite runs every file its suffixes match.
+        let runs_here = |i: usize| {
+            if overlapping {
+                suffixes.get(i).is_some_and(matches)
+            } else {
+                routed == Some(i)
+            }
+        };
         if routed.is_none()
-            || (index.is_some() && routed != index)
+            || index.is_some_and(|i| !runs_here(i))
             || uncovered.iter().any(|dir| dir == parent_of(file))
             || !keep_file(file)
         {
@@ -1345,6 +1367,9 @@ fn planted_cases(
 /// planted files in its uncovered directories are not run.
 struct Routing<'s> {
     suffixes: &'s [Vec<String>],
+    /// Whether a suite runs every file its suffixes match
+    /// ([`ReplicaScript::overlapping`]).
+    overlapping: bool,
     uncovered: &'s [String],
     /// The racy repository case the run carries, if any.
     racy: Option<&'s Racy>,
@@ -1484,6 +1509,7 @@ fn run_planted(
         let keep_case = |file: &str, name: &str| keep_case(file, name) && case_in_scope(file, name);
         let loads = first || !pipeline.in_process;
         let (suffixes, uncovered) = (routing.suffixes, routing.uncovered);
+        let overlapping = routing.overlapping;
         let run_on = |tree: Option<&mut Tree>, planted: &[(RelativePath, Vec<u8>)]| {
             let files = match tree.as_deref() {
                 Some(tree) => runnable(tree),
@@ -1493,7 +1519,15 @@ fn run_planted(
                     .collect(),
             };
             planted_cases(
-                pipeline, suffixes, uncovered, &files, tree, index, &keep_file, &keep_case, loads,
+                pipeline,
+                (suffixes, overlapping),
+                uncovered,
+                &files,
+                tree,
+                index,
+                &keep_file,
+                &keep_case,
+                loads,
             )
         };
         let planted = pod.planted.clone();
@@ -1599,17 +1633,18 @@ fn suite_run(
     }
     let routing = Routing {
         suffixes: command_suffixes(script),
+        overlapping: script.overlapping,
         uncovered: &script.uncovered,
         racy: script.racy.as_ref(),
     };
-    let planted = run_planted(
-        &script.pipeline,
-        &routing,
-        pod,
-        Some(index),
-        &|_| true,
-        &|_, _| true,
-    );
+    let pipeline = script
+        .suite_pipelines
+        .iter()
+        .find(|(suite, _)| *suite == scripted.suite)
+        .map_or(script.pipeline, |(_, pipeline)| *pipeline);
+    let planted = run_planted(&pipeline, &routing, pod, Some(index), &|_| true, &|_, _| {
+        true
+    });
     if planted.unhandled {
         return Err(unhandled(&scripted.suite));
     }
@@ -1661,6 +1696,7 @@ fn cases_of_file(
     let pipeline = script.single_pipeline.unwrap_or(script.pipeline);
     let routing = Routing {
         suffixes: command_suffixes(script),
+        overlapping: script.overlapping,
         uncovered: &script.uncovered,
         racy: None,
     };
