@@ -3141,16 +3141,16 @@
    "title": "Fix gate: open-time writes outside the workspace (/tmp, HOME, /dev/shm) reach the test runs unchecked",
    "epic": null,
    "order": 123,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "150954d2",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-15T20:16:18+00:00",
+   "note": "",
+   "updated_at": "2026-12-15T20:16:30+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3290,14 +3290,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-12T10:00:09+00:00",
-   "issue": 282,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "52b751e2",
-   "note": null
-  },
   {
    "at": "2026-12-12T10:20:16+00:00",
    "issue": 288,
@@ -3689,6 +3681,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-15T20:16:30+00:00",
+   "issue": 299,
+   "from": "ready",
+   "to": "claimed",
+   "by": "150954d2",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3717,7 +3717,7 @@
   313
  ],
  "xopen": [],
- "updated_at": "2026-12-15T20:16:18+00:00",
+ "updated_at": "2026-12-15T20:16:30+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
