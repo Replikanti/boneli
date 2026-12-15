@@ -294,7 +294,10 @@ jobs:
       # without its `BONELI_POD_ORDER_*` settings, so a skip lost here
       # turns this step red. `--exact` makes every skip match a whole
       # test name, so a new test whose name contains one of them still
-      # runs here.
+      # runs here. The env builder's vitest rows on Cal.diy and Documenso
+      # (`agent::env_builder::vitest_cal_diy`, `vitest_documenso`, #15,
+      # ADR-078 D2) are skipped too: they take up to 180 minutes and Cal.diy's
+      # memory, and replica-acceptance.yml runs them, one job each.
       # Also when a pull above failed.
       - name: Run node:22 and postgres:17 as one pod, the data, agent and replica tests
         if: ${{ !cancelled() }}
@@ -306,7 +309,8 @@ jobs:
             cargo test -p boneli-acceptance --test boneli_acceptance_sandbox -- --ignored --nocapture \
             --exact --skip replica::cal_diy --skip postgres_data_registered_dump_at_size \
             --skip pod_order::fixture --skip pod_order::fixture_control --skip pod_order::cal_diy \
-            --skip pod_order::summary
+            --skip pod_order::summary \
+            --skip agent::env_builder::vitest_cal_diy --skip agent::env_builder::vitest_documenso
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times
       # and the targets' SHA-256 are printed. They need no host preparation.
