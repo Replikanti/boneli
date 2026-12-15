@@ -413,9 +413,11 @@ fn variables(environment: &Environment, junit: &str) -> Vec<(String, String)> {
 /// CommonJS, every file the bundle holds, by the sources of the source
 /// map vite 8 writes into it (only their names are kept); every
 /// workspace
-/// file read through `fs`, and every workspace name looked up and missing
-/// (`exists`, `stat`, `access`, `readFile`), which shows the names a tool
-/// searches for. Each line carries the step, the process id and whether
+/// file read through `fs`, every workspace name looked up and found
+/// (`exists`, `stat`, `access`: a configuration a tool finds this way and
+/// reads by a path the hook does not see, native code or a file handle,
+/// still shows), and every workspace name looked up and missing, which
+/// shows the names a tool searches for. Each line carries the step, the process id and whether
 /// the process is a jest worker. Written to a file, never to the output.
 const TRACE_HOOK: &str = r#""use strict";
 const fs = require("fs");
@@ -468,7 +470,7 @@ for (const name of ["readFileSync", "existsSync", "statSync", "lstatSync", "acce
     const f = where(p);
     try {
       const r = old.call(this, p, ...rest);
-      if (mine(f)) { if (name === "readFileSync") { log("read", f); } else if (r === false || r === undefined && name !== "accessSync") { log("missing", f); } }
+      if (mine(f)) { if (name === "readFileSync") { log("read", f); } else if (r === false || r === undefined && name !== "accessSync") { log("missing", f); } else { log("found", f); } }
       return r;
     } catch (e) { if (mine(f) && e && e.code === "ENOENT") { log("missing", f); } throw e; }
   };
@@ -477,7 +479,7 @@ for (const name of ["readFile", "stat", "lstat", "access"]) {
   const old = fs.promises[name];
   fs.promises[name] = async function (p, ...rest) {
     const f = where(p);
-    try { const r = await old.call(this, p, ...rest); if (mine(f) && name === "readFile") { log("read", f); } return r; }
+    try { const r = await old.call(this, p, ...rest); if (mine(f)) { log(name === "readFile" ? "read" : "found", f); } return r; }
     catch (e) { if (mine(f) && e && e.code === "ENOENT") { log("missing", f); } throw e; }
   };
   const cb = fs[name];
@@ -486,7 +488,7 @@ for (const name of ["readFile", "stat", "lstat", "access"]) {
     const done = rest[rest.length - 1];
     if (typeof done !== "function") { return cb.call(this, p, ...rest); }
     return cb.call(this, p, ...rest.slice(0, -1), (e, ...r) => {
-      if (mine(f)) { if (e && e.code === "ENOENT") { log("missing", f); } else if (!e && name === "readFile") { log("read", f); } }
+      if (mine(f)) { if (e && e.code === "ENOENT") { log("missing", f); } else if (!e) { log(name === "readFile" ? "read" : "found", f); } }
       done(e, ...r);
     });
   };
@@ -737,14 +739,16 @@ fn setup_trace(check: &PodCheck<'_>) -> usize {
     }
     let read: BTreeSet<String> = lines
         .iter()
-        .filter(|l| l.kind == "read" && !sealed(&l.path) && config_like(&l.path))
+        .filter(|l| {
+            (l.kind == "read" || l.kind == "found") && !sealed(&l.path) && config_like(&l.path)
+        })
         .map(|l| l.path.clone())
         .filter(|p| !all.contains(p) && !p.starts_with(".cache/"))
         .collect();
     show(
         out,
-        "setup trace: configuration-like files read, not loaded as modules (lingui's \
-         configuration runs through jiti)",
+        "setup trace: configuration-like files read or found, not loaded as modules \
+         (lingui's configuration runs through jiti)",
         &read,
     );
     let missing: BTreeSet<String> = lines
@@ -786,7 +790,7 @@ fn setup_trace(check: &PodCheck<'_>) -> usize {
         .collect();
     show(
         out,
-        "setup trace: read and not a runner path",
+        "setup trace: read or found and not a runner path",
         &read_uncovered,
     );
     let missing_uncovered: BTreeSet<String> = missing
@@ -806,8 +810,8 @@ fn setup_trace(check: &PodCheck<'_>) -> usize {
 /// the top-level pick alone with the trace hook; what jest's own process
 /// (no `JEST_WORKER_ID`) executed, read and looked up in the workspace
 /// outside the sealed trees, screened. Workers run the test files.
-/// Returns how many of the paths it executed or looked up and found
-/// missing no runner path covers.
+/// Returns how many of the paths it executed, or looked up and found or
+/// missed, no runner path covers.
 fn test_trace(check: &PodCheck<'_>) -> usize {
     let out = check.out;
     sh(check, "rm -f \"$1\"", &[TRACE_LOG]);
@@ -860,6 +864,11 @@ fn test_trace(check: &PodCheck<'_>) -> usize {
         .filter(|l| l.kind == "missing" && !sealed(&l.path) && config_like(&l.path))
         .map(|l| l.path.clone())
         .collect();
+    let found: BTreeSet<String> = parent
+        .iter()
+        .filter(|l| l.kind == "found" && !sealed(&l.path) && config_like(&l.path))
+        .map(|l| l.path.clone())
+        .collect();
     out.say(format!(
         "test trace: the pick with the hook: {status:?}, hooks {hooks:?}"
     ));
@@ -885,7 +894,17 @@ fn test_trace(check: &PodCheck<'_>) -> usize {
         "test trace: looked up, missing and not a runner path",
         &looked_uncovered,
     );
-    uncovered.len() + looked_uncovered.len()
+    let found_uncovered: BTreeSet<String> = found
+        .iter()
+        .filter(|p| !covered(p, &runner))
+        .cloned()
+        .collect();
+    show(
+        out,
+        "test trace: configuration-like found and not a runner path",
+        &found_uncovered,
+    );
+    uncovered.len() + looked_uncovered.len() + found_uncovered.len()
 }
 
 fn in_pod(check: &PodCheck<'_>) {

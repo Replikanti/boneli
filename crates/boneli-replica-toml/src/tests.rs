@@ -3870,6 +3870,214 @@ const TWENTY_EXTENSIONLESS: [&str; 9] = [
     "packages/twenty-shared/src/translations/utils/getLocaleTextDirection",
 ];
 
+/// The names setup's tools looked up in each folder and found missing in
+/// the trace of replica-acceptance run 49457503766, the same on both legs
+/// (ADR-077, D6): postcss, prettier, browserslist and svgr
+/// configurations, `.env` files, `.config.*`, `lerna.json` and
+/// `deno.json`. A fix that adds one would change what setup loads.
+const TWENTY_SETUP_LOOKUPS: [(&str, &[&str]); 8] = [
+    (
+        "",
+        &[
+            ".browserslistrc",
+            ".postcssrc",
+            ".postcssrc.cjs",
+            ".postcssrc.cts",
+            ".postcssrc.js",
+            ".postcssrc.json",
+            ".postcssrc.mjs",
+            ".postcssrc.mts",
+            ".postcssrc.ts",
+            ".postcssrc.yaml",
+            ".postcssrc.yml",
+            "lerna.json",
+            "postcss.config.cjs",
+            "postcss.config.cts",
+            "postcss.config.js",
+            "postcss.config.mjs",
+            "postcss.config.mts",
+            "postcss.config.ts",
+        ],
+    ),
+    (
+        "packages",
+        &[
+            ".browserslistrc",
+            ".postcssrc",
+            ".postcssrc.cjs",
+            ".postcssrc.cts",
+            ".postcssrc.js",
+            ".postcssrc.json",
+            ".postcssrc.mjs",
+            ".postcssrc.mts",
+            ".postcssrc.ts",
+            ".postcssrc.yaml",
+            ".postcssrc.yml",
+            ".prettierrc",
+            ".prettierrc.cjs",
+            ".prettierrc.cts",
+            ".prettierrc.js",
+            ".prettierrc.json",
+            ".prettierrc.json5",
+            ".prettierrc.mjs",
+            ".prettierrc.mts",
+            ".prettierrc.toml",
+            ".prettierrc.ts",
+            ".prettierrc.yaml",
+            ".prettierrc.yml",
+            "deno.json",
+            "lerna.json",
+            "postcss.config.cjs",
+            "postcss.config.cts",
+            "postcss.config.js",
+            "postcss.config.mjs",
+            "postcss.config.mts",
+            "postcss.config.ts",
+            "prettier.config.cjs",
+            "prettier.config.cts",
+            "prettier.config.js",
+            "prettier.config.mjs",
+            "prettier.config.mts",
+            "prettier.config.ts",
+        ],
+    ),
+    (
+        "packages/twenty-client-sdk",
+        &[
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.production.local",
+            ".postcssrc",
+            ".postcssrc.cjs",
+            ".postcssrc.cts",
+            ".postcssrc.js",
+            ".postcssrc.json",
+            ".postcssrc.mjs",
+            ".postcssrc.mts",
+            ".postcssrc.ts",
+            ".postcssrc.yaml",
+            ".postcssrc.yml",
+            "deno.json",
+            "lerna.json",
+            "postcss.config.cjs",
+            "postcss.config.cts",
+            "postcss.config.js",
+            "postcss.config.mjs",
+            "postcss.config.mts",
+            "postcss.config.ts",
+        ],
+    ),
+    (
+        "packages/twenty-emails",
+        &[
+            ".config.cjs",
+            ".config.js",
+            ".config.json",
+            ".config.mjs",
+            ".config.ts",
+            ".config.yaml",
+            ".config.yml",
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.production.local",
+            ".postcssrc",
+            ".postcssrc.cjs",
+            ".postcssrc.cts",
+            ".postcssrc.js",
+            ".postcssrc.json",
+            ".postcssrc.mjs",
+            ".postcssrc.mts",
+            ".postcssrc.ts",
+            ".postcssrc.yaml",
+            ".postcssrc.yml",
+            "deno.json",
+            "lerna.json",
+            "postcss.config.cjs",
+            "postcss.config.cts",
+            "postcss.config.js",
+            "postcss.config.mjs",
+            "postcss.config.mts",
+            "postcss.config.ts",
+        ],
+    ),
+    (
+        "packages/twenty-sdk",
+        &[
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.production.local",
+            ".postcssrc",
+            ".postcssrc.cjs",
+            ".postcssrc.cts",
+            ".postcssrc.js",
+            ".postcssrc.json",
+            ".postcssrc.mjs",
+            ".postcssrc.mts",
+            ".postcssrc.ts",
+            ".postcssrc.yaml",
+            ".postcssrc.yml",
+            "deno.json",
+            "lerna.json",
+            "postcss.config.cjs",
+            "postcss.config.cts",
+            "postcss.config.js",
+            "postcss.config.mjs",
+            "postcss.config.mts",
+            "postcss.config.ts",
+        ],
+    ),
+    (
+        "packages/twenty-shared",
+        &[
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.production.local",
+            ".postcssrc",
+            ".postcssrc.cjs",
+            ".postcssrc.cts",
+            ".postcssrc.js",
+            ".postcssrc.json",
+            ".postcssrc.mjs",
+            ".postcssrc.mts",
+            ".postcssrc.ts",
+            ".postcssrc.yaml",
+            ".postcssrc.yml",
+            "deno.json",
+            "lerna.json",
+            "postcss.config.cjs",
+            "postcss.config.cts",
+            "postcss.config.js",
+            "postcss.config.mjs",
+            "postcss.config.mts",
+            "postcss.config.ts",
+        ],
+    ),
+    (
+        "packages/twenty-ui",
+        &[
+            ".browserslistrc",
+            ".config.cjs",
+            ".config.js",
+            ".config.json",
+            ".config.mjs",
+            ".config.ts",
+            ".config.yaml",
+            ".config.yml",
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.production.local",
+            "deno.json",
+            "lerna.json",
+        ],
+    ),
+    ("packages/twenty-ui/src/assets/icons", &[".svgrrc"]),
+];
+
 #[test]
 fn twenty_runner_paths_cover_setup_inputs() {
     let config = twenty();
@@ -3945,6 +4153,19 @@ fn twenty_runner_paths_cover_setup_inputs() {
     ] {
         assert!(covered(path), "{path} in {runner:?}");
     }
+    let mut lookups = 0;
+    for (folder, names) in TWENTY_SETUP_LOOKUPS {
+        for name in names {
+            let path = if folder.is_empty() {
+                (*name).to_owned()
+            } else {
+                format!("{folder}/{name}")
+            };
+            assert!(covered(&path), "{path} in {runner:?}");
+            lookups += 1;
+        }
+    }
+    assert_eq!(lookups, 165);
     // Named files, never a source tree: the rest of each package stays
     // open to a fix.
     for path in [
