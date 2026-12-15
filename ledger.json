@@ -3217,7 +3217,7 @@
    "title": "Flaky test support::tally::tests::a_failed_read_marks_the_record",
    "epic": null,
    "order": 126,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "49df66eb",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3226,7 +3226,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-15T03:57:14+00:00",
+   "updated_at": "2026-12-15T04:33:50+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3264,14 +3264,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-12T01:36:26+00:00",
-   "issue": 233,
-   "from": "accepting",
-   "to": "accepting",
-   "by": "681d6050",
-   "note": "replication run 48872936875: read hit does NOT replicate (b14 c22 p 0.934); ADR-076 D5: operator decides, recommendation no-shift branch; then PR 3 docs"
-  },
   {
    "at": "2026-12-12T01:40:22+00:00",
    "issue": 233,
@@ -3663,6 +3655,14 @@
    "to": "plan-review",
    "by": "2c0e0f6e",
    "note": null
+  },
+  {
+   "at": "2026-12-15T04:33:50+00:00",
+   "issue": 306,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "49df66eb",
+   "note": null
   }
  ],
  "open": [
@@ -3694,7 +3694,7 @@
   306
  ],
  "xopen": [],
- "updated_at": "2026-12-15T04:05:17+00:00",
+ "updated_at": "2026-12-15T04:33:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
