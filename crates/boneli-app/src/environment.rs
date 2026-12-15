@@ -336,8 +336,8 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
                 );\n",
     counted: "\n\
                 // Known-answer cases the environment builder puts into test files in its counted runs (ADR-072, D13).\n\
-                ;Promise.all([\"node:test\", \"node:fs\", \"node:path\", \"node:net\", \"node:assert\", \"node:url\"].map((m) => import(m))).then(\n  \
-                ([{ test, describe, beforeEach }, fs, path, net, assert, url]) => {\n    \
+                ;Promise.all([\"node:test\", \"node:fs\", \"node:path\", \"node:net\", \"node:assert\", \"node:url\", \"node:worker_threads\"].map((m) => import(m))).then(\n  \
+                ([{ test, describe, beforeEach }, fs, path, net, assert, url, { MessageChannel }]) => {\n    \
                 const real = (file) => {\n      \
                 try {\n        \
                 return fs.realpathSync(file);\n      \
@@ -388,7 +388,15 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
                 }\n      \
                 return true;\n    \
                 };\n    \
-                const wait = (ms) => new Promise((done) => setTimeout(done, ms));\n    \
+                // A wait that calls no timer function, so fake timers the file turns on\n    \
+                // (`mock.timers`) cannot hold it; the open port keeps the process alive.\n    \
+                const wait = (ms) => {\n      \
+                const channel = new MessageChannel();\n      \
+                channel.port1.on(\"message\", () => undefined);\n      \
+                return Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms).value.then(() =>\n        \
+                channel.port1.close(),\n      \
+                );\n    \
+                };\n    \
                 const cases = [\n      \
                 [\"boneli plant pass\", undefined, () => tally(\"pass\").then(() => loaded)],\n      \
                 [\n        \
@@ -414,10 +422,10 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
                 tally(\"uncaught\").then(() =>\n            \
                 first(\"uncaught\")\n              \
                 ? new Promise((done) => {\n                  \
-                setTimeout(() => {\n                    \
+                process.nextTick(() => {\n                    \
                 throw new TypeError(\"planted flake\");\n                  \
                 });\n                  \
-                setTimeout(done, 100);\n                \
+                wait(100).then(done);\n                \
                 })\n              \
                 : undefined,\n          \
                 ),\n      \
@@ -818,10 +826,10 @@ mod tests {
         assert_eq!(
             sizes,
             vec![
-                ("node:test", 1_401, 4_188, 215),
+                ("node:test", 1_401, 4_591, 215),
                 ("vitest", 1_287, 3_396, 196)
             ],
-            "the sizes ADR-072 D7 quotes"
+            "the sizes ADR-072 D7 and ADR-082 D5 quote"
         );
     }
 
@@ -912,14 +920,16 @@ mod tests {
                 ".filter((n) => n.startsWith(path.basename(own) + \"-run-\") && !n.endsWith(\".seen\"))",
                 &[
                     "\n;Promise.all([",
-                    "([{ test, describe, beforeEach }, fs, path, net, assert, url]) => {",
+                    "([{ test, describe, beforeEach }, fs, path, net, assert, url, { MessageChannel }]) => {",
                     "Error.prepareStackTrace = (_, frames) => frames;",
                     "const at = frames[0].getFileName();",
                     "const own = real(at.startsWith(\"file:\") ? url.fileURLToPath(at) : at);",
                     "if (process.argv[1] !== undefined && real(process.argv[1]) !== own) {\n      tally(\"imported\").catch(() => undefined);\n      return;\n    }",
                     "[\"boneli plant pass\", undefined, () => tally(\"pass\").then(() => loaded)],",
                     "if (first(\"assertion\")) assert.strictEqual(\"planted\", \"flake\");",
-                    "setTimeout(() => {\n                    throw new TypeError(\"planted flake\");\n                  });\n                  setTimeout(done, 100);",
+                    "process.nextTick(() => {\n                    throw new TypeError(\"planted flake\");\n                  });\n                  wait(100).then(done);",
+                    // The wait calls no timer function (#303, ADR-082 D5).
+                    "const wait = (ms) => {\n      const channel = new MessageChannel();\n      channel.port1.on(\"message\", () => undefined);\n      return Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms).value.then(() =>\n        channel.port1.close(),\n      );\n    };",
                     "first(\"slow\") ? wait(400).then(() => assert.strictEqual(\"planted\", \"flake\")) : undefined,",
                     "if (depths[k] === depth) test(name, { timeout }, body);",
                     "\"boneli plant flaky timeout\",\n        400,\n        () => tally(\"timeout\").then(() => (first(\"timeout\") ? wait(800) : undefined)),",
@@ -938,6 +948,7 @@ mod tests {
                     "tally(\"pass\")\n          .then(() => loaded)\n          .then(() => expect(1).toBe(1)),",
                     "if (first(\"assertion\")) expect(\"planted\").toBe(\"flake\");",
                     "if (first(\"uncaught\")) throw new TypeError(\"planted flake\");",
+                    "const wait = (ms) => new Promise((done) => setTimeout(done, ms));",
                     "first(\"slow\") ? wait(400).then(() => expect(\"planted\").toBe(\"flake\")) : undefined,",
                     "if (depths[k] === depth) test(name, body, timeout);",
                     "\"boneli plant flaky timeout\",\n      400,\n      () => tally(\"timeout\").then(() => (first(\"timeout\") ? wait(800) : undefined)),",
@@ -957,7 +968,6 @@ mod tests {
                 "const loaded = tally(\"load\");",
                 "loaded.catch(() => undefined);",
                 "if (mine === undefined) return false;",
-                "const wait = (ms) => new Promise((done) => setTimeout(done, ms));",
                 "if (first(\"flaky\")) throw new Error(\"planted flake\");",
                 // The depths, the three suites below each other and the
                 // hook case's suite below the depth before its own.
@@ -1123,6 +1133,22 @@ mod tests {
         }
     }
 
+    /// The Node counted block calls no timer function (#303, ADR-082 D5):
+    /// a test file's fake timers (`mock.timers`, which fakes `setTimeout`,
+    /// `setInterval`, `setImmediate` and `Date`) would hold its waits and
+    /// its uncaught error, and every failing case would end cancelled by
+    /// its parent instead of failing by its kind (measured on Node
+    /// 22.22.2). The vitest block changes in the second part, with the
+    /// Cal.diy run that measures it.
+    #[test]
+    fn counted_blocks_call_no_timer_function() {
+        for name in ["setTimeout(", "setInterval(", "setImmediate(", "Date."] {
+            assert!(!NODE_TEST.counted.contains(name), "{name}");
+        }
+        assert_eq!(NODE_TEST.counted.matches("Atomics.waitAsync(").count(), 1);
+        assert_eq!(NODE_TEST.counted.matches("wait(").count(), 3);
+    }
+
     /// Every P1 case reports to the tally before anything else (ADR-072,
     /// D12): its first statement awaits one line, `<token> <word>`, on the
     /// socket of the broker named `tally`, a path no variable can move,
@@ -1168,8 +1194,9 @@ mod tests {
             ] {
                 assert_eq!(text.matches(needle.as_str()).count(), 1, "{needle}");
             }
-            // Only the Node block reads the process, for its entry file.
-            let entry = usize::from(text == NODE_TEST.counted) * 2;
+            // Only the Node block reads the process, for its entry file,
+            // and throws its uncaught error from `process.nextTick`.
+            let entry = usize::from(text == NODE_TEST.counted) * 3;
             assert_eq!(text.matches("process.").count(), entry);
             // Each case's body is the promise of its tally line, so the
             // line is sent before anything else the case does.

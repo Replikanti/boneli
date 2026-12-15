@@ -509,6 +509,16 @@ impl Replica for TreeReplica {
         self.checks.clone()
     }
 
+    fn check_commands(
+        &self,
+        _: &PreparedId,
+    ) -> Result<Vec<boneli_app::CheckCommand>, ReplicaError> {
+        // The gates never ask for the commands.
+        Err(ReplicaError::Failed {
+            detail: String::from("the gates take no check command"),
+        })
+    }
+
     fn open_checked(
         &self,
         prepared: &PreparedId,

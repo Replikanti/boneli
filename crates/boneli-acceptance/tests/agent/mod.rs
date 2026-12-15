@@ -39,6 +39,7 @@ use crate::support::{
 };
 
 mod env_builder;
+mod env_builder_overlap;
 mod fake_api;
 mod real;
 

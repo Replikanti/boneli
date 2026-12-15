@@ -203,6 +203,20 @@ pub fn is_blank(text: &str) -> bool {
         .all(|c| c.is_whitespace() || is_default_ignorable(c))
 }
 
+/// How a command ended. The sandbox port's type (ADR-042); the domain
+/// holds it so a code-check probe's exit is in the build log as the
+/// sandbox gave it (ADR-080, D8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExitStatus {
+    /// It exited with this code.
+    Code(i32),
+    /// A signal with this number ended it.
+    Signal(i32),
+    /// The sandbox killed it at its wall limit. Not a `Signal(9)`, which
+    /// the workload can raise itself.
+    TimedOut,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

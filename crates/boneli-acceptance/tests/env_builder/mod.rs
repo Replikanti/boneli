@@ -48,8 +48,9 @@ use boneli_sandbox_linux::SHIM_PATH;
 
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
 use crate::support::env_builder::{
-    ATTEMPTS, BUILD_COST_MICRO_USD, BUILD_DURATION_MS, Rig, accept, build_lines, check_lines,
-    counted_cost_line, print_block, raw_texts, tree_bytes, tree_problems,
+    ATTEMPTS, BUILD_COST_MICRO_USD, BUILD_DURATION_MS, Rig, RigRepository, accept,
+    acceptance_policy, budget, build_lines, check_lines, counted_cost_line, print_block, raw_texts,
+    tree_bytes, tree_problems,
 };
 use crate::support::{
     AGENT_USER, BINARY_VAR, SHIM_VAR, Scratch, agent_sandbox, hex, name, named_binary, node_image,
@@ -276,6 +277,9 @@ fn fixture() {
         sandbox,
         scratch,
         &egress_binary,
+        RigRepository::Fixture,
+        acceptance_policy(),
+        budget(),
     );
     let problems = tree_problems(&rig.tree());
     assert!(
@@ -795,6 +799,7 @@ mod repository {
         let files = repository_files();
         assert!(files.iter().all(|(p, _)| !left_out(p)), "{files:?}");
         for want in [
+            "util/greet.js",
             "package.json",
             "package-lock.json",
             "test/db.test.js",
@@ -818,7 +823,8 @@ mod repository {
                 "package-lock.json",
                 "package.json",
                 "test/db.test.js",
-                "test/unit.test.js"
+                "test/unit.test.js",
+                "util/greet.js"
             ]
         );
     }
@@ -978,12 +984,14 @@ mod judge_evidence {
                     config: evidence,
                     agent: true,
                     passed: vec![("node".to_owned(), 5, 5)],
+                    checks: Vec::new(),
                 },
                 config: Some(ReplicaConfig {
                     bytes: b"x".to_vec(),
                     origin: boneli_app::ImageOrigin::Agent,
                 }),
                 passed: vec![("node".to_owned(), 5, 5)],
+                checks: Vec::new(),
                 cleanup: Vec::new(),
             }),
             wall_ms: 1,
@@ -1081,6 +1089,7 @@ mod judge_evidence {
         CheckRun {
             green: true,
             files: BTreeMap::from([("test/unit.test.js".to_owned(), 5)]),
+            files_from: "per-file pods",
             suites: vec![("node".to_owned(), 5)],
             wall_ms: 1,
             baseline_ms: 1,
@@ -1096,6 +1105,7 @@ mod judge_evidence {
                 config: EvidenceRef::parse("evidence-2").expect("a reference"),
                 agent: false,
                 passed: vec![("node".to_owned(), 5, 5)],
+                checks: Vec::new(),
             };
         }
         run

@@ -4,12 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use boneli_app::{
-    Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, ExcludedFiles,
-    ExitStatus, FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES, PLANT_TOKEN_MARK,
-    PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
-    PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-    RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport,
-    TreePath, WorkspaceBytes, adopted_values, holds_plant, plant_problem,
+    Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, CheckCommand,
+    ExcludedFiles, ExitStatus, FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES,
+    PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile,
+    ProbedChecks, PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError,
+    ReplicaPodId, RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase,
+    TestReport, TreePath, WorkspaceBytes, adopted_values, holds_plant, plant_problem,
 };
 use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun};
 use boneli_domain::RunId;
@@ -272,10 +272,12 @@ pub struct ReplicaScript {
     /// workspace: a file planted beneath one lands outside it, so `plant`
     /// succeeds and no runner collects the file.
     pub setup_links: Vec<RelativePath>,
-    /// What every whole baseline (`Selection::Baseline`) writes into the
-    /// pod's workspace once it ran, in order, as [`setup_writes`] does:
-    /// test outputs, or a tracked file it changes or removes (ADR-072, D7,
-    /// J2).
+    /// What every whole baseline writes into the pod's workspace once its
+    /// last suite ran, in order, as [`setup_writes`] does: test outputs, or
+    /// a tracked file it changes or removes (ADR-072, D7, J2). Written by
+    /// `Selection::Baseline` and by the `Selection::Suite` of the last
+    /// suite, so a baseline run suite by suite (#303) writes them once, at
+    /// its end.
     ///
     /// [`setup_writes`]: ReplicaScript::setup_writes
     pub baseline_writes: Vec<(RelativePath, Option<Vec<u8>>)>,
@@ -297,8 +299,8 @@ pub struct ReplicaScript {
     /// configuration routes); empty for the declared ones.
     pub command_suffixes: Vec<Vec<String>>,
     /// The code checks it declares (ADR-075), each once; `code_checks`
-    /// gives them lint first. A script with any is refused as a
-    /// configuration an agent wrote (ADR-075, D4).
+    /// gives them lint first. A configuration an agent wrote may declare
+    /// them within the policy's `max_command` (ADR-080, D7).
     pub checks: Vec<ScriptCheck>,
     /// Lines on which setup fails: an `open`, and a `probe_checks` that
     /// runs setup, of a workspace with a file holding one is `Setup`
@@ -311,6 +313,15 @@ pub struct ReplicaScript {
     /// Whether the data steps fail: every `open` is `Data` after setup;
     /// `probe_checks` runs no data step (ADR-080, D3).
     pub data_fails: bool,
+    /// A suite's command runs every file one of its command suffixes
+    /// matches, not only the files that route to it first: suites whose
+    /// commands overlap, as Cal.diy's unit project runs its timezone files
+    /// too (#303). False is the first match only.
+    pub overlapping: bool,
+    /// The test runner of a suite's own command (`Baseline`, `Suite`), by
+    /// suite name, when it differs from [`pipeline`](ReplicaScript::pipeline):
+    /// a rerun or a retry in one suite only (#303).
+    pub suite_pipelines: Vec<(String, Pipeline)>,
 }
 
 /// One code check of a [`ReplicaScript`] and what its command does on a
@@ -344,6 +355,9 @@ pub struct ScriptCheck {
     pub finds_plants: bool,
     /// Whether it ends as [`ScriptCheck::otherwise`] on every workspace.
     pub ignores_input: bool,
+    /// Its wall time and output bounds: an agent's configuration holds
+    /// them to the policy's `max_command` (ADR-080, D7).
+    pub limits: Limits,
 }
 
 impl ScriptCheck {
@@ -592,7 +606,8 @@ impl State {
 /// is ever tolerated (ADR-058, D7).
 ///
 /// Planted files (ADR-072, D4) join the reports through the script's
-/// [`Pipeline`]: each goes to the first suite with a suffix it ends with,
+/// [`Pipeline`]: each goes to the first suite with a suffix it ends with
+/// (to every suite with one, under [`ReplicaScript::overlapping`]),
 /// its cases are appended to that suite's run and served to a single test
 /// or a file the script holds no case of, and a shown failure makes the
 /// run exit with [`MEMORY_FAILURE_EXIT`]. `adopt` makes a new known
@@ -741,6 +756,9 @@ impl MemoryReplica {
                 self.data_for(state, pod, run)?;
                 let entry = state.pods.get_mut(pod).ok_or(ReplicaError::UnknownPod)?;
                 let (run, green) = suite_run(script, entry, i)?;
+                if i + 1 == script.suites.len() {
+                    write_into(entry, &script.baseline_writes, "the baseline")?;
+                }
                 Ok(TestReport {
                     runs: vec![run],
                     green,
@@ -903,18 +921,13 @@ impl MemoryReplica {
 }
 
 /// The policy's rules for a configuration an agent wrote (ADR-072, D2):
-/// no code check (ADR-075, D4), its images in the catalogue, no exclusion, its egress hosts in the
-/// policy's list, and no limit above the maxima; a limit at its maximum
-/// passes.
+/// its images in the catalogue, no exclusion, its egress hosts in the
+/// policy's list, and no limit above the maxima, a code check's own
+/// included (ADR-080, D7); a limit at its maximum passes.
 fn agent_rules(script: &ReplicaScript, policy: &AgentPolicy) -> Result<(), ReplicaError> {
     let refuse = |detail: String| ReplicaError::Config {
         detail: format!("{detail} for configurations an agent wrote"),
     };
-    if !script.checks.is_empty() {
-        return Err(refuse(String::from(
-            "a [checks] table is not allowed; only the operator declares a code check",
-        )));
-    }
     if let Some(outside) = script
         .images
         .iter()
@@ -969,7 +982,31 @@ fn agent_rules(script: &ReplicaScript, policy: &AgentPolicy) -> Result<(), Repli
             )));
         }
     }
+    for check in &script.checks {
+        for (key, value, max) in [
+            ("wall_ms", check.limits.wall_ms, most.wall_ms),
+            ("output_bytes", check.limits.output_bytes, most.output_bytes),
+        ] {
+            if value > max {
+                return Err(refuse(format!(
+                    "checks.{}.{key} {value} is above the operator's maximum {max}",
+                    check.check
+                )));
+            }
+        }
+    }
     Ok(())
+}
+
+/// A script check's command as `check_commands` gives it: the program
+/// `memory-check` with the check's marker word, and no configuration path.
+pub fn script_command(check: &ScriptCheck) -> CheckCommand {
+    CheckCommand {
+        check: check.check,
+        after_setup: check.after_setup,
+        run: vec![String::from("memory-check"), String::from(check.word())],
+        config_paths: Vec::new(),
+    }
 }
 
 fn suites_of(script: &ReplicaScript) -> Vec<SuiteInfo> {
@@ -1173,7 +1210,7 @@ fn runnable(tree: &Tree) -> Vec<(String, Vec<u8>)> {
 
 /// One execution of the runner over `files`, those that `keep_file`
 /// takes and are routed to the suite at `index` (every suite when
-/// `None`), and of their cases that `keep_case` takes. A `flaky` line and
+/// `None`; with `overlapping`, those its suffixes match), and of their cases that `keep_case` takes. A `flaky` line and
 /// a failing counted line mark their token in `tree`, the workspace the
 /// execution runs on, when there is one. With `loads`, every file that
 /// holds a counted line sends `<token> load` first, as the counted block
@@ -1181,7 +1218,7 @@ fn runnable(tree: &Tree) -> Vec<(String, Vec<u8>)> {
 #[allow(clippy::too_many_arguments)]
 fn planted_cases(
     pipeline: &Pipeline,
-    suffixes: &[Vec<String>],
+    (suffixes, overlapping): (&[Vec<String>], bool),
     uncovered: &[String],
     files: &[(String, Vec<u8>)],
     mut tree: Option<&mut Tree>,
@@ -1212,11 +1249,18 @@ fn planted_cases(
     };
     for (file, content) in files {
         let file = file.as_str();
-        let routed = suffixes
-            .iter()
-            .position(|suffixes| suffixes.iter().any(|x| file.ends_with(x.as_str())));
+        let matches = |suffixes: &Vec<String>| suffixes.iter().any(|x| file.ends_with(x.as_str()));
+        let routed = suffixes.iter().position(matches);
+        // With `overlapping` a suite runs every file its suffixes match.
+        let runs_here = |i: usize| {
+            if overlapping {
+                suffixes.get(i).is_some_and(matches)
+            } else {
+                routed == Some(i)
+            }
+        };
         if routed.is_none()
-            || (index.is_some() && routed != index)
+            || index.is_some_and(|i| !runs_here(i))
             || uncovered.iter().any(|dir| dir == parent_of(file))
             || !keep_file(file)
         {
@@ -1323,6 +1367,9 @@ fn planted_cases(
 /// planted files in its uncovered directories are not run.
 struct Routing<'s> {
     suffixes: &'s [Vec<String>],
+    /// Whether a suite runs every file its suffixes match
+    /// ([`ReplicaScript::overlapping`]).
+    overlapping: bool,
     uncovered: &'s [String],
     /// The racy repository case the run carries, if any.
     racy: Option<&'s Racy>,
@@ -1462,6 +1509,7 @@ fn run_planted(
         let keep_case = |file: &str, name: &str| keep_case(file, name) && case_in_scope(file, name);
         let loads = first || !pipeline.in_process;
         let (suffixes, uncovered) = (routing.suffixes, routing.uncovered);
+        let overlapping = routing.overlapping;
         let run_on = |tree: Option<&mut Tree>, planted: &[(RelativePath, Vec<u8>)]| {
             let files = match tree.as_deref() {
                 Some(tree) => runnable(tree),
@@ -1471,7 +1519,15 @@ fn run_planted(
                     .collect(),
             };
             planted_cases(
-                pipeline, suffixes, uncovered, &files, tree, index, &keep_file, &keep_case, loads,
+                pipeline,
+                (suffixes, overlapping),
+                uncovered,
+                &files,
+                tree,
+                index,
+                &keep_file,
+                &keep_case,
+                loads,
             )
         };
         let planted = pod.planted.clone();
@@ -1577,17 +1633,18 @@ fn suite_run(
     }
     let routing = Routing {
         suffixes: command_suffixes(script),
+        overlapping: script.overlapping,
         uncovered: &script.uncovered,
         racy: script.racy.as_ref(),
     };
-    let planted = run_planted(
-        &script.pipeline,
-        &routing,
-        pod,
-        Some(index),
-        &|_| true,
-        &|_, _| true,
-    );
+    let pipeline = script
+        .suite_pipelines
+        .iter()
+        .find(|(suite, _)| *suite == scripted.suite)
+        .map_or(script.pipeline, |(_, pipeline)| *pipeline);
+    let planted = run_planted(&pipeline, &routing, pod, Some(index), &|_| true, &|_, _| {
+        true
+    });
     if planted.unhandled {
         return Err(unhandled(&scripted.suite));
     }
@@ -1639,6 +1696,7 @@ fn cases_of_file(
     let pipeline = script.single_pipeline.unwrap_or(script.pipeline);
     let routing = Routing {
         suffixes: command_suffixes(script),
+        overlapping: script.overlapping,
         uncovered: &script.uncovered,
         racy: None,
     };
@@ -1822,6 +1880,21 @@ impl Replica for MemoryReplica {
         Ok(CodeCheck::ALL
             .into_iter()
             .filter(|c| declared.iter().any(|d| d.check == *c))
+            .collect())
+    }
+
+    fn check_commands(&self, prepared: &PreparedId) -> Result<Vec<CheckCommand>, ReplicaError> {
+        let state = lock(&self.state);
+        let index = state
+            .prepared
+            .get(prepared)
+            .copied()
+            .ok_or(ReplicaError::UnknownPrepared)?;
+        let declared = &self.entry(&state, index).checks;
+        Ok(CodeCheck::ALL
+            .into_iter()
+            .filter_map(|c| declared.iter().find(|d| d.check == c))
+            .map(script_command)
             .collect())
     }
 

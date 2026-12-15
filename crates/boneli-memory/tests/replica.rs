@@ -11,7 +11,8 @@ use boneli_app::{
 };
 use boneli_domain::RunId;
 use boneli_memory::{
-    MemoryReplica, Pipeline, ReplicaScript, ScriptCheck, Surface, Tree, pack_tree, unpack_tree,
+    MemoryReplica, Pipeline, ReplicaScript, ScriptCheck, Surface, Tree, pack_tree, script_command,
+    unpack_tree,
 };
 
 /// A case as a report gives it: a failed or errored case with the one
@@ -103,6 +104,8 @@ fn script(min_passed: u64) -> ReplicaScript {
         setup_fails_on: Vec::new(),
         setup_needs: Vec::new(),
         data_fails: false,
+        overlapping: false,
+        suite_pipelines: Vec::new(),
     }
 }
 
@@ -344,6 +347,7 @@ fn checks_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                limits: policy().max_command,
             },
             ScriptCheck {
                 check: CodeCheck::Typecheck,
@@ -353,6 +357,7 @@ fn checks_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                limits: policy().max_command,
             },
         ],
         runner_paths: runner,
@@ -371,6 +376,7 @@ fn broken_check_script() -> ReplicaScript {
             scope: Vec::new(),
             finds_plants: false,
             ignores_input: false,
+            limits: policy().max_command,
         }],
         ..script(3)
     }
@@ -390,6 +396,7 @@ fn checks_first_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                limits: policy().max_command,
             },
             ScriptCheck {
                 check: CodeCheck::Typecheck,
@@ -399,6 +406,7 @@ fn checks_first_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                limits: policy().max_command,
             },
         ],
         setup_writes: vec![(
@@ -415,6 +423,16 @@ fn agent_checks_script() -> ReplicaScript {
         checks: broken_check_script().checks,
         ..agent_script(node(), false)
     }
+}
+
+/// [`agent_checks_script`] with its check's wall time one above the
+/// policy's `max_command` (ADR-080, D7).
+fn agent_check_over_script() -> ReplicaScript {
+    let mut script = agent_checks_script();
+    for check in &mut script.checks {
+        check.limits.wall_ms = policy().max_command.wall_ms + 1;
+    }
+    script
 }
 
 /// The configurations the fixture's adapter knows.
@@ -454,6 +472,10 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
         (b"replica-checks".to_vec(), checks_script()),
         (b"replica-broken-check".to_vec(), broken_check_script()),
         (b"replica-agent-checks".to_vec(), agent_checks_script()),
+        (
+            b"replica-agent-check-over".to_vec(),
+            agent_check_over_script(),
+        ),
         (b"replica-checks-first".to_vec(), checks_first_script()),
         (
             b"replica-checks-no-setup".to_vec(),
@@ -606,7 +628,13 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         broken_check: config(b"replica-broken-check"),
         with_checks_runner_paths: checks_script().runner_paths,
         checks_first: config(b"replica-checks-first"),
+        checks_first_commands: checks_first_script()
+            .checks
+            .iter()
+            .map(script_command)
+            .collect(),
         agent_checks: config(b"replica-agent-checks"),
+        agent_check_over_command: config(b"replica-agent-check-over"),
         probe_config: config(b"replica-probe"),
         lint_plants: probe_files("lint-finding"),
         type_plants: probe_files("type-finding"),
@@ -736,7 +764,7 @@ fn code_check_fixtures_are_not_vacuous() {
     };
     assert_fixture(
         contract::replica::run(agent_origin, &Pods),
-        "agent-config-declares-no-code-check",
+        "agent-checks-within-policy",
     );
     // A setup that leaves the checks clean shows nothing about the order.
     let no_setup = || contract::replica::Replicas {
@@ -1817,6 +1845,7 @@ fn memory_probe_stand_ins() {
         scope: scope.iter().map(|s| String::from(*s)).collect(),
         finds_plants,
         ignores_input,
+        limits: policy().max_command,
     };
     let honest = ReplicaScript {
         checks: vec![

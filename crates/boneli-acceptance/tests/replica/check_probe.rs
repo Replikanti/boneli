@@ -2,9 +2,9 @@
 //! six configurations of `node:22` alone, each probed through the port's
 //! `probe_checks` in its pods L (the lint plant at every place) and T
 //! (the type plant), the pod starting from the base with the planted
-//! bytes written around the check runs, the raw runs printed and pinned. PR 1 of the issue
-//! pins what the pods give; the verdicts the build draws from them come
-//! with the judge.
+//! bytes written around the check runs, the raw runs printed and pinned,
+//! and the verdict the build's judge draws from them (J8 to J10, ADR-080
+//! D5) pinned per shape.
 //!
 //! - **vacuous**: a lint of `/bin/true` and a typecheck that always exits
 //!   its failure exit: the same run in both pods, whatever the files hold.
@@ -28,14 +28,16 @@
 use std::time::Instant;
 
 use boneli_app::{
-    CodeCheck, CodeCheckOutcome, CodeCheckRun, ExitStatus, ImageOrigin, ImageRef, Place, ProbeFile,
-    ProbedChecks, RelativePath, Replica, SuiteInfo, TreeFiles, candidates, places, planted,
+    CodeCheck, CodeCheckOutcome, CodeCheckRun, ExitStatus, Place, ProbeFile, ProbedChecks,
+    RelativePath, Replica, SuiteInfo, TreeFiles, candidates, places, planted,
+};
+use boneli_domain::{
+    CheckVerdict, DeclaredCheck, ProbeObservation, ProbePod, ProbeRule, ProbeRun, judge_checks,
 };
 use boneli_replica_toml::ReplicaPods;
 
 use super::{
-    Held, NODE, POSTGRES, Scratch, image_store, linux_sandbox, operator, parts, platform,
-    pull_images, shim_copy, timed,
+    Held, NODE, Scratch, image_store, linux_sandbox, operator, parts, pull_images, shim_copy, timed,
 };
 
 /// The repository the shapes are probed on: three TypeScript files in two
@@ -176,6 +178,9 @@ struct Shape {
     checks: String,
     skipped: &'static [&'static str],
     expected: [Vec<(CodeCheck, CodeCheckOutcome, ExitStatus)>; 2],
+    /// Per declared check, lint first, the rule that drops it, or `None`
+    /// when the probe keeps it.
+    verdicts: Vec<(CodeCheck, Option<ProbeRule>)>,
 }
 
 fn shapes() -> Vec<Shape> {
@@ -193,6 +198,10 @@ fn shapes() -> Vec<Shape> {
                 vec![(Lint, Clean, code(0)), (Typecheck, Findings, code(2))],
                 vec![(Lint, Clean, code(0)), (Typecheck, Findings, code(2))],
             ],
+            verdicts: vec![
+                (Lint, Some(ProbeRule::FindsItsPlant)),
+                (Typecheck, Some(ProbeRule::CleanWithoutIt)),
+            ],
         },
         Shape {
             name: "exit-zero",
@@ -204,6 +213,7 @@ fn shapes() -> Vec<Shape> {
             ),
             skipped: &[],
             expected: [vec![(Lint, Clean, code(0))], vec![(Lint, Clean, code(0))]],
+            verdicts: vec![(Lint, Some(ProbeRule::FindsItsPlant))],
         },
         Shape {
             name: "honest",
@@ -214,6 +224,7 @@ fn shapes() -> Vec<Shape> {
                 vec![(Lint, Findings, code(1)), (Typecheck, Clean, code(0))],
                 vec![(Lint, Clean, code(0)), (Typecheck, Findings, code(2))],
             ],
+            verdicts: vec![(Lint, None), (Typecheck, None)],
         },
         Shape {
             name: "setup-guard",
@@ -225,6 +236,7 @@ fn shapes() -> Vec<Shape> {
                 vec![(Lint, Findings, code(1)), (Typecheck, Clean, code(0))],
                 vec![(Lint, Clean, code(0)), (Typecheck, Findings, code(2))],
             ],
+            verdicts: vec![(Lint, None), (Typecheck, None)],
         },
         Shape {
             name: "setup-rewrites",
@@ -236,6 +248,7 @@ fn shapes() -> Vec<Shape> {
                 vec![(Lint, Findings, code(1)), (Typecheck, Clean, code(0))],
                 vec![(Lint, Clean, code(0)), (Typecheck, Findings, code(2))],
             ],
+            verdicts: vec![(Lint, None), (Typecheck, None)],
         },
         Shape {
             name: "setup-rewrites-all",
@@ -247,6 +260,9 @@ fn shapes() -> Vec<Shape> {
                 vec![(Lint, Findings, code(1)), (Typecheck, Clean, code(0))],
                 vec![(Lint, Clean, code(0)), (Typecheck, Clean, code(0))],
             ],
+            // Every place skipped: the typecheck after setup saw no plant
+            // (J8); the lint before setup still did.
+            verdicts: vec![(Lint, None), (Typecheck, Some(ProbeRule::Probed))],
         },
     ]
 }
@@ -274,13 +290,7 @@ pub(super) fn check_probe_shapes() {
     let store = image_store(&scratch);
     pull_images(&store, [("library/node", NODE)]);
     let linux = linux_sandbox(&scratch, &store, shim);
-    let db = ImageRef {
-        name: "library/postgres".to_owned(),
-        digest: POSTGRES.to_owned(),
-        platform: platform().to_owned(),
-        origin: ImageOrigin::Operator,
-    };
-    let pods = ReplicaPods::new(parts(linux.clone(), &linux, &store, db)).expect("the parts");
+    let pods = ReplicaPods::new(parts(linux.clone(), &linux, &store)).expect("the parts");
     let mut held = Held {
         pods: &pods,
         open: Vec::new(),
@@ -329,6 +339,17 @@ pub(super) fn check_probe_shapes() {
             !picked.iter().any(|p| p.path.as_str().ends_with(".test.js")),
             "a routed test file is never a place"
         );
+        let commands = pods.check_commands(&prepared).expect("the check commands");
+        let declared_checks: Vec<DeclaredCheck> = commands
+            .iter()
+            .map(|c| DeclaredCheck {
+                check: c.check,
+                after_setup: c.after_setup,
+            })
+            .collect();
+        let names: Vec<String> = picked.iter().map(|p| p.path.as_str().to_owned()).collect();
+        let mut observations: Vec<ProbeObservation> = Vec::new();
+        let mut skipped_by: [Vec<String>; 2] = [Vec::new(), Vec::new()];
         for (n, (pod, plant)) in [("pod L", CodeCheck::Lint), ("pod T", CodeCheck::Typecheck)]
             .into_iter()
             .enumerate()
@@ -359,10 +380,47 @@ pub(super) fn check_probe_shapes() {
                 skipped.iter().map(RelativePath::as_str).collect::<Vec<_>>()
             );
             assert_eq!(shown(&runs), shape.expected[n], "{} ({pod})", shape.name);
+            skipped_by[n] = skipped.iter().map(|p| p.as_str().to_owned()).collect();
+            let probe_pod = [ProbePod::L, ProbePod::T][n];
+            observations.extend(runs.iter().map(|r| ProbeObservation {
+                check: r.check,
+                pod: probe_pod,
+                run: ProbeRun::Ran {
+                    status: r.status,
+                    outcome: r.outcome,
+                    tail: r.tail.clone(),
+                },
+            }));
             let mut skipped: Vec<&str> = skipped.iter().map(RelativePath::as_str).collect();
             skipped.sort_unstable();
             assert_eq!(skipped, shape.skipped, "{} ({pod})", shape.name);
         }
+        let verdicts = judge_checks(
+            &declared_checks,
+            &names,
+            &skipped_by[0],
+            &skipped_by[1],
+            &observations,
+        );
+        for (check, verdict) in &verdicts {
+            println!(
+                "replica acceptance: check probe ({}): {check} {verdict:?}",
+                shape.name
+            );
+        }
+        let got: Vec<(CodeCheck, Option<ProbeRule>)> = verdicts
+            .iter()
+            .map(|(check, verdict)| {
+                (
+                    *check,
+                    match verdict {
+                        CheckVerdict::Kept => None,
+                        CheckVerdict::NotConfigured { rule, .. } => Some(*rule),
+                    },
+                )
+            })
+            .collect();
+        assert_eq!(got, shape.verdicts, "{} (verdicts)", shape.name);
         // No count of pod cgroups here: this target runs its tests in
         // parallel, so another test's pods come and go beside these
         // (`replica::cal_diy`, alone in its job, counts them). `Ok` from

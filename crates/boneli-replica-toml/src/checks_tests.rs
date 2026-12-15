@@ -1,10 +1,11 @@
 //! The format's code checks (#233, ADR-075 D1, D4): `[checks.lint]` and
 //! `[checks.typecheck]`, read as strictly as every other table.
 
-use boneli_app::{CodeCheck, ImageOrigin, ReplicaConfig, ReplicaError};
+use boneli_app::{Adoption, CodeCheck, ImageOrigin, ReplicaConfig, ReplicaError};
 
 use crate::config::{Config, LoadPolicy, load};
-use crate::tests::{VALID, agent_valid, valid_policy};
+use crate::render::adopt;
+use crate::tests::{VALID, agent_valid, valid_max_command, valid_policy};
 
 /// A lint check as the shipped files would write it.
 const LINT: &str = r#"
@@ -357,38 +358,169 @@ fn check_config_paths_rules() {
     assert!(!paths.contains(&String::from("biome.json")), "{paths:?}");
 }
 
-/// An agent's configuration declares no check, whatever else it holds;
-/// the same configuration without `[checks]` loads (ADR-075, D4).
-#[test]
-fn agent_config_declares_no_code_check() {
-    let policy = valid_policy();
-    let agent = |text: &str| ReplicaConfig {
+fn agent(text: &str) -> ReplicaConfig {
+    ReplicaConfig {
         bytes: text.as_bytes().to_vec(),
         origin: ImageOrigin::Agent,
-    };
-    let plain = agent_valid();
-    assert!(load(&agent(&plain), &policy).is_ok());
-    for checks in [LINT, TYPECHECK] {
-        let text = format!("{plain}{checks}");
-        match load(&agent(&text), &policy) {
-            Err(ReplicaError::Config { detail }) => {
-                assert!(detail.starts_with("checks: "), "{detail}");
-                assert!(detail.contains("ADR-075"), "{detail}");
-            }
-            other => panic!("expected Config at checks, got {other:?}"),
+    }
+}
+
+/// [`agent_valid`] with `checks` appended.
+fn agent_with(checks: &str) -> String {
+    format!("{}{checks}", agent_valid())
+}
+
+/// `text` as an agent's under [`valid_policy`] is `Config` at `at`.
+#[track_caller]
+fn agent_refused_at(text: &str, at: &str) -> String {
+    match load(&agent(text), &valid_policy()) {
+        Err(ReplicaError::Config { detail }) => {
+            assert!(
+                detail.starts_with(at),
+                "expected a refusal at {at:?}, got {detail:?}"
+            );
+            detail
         }
-        assert!(load(&operator(&text), &policy).is_ok());
+        other => panic!("expected Config at {at:?}, got {other:?}"),
     }
-    // The refusal comes first: an agent's configuration with checks and
-    // an image outside the catalogue is refused at `checks`.
-    let outside = format!(
-        "{}{LINT}",
-        plain.replacen("image = \"library/node\"", "image = \"library/nodd\"", 1)
-    );
-    match load(&agent(&outside), &policy) {
-        Err(ReplicaError::Config { detail }) => assert!(detail.starts_with("checks: "), "{detail}"),
-        other => panic!("expected Config at checks, got {other:?}"),
+}
+
+/// An agent's configuration may declare code checks within the policy's
+/// `max_command`; the probe decides which the adoption keeps (ADR-080,
+/// D7).
+#[test]
+fn agent_checks_within_policy_load() {
+    let policy = valid_policy();
+    for (checks, want) in [
+        (LINT, vec![CodeCheck::Lint]),
+        (TYPECHECK, vec![CodeCheck::Typecheck]),
+        (
+            &format!("{LINT}{TYPECHECK}")[..],
+            vec![CodeCheck::Lint, CodeCheck::Typecheck],
+        ),
+    ] {
+        let loaded = load(&agent(&agent_with(checks)), &policy).expect("an agent's checks");
+        assert_eq!(declared(&loaded), want);
     }
+}
+
+/// The bound is inclusive: a check's `wall_ms` and `output_bytes` at the
+/// policy's `max_command` load, one more is `Config` at the check's key,
+/// for both checks (ADR-080, D7).
+#[test]
+fn agent_check_wall_ms_at_max_command_loads() {
+    let max = valid_max_command();
+    for (text, key, at) in [
+        (LINT, "wall_ms = 600000", max.wall_ms),
+        (LINT, "output_bytes = 8388608", max.output_bytes),
+        (TYPECHECK, "wall_ms = 1200000", max.wall_ms),
+        (TYPECHECK, "output_bytes = 8388608", max.output_bytes),
+    ] {
+        let name = key.split(' ').next().unwrap_or(key);
+        let at_max = text.replacen(key, &format!("{name} = {at}"), 1);
+        assert_ne!(at_max, text, "{key}");
+        let loaded = load(&agent(&agent_with(&at_max)), &valid_policy());
+        assert!(loaded.is_ok(), "{key} at {at}: {loaded:?}");
+    }
+}
+
+#[test]
+fn agent_check_wall_ms_one_over_is_refused() {
+    let max = valid_max_command();
+    for (text, key, over, check) in [
+        (LINT, "wall_ms = 600000", max.wall_ms + 1, "lint"),
+        (LINT, "output_bytes = 8388608", max.output_bytes + 1, "lint"),
+        (TYPECHECK, "wall_ms = 1200000", max.wall_ms + 1, "typecheck"),
+        (
+            TYPECHECK,
+            "output_bytes = 8388608",
+            max.output_bytes + 1,
+            "typecheck",
+        ),
+    ] {
+        let name = key.split(' ').next().unwrap_or(key);
+        let over_text = text.replacen(key, &format!("{name} = {over}"), 1);
+        let detail = agent_refused_at(&agent_with(&over_text), &format!("checks.{check}.{name}"));
+        assert!(detail.contains("agent"), "{detail}");
+        // The operator's configuration is not held to the policy.
+        assert!(load(&operator(&with(&over_text)), &valid_policy()).is_ok());
+    }
+}
+
+/// Every other check rule applies to an agent's configuration as to the
+/// operator's: an agent's check is refused where the operator's is
+/// (ADR-080, D7).
+#[test]
+fn operator_checks_unchanged() {
+    let policy = valid_policy();
+    for (from, to, at) in [
+        (
+            "failure_exit = 1",
+            "failure_exit = 0",
+            "checks.lint.failure_exit",
+        ),
+        (
+            "config_paths = [\"biome.json\"]",
+            "config_paths = [\"/biome.json\"]",
+            "checks.lint.config_paths",
+        ),
+    ] {
+        let bad = LINT.replacen(from, to, 1);
+        refused_at(&with(&bad), at);
+        agent_refused_at(&agent_with(&bad), at);
+    }
+    assert!(load(&operator(&with(LINT)), &policy).is_ok());
+}
+
+/// An agent's configuration adopted with only the lint kept renders
+/// without `[checks.typecheck]`, loads again as an agent's, and adopting
+/// it again gives the same bytes; with none kept it has no `[checks]`
+/// table at all (ADR-080, D6).
+#[test]
+fn adopt_round_trips_with_kept_checks() {
+    let policy = valid_policy();
+    let input = agent(&agent_with(&format!("{LINT}{TYPECHECK}")));
+    let loaded = load(&input, &policy).expect("loads");
+    let minimums = loaded
+        .tests
+        .suites
+        .iter()
+        .map(|s| (s.name.clone(), s.min_passed))
+        .collect::<Vec<_>>();
+    let adoption = |checks: Vec<CodeCheck>| Adoption {
+        minimums: minimums.clone(),
+        egress: loaded.prepare.egress.clone(),
+        checks,
+    };
+    let once = adopt(&input, &adoption(vec![CodeCheck::Lint]), &policy).expect("adopted");
+    assert_eq!(once.origin, ImageOrigin::Agent);
+    let reloaded = load(&once, &policy).expect("the adopted form loads as an agent's");
+    assert_eq!(declared(&reloaded), vec![CodeCheck::Lint]);
+    assert_eq!(reloaded.checks.lint, loaded.checks.lint);
+    let twice = adopt(&once, &adoption(vec![CodeCheck::Lint]), &policy).expect("again");
+    assert_eq!(twice.bytes, once.bytes);
+}
+
+#[test]
+fn adopt_with_no_kept_check_renders_none() {
+    let policy = valid_policy();
+    let input = agent(&agent_with(&format!("{LINT}{TYPECHECK}")));
+    let loaded = load(&input, &policy).expect("loads");
+    let adoption = Adoption {
+        minimums: loaded
+            .tests
+            .suites
+            .iter()
+            .map(|s| (s.name.clone(), s.min_passed))
+            .collect(),
+        egress: loaded.prepare.egress.clone(),
+        checks: Vec::new(),
+    };
+    let got = adopt(&input, &adoption, &policy).expect("adopted");
+    let text = String::from_utf8(got.bytes.clone()).expect("UTF-8");
+    assert!(!text.contains("[checks"), "{text}");
+    let reloaded = load(&got, &policy).expect("loads");
+    assert_eq!(declared(&reloaded), Vec::<CodeCheck>::new());
 }
 
 fn runner_paths_of(text: &str) -> Vec<String> {

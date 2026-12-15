@@ -711,6 +711,8 @@ ADR is accepted on that evidence.
      known limit 2 does not name; that exposure of the test runs is
      #288, and ADR-079 D2 decides it.
   5. **An agent's configuration declares no check** (D4) until #281.
+     ADR-080 closes it: an agent's checks load, and the build adopts
+     only those its probe keeps.
 
 ## Alternatives considered
 

@@ -106,6 +106,10 @@ pub fn render_scenarios(scenarios: &[Scenario]) -> Result<String, DomainError> {
     for error in constructor_errors() {
         let _ = writeln!(out, "display constructor: {error}\n{error:?}");
     }
+    // The code checks' names, which the probe's details carry (ADR-080).
+    for check in boneli_domain::CodeCheck::ALL {
+        let _ = writeln!(out, "display check: {check}\n{check:?}");
+    }
     Ok(out)
 }
 
@@ -168,7 +172,10 @@ fn constructor_errors() -> Vec<DomainError> {
 /// The hand-written formatting impls of `boneli-domain` that
 /// [`render_scenarios`] renders: one entry per `fn fmt` definition, as its
 /// file and the `impl` line above it.
-pub const RENDERED_FMT_IMPLS: &[&str] = &["error.rs: impl fmt::Display for DomainError {"];
+pub const RENDERED_FMT_IMPLS: &[&str] = &[
+    "build_judge.rs: impl fmt::Display for CodeCheck {",
+    "error.rs: impl fmt::Display for DomainError {",
+];
 
 /// The hand-written formatting impls of `boneli-app` that
 /// [`app::render_app_errors`] renders, in the same form as
@@ -182,7 +189,6 @@ pub const RENDERED_APP_FMT_IMPLS: &[&str] = &[
     "git.rs: impl fmt::Display for GitError {",
     "image.rs: impl fmt::Display for ImageError {",
     "path.rs: impl fmt::Debug for TreePath {",
-    "replica.rs: impl fmt::Display for CodeCheck {",
     "replica.rs: impl fmt::Display for ReplicaError {",
     "sandbox.rs: impl fmt::Display for NameProblem {",
     "sandbox.rs: impl fmt::Debug for WorkspaceBytes {",

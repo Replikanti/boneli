@@ -68,8 +68,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use boneli_app::{
-    CheckoutId, Git, ImageOrigin, ImageRef, Phase, PreparedId, RelativePath, Replica, Selection,
-    WorkspaceBytes,
+    CheckoutId, Git, Phase, PreparedId, RelativePath, Replica, Selection, WorkspaceBytes,
 };
 use boneli_data_postgres::PostgresData;
 use boneli_domain::RunId;
@@ -575,14 +574,8 @@ fn fixture_cell(kind: &str, burn: bool) {
         [("library/node", NODE), ("library/postgres", POSTGRES)],
     );
     let linux = linux_sandbox(&scratch, &store, shim);
-    let db = ImageRef {
-        name: "library/postgres".to_owned(),
-        digest: POSTGRES.to_owned(),
-        platform: platform().to_owned(),
-        origin: ImageOrigin::Operator,
-    };
     let pods: FixturePods =
-        ReplicaPods::new(parts(Arc::clone(&linux), &linux, &store, db)).expect("the parts");
+        ReplicaPods::new(parts(Arc::clone(&linux), &linux, &store)).expect("the parts");
     let (git, repo, base) = repository(&scratch);
     let checkout = git.fetch_base(&repo, &base).expect("fetch the base");
     let config = operator(&gate_config());

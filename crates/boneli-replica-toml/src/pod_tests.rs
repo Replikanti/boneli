@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::contract;
 use boneli_app::{
-    Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseOutcome, CatalogueImage, CodeCheck,
-    CodeCheckOutcome, CodeCheckRun, ContainerName, ExcludedFiles, ExitStatus, ImageExemption,
-    ImageOrigin, Limits, Phase, PodLimits, ProbeFile, PulledExemption, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
+    Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseOutcome, CatalogueImage, CheckCommand,
+    CodeCheck, CodeCheckOutcome, CodeCheckRun, ContainerName, ExcludedFiles, ExitStatus,
+    ImageExemption, ImageOrigin, ImageRef, Limits, Phase, PodLimits, ProbeFile, PulledExemption,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
@@ -564,7 +564,33 @@ fn replicas() -> contract::replica::Replicas<Pods> {
             path("tsconfig.json"),
         ],
         checks_first: checks_first(),
+        checks_first_commands: vec![
+            CheckCommand {
+                check: CodeCheck::Lint,
+                after_setup: false,
+                run: vec![String::from("/fake/check"), String::from("--exit=0")],
+                config_paths: vec![path("biome.json")],
+            },
+            CheckCommand {
+                check: CodeCheck::Typecheck,
+                after_setup: true,
+                run: vec![
+                    String::from("/fake/check"),
+                    String::from("--exit=0"),
+                    String::from("/workspace/tsconfig.json"),
+                ],
+                config_paths: vec![path("biome.json")],
+            },
+        ],
         agent_checks: with_check_tables(&check_table("lint", "\"--exit=0\"", 1)),
+        // One millisecond over the policy's `max_command.wall_ms` of 60 s.
+        agent_check_over_command: with_check_tables(
+            &check_table("lint", "\"--exit=0\"", 1).replacen(
+                "wall_ms = 30000",
+                "wall_ms = 60001",
+                1,
+            ),
+        ),
         probe_config: probe_config(),
         lint_plants: probe_files("lint-finding"),
         type_plants: probe_files("type-finding"),
@@ -1078,6 +1104,65 @@ fn data_is_built_then_sized() {
         data.database_url.as_deref(),
         Some("postgresql://postgres@127.0.0.1:5432/rp_c2")
     );
+}
+
+/// The plan carries the image `open` pulled for `[data] container`, with
+/// the adapter's platform and the configuration's origin: a configuration
+/// whose database runs on another image (Documenso's postgres:15, or an
+/// agent's) gets that image's reference, so the root builds the data
+/// adapter's `PATH` from it, never from one fixed image (#15, ADR-078
+/// D1).
+#[test]
+fn data_plan_names_the_data_containers_image() {
+    let four = format!("sha256:{}", "4".repeat(64));
+    let cases = [
+        (
+            green(),
+            "linux/amd64",
+            "library/postgres",
+            image("postgres", '2').digest,
+        ),
+        (
+            edited(&image("postgres", '2').digest, &four),
+            "linux/arm64",
+            "library/postgres",
+            four.clone(),
+        ),
+        (
+            // The data on the node container: the plan follows `[data]
+            // container`, not the container named `db` or the last one.
+            edited("[data]\ncontainer = \"db\"", "[data]\ncontainer = \"app\""),
+            "linux/amd64",
+            "library/node",
+            image("node", '1').digest,
+        ),
+        (
+            agent_green(),
+            "linux/amd64",
+            "library/postgres",
+            image("postgres", '2').digest,
+        ),
+    ];
+    for (config, platform, name, digest) in cases {
+        let rig = Rig::with(knobs(), FakeImages::default(), platform);
+        rig.images.exempt("library/node");
+        rig.images.exempt("library/postgres");
+        rig.open(&config).expect("open");
+        let plans = rig.plans.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(
+            plans[0].image,
+            ImageRef {
+                name: String::from(name),
+                digest,
+                platform: String::from(platform),
+                origin: config.origin,
+            },
+            "{config:?}"
+        );
+        // The pull it names is one `open` made.
+        assert!(rig.images.pulls().contains(&plans[0].image));
+    }
 }
 
 /// The sizing rule at run time: F = c × S + W opens the pod, one byte less
@@ -3561,6 +3646,395 @@ fn plant_script_on_a_real_shell() {
             .output()
             .expect("sh runs");
         assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+    }
+}
+
+/// The execs of [`crate::pod::PLANT_EMPTY_SCRIPT`] and of
+/// [`crate::pod::PLANT_SCRIPT`], in order, by which script and the paths
+/// they got.
+fn plant_script_execs(rig: &Rig) -> Vec<(bool, Vec<String>)> {
+    rig.sandbox
+        .execs()
+        .into_iter()
+        .filter_map(|c| {
+            let batch = match c.args.get(1).map(String::as_str) {
+                Some(crate::pod::PLANT_EMPTY_SCRIPT) => true,
+                Some(crate::pod::PLANT_SCRIPT) => false,
+                _ => return None,
+            };
+            Some((batch, c.args[3..].to_vec()))
+        })
+        .collect()
+}
+
+/// What a path costs a batch (#303, ADR-082 D4): `/workspace/<name>`,
+/// its NUL and its `argv` pointer.
+fn charge(name: &str) -> usize {
+    "/workspace/".len() + name.len() + 1 + crate::pod::PLANT_POINTER_BYTES
+}
+
+/// Empty files whose charges ([`charge`]) come to `bytes` in all, at the
+/// workspace's root: 220 bytes each but the last.
+fn empty_files(tag: &str, bytes: usize) -> Vec<(RelativePath, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut left = bytes;
+    let mut n = 0;
+    while left > 0 {
+        let fixed = format!("{tag}{n:05}-");
+        let wanted = if left >= 220 + 220 { 220 } else { left };
+        let name = format!("{fixed}{}", "x".repeat(wanted - charge(&fixed)));
+        assert_eq!(charge(&name), wanted);
+        left -= wanted;
+        n += 1;
+        files.push((path(&name), Vec::new()));
+    }
+    files
+}
+
+/// `count` empty files of 12-character names, so each argument is 24
+/// bytes with its NUL and each charge 32.
+fn short_files(tag: char, count: usize) -> Vec<(RelativePath, Vec<u8>)> {
+    (0..count)
+        .map(|n| {
+            let name = format!("{tag}{n:011}");
+            assert_eq!(charge(&name), 32);
+            (path(&name), Vec::new())
+        })
+        .collect()
+}
+
+/// What an exec costs the kernel's argument budget (`bprm_stack_limits`
+/// in `fs/exec.c`): the file name it copies, every argument string
+/// (`argv[0]` the program) and environment string with its NUL, and a
+/// pointer for each.
+fn exec_bytes(command: &boneli_app::Command) -> usize {
+    let strings = 2 * (command.program.len() + 1)
+        + command.args.iter().map(|a| a.len() + 1).sum::<usize>()
+        + command
+            .environment
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 2)
+            .sum::<usize>();
+    let pointers = 1 + command.args.len() + command.environment.len();
+    strings + pointers * crate::pod::PLANT_POINTER_BYTES
+}
+
+/// The kernel's argument budget under a stack limit of at most 512 KiB:
+/// `ARG_MAX`.
+const KERNEL_ARGUMENT_FLOOR: usize = 131_072;
+
+/// Consecutive empty files go in one exec of the batch script while their
+/// charges, path, NUL and pointer, fit 98,301 bytes (#303, ADR-082 D4):
+/// exactly that many is one exec, one byte more two. A file with content
+/// between them keeps its own exec of the plant script, in order. No
+/// content goes along.
+#[test]
+fn plant_writes_empty_files_in_one_exec() {
+    let rig = Rig::new();
+    let pod = rig.open(&green()).expect("open");
+    let fit = empty_files("a", crate::pod::PLANT_BATCH_BYTES);
+    rig.pods.plant(&pod, &fit).expect("planted");
+    let execs = plant_script_execs(&rig);
+    assert_eq!(execs.len(), 1);
+    assert!(execs[0].0);
+    let want: Vec<String> = fit
+        .iter()
+        .map(|(p, _)| format!("/workspace/{}", p.as_str()))
+        .collect();
+    assert_eq!(execs[0].1, want);
+    let exec = rig
+        .sandbox
+        .execs()
+        .into_iter()
+        .find(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::PLANT_EMPTY_SCRIPT))
+        .expect("the batch");
+    assert_eq!(exec.program, SHELL);
+    assert_eq!(exec.container.as_str(), "app");
+    assert_eq!(
+        exec.args[..3],
+        ["-c", crate::pod::PLANT_EMPTY_SCRIPT, crate::pod::PLANT_NAME]
+    );
+    assert!(exec.environment.is_empty());
+    let over = empty_files("b", crate::pod::PLANT_BATCH_BYTES + 1);
+    rig.pods.plant(&pod, &over).expect("planted");
+    let execs = plant_script_execs(&rig);
+    assert_eq!(execs.len(), 3);
+    assert_eq!(execs[1].1.len() + execs[2].1.len(), over.len());
+    assert_eq!(execs[2].1.len(), 1);
+    // A file with content splits the run and keeps its place.
+    let mixed = vec![
+        (path("m1"), Vec::new()),
+        (path("m2"), Vec::new()),
+        (path("m3.test.js"), b"pass m3\n".to_vec()),
+        (path("m4"), Vec::new()),
+    ];
+    rig.pods.plant(&pod, &mixed).expect("planted");
+    assert_eq!(
+        plant_script_execs(&rig)[3..],
+        [
+            (
+                true,
+                vec![String::from("/workspace/m1"), String::from("/workspace/m2")]
+            ),
+            (false, vec![String::from("/workspace/m3.test.js")]),
+            (true, vec![String::from("/workspace/m4")]),
+        ]
+    );
+}
+
+/// Short paths fill a batch with pointers (#303, ADR-082 D4): 4,095
+/// arguments of 24 bytes are 98,280 bytes of
+/// strings, under 98,301, but their pointers add 32,760 and the exec
+/// would pass the kernel's 131,072. Charged 32 each they go in batches of
+/// 3,071 (98,272 bytes) and 1,024, and every exec, the script and
+/// `argv[0]` counted, stays under the floor; so does a full batch of any
+/// paths, since a path's charge is its whole cost.
+#[test]
+fn plant_batch_fits_the_kernel_floor() {
+    let rig = Rig::new();
+    let pod = rig.open(&green()).expect("open");
+    let files = short_files('s', 4_095);
+    rig.pods.plant(&pod, &files).expect("planted");
+    let execs = plant_script_execs(&rig);
+    let sizes: Vec<usize> = execs.iter().map(|(_, paths)| paths.len()).collect();
+    assert_eq!(sizes, [3_071, 1_024]);
+    let batches: Vec<boneli_app::Command> = rig
+        .sandbox
+        .execs()
+        .into_iter()
+        .filter(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::PLANT_EMPTY_SCRIPT))
+        .collect();
+    assert_eq!(batches.len(), 2);
+    let fixed = exec_bytes(&boneli_app::Command {
+        args: batches[0].args[..3].to_vec(),
+        ..batches[0].clone()
+    });
+    // ADR-082 D4 and PLANT_BATCH_BYTES's comment quote it.
+    assert_eq!(fixed, 539);
+    assert!(fixed + crate::pod::PLANT_BATCH_BYTES <= KERNEL_ARGUMENT_FLOOR);
+    for batch in &batches {
+        let paths = &batch.args[3..];
+        let charged: usize = paths
+            .iter()
+            .map(|p| p.len() + 1 + crate::pod::PLANT_POINTER_BYTES)
+            .sum();
+        assert!(charged <= crate::pod::PLANT_BATCH_BYTES, "{charged}");
+        assert_eq!(exec_bytes(batch), fixed + charged);
+        assert!(exec_bytes(batch) <= KERNEL_ARGUMENT_FLOOR);
+    }
+}
+
+/// The shell [`crate::pod::PLANT_EMPTY_SCRIPT`] runs in, started by the
+/// host's `prlimit` under a stack limit of 256 KiB, so the kernel's
+/// argument budget is its floor, 131,072 bytes, with `args` after the
+/// program and no environment, as the batch exec has.
+fn exec_under_a_small_stack(args: &[String]) -> std::process::Output {
+    std::process::Command::new("/usr/bin/prlimit")
+        .args(["--stack=262144", crate::placement::SHELL])
+        .args(args)
+        .env_clear()
+        .output()
+        .expect("prlimit runs")
+}
+
+/// The host's kernel takes each batch the adapter forms of the short
+/// paths of [`plant_batch_fits_the_kernel_floor`] under a stack limit of
+/// 256 KiB, and refuses (`E2BIG`) one exec of all 4,095, which a batch
+/// rule that charged no pointer would form: the shell starts and
+/// fails on the missing `/workspace`, or plants there, but never meets
+/// `Argument list too long`.
+#[test]
+fn plant_batch_execs_under_a_small_stack() {
+    let rig = Rig::new();
+    let pod = rig.open(&green()).expect("open");
+    let files = short_files('k', 4_095);
+    rig.pods.plant(&pod, &files).expect("planted");
+    let batches: Vec<Vec<String>> = rig
+        .sandbox
+        .execs()
+        .into_iter()
+        .filter(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::PLANT_EMPTY_SCRIPT))
+        .map(|c| c.args)
+        .collect();
+    assert_eq!(batches.len(), 2);
+    let too_long = "Argument list too long";
+    let mut whole = batches[0][..3].to_vec();
+    whole.extend(batches.iter().flat_map(|b| b[3..].iter().cloned()));
+    assert_eq!(whole.len(), 3 + 4_095);
+    let out = exec_under_a_small_stack(&whole);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(126), "{err}");
+    assert!(err.contains(too_long), "{err}");
+    for batch in &batches {
+        let out = exec_under_a_small_stack(batch);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains(too_long), "{err}");
+        assert!(!matches!(out.status.code(), Some(126 | 127)), "{out:?}");
+    }
+}
+
+/// The batch stops at the first path that fails (#303, ADR-082 D4): an
+/// existing file, a directory or a missing parent there fails the call,
+/// naming that path; the paths before it stay planted and none after it
+/// is written.
+#[test]
+fn plant_batch_refusals() {
+    let rig = Rig::knobs(|k| {
+        k.workspace_files = vec![(String::from("/workspace/t/a.test.js"), Vec::new())];
+    });
+    let pod = rig.open(&green()).expect("open");
+    let empty = |p: &str| (path(p), Vec::new());
+    for (k, (bad, why)) in [
+        ("t/a.test.js", "something exists at /workspace/t/a.test.js"),
+        ("t", "something exists at /workspace/t"),
+        ("u/x", "cannot plant /workspace/u/x"),
+        ("t/a.test.js/x", "cannot plant /workspace/t/a.test.js/x"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let before = format!("t/before{k}");
+        let after = format!("t/after{k}");
+        let got = rig
+            .pods
+            .plant(&pod, &[empty(&before), empty(bad), empty(&after)]);
+        assert!(
+            matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains(why)),
+            "{bad}: {got:?}"
+        );
+        // The one before stays; the one after was never written.
+        assert!(rig.pods.plant(&pod, &[empty(&before)]).is_err(), "{bad}");
+        assert_eq!(rig.pods.plant(&pod, &[empty(&after)]), Ok(()), "{bad}");
+    }
+}
+
+/// One run of [`crate::pod::PLANT_EMPTY_SCRIPT`] on the host's own
+/// `/bin/sh` over `paths`, bounded by `timeout` as
+/// [`plant_on_a_real_shell`] is.
+fn plant_batch_on_a_real_shell(script: &str, paths: &[std::path::PathBuf]) -> std::process::Output {
+    std::process::Command::new("/usr/bin/timeout")
+        .args(["10", crate::placement::SHELL, "-c", script])
+        .arg(crate::pod::PLANT_NAME)
+        .args(paths)
+        .env_clear()
+        .output()
+        .expect("timeout and sh run")
+}
+
+/// The batch script on the host's own shell (#303, ADR-082 D4), path for
+/// path what `plant_script_on_a_real_shell` pins for one file: fresh
+/// paths (one starting with `-`, one with a space, one with a line break)
+/// get private empty regular files; a regular file, a directory, a FIFO, a
+/// link to a device, a dangling link, a link to a file of the workspace
+/// and a missing parent each fail the exec there, naming the path, with
+/// the path as it was, the paths before it planted, none after it written
+/// and no temporary file left; a directory, or a link to one, that
+/// appears after the check fails it too.
+#[test]
+fn plant_batch_script_on_a_real_shell() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = std::env::temp_dir().join(format!("boneli-replica-batch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let scratch = Scratch(dir);
+    let at = |name: &str| scratch.0.join(name);
+    let script = crate::pod::PLANT_EMPTY_SCRIPT;
+    let fresh = [
+        at("-dash.test.js"),
+        at("a space.test.js"),
+        at("line\nbreak.test.js"),
+        at("$(true)"),
+    ];
+    let out = plant_batch_on_a_real_shell(script, &fresh);
+    assert!(out.status.success(), "{out:?}");
+    for path in &fresh {
+        let meta = std::fs::symlink_metadata(path).expect("planted");
+        assert!(meta.file_type().is_file(), "{path:?}");
+        assert_eq!(meta.len(), 0, "{path:?}");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "{path:?}");
+    }
+    std::fs::write(at("tracked.test.js"), b"pass tracked\n").expect("tracked");
+    std::fs::write(at("regular.test.js"), b"pass regular\n").expect("regular");
+    std::fs::create_dir(at("directory.test.js")).expect("directory");
+    let fifo = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(at("fifo.test.js"))
+        .status()
+        .expect("mkfifo runs");
+    assert!(fifo.success());
+    symlink("/dev/null", at("device.test.js")).expect("link to a device");
+    symlink(at("nowhere"), at("dangling.test.js")).expect("dangling link");
+    symlink(at("tracked.test.js"), at("tracked-link.test.js")).expect("link to a file");
+    for (k, name) in [
+        "regular.test.js",
+        "directory.test.js",
+        "fifo.test.js",
+        "device.test.js",
+        "dangling.test.js",
+        "tracked-link.test.js",
+        "missing/parent.test.js",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = at(name);
+        let (before, after) = (at(&format!("before-{k}")), at(&format!("after-{k}")));
+        let entry = entry_at(&path);
+        let started = std::time::Instant::now();
+        let out =
+            plant_batch_on_a_real_shell(script, &[before.clone(), path.clone(), after.clone()]);
+        assert!(started.elapsed().as_secs() < 5, "{name}: {out:?}");
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("{}", path.display())),
+            "{name}: {stderr}"
+        );
+        assert_eq!(entry_at(&path), entry, "{name}: the path changed");
+        assert!(
+            entry_at(&before).is_some_and(|(kind, _, bytes)| kind.is_file() && bytes.is_empty()),
+            "{name}"
+        );
+        assert_eq!(entry_at(&after), None, "{name}: written after the failure");
+    }
+    assert_eq!(
+        std::fs::read(at("tracked.test.js")).expect("tracked"),
+        b"pass tracked\n"
+    );
+    assert!(std::fs::symlink_metadata(at("nowhere")).is_err());
+    let left: Vec<String> = std::fs::read_dir(&scratch.0)
+        .expect("list")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".boneli-plant."))
+        .collect();
+    assert!(left.is_empty(), "temporary files stay: {left:?}");
+    assert_eq!(
+        std::fs::read_dir(at("directory.test.js"))
+            .expect("list")
+            .count(),
+        0,
+        "nothing was linked into the directory"
+    );
+    // The race, played by the script without its first check, as for the
+    // one-file script.
+    let check = "if [ -e \"$p\" ] || [ -L \"$p\" ]; then echo \"$0: something exists at $p\" >&2; exit 1; fi; ";
+    assert!(script.contains(check));
+    let raced = script.replacen(check, "", 1);
+    std::fs::create_dir(at("raced")).expect("raced");
+    symlink(at("raced"), at("raced-link")).expect("link to a directory");
+    for name in ["raced", "raced-link"] {
+        let out = plant_batch_on_a_real_shell(&raced, &[at(name), at(&format!("{name}-after"))]);
+        assert_eq!(out.status.code(), Some(1), "{name}: {out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("is not the planted file"),
+            "{name}: {out:?}"
+        );
+        assert_eq!(entry_at(&at(&format!("{name}-after"))), None, "{name}");
     }
 }
 

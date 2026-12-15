@@ -55,7 +55,7 @@ fn job_failed_line(n: usize) -> String {
 /// The header line `create` writes for [`build_start`], without its `\n`.
 fn header_line(build: &str) -> String {
     format!(
-        "{{\"format\":\"boneli-build-log\",\"version\":1,\"build\":\"{build}\",\"limits\":{{\"attempts\":16,\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}}}}}}"
+        "{{\"format\":\"boneli-build-log\",\"version\":2,\"build\":\"{build}\",\"limits\":{{\"attempts\":16,\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}}}}}}"
     )
 }
 
@@ -199,10 +199,12 @@ fn build_unknown_format_or_version_fails_closed() {
     let (fresh, build, path) = one_build("build-format");
     let good = header_line("build-1");
     for header in [
-        good.replace("\"version\":1", "\"version\":2"),
-        good.replace("\"version\":1", "\"version\":0"),
-        good.replace("\"version\":1", "\"version\":1.0"),
-        good.replace("\"version\":1", "\"version\":\"1\""),
+        // Version 1, from before the code-check probe (ADR-080, D8).
+        good.replace("\"version\":2", "\"version\":1"),
+        good.replace("\"version\":2", "\"version\":3"),
+        good.replace("\"version\":2", "\"version\":0"),
+        good.replace("\"version\":2", "\"version\":2.0"),
+        good.replace("\"version\":2", "\"version\":\"2\""),
         good.replace("boneli-build-log", "boneli-run-log"),
         good.replace("boneli-build-log", "boneli-build-log2"),
         good.replace("\"build\":", "\"run\":"),
@@ -449,15 +451,18 @@ fn most_usage() -> Usage {
 /// not in a build.
 #[test]
 fn largest_bounded_events_fit() {
+    use boneli_app::check_probe::{MAX_PLACE_PATH_BYTES, PROBE_PLACES};
     use boneli_app::{
         MAX_BUILD_NAME_BYTES, MAX_BUILD_SUITES, MAX_CUT_NAME_BYTES, MAX_DETAIL_BYTES,
         MAX_EGRESS_HOSTS, MAX_EXEMPTION_FIELD_BYTES, MAX_EXEMPTIONS, MAX_HOST_BYTES,
-        MAX_PLANT_DETAIL_BYTES, MAX_PLANT_SUITES, MAX_PLANTED_PAIRS, MAX_REFUSED_HOSTS,
+        MAX_PLANT_DETAIL_BYTES, MAX_PLANT_SUITES, MAX_PLANTED_PAIRS, MAX_PROBE_TEXT_BYTES,
+        MAX_REFUSED_HOSTS,
     };
     use boneli_domain::build_judge::PLANT_RUNS;
     use boneli_domain::{
-        BuildSource, CommitSha, EgressSummary, ExemptionRecord, Proposal, SuitePlan, Transcript,
-        TrialResult, TrialStep,
+        BuildSource, CodeCheck, CodeCheckOutcome, CommitSha, DeclaredCheck, EgressSummary,
+        ExemptionRecord, ExitStatus, ProbeObservation, ProbePod, ProbeRun, Proposal, SuitePlan,
+        Transcript, TrialResult, TrialStep,
     };
     let refused = |detail: usize| TrialResult::Refused {
         step: TrialStep::Planted,
@@ -490,6 +495,19 @@ fn largest_bounded_events_fit() {
             };
             MAX_BUILD_SUITES * PLANT_RUNS
         ]
+    };
+    let probe_observations = |run: fn(usize) -> ProbeRun| {
+        let mut all = Vec::new();
+        for check in CodeCheck::ALL {
+            for pod in ProbePod::ALL {
+                all.push(ProbeObservation {
+                    check,
+                    pod,
+                    run: run(all.len()),
+                });
+            }
+        }
+        all
     };
     let events = vec![
         BuildEvent::Requested {
@@ -538,6 +556,35 @@ fn largest_bounded_events_fit() {
             result: refused(MAX_DETAIL_BYTES),
             usage: most_usage(),
         },
+        // Both checks, every place and every skip at its bound, every run
+        // refused with the longest detail (ADR-080, D8).
+        BuildEvent::ChecksProbed {
+            declared: CodeCheck::ALL
+                .map(|check| DeclaredCheck {
+                    check,
+                    after_setup: true,
+                })
+                .to_vec(),
+            places: vec![escaped(MAX_PLACE_PATH_BYTES); PROBE_PLACES],
+            skipped_l: vec![escaped(MAX_PLACE_PATH_BYTES); PROBE_PLACES],
+            skipped_t: vec![escaped(MAX_PLACE_PATH_BYTES); PROBE_PLACES],
+            observations: probe_observations(|_| ProbeRun::Refused {
+                detail: escaped(MAX_PROBE_TEXT_BYTES),
+            }),
+            usage: most_usage(),
+        },
+        BuildEvent::ChecksProbed {
+            declared: vec![],
+            places: vec![],
+            skipped_l: vec![],
+            skipped_t: vec![],
+            observations: probe_observations(|k| ProbeRun::Ran {
+                status: [ExitStatus::Code(i32::MIN), ExitStatus::Signal(i32::MAX)][k % 2],
+                outcome: CodeCheckOutcome::Broken,
+                tail: escaped(MAX_PROBE_TEXT_BYTES),
+            }),
+            usage: most_usage(),
+        },
         BuildEvent::PlantsFinished {
             observations: observations(PlantRun::Refused {
                 detail: escaped(MAX_PLANT_DETAIL_BYTES),
@@ -578,6 +625,85 @@ fn largest_bounded_events_fit() {
         .max()
         .unwrap_or(0);
     eprintln!("the longest bounded event's line: {longest} bytes of {MAX_LINE_BYTES}");
+    // The probe's line within ADR-080 D8's bound of 278,528 bytes.
+    let probed = std::fs::read(&path)
+        .expect("read")
+        .split(|b| *b == b'\n')
+        .filter(|l| l.starts_with(b"{\"event\":\"ChecksProbed\""))
+        .map(<[u8]>::len)
+        .max()
+        .unwrap_or(0);
+    eprintln!("the longest ChecksProbed line: {probed} bytes");
+    assert!((1..=278_528).contains(&probed), "{probed}");
+    let mut all = vec![job_failed(1)];
+    all.extend(events);
+    assert_eq!(BuildStore::load(&fresh, &build), Ok(log_of(all)));
+}
+
+/// A build log at ADR-080 D8's bound of 194 events (the request, 6 per
+/// attempt over 32 attempts, the adoption) appends and loads, each
+/// `append` re-reading the log before it writes (ADR-012, D5).
+#[test]
+fn most_events_of_a_build_load() {
+    use boneli_domain::{BuildSource, CommitSha, Proposal, TrialResult};
+    let attempt = || {
+        let green = || TrialResult::Green {
+            passed: vec![(String::from("unit"), 1)],
+        };
+        vec![
+            BuildEvent::ProposalWritten {
+                proposal: Proposal::Question {
+                    text: String::from("q"),
+                },
+                transcript: boneli_domain::Transcript::NotProduced,
+                usage: Usage::default(),
+            },
+            BuildEvent::TrialFinished {
+                exemptions: vec![],
+                egress: None,
+                result: green(),
+                usage: Usage::default(),
+            },
+            BuildEvent::ConfirmationFinished {
+                run: 2,
+                result: green(),
+                usage: Usage::default(),
+            },
+            BuildEvent::ConfirmationFinished {
+                run: 3,
+                result: green(),
+                usage: Usage::default(),
+            },
+            BuildEvent::ChecksProbed {
+                declared: vec![],
+                places: vec![],
+                skipped_l: vec![],
+                skipped_t: vec![],
+                observations: vec![],
+                usage: Usage::default(),
+            },
+            BuildEvent::PlantsFinished {
+                observations: vec![],
+                usage: Usage::default(),
+            },
+        ]
+    };
+    let mut events = vec![BuildEvent::Requested {
+        commit: CommitSha::parse(&"a".repeat(40)).expect("a sha"),
+        source: BuildSource::Agent,
+    }];
+    for _ in 0..32 {
+        events.extend(attempt());
+    }
+    events.push(BuildEvent::Adopted {
+        config: boneli_domain::EvidenceRef::parse("sha256:a").expect("ref"),
+        usage: Usage::default(),
+    });
+    assert_eq!(events.len(), 194);
+    let (fresh, build, _) = one_build("most-events");
+    for event in &events {
+        BuildStore::append(&fresh, &build, event).expect("appended");
+    }
     let mut all = vec![job_failed(1)];
     all.extend(events);
     assert_eq!(BuildStore::load(&fresh, &build), Ok(log_of(all)));

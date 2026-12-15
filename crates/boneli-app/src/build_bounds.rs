@@ -118,6 +118,23 @@ pub fn plan_is_over(plan: &SuitePlan) -> bool {
     plan.suite.len() > MAX_BUILD_NAME_BYTES || plan.runner.len() > MAX_BUILD_NAME_BYTES
 }
 
+/// The longest text of a probe observation, in bytes: a run's tail or a
+/// refused pod's detail, 4 KiB, the tail an adapter keeps
+/// (`CODE_CHECK_TAIL_BYTES`, ADR-075 D5). A `ChecksProbed` line holds
+/// at most 4 observations (2 declared checks × pods L and T), so with 8
+/// places and 8 skipped paths per pod of at most 1,024 bytes each its
+/// worst JSON escape is 49,152 + 98,304 + 4 × (4,096 × 2 + 4,096 × 6) =
+/// 278,528 bytes (ADR-080, D8): a tail is printable ASCII, so at most 2
+/// bytes a byte, and a detail up to 6, and an observation carries one of
+/// the two.
+pub const MAX_PROBE_TEXT_BYTES: usize = 4_096;
+
+/// A probe observation's tail or detail cut to [`MAX_PROBE_TEXT_BYTES`]
+/// by [`cap_middle`].
+pub fn probe_text(text: String) -> String {
+    cap_middle(text, MAX_PROBE_TEXT_BYTES)
+}
+
 /// A refused planted run's detail cut to [`MAX_PLANT_DETAIL_BYTES`] by
 /// [`cap_middle`]: its head (what failed, how it ended) and its end (the
 /// last output lines, the refused-calls list) are kept.
