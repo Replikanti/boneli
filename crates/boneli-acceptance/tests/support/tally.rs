@@ -492,15 +492,14 @@ mod tests {
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
             assert!(!left.is_zero(), "the reset connection never ended");
-            let found = {
-                let mut fds = [PollFd::new(connection.stream.as_fd(), Events::READ)];
-                poll(&mut fds, Some(left)).expect("poll");
-                fds[0].found()
-            };
-            if !found.is_empty() && connection.read(&mut kept) {
+            let mut fds = [PollFd::new(connection.stream.as_fd(), Events::READ)];
+            poll(&mut fds, Some(left)).expect("poll");
+            if !fds[0].found().is_empty() {
                 break;
             }
         }
+        // Nothing but the reset can wake the poll: the line is read.
+        assert!(connection.read(&mut kept), "the reset read as no end");
         assert_eq!(kept.lines, ["tok load"]);
         assert!(!kept.complete, "a reset connection left the record whole");
     }
