@@ -2639,7 +2639,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the verdict of each shape, and `scripted_fixture`'s agent declares a
   `grep` lint, which is kept, and a `/bin/true` typecheck, which J9
   drops; the node fixture gains `util/greet.js`, its one place.
-- Counted cases per suite (#303 part 1, ADR-082, proposed): a counted
+- Counted cases per suite, part 1 (#303, ADR-082): a counted
   run of the env builder runs its suites one at a time, with a token per
   test file and suite planted just before the suite, and J7 judges each
   (file, suite) cell, so suites that run one file each once are judged

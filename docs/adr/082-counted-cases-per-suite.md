@@ -265,8 +265,11 @@ withholds.
 `replica-acceptance` run 49597144064 on this ADR's second part
 (988ba36e), GitHub's hosted runners, against run 48961770917 (ADR-078,
 Measured), whose Cal.diy sound row left the timezone suite out and
-whose vitest block waited with `setTimeout`. Each value is a line the
-rows print; the means are over the judged attempt's three counted runs.
+whose vitest block waited with `setTimeout`. The values are lines the
+rows or the jobs print, except the means before: that run printed its
+counted runs only summed (`replica.test.baseline`, 2,434,455 and
+2,593,267 ms), so they are the sum divided by three. The means are over
+the judged attempt's three counted runs.
 
 | Cal.diy sound row | before x86_64 | before arm64 | after x86_64 | after arm64 |
 |---|---|---|---|---|
@@ -291,7 +294,13 @@ an `Error`. No worker exited early, so the vitest block keeps no port.
 The counted runs took 3.6 times (x86_64) and 3.4 times (arm64) less in
 the mean with one suite more; the before column ran two suites in one
 `Baseline` call, the after column three `Suite` calls summed, with the
-plants between them left out. The extra pods are D3's plant group
+plants between them left out. Those factors are this run's and move with the
+hosted runner: two later runs of the same product code gave means of
+225,389 and 288,839 ms on x86_64 and 179,984 and 179,644 ms on arm64
+(49608644636 and 49618197636, the latter's x86_64 job 61.3 min), with
+the same tokens and failure types in every counted run; so 2.8 to 3.6
+times on x86_64 and 3.4 to 4.8 on arm64, against one run before. The
+extra pods are D3's plant group
 {unit} (P1 is an `Agent` pod, P2 a `Verify` pod), 2 more than before;
 the plants took 103 and 76 s more for them and for the timezone suite's
 nine observations.
@@ -321,7 +330,7 @@ The rest of the run, each as D2 and ADR-078 D2 require:
   counted cases (D2, ADR-072's residual 1). Counted cases fail by their
   kinds under a file's fake timers in `node:test` and `vitest`, and
   Cal.diy's counted runs no longer wait for its 500 s test timeout:
-  3.6 and 3.4 times faster with one suite more (Record).
+  2.8 to 4.8 times faster over three runs with one suite more (Record).
 - **Negative:** a counted run plants `suites - 1` times, one exec each at
   Cal.diy's size, and a configuration with overlap opens two more plant
   pods per extra group (Cal.diy: +2 pods per attempt; its plants took

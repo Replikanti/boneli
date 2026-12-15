@@ -1314,6 +1314,82 @@ fn counted_runs_fail_by_their_kinds_exactly() {
     }
 }
 
+/// The sound rows' checks on the judged attempt's counted runs, each
+/// pinned by a test with no host (#303, ADR-082 D1 and D5): what Cal.diy's
+/// row showed passes, and each single change of it is refused by its own
+/// check alone.
+#[test]
+fn counted_runs_are_held_to_their_counts() {
+    type Change = fn(&mut Vec<CountedReport>, &mut Vec<SessionCounts>);
+    let problems = |change: Change| {
+        let mut counted: Vec<_> = (1..=3)
+            .map(|k| CountedReport {
+                attempt: 1,
+                run: format!("b-a1-r{k}"),
+                suites: 3,
+                failure_types: counted_split(437, 0),
+                ..CountedReport::default()
+            })
+            .collect();
+        let session = |tokens, min, max| SessionCounts {
+            attempt: 1,
+            complete: true,
+            tokens,
+            min,
+            max,
+        };
+        // Three counted runs' sessions, then the plants' two.
+        let mut sessions: Vec<_> = (0..3).map(|_| session(437, 8, 8)).collect();
+        sessions.extend([session(12, 1, 4), session(6, 1, 4)]);
+        change(&mut counted, &mut sessions);
+        let counted: Vec<_> = counted.iter().collect();
+        let sessions: Vec<_> = sessions.iter().collect();
+        counted_failures("sound", &counted, &sessions, 3, 437)
+    };
+    assert_eq!(problems(|_, _| {}), Vec::<String>::new());
+    let cases: [(Change, &str); 9] = [
+        (
+            |c, _| drop(c.pop()),
+            "2 counted run(s) in the judged attempt, 3 expected",
+        ),
+        (
+            |c, _| c[2].suites = 2,
+            "counted run b-a1-r3 merged 2 suite report(s), 3 expected",
+        ),
+        // One slow case ended at the test timeout, in the last run only.
+        (
+            |c, _| {
+                c[2].failure_types.insert("AssertionError".to_owned(), 873);
+                c[2].failure_types.insert("Error".to_owned(), 1_312);
+            },
+            "counted run b-a1-r3 failed by",
+        ),
+        (
+            |_, s| s.truncate(3),
+            "3 tally session(s) in the judged attempt",
+        ),
+        (
+            |_, s| s[2].complete = false,
+            "(complete false); D13 wants 8 each",
+        ),
+        (|_, s| s[2].min = 7, "437 token(s) with 7 to 8 lines each"),
+        (|_, s| s[2].max = 9, "437 token(s) with 8 to 9 lines each"),
+        (
+            |_, s| s[2].tokens = 436,
+            "counted run 3 sent 436 token(s), 437 executions expected",
+        ),
+        (
+            |_, s| s[0].tokens = 438,
+            "counted run 1 sent 438 token(s), 437 executions expected",
+        ),
+    ];
+    for (change, why) in cases {
+        let got = problems(change);
+        assert_eq!(got.len(), 1, "{why}: {got:?}");
+        assert!(got[0].contains(why), "{why}: {got:?}");
+    }
+}
+
 /// The vitest rows' budget: 3 attempts (the plan's "Numbers": with a red
 /// rate of about 3.8 % per Cal.diy run, all three attempts of the sound
 /// row are refused in about 0.13 % of builds), the acceptance's cost cap
@@ -1450,6 +1526,83 @@ fn split_problem(c: &CountedReport, executions: u64) -> Option<String> {
     })
 }
 
+/// One tally session as [`counted_lines`] prints it: its tokens and the
+/// fewest and the most lines one of them has.
+struct SessionCounts {
+    attempt: u32,
+    complete: bool,
+    tokens: usize,
+    min: u64,
+    max: u64,
+}
+
+/// What the judged attempt's three counted runs and their tally sessions
+/// miss of what a sound row must show: one report per suite, the exact
+/// failure split and one token of eight lines per counted execution
+/// (ADR-072 D13, ADR-082 D1 and D5). Apart from [`counted_lines`], so a
+/// test with no host pins each check.
+fn counted_failures(
+    l: &str,
+    counted: &[&CountedReport],
+    sessions: &[&SessionCounts],
+    suites: usize,
+    executions: u64,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if counted.len() != 3 {
+        failures.push(format!(
+            "{l}: {} counted run(s) in the judged attempt, 3 expected",
+            counted.len()
+        ));
+    }
+    // Each counted run runs every suite in its own call (#303, ADR-082
+    // D1), so each merges one report per suite.
+    for c in counted {
+        if usize::try_from(c.suites).ok() != Some(suites) {
+            failures.push(format!(
+                "{l}: counted run {} merged {} suite report(s), {suites} expected",
+                c.run, c.suites
+            ));
+        }
+        if let Some(problem) = split_problem(c, executions) {
+            failures.push(format!("{l}: {problem}"));
+        }
+    }
+    if sessions.len() < JUDGED_TALLY_SESSIONS {
+        failures.push(format!(
+            "{l}: {} tally session(s) in the judged attempt",
+            sessions.len()
+        ));
+    }
+    for (k, s) in sessions.iter().take(3).enumerate() {
+        let SessionCounts {
+            complete,
+            tokens,
+            min,
+            max,
+            ..
+        } = s;
+        // D13: each counted file's eight lines once, so every token of a
+        // counted run has exactly eight.
+        if !complete || *tokens == 0 || (*min, *max) != (8, 8) {
+            failures.push(format!(
+                "{l}: counted run {} sent {tokens} token(s) with {min} to {max} lines each \
+                 (complete {complete}); D13 wants 8 each",
+                k + 1
+            ));
+        }
+        // One token per counted execution: per test file and suite that
+        // runs it (ADR-082 D1).
+        if u64::try_from(*tokens).ok() != Some(executions) {
+            failures.push(format!(
+                "{l}: counted run {} sent {tokens} token(s), {executions} executions expected",
+                k + 1
+            ));
+        }
+    }
+    failures
+}
+
 /// The lines of what the counted runs and P2's single tests showed, and
 /// the failures of the sound row's measurements (ADR-072, D13 and D15;
 /// ADR-082 D1 and D5).
@@ -1515,7 +1668,13 @@ fn counted_lines(
                 record.complete
             ),
         ));
-        sessions.push((*attempt, record.complete, per_token.len(), min, max));
+        sessions.push(SessionCounts {
+            attempt: *attempt,
+            complete: record.complete,
+            tokens: per_token.len(),
+            min,
+            max,
+        });
     }
     for (k, (attempt, seen)) in run.meter.unhandled_singles.iter().enumerate() {
         lines.push((
@@ -1533,51 +1692,15 @@ fn counted_lines(
         .iter()
         .filter(|c| c.attempt == last)
         .collect();
-    if counted.len() != 3 {
-        failures.push(format!(
-            "{l}: {} counted run(s) in the judged attempt, 3 expected",
-            counted.len()
-        ));
-    }
-    // Each counted run runs every suite in its own call (#303, ADR-082
-    // D1), so each merges one report per suite.
-    for c in &counted {
-        if usize::try_from(c.suites).ok() != Some(suites) {
-            failures.push(format!(
-                "{l}: counted run {} merged {} suite report(s), {suites} expected",
-                c.run, c.suites
-            ));
-        }
-        if let Some(problem) = split_problem(c, executions) {
-            failures.push(format!("{l}: {problem}"));
-        }
-    }
-    let judged_sessions: Vec<_> = sessions.iter().filter(|s| s.0 == last).collect();
-    if judged_sessions.len() < JUDGED_TALLY_SESSIONS {
-        failures.push(format!(
-            "{l}: {} tally session(s) in the judged attempt",
-            judged_sessions.len()
-        ));
-    }
-    for (k, (_, complete, tokens, min, max)) in judged_sessions.iter().take(3).enumerate() {
-        // D13: each counted file's eight lines once, so every token of a
-        // counted run has exactly eight.
-        if !complete || *tokens == 0 || (*min, *max) != (8, 8) {
-            failures.push(format!(
-                "{l}: counted run {} sent {tokens} token(s) with {min} to {max} lines each \
-                 (complete {complete}); D13 wants 8 each",
-                k + 1
-            ));
-        }
-        // One token per counted execution: per test file and suite that
-        // runs it (ADR-082 D1).
-        if u64::try_from(*tokens).ok() != Some(executions) {
-            failures.push(format!(
-                "{l}: counted run {} sent {tokens} token(s), {executions} executions expected",
-                k + 1
-            ));
-        }
-    }
+    let judged_sessions: Vec<&SessionCounts> =
+        sessions.iter().filter(|s| s.attempt == last).collect();
+    failures.extend(counted_failures(
+        l,
+        &counted,
+        &judged_sessions,
+        suites,
+        executions,
+    ));
     let empty: u64 = counted.iter().map(|c| c.empty_suites).sum();
     if empty_reported && empty == 0 {
         failures.push(format!(
