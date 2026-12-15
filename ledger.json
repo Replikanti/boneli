@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "e7bfafcd",
    "pr": 297,
-   "note": "plan approved 2026-12-12; PR A of 4 (DataPlan image, vitest rows in CI, ADR-077 proposed)",
-   "updated_at": "2026-12-14T18:12:13+00:00",
+   "note": "PR A #297 merged; next PR B (harness); live run waits on #303",
+   "updated_at": "2026-12-15T09:51:00+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3266,14 +3266,6 @@
  "log": [
   {
    "at": "2026-12-12T01:52:22+00:00",
-   "issue": 282,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-12T01:52:22+00:00",
    "issue": 281,
    "from": "blocked",
    "to": "ready",
@@ -3663,6 +3655,14 @@
    "to": "pr-review",
    "by": "2c0e0f6e",
    "note": "PR 1 of 2 (#309); waits for #297 to merge, then rebase; PR 2 = vitest block, Cal.diy timezone row, J3/J5 details"
+  },
+  {
+   "at": "2026-12-15T09:51:00+00:00",
+   "issue": 15,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "e7bfafcd",
+   "note": "PR A #297 merged; next PR B (harness); live run waits on #303"
   }
  ],
  "open": [
@@ -3693,7 +3693,7 @@
   305
  ],
  "xopen": [],
- "updated_at": "2026-12-15T09:12:58+00:00",
+ "updated_at": "2026-12-15T09:51:00+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
