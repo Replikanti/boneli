@@ -331,6 +331,13 @@ impl Git for OversizedApply {
     fn diff(&self, checkout: &CheckoutId, workspace: &[u8]) -> Result<Vec<u8>, GitError> {
         self.0.diff(checkout, workspace)
     }
+    fn changes_between(
+        &self,
+        from: &[u8],
+        to: &[u8],
+    ) -> Result<boneli_app::WorkspaceChanges, GitError> {
+        self.0.changes_between(from, to)
+    }
     fn apply(&self, _checkout: &CheckoutId, _diff: &[u8]) -> Result<CheckoutId, GitError> {
         Err(GitError::Failed {
             detail: "\u{1}".repeat(OVERSIZED),

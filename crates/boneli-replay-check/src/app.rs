@@ -576,6 +576,15 @@ impl Git for Recording<'_, MemoryGit> {
     fn diff(&self, checkout: &CheckoutId, workspace: &[u8]) -> Result<Vec<u8>, GitError> {
         self.git(Call::Diff, || self.inner.diff(checkout, workspace))
     }
+    fn changes_between(
+        &self,
+        from: &[u8],
+        to: &[u8],
+    ) -> Result<boneli_app::WorkspaceChanges, GitError> {
+        // `DebugTicket` never compares workspaces, so there is no call to
+        // record.
+        self.inner.changes_between(from, to)
+    }
     fn apply(&self, checkout: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {
         self.recorder
             .applied

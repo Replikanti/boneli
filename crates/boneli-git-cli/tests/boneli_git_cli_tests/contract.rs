@@ -5,7 +5,9 @@
 use std::process::Command;
 
 use boneli_app::contract::{self, git::run};
-use boneli_app::{BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl};
+use boneli_app::{
+    BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl, WorkspaceChanges,
+};
 use boneli_domain::{CommitSha, Patch, UnreadablePath};
 use boneli_git_cli::GitCli;
 
@@ -77,6 +79,9 @@ impl Git for Discovering {
             .expect("run the discovering git");
         std::fs::remove_dir_all(&dir).expect("remove the unpacked workspace");
         self.inner.diff(c, workspace)
+    }
+    fn changes_between(&self, from: &[u8], to: &[u8]) -> Result<WorkspaceChanges, GitError> {
+        self.inner.changes_between(from, to)
     }
     fn apply(&self, c: &CheckoutId, d: &[u8]) -> Result<CheckoutId, GitError> {
         self.inner.apply(c, d)
@@ -166,6 +171,9 @@ fn nested_metadata_is_dropped() {
                 }
             }
             Ok(diff)
+        }
+        fn changes_between(&self, from: &[u8], to: &[u8]) -> Result<WorkspaceChanges, GitError> {
+            self.0.changes_between(from, to)
         }
         fn apply(&self, c: &CheckoutId, d: &[u8]) -> Result<CheckoutId, GitError> {
             self.0.apply(c, d)

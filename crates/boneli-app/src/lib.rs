@@ -80,7 +80,9 @@ pub use environment::{
 };
 pub use evidence::{Evidence, EvidenceError};
 pub use forge::{Attached, Forge, ForgeRef, PullRequest};
-pub use git::{BranchName, CheckoutId, CommitInfo, Git, GitError, RepoUrl, TreeFiles};
+pub use git::{
+    BranchName, CheckoutId, CommitInfo, Git, GitError, RepoUrl, TreeFiles, WorkspaceChanges,
+};
 pub use ids::Ids;
 pub use image::{ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, Pulled, RootfsRef};
 pub use job::{JobFailure, MAX_DETAIL_BYTES, cap_detail, cap_text};
