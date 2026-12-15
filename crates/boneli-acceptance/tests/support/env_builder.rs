@@ -442,6 +442,16 @@ impl Replica for Metered<'_> {
         }
         out
     }
+    fn probe_checks(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+        files: &[boneli_app::ProbeFile],
+    ) -> Result<boneli_app::ProbedChecks, ReplicaError> {
+        self.timed("probe_checks", || {
+            self.inner.probe_checks(prepared, workspace, files)
+        })
+    }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
         self.timed("run_data", || self.inner.run_data(pod, run))
     }

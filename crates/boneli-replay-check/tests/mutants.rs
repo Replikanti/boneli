@@ -37,6 +37,9 @@ fn every_clause_is_killed() {
 /// sub-check: `silent-failure-detail` per operation of its port,
 /// `transcript-stored` per operation and job end (ADR-069),
 /// `tampered-refused` and `exemption-reported` per pull,
+/// `probe-checks-runs-setup-on-the-base`, `probe-checks-sees-the-workspace`,
+/// `probe-checks-leaves-what-setup-changed`, `probe-checks-leaves-no-pod` and
+/// `adopt-keeps-only-kept-checks` per sub-check (ADR-080),
 /// `workspace-metadata-inert`,
 /// `uncitable-paths-carried` and `patch-uncitable-paths` per sub-check, and
 /// every clause of the isolation suite per sub-check (ADR-055).
@@ -110,6 +113,26 @@ fn mutant_table_covers_every_clause() {
                 (
                     "single-file-failure-is-not-green",
                     contract::replica::FILE_FAILURE_CHECKS,
+                ),
+                (
+                    "probe-checks-runs-setup-on-the-base",
+                    contract::replica::PROBE_BASE_CHECKS,
+                ),
+                (
+                    "probe-checks-sees-the-workspace",
+                    contract::replica::PROBE_SIDE_CHECKS,
+                ),
+                (
+                    "probe-checks-leaves-what-setup-changed",
+                    contract::replica::PROBE_CHANGED_CHECKS,
+                ),
+                (
+                    "probe-checks-leaves-no-pod",
+                    contract::replica::PROBE_POD_CHECKS,
+                ),
+                (
+                    "adopt-keeps-only-kept-checks",
+                    contract::replica::ADOPT_CHECK_CHECKS,
                 ),
             ],
         ),

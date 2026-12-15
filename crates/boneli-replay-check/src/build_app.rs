@@ -22,10 +22,10 @@ use boneli_app::{
     CommitInfo, ContainerName, Egress, EgressError, EgressRecord, EgressSession, EnvironmentAgent,
     EnvironmentProposal, EnvironmentRequest, Evidence, EvidenceError, ExitStatus, Git, GitError,
     Ids, ImageExemption, ImageOrigin, JobFailure, Limits, Phase, PodLimits, PrepareReport,
-    PreparedId, ProposalReport, PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig,
-    ReplicaError, ReplicaPodId, RepoUrl, RunData, RunnerPlants, SandboxId, Selection, Source,
-    StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession, TestCase,
-    TestReport, TreePath, WorkspaceBytes,
+    PreparedId, ProbeFile, ProposalReport, PulledExemption, Refusals, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData, RunnerPlants, SandboxId,
+    Selection, Source, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord,
+    TallySession, TestCase, TestReport, TreePath, WorkspaceBytes,
 };
 use boneli_app::{Broker, CaseOutcome, CodeCheck, CodeCheckRun, ExcludedFiles};
 use boneli_domain::{
@@ -506,6 +506,14 @@ impl Replica for Recording<'_, MemoryReplica> {
     ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
         self.inner.open_checked(prepared, workspace)
     }
+    fn probe_checks(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+        files: &[ProbeFile],
+    ) -> Result<boneli_app::ProbedChecks, ReplicaError> {
+        self.inner.probe_checks(prepared, workspace, files)
+    }
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
         self.replica(BuildCall::RunData, || self.inner.run_data(pod, run))
     }
@@ -917,6 +925,9 @@ pub fn sound() -> ReplicaScript {
         uncovered: Vec::new(),
         command_suffixes: Vec::new(),
         checks: Vec::new(),
+        setup_fails_on: Vec::new(),
+        setup_needs: Vec::new(),
+        data_fails: false,
     }
 }
 
