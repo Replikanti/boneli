@@ -28,14 +28,13 @@
 use std::time::Instant;
 
 use boneli_app::{
-    CodeCheck, CodeCheckOutcome, CodeCheckRun, ExitStatus, ImageOrigin, ImageRef, Place, ProbeFile,
-    ProbedChecks, RelativePath, Replica, SuiteInfo, TreeFiles, candidates, places, planted,
+    CodeCheck, CodeCheckOutcome, CodeCheckRun, ExitStatus, Place, ProbeFile, ProbedChecks,
+    RelativePath, Replica, SuiteInfo, TreeFiles, candidates, places, planted,
 };
 use boneli_replica_toml::ReplicaPods;
 
 use super::{
-    Held, NODE, POSTGRES, Scratch, image_store, linux_sandbox, operator, parts, platform,
-    pull_images, shim_copy, timed,
+    Held, NODE, Scratch, image_store, linux_sandbox, operator, parts, pull_images, shim_copy, timed,
 };
 
 /// The repository the shapes are probed on: three TypeScript files in two
@@ -274,13 +273,7 @@ pub(super) fn check_probe_shapes() {
     let store = image_store(&scratch);
     pull_images(&store, [("library/node", NODE)]);
     let linux = linux_sandbox(&scratch, &store, shim);
-    let db = ImageRef {
-        name: "library/postgres".to_owned(),
-        digest: POSTGRES.to_owned(),
-        platform: platform().to_owned(),
-        origin: ImageOrigin::Operator,
-    };
-    let pods = ReplicaPods::new(parts(linux.clone(), &linux, &store, db)).expect("the parts");
+    let pods = ReplicaPods::new(parts(linux.clone(), &linux, &store)).expect("the parts");
     let mut held = Held {
         pods: &pods,
         open: Vec::new(),

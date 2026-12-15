@@ -7,8 +7,8 @@ use boneli_app::contract;
 use boneli_app::{
     Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseOutcome, CatalogueImage, CodeCheck,
     CodeCheckOutcome, CodeCheckRun, ContainerName, ExcludedFiles, ExitStatus, ImageExemption,
-    ImageOrigin, ImageRef, Limits, Phase, PodLimits, ProbeFile, PulledExemption, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
+    ImageOrigin, ImageRef, Limits, Phase, PodLimits, ProbeFile, PulledExemption, RelativePath,
+    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
