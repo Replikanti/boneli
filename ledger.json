@@ -3201,8 +3201,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 309,
-   "note": "",
-   "updated_at": "2026-12-15T09:12:19+00:00",
+   "note": "PR 1 of 2 (#309); waits for #297 to merge, then rebase; PR 2 = vitest block, Cal.diy timezone row, J3/J5 details",
+   "updated_at": "2026-12-15T09:12:58+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -3264,14 +3264,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-12T01:52:18+00:00",
-   "issue": 233,
-   "from": "pr-review",
-   "to": "done",
-   "by": "681d6050",
-   "note": null
-  },
   {
    "at": "2026-12-12T01:52:22+00:00",
    "issue": 282,
@@ -3663,6 +3655,14 @@
    "to": "pr-review",
    "by": "2c0e0f6e",
    "note": null
+  },
+  {
+   "at": "2026-12-15T09:12:58+00:00",
+   "issue": 303,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "2c0e0f6e",
+   "note": "PR 1 of 2 (#309); waits for #297 to merge, then rebase; PR 2 = vitest block, Cal.diy timezone row, J3/J5 details"
   }
  ],
  "open": [
@@ -3693,7 +3693,7 @@
   305
  ],
  "xopen": [],
- "updated_at": "2026-12-15T09:12:19+00:00",
+ "updated_at": "2026-12-15T09:12:58+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
