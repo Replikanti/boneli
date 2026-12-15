@@ -7,7 +7,9 @@
 //! The scripted agent proposes the fixture's hand configuration as its
 //! own, with `node:test` for its one suite: a configuration known to
 //! report every failure, so the agent build must end `Ready` on its first
-//! attempt. The test ports' own contract suites run here too:
+//! attempt. It declares two code checks with it (ADR-080): an honest
+//! `grep` lint, which the probe keeps, and a typecheck of `/bin/true`,
+//! which J9 drops, so the report shows one of each. The test ports' own contract suites run here too:
 //! `SocketTally`'s in every `cargo test`, `EgressProcess`'s with the egress
 //! binary.
 //!
@@ -37,9 +39,9 @@ use boneli_app::{
 };
 use boneli_domain::build_judge::{self, PLANT_SNAPSHOT, REQUIRED};
 use boneli_domain::{
-    AttemptFeedback, AttemptRefusal, Budget, BuildBudget, BuildOutcome, EvidenceRef, JudgeRule,
-    PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome, SuitePlan,
-    TrialStep, Unsound,
+    AttemptFeedback, AttemptRefusal, Budget, BuildBudget, BuildOutcome, CheckVerdict, CodeCheck,
+    EvidenceRef, JudgeRule, PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection,
+    PlantedOutcome, ProbeRule, SuitePlan, TrialStep, Unsound,
 };
 use boneli_replica_toml::{LoadPolicy, load};
 
@@ -126,6 +128,29 @@ fn egress_process_passes_contract() {
     contract::egress::run(make, connect).unwrap_or_else(|v| panic!("{v:?}"));
 }
 
+/// The code checks the scripted agent declares (ADR-080): a lint that
+/// finds the lint plant's first line in `lib/`, where the fixture's one
+/// place is, and a typecheck that reads nothing.
+const AGENT_CHECKS: &str = r#"
+[checks.lint]
+run = ["/bin/sh", "-c", "cd /workspace && if grep -rqE '^debugger;?$' lib; then exit 1; fi"]
+failure_exit = 1
+after_setup = false
+wall_ms = 60000
+output_bytes = 65536
+environment = {}
+config_paths = []
+
+[checks.typecheck]
+run = ["/bin/true"]
+failure_exit = 2
+after_setup = false
+wall_ms = 60000
+output_bytes = 65536
+environment = {}
+config_paths = []
+"#;
+
 /// The rig with the scripted agent: the operator's build and the agent's
 /// on the fixture repository, each `Ready`, and both configurations'
 /// check runs green over the same test files.
@@ -149,7 +174,7 @@ fn scripted_fixture() {
     let problems = tree_problems(&rig.tree());
     assert!(problems.is_empty(), "{problems:?}");
     let agent = ScriptedAgent::new(
-        hand_config().into_bytes(),
+        format!("{}{AGENT_CHECKS}", hand_config()).into_bytes(),
         vec![SuitePlan {
             suite: "node".to_owned(),
             runner: "node:test".to_owned(),
@@ -222,6 +247,46 @@ fn scripted_fixture() {
                 ));
             }
         }
+    }
+    // The probe (ADR-080, D6): the lint kept with its command shown, the
+    // typecheck dropped by J9; the operator's build reports no check.
+    if let Ok(o) = &built.onboarded {
+        let shown: Vec<(CodeCheck, Option<ProbeRule>, usize)> = o
+            .checks
+            .iter()
+            .map(|c| {
+                (
+                    c.command.check,
+                    match &c.verdict {
+                        CheckVerdict::Kept => None,
+                        CheckVerdict::NotConfigured { rule, .. } => Some(*rule),
+                    },
+                    c.command.run.len(),
+                )
+            })
+            .collect();
+        println!("env builder (scripted): agent checks {:?}", o.checks);
+        if shown
+            != vec![
+                (CodeCheck::Lint, None, 3),
+                (CodeCheck::Typecheck, Some(ProbeRule::FindsItsPlant), 1),
+            ]
+        {
+            failures.push(format!("agent: the probe's verdicts are {shown:?}"));
+        }
+        let adopted = o
+            .config
+            .as_ref()
+            .map(|c| String::from_utf8_lossy(&c.bytes).into_owned())
+            .unwrap_or_default();
+        if !adopted.contains("[checks.lint]") || adopted.contains("[checks.typecheck]") {
+            failures.push("agent: the adopted configuration keeps other checks".to_owned());
+        }
+    }
+    if let Ok(o) = &operator.onboarded
+        && !o.checks.is_empty()
+    {
+        failures.push(format!("operator: the build reports checks {:?}", o.checks));
     }
     if agent.calls() != 1 {
         failures.push(format!(

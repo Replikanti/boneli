@@ -591,7 +591,8 @@ same pair around setups that rewrite, link or remove some or all of the
 places, which the probe then leaves alone and names, each
 in pod L (the lint plant at every place) and pod T (the type plant),
 the pod starting from the base with the plant written around the check
-runs only, and pins the raw runs. Its
+runs only, and pins the raw runs and the judge's verdict per shape
+(J8 to J10). Its
 `replica::cal_diy` runs the shipped `replicas/cal-diy.toml`
 (Cal.diy at a pinned commit, ADR-058) the same way, from the fetch to
 the baseline, four single tests and the data copies, and prints every
@@ -805,7 +806,9 @@ two marker lines and never a proposal, a question, a transcript, the
 token or a playbook text, then fails naming every criterion of ADR-072's
 "Accept when" that did not hold. The same rig with a scripted agent in
 place of the model runs in the sandbox target as
-`agent::env_builder::scripted_fixture` (in `oci-acceptance`), next to the
+`agent::env_builder::scripted_fixture` (in `oci-acceptance`; its agent
+also declares a `grep` lint, which the code-check probe keeps, and a
+`/bin/true` typecheck, which J9 drops, ADR-080), next to the
 test ports' contract suites `socket_tally_passes_contract` (every `cargo
 test`) and `egress_process_passes_contract` (needs
 `BONELI_EGRESS_BINARY`). Setup and what each line means:

@@ -77,13 +77,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use boneli_app::{
-    Adoption, AgentPolicy, Broker, CODE_CHECK_TAIL_BYTES, CodeCheck, CodeCheckOutcome,
-    CodeCheckRun, Command, ContainerName, ContainerSpec, DataSnapshot, DatabaseCopy, ExcludedFiles,
-    ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits,
-    Phase, PrepareReport, PreparedId, ProbeFile, ProbedChecks, PulledExemption, RelativePath,
-    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
-    SandboxSpec, Selection, SnapshotId, SnapshotSource, SuiteInfo, TestReport, WorkspaceBytes,
-    cap_detail, overlapping_paths, plant_problem,
+    Adoption, AgentPolicy, Broker, CODE_CHECK_TAIL_BYTES, CheckCommand, CodeCheck,
+    CodeCheckOutcome, CodeCheckRun, Command, ContainerName, ContainerSpec, DataSnapshot,
+    DatabaseCopy, ExcludedFiles, ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef,
+    ImageStore, LayerRef, Limits, Phase, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
+    PulledExemption, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData,
+    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, SnapshotId, SnapshotSource,
+    SuiteInfo, TestReport, WorkspaceBytes, cap_detail, overlapping_paths, plant_problem,
 };
 use boneli_domain::RunId;
 use boneli_https::{Dial, Sha256};
@@ -2149,6 +2149,29 @@ where
             .prepared
             .get(prepared.as_str())
             .map(|p| p.config.checks.declared().map(|(check, _)| check).collect())
+            .ok_or(ReplicaError::UnknownPrepared)
+    }
+
+    fn check_commands(&self, prepared: &PreparedId) -> Result<Vec<CheckCommand>, ReplicaError> {
+        self.state()
+            .prepared
+            .get(prepared.as_str())
+            .map(|p| {
+                p.config
+                    .checks
+                    .declared()
+                    .map(|(check, spec)| CheckCommand {
+                        check,
+                        after_setup: spec.after_setup,
+                        // A check's arguments hold no placeholder (ADR-075,
+                        // D1), so each is its literal text.
+                        run: core::iter::once(spec.run.program.clone())
+                            .chain(spec.run.args.iter().filter_map(|a| a.literal()))
+                            .collect(),
+                        config_paths: spec.config_paths.clone(),
+                    })
+                    .collect()
+            })
             .ok_or(ReplicaError::UnknownPrepared)
     }
 

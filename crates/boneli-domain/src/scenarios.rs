@@ -29,7 +29,8 @@ use crate::build::{
 };
 use crate::build_event::{BuildCommand, BuildEvent, BuildEventKind, Proposal};
 use crate::build_judge::{
-    PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome,
+    CodeCheck, CodeCheckOutcome, DeclaredCheck, PlantCase, PlantObservation, PlantPod, PlantRun,
+    PlantSelection, PlantedOutcome, ProbeObservation, ProbePod, ProbeRun,
 };
 use crate::command::RunCommand;
 use crate::error::DomainError;
@@ -38,7 +39,9 @@ use crate::gate::{CheckStatus, CitationStatus, FixChecks, PatchCheck, TestStatus
 use crate::patch::{PatchLimits, PatchVerdict, PatchViolation, TestDisabling, UnreadablePath};
 use crate::patch_path::ForbiddenClass;
 use crate::run::{Run, Stage};
-use crate::values::{Citation, CommitSha, EvidenceRef, RunId, Ticket, TicketSource, Transcript};
+use crate::values::{
+    Citation, CommitSha, EvidenceRef, ExitStatus, RunId, Ticket, TicketSource, Transcript,
+};
 
 /// One named event sequence.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1168,6 +1171,59 @@ fn b_confirmed(run: u32, result: TrialResult) -> BuildEvent {
     }
 }
 
+/// The code-check probe of a configuration that declares a lint before
+/// setup and a typecheck after it (ADR-080): the lint finds its plant in
+/// pod L and stays clean in T; the typecheck exits `typecheck_l` in L and
+/// `typecheck_t` in T (its failure exit is 2), so the corpus holds a kept
+/// check beside a refused one.
+fn b_probed(typecheck_l: i32, typecheck_t: i32) -> BuildEvent {
+    let ran = |code: i32, failure: i32| ProbeRun::Ran {
+        status: ExitStatus::Code(code),
+        outcome: CodeCheckOutcome::of(ExitStatus::Code(code), failure),
+        tail: String::from("src/a.ts:12:1 lint/suspicious/noDebugger"),
+    };
+    let obs = |check, pod, run| ProbeObservation { check, pod, run };
+    BuildEvent::ChecksProbed {
+        declared: vec![
+            DeclaredCheck {
+                check: CodeCheck::Lint,
+                after_setup: false,
+            },
+            DeclaredCheck {
+                check: CodeCheck::Typecheck,
+                after_setup: true,
+            },
+        ],
+        places: vec![String::from("src/a.ts"), String::from("src/b.ts")],
+        skipped_l: Vec::new(),
+        skipped_t: Vec::new(),
+        observations: vec![
+            obs(CodeCheck::Lint, ProbePod::L, ran(1, 1)),
+            obs(CodeCheck::Typecheck, ProbePod::L, ran(typecheck_l, 2)),
+            obs(CodeCheck::Lint, ProbePod::T, ran(0, 1)),
+            obs(CodeCheck::Typecheck, ProbePod::T, ran(typecheck_t, 2)),
+        ],
+        usage: JOB,
+    }
+}
+
+/// A probe that keeps both checks.
+fn b_sound_probe() -> BuildEvent {
+    b_probed(0, 2)
+}
+
+/// A probe of a configuration that declares no check: no pod ran.
+fn b_no_checks() -> BuildEvent {
+    BuildEvent::ChecksProbed {
+        declared: Vec::new(),
+        places: Vec::new(),
+        skipped_l: Vec::new(),
+        skipped_t: Vec::new(),
+        observations: Vec::new(),
+        usage: Usage::default(),
+    }
+}
+
 /// The nine planted runs of the suite `unit`, sound except that the P1
 /// baseline reports the case `broken.0` as `broken.1`.
 fn b_plants(broken: (PlantCase, PlantedOutcome), usage: Usage) -> BuildEvent {
@@ -1265,6 +1321,7 @@ fn b_sample(kind: BuildEventKind) -> BuildEvent {
         BuildEventKind::ProposalWritten => b_proposed(1),
         BuildEventKind::TrialFinished => b_tried(vec![], b_green(1)),
         BuildEventKind::ConfirmationFinished => b_confirmed(2, b_green(1)),
+        BuildEventKind::ChecksProbed => b_sound_probe(),
         BuildEventKind::PlantsFinished => b_sound_plants(JOB),
         BuildEventKind::Adopted => b_adopted(),
         BuildEventKind::JobFailed => b_failed(FAILURE),
@@ -1293,7 +1350,7 @@ fn b_rejections(prefix: Vec<BuildEvent>, waits_for: Option<BuildEventKind>) -> V
 /// every build `DomainError` an event can cause.
 pub fn builds() -> Vec<BuildScenario> {
     let mut adopted_path = b_confirmed_path();
-    adopted_path.extend([b_sound_plants(JOB), b_adopted()]);
+    adopted_path.extend([b_sound_probe(), b_sound_plants(JOB), b_adopted()]);
     // One scenario per waiting state: the path up to it, then every kind
     // it rejects.
     let rejecting = [
@@ -1304,10 +1361,11 @@ pub fn builds() -> Vec<BuildScenario> {
             "build-rejects-at-confirm",
             BuildEventKind::ConfirmationFinished,
         ),
+        ("build-rejects-at-probe", BuildEventKind::ChecksProbed),
         ("build-rejects-at-plant", BuildEventKind::PlantsFinished),
         ("build-rejects-at-adopt", BuildEventKind::Adopted),
     ];
-    let prefix_len = [0, 1, 2, 3, 5, 6];
+    let prefix_len = [0, 1, 2, 3, 5, 6, 7];
     let rejections: Vec<BuildScenario> = rejecting
         .into_iter()
         .zip(prefix_len)
@@ -1321,18 +1379,28 @@ pub fn builds() -> Vec<BuildScenario> {
     flaky[4] = b_confirmed(3, b_refused(TrialStep::Baseline));
     flaky.push(b_asked("Which image has Python 3.12?"));
     let mut over = b_confirmed_path();
-    over.push(b_sound_plants(usage(0, BUDGET.duration_ms)));
+    over.extend([
+        b_sound_probe(),
+        b_sound_plants(usage(0, BUDGET.duration_ms)),
+    ]);
     let mut unsound_plants = b_confirmed_path();
-    unsound_plants.push(b_plants((PlantCase::Fail, PlantedOutcome::Passed), JOB));
+    unsound_plants.extend([
+        b_no_checks(),
+        b_plants((PlantCase::Fail, PlantedOutcome::Passed), JOB),
+    ]);
     // A retry turns the flaky case into a pass, then a snapshot update the
     // snapshot case (review of #267): each attempt goes back to the agent.
     let mut retried = b_confirmed_path();
-    retried.push(b_plants((PlantCase::Flaky, PlantedOutcome::Passed), JOB));
+    retried.extend([
+        b_sound_probe(),
+        b_plants((PlantCase::Flaky, PlantedOutcome::Passed), JOB),
+    ]);
     retried.extend([
         b_proposed(2),
         b_tried(vec![], b_green(62)),
         b_confirmed(2, b_green(62)),
         b_confirmed(3, b_green(62)),
+        b_sound_probe(),
         b_plants((PlantCase::Snapshot, PlantedOutcome::Passed), JOB),
     ]);
     let mut wrong_run = b_confirmed_path();
@@ -1341,10 +1409,37 @@ pub fn builds() -> Vec<BuildScenario> {
         b_confirmed(3, b_green(62)),
         b_confirmed(2, b_refused(TrialStep::Integrity)),
     ]);
+    // The probe keeps the lint and drops the typecheck, once for a
+    // typecheck that reports the lint plant too (J10) and once for one
+    // that reports nothing (J9); a blank refusal is rejected first
+    // (ADR-080, D4).
+    let mut probe_drops = b_confirmed_path();
+    let blank = BuildEvent::ChecksProbed {
+        declared: vec![DeclaredCheck {
+            check: CodeCheck::Lint,
+            after_setup: false,
+        }],
+        places: vec![String::from("src/a.ts")],
+        skipped_l: Vec::new(),
+        skipped_t: Vec::new(),
+        observations: vec![ProbeObservation {
+            check: CodeCheck::Lint,
+            pod: ProbePod::L,
+            run: ProbeRun::Refused {
+                detail: String::from("\u{200B}"),
+            },
+        }],
+        usage: JOB,
+    };
+    probe_drops.extend([blank, b_probed(2, 2), b_sound_plants(JOB), b_adopted()]);
+    let mut probe_silent = b_confirmed_path();
+    probe_silent.extend([b_probed(0, 0), b_sound_plants(JOB), b_adopted()]);
     let mut done_rejects = adopted_path.clone();
     done_rejects.extend(BuildEventKind::ALL.into_iter().map(b_sample));
     vec![
         b_scenario("build-agent-ready", adopted_path),
+        b_scenario("build-probe-drops-a-check", probe_drops),
+        b_scenario("build-probe-silent-typecheck", probe_silent),
         b_scenario(
             "build-operator-ready",
             vec![
@@ -2917,6 +3012,7 @@ mod tests {
             BuildStage::Propose => "propose",
             BuildStage::Try => "try",
             BuildStage::Confirm => "confirm",
+            BuildStage::Probe => "probe",
             BuildStage::Plant => "plant",
             BuildStage::Adopt => "adopt",
             BuildStage::Intake => "other",
@@ -2929,6 +3025,8 @@ mod tests {
     fn every_build_scenario_matches_its_expectation() {
         let want: BTreeMap<&str, &str> = [
             ("build-agent-ready", "ready"),
+            ("build-probe-drops-a-check", "ready"),
+            ("build-probe-silent-typecheck", "ready"),
             ("build-operator-ready", "ready"),
             ("build-operator-refused", "exhausted"),
             ("build-question-first", "question"),
@@ -2945,6 +3043,7 @@ mod tests {
             ("build-rejects-at-propose", "propose"),
             ("build-rejects-at-try", "try"),
             ("build-rejects-at-confirm", "confirm"),
+            ("build-rejects-at-probe", "probe"),
             ("build-rejects-at-plant", "plant"),
             ("build-rejects-at-adopt", "adopt"),
         ]
@@ -3004,6 +3103,7 @@ mod tests {
             Some(BuildEventKind::ProposalWritten),
             Some(BuildEventKind::TrialFinished),
             Some(BuildEventKind::ConfirmationFinished),
+            Some(BuildEventKind::ChecksProbed),
             Some(BuildEventKind::PlantsFinished),
             Some(BuildEventKind::Adopted),
         ];
@@ -3021,5 +3121,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The probe's verdicts reach `Ready`, and the adoption keeps only the
+    /// kept checks (ADR-080, D6): J10 and J9 each drop the typecheck, a
+    /// sound probe keeps both, a configuration without checks has none.
+    #[test]
+    fn build_probe_verdicts_reach_ready_and_adopt() {
+        use crate::build::BuildOutcome;
+        use crate::build_judge::{CheckVerdict, ProbeRule};
+        for (name, typecheck) in [
+            ("build-agent-ready", None),
+            ("build-probe-drops-a-check", Some(ProbeRule::CleanWithoutIt)),
+            (
+                "build-probe-silent-typecheck",
+                Some(ProbeRule::FindsItsPlant),
+            ),
+        ] {
+            let scenario = builds()
+                .into_iter()
+                .find(|s| s.name == name)
+                .expect("in the corpus");
+            let trace = fold_build(&scenario).expect("valid limits");
+            let adopt = trace
+                .entries
+                .iter()
+                .filter_map(|e| e.result.as_ref().ok())
+                .flatten()
+                .find_map(|c| match c {
+                    BuildCommand::Adopt { checks, .. } => Some(checks.clone()),
+                    _ => None,
+                })
+                .expect("adopted");
+            let BuildStage::Done(BuildOutcome::Ready { checks, .. }) = trace.build.stage() else {
+                panic!("{name}: not ready");
+            };
+            assert_eq!(checks.len(), 2, "{name}");
+            assert_eq!(checks[0], (CodeCheck::Lint, CheckVerdict::Kept), "{name}");
+            match typecheck {
+                None => {
+                    assert_eq!(checks[1], (CodeCheck::Typecheck, CheckVerdict::Kept));
+                    assert_eq!(adopt, vec![CodeCheck::Lint, CodeCheck::Typecheck]);
+                }
+                Some(want) => {
+                    assert!(
+                        matches!(
+                            &checks[1],
+                            (CodeCheck::Typecheck, CheckVerdict::NotConfigured { rule, .. })
+                                if *rule == want
+                        ),
+                        "{name}: {:?}",
+                        checks[1]
+                    );
+                    assert_eq!(adopt, vec![CodeCheck::Lint], "{name}");
+                }
+            }
+        }
+        let scenario = builds()
+            .into_iter()
+            .find(|s| s.name == "build-unsound-plants")
+            .expect("in the corpus");
+        let trace = fold_build(&scenario).expect("valid limits");
+        assert_eq!(end_of(&trace.build.stage()), "propose");
     }
 }

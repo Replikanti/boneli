@@ -799,6 +799,7 @@ mod repository {
         let files = repository_files();
         assert!(files.iter().all(|(p, _)| !left_out(p)), "{files:?}");
         for want in [
+            "lib/sum.js",
             "package.json",
             "package-lock.json",
             "test/db.test.js",
@@ -819,6 +820,7 @@ mod repository {
         assert_eq!(
             paths,
             [
+                "lib/sum.js",
                 "package-lock.json",
                 "package.json",
                 "test/db.test.js",
@@ -982,12 +984,14 @@ mod judge_evidence {
                     config: evidence,
                     agent: true,
                     passed: vec![("node".to_owned(), 5, 5)],
+                    checks: Vec::new(),
                 },
                 config: Some(ReplicaConfig {
                     bytes: b"x".to_vec(),
                     origin: boneli_app::ImageOrigin::Agent,
                 }),
                 passed: vec![("node".to_owned(), 5, 5)],
+                checks: Vec::new(),
                 cleanup: Vec::new(),
             }),
             wall_ms: 1,
@@ -1101,6 +1105,7 @@ mod judge_evidence {
                 config: EvidenceRef::parse("evidence-2").expect("a reference"),
                 agent: false,
                 passed: vec![("node".to_owned(), 5, 5)],
+                checks: Vec::new(),
             };
         }
         run

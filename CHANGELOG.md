@@ -2581,9 +2581,39 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   measured, run 48961770917); `oci-acceptance` skips
   them by name. `vitest_rows_load_as_agent_configurations` loads every
   row's configuration in every `cargo test`.
+- The code-check probe, part 2 of 2 for #281 (ADR-080, accepted; amends
+  ADR-075 D2 and D4 and ADR-072 D2, D5, D6, D7, D9 and D10): an agent's
+  configuration may declare `[checks]`, each check's `wall_ms` and
+  `output_bytes` within the policy's `max_command`. After an agent
+  build's third green run `BuildCommand::ProbeChecks` runs pods L and T
+  through `probe_checks` on up to 8 places drawn with a fresh id, and
+  `BuildEvent::ChecksProbed` records the declared checks, the places,
+  each pod's skipped places and every run, its tail or a refused pod's
+  detail cut to 4,096 B. The judge's rules J8 (probed: a place, one run
+  per pod, equal skips with one place left for a check after setup), J9
+  (finds its own plant) and J10 (clean on the other) give each check
+  `Kept` or `NotConfigured` with the rule and a detail
+  (`boneli_domain::judge_checks`); `Ready` carries the verdicts and does
+  not depend on them, `Adopt` keeps only the kept checks, and nothing of
+  the probe reaches the agent. `Replica::check_commands` gives each
+  declared check's `run` and `config_paths`, and `BuildReport::checks`
+  and `Onboarded::checks` show them with the verdict for an agent's
+  `Ready` build. `ExitStatus`, `CodeCheck` and `CodeCheckOutcome` live in
+  `boneli-domain` now, re-exported by `boneli-app`. Contract clauses
+  `check-commands-are-the-declared-checks` (new) and
+  `agent-checks-within-policy` (sub-checks `within-accepted`,
+  `over-refused`), which replaces `agent-config-declares-no-code-check`,
+  each case with its mutant: 169 clauses and 226 mutant cases. `replica::check_probe_shapes` pins
+  the verdict of each shape, and `scripted_fixture`'s agent declares a
+  `grep` lint, which is kept, and a `/bin/true` typecheck, which J9
+  drops; the node fixture gains `lib/sum.js`, its one place.
 
 ### Changed
 
+- The build log format goes to version 2 (ADR-080, D8): it adds
+  `ChecksProbed`, and a version 1 log is refused by its version. A build
+  log holds at most 194 events (162 before), and the longest
+  `ChecksProbed` line is bounded by 278,528 B.
 - The patch policy refuses suppression directives (#282, ADR-081, accepted;
   amends ADR-013 D2 and D7, ADR-023 D5 and D7, ADR-012 D3 and ADR-069 D5).
   New family `PatchViolation::SuppressesChecks { index, directive }` after

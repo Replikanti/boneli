@@ -4,9 +4,10 @@
 //! A build makes a replica configuration for one repository at one commit.
 //! With an `Agent` source the agent proposes a configuration, the runner
 //! tries it (check, prepare, open, the integrity checks and one baseline),
-//! confirms it with two more baselines in fresh pods, plants known-answer
-//! test files and judges how they surface (ADR-072, D7), and adopts it
-//! with the minimums and the egress the runs showed (D5). A refusal at any
+//! confirms it with two more baselines in fresh pods, probes the code checks
+//! it declares (ADR-080), plants known-answer test files and judges how
+//! they surface (ADR-072, D7), and adopts it with the minimums and the
+//! egress the runs showed and the checks the probe kept (D5). A refusal at any
 //! of these goes back to the agent as feedback, until a proposal passes,
 //! the agent asks a question, or the attempts or the budget end. An
 //! `Operator` source gets the trial and the two confirmations only, once:
@@ -25,7 +26,9 @@ use alloc::format;
 use alloc::vec;
 
 use crate::build_event::{BuildCommand, BuildEvent, BuildEventKind, Proposal};
-use crate::build_judge::{JudgeRule, Unsound, adopted_minimum, judge};
+use crate::build_judge::{
+    CheckVerdict, CodeCheck, JudgeRule, ProbeRun, Unsound, adopted_minimum, judge, judge_checks,
+};
 use crate::error::DomainError;
 use crate::values::{CommitSha, EvidenceRef, is_blank};
 
@@ -209,6 +212,11 @@ pub enum BuildOutcome {
         /// Each suite with its lowest and highest pass count over the
         /// three green runs, in the baseline's order.
         passed: Vec<(String, u64, u64)>,
+        /// Each code check an agent's configuration declared, lint first,
+        /// with what the probe kept of it (ADR-080, D6); none for the
+        /// operator's configuration, whose checks are not probed. Nothing
+        /// else of `Ready` depends on these verdicts.
+        checks: Vec<(CodeCheck, CheckVerdict)>,
     },
     /// The agent asked a question.
     Question {
@@ -240,6 +248,8 @@ pub enum BuildStage {
     Try,
     /// Waiting for a confirmation run.
     Confirm,
+    /// Waiting for the code-check probe (ADR-080, D5).
+    Probe,
     /// Waiting for the planted runs.
     Plant,
     /// Waiting for the adoption.
@@ -263,6 +273,8 @@ struct Attempt {
     refused_hosts_left_out: u64,
     /// The passed counts of each green run, in run order.
     runs: Vec<Vec<(String, u64)>>,
+    /// The probe's verdict on each declared check (ADR-080, D4).
+    checks: Vec<(CodeCheck, CheckVerdict)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -270,6 +282,7 @@ enum Waiting {
     Proposal { attempt: u32 },
     Trial(Attempt),
     Confirmation(Attempt),
+    Probe(Attempt),
     Plants(Attempt),
     Adoption(Attempt),
 }
@@ -348,6 +361,7 @@ impl Build {
             State::Waiting(Waiting::Proposal { .. }) => BuildStage::Propose,
             State::Waiting(Waiting::Trial(_)) => BuildStage::Try,
             State::Waiting(Waiting::Confirmation(_)) => BuildStage::Confirm,
+            State::Waiting(Waiting::Probe(_)) => BuildStage::Probe,
             State::Waiting(Waiting::Plants(_)) => BuildStage::Plant,
             State::Waiting(Waiting::Adoption(_)) => BuildStage::Adopt,
             State::Done(outcome) => BuildStage::Done(outcome.clone()),
@@ -363,6 +377,7 @@ impl Build {
             State::Waiting(Waiting::Proposal { .. }) => Some(BuildEventKind::ProposalWritten),
             State::Waiting(Waiting::Trial(_)) => Some(BuildEventKind::TrialFinished),
             State::Waiting(Waiting::Confirmation(_)) => Some(BuildEventKind::ConfirmationFinished),
+            State::Waiting(Waiting::Probe(_)) => Some(BuildEventKind::ChecksProbed),
             State::Waiting(Waiting::Plants(_)) => Some(BuildEventKind::PlantsFinished),
             State::Waiting(Waiting::Adoption(_)) => Some(BuildEventKind::Adopted),
             State::Done(_) => None,
@@ -453,6 +468,9 @@ impl Build {
                 result: TrialResult::Refused { detail, .. },
                 ..
             } => is_blank(detail),
+            BuildEvent::ChecksProbed { observations, .. } => observations
+                .iter()
+                .any(|o| matches!(&o.run, ProbeRun::Refused { detail } if is_blank(detail))),
             _ => false,
         };
         if blank {
@@ -607,6 +625,28 @@ impl Build {
                     self.confirm(a)
                 }
             },
+            (
+                Waiting::Probe(mut a),
+                BuildEvent::ChecksProbed {
+                    declared,
+                    places,
+                    skipped_l,
+                    skipped_t,
+                    observations,
+                    ..
+                },
+            ) => {
+                // The verdicts decide only which checks the adoption keeps
+                // (ADR-080, D4): the plants follow whatever they are.
+                a.checks = judge_checks(&declared, &places, &skipped_l, &skipped_t, &observations);
+                let command = BuildCommand::Plant {
+                    attempt: a.attempt,
+                    config: a.config.clone(),
+                    plans: a.plans.clone(),
+                };
+                self.state = State::Waiting(Waiting::Plants(a));
+                vec![command]
+            }
             (Waiting::Plants(a), BuildEvent::PlantsFinished { observations, .. }) => {
                 let suites: Vec<String> = a
                     .runs
@@ -628,6 +668,12 @@ impl Build {
                     config: a.config.clone(),
                     minimums,
                     egress: a.used_hosts.clone(),
+                    checks: a
+                        .checks
+                        .iter()
+                        .filter(|(_, verdict)| *verdict == CheckVerdict::Kept)
+                        .map(|(check, _)| *check)
+                        .collect(),
                 };
                 self.state = State::Waiting(Waiting::Adoption(a));
                 vec![command]
@@ -637,6 +683,7 @@ impl Build {
                     config,
                     agent: true,
                     passed: a.ranges(),
+                    checks: a.checks,
                 });
                 Vec::new()
             }
@@ -686,15 +733,17 @@ impl Build {
                 config: a.config.clone(),
                 agent: false,
                 passed: a.ranges(),
+                checks: Vec::new(),
             });
             return Vec::new();
         }
-        let command = BuildCommand::Plant {
+        // The probe runs on the layer the plants use, before them: the
+        // plant step releases it (ADR-080, D5).
+        let command = BuildCommand::ProbeChecks {
             attempt: a.attempt,
             config: a.config.clone(),
-            plans: a.plans.clone(),
         };
-        self.state = State::Waiting(Waiting::Plants(a));
+        self.state = State::Waiting(Waiting::Probe(a));
         vec![command]
     }
 
@@ -746,6 +795,7 @@ impl Attempt {
             refused_hosts: Vec::new(),
             refused_hosts_left_out: 0,
             runs: Vec::new(),
+            checks: Vec::new(),
         }
     }
 
@@ -816,9 +866,10 @@ mod tests {
     use super::*;
     use crate::build_event::Proposal;
     use crate::build_judge::{
-        JudgeRule, PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome,
+        DeclaredCheck, JudgeRule, PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection,
+        PlantedOutcome, ProbeObservation, ProbePod, ProbeRule,
     };
-    use crate::values::Transcript;
+    use crate::values::{ExitStatus, Transcript};
     use alloc::format;
     use alloc::vec;
 
@@ -996,6 +1047,27 @@ mod tests {
         planted(all, JOB)
     }
 
+    /// The probe of a configuration that declares no check: no pod, no
+    /// usage (ADR-080, D5).
+    fn probed() -> BuildEvent {
+        probe_event(vec![], vec![], vec![])
+    }
+
+    fn probe_event(
+        declared: Vec<DeclaredCheck>,
+        places: Vec<String>,
+        observations: Vec<ProbeObservation>,
+    ) -> BuildEvent {
+        BuildEvent::ChecksProbed {
+            declared,
+            places,
+            skipped_l: vec![],
+            skipped_t: vec![],
+            observations,
+            usage: Usage::default(),
+        }
+    }
+
     fn adopted() -> BuildEvent {
         BuildEvent::Adopted {
             config: reference("evidence/adopted"),
@@ -1107,6 +1179,15 @@ mod tests {
             }]
         );
         let (b, commands) = feed(b, vec![confirmed(3, green(11, 6))]);
+        assert_eq!(b.stage(), BuildStage::Probe);
+        assert_eq!(
+            commands,
+            vec![BuildCommand::ProbeChecks {
+                attempt: 1,
+                config: config(1),
+            }]
+        );
+        let (b, commands) = feed(b, vec![probed()]);
         assert_eq!(b.stage(), BuildStage::Plant);
         assert_eq!(
             commands,
@@ -1126,6 +1207,7 @@ mod tests {
                 config: config(1),
                 minimums: vec![(s("unit"), 9), (s("api"), 4)],
                 egress: vec![s("registry.npmjs.org:443"), s("registry.yarnpkg.com:443")],
+                checks: vec![],
             }]
         );
         let (b, commands) = feed(b, vec![adopted()]);
@@ -1136,6 +1218,7 @@ mod tests {
                 config: reference("evidence/adopted"),
                 agent: true,
                 passed: vec![(s("unit"), 10, 12), (s("api"), 5, 6)],
+                checks: vec![],
             }
         );
         assert_eq!(
@@ -1158,7 +1241,7 @@ mod tests {
             result: green(10, 5),
             usage: JOB,
         };
-        events.push(sound_plants());
+        events.extend([probed(), sound_plants()]);
         let (_, commands) = feed(build(1), events);
         assert!(
             matches!(&commands[..], [BuildCommand::Adopt { egress, .. }] if egress.is_empty()),
@@ -1430,7 +1513,7 @@ mod tests {
                 (PlantCase::Fail, PlantedOutcome::Passed),
             ],
         };
-        events.push(planted(observations, JOB));
+        events.extend([probed(), planted(observations, JOB)]);
         let (b, commands) = feed(build(2), events);
         match &b.feedback()[0].refusal {
             AttemptRefusal::Unsound(u) => {
@@ -1501,6 +1584,7 @@ mod tests {
                 config: reference("evidence/operator"),
                 agent: false,
                 passed: vec![(s("unit"), 9, 10), (s("api"), 5, 5)],
+                checks: vec![],
             }
         );
         assert_eq!(
@@ -1535,7 +1619,7 @@ mod tests {
             usage: JOB,
         };
         let (b, _) = feed(build(1), events);
-        assert_eq!(b.stage(), BuildStage::Plant);
+        assert_eq!(b.stage(), BuildStage::Probe);
     }
 
     #[test]
@@ -1545,6 +1629,7 @@ mod tests {
         tight.budget.duration_ms = 1_000;
         let b = Build::new(BuildId::new(s("b")).expect("id"), tight).expect("valid");
         let (b, _) = feed(b, confirmed_path());
+        let (b, _) = feed(b, vec![probed()]);
         let mut all = sound("unit");
         all.extend(sound("api"));
         let usage = Usage {
@@ -1591,6 +1676,7 @@ mod tests {
             requested(BuildSource::Agent),
             tried(green(1, 1)),
             confirmed(2, green(1, 1)),
+            probed(),
             sound_plants(),
             adopted(),
         ] {
@@ -1636,6 +1722,7 @@ mod tests {
                 tried(green(runs[0], 50)),
                 confirmed(2, green(runs[1], 50)),
                 confirmed(3, green(runs[2], 50)),
+                probed(),
                 sound_plants(),
             ];
             let (b, commands) = feed(build(1), events);
@@ -1645,6 +1732,7 @@ mod tests {
                     config: config(1),
                     minimums: vec![(s("unit"), 9), (s("api"), 49)],
                     egress: vec![s("registry.npmjs.org:443"), s("registry.yarnpkg.com:443")],
+                    checks: vec![],
                 }],
                 "{runs:?}"
             );
@@ -1655,6 +1743,7 @@ mod tests {
                     config: reference("evidence/adopted"),
                     agent: true,
                     passed: vec![(s("unit"), low, 12), (s("api"), 50, 50)],
+                    checks: vec![],
                 },
                 "{runs:?}"
             );
@@ -1734,7 +1823,15 @@ mod tests {
                 plans: plans()
             }]
         );
-        let (_, commands) = feed(b, vec![confirmed(3, green(10, 5))]);
+        let (b, commands) = feed(b, vec![confirmed(3, green(10, 5))]);
+        assert_eq!(
+            commands,
+            vec![BuildCommand::ProbeChecks {
+                attempt: 2,
+                config: config(2),
+            }]
+        );
+        let (_, commands) = feed(b, vec![probed()]);
         assert_eq!(
             commands,
             vec![BuildCommand::Plant {
@@ -1807,6 +1904,7 @@ mod tests {
                 tried(green(10, 5)),
                 confirmed(2, green(10, 5)),
                 confirmed(3, green(10, 5)),
+                probed(),
                 planted(sound("unit"), JOB),
             ],
         );
@@ -1818,5 +1916,236 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
+    }
+
+    // ------------------------------------------------ The probe (ADR-080)
+
+    fn ran(check: CodeCheck, pod: ProbePod, code: i32, failure: i32) -> ProbeObservation {
+        let status = ExitStatus::Code(code);
+        ProbeObservation {
+            check,
+            pod,
+            run: ProbeRun::Ran {
+                status,
+                outcome: CodeCheckOutcome::of(status, failure),
+                tail: s("src/a.ts:1"),
+            },
+        }
+    }
+
+    use crate::build_judge::CodeCheckOutcome;
+
+    /// A lint that finds its plant and a typecheck that is `/bin/true`.
+    fn lint_kept_typecheck_true() -> BuildEvent {
+        probe_event(
+            vec![
+                DeclaredCheck {
+                    check: CodeCheck::Lint,
+                    after_setup: false,
+                },
+                DeclaredCheck {
+                    check: CodeCheck::Typecheck,
+                    after_setup: true,
+                },
+            ],
+            vec![s("src/a.ts")],
+            vec![
+                ran(CodeCheck::Lint, ProbePod::L, 1, 1),
+                ran(CodeCheck::Typecheck, ProbePod::L, 0, 2),
+                ran(CodeCheck::Lint, ProbePod::T, 0, 1),
+                ran(CodeCheck::Typecheck, ProbePod::T, 0, 2),
+            ],
+        )
+    }
+
+    #[test]
+    fn lint_kept_typecheck_refused_adopts_lint_only() {
+        let mut events = confirmed_path();
+        events.extend([lint_kept_typecheck_true(), sound_plants()]);
+        let (b, commands) = feed(build(1), events);
+        assert!(
+            matches!(&commands[..], [BuildCommand::Adopt { checks, .. }] if *checks == vec![CodeCheck::Lint]),
+            "{commands:?}"
+        );
+        let (b, _) = feed(b, vec![adopted()]);
+        let BuildOutcome::Ready { checks, .. } = done(&b) else {
+            panic!("not ready");
+        };
+        assert_eq!(checks[0], (CodeCheck::Lint, CheckVerdict::Kept));
+        assert!(
+            matches!(
+                &checks[1],
+                (CodeCheck::Typecheck, CheckVerdict::NotConfigured { rule: ProbeRule::FindsItsPlant, detail })
+                    if detail.contains("pod T")
+            ),
+            "{checks:?}"
+        );
+    }
+
+    /// Whatever the verdicts, the build goes on to the plants and ends
+    /// `Ready` with the same configuration and ranges: only `checks`
+    /// differs (ADR-080, D4).
+    #[test]
+    fn ready_does_not_depend_on_verdicts() {
+        let end = |probe: BuildEvent| {
+            let mut events = confirmed_path();
+            events.extend([probe, sound_plants(), adopted()]);
+            let (b, _) = feed(build(1), events);
+            match done(&b) {
+                BuildOutcome::Ready {
+                    config,
+                    agent,
+                    passed,
+                    ..
+                } => (config, agent, passed, b.spent()),
+                other => panic!("{other:?}"),
+            }
+        };
+        let none = end(probed());
+        assert_eq!(end(lint_kept_typecheck_true()), none);
+        let no_place = probe_event(
+            vec![DeclaredCheck {
+                check: CodeCheck::Lint,
+                after_setup: false,
+            }],
+            vec![],
+            vec![],
+        );
+        assert_eq!(end(no_place), none);
+    }
+
+    #[test]
+    fn no_place_build_stays_ready() {
+        let declared = vec![DeclaredCheck {
+            check: CodeCheck::Typecheck,
+            after_setup: true,
+        }];
+        let mut events = confirmed_path();
+        events.extend([probe_event(declared, vec![], vec![]), sound_plants()]);
+        let (b, commands) = feed(build(1), events);
+        assert!(
+            matches!(&commands[..], [BuildCommand::Adopt { checks, .. }] if checks.is_empty()),
+            "{commands:?}"
+        );
+        let (b, _) = feed(b, vec![adopted()]);
+        let BuildOutcome::Ready { checks, .. } = done(&b) else {
+            panic!("not ready");
+        };
+        assert!(
+            matches!(
+                &checks[..],
+                [(
+                    CodeCheck::Typecheck,
+                    CheckVerdict::NotConfigured {
+                        rule: ProbeRule::Probed,
+                        ..
+                    }
+                )]
+            ),
+            "{checks:?}"
+        );
+    }
+
+    #[test]
+    fn operator_build_runs_no_probe() {
+        let source = BuildSource::Operator {
+            config: reference("evidence/operator"),
+        };
+        let (b, commands) = feed(
+            build(1),
+            vec![
+                requested(source),
+                tried(green(10, 5)),
+                confirmed(2, green(10, 5)),
+                confirmed(3, green(10, 5)),
+            ],
+        );
+        assert!(commands.is_empty());
+        assert!(
+            matches!(done(&b), BuildOutcome::Ready { agent: false, checks, .. } if checks.is_empty())
+        );
+        assert_eq!(
+            b.handle(probed()),
+            Err(DomainError::UnexpectedBuildEvent {
+                expected: None,
+                got: BuildEventKind::ChecksProbed,
+            })
+        );
+    }
+
+    #[test]
+    fn probe_is_charged_and_refuses_blank_details() {
+        let (b, _) = feed(build(1), confirmed_path());
+        assert_eq!(b.expects(), Some(BuildEventKind::ChecksProbed));
+        for blank in ["", " ", "\u{200B}"] {
+            let event = probe_event(
+                vec![DeclaredCheck {
+                    check: CodeCheck::Lint,
+                    after_setup: false,
+                }],
+                vec![s("src/a.ts")],
+                vec![ProbeObservation {
+                    check: CodeCheck::Lint,
+                    pod: ProbePod::L,
+                    run: ProbeRun::Refused { detail: s(blank) },
+                }],
+            );
+            assert_eq!(
+                b.clone().handle(event),
+                Err(DomainError::BlankBuildField(BuildEventKind::ChecksProbed)),
+                "{blank:?}"
+            );
+        }
+        let BuildEvent::ChecksProbed {
+            declared,
+            places,
+            skipped_l,
+            skipped_t,
+            observations,
+            ..
+        } = lint_kept_typecheck_true()
+        else {
+            unreachable!()
+        };
+        let charged = BuildEvent::ChecksProbed {
+            declared,
+            places,
+            skipped_l,
+            skipped_t,
+            observations,
+            usage: JOB,
+        };
+        let before = b.spent();
+        let (b, _) = feed(b, vec![charged]);
+        assert_eq!(b.spent().duration_ms, before.duration_ms + JOB.duration_ms);
+        assert_eq!(b.stage(), BuildStage::Plant);
+    }
+
+    /// Unsound plants after a probe that kept a check: the next attempt
+    /// probes again, and its verdicts replace the first attempt's.
+    #[test]
+    fn a_later_attempt_probes_again() {
+        let mut events = confirmed_path();
+        let mut bad = sound("unit");
+        bad.extend(sound("api"));
+        bad.pop();
+        events.extend([
+            lint_kept_typecheck_true(),
+            planted(bad, JOB),
+            proposed(2),
+            tried(green(10, 5)),
+            confirmed(2, green(10, 5)),
+            confirmed(3, green(10, 5)),
+        ]);
+        let (b, commands) = feed(build(2), events);
+        assert!(
+            matches!(
+                &commands[..],
+                [BuildCommand::ProbeChecks { attempt: 2, .. }]
+            ),
+            "{commands:?}"
+        );
+        let (b, _) = feed(b, vec![probed(), sound_plants(), adopted()]);
+        assert!(matches!(done(&b), BuildOutcome::Ready { checks, .. } if checks.is_empty()));
     }
 }

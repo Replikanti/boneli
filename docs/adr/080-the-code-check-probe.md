@@ -1,6 +1,6 @@
 # ADR-080: The code-check probe
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-12
 
 #281. ADR-075 D4 lets only the operator declare `[checks.lint]` and
@@ -19,7 +19,8 @@ texts, the contract clauses, and the pod evidence on Cal.diy and on six
 shapes of a check; nothing changes for a build, since the loader still
 refuses `[checks]` in an agent's configuration. Part 2 adds the judge, the
 state machine, the use case, the build log and the relaxed loader, and
-accepts this ADR with its numbers.
+accepts this ADR with its numbers; the choices it made that D1 to D8 did
+not settle are D9.
 
 It amends, without editing them, ADR-075 D2 (one more port operation, D3)
 and D4 (agent checks, D7), ADR-070 D4 (where the append finds `base64`,
@@ -340,12 +341,53 @@ check rule of ADR-075 D1 applies to both origins.
 
 ### D8. The build log (part 2)
 
-Event kind `checks-probed`; at most 1 + 6 × 32 + 1 = 194 events per build
-(162 before). The largest line: 8 paths × 1,024 B × 6 (worst JSON escape)
+Event kind `ChecksProbed` (the codec names events by their variant); at
+most 1 + 6 × 32 + 1 = 194 events per build (162 before): the request, per
+attempt the proposal, the trial, two confirmations, the probe and the
+plants, over ADR-072's 32 attempts, and the adoption. The largest line: 8 paths × 1,024 B × 6 (worst JSON escape)
 = 49,152 B, + 2 pods × 8 skipped paths × 1,024 B × 6 = 98,304 B, + 4
 observations × (4,096 B tail × 2 + 4,096 B detail × 6) = 131,072 B, in all
-278,528 B, far below the 8 MiB line. The format goes to version 2; a version 1 log
-is refused by name.
+278,528 B, far below the 8 MiB line. A tail is printable ASCII (ADR-075
+D5), so at most 2 B per byte escaped, and a detail up to 6; an observation
+carries one of the two, so the sum over-counts, and a hostile adapter's
+tail of other bytes (6 per byte, 24,576 B) still fits an observation's
+32,768 B. Both texts are cut to 4,096 B (`MAX_PROBE_TEXT_BYTES`) before
+the event. The format goes to version 2; a version 1 log is refused by
+its version.
+
+### D9. Choices of part 2
+
+- **The report.** The commands are not in the build log: `config_paths`
+  has no bound of its own there, and the configuration the operator reads
+  holds them already. The use case reads them through one more port
+  operation, `Replica::check_commands` (`CheckCommand`: check,
+  `after_setup`, `run`, `config_paths`, as the configuration states
+  them), and puts each declared check with its verdict into
+  `BuildReport::checks` and `Onboarded::checks`, so the report shows that
+  the agent declared it, its `run` and its `config_paths` (#281 STOP 2).
+  Contract clause `check-commands-are-the-declared-checks`, mutant: gives
+  every check as before setup. The memory adapter's `run` is
+  `["memory-check", <word>]` with no configuration path. An operator's
+  build reports none.
+- **What the use case checks.** `check_commands` and `code_checks` must
+  name the same checks, each once, lint first; else the job fails
+  (`JobFailed`), as a listing, read or port failure does. A probe pod
+  whose runs are not exactly the declared checks in order, or whose
+  `skipped` is not a subsequence of the places, is refused for every
+  declared check, as a pod error is: the other pod's runs stay, and J8
+  names the refusal.
+- **Types.** `ExitStatus`, `CodeCheck` and `CodeCheckOutcome` move to
+  `boneli-domain` (the observations hold them) and `boneli-app`
+  re-exports them, so no adapter changes its imports.
+- **The loader.** An agent's check over `max_command` is `Config` at
+  `checks.<check>.wall_ms` or `checks.<check>.output_bytes`. ADR-075 D4's
+  refusal becomes the clause `agent-checks-within-policy`, sub-checks
+  `within-accepted` (mutant: refuses an agent's checks, as before) and
+  `over-refused` (mutant: accepts a check over the bound).
+- **Not covered.** The fix gate's run report does not mark a check an
+  agent declared: the verifier has no link to the configuration's origin
+  before #32 wires the runner. The build's report and the adopted
+  configuration carry it until then.
 
 ## Record
 
@@ -431,12 +473,44 @@ is refused by name.
   - No pod cgroup was left after either pod (the test runs alone in its
     job, so the count is exact there).
 
+### Part 2
+
+- Contract: the `Replica` suite has 54 clauses (53 before): the new
+  `check-commands-are-the-declared-checks`, and
+  `agent-checks-within-policy` with its 2 sub-checks in place of
+  `agent-config-declares-no-code-check`. The whole table counts 169
+  clauses and 226 mutant cases, each case killed by its own mutant only
+  (`mutant_table_covers_every_clause`, `every_clause_is_killed`).
+- The judge's tests cover the "Accept when" cases (pod L skipping every
+  place and pod T none, and both skipping every place, each refused at
+  J8 with observations that pass J9 and J10), a run whose exit
+  contradicts its outcome, a refused pod, a missing or doubled run and a
+  check declared twice or observed undeclared.
+- The use case on the in-memory adapters: an honest lint kept and a
+  typecheck that ignores its input dropped by J9, the adoption keeping the
+  lint only and the report showing both commands
+  (`lint_kept_typecheck_refused_adopts_lint_only`); the next request after
+  a probe holds no place, check name or rule
+  (`propose_request_carries_no_probe_data`); a tree without a candidate
+  is `Ready` with every check refused at J8; a lost pod L refuses its own
+  runs and keeps pod T's.
+- The build log: the largest `ChecksProbed` the bounds allow (2 checks, 8
+  places and 8 skips per pod of 1,024 B, 4 observations of 4,096 B, every
+  byte escaped to 6) is a line of 246,351 B on the dev host, within D8's
+  278,528 B (`largest_bounded_events_fit`); a log of 194 events appends
+  and loads (`most_events_of_a_build_load`).
+- `replica::check_probe_shapes` pins each shape's verdicts: vacuous lint
+  J9 and typecheck J10, exit-zero J9, honest, setup-guard and
+  setup-rewrites both kept, setup-rewrites-all the lint kept and the
+  typecheck refused at J8. `scripted_fixture` keeps a `grep` lint and
+  drops a `/bin/true` typecheck at J9 (`oci-acceptance` on the PR).
+
 ## Consequences
 
 - An agent's lint or typecheck reaches the fix gate only after it found
   its own plant and missed the other's (part 2).
-- `Replica` has one more method, so every adapter and wrapper implements
-  it.
+- `Replica` has two more methods, `probe_checks` and `check_commands`,
+  so every adapter and wrapper implements them.
 - A probe costs two pods per build attempt that reaches it: on Cal.diy
   209.4 to 376.1 s in all over three runs, depending on the runner
   (Record), each below 2 × 222.8 = 445.6 s, two of ADR-075 D5's slowest

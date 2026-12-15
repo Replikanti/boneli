@@ -13,7 +13,7 @@ use crate::budget::Usage;
 use crate::build::{
     AttemptFeedback, BuildSource, EgressSummary, ExemptionRecord, SuitePlan, TrialResult,
 };
-use crate::build_judge::PlantObservation;
+use crate::build_judge::{CodeCheck, DeclaredCheck, PlantObservation, ProbeObservation};
 use crate::values::{CommitSha, EvidenceRef, Transcript};
 
 /// What the environment agent answered.
@@ -81,6 +81,25 @@ pub enum BuildEvent {
         /// What it consumed.
         usage: Usage,
     },
+    /// The code-check probe ended (ADR-080, D5): both pods, or none when
+    /// the configuration declares no check or the commit has no place.
+    ChecksProbed {
+        /// The checks the probed layer declares, lint first, each with the
+        /// time it runs at.
+        declared: Vec<DeclaredCheck>,
+        /// The files both pods planted into, in the order they were
+        /// drawn.
+        places: Vec<String>,
+        /// The places pod L left without a plant because setup changed
+        /// them, in the order of `places` (ADR-080, D3).
+        skipped_l: Vec<String>,
+        /// The same for pod T.
+        skipped_t: Vec<String>,
+        /// Every run of both pods.
+        observations: Vec<ProbeObservation>,
+        /// What the pods consumed.
+        usage: Usage,
+    },
     /// The planted runs of the judge ended (ADR-072, D7).
     PlantsFinished {
         /// One observation per selection the judge ran.
@@ -116,6 +135,8 @@ pub enum BuildEventKind {
     TrialFinished,
     /// [`BuildEvent::ConfirmationFinished`].
     ConfirmationFinished,
+    /// [`BuildEvent::ChecksProbed`].
+    ChecksProbed,
     /// [`BuildEvent::PlantsFinished`].
     PlantsFinished,
     /// [`BuildEvent::Adopted`].
@@ -126,11 +147,12 @@ pub enum BuildEventKind {
 
 impl BuildEventKind {
     /// Every kind, in declaration order.
-    pub const ALL: [BuildEventKind; 7] = [
+    pub const ALL: [BuildEventKind; 8] = [
         BuildEventKind::Requested,
         BuildEventKind::ProposalWritten,
         BuildEventKind::TrialFinished,
         BuildEventKind::ConfirmationFinished,
+        BuildEventKind::ChecksProbed,
         BuildEventKind::PlantsFinished,
         BuildEventKind::Adopted,
         BuildEventKind::JobFailed,
@@ -145,6 +167,7 @@ impl BuildEvent {
             BuildEvent::ProposalWritten { .. } => BuildEventKind::ProposalWritten,
             BuildEvent::TrialFinished { .. } => BuildEventKind::TrialFinished,
             BuildEvent::ConfirmationFinished { .. } => BuildEventKind::ConfirmationFinished,
+            BuildEvent::ChecksProbed { .. } => BuildEventKind::ChecksProbed,
             BuildEvent::PlantsFinished { .. } => BuildEventKind::PlantsFinished,
             BuildEvent::Adopted { .. } => BuildEventKind::Adopted,
             BuildEvent::JobFailed { .. } => BuildEventKind::JobFailed,
@@ -158,6 +181,7 @@ impl BuildEvent {
             BuildEvent::ProposalWritten { usage, .. }
             | BuildEvent::TrialFinished { usage, .. }
             | BuildEvent::ConfirmationFinished { usage, .. }
+            | BuildEvent::ChecksProbed { usage, .. }
             | BuildEvent::PlantsFinished { usage, .. }
             | BuildEvent::Adopted { usage, .. }
             | BuildEvent::JobFailed { usage, .. } => Some(*usage),
@@ -203,6 +227,16 @@ pub enum BuildCommand {
         /// The suite plans, as for `Try`.
         plans: Vec<SuitePlan>,
     },
+    /// Probe every code check the configuration declares (ADR-080, D5):
+    /// pods L and T from the trial's layer. Only an `Agent` source gets
+    /// it, after the third green run and before the plants, which release
+    /// the layer.
+    ProbeChecks {
+        /// The attempt.
+        attempt: u32,
+        /// The configuration.
+        config: EvidenceRef,
+    },
     /// Plant the known-answer files and run the judge's selections
     /// (ADR-072, D7). Only an `Agent` source gets it.
     Plant {
@@ -223,5 +257,8 @@ pub enum BuildCommand {
         /// The prepare egress hosts the trial connected to, in the order
         /// the egress session reported them.
         egress: Vec<String>,
+        /// The code checks the probe kept, lint first (ADR-080, D6); a
+        /// declared check left out is dropped from the configuration.
+        checks: Vec<CodeCheck>,
     },
 }
