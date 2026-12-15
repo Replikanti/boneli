@@ -3217,16 +3217,16 @@
    "title": "Flaky test support::tally::tests::a_failed_read_marks_the_record",
    "epic": null,
    "order": 126,
-   "state": "pr-review",
-   "owner": "49df66eb",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 307,
    "note": "",
-   "updated_at": "2026-12-15T05:47:03+00:00",
+   "updated_at": "2026-12-15T07:52:33+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3264,14 +3264,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-12T01:42:29+00:00",
-   "issue": 291,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-12T01:42:29+00:00",
    "issue": 290,
@@ -3663,6 +3655,14 @@
    "to": "implementing",
    "by": "102a2835",
    "note": null
+  },
+  {
+   "at": "2026-12-15T07:52:33+00:00",
+   "issue": 306,
+   "from": "pr-review",
+   "to": "done",
+   "by": "49df66eb",
+   "note": null
   }
  ],
  "open": [
@@ -3690,11 +3690,10 @@
   299,
   303,
   304,
-  305,
-  306
+  305
  ],
  "xopen": [],
- "updated_at": "2026-12-15T06:23:28+00:00",
+ "updated_at": "2026-12-15T07:52:36+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
