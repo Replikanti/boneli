@@ -2961,16 +2961,16 @@
    "title": "Replica checks in agent-written configurations: a planted finding proves each check before an agent may declare it",
    "epic": null,
    "order": 116,
-   "state": "pr-review",
-   "owner": "fa21e3b3",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 308,
    "note": "PR #308 open",
-   "updated_at": "2026-12-15T08:20:09+00:00",
+   "updated_at": "2026-12-15T14:17:53+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3115,7 +3115,7 @@
    "title": "Fix gate: a per-fix probe proves each configured check reads the files the fix changes",
    "epic": null,
    "order": 122,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3124,7 +3124,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-12T07:58:38+00:00",
+   "updated_at": "2026-12-15T14:17:56+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3264,22 +3264,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-12T01:52:32+00:00",
-   "issue": 282,
-   "from": "ready",
-   "to": "claimed",
-   "by": "52b751e2",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-12T01:52:32+00:00",
-   "issue": 281,
-   "from": "ready",
-   "to": "claimed",
-   "by": "fa21e3b3",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-12T01:52:32+00:00",
    "issue": 288,
@@ -3663,6 +3647,22 @@
    "to": "pr-review",
    "by": "e7bfafcd",
    "note": null
+  },
+  {
+   "at": "2026-12-15T14:17:53+00:00",
+   "issue": 281,
+   "from": "pr-review",
+   "to": "done",
+   "by": "fa21e3b3",
+   "note": null
+  },
+  {
+   "at": "2026-12-15T14:17:56+00:00",
+   "issue": 296,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3681,7 +3681,6 @@
   205,
   251,
   266,
-  281,
   288,
   290,
   291,
@@ -3693,7 +3692,7 @@
   305
  ],
  "xopen": [],
- "updated_at": "2026-12-15T11:48:42+00:00",
+ "updated_at": "2026-12-15T14:17:56+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
