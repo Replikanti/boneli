@@ -2547,8 +2547,72 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `diff` does, `changes-refuse-an-unreadable-workspace`): 160 clauses and
   204 mutant cases. No gate calls it yet; the post-open
   check of the gates follows in part 2.
+- The code-check probe, part 1 of 2 for #281 (ADR-080, proposed): the
+  `Replica` port's `probe_checks`, which takes the base workspace and the
+  places as `ProbeFile`s (path, base bytes, planted bytes), starts the
+  pod from the base and writes the planted bytes only around the check
+  runs: before the checks before setup (and the base bytes back when a
+  check after setup follows), and after services and setup, which run on
+  the base tree and only for a check after setup; never the data steps.
+  A place setup changed, removed or replaced is left as it is and named in
+  `ProbedChecks.skipped`.
+  Each write goes through the in-pod placement transport with a
+  `cat` read-back of the exact bytes, and a failed write is `Failed`. It
+  destroys the pod before it returns, and a layer without checks gets
+  no pod. Implemented in the pod adapter, the in-memory adapter (with
+  stand-in checks that read only a scope, find the shipped plants or
+  ignore their input, a setup that fails on given lines and data steps
+  that fail) and every wrapper. `Adoption.checks` keeps only the code
+  checks it names: `adopted_values` refuses an undeclared or twice-named
+  one and returns `Adopted`, and the format's `adopt` drops the other
+  `[checks.*]` tables. `boneli_app::check_probe` holds the places
+  (candidates by extension, path and runner rules, 8 places in an order
+  drawn from a fresh id, at most 32 reads, files over 1,048,576 B, not
+  UTF-8 or holding a suppression skipped) and the two plants in the
+  file's line end and semicolon style, equal in bytes and lines in every
+  style. Eight contract clauses, each case with its mutant:
+  `probe-checks-runs-what-open-checked-runs`,
+  `probe-checks-runs-no-data-step`, `probe-checks-runs-setup-on-the-base`
+  (2 sub-checks),
+  `probe-checks-skips-setup-without-a-later-check`,
+  `probe-checks-sees-the-workspace` (4 sub-checks),
+  `probe-checks-leaves-what-setup-changed` (4),
+  `probe-checks-leaves-no-pod` (3 sub-checks) and
+  `adopt-keeps-only-kept-checks` (4).
+  `replica::check_probe_shapes` pins the raw runs of six check shapes in
+  real pods, one with a setup that fails when it sees a plant and two
+  whose setup rewrites places.
+  `replica::cal_diy` prints the probe's candidates and content-skip
+  share, the Biome and tsc versions, Biome per rule of the lint plant,
+  and pods L and T on Cal.diy's checks, also with one place in a package
+  setup compiles. Measurements are in ADR-080's Record. The append line
+  that artifacts share now finds `base64` in `/usr/bin` or `/bin`, so an
+  image without a merged `/usr` (Alpine) has the tools too. An agent's
+  configuration still declares no check.
 
 ### Changed
+
+- The patch policy refuses suppression directives (#282, ADR-081, accepted;
+  amends ADR-013 D2 and D7, ADR-023 D5 and D7, ADR-012 D3 and ADR-069 D5).
+  New family `PatchViolation::SuppressesChecks { index, directive }` after
+  `DisablesTests`, with `boneli_domain::Directive`'s 17 kinds: TypeScript
+  `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck` and a removed `@ts-check`;
+  ESLint and oxlint `-disable`, `-disable-line`, `-disable-next-line` and a
+  removed or moved `-enable`; ESLint configuration comments added, removed
+  or changed; Biome `biome-ignore`, `-all`, `-start` and a removed or moved
+  `-end`. Raw tokens after a fold, in every file type, strings included,
+  judged under JavaScript's line ends and under LF alone; each occurrence is
+  bound to the lines it reaches and to the text of the block comment
+  (`/* */`, `<!-- -->`) a tool reads it in, so a
+  fix that adds one, moves one onto other code or edits the line a base one
+  covers is refused, and one kept with its code passes. Measured on the 767
+  merged human fixes of ADR-013 D8's corpus: 32 flagged, 20 beyond ADR-013,
+  the policy refuses 124 (16.2 %, was 13.6 %); casts stay out. The run log
+  is format version 4
+  (`{"kind":"SuppressesChecks","index":n,"directive":s}`); logs of version 3
+  are refused like those of versions 1 and 2. One change can now carry 202
+  log values, so the most changed files a worst-case verdict can describe
+  falls from 488 to 324, the file limit #32 must refuse above.
 
 - Lint and typecheck in the fix gate, part 3 of 3 (#233, ADR-075
   accepted; docs only): the full `pod-order` run with Cal.diy's checks in

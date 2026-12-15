@@ -211,8 +211,9 @@ pub struct ExcludedFiles {
 }
 
 /// What [`Replica::adopt`] replaces in a configuration (ADR-072, D5): every
-/// suite's minimum of passed cases, by suite name, and the prepare egress
-/// entries the configuration keeps.
+/// suite's minimum of passed cases, by suite name, the prepare egress
+/// entries the configuration keeps, and the code checks it keeps
+/// (ADR-080, D6).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Adoption {
     /// One minimum per suite of the configuration, by name, each in
@@ -221,6 +222,23 @@ pub struct Adoption {
     /// The prepare egress entries to keep, each one the configuration
     /// declares, in canonical form; any order, each once.
     pub egress: Vec<String>,
+    /// The code checks to keep, each one the configuration declares; any
+    /// order, each once. A declared check left out is dropped from the
+    /// result, so the fix gate reports it `NotConfigured` (ADR-080, D6).
+    pub checks: Vec<CodeCheck>,
+}
+
+/// An [`Adoption`] checked by [`adopted_values`]: every suite's minimum in
+/// the suites' order, the egress entries kept in the configuration's
+/// order, and the code checks kept, lint before typecheck.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Adopted {
+    /// One minimum per suite, in the suites' order.
+    pub minimums: Vec<u64>,
+    /// The kept egress entries, in the configuration's order.
+    pub egress: Vec<String>,
+    /// The kept code checks, lint first.
+    pub checks: Vec<CodeCheck>,
 }
 
 /// The most bytes one planted file may hold, inclusive: 64 KiB (ADR-072,
@@ -261,18 +279,21 @@ pub fn plant_problem(files: &[(RelativePath, Vec<u8>)]) -> Option<String> {
     })
 }
 
-/// The adoption checked against a configuration's suites and declared
-/// egress (ADR-072, D5): every suite's minimum, in the suites' order, and
-/// the egress entries to keep, in the configuration's order. Each of the
-/// following is `Config`: a suite of the configuration without a minimum,
-/// a minimum for a name no suite has or named twice, a minimum outside
-/// 1..=[`MAX_ADOPTED_MIN_PASSED`], an egress entry the configuration does
-/// not declare byte for byte, or one named twice.
+/// The adoption checked against a configuration's suites, declared
+/// egress and declared code checks (ADR-072, D5; ADR-080, D6): every
+/// suite's minimum, in the suites' order, the egress entries to keep, in
+/// the configuration's order, and the checks to keep, lint first. Each of
+/// the following is `Config`: a suite of the configuration without a
+/// minimum, a minimum for a name no suite has or named twice, a minimum
+/// outside 1..=[`MAX_ADOPTED_MIN_PASSED`], an egress entry the
+/// configuration does not declare byte for byte, or one named twice, a
+/// check the configuration does not declare, or one named twice.
 pub fn adopted_values(
     suites: &[SuiteInfo],
     declared: &[String],
+    declared_checks: &[CodeCheck],
     adoption: &Adoption,
-) -> Result<(Vec<u64>, Vec<String>), ReplicaError> {
+) -> Result<Adopted, ReplicaError> {
     let refuse = |detail: String| ReplicaError::Config { detail };
     for (n, (name, minimum)) in adoption.minimums.iter().enumerate() {
         if !suites.iter().any(|s| s.name == *name) {
@@ -320,7 +341,27 @@ pub fn adopted_values(
         .filter(|entry| adoption.egress.contains(entry))
         .cloned()
         .collect();
-    Ok((minimums, egress))
+    for (n, check) in adoption.checks.iter().enumerate() {
+        if !declared_checks.contains(check) {
+            return Err(refuse(alloc::format!(
+                "adoption check {n}: the configuration declares no {check} check"
+            )));
+        }
+        if adoption.checks[..n].contains(check) {
+            return Err(refuse(alloc::format!(
+                "adoption check {n}: the {check} check is named twice"
+            )));
+        }
+    }
+    let checks = CodeCheck::ALL
+        .into_iter()
+        .filter(|c| adoption.checks.contains(c))
+        .collect();
+    Ok(Adopted {
+        minimums,
+        egress,
+        checks,
+    })
 }
 
 /// How one test case ended, as its report says.
@@ -627,6 +668,31 @@ impl fmt::Display for ReplicaError {
 
 impl core::error::Error for ReplicaError {}
 
+/// A file the code-check probe changes in its pod (ADR-080, D3): the
+/// bytes it holds in the base workspace and the bytes with a plant. The
+/// caller reads both from the commit; the adapter writes back exactly the
+/// base bytes it is given, so it needs no decoder of the workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeFile {
+    /// Its path in the workspace, a regular file there.
+    pub path: RelativePath,
+    /// Its bytes in the base workspace.
+    pub base: Vec<u8>,
+    /// Its bytes with the plant.
+    pub planted: Vec<u8>,
+}
+
+/// What a code-check probe gives (ADR-080, D3).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProbedChecks {
+    /// One run per declared check, lint before typecheck.
+    pub runs: Vec<CodeCheckRun>,
+    /// The files setup did not leave as the base has them, in the order
+    /// given: the checks after setup ran on what setup left there, without
+    /// the planted bytes. Always empty when no check runs after setup.
+    pub skipped: Vec<RelativePath>,
+}
+
 /// Replicas of a repository: prepared once, opened per job, with one copy
 /// of the data per run.
 pub trait Replica {
@@ -730,6 +796,41 @@ pub trait Replica {
         workspace: &WorkspaceBytes,
     ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError>;
 
+    /// Runs every declared code check in a pod of its own on `workspace`
+    /// with `files` written over it around the check runs only, as
+    /// [`Replica::open_checked`] runs the checks, and destroys the pod
+    /// before it returns, on success and on error (ADR-080, D3). The pod
+    /// starts from `workspace`, the base. When a check needs no setup
+    /// output, each file's [`ProbeFile::planted`] bytes are written at its
+    /// path, those checks run, and, when a check after setup follows, each
+    /// file's [`ProbeFile::base`] bytes are written back. When a declared
+    /// check reads what setup writes, the services and the setup steps run
+    /// on the base tree, then the planted bytes are written and those
+    /// checks run. Setup never sees a planted byte, and what setup left is
+    /// never overwritten: a file that is no longer a regular file with
+    /// exactly its [`ProbeFile::base`] bytes after setup (setup changed,
+    /// removed or replaced it) gets no planted bytes and is named in
+    /// [`ProbedChecks::skipped`]; with every file skipped the checks run
+    /// all the same. Every write is read back and compared; a write or a
+    /// read that fails for any other reason fails the call. No data step
+    /// runs, no template
+    /// database is built, no copy is taken and no broker is given. Returns
+    /// one run per declared check, lint before typecheck; a configuration
+    /// that declares none gives none, and no pod is created. The errors of
+    /// `open_checked` are its errors; a write that fails is `Failed`.
+    ///
+    /// The code-check probe plants a known finding into a copy of the
+    /// commit and requires each check to report it and to stay clean
+    /// without it. The workspace's own code (setup, the data steps) runs
+    /// only on the base: a setup that compiles or lints the tree would
+    /// fail on a plant and lose the runs.
+    fn probe_checks(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+        files: &[ProbeFile],
+    ) -> Result<ProbedChecks, ReplicaError>;
+
     /// The run's own data: made on the run's first use, the same on every
     /// later one, and never another run's (ADR-048, D5). A run past the
     /// configuration's bound of live copies is `Data`.
@@ -771,12 +872,13 @@ pub trait Replica {
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError>;
 
     /// The configuration in the adapter's canonical form with every
-    /// suite's minimum of passed cases and the prepare egress replaced, and
-    /// its origin kept (ADR-072, D5). The adoption is checked by
-    /// [`adopted_values`]; a configuration `check` refuses, and a result
-    /// longer than [`MAX_ADOPTED_CONFIG_BYTES`], are `Config`. Nothing but
-    /// the two replaced fields may differ from the input as the adapter
-    /// reads them: an adapter that cannot show that is `Failed`.
+    /// suite's minimum of passed cases and the prepare egress replaced,
+    /// only the kept code checks left, and its origin kept (ADR-072, D5;
+    /// ADR-080, D6). The adoption is checked by [`adopted_values`]; a
+    /// configuration `check` refuses, and a result longer than
+    /// [`MAX_ADOPTED_CONFIG_BYTES`], are `Config`. Nothing but the three
+    /// replaced fields may differ from the input as the adapter reads
+    /// them: an adapter that cannot show that is `Failed`.
     fn adopt(
         &self,
         config: &ReplicaConfig,
@@ -969,19 +1071,70 @@ mod tests {
                 (String::from("api"), 1),
             ],
             egress: vec![String::from("b.example:443"), String::from("a.example:443")],
+            checks: vec![CodeCheck::Typecheck, CodeCheck::Lint],
         };
+        let both = [CodeCheck::Lint, CodeCheck::Typecheck];
         assert_eq!(
-            adopted_values(&suites, &declared, &adoption),
-            Ok((vec![100_000, 1, 7], declared.clone()))
+            adopted_values(&suites, &declared, &both, &adoption),
+            Ok(Adopted {
+                minimums: vec![100_000, 1, 7],
+                egress: declared.clone(),
+                checks: both.to_vec(),
+            })
         );
         let none = Adoption {
             egress: Vec::new(),
+            checks: Vec::new(),
             ..adoption.clone()
         };
         assert_eq!(
-            adopted_values(&suites, &declared, &none),
-            Ok((vec![100_000, 1, 7], Vec::new()))
+            adopted_values(&suites, &declared, &both, &none),
+            Ok(Adopted {
+                minimums: vec![100_000, 1, 7],
+                egress: Vec::new(),
+                checks: Vec::new(),
+            })
         );
+        let one = Adoption {
+            checks: vec![CodeCheck::Typecheck],
+            ..adoption.clone()
+        };
+        assert_eq!(
+            adopted_values(&suites, &declared, &both, &one).map(|a| a.checks),
+            Ok(vec![CodeCheck::Typecheck])
+        );
+    }
+
+    /// A kept check the configuration does not declare, or one kept
+    /// twice, is `Config` (ADR-080, D6).
+    #[test]
+    fn adoption_check_refusals_are_config() {
+        let suites = [info("unit", 3)];
+        let minimums = vec![(String::from("unit"), 3)];
+        for (declared, checks, why) in [
+            (
+                vec![CodeCheck::Lint],
+                vec![CodeCheck::Typecheck],
+                "declares no typecheck",
+            ),
+            (Vec::new(), vec![CodeCheck::Lint], "declares no lint"),
+            (
+                vec![CodeCheck::Lint, CodeCheck::Typecheck],
+                vec![CodeCheck::Lint, CodeCheck::Lint],
+                "named twice",
+            ),
+        ] {
+            let adoption = Adoption {
+                minimums: minimums.clone(),
+                egress: Vec::new(),
+                checks,
+            };
+            let got = adopted_values(&suites, &[], &declared, &adoption);
+            assert!(
+                matches!(&got, Err(ReplicaError::Config { detail }) if detail.contains(why)),
+                "{why}: {got:?}"
+            );
+        }
     }
 
     /// Each refusal of `adopt_refuses_partial_minimums` and
@@ -1036,7 +1189,12 @@ mod tests {
                 "twice",
             ),
         ] {
-            let got = adopted_values(&suites, &declared, &Adoption { minimums, egress });
+            let adoption = Adoption {
+                minimums,
+                egress,
+                checks: Vec::new(),
+            };
+            let got = adopted_values(&suites, &declared, &[], &adoption);
             assert!(
                 matches!(&got, Err(ReplicaError::Config { detail }) if detail.contains(why)),
                 "{why}: {got:?}"

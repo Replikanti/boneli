@@ -35,7 +35,12 @@ pub(crate) const PLACE_START: &str =
     "umask 022 && /bin/mkdir -p -- \"${1%/*}\" && set -C && : > \"$1\"";
 
 /// Appends one chunk. `$1`: the destination; `$2`: the chunk in base64.
-pub(crate) const PLACE_APPEND: &str = "printf '%s' \"$2\" | /usr/bin/base64 -d >> \"$1\"";
+/// `base64` is looked up in two fixed directories, never through the
+/// image's or the configuration's `PATH`: GNU coreutils has it in
+/// `/usr/bin`, BusyBox in `/bin` (Alpine, whose `/usr` is not merged;
+/// ADR-080, D3).
+pub(crate) const PLACE_APPEND: &str =
+    "PATH=/usr/bin:/bin; printf '%s' \"$2\" | base64 -d >> \"$1\"";
 
 /// The tasks of the Prepare pod while an append runs, at most: the anchor
 /// of its one container; the exec's first stage, which the runner reaps
@@ -216,5 +221,52 @@ mod tests {
             .map(|e| e.expect("entry").file_name())
             .collect();
         assert_eq!(names.len(), 1, "{names:?}");
+    }
+
+    /// The append finds `base64` in `/usr/bin` or `/bin`, whichever has it,
+    /// and never through the `PATH` the exec came with: with the two
+    /// directories replaced by scratch ones, it works with the tool in the
+    /// second alone, as BusyBox installs it, and fails with it in neither,
+    /// where a program named `base64` on the exec's own `PATH` stays unused.
+    #[test]
+    fn append_finds_base64_in_either_directory() {
+        let dir =
+            std::env::temp_dir().join(format!("boneli-replica-base64-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let scratch = Scratch(dir);
+        let at = |name: &str| scratch.0.join(name).to_str().expect("UTF-8").to_owned();
+        for name in ["usr-bin", "bin", "other"] {
+            std::fs::create_dir_all(at(name)).expect("a directory");
+        }
+        let tool = ["/usr/bin/base64", "/bin/base64"]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .expect("the host has base64");
+        let fixed = "PATH=/usr/bin:/bin; ";
+        assert!(PLACE_APPEND.starts_with(fixed), "{PLACE_APPEND}");
+        let script = PLACE_APPEND.replacen(
+            fixed,
+            &format!("PATH='{}:{}'; ", at("usr-bin"), at("bin")),
+            1,
+        );
+        let append = |dest: &str| {
+            Command::new(SHELL)
+                .args(["-c", &script, NAME, dest, &encode(b"some bytes")])
+                .env_clear()
+                .env("PATH", at("other"))
+                .output()
+                .expect("sh runs")
+        };
+        std::os::unix::fs::symlink(tool, at("other/base64")).expect("a link");
+        let out = append(&at("none"));
+        assert!(!out.status.success(), "{out:?}");
+        for name in ["bin", "usr-bin"] {
+            std::os::unix::fs::symlink(tool, at(&format!("{name}/base64"))).expect("a link");
+            let out = append(&at(&format!("by-{name}")));
+            assert!(out.status.success(), "{out:?}");
+            let got = std::fs::read(at(&format!("by-{name}"))).expect("the file");
+            assert_eq!(got, b"some bytes");
+            std::fs::remove_file(at(&format!("{name}/base64"))).expect("remove");
+        }
     }
 }

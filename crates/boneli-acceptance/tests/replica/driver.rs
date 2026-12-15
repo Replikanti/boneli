@@ -843,6 +843,23 @@ impl Recorder {
             let kind = if words.len() == 5 { "start" } else { "append" };
             return format!("artifact {kind}");
         }
+        // The code-check probe's writes (ADR-080, D3): the look after
+        // setup, the start line and the appends under the name
+        // `boneli-probe`, then a `cat` of the workspace file.
+        if words.first() == Some(&"/bin/sh") && words.get(3) == Some(&"boneli-probe") {
+            let kind = match words.get(2) {
+                Some(&boneli_replica_toml::pod::PROBE_LOOK) => "look",
+                Some(&boneli_replica_toml::pod::PROBE_START) => "start",
+                _ => "append",
+            };
+            return format!("probe {kind}");
+        }
+        if words.first().is_some_and(|w| w.ends_with("/cat"))
+            && words.get(1) == Some(&"--")
+            && words.last().is_some_and(|w| w.starts_with("/workspace/"))
+        {
+            return String::from("probe read-back");
+        }
         if let Some((name, _)) = self.checks.iter().find(|(_, argv)| {
             words.len() == argv.len() && words.iter().zip(argv).all(|(w, a)| w == a)
         }) {
@@ -1020,7 +1037,9 @@ impl Sandbox for Recorder {
         // A placement's appends are summed after the prepare, not printed
         // one by one: 127 of them for a 12 MB artifact.
         let quiet = self.quiet.load(Ordering::Relaxed);
-        if !quiet && (seen.what != "artifact append" || seen.status != "Code(0)") {
+        // The probe's writes are summed per pod (24 per write on Cal.diy).
+        let summed = seen.what == "artifact append" || seen.what.starts_with("probe ");
+        if !quiet && (!summed || seen.status != "Code(0)") {
             self.out.say(format!(
                 "exec {}: {:.1} s, {}, stdout {} B, stderr {} B, pod memory.peak {} B (limits \
                  {} ms, {} B)",
@@ -2109,6 +2128,11 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             ))
         }
     };
+    // The probe's places (#281, ADR-080 D1), drawn from the checkout.
+    let probe_places = checks
+        .code_checks
+        .as_ref()
+        .map(|probes| code_checks::probe_places(git, checkout, loaded, runner_paths, probes));
 
     // An offline Verify pod: the services, the setup, the data steps and
     // the template when there is data; with code checks through
@@ -2884,6 +2908,10 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     if let Some(probes) = &checks.code_checks {
         code_checks::trace_and_probe(pods, &pod, loaded, runner_paths, probes);
     }
+    // Then Biome per rule of the lint plant on the probe's places (#281).
+    if let Some(places) = &probe_places {
+        code_checks::biome_per_rule(pods, &pod, loaded, &places.drawn);
+    }
 
     out.must_replica(out.timed("close", || pods.close(&pod)), "close");
     held.open.clear();
@@ -2895,6 +2923,10 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             pods, recorder, &mut held, prepared, workspace, loaded, probes,
         );
         code_checks::pod_g(pods, recorder, &mut held, prepared, workspace, probes);
+    }
+    // Pods L and T of the code-check probe (#281, ADR-080), each alone.
+    if let Some(places) = &probe_places {
+        code_checks::probe_pods(pods, recorder, &held, prepared, workspace, loaded, places);
     }
 
     // The shapes a failing reproduction test can take, in a pod of their

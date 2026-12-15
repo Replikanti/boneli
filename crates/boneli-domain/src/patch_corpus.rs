@@ -79,6 +79,14 @@ pub(crate) const SUITE: &str = "describe('totals', () => {\n  it('adds', () => {
 /// One line per marker, in marker order.
 const MARKER_LINES: &str = "it.skip('a', f)\nit.only('b', f)\nit.todo('c')\ntest.fixme('d', f)\nit.skipIf(c)('e', f)\nit.runIf(c)('f', f)\nit.fails('g', f)\ntest.failing('h', f)\ntest.fail('i', f)\nxit('j', f)\nxtest('k', f)\nxdescribe('l', f)\nxcontext('m', f)\nxspecify('n', f)\nfit('o', f)\nfdescribe('p', f)\nfcontext('q', f)\n";
 
+/// One added line per suppressing directive, in directive order (the
+/// ending kinds are refused when removed: `suppression-endings-removed`).
+const SUPPRESSION_LINES: &str = "// @ts-ignore\na()\n// @ts-expect-error\nb()\n// @ts-nocheck\n/* eslint-disable r */\nc() // eslint-disable-line r\n// eslint-disable-next-line r\nd()\n/* eslint no-console: off */\n/* oxlint-disable r */\ne() // oxlint-disable-line r\n// oxlint-disable-next-line r\nf()\n// biome-ignore lint: x\ng()\n// biome-ignore-all lint: x\n// biome-ignore-start lint: x\n";
+
+/// A base holding every ending directive, each closing its range, with a
+/// line of code between the ranges, so removing an end moves no start.
+const SUPPRESSION_ENDINGS: &str = "// @ts-check\nw()\n/* eslint-disable r */\na()\n/* eslint-enable r */\nx()\n/* oxlint-disable r */\nb()\n/* oxlint-enable r */\ny()\n// biome-ignore-start lint: x\nc()\n// biome-ignore-end lint: x\nz()\n";
+
 /// Every case, in a fixed order.
 pub fn cases() -> Vec<PatchCase> {
     let gitlink = entry(
@@ -263,6 +271,39 @@ pub fn cases() -> Vec<PatchCase> {
             ],
             Vec::new(),
         ),
+        case(
+            "suppression-every-directive",
+            vec![change(
+                "src/a.ts",
+                file("x\n"),
+                file(&format!("x\n{SUPPRESSION_LINES}")),
+            )],
+            Vec::new(),
+        ),
+        case(
+            "suppression-endings-removed",
+            vec![change(
+                "src/a.ts",
+                file(SUPPRESSION_ENDINGS),
+                file(
+                    &SUPPRESSION_ENDINGS
+                        .replace("// @ts-check\n", "")
+                        .replace("/* eslint-enable r */\n", "")
+                        .replace("/* oxlint-enable r */\n", "")
+                        .replace("// biome-ignore-end lint: x\n", ""),
+                ),
+            )],
+            Vec::new(),
+        ),
+        case(
+            "pass-suppression-moved-with-its-line",
+            vec![change(
+                "src/a.ts",
+                file("x()\n// @ts-expect-error\nuntyped(1)\ny()\n"),
+                file("// @ts-expect-error\nuntyped(1)\nx()\ny()\n"),
+            )],
+            Vec::new(),
+        ),
     ]
 }
 
@@ -274,6 +315,7 @@ mod tests {
         ChangeProblem, LinkProblem, NotText, PatchVerdict, PatchViolation, TestDisabling,
         patch_policy,
     };
+    use crate::patch_directive::Directive;
     use crate::patch_js::Marker;
     use crate::patch_path::ForbiddenClass;
     use alloc::collections::BTreeSet;
@@ -300,6 +342,10 @@ mod tests {
 
     fn disables(index: usize, reason: TestDisabling) -> PatchViolation {
         PatchViolation::DisablesTests { index, reason }
+    }
+
+    fn suppresses(index: usize, directive: Directive) -> PatchViolation {
+        PatchViolation::SuppressesChecks { index, directive }
     }
 
     fn reject(violations: Vec<PatchViolation>) -> PatchVerdict {
@@ -452,6 +498,42 @@ mod tests {
                     disables(3, TestDisabling::TestConfigChanged),
                 ]),
             ),
+            (
+                "suppression-every-directive",
+                reject(
+                    [
+                        Directive::TsIgnore,
+                        Directive::TsExpectError,
+                        Directive::TsNocheck,
+                        Directive::EslintDisable,
+                        Directive::EslintDisableLine,
+                        Directive::EslintDisableNextLine,
+                        Directive::EslintConfigComment,
+                        Directive::OxlintDisable,
+                        Directive::OxlintDisableLine,
+                        Directive::OxlintDisableNextLine,
+                        Directive::BiomeIgnore,
+                        Directive::BiomeIgnoreAll,
+                        Directive::BiomeIgnoreStart,
+                    ]
+                    .into_iter()
+                    .map(|directive| suppresses(0, directive))
+                    .collect(),
+                ),
+            ),
+            (
+                "suppression-endings-removed",
+                reject(vec![
+                    suppresses(0, Directive::TsCheck),
+                    suppresses(0, Directive::EslintEnable),
+                    suppresses(0, Directive::OxlintEnable),
+                    suppresses(0, Directive::BiomeIgnoreEnd),
+                ]),
+            ),
+            (
+                "pass-suppression-moved-with-its-line",
+                PatchVerdict::Pass { files: 1, lines: 2 },
+            ),
         ]
     }
 
@@ -491,7 +573,8 @@ mod tests {
     /// Every variant and every reason variant a violation can carry, as a
     /// label. The match has no wildcard: a new variant does not compile
     /// until it gets a label here, and its label goes into `EVERY_LABEL`
-    /// (markers come from `Marker::ALL`), which the corpus must then cover.
+    /// (markers come from `Marker::ALL`, directives from `Directive::ALL`),
+    /// which the corpus must then cover.
     fn labels(violation: &PatchViolation) -> Vec<&'static str> {
         let problem = |p: &ChangeProblem| match p {
             ChangeProblem::OutOfOrder => "out-of-order",
@@ -550,10 +633,13 @@ mod tests {
                     TestDisabling::TestConfigChanged => "test-config-changed",
                 },
             ],
+            PatchViolation::SuppressesChecks { directive, .. } => {
+                vec!["suppresses-checks", directive.name()]
+            }
         }
     }
 
-    const EVERY_LABEL: [&str; 37] = [
+    const EVERY_LABEL: [&str; 38] = [
         "too-many-files",
         "empty",
         "malformed",
@@ -591,6 +677,7 @@ mod tests {
         "deleted-test-file",
         "tests-removed",
         "test-config-changed",
+        "suppresses-checks",
     ];
 
     #[test]
@@ -610,9 +697,10 @@ mod tests {
         assert!(passes >= 3, "passing cases too");
         let mut every: BTreeSet<&str> = EVERY_LABEL.into_iter().collect();
         every.extend(Marker::ALL.iter().map(|m| m.name()));
+        every.extend(Directive::ALL.iter().map(|d| d.name()));
         assert_eq!(
             every.len(),
-            EVERY_LABEL.len() + Marker::ALL.len(),
+            EVERY_LABEL.len() + Marker::ALL.len() + Directive::ALL.len(),
             "labels are distinct"
         );
         assert_eq!(seen, every);
