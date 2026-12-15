@@ -22,13 +22,16 @@
 //! pushed commit can be fetched like a fixed one.
 //!
 //! `patch_between` (ADR-023, D4) is [`tree_patch`] of the two checkouts'
-//! trees: every side a `File`, no base links.
+//! trees: every side a `File`, no base links. `changes_between` (ADR-079,
+//! D3) is [`tree_changes`] of two unpacked workspaces, repository metadata
+//! included; this adapter has no node cap.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use boneli_app::{
     BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl, TreeFiles, TreePath,
+    WorkspaceChanges,
 };
 use boneli_domain::{Change, CommitSha, Entry, EntryKind, Patch, UnreadablePath};
 
@@ -224,6 +227,34 @@ pub fn tree_patch(base: &Tree, after: &Tree) -> Result<Patch, UnreadablePath> {
     })
 }
 
+/// What differs from `from` to `to` (ADR-079, D3): a merge join of the two
+/// trees in path order, so each list is ascending. Every entry of a memory
+/// tree is a file, so a path in both differs only in its bytes.
+pub fn tree_changes(from: &Tree, to: &Tree) -> WorkspaceChanges {
+    let mut changes = WorkspaceChanges::default();
+    let mut left = from.iter().peekable();
+    let mut right = to.iter().peekable();
+    loop {
+        match (left.peek(), right.peek()) {
+            (None, None) => break,
+            (Some((a, _)), b) if b.is_none_or(|(b, _)| a < b) => {
+                changes.removed.extend(left.next().map(|(p, _)| p.clone()));
+            }
+            (a, Some((b, _))) if a.is_none_or(|(a, _)| b < a) => {
+                changes.added.extend(right.next().map(|(p, _)| p.clone()));
+            }
+            _ => {
+                if let (Some((path, was)), Some((_, now))) = (left.next(), right.next())
+                    && was != now
+                {
+                    changes.changed.push(path.clone());
+                }
+            }
+        }
+    }
+    changes
+}
+
 /// A checkout: the repository and base commit it came from, and its tree.
 #[derive(Clone, Debug)]
 struct Checkout {
@@ -414,6 +445,12 @@ impl Git for MemoryGit {
         let mut to = unpack_tree(workspace).map_err(|e| failed(format!("the workspace: {e}")))?;
         to.retain(|path, _| !path.is_repository_metadata());
         Ok(pack_diff(&changes(&from, &to)))
+    }
+
+    fn changes_between(&self, from: &[u8], to: &[u8]) -> Result<WorkspaceChanges, GitError> {
+        let from = unpack_tree(from).map_err(|e| failed(format!("the first workspace: {e}")))?;
+        let to = unpack_tree(to).map_err(|e| failed(format!("the second workspace: {e}")))?;
+        Ok(tree_changes(&from, &to))
     }
 
     fn apply(&self, checkout: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {

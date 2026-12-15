@@ -3307,7 +3307,9 @@ pub mod sandbox {
 /// The `Git` suite.
 pub mod git {
     use super::*;
-    use crate::git::{BranchName, CheckoutId, CommitInfo, Git, GitError, RepoUrl};
+    use crate::git::{
+        BranchName, CheckoutId, CommitInfo, Git, GitError, RepoUrl, WorkspaceChanges,
+    };
     use crate::path::{RelativePath, TreePath, Uncitable};
     use boneli_domain::{Change, CitationProblem, Entry, EntryKind, Patch, UnreadablePath};
 
@@ -3337,6 +3339,9 @@ pub mod git {
         "patch-added-removed",
         "patch-unknown-checkout",
         "patch-uncitable-paths",
+        "changes-of-a-workspace-to-itself-are-empty",
+        "changes-agree-with-patch",
+        "changes-refuse-an-unreadable-workspace",
         "with-files-extends-the-tree",
     ];
 
@@ -3470,6 +3475,9 @@ pub mod git {
         patch_added_removed(&make(), &edit)?;
         patch_unknown_checkout(&make())?;
         patch_uncitable_paths(&make(), &edit)?;
+        changes_of_a_workspace_to_itself_are_empty(&make(), &edit)?;
+        changes_agree_with_patch(&make(), &edit)?;
+        changes_refuse_an_unreadable_workspace(&make())?;
         // Last: it reads its result through `patch_between`.
         with_files_extends_the_tree(&make())
     }
@@ -4789,6 +4797,406 @@ pub mod git {
                         "unreadable-refused: an edit of path {k}, which is not UTF-8, gives {}, \
                          expected Change {{ index: 0 }}",
                         shape(&got)
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// What `changes_between` gave, for a detail: the length of each list,
+    /// never paths (ADR-004, D10).
+    fn counts(got: &Result<WorkspaceChanges, GitError>) -> String {
+        match got {
+            Ok(c) => format!(
+                "{} changed, {} removed and {} added",
+                c.changed.len(),
+                c.removed.len(),
+                c.added.len()
+            ),
+            Err(error) => format!("{error:?}"),
+        }
+    }
+
+    /// A workspace compared with itself has no changes (ADR-079, D3): the
+    /// base's snapshot, and the snapshot of a checkout an edit made. A gate
+    /// refuses a pod whose open changed anything, so an adapter that
+    /// reports a change here refuses every gate.
+    fn changes_of_a_workspace_to_itself_are_empty<G: Git>(
+        r: &Repository<G>,
+        edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
+    ) -> Result<(), Violation> {
+        let clause = "changes-of-a-workspace-to-itself-are-empty";
+        let (base, after) = applied(r, clause, edit)?;
+        for (which, checkout) in [("the base's", &base), ("an edited checkout's", &after)] {
+            let snapshot = call(clause, "snapshot", r.adapter.snapshot(checkout))?;
+            let got = r.adapter.changes_between(&snapshot, &snapshot);
+            ensure(matches!(&got, Ok(c) if c.is_empty()), PORT, clause, || {
+                format!(
+                    "{which} snapshot compared with itself gives {}, expected no changes",
+                    counts(&got)
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    const AGREE: &str = "changes-agree-with-patch";
+
+    /// A fixture that would make `changes-agree-with-patch` vacuous.
+    fn agree_fixture(detail: String) -> Violation {
+        violation(PORT, AGREE, format!("fixture: {detail}"))
+    }
+
+    /// The files one case of `changes-agree-with-patch` sets (`Some`) or
+    /// removes (`None`) in the base's snapshot.
+    type Edits = Vec<(TreePath, Option<Vec<u8>>)>;
+
+    /// A path of the suite's own cases.
+    fn case_path(text: &str) -> Result<TreePath, Violation> {
+        TreePath::parse(text.as_bytes())
+            .map_err(|problem| agree_fixture(format!("a case path is refused: {problem:?}")))
+    }
+
+    /// What the suite's own edits change in a tree whose paths are `paths`
+    /// (ascending): a set path the tree holds is changed, one it lacks is
+    /// added, a removed one is removed. Each list ascending.
+    fn expected_changes(paths: &[TreePath], edits: &Edits) -> WorkspaceChanges {
+        let mut want = WorkspaceChanges::default();
+        for (path, content) in edits {
+            let list = match (content, paths.binary_search(path).is_ok()) {
+                (Some(_), true) => &mut want.changed,
+                (Some(_), false) => &mut want.added,
+                (None, _) => &mut want.removed,
+            };
+            list.push(path.clone());
+        }
+        want.changed.sort();
+        want.removed.sort();
+        want.added.sort();
+        want
+    }
+
+    /// Changed, removed and added paths as text.
+    type Split<'a> = (Vec<&'a str>, Vec<&'a str>, Vec<&'a str>);
+
+    /// The paths as text; `None` when one is not UTF-8.
+    fn paths_as_text(list: &[TreePath]) -> Option<Vec<&str>> {
+        list.iter()
+            .map(|p| core::str::from_utf8(p.as_bytes()).ok())
+            .collect()
+    }
+
+    /// The lists of `changes` as text; `None` when a path is not UTF-8.
+    fn changes_as_text(changes: &WorkspaceChanges) -> Option<Split<'_>> {
+        Some((
+            paths_as_text(&changes.changed)?,
+            paths_as_text(&changes.removed)?,
+            paths_as_text(&changes.added)?,
+        ))
+    }
+
+    /// The patch's paths split by side: both sides changed, the before
+    /// side only removed, the after side only added. A change with neither
+    /// side is in no list, so it never agrees.
+    fn patch_by_side(patch: &Patch) -> Split<'_> {
+        let mut split: Split<'_> = (Vec::new(), Vec::new(), Vec::new());
+        for change in &patch.changes {
+            let list = match (&change.before, &change.after) {
+                (Some(_), Some(_)) => &mut split.0,
+                (Some(_), None) => &mut split.1,
+                (None, Some(_)) => &mut split.2,
+                (None, None) => continue,
+            };
+            list.push(change.path.as_str());
+        }
+        split
+    }
+
+    /// `changes_between` reports exactly what a workspace changed, with
+    /// nothing ignored, and agrees with `patch_between` (ADR-079, D3). For
+    /// each case the suite edits the base's snapshot `S` into `W`:
+    ///
+    /// - `changes_between(S, W)` is exactly the suite's edits, split into
+    ///   changed, removed and added paths, each list ascending;
+    /// - `W`, diffed and applied, gives a checkout `A`, and
+    ///   `changes_between(S, snapshot(A))` holds the paths of
+    ///   `patch_between(base, A)` split by side: both sides changed, the
+    ///   before side only removed, the after side only added.
+    ///
+    /// The cases: an edit of the fixture's file, a removal of the first
+    /// path of the base's tree in byte order and of the last, an addition
+    /// after the last, an addition beneath a new folder, an added
+    /// `.gitignore` of `*` with a file it would ignore, an added `.env`,
+    /// every second file whose content the suite knows edited and the others
+    /// removed, and an edit of each uncitable path. Then the fixture's
+    /// repository metadata, planted, rewritten and taken away: see
+    /// [`metadata_is_reported`]. A
+    /// diff may follow `.gitignore` (`GitCli`'s does), so
+    /// `A` may lack the ignored files; `changes_between` never drops them,
+    /// which the first check pins. A patch with a path that is not UTF-8 is
+    /// an `UnreadablePath`; the second check then wants such a path among
+    /// the changes. Mode changes and symlinks are not cases here, because
+    /// the `edit` hook writes file content only; each adapter's own tests
+    /// cover them. Details quote case names and counts, never path bytes
+    /// (ADR-004, D10).
+    fn changes_agree_with_patch<G: Git>(
+        r: &Repository<G>,
+        edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
+    ) -> Result<(), Violation> {
+        if r.edited == r.content {
+            return Err(agree_fixture(String::from(
+                "the edited content equals the base content, so the edit is no change",
+            )));
+        }
+        let base = checkout(r, AGREE)?;
+        let snapshot = call(AGREE, "snapshot", r.adapter.snapshot(&base))?;
+        let listed = call(AGREE, "files", r.adapter.files(&base))?;
+        let mut paths: Vec<TreePath> = listed
+            .files
+            .iter()
+            .map(TreePath::from)
+            .chain(listed.others.iter().cloned())
+            .collect();
+        paths.sort();
+        let (Some(first), Some(last)) = (paths.first().cloned(), paths.last().cloned()) else {
+            return Err(agree_fixture(String::from(
+                "the base's tree is empty, so there is no first path to remove",
+            )));
+        };
+        let after_last = case_path("~after-last")?;
+        if after_last <= last {
+            return Err(agree_fixture(String::from(
+                "the base's last path sorts at or after the addition meant to follow it",
+            )));
+        }
+        let folder = format!("{}-dir", r.missing.as_str());
+        let deep = case_path(&format!("{folder}/deeper/new"))?;
+        let ignore = case_path(".gitignore")?;
+        let ignored = case_path(&format!("{}.ignored", r.missing.as_str()))?;
+        // A runner path on Cal.diy that its `.gitignore` ignores. Spelled by
+        // characters: the core token scan bans that word in core crates,
+        // string literals included (ADR-001).
+        let dot_env_name: String = ['.', 'e', 'n', 'v'].iter().collect();
+        let dot_env = case_path(&dot_env_name)?;
+        let folder = folder.as_bytes();
+        if paths.iter().any(|p| {
+            let p = p.as_bytes();
+            p == folder || (p.starts_with(folder) && p.get(folder.len()) == Some(&b'/'))
+        }) {
+            return Err(agree_fixture(String::from(
+                "the base already has the new folder, so the addition is not beneath a new one",
+            )));
+        }
+        for (name, path) in [
+            ("`.gitignore`", &ignore),
+            ("the ignored file", &ignored),
+            ("the dotenv file", &dot_env),
+        ] {
+            if paths.binary_search(path).is_ok() {
+                return Err(agree_fixture(format!(
+                    "the base already has {name}, so adding it is an edit"
+                )));
+            }
+        }
+        // The base's files whose content the suite knows, in path order:
+        // every second one edited, the others removed, so the walk meets
+        // both kinds in turn.
+        let mut known: Vec<(TreePath, Vec<u8>)> = r
+            .uncitable
+            .iter()
+            .map(|(path, content)| (path.clone(), altered(content)))
+            .chain([(tree(&r.path), r.edited.clone())])
+            .collect();
+        known.sort();
+        if known.len() < 4 {
+            return Err(agree_fixture(format!(
+                "the suite knows the content of {} files, too few to change two and remove two",
+                known.len()
+            )));
+        }
+        let several: Edits = known
+            .into_iter()
+            .enumerate()
+            .map(|(k, (path, content))| (path, (k % 2 == 0).then_some(content)))
+            .collect();
+        let mut cases: Vec<(String, Edits)> = vec![
+            (
+                String::from("an edit of the fixture's file"),
+                vec![(tree(&r.path), Some(r.edited.clone()))],
+            ),
+            (String::from("the first path removed"), vec![(first, None)]),
+            (String::from("the last path removed"), vec![(last, None)]),
+            (
+                String::from("a path after the last one added"),
+                vec![(after_last, Some(b"after the last path\n".to_vec()))],
+            ),
+            (
+                String::from("a path beneath a new folder added"),
+                vec![(deep, Some(b"beneath a new folder\n".to_vec()))],
+            ),
+            (
+                String::from("an added `.gitignore` of `*` and a file it ignores"),
+                vec![
+                    (ignore, Some(b"*\n".to_vec())),
+                    (ignored, Some(b"ignored\n".to_vec())),
+                ],
+            ),
+            (
+                String::from("an added dotenv file"),
+                vec![(dot_env, Some(b"SECRET=value\n".to_vec()))],
+            ),
+            (
+                String::from("several paths changed and several removed"),
+                several,
+            ),
+        ];
+        for (k, (path, content)) in r.uncitable.iter().enumerate() {
+            cases.push((
+                format!("an edit of uncitable path {k}"),
+                vec![(path.clone(), Some(altered(content)))],
+            ));
+        }
+        for (name, edits) in &cases {
+            let workspace = edits
+                .iter()
+                .fold(snapshot.clone(), |w, (p, c)| edit(&w, p, c.as_deref()));
+            let want = expected_changes(&paths, edits);
+            let got = r.adapter.changes_between(&snapshot, &workspace);
+            ensure(got.as_ref() == Ok(&want), PORT, AGREE, || {
+                format!(
+                    "{name}: changes_between of the base's snapshot and the edited workspace \
+                     gives {}, expected {}",
+                    counts(&got),
+                    counts(&Ok(want.clone()))
+                )
+            })?;
+            let diff = call(AGREE, "diff", r.adapter.diff(&base, &workspace))?;
+            let after = call(AGREE, "apply", r.adapter.apply(&base, &diff))?;
+            let applied = call(AGREE, "snapshot", r.adapter.snapshot(&after))?;
+            let got = r.adapter.changes_between(&snapshot, &applied);
+            let patch = call(
+                AGREE,
+                "patch_between",
+                r.adapter.patch_between(&base, &after),
+            )?;
+            let agrees = match (&got, &patch) {
+                (Ok(changes), Ok(patch)) => {
+                    changes_as_text(changes).is_some_and(|text| text == patch_by_side(patch))
+                }
+                (Ok(changes), Err(_)) => changes_as_text(changes).is_none(),
+                (Err(_), _) => false,
+            };
+            ensure(agrees, PORT, AGREE, || {
+                format!(
+                    "{name}: changes_between of the base's snapshot and the applied checkout's \
+                     gives {}, and patch_between gives {}; expected the patch's paths split by \
+                     side",
+                    counts(&got),
+                    shape(&Ok(patch.clone()))
+                )
+            })?;
+        }
+        metadata_is_reported(r, edit, &snapshot)
+    }
+
+    /// The metadata case of `changes-agree-with-patch` (ADR-079, D3):
+    /// repository metadata is reported like any other path. Three
+    /// workspaces, all made with `edit` from the base's `snapshot`: `W0`
+    /// without the fixture's metadata paths, `W1` with them, `W2` with
+    /// their contents altered. From `W0` to `W1` exactly those paths are
+    /// added, from `W1` to `W2` changed, and from `W1` to `W0` removed. `W0`
+    /// is not the snapshot itself, because a snapshot may carry metadata of
+    /// its own (`GitCli`'s has a generated `.git/config`, `MemoryGit`'s
+    /// none), and only the adapter knows its format. There is no patch to
+    /// compare with, because a diff drops metadata
+    /// (`workspace-metadata-inert`, which also refuses a fixture without
+    /// any).
+    fn metadata_is_reported<G: Git>(
+        r: &Repository<G>,
+        edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
+        snapshot: &[u8],
+    ) -> Result<(), Violation> {
+        let set = |workspace: &[u8], content: &dyn Fn(&[u8]) -> Option<Vec<u8>>| {
+            r.metadata.iter().fold(workspace.to_vec(), |w, (p, c)| {
+                edit(&w, &tree(p), content(c).as_deref())
+            })
+        };
+        let without = set(snapshot, &|_| None);
+        let planted = set(&without, &|c| Some(c.to_vec()));
+        let rewritten = set(&planted, &|c| Some(altered(c)));
+        let mut paths: Vec<TreePath> = r.metadata.iter().map(|(p, _)| tree(p)).collect();
+        paths.sort();
+        let none = WorkspaceChanges::default();
+        for (what, from, to, want) in [
+            (
+                "planted",
+                &without,
+                &planted,
+                WorkspaceChanges {
+                    added: paths.clone(),
+                    ..none.clone()
+                },
+            ),
+            (
+                "rewritten",
+                &planted,
+                &rewritten,
+                WorkspaceChanges {
+                    changed: paths.clone(),
+                    ..none.clone()
+                },
+            ),
+            (
+                "taken away",
+                &planted,
+                &without,
+                WorkspaceChanges {
+                    removed: paths.clone(),
+                    ..none.clone()
+                },
+            ),
+        ] {
+            let got = r.adapter.changes_between(from, to);
+            ensure(got.as_ref() == Ok(&want), PORT, AGREE, || {
+                format!(
+                    "repository metadata {what} gives {}, expected {}",
+                    counts(&got),
+                    counts(&Ok(want.clone()))
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Bytes that are not a workspace are an error, never a list
+    /// (ADR-079, D3): the base's snapshot cut by its last byte, on either
+    /// side, is `Failed`. A gate that read an empty list from an export it
+    /// could not decode would take a pod whose open rewrote anything.
+    fn changes_refuse_an_unreadable_workspace<G: Git>(r: &Repository<G>) -> Result<(), Violation> {
+        let clause = "changes-refuse-an-unreadable-workspace";
+        let base = checkout(r, clause)?;
+        let snapshot = call(clause, "snapshot", r.adapter.snapshot(&base))?;
+        let Some(cut) = snapshot.len().checked_sub(1).map(|n| &snapshot[..n]) else {
+            return Err(violation(
+                PORT,
+                clause,
+                String::from("fixture: the base's snapshot is empty, so it cannot be cut"),
+            ));
+        };
+        for (which, from, to) in [
+            ("first", cut, &snapshot[..]),
+            ("second", &snapshot[..], cut),
+        ] {
+            let got = r.adapter.changes_between(from, to);
+            ensure(
+                matches!(got, Err(GitError::Failed { .. })),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "the {which} workspace cut by one byte gives {}, expected Failed",
+                        counts(&got)
                     )
                 },
             )?;

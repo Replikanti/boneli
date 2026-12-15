@@ -256,6 +256,13 @@ impl Git for UnreadableGit {
     fn diff(&self, c: &CheckoutId, w: &[u8]) -> Result<Vec<u8>, GitError> {
         self.0.diff(c, w)
     }
+    fn changes_between(
+        &self,
+        from: &[u8],
+        to: &[u8],
+    ) -> Result<boneli_app::WorkspaceChanges, GitError> {
+        self.0.changes_between(from, to)
+    }
     fn apply(&self, c: &CheckoutId, d: &[u8]) -> Result<CheckoutId, GitError> {
         self.0.apply(c, d)
     }

@@ -556,6 +556,13 @@ impl Git for FixtureGit {
     fn diff(&self, checkout: &CheckoutId, workspace: &[u8]) -> Result<Vec<u8>, GitError> {
         self.inner.diff(checkout, workspace)
     }
+    fn changes_between(
+        &self,
+        from: &[u8],
+        to: &[u8],
+    ) -> Result<boneli_app::WorkspaceChanges, GitError> {
+        self.inner.changes_between(from, to)
+    }
     fn apply(&self, checkout: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {
         if diff == b"test" {
             return self.inner.apply(checkout, &self.test);

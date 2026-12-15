@@ -458,6 +458,17 @@ impl Git for FakeGit {
         Ok(CheckoutId::new("applied".to_owned()))
     }
 
+    /// Never called: the forge pushes, it compares no workspaces.
+    fn changes_between(
+        &self,
+        _: &[u8],
+        _: &[u8],
+    ) -> Result<boneli_app::WorkspaceChanges, GitError> {
+        Err(GitError::Failed {
+            detail: "the fake git compares no workspaces".to_owned(),
+        })
+    }
+
     /// Never called: the forge pushes, it does not judge patches.
     fn patch_between(
         &self,

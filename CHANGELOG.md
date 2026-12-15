@@ -2524,6 +2524,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the driver from printing another way. `replica-acceptance` runs the
   three replicas on both architectures; `oci-acceptance` skips
   `replica::twenty`, whose Prepare pod takes 13 GiB.
+- `Git::changes_between` (#288 part 1, ADR-079, proposed): what differs
+  between two workspaces in the snapshot format, as `WorkspaceChanges`
+  (changed, removed and added paths, each ascending), with nothing
+  ignored: no `.gitignore` applies and repository metadata is reported,
+  unlike `Git::diff`. It reads the two byte strings only, no process and
+  no scratch directory, and bytes it cannot decode or a workspace over
+  the node cap are `Failed`, never a partial list. `GitCli` decodes both
+  sides with the strict codec under `max_workspace_nodes`; `MemoryGit`
+  compares its unpacked trees (`boneli_memory::tree_changes`). Three
+  `Git` contract clauses, each with a mutant
+  (`changes-of-a-workspace-to-itself-are-empty`,
+  `changes-agree-with-patch` with seven regression mutants, among them one
+  that follows a `.gitignore` and one that drops repository metadata, as
+  `diff` does, `changes-refuse-an-unreadable-workspace`): 160 clauses and
+  204 mutant cases. No gate calls it yet; the post-open
+  check of the gates follows in part 2.
 
 ### Changed
 
