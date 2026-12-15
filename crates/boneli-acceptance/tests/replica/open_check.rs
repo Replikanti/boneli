@@ -180,6 +180,17 @@ impl Judge<'_> {
             metadata.len(),
             &metadata[..metadata.len().min(LISTED)]
         );
+        // The names R3 exempts in a generated folder.
+        let packages: Vec<String> = added
+            .iter()
+            .map(shown)
+            .filter(|p| p.ends_with("/package.json"))
+            .collect();
+        println!(
+            "replica acceptance: open check ({which}): {} package.json added {:?}",
+            packages.len(),
+            &packages[..packages.len().min(LISTED)]
+        );
         if let Err(refusal) = verdict {
             panic!("the gates refuse this open ({which}): {}", refusal.detail());
         }

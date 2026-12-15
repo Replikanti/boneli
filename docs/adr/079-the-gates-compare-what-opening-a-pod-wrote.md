@@ -136,9 +136,10 @@ With `C = changes_between(opened, exported)`:
   path, and which is not repository metadata, passes. It can configure
   the plugin only for files beneath it, and those are all generated.
   Documenso's Prisma client output, `tmp/.prisma/client/package.json`
-  (Documenso tracks nothing under `tmp/`), is the expected case; that
-  the generator writes this file is an assumption the second pull
-  request's print confirms.
+  (Documenso tracks nothing under `tmp/`), is the expected case, and the
+  one `package.json` its base open adds (a `replica::documenso` run on
+  the development host, x86_64; the CI print of "Measured" below counts
+  the 18 paths beneath `tmp` without naming them).
 - **R4, pods T, F, T2 and F2**: an added path passes only if pod B's
   open added the same path, or if it lies beneath a folder `d` (not the
   root) such that B's open added a path beneath `d` and the workspace
@@ -347,6 +348,121 @@ test runs in the runner's process and can write anything. A check
 before each later run would cost about 1.2-1.8 s per run (the proxy
 above) and would refuse honest tests that write tracked files. Operator
 decision 4 at STOP 1, as the planner recommended.
+
+### Measured
+
+From this pull request's own `replica-acceptance` runs: run
+49418863888 (commit 41300459), all four jobs green, and run
+49423508927 (commit 4c3a18f9), which added the readers' controls of
+known limit 3. Each driver judges a first pod on the base (Cal.diy's
+pod K, opened through `open_checked`), the main pod on the base against
+it, and the scratch files' pod as a later pod. Times are the driver's
+`Instant` around each step on the runner.
+
+**M1**, one check (export, `changes_between`, `Git::files`, judgement),
+run 49418863888 (run 49423508927 in brackets where it ran the pod):
+
+| Replica, leg | first base pod | main pod | scratch pod |
+|---|---|---|---|
+| Cal.diy x86_64 | 0.69 s (0.56 s) | 0.67 s (0.54 s) | 0.66 s (0.53 s) |
+| Cal.diy arm64 | 0.63 s (0.64 s) | 0.62 s (0.64 s) | 0.61 s (0.63 s) |
+| Documenso x86_64 | 0.28 s | 0.26 s | 0.24 s |
+| Documenso arm64 | 0.29 s | 0.29 s | 0.29 s |
+
+Every Cal.diy value is under the 6.4 s pass line, the largest at
+10.8 % of it. Split on Cal.diy x86_64's first pod: export 0.28 s of
+353,343,854 B, `changes_between` 0.37 s, `files` 0.02 s of 7,712 paths,
+judgement 0.004 s. A fix gate of five pods so spends 5 × 0.69 = 3.45 s
+(derived), 0.54 % of the shortest Cal.diy fix gate (642.3 s); D5's
+proxy estimated up to 9.0 s.
+
+**M2**, run 49418863888 and again in run 49423508927, both legs:
+
+- Cal.diy: both base opens changed 0 paths, removed 0 and added the same
+  1,176 paths (none only in one of them), 0 of them beneath `.git`.
+- Documenso: the same with 177 paths, 0 beneath `.git`.
+- So no shipped replica's open runs git in the workspace, and R4 judges
+  the later pods against a stable set. The scratch files' pod passed R4
+  on both replicas and both legs (Cal.diy 780 additions, 1,176 less the
+  396 of `packages/trpc/types`: that pod is opened without the code
+  checks, which write them).
+
+**Memory**: the runner's `VmHWM` around the first Cal.diy check rose
+from 1,147,736 kB to 1,382,464 kB on x86_64 (+229 MiB) and from
+1,181,352 kB to 1,377,704 kB on arm64 (+192 MiB); `VmRSS` rose by
+about 390 MiB on both. D5 derived about 1.38 GB transient; the
+measured rise is smaller, and what makes the difference (the opened
+workspace was already held before the check) is not measured apart.
+
+**Known limit 2**, what the base opens add, beside the folders they
+generate (count of added paths in brackets):
+
+- Cal.diy, both legs: `packages/platform/constants/dist` (13),
+  `packages/platform/enums/dist` (40), `packages/platform/types/dist`
+  (343), `packages/platform/utils/dist` (10), `packages/prisma/enums`
+  (1), `packages/prisma/generated` (110), `packages/prisma/zod` (262),
+  `packages/trpc/types` (396, the typecheck's `tsc --build` output in
+  `open_checked`); and one path in a tracked folder,
+  `packages/kysely/types.ts`.
+- Documenso, both legs: `packages/prisma/generated` (159) and `tmp`
+  (18, the Prisma client).
+
+None of these is a runner cache: the runs of a later pod reach them only
+by importing them, as the base's runs do.
+
+**Known limit 1**, what the base opens leave in `/tmp` and `/dev/shm` of
+the app container (the same in both base opens of each replica, 0
+entries differ):
+
+- Cal.diy: 13 folders and 6 files of 7,493,934 B: Node's compile cache
+  (`/tmp/node-compile-cache/...`, 2 files) and v8-compile-cache blobs of
+  `ts-node`'s entry and the enum generator's runner
+  (`/tmp/v8-compile-cache-999/...`, 4 files).
+- Documenso: 8 folders and 518 files of 4,044,262 B: 516 transpiled
+  modules of `tsx` (`/tmp/tsx-999/...`), the seed log and Prisma's
+  `last-generate` marker under `HOME=/tmp/home`.
+
+Both are compile caches of the open's own tools and stay for the pod's
+life, so a later run in the pod that starts the same tools can take
+code from them. That is #299's input.
+
+**Known limit 3**, on the shipped runners (`replica::*` main pod, after
+the open, one green test file of the replica's own run directly with
+each absent runner path made a FIFO, an empty folder and, for a name of
+a script, a file that throws; a run's limit 60 s; run 49418863888 and
+run 49423508927, same results on both legs):
+
+| Replica | name | FIFO | empty folder | file that throws |
+|---|---|---|---|---|
+| Cal.diy | `vitest.config.ts` | `TimedOut` (60 s) | `Code(1)` | `Code(1)` |
+| Cal.diy | `.env`, `.env.local`, `.env.`, `.env..local`, `.env.test`, `.env.test.local` | `Code(0)` | `Code(0)` | not run |
+| Documenso | `lingui.config.js`, `lingui.config.cjs` | `TimedOut` (60 s) | `Code(0)` | `Code(1)` |
+| Documenso | `.env`, `.env.local`, `.env.test`, `.env.test.local` | `Code(0)` | `Code(0)` | not run |
+
+(Run 49418863888 ran Documenso's control file alone, which loads no
+Lingui macro, and every name passed, and had no file that throws; the
+table is run 49423508927, which adds a test file with a Lingui macro.
+`.env.` and `.env..local` are what Cal.diy's derivation of the
+mode-named files gives for an empty mode; they are absent like the
+others.)
+
+So a runner that takes the name blocks on the FIFO or fails on the
+folder where it reads the name as a file, but **such pods do pass**: 22
+of the 26 FIFO and folder cells give `Code(0)`. In every passing cell
+the same run passes with the name absent (the control), so the runner
+gave what the unchanged tree gives, and a FIFO or an empty folder holds
+no bytes the open chose. What the runner does instead is not shown: for
+`.env*` it skips the name as a missing file; for an empty folder at
+`lingui.config.js` the macro still compiled, so the Lingui loader went
+on to another name or to its defaults (not measured which). In the
+fixture gate (`verifier::gates_end_to_end`, oci-acceptance run
+49418863927 on both legs and the development host) the FIFO fix failed
+with `TimedOut` and the folder fix with a `JobFailure`, never `Passed`.
+
+The "Accept when" asks for no pass from these pods, and known limit 3
+says that if one can give a pass, the check must learn of the skipped
+names before the gates change merges. Measured, they can. This ADR
+therefore stays proposed, with that decision left to the operator.
 
 ## Relation to ADR-075 and ADR-065
 

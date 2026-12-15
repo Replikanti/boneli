@@ -2528,7 +2528,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `MAX_HOPS` and `MAX_TARGET` are public for it. The replica acceptance
   judges three opens of each shipped replica the same way, and
   `verifier::gates_end_to_end` gains three fixes that change only what
-  runs at open.
+  runs at open. Measured on both legs (ADR-079, "Measured"): one check
+  takes at most 0.69 s on Cal.diy, two base opens add the same paths and
+  change none on both replicas, and a FIFO or an empty folder at an
+  absent runner path, which the export does not hold, still lets 22 of
+  26 runs of the shipped runners pass, so ADR-079 stays proposed.
 
 ### Changed
 
