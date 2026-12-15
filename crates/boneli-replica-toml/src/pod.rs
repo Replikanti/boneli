@@ -49,7 +49,10 @@
 //!   [`PLANT_SCRIPT`] under `/bin/sh` with the content in the variable
 //!   `C` and the path as `$1`: a private temporary file linked to the
 //!   path, so any entry already there fails the exec, and the files after
-//!   a failure are not written (ADR-072, D4).
+//!   a failure are not written (ADR-072, D4). Consecutive empty files (the
+//!   counted runs' tokens, #303) take one exec of [`PLANT_EMPTY_SCRIPT`]
+//!   per [`PLANT_BATCH_BYTES`] of path arguments and their pointers, the
+//!   same rule applied to each path in order (ADR-082, D4).
 //! - **export** is the sandbox's export of the pod's workspace, without
 //!   the dependency layers; **suites** and **adopt** load the
 //!   configuration under the adapter's rules, and adopt renders it in
@@ -175,6 +178,53 @@ printf %s \"$C\" > \"$t\" || exit 1; \
 /bin/ln -- \"$t\" \"$1\" || exit 1; \
 if [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$1\" -ef \"$t\" ]; then exit 0; fi; \
 echo \"$0: $1 is not the planted file\" >&2; exit 1";
+
+/// [`PLANT_SCRIPT`] for empty files (#303, ADR-082 D4): each argument
+/// from `$1` on is an absolute path under `/workspace`, and each in order
+/// gets the same rule, with no content: nothing at the path, an empty
+/// private temporary file from `mktemp` beside it, `ln` to the path, and
+/// the path a regular file that is the temporary one; then the temporary
+/// name goes. The first path that fails ends the exec, naming it, so the
+/// paths before it stay planted and none after it is touched.
+pub const PLANT_EMPTY_SCRIPT: &str = "umask 077; t=; \
+trap '[ -z \"$t\" ] || /bin/rm -f -- \"$t\"' EXIT; \
+for p do \
+if [ -e \"$p\" ] || [ -L \"$p\" ]; then echo \"$0: something exists at $p\" >&2; exit 1; fi; \
+t=$(/bin/mktemp \"${p%/*}/.boneli-plant.XXXXXXXXXX\") || { echo \"$0: cannot plant $p\" >&2; exit 1; }; \
+/bin/ln -- \"$t\" \"$p\" || { echo \"$0: cannot plant $p\" >&2; exit 1; }; \
+if [ -f \"$p\" ] && [ ! -L \"$p\" ] && [ \"$p\" -ef \"$t\" ]; then /bin/rm -f -- \"$t\"; t=; \
+else echo \"$0: $p is not the planted file\" >&2; exit 1; fi; \
+done";
+
+/// The most bytes of path arguments one exec of [`PLANT_EMPTY_SCRIPT`]
+/// takes (#303, ADR-082 D4), each `/workspace/<path>` charged with its
+/// NUL and [`PLANT_POINTER_BYTES`] for its `argv` pointer: the
+/// placement's [`placement::CHUNK_BYTES`], 98,301.
+///
+/// Linux takes an exec's argument and environment strings and their
+/// pointers out of one budget: a quarter of the stack limit, never less
+/// than 131,072 bytes (`ARG_MAX`, `bprm_stack_limits` in `fs/exec.c`), so
+/// 131,072 under any stack limit up to 512 KiB. Beside the batch the exec
+/// holds the program path twice (the file name the kernel copies and
+/// `argv[0]`), `-c`, the script, [`PLANT_NAME`] and their four pointers,
+/// 539 bytes, and no environment: the batch passes none, and neither the
+/// sandbox nor this adapter adds a variable to an exec (no shim, no
+/// inherited environment). 98,301 + 539 leaves 32,232 bytes under the
+/// floor; `plant_batch_fits_the_kernel_floor` adds it up, and
+/// `plant_batch_execs_under_a_small_stack` runs the largest batch of the
+/// shortest paths on the host's kernel under a stack limit of 256 KiB. A
+/// path counts at least 21 bytes (`/workspace/x`, its NUL and its
+/// pointer), so a batch holds at most 4,681 paths. Cal.diy's 451 test
+/// files at its pinned commit give 56,086 bytes of token paths this way
+/// with ids of an assumed 26 characters (ADR-082, D4), one exec per
+/// suite boundary. An exec the kernel refuses all the same (`E2BIG`)
+/// fails the plant call, naming the batch; the env builder's counted run
+/// then refuses the attempt at the step `Planted`.
+pub const PLANT_BATCH_BYTES: usize = placement::CHUNK_BYTES;
+
+/// What [`PLANT_BATCH_BYTES`] charges a path for its `argv` pointer: 8
+/// bytes on the 64-bit targets the runner builds for.
+pub const PLANT_POINTER_BYTES: usize = 8;
 
 /// The start line of a probe file's write (ADR-080, D3): `$1`, its
 /// absolute path under `/workspace`, must be a regular file and no link,
@@ -1855,57 +1905,127 @@ where
 
     /// Writes each file with [`PLANT_SCRIPT`] in the first container, in
     /// order, after [`plant_problem`] passed every one; the first write
-    /// that fails ends it (ADR-072, D4).
+    /// that fails ends it (ADR-072, D4). Consecutive empty files go in
+    /// batches of at most [`PLANT_BATCH_BYTES`] of path arguments and their
+    /// pointers, one exec of [`PLANT_EMPTY_SCRIPT`] each (#303, ADR-082
+    /// D4).
     fn plant_in(
         &self,
         pod: &Pod<D>,
         files: &[(RelativePath, Vec<u8>)],
     ) -> Result<(), ReplicaError> {
-        self.write_in(pod, files, "planting file", PLANT_SCRIPT, PLANT_NAME)
-    }
-
-    /// One exec of `script` per file under `/bin/sh`, the content in
-    /// [`PLANT_VARIABLE`], the path as `$1`.
-    fn write_in(
-        &self,
-        pod: &Pod<D>,
-        files: &[(RelativePath, Vec<u8>)],
-        what: &str,
-        script: &str,
-        name: &str,
-    ) -> Result<(), ReplicaError> {
         if let Some(problem) = plant_problem(files) {
             return Err(failed(problem));
         }
-        let first = &pod.config.containers[0].name;
-        let limits = Limits {
+        let argument = |path: &RelativePath| format!("{WORKSPACE_PREFIX}{}", path.as_str());
+        let mut n = 0;
+        while let Some((path, content)) = files.get(n) {
+            if !content.is_empty() {
+                self.plant_one(pod, n, path, content)?;
+                n += 1;
+                continue;
+            }
+            let mut batch = Vec::new();
+            let mut bytes = 0;
+            while let Some((path, content)) = files.get(n + batch.len()) {
+                let arg = argument(path);
+                // The path, its NUL and its pointer (PLANT_BATCH_BYTES).
+                let charge = arg.len() + 1 + PLANT_POINTER_BYTES;
+                if !content.is_empty() || (!batch.is_empty() && bytes + charge > PLANT_BATCH_BYTES)
+                {
+                    break;
+                }
+                bytes += charge;
+                batch.push(arg);
+            }
+            let count = batch.len();
+            self.plant_empty(pod, n, path, batch)?;
+            n += count;
+        }
+        Ok(())
+    }
+
+    /// The limits of a plant exec.
+    fn plant_limits() -> Limits {
+        Limits {
             wall_ms: TOOL_WALL_MS,
             output_bytes: SMALL_OUTPUT_BYTES,
-        };
-        for (n, (path, content)) in files.iter().enumerate() {
-            let at = format!("{what} {n} at {:?}", escape_for_detail(path.as_str()));
-            let content = String::from_utf8(content.clone())
-                .map_err(|_| failed(format!("{at}: its content is not UTF-8")))?;
-            let args = vec![
-                String::from("-c"),
-                String::from(script),
-                String::from(name),
-                format!("{WORKSPACE_PREFIX}{}", path.as_str()),
-            ];
-            let environment = vec![(String::from(PLANT_VARIABLE), content)];
-            let out = self
-                .exec(
-                    &pod.sandbox,
-                    first,
-                    placement::SHELL,
-                    args,
-                    environment,
-                    limits,
-                )
-                .map_err(|e| failed(format!("{at}: {e}")))?;
-            if out.status != ExitStatus::Code(0) {
-                return Err(failed(format!("{at}: {}", ended(&out))));
-            }
+        }
+    }
+
+    /// File `n` with [`PLANT_SCRIPT`] under `/bin/sh`, the content in
+    /// [`PLANT_VARIABLE`], the path as `$1`.
+    fn plant_one(
+        &self,
+        pod: &Pod<D>,
+        n: usize,
+        path: &RelativePath,
+        content: &[u8],
+    ) -> Result<(), ReplicaError> {
+        let at = format!(
+            "planting file {n} at {:?}",
+            escape_for_detail(path.as_str())
+        );
+        let content = String::from_utf8(content.to_vec())
+            .map_err(|_| failed(format!("{at}: its content is not UTF-8")))?;
+        let args = vec![
+            String::from("-c"),
+            String::from(PLANT_SCRIPT),
+            String::from(PLANT_NAME),
+            format!("{WORKSPACE_PREFIX}{}", path.as_str()),
+        ];
+        let environment = vec![(String::from(PLANT_VARIABLE), content)];
+        let first = &pod.config.containers[0].name;
+        let out = self
+            .exec(
+                &pod.sandbox,
+                first,
+                placement::SHELL,
+                args,
+                environment,
+                Self::plant_limits(),
+            )
+            .map_err(|e| failed(format!("{at}: {e}")))?;
+        if out.status != ExitStatus::Code(0) {
+            return Err(failed(format!("{at}: {}", ended(&out))));
+        }
+        Ok(())
+    }
+
+    /// The empty files `n` on, at the absolute `paths` (the first one is
+    /// `first`), with one exec of [`PLANT_EMPTY_SCRIPT`] under `/bin/sh`;
+    /// its error output names the path that failed.
+    fn plant_empty(
+        &self,
+        pod: &Pod<D>,
+        n: usize,
+        first: &RelativePath,
+        paths: Vec<String>,
+    ) -> Result<(), ReplicaError> {
+        let at = format!(
+            "planting the {} empty files {n} on, from {:?}",
+            paths.len(),
+            escape_for_detail(first.as_str())
+        );
+        let mut args = vec![
+            String::from("-c"),
+            String::from(PLANT_EMPTY_SCRIPT),
+            String::from(PLANT_NAME),
+        ];
+        args.extend(paths);
+        let container = &pod.config.containers[0].name;
+        let out = self
+            .exec(
+                &pod.sandbox,
+                container,
+                placement::SHELL,
+                args,
+                Vec::new(),
+                Self::plant_limits(),
+            )
+            .map_err(|e| failed(format!("{at}: {e}")))?;
+        if out.status != ExitStatus::Code(0) {
+            return Err(failed(format!("{at}: {}", ended(&out))));
         }
         Ok(())
     }

@@ -178,6 +178,8 @@ fn sound() -> ReplicaScript {
         setup_fails_on: Vec::new(),
         setup_needs: Vec::new(),
         data_fails: false,
+        overlapping: false,
+        suite_pipelines: Vec::new(),
     }
 }
 
@@ -1393,19 +1395,25 @@ fn lines_of_another_token_do_not_count() {
 }
 
 /// A tally record that dropped lines proves no count: every P1 run of the
-/// pod is refused.
+/// pod is refused, also when the suites overlap (#303), where 513
+/// counted executions overflow the record the same way.
 #[test]
 fn an_incomplete_tally_refuses_the_pod() {
-    let mut h = harness(
-        vec![(b"cfg".to_vec(), sound())],
-        vec![proposal(b"cfg", unit_plan())],
-    );
-    h.tally.incomplete = true;
-    let report = h.run(request(Source::Agent, 1));
-    let (rule, detail) = unsound(&report);
-    assert_eq!(rule, JudgeRule::Counted);
-    assert!(detail.contains("incomplete"), "{detail}");
-    assert!(no_plant_step(&h, &report));
+    let (overlap, plans) = overlap_script(true);
+    for mut h in [
+        harness(
+            vec![(b"cfg".to_vec(), sound())],
+            vec![proposal(b"cfg", unit_plan())],
+        ),
+        overlap_harness(overlap, plans),
+    ] {
+        h.tally.incomplete = true;
+        let report = h.run(request(Source::Agent, 1));
+        let (rule, detail) = unsound(&report);
+        assert_eq!(rule, JudgeRule::Counted);
+        assert!(detail.contains("incomplete"), "{detail}");
+        assert!(no_plant_step(&h, &report));
+    }
 }
 
 /// Every counted pod (the trial's and the confirmations') and P1 take the
@@ -1454,7 +1462,10 @@ fn counted_and_p1_pods_take_the_tally() {
 /// A `Replica` whose `release` fails (`release_fails`), what a layer that
 /// cannot be removed gives, or whose `close` calls numbered in
 /// `close_fails` (from 1) report a failure after the pod did close, so a
-/// later `release` of its layer succeeds.
+/// later `release` of its layer succeeds. The `plant` calls numbered in
+/// `plant_fails` (from 1) fail before they write, naming their first
+/// path as the adapters do, and a `Suite` selection of a suite in
+/// `suite_fails` fails before it runs (#303).
 struct Faulty<'a> {
     inner: &'a MemoryReplica,
     release_fails: bool,
@@ -1462,6 +1473,13 @@ struct Faulty<'a> {
     closes: std::sync::Mutex<usize>,
     /// The paths of every `plant` call, in order.
     plants: std::sync::Mutex<Vec<Vec<String>>>,
+    plant_fails: Vec<usize>,
+    /// Plant calls, numbered from 1, whose files reach the pod with bytes
+    /// in them: a token the workspace holds rewritten after the run.
+    plant_rewrites: Vec<usize>,
+    suite_fails: Vec<String>,
+    /// Every `test` call's run and selection, in order.
+    tests: std::sync::Mutex<Vec<(String, Selection)>>,
     /// The `probe_checks` calls, numbered from 1, that fail.
     probe_fails: Vec<usize>,
     /// The `probe_checks` calls so far.
@@ -1474,6 +1492,46 @@ struct Faulty<'a> {
     commands_edit: Option<CommandsEdit>,
 }
 
+impl<'a> Faulty<'a> {
+    /// No fault at all.
+    fn on(inner: &'a MemoryReplica) -> Faulty<'a> {
+        Faulty {
+            inner,
+            release_fails: false,
+            close_fails: Vec::new(),
+            closes: std::sync::Mutex::new(0),
+            plants: std::sync::Mutex::new(Vec::new()),
+            plant_fails: Vec::new(),
+            plant_rewrites: Vec::new(),
+            suite_fails: Vec::new(),
+            tests: std::sync::Mutex::new(Vec::new()),
+            probe_fails: Vec::new(),
+            probes: std::sync::Mutex::new(0),
+            probe_edit: None,
+            commands_edit: None,
+        }
+    }
+
+    /// The selections of the `test` calls of runs whose id ends with
+    /// `suffix`, in order.
+    fn tests_of(&self, suffix: &str) -> Vec<Selection> {
+        self.tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|(run, _)| run.ends_with(suffix))
+            .map(|(_, selection)| selection.clone())
+            .collect()
+    }
+
+    fn plant_calls(&self) -> Vec<Vec<String>> {
+        self.plants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
 type ProbeEdit =
     fn(usize, boneli_app::ProbedChecks) -> Result<boneli_app::ProbedChecks, ReplicaError>;
 type CommandsEdit = fn(Vec<boneli_app::CheckCommand>) -> Vec<boneli_app::CheckCommand>;
@@ -1481,15 +1539,8 @@ type CommandsEdit = fn(Vec<boneli_app::CheckCommand>) -> Vec<boneli_app::CheckCo
 #[allow(non_snake_case)]
 fn ReleaseFails(inner: &MemoryReplica) -> Faulty<'_> {
     Faulty {
-        inner,
         release_fails: true,
-        close_fails: Vec::new(),
-        closes: std::sync::Mutex::new(0),
-        plants: std::sync::Mutex::new(Vec::new()),
-        probe_fails: Vec::new(),
-        probes: std::sync::Mutex::new(0),
-        probe_edit: None,
-        commands_edit: None,
+        ..Faulty::on(inner)
     }
 }
 
@@ -1577,6 +1628,17 @@ impl Replica for Faulty<'_> {
         run: &RunId,
         selection: &Selection,
     ) -> Result<TestReport, ReplicaError> {
+        self.tests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((s(run.as_str()), selection.clone()));
+        if let Selection::Suite { suite } = selection
+            && self.suite_fails.contains(suite)
+        {
+            return Err(ReplicaError::Failed {
+                detail: format!("the suite {suite:?} could not start"),
+            });
+        }
         self.inner.test(pod, run, selection)
     }
     fn suites(&self, config: &ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError> {
@@ -1587,10 +1649,24 @@ impl Replica for Faulty<'_> {
         pod: &ReplicaPodId,
         files: &[(RelativePath, Vec<u8>)],
     ) -> Result<(), ReplicaError> {
-        self.plants
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(files.iter().map(|(p, _)| s(p.as_str())).collect());
+        let n = {
+            let mut plants = self.plants.lock().unwrap_or_else(|e| e.into_inner());
+            plants.push(files.iter().map(|(p, _)| s(p.as_str())).collect());
+            plants.len()
+        };
+        if self.plant_fails.contains(&n) {
+            let first = files.first().map_or("", |(p, _)| p.as_str());
+            return Err(ReplicaError::Failed {
+                detail: format!("planting file 0 at {first:?}: no space left"),
+            });
+        }
+        if self.plant_rewrites.contains(&n) {
+            let rewritten: Vec<(RelativePath, Vec<u8>)> = files
+                .iter()
+                .map(|(p, _)| (p.clone(), b"rewritten\n".to_vec()))
+                .collect();
+            return self.inner.plant(pod, &rewritten);
+        }
         self.inner.plant(pod, files)
     }
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
@@ -1750,15 +1826,8 @@ fn a_failed_close_voids_the_runs_of_its_pod() {
             vec![proposal(b"cfg", unit_plan())],
         );
         let faulty = Faulty {
-            inner: &h.replica,
-            release_fails: false,
             close_fails: vec![n],
-            closes: std::sync::Mutex::new(0),
-            plants: std::sync::Mutex::new(Vec::new()),
-            probe_fails: Vec::new(),
-            probes: std::sync::Mutex::new(0),
-            probe_edit: None,
-            commands_edit: None,
+            ..Faulty::on(&h.replica)
         };
         let report = h
             .builder_on(&faulty)
@@ -3719,15 +3788,8 @@ fn probe_pod_error_refuses_that_pods_checks() {
         vec![proposal(b"cfg", unit_plan())],
     );
     let faulty = Faulty {
-        inner: &h.replica,
-        release_fails: false,
-        close_fails: Vec::new(),
-        closes: std::sync::Mutex::new(0),
-        plants: std::sync::Mutex::new(Vec::new()),
         probe_fails: vec![1],
-        probes: std::sync::Mutex::new(0),
-        probe_edit: None,
-        commands_edit: None,
+        ..Faulty::on(&h.replica)
     };
     let report = h
         .builder_on(&faulty)
@@ -3797,15 +3859,9 @@ fn probe_faulty(
     commands_edit: Option<CommandsEdit>,
 ) -> Faulty<'_> {
     Faulty {
-        inner,
-        release_fails: false,
-        close_fails: Vec::new(),
-        closes: std::sync::Mutex::new(0),
-        plants: std::sync::Mutex::new(Vec::new()),
-        probe_fails: Vec::new(),
-        probes: std::sync::Mutex::new(0),
         probe_edit,
         commands_edit,
+        ..Faulty::on(inner)
     }
 }
 
@@ -4026,4 +4082,510 @@ fn check_commands_must_agree_with_code_checks() {
             "edit {n}: {detail}"
         );
     }
+}
+
+// ---------------------------------------------- Overlapping suites (#303)
+
+/// The commit of the overlap tests: two plain test files and one that
+/// both suites of [`overlap_script`] run.
+const OVERLAP_FILES: [&str; 4] = [
+    "package.json",
+    "src/a.test.ts",
+    "src/b.test.ts",
+    "src/zone.tz.test.ts",
+];
+
+/// Two suites whose commands overlap, Cal.diy's shape (#303): `tz`
+/// routes the `.tz.test.ts` files and runs them, `unit` routes the other
+/// `.test.ts` files and runs every `.test.ts` file, the `tz` file too.
+/// With `subset_first` `tz` comes first, as in Cal.diy's file; otherwise
+/// `unit` does, and routes every file. With the plans of both.
+fn overlap_script(subset_first: bool) -> (ReplicaScript, Vec<SuitePlan>) {
+    let mut script = sound();
+    let zone = || case("src/zone.tz.test.ts", "zone", CaseOutcome::Passed);
+    let mut tz = unit_suite(vec![zone()]);
+    tz.suite = s("tz");
+    let mut unit = unit_suite(vec![
+        case("src/a.test.ts", "adds", CaseOutcome::Passed),
+        case("src/a.test.ts", "subtracts", CaseOutcome::Passed),
+        case("src/b.test.ts", "b", CaseOutcome::Passed),
+        zone(),
+    ]);
+    unit.suite = s("unit");
+    let (tz_suffix, unit_suffix) = (vec![s(".tz.test.ts")], vec![s(".test.ts")]);
+    if subset_first {
+        script.suites = vec![tz, unit];
+        script.min_passed = vec![1, 3];
+        script.suffixes = vec![tz_suffix, unit_suffix];
+    } else {
+        script.suites = vec![unit, tz];
+        script.min_passed = vec![3, 1];
+        script.suffixes = vec![unit_suffix, tz_suffix];
+    }
+    script.overlapping = true;
+    let plans = script
+        .suites
+        .iter()
+        .map(|run| SuitePlan {
+            suite: run.suite.clone(),
+            runner: s(RUNNER),
+        })
+        .collect();
+    (script, plans)
+}
+
+/// A harness of `script` over [`OVERLAP_FILES`] whose agent proposes it
+/// with `plans`.
+fn overlap_harness(script: ReplicaScript, plans: Vec<SuitePlan>) -> Harness {
+    let mut h = harness_on(&OVERLAP_FILES, script);
+    h.agent = MemoryEnvironmentAgent::new(vec![proposal(b"cfg", plans)]);
+    h
+}
+
+/// The suite whose command runs every file in the overlap tests, by its
+/// index in `script`.
+fn index_of(script: &ReplicaScript, suite: &str) -> usize {
+    script
+        .suites
+        .iter()
+        .position(|r| r.suite == suite)
+        .expect("a suite of the script")
+}
+
+/// Overlapping suites (#303), Cal.diy's order: every counted run runs
+/// each suite apart, with a token per suite beside every test file, so the
+/// file both suites run is counted once in each; the plant pods are split
+/// into groups whose suites do not run each other's plant files, two P1
+/// and two P2 pods here. (The other order routes every file to `unit`,
+/// which leaves `tz` no place for its plant files, as before #303.)
+#[test]
+fn overlapping_suites_are_ready() {
+    let (script, plans) = overlap_script(true);
+    let h = overlap_harness(script, plans);
+    let report = h.run(request(Source::Agent, 1));
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { .. }),
+        "{:?}",
+        report.build.feedback()
+    );
+    let opens = h.replica.opens();
+    // Three counted runs, then the plant pods.
+    assert_eq!(opens.len(), 3 + 4, "{opens:?}");
+    let tally = (Phase::Agent, vec![s("tally")]);
+    let verify = (Phase::Verify, Vec::<String>::new());
+    assert_eq!(opens[3..], [tally.clone(), verify.clone(), tally, verify]);
+}
+
+/// Overlapping suites with code checks (#303 with ADR-080): the probe
+/// runs between the third green counted run and the plants, and the
+/// plants still split by the overlap run 1 saw, two P1 and two P2 pods,
+/// with the coverage of the same attempt; the probe keeps the honest lint.
+#[test]
+fn overlap_survives_the_probe_before_the_plants() {
+    let (script, plans) = overlap_script(true);
+    let script = ReplicaScript {
+        checks: honest_lint_silent_typecheck().checks,
+        ..script
+    };
+    let files: Vec<&str> = OVERLAP_FILES
+        .iter()
+        .copied()
+        .chain(["src/c.spec.ts"])
+        .collect();
+    let mut h = harness_on(&files, script);
+    h.agent = MemoryEnvironmentAgent::new(vec![proposal(b"cfg", plans)]);
+    let report = h.run(request(Source::Agent, 1));
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { .. }),
+        "{:?}",
+        report.build.feedback()
+    );
+    let events = h.events(&report);
+    let probed = events
+        .iter()
+        .position(|e| matches!(e, BuildEvent::ChecksProbed { .. }))
+        .expect("a probe");
+    let planted = events
+        .iter()
+        .position(|e| matches!(e, BuildEvent::PlantsFinished { .. }))
+        .expect("plant runs");
+    assert!(probed < planted, "{events:?}");
+    let BuildEvent::ChecksProbed {
+        places,
+        observations: runs,
+        ..
+    } = &events[probed]
+    else {
+        unreachable!()
+    };
+    assert_eq!(places, &vec![s("src/c.spec.ts")]);
+    assert_eq!(runs.len(), 4);
+    assert_eq!(
+        verdicts(&report)[0],
+        (CodeCheck::Lint, boneli_domain::CheckVerdict::Kept)
+    );
+    // Three counted runs, then two plant groups' pods.
+    let opens = h.replica.opens();
+    let tally = (Phase::Agent, vec![s("tally")]);
+    let verify = (Phase::Verify, Vec::<String>::new());
+    assert_eq!(opens.len(), 3 + 4, "{opens:?}");
+    assert_eq!(opens[3..], [tally.clone(), verify.clone(), tally, verify]);
+    assert_eq!(observations(&h, &report).len(), 2 * (6 + 3));
+}
+
+/// Two suites that run none of each other's files, and whose suffixes
+/// match none of each other's plant names (#303, ADR-082 D3): one plant
+/// group, so one P1 and one P2 pod, as before #303.
+#[test]
+fn suites_without_overlap_share_one_plant_pair() {
+    let mut script = sound();
+    let mut a = unit_suite(vec![case("src/x.a.test.ts", "x", CaseOutcome::Passed)]);
+    a.suite = s("a");
+    let mut b = unit_suite(vec![case("src/y.b.test.ts", "y", CaseOutcome::Passed)]);
+    b.suite = s("b");
+    script.suites = vec![a, b];
+    script.min_passed = vec![1, 1];
+    script.suffixes = vec![vec![s(".a.test.ts")], vec![s(".b.test.ts")]];
+    script.overlapping = true;
+    let plans = ["a", "b"]
+        .into_iter()
+        .map(|suite| SuitePlan {
+            suite: s(suite),
+            runner: s(RUNNER),
+        })
+        .collect();
+    let mut h = harness_on(
+        &["package.json", "src/x.a.test.ts", "src/y.b.test.ts"],
+        script,
+    );
+    h.agent = MemoryEnvironmentAgent::new(vec![proposal(b"cfg", plans)]);
+    let report = h.run(request(Source::Agent, 1));
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { .. }),
+        "{:?}",
+        report.build.feedback()
+    );
+    let opens = h.replica.opens();
+    assert_eq!(
+        opens[3..],
+        [
+            (Phase::Agent, vec![s("tally")]),
+            (Phase::Verify, Vec::<String>::new())
+        ],
+        "{opens:?}"
+    );
+}
+
+/// The overlap tests' build with `rerun` (and `in_process`) in suite `tz`'s
+/// command only, and a racy case in `tz`'s file when `racy`.
+fn tz_rerun(subset_first: bool, rerun: Rerun, in_process: bool, racy: bool) -> BuildReport {
+    let (mut script, plans) = overlap_script(subset_first);
+    let tz = index_of(&script, "tz");
+    if racy {
+        script.racy = Some(Racy {
+            suite: tz,
+            file: s("src/zone.tz.test.ts"),
+            name: s("racy"),
+            timeout: false,
+            nested: false,
+        });
+    }
+    script.single_pipeline = Some(Pipeline::default());
+    script.suite_pipelines = vec![(
+        s("tz"),
+        Pipeline {
+            rerun,
+            in_process,
+            ..Pipeline::default()
+        },
+    )];
+    overlap_harness(script, plans).run(request(Source::Agent, 1))
+}
+
+/// A retry of the names that failed once, inside the process, in the
+/// suite that runs a shared file second or first (#303, Design 4 (a)):
+/// the suite's own token makes its counted cases fail on their first
+/// execution there too, so the retry runs them again and the tally counts
+/// it, in both orders. With one token per file the later suite's counted
+/// cases would pass on the earlier suite's marks, only the racy case would
+/// fail, and the retry would hide it.
+#[test]
+fn a_retry_in_a_later_suite_of_a_shared_file_is_refused() {
+    for subset_first in [true, false] {
+        let report = tz_rerun(subset_first, Rerun::FailedOnceByName(1), true, true);
+        let (rule, detail) = unsound(&report);
+        assert_eq!(rule, JudgeRule::Counted, "{subset_first}: {detail}");
+        assert!(detail.starts_with("run 1: "), "{subset_first}: {detail}");
+        assert!(
+            detail.contains("src/zone.tz.test.ts") && detail.contains("2 times"),
+            "{subset_first}: {detail}"
+        );
+    }
+}
+
+/// A rerun in one suite while the other suite runs the same file (#303):
+/// a rule keyed on the failure count, `cmd || cmd`, and a second command
+/// over the failed files each run the shared file twice in that suite's
+/// own count, whatever the other suite does with it.
+#[test]
+fn a_rerun_beside_an_overlap_is_refused() {
+    for rerun in [
+        Rerun::AtMost(6),
+        Rerun::OnFailure,
+        Rerun::FailedFilesUnder("src/"),
+    ] {
+        let report = tz_rerun(true, rerun, false, false);
+        let (rule, detail) = unsound(&report);
+        assert_eq!(rule, JudgeRule::Counted, "{rerun:?}: {detail}");
+        assert!(detail.contains("2 times"), "{rerun:?}: {detail}");
+    }
+}
+
+/// Lines replayed under an earlier suite's token in the later suite
+/// (`stale`, #303): they land in a cell whose report does not hold the
+/// file, or in one that ran already. Refused.
+#[test]
+fn a_stale_copy_in_a_later_suite_is_refused() {
+    let (mut script, plans) = overlap_script(true);
+    script.suite_pipelines = vec![(
+        s("unit"),
+        Pipeline {
+            stale: true,
+            ..Pipeline::default()
+        },
+    )];
+    let report = overlap_harness(script, plans).run(request(Source::Agent, 1));
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Counted, "{detail}");
+    assert!(detail.starts_with("run 1: "), "{detail}");
+}
+
+/// The plant pods under overlap (#303, Design 5): each group's P1 and P2
+/// pods hold only its suites' plant files, so every plant run reports its
+/// own suite alone and every planted name once. An overlap the trial
+/// cannot see (a command suffix of its own that matches the other
+/// suite's plant file and none of its repository files) puts both plant
+/// files in one pod: J6 refuses it, never green.
+#[test]
+fn overlapping_suites_take_their_own_plant_pods() {
+    let (script, plans) = overlap_script(true);
+    let h = overlap_harness(script, plans);
+    let report = h.run(request(Source::Agent, 1));
+    assert!(matches!(outcome(&report), BuildOutcome::Ready { .. }));
+    let seen = observations(&h, &report);
+    assert_eq!(seen.len(), 2 * (6 + 3), "{seen:?}");
+    for o in &seen {
+        let PlantRun::Ran { suites, cases, .. } = &o.run else {
+            // P2's suite run: the unhandled error leaves no report.
+            assert_eq!((o.pod, &o.run), (PlantPod::Unhandled, &PlantRun::NoReport));
+            continue;
+        };
+        assert_eq!(suites, &vec![o.suite.clone()], "{o:?}");
+        for c in PlantCase::ALL {
+            assert!(cases.iter().filter(|(k, _)| *k == c).count() <= 1, "{o:?}");
+        }
+    }
+    // The unseen overlap: `unit` declares `a.test.ts` and its command also
+    // runs `plant.x.test.ts`, which no repository file ends with.
+    let mut script = sound();
+    let mut first = unit_suite(vec![case("src/one.x.test.ts", "one", CaseOutcome::Passed)]);
+    first.suite = s("first");
+    script.suites.insert(0, first);
+    script.min_passed = vec![1, 2];
+    script.suites[1].cases = vec![
+        case("src/a.test.ts", "adds", CaseOutcome::Passed),
+        case("src/a.test.ts", "subtracts", CaseOutcome::Passed),
+    ];
+    script.suffixes = vec![vec![s(".x.test.ts")], vec![s("a.test.ts")]];
+    script.command_suffixes = vec![
+        vec![s(".x.test.ts")],
+        vec![s("a.test.ts"), s("plant.x.test.ts")],
+    ];
+    script.overlapping = true;
+    let plans = vec![
+        SuitePlan {
+            suite: s("first"),
+            runner: s(RUNNER),
+        },
+        unit_plan().remove(0),
+    ];
+    let mut h = harness_on(
+        &["package.json", "src/a.test.ts", "src/one.x.test.ts"],
+        script,
+    );
+    h.agent = MemoryEnvironmentAgent::new(vec![proposal(b"cfg", plans)]);
+    let report = h.run(request(Source::Agent, 1));
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Routing, "{detail}");
+}
+
+/// The overlap tests' three suites (#303): `tz`, `int` and `unit`, the
+/// last running every `.test.ts` file, and their plans.
+fn three_suites() -> (ReplicaScript, Vec<SuitePlan>) {
+    let (mut script, mut plans) = overlap_script(true);
+    let mut int = unit_suite(vec![case("src/c.int.test.ts", "c", CaseOutcome::Passed)]);
+    int.suite = s("int");
+    script.suites.insert(1, int);
+    script.min_passed.insert(1, 1);
+    script.suffixes.insert(1, vec![s(".int.test.ts")]);
+    plans.insert(
+        1,
+        SuitePlan {
+            suite: s("int"),
+            runner: s(RUNNER),
+        },
+    );
+    (script, plans)
+}
+
+/// [`three_suites`]' harness over the overlap files and `src/c.int.test.ts`.
+fn three_suites_harness() -> Harness {
+    let (script, plans) = three_suites();
+    let mut files = OVERLAP_FILES.to_vec();
+    files.push("src/c.int.test.ts");
+    let mut h = harness_on(&files, script);
+    h.agent = MemoryEnvironmentAgent::new(vec![proposal(b"cfg", plans)]);
+    h
+}
+
+/// The `Suite` selections of `selections`, by suite name.
+fn suites_run(selections: &[Selection]) -> Vec<String> {
+    selections
+        .iter()
+        .map(|s| match s {
+            Selection::Suite { suite } => suite.clone(),
+            other => panic!("not a suite: {other:?}"),
+        })
+        .collect()
+}
+
+/// A later suite's token that the workspace no longer holds as the
+/// runner planted it, an empty file, refuses the counted run at integrity
+/// B (#303, ADR-082 D1), naming a count and no token, though J7's lines
+/// would all be in place.
+#[test]
+fn a_rewritten_later_token_is_refused_at_integrity() {
+    let h = three_suites_harness();
+    let faulty = Faulty {
+        plant_rewrites: vec![1],
+        ..Faulty::on(&h.replica)
+    };
+    let report = h
+        .builder_on(&faulty)
+        .run(request(Source::Agent, 1))
+        .expect("a finished build");
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Integrity, "{detail}");
+    assert!(
+        detail.contains("no longer holds 4 of the runner's own files as the runner planted them"),
+        "{detail}"
+    );
+    assert!(!detail.contains("-run-"), "{detail}");
+    // Every suite ran: the check comes after the last one.
+    assert_eq!(
+        suites_run(&faulty.tests_of("-a1-r1")),
+        ["tz", "int", "unit"]
+    );
+}
+
+/// A failed plant of the tokens between two suites (#303) refuses the
+/// counted run at `Planted` (J7) before the next suite runs; the record
+/// counts the runner's own files it names instead of naming them, and the
+/// agent's next request gets J7's one sentence.
+#[test]
+fn a_failed_later_token_plant_is_refused() {
+    let mut h = three_suites_harness();
+    let (_, plans) = three_suites();
+    h.agent = MemoryEnvironmentAgent::new(vec![proposal(b"cfg", plans), question("stuck")]);
+    let faulty = Faulty {
+        plant_fails: vec![2],
+        ..Faulty::on(&h.replica)
+    };
+    let report = h
+        .builder_on(&faulty)
+        .run(request(Source::Agent, 2))
+        .expect("a finished build");
+    assert_eq!(h.replica.open_pods(), 0);
+    assert_eq!(h.replica.prepared_layers(), 0);
+    let detail = match &report.build.feedback()[0].refusal {
+        AttemptRefusal::Unsound(u) if u.rule == JudgeRule::Counted => u.detail.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(detail.starts_with("run 1: "), "{detail}");
+    assert!(detail.contains("\"unit\""), "{detail}");
+    assert!(detail.contains("no space left"), "{detail}");
+    assert!(detail.contains("1 of the runner's own files"), "{detail}");
+    assert!(!detail.contains("-run-"), "{detail}");
+    assert!(no_plant_step(&h, &report));
+    // `tz` and `int` ran; `unit`, whose tokens failed, never did.
+    assert_eq!(suites_run(&faulty.tests_of("-a1-r1")), ["tz", "int"]);
+    let plants = faulty.plant_calls();
+    assert_eq!(plants.len(), 2, "{plants:?}");
+    for (k, call) in plants.iter().enumerate() {
+        // Every counted file's token of suite k + 1, in one call.
+        assert_eq!(call.len(), 4, "{call:?}");
+        let index = format!("-run-01-{:02}-", k + 1);
+        assert!(call.iter().all(|p| p.contains(&index)), "{call:?}");
+    }
+    let requests = h.agent.requests();
+    assert_eq!(requests.len(), 2);
+    let seen = format!("{:?}", requests[1].previous);
+    assert!(seen.contains("run 1: the runner's own checks"), "{seen}");
+    for hidden in ["-run-", "a.test.ts", "zone", "no space left", "planting"] {
+        assert!(!seen.contains(hidden), "{hidden}: {seen}");
+    }
+}
+
+/// A suite whose run fails (#303) refuses the counted run at `Baseline`,
+/// and nothing runs after it: no token is planted for the next suite.
+#[test]
+fn a_suite_error_stops_the_counted_run() {
+    let h = three_suites_harness();
+    let faulty = Faulty {
+        suite_fails: vec![s("int")],
+        ..Faulty::on(&h.replica)
+    };
+    let report = h
+        .builder_on(&faulty)
+        .run(request(Source::Agent, 1))
+        .expect("a finished build");
+    let (step, detail) = step_refusal(&report);
+    assert_eq!(step, TrialStep::Baseline, "{detail}");
+    assert!(detail.contains("could not start"), "{detail}");
+    assert_eq!(suites_run(&faulty.tests_of("-a1-r1")), ["tz", "int"]);
+    // The one call before `int`; none before `unit`.
+    assert_eq!(faulty.plant_calls().len(), 1);
+}
+
+/// One suite (#303): every counted run is one `Suite` call and plants
+/// nothing, its tokens being in the commit; the only plant calls are the
+/// plant pods' (P1's files and its six tokens, P2's files).
+#[test]
+fn a_single_suite_counted_run_plants_nothing_between_suites() {
+    let h = harness(
+        vec![(b"cfg".to_vec(), sound())],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    let faulty = Faulty::on(&h.replica);
+    let report = h
+        .builder_on(&faulty)
+        .run(request(Source::Agent, 1))
+        .expect("a finished build");
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { .. }),
+        "{:?}",
+        report.build.feedback()
+    );
+    for run in ["-a1-r1", "-a1-r2", "-a1-r3"] {
+        assert_eq!(suites_run(&faulty.tests_of(run)), ["unit"], "{run}");
+    }
+    let plants = faulty.plant_calls();
+    assert_eq!(plants.len(), 1 + 6 + 1, "{plants:?}");
+    assert!(
+        plants
+            .iter()
+            .flatten()
+            .all(|p| !p.contains("a.test.ts-run-")),
+        "{plants:?}"
+    );
 }

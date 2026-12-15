@@ -104,6 +104,8 @@ fn script(min_passed: u64) -> ReplicaScript {
         setup_fails_on: Vec::new(),
         setup_needs: Vec::new(),
         data_fails: false,
+        overlapping: false,
+        suite_pipelines: Vec::new(),
     }
 }
 

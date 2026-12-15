@@ -104,7 +104,11 @@ Each runner has three files (ADR-072, D7 and D13):
   their first execution in different ways (a plain error, an assertion,
   an uncaught `TypeError`, a 400 ms timeout, a slow assertion, a
   `beforeEach` hook) and pass on every later one, each with a token the
-  runner plants for the run.
+  runner plants for the run and the suite: the first suite's with the
+  commit, each later suite's just before that suite runs (ADR-082, D1).
+  The `node:test` block waits without any timer function, so a test file
+  that leaves fake timers on still sees each case fail by its kind
+  (ADR-082, D5).
 
 Where the files go is the runner's choice, beside the repository's own
 tests of the suite, never the agent's. Under `node:test` the measured
@@ -154,16 +158,24 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
   the planted pass case passed and every other planted case failed; in
   pod P2 the unhandled case keeps the baseline from being green; the
   single-test command and the file selection surface the same cases; and
-  every plant run ran its own suite alone.
+  every plant run ran its own suite alone. Suites that run each other's
+  files, or whose suffixes match another's plant name, take separate
+  P1 and P2 pods: one pair per plant group (ADR-082, D3).
   Under `node:test` an unhandled error of the selected file makes Node's
   junit reporter add a failed case named after the file beside the
   selected one. A single-test report takes that case as the file's own
   failure and is not green (ADR-072 D15 a), so J5 reads the P2 case as
   surfaced; any other case beside the selection that is not skipped
   still means the command ignored its selection, and J5 refuses it.
-- **J7 Counted**: in every counted run each repository test file's block
-  ran, every case of it as often as the tally says, with the run's
-  tokens; a rerun or a retry shows as a second execution.
+- **J7 Counted**: a counted run runs the suites one at a time, and for
+  each test file and suite the block ran exactly once under that suite's
+  token where the suite's report holds the file, and not at all where it
+  does not, every case once with its first run's outcome (ADR-082, D2).
+  A rerun or a retry shows as a second execution in that suite, whatever
+  another suite that runs the file too does. A command written to
+  recognize the runner's tokens and counted cases can still hide a
+  suite's token for a rerun and put it back, so the rerun lands in an
+  earlier suite's cell (ADR-082 D2, ADR-072's residual 1).
 
 An agent's configuration may declare `[checks.lint]` and
 `[checks.typecheck]`, each within the policy's `max_command` (ADR-080,
@@ -224,8 +236,10 @@ and a cost in micro-USD and a duration in milliseconds over every job of
 the build. Each job has its own cap on top (`BuilderConfig::
 max_job_cost_micro_usd`, `--max-turns`, the wall limit). A judged
 proposal costs, besides the agent's job, two confirmation pods, two
-plant pods and the plant runs: per suite one baseline and four single
-runs in P1, one baseline and one single run in P2, and two file runs.
+plant pods per plant group (one group unless suites run each other's
+files, ADR-082 D3) and the plant runs: per suite one baseline and four
+single runs in P1, one baseline and one single run in P2, and two file
+runs.
 
 The live acceptance's budget: model `sonnet`, `--max-turns 40`, 2 USD and
 30 min per job, 16 attempts, 32 USD and 30,000,000 ms per build (16 × (30
@@ -317,8 +331,10 @@ ends or panics; a killed run's is removed by the next run. The lines:
 - `operator.check*` and `agent.check*`: the extra baseline of each
   `Ready` configuration, by suite and by file, and its own time
   (`check.baseline_ms`).
-- `agent.counted_cost`: the counted runs' mean baseline against the
-  plain baseline of the same configuration, what the counted cases add.
+- `agent.counted_cost`: the counted runs' mean baseline (each run's
+  suite calls summed, the plants between them left out, ADR-082 D1)
+  against the plain baseline of the same configuration, what the counted
+  cases add.
 - `agent.attempt.<n>` of the adopted attempt: what the build's events
   show of the judge: the trial and both confirmations green, the domain
   judge (`build_judge::judge`) rerun on the logged plant observations
