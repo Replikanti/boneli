@@ -151,11 +151,13 @@ fn plant_tags(run: &BuildRun) -> Vec<String> {
     tags
 }
 
-/// The failure types of the clock file's failing cases in one suite run,
-/// counted.
-fn clock_failures(cases: &[boneli_app::TestCase]) -> BTreeMap<String, u32> {
+/// The failure types of the failing cases in one suite run, counted. Node's
+/// junit reporter names no file, so the counted cases are told apart by
+/// suite: the repository's own cases all pass, so every failure is a
+/// counted case's.
+fn failure_types(cases: &[boneli_app::TestCase]) -> BTreeMap<String, u32> {
     let mut types = BTreeMap::new();
-    for case in cases.iter().filter(|c| c.file == CLOCK_FILE) {
+    for case in cases {
         if matches!(case.outcome, CaseOutcome::Failed | CaseOutcome::Errored) {
             for failure in &case.failures {
                 let name = failure.type_name.clone().unwrap_or_else(|| "-".to_owned());
@@ -168,9 +170,10 @@ fn clock_failures(cases: &[boneli_app::TestCase]) -> BTreeMap<String, u32> {
 
 /// The sound configuration: `Ready` on its first attempt with both
 /// suites; the plants in two groups, so four plant pods; and in every
-/// counted run the clock file's counted cases fail by their own kinds in
-/// both suites under the file's fake timers (ADR-082 D5), where a block
-/// that waits on the global timers would see each one cancelled.
+/// counted run every counted case fails by its own kind in both suites,
+/// the clock file's under its fake timers included (ADR-082 D5), where a
+/// block that waits on the global timers would see each of them
+/// cancelled.
 #[test]
 #[ignore = "network: pulls node:22 and postgres:17 and runs npm ci through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn scripted_overlap() {
@@ -194,11 +197,14 @@ fn scripted_overlap() {
             .entry(id.clone())
             .or_default()
             .push(run.suite.clone());
-        let types = clock_failures(&run.cases);
+        let types = failure_types(&run.cases);
         lines.push((
-            format!("overlap.{id}.{}.clock_failures", run.suite),
+            format!("overlap.{id}.{}.failures", run.suite),
             format!("{types:?}"),
         ));
+        // `timers` runs the clock file alone, `node` the fixture's two
+        // files and the clock file: each file's block fails by its kinds.
+        let files = if run.suite == "timers" { 1 } else { 3 };
         let want: BTreeMap<String, u32> = [
             ("testCodeFailure", 3),
             ("testTimeoutFailure", 1),
@@ -206,12 +212,12 @@ fn scripted_overlap() {
             ("hookFailed", 1),
         ]
         .into_iter()
-        .map(|(k, n)| (k.to_owned(), n))
+        .map(|(k, n)| (k.to_owned(), n * files))
         .collect();
         if types != want {
             failures.push(format!(
-                "{id}: the clock file's counted cases in the suite {} failed as {types:?}, \
-                 not by their kinds {want:?}",
+                "{id}: the counted cases in the suite {} failed as {types:?}, not by their \
+                 kinds {want:?}",
                 run.suite
             ));
         }
