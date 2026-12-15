@@ -632,7 +632,10 @@ driver: node:26.13.1 alone, a `yarn workspaces focus` on the eight
 workspaces the server's tests import and the reporter's tools install
 through registry.yarnpkg.com, the setup builds of those workspaces in
 every pod, and the server's jest unit suite, all 2,257 spec files, with
-single tests and the File shapes. Its output is redacted (ADR-077, D7,
+single tests and the File shapes. It runs every setup step again under
+a trace hook and fails when setup executes, reads or looks up by name a
+workspace path no runner path covers (ADR-077, D6). Its output is
+redacted (ADR-077, D7,
 `tests/replica/redact.rs`): every line goes through `Out`, which
 withholds a text naming a file marked `@license Enterprise`, and it
 prints no command output of a `Verify` pod, no failure text, only the

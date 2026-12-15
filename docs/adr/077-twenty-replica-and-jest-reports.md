@@ -425,6 +425,58 @@ the step, arm64 and x86_64 apart where they differ):
   `../.cache/vite`, not at the plan's `../.vite-temp` and `../.vite`: the
   checkout's `.gitignore` ignores `.cache`, so what vite writes there is
   no change to the tree.
+- **What setup executes is a runner path** (review run 1 of #295).
+  Setup runs in every pod after the fix is applied, so a file it
+  executes or a configuration it loads, if a fix could change or add it,
+  would let the fix change what builds the code the tests run.
+  `replica::twenty` runs every setup step again with a trace hook on
+  `NODE_OPTIONS`: every module a Node process loads (Node's
+  `module.registerHooks`, and `Module.prototype._compile` for a
+  configuration vite compiles in memory), the inputs of every bundled
+  vite configuration (the `sources` of the source map vite 8 writes
+  into it), and every workspace file read, found or looked up and
+  missing through `fs`. Measured, the same on both legs (17 steps, 18
+  Node processes; runs 49349497071 and 49377800816, the lookups in run
+  49457503766): 27 executed paths outside `node_modules`: the 18 vite
+  configurations and build helpers of the five built workspaces; 4
+  `package.json`; 1 source file, twenty-ui's
+  `src/utilities/utils/isDefined.ts`, which its vite configuration and a
+  build helper import; and the 4 files of twenty-shared's
+  `dist/translations` that lingui's configuration loads in step 2 and
+  step 1 builds from the 4 sources of `src/translations` that hold code
+  (`index.ts`, `constants/AppLocales.ts`, `constants/SourceLocale.ts`,
+  `utils/getLocaleTextDirection.ts`; its other two files are a type,
+  which the build erases, and a test). 7 configurations read: lingui's
+  (run through jiti), 5 tsconfig files and svgr's `.svgrrc.json`. 165
+  configuration names looked up and missing in 8 folders: postcss,
+  prettier, browserslist and svgr configurations, `.env` files,
+  `.config.*`, `lerna.json` and `deno.json`, 92 of them scripts.
+  `runner_paths` lists all of them by name: the 18, the 5 sources and
+  their 4 built files, the 7, the 165, the names an extensionless import
+  resolves to before `.ts` (`.tsx` in rolldown's default order, which
+  bundles a vite configuration; `.mjs`, `.js` and `.mts` in vite's,
+  which builds a library; 36 for the 9 modules imported so), and vite's
+  default configuration names before `vite.config.ts` in the 4 packages
+  that use the default (8): 243 entries, 249 with the 6 of the test
+  runner. A `package.json` needs none: the patch policy refuses it in
+  every fix (ADR-013). No source tree is listed: every other file of the
+  five packages stays open to a fix, and the format's
+  `twenty_runner_paths_cover_setup_inputs` checks the list by name, each
+  vite step against its configuration, and that no listed entry is a
+  folder. Cost: a fix that touches one of the 5 sources is refused
+  before any pod, as one touching any runner path is (ADR-065, D2). At
+  the pin, `isDefined.ts` has 1 commit in its history and
+  `src/translations` 8 since 2025-03 (GitHub's commit list for the path
+  at the pinned commit). The trace makes the test fail when setup
+  executes, reads, finds or looks up and misses a configuration-like
+  path, or jest's own process executes or looks up and misses one, that
+  no runner path covers, naming each (screened, D7), so an import that
+  an upstream bump adds fails the replica's acceptance before it ships.
+  What jest's process finds is not judged: its crawl stats every file of
+  the project and loads only its configuration, which the reads show.
+  Code that runs at open can still write the tree; the gates' check of
+  what opening a pod wrote comes on top of this list, see #288
+  (ADR-079).
 - **Prepare pod**: the plan's derivation, which the limits keep:
   workspace = checkout 576,311,296 + `node_modules` 2,735,706,112 + tools
   544,768 + setup output 17,971,237 = 3,330,533,413 B, so 4 GiB; `/tmp`

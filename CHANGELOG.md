@@ -2521,8 +2521,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   failing cases of files marked `@license Enterprise`, and every text that
   names such a file or one of its case names withheld; its marked probe
   checks that, and `redact::tests::driver_prints_only_through_out` keeps
-  the driver from printing another way. `replica-acceptance` runs the
-  three replicas on both architectures; `oci-acceptance` skips
+  the driver from printing another way. What setup executes, reads or
+  looks up by name is a runner path (ADR-077, D6): the vite
+  configurations and their helpers, the 5 source files they load
+  (named, never a tree), the configurations read and the 165 names
+  setup's tools look for, 249 entries in all; `replica::twenty` traces
+  every setup step and fails on a path no runner path covers, and
+  `twenty_runner_paths_cover_setup_inputs` pins the list without a host.
+  `replica-acceptance` runs the three replicas on both architectures
+  (its timeout 150 minutes, about 10 times Twenty's slowest job); `oci-acceptance` skips
   `replica::twenty`, whose Prepare pod takes 13 GiB.
 - `Git::changes_between` (#288 part 1, ADR-079, proposed): what differs
   between two workspaces in the snapshot format, as `WorkspaceChanges`

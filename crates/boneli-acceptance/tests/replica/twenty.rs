@@ -572,7 +572,7 @@ fn config_like(path: &str) -> bool {
     last.starts_with('.')
         || last.contains("config")
         || last.contains("rc.")
-        || last.ends_with("rc")
+        || (last.ends_with("rc") && last != "src")
         || (script && !path.split('/').any(|c| c == "src"))
 }
 
@@ -810,8 +810,10 @@ fn setup_trace(check: &PodCheck<'_>) -> usize {
 /// the top-level pick alone with the trace hook; what jest's own process
 /// (no `JEST_WORKER_ID`) executed, read and looked up in the workspace
 /// outside the sealed trees, screened. Workers run the test files.
-/// Returns how many of the paths it executed, or looked up and found or
-/// missed, no runner path covers.
+/// Returns how many of the paths it executed or looked up and missed no
+/// runner path covers. What it finds is not judged: jest's crawl stats
+/// every file of the project (2,547 outside `src/` in run 49459928352)
+/// and loads only its configuration, which the reads show.
 fn test_trace(check: &PodCheck<'_>) -> usize {
     let out = check.out;
     sh(check, "rm -f \"$1\"", &[TRACE_LOG]);
@@ -864,11 +866,7 @@ fn test_trace(check: &PodCheck<'_>) -> usize {
         .filter(|l| l.kind == "missing" && !sealed(&l.path) && config_like(&l.path))
         .map(|l| l.path.clone())
         .collect();
-    let found: BTreeSet<String> = parent
-        .iter()
-        .filter(|l| l.kind == "found" && !sealed(&l.path) && config_like(&l.path))
-        .map(|l| l.path.clone())
-        .collect();
+
     out.say(format!(
         "test trace: the pick with the hook: {status:?}, hooks {hooks:?}"
     ));
@@ -894,17 +892,7 @@ fn test_trace(check: &PodCheck<'_>) -> usize {
         "test trace: looked up, missing and not a runner path",
         &looked_uncovered,
     );
-    let found_uncovered: BTreeSet<String> = found
-        .iter()
-        .filter(|p| !covered(p, &runner))
-        .cloned()
-        .collect();
-    show(
-        out,
-        "test trace: configuration-like found and not a runner path",
-        &found_uncovered,
-    );
-    uncovered.len() + looked_uncovered.len() + found_uncovered.len()
+    uncovered.len() + looked_uncovered.len()
 }
 
 fn in_pod(check: &PodCheck<'_>) {
