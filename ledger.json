@@ -3193,16 +3193,16 @@
    "title": "J7: count planted cases per suite when two suites run the same test file",
    "epic": null,
    "order": 125,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "2c0e0f6e",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-15T03:23:58+00:00",
+   "note": "",
+   "updated_at": "2026-12-15T03:24:06+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -3214,14 +3214,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-11T19:19:22+00:00",
-   "issue": 15,
-   "from": "claimed",
-   "to": "stopped",
-   "by": "e7bfafcd",
-   "note": "scout RESCOPE: before a public plan can name them, the operator decides whether the 20-repository list (with SHAs) and the per-repository results are public or kept private; harness, format and run rules are public either way"
-  },
   {
    "at": "2026-12-11T19:19:26+00:00",
    "issue": 16,
@@ -3613,6 +3605,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-15T03:24:06+00:00",
+   "issue": 303,
+   "from": "ready",
+   "to": "claimed",
+   "by": "2c0e0f6e",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3643,7 +3643,7 @@
   304
  ],
  "xopen": [],
- "updated_at": "2026-12-15T03:23:58+00:00",
+ "updated_at": "2026-12-15T03:24:06+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
