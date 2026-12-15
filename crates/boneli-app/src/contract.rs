@@ -5805,8 +5805,9 @@ pub mod replica {
     use crate::path::RelativePath;
     use crate::replica::{
         Adoption, CaseOutcome, CatalogueImage, CodeCheck, CodeCheckOutcome, CodeCheckRun,
-        ExcludedFiles, FailureKind, MAX_ADOPTED_MIN_PASSED, PreparedId, PulledExemption, Replica,
-        ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteInfo, TestCase, TestReport,
+        ExcludedFiles, FailureKind, MAX_ADOPTED_MIN_PASSED, PreparedId, ProbeFile, ProbedChecks,
+        PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteInfo,
+        TestCase, TestReport,
     };
     use crate::sandbox::{Broker, ExitStatus, Phase, WorkspaceBytes};
 
@@ -5850,6 +5851,13 @@ pub mod replica {
         "verify-pod-takes-no-broker",
         "closed-pod-is-unknown",
         "code-checks-run-at-their-time",
+        "probe-checks-runs-what-open-checked-runs",
+        "probe-checks-runs-no-data-step",
+        "probe-checks-runs-setup-on-the-base",
+        "probe-checks-skips-setup-without-a-later-check",
+        "probe-checks-sees-the-workspace",
+        "probe-checks-leaves-what-setup-changed",
+        "probe-checks-leaves-no-pod",
         "release-while-open-fails",
         "suite-selection-runs-one-suite",
         "unknown-suite-is-selection",
@@ -5859,6 +5867,41 @@ pub mod replica {
         "adopt-sets-minimums",
         "adopt-keeps-the-rest",
         "adopt-refuses-partial-minimums",
+        "adopt-keeps-only-kept-checks",
+    ];
+
+    /// The four sub-checks of `probe-checks-sees-the-workspace`: the files
+    /// written, then the workspace given and not the prepared one, each on
+    /// both sides of setup; each violation detail starts with its name
+    /// (ADR-080, D3).
+    pub const PROBE_SIDE_CHECKS: &[&str] = &[
+        "before-setup",
+        "after-setup",
+        "given-before-setup",
+        "given-after-setup",
+    ];
+
+    /// The two sub-checks of `probe-checks-runs-setup-on-the-base`: a
+    /// configuration with a check on each side of setup, and one whose
+    /// every check runs after it; each violation detail starts with its
+    /// name (ADR-080, D3).
+    pub const PROBE_BASE_CHECKS: &[&str] = &["both-sides", "only-after-setup"];
+
+    /// The four sub-checks of `probe-checks-leaves-what-setup-changed`;
+    /// each violation detail starts with its name (ADR-080, D3).
+    pub const PROBE_CHANGED_CHECKS: &[&str] = &["changed", "removed", "kept", "named"];
+
+    /// The three sub-checks of `probe-checks-leaves-no-pod`; each
+    /// violation detail starts with its name (ADR-080, D3).
+    pub const PROBE_POD_CHECKS: &[&str] = &["after-runs", "after-error", "without-checks"];
+
+    /// The four sub-checks of `adopt-keeps-only-kept-checks`; each
+    /// violation detail starts with its name (ADR-080, D6).
+    pub const ADOPT_CHECK_CHECKS: &[&str] = &[
+        "one-kept",
+        "none-kept",
+        "undeclared-refused",
+        "twice-refused",
     ];
 
     /// The most live copies a fixture may declare: the clause asks for
@@ -6058,6 +6101,59 @@ pub mod replica {
         /// code check. The same bytes with the origin `Agent` must be
         /// refused (ADR-075, D4).
         pub agent_checks: ReplicaConfig,
+        /// An `Operator` configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], whose lint runs before setup and whose
+        /// typecheck runs after it, both `Clean` on [`Replicas::workspace`],
+        /// and whose setup fails on a tree that holds either of
+        /// [`Replicas::lint_plants`]' or [`Replicas::type_plants`]' planted
+        /// bytes: setup stands for a build that compiles or lints the tree
+        /// (ADR-080, D3).
+        pub probe_config: ReplicaConfig,
+        /// Files of [`Replicas::workspace`] whose planted bytes make the
+        /// lint of [`Replicas::probe_config`] report `Findings` and leave
+        /// its typecheck `Clean`; each `base` is the file's bytes in the
+        /// workspace.
+        pub lint_plants: Vec<ProbeFile>,
+        /// Files of [`Replicas::workspace`] whose planted bytes make the
+        /// typecheck of [`Replicas::probe_config`] report `Findings` and
+        /// leave its lint `Clean`.
+        pub type_plants: Vec<ProbeFile>,
+        /// [`Replicas::probe_config`] with both checks after setup.
+        pub probe_after_only: ReplicaConfig,
+        /// [`Replicas::probe_config`] with a setup that accepts every tree.
+        pub probe_unguarded: ReplicaConfig,
+        /// A workspace whose bytes alone make both checks of
+        /// [`Replicas::probe_unguarded`] report `Findings`.
+        pub findings_workspace: WorkspaceBytes,
+        /// [`Replicas::probe_unguarded`] with a setup that writes other
+        /// bytes into [`Replicas::rewritten`], removes
+        /// [`Replicas::removed`] and leaves [`Replicas::kept`] alone; both
+        /// checks are `Clean` on what it leaves (ADR-080, D3).
+        pub setup_rewrites: ReplicaConfig,
+        /// A file of [`Replicas::workspace`] that the setup of
+        /// [`Replicas::setup_rewrites`] changes; its planted bytes make the
+        /// typecheck report `Findings`.
+        pub rewritten: ProbeFile,
+        /// The same for a file that setup removes.
+        pub removed: ProbeFile,
+        /// The same for a file that setup leaves as it is.
+        pub kept: ProbeFile,
+        /// An `Operator` configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], whose every code check runs before setup
+        /// and whose setup fails on [`Replicas::workspace`] (ADR-080, D3).
+        pub checks_before_setup_failing: ReplicaConfig,
+        /// An `Operator` configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], that declares a code check that reads what
+        /// setup writes, and whose setup fails on [`Replicas::workspace`]:
+        /// `open_checked` and `probe_checks` of it are errors (ADR-080,
+        /// D3).
+        pub setup_failing: ReplicaConfig,
+        /// An `Operator` configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], that declares the checks of
+        /// [`Replicas::with_checks`] with the same outcomes on
+        /// [`Replicas::workspace`], and whose data steps fail:
+        /// `open_checked` of it is an error (ADR-080, D3).
+        pub data_failing: ReplicaConfig,
     }
 
     /// What only the adapter's own test can see.
@@ -6108,6 +6204,13 @@ pub mod replica {
         verify_pod_takes_no_broker(&make(), probe)?;
         closed_pod_is_unknown(&make())?;
         code_checks_run_at_their_time(&make())?;
+        probe_checks_runs_what_open_checked_runs(&make())?;
+        probe_checks_runs_no_data_step(&make())?;
+        probe_checks_runs_setup_on_the_base(&make())?;
+        probe_checks_skips_setup_without_a_later_check(&make())?;
+        probe_checks_sees_the_workspace(&make())?;
+        probe_checks_leaves_what_setup_changed(&make())?;
+        probe_checks_leaves_no_pod(&make(), probe)?;
         release_while_open_fails(&make())?;
         suite_selection_runs_one_suite(&make())?;
         unknown_suite_is_selection(&make())?;
@@ -6116,7 +6219,8 @@ pub mod replica {
         closed_pod_export_is_unknown(&make())?;
         adopt_sets_minimums(&make())?;
         adopt_keeps_the_rest(&make())?;
-        adopt_refuses_partial_minimums(&make())
+        adopt_refuses_partial_minimums(&make())?;
+        adopt_keeps_only_kept_checks(&make())
     }
 
     fn call<T>(
@@ -6888,6 +6992,381 @@ pub mod replica {
                 format!(
                     "the lint before setup gave {lint:?}, expected Clean on Code(0) as the \
                      workspace was given"
+                )
+            },
+        )
+    }
+
+    /// A check's run as the probe clauses compare it: the check, its exit
+    /// and its outcome. The tail is the tool's own text.
+    fn shape(runs: &[CodeCheckRun]) -> Vec<(CodeCheck, ExitStatus, CodeCheckOutcome)> {
+        runs.iter()
+            .map(|x| (x.check, x.status, x.outcome))
+            .collect()
+    }
+
+    /// `probe_checks` runs what `open_checked` runs, at the same times
+    /// (ADR-080, D3): on [`Replicas::config`] nothing, on
+    /// [`Replicas::broken_check`] the lint, on [`Replicas::with_checks`]
+    /// both, and on [`Replicas::checks_first`] the lint before setup and
+    /// the typecheck after it, each with the exit and the outcome
+    /// `open_checked` gives on the same workspace. The probe judges a
+    /// check by these runs, so a probe that ran a check differently from
+    /// the fix gate would judge another command than the one the gate
+    /// trusts.
+    fn probe_checks_runs_what_open_checked_runs<R: Replica>(
+        r: &Replicas<R>,
+    ) -> Result<(), Violation> {
+        let clause = "probe-checks-runs-what-open-checked-runs";
+        for (config, what) in [
+            (&r.config, "the configuration without checks"),
+            (&r.broken_check, "the configuration with lint only"),
+            (&r.with_checks, "the configuration with both checks"),
+            (&r.checks_first, "the configuration with checks first"),
+        ] {
+            let prepared = prepare(r, clause, config)?;
+            let (pod, want) = call(
+                clause,
+                "open_checked",
+                r.adapter.open_checked(&prepared, &r.workspace),
+            )?;
+            call(clause, "close", r.adapter.close(&pod))?;
+            let got = call(
+                clause,
+                "probe_checks",
+                r.adapter.probe_checks(&prepared, &r.workspace, &[]),
+            )?
+            .runs;
+            ensure(shape(&got) == shape(&want), PORT, clause, || {
+                format!(
+                    "probe_checks of {what} gave {:?}, open_checked {:?}",
+                    shape(&got),
+                    shape(&want)
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// `probe_checks` runs setup on the base, never on a planted tree
+    /// (ADR-080, D3): on [`Replicas::probe_config`] and on
+    /// [`Replicas::probe_after_only`], whose setup fails on a tree holding
+    /// a plant and on one where a planted file does not hold exactly its
+    /// base bytes, the probe with [`Replicas::lint_plants`] and with
+    /// [`Replicas::type_plants`] gives one run per declared check. A
+    /// setup that compiles or lints the tree would otherwise fail on the
+    /// plant, and the runs would be lost; where setup builds every file,
+    /// every probe would. One that ran on an emptied file would build
+    /// something the commit is not. With no check before setup nothing is
+    /// to be written before it, and a write there has no write-back.
+    fn probe_checks_runs_setup_on_the_base<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "probe-checks-runs-setup-on-the-base";
+        let [both, only_after] = PROBE_BASE_CHECKS else {
+            return Err(violation(PORT, clause, String::from("two sub-checks")));
+        };
+        for (side, config) in [(both, &r.probe_config), (only_after, &r.probe_after_only)] {
+            let prepared = prepare(r, clause, config)?;
+            for (files, what) in [
+                (&r.lint_plants, "the lint plants"),
+                (&r.type_plants, "the type plants"),
+            ] {
+                let got = r.adapter.probe_checks(&prepared, &r.workspace, files);
+                ensure(
+                    got.as_ref().is_ok_and(|p| p.runs.len() == 2),
+                    PORT,
+                    clause,
+                    || {
+                        format!(
+                            "{side}: probe_checks with {what} gave {got:?}, expected one run per \
+                             declared check: setup did not run on the base tree"
+                        )
+                    },
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `probe_checks` runs services and setup only when a declared check
+    /// runs after setup (ADR-080, D3): on
+    /// [`Replicas::checks_before_setup_failing`], whose every check runs
+    /// before setup and whose setup fails, the probe gives one run per
+    /// declared check, as `open_checked` gives them before it fails. A
+    /// setup that ran there anyway would cost its time and could fail the
+    /// probe for nothing a check reads.
+    fn probe_checks_skips_setup_without_a_later_check<R: Replica>(
+        r: &Replicas<R>,
+    ) -> Result<(), Violation> {
+        let clause = "probe-checks-skips-setup-without-a-later-check";
+        let prepared = prepare(r, clause, &r.checks_before_setup_failing)?;
+        let declared = call(clause, "code_checks", r.adapter.code_checks(&prepared))?;
+        ensure(!declared.is_empty(), PORT, clause, || {
+            String::from("fixture: the configuration declares no code check")
+        })?;
+        let got = r.adapter.probe_checks(&prepared, &r.workspace, &[]);
+        ensure(
+            got.as_ref().is_ok_and(|p| p.runs.len() == declared.len()),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "probe_checks of a configuration whose checks all run before its failing \
+                     setup gave {got:?}, expected one run per declared check"
+                )
+            },
+        )
+    }
+
+    /// `probe_checks` runs every check on the workspace it is given with
+    /// the files written over it, on both sides of setup (ADR-080, D3): on
+    /// [`Replicas::probe_config`], without files both checks are `Clean`;
+    /// with [`Replicas::lint_plants`] the lint before setup is `Findings`
+    /// and the typecheck after it `Clean`; with [`Replicas::type_plants`]
+    /// the other way round. A check that did not read the files would find
+    /// nothing and refuse every honest check. Then the workspace given and
+    /// not the one the layer was prepared from: on
+    /// [`Replicas::probe_unguarded`], prepared from
+    /// [`Replicas::workspace`], a probe of
+    /// [`Replicas::findings_workspace`] without files is `Findings` for
+    /// both checks, whichever side of setup they run on.
+    fn probe_checks_sees_the_workspace<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "probe-checks-sees-the-workspace";
+        let [before, after, given_before, given_after] = PROBE_SIDE_CHECKS else {
+            return Err(violation(PORT, clause, String::from("four sub-checks")));
+        };
+        let prepared = prepare(r, clause, &r.probe_config)?;
+        let outcome = |runs: &[CodeCheckRun], check: CodeCheck| {
+            runs.iter().find(|x| x.check == check).map(|x| x.outcome)
+        };
+        let plain = call(
+            clause,
+            "probe_checks",
+            r.adapter.probe_checks(&prepared, &r.workspace, &[]),
+        )?
+        .runs;
+        ensure(
+            outcome(&plain, CodeCheck::Lint) == Some(CodeCheckOutcome::Clean)
+                && outcome(&plain, CodeCheck::Typecheck) == Some(CodeCheckOutcome::Clean),
+            PORT,
+            clause,
+            || format!("fixture: probe_checks without files gave {plain:?}, expected both clean"),
+        )?;
+        let cases = [
+            (
+                &r.lint_plants,
+                "the lint plants",
+                CodeCheckOutcome::Findings,
+                CodeCheckOutcome::Clean,
+            ),
+            (
+                &r.type_plants,
+                "the type plants",
+                CodeCheckOutcome::Clean,
+                CodeCheckOutcome::Findings,
+            ),
+        ];
+        for (files, what, lint, typecheck) in cases {
+            let got = call(
+                clause,
+                "probe_checks",
+                r.adapter.probe_checks(&prepared, &r.workspace, files),
+            )?
+            .runs;
+            for (side, check, want) in [
+                (before, CodeCheck::Lint, lint),
+                (after, CodeCheck::Typecheck, typecheck),
+            ] {
+                ensure(outcome(&got, check) == Some(want), PORT, clause, || {
+                    format!(
+                        "{side}: probe_checks with {what} gave the {check} check {:?}, expected \
+                         {want:?}",
+                        outcome(&got, check)
+                    )
+                })?;
+            }
+        }
+        let prepared = prepare(r, clause, &r.probe_unguarded)?;
+        let got = call(
+            clause,
+            "probe_checks",
+            r.adapter
+                .probe_checks(&prepared, &r.findings_workspace, &[]),
+        )?
+        .runs;
+        for (side, check) in [
+            (given_before, CodeCheck::Lint),
+            (given_after, CodeCheck::Typecheck),
+        ] {
+            ensure(
+                outcome(&got, check) == Some(CodeCheckOutcome::Findings),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "{side}: probe_checks of a workspace holding findings, on a layer \
+                         prepared from one without, gave the {check} check {:?}",
+                        outcome(&got, check)
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `probe_checks` leaves what setup changed (ADR-080, D3): on
+    /// [`Replicas::setup_rewrites`], a file setup changed and one it
+    /// removed get no planted bytes, so the typecheck after setup is
+    /// `Clean` and both runs are given; a file it left alone gets them all
+    /// the same, beside the other two; and the files skipped are named in
+    /// the order given. A check after setup reads what setup generated in
+    /// the fix gate too; a probe that put the commit's old bytes there, or
+    /// that failed because the file is gone, would refuse an honest check.
+    fn probe_checks_leaves_what_setup_changed<R: Replica>(
+        r: &Replicas<R>,
+    ) -> Result<(), Violation> {
+        let clause = "probe-checks-leaves-what-setup-changed";
+        let [changed, removed, kept, named] = PROBE_CHANGED_CHECKS else {
+            return Err(violation(PORT, clause, String::from("four sub-checks")));
+        };
+        let prepared = prepare(r, clause, &r.setup_rewrites)?;
+        let typecheck = |p: &ProbedChecks| {
+            p.runs
+                .iter()
+                .find(|x| x.check == CodeCheck::Typecheck)
+                .map(|x| x.outcome)
+        };
+        for (side, file) in [(changed, &r.rewritten), (removed, &r.removed)] {
+            let got = r
+                .adapter
+                .probe_checks(&prepared, &r.workspace, core::slice::from_ref(file));
+            ensure(
+                got.as_ref().is_ok_and(|p| {
+                    p.runs.len() == 2 && typecheck(p) == Some(CodeCheckOutcome::Clean)
+                }),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "{side}: probe_checks with a file setup did not leave as it was gave \
+                         {got:?}, expected both runs with a clean typecheck"
+                    )
+                },
+            )?;
+        }
+        let files = [r.rewritten.clone(), r.kept.clone(), r.removed.clone()];
+        let got = call(
+            clause,
+            "probe_checks",
+            r.adapter.probe_checks(&prepared, &r.workspace, &files),
+        )?;
+        ensure(
+            typecheck(&got) == Some(CodeCheckOutcome::Findings),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{kept}: probe_checks with one file setup left alone beside two it did not \
+                     gave {got:?}, expected the typecheck's findings"
+                )
+            },
+        )?;
+        let want = [r.rewritten.path.clone(), r.removed.path.clone()];
+        ensure(got.skipped == want, PORT, clause, || {
+            format!(
+                "{named}: probe_checks skipped {:?}, expected {want:?}",
+                got.skipped
+            )
+        })
+    }
+
+    /// `probe_checks` runs no data step (ADR-080, D3): on
+    /// [`Replicas::data_failing`], whose data steps fail, `open_checked`
+    /// fails and `probe_checks` gives the runs
+    /// [`Replicas::with_checks`] gives. The data steps run the tree's own
+    /// code after the checks; on a planted tree they could fail and take
+    /// the probe's runs with them.
+    fn probe_checks_runs_no_data_step<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "probe-checks-runs-no-data-step";
+        let prepared = prepare(r, clause, &r.data_failing)?;
+        let opened = r.adapter.open_checked(&prepared, &r.workspace);
+        ensure(opened.is_err(), PORT, clause, || {
+            format!(
+                "fixture: open_checked of the configuration whose data steps fail gave \
+                 {opened:?}, expected an error"
+            )
+        })?;
+        let got = call(
+            clause,
+            "probe_checks",
+            r.adapter.probe_checks(&prepared, &r.workspace, &[]),
+        )?
+        .runs;
+        let (_, want) = checked(r, clause, &r.with_checks)?;
+        ensure(shape(&got) == shape(&want), PORT, clause, || {
+            format!(
+                "probe_checks of the configuration whose data steps fail gave {:?}, expected \
+                 {:?}",
+                shape(&got),
+                shape(&want)
+            )
+        })
+    }
+
+    /// `probe_checks` leaves no pod (ADR-080, D3): after runs and after an
+    /// error (the setup of [`Replicas::setup_failing`] fails) the layer can
+    /// be released, so no pod uses it, and on [`Replicas::config`], which
+    /// declares no check, it gives no run and creates no pod. A probe runs
+    /// twice per attempt of a build; a pod left each time would hold its
+    /// memory and its layer until the runner ends.
+    fn probe_checks_leaves_no_pod<R: Replica>(
+        r: &Replicas<R>,
+        probe: &impl Probe<R>,
+    ) -> Result<(), Violation> {
+        let clause = "probe-checks-leaves-no-pod";
+        let [after_runs, after_error, without] = PROBE_POD_CHECKS else {
+            return Err(violation(PORT, clause, String::from("three sub-checks")));
+        };
+        let prepared = prepare(r, clause, &r.with_checks)?;
+        call(
+            clause,
+            "probe_checks",
+            r.adapter.probe_checks(&prepared, &r.workspace, &[]),
+        )?;
+        let released = r.adapter.release(&prepared);
+        ensure(released.is_ok(), PORT, clause, || {
+            format!(
+                "{after_runs}: release after probe_checks gave {released:?}; a pod still uses \
+                 the layer"
+            )
+        })?;
+        let prepared = prepare(r, clause, &r.setup_failing)?;
+        let got = r.adapter.probe_checks(&prepared, &r.workspace, &[]);
+        ensure(got.is_err(), PORT, clause, || {
+            format!(
+                "fixture: probe_checks of the configuration whose setup fails gave {got:?}, \
+                 expected an error"
+            )
+        })?;
+        let released = r.adapter.release(&prepared);
+        ensure(released.is_ok(), PORT, clause, || {
+            format!(
+                "{after_error}: release after a failed probe_checks gave {released:?}; a pod \
+                 still uses the layer"
+            )
+        })?;
+        let prepared = prepare(r, clause, &r.config)?;
+        let before = pods(r, probe, clause)?;
+        let got = r.adapter.probe_checks(&prepared, &r.workspace, &[]);
+        let after = pods(r, probe, clause)?;
+        ensure(
+            got.as_ref().is_ok_and(|p| p.runs.is_empty()) && after == before,
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{without}: probe_checks of a configuration without checks gave {got:?} and \
+                     created {} pods, expected no run and no pod",
+                    after.saturating_sub(before)
                 )
             },
         )
@@ -7920,6 +8399,7 @@ pub mod replica {
                 &Adoption {
                     minimums: wanted.clone(),
                     egress: egress.clone(),
+                    checks: Vec::new(),
                 },
             ),
         )?;
@@ -7951,6 +8431,7 @@ pub mod replica {
                     &Adoption {
                         minimums: minimums(&suites),
                         egress: egress.clone(),
+                        checks: Vec::new(),
                     },
                 ),
             )?;
@@ -8023,12 +8504,67 @@ pub mod replica {
                 vec![undeclared.clone()],
             ),
         ] {
-            let got = r.adapter.adopt(&r.config, &Adoption { minimums, egress });
+            let adoption = Adoption {
+                minimums,
+                egress,
+                checks: Vec::new(),
+            };
+            let got = r.adapter.adopt(&r.config, &adoption);
             ensure(refused_with_detail(&got), PORT, clause, || {
                 format!("adopt with {what} gave {got:?}, expected Config")
             })?;
         }
         Ok(())
+    }
+
+    /// `adopt` keeps the code checks it is told to keep and no other
+    /// (ADR-080, D6): [`Replicas::with_checks`] adopted with the lint
+    /// alone prepares to a layer whose `code_checks` is the lint, and with
+    /// none to one with none; a kept check the configuration does not
+    /// declare (the typecheck of [`Replicas::broken_check`]) and one kept
+    /// twice are `Config`. The probe drops a check that fails it this
+    /// way, so the gate reports it `NotConfigured`; an adoption that kept
+    /// it would put an unproven check's "passed" into a pull request.
+    fn adopt_keeps_only_kept_checks<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "adopt-keeps-only-kept-checks";
+        let [one, none, undeclared, twice] = ADOPT_CHECK_CHECKS else {
+            return Err(violation(PORT, clause, String::from("four sub-checks")));
+        };
+        let adopt_with = |config: &ReplicaConfig, checks: Vec<CodeCheck>| {
+            let suites = call(clause, "suites", r.adapter.suites(config))?;
+            let egress = call(clause, "egress", r.adapter.egress(config))?;
+            let adoption = Adoption {
+                minimums: minimums(&suites),
+                egress,
+                checks,
+            };
+            Ok::<_, Violation>(r.adapter.adopt(config, &adoption))
+        };
+        for (sub, checks) in [(one, vec![CodeCheck::Lint]), (none, Vec::new())] {
+            let adopted = adopt_with(&r.with_checks, checks.clone())?.map_err(|error| {
+                violation(
+                    PORT,
+                    clause,
+                    format!("{sub}: adopt keeping {checks:?} gave {error:?}"),
+                )
+            })?;
+            let prepared = prepare(r, clause, &adopted)?;
+            let got = call(clause, "code_checks", r.adapter.code_checks(&prepared))?;
+            ensure(got == checks, PORT, clause, || {
+                format!("{sub}: adopt keeping {checks:?} gave a configuration declaring {got:?}")
+            })?;
+        }
+        let got = adopt_with(&r.broken_check, vec![CodeCheck::Typecheck])?;
+        ensure(refused_with_detail(&got), PORT, clause, || {
+            format!(
+                "{undeclared}: adopt keeping a typecheck the configuration does not declare gave \
+                 {got:?}, expected Config"
+            )
+        })?;
+        let got = adopt_with(&r.with_checks, vec![CodeCheck::Lint, CodeCheck::Lint])?;
+        ensure(refused_with_detail(&got), PORT, clause, || {
+            format!("{twice}: adopt keeping the lint twice gave {got:?}, expected Config")
+        })
     }
 }
 

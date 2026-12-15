@@ -583,6 +583,15 @@ Prepare pod of 5 processes, the loader's minimum with artifacts
 (ADR-070, D5), with the image's own `sh`, `mkdir` and `base64`, checks
 it with `sha256sum` in a step and reads the sealed copy in a `Verify`
 pod (ADR-070, D4); it prints the time of every placement exec. Its
+`replica::check_probe_shapes` probes six shapes of a code check on
+`node:22` alone through `probe_checks` (#281, ADR-080): a vacuous pair,
+a lint that exits 0 on what it finds, honest `grep` stand-ins, the
+honest pair around a setup step that fails when it sees a plant, and the
+same pair around setups that rewrite, link or remove some or all of the
+places, which the probe then leaves alone and names, each
+in pod L (the lint plant at every place) and pod T (the type plant),
+the pod starting from the base with the plant written around the check
+runs only, and pins the raw runs. Its
 `replica::cal_diy` runs the shipped `replicas/cal-diy.toml`
 (Cal.diy at a pinned commit, ADR-058) the same way, from the fetch to
 the baseline, four single tests and the data copies, and prints every
@@ -602,9 +611,16 @@ the Prettier version `prisma-kysely` resolves; the exposure probe
 and the tools' exit codes, printed; a pod P with a planted finding per
 check, which must be `Findings` naming the file; and a pod G whose
 `packages/prisma/.env` is a file, which the guard setup step must refuse
-with no pod left. It needs about 14 GB of memory (13.4-13.6 GB
-measured on the hosted runners) and 10 GB of disk and takes about 20
-to 30 minutes there, so `oci-acceptance` skips it. Its
+with no pod left; then the code-check probe (#281, ADR-080): the probe's
+candidates and the share the content skip drops, the Biome and tsc
+versions and Biome per rule of the lint plant on the places under a lint
+path at the end of the main pod, and pods L and T through
+`probe_checks`, where the lint must report L and stay clean on T and the
+typecheck the other way round (T's TypeScript codes and the writes'
+execs and seconds printed), once on the drawn places and once with one
+place in `packages/platform/types`, which setup compiles. It needs about 14 GB of memory (13.4-13.6 GB
+measured on the hosted runners) and 10 GB of disk and takes about 28
+to 40 minutes there, so `oci-acceptance` skips it. Its
 `replica::documenso` runs the shipped `replicas/documenso.toml`
 (Documenso at a pinned commit, ADR-068) on the same driver
 (`tests/replica/driver.rs`): the skia-canvas binary fetched on the
