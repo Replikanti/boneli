@@ -662,7 +662,10 @@ fn plant_groups(n: usize, edges: &BTreeSet<(usize, usize)>) -> Vec<Vec<usize>> {
 /// Integrity B for the tokens planted between suites (#303, ADR-082 D1):
 /// each must be in the workspace after the run as the runner planted it,
 /// an added empty regular file. A token removed, rewritten or made
-/// anything else is counted, never named.
+/// anything else is counted, never named. It reads the workspace after
+/// the last suite only: a token hidden and put back inside one suite
+/// passes it, which takes a command that recognizes the tokens (ADR-082
+/// D2, ADR-072's residual 1).
 fn later_tokens_problem(counted: &[Counted], changes: &[Change]) -> Option<String> {
     let planted = |path: &RelativePath| {
         changes.iter().any(|c| {
@@ -2023,9 +2026,10 @@ impl BuildEnvironment<'_> {
     /// when every one is. Integrity B admits additions only: a test file
     /// with its block, or a first suite's token, changed or removed is
     /// refused as any changed tracked file is, and so is a later suite's
-    /// token that is not there as an added empty file. A token or a mark is
-    /// named in a detail only by its count, so no feedback carries a
-    /// token's name.
+    /// token that is not there as an added empty file after the last suite
+    /// (one hidden and put back inside a suite is not seen, ADR-082 D2). A
+    /// token or a mark is named in a detail only by its count, so no
+    /// feedback carries a token's name.
     fn counted_run(
         &self,
         pod: &ReplicaPodId,

@@ -28,9 +28,13 @@ still totals 2 x 8 lines (Alternatives, (a)).
 Two further things break under overlap. The plant pods of ADR-072 D7 hold
 every suite's plant file in one pod and run each suite there, so a suite
 whose files include another suite's plant name (Cal.diy's `unit` runs
-`boneli-plant.timezone.test.ts`) reports it twice, which J6 refuses; this
-is inferred from `plants()` and Cal.diy's pinned workspace, since that run
-stopped at J7 first. And the counted blocks wait with `setTimeout`, so a
+`boneli-plant.timezone.test.ts`) reports it twice, which J6 refuses. On
+the fixture of `agent::env_builder_overlap` this was observed in a real
+pod with the plant groups of D3 turned off: `scripted_overlap` was
+refused by J6 Routing with `suite node: PassFail Suite: the name "boneli
+plant pass" occurs 2 times in the report` (QA of this PR). For Cal.diy it
+stays inferred from `plants()` and the pinned workspace, since run
+48952501286 stopped at J7 first. And the counted blocks wait with `setTimeout`, so a
 test file that turns fake timers on at its top and leaves them on
 (Node's `mock.timers`, vitest's `vi.useFakeTimers()`) holds the waits and
 the uncaught error: measured on Node 22.22.2, the timeout and uncaught
@@ -92,17 +96,34 @@ times leaves its cell empty against its report, and another suite's
 surplus never makes up for it, since it sits in that suite's cell.
 
 What a suite can do to another's lines: a later suite's token does not
-exist before its boundary and carries an id the pod has not seen; an
-earlier token is newest only if the newer one was hidden, which integrity
-B refuses and which leaves two executions or lines against a report
-without f in the earlier cell. The broker keeps lines outside the pod,
-so a suite can neither take one back nor replay one into another cell. A
-service started before the run lands its executions in the cell of the
-suite running at the time, which refuses them as a second execution or as
-lines without report cases; a service that waits for a token and writes
-lines itself names the plants' channel, ADR-072's residual 1. ADR-072's
-residuals 1 to 5 are unchanged; residual 2 (a retry by repository test
-name in the process) applies per suite as it applied per run.
+exist before its boundary and carries an id the pod has not seen. An
+earlier token is the newest only while every newer one is hidden, and
+integrity B looks once, at the workspace after the last suite: a token
+still hidden at the end is refused, one hidden and put back inside a
+suite is not. So a command of suite k can rename T(f, k) away, run f
+again, which then takes T(f, k-1) and sends its lines into the earlier
+cell, and rename T(f, k) back; with suite k-1's report written to hold
+f's counted cases with their first outcomes while its own command never
+ran f, both cells read sound, and the rerun inside suite k hides a
+failing repository case (review run 1 of #303, a use case and the real
+block on Node 22.22.2). Doing that takes a command written to recognize
+the runner's token names and the counted cases (their names in the
+block, the first outcome of each), which is ADR-072's residual 1. It
+gives such a command nothing residual 1 does not: before this ADR the
+same command could strip the block from a copy of f and rerun the copy,
+which sends no line at all. Closing it would need the runner to fix the
+tally at each boundary and refuse a later line under an earlier suite's
+token, which needs a drain of the broker at the boundary and meets
+alternative (c)'s arrival race; this ADR does not do it.
+
+The broker keeps lines outside the pod, so a suite can neither take one
+back nor replay one into another cell. A service started before the run
+lands its executions in the cell of the suite running at the time, which
+refuses them as a second execution or as lines without report cases; a
+service that waits for a token and writes lines itself names the plants'
+channel, ADR-072's residual 1. ADR-072's residuals 1 to 5 are unchanged;
+residual 2 (a retry by repository test name in the process) applies per
+suite as it applied per run.
 
 `covered[k]`, the places a plant may go for suite k, becomes the places
 of files routed to k that ran in suite k; ADR-072 counted any suite.
@@ -139,17 +160,39 @@ it stay planted and none after it is written, as with one exec per file.
 Non-empty files keep `PLANT_SCRIPT` in order; the port's contract does
 not change.
 
-One exec takes at most 98,301 bytes of path arguments, each
-`/workspace/<path>` with its NUL: the artifact placement's chunk
-(ADR-070 D4). Linux gives an exec's arguments and environment at least
-32 pages, 131,072 bytes, whatever the stack limit (`fs/exec.c`); the
-paths, one 8-byte pointer per path (a path is at least 12 bytes with its
-NUL, so at most 8,192 paths and 65,536 bytes of pointers) and the
-script's few hundred bytes stay inside that. Without it a boundary costs
-one exec per counted file: 451 test files at Cal.diy's pinned commit,
-counted from the commit's tree by the suffixes and vitest's default
-names. Their token paths come to 52,478 bytes with a 26-character id, so
-one exec per boundary.
+One exec takes at most 98,301 bytes of path arguments, the artifact
+placement's chunk (ADR-070 D4), each `/workspace/<path>` charged with
+its NUL and the 8 bytes of its `argv` pointer (`PLANT_BATCH_BYTES`,
+`PLANT_POINTER_BYTES`). Linux takes an exec's argument and environment
+strings and their pointers out of one budget, a quarter of the stack
+limit but never less than 131,072 bytes (`ARG_MAX`, `bprm_stack_limits`
+in `fs/exec.c`), so 131,072 under any stack limit up to 512 KiB. Beside
+the paths the exec holds the program path twice (the file name the
+kernel copies and `argv[0]`), `-c`, the script and `boneli-plant` with
+their four pointers, 539 bytes, and no environment: the batch passes
+none, and neither the pod adapter nor the sandbox adds a variable to an
+exec (no shim on this exec, nothing inherited), so a batch stays 32,232
+bytes under the floor. A path costs at least 21 bytes (`/workspace/x`),
+so a batch holds at most 4,681 paths. Should the kernel refuse an exec
+all the same (`E2BIG`), the plant call fails, naming the batch, and the
+counted run refuses the attempt at `Planted`, never a pass. The rule as
+first proposed charged no pointer, and review and QA of this PR showed it
+wrong: under a 256 KiB stack 4,095 paths of 24 bytes with their NULs
+(98,280 bytes, one exec under that rule) fail with `E2BIG`, while 3,640
+of 27 bytes pass (QA's measurement). `plant_batch_execs_under_a_small_stack`
+runs that one exec of 4,095 on the host's kernel, which must refuse it,
+and the two batches this rule makes of the same paths (3,071 and 1,024),
+which it must take.
+
+Without the batch a boundary costs one exec per counted file. Cal.diy's
+pinned commit (`ae027bb7`) has 451 test files by its suites' suffixes
+and vitest's default names, counted from the commit's tree: 436 by the
+default names and 15 more `*.integration-test.ts`. A boundary's token
+path is `/workspace/<file>-run-RR-SS-<id>-<n>`, `<n>` the file's number
+in the sorted list from 0; with an id of 26 characters, an assumption
+(this repository has no production `Ids`; the acceptance rig's are 13),
+the 451 paths with their NULs come to 52,478 bytes, and with their
+pointers to 56,086, so one exec per boundary.
 
 ### D5. Waits that call no timer function
 
@@ -177,15 +220,17 @@ file loaded, as Node's does.
 
 - **Positive:** a configuration whose suites run one file each once is
   judged, and a rerun in any suite is refused in that suite's cell, in
-  either suite order. Counted cases fail by their kinds under a file's
+  either suite order, unless the command recognizes the tokens and
+  counted cases (D2, ADR-072's residual 1). Counted cases fail by their kinds under a file's
   fake timers in `node:test`.
 - **Negative:** a counted run plants `suites - 1` times, one exec each at
   Cal.diy's size, and a configuration with overlap opens two more plant
   pods per extra group (Cal.diy: +2 pods per attempt, each about one
   suite run). The tally session of a counted run still caps at 512
   counted executions (`MAX_COUNTED_FILES`, 4,096 lines / 8 words), now
-  over all suites; Cal.diy has 437 with its timezone suite, Documenso 37,
-  the fixture 4 with the overlap file. A run over the cap is refused as
+  over all suites; Cal.diy has 437 with its timezone suite
+  (replica-acceptance run 48952501286), Documenso 37, the fixture 4 with
+  the overlap file. A run over the cap is refused as
   an incomplete record, never green.
 - **Unchanged:** an `Operator` build's runs, the commit's checkout, the
   adopted configuration and ADR-072's residuals.

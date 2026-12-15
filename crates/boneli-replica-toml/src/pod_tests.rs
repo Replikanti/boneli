@@ -3667,18 +3667,23 @@ fn plant_script_execs(rig: &Rig) -> Vec<(bool, Vec<String>)> {
         .collect()
 }
 
-/// Empty files whose arguments (`/workspace/<path>` and its NUL) come to
-/// `bytes` in all, at the workspace's root: 212 bytes each but the last.
+/// What a path costs a batch (#303, ADR-082 D4): `/workspace/<name>`,
+/// its NUL and its `argv` pointer.
+fn charge(name: &str) -> usize {
+    "/workspace/".len() + name.len() + 1 + crate::pod::PLANT_POINTER_BYTES
+}
+
+/// Empty files whose charges ([`charge`]) come to `bytes` in all, at the
+/// workspace's root: 220 bytes each but the last.
 fn empty_files(tag: &str, bytes: usize) -> Vec<(RelativePath, Vec<u8>)> {
-    let argument = |name: &str| "/workspace/".len() + name.len() + 1;
     let mut files = Vec::new();
     let mut left = bytes;
     let mut n = 0;
     while left > 0 {
         let fixed = format!("{tag}{n:05}-");
-        let wanted = if left >= 212 + 212 { 212 } else { left };
-        let name = format!("{fixed}{}", "x".repeat(wanted - argument(&fixed)));
-        assert_eq!(argument(&name), wanted);
+        let wanted = if left >= 220 + 220 { 220 } else { left };
+        let name = format!("{fixed}{}", "x".repeat(wanted - charge(&fixed)));
+        assert_eq!(charge(&name), wanted);
         left -= wanted;
         n += 1;
         files.push((path(&name), Vec::new()));
@@ -3686,10 +3691,43 @@ fn empty_files(tag: &str, bytes: usize) -> Vec<(RelativePath, Vec<u8>)> {
     files
 }
 
+/// `count` empty files of 12-character names, so each argument is 24
+/// bytes with its NUL and each charge 32.
+fn short_files(tag: char, count: usize) -> Vec<(RelativePath, Vec<u8>)> {
+    (0..count)
+        .map(|n| {
+            let name = format!("{tag}{n:011}");
+            assert_eq!(charge(&name), 32);
+            (path(&name), Vec::new())
+        })
+        .collect()
+}
+
+/// What an exec costs the kernel's argument budget (`bprm_stack_limits`
+/// in `fs/exec.c`): the file name it copies, every argument string
+/// (`argv[0]` the program) and environment string with its NUL, and a
+/// pointer for each.
+fn exec_bytes(command: &boneli_app::Command) -> usize {
+    let strings = 2 * (command.program.len() + 1)
+        + command.args.iter().map(|a| a.len() + 1).sum::<usize>()
+        + command
+            .environment
+            .iter()
+            .map(|(k, v)| k.len() + v.len() + 2)
+            .sum::<usize>();
+    let pointers = 1 + command.args.len() + command.environment.len();
+    strings + pointers * crate::pod::PLANT_POINTER_BYTES
+}
+
+/// The kernel's argument budget under a stack limit of at most 512 KiB:
+/// `ARG_MAX`.
+const KERNEL_ARGUMENT_FLOOR: usize = 131_072;
+
 /// Consecutive empty files go in one exec of the batch script while their
-/// arguments fit 98,301 bytes (#303, ADR-082 D4): exactly that many is one
-/// exec, one byte more two. A file with content between them keeps its
-/// own exec of the plant script, in order. No content goes along.
+/// charges, path, NUL and pointer, fit 98,301 bytes (#303, ADR-082 D4):
+/// exactly that many is one exec, one byte more two. A file with content
+/// between them keeps its own exec of the plant script, in order. No
+/// content goes along.
 #[test]
 fn plant_writes_empty_files_in_one_exec() {
     let rig = Rig::new();
@@ -3742,6 +3780,97 @@ fn plant_writes_empty_files_in_one_exec() {
             (true, vec![String::from("/workspace/m4")]),
         ]
     );
+}
+
+/// Short paths fill a batch with pointers (#303, ADR-082 D4): 4,095
+/// arguments of 24 bytes are 98,280 bytes of
+/// strings, under 98,301, but their pointers add 32,760 and the exec
+/// would pass the kernel's 131,072. Charged 32 each they go in batches of
+/// 3,071 (98,272 bytes) and 1,024, and every exec, the script and
+/// `argv[0]` counted, stays under the floor; so does a full batch of any
+/// paths, since a path's charge is its whole cost.
+#[test]
+fn plant_batch_fits_the_kernel_floor() {
+    let rig = Rig::new();
+    let pod = rig.open(&green()).expect("open");
+    let files = short_files('s', 4_095);
+    rig.pods.plant(&pod, &files).expect("planted");
+    let execs = plant_script_execs(&rig);
+    let sizes: Vec<usize> = execs.iter().map(|(_, paths)| paths.len()).collect();
+    assert_eq!(sizes, [3_071, 1_024]);
+    let batches: Vec<boneli_app::Command> = rig
+        .sandbox
+        .execs()
+        .into_iter()
+        .filter(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::PLANT_EMPTY_SCRIPT))
+        .collect();
+    assert_eq!(batches.len(), 2);
+    let fixed = exec_bytes(&boneli_app::Command {
+        args: batches[0].args[..3].to_vec(),
+        ..batches[0].clone()
+    });
+    // ADR-082 D4 and PLANT_BATCH_BYTES's comment quote it.
+    assert_eq!(fixed, 539);
+    assert!(fixed + crate::pod::PLANT_BATCH_BYTES <= KERNEL_ARGUMENT_FLOOR);
+    for batch in &batches {
+        let paths = &batch.args[3..];
+        let charged: usize = paths
+            .iter()
+            .map(|p| p.len() + 1 + crate::pod::PLANT_POINTER_BYTES)
+            .sum();
+        assert!(charged <= crate::pod::PLANT_BATCH_BYTES, "{charged}");
+        assert_eq!(exec_bytes(batch), fixed + charged);
+        assert!(exec_bytes(batch) <= KERNEL_ARGUMENT_FLOOR);
+    }
+}
+
+/// The shell [`crate::pod::PLANT_EMPTY_SCRIPT`] runs in, started by the
+/// host's `prlimit` under a stack limit of 256 KiB, so the kernel's
+/// argument budget is its floor, 131,072 bytes, with `args` after the
+/// program and no environment, as the batch exec has.
+fn exec_under_a_small_stack(args: &[String]) -> std::process::Output {
+    std::process::Command::new("/usr/bin/prlimit")
+        .args(["--stack=262144", crate::placement::SHELL])
+        .args(args)
+        .env_clear()
+        .output()
+        .expect("prlimit runs")
+}
+
+/// The host's kernel takes each batch the adapter forms of the short
+/// paths of [`plant_batch_fits_the_kernel_floor`] under a stack limit of
+/// 256 KiB, and refuses (`E2BIG`) one exec of all 4,095, which a batch
+/// rule that charged no pointer would form: the shell starts and
+/// fails on the missing `/workspace`, or plants there, but never meets
+/// `Argument list too long`.
+#[test]
+fn plant_batch_execs_under_a_small_stack() {
+    let rig = Rig::new();
+    let pod = rig.open(&green()).expect("open");
+    let files = short_files('k', 4_095);
+    rig.pods.plant(&pod, &files).expect("planted");
+    let batches: Vec<Vec<String>> = rig
+        .sandbox
+        .execs()
+        .into_iter()
+        .filter(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::PLANT_EMPTY_SCRIPT))
+        .map(|c| c.args)
+        .collect();
+    assert_eq!(batches.len(), 2);
+    let too_long = "Argument list too long";
+    let mut whole = batches[0][..3].to_vec();
+    whole.extend(batches.iter().flat_map(|b| b[3..].iter().cloned()));
+    assert_eq!(whole.len(), 3 + 4_095);
+    let out = exec_under_a_small_stack(&whole);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(126), "{err}");
+    assert!(err.contains(too_long), "{err}");
+    for batch in &batches {
+        let out = exec_under_a_small_stack(batch);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(!err.contains(too_long), "{err}");
+        assert!(!matches!(out.status.code(), Some(126 | 127)), "{out:?}");
+    }
 }
 
 /// The batch stops at the first path that fails (#303, ADR-082 D4): an

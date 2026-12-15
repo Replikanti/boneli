@@ -51,8 +51,8 @@
 //!   path, so any entry already there fails the exec, and the files after
 //!   a failure are not written (ADR-072, D4). Consecutive empty files (the
 //!   counted runs' tokens, #303) take one exec of [`PLANT_EMPTY_SCRIPT`]
-//!   per [`PLANT_BATCH_BYTES`] of path arguments, the same rule applied
-//!   to each path in order (ADR-082, D4).
+//!   per [`PLANT_BATCH_BYTES`] of path arguments and their pointers, the
+//!   same rule applied to each path in order (ADR-082, D4).
 //! - **export** is the sandbox's export of the pod's workspace, without
 //!   the dependency layers; **suites** and **adopt** load the
 //!   configuration under the adapter's rules, and adopt renders it in
@@ -197,16 +197,34 @@ else echo \"$0: $p is not the planted file\" >&2; exit 1; fi; \
 done";
 
 /// The most bytes of path arguments one exec of [`PLANT_EMPTY_SCRIPT`]
-/// takes (#303, ADR-082 D4), each `/workspace/<path>` counted with its
-/// NUL: the placement's [`placement::CHUNK_BYTES`], 98,301. Linux copies
-/// an exec's arguments and environment into at least 32 pages, 131,072
-/// bytes, whatever the stack limit (`ARG_MAX` in `fs/exec.c`); the paths,
-/// one pointer of 8 bytes for each (a path is at least 12 bytes with its
-/// NUL, so at most 8,192 of them, 65,536 bytes of pointers) and the
-/// script's few hundred bytes fit that. Cal.diy's 451 test files at its
-/// pinned commit give 52,478 bytes of token paths with 26-character ids,
-/// one exec per suite boundary (computed from the commit's tree).
+/// takes (#303, ADR-082 D4), each `/workspace/<path>` charged with its
+/// NUL and [`PLANT_POINTER_BYTES`] for its `argv` pointer: the
+/// placement's [`placement::CHUNK_BYTES`], 98,301.
+///
+/// Linux takes an exec's argument and environment strings and their
+/// pointers out of one budget: a quarter of the stack limit, never less
+/// than 131,072 bytes (`ARG_MAX`, `bprm_stack_limits` in `fs/exec.c`), so
+/// 131,072 under any stack limit up to 512 KiB. Beside the batch the exec
+/// holds the program path twice (the file name the kernel copies and
+/// `argv[0]`), `-c`, the script, [`PLANT_NAME`] and their four pointers,
+/// 539 bytes, and no environment: the batch passes none, and neither the
+/// sandbox nor this adapter adds a variable to an exec (no shim, no
+/// inherited environment). 98,301 + 539 leaves 32,232 bytes under the
+/// floor; `plant_batch_fits_the_kernel_floor` adds it up, and
+/// `plant_batch_execs_under_a_small_stack` runs the largest batch of the
+/// shortest paths on the host's kernel under a stack limit of 256 KiB. A
+/// path counts at least 21 bytes (`/workspace/x`, its NUL and its
+/// pointer), so a batch holds at most 4,681 paths. Cal.diy's 451 test
+/// files at its pinned commit give 56,086 bytes of token paths this way
+/// with ids of an assumed 26 characters (ADR-082, D4), one exec per
+/// suite boundary. An exec the kernel refuses all the same (`E2BIG`)
+/// fails the plant call, naming the batch; the env builder's counted run
+/// then refuses the attempt at the step `Planted`.
 pub const PLANT_BATCH_BYTES: usize = placement::CHUNK_BYTES;
+
+/// What [`PLANT_BATCH_BYTES`] charges a path for its `argv` pointer: 8
+/// bytes on the 64-bit targets the runner builds for.
+pub const PLANT_POINTER_BYTES: usize = 8;
 
 /// The start line of a probe file's write (ADR-080, D3): `$1`, its
 /// absolute path under `/workspace`, must be a regular file and no link,
@@ -1888,8 +1906,9 @@ where
     /// Writes each file with [`PLANT_SCRIPT`] in the first container, in
     /// order, after [`plant_problem`] passed every one; the first write
     /// that fails ends it (ADR-072, D4). Consecutive empty files go in
-    /// batches of at most [`PLANT_BATCH_BYTES`] of path arguments, one exec
-    /// of [`PLANT_EMPTY_SCRIPT`] each (#303, ADR-082 D4).
+    /// batches of at most [`PLANT_BATCH_BYTES`] of path arguments and their
+    /// pointers, one exec of [`PLANT_EMPTY_SCRIPT`] each (#303, ADR-082
+    /// D4).
     fn plant_in(
         &self,
         pod: &Pod<D>,
@@ -1910,12 +1929,13 @@ where
             let mut bytes = 0;
             while let Some((path, content)) = files.get(n + batch.len()) {
                 let arg = argument(path);
-                if !content.is_empty()
-                    || (!batch.is_empty() && bytes + arg.len() + 1 > PLANT_BATCH_BYTES)
+                // The path, its NUL and its pointer (PLANT_BATCH_BYTES).
+                let charge = arg.len() + 1 + PLANT_POINTER_BYTES;
+                if !content.is_empty() || (!batch.is_empty() && bytes + charge > PLANT_BATCH_BYTES)
                 {
                     break;
                 }
-                bytes += arg.len() + 1;
+                bytes += charge;
                 batch.push(arg);
             }
             let count = batch.len();

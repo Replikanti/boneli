@@ -172,7 +172,10 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
   token where the suite's report holds the file, and not at all where it
   does not, every case once with its first run's outcome (ADR-082, D2).
   A rerun or a retry shows as a second execution in that suite, whatever
-  another suite that runs the file too does.
+  another suite that runs the file too does. A command written to
+  recognize the runner's tokens and counted cases can still hide a
+  suite's token for a rerun and put it back, so the rerun lands in an
+  earlier suite's cell (ADR-082 D2, ADR-072's residual 1).
 
 An agent's configuration may declare `[checks.lint]` and
 `[checks.typecheck]`, each within the policy's `max_command` (ADR-080,
