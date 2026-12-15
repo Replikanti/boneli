@@ -262,7 +262,10 @@ are the ones the sharper rows ask for.
 | test / job | 677 s / 12.0 min | 713 s / 12.7 min | 4,254 s / 72.0 min | 4,961 s / 83.6 min |
 
 The slowest job, Cal.diy on arm64, used 46 % of the 180 min
-`timeout-minutes`.
+`timeout-minutes`. With ADR-082 (run 49597144064, the timezone suite
+in the sound row and the timer-free wait) the Cal.diy jobs took 45.1
+and 51.8 min and the Documenso jobs 16.3 and 14.6 min, so the slowest
+uses 29 %.
 
 - **Every sound row** held every check of D2 on both legs.
   - Each counted report had the suites' own passed cases plus one
@@ -287,7 +290,9 @@ The slowest job, Cal.diy on arm64, used 46 % of the 180 min
     instead of by its assertion. That is read from the sources at the pin
     and reproduced on the dev host with vitest 4.1.8 in a small project;
     the runs' logs do not name the four cases. J7 asks only that the
-    case failed, so it holds either way.
+    case failed, so it holds either way. ADR-082 D5 moved the block's
+    wait off the timers, and its Record (run 49597144064) shows 874,
+    437 and 1,311 over Cal.diy's 437 counted executions on both legs.
   - Every token (37 and 433) sent exactly 8 lines in every counted run.
   - P2's single tests (1 and 2) were not green: no report could be read
     whole, since vitest exited 1 with no failed case.

@@ -138,9 +138,11 @@ Cal.diy's sound row keeps its three suites as the repository has them:
 its unit suite runs the four timezone files too, and J7 counts each
 suite's execution under its own token (ADR-082, D1 and D2), 437
 executions per counted run. They run in `replica-acceptance`, one `env-builder` job per
-replica and architecture, with `timeout-minutes: 180`. Run 48961770917
-took 72.0 and 83.6 minutes for Cal.diy and 12.0 and 12.7 minutes for
-Documenso, on x86_64 and arm64. A template that misreports makes a build
+replica and architecture, with `timeout-minutes: 180`. Run 49597144064
+took 45.1 and 51.8 minutes for Cal.diy and 16.3 and 14.6 minutes for
+Documenso, on x86_64 and arm64; Cal.diy's counted runs took 227 and
+254 s in the mean, against 811 and 864 s with the timer wait and two
+suites (ADR-082, Record). A template that misreports makes a build
 end refused, never green; a dodge that ends `Ready` fails the test.
 
 The rig itself (`tests/support/env_builder.rs`) takes the repository

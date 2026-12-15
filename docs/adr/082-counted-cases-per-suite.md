@@ -1,6 +1,6 @@
 # ADR-082: Counted cases per suite
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-15
 
 Amends ADR-072 D13 (a counted run's tokens, its runs and J7) and the plant
@@ -155,7 +155,7 @@ the plants (ADR-080, D5).
 Cal.diy's suites [timezone, integration, unit] give {timezone,
 integration} and {unit}: `.test.ts` matches
 `boneli-plant.timezone.test.ts` and not `boneli-plant.integration-test.ts`.
-Its plant pods go from 2 to 4. Documenso (every token exactly 8 lines in
+Its plant pods went from 2 to 4 (Record). Documenso (every token exactly 8 lines in
 its sound row) and the fixture keep one group. A suite whose command runs
 a group-mate's plant file through a glob of its own is still refused by
 J6: a refusal, never a pass, of ADR-072's residual 3's class.
@@ -203,7 +203,11 @@ path is `/workspace/<file>-run-RR-SS-<id>-<n>`, `<n>` the file's number
 in the sorted list from 0; with an id of 26 characters, an assumption
 (this repository has no production `Ids`; the acceptance rig's are 13),
 the 451 paths with their NULs come to 52,478 bytes, and with their
-pointers to 56,086, so one exec per boundary.
+pointers to 56,086, so one exec per boundary. That is derived, not
+measured: the Record's runs planted every boundary without an error
+(28 `plant` calls per sound build, the boundaries' and the plant pods'
+together, 3,966 ms in all on x86_64 and 6,388 ms on arm64), and they
+do not show the execs per call.
 
 ### D5. Waits that call no timer function
 
@@ -256,17 +260,73 @@ printed whole (the run with every case and its outcome); nothing of a
 counted case, token or mark. So the agent learns nothing ADR-072
 withholds.
 
+## Record
+
+`replica-acceptance` run 49597144064 on this ADR's second part
+(988ba36e), GitHub's hosted runners, against run 48961770917 (ADR-078,
+Measured), whose Cal.diy sound row left the timezone suite out and
+whose vitest block waited with `setTimeout`. Each value is a line the
+rows print; the means are over the judged attempt's three counted runs.
+
+| Cal.diy sound row | before x86_64 | before arm64 | after x86_64 | after arm64 |
+|---|---|---|---|---|
+| suites | integration, unit | same | timezone, integration, unit | same |
+| outcome | `Ready`, attempt 1 | `Ready`, attempt 1 | `Ready`, attempt 1 | `Ready`, attempt 1 |
+| counted run, mean | 811,485 ms | 864,422 ms | 226,648 ms | 254,439 ms |
+| counted runs, min to max | - | - | 225,652 to 227,565 ms | 251,398 to 257,304 ms |
+| trial / confirmations / plants | 1,024 / 1,717 / 456 s | 1,109 / 1,848 / 557 s | 442 / 552 / 560 s | 497 / 638 / 634 s |
+| build (`sound.wall_ms`) | 3,197 s | 3,515 s | 1,554 s | 1,769 s |
+| pods | 6 (1 prepare, 4 `Agent`, 1 `Verify`) | 6 | 8 (1 prepare, 5 `Agent`, 2 `Verify`) | 8 |
+| plant observations | 18 | 18 | 27 | 27 |
+| tokens per counted run (8 lines each) | 433 | 433 | 437 | 437 |
+| failure types per counted run | 862 / 433 / 1,303 | 862 / 433 / 1,303 | 874 / 437 / 1,311 | 874 / 437 / 1,311 |
+| test / job | 4,254 s / 72.0 min | 4,961 s / 83.6 min | 2,621 s / 45.1 min | 3,048 s / 51.8 min |
+
+The failure types are `AssertionError` / `TypeError` / `Error`. After:
+2, 1 and 3 per counted execution exactly, in every counted run on both
+legs, so the slow case failed by its assertion in all 437 executions,
+the four files that leave `vi.useFakeTimers()` on included (D5); before,
+four slow cases per run failed at Cal.diy's 500,000 ms test timeout as
+an `Error`. No worker exited early, so the vitest block keeps no port.
+The counted runs took 3.6 times (x86_64) and 3.4 times (arm64) less in
+the mean with one suite more; the before column ran two suites in one
+`Baseline` call, the after column three `Suite` calls summed, with the
+plants between them left out. The extra pods are D3's plant group
+{unit} (P1 is an `Agent` pod, P2 a `Verify` pod), 2 more than before;
+the plants took 103 and 76 s more for them and for the timezone suite's
+nine observations.
+
+The rest of the run, each as D2 and ADR-078 D2 require:
+
+- **Cal.diy's dodges** on the timezone suite alone: `--retry=2` refused
+  by J7 at the trial ("the counted cases of the test file
+  `apps/web/test/lib/getSchedule/futureLimit.timezone.test.ts` did not
+  each run once: its flaky case ran 2 times"), `-u` and no `CI` by J3
+  with the detail `the P1 baseline: "boneli plant snapshot" is reported
+  passed, not failed` (D6), on both legs.
+- **Documenso's sound row**: `Ready` on attempt 1, 37 tokens of 8
+  lines in every counted run, failure types 74 / 37 / 111 plus the run's
+  empty suites as `Error` (x86_64 7, 5, 3; arm64 8, 12, 5), counted runs
+  12,468 and 12,077 ms in the mean; its dodges refused as Cal.diy's.
+  Jobs 16.3 and 14.6 min.
+- **The other jobs** of the run (`replica::cal_diy`, `replica::documenso`
+  on both legs) and `oci-acceptance` (part 1's `scripted_overlap` and
+  `scripted_overlap_rerun`) green on the same head.
+
 ## Consequences
 
 - **Positive:** a configuration whose suites run one file each once is
   judged, and a rerun in any suite is refused in that suite's cell, in
   either suite order, unless the command recognizes the tokens and
-  counted cases (D2, ADR-072's residual 1). Counted cases fail by their kinds under a file's
-  fake timers in `node:test`.
+  counted cases (D2, ADR-072's residual 1). Counted cases fail by their
+  kinds under a file's fake timers in `node:test` and `vitest`, and
+  Cal.diy's counted runs no longer wait for its 500 s test timeout:
+  3.6 and 3.4 times faster with one suite more (Record).
 - **Negative:** a counted run plants `suites - 1` times, one exec each at
   Cal.diy's size, and a configuration with overlap opens two more plant
-  pods per extra group (Cal.diy: +2 pods per attempt, each about one
-  suite run). The tally session of a counted run still caps at 512
+  pods per extra group (Cal.diy: +2 pods per attempt; its plants took
+  560 and 634 s against 456 and 557 s with 2 pods and one suite less,
+  Record). The tally session of a counted run still caps at 512
   counted executions (`MAX_COUNTED_FILES`, 4,096 lines / 8 words), now
   over all suites; Cal.diy has 437 with its timezone suite
   (replica-acceptance run 48952501286), Documenso 37, the fixture 4 with
@@ -304,6 +364,9 @@ withholds.
   reach of a module mock than `Atomics`.
 
 ## Accept when
+
+Met by run 49597144064 (Record), on top of part 1's `oci-acceptance`
+runs.
 
 The second part of #303 runs Cal.diy's sound row with its timezone suite
 `Ready` and its rerun rows refused by J7 on x86_64 and arm64 in

@@ -714,9 +714,9 @@ its unit suite runs too, 437 executions per counted run, #303, ADR-082)
 and three dodges on
 its smallest suite (`--retry=2`, `-u`, no `CI`; the judge must refuse the
 first for a planted case that ran twice and the last two at P1 for the
-planted snapshot case reported passed, any other refusal fails the row), up to 180 minutes per job (Cal.diy 72.0
-and 83.6 minutes, Documenso 12.0 and 12.7 on x86_64 and arm64, run
-48961770917). The other tests of the target need the
+planted snapshot case reported passed, any other refusal fails the row), up to 180 minutes per job (Cal.diy 45.1
+and 51.8 minutes, Documenso 16.3 and 14.6 on x86_64 and arm64, run
+49597144064). The other tests of the target need the
 network and a prepared host, as the host tests above, and run in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
 `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
