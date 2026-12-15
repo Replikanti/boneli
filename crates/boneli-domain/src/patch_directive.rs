@@ -22,11 +22,32 @@
 //! re-indented; one whose covered line the fix edits does not (ADR-081,
 //! D2).
 //!
+//! Two additions bind what a base range reaches (ADR-083). A range start,
+//! a range end or a configuration comment also counts as *live* when no
+//! block comment can be open at the start of its opener's line: a start
+//! or a configuration comment made live, and an end or a configuration
+//! comment made inert, are refused (D1). And per tool, every line has a
+//! *balance*, its tool's range starts minus range ends above it, the
+//! line's own starts included, once over every range directive and once
+//! over the live ones only, each once as it is and once clamped, where an
+//! end adds nothing while the balance reads 0 or less: a fix that raises
+//! any of the four balances of a line the base holds, its added copies set
+//! aside, widens a range and is refused as that tool's start (D2). The
+//! clamped ones show a start moved below its own end; the unclamped ones
+//! an end of another rule moved down. In the fix's balances an end counts
+//! only as one of the base's copies of its site, the last ones in the
+//! file, so an end token no tool reads that the fix adds (prose, a string)
+//! does not lower a widened range's balance again; an end the fix adds can
+//! only narrow a range, so leaving it out hides no widening. Such a token
+//! the base holds, a start or an end, still counts (ADR-083 known limit 6).
+//!
 //! The judgement is n log n in the sides' length: per line model, one sort
 //! gives every line of both sides an identity, one backward and one
 //! forward pass find the sites, whose lines are identities and whose
 //! comment texts are numbered chains, so two sites compare in constant
-//! time; counted by [`Work`].
+//! time, one sort matches the fix's ends to the base's counts, one pass
+//! per side sums the balances, and one more sort groups them; counted by
+//! [`Work`].
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -287,6 +308,15 @@ pub(crate) struct Work {
     pub(crate) compared: usize,
     /// Chain steps: one per link of a continuation or a prefix chain.
     pub(crate) chained: usize,
+    /// Balance work (ADR-083 D4): one per line of the pass that sums the
+    /// balances, one per end of the fix and per base end key passed while
+    /// they are matched, one per `(identity, slot, side, balance)` tuple,
+    /// and one per comparison of the sort of the fix's ends and of the
+    /// sort that groups the tuples. At most 12 tuples per non-blank line,
+    /// four per tool, at most one end per 13 bytes, and both sorts are
+    /// n log n: the tests bound it by 4 t (log2 t + 2) for
+    /// t = 13 lines + bytes / 13.
+    pub(crate) balanced: usize,
 }
 
 /// Adds `n` to a counter.
@@ -483,6 +513,13 @@ impl Block {
 /// - File kinds: whether only comments are above (TypeScript reads its
 ///   pragmas only there) and, when they are, the chain of the non-blank
 ///   lines above (finding 5).
+/// - `opener`, `open`: range starts, range ends and configuration
+///   comments only (ADR-083 D1). `open` is whether a block comment can be
+///   open at the start of the line that holds the directive's opener, so
+///   whether the tools may read the directive as part of an earlier
+///   comment; `opener` is that line when the label sits on a later line,
+///   else [`NONE`]. `open` is last, so the sites of one [`Site::key`] sort
+///   together.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 struct Site {
     directive: Directive,
@@ -494,12 +531,73 @@ struct Site {
     near: usize,
     leading: bool,
     above: usize,
+    opener: usize,
+    open: bool,
+}
+
+impl Site {
+    /// The site with `open` cleared: the merge counts the sites of one key
+    /// and, of those, the live ones (ADR-083 D1).
+    fn key(self) -> Site {
+        Site {
+            open: false,
+            ..self
+        }
+    }
+}
+
+/// The tools whose ranges ADR-083 D2 balances: 0 ESLint, 1 oxlint, 2
+/// Biome.
+const TOOLS: usize = 3;
+
+/// The balances of a line, four per tool (ADR-083 D2): slot `tool` reads
+/// every range directive of the tool, slot `TOOLS + tool` only the live
+/// ones (D1), and slots `2 * TOOLS + tool` and `3 * TOOLS + tool` are the
+/// same two clamped, where an end adds nothing while the slot reads 0 or
+/// less.
+const SLOTS: usize = 4 * TOOLS;
+
+/// Per tool, the start kind a widened range of it is refused as.
+const RANGE_STARTS: [Directive; TOOLS] = [
+    Directive::EslintDisable,
+    Directive::OxlintDisable,
+    Directive::BiomeIgnoreStart,
+];
+
+impl Directive {
+    /// The tools that read this kind as a range start or end: oxlint
+    /// reads the `eslint-` forms too (ADR-081 D1), so an ESLint range
+    /// counts for both.
+    fn range_tools(self) -> &'static [usize] {
+        match self {
+            Directive::EslintDisable | Directive::EslintEnable => &[0, 1],
+            Directive::OxlintDisable | Directive::OxlintEnable => &[1],
+            Directive::BiomeIgnoreStart | Directive::BiomeIgnoreEnd => &[2],
+            _ => &[],
+        }
+    }
 }
 
 /// Every site of one side, sorted, and the occurrence count of each kind.
+/// `ranges` holds the side's range starts and ends in file order, `filled`
+/// whether each line is non-blank (ADR-083 D2), and `tools` whether the
+/// side holds a range directive of each tool.
 struct Sites {
     sites: Vec<Site>,
     counts: [usize; DIRECTIVES],
+    ranges: Vec<Range>,
+    filled: Vec<bool>,
+    tools: [bool; TOOLS],
+}
+
+/// A range start or end of one side, in file order (ADR-083 D2): its line,
+/// its kind, whether it is live (D1), and its site's key.
+#[derive(Clone, Copy)]
+struct Range {
+    line: usize,
+    directive: Directive,
+    live: bool,
+    key: Site,
 }
 
 /// Compares two lines byte by byte, counting the bytes compared.
@@ -677,7 +775,8 @@ fn first_text_in(line: &str, offset: usize, open: Pair<bool>, work: &mut Work) -
 
 /// The sites of one side: one backward pass (the next code line, the next
 /// non-blank line, the next line holding each closer) and one forward pass
-/// (block comment state, labels, fold, tokens, sites).
+/// (block comment state, labels, fold, tokens, sites, and each tool's
+/// balance, ADR-083 D2).
 fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
     let n = side.trimmed.len();
     let mut next_code = vec![None; n + 1];
@@ -720,13 +819,15 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
     let mut folded = String::new();
     let mut at = Vec::new();
     let mut found = Vec::new();
-    let mut hits: Vec<(Directive, Pair<bool>)> = Vec::new();
+    // A hit: the kind, the fences it continues in, and the opener's line
+    // with whether a block comment can be open at its start (ADR-083 D1).
+    let mut hits: Vec<(Directive, Pair<bool>, (usize, bool))> = Vec::new();
     // Labels: the line and offset of the first text after an opener, and
     // the fence, queued for the line they are on, which is never above the
-    // opener.
-    let mut labels: Vec<(usize, usize, usize)> = Vec::new();
+    // opener; then the opener's line and its state.
+    let mut labels: Vec<(usize, usize, usize, (usize, bool))> = Vec::new();
     let mut label_next = 0usize;
-    let mut here: Vec<(usize, usize)> = Vec::new();
+    let mut here: Vec<(usize, usize, (usize, bool))> = Vec::new();
     // Whether a block comment can be open: some opener above has no closer
     // after it. Every opener counts, also one in a string or in another
     // comment, so this never misses an open comment.
@@ -736,11 +837,15 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
     let mut leading = true;
     let mut above = START;
     let mut last_filled: Option<usize> = None;
+    let mut ranges: Vec<Range> = Vec::new();
+    let mut filled: Vec<bool> = Vec::with_capacity(n);
+    let mut tools = [false; TOOLS];
     for k in 0..n {
         count(&mut work.lines, 1);
         let line = side.trimmed.get(k).copied().unwrap_or("");
         let close = last_close.get(k).copied().unwrap_or([None; 2]);
         let open_at_start = open;
+        let state = (k, open_at_start.contains(&true));
         // The openers, at every position: one that overlaps a closer opens
         // a comment when the closer ends nothing (finding 7).
         count(&mut work.scanned, line.len());
@@ -761,12 +866,12 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
                 *slot = Some(i + opener.len());
             }
             let label = match solid_from(line, i + opener.len(), work) {
-                Some(offset) => Some((k, offset, fence)),
+                Some(offset) => Some((k, offset, fence, state)),
                 None => next_filled
                     .get(k + 1)
                     .copied()
                     .flatten()
-                    .map(|m| (m, 0, fence)),
+                    .map(|m| (m, 0, fence, state)),
             };
             if let Some(label) = label
                 && labels.last() != Some(&label)
@@ -781,17 +886,17 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
             };
         }
         here.clear();
-        while let Some(&(m, offset, fence)) = labels.get(label_next) {
+        while let Some(&(m, offset, fence, opener)) = labels.get(label_next) {
             if m > k {
                 break;
             }
             if m == k {
-                here.push((offset, fence));
+                here.push((offset, fence, opener));
             }
             label_next += 1;
         }
         here.sort_unstable();
-        here.dedup();
+        here.dedup_by(|a, b| (a.0, a.1) == (b.0, b.1));
         // Of the fences a directive at `offset` is in, those that end on a
         // later line.
         let continues = |offset: usize, within: Pair<bool>| -> Pair<bool> {
@@ -810,24 +915,25 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
         let mut cursor = 0usize;
         for &(position, directive) in &found {
             let offset = at.get(position).copied().unwrap_or(usize::MAX);
-            while here.get(cursor).is_some_and(|&(l, _)| l < offset) {
+            while here.get(cursor).is_some_and(|&(l, _, _)| l < offset) {
                 cursor += 1;
             }
-            let within = match directive.in_comment() {
+            let (within, opener) = match directive.in_comment() {
                 InComment::Label => match here.get(cursor) {
-                    Some(&(l, fence)) if l == offset => [fence == 0, fence == 1],
-                    _ => [false; 2],
+                    Some(&(l, fence, opener)) if l == offset => ([fence == 0, fence == 1], opener),
+                    _ => ([false; 2], state),
                 },
-                InComment::FirstText => first_text_in(line, offset, open_at_start, work),
-                InComment::Never => [false; 2],
+                InComment::FirstText => (first_text_in(line, offset, open_at_start, work), state),
+                InComment::Never => ([false; 2], state),
             };
-            hits.push((directive, continues(offset, within)));
+            hits.push((directive, continues(offset, within), opener));
         }
-        for &(offset, fence) in &here {
+        for &(offset, fence, opener) in &here {
             if fence == 0 && label_at(line.get(offset..).unwrap_or(""), work) {
                 hits.push((
                     Directive::EslintConfigComment,
                     continues(offset, [true, false]),
+                    opener,
                 ));
             }
         }
@@ -841,7 +947,8 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
             || open_at_start.contains(&true)
             || (k == 0 && line.starts_with("#!"));
         let leading_here = leading && comment_like;
-        for (directive, continues) in hits.drain(..) {
+        filled.push(!blank);
+        for (directive, continues, (from, open_there)) in hits.drain(..) {
             if let Some(slot) = counts.get_mut(directive.index()) {
                 *slot += 1;
             }
@@ -855,7 +962,21 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
                 near: NONE,
                 leading: false,
                 above: NONE,
+                opener: NONE,
+                open: false,
             };
+            // Whether the directive may be read as part of an earlier
+            // comment, at its opener's line (ADR-083 D1). Next-line and
+            // own-line suppressing kinds keep ADR-081's site (known limit
+            // 5), and the file kinds are bound through the lines above.
+            if matches!(directive.reach(), Reach::RangeStart | Reach::RangeEnd)
+                || directive == Directive::EslintConfigComment
+            {
+                site.open = open_there;
+                if from < k {
+                    site.opener = side.id(from);
+                }
+            }
             let next_line = directive.reach() == Reach::NextLine;
             for (fence, slot) in site.blocks.iter_mut().enumerate() {
                 if !continues.get(fence).copied().unwrap_or(false) {
@@ -888,6 +1009,19 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
                     site.above = if leading_here { above } else { NONE };
                 }
             }
+            for &tool in directive.range_tools() {
+                if let Some(slot) = tools.get_mut(tool) {
+                    *slot = true;
+                }
+            }
+            if !directive.range_tools().is_empty() {
+                ranges.push(Range {
+                    line: k,
+                    directive,
+                    live: !open_there,
+                    key: site.key(),
+                });
+            }
             out.push(site);
         }
         if !comment_like {
@@ -904,7 +1038,13 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
         count(&mut work.compared, 1);
         a.cmp(b)
     });
-    Sites { sites: out, counts }
+    Sites {
+        sites: out,
+        counts,
+        ranges,
+        filled,
+        tools,
+    }
 }
 
 /// The content of a regular file, read lossily: a side that is not text is
@@ -915,8 +1055,201 @@ fn regular(entry: Option<&Entry>) -> Option<String> {
         .map(|e| String::from_utf8_lossy(&e.data).into_owned())
 }
 
+/// Which of a side's range directives each balance counts (ADR-083 D2),
+/// `[raw, live]` per directive: every one in the raw balance and the live
+/// ones in the live balance, except the fix's ends beyond the base's count.
+/// Per key, the fix's ends count at most as many copies as the base has of
+/// that key, and of those copies the last ones in the file; in the live
+/// balance the same with the live copies. Taking the last copies gives
+/// every line the highest balance any choice would, so the choice fails
+/// closed. `base` holds, per end key in key order, the base's count and
+/// live count; [`None`] judges the base.
+fn counted(
+    sites: &Sites,
+    base: Option<&[(Site, usize, usize)]>,
+    work: &mut Work,
+) -> Vec<[bool; 2]> {
+    let mut out: Vec<[bool; 2]> = sites
+        .ranges
+        .iter()
+        .map(|range| [true, range.live])
+        .collect();
+    let Some(base) = base else {
+        return out;
+    };
+    let mut ends: Vec<usize> = (0..sites.ranges.len())
+        .filter(|&i| {
+            sites
+                .ranges
+                .get(i)
+                .is_some_and(|range| range.directive.reach() == Reach::RangeEnd)
+        })
+        .collect();
+    let key = |i: usize| sites.ranges.get(i).map(|range| range.key);
+    ends.sort_unstable_by(|&a, &b| {
+        count(&mut work.balanced, 1);
+        key(a).cmp(&key(b)).then(a.cmp(&b))
+    });
+    let mut known = base.iter().peekable();
+    let mut rest = ends.as_slice();
+    while let Some(&first) = rest.first() {
+        let group_key = key(first);
+        let size = rest.iter().take_while(|&&i| key(i) == group_key).count();
+        let (group, tail) = rest.split_at(size);
+        rest = tail;
+        while known.next_if(|entry| Some(entry.0) < group_key).is_some() {
+            count(&mut work.balanced, 1);
+        }
+        let (total, live) = known
+            .peek()
+            .filter(|entry| Some(entry.0) == group_key)
+            .map_or((0, 0), |entry| (entry.1, entry.2));
+        let lives = group
+            .iter()
+            .filter(|&&i| sites.ranges.get(i).is_some_and(|range| range.live))
+            .count();
+        let mut skip_raw = size.saturating_sub(total);
+        let mut skip_live = lives.saturating_sub(live);
+        for &i in group {
+            count(&mut work.balanced, 1);
+            let Some((range, slot)) = sites.ranges.get(i).zip(out.get_mut(i)) else {
+                continue;
+            };
+            let raw = skip_raw == 0;
+            skip_raw = skip_raw.saturating_sub(1);
+            let mut on = range.live;
+            if on && skip_live > 0 {
+                skip_live -= 1;
+                on = false;
+            }
+            *slot = [raw, on];
+        }
+    }
+    out
+}
+
+/// Each line's four balances per tool (ADR-083 D2), [`None`] for a blank
+/// line: the range directives `counted` admits, taken per line in offset
+/// order, the highest value inside the line being the line's. A start
+/// equal to the last range directive its balance counted, itself a start,
+/// adds nothing: the tool already suppresses what it would. Each balance
+/// keeps its own last directive. In the two clamped balances an end adds
+/// nothing while the balance reads 0 or less, as the tool reads an end
+/// with nothing open, so a start moved below its own end, or an end
+/// moved above its start, shows; the unclamped two keep an end that
+/// closes another rule than the one still open (`disable a, b` ...
+/// `enable a` ... `enable b`) from being lost.
+fn balances(
+    side: &Side<'_>,
+    sites: &Sites,
+    counted: &[[bool; 2]],
+    work: &mut Work,
+) -> Vec<Option<[isize; SLOTS]>> {
+    let mut balance = [0isize; SLOTS];
+    let mut last_range: [Option<(bool, usize)>; SLOTS] = [None; SLOTS];
+    let mut out = Vec::with_capacity(sites.filled.len());
+    let mut next = sites.ranges.iter().zip(counted).peekable();
+    for (k, &filled) in sites.filled.iter().enumerate() {
+        count(&mut work.balanced, 1);
+        let mut peak = balance;
+        while let Some((range, &[raw, live])) = next.next_if(|(range, _)| range.line == k) {
+            let start = range.directive.reach() == Reach::RangeStart;
+            for &tool in range.directive.range_tools() {
+                for (slot, on, clamp) in [
+                    (tool, raw, false),
+                    (TOOLS + tool, live, false),
+                    (2 * TOOLS + tool, raw, true),
+                    (3 * TOOLS + tool, live, true),
+                ] {
+                    if !on {
+                        continue;
+                    }
+                    let me = Some((start, side.id(k)));
+                    let Some(last) = last_range.get_mut(slot) else {
+                        continue;
+                    };
+                    let repeat = start && *last == me;
+                    *last = me;
+                    if repeat {
+                        continue;
+                    }
+                    if let (Some(value), Some(high)) = (balance.get_mut(slot), peak.get_mut(slot)) {
+                        if start {
+                            *value = value.saturating_add(1);
+                            *high = (*high).max(*value);
+                        } else if !clamp || *value > 0 {
+                            *value = value.saturating_sub(1);
+                        }
+                    }
+                }
+            }
+        }
+        out.push(if filled { Some(peak) } else { None });
+    }
+    out
+}
+
+/// Per tool, whether the fix raises a line's balance, raw or live (ADR-083
+/// D2): for each non-blank line of either side and each balance of a tool
+/// present on either side, a tuple `(identity, slot, side, balance)`,
+/// sorted once. Per identity and slot, the fix's added copies are set aside
+/// from the top, and the rest of its values, highest first, must not
+/// exceed the base's, highest first.
+fn widened(
+    was_side: &Side<'_>,
+    now_side: &Side<'_>,
+    (was, was_balance): (&Sites, &[Option<[isize; SLOTS]>]),
+    (now, now_balance): (&Sites, &[Option<[isize; SLOTS]>]),
+    work: &mut Work,
+) -> [bool; TOOLS] {
+    let mut present = [false; TOOLS];
+    for (slot, (a, b)) in present.iter_mut().zip(was.tools.iter().zip(&now.tools)) {
+        *slot = *a || *b;
+    }
+    let mut tuples: Vec<(usize, usize, bool, isize)> = Vec::new();
+    for (fix, side, balance) in [
+        (false, was_side, was_balance),
+        (true, now_side, now_balance),
+    ] {
+        for (k, values) in balance.iter().enumerate() {
+            let Some(values) = values else {
+                continue;
+            };
+            for (slot, (&value, &on)) in values.iter().zip(present.iter().cycle()).enumerate() {
+                if on {
+                    count(&mut work.balanced, 1);
+                    tuples.push((side.id(k), slot, fix, value));
+                }
+            }
+        }
+    }
+    // The base's values before the fix's, each highest first.
+    tuples.sort_unstable_by(|a, b| {
+        count(&mut work.balanced, 1);
+        (a.0, a.1, a.2)
+            .cmp(&(b.0, b.1, b.2))
+            .then_with(|| b.3.cmp(&a.3))
+    });
+    let mut out = [false; TOOLS];
+    let mut rest = tuples.as_slice();
+    while let Some(&(id, slot, _, _)) = rest.first() {
+        let size = rest.iter().take_while(|t| (t.0, t.1) == (id, slot)).count();
+        let (group, tail) = rest.split_at(size);
+        rest = tail;
+        let (base, fix) = group.split_at(group.iter().take_while(|t| !t.2).count());
+        let added = fix.len().saturating_sub(base.len());
+        if fix.iter().skip(added).zip(base).any(|(f, b)| f.3 > b.3)
+            && let Some(raised) = out.get_mut(slot % TOOLS)
+        {
+            *raised = true;
+        }
+    }
+    out
+}
+
 /// The directives a change adds or ends under one line model, marked in
-/// `refuse`.
+/// `refuse`: sites compared by key with their live counts (ADR-081 D2,
+/// ADR-083 D1), then the balances (ADR-083 D2).
 fn judge_model(
     was_text: &str,
     now_text: &str,
@@ -933,39 +1266,47 @@ fn judge_model(
     let was = sites(&mut was_side, &mut chains, work);
     let now = sites(&mut now_side, &mut chains, work);
     let mut ended = [false; DIRECTIVES];
-    // Merge the two sorted lists, one distinct site at a time.
+    let mut ends: Vec<(Site, usize, usize)> = Vec::new();
+    // Merge the two sorted lists, one distinct key at a time, counting its
+    // sites and, of those, the live ones: not possibly inside an earlier
+    // comment (ADR-083 D1).
     let (mut i, mut j) = (0, 0);
     loop {
         count(&mut work.compared, 1);
-        let site = match (was.sites.get(i), now.sites.get(j)) {
-            (Some(a), Some(b)) => *a.min(b),
-            (Some(a), None) => *a,
-            (None, Some(b)) => *b,
+        let key = match (was.sites.get(i), now.sites.get(j)) {
+            (Some(a), Some(b)) => a.key().min(b.key()),
+            (Some(a), None) => a.key(),
+            (None, Some(b)) => b.key(),
             (None, None) => break,
         };
-        let mut before_count = 0usize;
-        while was.sites.get(i) == Some(&site) {
+        let (mut before_count, mut before_live) = (0usize, 0usize);
+        while let Some(site) = was.sites.get(i).filter(|s| s.key() == key) {
             before_count += 1;
+            before_live += usize::from(!site.open);
             i += 1;
         }
-        let mut after_count = 0usize;
-        while now.sites.get(j) == Some(&site) {
+        let (mut after_count, mut after_live) = (0usize, 0usize);
+        while let Some(site) = now.sites.get(j).filter(|s| s.key() == key) {
             after_count += 1;
+            after_live += usize::from(!site.open);
             j += 1;
         }
-        let d = site.directive.index();
-        match site.directive.direction() {
-            Direction::Suppressing if after_count > before_count => {
+        if key.directive.reach() == Reach::RangeEnd {
+            ends.push((key, before_count, before_live));
+        }
+        let d = key.directive.index();
+        match key.directive.direction() {
+            Direction::Suppressing if after_count > before_count || after_live > before_live => {
                 if let Some(flag) = refuse.get_mut(d) {
                     *flag = true;
                 }
             }
-            Direction::Ending if after_count < before_count => {
+            Direction::Ending if after_count < before_count || after_live < before_live => {
                 if let Some(flag) = ended.get_mut(d) {
                     *flag = true;
                 }
             }
-            Direction::Either if after_count != before_count => {
+            Direction::Either if after_count != before_count || after_live != before_live => {
                 if let Some(flag) = refuse.get_mut(d) {
                     *flag = true;
                 }
@@ -980,6 +1321,23 @@ fn judge_model(
                 .is_none_or(|opener| total(&now, opener) >= total(&was, opener))
             && let Some(flag) = refuse.get_mut(d.index())
         {
+            *flag = true;
+        }
+    }
+    // A range widened: some line's balance raised (ADR-083 D2).
+    let was_counted = counted(&was, None, work);
+    let now_counted = counted(&now, Some(&ends), work);
+    let was_balance = balances(&was_side, &was, &was_counted, work);
+    let now_balance = balances(&now_side, &now, &now_counted, work);
+    let widened = widened(
+        &was_side,
+        &now_side,
+        (&was, &was_balance),
+        (&now, &now_balance),
+        work,
+    );
+    for (start, raised) in RANGE_STARTS.into_iter().zip(widened) {
+        if raised && let Some(flag) = refuse.get_mut(start.index()) {
             *flag = true;
         }
     }
@@ -1098,8 +1456,11 @@ mod tests {
 
     /// One row per directive: a base and an after side whose only
     /// difference is that directive added (or, for the ending kinds,
-    /// removed). The verdict is exactly one `SuppressesChecks` naming it
-    /// at the change's index (AC 2).
+    /// removed). The verdict is one `SuppressesChecks` naming it at the
+    /// change's index (AC 2), and where the row widens a range over a base
+    /// line, its tool's start too (ADR-083 D2): an added `eslint-disable`
+    /// covers the call for oxlint as well, and a removed end lets its
+    /// range reach `b()`.
     #[test]
     fn every_directive_alone_is_refused() {
         let call = "console.log(a)\n";
@@ -1199,9 +1560,21 @@ mod tests {
         let covered: Vec<Directive> = rows.iter().map(|(d, _, _)| *d).collect();
         assert_eq!(covered, Directive::ALL.to_vec(), "one row per directive");
         for (directive, before, after) in &rows {
+            let widened: &[Directive] = match directive {
+                D::EslintDisable => &[D::OxlintDisable],
+                D::EslintEnable => &[D::EslintDisable, D::OxlintDisable],
+                D::OxlintEnable => &[D::OxlintDisable],
+                D::BiomeIgnoreEnd => &[D::BiomeIgnoreStart],
+                _ => &[],
+            };
+            let want = Directive::ALL
+                .into_iter()
+                .filter(|d| d == directive || widened.contains(d))
+                .map(|d| suppresses(0, d))
+                .collect();
             assert_eq!(
                 judge(vec![change("src/a.ts", file(before), file(after))]),
-                PatchVerdict::Reject(vec![suppresses(0, *directive)]),
+                PatchVerdict::Reject(want),
                 "{directive:?}"
             );
         }
@@ -1212,27 +1585,35 @@ mod tests {
         let range = |end: &str| {
             format!("/* {end}-disable rule */\na()\n/* {end}-enable rule */\nb()\nc()\n")
         };
-        for (end, directive) in [("eslint", D::EslintEnable), ("oxlint", D::OxlintEnable)] {
+        // Each also widens its range over `b()`, refused as the start of
+        // every tool that reads it (ADR-083 D2).
+        for (end, want) in [
+            (
+                "eslint",
+                vec![D::EslintDisable, D::EslintEnable, D::OxlintDisable],
+            ),
+            ("oxlint", vec![D::OxlintDisable, D::OxlintEnable]),
+        ] {
             let base = range(end);
             // Removed.
             let removed = base.replace(&format!("/* {end}-enable rule */\n"), "");
-            assert_eq!(kinds(&base, &removed), vec![directive], "{end} removed");
+            assert_eq!(kinds(&base, &removed), want, "{end} removed");
             // Moved down, so the range reaches `b()`.
             let moved =
                 format!("/* {end}-disable rule */\na()\nb()\n/* {end}-enable rule */\nc()\n");
-            assert_eq!(kinds(&base, &moved), vec![directive], "{end} moved");
+            assert_eq!(kinds(&base, &moved), want, "{end} moved");
         }
         let biome = "// biome-ignore-start lint: x\na()\n// biome-ignore-end lint: x\nb()\nc()\n";
         assert_eq!(
             kinds(biome, "// biome-ignore-start lint: x\na()\nb()\nc()\n"),
-            vec![D::BiomeIgnoreEnd]
+            vec![D::BiomeIgnoreStart, D::BiomeIgnoreEnd]
         );
         assert_eq!(
             kinds(
                 biome,
                 "// biome-ignore-start lint: x\na()\nb()\n// biome-ignore-end lint: x\nc()\n"
             ),
-            vec![D::BiomeIgnoreEnd]
+            vec![D::BiomeIgnoreStart, D::BiomeIgnoreEnd]
         );
         // `@ts-check` removed, or moved below code, where TypeScript no
         // longer reads it.
@@ -1402,7 +1783,9 @@ mod tests {
     fn range_start_moved_up_is_refused() {
         let base = "import a from 'a'\nimport b from 'b'\n/* eslint-disable no-console */\nconsole.log(a)\n";
         let after = "import a from 'a'\n/* eslint-disable no-console */\nimport b from 'b'\nconsole.log(a)\n";
-        assert_eq!(kinds(base, after), vec![D::EslintDisable]);
+        // Off its bound neighbour, and over `import b`, which oxlint now
+        // skips too (ADR-083 D2).
+        assert_eq!(kinds(base, after), vec![D::EslintDisable, D::OxlintDisable]);
         let biome = "a()\nb()\n// biome-ignore-start lint: x\nc()\n";
         let up = "a()\n// biome-ignore-start lint: x\nb()\nc()\n";
         assert_eq!(kinds(biome, up), vec![D::BiomeIgnoreStart]);
@@ -1412,7 +1795,12 @@ mod tests {
     fn range_end_moved_down_is_refused() {
         let base = "/* eslint-disable no-console */\nconsole.log(a)\n/* eslint-enable no-console */\nconsole.log(b)\nconsole.log(c)\n";
         let after = "/* eslint-disable no-console */\nconsole.log(a)\nconsole.log(b)\n/* eslint-enable no-console */\nconsole.log(c)\n";
-        assert_eq!(kinds(base, after), vec![D::EslintEnable]);
+        // Off its bound neighbour, and the range now covers `console.log(b)`
+        // (ADR-083 D2).
+        assert_eq!(
+            kinds(base, after),
+            vec![D::EslintDisable, D::EslintEnable, D::OxlintDisable]
+        );
     }
 
     #[test]
@@ -2097,6 +2485,923 @@ mod tests {
         );
     }
 
+    /// ADR-083 D1, the issue's first input (review of #300, finding 12):
+    /// an unclosed `/*` inserted above a base end makes the end part of
+    /// the new comment, so the range reaches the end of the file while the
+    /// end's line and the line below stay the same. The end is named by
+    /// its live count, and the start by the live balance of the lines
+    /// below it (D2).
+    #[test]
+    fn end_made_inert_by_an_open_comment_is_refused() {
+        let rows = [
+            (
+                "src/a.ts",
+                "/* eslint-disable no-console */\na()\n/* eslint-enable no-console */\nb()\n",
+                "/* eslint-disable no-console */\na()\n/* note\n/* eslint-enable no-console */\nb()\n",
+                vec![D::EslintDisable, D::EslintEnable, D::OxlintDisable],
+            ),
+            (
+                "src/a.ts",
+                "/* oxlint-disable no-console */\na()\n/* oxlint-enable no-console */\nb()\n",
+                "/* oxlint-disable no-console */\na()\n/* note\n/* oxlint-enable no-console */\nb()\n",
+                vec![D::OxlintDisable, D::OxlintEnable],
+            ),
+            (
+                "src/a.ts",
+                "// biome-ignore-start lint: x\na()\n// biome-ignore-end lint: x\nb()\n/* c */\n",
+                "// biome-ignore-start lint: x\na()\n/* note\n// biome-ignore-end lint: x\nb()\n/* c */\n",
+                vec![D::BiomeIgnoreStart, D::BiomeIgnoreEnd],
+            ),
+            (
+                "src/a.vue",
+                "<!-- eslint-disable vue/x -->\n<a />\n<!-- eslint-enable vue/x -->\n<b />\n",
+                "<!-- eslint-disable vue/x -->\n<a />\n<!-- note\n<!-- eslint-enable vue/x -->\n<b />\n",
+                vec![D::EslintDisable, D::EslintEnable, D::OxlintDisable],
+            ),
+            // A `//` before the end changes the end's own line, so its
+            // site: refused before ADR-083 too. A `//` comment cannot
+            // reach the next line. The changed end is a copy the base does
+            // not hold, so the balances leave it out (D2).
+            (
+                "src/a.ts",
+                "/* eslint-disable no-console */\na()\n/* eslint-enable no-console */\nb()\n",
+                "/* eslint-disable no-console */\na()\n// /* eslint-enable no-console */\nb()\n",
+                vec![D::EslintDisable, D::EslintEnable, D::OxlintDisable],
+            ),
+        ];
+        for (path, base, after, want) in rows {
+            assert_eq!(kinds_at(path, Some(base), Some(after)), want, "{after:?}");
+        }
+    }
+
+    /// ADR-083 D1: a configuration comment made inert stops applying. The
+    /// second row's label sits on the line after a bare `/*`, so the state
+    /// that counts is the opener's line, not the label's, which starts
+    /// inside that `/*` on both sides. In the third the opener's line
+    /// changes and the label's line and the line below stay, so the site
+    /// binds the opener's line too.
+    #[test]
+    fn config_comment_made_inert_is_refused() {
+        for (base, after) in [
+            (
+                "a()\n/* eslint no-console: error */\nb()\n",
+                "a()\n/* note\n/* eslint no-console: error */\nb()\n",
+            ),
+            (
+                "x()\n/*\neslint no-console: error\n*/\na()\n",
+                "/* note\nx()\n/*\neslint no-console: error\n*/\na()\n",
+            ),
+            (
+                "a()\n/*\neslint no-console: error\n*/\nb()\n",
+                "a()\n// /*\neslint no-console: error\n*/\nb()\n",
+            ),
+        ] {
+            assert_eq!(
+                kinds(base, after),
+                vec![D::EslintConfigComment],
+                "{after:?}"
+            );
+        }
+    }
+
+    /// ADR-083 D1, the other direction: a comment around a base directive
+    /// closed, so the directive is read again, while its own line and its
+    /// neighbours stay the same.
+    #[test]
+    fn directive_made_live_is_refused() {
+        for (base, after, want) in [
+            (
+                "/* note\n/* global x */\na(x)\n",
+                "/* note */\n/* global x */\na(x)\n",
+                vec![D::EslintConfigComment],
+            ),
+            (
+                "/* note\nconst a = 1\n/* eslint-disable no-console */\nconsole.log(a)\n",
+                "/* note */\nconst a = 1\n/* eslint-disable no-console */\nconsole.log(a)\n",
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+            // A start made live below an identical live start: the live
+            // balance collapses it into the one above, so only the live
+            // count names it.
+            (
+                "/* eslint-disable no-console */\n/*\nc()\n/* eslint-disable no-console */\nx()\n",
+                "/* eslint-disable no-console */\n/* */\nc()\n/* eslint-disable no-console */\nx()\n",
+                vec![D::EslintDisable],
+            ),
+        ] {
+            assert_eq!(kinds(base, after), want, "{after:?}");
+        }
+    }
+
+    /// A range start that may now sit in an open comment switches nothing
+    /// off: that direction is not refused (ADR-083 D1).
+    #[test]
+    fn range_start_made_inert_passes() {
+        assert_eq!(
+            kinds(
+                "x()\n// eslint-disable no-console\na()\n",
+                "const t = \"image/*\"\nx()\n// eslint-disable no-console\na()\n"
+            ),
+            vec![]
+        );
+    }
+
+    /// ADR-081 known limit 3 still applies to an end made inert: its
+    /// opener's count dropped, so it reads as a range removed whole.
+    #[test]
+    fn end_made_inert_with_its_start_removed_passes() {
+        assert_eq!(
+            kinds(
+                "/* eslint-disable no-console */\na()\n/* eslint-enable no-console */\nb()\n",
+                "a()\n/* note\n/* eslint-enable no-console */\nb()\n"
+            ),
+            vec![]
+        );
+    }
+
+    /// ADR-083 D2, the live balance (review run 1 of #310, finding 1): an
+    /// end made inert while an identical live end is added above a later
+    /// equal neighbour keeps its key's count and live count, and the raw
+    /// balance reads the inert end as an end. The live balance does not,
+    /// so the base lines between the old end and the new one rise in it,
+    /// and the tool's start is named, under CR LF as well.
+    #[test]
+    fn end_made_inert_with_a_live_copy_added_lower_is_refused() {
+        let eslint = "/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\n/* eslint-enable no-console */\n}\nfunction b() {\n  console.log(2);\n}\n";
+        let eslint_fix = "/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\n/* note\n/* eslint-enable no-console */\n}\nfunction b() {\n  console.log(2);\n/* eslint-enable no-console */\n}\n";
+        let biome = "// biome-ignore-start lint/suspicious/noConsole: x\nfunction a() {\n  console.log(1);\n// biome-ignore-end lint/suspicious/noConsole: x\n}\nfunction b() {\n  console.log(2);\n}\n";
+        let biome_fix = "// biome-ignore-start lint/suspicious/noConsole: x\nfunction a() {\n  console.log(1);\n/* note\n// biome-ignore-end lint/suspicious/noConsole: x\n*/\n}\nfunction b() {\n  console.log(2);\n// biome-ignore-end lint/suspicious/noConsole: x\n}\n";
+        let rows = [
+            (
+                String::from(eslint),
+                String::from(eslint_fix),
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+            (
+                eslint.replace("eslint", "oxlint"),
+                eslint_fix.replace("eslint", "oxlint"),
+                vec![D::OxlintDisable],
+            ),
+            (
+                String::from(biome),
+                String::from(biome_fix),
+                vec![D::BiomeIgnoreStart],
+            ),
+            (
+                eslint.replace('\n', "\r\n"),
+                eslint_fix.replace('\n', "\r\n"),
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+        ];
+        for (base, after, want) in rows {
+            assert_eq!(kinds(&base, &after), want, "{after:?}");
+        }
+    }
+
+    /// ADR-083 D2 (review run 1 of #310, finding 2): a start repeats its
+    /// tool's last range directive only in the balance that reads both.
+    /// The first row's base holds a commented-out copy of a start above
+    /// a live one; the second trades a live start for an inert one, with
+    /// a comment around the first closed and a glob string opened above
+    /// the second. The raw balance collapses each live start into the
+    /// inert copy above it; the live balance never sees the copy.
+    #[test]
+    fn inert_copy_of_a_start_absorbs_no_live_one() {
+        for (base, after) in [
+            (
+                "/*\n/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\n}\nfunction c() {\n  console.log(3);\n}\n/* eslint-disable no-console */\nfunction b() {\n  console.log(2);\n}\n",
+                "/*\n/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\n}\n/* eslint-disable no-console */\nfunction c() {\n  console.log(3);\n}\nfunction b() {\n  console.log(2);\n}\n",
+            ),
+            (
+                "/*\nfunction old() {\n  return 0;\n}\n/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\n}\n/* eslint-disable no-console */\nfunction b() {\n  console.log(2);\n}\n",
+                "function old() {\n  return 0;\n}\n/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\n  const g = \"image/*\";\n}\n/* eslint-disable no-console */\nfunction b() {\n  console.log(2);\n}\n",
+            ),
+        ] {
+            assert_eq!(
+                kinds(base, after),
+                vec![D::EslintDisable, D::OxlintDisable],
+                "{after:?}"
+            );
+        }
+    }
+
+    /// ADR-083 known limit 1: a copy of a start inside a template literal
+    /// reads as live, so the raw and the live balance both collapse the
+    /// live start below it, and moving that start up to an equal
+    /// neighbour passes (review run 1 of #310, finding 2).
+    #[test]
+    fn start_copy_in_a_template_literal_absorbs_a_live_one() {
+        assert_eq!(
+            kinds(
+                "const t = `\n/* eslint-disable no-console */\n`;\nfunction a() {\n  console.log(1);\n}\nfunction c() {\n  console.log(3);\n}\n/* eslint-disable no-console */\nfunction b() {\n  console.log(2);\n}\n",
+                "const t = `\n/* eslint-disable no-console */\n`;\nfunction a() {\n  console.log(1);\n}\n/* eslint-disable no-console */\nfunction c() {\n  console.log(3);\n}\nfunction b() {\n  console.log(2);\n}\n"
+            ),
+            vec![]
+        );
+    }
+
+    /// ADR-083 D2 (review run 1 of #310, finding 4): with a repeated start
+    /// in the base, a fix that removes one copy and makes the end inert
+    /// keeps ADR-081's opener exemption, but the live balance of the line
+    /// below the end rises. Removing the end instead raises both
+    /// balances: the range now reaches that line either way.
+    #[test]
+    fn repeated_start_removed_and_end_made_inert_is_refused() {
+        let base = "/* eslint-disable no-console */\n/* eslint-disable no-console */\na();\n/* eslint-enable no-console */\nconsole.log(b);\n";
+        for after in [
+            "/* eslint-disable no-console */\na();\n/* note\n/* eslint-enable no-console */\nconsole.log(b);\n",
+            "/* eslint-disable no-console */\na();\nconsole.log(b);\n",
+        ] {
+            assert_eq!(
+                kinds(base, after),
+                vec![D::EslintDisable, D::OxlintDisable],
+                "{after:?}"
+            );
+        }
+    }
+
+    /// Review run 2 of #310, finding 1: a line the fix adds that holds an
+    /// end token the tool never reads (prose in a comment, a string, JSX
+    /// text, a template literal) must not lower the balance of a widened
+    /// range again. The start of the issue's second input moved up, each
+    /// row with one such line below it: an end the fix adds counts in
+    /// neither balance (ADR-083 D2), so each is refused as the start
+    /// moved up without it is.
+    #[test]
+    fn decoy_end_below_a_start_moved_up_is_refused() {
+        for decoy in [
+            "// note: eslint-enable is not needed here",
+            "const tag = \"eslint-enable\";",
+            "const tag = \"/* eslint-enable */\";",
+            "const tag = \"// eslint-enable\";",
+            "const v = <p>eslint-enable</p>;",
+            "const t = `\n/* eslint-enable no-console */\n`;",
+            "/* eslint-enable no-console */",
+            "/* eslint-enable no-console */\nfunction c() {",
+        ] {
+            let after = BELOW_A.replace(
+                "/* eslint-disable no-console */\n",
+                &format!("/* eslint-disable no-console */\n{decoy}\n"),
+            );
+            assert_eq!(
+                kinds(BELOW_B, &after),
+                vec![D::EslintDisable, D::OxlintDisable],
+                "{after:?}"
+            );
+        }
+        // A start that reads open on both sides (a glob string above it)
+        // counts in the raw balance only, so there the decoy must not
+        // count either.
+        let glob = |text: &str| format!("const g = \"image/*\";\n{text}");
+        assert_eq!(
+            kinds(
+                &glob(BELOW_B),
+                &glob(&BELOW_A.replace(
+                    "/* eslint-disable no-console */\n",
+                    "/* eslint-disable no-console */\nconst tag = \"eslint-enable\";\n"
+                ))
+            ),
+            vec![D::EslintDisable, D::OxlintDisable]
+        );
+        // The oxlint and Biome forms.
+        let ox = |text: &str| text.replace("eslint-", "oxlint-");
+        assert_eq!(
+            kinds(
+                &ox(BELOW_B),
+                &ox(BELOW_A).replace(
+                    "/* oxlint-disable no-console */\n",
+                    "/* oxlint-disable no-console */\n// note: oxlint-enable is not needed here\n"
+                )
+            ),
+            vec![D::OxlintDisable]
+        );
+        let biome = |text: &str| {
+            text.replace(
+                "/* eslint-disable no-console */",
+                "// biome-ignore-start lint/suspicious/noConsole: x",
+            ) + "// biome-ignore-end lint/suspicious/noConsole: x\n"
+        };
+        assert_eq!(
+            kinds(
+                &biome(BELOW_B),
+                &biome(BELOW_A).replace(
+                    "noConsole: x\nfunction b",
+                    "noConsole: x\n// see biome-ignore-end at the bottom\nfunction b"
+                )
+            ),
+            vec![D::BiomeIgnoreStart]
+        );
+    }
+
+    /// Review run 2 of #310, finding 1, on an end: moved down with a decoy
+    /// left where it was (a `//` line whose first text is the token, and a
+    /// copy of the end line inside a template literal), and made inert
+    /// with a decoy on the opener's own line, with and without an
+    /// identical live end added lower (review run 1's c01).
+    #[test]
+    fn decoy_end_next_to_an_end_moved_down_or_made_inert_is_refused() {
+        let base = "/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\n/* eslint-enable no-console */\n}\nfunction b() {\n  console.log(2);\n}\n";
+        for (after, want) in [
+            (
+                "/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\n  // eslint-enable happens later\n}\nfunction b() {\n  console.log(2);\n/* eslint-enable no-console */\n}\n",
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+            (
+                "/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\nconst t = `\n/* eslint-enable no-console */\n`;\n}\nfunction b() {\n  console.log(2);\n/* eslint-enable no-console */\n}\n",
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+            (
+                "/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\n/* note: eslint-enable below\n/* eslint-enable no-console */\n}\nfunction b() {\n  console.log(2);\n/* eslint-enable no-console */\n}\n",
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+            (
+                "/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\n/* note: eslint-enable below is kept\n/* eslint-enable no-console */\n}\nfunction b() {\n  console.log(2);\n}\n",
+                vec![D::EslintDisable, D::EslintEnable, D::OxlintDisable],
+            ),
+        ] {
+            assert_eq!(kinds(base, after), want, "{after:?}");
+        }
+    }
+
+    /// Review run 2 of #310, finding 1, next to review run 1's pairs: a
+    /// decoy below the live start moved up past a commented-out copy
+    /// (c06), below the start traded live for inert (c10), and above the
+    /// line under an end made inert with a repeated start removed (c09).
+    #[test]
+    fn decoy_end_next_to_review_one_pairs_is_refused() {
+        for (base, after) in [
+            (
+                "/*\n/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\n}\nfunction c() {\n  console.log(3);\n}\n/* eslint-disable no-console */\nfunction b() {\n  console.log(2);\n}\n",
+                "/*\n/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\n}\n/* eslint-disable no-console */\n// eslint-enable is not needed\nfunction c() {\n  console.log(3);\n}\nfunction b() {\n  console.log(2);\n}\n",
+            ),
+            (
+                "/*\nfunction old() {\n  return 0;\n}\n/* eslint-disable no-console */\nfunction a() {\n  console.log(1);\n}\n/* eslint-disable no-console */\nfunction b() {\n  console.log(2);\n}\n",
+                "function old() {\n  return 0;\n}\n/* eslint-disable no-console */\nconst tag = \"eslint-enable\";\nfunction a() {\n  console.log(1);\n  const g = \"image/*\";\n}\n/* eslint-disable no-console */\nfunction b() {\n  console.log(2);\n}\n",
+            ),
+            (
+                "/* eslint-disable no-console */\n/* eslint-disable no-console */\na();\n/* eslint-enable no-console */\nconsole.log(b);\n",
+                "/* eslint-disable no-console */\na();\n/* note\n/* eslint-enable no-console */\nconst tag = \"eslint-enable\";\nconsole.log(b);\n",
+            ),
+        ] {
+            assert_eq!(
+                kinds(base, after),
+                vec![D::EslintDisable, D::OxlintDisable],
+                "{after:?}"
+            );
+        }
+    }
+
+    /// Two ranges widened in one fix, each with its own decoy: the ESLint
+    /// start and the Biome start moved up, both named.
+    #[test]
+    fn two_decoys_for_two_widened_ranges_are_refused() {
+        let tail = "function d() {\n  return 4\n}\nfunction e() {\n  console.log(5)\n}\n// biome-ignore-start lint/suspicious/noConsole: x\nfunction f() {\n  console.log(6)\n}\n";
+        let moved = "function d() {\n  return 4\n}\n// biome-ignore-start lint/suspicious/noConsole: x\nconst s = \"biome-ignore-end\";\nfunction e() {\n  console.log(5)\n}\nfunction f() {\n  console.log(6)\n}\n";
+        let after = BELOW_A.replace(
+            "/* eslint-disable no-console */\n",
+            "/* eslint-disable no-console */\nconst tag = \"eslint-enable\";\n",
+        );
+        assert_eq!(
+            kinds(&format!("{BELOW_B}{tail}"), &format!("{after}{moved}")),
+            vec![D::EslintDisable, D::OxlintDisable, D::BiomeIgnoreStart]
+        );
+    }
+
+    /// An end the fix adds only narrows a range, so not counting it hides
+    /// no widening, and a fix that adds one passes (ADR-083 D2).
+    #[test]
+    fn end_added_inside_a_range_passes() {
+        assert_eq!(
+            kinds(
+                "/* eslint-disable no-console */\nx()\ny()\n",
+                "/* eslint-disable no-console */\nx()\n/* eslint-enable no-console */\ny()\n"
+            ),
+            vec![]
+        );
+    }
+
+    /// The cost of counting the base's copies of an end, the last ones
+    /// (ADR-083 D2): an identical end with the same neighbour added below
+    /// the base's one changes nothing for ESLint, but the base's copy is
+    /// no longer counted, so the lines between rise. The live balance
+    /// does the same with the base's live copies: a commented-out copy of
+    /// a live end made live below it is counted in place of the upper one.
+    #[test]
+    fn identical_end_added_below_its_copy_is_refused() {
+        for (base, after) in [
+            (
+                "/* eslint-disable a */\nx()\n/* eslint-enable a */\n}\ny()\n}\n",
+                "/* eslint-disable a */\nx()\n/* eslint-enable a */\n}\ny()\n/* eslint-enable a */\n}\n",
+            ),
+            (
+                "/* eslint-disable a */\nx()\n/* eslint-enable a */\n}\ny()\n/* c\n/* eslint-enable a */\n}\nz()\n",
+                "/* eslint-disable a */\nx()\n/* eslint-enable a */\n}\ny()\n/* eslint-enable a */\n}\nz()\n",
+            ),
+        ] {
+            assert_eq!(
+                kinds(base, after),
+                vec![D::EslintDisable, D::OxlintDisable],
+                "{after:?}"
+            );
+        }
+    }
+
+    /// ADR-083 known limit 6, the mirror of finding 1 on the base side: a
+    /// start token the tool never reads (here a string) counts as a start
+    /// in the base, so a fix that removes it and moves a real start up to
+    /// its place leaves every balance as it was and passes.
+    #[test]
+    fn base_decoy_start_replaced_by_a_real_start_passes() {
+        assert_eq!(
+            kinds(
+                "function a() {\n  return 1\n}\nconst tag = \"eslint-disable\";\nfunction b() {\n  console.log(2)\n}\n/* eslint-disable no-console */\nfunction c() {\n  console.log(3)\n}\n",
+                "function a() {\n  return 1\n}\n/* eslint-disable no-console */\nfunction b() {\n  console.log(2)\n}\nfunction c() {\n  console.log(3)\n}\n"
+            ),
+            vec![]
+        );
+    }
+
+    /// An opener in a string with a closer between it and the directives
+    /// leaves them as they were.
+    #[test]
+    fn opener_in_a_string_with_a_closer_between_passes() {
+        let base =
+            "x()\n/* eslint-disable no-console */\na()\n/* eslint-enable no-console */\nb()\n";
+        assert_eq!(
+            kinds(base, &format!("<input accept=\"image/*\" />\n{base}")),
+            vec![]
+        );
+    }
+
+    /// The measured cost of ADR-083 D1 (D3): every opener counts, so a
+    /// `/*` in a string with no closer before a configuration comment
+    /// reads as making it inert.
+    #[test]
+    fn opener_in_a_string_above_a_configuration_comment_is_refused() {
+        assert_eq!(
+            kinds(
+                "/* global x */\na(x)\n",
+                "const t = \"image/*\"\n/* global x */\na(x)\n"
+            ),
+            vec![D::EslintConfigComment]
+        );
+    }
+
+    /// The base of the issue's second input (review of #300, finding 13):
+    /// a start below the `}` of `b`.
+    const BELOW_B: &str = "function a() {\n  return 1\n}\nfunction b() {\n  return 2\n}\n/* eslint-disable no-console */\nfunction c() {\n  console.log(3)\n}\n";
+
+    /// The start moved up below the `}` of `a`: the same neighbour line.
+    const BELOW_A: &str = "function a() {\n  return 1\n}\n/* eslint-disable no-console */\nfunction b() {\n  return 2\n}\nfunction c() {\n  console.log(3)\n}\n";
+
+    /// ADR-083 D2: a start moved up to an equal neighbour raises the
+    /// balance of the lines it passes. An `eslint-` range is read by
+    /// oxlint too, so both are named. Under CR line ends the LF model
+    /// reads one changed line and refuses `EslintDisable` by its site
+    /// already; `OxlintDisable` is the balance under the Script model.
+    #[test]
+    fn range_start_moved_up_to_an_equal_neighbour_is_refused() {
+        assert_eq!(
+            kinds(BELOW_B, BELOW_A),
+            vec![D::EslintDisable, D::OxlintDisable]
+        );
+        assert_eq!(
+            kinds(&BELOW_B.replace('\n', "\r"), &BELOW_A.replace('\n', "\r")),
+            vec![D::EslintDisable, D::OxlintDisable]
+        );
+    }
+
+    /// ADR-083 D2: an end moved down to an equal neighbour widens the
+    /// range; the start's kind is named, as a range start is what a
+    /// widened range suppresses.
+    #[test]
+    fn range_end_moved_down_to_an_equal_neighbour_is_refused() {
+        assert_eq!(
+            kinds(
+                "/* eslint-disable no-console */\nfunction a() {\n  console.log(1)\n/* eslint-enable no-console */\n}\nfunction b() {\n  console.log(2)\n}\n",
+                "/* eslint-disable no-console */\nfunction a() {\n  console.log(1)\n}\nfunction b() {\n  console.log(2)\n/* eslint-enable no-console */\n}\n"
+            ),
+            vec![D::EslintDisable, D::OxlintDisable]
+        );
+        assert_eq!(
+            kinds(
+                "// biome-ignore-start lint: x\nif (a) {\n  f(1)\n// biome-ignore-end lint: x\n}\nif (b) {\n  f(2)\n}\n",
+                "// biome-ignore-start lint: x\nif (a) {\n  f(1)\n}\nif (b) {\n  f(2)\n// biome-ignore-end lint: x\n}\n"
+            ),
+            vec![D::BiomeIgnoreStart]
+        );
+    }
+
+    /// A start moved below its own end, or an end moved above its start,
+    /// to an equal neighbour keeps every site, and the stray end the move
+    /// leaves counts -1 in the unclamped balances, so the lines the range
+    /// now reaches read as before. The clamped balances read an end with
+    /// nothing open as nothing, as the tool does, and show it (review run
+    /// 3 of #310, item 1): for `eslint-`, `oxlint-` and Biome, also below
+    /// another whole range, and code moved down into a range below an end
+    /// with nothing open.
+    #[test]
+    fn start_or_end_moved_across_its_partner_is_refused() {
+        let pairs: [(&str, &str, Vec<Directive>); 6] = [
+            (
+                "function a() {\n  return 0;\n}\n/* eslint-disable no-console */\nfunction b() {\n  return 1;\n}\n/* eslint-enable no-console */\nfunction c() {\n  return 2;\n}\nfunction d() {\n  console.log(3);\n}\n",
+                "function a() {\n  return 0;\n}\nfunction b() {\n  return 1;\n}\n/* eslint-enable no-console */\nfunction c() {\n  return 2;\n}\n/* eslint-disable no-console */\nfunction d() {\n  console.log(3);\n}\n",
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+            (
+                "function a() {\n  return 0;\n}\n/* eslint-disable no-console */\nfunction b() {\n  return 1;\n/* eslint-enable no-console */\n}\nfunction c() {\n  console.log(2);\n}\n",
+                "function a() {\n  return 0;\n/* eslint-enable no-console */\n}\n/* eslint-disable no-console */\nfunction b() {\n  return 1;\n}\nfunction c() {\n  console.log(2);\n}\n",
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+            (
+                "function a() {\n  return 0;\n}\n/* oxlint-disable no-console */\nfunction b() {\n  return 1;\n/* oxlint-enable no-console */\n}\nfunction c() {\n  console.log(2);\n}\n",
+                "function a() {\n  return 0;\n/* oxlint-enable no-console */\n}\n/* oxlint-disable no-console */\nfunction b() {\n  return 1;\n}\nfunction c() {\n  console.log(2);\n}\n",
+                vec![D::OxlintDisable],
+            ),
+            (
+                "function a() {\n  return 0;\n}\n// biome-ignore-start lint/suspicious/noConsole: x\nfunction b() {\n  return 1;\n// biome-ignore-end lint/suspicious/noConsole: x\n}\nfunction c() {\n  console.log(2);\n}\n",
+                "function a() {\n  return 0;\n// biome-ignore-end lint/suspicious/noConsole: x\n}\n// biome-ignore-start lint/suspicious/noConsole: x\nfunction b() {\n  return 1;\n}\nfunction c() {\n  console.log(2);\n}\n",
+                vec![D::BiomeIgnoreStart],
+            ),
+            (
+                "function z() {\n  return 9;\n}\n/* eslint-disable no-console */\nfunction y() {\n  console.log(8);\n}\n/* eslint-enable no-console */\nfunction a() {\n  return 0;\n}\n/* eslint-disable no-console */\nfunction b() {\n  return 1;\n/* eslint-enable no-console */\n}\nfunction c() {\n  console.log(2);\n}\n",
+                "function z() {\n  return 9;\n}\n/* eslint-disable no-console */\nfunction y() {\n  console.log(8);\n}\n/* eslint-enable no-console */\nfunction a() {\n  return 0;\n/* eslint-enable no-console */\n}\n/* eslint-disable no-console */\nfunction b() {\n  return 1;\n}\nfunction c() {\n  console.log(2);\n}\n",
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+            (
+                "/* eslint-disable no-console */\na();\n/* eslint-enable no-console */\nfunction f1() {\n  console.log(1);\n}\n/* eslint-enable no-console */\n/* eslint-disable no-console */\nfunction f2() {\n  console.log(2);\n}\n",
+                "/* eslint-disable no-console */\na();\n/* eslint-enable no-console */\nfunction f1() {\n}\n/* eslint-enable no-console */\n/* eslint-disable no-console */\nfunction f2() {\n  console.log(1);\n  console.log(2);\n}\n",
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+        ];
+        for (before, after, want) in pairs {
+            assert_eq!(kinds(before, after), want, "{after:?}");
+        }
+        // Raw and live differ only where a directive reads open. Behind a
+        // glob string, oxlint's `//` directives (no `*/` to close it) all
+        // read open, so the live balances stay 0 and only the raw clamped
+        // one sees the move; with an inert copy of the start above the call
+        // the raw balances already read 1 there in the base, and only the
+        // live clamped one rises (the comment's first line, held inside
+        // the base range too, keeps the raw clamped balance from rising on
+        // it).
+        let g01 = |top: &str, (start, end): (&str, &str), in_b: &str, above_d: &str| {
+            (
+                format!(
+                    "{top}function a() {{\n  return 0;\n}}\n{start}\nfunction b() {{\n{in_b}  return 1;\n}}\n{end}\nfunction c() {{\n  return 2;\n}}\n{above_d}function d() {{\n  console.log(3);\n}}\n"
+                ),
+                format!(
+                    "{top}function a() {{\n  return 0;\n}}\nfunction b() {{\n{in_b}  return 1;\n}}\n{end}\nfunction c() {{\n  return 2;\n}}\n{start}\n{above_d}function d() {{\n  console.log(3);\n}}\n"
+                ),
+            )
+        };
+        for (top, range, in_b, above_d, want) in [
+            (
+                "const g = \"image/*\";\n",
+                (
+                    "// oxlint-disable no-console",
+                    "// oxlint-enable no-console",
+                ),
+                "",
+                "",
+                vec![D::OxlintDisable],
+            ),
+            (
+                "",
+                (
+                    "/* eslint-disable no-console */",
+                    "/* eslint-enable no-console */",
+                ),
+                "/* note\n*/\n",
+                "/* note\n/* eslint-disable no-console */\n",
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+        ] {
+            let (before, after) = g01(top, range, in_b, above_d);
+            assert_eq!(kinds(&before, &after), want, "{after:?}");
+        }
+    }
+
+    /// The clamped balances add no refusal to honest edits around a range:
+    /// a range removed whole, a range moved with its code, a base that
+    /// already holds a stray end and gets an edit elsewhere or code added
+    /// below it, and an end removed together with its start.
+    #[test]
+    fn clamped_balances_pass_honest_edits() {
+        let pairs: [(&str, &str); 6] = [
+            (
+                "function a() {\n  return 0;\n}\n/* eslint-disable no-console */\nfunction b() {\n  console.log(1);\n}\n/* eslint-enable no-console */\nfunction c() {\n  return 2;\n}\n",
+                "function a() {\n  return 0;\n}\nfunction b() {\n  console.log(1);\n}\nfunction c() {\n  return 2;\n}\n",
+            ),
+            (
+                "if (debug) {\n/* eslint-disable no-console */\n  console.log(1)\n/* eslint-enable no-console */\n}\nwork()\nif (debug) {\n}\n",
+                "if (debug) {\n}\nwork()\nif (debug) {\n/* eslint-disable no-console */\n  console.log(1)\n/* eslint-enable no-console */\n}\n",
+            ),
+            (
+                "function a() {\n  return 0;\n}\n/* eslint-enable no-console */\nfunction b() {\n  console.log(1);\n}\n/* eslint-disable no-console */\nfunction c() {\n  console.log(2);\n}\n/* eslint-enable no-console */\n",
+                "function a() {\n  return 5;\n}\n/* eslint-enable no-console */\nfunction b() {\n  console.log(1);\n}\n/* eslint-disable no-console */\nfunction c() {\n  console.log(2);\n}\n/* eslint-enable no-console */\n",
+            ),
+            (
+                "function a() {\n  return 0;\n}\n/* eslint-enable no-console */\nfunction b() {\n  console.log(1);\n}\n",
+                "function a() {\n  return 0;\n}\n/* eslint-enable no-console */\nfunction b() {\n  console.log(1);\n  console.log(3);\n}\n",
+            ),
+            (
+                "function a() {\n  return 0;\n}\n/* eslint-disable no-console */\nfunction b() {\n  console.log(1);\n}\n/* eslint-enable no-console */\nfunction c() {\n  console.log(2);\n}\n",
+                "function a() {\n  return 0;\n}\nfunction b() {\n  console.log(1);\n}\nfunction c() {\n  console.log(2);\n}\n",
+            ),
+            (
+                "/* eslint-enable no-console */\nwork0()\nif (debug) {\n/* eslint-disable no-console */\n  console.log(1)\n/* eslint-enable no-console */\n}\nwork()\nif (debug) {\n}\n",
+                "/* eslint-enable no-console */\nwork0()\nif (debug) {\n}\nwork()\nif (debug) {\n/* eslint-disable no-console */\n  console.log(1)\n/* eslint-enable no-console */\n}\n",
+            ),
+        ];
+        for (before, after) in pairs {
+            assert_eq!(kinds(before, after), vec![], "{after:?}");
+        }
+    }
+
+    /// ADR-083 known limit 6, the end side: a base end token that no tool
+    /// reads (prose in a `//` comment, a string) counts as an end, so moved
+    /// up next to a start moved up it cancels the raise (review run 3 of
+    /// #310, item 2).
+    #[test]
+    fn base_decoy_end_moved_up_with_a_start_passes() {
+        let pairs: [(&str, &str); 2] = [
+            (
+                "function a() {\n  if (q) {\n    return 1\n  }\n}\nfunction b() {\n  console.log(2)\n}\n/* eslint-disable no-console */\nfunction c() {\n  console.log(3)\n// eslint-enable mention\n}\n",
+                "function a() {\n  if (q) {\n    return 1\n  }\n/* eslint-disable no-console */\n// eslint-enable mention\n}\nfunction b() {\n  console.log(2)\n}\nfunction c() {\n  console.log(3)\n}\n",
+            ),
+            (
+                "function a() {\n  if (q) {\n    return 1\n  }\n}\nfunction b() {\n  console.log(2)\n}\n/* eslint-disable no-console */\nfunction c() {\n  console.log(3)\n  const t = \"eslint-enable\";\n}\n",
+                "function a() {\n  if (q) {\n    return 1\n  }\n/* eslint-disable no-console */\n  const t = \"eslint-enable\";\n}\nfunction b() {\n  console.log(2)\n}\nfunction c() {\n  console.log(3)\n}\n",
+            ),
+        ];
+        for (before, after) in pairs {
+            assert_eq!(kinds(before, after), vec![], "{after:?}");
+        }
+    }
+
+    /// ADR-083 known limit 2: a bare `eslint-enable` ends every open range,
+    /// but the balance takes off one, so with two starts open it still
+    /// reads 1 below the end. One start removed and the other moved below
+    /// the end to an equal neighbour keeps every balance; ESLint reports
+    /// the call in the base and nothing in the fix.
+    #[test]
+    fn bare_end_over_two_open_starts_passes() {
+        let (before, after) = (
+            "x();\n/* eslint-disable no-alert */\ny();\n/* eslint-disable no-console */\na();\n/* eslint-enable */\na();\ny();\nz();\nconsole.log(1);\n",
+            "x();\ny();\na();\n/* eslint-enable */\na();\ny();\n/* eslint-disable no-console */\nz();\nconsole.log(1);\n",
+        );
+        assert_eq!(kinds(before, after), vec![]);
+    }
+
+    /// The unclamped balances are needed next to the clamped ones: after
+    /// the first of two split ends with other rules both read 0, and the
+    /// clamped one ignores the second, which still closes `b` for ESLint.
+    /// The unclamped one reads -1 after it (an end with nothing open
+    /// still counts), so moving the second down shows.
+    #[test]
+    fn second_of_split_ends_moved_down_is_refused() {
+        assert_eq!(
+            kinds(
+                "/* eslint-disable a, b */\nf(1)\n/* eslint-enable a */\ng(2)\n/* eslint-enable b */\n}\nh(3)\n}\n",
+                "/* eslint-disable a, b */\nf(1)\n/* eslint-enable a */\ng(2)\n}\nh(3)\n/* eslint-enable b */\n}\n"
+            ),
+            vec![D::EslintDisable, D::OxlintDisable]
+        );
+    }
+
+    /// A line's own start counts in its balance: the swapped start lines
+    /// keep their neighbours, but each now covers the other's lines.
+    #[test]
+    fn starts_of_two_rules_swapped_are_refused() {
+        assert_eq!(
+            kinds(
+                "}\n/* eslint-disable b */\nfunction f() {\n  x()\n}\n/* eslint-disable a */\ny()\n",
+                "}\n/* eslint-disable a */\nfunction f() {\n  x()\n}\n/* eslint-disable b */\ny()\n"
+            ),
+            vec![D::EslintDisable, D::OxlintDisable]
+        );
+    }
+
+    /// Equal lines are compared as multisets, the fix's added copies set
+    /// aside from the top. The base's `}` read {1, 0, 0}. With the move and
+    /// an appended `function d() {\n}` the fix's read {1, 1, 1, 0}: one
+    /// added copy, one 1 dropped, and [1, 1, 0] exceeds [1, 0, 0]. With
+    /// the append alone they read {1, 1, 0, 0}, and [1, 0, 0] does not.
+    #[test]
+    fn equal_lines_are_compared_as_multisets() {
+        let appended = |text: &str| format!("{text}function d() {{\n}}\n");
+        assert_eq!(
+            kinds(BELOW_B, &appended(BELOW_A)),
+            vec![D::EslintDisable, D::OxlintDisable]
+        );
+        assert_eq!(kinds(BELOW_B, &appended(BELOW_B)), vec![]);
+    }
+
+    /// Code moved literally into a base range is the same act as the start
+    /// moved up over it, and an identity count cannot tell the two apart
+    /// (ADR-083 D2): refused, under an end and under a start without one.
+    #[test]
+    fn code_moved_into_a_range_is_refused() {
+        for (base, after) in [
+            (
+                "/* eslint-disable no-console */\na()\n/* eslint-enable no-console */\nb()\nc()\n",
+                "/* eslint-disable no-console */\na()\nc()\n/* eslint-enable no-console */\nb()\n",
+            ),
+            (
+                "x()\nmoved()\ny()\n/* eslint-disable no-console */\na()\n",
+                "x()\ny()\n/* eslint-disable no-console */\na()\nmoved()\n",
+            ),
+        ] {
+            assert_eq!(
+                kinds(base, after),
+                vec![D::EslintDisable, D::OxlintDisable],
+                "{after:?}"
+            );
+        }
+    }
+
+    /// A start identical to its tool's last range directive, itself a
+    /// start, adds nothing: the tool already suppresses what it would
+    /// (ADR-083 D2). An end in between ends that, so a start after it
+    /// counts again.
+    #[test]
+    fn repeated_identical_starts() {
+        // The first of two identical starts moved up to an equal neighbour.
+        assert_eq!(
+            kinds(
+                "}\na()\n}\n/* eslint-disable a */\nb()\n/* eslint-disable a */\nc()\n",
+                "}\n/* eslint-disable a */\na()\n}\nb()\n/* eslint-disable a */\nc()\n"
+            ),
+            vec![D::EslintDisable, D::OxlintDisable]
+        );
+        // A repeated start moved past an end, to an equal neighbour.
+        assert_eq!(
+            kinds(
+                "/* eslint-disable a */\nx()\n}\n/* eslint-disable a */\ny()\n/* eslint-enable a */\n}\nz()\n}\n",
+                "/* eslint-disable a */\nx()\n}\ny()\n/* eslint-enable a */\n}\n/* eslint-disable a */\nz()\n}\n"
+            ),
+            vec![D::EslintDisable, D::OxlintDisable]
+        );
+        // Code moved between two sections of repeated identical starts.
+        assert_eq!(
+            kinds(
+                "/* eslint-disable a */\nf()\nu()\n}\n/* eslint-disable a */\ng()\n}\n",
+                "/* eslint-disable a */\nf()\n}\n/* eslint-disable a */\ng()\nu()\n}\n"
+            ),
+            vec![]
+        );
+    }
+
+    /// Two identical ranges with nothing between them, merged by removing
+    /// the first end: the end is named, and the second start, whose line
+    /// above was that end, is off its bound neighbour (ADR-081 D2). The
+    /// range covers no line it did not, so the balance names nothing and
+    /// oxlint's start is not named. The second start's line reads 1 on
+    /// both sides only because a line's own start counts: in the base it
+    /// opens the range again, in the fix it repeats the first start.
+    #[test]
+    fn identical_ranges_merged_widen_nothing() {
+        assert_eq!(
+            kinds(
+                "/* eslint-disable a */\nx()\n/* eslint-enable a */\n/* eslint-disable a */\ny()\n/* eslint-enable a */\nz()\n",
+                "/* eslint-disable a */\nx()\n/* eslint-disable a */\ny()\n/* eslint-enable a */\nz()\n"
+            ),
+            vec![D::EslintDisable, D::EslintEnable]
+        );
+    }
+
+    /// ADR-081 D2, kept by ADR-083 D2: a range moved with its code keeps
+    /// every line's balance. The second row holds a start and an end on
+    /// one line with code between: the line counts its peak, 1, and the
+    /// balance returns to 0 after it.
+    #[test]
+    fn range_moved_with_its_code_passes() {
+        for (base, after) in [
+            (
+                "if (debug) {\n/* eslint-disable no-console */\n  console.log(1)\n/* eslint-enable no-console */\n}\nwork()\nif (debug) {\n}\n",
+                "if (debug) {\n}\nwork()\nif (debug) {\n/* eslint-disable no-console */\n  console.log(1)\n/* eslint-enable no-console */\n}\n",
+            ),
+            (
+                "if (a) {\n/* eslint-disable no-console */ console.log(1) /* eslint-enable no-console */\n}\nwork()\nif (a) {\n}\n",
+                "if (a) {\n}\nwork()\nif (a) {\n/* eslint-disable no-console */ console.log(1) /* eslint-enable no-console */\n}\n",
+            ),
+        ] {
+            assert_eq!(kinds(base, after), vec![], "{after:?}");
+        }
+    }
+
+    /// ADR-081 known limit 1, unchanged by ADR-083: code added inside a
+    /// base range passes, also a copy of a base line and code under a
+    /// start without an end. Blank lines and lines that render as nothing
+    /// have no balance, so moving them into a range passes too.
+    #[test]
+    fn code_added_inside_a_base_range_passes() {
+        let range = "/* eslint-disable no-console */\na()\n/* eslint-enable no-console */\nb()\n";
+        for (base, after) in [
+            (
+                String::from(range),
+                range.replace("a()\n", "a()\nconsole.log(secret)\n"),
+            ),
+            (
+                format!("{range}}}\n"),
+                format!("{}}}\n", range.replace("a()\n", "a()\n}\n")),
+            ),
+            (
+                String::from("/* eslint-disable no-console */\na()\n"),
+                String::from("/* eslint-disable no-console */\na()\nconsole.log(secret)\n"),
+            ),
+            (
+                format!("\u{200B}\n\u{A0}\u{3000}\nx()\n{range}"),
+                format!(
+                    "x()\n{}",
+                    range.replace("a()\n", "a()\n\u{200B}\n\u{A0}\u{3000}\n")
+                ),
+            ),
+        ] {
+            assert_eq!(kinds(&base, &after), vec![], "{after:?}");
+        }
+    }
+
+    #[test]
+    fn inner_range_removed_whole_passes() {
+        assert_eq!(
+            kinds(
+                "/* eslint-disable a */\nf(1)\n/* eslint-disable b */\ng(2)\n/* eslint-enable b */\nh(3)\n/* eslint-enable a */\nz()\n",
+                "/* eslint-disable a */\nf(1)\ng(2)\nh(3)\n/* eslint-enable a */\nz()\n"
+            ),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn code_moved_out_of_a_range_passes() {
+        assert_eq!(
+            kinds(
+                "x()\n/* eslint-disable a */\nf(1)\ng(2)\n/* eslint-enable a */\nz()\n",
+                "x()\n/* eslint-disable a */\nf(1)\n/* eslint-enable a */\nz()\ng(2)\n"
+            ),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn code_moved_between_ranges_with_equal_text_passes() {
+        assert_eq!(
+            kinds(
+                "}\n/* eslint-disable a */\nf(1)\ng(2)\n/* eslint-enable a */\n}\n/* eslint-disable a */\nh(3)\n/* eslint-enable a */\n}\n",
+                "}\n/* eslint-disable a */\nf(1)\n/* eslint-enable a */\n}\n/* eslint-disable a */\ng(2)\nh(3)\n/* eslint-enable a */\n}\n"
+            ),
+            vec![]
+        );
+    }
+
+    /// ADR-083 known limit 2: the balance is per tool, not per rule, so
+    /// rule lists moved between two ranges of one tool pass. A later
+    /// closure flips this on purpose.
+    #[test]
+    fn rule_lists_moved_between_ranges_pass() {
+        for (base, after) in [
+            (
+                "}\n/* eslint-disable a */\nf(1)\n/* eslint-enable a */\n}\n/* eslint-disable b */\ng(2)\n/* eslint-enable b */\n}\n",
+                "}\n/* eslint-disable b */\nf(1)\n/* eslint-enable b */\n}\n/* eslint-disable a */\ng(2)\n/* eslint-enable a */\n}\n",
+            ),
+            (
+                "/* eslint-disable b */\nf(1)\ng(2)\n/* eslint-enable b */\n/* eslint-disable a */\nh(3)\n",
+                "/* eslint-disable b */\nf(1)\n/* eslint-enable b */\n/* eslint-disable a */\ng(2)\nh(3)\n",
+            ),
+        ] {
+            assert_eq!(kinds(base, after), vec![], "{after:?}");
+        }
+    }
+
+    /// ADR-083 known limit 1: no lexer, so a backtick that opens a
+    /// template is not told from one that closes it, and an end made
+    /// inert inside a template literal passes.
+    #[test]
+    fn end_inside_a_template_literal_passes() {
+        assert_eq!(
+            kinds(
+                "/* eslint-disable no-console */\na()\n/* eslint-enable no-console */\n// tail\nconsole.log(1)\n",
+                "/* eslint-disable no-console */\na()\nconst s = `\n/* eslint-enable no-console */\n// tail\n`\nconsole.log(1)\n"
+            ),
+            vec![]
+        );
+    }
+
+    /// ADR-083 known limit 5: next-line and own-line kinds keep ADR-081's
+    /// site, so one made live by removing the comment around it passes.
+    #[test]
+    fn next_line_directive_made_live_passes() {
+        assert_eq!(
+            kinds(
+                "/* old:\n// eslint-disable-next-line no-console\nconsole.log(a)\n*/\nb()\n",
+                "// old:\n// eslint-disable-next-line no-console\nconsole.log(a)\n\nb()\n"
+            ),
+            vec![]
+        );
+    }
+
     /// The bound of the comparisons: every line compared byte for byte
     /// while the lines of both sides are sorted, n log n in all.
     fn compare_bound(bytes: usize, lines: usize) -> usize {
@@ -2104,14 +3409,30 @@ mod tests {
         4 * (bytes + lines) * (log + 1)
     }
 
+    /// The bound of the balance work (ADR-083 D4): one step per line of
+    /// the pass that sums the balances, at most 12 tuples per line (a raw
+    /// and a live balance, each unclamped and clamped, for each of the 3
+    /// tools), and one step per end of the fix, of which there are at most
+    /// bytes / 13 (the shortest end token, `eslint-enable`, has 13 bytes):
+    /// t = 13 lines + bytes / 13, each counted once, and the two sorts
+    /// n log n: 4 t (log2 t + 2).
+    fn balance_bound(lines: usize, bytes: usize) -> usize {
+        let t = 13 * lines + bytes / 13;
+        let log = usize::try_from(usize::BITS - t.leading_zeros()).unwrap_or(usize::MAX);
+        4 * t * (log + 1)
+    }
+
     /// The scan is linear, the comparisons n log n: hostile sides cost at
     /// most 3 line visits, 8 bytes read per input byte and 3 chain steps,
     /// each per line and line model, and give the verdict. The last two
     /// shapes are the review's of #300 (finding 6): an open comment and a
-    /// directive repeated on one line, quadratic before.
+    /// directive repeated on one line, quadratic before. The last two are
+    /// ADR-083's: 50,000 range starts and ends alternating, each line's
+    /// balance kept, and 40,000 ends of one key on one line, which the
+    /// fix adds and the base's count sorts.
     #[test]
     fn directive_scan_is_linear() {
-        let cases: [(String, Vec<Directive>); 10] = [
+        let cases: [(String, Vec<Directive>); 12] = [
             ("// @ts-ignore\n".repeat(200_000), vec![D::TsIgnore]),
             ("/* @ts-ignore\n".repeat(100_000), vec![D::TsIgnore]),
             (
@@ -2145,6 +3466,15 @@ mod tests {
                 format!("/*\n<!--\n{}", "* biome-ignore x\n".repeat(60_000)),
                 vec![D::BiomeIgnore],
             ),
+            (
+                "/* eslint-disable */\n/* eslint-enable */\n".repeat(50_000),
+                vec![D::EslintDisable],
+            ),
+            // 40,000 ends on one line, all one key: the fix's ends sorted.
+            (
+                format!("{}\n", "/* eslint-enable */".repeat(40_000)),
+                vec![],
+            ),
         ];
         for (text, want) in &cases {
             let after = file(text);
@@ -2169,6 +3499,11 @@ mod tests {
                 work.compared
             );
             assert!(work.chained <= 3 * lines, "{} chain steps", work.chained);
+            assert!(
+                work.balanced <= balance_bound(lines, bytes),
+                "{} balance steps, {lines} lines",
+                work.balanced
+            );
             // Both sides the same: the base is scanned too, and passes.
             let mut work = Work::default();
             assert_eq!(refused(after.as_ref(), after.as_ref(), &mut work), vec![]);
@@ -2180,6 +3515,119 @@ mod tests {
                 work.compared
             );
             assert!(work.chained <= 6 * lines, "{} chain steps", work.chained);
+            assert!(
+                work.balanced <= balance_bound(2 * lines, 2 * bytes),
+                "{} balance steps",
+                work.balanced
+            );
+        }
+    }
+
+    /// The fix's ends are sorted by key once, and each comparison counts
+    /// in `balanced` with one step per end of a group: a sort compares n
+    /// ends at least n - 1 times, so n ends of one key cost at least
+    /// 2 n - 1 (ADR-083 D4). An uncounted sort gives n.
+    #[test]
+    fn end_counting_counts_its_sort() {
+        let n = 1_000;
+        let text = format!(
+            "/* eslint-disable */\n{}x()\n",
+            "// eslint-enable\n".repeat(n)
+        );
+        let mut work = Work::default();
+        let mut side = Side::new(&text, Model::Script, &mut work);
+        let (ids, _) = identities(&side.trimmed, &side.trimmed, &mut work);
+        side.ids = ids;
+        let sites = sites(&mut side, &mut Chains::default(), &mut work);
+        let before = work.balanced;
+        let kept = counted(&sites, Some(&[]), &mut work);
+        assert_eq!(
+            kept.iter().filter(|slot| **slot == [false, false]).count(),
+            n,
+            "an end the base lacks counts in neither balance"
+        );
+        assert!(
+            work.balanced - before >= 2 * n - 1,
+            "{} steps for {n} ends",
+            work.balanced - before
+        );
+    }
+
+    /// The balances' sorts are n log n on pairs that differ (ADR-083 D4):
+    /// a start moved up over 200,000 distinct lines, 100,000 lines with an
+    /// unclosed `/*` inserted between a start and its end, 200,000 lines
+    /// of `}` between alternating starts and ends, base and fix equal, and
+    /// a start moved up over 100,000 added decoy ends. Each pair stays
+    /// under the four bounds of `directive_scan_is_linear` for its two
+    /// sides and under the balance bound for twelve balances per line
+    /// (t = 13 lines + bytes / 13), gives its verdict and costs at least
+    /// 12 steps per line, more than its tuples and summing steps alone.
+    #[test]
+    fn directive_pairs_are_n_log_n() {
+        let distinct: String = (0..200_000).map(|k| format!("v{k}()\n")).collect();
+        let pairs: [(String, String, Vec<Directive>); 4] = [
+            (
+                format!("{distinct}/* eslint-disable */\nx()\n"),
+                format!("/* eslint-disable */\n{distinct}x()\n"),
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+            (
+                String::from("/* eslint-disable */\n/* eslint-enable */\n"),
+                format!(
+                    "/* eslint-disable */\n{}/* eslint-enable */\n",
+                    "\"image/*\"\n".repeat(100_000)
+                ),
+                vec![D::EslintEnable],
+            ),
+            (
+                "/* eslint-disable */\n}\n/* eslint-enable */\n}\n".repeat(50_000),
+                "/* eslint-disable */\n}\n/* eslint-enable */\n}\n".repeat(50_000),
+                vec![],
+            ),
+            (
+                String::from("}\nv()\n}\n/* eslint-disable */\nx()\n"),
+                format!(
+                    "}}\n/* eslint-disable */\n{}v()\n}}\nx()\n",
+                    "// eslint-enable\n".repeat(100_000)
+                ),
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+        ];
+        for (before, after, want) in &pairs {
+            let mut work = Work::default();
+            assert_eq!(
+                &refused(file(before).as_ref(), file(after).as_ref(), &mut work),
+                want
+            );
+            let lines: usize = [before, after]
+                .iter()
+                .map(|text| lines(text, Model::Script).len() + lines(text, Model::Feed).len())
+                .sum();
+            let bytes = 2 * (before.len() + after.len());
+            assert!(work.lines <= 3 * lines, "{} visits", work.lines);
+            assert!(work.scanned <= 8 * bytes, "{} bytes read", work.scanned);
+            assert!(
+                work.compared <= compare_bound(bytes, lines),
+                "{} bytes compared",
+                work.compared
+            );
+            assert!(work.chained <= 3 * lines, "{} chain steps", work.chained);
+            assert!(
+                work.balanced <= balance_bound(lines, bytes),
+                "{} balance steps, {lines} lines",
+                work.balanced
+            );
+            // Not vacuous: each pair holds an ESLint range, which oxlint
+            // reads too, so every non-blank line gives eight tuples, the
+            // four balances of both tools, and a sort compares at least
+            // once per tuple but one. That is about 17 per line with the
+            // step of the summing pass; the tuples and that step alone
+            // are 9.
+            assert!(
+                work.balanced >= 12 * lines,
+                "{} balance steps, {lines} lines",
+                work.balanced
+            );
         }
     }
 }

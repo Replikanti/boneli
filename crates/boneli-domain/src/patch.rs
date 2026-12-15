@@ -260,7 +260,8 @@ pub enum PatchViolation {
         reason: TestDisabling,
     },
     /// The change adds a suppression directive, moves one onto other
-    /// code, or removes an ending one (ADR-081).
+    /// code, or removes an ending one (ADR-081), or widens a base range or
+    /// makes a base directive live or inert (ADR-083).
     SuppressesChecks {
         /// The change.
         index: usize,
@@ -2327,6 +2328,8 @@ mod tests {
                 suppresses(1, Directive::BiomeIgnore),
                 disables(2, TestDisabling::TestConfigChanged),
                 suppresses(2, Directive::EslintDisable),
+                // `a` is now covered for oxlint too (ADR-083 D2).
+                suppresses(2, Directive::OxlintDisable),
             ])
         );
     }

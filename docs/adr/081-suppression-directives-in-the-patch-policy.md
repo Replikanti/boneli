@@ -541,13 +541,19 @@ the file unchanged. #32 must refuse a file limit above 324.
      its site, stay the same (review run 3 of #300). Binding whether a
      comment can be open at the start of the line closes it, at the cost
      of refusing an honest fix that adds an unclosed `/*` in a string
-     above such a directive. #304 measures that cost.
+     above such a directive. #304 measures that cost. Closed by ADR-083
+     D1 together with D2's live balance; a template literal or JSX text
+     stays open (ADR-083, known limit 1).
   6. **A range start or end moved to an equal neighbour line** passes:
      a `/* eslint-disable rule */` moved from below one `}` to below an
      earlier one, or an `eslint-enable` moved down above a later `}`,
      keeps its site and widens the range (review run 3). A longer
      binding refuses honest edits nearby, and binding the position
      breaks "moved with its code passes". #304 measures the candidates.
+     Closed by ADR-083 D2 except rule lists moved between two ranges of
+     one tool or past a bare end, a start copy in a template literal, and
+     a start or end token in the base that no tool reads (ADR-083, known
+     limits 2, 1 and 6).
 
 ## Alternatives considered
 
