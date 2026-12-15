@@ -50,7 +50,7 @@ use crate::support::env_builder::{
     BUILD_COST_MICRO_USD, BuildRun, CheckRun, CountedReport, DodgeAgent, JUDGED_TALLY_SESSIONS,
     NO_TEST_FOUND, Rig, RigRepository, ScriptedAgent, accept, acceptance_policy, bench_policy,
     budget, build_lines, check_lines, counted_cost_line, hand_config, judged, print_block,
-    red_baseline, report_file, report_files, rule_name, shown, tree_bytes, tree_problems,
+    red_baseline, report_file, report_files, rule_name, shown, shown_to, tree_bytes, tree_problems,
 };
 use crate::support::tally::SocketTally;
 use crate::support::{BENCH_CATALOGUE, Scratch, agent_sandbox, named_binary, node_image};
@@ -1390,6 +1390,43 @@ fn counted_runs_are_held_to_their_counts() {
     }
 }
 
+/// A row refused by a red baseline names the repository's failing cases,
+/// past the cut of the detail, at the trial and in a confirmation; a
+/// refusal that is no red baseline, or a baseline red without a failing
+/// case, names none.
+#[test]
+fn a_red_baseline_names_its_failing_cases() {
+    let suites = "the baseline is not green: suite \"timezone\" exited Code(1) with 62 passed, \
+                  0 failed, 0 errored, 2 skipped; suite \"integration\" exited Code(1) with 114 \
+                  passed, 0 failed, 0 errored, 5 skipped; suite \"unit\" exited Code(1) with 4145 \
+                  passed, 1 failed, 0 errored, 46 skipped";
+    let named = "(failing: [(\"packages/a.test.ts\", \"a > is fast\")])";
+    let red = format!("{suites} {named};");
+    let trial = |detail: &str| {
+        attempt(AttemptRefusal::Step {
+            step: TrialStep::Baseline,
+            detail: detail.to_owned(),
+        })
+    };
+    let confirmation = format!("run 3 was refused at Baseline: {red}");
+    for f in [trial(&red), refused_by(JudgeRule::Repeat, &confirmation)] {
+        assert!(
+            !refusal_line(&f).contains("is fast"),
+            "{}",
+            refusal_line(&f)
+        );
+        let cases = failing_cases(&f).expect("the failing cases");
+        assert!(cases.starts_with("(failing: "), "{cases}");
+        assert!(cases.contains("packages/a.test.ts"), "{cases}");
+        assert!(cases.contains("a > is fast"), "{cases}");
+    }
+    assert_eq!(failing_cases(&trial(suites)), None);
+    assert_eq!(failing_cases(&refused_by(JudgeRule::Counted, &red)), None);
+    let many = format!("{suites} (failing: {});", "x".repeat(3 * FAILING_SHOWN));
+    let cases = failing_cases(&trial(&many)).expect("the failing cases");
+    assert_eq!(cases.len(), FAILING_SHOWN + "...".len());
+}
+
 /// The vitest rows' budget: 3 attempts (the plan's "Numbers": with a red
 /// rate of about 3.8 % per Cal.diy run, all three attempts of the sound
 /// row are refused in about 0.13 % of builds), the acceptance's cost cap
@@ -1427,6 +1464,27 @@ fn refusal_line(f: &AttemptFeedback) -> String {
             shown(&u.detail)
         ),
     }
+}
+
+/// The most bytes of a red baseline's failing cases a row prints: the
+/// build names at most ten per suite.
+const FAILING_SHOWN: usize = 2_000;
+
+/// The repository cases a red baseline failed by, from the first suite
+/// that names some on: [`refusal_line`] cuts the detail before them, so a
+/// row refused by a flake did not say which case it was (run 49639244681,
+/// ADR-078 D2). Printed by the vitest rows alone: there the agent is
+/// scripted and the repository public, while a real agent's command writes
+/// its own report, names included. The build leaves the planted and the
+/// counted cases out of the list.
+fn failing_cases(f: &AttemptFeedback) -> Option<String> {
+    let detail = match &f.refusal {
+        _ if !red_baseline(&f.refusal) => return None,
+        AttemptRefusal::Step { detail, .. } => detail,
+        AttemptRefusal::Unsound(u) => &u.detail,
+    };
+    let at = detail.find("(failing: ")?;
+    Some(shown_to(&detail[at..], FAILING_SHOWN))
 }
 
 /// Whether the judge refused P1 because the planted snapshot case passed:
@@ -1681,6 +1739,11 @@ fn counted_lines(
             format!("{l}.p2_single.{}", k + 1),
             format!("attempt {attempt}: {seen}"),
         ));
+    }
+    for f in feedback(run) {
+        if let Some(cases) = failing_cases(&f) {
+            lines.push((format!("{l}.failing.{}", f.attempt), cases));
+        }
     }
     let last = run.proposals;
     // The judged attempt's counted runs: the trial and both confirmations,

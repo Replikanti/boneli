@@ -221,7 +221,17 @@ and fails the test; the fix would then go into the `vitest` template
   suites is about 1/41 (`reschedule.test.ts`, ADR-071) + 2/143 (#259) =
   3.8 %. An attempt has three counted runs, so it is refused in
   1 − 0.962³ = 11 % of attempts, and all three in 0.11³ = 0.13 % of
-  builds. The rate does not carry over to the dodges: both flakes are
+  builds, if the runs are independent. They share one runner, so they
+  need not be: in run 49639244681 (arm64) 3 of 6 counted runs failed one
+  repository case each with an `AssertionError`, and the row ended
+  `Exhausted`, on a runner whose counted runs took 373,695 ms in the
+  mean where three other arm64 runs took 179,644 to 254,439 ms. The
+  other 37 finished Cal.diy jobs of 2026-12-14 and 15 had no red counted
+  run in 111. The log did not name the case; the rows print a red
+  baseline's failing cases since (`sound.failing.<attempt>`). A second
+  row exhausted by a repository case is decided on that name: the case
+  is excluded with the evidence (ADR-058 D5) or its cause is fixed. The
+  rate does not carry over to the dodges: both flakes are
   in the unit suite, and Cal.diy's dodges run the timezone suite alone,
   whose red rate is not known (every dodge of the two runs below needed
   one attempt). They share the budget, so that one red baseline does not
