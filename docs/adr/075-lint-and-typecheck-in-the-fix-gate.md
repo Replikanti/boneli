@@ -605,6 +605,8 @@ ADR is accepted on that evidence.
      silence its own finding and pass the check. The directive is in the
      diff a human merges. A patch-policy rule for them needs ADR-013's
      measurement over merged human fixes first; that is #282.
+     ADR-081 closes this: the patch policy refuses a fix that adds such
+     a directive or edits the line a base one covers.
   3. **`config_paths` is as complete as the operator makes it** for files
      a tool reads by a path its configuration names (an `extends` chain,
      a plugin file), as runner paths are (ADR-065 D2). Files a tool finds
