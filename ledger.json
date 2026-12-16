@@ -684,7 +684,7 @@
    "manual": false,
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": false,
+   "session": true,
    "dispatched": true,
    "parked": null
   },
@@ -3439,41 +3439,61 @@
     "debugger"
    ],
    "manual": false
+  },
+  {
+   "issue": 330,
+   "title": "Gates: a data service's start command can arm the server before the server lock",
+   "epic": null,
+   "order": 135,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-16T21:52:10+00:00",
+   "priority": "P3",
+   "size": "medium",
+   "deps": [
+    324
+   ],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 329,
+   "title": "Gates: cluster-level SQL state a fix's seed leaves outside the template reaches the runs",
+   "epic": null,
+   "order": 136,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-16T21:52:10+00:00",
+   "priority": "P3",
+   "size": "medium",
+   "deps": [
+    324
+   ],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-15T20:54:42+00:00",
-   "issue": 299,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "150954d2",
-   "note": null
-  },
-  {
-   "at": "2026-12-16T00:10:12+00:00",
-   "issue": 314,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-16T00:10:12+00:00",
-   "issue": 314,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-16T00:16:38+00:00",
-   "issue": 296,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "2f4c2e89",
-   "note": null
-  },
   {
    "at": "2026-12-16T00:56:59+00:00",
    "issue": 303,
@@ -3841,6 +3861,38 @@
    "to": "implementing",
    "by": "d3cb75a0",
    "note": null
+  },
+  {
+   "at": "2026-12-16T21:52:10+00:00",
+   "issue": 330,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-16T21:52:10+00:00",
+   "issue": 329,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-16T21:52:10+00:00",
+   "issue": 330,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-16T21:52:10+00:00",
+   "issue": 329,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3868,10 +3920,12 @@
   321,
   324,
   325,
-  326
+  326,
+  329,
+  330
  ],
  "xopen": [],
- "updated_at": "2026-12-16T21:50:03+00:00",
+ "updated_at": "2026-12-16T21:52:10+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
