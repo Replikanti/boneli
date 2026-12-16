@@ -242,7 +242,8 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
   shm_bytes)` (D2). The copied-in workspace is the runner's, not the pod's,
   until the pod rewrites it, so the runner needs the sum of
   `workspace_bytes` over its live pods, plus `workspace_bytes + 51,800,000`
-  bytes for every export running at the same time (D4, D5), and up to
+  bytes for every export running at the same time (D4, D5), 19,200,000
+  bytes more for one that lists the nodes it skips (ADR-089, D2), and up to
   736,000,000 bytes of name lists for every seal running at the same time
   (ADR-057). A runner short of memory is OOM-killed with every pod it
   holds, since it may not swap.

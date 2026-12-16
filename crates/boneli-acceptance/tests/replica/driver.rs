@@ -913,6 +913,13 @@ impl Sandbox for Recorder {
         self.pod.export(id)
     }
 
+    fn export_with_skipped(
+        &self,
+        id: &SandboxId,
+    ) -> Result<boneli_app::WorkspaceExport, SandboxError> {
+        self.pod.export_with_skipped(id)
+    }
+
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         let started = Instant::now();
         let layer = self.pod.seal(id, paths);

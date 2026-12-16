@@ -1352,7 +1352,7 @@ pub mod sandbox {
     use crate::sandbox::{
         Broker, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus, LayerRef, Limits,
         Phase, Refusal, Refusals, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals,
-        WorkspaceBytes,
+        SkippedKind, SkippedNode, WorkspaceBytes, WorkspaceExport,
     };
 
     const PORT: &str = "Sandbox";
@@ -1360,7 +1360,9 @@ pub mod sandbox {
     /// The clauses, in the order [`run`] checks them. The first seven are
     /// ADR-004's (D11); `isolated`, `fresh-after-destroy` and
     /// `destroyed-is-unknown` are stronger since ADR-042 (D2), which adds
-    /// the other twenty-one, four of them with part 5 of #8 (D2, D10).
+    /// twenty-one more, four of them with part 5 of #8 (D2, D10); ADR-089
+    /// (D4) adds `export-with-skipped-agrees-with-export` and
+    /// `export-lists-skipped-nodes`.
     pub const CLAUSES: &[&str] = &[
         "distinct-ids",
         "copy-out-after-write",
@@ -1378,6 +1380,8 @@ pub mod sandbox {
         "service-refusals-reported",
         "export-round-trip",
         "export-sees-write",
+        "export-with-skipped-agrees-with-export",
+        "export-lists-skipped-nodes",
         "copy-out-no-symlink",
         "verify-without-brokers",
         "seal-prepare-only",
@@ -1559,6 +1563,16 @@ pub mod sandbox {
         /// start (for a real sandbox, a path with nothing there), so that a
         /// `start` of it fails at the program and not at the container.
         pub unstartable: Command,
+        /// A command that makes, in the workspace, nodes the export skips
+        /// (ADR-089, D1): at least an empty directory `e` and a FIFO `e.p`,
+        /// which sort in another order by their paths' bytes than in the
+        /// tree order; a directory that holds a file and an empty directory
+        /// beneath it; and nodes of a kind other than an empty directory
+        /// (a socket and, where the adapter can make one, a device).
+        pub skip: Command,
+        /// The listing `skip` leaves, exactly, in the order of
+        /// [`SkippedNode::tree_cmp`].
+        pub skipped: Vec<SkippedNode>,
     }
 
     /// Checks every clause; each clause gets a fresh adapter from `make`.
@@ -1597,6 +1611,8 @@ pub mod sandbox {
         service_refusals_reported(&make(), &lose)?;
         export_round_trip(&make(), &edit)?;
         export_sees_write(&make(), &edit)?;
+        export_with_skipped_agrees_with_export(&make())?;
+        export_lists_skipped_nodes(&make())?;
         copy_out_no_symlink(&make())?;
         verify_without_brokers(&make())?;
         seal_prepare_only(&make())?;
@@ -1666,6 +1682,20 @@ pub mod sandbox {
         w.adapter
             .export(id)
             .map_err(|error| violation(PORT, clause, format!("export of {id:?} failed: {error:?}")))
+    }
+
+    fn export_with_skipped<S: Sandbox>(
+        w: &Workspace<S>,
+        clause: &'static str,
+        id: &SandboxId,
+    ) -> Result<WorkspaceExport, Violation> {
+        w.adapter.export_with_skipped(id).map_err(|error| {
+            violation(
+                PORT,
+                clause,
+                format!("export_with_skipped of {id:?} failed: {error:?}"),
+            )
+        })
     }
 
     fn seal<S: Sandbox>(
@@ -2814,6 +2844,102 @@ pub mod sandbox {
         })
     }
 
+    /// The fixture's listing can tell the mutants of
+    /// `export-lists-skipped-nodes` apart: not empty, strictly in tree
+    /// order but not in the byte order of its paths, with an empty
+    /// directory, a node of another kind, and an empty directory beneath a
+    /// directory that is not listed.
+    fn skipped_fixture<S>(w: &Workspace<S>, clause: &'static str) -> Result<(), Violation> {
+        let listing = &w.skipped;
+        let fixture = |why: &str| violation(PORT, clause, format!("fixture: {why}"));
+        if listing
+            .windows(2)
+            .any(|pair| pair[0].tree_cmp(&pair[1]) != core::cmp::Ordering::Less)
+        {
+            return Err(fixture("the listing is not strictly in tree order"));
+        }
+        if listing.windows(2).all(|pair| pair[0].path < pair[1].path) {
+            return Err(fixture(
+                "the listing is in the byte order of its paths too, so a listing sorted by \
+                 bytes could not be told from one in tree order",
+            ));
+        }
+        let kind = |k: SkippedKind| listing.iter().any(|n| n.kind == k);
+        if !kind(SkippedKind::EmptyDirectory)
+            || !listing
+                .iter()
+                .any(|n| n.kind != SkippedKind::EmptyDirectory)
+        {
+            return Err(fixture(
+                "the listing needs an empty directory and a node of another kind",
+            ));
+        }
+        let nested = listing
+            .iter()
+            .any(|n| n.kind == SkippedKind::EmptyDirectory && n.path.as_bytes().contains(&b'/'));
+        if !nested {
+            return Err(fixture(
+                "the listing needs an empty directory beneath a directory, which is not listed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The nodes the export skips are listed beside it, exactly, in tree
+    /// order, and the listing does not change the export (ADR-089, D1 and
+    /// D4).
+    fn export_lists_skipped_nodes<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
+        let clause = "export-lists-skipped-nodes";
+        skipped_fixture(w, clause)?;
+        let id = create(w, clause)?;
+        exec(w, clause, &id, &w.skip)?;
+        let plain = export(w, clause, &id)?;
+        let got = export_with_skipped(w, clause, &id)?;
+        ensure(got.workspace == plain, PORT, clause, || {
+            format!(
+                "after skip, the workspace of export_with_skipped is {} bytes, the export {} \
+                 bytes",
+                got.workspace.len(),
+                plain.len()
+            )
+        })?;
+        ensure(got.skipped == w.skipped, PORT, clause, || {
+            format!(
+                "after skip, the listing is {:?}, expected {:?}",
+                got.skipped, w.skipped
+            )
+        })
+    }
+
+    /// `export_with_skipped` gives the export's bytes, on a sandbox nothing
+    /// wrote to and after `write`, and lists nothing on a workspace the
+    /// format created, which can hold no skipped node (ADR-089, D1).
+    fn export_with_skipped_agrees_with_export<S: Sandbox>(
+        w: &Workspace<S>,
+    ) -> Result<(), Violation> {
+        let clause = "export-with-skipped-agrees-with-export";
+        let id = create(w, clause)?;
+        for when in ["untouched", "after write"] {
+            if when == "after write" {
+                exec(w, clause, &id, &w.write)?;
+            }
+            let plain = export(w, clause, &id)?;
+            let got = export_with_skipped(w, clause, &id)?;
+            ensure(got.workspace == plain, PORT, clause, || {
+                format!(
+                    "{when}, the workspace of export_with_skipped is {} bytes, the export {} \
+                     bytes",
+                    got.workspace.len(),
+                    plain.len()
+                )
+            })?;
+            ensure(got.skipped.is_empty(), PORT, clause, || {
+                format!("{when}, the listing is {:?}, expected none", got.skipped)
+            })?;
+        }
+        Ok(())
+    }
+
     /// `copy_out` follows no symlink, neither at the path nor at a parent,
     /// and refuses it as `Failed` rather than `NotFound`, so a fixture
     /// that planted nothing cannot pass (ADR-004, D11). The relative link
@@ -2987,11 +3113,30 @@ pub mod sandbox {
 
     /// The export of a sandbox that mounts a layer is its own workspace,
     /// without the layer: the agent's diff never carries the dependencies.
+    /// Its listing names nothing at or beneath the mount either (ADR-089,
+    /// D1).
     fn export_without_mounts<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
         let clause = "export-without-mounts";
         let layer = sealed(w, clause)?;
         let id = create_from(w, clause, &with_layer(w, &layer))?;
-        export_unchanged(w, clause, &id, "which mounts a layer")
+        export_unchanged(w, clause, &id, "which mounts a layer")?;
+        let listed = export_with_skipped(w, clause, &id)?.skipped;
+        let mount = TreePath::from(&w.dependency);
+        let in_mount = |node: &SkippedNode| {
+            node.path == mount
+                || node
+                    .path
+                    .as_bytes()
+                    .strip_prefix(mount.as_bytes())
+                    .is_some_and(|rest| rest.first() == Some(&b'/'))
+        };
+        ensure(!listed.iter().any(in_mount), PORT, clause, || {
+            format!(
+                "the listing of a sandbox that mounts a layer at {:?} is {listed:?}, which names \
+                 the mount or what lies beneath it",
+                w.dependency
+            )
+        })
     }
 
     /// A path with `suffix` appended to its last component.
@@ -5816,7 +5961,7 @@ pub mod replica {
         ProbedChecks, PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
         Selection, SuiteInfo, SuiteRun, TestCase, TestReport,
     };
-    use crate::sandbox::{Broker, ExitStatus, Phase, WorkspaceBytes};
+    use crate::sandbox::{Broker, ExitStatus, Phase, SkippedKind, SkippedNode, WorkspaceBytes};
 
     const PORT: &str = "Replica";
 
@@ -5872,6 +6017,9 @@ pub mod replica {
         "planted-failure-is-reported",
         "plant-refuses-existing-path",
         "closed-pod-export-is-unknown",
+        "export-with-skipped-agrees",
+        "export-with-skipped-lists-nodes",
+        "closed-pod-export-with-skipped-is-unknown",
         "adopt-sets-minimums",
         "adopt-keeps-the-rest",
         "adopt-refuses-partial-minimums",
@@ -5948,7 +6096,8 @@ pub mod replica {
         pub adapter: R,
         /// A configuration `check` accepts, with data, whose baseline is
         /// green with every suite at exactly its own minimum of passing
-        /// cases, [`Replicas::min_passed`] over all suites.
+        /// cases, [`Replicas::min_passed`] over all suites. Its open leaves
+        /// no node the export skips (ADR-089, D1).
         pub config: ReplicaConfig,
         /// A configuration `check` refuses.
         pub refused: ReplicaConfig,
@@ -6212,6 +6361,17 @@ pub mod replica {
         /// the first container that nothing in the pod can remove (#299,
         /// ADR-086).
         pub stuck_scratch: ReplicaConfig,
+        /// A configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], whose open leaves in the workspace of
+        /// [`Replicas::workspace`] the nodes [`Replicas::skips_listing`]
+        /// names: empty directories, FIFOs, sockets or devices the export
+        /// skips (ADR-089, D1).
+        pub skips: ReplicaConfig,
+        /// What `export_with_skipped` of an open pod of [`Replicas::skips`]
+        /// lists: strictly in the order of [`SkippedNode::tree_cmp`] but not
+        /// in the byte order of its paths, with an empty directory and a
+        /// node of another kind.
+        pub skips_listing: Vec<SkippedNode>,
     }
 
     /// What only the adapter's own test can see.
@@ -6276,6 +6436,9 @@ pub mod replica {
         planted_failure_is_reported(&make())?;
         plant_refuses_existing_path(&make())?;
         closed_pod_export_is_unknown(&make())?;
+        export_with_skipped_agrees(&make())?;
+        export_with_skipped_lists_nodes(&make())?;
+        closed_pod_export_with_skipped_is_unknown(&make())?;
         adopt_sets_minimums(&make())?;
         adopt_keeps_the_rest(&make())?;
         adopt_refuses_partial_minimums(&make())?;
@@ -8512,6 +8675,106 @@ pub mod replica {
         let got = r.adapter.export(&pod);
         ensure(got == Err(ReplicaError::UnknownPod), PORT, clause, || {
             format!("export of a closed pod gave {got:?}, expected UnknownPod")
+        })
+    }
+
+    /// `export_with_skipped` of an open pod gives the workspace `export`
+    /// gives, and lists nothing for a pod of [`Replicas::config`], whose
+    /// open leaves no node the export skips (ADR-089, D1 and D4).
+    fn export_with_skipped_agrees<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "export-with-skipped-agrees";
+        let (_, pod) = opened(r, clause, &r.config)?;
+        let plain = call(clause, "export", r.adapter.export(&pod))?;
+        let got = call(
+            clause,
+            "export_with_skipped",
+            r.adapter.export_with_skipped(&pod),
+        )?;
+        ensure(got.workspace == plain, PORT, clause, || {
+            format!(
+                "the workspace of export_with_skipped is {} bytes, the export {} bytes",
+                got.workspace.len(),
+                plain.len()
+            )
+        })?;
+        ensure(got.skipped.is_empty(), PORT, clause, || {
+            format!(
+                "the listing of an open pod is {:?}, expected none",
+                got.skipped
+            )
+        })
+    }
+
+    /// `export_with_skipped` of an open pod of [`Replicas::skips`] lists
+    /// exactly the nodes its open left, in tree order, beside the
+    /// workspace `export` gives, so an adapter that drops the listing or
+    /// a kind of node fails here (ADR-089, D1 and D4). The fixture's
+    /// listing is not in the byte order of its paths, so an adapter that
+    /// sorts it by bytes fails here too.
+    fn export_with_skipped_lists_nodes<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "export-with-skipped-lists-nodes";
+        let listing = &r.skips_listing;
+        let fixture = |why: &str| violation(PORT, clause, format!("fixture: {why}"));
+        if listing
+            .windows(2)
+            .any(|pair| pair[0].tree_cmp(&pair[1]) != core::cmp::Ordering::Less)
+        {
+            return Err(fixture("the listing is not strictly in tree order"));
+        }
+        if listing.windows(2).all(|pair| pair[0].path < pair[1].path) {
+            return Err(fixture(
+                "the listing is in the byte order of its paths too, so a listing sorted by \
+                 bytes could not be told from one in tree order",
+            ));
+        }
+        let kind = |k: SkippedKind| listing.iter().any(|n| n.kind == k);
+        if !kind(SkippedKind::EmptyDirectory)
+            || !listing
+                .iter()
+                .any(|n| n.kind != SkippedKind::EmptyDirectory)
+        {
+            return Err(fixture(
+                "the listing needs an empty directory and a node of another kind",
+            ));
+        }
+        let (_, pod) = opened(r, clause, &r.skips)?;
+        let plain = call(clause, "export", r.adapter.export(&pod))?;
+        let got = call(
+            clause,
+            "export_with_skipped",
+            r.adapter.export_with_skipped(&pod),
+        )?;
+        ensure(got.workspace == plain, PORT, clause, || {
+            format!(
+                "the workspace of export_with_skipped is {} bytes, the export {} bytes",
+                got.workspace.len(),
+                plain.len()
+            )
+        })?;
+        ensure(got.skipped == *listing, PORT, clause, || {
+            format!(
+                "the listing of an open pod is {:?}, expected {listing:?}",
+                got.skipped
+            )
+        })
+    }
+
+    /// `export_with_skipped` of a closed pod is `UnknownPod`, as `export`'s
+    /// is (ADR-089, D4).
+    fn closed_pod_export_with_skipped_is_unknown<R: Replica>(
+        r: &Replicas<R>,
+    ) -> Result<(), Violation> {
+        let clause = "closed-pod-export-with-skipped-is-unknown";
+        let (_, pod) = opened(r, clause, &r.config)?;
+        call(
+            clause,
+            "export_with_skipped",
+            r.adapter.export_with_skipped(&pod),
+        )?;
+        call(clause, "close", r.adapter.close(&pod))?;
+        let got = r.adapter.export_with_skipped(&pod);
+        ensure(got == Err(ReplicaError::UnknownPod), PORT, clause, || {
+            format!("export_with_skipped of a closed pod gave {got:?}, expected UnknownPod")
         })
     }
 

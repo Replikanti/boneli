@@ -850,6 +850,18 @@ impl Replica for TreeReplica {
         Ok(pack_tree(&tree))
     }
 
+    /// [`Replica::export`]'s workspace and an empty listing: no scripted
+    /// open makes a node the export skips (ADR-089).
+    fn export_with_skipped(
+        &self,
+        pod: &ReplicaPodId,
+    ) -> Result<boneli_app::WorkspaceExport, ReplicaError> {
+        Ok(boneli_app::WorkspaceExport {
+            workspace: self.export(pod)?,
+            skipped: Vec::new(),
+        })
+    }
+
     fn adopt(
         &self,
         _config: &ReplicaConfig,

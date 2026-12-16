@@ -626,6 +626,17 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         )),
         open_scratch: open_scratch(),
         stuck_scratch: stuck_scratch(),
+        skips: skips(),
+        skips_listing: vec![
+            boneli_app::SkippedNode {
+                path: boneli_app::TreePath::parse(b"skips/e.p").expect("a tree path"),
+                kind: boneli_app::SkippedKind::Fifo,
+            },
+            boneli_app::SkippedNode {
+                path: boneli_app::TreePath::parse(b"skips/e").expect("a tree path"),
+                kind: boneli_app::SkippedKind::EmptyDirectory,
+            },
+        ],
     }
 }
 
@@ -722,6 +733,19 @@ fn stuck_scratch() -> ReplicaConfig {
         r#""--exit=0", "setup-1""#,
         r#""--exit=0", "--stuck-scratch", "setup-1""#,
     )
+}
+
+/// [`green`] with a first setup step that leaves an empty directory
+/// `skips/e` and a FIFO `skips/e.p` in the workspace, which the export
+/// skips and `export_with_skipped` lists (ADR-089).
+fn skips() -> ReplicaConfig {
+    let head = HEAD.replacen(
+        r#""--exit=0", "setup-1""#,
+        r#""--exit=0", "--skip=dir:skips/e", "--skip=fifo:skips/e.p", "setup-1""#,
+        1,
+    );
+    assert_ne!(head, HEAD, "the fixture has no setup-1 step");
+    operator(&format!("{head}{}", green_suites()))
 }
 
 /// [`probe_config_after`] with a first setup step that fails when it sees
@@ -3553,6 +3577,38 @@ fn export_after_close_is_unknown() {
     rig.pods.close(&pod).expect("close");
     assert_eq!(rig.pods.export(&pod), Err(ReplicaError::UnknownPod));
     assert_eq!(rig.pods.plant(&pod, &[]), Err(ReplicaError::UnknownPod));
+}
+
+/// `export_with_skipped` is the sandbox's, passed through as it is: the
+/// workspace `export` gives and the listing in its order (ADR-089, D1);
+/// after `close` the pod is unknown.
+#[test]
+fn export_with_skipped_passes_the_listing_through() {
+    let rig = Rig::new();
+    let listing = vec![
+        boneli_app::SkippedNode {
+            path: boneli_app::TreePath::parse(b"e.p").expect("a tree path"),
+            kind: boneli_app::SkippedKind::Fifo,
+        },
+        boneli_app::SkippedNode {
+            path: boneli_app::TreePath::parse(b"e").expect("a tree path"),
+            kind: boneli_app::SkippedKind::EmptyDirectory,
+        },
+    ];
+    let given = listing.clone();
+    rig.sandbox.set(move |k| k.skipped = given);
+    let pod = rig.open(&green()).expect("open");
+    let got = rig
+        .pods
+        .export_with_skipped(&pod)
+        .expect("export_with_skipped");
+    assert_eq!(got.workspace, workspace().as_bytes());
+    assert_eq!(got.skipped, listing);
+    rig.pods.close(&pod).expect("close");
+    assert_eq!(
+        rig.pods.export_with_skipped(&pod),
+        Err(ReplicaError::UnknownPod)
+    );
 }
 
 /// `suites` and `adopt` read the configuration under the adapter's own

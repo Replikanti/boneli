@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use boneli_app::{
     Broker, Command, ExecResult, LayerRef, Limits, Phase, RelativePath, Sandbox, SandboxError,
-    SandboxId, SandboxSpec, ServiceRefusals,
+    SandboxId, SandboxSpec, ServiceRefusals, WorkspaceExport,
 };
 use boneli_sys::Parent;
 use boneli_workspace::DEFAULT_MAX_NODES;
@@ -390,6 +390,15 @@ impl Sandbox for LinuxSandbox {
         let pod = self.pod(id)?;
         pod.read(&self.faults, |root| {
             Ok(tree::export(root, pod.export_caps())?)
+        })
+    }
+
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        let pod = self.pod(id)?;
+        // One walk under the same freeze as `export` (ADR-089, D1).
+        pod.read(&self.faults, |root| {
+            let (workspace, skipped) = tree::export_with_skipped(root, pod.export_caps())?;
+            Ok(WorkspaceExport { workspace, skipped })
         })
     }
 

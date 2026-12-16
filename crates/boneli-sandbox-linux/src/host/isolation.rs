@@ -669,6 +669,10 @@ impl Sandbox for Loose {
         self.host.export(id)
     }
 
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        self.host.export_with_skipped(id)
+    }
+
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         self.host.seal(id, paths)
     }

@@ -107,8 +107,8 @@ pub use replica::{
 pub use sandbox::{
     BROKER_DIR, Broker, BrokerName, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus,
     LayerRef, LimitProblem, Limits, NameProblem, Phase, PodLimits, Refusal, Refusals, Sandbox,
-    SandboxError, SandboxId, SandboxSpec, ServiceRefusals, SpecProblem, WorkspaceBytes,
-    overlapping_paths,
+    SandboxError, SandboxId, SandboxSpec, ServiceRefusals, SkippedKind, SkippedNode, SpecProblem,
+    WorkspaceBytes, WorkspaceExport, overlapping_paths,
 };
 pub use store::{EventStore, RunLog, RunStart, StoreError, replay};
 pub use tally::{

@@ -24,7 +24,7 @@ use crate::image::{ImageExemption, ImageOrigin};
 use crate::path::RelativePath;
 use crate::sandbox::{
     Broker, ContainerName, ExitStatus, Limits, Phase, PodLimits, Refusals, SandboxId,
-    WorkspaceBytes,
+    WorkspaceBytes, WorkspaceExport,
 };
 
 /// A replica configuration as it entered the runner: its bytes, opaque to
@@ -858,6 +858,14 @@ pub trait Replica {
     /// runs wrote is in it. An unknown pod, a closed one included, is
     /// `UnknownPod`.
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError>;
+
+    /// The open pod's workspace and the nodes its export skipped, as
+    /// `Sandbox::export_with_skipped` gives them (ADR-089, D1): the
+    /// workspace is byte for byte what [`Replica::export`] gives, the
+    /// listing holds every empty directory, FIFO, socket and device of the
+    /// workspace and nothing at or beneath a dependency path. An unknown
+    /// pod, a closed one included, is `UnknownPod`.
+    fn export_with_skipped(&self, pod: &ReplicaPodId) -> Result<WorkspaceExport, ReplicaError>;
 
     /// The configuration in the adapter's canonical form with every
     /// suite's minimum of passed cases and the prepare egress replaced,

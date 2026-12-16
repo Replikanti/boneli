@@ -192,6 +192,7 @@ pub const RENDERED_APP_FMT_IMPLS: &[&str] = &[
     "replica.rs: impl fmt::Display for ReplicaError {",
     "sandbox.rs: impl fmt::Display for NameProblem {",
     "sandbox.rs: impl fmt::Debug for WorkspaceBytes {",
+    "sandbox.rs: impl fmt::Debug for WorkspaceExport {",
     "sandbox.rs: impl fmt::Display for LimitProblem {",
     "sandbox.rs: impl fmt::Display for SpecProblem {",
     "sandbox.rs: impl fmt::Display for SandboxError {",

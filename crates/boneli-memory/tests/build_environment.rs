@@ -182,6 +182,7 @@ fn sound() -> ReplicaScript {
         overlapping: false,
         suite_pipelines: Vec::new(),
         scratch: None,
+        skipped_nodes: Vec::new(),
     }
 }
 
@@ -1722,6 +1723,12 @@ impl Replica for Faulty<'_> {
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
         self.inner.export(pod)
     }
+    fn export_with_skipped(
+        &self,
+        pod: &ReplicaPodId,
+    ) -> Result<boneli_app::WorkspaceExport, ReplicaError> {
+        self.inner.export_with_skipped(pod)
+    }
     fn adopt(
         &self,
         config: &ReplicaConfig,
@@ -3048,6 +3055,12 @@ impl Replica for Bloated<'_> {
     }
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
         self.inner.export(pod)
+    }
+    fn export_with_skipped(
+        &self,
+        pod: &ReplicaPodId,
+    ) -> Result<boneli_app::WorkspaceExport, ReplicaError> {
+        self.inner.export_with_skipped(pod)
     }
     fn adopt(
         &self,

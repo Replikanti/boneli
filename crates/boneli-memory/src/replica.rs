@@ -8,8 +8,9 @@ use boneli_app::{
     ExcludedFiles, ExitStatus, FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES,
     PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile,
     ProbedChecks, PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError,
-    ReplicaPodId, RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase,
-    TestReport, TreePath, WorkspaceBytes, adopted_values, holds_plant, plant_problem,
+    ReplicaPodId, RunData, SandboxId, Selection, SkippedNode, SuiteInfo, SuiteRun, TALLY_BROKER,
+    TestCase, TestReport, TreePath, WorkspaceBytes, WorkspaceExport, adopted_values, holds_plant,
+    plant_problem,
 };
 use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun};
 use boneli_domain::RunId;
@@ -326,6 +327,11 @@ pub struct ReplicaScript {
     /// and what its suites and checks make of it (#299, ADR-086); `None`,
     /// nothing.
     pub scratch: Option<ScriptScratch>,
+    /// The nodes every opened pod's workspace holds that the export skips
+    /// (ADR-089, D1): what `export_with_skipped` lists, strictly in the
+    /// order of [`SkippedNode::tree_cmp`]. This adapter models them by
+    /// name and kind only; `export` and the tree never see them.
+    pub skipped_nodes: Vec<SkippedNode>,
 }
 
 /// What a [`ReplicaScript`]'s open writes outside the workspace, into
@@ -2407,6 +2413,23 @@ impl Replica for MemoryReplica {
             (Some(tree), true) => Ok(pack_tree(tree)),
             _ => Ok(entry.workspace.clone()),
         }
+    }
+
+    /// The workspace as [`Replica::export`] gives it and the pod's
+    /// configuration's [`ReplicaScript::skipped_nodes`]: what its open left
+    /// that the export skips (ADR-089, D1).
+    fn export_with_skipped(&self, pod: &ReplicaPodId) -> Result<WorkspaceExport, ReplicaError> {
+        let workspace = self.export(pod)?;
+        let state = lock(&self.state);
+        let entry = state.pods.get(pod).ok_or(ReplicaError::UnknownPod)?;
+        let index = *state
+            .prepared
+            .get(&entry.prepared)
+            .ok_or_else(|| failed("the pod's prepared repository is unknown"))?;
+        Ok(WorkspaceExport {
+            workspace,
+            skipped: self.entry(&state, index).skipped_nodes.clone(),
+        })
     }
 
     fn adopt(

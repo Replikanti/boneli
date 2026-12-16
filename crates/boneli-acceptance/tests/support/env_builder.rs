@@ -698,6 +698,22 @@ impl Replica for Metered<'_> {
         }
         out
     }
+    fn export_with_skipped(
+        &self,
+        pod: &ReplicaPodId,
+    ) -> Result<boneli_app::WorkspaceExport, ReplicaError> {
+        let out = self.timed("export_with_skipped", || {
+            self.inner.export_with_skipped(pod)
+        });
+        if let Ok(export) = &out {
+            self.meter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .export_bytes
+                .push(export.workspace.len() as u64);
+        }
+        out
+    }
     fn adopt(
         &self,
         config: &ReplicaConfig,

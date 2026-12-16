@@ -9,8 +9,11 @@
 //! a command in another container writes nothing into it.
 //!
 //! Writes replace and never follow: a write at a path removes what lay
-//! beneath it and turns every file or symlink at a parent into a
-//! directory, so the map stays a tree. `copy_out` refuses a symlink at the
+//! beneath it and turns every file, symlink or skipped node at a parent
+//! into a directory, so the map stays a tree. A skipped node
+//! ([`Write::Skipped`]) is what the Linux export skips, an empty directory,
+//! a FIFO, a socket or a device: the export leaves it out and
+//! `export_with_skipped` lists it (ADR-089). `copy_out` refuses a symlink at the
 //! path or at a parent (ADR-004, D11) and a path beneath a mounted
 //! dependency, which is not part of the workspace (ADR-042, D5).
 
@@ -19,8 +22,8 @@ use std::sync::Mutex;
 
 use boneli_app::{
     Command, ContainerName, ExecResult, ExitStatus, LayerRef, Limits, Phase, Refusal, Refusals,
-    RelativePath, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals, TreePath,
-    overlapping_paths,
+    RelativePath, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals, SkippedKind,
+    SkippedNode, TreePath, WorkspaceExport, overlapping_paths,
 };
 
 use crate::git::{Tree, pack_tree, unpack_tree};
@@ -36,6 +39,11 @@ pub enum Write {
     File(Vec<u8>),
     /// A symlink with this target, kept as written.
     Symlink(Vec<u8>),
+    /// A node the export skips and `export_with_skipped` lists (ADR-089,
+    /// D1). An `EmptyDirectory` is a directory with nothing in it; a later
+    /// write beneath any skipped node replaces it with a directory, as it
+    /// does a file at a parent. A seal copies none of them.
+    Skipped(SkippedKind),
 }
 
 /// A scripted program of a [`MemorySandbox`]: what running it returns and
@@ -281,6 +289,28 @@ impl MemorySandbox {
                 pod.failed = Some("the recorder of a service's refused calls stopped early");
             }
         }
+    }
+
+    /// The workspace of `pod` in the snapshot format: its files, its
+    /// skipped nodes left out, and `Failed` for a symlink, which the format
+    /// cannot carry.
+    fn exported(pod: &Pod) -> Result<Vec<u8>, SandboxError> {
+        let mut tree = Tree::new();
+        for (path, node) in &pod.workspace {
+            match node {
+                Write::File(content) => {
+                    tree.insert(path.clone(), content.clone());
+                }
+                Write::Symlink(_) => {
+                    return Err(failed(format!(
+                        "{} is a symlink, which the in-memory snapshot format cannot carry",
+                        show(path)
+                    )));
+                }
+                Write::Skipped(_) => {}
+            }
+        }
+        Ok(pack_tree(&tree))
     }
 
     /// The live pod, if it has not failed.
@@ -539,7 +569,7 @@ impl Sandbox for MemorySandbox {
                     show(&path)
                 )));
             }
-            Some((_, Write::File(_))) => return Err(SandboxError::NotFound),
+            Some((_, Write::File(_) | Write::Skipped(_))) => return Err(SandboxError::NotFound),
             None => {}
         }
         match pod.workspace.get(&path) {
@@ -548,28 +578,39 @@ impl Sandbox for MemorySandbox {
                 "{} is a symlink, which copy_out does not follow",
                 show(&path)
             ))),
-            None => Err(SandboxError::NotFound),
+            Some(Write::Skipped(SkippedKind::EmptyDirectory)) | None => Err(SandboxError::NotFound),
+            Some(Write::Skipped(kind)) => {
+                Err(failed(format!("{} is a {kind:?}, not a file", show(&path))))
+            }
         }
     }
 
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
         let state = lock(&self.state);
+        Self::exported(Self::live(&state, id)?)
+    }
+
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        let state = lock(&self.state);
         let pod = Self::live(&state, id)?;
-        let mut tree = Tree::new();
-        for (path, node) in &pod.workspace {
-            match node {
-                Write::File(content) => {
-                    tree.insert(path.clone(), content.clone());
-                }
-                Write::Symlink(_) => {
-                    return Err(failed(format!(
-                        "{} is a symlink, which the in-memory snapshot format cannot carry",
-                        show(path)
-                    )));
-                }
-            }
-        }
-        Ok(pack_tree(&tree))
+        // A write beneath a skipped node removes it, so every listed
+        // empty directory holds nothing.
+        let mut skipped: Vec<SkippedNode> = pod
+            .workspace
+            .iter()
+            .filter_map(|(path, node)| match node {
+                Write::Skipped(kind) => Some(SkippedNode {
+                    path: path.clone(),
+                    kind: *kind,
+                }),
+                Write::File(_) | Write::Symlink(_) => None,
+            })
+            .collect();
+        skipped.sort_by(SkippedNode::tree_cmp);
+        Ok(WorkspaceExport {
+            workspace: Self::exported(pod)?,
+            skipped,
+        })
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
@@ -604,10 +645,11 @@ impl Sandbox for MemorySandbox {
                 )));
             }
             let before = layer.nodes.len();
+            // A seal copies files and symlinks only (ADR-042, D6).
             layer.nodes.extend(
                 pod.workspace
                     .iter()
-                    .filter(|(p, _)| beneath(p, &path))
+                    .filter(|(p, node)| beneath(p, &path) && !matches!(node, Write::Skipped(_)))
                     .map(|(p, node)| (p.clone(), node.clone())),
             );
             if layer.nodes.len() == before {

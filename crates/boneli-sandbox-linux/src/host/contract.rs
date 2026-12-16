@@ -3,7 +3,7 @@
 use super::*;
 use boneli_app::contract::Violation;
 use boneli_app::contract::sandbox::{RefusedService, Workspace as Fixture, run};
-use boneli_app::{Broker, BrokerName, Refusal};
+use boneli_app::{Broker, BrokerName, Refusal, SkippedKind, SkippedNode};
 
 /// The kinds of the fixture's socket calls, by the family perl's `socket`
 /// takes: none is in the policy's list, so each is refused as a kind of its
@@ -159,8 +159,36 @@ fn fixture() -> Fixture<Host> {
         },
         end: sh(end),
         unstartable: command("/usr/bin/no-such-program", &[]),
+        // An unprivileged process may make the 0:0 whiteout (Linux 5.8);
+        // the socket stays as a name once perl is gone (ADR-089, D4).
+        skip: sh(
+            "mkdir -p skips/a/y skips/e && printf x > skips/a/x && mkfifo skips/e.p && \
+             mknod skips/w c 0 0 && perl -MIO::Socket::UNIX -e \
+             'IO::Socket::UNIX->new(Type => SOCK_STREAM(), Local => \"skips/sock\", Listen => 1) \
+             or die \"$!\"'",
+        ),
+        skipped: skipped(),
         adapter: host,
     }
+}
+
+/// The listing the fixture's `skip` leaves, in tree order: `skips/e.p`
+/// before the empty `skips/e`, and `skips/a`, which holds a file, not
+/// listed.
+fn skipped() -> Vec<SkippedNode> {
+    [
+        ("skips/a/y", SkippedKind::EmptyDirectory),
+        ("skips/e.p", SkippedKind::Fifo),
+        ("skips/e", SkippedKind::EmptyDirectory),
+        ("skips/sock", SkippedKind::Socket),
+        ("skips/w", SkippedKind::Device),
+    ]
+    .into_iter()
+    .map(|(path, kind)| SkippedNode {
+        path: TreePath::parse(path.as_bytes()).expect("a tree path"),
+        kind,
+    })
+    .collect()
 }
 
 /// The suite's `edit`: the workspace with one file set or removed.

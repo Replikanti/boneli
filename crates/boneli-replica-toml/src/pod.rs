@@ -102,8 +102,8 @@ use boneli_app::{
     ImageStore, LayerRef, Limits, Phase, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
     PulledExemption, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData,
     Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, SnapshotId, SnapshotSource,
-    SuiteInfo, TALLY_BROKER, TestReport, WorkspaceBytes, cap_detail, overlapping_paths,
-    plant_problem,
+    SuiteInfo, TALLY_BROKER, TestReport, WorkspaceBytes, WorkspaceExport, cap_detail,
+    overlapping_paths, plant_problem,
 };
 use boneli_domain::RunId;
 use boneli_https::{Dial, Sha256};
@@ -2560,6 +2560,16 @@ where
         self.sandbox
             .export(&pod.sandbox)
             .map_err(|e| failed(format!("exporting the workspace: {e}")))
+    }
+
+    fn export_with_skipped(&self, pod: &ReplicaPodId) -> Result<WorkspaceExport, ReplicaError> {
+        let pod = self.pod(pod)?;
+        let pod = pod.lock().unwrap_or_else(PoisonError::into_inner);
+        self.sandbox.export_with_skipped(&pod.sandbox).map_err(|e| {
+            failed(format!(
+                "exporting the workspace with its skipped nodes: {e}"
+            ))
+        })
     }
 
     fn adopt(

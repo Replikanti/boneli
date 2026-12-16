@@ -280,6 +280,7 @@ pub trait Sandbox {
     fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError>;
     fn copy_out(&self, id: &SandboxId, path: &RelativePath) -> Result<Vec<u8>, SandboxError>;
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError>;
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError>;
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError>;
     fn release(&self, layer: &LayerRef) -> Result<(), SandboxError>;
     fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError>;

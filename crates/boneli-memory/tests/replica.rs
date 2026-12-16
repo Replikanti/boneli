@@ -6,8 +6,8 @@ use boneli_app::{
     Adoption, AgentPolicy, Broker, BrokerName, CaseFailure, CaseOutcome, CatalogueImage, CodeCheck,
     CodeCheckOutcome, ContainerName, ExcludedFiles, ExitStatus, FailureKind, ImageExemption,
     ImageOrigin, Limits, Phase, PodLimits, ProbeFile, PulledExemption, Refusals, RelativePath,
-    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteRun, TestCase, TreePath,
-    WorkspaceBytes,
+    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SkippedKind, SkippedNode,
+    SuiteRun, TestCase, TreePath, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 use boneli_memory::{
@@ -107,6 +107,7 @@ fn script(min_passed: u64) -> ReplicaScript {
         overlapping: false,
         suite_pipelines: Vec::new(),
         scratch: None,
+        skipped_nodes: Vec::new(),
     }
 }
 
@@ -515,9 +516,37 @@ fn stuck_scratch_script() -> ReplicaScript {
 }
 
 /// The configurations the fixture's adapter knows.
+/// What every open pod of the fixture `replica-skips` leaves that the
+/// export skips (ADR-089): a FIFO `skips/e.p` and an empty directory
+/// `skips/e`, in tree order.
+fn skips_listing() -> Vec<SkippedNode> {
+    listing(&[
+        ("skips/e.p", SkippedKind::Fifo),
+        ("skips/e", SkippedKind::EmptyDirectory),
+    ])
+}
+
+/// A listing of `nodes`, in the order given.
+fn listing(nodes: &[(&str, SkippedKind)]) -> Vec<SkippedNode> {
+    nodes
+        .iter()
+        .map(|&(at, kind)| SkippedNode {
+            path: TreePath::from(path(at)),
+            kind,
+        })
+        .collect()
+}
+
 fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
     vec![
         (b"replica".to_vec(), script(3)),
+        (
+            b"replica-skips".to_vec(),
+            ReplicaScript {
+                skipped_nodes: skips_listing(),
+                ..script(3)
+            },
+        ),
         (b"replica-above".to_vec(), script(4)),
         (b"replica-silent".to_vec(), silent_script()),
         (
@@ -731,6 +760,8 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         data_failing: config(b"replica-data-failing"),
         open_scratch: config(b"replica-open-scratch"),
         stuck_scratch: config(b"replica-stuck-scratch"),
+        skips: config(b"replica-skips"),
+        skips_listing: skips_listing(),
     }
 }
 
@@ -1097,6 +1128,37 @@ fn new_clause_fixtures_are_not_vacuous() {
         contract::replica::run(ran, &Pods),
         "skipped-single-is-never-green",
     );
+}
+
+/// Listings that would make `export-with-skipped-lists-nodes` vacuous
+/// or let an adapter that sorts by bytes or drops a kind pass (ADR-089):
+/// each breaks one guard of the clause and keeps the others.
+#[test]
+fn skipped_listing_fixtures_are_not_vacuous() {
+    use SkippedKind::{EmptyDirectory, Fifo};
+    for nodes in [
+        // Empty: nothing to compare.
+        &[][..],
+        // Out of tree order (`skips/d` after `skips/e`), not in byte order.
+        &[
+            ("skips/e.p", Fifo),
+            ("skips/e", EmptyDirectory),
+            ("skips/d", Fifo),
+        ][..],
+        // In tree order and in byte order at once.
+        &[("skips/a", EmptyDirectory), ("skips/b", Fifo)][..],
+        // Empty directories only, in tree order and not in byte order.
+        &[("skips/e.p", EmptyDirectory), ("skips/e", EmptyDirectory)][..],
+    ] {
+        let fixture = || contract::replica::Replicas {
+            skips_listing: listing(nodes),
+            ..replicas()
+        };
+        assert_fixture(
+            contract::replica::run(fixture, &Pods),
+            "export-with-skipped-lists-nodes",
+        );
+    }
 }
 
 /// Fixtures that would make the four clauses of `File` and runner paths

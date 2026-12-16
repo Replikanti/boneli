@@ -27,7 +27,7 @@ use boneli_app::{
     Selection, Source, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord,
     TallySession, TestCase, TestReport, TreePath, WorkspaceBytes,
 };
-use boneli_app::{Broker, CaseOutcome, CodeCheck, CodeCheckRun, ExcludedFiles};
+use boneli_app::{Broker, CaseOutcome, CodeCheck, CodeCheckRun, ExcludedFiles, WorkspaceExport};
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, CommitSha, EvidenceRef, Patch, RunId, SuitePlan,
     UnreadablePath,
@@ -544,6 +544,11 @@ impl Replica for Recording<'_, MemoryReplica> {
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
         self.replica(BuildCall::Export, || self.inner.export(pod))
     }
+    /// Only the gates read the listing (ADR-089); the env builder never
+    /// calls it, so it has no fault point.
+    fn export_with_skipped(&self, pod: &ReplicaPodId) -> Result<WorkspaceExport, ReplicaError> {
+        self.inner.export_with_skipped(pod)
+    }
     fn adopt(
         &self,
         config: &ReplicaConfig,
@@ -937,6 +942,7 @@ pub fn sound() -> ReplicaScript {
         overlapping: false,
         suite_pipelines: Vec::new(),
         scratch: None,
+        skipped_nodes: Vec::new(),
     }
 }
 

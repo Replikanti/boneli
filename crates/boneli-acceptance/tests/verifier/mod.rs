@@ -642,6 +642,13 @@ impl Sandbox for Recording {
         self.pod.export(id)
     }
 
+    fn export_with_skipped(
+        &self,
+        id: &SandboxId,
+    ) -> Result<boneli_app::WorkspaceExport, SandboxError> {
+        self.pod.export_with_skipped(id)
+    }
+
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         self.pod.seal(id, paths)
     }
@@ -923,6 +930,18 @@ impl Replica for Timing {
     }
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
         let out = self.time(String::from("export"), Some(pod), || self.inner.export(pod));
+        if out.is_ok() {
+            self.exported_pod(pod);
+        }
+        out
+    }
+    fn export_with_skipped(
+        &self,
+        pod: &ReplicaPodId,
+    ) -> Result<boneli_app::WorkspaceExport, ReplicaError> {
+        let out = self.time(String::from("export_with_skipped"), Some(pod), || {
+            self.inner.export_with_skipped(pod)
+        });
         if out.is_ok() {
             self.exported_pod(pod);
         }

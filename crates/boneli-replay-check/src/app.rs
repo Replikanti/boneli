@@ -36,7 +36,8 @@ use boneli_app::{
 };
 use boneli_app::{
     BrokerName, ContainerName, ExecResult, ExitStatus, LayerRef, LimitProblem, NameProblem,
-    Refusal, Refusals, ServiceRefusals, SpecProblem, WorkspaceBytes,
+    Refusal, Refusals, ServiceRefusals, SkippedKind, SkippedNode, SpecProblem, WorkspaceBytes,
+    WorkspaceExport,
 };
 use boneli_domain::{
     Budget, BuildEventKind, CheckStatus, Citation, CitationStatus, CodeCheckFailure,
@@ -987,6 +988,18 @@ pub fn render_app_errors() -> String {
     }
     let workspace = WorkspaceBytes::new(b"fn main() {}".to_vec());
     let _ = writeln!(out, "debug app: {workspace:?}");
+    // `WorkspaceExport`'s `Debug` (ADR-089): the workspace as its length,
+    // the listing in full.
+    if let Ok(path) = TreePath::parse(b"cache/e") {
+        let export = WorkspaceExport {
+            workspace: workspace.as_bytes().to_vec(),
+            skipped: vec![SkippedNode {
+                path,
+                kind: SkippedKind::EmptyDirectory,
+            }],
+        };
+        let _ = writeln!(out, "debug app: {export:?}");
+    }
     // `TreePath`'s `Debug` (ADR-018): a UTF-8 path and one that is not.
     for bytes in [&b"src/a\\b.rs"[..], b"x\xff\"\\"] {
         if let Ok(path) = TreePath::parse(bytes) {
