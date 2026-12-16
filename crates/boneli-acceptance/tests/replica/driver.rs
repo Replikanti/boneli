@@ -1780,6 +1780,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         checkout,
         runner: pods.runner_paths(prepared).expect("the runner paths"),
     };
+    judge.base_links();
     let mut first_added = Vec::new();
     let mut first_outside = std::collections::BTreeSet::new();
     let mut first_scratch = Vec::new();

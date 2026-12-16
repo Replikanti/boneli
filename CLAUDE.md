@@ -624,7 +624,9 @@ per-fix probe of the fix gate (#296, ADR-084 D7) on a fix that appends
 a line comment to one file under `apps/api/v2` and one under
 `packages/app-store`: place pods P1 and P2 and one base pod for both
 checks, each timed, both checks `NotRead { places: 2, missed: 1 }`. On both
-replicas the driver judges what each open wrote into the workspace as
+replicas the driver runs the gates' base-link rule on the replica's base
+links with no change, which must pass (`Judge::base_links`, ADR-088), and
+judges what each open wrote into the workspace as
 the gates do (`open_check.rs`, ADR-079): two base opens must add the
 same paths and change or remove none, `.git` included; it prints the
 time of the check, the generated folders and how the replica's runner

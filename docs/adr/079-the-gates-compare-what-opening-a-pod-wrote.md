@@ -584,7 +584,10 @@ outside the gates. ADR-065 known limit 2 is unchanged.
      it lexically outside the tree is not sound where the image's folders
      are links (`/var/run`). ADR-086 closes the `/tmp`, `HOME` and
      `/dev/shm` part, which every `Verify` open now empties after setup
-     and at its end; the way back in is #316.
+     and at its end. ADR-088 closes the base-link part: a base link that
+     leaves the workspace by any name but `workspace` now leaves no fix on
+     its base judgeable, so neither what it reads outside nor a way back
+     in reaches a verdict.
   2. **The contents of additions R4 allows.** R4 lets through an added
      path only where the base's own open adds it, or beneath a folder
      the base's open generates and the checkout does not track, and it

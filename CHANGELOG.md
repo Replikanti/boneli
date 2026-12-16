@@ -3327,6 +3327,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-verifier-replica` (#316, ADR-088): a base link that leaves the
+  workspace by any name of the container's root but `workspace` now leaves
+  no fix on its base judgeable, and so does a target the base-link rule
+  cannot follow that is absolute. Before, such a link failed closed and
+  protected only the paths it entered before it left, so a link elsewhere
+  in the tree that came back through `/proc/self/cwd/...`, the pod's
+  `/dev/fd`, or a link of the image could be sent to another file by a
+  fix the gates passed. Both gates now end in a `JobFailure` before any
+  pod on such a base, and on a base whose link ends in the container's
+  root (`/`, `..` at the top), beneath which a reader reaches `/proc` all
+  the same. 0 of the 200 most-starred TypeScript
+  and JavaScript repositories hold such a link (measured at planning), and
+  the shipped replicas hold none. `runner_paths::check` is public, and the
+  replica acceptance driver runs it on each replica's base with no change
+  (`Judge::base_links`), which must pass.
+
 - `boneli-acceptance` test `support::tally::tests::a_failed_read_marks_the_record`
   (#306) no longer fails beside the tests that run the fixture `git`.
   It dropped the peer of a socket pair and expected the next read to

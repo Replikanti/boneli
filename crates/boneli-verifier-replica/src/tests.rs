@@ -5891,6 +5891,75 @@ fn fix_change_at_a_base_link_into_a_runner_path_is_refused() {
     assert_eq!(v.replica.opens(), 0);
 }
 
+/// The base links of #316: `p/q/l` leaves the workspace by `proc` and
+/// comes back through the reader's working folder, where `a/b` reads the
+/// runner path `setup/vitest.ts` by way of `a -> x` and `x/b`.
+fn links_back_through_proc() -> Vec<BaseLink> {
+    [
+        ("a", &b"x"[..]),
+        ("p/q/l", b"/proc/self/cwd/a/b"),
+        ("x/b", b"../setup/vitest.ts"),
+    ]
+    .into_iter()
+    .map(|(path, target)| BaseLink {
+        path: String::from(path),
+        target: target.to_vec(),
+    })
+    .collect()
+}
+
+/// A base link that leaves the workspace leaves no fix on its base
+/// judgeable (ADR-088): the fix gate ends before any pod, though the fix
+/// touches nothing the check could tie to the link.
+#[test]
+fn fix_gate_refuses_a_base_link_back_through_proc() {
+    let gate = Gate::new();
+    let mut git = gate.git();
+    git.faults.patch_to.insert(
+        String::from("checkout-3"),
+        Ok(patch(
+            vec![change(
+                "lib/sum.js",
+                Some(file_entry(EntryKind::File, b"x")),
+                Some(file_entry(EntryKind::File, FIXED_SUM)),
+            )],
+            links_back_through_proc(),
+        )),
+    );
+    let (got, v) = gate.verify_on(git, gate.replica());
+    let detail = got.expect_err("the base link");
+    assert!(
+        detail.starts_with("the fix: symlink 1 of the base, \"p/q/l\", leaves the workspace"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("no diff on this base can be judged"),
+        "{detail}"
+    );
+    assert_eq!(v.replica.opens(), 0);
+}
+
+/// The same base refuses the reproduction gate before any pod.
+#[test]
+fn reproduction_gate_refuses_a_base_link_back_through_proc() {
+    let one_file = change(REPRO, None, Some(file_entry(EntryKind::File, b"x")));
+    let (got, opens) = with_runner_paths(
+        &["setup/vitest.ts"],
+        Some(patch(vec![one_file], links_back_through_proc())),
+        &repro_test(),
+    );
+    let detail = got.expect_err("the base link");
+    assert!(
+        detail.contains("symlink 1 of the base, \"p/q/l\", leaves the workspace"),
+        "{detail}"
+    );
+    assert!(
+        detail.contains("no diff on this base can be judged"),
+        "{detail}"
+    );
+    assert_eq!(opens, 0);
+}
+
 // --------------------------------------------------------- Backstop ---
 
 /// The change `gate`'s fix makes, as `MemoryGit` gives it, passes the

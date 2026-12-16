@@ -33,6 +33,7 @@ use boneli_app::{
 use boneli_git_cli::GitCli;
 use boneli_replica_toml::Config;
 use boneli_verifier_replica::open_writes::judge_open;
+use boneli_verifier_replica::runner_paths;
 
 use super::driver::Pods;
 
@@ -111,6 +112,28 @@ fn sorted_out(
 }
 
 impl Judge<'_> {
+    /// The base-link rule of the gates (ADR-079 D4, ADR-088) on the
+    /// replica's own base with no change: every base link against the
+    /// runner paths. A base link that leaves the workspace, or one at,
+    /// above or beneath a runner path, fails here with the gate's own
+    /// detail, as it would fail every gate on the replica (ADR-088, D4).
+    pub(super) fn base_links(&self) {
+        let patch = self
+            .git
+            .patch_between(self.checkout, self.checkout)
+            .expect("patch_between")
+            .unwrap_or_else(|p| panic!("the base's paths: {p:?}"));
+        assert!(patch.changes.is_empty(), "the base against itself");
+        if let Err(f) = runner_paths::check("the base", &patch, &self.runner) {
+            panic!("the base-link rule: {}", f.detail());
+        }
+        println!(
+            "replica acceptance: base links {}, the base-link rule (ADR-079 D4, ADR-088) \
+             with no change: ok",
+            patch.base_links.len()
+        );
+    }
+
     /// Reads the workspace of `pod` back, right after its open, and judges
     /// it as the gates do, with `extra` files on top of the checkout and,
     /// in a pod after the base's, what that one's open added. Every step
