@@ -498,6 +498,13 @@ fn data_image() -> Arc<DataImage> {
 /// A pod of two containers from `postgres:17`, `app` (first, with the
 /// workspace) and `db`, PostgreSQL running in `db` as a service and
 /// accepting connections.
+/// The role the contract and forms tests run the adapter as: `LOGIN
+/// CREATEDB`, member of nothing, no superuser, as the data role of a gate
+/// pod is once the server is locked (#324). The noise, late-kill,
+/// misconfiguration and at-size tests keep the superuser, so both roles
+/// stay covered.
+const DATA_ROLE: &str = "boneli_data_test";
+
 struct DbPod {
     sandbox: Arc<LinuxSandbox>,
     id: SandboxId,
@@ -605,11 +612,16 @@ impl DbPod {
 
     /// libpq's variables for the pod's server, next to the image's `Env`.
     fn libpq_env(&self) -> Vec<(String, String)> {
+        self.libpq_env_as("postgres")
+    }
+
+    /// [`Self::libpq_env`] as `user`.
+    fn libpq_env_as(&self, user: &str) -> Vec<(String, String)> {
         let mut env = self.env.clone();
         for (k, v) in [
             ("PGHOST", "127.0.0.1"),
             ("PGPORT", "5432"),
-            ("PGUSER", "postgres"),
+            ("PGUSER", user),
         ] {
             env.push((k.to_owned(), v.to_owned()));
         }
@@ -636,8 +648,13 @@ impl DbPod {
     }
 
     fn service(&self, script: &str) {
+        self.service_as("postgres", script);
+    }
+
+    /// [`Self::service`] with libpq's user `user`.
+    fn service_as(&self, user: &str, script: &str) {
         self.sandbox
-            .start(&self.id, &command("db", &self.libpq_env(), script))
+            .start(&self.id, &command("db", &self.libpq_env_as(user), script))
             .unwrap_or_else(|e| panic!("start {script}: {e}"));
     }
 
@@ -664,12 +681,15 @@ impl DbPod {
     /// A session that holds `database` open: psql sleeping in it, then a
     /// shell that stays, so the service never ends when a `FORCE` ends the
     /// session (a service that ends fails the pod, ADR-042 D8). Returns
-    /// once the server lists the session.
-    fn hold_open(&self, database: &str) {
-        self.service(&format!(
-            "psql -X -q --dbname={database} -c 'SELECT pg_sleep(600)' >/dev/null 2>&1; \
+    /// once the server lists the session. The session runs as `user`.
+    fn hold_open_as(&self, database: &str, user: &str) {
+        self.service_as(
+            user,
+            &format!(
+                "psql -X -q --dbname={database} -c 'SELECT pg_sleep(600)' >/dev/null 2>&1; \
              exec sleep 86400"
-        ));
+            ),
+        );
         let started = Instant::now();
         let count = format!("SELECT count(*) FROM pg_stat_activity WHERE datname = '{database}'");
         while self.query("postgres", &count).trim() != "1" {
@@ -687,10 +707,53 @@ impl DbPod {
 
     /// [`Self::config`] with these registered dumps (ADR-056).
     fn registered(&self, prefix: &str, dumps: Vec<RegisteredDump>) -> PostgresConfig {
+        self.registered_as("postgres", prefix, dumps)
+    }
+
+    /// The adapter as [`DATA_ROLE`], which [`Self::data_role`] made: no
+    /// superuser, as in a gate pod (#324).
+    fn unprivileged(&self, prefix: &str) -> PostgresConfig {
+        self.registered_as(DATA_ROLE, prefix, vec![])
+    }
+
+    /// [`Self::registered`] as [`DATA_ROLE`].
+    fn unprivileged_registered(&self, prefix: &str, dumps: Vec<RegisteredDump>) -> PostgresConfig {
+        self.registered_as(DATA_ROLE, prefix, dumps)
+    }
+
+    /// Makes [`DATA_ROLE`], `LOGIN CREATEDB` and a member of no role, as
+    /// the data role of a gate pod is once the server is locked (#324),
+    /// and prints its `rolsuper` and its memberships.
+    fn data_role(&self) {
+        self.query(
+            "postgres",
+            &format!("CREATE ROLE {DATA_ROLE} LOGIN CREATEDB"),
+        );
+        let flags = self.query(
+            "postgres",
+            &format!(
+                "SELECT rolsuper, (SELECT count(*) FROM pg_catalog.pg_auth_members m \
+                 WHERE m.member = r.oid) FROM pg_catalog.pg_roles r WHERE rolname = '{DATA_ROLE}'"
+            ),
+        );
+        println!(
+            "data acceptance: the adapter as {DATA_ROLE} (rolsuper, memberships): {}",
+            flags.trim()
+        );
+        assert_eq!(flags.trim(), "f|0", "{DATA_ROLE}");
+    }
+
+    /// [`Self::registered`] with libpq's user `user`.
+    fn registered_as(
+        &self,
+        user: &str,
+        prefix: &str,
+        dumps: Vec<RegisteredDump>,
+    ) -> PostgresConfig {
         PostgresConfig {
             container: name("db"),
             shell: String::from("/bin/sh"),
-            environment: self.libpq_env(),
+            environment: self.libpq_env_as(user),
             maintenance_database: String::from("postgres"),
             prefix: prefix.to_owned(),
             limits: limits(),
@@ -1352,19 +1415,20 @@ fn secs(d: Duration) -> String {
 /// The `DataSnapshot` contract suite on real PostgreSQL (ADR-048, D8),
 /// with `sql:seed.sql` of 250,000 bytes, then the timings ADR-048 records:
 /// one load (bytes, execs, appends and their throughput) and five copies
-/// and removals.
+/// and removals. The adapter runs as [`DATA_ROLE`], no superuser (#324).
 #[test]
 #[ignore = "network: pulls postgres:17 from Docker Hub; host: user namespaces, cgroup v2 delegation"]
 fn postgres_data_passes_contract() {
     let image = data_image();
     let seed = seed_sql();
     let pod = DbPod::start(&image, "contract", workspace_with("seed.sql", seed.clone()));
+    pod.data_role();
     let timed = Timed::new(&pod.sandbox);
     let n = AtomicU64::new(0);
     let make = || {
         let k = n.fetch_add(1, Ordering::SeqCst) + 1;
         contract::data::Database {
-            adapter: PostgresData::new(Arc::clone(&timed), pod.config(&format!("k{k}")))
+            adapter: PostgresData::new(Arc::clone(&timed), pod.unprivileged(&format!("k{k}")))
                 .expect("a valid config"),
             sandbox: pod.id.clone(),
             source: SnapshotSource::new(String::from("sql:seed.sql")),
@@ -1380,7 +1444,8 @@ fn postgres_data_passes_contract() {
     );
 
     // The timings: one load, five copies and removals.
-    let data = PostgresData::new(Arc::clone(&timed), pod.config("t")).expect("a valid config");
+    let data =
+        PostgresData::new(Arc::clone(&timed), pod.unprivileged("t")).expect("a valid config");
     let (execs, appends, append_micros) = (
         timed.execs.load(Ordering::SeqCst),
         timed.appends.load(Ordering::SeqCst),
@@ -1454,6 +1519,7 @@ fn postgres_data_passes_contract() {
         data_limits(),
         workspace_with("README", b"the workspace of the registered run\n".to_vec()),
     );
+    pod.data_role();
     pod.query("postgres", "CREATE DATABASE src");
     pod.query(
         "src",
@@ -1477,7 +1543,7 @@ fn postgres_data_passes_contract() {
         contract::data::Database {
             adapter: PostgresData::new(
                 Arc::clone(&timed),
-                pod.registered(&format!("r{k}"), vec![small.clone()]),
+                pod.unprivileged_registered(&format!("r{k}"), vec![small.clone()]),
             )
             .expect("a valid config"),
             sandbox: pod.id.clone(),
@@ -1500,13 +1566,16 @@ fn postgres_data_passes_contract() {
 /// independent copies for runs `bug-1` and `bug-2` (#31's acceptance), the
 /// template refusing connections and `DROP`, `FORCE` with an open session,
 /// `database:` with a session on the source, a prefix collision, and the
-/// `dump:` round trip through `pg_dump -Fc` into a second pod.
+/// `dump:` round trip through `pg_dump -Fc` into a second pod. The adapter
+/// runs as [`DATA_ROLE`], no superuser, and so do the sessions it ends
+/// (#324).
 #[test]
 #[ignore = "network: pulls postgres:17 from Docker Hub; host: user namespaces, cgroup v2 delegation"]
 fn postgres_data_forms_and_sessions() {
     let image = data_image();
     let pod = DbPod::start(&image, "forms", workspace_with("seed.sql", seed_sql()));
-    let data = PostgresData::new(Arc::clone(&pod.sandbox), pod.config("f")).expect("config");
+    pod.data_role();
+    let data = PostgresData::new(Arc::clone(&pod.sandbox), pod.unprivileged("f")).expect("config");
     let source = |text: &str| SnapshotSource::new(text.to_owned());
     let snapshot = data
         .load(&pod.id, &source("sql:seed.sql"))
@@ -1544,7 +1613,7 @@ fn postgres_data_forms_and_sessions() {
     );
 
     // FORCE: a copy with a session open is removed.
-    pod.hold_open(two.as_str());
+    pod.hold_open_as(two.as_str(), DATA_ROLE);
     data.remove_copy(&two)
         .unwrap_or_else(|e| panic!("remove_copy with a session open: {e}"));
     let gone = format!(
@@ -1554,7 +1623,10 @@ fn postgres_data_forms_and_sessions() {
     assert_eq!(pod.query("postgres", &gone).trim(), "0");
 
     // `database:`: a database a program seeded, copied as the template.
-    pod.query("postgres", "CREATE DATABASE seeded");
+    pod.query(
+        "postgres",
+        &format!("CREATE DATABASE seeded OWNER {DATA_ROLE}"),
+    );
     pod.query(
         "seeded",
         "CREATE TABLE t (v text); INSERT INTO t VALUES ('a'), ('b')",
@@ -1573,7 +1645,7 @@ fn postgres_data_forms_and_sessions() {
     assert_eq!(pod.query("seeded", "SELECT count(*) FROM t").trim(), "2");
 
     // A session on the source: the load fails and names it.
-    pod.hold_open("seeded");
+    pod.hold_open_as("seeded", DATA_ROLE);
     match data.load(&pod.id, &source("database:seeded")) {
         Err(DataError::Failed { detail, .. }) => {
             println!("data acceptance: a busy source: {detail}");
@@ -1584,7 +1656,7 @@ fn postgres_data_forms_and_sessions() {
 
     // A second adapter with the same prefix fails at its first load and
     // leaves the first adapter's snapshot as it was.
-    let other = PostgresData::new(Arc::clone(&pod.sandbox), pod.config("f")).expect("config");
+    let other = PostgresData::new(Arc::clone(&pod.sandbox), pod.unprivileged("f")).expect("config");
     match other.load(&pod.id, &source("sql:seed.sql")) {
         Err(DataError::Failed { detail, .. }) => {
             assert!(detail.contains("already exists"), "{detail}");
@@ -1631,7 +1703,7 @@ fn postgres_data_forms_and_sessions() {
     let timed = Timed::new(&pod.sandbox);
     let registered = PostgresData::new(
         Arc::clone(&timed),
-        pod.registered("r", vec![forms.clone(), wrong]),
+        pod.unprivileged_registered("r", vec![forms.clone(), wrong]),
     )
     .expect("config");
     let agent_copy = {
@@ -1677,8 +1749,9 @@ fn postgres_data_forms_and_sessions() {
     pod.sandbox.destroy(&pod.id).expect("destroy");
 
     let second = DbPod::start(&image, "dump", workspace_with("seed.dump", dump.stdout));
+    second.data_role();
     let restored =
-        PostgresData::new(Arc::clone(&second.sandbox), second.config("g")).expect("config");
+        PostgresData::new(Arc::clone(&second.sandbox), second.unprivileged("g")).expect("config");
     let snapshot = restored
         .load(&second.id, &source("dump:seed.dump"))
         .unwrap_or_else(|e| panic!("load dump:seed.dump: {e}"));
@@ -1691,7 +1764,7 @@ fn postgres_data_forms_and_sessions() {
     );
     let verify = PostgresData::new(
         Arc::clone(&second.sandbox),
-        second.registered("v", vec![forms]),
+        second.unprivileged_registered("v", vec![forms]),
     )
     .expect("config");
     let verify_copy = verify
