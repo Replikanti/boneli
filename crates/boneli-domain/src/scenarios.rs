@@ -21,6 +21,7 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::num::NonZeroU32;
 
 use crate::budget::{Budget, Usage};
 use crate::build::{
@@ -35,7 +36,10 @@ use crate::build_judge::{
 use crate::command::RunCommand;
 use crate::error::DomainError;
 use crate::event::{EventKind, RunEvent, TriageVerdict};
-use crate::gate::{CheckStatus, CitationStatus, FixChecks, PatchCheck, TestStatus};
+use crate::gate::{
+    CheckStatus, CitationStatus, CodeCheckFailure, CodeCheckStatus, FixChecks, NotConfiguredReason,
+    PatchCheck, TestStatus, UnknownCause,
+};
 use crate::patch::{PatchLimits, PatchVerdict, PatchViolation, TestDisabling, UnreadablePath};
 use crate::patch_path::ForbiddenClass;
 use crate::run::{Run, Stage};
@@ -201,8 +205,12 @@ pub(crate) fn passing_checks() -> FixChecks {
         reproduction_test: TestStatus::Passed,
         reproduction_test_unchanged: CheckStatus::Passed,
         previously_green_tests: CheckStatus::Passed,
-        lint: CheckStatus::Passed,
-        typecheck: CheckStatus::Passed,
+        lint: CodeCheckStatus::Passed {
+            places: NonZeroU32::MIN,
+        },
+        typecheck: CodeCheckStatus::Passed {
+            places: NonZeroU32::MIN,
+        },
     }
 }
 
@@ -446,6 +454,38 @@ fn fix_checks(change: impl FnOnce(&mut FixChecks)) -> FixChecks {
     change(&mut checks);
     checks
 }
+
+/// The default checks with this lint.
+fn lint(status: CodeCheckStatus) -> FixChecks {
+    fix_checks(|c| c.lint = status)
+}
+
+/// The default checks with this typecheck.
+fn typecheck(status: CodeCheckStatus) -> FixChecks {
+    fix_checks(|c| c.typecheck = status)
+}
+
+// One value of each case and reason of a code check (ADR-084, D6); the
+// default path's `Passed` is in `passing_checks`.
+const FINDINGS: CodeCheckStatus = CodeCheckStatus::Failed(CodeCheckFailure::Findings);
+const SWITCHED_OFF: CodeCheckStatus =
+    CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed: 2 });
+const OUTCOMES: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::Outcomes);
+const PROBE_BROKEN: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::ProbeBroken);
+const NOT_DECLARED: CodeCheckStatus =
+    CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared);
+const NOT_PROBED: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotProbed);
+const NO_PLACE: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredReason::NoPlace);
+const UNPROBEABLE: CodeCheckStatus =
+    CodeCheckStatus::NotConfigured(NotConfiguredReason::Unprobeable { files: 3 });
+const NOT_READ: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead {
+    places: 3,
+    missed: 1,
+});
+const SETUP_CHANGED: CodeCheckStatus =
+    CodeCheckStatus::NotConfigured(NotConfiguredReason::SetupChangedPlace { places: 2 });
+const TOO_MANY: CodeCheckStatus =
+    CodeCheckStatus::NotConfigured(NotConfiguredReason::TooManyPlaces { places: 5 });
 
 fn scenario(name: &'static str, events: Vec<RunEvent>) -> Scenario {
     Scenario {
@@ -790,17 +830,14 @@ pub fn all() -> Vec<Scenario> {
             "fix-lint-fails",
             with(
                 head(8),
-                vec![verified(fix_checks(|c| c.lint = CheckStatus::Failed), JOB)],
+                vec![verified(fix_checks(|c| c.lint = FINDINGS), JOB)],
             ),
         ),
         scenario(
             "fix-typecheck-fails",
             with(
                 head(8),
-                vec![verified(
-                    fix_checks(|c| c.typecheck = CheckStatus::Failed),
-                    JOB,
-                )],
+                vec![verified(fix_checks(|c| c.typecheck = FINDINGS), JOB)],
             ),
         ),
         scenario(
@@ -827,11 +864,45 @@ pub fn all() -> Vec<Scenario> {
             "fix-lint-not-configured",
             with(
                 head(8),
-                vec![verified(
-                    fix_checks(|c| c.lint = CheckStatus::NotConfigured),
-                    JOB,
-                )],
+                vec![verified(fix_checks(|c| c.lint = NOT_DECLARED), JOB)],
             ),
+        ),
+        // Every other case and reason of a code check (ADR-084, D6).
+        scenario(
+            "fix-lint-switched-off",
+            with(head(8), vec![verified(lint(SWITCHED_OFF), JOB)]),
+        ),
+        scenario(
+            "fix-lint-outcomes-unknown",
+            with(head(8), vec![verified(lint(OUTCOMES), JOB)]),
+        ),
+        scenario(
+            "fix-typecheck-probe-broken",
+            with(head(8), vec![verified(typecheck(PROBE_BROKEN), JOB)]),
+        ),
+        scenario(
+            "fix-typecheck-not-probed",
+            with(head(8), vec![verified(typecheck(NOT_PROBED), JOB)]),
+        ),
+        scenario(
+            "fix-lint-no-place",
+            with(head(8), vec![verified(lint(NO_PLACE), JOB)]),
+        ),
+        scenario(
+            "fix-typecheck-unprobeable",
+            with(head(8), vec![verified(typecheck(UNPROBEABLE), JOB)]),
+        ),
+        scenario(
+            "fix-lint-not-read",
+            with(head(8), vec![verified(lint(NOT_READ), JOB)]),
+        ),
+        scenario(
+            "fix-typecheck-setup-changed-place",
+            with(head(8), vec![verified(typecheck(SETUP_CHANGED), JOB)]),
+        ),
+        scenario(
+            "fix-lint-too-many-places",
+            with(head(8), vec![verified(lint(TOO_MANY), JOB)]),
         ),
         // Budget, the general rule: every usage-carrying kind crosses once.
         limited(
@@ -1791,6 +1862,13 @@ mod tests {
                 vec![gate_failed(GateFailure::FixCheckInconclusive(check))],
             )
         };
+        // The fix gate passes with these checks: the pull request opens.
+        let delivered = |checks| {
+            join(
+                head_wants(8),
+                vec![ok(vec![c_open(checks, j(7), None)], Stage::Deliver)],
+            )
+        };
         let malformed = |index, problem| {
             join(
                 head_wants(4),
@@ -2176,16 +2254,41 @@ mod tests {
                 join(
                     head_wants(8),
                     vec![ok(
-                        vec![c_open(
-                            fix_checks(|c| c.lint = CheckStatus::NotConfigured),
-                            j(7),
-                            None,
-                        )],
+                        vec![c_open(fix_checks(|c| c.lint = NOT_DECLARED), j(7), None)],
                         Stage::Deliver,
                     )],
                 ),
                 j(7),
             ),
+            x("fix-lint-switched-off", fix_fails(FixCheck::Lint), j(7)),
+            x(
+                "fix-lint-outcomes-unknown",
+                fix_unsure(FixCheck::Lint),
+                j(7),
+            ),
+            x(
+                "fix-typecheck-probe-broken",
+                fix_unsure(FixCheck::Typecheck),
+                j(7),
+            ),
+            x(
+                "fix-typecheck-not-probed",
+                delivered(typecheck(NOT_PROBED)),
+                j(7),
+            ),
+            x("fix-lint-no-place", delivered(lint(NO_PLACE)), j(7)),
+            x(
+                "fix-typecheck-unprobeable",
+                delivered(typecheck(UNPROBEABLE)),
+                j(7),
+            ),
+            x("fix-lint-not-read", delivered(lint(NOT_READ)), j(7)),
+            x(
+                "fix-typecheck-setup-changed-place",
+                delivered(typecheck(SETUP_CHANGED)),
+                j(7),
+            ),
+            x("fix-lint-too-many-places", delivered(lint(TOO_MANY)), j(7)),
             x("budget-exactly-spent", head_wants(3), usage(100, 20)),
             x(
                 "budget-cost-exceeded",
@@ -2458,15 +2561,63 @@ mod tests {
         }
     }
 
+    /// The case and reason of a code-check status, without its counts.
+    /// Exhaustive, so a new case or reason does not compile until it is
+    /// named here.
+    fn shape(status: CodeCheckStatus) -> (u8, u8) {
+        use NotConfiguredReason as R;
+        match status {
+            CodeCheckStatus::Passed { .. } => (0, 0),
+            CodeCheckStatus::Failed(CodeCheckFailure::Findings) => (1, 0),
+            CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { .. }) => (1, 1),
+            CodeCheckStatus::Unknown(UnknownCause::Outcomes) => (2, 0),
+            CodeCheckStatus::Unknown(UnknownCause::ProbeBroken) => (2, 1),
+            CodeCheckStatus::NotConfigured(reason) => (
+                3,
+                match reason {
+                    R::NotDeclared => 0,
+                    R::NotProbed => 1,
+                    R::NoPlace => 2,
+                    R::Unprobeable { .. } => 3,
+                    R::NotRead { .. } => 4,
+                    R::SetupChangedPlace { .. } => 5,
+                    R::TooManyPlaces { .. } => 6,
+                },
+            ),
+        }
+    }
+
+    /// Every case and reason of a code check is in a `FixVerified` of the
+    /// corpus (ADR-084, D6), so the replay gate renders each of them in
+    /// its two child processes.
+    #[test]
+    fn every_code_check_status_reaches_a_scenario() {
+        let mut seen = BTreeSet::new();
+        for scenario in all() {
+            for event in &scenario.events {
+                if let RunEvent::FixVerified { checks, .. } = event {
+                    seen.insert(shape(checks.lint));
+                    seen.insert(shape(checks.typecheck));
+                }
+            }
+        }
+        let every: BTreeSet<(u8, u8)> = crate::gate::every_code_check_status()
+            .into_iter()
+            .map(shape)
+            .collect();
+        assert_eq!(every.len(), 12);
+        assert_eq!(seen, every);
+    }
+
     #[test]
     fn expectations_and_scenarios_are_a_bijection() {
         let scenarios: Vec<&str> = all().iter().map(|s| s.name).collect();
         let expected: Vec<&str> = expectations().iter().map(|e| e.name).collect();
-        assert_eq!(scenarios.len(), 76);
+        assert_eq!(scenarios.len(), 85);
         assert_eq!(scenarios.len(), expected.len());
         let a: BTreeSet<&str> = scenarios.into_iter().collect();
         let b: BTreeSet<&str> = expected.into_iter().collect();
-        assert_eq!(a.len(), 76, "scenario names are unique");
+        assert_eq!(a.len(), 85, "scenario names are unique");
         assert_eq!(a, b);
     }
 
@@ -2981,7 +3132,7 @@ mod tests {
     #[test]
     fn every_answered_agent_job_has_one_entry() {
         let traces = traces();
-        assert_eq!(traces.len(), 76);
+        assert_eq!(traces.len(), 85);
         for (scenario, trace) in traces {
             let name = scenario.name;
             let want: Vec<JobTranscript> = trace

@@ -7,6 +7,7 @@
 //! sandbox belong to the application and its adapters (#17).
 
 use alloc::vec::Vec;
+use core::num::NonZeroU32;
 
 use crate::patch::{PatchLimits, PatchVerdict, PatchViolation, UnreadablePath};
 use crate::values::{Citation, CommitSha, is_blank};
@@ -41,6 +42,102 @@ pub enum CheckStatus {
     Unknown,
 }
 
+/// The result of the lint or the typecheck in the fix gate (ADR-084, D6):
+/// [`CheckStatus`]'s four cases, each with what the gate observed. A
+/// `Passed` cannot be built without the per-fix probe's count, and every
+/// `NotConfigured` names why the check said nothing about this fix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CodeCheckStatus {
+    /// The check was clean on the base with the fix and reported its plant
+    /// in each of the `places` changed files that could carry one (the
+    /// per-fix probe, ADR-084 D5). It claims nothing about the files the
+    /// fix does not change (ADR-084, known limit 6).
+    Passed {
+        /// The changed files the probe planted, every one reported.
+        places: NonZeroU32,
+    },
+    /// The check failed the fix.
+    Failed(CodeCheckFailure),
+    /// The gate could not tell.
+    Unknown(UnknownCause),
+    /// The check says nothing about this fix: not declared, or not shown
+    /// to read the files the fix changes.
+    NotConfigured(NotConfiguredReason),
+}
+
+/// Why a declared code check failed the fix (ADR-084, D5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CodeCheckFailure {
+    /// Findings on the base with the fix, on a clean base (ADR-075, D3).
+    Findings,
+    /// Clean with the fix, and the probe showed that the fix stopped the
+    /// check reading changed files it reads on the base.
+    SwitchedOff {
+        /// The changed files the check read on the base and not with the
+        /// fix.
+        missed: u32,
+    },
+}
+
+/// Why the gate could not tell a declared code check's result (ADR-084,
+/// D5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum UnknownCause {
+    /// The outcomes on the base and on the base with the fix decide
+    /// nothing (ADR-075, D3): findings on a red base, or a broken tool.
+    Outcomes,
+    /// A run of the per-fix probe was broken.
+    ProbeBroken,
+}
+
+/// Why a code check is `NotConfigured` for a fix (ADR-084, D5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NotConfiguredReason {
+    /// The replica declares no such check.
+    NotDeclared,
+    /// Clean with the fix, but not probed: an earlier field of the gate
+    /// did not pass, or no per-fix probe ran.
+    NotProbed,
+    /// The fix changes no file that can carry a plant.
+    NoPlace,
+    /// Changed files that pass the place rules but cannot be planted (not
+    /// UTF-8, a suppression token, too large with the plants).
+    Unprobeable {
+        /// How many.
+        files: u32,
+    },
+    /// The check did not report its plant in some changed files.
+    NotRead {
+        /// The changed files planted.
+        places: u32,
+        /// Those whose plant the check did not report.
+        missed: u32,
+    },
+    /// Setup changed a place, so a check after setup saw no plant there.
+    SetupChangedPlace {
+        /// The changed files planted.
+        places: u32,
+    },
+    /// More places than the probe plants one pod each; the one pod with
+    /// every place planted makes no claim per file.
+    TooManyPlaces {
+        /// The changed files planted.
+        places: u32,
+    },
+}
+
+impl CodeCheckStatus {
+    /// The case without its observation, as [`fix_gate`] judges it.
+    pub fn check_status(self) -> CheckStatus {
+        match self {
+            CodeCheckStatus::Passed { .. } => CheckStatus::Passed,
+            CodeCheckStatus::Failed(_) => CheckStatus::Failed,
+            CodeCheckStatus::Unknown(_) => CheckStatus::Unknown,
+            CodeCheckStatus::NotConfigured(_) => CheckStatus::NotConfigured,
+        }
+    }
+}
+
 /// The result of verifying one citation against the base SHA.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CitationStatus {
@@ -62,10 +159,12 @@ pub struct FixChecks {
     pub reproduction_test_unchanged: CheckStatus,
     /// Whether the tests that passed on the base still pass.
     pub previously_green_tests: CheckStatus,
-    /// The repository's linter.
-    pub lint: CheckStatus,
-    /// The repository's type checker.
-    pub typecheck: CheckStatus,
+    /// The repository's linter. `Passed` claims that the check was clean on
+    /// the fix and read every changed file it could be probed in, and
+    /// nothing about the files the fix does not change (ADR-084, D6).
+    pub lint: CodeCheckStatus,
+    /// The repository's type checker, as [`FixChecks::lint`].
+    pub typecheck: CodeCheckStatus,
 }
 
 /// One field of [`FixChecks`].
@@ -310,8 +409,8 @@ pub fn fix_gate(checks: &FixChecks) -> GateOutcome {
             checks.previously_green_tests,
             true,
         ),
-        (FixCheck::Lint, checks.lint, false),
-        (FixCheck::Typecheck, checks.typecheck, false),
+        (FixCheck::Lint, checks.lint.check_status(), false),
+        (FixCheck::Typecheck, checks.typecheck.check_status(), false),
     ];
     let failure = test.or_else(|| {
         fields
@@ -353,6 +452,38 @@ fn check_failure(field: FixCheck, status: CheckStatus, required: bool) -> Option
             Some(GateFailure::FixCheckInconclusive(field))
         }
     }
+}
+
+/// One value of every case and every reason of [`CodeCheckStatus`], counts
+/// at 1 and at their largest, for the tables of the gate, the corpus and
+/// their tests.
+#[cfg(test)]
+pub(crate) fn every_code_check_status() -> Vec<CodeCheckStatus> {
+    use CodeCheckStatus as S;
+    use NotConfiguredReason as R;
+    let mut all = Vec::new();
+    for n in [1, u32::MAX] {
+        if let Some(places) = NonZeroU32::new(n) {
+            all.push(S::Passed { places });
+        }
+        all.push(S::Failed(CodeCheckFailure::SwitchedOff { missed: n }));
+        all.push(S::NotConfigured(R::Unprobeable { files: n }));
+        all.push(S::NotConfigured(R::NotRead {
+            places: n,
+            missed: n,
+        }));
+        all.push(S::NotConfigured(R::SetupChangedPlace { places: n }));
+        all.push(S::NotConfigured(R::TooManyPlaces { places: n }));
+    }
+    all.extend([
+        S::Failed(CodeCheckFailure::Findings),
+        S::Unknown(UnknownCause::Outcomes),
+        S::Unknown(UnknownCause::ProbeBroken),
+        S::NotConfigured(R::NotDeclared),
+        S::NotConfigured(R::NotProbed),
+        S::NotConfigured(R::NoPlace),
+    ]);
+    all
 }
 
 #[cfg(test)]
@@ -523,8 +654,22 @@ mod tests {
             reproduction_test: TestStatus::Passed,
             reproduction_test_unchanged: CheckStatus::Passed,
             previously_green_tests: CheckStatus::Passed,
-            lint: CheckStatus::Passed,
-            typecheck: CheckStatus::Passed,
+            lint: CodeCheckStatus::Passed { places: ONE },
+            typecheck: CodeCheckStatus::Passed { places: ONE },
+        }
+    }
+
+    const ONE: NonZeroU32 = NonZeroU32::MIN;
+
+    /// One code-check status of each case, for the tables over [`CheckStatus`].
+    fn code(status: CheckStatus) -> CodeCheckStatus {
+        match status {
+            CheckStatus::Passed => CodeCheckStatus::Passed { places: ONE },
+            CheckStatus::Failed => CodeCheckStatus::Failed(CodeCheckFailure::Findings),
+            CheckStatus::NotConfigured => {
+                CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared)
+            }
+            CheckStatus::Unknown => CodeCheckStatus::Unknown(UnknownCause::Outcomes),
         }
     }
 
@@ -546,8 +691,8 @@ mod tests {
             FixCheck::ReproductionTest => {}
             FixCheck::ReproductionTestUnchanged => checks.reproduction_test_unchanged = status,
             FixCheck::PreviouslyGreenTests => checks.previously_green_tests = status,
-            FixCheck::Lint => checks.lint = status,
-            FixCheck::Typecheck => checks.typecheck = status,
+            FixCheck::Lint => checks.lint = code(status),
+            FixCheck::Typecheck => checks.typecheck = code(status),
         }
     }
 
@@ -636,12 +781,53 @@ mod tests {
         }
         let both = FixChecks {
             reproduction_test: TestStatus::TimedOut,
-            typecheck: CheckStatus::Failed,
+            typecheck: code(CheckStatus::Failed),
             ..passing()
         };
         assert_eq!(
             fix_gate(&both),
             GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest))
+        );
+    }
+
+    /// Every case and reason of a code check, in either field: a `Passed`
+    /// or any `NotConfigured` passes, any `Failed` is `FixCheckFailed`,
+    /// any `Unknown` is `FixCheckInconclusive` (ADR-084, D6). Written out
+    /// by case, independently of `check_status`.
+    #[test]
+    fn fix_gate_maps_code_check_statuses() {
+        let all = every_code_check_status();
+        assert_eq!(all.len(), 18);
+        for field in [FixCheck::Lint, FixCheck::Typecheck] {
+            for status in all.iter().copied() {
+                let mut checks = passing();
+                match field {
+                    FixCheck::Lint => checks.lint = status,
+                    _ => checks.typecheck = status,
+                }
+                let expected = match status {
+                    CodeCheckStatus::Passed { .. } | CodeCheckStatus::NotConfigured(_) => {
+                        GateOutcome::Pass
+                    }
+                    CodeCheckStatus::Failed(_) => {
+                        GateOutcome::Fail(GateFailure::FixCheckFailed(field))
+                    }
+                    CodeCheckStatus::Unknown(_) => {
+                        GateOutcome::Fail(GateFailure::FixCheckInconclusive(field))
+                    }
+                };
+                assert_eq!(fix_gate(&checks), expected, "{field:?} {status:?}");
+            }
+        }
+        // A switched-off lint fails before an unknown typecheck.
+        let checks = FixChecks {
+            lint: CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed: 1 }),
+            typecheck: CodeCheckStatus::Unknown(UnknownCause::ProbeBroken),
+            ..passing()
+        };
+        assert_eq!(
+            fix_gate(&checks),
+            GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint))
         );
     }
 }

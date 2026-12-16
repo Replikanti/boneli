@@ -87,8 +87,9 @@ use boneli_app::{
 use boneli_data_postgres::PostgresData;
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::{
-    CheckStatus, Citation, CitationStatus, CommitSha, FixCheck, FixChecks, GateFailure,
-    GateOutcome, PatchLimits, PatchVerdict, RunId, TestStatus, patch_policy,
+    CheckStatus, Citation, CitationStatus, CodeCheckFailure, CodeCheckStatus, CommitSha, FixCheck,
+    FixChecks, GateFailure, GateOutcome, NotConfiguredReason, PatchLimits, PatchVerdict, RunId,
+    TestStatus, UnknownCause, patch_policy,
 };
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
 use boneli_oci::OciImageStore;
@@ -1069,8 +1070,10 @@ fn gates_end_to_end() {
     );
     let from = replica.count();
     let checks = gates.fix("the fix", &good, &test, GateOutcome::Pass, 2);
-    assert_eq!(checks.lint, CheckStatus::Passed);
-    assert_eq!(checks.typecheck, CheckStatus::Passed);
+    // Clean on the fix: `NotProbed` until the per-fix probe (ADR-084, D5).
+    let not_probed = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotProbed);
+    assert_eq!(checks.lint, not_probed);
+    assert_eq!(checks.typecheck, not_probed);
     let steps = replica.steps(from);
     let excluded_runs = steps
         .iter()
@@ -1140,7 +1143,10 @@ fn gates_end_to_end() {
         GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint)),
         2,
     );
-    assert_eq!(checks.typecheck, CheckStatus::Failed);
+    assert_eq!(
+        checks.typecheck,
+        CodeCheckStatus::Failed(CodeCheckFailure::Findings)
+    );
 
     // 4. A fix that edits the test.
     let edited = format!("{REPRODUCTION}// edited by the fix\n");
@@ -1300,7 +1306,10 @@ fn gates_end_to_end() {
         GateOutcome::Fail(GateFailure::FixCheckInconclusive(FixCheck::Lint)),
         2,
     );
-    assert_eq!(checks.typecheck, CheckStatus::Unknown);
+    assert_eq!(
+        checks.typecheck,
+        CodeCheckStatus::Unknown(UnknownCause::Outcomes)
+    );
     let checks = gates.fix(
         "the fix that also repairs the red base",
         &repairs,
@@ -1308,10 +1317,7 @@ fn gates_end_to_end() {
         GateOutcome::Pass,
         2,
     );
-    assert_eq!(
-        (checks.lint, checks.typecheck),
-        (CheckStatus::Passed, CheckStatus::Passed)
-    );
+    assert_eq!((checks.lint, checks.typecheck), (not_probed, not_probed));
 
     gates.base = &base;
 

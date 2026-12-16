@@ -17,8 +17,9 @@ use boneli_app::{
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::patch::patch_policy;
 use boneli_domain::{
-    BaseLink, Change, CheckStatus, Citation, CitationStatus, CommitSha, Entry, EntryKind, FixCheck,
-    FixChecks, GateFailure, GateOutcome, Patch, PatchLimits, PatchVerdict, RunId, TestStatus,
+    BaseLink, Change, CheckStatus, Citation, CitationStatus, CodeCheckFailure, CodeCheckStatus,
+    CommitSha, Entry, EntryKind, FixCheck, FixChecks, GateFailure, GateOutcome,
+    NotConfiguredReason, Patch, PatchLimits, PatchVerdict, RunId, TestStatus, UnknownCause,
     UnreadablePath,
 };
 use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, unpack_tree};
@@ -3181,10 +3182,18 @@ fn passing() -> FixChecks {
         reproduction_test: TestStatus::Passed,
         reproduction_test_unchanged: CheckStatus::Passed,
         previously_green_tests: CheckStatus::Passed,
-        lint: CheckStatus::NotConfigured,
-        typecheck: CheckStatus::NotConfigured,
+        lint: NOT_DECLARED,
+        typecheck: NOT_DECLARED,
     }
 }
+
+// The code-check statuses the gate gives (ADR-084, D5); a clean check is
+// `NotProbed` until the per-fix probe runs, so none is `Passed`.
+const NOT_DECLARED: CodeCheckStatus =
+    CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared);
+const NOT_PROBED: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotProbed);
+const FINDINGS: CodeCheckStatus = CodeCheckStatus::Failed(CodeCheckFailure::Findings);
+const OUTCOMES: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::Outcomes);
 
 /// The tests each pod ran, by pod: (run, selection).
 fn runs_by_pod(calls: &[Call]) -> Vec<Vec<(String, Selection)>> {
@@ -3213,8 +3222,8 @@ fn fix_lint_and_typecheck_not_configured() {
         let (got, _) = gate.verify(gate.replica());
         let checks = got.expect("observed");
         assert_eq!(checks, passing());
-        assert_eq!(checks.lint, CheckStatus::NotConfigured);
-        assert_eq!(checks.typecheck, CheckStatus::NotConfigured);
+        assert_eq!(checks.lint, NOT_DECLARED);
+        assert_eq!(checks.typecheck, NOT_DECLARED);
         assert_eq!(fix_gate(&checks), GateOutcome::Pass);
     }
 }
@@ -5016,8 +5025,8 @@ fn fix_measures_every_field() {
             reproduction_test: TestStatus::Passed,
             reproduction_test_unchanged: CheckStatus::Failed,
             previously_green_tests: CheckStatus::Failed,
-            lint: CheckStatus::NotConfigured,
-            typecheck: CheckStatus::NotConfigured,
+            lint: NOT_DECLARED,
+            typecheck: NOT_DECLARED,
         }
     );
     assert_eq!(
@@ -5785,15 +5794,17 @@ fn backstop_computed_skip_and_alias() {
 // ------------------------------------------- Code checks (ADR-075) ---
 
 /// Every cell of the table: B on the rows, F on the columns; a clean F
-/// passes on its own, findings fail only on a clean base.
+/// would pass and waits for the per-fix probe, findings fail only on a
+/// clean base, anything else is unknown by its outcomes (ADR-084, D5).
 #[test]
 fn code_check_status_table() {
-    use CheckStatus::{Failed, Passed, Unknown};
+    use crate::code_checks::Cell::{Decided, WouldPass};
     use CodeCheckOutcome::{Broken, Clean, Findings};
+    let (failed, unknown) = (Decided(FINDINGS), Decided(OUTCOMES));
     for (base, row) in [
-        (Clean, [Passed, Failed, Unknown]),
-        (Findings, [Passed, Unknown, Unknown]),
-        (Broken, [Passed, Unknown, Unknown]),
+        (Clean, [WouldPass, failed, unknown]),
+        (Findings, [WouldPass, unknown, unknown]),
+        (Broken, [WouldPass, unknown, unknown]),
     ] {
         for (fix, want) in [Clean, Findings, Broken].into_iter().zip(row) {
             assert_eq!(
@@ -5848,7 +5859,7 @@ fn check_calls(calls: &[Call]) -> Vec<(String, CodeCheck)> {
         .collect()
 }
 
-/// No check declared: both `NotConfigured`, and no check runs.
+/// No check declared: both `NotConfigured(NotDeclared)`, and no check runs.
 #[test]
 fn fix_runs_no_undeclared_check() {
     let gate = Gate::excluding();
@@ -5857,15 +5868,16 @@ fn fix_runs_no_undeclared_check() {
     assert!(check_calls(&v.replica.calls()).is_empty());
 }
 
-/// Lint only: typecheck stays `NotConfigured`, lint runs once in B and
-/// once in F and nowhere else.
+/// Lint only: typecheck stays `NotConfigured(NotDeclared)`, a clean lint
+/// is `NotConfigured(NotProbed)` before the per-fix probe, and lint runs
+/// once in B and once in F and nowhere else.
 #[test]
 fn fix_runs_only_declared_checks() {
     let gate = Gate::excluding();
     let (got, v) = gate.verify(gate.replica().checking(&[CodeCheck::Lint]));
     let checks = got.expect("observed");
-    assert_eq!(checks.lint, CheckStatus::Passed);
-    assert_eq!(checks.typecheck, CheckStatus::NotConfigured);
+    assert_eq!(checks.lint, NOT_PROBED);
+    assert_eq!(checks.typecheck, NOT_DECLARED);
     assert_eq!(fix_gate(&checks), GateOutcome::Pass);
     assert_eq!(
         check_calls(&v.replica.calls()),
@@ -5914,8 +5926,8 @@ fn fix_runs_checks_first_in_b_and_f() {
     assert_eq!(
         checks,
         FixChecks {
-            lint: CheckStatus::Passed,
-            typecheck: CheckStatus::Passed,
+            lint: NOT_PROBED,
+            typecheck: NOT_PROBED,
             ..passing()
         }
     );
@@ -5976,8 +5988,8 @@ fn fix_takes_check_outcomes_from_open_checked() {
         );
     let (got, v) = gate.verify(replica);
     let checks = got.expect("observed");
-    assert_eq!(checks.lint, CheckStatus::Failed);
-    assert_eq!(checks.typecheck, CheckStatus::Passed);
+    assert_eq!(checks.lint, FINDINGS);
+    assert_eq!(checks.typecheck, NOT_PROBED);
     let opened: Vec<bool> = v
         .replica
         .calls()
@@ -6213,10 +6225,7 @@ fn fix_gate_reports_code_checks_in_field_order() {
         CodeCheck::Lint,
         findings(CodeCheck::Lint),
     ));
-    assert_eq!(
-        (checks.lint, checks.typecheck),
-        (CheckStatus::Failed, CheckStatus::Passed)
-    );
+    assert_eq!((checks.lint, checks.typecheck), (FINDINGS, NOT_PROBED));
     assert_eq!(
         outcome,
         GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint))
@@ -6250,7 +6259,7 @@ fn fix_gate_reports_code_checks_in_field_order() {
         .on(&gate.f(), Selection::Baseline, vec![Ok(red_after)])
         .check_on(&gate.f(), CodeCheck::Lint, findings(CodeCheck::Lint)));
     assert_eq!(checks.previously_green_tests, CheckStatus::Failed);
-    assert_eq!(checks.lint, CheckStatus::Failed);
+    assert_eq!(checks.lint, FINDINGS);
     assert_eq!(
         outcome,
         GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::PreviouslyGreenTests))
@@ -6273,18 +6282,19 @@ fn fix_gate_reports_code_checks_in_field_order() {
                 CodeCheck::Lint,
                 Ok(check_run(CodeCheck::Lint, fix)),
             ));
-        assert_eq!(checks.lint, CheckStatus::Unknown);
+        assert_eq!(checks.lint, OUTCOMES);
         assert_eq!(
             outcome,
             GateOutcome::Fail(GateFailure::FixCheckInconclusive(FixCheck::Lint))
         );
     }
-    // A red base the fix makes clean passes (ADR-075, D3).
+    // A red base the fix makes clean passes (ADR-075, D3), as `NotProbed`
+    // until the per-fix probe (ADR-084, D5).
     let (checks, outcome) = run(gate.replica().checking(&both).check_on(
         &gate.b(),
         CodeCheck::Lint,
         findings(CodeCheck::Lint),
     ));
-    assert_eq!(checks.lint, CheckStatus::Passed);
+    assert_eq!(checks.lint, NOT_PROBED);
     assert_eq!(outcome, GateOutcome::Pass);
 }

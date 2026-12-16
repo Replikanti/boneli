@@ -35,9 +35,11 @@
 //!   over the baseline and the excluded files alike
 //!   ([`previously_green`]). Each code check the replica declares
 //!   (ADR-075) runs first in the base's pod and first in the fix's, lint
-//!   before typecheck: a clean fix passes, findings on a clean base fail,
-//!   anything else is `Unknown` ([`code_checks`]); a check not declared is
-//!   `NotConfigured`.
+//!   before typecheck: findings on a clean base fail, findings on a red
+//!   base and a broken tool are `Unknown` ([`code_checks`]); a clean fix is
+//!   `NotConfigured(NotProbed)` until the per-fix probe of ADR-084 shows
+//!   that the check reads the files the fix changes, and a check not
+//!   declared is `NotConfigured(NotDeclared)`.
 //!
 //! - **What an open writes** (ADR-079, [`open_writes`]): in every pod of
 //!   both gates, after the open and before the first run, the pod's
