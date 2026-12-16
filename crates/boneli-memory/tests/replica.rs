@@ -6,8 +6,8 @@ use boneli_app::{
     Adoption, AgentPolicy, Broker, BrokerName, CaseFailure, CaseOutcome, CatalogueImage, CodeCheck,
     CodeCheckOutcome, ContainerName, ExcludedFiles, ExitStatus, FailureKind, ImageExemption,
     ImageOrigin, Limits, Phase, PodLimits, ProbeFile, PulledExemption, Refusals, RelativePath,
-    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteRun, TestCase, TreePath,
-    WorkspaceBytes,
+    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SkippedKind, SkippedNode,
+    SuiteRun, TestCase, TreePath, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 use boneli_memory::{
@@ -107,6 +107,7 @@ fn script(min_passed: u64) -> ReplicaScript {
         overlapping: false,
         suite_pipelines: Vec::new(),
         scratch: None,
+        skipped_nodes: Vec::new(),
     }
 }
 
@@ -515,9 +516,32 @@ fn stuck_scratch_script() -> ReplicaScript {
 }
 
 /// The configurations the fixture's adapter knows.
+/// What every open pod of the fixture `replica-skips` leaves that the
+/// export skips (ADR-089): a FIFO `skips/e.p` and an empty directory
+/// `skips/e`, in tree order.
+fn skips_listing() -> Vec<SkippedNode> {
+    [
+        ("skips/e.p", SkippedKind::Fifo),
+        ("skips/e", SkippedKind::EmptyDirectory),
+    ]
+    .into_iter()
+    .map(|(at, kind)| SkippedNode {
+        path: TreePath::from(path(at)),
+        kind,
+    })
+    .collect()
+}
+
 fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
     vec![
         (b"replica".to_vec(), script(3)),
+        (
+            b"replica-skips".to_vec(),
+            ReplicaScript {
+                skipped_nodes: skips_listing(),
+                ..script(3)
+            },
+        ),
         (b"replica-above".to_vec(), script(4)),
         (b"replica-silent".to_vec(), silent_script()),
         (
@@ -731,6 +755,8 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         data_failing: config(b"replica-data-failing"),
         open_scratch: config(b"replica-open-scratch"),
         stuck_scratch: config(b"replica-stuck-scratch"),
+        skips: config(b"replica-skips"),
+        skips_listing: skips_listing(),
     }
 }
 

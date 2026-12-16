@@ -43,7 +43,9 @@
 //!   `--needs=<path>:<line>` exits 1 unless the file of the workspace at
 //!   that path holds exactly `<line>` and a line end; and
 //!   `--write=<path>:<line>`, `--remove=<path>` and `--link=<path>` write
-//!   such a file, remove it, or put a link in its place, each once.
+//!   such a file, remove it, or put a link in its place, each once; each
+//!   `--skip=<kind>:<path>` (`dir`, `fifo`, `socket` or `device`) leaves
+//!   such a node there, which `export_with_skipped` lists (ADR-089).
 //!   `--scratch=<a>,<b>,...` writes those scratch files, `--scratch-dir=<d>`
 //!   makes that folder, and `--stuck-scratch` leaves an entry the reset
 //!   cannot remove (#299).
@@ -93,7 +95,8 @@ use boneli_app::{
     CaseOutcome, Command, DataError, DataSnapshot, DatabaseCopy, ExecResult, ExitStatus,
     ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits, Phase, Pulled,
     Refusals, RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId, SandboxSpec,
-    ServiceRefusals, SkippedNode, SnapshotId, SnapshotSource, TestCase, WorkspaceExport,
+    ServiceRefusals, SkippedKind, SkippedNode, SnapshotId, SnapshotSource, TestCase, TreePath,
+    WorkspaceExport,
 };
 use boneli_domain::RunId;
 
@@ -193,6 +196,9 @@ struct FakePod {
     /// A `/fake/step --stuck-scratch` ran: an entry stays in `/tmp` that
     /// no reset removes.
     stuck: bool,
+    /// The nodes `/fake/step --skip=` left in the workspace, in tree
+    /// order.
+    skipped: Vec<SkippedNode>,
 }
 
 /// What the fake sandbox does, set by a test.
@@ -386,6 +392,20 @@ impl FakeSandbox {
                 .files
                 .iter()
                 .any(|(path, bytes)| path.starts_with("/workspace/") && holds(bytes))
+    }
+
+    /// The node of a `--skip=<kind>:<path>` argument of `/fake/step`.
+    fn skipped_node(skip: &str) -> Option<SkippedNode> {
+        let (kind, path) = skip.split_once(':')?;
+        let kind = match kind {
+            "dir" => SkippedKind::EmptyDirectory,
+            "fifo" => SkippedKind::Fifo,
+            "socket" => SkippedKind::Socket,
+            "device" => SkippedKind::Device,
+            _ => return None,
+        };
+        let path = TreePath::parse(path.as_bytes()).ok()?;
+        Some(SkippedNode { path, kind })
     }
 
     fn plant(pod: &mut FakePod, args: &[String], environment: &[(String, String)]) -> ExecResult {
@@ -844,6 +864,15 @@ impl FakeSandbox {
                     pod.files.remove(&at(path));
                     pod.links.insert(at(path));
                 }
+                for skip in args.iter().filter_map(|a| a.strip_prefix("--skip=")) {
+                    let Some(node) = Self::skipped_node(skip) else {
+                        return Ok(result(2, Vec::new(), "step cannot leave that node\n"));
+                    };
+                    if !pod.skipped.contains(&node) {
+                        pod.skipped.push(node);
+                        pod.skipped.sort_by(SkippedNode::tree_cmp);
+                    }
+                }
                 if let Some(exit) = flag(args, "--check-exit=") {
                     pod.files.insert(
                         String::from("/workspace/check-exit"),
@@ -990,6 +1019,7 @@ impl Sandbox for FakeSandbox {
                 appends: 0,
                 dirs: BTreeSet::new(),
                 stuck: false,
+                skipped: Vec::new(),
             },
         );
         Ok(SandboxId::new(id))
@@ -1079,11 +1109,20 @@ impl Sandbox for FakeSandbox {
             .ok_or(SandboxError::UnknownSandbox)
     }
 
+    /// The workspace `export` gives and [`Knobs::skipped`] with the nodes
+    /// `/fake/step --skip=` left in the pod, in tree order.
     fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
-        Ok(WorkspaceExport {
-            workspace: self.export(id)?,
-            skipped: self.inner().knobs.skipped.clone(),
-        })
+        let workspace = self.export(id)?;
+        let inner = self.inner();
+        let pod = inner
+            .pods
+            .get(id.as_str())
+            .ok_or(SandboxError::UnknownSandbox)?;
+        let mut skipped = inner.knobs.skipped.clone();
+        skipped.extend(pod.skipped.iter().cloned());
+        skipped.sort_by(SkippedNode::tree_cmp);
+        skipped.dedup();
+        Ok(WorkspaceExport { workspace, skipped })
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {

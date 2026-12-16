@@ -142,6 +142,9 @@ exported additions and its listing. The rules:
   export's additions and the listing together, in every pod, base pods
   included (operator decision 1 at STOP 1: listed nodes take the rules
   files take).
+  Real workspaces list empty directories under `.git` (such as
+  `.git/refs/tags` once git ran in the pod), so these rules must treat
+  repository metadata as R4 does (review of part 1).
 - **R4** (pods T, F, T2, F2): an exported addition is judged as today,
   against B's exported additions only. A listed node passes only if B's
   listing holds the same path with the same kind, or if it lies beneath
@@ -168,11 +171,18 @@ exported additions and its listing. The rules:
 - `export-without-mounts` also requires that the listing of a sandbox
   that mounts a layer names nothing at or beneath the dependency path.
 
-`Replica` gets two:
+`Replica` gets three:
 
 - `export-with-skipped-agrees`: on an open pod the workspace equals
   `export`, and a pod whose open the fixture leaves no skipped node in
   lists nothing.
+- `export-with-skipped-lists-nodes`: an open pod of the fixture's
+  `skips` configuration lists exactly the fixture's `skips_listing`
+  (paths, kinds, order) beside the workspace `export` gives. The suite
+  first checks the fixture: the listing must be strictly in tree order
+  and hold an empty directory and a node of another kind. Without this
+  clause an adapter that always lists nothing passes every `Replica`
+  clause (review of part 1).
 - `closed-pod-export-with-skipped-is-unknown`: a closed pod is
   `UnknownPod`, as for `export`.
 
@@ -181,7 +191,8 @@ one mutant per clause case (ADR-004): `SkippedNone` (an empty listing)
 for `export-lists-skipped-nodes`, `SkippedWorkspaceDiffers` (the last
 entry dropped) for `export-with-skipped-agrees-with-export`,
 `ReplicaSkippedPhantom` (a node no open made) for
-`export-with-skipped-agrees` and `ReplicaSkippedClosedKnown` for
+`export-with-skipped-agrees`, `ReplicaSkippedNone` (an empty listing)
+for `export-with-skipped-lists-nodes` and `ReplicaSkippedClosedKnown` for
 `closed-pod-export-with-skipped-is-unknown`. The other ways to get the
 listing wrong are regression mutants, each of which must fail the clause
 it names and no other: `SkippedAllAsDirectory`, `SkippedByteOrder`
@@ -190,9 +201,11 @@ hold listed nodes listed too) for `export-lists-skipped-nodes`,
 `SkippedMountPoint` (the dependency mount points listed as empty
 directories) for `export-without-mounts`, and
 `ReplicaSkippedWorkspaceDiffers` for `export-with-skipped-agrees`. The
-suites go from 169 clauses and 226 mutant cases to 173 and 230. The in-memory sandbox models
-skipped nodes (`Write::Skipped`); the in-memory replica lists nothing,
-since it models no special node. The Linux fixture makes them with
+suites go from 169 clauses and 226 mutant cases to 174 and 231. The in-memory sandbox models
+skipped nodes (`Write::Skipped`); the in-memory replica lists what its
+configuration's script names (`ReplicaScript::skipped_nodes`), and the
+pod adapter's fake sandbox lists what a setup step `/fake/step
+--skip=<kind>:<path>` left in the pod. The Linux fixture makes them with
 `mkdir`, `mkfifo`, `mknod <name> c 0 0` (an unprivileged whiteout since
 Linux 5.8, the floor is 6.1) and a Perl `IO::Socket::UNIX`.
 

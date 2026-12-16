@@ -4224,6 +4224,8 @@ enum ReplicaBug {
     ExportAfterClose,
     /// `export_with_skipped` lists a node no open made (ADR-089).
     ReplicaSkippedPhantom,
+    /// `export_with_skipped` lists nothing, whatever the open left.
+    ReplicaSkippedNone,
     /// `export_with_skipped`'s workspace drops the export's last entry.
     ReplicaSkippedWorkspaceDiffers,
     /// `export_with_skipped` of a closed pod gives an empty export.
@@ -5049,6 +5051,7 @@ impl Replica for ReplicaMutant {
                 path: tpath(b"phantom"),
                 kind: SkippedKind::Fifo,
             }),
+            ReplicaBug::ReplicaSkippedNone => got.skipped.clear(),
             ReplicaBug::ReplicaSkippedWorkspaceDiffers => {
                 let mut tree = unpack_tree(&got.workspace).unwrap_or_default();
                 tree.pop_last();
@@ -5285,6 +5288,7 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         overlapping: false,
         suite_pipelines: Vec::new(),
         scratch: None,
+        skipped_nodes: Vec::new(),
     }
 }
 
@@ -5597,6 +5601,13 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             bug,
             inner: MemoryReplica::new(vec![
                 (b"replica".to_vec(), replica_script(3)),
+                (
+                    b"replica-skips".to_vec(),
+                    ReplicaScript {
+                        skipped_nodes: replica_skips_listing(),
+                        ..replica_script(3)
+                    },
+                ),
                 (b"replica-above".to_vec(), replica_script(4)),
                 (b"replica-silent".to_vec(), replica_silent_script()),
                 (
@@ -5834,7 +5845,25 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         data_failing: replica_config(b"replica-data-failing"),
         open_scratch: replica_config(b"replica-open-scratch"),
         stuck_scratch: replica_config(b"replica-stuck-scratch"),
+        skips: replica_config(b"replica-skips"),
+        skips_listing: replica_skips_listing(),
     }
+}
+
+/// What every open pod of the fixture `replica-skips` leaves that the
+/// export skips (ADR-089): a FIFO `skips/e.p` and an empty directory
+/// `skips/e`, in tree order.
+fn replica_skips_listing() -> Vec<SkippedNode> {
+    [
+        ("skips/e.p", SkippedKind::Fifo),
+        ("skips/e", SkippedKind::EmptyDirectory),
+    ]
+    .into_iter()
+    .map(|(at, kind)| SkippedNode {
+        path: TreePath::from(path(at)),
+        kind,
+    })
+    .collect()
 }
 
 /// The bytes of the fixture an agent may write: a configuration with a
@@ -6720,6 +6749,10 @@ pub fn mutants() -> Vec<Mutant> {
         replica(
             "export-with-skipped-agrees",
             ReplicaBug::ReplicaSkippedPhantom,
+        ),
+        replica(
+            "export-with-skipped-lists-nodes",
+            ReplicaBug::ReplicaSkippedNone,
         ),
         replica(
             "closed-pod-export-with-skipped-is-unknown",

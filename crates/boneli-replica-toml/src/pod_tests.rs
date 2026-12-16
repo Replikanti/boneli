@@ -626,6 +626,17 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         )),
         open_scratch: open_scratch(),
         stuck_scratch: stuck_scratch(),
+        skips: skips(),
+        skips_listing: vec![
+            boneli_app::SkippedNode {
+                path: boneli_app::TreePath::parse(b"skips/e.p").expect("a tree path"),
+                kind: boneli_app::SkippedKind::Fifo,
+            },
+            boneli_app::SkippedNode {
+                path: boneli_app::TreePath::parse(b"skips/e").expect("a tree path"),
+                kind: boneli_app::SkippedKind::EmptyDirectory,
+            },
+        ],
     }
 }
 
@@ -722,6 +733,19 @@ fn stuck_scratch() -> ReplicaConfig {
         r#""--exit=0", "setup-1""#,
         r#""--exit=0", "--stuck-scratch", "setup-1""#,
     )
+}
+
+/// [`green`] with a first setup step that leaves an empty directory
+/// `skips/e` and a FIFO `skips/e.p` in the workspace, which the export
+/// skips and `export_with_skipped` lists (ADR-089).
+fn skips() -> ReplicaConfig {
+    let head = HEAD.replacen(
+        r#""--exit=0", "setup-1""#,
+        r#""--exit=0", "--skip=dir:skips/e", "--skip=fifo:skips/e.p", "setup-1""#,
+        1,
+    );
+    assert_ne!(head, HEAD, "the fixture has no setup-1 step");
+    operator(&format!("{head}{}", green_suites()))
 }
 
 /// [`probe_config_after`] with a first setup step that fails when it sees

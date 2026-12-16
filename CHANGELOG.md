@@ -2743,7 +2743,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   file at its path against the export's byte cap. `export` is unchanged
   and the gates do not call the new method yet (part 2). Contract clauses
   `export-with-skipped-agrees-with-export`, `export-lists-skipped-nodes`
-  (Sandbox), `export-with-skipped-agrees` and
+  (Sandbox), `export-with-skipped-agrees`,
+  `export-with-skipped-lists-nodes` and
   `closed-pod-export-with-skipped-is-unknown` (Replica), each with a
   mutant, and regression mutants for a listing of the wrong kinds, in
   byte order, with filled directories or with mount points.

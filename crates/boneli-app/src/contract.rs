@@ -5961,7 +5961,7 @@ pub mod replica {
         ProbedChecks, PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
         Selection, SuiteInfo, SuiteRun, TestCase, TestReport,
     };
-    use crate::sandbox::{Broker, ExitStatus, Phase, WorkspaceBytes};
+    use crate::sandbox::{Broker, ExitStatus, Phase, SkippedKind, SkippedNode, WorkspaceBytes};
 
     const PORT: &str = "Replica";
 
@@ -6018,6 +6018,7 @@ pub mod replica {
         "plant-refuses-existing-path",
         "closed-pod-export-is-unknown",
         "export-with-skipped-agrees",
+        "export-with-skipped-lists-nodes",
         "closed-pod-export-with-skipped-is-unknown",
         "adopt-sets-minimums",
         "adopt-keeps-the-rest",
@@ -6360,6 +6361,16 @@ pub mod replica {
         /// the first container that nothing in the pod can remove (#299,
         /// ADR-086).
         pub stuck_scratch: ReplicaConfig,
+        /// A configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], whose open leaves in the workspace of
+        /// [`Replicas::workspace`] the nodes [`Replicas::skips_listing`]
+        /// names: empty directories, FIFOs, sockets or devices the export
+        /// skips (ADR-089, D1).
+        pub skips: ReplicaConfig,
+        /// What `export_with_skipped` of an open pod of [`Replicas::skips`]
+        /// lists: strictly in the order of [`SkippedNode::tree_cmp`], with
+        /// an empty directory and a node of another kind.
+        pub skips_listing: Vec<SkippedNode>,
     }
 
     /// What only the adapter's own test can see.
@@ -6425,6 +6436,7 @@ pub mod replica {
         plant_refuses_existing_path(&make())?;
         closed_pod_export_is_unknown(&make())?;
         export_with_skipped_agrees(&make())?;
+        export_with_skipped_lists_nodes(&make())?;
         closed_pod_export_with_skipped_is_unknown(&make())?;
         adopt_sets_minimums(&make())?;
         adopt_keeps_the_rest(&make())?;
@@ -8687,6 +8699,52 @@ pub mod replica {
         ensure(got.skipped.is_empty(), PORT, clause, || {
             format!(
                 "the listing of an open pod is {:?}, expected none",
+                got.skipped
+            )
+        })
+    }
+
+    /// `export_with_skipped` of an open pod of [`Replicas::skips`] lists
+    /// exactly the nodes its open left, in tree order, beside the
+    /// workspace `export` gives, so an adapter that drops the listing or
+    /// a kind of node fails here (ADR-089, D1 and D4).
+    fn export_with_skipped_lists_nodes<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "export-with-skipped-lists-nodes";
+        let listing = &r.skips_listing;
+        let fixture = |why: &str| violation(PORT, clause, format!("fixture: {why}"));
+        if listing
+            .windows(2)
+            .any(|pair| pair[0].tree_cmp(&pair[1]) != core::cmp::Ordering::Less)
+        {
+            return Err(fixture("the listing is not strictly in tree order"));
+        }
+        let kind = |k: SkippedKind| listing.iter().any(|n| n.kind == k);
+        if !kind(SkippedKind::EmptyDirectory)
+            || !listing
+                .iter()
+                .any(|n| n.kind != SkippedKind::EmptyDirectory)
+        {
+            return Err(fixture(
+                "the listing needs an empty directory and a node of another kind",
+            ));
+        }
+        let (_, pod) = opened(r, clause, &r.skips)?;
+        let plain = call(clause, "export", r.adapter.export(&pod))?;
+        let got = call(
+            clause,
+            "export_with_skipped",
+            r.adapter.export_with_skipped(&pod),
+        )?;
+        ensure(got.workspace == plain, PORT, clause, || {
+            format!(
+                "the workspace of export_with_skipped is {} bytes, the export {} bytes",
+                got.workspace.len(),
+                plain.len()
+            )
+        })?;
+        ensure(got.skipped == *listing, PORT, clause, || {
+            format!(
+                "the listing of an open pod is {:?}, expected {listing:?}",
                 got.skipped
             )
         })

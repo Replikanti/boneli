@@ -942,6 +942,7 @@ pub fn sound() -> ReplicaScript {
         overlapping: false,
         suite_pipelines: Vec::new(),
         scratch: None,
+        skipped_nodes: Vec::new(),
     }
 }
 
