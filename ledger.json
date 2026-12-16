@@ -2834,7 +2834,7 @@
    "title": "replica(cal-diy): unhandled error attributed to Editor.test.tsx in the unit suite",
    "epic": null,
    "order": 111,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "679affae",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -2843,7 +2843,7 @@
    "parked": null,
    "pr": 262,
    "note": "",
-   "updated_at": "2026-12-16T08:56:38+00:00",
+   "updated_at": "2026-12-16T16:19:04+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -3369,14 +3369,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-15T11:21:49+00:00",
-   "issue": 303,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "2c0e0f6e",
-   "note": "PR 1 of 2 (#309): fix round 1 + rebase over merged #297; PR 2 = vitest block, Cal.diy timezone row, J3/J5 details"
-  },
-  {
    "at": "2026-12-15T11:48:42+00:00",
    "issue": 15,
    "from": "implementing",
@@ -3767,6 +3759,14 @@
    "to": "pr-review",
    "by": "7a741493",
    "note": null
+  },
+  {
+   "at": "2026-12-16T16:19:04+00:00",
+   "issue": 259,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "679affae",
+   "note": null
   }
  ],
  "open": [
@@ -3797,7 +3797,7 @@
   321
  ],
  "xopen": [],
- "updated_at": "2026-12-16T15:59:37+00:00",
+ "updated_at": "2026-12-16T16:19:04+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
