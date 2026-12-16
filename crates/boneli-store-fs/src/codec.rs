@@ -42,8 +42,9 @@
 //!
 //! Decoding is strict and fails closed: a wrong type, a missing or unknown
 //! key, an unknown variant, a number that is not a `u64` (or a `u32` for a
-//! citation's line and a code check's counts, and not 0 for a `Passed`
-//! count), a `CommitSha` or `EvidenceRef` the domain rejects.
+//! citation's line, and a `u32` other than 0 for every count of a code
+//! check), a `NotRead` that missed more places than it planted, a
+//! `CommitSha` or `EvidenceRef` the domain rejects.
 //! On top of that a line must be byte for byte the encoding of what it
 //! decodes to, so whitespace, `\r`, key order and escapes the serializer
 //! never writes fail too: every line the store wrote passes, and nothing
@@ -521,7 +522,7 @@ fn code_check_value(status: CodeCheckStatus) -> Value {
                 }
                 CodeCheckFailure::SwitchedOff { missed } => {
                     f.insert("kind", "SwitchedOff");
-                    f.insert("missed", u64::from(missed));
+                    f.insert("missed", u64::from(missed.get()));
                 }
             }
             o.insert("failure", Value::Object(f));
@@ -559,20 +560,20 @@ fn not_configured_value(reason: NotConfiguredReason) -> Value {
         }
         NotConfiguredReason::Unprobeable { files } => {
             o.insert("kind", "Unprobeable");
-            o.insert("files", u64::from(files));
+            o.insert("files", u64::from(files.get()));
         }
         NotConfiguredReason::NotRead { places, missed } => {
             o.insert("kind", "NotRead");
-            o.insert("places", u64::from(places));
-            o.insert("missed", u64::from(missed));
+            o.insert("places", u64::from(places.get()));
+            o.insert("missed", u64::from(missed.get()));
         }
         NotConfiguredReason::SetupChangedPlace { places } => {
             o.insert("kind", "SetupChangedPlace");
-            o.insert("places", u64::from(places));
+            o.insert("places", u64::from(places.get()));
         }
         NotConfiguredReason::TooManyPlaces { places } => {
             o.insert("kind", "TooManyPlaces");
-            o.insert("places", u64::from(places));
+            o.insert("places", u64::from(places.get()));
         }
     }
     Value::Object(o)
@@ -882,17 +883,22 @@ const UNKNOWN_KIND: Malformed = Malformed::Field("kind", "an unknown variant");
 
 const UNKNOWN_CAUSES: [UnknownCause; 2] = [UnknownCause::Outcomes, UnknownCause::ProbeBroken];
 
+/// A code check's count at `key`: a `u32` other than 0 (ADR-084, D6).
+fn count(o: &Object, key: &'static str) -> Decoded<NonZeroU32> {
+    NonZeroU32::new(number_u32(o, key)?).ok_or(Malformed::Field(key, "zero"))
+}
+
 /// A code check's status at `key` (ADR-084, D6): exactly the keys of its
-/// case and reason, counts that fit a `u32`, and a `Passed` count that is
-/// not 0.
+/// case and reason, counts that fit a `u32` and are not 0, and a `NotRead`
+/// that missed at most the places it planted.
 fn code_check(o: &Object, key: &'static str) -> Decoded<CodeCheckStatus> {
     let value = member(o, key)?;
     let status = match kind_of(value, key)? {
         "Passed" => {
             let p = object(value, key, &["kind", "places"])?;
-            let places = NonZeroU32::new(number_u32(p, "places")?)
-                .ok_or(Malformed::Field("places", "zero"))?;
-            CodeCheckStatus::Passed { places }
+            CodeCheckStatus::Passed {
+                places: count(p, "places")?,
+            }
         }
         "Failed" => {
             let f = object(value, key, &["kind", "failure"])?;
@@ -905,7 +911,7 @@ fn code_check(o: &Object, key: &'static str) -> Decoded<CodeCheckStatus> {
                 "SwitchedOff" => {
                     let s = object(failure, "failure", &["kind", "missed"])?;
                     CodeCheckFailure::SwitchedOff {
-                        missed: number_u32(s, "missed")?,
+                        missed: count(s, "missed")?,
                     }
                 }
                 _ => return Err(UNKNOWN_KIND),
@@ -944,26 +950,28 @@ fn not_configured(value: &Value) -> Decoded<NotConfiguredReason> {
         "Unprobeable" => {
             let o = with(&["kind", "files"])?;
             NotConfiguredReason::Unprobeable {
-                files: number_u32(o, "files")?,
+                files: count(o, "files")?,
             }
         }
         "NotRead" => {
             let o = with(&["kind", "places", "missed"])?;
-            NotConfiguredReason::NotRead {
-                places: number_u32(o, "places")?,
-                missed: number_u32(o, "missed")?,
+            let places = count(o, "places")?;
+            let missed = count(o, "missed")?;
+            if missed > places {
+                return Err(Malformed::Field("missed", "more than the places planted"));
             }
+            NotConfiguredReason::NotRead { places, missed }
         }
         "SetupChangedPlace" => {
             let o = with(&["kind", "places"])?;
             NotConfiguredReason::SetupChangedPlace {
-                places: number_u32(o, "places")?,
+                places: count(o, "places")?,
             }
         }
         "TooManyPlaces" => {
             let o = with(&["kind", "places"])?;
             NotConfiguredReason::TooManyPlaces {
-                places: number_u32(o, "places")?,
+                places: count(o, "places")?,
             }
         }
         _ => return Err(UNKNOWN_KIND),
@@ -1867,9 +1875,6 @@ mod tests {
         ]
     }
 
-    /// Events of every kind, with every value of every enum, every text of
-    /// [`texts`], zero and `u64::MAX` usage and a citation line of
-    /// `u32::MAX`, and every patch check of [`every_patch_check`].
     const PASSED_ONE: CodeCheckStatus = CodeCheckStatus::Passed {
         places: NonZeroU32::MIN,
     };
@@ -1880,10 +1885,8 @@ mod tests {
         use CodeCheckStatus as S;
         use NotConfiguredReason as R;
         let mut all = Vec::new();
-        for n in [1, u32::MAX] {
-            if let Some(places) = NonZeroU32::new(n) {
-                all.push(S::Passed { places });
-            }
+        for n in [NonZeroU32::MIN, NonZeroU32::MAX] {
+            all.push(S::Passed { places: n });
             all.push(S::Failed(CodeCheckFailure::SwitchedOff { missed: n }));
             all.push(S::NotConfigured(R::Unprobeable { files: n }));
             all.push(S::NotConfigured(R::NotRead {
@@ -1904,6 +1907,11 @@ mod tests {
         all
     }
 
+    /// A code check's count in a test.
+    fn nonzero(n: u32) -> NonZeroU32 {
+        NonZeroU32::new(n).expect("not 0")
+    }
+
     /// A passing `FixVerified` with this lint and typecheck.
     fn fix_verified(lint: CodeCheckStatus, typecheck: CodeCheckStatus) -> RunEvent {
         RunEvent::FixVerified {
@@ -1918,6 +1926,9 @@ mod tests {
         }
     }
 
+    /// Events of every kind, with every value of every enum, every text of
+    /// [`texts`], zero and `u64::MAX` usage and a citation line of
+    /// `u32::MAX`, and every patch check of [`every_patch_check`].
     fn every_event() -> Vec<RunEvent> {
         let mut events = Vec::new();
         for (k, check) in every_patch_check().into_iter().enumerate() {
@@ -2191,8 +2202,8 @@ mod tests {
                         reproduction_test_unchanged: CheckStatus::Passed,
                         previously_green_tests: CheckStatus::Failed,
                         lint: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead {
-                            places: 3,
-                            missed: 1,
+                            places: nonzero(3),
+                            missed: nonzero(1),
                         }),
                         typecheck: CodeCheckStatus::Unknown(UnknownCause::ProbeBroken),
                     },
@@ -2312,7 +2323,9 @@ mod tests {
                 r#"{"kind":"Failed","failure":{"kind":"Findings"}}"#,
             ),
             (
-                S::Failed(CodeCheckFailure::SwitchedOff { missed: 4294967295 }),
+                S::Failed(CodeCheckFailure::SwitchedOff {
+                    missed: NonZeroU32::MAX,
+                }),
                 r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":4294967295}}"#,
             ),
             (
@@ -2336,22 +2349,29 @@ mod tests {
                 r#"{"kind":"NotConfigured","reason":{"kind":"NoPlace"}}"#,
             ),
             (
-                S::NotConfigured(R::Unprobeable { files: 2 }),
+                S::NotConfigured(R::Unprobeable { files: nonzero(2) }),
                 r#"{"kind":"NotConfigured","reason":{"kind":"Unprobeable","files":2}}"#,
             ),
             (
                 S::NotConfigured(R::NotRead {
-                    places: 3,
-                    missed: 1,
+                    places: nonzero(3),
+                    missed: nonzero(1),
                 }),
                 r#"{"kind":"NotConfigured","reason":{"kind":"NotRead","places":3,"missed":1}}"#,
             ),
             (
-                S::NotConfigured(R::SetupChangedPlace { places: 4 }),
+                S::NotConfigured(R::NotRead {
+                    places: nonzero(3),
+                    missed: nonzero(3),
+                }),
+                r#"{"kind":"NotConfigured","reason":{"kind":"NotRead","places":3,"missed":3}}"#,
+            ),
+            (
+                S::NotConfigured(R::SetupChangedPlace { places: nonzero(4) }),
                 r#"{"kind":"NotConfigured","reason":{"kind":"SetupChangedPlace","places":4}}"#,
             ),
             (
-                S::NotConfigured(R::TooManyPlaces { places: 5 }),
+                S::NotConfigured(R::TooManyPlaces { places: nonzero(5) }),
                 r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":5}}"#,
             ),
         ];
@@ -2368,9 +2388,11 @@ mod tests {
 
     /// Code-check statuses the serializer never writes are refused, in the
     /// lint and in the typecheck: an unknown case, reason, failure or
-    /// cause, a missing or extra key, a `Passed` count of 0, a count above
-    /// `u32::MAX` or not a number, a name where an object goes (version
-    /// 4's form), and keys out of order.
+    /// cause, a missing or extra key, a count of 0 in any field, a count
+    /// above `u32::MAX` or not a number, a `NotRead` that missed more
+    /// places than it planted, a name where an object goes (version 4's
+    /// form), and keys out of order. Each count field's 0 and the
+    /// `NotRead` excess are refused with their own error.
     #[test]
     fn code_check_status_non_canonical_refused() {
         let good = r#"{"kind":"NotConfigured","reason":{"kind":"NotDeclared"}}"#;
@@ -2409,6 +2431,8 @@ mod tests {
             r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":null}}"#,
             r#"{"kind":"NotConfigured","reason":{"kind":"Ignored"}}"#,
             r#"{"kind":"NotConfigured","reason":{"kind":"NotDeclared"},"places":1}"#,
+            r#"{"kind":"NotConfigured","reason":{"kind":"NotRead","places":3,"missed":4}}"#,
+            r#"{"kind":"NotConfigured","reason":{"kind":"NotRead","places":1,"missed":4294967295}}"#,
         ];
         for text in bad {
             for line in [code_check_line(text, good), code_check_line(good, text)] {
@@ -2425,6 +2449,49 @@ mod tests {
             ),
             Err(Malformed::Field("places", "above u32::MAX"))
         );
+        for (text, error) in [
+            (
+                r#"{"kind":"Passed","places":0}"#,
+                Malformed::Field("places", "zero"),
+            ),
+            (
+                r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":0}}"#,
+                Malformed::Field("missed", "zero"),
+            ),
+            (
+                r#"{"kind":"NotConfigured","reason":{"kind":"Unprobeable","files":0}}"#,
+                Malformed::Field("files", "zero"),
+            ),
+            (
+                r#"{"kind":"NotConfigured","reason":{"kind":"NotRead","places":0,"missed":1}}"#,
+                Malformed::Field("places", "zero"),
+            ),
+            (
+                r#"{"kind":"NotConfigured","reason":{"kind":"NotRead","places":1,"missed":0}}"#,
+                Malformed::Field("missed", "zero"),
+            ),
+            (
+                r#"{"kind":"NotConfigured","reason":{"kind":"SetupChangedPlace","places":0}}"#,
+                Malformed::Field("places", "zero"),
+            ),
+            (
+                r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":0}}"#,
+                Malformed::Field("places", "zero"),
+            ),
+            (
+                r#"{"kind":"NotConfigured","reason":{"kind":"NotRead","places":3,"missed":4}}"#,
+                Malformed::Field("missed", "more than the places planted"),
+            ),
+        ] {
+            for line in [code_check_line(text, good), code_check_line(good, text)] {
+                assert_eq!(read_event(line.as_bytes()), Err(error), "{line}");
+            }
+        }
+        // As many missed as planted is a `NotRead` the gate gives.
+        let all_missed =
+            r#"{"kind":"NotConfigured","reason":{"kind":"NotRead","places":3,"missed":3}}"#;
+        assert!(read_event(code_check_line(all_missed, good).as_bytes()).is_ok());
+        assert!(read_event(code_check_line(good, all_missed).as_bytes()).is_ok());
     }
 
     /// Each of the four transcripts in each of the five events that carry

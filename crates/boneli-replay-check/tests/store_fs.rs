@@ -208,9 +208,10 @@ fn rerun_after_restart_reads_questions_from_disk() {
 
 /// A run logged before version 5 that ended with questions does not
 /// answer a re-run (ADR-069, D5; ADR-081, D5; ADR-084, D6): its header is
-/// rewritten to version 1, 2, 3 or 4 before the store reopens, and the re-run fails closed
-/// with `Store(Unavailable)` before a run id is taken, so the next run gets
-/// `run-2` and the agent sees no second triage request for the re-run.
+/// rewritten to version 1, 2, 3 or 4 before the store reopens, and the
+/// re-run fails closed with `Store(Unavailable)` before a run id is taken,
+/// so the next run gets `run-2` and the agent sees no second triage
+/// request for the re-run.
 #[test]
 fn rerun_on_a_log_before_version_5_is_refused() {
     let scenario = hand_written()

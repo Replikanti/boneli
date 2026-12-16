@@ -34,6 +34,8 @@
 //! take at most [`MAX_FIXED`] bytes; the rest is shared by
 //! [`water_fill`], and a cut block ends with a generated marker.
 
+use std::num::NonZeroU32;
+
 use boneli_app::PullRequest;
 use boneli_domain::values::is_default_ignorable;
 use boneli_domain::{
@@ -377,10 +379,18 @@ pub fn code_check_label(status: CodeCheckStatus) -> String {
         CodeCheckStatus::Failed(CodeCheckFailure::Findings) => {
             "failed (findings with the fix)".to_owned()
         }
-        CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed }) => format!(
-            "failed (switched off by the fix: {} read on the base, not with the fix)",
-            changed_files(missed)
-        ),
+        CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed }) => {
+            // `missed` counts the files planted on the base, of which the
+            // check read at least one there (ADR-084, D4).
+            if missed.get() == 1 {
+                "failed (switched off by the fix: 1 changed file read on the base, not with the fix)"
+                    .to_owned()
+            } else {
+                format!(
+                    "failed (switched off by the fix: at least 1 of {missed} changed files read on the base, not with the fix)"
+                )
+            }
+        }
         CodeCheckStatus::Unknown(UnknownCause::Outcomes) => {
             "unknown (its outcomes on the base and with the fix decide nothing)".to_owned()
         }
@@ -393,7 +403,7 @@ pub fn code_check_label(status: CodeCheckStatus) -> String {
                 "not configured (clean, not probed for this fix)".to_owned()
             }
             NotConfiguredReason::NoPlace => {
-                "not configured (no changed file could carry a probe)".to_owned()
+                "not configured (no changed file is one its probe covers)".to_owned()
             }
             NotConfiguredReason::Unprobeable { files } => {
                 format!(
@@ -420,8 +430,8 @@ pub fn code_check_label(status: CodeCheckStatus) -> String {
 }
 
 /// `1 changed file`, `n changed files`.
-fn changed_files(n: u32) -> String {
-    if n == 1 {
+fn changed_files(n: NonZeroU32) -> String {
+    if n.get() == 1 {
         "1 changed file".to_owned()
     } else {
         format!("{n} changed files")

@@ -465,11 +465,19 @@ fn typecheck(status: CodeCheckStatus) -> FixChecks {
     fix_checks(|c| c.typecheck = status)
 }
 
+/// A code check's count; a zero stops the build where a constant uses it.
+const fn count(n: u32) -> NonZeroU32 {
+    match NonZeroU32::new(n) {
+        Some(n) => n,
+        None => panic!("a code check's count is never 0"),
+    }
+}
+
 // One value of each case and reason of a code check (ADR-084, D6); the
 // default path's `Passed` is in `passing_checks`.
 const FINDINGS: CodeCheckStatus = CodeCheckStatus::Failed(CodeCheckFailure::Findings);
 const SWITCHED_OFF: CodeCheckStatus =
-    CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed: 2 });
+    CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed: count(2) });
 const OUTCOMES: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::Outcomes);
 const PROBE_BROKEN: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::ProbeBroken);
 const NOT_DECLARED: CodeCheckStatus =
@@ -477,15 +485,15 @@ const NOT_DECLARED: CodeCheckStatus =
 const NOT_PROBED: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotProbed);
 const NO_PLACE: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredReason::NoPlace);
 const UNPROBEABLE: CodeCheckStatus =
-    CodeCheckStatus::NotConfigured(NotConfiguredReason::Unprobeable { files: 3 });
+    CodeCheckStatus::NotConfigured(NotConfiguredReason::Unprobeable { files: count(3) });
 const NOT_READ: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead {
-    places: 3,
-    missed: 1,
+    places: count(3),
+    missed: count(1),
 });
 const SETUP_CHANGED: CodeCheckStatus =
-    CodeCheckStatus::NotConfigured(NotConfiguredReason::SetupChangedPlace { places: 2 });
+    CodeCheckStatus::NotConfigured(NotConfiguredReason::SetupChangedPlace { places: count(2) });
 const TOO_MANY: CodeCheckStatus =
-    CodeCheckStatus::NotConfigured(NotConfiguredReason::TooManyPlaces { places: 5 });
+    CodeCheckStatus::NotConfigured(NotConfiguredReason::TooManyPlaces { places: count(5) });
 
 fn scenario(name: &'static str, events: Vec<RunEvent>) -> Scenario {
     Scenario {

@@ -26,8 +26,8 @@ last test pod, the ADR-080 plants are appended to the files the fix
 changes, in pods of their own, and a check counts as passed only when it
 was clean on F and reported its plant in every changed file that could
 carry one. A miss on a file the fix modified is probed once more on the
-base; a check that reads the file there and not with the fix was
-switched off by the fix and fails the gate.
+base when the check is clean there; a check that reads the file there and
+not with the fix was switched off by the fix and fails the gate.
 
 The issue lands in two pull requests (#296 STOP 1, decision C). Part 1
 (this ADR as `proposed`) adds the types, the run log and the report:
@@ -105,9 +105,18 @@ the trailing line end is trimmed), so the largest such place is
 checked on the planted output itself, never by a constant, so a plant
 text that changes cannot move the bound unnoticed.
 
-A path that passes the path rules but whose planted bytes are over the
-bound, whose fix bytes are not UTF-8 or hold one of ADR-080 D1's six
-suppression tokens, or that `RelativePath` refuses, is *unprobeable*.
+A changed path whose entry after the fix is a regular file of the check's
+extension family, that is not the reproduction test and is not a place,
+is *unprobeable*: a path rule refuses it (a declaration extension, a
+`.config.` file name, a component starting with `.`, a `node_modules`
+component, over 1,024 B), its content does (planted bytes over the
+bound, fix bytes that are not UTF-8 or hold one of ADR-080 D1's six
+suppression tokens), or `RelativePath` does. A runner path cannot occur
+here: the gate refuses a fix that changes one, a path above one or one
+beneath one before any pod (ADR-065 D5). So `NoPlace` (D5 row 7) means
+the fix changed no file of the check's family but the reproduction test,
+and a check is `Passed` only when every other changed file of its family
+was a place.
 
 ### D2. Plants
 
@@ -134,7 +143,7 @@ ascending path-byte order (or the one aggregate pod), then the base pods.
   ADR-080 probe pod with both checks and setup, run 49338086361). ADR-013
   D8's merged human fixes change a median of 2 files (p90 12) including
   tests and non-code files, so most fixes stay under the cap. At 5 the
-  worst case passes the doubling; at 3 more fixes fall to the aggregate
+  worst case exceeds the doubling; at 3 more fixes fall to the aggregate
   pod, which claims nothing per file.
 - The probe runs only when `reproduction_test`,
   `reproduction_test_unchanged` and `previously_green_tests` are `Passed`
@@ -147,22 +156,34 @@ ascending path-byte order (or the one aggregate pod), then the base pods.
 
 ### D4. The base reference
 
-A missed place whose entry at the base is a regular file whose base bytes
-are accepted (D1's content rules) and whose planted base bytes pass the
-size rule is planted once more, on a fresh snapshot of the base, with the
-same plants its place pod had. Reported there and not with the fix means
-the fix's change stopped the check reading it: the check is
-`Failed(SwitchedOff { missed })` and the gate ends
-`FixCheckFailed(Lint|Typecheck)` (decision B). The base reference pins
-the cause on the fix's own change; without it a fix that moved a file
-out of a check's scope and one in a folder the check never read look the
-same.
+Only a check whose outcome in pod B was `Clean` has a base reference. For
+such a check, a missed place whose entry at the base is a regular file
+whose base bytes are accepted (D1's content rules) and whose planted base
+bytes pass the size rule is planted once more, on a fresh snapshot of the
+base, with the same plants its place pod had; all of the check's such
+places go into one base pod. A plant reported there means the check reads
+at least one of them on the base and read none of them with the fix: the
+fix's change stopped the check reading it, the check is
+`Failed(SwitchedOff { missed })` with `missed` the number of files
+planted in that base pod, and the gate ends
+`FixCheckFailed(Lint|Typecheck)` (decision B). One exit code per check
+cannot say which of the planted files was read, so `missed` claims at
+least one of them, never all. The base reference pins the cause on the
+fix's own change; without it a fix that moved a file out of a check's
+scope and one in a folder the check never read look the same.
+
+For a check whose outcome in pod B was `Findings` or `Broken` (a red or
+broken base that F's outcome leaves clean), a miss stays `NotRead` and no
+base pod opens for that check: a plant on such a base would be judged
+against the base's own findings or broken run, which say nothing about
+the plant (known limit 7).
 
 Both checks with the same non-empty set of such places share one base
 pod; otherwise each non-empty set gets its own, lint first, and each
 pod's run of the other check is ignored. So there are at most 2 base
-pods, and only on a miss. A base place the base pod skips (setup changed
-it) gives no evidence, never `SwitchedOff`.
+pods, and only on a miss of a check that was clean in pod B. A base place
+the base pod skips (setup changed it) gives no evidence, never
+`SwitchedOff`.
 
 The base reference cannot tell the two cases apart for a file the fix
 adds (no base file, and `probe_checks` writes only over an existing
@@ -179,22 +200,30 @@ For each declared check, after ADR-075 D3's table:
   no probe pod.
 - F `Clean` and the three earlier fields `Passed`: the first row that
   holds.
-  1. A base pod reports `Findings` for the check:
-     `Failed(SwitchedOff { missed })`.
-  2. Any probe run of the check, in a place pod or a base pod, is
-     `Broken` after `code_checks::outcome` checks it against its exit:
-     `Unknown(ProbeBroken)`.
-  3. A place where the check's run was `Clean` (a miss):
-     `NotConfigured(NotRead { places, missed })`.
+  1. The check's base pod, which only a check `Clean` in pod B has (D4),
+     reports `Findings` for it: `Failed(SwitchedOff { missed })`, with
+     `missed` the files planted there.
+  2. Any probe run of the check, in a place pod or in its base pod if it
+     has one, is `Broken` after `code_checks::outcome` checks it against
+     its exit: `Unknown(ProbeBroken)`.
+  3. A place where the check's run was `Clean` (a miss), with no base
+     pod or a clean one: `NotConfigured(NotRead { places, missed })`,
+     `missed` at most `places`.
   4. A place the probe skipped because setup changed it, for a check with
      `after_setup = true`: `NotConfigured(SetupChangedPlace { places })`.
      That run saw no plant, so it is neither a hit nor a miss; a check
      before setup keeps its run.
   5. Above the cap and the aggregate pod `Findings`:
      `NotConfigured(TooManyPlaces { places })`. An aggregate `Clean`
-     takes the base reference as a miss does.
-  6. An unprobeable changed file: `NotConfigured(Unprobeable { files })`.
-  7. No place: `NotConfigured(NoPlace)`.
+     shows that the check read none of the places with the fix, so every
+     place is a miss: it takes the base reference as a miss does, and a
+     base pod's `Findings` gives `SwitchedOff` with `missed` the places
+     planted there, of which the check reads at least one on the base, as
+     for place pods.
+  6. An unprobeable changed file (D1):
+     `NotConfigured(Unprobeable { files })`.
+  7. No place: `NotConfigured(NoPlace)`; the fix changed no file of the
+     check's family but the reproduction test (D1).
   8. Otherwise `Passed { places }`: clean, and read every changed file it
      could be probed in.
 - Not declared: `NotConfigured(NotDeclared)`.
@@ -217,7 +246,10 @@ NotConfigured(NotConfiguredReason) }`, `CodeCheckFailure { Findings,
 SwitchedOff { missed } }`, `UnknownCause { Outcomes, ProbeBroken }`,
 `NotConfiguredReason { NotDeclared, NotProbed, NoPlace, Unprobeable {
 files }, NotRead { places, missed }, SetupChangedPlace { places },
-TooManyPlaces { places } }`, counts `u32`. It replaces `CheckStatus` in
+TooManyPlaces { places } }`, every count `NonZeroU32`. `SwitchedOff`'s
+`missed` counts the changed files planted on the base because the check
+did not read them with the fix, at least one of which it reads on the
+base (D4); `NotRead`'s `missed` is at most its `places`. It replaces `CheckStatus` in
 `FixChecks::lint` and `typecheck`, so a `Passed` without a probe count
 cannot be built and every `NotConfigured` carries its reason.
 `fix_gate` judges `CodeCheckStatus::check_status()`, so the gate's rule
@@ -234,8 +266,8 @@ codec's convention for enums with data:
 `{"kind":"NotConfigured","reason":{"kind":"NotRead","places":n,"missed":n}}`
 (a reason without data is `{"kind":"NotDeclared"}`). The other three
 fields keep their names. Decoding is strict as for every other value: an
-unknown kind or key, a `Passed` count of 0 and a count above `u32::MAX`
-are refused. A version 4 log is refused by its version with "a log before
+unknown kind or key, a count of 0 in any field, a count above `u32::MAX`
+and a `NotRead` whose `missed` exceeds its `places` are refused. A version 4 log is refused by its version with "a log before
 version 5, whose lint and typecheck passes were not probed per fix", as
 ADR-069 D5 and ADR-081 D5 did: reading one would record a `Passed` the
 gate no longer gives, and no run log exists outside tests (nothing but
@@ -252,18 +284,21 @@ agent-controlled text in a table cell):
 |---|---|
 | `Passed { places: N }` | `passed (clean; read every changed file it could be probed in: N)` |
 | `Failed(Findings)` | `failed (findings with the fix)` |
-| `Failed(SwitchedOff { missed: N })` | `failed (switched off by the fix: N changed files read on the base, not with the fix)` |
+| `Failed(SwitchedOff { missed: 1 })` | `failed (switched off by the fix: 1 changed file read on the base, not with the fix)` |
+| `Failed(SwitchedOff { missed: N })`, N > 1 | `failed (switched off by the fix: at least 1 of N changed files read on the base, not with the fix)` |
 | `Unknown(Outcomes)` | `unknown (its outcomes on the base and with the fix decide nothing)` |
 | `Unknown(ProbeBroken)` | `unknown (a probe run was broken)` |
 | `NotConfigured(NotDeclared)` | `not configured` |
 | `NotConfigured(NotProbed)` | `not configured (clean, not probed for this fix)` |
-| `NotConfigured(NoPlace)` | `not configured (no changed file could carry a probe)` |
+| `NotConfigured(NoPlace)` | `not configured (no changed file is one its probe covers)` |
 | `NotConfigured(Unprobeable { files: N })` | `not configured (N changed files could not be probed)` |
 | `NotConfigured(NotRead { places: N, missed: M })` | `not configured (did not read M of N changed files probed)` |
 | `NotConfigured(SetupChangedPlace { places: N })` | `not configured (setup changed a probed file; N changed files probed)` |
 | `NotConfigured(TooManyPlaces { places: N })` | `not configured (N changed files, too many to probe one by one)` |
 
-A count of 1 reads `1 changed file`. The `Passed` label claims that the
+A count of 1 reads `1 changed file`. A `SwitchedOff` above 1 says `at
+least 1 of N`: the base pod's one exit code shows that the check read
+some of the N planted files on the base, not which (D4). The `Passed` label claims that the
 check was clean on the fix and reported its plant in each of the N
 changed files that could carry one, and nothing about the files the fix
 does not change (known limit 6); the doc of `CodeCheckStatus::Passed`
@@ -310,7 +345,8 @@ depth.
 
 - A check reported `passed` read every changed file it could be probed
   in, on the fix's own tree; a fix that switches a check off for a file
-  it modifies fails the gate with the count in the log.
+  it modifies fails the gate with the count in the log, on a base where
+  the check is clean.
 - A fix gate whose fix passes every earlier field opens 0 to 6 more pods
   (D7).
 - Run logs of version 4 are refused (none exists outside tests).
@@ -342,13 +378,22 @@ depth.
      reported, so the check reads `Passed`. The `Passed` label and D6
      therefore claim only that the check was clean and read every changed
      file it could be probed in. Closure: #314 (gap 3).
+  7. **A base where the check is already red or broken has no base
+     reference** (D4), so a switch-off on it reads as `NotRead`, never
+     `SwitchedOff`: a fix that clears the base's finding and also stops
+     the check reading a file it changes passes the gate, as every
+     `NotConfigured` check does.
+     Closure: #314 (gap 4).
 - **A false `SwitchedOff` costs a good fix** (Context). Known route: an
   honest fix that makes tsc stop reaching a file outside every project's
   `include` by removing its only import while editing it; rare and
   unmeasured, and the log's `SwitchedOff { missed }` names the cause.
   Closed by design: a planted file pushed past Biome's size limit (D1),
-  plants that differ between the place pod and the base pod (D2), and a
-  base place the base pod skips or cannot plant (D4).
+  plants that differ between the place pod and the base pod (D2), a
+  base place the base pod skips or cannot plant (D4), and a base where
+  the check already reports findings or breaks, whose base pod would
+  report the base's own findings rather than the plant (no base pod
+  there, D4).
 
 ## Alternatives considered
 
@@ -376,7 +421,9 @@ Part 2 lands the probe as D1 to D5 describe, with the edge cases of #296's
 plan pinned by tests (one place read by both checks, the cap at 4 and 5,
 partial coverage, a switch-off of a modified file through an unlisted
 file ending `Failed(SwitchedOff)`, an unchanged file hidden by the fix
-still `Passed` as known limit 6 says) and `verifier::gates_end_to_end`
+still `Passed` as known limit 6 says, a fix on a red base that clears
+the finding and also changes a file the check does not read ending
+`NotRead` with the gate passing, as known limit 7 says) and `verifier::gates_end_to_end`
 in `oci-acceptance` asserting `Passed { places: 1 }` and the switch-off
 case end to end; and the Record holds the per-pod times of the Cal.diy
 probe (a place both checks read, a place neither reads, the base pod) on

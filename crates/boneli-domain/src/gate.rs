@@ -70,12 +70,13 @@ pub enum CodeCheckStatus {
 pub enum CodeCheckFailure {
     /// Findings on the base with the fix, on a clean base (ADR-075, D3).
     Findings,
-    /// Clean with the fix, and the probe showed that the fix stopped the
-    /// check reading changed files it reads on the base.
+    /// Clean with the fix on a clean base, and the probe showed that the
+    /// fix stopped the check reading a changed file it reads on the base.
     SwitchedOff {
-        /// The changed files the check read on the base and not with the
-        /// fix.
-        missed: u32,
+        /// The changed files planted on the base because the check did not
+        /// read them with the fix; it reads at least one of them on the
+        /// base (ADR-084, D4).
+        missed: NonZeroU32,
     },
 }
 
@@ -98,31 +99,37 @@ pub enum NotConfiguredReason {
     /// Clean with the fix, but not probed: an earlier field of the gate
     /// did not pass, or no per-fix probe ran.
     NotProbed,
-    /// The fix changes no file that can carry a plant.
+    /// The fix changes no file of the check's extension family except the
+    /// reproduction test, so the probe has nothing to cover.
     NoPlace,
-    /// Changed files that pass the place rules but cannot be planted (not
-    /// UTF-8, a suppression token, too large with the plants).
+    /// Changed files of the check's extension family that are not the
+    /// reproduction test and cannot be places: a path rule refuses them (a
+    /// declaration extension, a `.config.` name, a component starting with
+    /// `.`, `node_modules`, over 1,024 bytes), or their content does (not
+    /// UTF-8, a suppression token, too large with the plants). Runner paths
+    /// never count here: the gate refuses a fix that changes one before
+    /// any pod (ADR-084, D1).
     Unprobeable {
         /// How many.
-        files: u32,
+        files: NonZeroU32,
     },
     /// The check did not report its plant in some changed files.
     NotRead {
         /// The changed files planted.
-        places: u32,
-        /// Those whose plant the check did not report.
-        missed: u32,
+        places: NonZeroU32,
+        /// Those whose plant the check did not report, at most `places`.
+        missed: NonZeroU32,
     },
     /// Setup changed a place, so a check after setup saw no plant there.
     SetupChangedPlace {
         /// The changed files planted.
-        places: u32,
+        places: NonZeroU32,
     },
     /// More places than the probe plants one pod each; the one pod with
     /// every place planted makes no claim per file.
     TooManyPlaces {
         /// The changed files planted.
-        places: u32,
+        places: NonZeroU32,
     },
 }
 
@@ -462,10 +469,8 @@ pub(crate) fn every_code_check_status() -> Vec<CodeCheckStatus> {
     use CodeCheckStatus as S;
     use NotConfiguredReason as R;
     let mut all = Vec::new();
-    for n in [1, u32::MAX] {
-        if let Some(places) = NonZeroU32::new(n) {
-            all.push(S::Passed { places });
-        }
+    for n in [NonZeroU32::MIN, NonZeroU32::MAX] {
+        all.push(S::Passed { places: n });
         all.push(S::Failed(CodeCheckFailure::SwitchedOff { missed: n }));
         all.push(S::NotConfigured(R::Unprobeable { files: n }));
         all.push(S::NotConfigured(R::NotRead {
@@ -821,7 +826,7 @@ mod tests {
         }
         // A switched-off lint fails before an unknown typecheck.
         let checks = FixChecks {
-            lint: CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed: 1 }),
+            lint: CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed: ONE }),
             typecheck: CodeCheckStatus::Unknown(UnknownCause::ProbeBroken),
             ..passing()
         };

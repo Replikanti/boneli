@@ -2669,12 +2669,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `SwitchedOff { missed }`, `Unknown` its cause (`Outcomes`,
   `ProbeBroken`) and `NotConfigured` its reason (`NotDeclared`,
   `NotProbed`, `NoPlace`, `Unprobeable`, `NotRead`, `SetupChangedPlace`,
-  `TooManyPlaces`); `fix_gate` judges each by its case, so the gate's
+  `TooManyPlaces`), every count a `NonZeroU32`; `fix_gate` judges each
+  by its case, so the gate's
   verdicts do not change. Until the probe lands in part 2, the verifier
   reports a check that is clean on the fix as `NotConfigured(NotProbed)`,
   so no code check is `Passed` without it. The run log goes to format
-  version 5 with these statuses as objects; version 4 logs are refused by
-  their version. The pull request names the case and the reason with
+  version 5 with these statuses as objects, a count of 0 and a `NotRead`
+  that missed more places than it planted refused; version 4 logs are
+  refused by their version. The pull request names the case and the reason with
   counts only, and `Passed` reads "clean; read every changed file it
   could be probed in: N". The domain corpus gains nine fix scenarios,
   one per case and reason not yet in it, so the replay gate renders each.

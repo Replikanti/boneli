@@ -532,8 +532,8 @@ pub mod event_store {
                     reproduction_test_unchanged: CheckStatus::Unknown,
                     previously_green_tests: CheckStatus::Failed,
                     lint: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead {
-                        places: u32::MAX,
-                        missed: u32::MAX,
+                        places: core::num::NonZeroU32::MAX,
+                        missed: core::num::NonZeroU32::MAX,
                     }),
                     typecheck: CodeCheckStatus::Passed {
                         places: core::num::NonZeroU32::MAX,
