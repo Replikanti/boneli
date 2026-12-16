@@ -684,7 +684,7 @@
    "manual": false,
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": false,
+   "session": true,
    "dispatched": true,
    "parked": null
   },
@@ -3339,25 +3339,35 @@
     "debugger"
    ],
    "manual": false
+  },
+  {
+   "issue": 321,
+   "title": "Gates: links in sealed dependency folders can lead a base link back into the workspace unseen",
+   "epic": null,
+   "order": 131,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-16T08:41:25+00:00",
+   "priority": "P3",
+   "size": "?",
+   "deps": [
+    316
+   ],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-15T05:47:49+00:00",
-   "issue": 303,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "2c0e0f6e",
-   "note": null
-  },
-  {
-   "at": "2026-12-15T06:13:36+00:00",
-   "issue": 281,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "fa21e3b3",
-   "note": "PR 1 #298 merged; PR 2 (judge J8-J10, state machine, report) in progress"
-  },
   {
    "at": "2026-12-15T06:23:28+00:00",
    "issue": 304,
@@ -3741,6 +3751,22 @@
    "to": "implementing",
    "by": "d426d337",
    "note": null
+  },
+  {
+   "at": "2026-12-16T08:41:25+00:00",
+   "issue": 321,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-16T08:41:25+00:00",
+   "issue": 321,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3768,10 +3794,11 @@
   305,
   313,
   314,
-  316
+  316,
+  321
  ],
  "xopen": [],
- "updated_at": "2026-12-16T08:37:33+00:00",
+ "updated_at": "2026-12-16T08:41:25+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
