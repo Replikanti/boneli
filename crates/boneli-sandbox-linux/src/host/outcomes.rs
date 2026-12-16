@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::faults::Fault;
+use boneli_app::FaultOrigin;
 
 /// A service that runs on.
 fn service() -> Command {
@@ -158,11 +159,14 @@ fn service_death_fails_closed() {
             .expect("a start that got to its program");
         until("the service's death shows", || {
             match host.adapter.copy_out(&id, &path("none")) {
-                Err(SandboxError::Failed { detail }) => {
+                Err(SandboxError::Failed { detail, origin }) => {
                     assert!(
                         detail.contains("the service \"/bin/sh\" of container \"app\" ended"),
                         "{detail}"
                     );
+                    // A service the caller started is the workload's
+                    // (ADR-087).
+                    assert_eq!(origin, FaultOrigin::Workload, "{detail}");
                     true
                 }
                 other => {
@@ -196,7 +200,19 @@ fn records_of_a_service_that_died_at_once() {
     let records = host.adapter.service_refusals(&id).expect("records");
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].refusals.entries.len(), 1);
-    let why = detail(host.adapter.copy_out(&id, &path("x")));
+    let got = host.adapter.copy_out(&id, &path("x"));
+    // The service is a program the caller started: the workload's.
+    assert!(
+        matches!(
+            &got,
+            Err(SandboxError::Failed {
+                origin: FaultOrigin::Workload,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+    let why = detail(got);
     assert!(why.contains("the service"), "{why}");
     // A later start on the failed pod adds none.
     detail(host.adapter.start(&id, &refused));
@@ -225,11 +241,13 @@ fn killed_anchor_fails_closed() {
         let container = ["app", "db"][k];
         until("the anchor's death shows", || {
             match host.adapter.copy_out(&id, &path("none")) {
-                Err(SandboxError::Failed { detail }) => {
+                Err(SandboxError::Failed { detail, origin }) => {
                     assert!(
                         detail.contains(&format!("the anchor of container {container:?} ended")),
                         "{detail}"
                     );
+                    // The runner's own process: the host's (ADR-087).
+                    assert_eq!(origin, FaultOrigin::Host, "{detail}");
                     true
                 }
                 other => {
@@ -697,4 +715,414 @@ fn renames_and_links_across_directories() {
          ln /tmp/b/f /tmp/a/g && ! ln /tmp/b/f a/h 2>/dev/null && mv /tmp/b/f a/h && \
          [ \"$(cat a/g a/h)\" = \"$(printf 'x\\ny')\" ] && [ -d b/d ]",
     );
+}
+
+/// Whether this kernel counts a pod's own `pids.max` refusals apart from a
+/// limit above it, as the adapter reads them (ADR-087, D2): the pod's
+/// cgroup has `pids.events.local` and the hierarchy is not mounted with
+/// `pids_localevents`. 7.3.6 does; the 6.1 floor has no such file.
+fn pids_told(host: &Host, id: &SandboxId) -> bool {
+    let local = host.cgroup(id).join("pids.events.local").exists();
+    let mountinfo = fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+    let localevents = mountinfo
+        .lines()
+        .rfind(|l| l.split(' ').nth(4) == Some("/sys/fs/cgroup"))
+        .and_then(|l| l.split(" - ").nth(1))
+        .is_some_and(|tail| {
+            tail.split(' ')
+                .nth(2)
+                .is_some_and(|o| o.split(',').any(|o| o == "pids_localevents"))
+        });
+    local && !localevents
+}
+
+/// The origin a pod's own `processes` limit gives a start it refused: the
+/// workload's where the kernel tells it from a limit above, else the
+/// host's (fail closed).
+fn own_limit_origin(host: &Host, id: &SandboxId) -> FaultOrigin {
+    if pids_told(host, id) {
+        FaultOrigin::Workload
+    } else {
+        FaultOrigin::Host
+    }
+}
+
+/// A pod whose own processes fill its `processes` limit cannot start the
+/// next command: `clone3` into its cgroup fails with `EAGAIN`, and that is
+/// the workload's, not the host's, where the kernel counts the pod's own
+/// refusals apart; where it does not (the 6.1 floor) the start is the
+/// host's (ADR-087; review runs 1 and 2 of #317, finding 1). A hierarchy
+/// remounted with `pids_localevents` after the pod's `create` counts
+/// apart no longer, so the same exec and a service's start are the
+/// host's then: a failed start reads the mount options again (review run
+/// 3 of #317, finding 5; [`Fault::RemountedLocalEvents`]).
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn a_pod_its_own_processes_fill_is_the_workloads() {
+    let _runs = shared();
+    let host = Host::new("full");
+    let mut spec = spec();
+    spec.limits.processes = 16;
+    let id = host.pod(&spec);
+    let want = own_limit_origin(&host, &id);
+    eprintln!("pids.events.local told apart: {}", pids_told(&host, &id));
+    let fill = perl(
+        "for (1..64) { my $p = fork; last unless defined $p; if (!$p) { sleep 1000; exit } } \
+         sleep 1000;",
+    );
+    host.adapter.start(&id, &fill).expect("start");
+    until("the pod is full", || {
+        host.cgroup_file(&id, "pids.current").trim() == "16"
+    });
+    let got = host.adapter.exec(&id, &sh(":"), &limits());
+    assert!(
+        matches!(&got, Err(SandboxError::Failed { origin, .. }) if *origin == want),
+        "{want:?}: {got:?}"
+    );
+    host.adapter.faults.inject(Fault::RemountedLocalEvents);
+    let got = host.adapter.exec(&id, &sh(":"), &limits());
+    let started = host.adapter.start(&id, &sh(":"));
+    host.adapter.faults.clear();
+    for got in [got.map(|_| ()), started] {
+        assert!(
+            matches!(
+                &got,
+                Err(SandboxError::Failed {
+                    origin: FaultOrigin::Host,
+                    ..
+                })
+            ),
+            "remounted: {got:?}"
+        );
+    }
+    assert_eq!(host.adapter.destroy(&id), Ok(()));
+}
+
+/// A pod whose own processes churn at its `processes` limit, forking until
+/// it refuses and reaping in bursts (`sawtooth`) or keeping a pool of
+/// short-lived children full (`pool`): every start it refuses is the
+/// workload's where the kernel tells the pod's own limit apart, the host's
+/// where it does not, never a mix. A read of `pids.current` after the
+/// failure, the rule review run 2 of #317 broke, gave 25 of 104 and 5 of
+/// 194 of them to the host (finding 1).
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn a_pod_churning_at_its_limit_is_judged_alike() {
+    let _runs = shared();
+    for (label, script) in [
+        (
+            "sawtooth",
+            "use POSIX ':sys_wait_h'; while (1) { my $p = fork; if (defined $p) { if (!$p) \
+             { exit 0 } } else { while (waitpid(-1, WNOHANG) > 0) {} } }",
+        ),
+        (
+            "pool",
+            "use POSIX ':sys_wait_h'; while (1) { my $p = fork; if (defined $p) { if (!$p) \
+             { select(undef, undef, undef, rand(0.004)); exit 0 } } else { waitpid(-1, 0); } }",
+        ),
+    ] {
+        let host = Host::new(&format!("churn-{label}"));
+        let mut spec = spec();
+        spec.limits.processes = 16;
+        let id = host.pod(&spec);
+        let want = own_limit_origin(&host, &id);
+        host.adapter.start(&id, &perl(script)).expect("start");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (mut ok, mut wanted, mut other) = (0, 0, Vec::new());
+        for _ in 0..200 {
+            match host.adapter.exec(&id, &sh(":"), &limits()) {
+                Ok(_) => ok += 1,
+                Err(SandboxError::Failed { origin, .. }) if origin == want => wanted += 1,
+                Err(e) => other.push(e),
+            }
+        }
+        eprintln!("{label}: ok {ok}, {want:?} {wanted}, other {}", other.len());
+        assert!(other.is_empty(), "{label}: {:?}", other.first());
+        // Not vacuous: the churn refused starts (104 and 194 of 200 in
+        // review run 2).
+        assert!(wanted >= 20, "{label}: only {wanted} refused starts");
+        assert_eq!(host.adapter.destroy(&id), Ok(()));
+    }
+}
+
+/// A cgroup of this test's own above its pods' parent, with a `pids.max`
+/// of its own: `<name>` and `<name>/pods`. Removed on drop, after the
+/// adapter that uses it.
+struct PidsTree {
+    top: PathBuf,
+}
+
+impl PidsTree {
+    fn new(name: &str) -> PidsTree {
+        let top = parent()
+            .path()
+            .join(format!("{name}-{}", std::process::id()));
+        let controllers = "+cpu +io +memory +pids";
+        fs::create_dir(&top).expect("a cgroup of the test's own");
+        let tree = PidsTree { top };
+        fs::write(tree.top.join("cgroup.subtree_control"), controllers).expect("controllers");
+        fs::create_dir(tree.pods()).expect("its pods' parent");
+        fs::write(tree.pods().join("cgroup.subtree_control"), controllers).expect("controllers");
+        tree
+    }
+
+    fn pods(&self) -> PathBuf {
+        self.top.join("pods")
+    }
+
+    fn file(&self, name: &str) -> String {
+        fs::read_to_string(self.top.join(name)).expect("read the tree's file")
+    }
+
+    fn limit(&self, max: &str) {
+        fs::write(self.top.join("pids.max"), max).expect("write pids.max");
+    }
+}
+
+impl Drop for PidsTree {
+    fn drop(&mut self) {
+        let _ = fs::write(self.top.join("pids.max"), "max");
+        let _ = fs::remove_dir(self.pods());
+        let _ = fs::remove_dir(&self.top);
+    }
+}
+
+/// A limit above the pod that refuses its start is the host's on every
+/// kernel, even while the pod's own processes keep forking into it and
+/// after the pod's own limit refused forks before (review run 2 of #317,
+/// finding 1): the pod's own count does not rise for a refusal above it
+/// (measured on 7.3.6: 0 against the ancestor's 6), and the start is
+/// judged by what the count did while it ran, not by its value. On the
+/// 6.1 floor the count cannot tell, so the start is the host's there too.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn a_limit_above_the_pod_is_the_hosts() {
+    let _runs = shared();
+    let tree = PidsTree::new("pids-above");
+    let parent = Parent::open(&tree.pods()).expect("open the pods' parent");
+    let host = Host::under("pids-above", parent, |_, images| images);
+    let mut spec = spec();
+    spec.limits.processes = 16;
+    let id = host.pod(&spec);
+    let local = || {
+        fs::read_to_string(host.cgroup(&id).join("pids.events.local"))
+            .ok()
+            .map(|t| event_count(&t, "max"))
+    };
+    let told = pids_told(&host, &id);
+    // The pod's own limit refuses first: children that exit at once and
+    // stay unreaped until a fork fails.
+    let own = perl("while (1) { my $p = fork; last unless defined $p; exit 0 unless $p }");
+    host.adapter
+        .exec(&id, &own, &limits())
+        .expect("the pod's own limit");
+    if told {
+        assert!(local() > Some(0), "the pod's own limit refused a fork");
+    }
+    // Eight children that stay, then a fork every 10 ms whose child exits
+    // at once: at most 10 tasks of the pod's 16.
+    let fill = perl(
+        "my $n = 0; while (1) { my $p = fork; if (defined $p) { if (!$p) { if ($n < 8)          { sleep 1000 } exit } $n++; waitpid($p, 0) if $n > 8 }          select(undef, undef, undef, 0.01) }",
+    );
+    host.adapter.start(&id, &fill).expect("start");
+    until("the service forked", || {
+        host.cgroup_file(&id, "pids.current")
+            .trim()
+            .parse::<u64>()
+            .expect("a count")
+            >= 8
+    });
+    // Below what the tree holds, so the limit above refuses every fork
+    // and the pod's own, 16, none. Where the kernel tells the pod's own
+    // refusals apart (6.13 and later) a refusal is counted in the
+    // `pids.events` of the cgroup whose limit refused it, the tree's; on
+    // older kernels (the 6.1 floor) and under `pids_localevents` in the
+    // `pids.events` of the cgroup whose task forked, the pod's, and the
+    // tree's stays 0.
+    let pod_refused = || event_count(&host.cgroup_file(&id, "pids.events"), "max");
+    let pod_before = pod_refused();
+    tree.limit("1");
+    until("the limit above refused a fork", || {
+        if told {
+            event_count(&tree.file("pids.events"), "max") > 0
+        } else {
+            pod_refused() > pod_before
+        }
+    });
+    let before = local();
+    let got = host.adapter.exec(&id, &sh(":"), &limits());
+    assert!(
+        matches!(
+            &got,
+            Err(SandboxError::Failed {
+                origin: FaultOrigin::Host,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+    if told {
+        assert_eq!(local(), before, "the pod's own limit refused nothing");
+    }
+    tree.limit("max");
+    assert_eq!(host.adapter.destroy(&id), Ok(()));
+    drop(host);
+}
+
+/// The count `key` of a cgroup events file.
+fn event_count(text: &str, key: &str) -> u64 {
+    text.lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
+        .expect("the key")
+        .trim()
+        .parse()
+        .expect("a count")
+}
+
+/// Failures of what the runner put into the exec are the host's (finding
+/// 7): arguments past the kernel's limit (`E2BIG`) and the runner's shim
+/// path in a pod the shim was not bound into. A workload program that is
+/// missing stays the workload's.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn the_runners_exec_failures_are_the_hosts() {
+    let _runs = shared();
+    let host = Host::new("runner-exec");
+    let id = host.pod(&spec());
+    // 64 arguments of 120 KiB: past 6 MiB, the most the kernel takes on
+    // any stack limit.
+    let big = "x".repeat(120 << 10);
+    let mut args = vec!["-c", ":"];
+    args.extend(std::iter::repeat_n(big.as_str(), 64));
+    let origin = |got: Result<ExecResult, SandboxError>| match got {
+        Err(SandboxError::Failed { origin, detail }) => (origin, detail),
+        other => panic!("{other:?}"),
+    };
+    let (e2big, detail) = origin(
+        host.adapter
+            .exec(&id, &command("/bin/sh", &args), &limits()),
+    );
+    assert_eq!(e2big, FaultOrigin::Host, "{detail}");
+    let (shim, detail) = origin(
+        host.adapter
+            .exec(&id, &command(crate::SHIM_PATH, &[]), &limits()),
+    );
+    assert_eq!(shim, FaultOrigin::Host, "{detail}");
+    let (missing, detail) = origin(host.adapter.exec(
+        &id,
+        &command("/usr/bin/none", &[]),
+        &limits(),
+    ));
+    assert_eq!(missing, FaultOrigin::Workload, "{detail}");
+    host.sh(&id, ":");
+    assert_eq!(host.adapter.destroy(&id), Ok(()));
+}
+
+/// A failure followed by a cleanup that fails too keeps the first
+/// failure's origin (ADR-087, D3), at each of the three cleanups of the
+/// adapter: the teardown of a refused `create`, the destroy after a first
+/// check that hit, and the removal of a failed seal's partial copy. The
+/// cleanup's failure is injected after the cleanup ran, so nothing is
+/// left (QA of #317).
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn a_failed_cleanup_keeps_the_first_origin() {
+    let _runs = shared();
+    let host = Host::new("cleanup-origin");
+    let kept = |got: Result<SandboxId, SandboxError>, origin: FaultOrigin, what: &str| match got {
+        Err(SandboxError::Failed { origin: o, detail }) => {
+            assert_eq!(o, origin, "{what}: {detail}");
+            assert!(detail.contains("its cleanup"), "{what}: {detail}");
+        }
+        other => panic!("{what}: {other:?}"),
+    };
+    host.adapter.faults.inject(Fault::CleanupFails);
+    // A refused create: two containers of one name are the workload's,
+    // the user "no change" id the runner's.
+    let mut twice = two();
+    twice.containers[1].name = twice.containers[0].name.clone();
+    kept(
+        host.adapter.create(&twice),
+        FaultOrigin::Workload,
+        "two containers of one name",
+    );
+    let no_user = SandboxSpec {
+        user: u32::MAX,
+        ..spec()
+    };
+    kept(host.adapter.create(&no_user), FaultOrigin::Host, "the user");
+    // A first check that hit, for the workload and for the host.
+    host.adapter.faults.inject(Fault::WorkloadHitInCreate);
+    kept(
+        host.adapter.create(&spec()),
+        FaultOrigin::Workload,
+        "a workload hit",
+    );
+    host.adapter.faults.clear();
+    host.adapter.faults.inject(Fault::CleanupFails);
+    host.adapter.faults.inject(Fault::KeeperFailsInCreate);
+    kept(
+        host.adapter.create(&spec()),
+        FaultOrigin::Host,
+        "a stopped keeper",
+    );
+    host.adapter.faults.clear();
+    // A seal the workload's tree refuses, its partial copy not removed.
+    let id = host.pod(&SandboxSpec {
+        phase: Phase::Prepare,
+        ..spec()
+    });
+    host.sh(&id, "ln -s /etc deps");
+    host.adapter.faults.inject(Fault::CleanupFails);
+    let got = host.adapter.seal(&id, &[path("deps")]);
+    host.adapter.faults.clear();
+    match got {
+        Err(SandboxError::Failed { origin, detail }) => {
+            assert_eq!(origin, FaultOrigin::Workload, "{detail}");
+            assert!(detail.contains("the partial copy"), "{detail}");
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(host.adapter.destroy(&id), Ok(()));
+    assert_eq!(host.pod_dirs(), 0, "no pod is left");
+}
+
+/// Whether the pod's own CPU limit held an exec back is reported with it
+/// (ADR-087, D6; review run 3 of #317, finding 1): in an idle pod of
+/// `cpu_millis` 200 a command is not held back; beside services that spin
+/// the same command is, and so is one its wall limit ends there. The
+/// runner's own tools run under that limit too. At the floor of 10 an
+/// `rm` alone is held back by its own start (measured), so the idle case
+/// takes more.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn an_exec_reports_the_pods_cpu_limit() {
+    let _runs = shared();
+    let host = Host::new("throttled");
+    let mut spec = spec();
+    spec.limits.cpu_millis = 200;
+    let id = host.pod(&spec);
+    let rm = command("/usr/bin/rm", &["-f", "--", "/tmp/junit.xml"]);
+    let idle = host.adapter.exec(&id, &rm, &limits()).expect("exec");
+    assert_eq!(idle.status, ExitStatus::Code(0));
+    assert!(!idle.throttled, "nothing else ran in the pod");
+    for _ in 0..4 {
+        host.adapter
+            .start(&id, &perl("1 while 1"))
+            .expect("start a spinner");
+    }
+    let loaded = host.adapter.exec(&id, &rm, &limits()).expect("exec");
+    eprintln!("throttled: idle {idle:?}, loaded {loaded:?}");
+    assert!(loaded.throttled, "the spinners hold the pod at its limit");
+    let cut = Limits {
+        wall_ms: 300,
+        ..limits()
+    };
+    let ended = host
+        .adapter
+        .exec(&id, &command("/usr/bin/sleep", &["30"]), &cut)
+        .expect("exec");
+    assert_eq!(ended.status, ExitStatus::TimedOut);
+    assert!(ended.throttled, "the mark comes with a timed-out exec too");
+    assert_eq!(host.adapter.destroy(&id), Ok(()));
 }

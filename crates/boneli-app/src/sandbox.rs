@@ -503,6 +503,24 @@ pub enum SpecProblem {
     User,
 }
 
+impl SpecProblem {
+    /// Whose the refusal is (ADR-087): limits and containers come from
+    /// what the workload asked for (a replica configuration); brokers,
+    /// dependency layers and the user are the runner's own choice, so a
+    /// spec that gets them wrong is a bug of the runner, the host's
+    /// (review run 1 of #317, finding 6).
+    pub fn origin(&self) -> FaultOrigin {
+        match self {
+            SpecProblem::Limits(_) | SpecProblem::DuplicateContainer(_) => FaultOrigin::Workload,
+            SpecProblem::DuplicateBroker(_)
+            | SpecProblem::DuplicateDependency(_)
+            | SpecProblem::BrokerSocket(_)
+            | SpecProblem::VerifyWithBrokers
+            | SpecProblem::User => FaultOrigin::Host,
+        }
+    }
+}
+
 impl fmt::Display for SpecProblem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -729,6 +747,30 @@ pub struct ExecResult {
     /// The calls the sandbox refused this command and what it started, and
     /// no other command's or service's.
     pub refusals: Refusals,
+    /// Whether the pod's own CPU limit (`cpu_millis`) held its tasks back
+    /// while this command ran (ADR-087, D6): the configuration's services
+    /// share that limit with the command, so a command of the caller's own
+    /// that its wall limit ended was slowed by the workload when this is
+    /// set. `false` where the adapter keeps no such limit or cannot tell,
+    /// so a caller that judges by it fails closed to the host.
+    pub throttled: bool,
+}
+
+/// Whose a failure is (ADR-087): the workload's, what the caller asked to
+/// run or to keep (a configuration's commands, the limits it set and the
+/// tree its commands left, an agent's job), or the host's, the runner,
+/// its machine or an adapter. Set where the error is made, from what the
+/// adapter knows, never read back from a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultOrigin {
+    /// The runner, its host or an adapter failed, or the caller asked
+    /// for something no workload could cause (an operation in the wrong
+    /// phase, a handle it was never given).
+    Host,
+    /// What ran in the sandbox, or what it asked for, failed on its own
+    /// terms: a limit it set, a command of its own, a tree its commands
+    /// left.
+    Workload,
 }
 
 /// Why the sandbox did not do what was asked. A command that ran and
@@ -744,7 +786,22 @@ pub enum SandboxError {
     Failed {
         /// What went wrong, as the sandbox reports it.
         detail: String,
+        /// Whose the failure is.
+        origin: FaultOrigin,
     },
+}
+
+impl SandboxError {
+    /// Whose the failure is: a handle the sandbox does not know is the
+    /// host's (the caller holds it, no workload made it), a missing file
+    /// the workload's (it did not write it), a `Failed` its own origin.
+    pub fn origin(&self) -> FaultOrigin {
+        match self {
+            SandboxError::UnknownSandbox => FaultOrigin::Host,
+            SandboxError::NotFound => FaultOrigin::Workload,
+            SandboxError::Failed { origin, .. } => *origin,
+        }
+    }
 }
 
 impl fmt::Display for SandboxError {
@@ -752,7 +809,7 @@ impl fmt::Display for SandboxError {
         match self {
             SandboxError::UnknownSandbox => f.write_str("unknown sandbox"),
             SandboxError::NotFound => f.write_str("the workspace has no file at this path"),
-            SandboxError::Failed { detail } => write!(f, "the sandbox failed: {detail}"),
+            SandboxError::Failed { detail, .. } => write!(f, "the sandbox failed: {detail}"),
         }
     }
 }
@@ -890,6 +947,35 @@ mod tests {
 
     fn path(text: &str) -> RelativePath {
         RelativePath::parse(text).expect("a valid path")
+    }
+
+    /// Whose a refused spec is (ADR-087): limits and containers are what
+    /// the workload asked for; brokers, layers and the user are the
+    /// runner's choice, the host's (review run 1 of #317, finding 6).
+    #[test]
+    fn spec_problem_origins() {
+        let broker = || BrokerName::parse("sql").expect("a valid name");
+        let rows = [
+            (
+                SpecProblem::Limits(LimitProblem::NoContainers),
+                FaultOrigin::Workload,
+            ),
+            (
+                SpecProblem::DuplicateContainer(ContainerName::parse("app").expect("a valid name")),
+                FaultOrigin::Workload,
+            ),
+            (SpecProblem::DuplicateBroker(broker()), FaultOrigin::Host),
+            (
+                SpecProblem::DuplicateDependency(LayerRef::new(String::from("layer-1"))),
+                FaultOrigin::Host,
+            ),
+            (SpecProblem::BrokerSocket(broker()), FaultOrigin::Host),
+            (SpecProblem::VerifyWithBrokers, FaultOrigin::Host),
+            (SpecProblem::User, FaultOrigin::Host),
+        ];
+        for (problem, origin) in rows {
+            assert_eq!(problem.origin(), origin, "{problem:?}");
+        }
     }
 
     #[test]

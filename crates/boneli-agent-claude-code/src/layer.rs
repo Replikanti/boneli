@@ -300,6 +300,7 @@ mod tests {
             if self.fail.contains(&name) {
                 Err(SandboxError::Failed {
                     detail: format!("{name} failed"),
+                    origin: boneli_app::FaultOrigin::Host,
                 })
             } else {
                 Ok(())
@@ -318,6 +319,7 @@ mod tests {
         fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
             spec.check().map_err(|p| SandboxError::Failed {
                 detail: p.to_string(),
+                origin: boneli_app::FaultOrigin::Host,
             })?;
             self.specs
                 .lock()
@@ -345,6 +347,7 @@ mod tests {
         fn export_with_skipped(&self, _: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
             Err(SandboxError::Failed {
                 detail: String::from("not in the test: only the gates read the listing"),
+                origin: boneli_app::FaultOrigin::Host,
             })
         }
         fn seal(&self, _: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {

@@ -727,7 +727,7 @@ pub(super) fn pod_g(
     );
     let before = pod_cgroups();
     match open_checked(pods, recorder, held, prepared, &replaced, "pod G") {
-        Err(ReplicaError::Setup { detail }) => {
+        Err(ReplicaError::Setup { detail, .. }) => {
             println!("replica acceptance: pod G: Setup: {detail}");
             let step = format!("setup.step[{}]:", probes.guard_step);
             assert!(detail.starts_with(&step), "{step}: {detail}");

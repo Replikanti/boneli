@@ -198,6 +198,7 @@ fn oom_kill_without_the_group_is_seen() {
     l.memory_swap_max = 0;
     let cg = cgroup::create("oom-no-group", &l);
     let before = cg.oom_kills().expect("read the counts");
+    let oom_before = cg.memory_oom_events().expect("read the oom count");
     std::fs::write(cg.path().join("memory.oom.group"), "0").expect("memory.oom.group 0");
     let fixture = Fixture::new("oom-no-group");
     let p = run_probe_in(
@@ -213,6 +214,10 @@ fn oom_kill_without_the_group_is_seen() {
     let after = cg.oom_kills().expect("read the counts");
     assert_ne!(after, before, "the kill is not seen: {events}");
     assert_eq!(after.groups, 0, "{events}");
+    // The limit that refused the charge was this cgroup's own (ADR-087,
+    // D2).
+    let oom_after = cg.memory_oom_events().expect("read the oom count");
+    assert!(oom_after > oom_before, "{oom_before} {oom_after}: {events}");
     cg.destroy().expect("destroy");
 }
 

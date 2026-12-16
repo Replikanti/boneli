@@ -1491,7 +1491,7 @@ fn single_vitest_unhandled_is_no_report() {
         output("unit", ExitStatus::Code(1), Some(&cases)),
     );
     assert!(
-        matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
         "{got:?}"
     );
 }
@@ -1549,6 +1549,7 @@ fn old_single(
                  errored case: the exit status and the report disagree",
                 "unit", tests.failure_exit
             ),
+            origin: boneli_app::FaultOrigin::Workload,
         });
     }
     let green = status == ExitStatus::Code(0)
@@ -1692,7 +1693,7 @@ fn exit_outside_the_rule_is_never_green() {
         vec![output("unit", ExitStatus::Code(0), Some(&cases))],
     );
     assert!(
-        matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("report_bytes")),
+        matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("report_bytes")),
         "{got:?}"
     );
 }
@@ -1803,7 +1804,7 @@ fn measured_hidden_failures_are_never_green() {
         };
         let got = judge(alone);
         assert!(
-            matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+            matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
             "{shape}: {got:?}"
         );
     }
@@ -1844,7 +1845,7 @@ fn suite_counts_above_the_cases_are_refused() {
             }],
         );
         assert!(
-            matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("outside every case")),
+            matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("outside every case")),
             "{status:?}: {got:?}"
         );
     }
@@ -1872,7 +1873,7 @@ fn exit_status_and_report_disagree() {
         vec![output("unit", ExitStatus::Code(1), Some(&cases))],
     );
     assert!(
-        matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
         "{got:?}"
     );
     // Exit 0 with a failure: not green.
@@ -3213,7 +3214,7 @@ fn cal_diy_rejection_elsewhere_is_no_report() {
                 .collect();
             let got = baseline(&tests, outputs);
             assert!(
-                matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+                matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
                 "{} (reschedule cases {with_reschedule}): {got:?}",
                 rejected.name
             );

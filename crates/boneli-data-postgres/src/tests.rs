@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use boneli_app::contract;
 use boneli_app::{
-    DataError, DataSnapshot, DatabaseCopy, ExitStatus, SandboxError, SandboxId, SnapshotId,
-    SnapshotSource,
+    DataError, DataSnapshot, DatabaseCopy, ExitStatus, FaultOrigin, SandboxError, SandboxId,
+    SnapshotId, SnapshotSource,
 };
 use boneli_domain::RunId;
 
@@ -46,7 +46,7 @@ fn run(text: &str) -> RunId {
 
 fn detail(result: Result<impl std::fmt::Debug, DataError>) -> String {
     match result {
-        Err(DataError::Failed { detail }) => detail,
+        Err(DataError::Failed { detail, .. }) => detail,
         other => panic!("expected Failed, got {other:?}"),
     }
 }
@@ -297,7 +297,13 @@ fn load_failure_cleans_up() {
         1,
     );
     let data = adapter(&pod, "k");
-    let d = detail(data.load(&FakePod::id(), &src("sql:seed.sql")));
+    let got = data.load(&FakePod::id(), &src("sql:seed.sql"));
+    // The server refused the seed: the workload's (ADR-087).
+    assert_eq!(
+        got.as_ref().err().map(DataError::origin),
+        Some(FaultOrigin::Workload)
+    );
+    let d = detail(got);
     assert!(
         d.contains("restore: exit code 3; stderr: ERROR: syntax error"),
         "{d}"
@@ -477,6 +483,7 @@ fn sandbox_errors_map_to_failed() {
         "link.sql",
         SandboxError::Failed {
             detail: String::from("a symlink at link.sql"),
+            origin: FaultOrigin::Workload,
         },
     ));
     let data = adapter(&pod, "k");
@@ -485,18 +492,30 @@ fn sandbox_errors_map_to_failed() {
         d.contains("copy_out of \"missing.sql\": the workspace has no file at this path"),
         "{d}"
     );
-    let d = detail(data.load(&FakePod::id(), &src("sql:link.sql")));
+    let got = data.load(&FakePod::id(), &src("sql:link.sql"));
+    // The sandbox's origin is the failure's (ADR-087).
+    assert_eq!(
+        got.as_ref().err().map(DataError::origin),
+        Some(FaultOrigin::Workload)
+    );
+    let d = detail(got);
     assert!(d.contains("a symlink at link.sql"), "{d}");
     let pod = Arc::new(FakePod::new().with_file("seed.sql", &seed(&["a"])));
     pod.fail(
         |c| c.script == PREPARE,
         Outcome::Error(SandboxError::Failed {
             detail: String::from("the pod failed: a service ended"),
+            origin: FaultOrigin::Host,
         }),
         1,
     );
     let data = adapter(&pod, "k");
-    let d = detail(data.load(&FakePod::id(), &src("sql:seed.sql")));
+    let got = data.load(&FakePod::id(), &src("sql:seed.sql"));
+    assert_eq!(
+        got.as_ref().err().map(DataError::origin),
+        Some(FaultOrigin::Host)
+    );
+    let d = detail(got);
     assert_eq!(
         d,
         "prepare: the sandbox failed: the pod failed: a service ended"
@@ -811,6 +830,7 @@ fn unsettled() -> Vec<(&'static str, Outcome)> {
             "lost",
             Outcome::Error(SandboxError::Failed {
                 detail: String::from("the exec was lost"),
+                origin: FaultOrigin::Host,
             }),
         ),
     ]
@@ -1034,6 +1054,7 @@ fn cleanup_answer_is_strict() {
             stdout: stdout.to_vec(),
             stderr: vec![],
             refusals: boneli_app::Refusals::none(),
+            throttled: false,
         })
     };
     assert_eq!(
@@ -1065,6 +1086,119 @@ fn cleanup_answer_is_strict() {
     ] {
         assert_eq!(answer(status, stdout), None, "{status:?} {stdout:?}");
     }
+}
+
+/// A failure whose cleanup failed too, or found a database of another
+/// OID, stays whose it was, with its clock mark (ADR-087, D3 and D6; QA
+/// of #317): both arms, both origins.
+#[test]
+fn a_failed_cleanup_keeps_the_first_origin() {
+    use crate::adapter::{Cleanup, with_cleanup};
+    let name = crate::source::DbName::parse("k_s1").expect("a name");
+    for origin in [FaultOrigin::Host, FaultOrigin::Workload] {
+        for timed_out in [false, true] {
+            let first = || DataError::Failed {
+                detail: String::from("restore: exit 3"),
+                origin,
+                timed_out,
+            };
+            for (cleanup, says) in [
+                (
+                    Err(DataError::Failed {
+                        detail: String::from("remove: exit 2"),
+                        origin: FaultOrigin::Host,
+                        timed_out: false,
+                    }),
+                    "may remain: remove: exit 2",
+                ),
+                (Ok(Cleanup::Other), "is not the one this call created"),
+            ] {
+                let got = with_cleanup(first(), cleanup, &name, "k");
+                assert_eq!(got.origin(), origin, "{got:?}");
+                assert_eq!(got.timed_out(), timed_out, "{got:?}");
+                assert!(got.to_string().contains(says), "{got}");
+            }
+        }
+    }
+}
+
+/// A source the caller wrote that does not parse is the workload's
+/// (ADR-087, D2; QA of #317), and nothing runs in the pod.
+#[test]
+fn an_unparsable_source_is_the_workloads() {
+    let pod = Arc::new(FakePod::new());
+    let data = PostgresData::new(Arc::clone(&pod), config()).expect("config");
+    let got = data.load(&FakePod::id(), &src("nonsense"));
+    assert!(
+        matches!(
+            &got,
+            Err(DataError::Failed {
+                origin: FaultOrigin::Workload,
+                timed_out: false,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+    assert!(pod.calls().is_empty());
+}
+
+/// A transport step that ends with a code, at its full wall time, is the
+/// workload's: only a wall time cut by `transfer_ms` is the host's
+/// (ADR-087, D2; QA of #317). One that ends at its full wall time is
+/// judged as a seed write is: the host's when the pod's CPU limit did not
+/// hold the pod back, the workload's when it did, both with the clock mark
+/// (D6; review run 3 of #317, finding 1).
+#[test]
+fn an_uncut_transport_failure_is_the_workloads() {
+    for (outcome, want) in [
+        (
+            Outcome::Status(ExitStatus::TimedOut, vec![]),
+            FaultOrigin::Host,
+        ),
+        (Outcome::Throttled, FaultOrigin::Workload),
+    ] {
+        let dir = HostDir::new("uncut-clock");
+        let pod = Arc::new(FakePod::new());
+        let mut dump = dir.dump("x", &rows_of(3), DumpFormat::Custom);
+        dump.transfer_ms = 12_000;
+        let mut c = config();
+        c.prefix = String::from("k");
+        c.dumps = vec![dump];
+        let data = PostgresData::new(Arc::clone(&pod), c).expect("config");
+        pod.fail(|c| c.script == APPEND, outcome, 1);
+        let e = data
+            .load(&FakePod::id(), &src("registered:x"))
+            .expect_err("the append fails");
+        assert_eq!((e.origin(), e.timed_out()), (want, true), "{e:?}");
+        let d = e.to_string();
+        assert!(!d.contains("transfer_ms"), "not a cut: {d}");
+    }
+    let dir = HostDir::new("uncut");
+    let pod = Arc::new(FakePod::new());
+    let mut dump = dir.dump("x", &rows_of(3), DumpFormat::Custom);
+    dump.transfer_ms = 12_000;
+    let mut c = config();
+    c.prefix = String::from("k");
+    c.dumps = vec![dump];
+    let data = PostgresData::new(Arc::clone(&pod), c).expect("config");
+    pod.fail(
+        |c| c.script == APPEND,
+        Outcome::Status(ExitStatus::Code(1), vec![]),
+        1,
+    );
+    let got = data.load(&FakePod::id(), &src("registered:x"));
+    assert!(
+        matches!(
+            &got,
+            Err(DataError::Failed {
+                origin: FaultOrigin::Workload,
+                timed_out: false,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
 }
 
 // ------------------------------------------------------- registered dumps
@@ -1480,7 +1614,20 @@ fn transfer_deadline_bounds_the_transport() {
         Outcome::Status(ExitStatus::TimedOut, vec![]),
         1,
     );
-    let d = detail(data.load(&FakePod::id(), &src("registered:x")));
+    let got = data.load(&FakePod::id(), &src("registered:x"));
+    // The host's transport bound, ended by a clock (ADR-087, D6).
+    assert!(
+        matches!(
+            &got,
+            Err(DataError::Failed {
+                origin: FaultOrigin::Host,
+                timed_out: true,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
+    let d = detail(got);
     assert!(
         d.starts_with(
             "append chunk 2 of 3: timed out after 6000 ms; the wall time was cut to what \
@@ -1488,6 +1635,56 @@ fn transfer_deadline_bounds_the_transport() {
         ),
         "{d}"
     );
+}
+
+/// A restore that ends at its full `wall_ms` is the workload's, as its
+/// seed is, with the clock mark, so a caller judges it by its clock rule
+/// (ADR-087, D6; review run 1 of #317, finding 4). The cleanup after it
+/// keeps both. A restore that exits with a code carries no mark.
+#[test]
+fn a_timed_out_restore_carries_the_clock() {
+    for (status, clock) in [
+        (ExitStatus::TimedOut, true),
+        (ExitStatus::Code(3), false),
+        (ExitStatus::Signal(9), false),
+    ] {
+        let pod = Arc::new(FakePod::new().with_file("seed.sql", &seed(&["a"])));
+        pod.fail(
+            |c| c.script == RESTORE_SQL,
+            Outcome::Status(status, vec![]),
+            1,
+        );
+        let data = adapter(&pod, "k");
+        let got = data.load(&FakePod::id(), &src("sql:seed.sql"));
+        let e = got.expect_err("the restore fails");
+        assert_eq!(
+            (e.origin(), e.timed_out()),
+            (FaultOrigin::Workload, clock),
+            "{status:?}: {e:?}"
+        );
+        // A cleanup that fails too keeps the mark.
+        let pod = Arc::new(FakePod::new().with_file("seed.sql", &seed(&["a"])));
+        pod.fail(
+            |c| c.script == RESTORE_SQL,
+            Outcome::Status(status, vec![]),
+            1,
+        );
+        pod.fail(
+            |c| c.statement().is_some_and(|s| s.starts_with("DROP")),
+            Outcome::Status(ExitStatus::Code(2), vec![]),
+            1,
+        );
+        let data = adapter(&pod, "k");
+        let e = data
+            .load(&FakePod::id(), &src("sql:seed.sql"))
+            .expect_err("the restore fails");
+        assert_eq!(
+            (e.origin(), e.timed_out()),
+            (FaultOrigin::Workload, clock),
+            "{status:?} with a failed cleanup: {e:?}"
+        );
+        assert!(e.to_string().contains("may remain"), "{e}");
+    }
 }
 
 /// ENOSPC or another failure of an append: the load fails naming the
@@ -1914,6 +2111,11 @@ fn hung_read_fails_within_transfer_ms() {
                 .with_opener(hanging_after(prefix, pipe)),
         );
         let (result, took) = load_bounded(&data, "registered:x");
+        // A host file that does not answer: the host's (ADR-087).
+        assert_eq!(
+            result.as_ref().err().map(DataError::origin),
+            Some(FaultOrigin::Host)
+        );
         let d = detail(result);
         let step = format!("append chunk {chunks} of {chunks}");
         assert!(
@@ -2043,7 +2245,7 @@ fn load_once_ended(data: &Data, source: &str, refusal: &str) -> SnapshotId {
     loop {
         match load_bounded(data, source).0 {
             Ok(snapshot) => return snapshot,
-            Err(DataError::Failed { detail })
+            Err(DataError::Failed { detail, .. })
                 if detail.contains(refusal) || detail.contains("no answer from the host") =>
             {
                 assert!(started.elapsed() < HANG_BOUND, "{detail}");
@@ -2436,5 +2638,55 @@ fn parallel_registered_loads() {
             .map(|h| String::from(h.join().expect("joined").expect("both load").as_str()))
             .collect();
         assert_eq!(names.len(), 2, "{first} {second}");
+    }
+}
+
+/// The adapter's own writes of the seed file at their wall limit (ADR-087,
+/// D6; review run 3 of #317, finding 1): the host's when the pod's own CPU
+/// limit did not hold the pod back while they ran, the workload's when it
+/// did; both with the clock mark and judged without a second exec. Any
+/// other end, a FIFO at the file among them (the script refuses it on its
+/// own descriptor, `seed_writes_refuse_a_fifo_at_once`), is the
+/// container's, unmarked.
+#[test]
+fn a_timed_out_seed_write_is_judged_by_the_pods_cpu_limit() {
+    for (script, outcome, want) in [
+        (
+            PREPARE,
+            Outcome::Status(ExitStatus::TimedOut, vec![]),
+            (FaultOrigin::Host, true),
+        ),
+        (PREPARE, Outcome::Throttled, (FaultOrigin::Workload, true)),
+        (
+            APPEND,
+            Outcome::Status(ExitStatus::TimedOut, vec![]),
+            (FaultOrigin::Host, true),
+        ),
+        (APPEND, Outcome::Throttled, (FaultOrigin::Workload, true)),
+        (
+            APPEND,
+            Outcome::Status(ExitStatus::Code(1), vec![]),
+            (FaultOrigin::Workload, false),
+        ),
+    ] {
+        let pod = Arc::new(FakePod::new().with_file("seed.sql", &seed(&["a"])));
+        pod.fail(move |c| c.script == script, outcome, 1);
+        let data = adapter(&pod, "k");
+        let before = pod.calls().len();
+        let e = data
+            .load(&FakePod::id(), &src("sql:seed.sql"))
+            .expect_err("the write fails");
+        assert_eq!((e.origin(), e.timed_out()), want, "{script}: {e:?}");
+        let calls = pod.calls();
+        let failed = calls[before..]
+            .iter()
+            .position(|c| c.script == script)
+            .expect("the write ran");
+        assert!(
+            calls[before + failed + 1..]
+                .iter()
+                .all(|c| c.script != PREPARE && c.script != APPEND),
+            "no second look at the file: {calls:?}"
+        );
     }
 }

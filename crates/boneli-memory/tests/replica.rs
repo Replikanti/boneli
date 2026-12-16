@@ -5,9 +5,9 @@ use boneli_app::contract;
 use boneli_app::{
     Adoption, AgentPolicy, Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome,
     CatalogueImage, CodeCheck, CodeCheckOutcome, ContainerName, ExcludedFiles, ExitStatus,
-    FailureKind, ImageExemption, ImageOrigin, Limits, Phase, PodLimits, ProbeFile, PulledExemption,
-    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection,
-    SkippedKind, SkippedNode, SuiteRun, TestCase, TreePath, WorkspaceBytes,
+    FailureKind, FaultOrigin, ImageExemption, ImageOrigin, Limits, Phase, PodLimits, ProbeFile,
+    PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
+    Selection, SkippedKind, SkippedNode, SuiteRun, TestCase, TreePath, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 use boneli_memory::{
@@ -1452,17 +1452,25 @@ fn memory_replica_rules() {
     let r = replicas();
     let a = &r.adapter;
     let ws = &r.workspace;
+    // The runner's broker choice: the host's (ADR-087, D1).
     assert!(matches!(
         a.prepare(&r.config, ws, None).result,
-        Err(ReplicaError::Config { .. })
+        Err(ReplicaError::Failed {
+            origin: FaultOrigin::Host,
+            ..
+        })
     ));
     let prepared = a
         .prepare(&r.config, ws, Some(broker("egress")))
         .result
         .expect("prepared");
+    // A call in the wrong phase: the host's (ADR-087, D1).
     assert!(matches!(
         a.open(&prepared, Phase::Prepare, ws, vec![]),
-        Err(ReplicaError::Config { .. })
+        Err(ReplicaError::Failed {
+            origin: FaultOrigin::Host,
+            ..
+        })
     ));
     let agent = a
         .open(&prepared, Phase::Agent, ws, vec![broker("sql")])
@@ -2030,7 +2038,7 @@ fn memory_probe_of_a_missing_place() {
     };
     let got = probe(b"both-sides");
     assert!(
-        matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("src/none.ts")),
+        matches!(&got, Err(ReplicaError::Failed { detail, .. }) if detail.contains("src/none.ts")),
         "{got:?}"
     );
     let got = probe(b"after-only").expect("the place is skipped");

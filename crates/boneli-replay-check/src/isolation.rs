@@ -174,6 +174,7 @@ pub struct ModelSandbox {
 fn failed(detail: &str) -> SandboxError {
     SandboxError::Failed {
         detail: String::from(detail),
+        origin: boneli_app::FaultOrigin::Host,
     }
 }
 
@@ -1144,6 +1145,7 @@ fn exited(status: ExitStatus, stdout: Vec<u8>) -> ExecResult {
         stdout,
         stderr: Vec::new(),
         refusals: Refusals::none(),
+        throttled: false,
     }
 }
 

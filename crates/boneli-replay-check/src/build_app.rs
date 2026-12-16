@@ -140,18 +140,37 @@ pub fn every_replica_error() -> Vec<ReplicaError> {
     let mut next = Some(ReplicaError::Config { detail: detail() });
     while let Some(error) = next {
         next = match &error {
-            ReplicaError::Config { .. } => Some(ReplicaError::Prepare { detail: detail() }),
+            ReplicaError::Config { .. } => Some(ReplicaError::Prepare {
+                detail: detail(),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
+            }),
             ReplicaError::Prepare { .. } => Some(ReplicaError::Unhealthy {
                 service: String::from("db"),
                 detail: detail(),
             }),
-            ReplicaError::Unhealthy { .. } => Some(ReplicaError::Setup { detail: detail() }),
-            ReplicaError::Setup { .. } => Some(ReplicaError::Data { detail: detail() }),
-            ReplicaError::Data { .. } => Some(ReplicaError::NoReport { detail: detail() }),
+            ReplicaError::Unhealthy { .. } => Some(ReplicaError::Setup {
+                detail: detail(),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
+            }),
+            ReplicaError::Setup { .. } => Some(ReplicaError::Data {
+                detail: detail(),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
+            }),
+            ReplicaError::Data { .. } => Some(ReplicaError::NoReport {
+                detail: detail(),
+                origin: boneli_app::FaultOrigin::Host,
+            }),
             ReplicaError::NoReport { .. } => Some(ReplicaError::Selection { detail: detail() }),
             ReplicaError::Selection { .. } => Some(ReplicaError::UnknownPrepared),
             ReplicaError::UnknownPrepared => Some(ReplicaError::UnknownPod),
-            ReplicaError::UnknownPod => Some(ReplicaError::Failed { detail: detail() }),
+            ReplicaError::UnknownPod => Some(ReplicaError::Failed {
+                detail: detail(),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
+            }),
             ReplicaError::Failed { .. } => None,
         };
         all.push(error);

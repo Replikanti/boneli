@@ -23,7 +23,7 @@ use crate::config::{
 use crate::faults::Faults;
 use crate::layers::{LayerDisk, Layers, conflict, inodes, remove};
 use crate::outcome::KILL_BOUND;
-use crate::pod::{Builder, Leftover, Parts, Pod, ReadCaps, Torn, failed, lock};
+use crate::pod::{Builder, Leftover, Parts, Pod, ReadCaps, Refused, Torn, failed, host, lock};
 use crate::preflight::{self, FAST_COMMIT_PROBES, Sources};
 use crate::tree::{self, Caps, Workspace};
 
@@ -210,7 +210,7 @@ impl LinuxSandbox {
             (host, root) => {
                 let mut gaps = host.err().unwrap_or_default();
                 gaps.extend(root.err());
-                return Err(failed(preflight::render(&gaps)));
+                return Err(crate::pod::host(preflight::render(&gaps)));
             }
         };
         let mut overridden = lock(&self.overridden);
@@ -253,46 +253,61 @@ impl LinuxSandbox {
     /// collide, too few inodes, a broker that is no socket. Returns the
     /// workspace, the caps of its reads and the mounted layers, which
     /// `parts` counts.
+    ///
+    /// Whose a refusal is (ADR-087): limits, containers or dependency
+    /// paths that do not fit the workspace are the workload's, what the
+    /// caller asked for; the spec's brokers, layers and user
+    /// (`SpecProblem::origin`), a workspace that does not decode, a layer
+    /// the adapter does not hold and a broker that is no socket are the
+    /// runner's, the host's.
     fn admit(
         &self,
         spec: &SandboxSpec,
         parts: &mut Parts,
-    ) -> Result<(Workspace, ReadCaps, Vec<crate::layers::Dependency>), String> {
-        spec.check().map_err(|e| e.to_string())?;
+    ) -> Result<(Workspace, ReadCaps, Vec<crate::layers::Dependency>), Refused> {
+        let workload = |why: &str| Refused::workload(String::from(why));
+        spec.check().map_err(|e| Refused {
+            why: e.to_string(),
+            origin: e.origin(),
+        })?;
         let limits = &spec.limits;
         let workspace = Workspace::decode(spec.workspace.as_bytes(), DEFAULT_MAX_NODES)
-            .map_err(|e| format!("the workspace: {e}"))?;
+            .map_err(|e| Refused::host(format!("the workspace: {e}")))?;
         let caps = ReadCaps {
             export: Caps::for_workspace(limits.workspace_bytes)
-                .ok_or("workspace_bytes leaves no room for an export's names")?,
+                .ok_or_else(|| workload("workspace_bytes leaves no room for an export's names"))?,
             // ADR-057: only a Prepare pod is sealed.
             seal: match spec.phase {
-                Phase::Prepare => Some(
-                    Caps::for_seal(limits.workspace_bytes)
-                        .ok_or("workspace_bytes leaves no room for a seal's names")?,
-                ),
+                Phase::Prepare => {
+                    Some(Caps::for_seal(limits.workspace_bytes).ok_or_else(|| {
+                        workload("workspace_bytes leaves no room for a seal's names")
+                    })?)
+                }
                 Phase::Agent | Phase::Verify => None,
             },
         };
-        let dependencies = self.layers.mount(&spec.dependencies)?;
+        let dependencies = self
+            .layers
+            .mount(&spec.dependencies)
+            .map_err(Refused::host)?;
         parts.layers = spec.dependencies.clone();
         if let Some(why) = conflict(&dependencies, &workspace) {
-            return Err(why);
+            return Err(Refused::workload(why));
         }
         let needed = inodes(&dependencies, &workspace);
         if needed > limits.workspace_inodes {
-            return Err(format!(
+            return Err(Refused::workload(format!(
                 "the workspace needs {needed} inodes, workspace_inodes is {}",
                 limits.workspace_inodes
-            ));
+            )));
         }
         for broker in &spec.brokers {
-            check_broker(broker)?;
+            check_broker(broker).map_err(Refused::host)?;
         }
         Ok((workspace, caps, dependencies))
     }
 
-    fn build(&self, spec: &SandboxSpec, n: u64, parts: &mut Parts) -> Result<ReadCaps, String> {
+    fn build(&self, spec: &SandboxSpec, n: u64, parts: &mut Parts) -> Result<ReadCaps, Refused> {
         let (workspace, caps, dependencies) = self.admit(spec, parts)?;
         let builder = Builder {
             parent: &self.parent,
@@ -313,9 +328,9 @@ impl LinuxSandbox {
 /// left dirty would let an `fsync` in a pod run their commit, on btrfs
 /// possibly a full one, in a task under the pod's CPU limit.
 fn durable(dir: &Path) -> Result<(), SandboxError> {
-    let layer = fs::File::open(dir).map_err(|e| failed(format!("{}: {e}", dir.display())))?;
+    let layer = fs::File::open(dir).map_err(|e| host(format!("{}: {e}", dir.display())))?;
     boneli_sys::sync_filesystem(&layer)
-        .map_err(|e| failed(format!("the sealed layer {}: {e}", dir.display())))
+        .map_err(|e| host(format!("the sealed layer {}: {e}", dir.display())))
 }
 
 /// A broker's socket is a Unix socket at a path without a symlink: the
@@ -342,19 +357,25 @@ impl Sandbox for LinuxSandbox {
         let mut parts = Parts::default();
         let pod = match self.build(spec, n, &mut parts) {
             Ok(caps) => Pod::new(spec, caps, parts),
-            Err(why) => {
-                return Err(failed(match self.keep(parts.teardown(&self.layers)) {
-                    Ok(()) => why,
-                    Err(also) => format!("{why}; its cleanup: {also}"),
-                }));
+            // A cleanup that fails too leaves the refusal whose it was.
+            Err(Refused { why, origin }) => {
+                return Err(failed(
+                    match self.faults.cleaned(self.keep(parts.teardown(&self.layers))) {
+                        Ok(()) => why,
+                        Err(also) => format!("{why}; its cleanup: {also}"),
+                    },
+                    origin,
+                ));
             }
         };
         self.faults.created(&pod);
         if let Err(error) = pod.verify() {
-            return Err(match self.keep(pod.destroy(&self.layers)) {
-                Ok(()) => error,
-                Err(also) => failed(format!("{error}; its cleanup: {also}")),
-            });
+            return Err(
+                match self.faults.cleaned(self.keep(pod.destroy(&self.layers))) {
+                    Ok(()) => error,
+                    Err(also) => failed(format!("{error}; its cleanup: {also}"), error.origin()),
+                },
+            );
         }
         let id = SandboxId::new(format!("sandbox-{n}"));
         lock(&self.pods).insert(id.clone(), Arc::new(pod));
@@ -383,13 +404,15 @@ impl Sandbox for LinuxSandbox {
         // No file that fits the workspace's tmpfs is longer; a sparse one
         // can read as more.
         let max = pod.workspace_bytes();
-        pod.read(&self.faults, |root| Ok(tree::read_file(root, path, max)?))
+        pod.read(&self.faults, |root| {
+            tree::read_file(root, path, max).map_err(|e| e.into_sandbox())
+        })
     }
 
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
         let pod = self.pod(id)?;
         pod.read(&self.faults, |root| {
-            Ok(tree::export(root, pod.export_caps())?)
+            tree::export(root, pod.export_caps()).map_err(|e| e.into_sandbox())
         })
     }
 
@@ -397,7 +420,8 @@ impl Sandbox for LinuxSandbox {
         let pod = self.pod(id)?;
         // One walk under the same freeze as `export` (ADR-089, D1).
         pod.read(&self.faults, |root| {
-            let (workspace, skipped) = tree::export_with_skipped(root, pod.export_caps())?;
+            let (workspace, skipped) =
+                tree::export_with_skipped(root, pod.export_caps()).map_err(|e| e.into_sandbox())?;
             Ok(WorkspaceExport { workspace, skipped })
         })
     }
@@ -406,7 +430,7 @@ impl Sandbox for LinuxSandbox {
         let pod = self.pod(id)?;
         // Nothing the agent wrote becomes a layer (invariant 6).
         if pod.phase() != Phase::Prepare {
-            return Err(failed(format!(
+            return Err(host(format!(
                 "only a Prepare sandbox can be sealed, this one is {:?}",
                 pod.phase()
             )));
@@ -414,13 +438,14 @@ impl Sandbox for LinuxSandbox {
         // A dependency tree is no workspace: the seal's own caps (ADR-057).
         let caps = *pod
             .seal_caps()
-            .ok_or_else(|| failed(String::from("the Prepare pod has no seal caps")))?;
+            .ok_or_else(|| host(String::from("the Prepare pod has no seal caps")))?;
         // The grant of the total (ADR-073, D2), after the directories a
         // release or a failed seal left were tried again. A total that
         // leaves no room for one node refuses here: no layer number, no
         // directory, no freeze.
         self.layers.retry_removals();
-        let sealing = self.layers.begin(self.layer_disk_budget).map_err(failed)?;
+        // A total other layers hold is the host's (ADR-087).
+        let sealing = self.layers.begin(self.layer_disk_budget).map_err(host)?;
         self.faults.seal_granted();
         let dir = sealing.dir().to_path_buf();
         let budget = sealing.budget();
@@ -428,12 +453,12 @@ impl Sandbox for LinuxSandbox {
             fs::DirBuilder::new()
                 .mode(0o700)
                 .create(&dir)
-                .map_err(|e| failed(format!("{}: {e}", dir.display())))?;
+                .map_err(|e| host(format!("{}: {e}", dir.display())))?;
             // Stops early once a destroy began (ADR-057); the destroy's
             // `Failed` then stands for the operation, as for an exec.
             let copied = tree::copy_tree(root, paths, &dir, &caps, pod.destroying_flag(), budget);
             self.faults.copied(&copied);
-            Ok(copied?)
+            copied.map_err(|e| e.into_sandbox())
         });
         // After the thaw, the rest of the layer reaches the disk: the pod
         // waited only for the write-back of each file whose blocks take
@@ -444,23 +469,23 @@ impl Sandbox for LinuxSandbox {
         // seal's whole grant once its partial directory is gone (D3).
         match sealed {
             Ok(charge) => Ok(sealing.commit(paths.to_vec(), charge)),
-            Err(error) => Err(match sealing.abandon() {
+            Err(error) => Err(match self.faults.cleaned(sealing.abandon()) {
                 Ok(()) => error,
-                Err(also) => failed(format!("{error}; the partial copy: {also}")),
+                Err(also) => failed(format!("{error}; the partial copy: {also}"), error.origin()),
             }),
         }
     }
 
     fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
         self.sweep();
-        self.layers.release(layer).map_err(failed)
+        self.layers.release(layer).map_err(host)
     }
 
     fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
         let pod = lock(&self.pods)
             .remove(id)
             .ok_or(SandboxError::UnknownSandbox)?;
-        let destroyed = self.keep(pod.destroy(&self.layers)).map_err(failed);
+        let destroyed = self.keep(pod.destroy(&self.layers)).map_err(host);
         if destroyed.is_ok() {
             self.sweep();
         }

@@ -12,7 +12,7 @@ use boneli_app::{
     SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport, TreePath, WorkspaceBytes,
     WorkspaceExport, adopted_values, holds_plant, output_names, plant_problem,
 };
-use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun};
+use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun, FaultOrigin};
 use boneli_domain::RunId;
 
 use crate::git::{Tree, pack_tree, unpack_tree};
@@ -455,8 +455,11 @@ impl Scratch {
             return Ok(());
         };
         if script.stuck && how.fails_on_stuck {
+            // The workload's entry stayed beneath its own scratch (ADR-087).
             return Err(ReplicaError::Setup {
                 detail: format!("scratch reset {when}: an entry stayed"),
+                origin: FaultOrigin::Workload,
+                timed_out: false,
             });
         }
         let kept = |p: &String| !how.shm && p.starts_with("/dev/shm/");
@@ -670,8 +673,11 @@ fn set_up(
     for line in &script.setup_fails_on {
         let files = files_of(tree.as_ref(), workspace.as_bytes());
         if files.iter().any(|(_, content)| holds_line(content, line)) {
+            // A setup step of the configuration's own ended badly.
             return Err(ReplicaError::Setup {
                 detail: format!("setup fails on a file holding the line {line:?}"),
+                origin: FaultOrigin::Workload,
+                timed_out: false,
             });
         }
     }
@@ -680,6 +686,8 @@ fn set_up(
         if tree.as_ref().and_then(|t| t.get(&at)) != Some(bytes) {
             return Err(ReplicaError::Setup {
                 detail: format!("setup needs {:?} with its own bytes", path.as_str()),
+                origin: FaultOrigin::Workload,
+                timed_out: false,
             });
         }
     }
@@ -902,9 +910,14 @@ fn refusing_policy() -> AgentPolicy {
     }
 }
 
+/// A `Failed` of this adapter: every one refuses what its caller asked
+/// (a plant, a layer, a workspace that is no packed tree), never what a
+/// configuration ran, so each is the host's (ADR-087).
 fn failed(detail: impl Into<String>) -> ReplicaError {
     ReplicaError::Failed {
         detail: detail.into(),
+        origin: FaultOrigin::Host,
+        timed_out: false,
     }
 }
 
@@ -943,14 +956,19 @@ impl MemoryReplica {
             return Err(ReplicaError::UnknownPrepared);
         };
         match phase {
+            // The caller's call in the wrong shape: the host's (ADR-087).
             Phase::Prepare => {
-                return Err(ReplicaError::Config {
+                return Err(ReplicaError::Failed {
                     detail: String::from("open makes Agent and Verify pods only"),
+                    origin: FaultOrigin::Host,
+                    timed_out: false,
                 });
             }
             Phase::Verify if !brokers.is_empty() => {
-                return Err(ReplicaError::Config {
+                return Err(ReplicaError::Failed {
                     detail: String::from("a Verify pod runs without any broker"),
+                    origin: FaultOrigin::Host,
+                    timed_out: false,
                 });
             }
             Phase::Agent | Phase::Verify => {}
@@ -990,6 +1008,8 @@ impl MemoryReplica {
             if data_fails {
                 return Err(ReplicaError::Data {
                     detail: String::from("the script's data steps fail"),
+                    origin: FaultOrigin::Workload,
+                    timed_out: false,
                 });
             }
             scratch.write(scratch_script, |s| &s.data);
@@ -1273,8 +1293,11 @@ impl MemoryReplica {
             return Ok(data.clone());
         }
         if u64::try_from(entry.copies.len()).unwrap_or(u64::MAX) >= max {
+            // The configuration's own bound.
             return Err(ReplicaError::Data {
                 detail: format!("the pod holds {max} live copies, its bound"),
+                origin: FaultOrigin::Workload,
+                timed_out: false,
             });
         }
         let n = state.issue();
@@ -1444,6 +1467,7 @@ fn first_with(
 fn no_report(suite: &str) -> ReplicaError {
     ReplicaError::NoReport {
         detail: format!("suite {suite:?} exited 0 and wrote no report"),
+        origin: FaultOrigin::Workload,
     }
 }
 
@@ -1984,6 +2008,7 @@ fn unhandled(suite: &str) -> ReplicaError {
             "suite {suite:?} exited with {MEMORY_FAILURE_EXIT} on an unhandled error, and its \
              report holds no failed case"
         ),
+        origin: FaultOrigin::Workload,
     }
 }
 
@@ -2186,11 +2211,15 @@ impl Replica for MemoryReplica {
             Err(e) => return refused(e),
         };
         let script = self.entry(&state, index);
+        // The runner chooses the broker: a wrong one is the host's
+        // (ADR-087, D1).
         if script.egress.is_empty() == egress.is_some() {
-            return refused(ReplicaError::Config {
+            return refused(ReplicaError::Failed {
                 detail: String::from(
                     "a configuration with egress takes exactly one broker, one without takes none",
                 ),
+                origin: FaultOrigin::Host,
+                timed_out: false,
             });
         }
         // The pulls: an operator's references are never exempted.
@@ -2203,8 +2232,11 @@ impl Replica for MemoryReplica {
         if fails {
             return PrepareReport {
                 exemptions,
+                // A step of the configuration's own: the workload's.
                 result: Err(ReplicaError::Prepare {
                     detail: String::from("prepare.step[0] exited 1"),
+                    origin: FaultOrigin::Workload,
+                    timed_out: false,
                 }),
             };
         }

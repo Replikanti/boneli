@@ -3339,6 +3339,7 @@ fn secret_bytes<S: Sandbox, O>(f: &Fixture<S, O>) -> Result<(), Fault> {
 mod tests {
     use super::protocol::{Kind, Value, encode, parse, parse_reach, reach_token};
     use super::*;
+    use crate::FaultOrigin;
     use crate::image::RootfsRef;
     use crate::sandbox::{
         BrokerName, ContainerName, ContainerSpec, PodLimits, Refusals, WorkspaceBytes,
@@ -3644,6 +3645,7 @@ mod tests {
             stdout: stdout.as_bytes().to_vec(),
             stderr: Vec::new(),
             refusals: Refusals::none(),
+            throttled: false,
         })
     }
 
@@ -3681,6 +3683,7 @@ mod tests {
         let asked = || Err(Fault::Control(String::from("asked the pod after its end")));
         let failed = Err(SandboxError::Failed {
             detail: String::from("oom"),
+            origin: FaultOrigin::Workload,
         });
         assert_eq!(judge_memory(failed, request, HELD, asked, at), Ok(()));
         // The OOM killer's signal ends the probe, the pod living on, and

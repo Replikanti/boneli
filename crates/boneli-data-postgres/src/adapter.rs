@@ -8,13 +8,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use boneli_app::{
-    Command, DataError, DataSnapshot, DatabaseCopy, ExecResult, ExitStatus, Limits, Sandbox,
-    SandboxError, SandboxId, SnapshotId, SnapshotSource,
+    Command, DataError, DataSnapshot, DatabaseCopy, ExecResult, ExitStatus, FaultOrigin, Limits,
+    Sandbox, SandboxError, SandboxId, SnapshotId, SnapshotSource, cap_detail,
 };
 use boneli_domain::RunId;
 
 use crate::config::{ConfigProblem, DumpFormat, Overridden, PostgresConfig, RegisteredDump};
-use crate::detail::{self, failed, from_exec, from_sandbox};
+use crate::detail::{self, failed, from_exec, from_sandbox, host};
 use crate::host::{self, Mount};
 use crate::host_file::{self, Ended, Failure, Reader};
 use crate::source::{self, DbName, DbOid, DumpName, Source};
@@ -292,7 +292,7 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
     /// counter is used up.
     fn issue(&self, kind: Kind) -> Result<(DbName, DbOid), DataError> {
         let n = self.state().issue().ok_or_else(|| {
-            failed(String::from(
+            host(String::from(
                 "the adapter has issued its last name; make a new adapter with another prefix",
             ))
         })?;
@@ -313,7 +313,7 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
             Kind::Snapshot => 's',
             Kind::Copy => 'c',
         };
-        DbName::parse(&format!("{}_{tag}{n}", self.config.prefix)).map_err(failed)
+        DbName::parse(&format!("{}_{tag}{n}", self.config.prefix)).map_err(host)
     }
 
     /// Runs one of the fixed scripts with these positional arguments, as
@@ -455,7 +455,13 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                             result.stdout.escape_ascii()
                         )
                     });
-                from_exec("cleanup", &result, &self.config.limits, unknown.as_deref())
+                from_exec(
+                    "cleanup",
+                    &result,
+                    &self.config.limits,
+                    unknown.as_deref(),
+                    FaultOrigin::Workload,
+                )
             }),
         }
     }
@@ -470,7 +476,13 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
         if result.status == ExitStatus::Code(0) {
             Ok(result)
         } else {
-            Err(from_exec(step, &result, &self.config.limits, None))
+            Err(from_exec(
+                step,
+                &result,
+                &self.config.limits,
+                None,
+                FaultOrigin::Workload,
+            ))
         }
     }
 
@@ -487,7 +499,9 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
             .iter()
             .find(|d| d.name == name.as_str())
             .cloned()
-            .ok_or_else(|| failed(detail::not_registered(name.as_str())))?;
+            // A name the configuration gave that the operator did not
+            // register: the workload's (ADR-087).
+            .ok_or_else(|| failed(detail::not_registered(name.as_str()), FaultOrigin::Workload))?;
         let mounts = self.host_mounts(&dump.name)?;
         // `None` on overflow: no bound, which is what the operator set.
         let deadline = Instant::now().checked_add(Duration::from_millis(dump.transfer_ms));
@@ -495,7 +509,7 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
         let step = detail::open_step(&dump.name);
         let reader = self
             .spawn_reader(&dump, mounts)
-            .map_err(|problem| failed(format!("{step}: {problem}")))?;
+            .map_err(|problem| host(format!("{step}: {problem}")))?;
         let mut opened = Opened {
             dump,
             reader,
@@ -511,12 +525,12 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
         } = &mut opened;
         let answer = reader.wait_open(deadline);
         answer.map_err(|failure| match failure {
-            Failure::Problem(problem) => failed(format!("{step}: {problem}")),
+            Failure::Problem(problem) => host(format!("{step}: {problem}")),
             Failure::NoAnswer => {
                 listing.list(dump, reader, true);
-                failed(detail::open_no_answer(&dump.name, dump.transfer_ms))
+                host(detail::open_no_answer(&dump.name, dump.transfer_ms))
             }
-            Failure::Vanished => failed(detail::reader_vanished(&step)),
+            Failure::Vanished => host(detail::reader_vanished(&step)),
         })?;
         Ok(opened)
     }
@@ -543,7 +557,7 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                 .collect()
         };
         if same.iter().any(|(_, abandoned)| *abandoned) {
-            return Err(failed(detail::earlier_abandoned(&dump.name, &dump.path)));
+            return Err(host(detail::earlier_abandoned(&dump.name, &dump.path)));
         }
         for (ended, _) in &same {
             if !ended.wait(deadline) {
@@ -553,7 +567,7 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                         earlier.abandoned = true;
                     }
                 }
-                return Err(failed(detail::earlier_running(
+                return Err(host(detail::earlier_running(
                     &dump.name,
                     &dump.path,
                     dump.transfer_ms,
@@ -587,15 +601,14 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         overridden.clear();
-        let mounts =
-            parsed.map_err(|problem| failed(detail::mountinfo_unjudged(name, &problem)))?;
+        let mounts = parsed.map_err(|problem| host(detail::mountinfo_unjudged(name, &problem)))?;
         match host::argv_exposure(&mounts) {
             None => Ok(mounts),
             Some(why) if self.config.allow_dump_in_argv => {
                 overridden.push(Overridden::DumpInArgv { why });
                 Ok(mounts)
             }
-            Some(why) => Err(failed(detail::argv_visible(name, &why))),
+            Some(why) => Err(host(detail::argv_visible(name, &why))),
         }
     }
 
@@ -636,7 +649,7 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
         let left = |done: u64| -> Result<u64, DataError> {
             let elapsed = self.now_ms().saturating_sub(start);
             if elapsed >= dump.transfer_ms {
-                return Err(failed(detail::transfer_passed(
+                return Err(host(detail::transfer_passed(
                     &dump.name,
                     dump.transfer_ms,
                     done,
@@ -657,7 +670,7 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
             String::from(NAME),
             &limits,
         );
-        self.transfer_checked("prepare", result, &limits, dump)?;
+        self.transfer_checked(file, "prepare", result, &limits, dump)?;
         let mut end = None;
         for k in 1..=total {
             let step = format!("append chunk {k} of {total}");
@@ -665,15 +678,15 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
             let piece = reader
                 .next_chunk(Duration::from_millis(wait))
                 .map_err(|failure| match failure {
-                    Failure::Problem(problem) => failed(format!("{step}: {problem}")),
+                    Failure::Problem(problem) => host(format!("{step}: {problem}")),
                     Failure::NoAnswer => {
                         // Listed now, not when the load returns: a load of
                         // the same path that starts while this one cleans
                         // up is refused (D2).
                         listing.list(dump, reader, true);
-                        failed(detail::chunk_no_answer(&step, wait, dump.transfer_ms))
+                        host(detail::chunk_no_answer(&step, wait, dump.transfer_ms))
                     }
-                    Failure::Vanished => failed(detail::reader_vanished(&step)),
+                    Failure::Vanished => host(detail::reader_vanished(&step)),
                 })?;
             let limits = cut(left(k - 1)?);
             let result = self.run_limited(
@@ -683,14 +696,14 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                 String::from(NAME),
                 &limits,
             );
-            self.transfer_checked(&step, result, &limits, dump)?;
+            self.transfer_checked(file, &step, result, &limits, dump)?;
             end = piece.end;
         }
         let step = detail::open_step(&dump.name);
         match end {
             Some(Ok(())) => Ok(()),
-            Some(Err(problem)) => Err(failed(format!("{step}: {problem}"))),
-            None => Err(failed(format!(
+            Some(Err(problem)) => Err(host(format!("{step}: {problem}"))),
+            None => Err(host(format!(
                 "{step}: the reader gave no end check after the last chunk"
             ))),
         }
@@ -700,6 +713,7 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
     /// cut by `transfer_ms` names the bound.
     fn transfer_checked(
         &self,
+        file: &str,
         step: &str,
         result: Result<ExecResult, SandboxError>,
         limits: &Limits,
@@ -712,7 +726,70 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
         let cut = (result.status == ExitStatus::TimedOut
             && limits.wall_ms < self.config.limits.wall_ms)
             .then(|| detail::transfer_cut(&dump.name, dump.transfer_ms));
-        Err(from_exec(step, &result, limits, cut.as_deref()))
+        // A cut is the host's transport bound; a full wall limit is the
+        // file's rule (`tool_origin`); any other end the container's.
+        if cut.is_some() {
+            return Err(from_exec(
+                step,
+                &result,
+                limits,
+                cut.as_deref(),
+                FaultOrigin::Host,
+            ));
+        }
+        Err(self.tool_failed(step, file, &result, limits))
+    }
+
+    /// [`Self::checked`] for [`PREPARE`] and [`APPEND`], the adapter's own
+    /// writes of the seed file `file`.
+    fn tool_checked(
+        &self,
+        step: &str,
+        file: &str,
+        result: Result<ExecResult, SandboxError>,
+    ) -> Result<(), DataError> {
+        let result = result.map_err(|error| from_sandbox(step, &error))?;
+        if result.status == ExitStatus::Code(0) {
+            return Ok(());
+        }
+        Err(self.tool_failed(step, file, &result, &self.config.limits))
+    }
+
+    /// Whose a failed [`PREPARE`] or [`APPEND`] of `file` is (ADR-087, D6).
+    /// Any end but the wall limit is the container's (its `/tmp` full, a
+    /// directory in the way, a FIFO at the file, which the script refuses
+    /// at once on its own descriptor; review run 3 of #317, finding 4): the
+    /// workload's. At the wall limit, with the clock mark: the workload's
+    /// when the pod's own CPU limit, which its configuration chose and its
+    /// services share, held the pod back while the step ran
+    /// ([`ExecResult::throttled`]; review run 3 of #317, finding 1), else
+    /// the host's: the configuration's limit did not slow it, so the fault
+    /// is not shown to be the workload's (fail closed).
+    fn tool_failed(
+        &self,
+        step: &str,
+        file: &str,
+        result: &ExecResult,
+        limits: &Limits,
+    ) -> DataError {
+        if result.status != ExitStatus::TimedOut {
+            return from_exec(step, result, limits, None, FaultOrigin::Workload);
+        }
+        let (origin, why) = if result.throttled {
+            (FaultOrigin::Workload, "the pod's CPU limit held it back")
+        } else {
+            (
+                FaultOrigin::Host,
+                "the pod's CPU limit did not hold it back",
+            )
+        };
+        from_exec(
+            step,
+            result,
+            limits,
+            Some(&format!("{file}: {why}")),
+            origin,
+        )
     }
 
     /// Fills the new snapshot `name`, created with `oid`, from the source;
@@ -736,11 +813,12 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
                     )
                 })?;
                 let file = file_for(name.as_str());
-                self.checked("prepare", self.run(id, PREPARE, vec![file.clone()]))?;
+                self.tool_checked("prepare", &file, self.run(id, PREPARE, vec![file.clone()]))?;
                 let total = chunks(&bytes).len();
                 for (k, chunk) in chunks(&bytes).enumerate() {
-                    self.checked(
+                    self.tool_checked(
                         &format!("append chunk {} of {total}", k + 1),
+                        &file,
                         self.run(id, APPEND, vec![file.clone(), encode(chunk)]),
                     )?;
                 }
@@ -760,7 +838,7 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
             }
             Source::Registered(_) => {
                 let Some(opened) = opened else {
-                    return Err(failed(String::from(
+                    return Err(host(String::from(
                         "the registered dump was not opened before the load",
                     )));
                 };
@@ -876,30 +954,55 @@ fn settled(result: &Result<ExecResult, SandboxError>) -> bool {
 /// `error`, with what its cleanup found when that was not a removal: a
 /// database of the name that is not this call's, or a cleanup that
 /// failed too.
-fn with_cleanup(
+pub(crate) fn with_cleanup(
     error: DataError,
     cleanup: Result<Cleanup, DataError>,
     name: &DbName,
     prefix: &str,
 ) -> DataError {
     match (error, cleanup) {
-        (DataError::Failed { detail }, Err(DataError::Failed { detail: more })) => failed(format!(
-            "{detail}; the database {} may remain: {more}",
-            name.as_str()
-        )),
-        (DataError::Failed { detail }, Ok(Cleanup::Other)) => failed(format!(
-            "{detail}; the database {} exists and is not the one this call created \
-             (another OID); left as it was; another adapter on this pod may use the \
-             prefix {prefix}",
-            name.as_str()
-        )),
+        // The first failure stays what and whose it was (ADR-087, D3).
+        (
+            DataError::Failed {
+                detail,
+                origin,
+                timed_out,
+            },
+            Err(DataError::Failed { detail: more, .. }),
+        ) => DataError::Failed {
+            detail: cap_detail(format!(
+                "{detail}; the database {} may remain: {more}",
+                name.as_str()
+            )),
+            origin,
+            timed_out,
+        },
+        (
+            DataError::Failed {
+                detail,
+                origin,
+                timed_out,
+            },
+            Ok(Cleanup::Other),
+        ) => DataError::Failed {
+            detail: cap_detail(format!(
+                "{detail}; the database {} exists and is not the one this call created \
+                 (another OID); left as it was; another adapter on this pod may use the \
+                 prefix {prefix}",
+                name.as_str()
+            )),
+            origin,
+            timed_out,
+        },
         (error, _) => error,
     }
 }
 
 impl<S: Sandbox + ?Sized> DataSnapshot for PostgresData<S> {
     fn load(&self, sandbox: &SandboxId, source: &SnapshotSource) -> Result<SnapshotId, DataError> {
-        let source = source::parse(source).map_err(failed)?;
+        // A source the caller wrote that does not parse: the workload's.
+        let source =
+            source::parse(source).map_err(|problem| failed(problem, FaultOrigin::Workload))?;
         // A registered dump is opened before any exec: an unknown name or
         // a refused file fails with nothing run in the pod (ADR-056, D2).
         let mut opened = match &source {
@@ -911,7 +1014,13 @@ impl<S: Sandbox + ?Sized> DataSnapshot for PostgresData<S> {
             self.psql(sandbox, &self.maintenance, String::from(sql::SHOW_VERSION)),
         )?;
         sql::server_version(&version.stdout).map_err(|problem| {
-            from_exec("version", &version, &self.config.limits, Some(&problem))
+            from_exec(
+                "version",
+                &version,
+                &self.config.limits,
+                Some(&problem),
+                FaultOrigin::Workload,
+            )
         })?;
         let (name, oid) = self.issue(Kind::Snapshot)?;
         let mut made = Made::No;
@@ -948,7 +1057,7 @@ impl<S: Sandbox + ?Sized> DataSnapshot for PostgresData<S> {
             .get(snapshot.as_str())
             .cloned()
             .ok_or(DataError::UnknownSnapshot)?;
-        let template = DbName::parse(snapshot.as_str()).map_err(failed)?;
+        let template = DbName::parse(snapshot.as_str()).map_err(host)?;
         let (name, oid) = self.issue(Kind::Copy)?;
         match self.ddl(&pod, &name, oid, sql::create_from(&name, &template, oid)) {
             // The pod is gone, and its databases with its memory (ADR-042,
@@ -992,7 +1101,7 @@ impl<S: Sandbox + ?Sized> DataSnapshot for PostgresData<S> {
                 Err(SandboxError::UnknownSandbox) => Ok(()),
                 result => self.checked("remove", result).map(|_| ()),
             },
-            Err(problem) => Err(failed(problem)),
+            Err(problem) => Err(host(problem)),
         };
         if outcome.is_err() {
             self.state()

@@ -738,7 +738,7 @@ fn workspace(files: &[(&str, &[u8])]) -> WorkspaceBytes {
 /// The detail of a `Failed`.
 fn detail<T: std::fmt::Debug>(result: Result<T, SandboxError>) -> String {
     match result {
-        Err(SandboxError::Failed { detail }) => detail,
+        Err(SandboxError::Failed { detail, .. }) => detail,
         other => panic!("expected Failed, got {other:?}"),
     }
 }

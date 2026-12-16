@@ -590,6 +590,8 @@ impl TreeReplica {
 fn unused(what: &str) -> ReplicaError {
     ReplicaError::Failed {
         detail: format!("{what} is not part of the verifier's flow"),
+        origin: boneli_app::FaultOrigin::Host,
+        timed_out: false,
     }
 }
 
@@ -731,6 +733,8 @@ impl Replica for TreeReplica {
         }
         let base = unpack_tree(workspace.as_bytes()).map_err(|detail| ReplicaError::Failed {
             detail: format!("the probe's workspace: {detail}"),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         })?;
         let changed = |f: &ProbeFile| {
             let scripted = self
@@ -834,6 +838,8 @@ impl Replica for TreeReplica {
                             run.as_str(),
                             taken.len()
                         ),
+                        origin: boneli_app::FaultOrigin::Host,
+                        timed_out: false,
                     });
                 }
                 taken.insert(String::from(run.as_str()));
@@ -858,6 +864,8 @@ impl Replica for TreeReplica {
             Some(answer) => answer.clone(),
             None => Err(ReplicaError::Failed {
                 detail: String::from("no report scripted for this workspace"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             }),
         }
     }
@@ -2334,6 +2342,8 @@ fn reproduction_replica_errors_are_job_failures() {
             },
             ReplicaError::Prepare {
                 detail: String::from("prep"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             },
             ReplicaError::Unhealthy {
                 service: String::from("db"),
@@ -2341,12 +2351,17 @@ fn reproduction_replica_errors_are_job_failures() {
             },
             ReplicaError::Setup {
                 detail: String::from("step"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             },
             ReplicaError::Data {
                 detail: String::from("copies"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             },
             ReplicaError::NoReport {
                 detail: String::from("disagree"),
+                origin: boneli_app::FaultOrigin::Host,
             },
             ReplicaError::Selection {
                 detail: String::from("no suite takes the file"),
@@ -2355,6 +2370,8 @@ fn reproduction_replica_errors_are_job_failures() {
             ReplicaError::UnknownPod,
             ReplicaError::Failed {
                 detail: String::from("boom"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             },
         ]
     };
@@ -3146,6 +3163,8 @@ fn reproduction_pod_closed_on_every_path() {
     let close_fault = || {
         Some(ReplicaError::Failed {
             detail: String::from("destroy failed"),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         })
     };
     // The test fails: the pod is closed, the failure is the test's.
@@ -3153,6 +3172,7 @@ fn reproduction_pod_closed_on_every_path() {
         TestGit::new(&base_files()),
         TreeReplica::new(&[]).serving(Err(ReplicaError::NoReport {
             detail: String::from("disagree"),
+            origin: boneli_app::FaultOrigin::Host,
         })),
     );
     let failure = v
@@ -3185,6 +3205,8 @@ fn reproduction_pod_closed_on_every_path() {
     // Both fail: both are reported.
     let mut replica = TreeReplica::new(&[]).serving(Err(ReplicaError::Data {
         detail: String::from("copy bound"),
+        origin: boneli_app::FaultOrigin::Host,
+        timed_out: false,
     }));
     replica.close_fault = close_fault();
     let v = verifier(TestGit::new(&base_files()), replica);
@@ -4378,6 +4400,7 @@ fn later_run_errors_fail_the_job() {
             Ok(reproduced()),
             Err(ReplicaError::NoReport {
                 detail: String::from("an unhandled rejection"),
+                origin: boneli_app::FaultOrigin::Host,
             }),
         ],
     );
@@ -5125,6 +5148,7 @@ fn excluded_no_report_is_job_failure() {
     let no_report = || {
         Err(ReplicaError::NoReport {
             detail: String::from("an unhandled rejection"),
+            origin: boneli_app::FaultOrigin::Host,
         })
     };
     let gate = Gate::excluding();
@@ -5345,10 +5369,14 @@ fn fix_pod_closed_on_every_path() {
     let broken = || {
         Err(ReplicaError::Failed {
             detail: String::from("exec failed"),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         })
     };
     let destroy = || ReplicaError::Failed {
         detail: String::from("destroy failed"),
+        origin: boneli_app::FaultOrigin::Host,
+        timed_out: false,
     };
     // Each pod, with the reports its selection gives before the run that
     // fails: T2 and F2 run the test file a third time (ADR-074, D1).
@@ -5411,6 +5439,8 @@ fn fix_pod_closed_on_every_path() {
     let mut replica = gate.replica();
     replica.open_fault = Some(ReplicaError::Setup {
         detail: String::from("seed failed"),
+        origin: boneli_app::FaultOrigin::Host,
+        timed_out: false,
     });
     let (got, v) = gate.verify(replica);
     let detail = got.expect_err("open");
@@ -5422,6 +5452,8 @@ fn fix_pod_closed_on_every_path() {
         4,
         ReplicaError::Setup {
             detail: String::from("seed failed"),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         },
     ));
     let (got, v) = gate.verify(replica);
@@ -5436,6 +5468,8 @@ fn fix_pod_closed_on_every_path() {
         5,
         ReplicaError::Setup {
             detail: String::from("seed failed"),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         },
     ));
     let detail = gate.verify(replica).0.expect_err("open F2");
@@ -5979,6 +6013,8 @@ fn reproduction_open_is_judged_without_r4() {
 fn refused_open_closes_the_pod() {
     let destroy = || ReplicaError::Failed {
         detail: String::from("destroy failed"),
+        origin: boneli_app::FaultOrigin::Host,
+        timed_out: false,
     };
     let gate = Gate::new();
     let mut replica = gate.replica().writing(3, &[(UNIT, Some(b"x"))]);
@@ -6033,6 +6069,8 @@ fn both_gates_with_export(answer: &Result<Vec<u8>, ReplicaError>) -> [String; 2]
 fn export_failure_is_a_job_failure() {
     let [fix, reproduction] = both_gates_with_export(&Err(ReplicaError::Failed {
         detail: String::from("freeze timed out"),
+        origin: boneli_app::FaultOrigin::Host,
+        timed_out: false,
     }));
     assert!(fix.starts_with("export_with_skipped (pod B): "), "{fix}");
     assert!(
@@ -6662,6 +6700,8 @@ fn code_check_error_names_pod() {
                     check,
                     Err(ReplicaError::Failed {
                         detail: String::from("the output passed its limit"),
+                        origin: boneli_app::FaultOrigin::Host,
+                        timed_out: false,
                     }),
                 );
             let (got, v) = gate.verify(replica);
@@ -7488,6 +7528,8 @@ fn probe_error_is_a_job_failure() {
             n,
             Err(ReplicaError::Failed {
                 detail: String::from("the write failed"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             }),
         );
         let (got, _) = gate.verify(replica);

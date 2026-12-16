@@ -1373,7 +1373,7 @@ fn node_fixture_end_to_end() {
     });
     println!("replica acceptance: file hidden/throws.test.js: {throws:?}");
     assert!(
-        matches!(&throws, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        matches!(&throws, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
         "{throws:?}"
     );
     let late = timed("file hidden/late.test.js", || {
@@ -1471,7 +1471,7 @@ fn node_fixture_end_to_end() {
             pods.test(&pod, &run("h"), &Selection::Baseline)
         });
         match (&got, expect) {
-            (Err(ReplicaError::NoReport { detail }), "disagree") => {
+            (Err(ReplicaError::NoReport { detail, .. }), "disagree") => {
                 assert!(detail.contains("disagree"), "{detail}");
             }
             (Ok(report), "failed") => {

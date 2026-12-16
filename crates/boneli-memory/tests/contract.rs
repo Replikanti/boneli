@@ -446,6 +446,7 @@ fn program(name: &str, code: i32) -> Program {
             stdout: vec![],
             stderr: vec![],
             refusals: Refusals::none(),
+            throttled: false,
         },
         runs_ms: 0,
         writes: vec![],
@@ -698,6 +699,7 @@ pub fn sandbox_programs() -> Vec<Program> {
                 stdout: b"printed".to_vec(),
                 stderr: vec![],
                 refusals: Refusals::none(),
+                throttled: false,
             },
             ..program("print", 0)
         },
@@ -707,6 +709,7 @@ pub fn sandbox_programs() -> Vec<Program> {
                 stdout: vec![],
                 stderr: b"printed".to_vec(),
                 refusals: Refusals::none(),
+                throttled: false,
             },
             ..program("print-err", 0)
         },
@@ -1891,6 +1894,7 @@ fn unknown_program_and_hostile_workspace() {
             stdout: vec![],
             stderr: b"program not found".to_vec(),
             refusals: Refusals::none(),
+            throttled: false,
         })
     );
     assert_eq!(w.adapter.commands().len(), 1);
@@ -2079,7 +2083,7 @@ fn workspace_inodes_cover_snapshot() {
     assert!(adapter.create(&with(12)).is_ok());
     let got = adapter.create(&with(11));
     assert!(
-        matches!(&got, Err(boneli_app::SandboxError::Failed { detail }) if detail.contains("12 inodes")),
+        matches!(&got, Err(boneli_app::SandboxError::Failed { detail, .. }) if detail.contains("12 inodes")),
         "{got:?}"
     );
 }
@@ -2093,6 +2097,7 @@ fn output_cap_inclusive() {
             stdout: stdout.to_vec(),
             stderr: stderr.to_vec(),
             refusals: Refusals::none(),
+            throttled: false,
         },
         ..program(name, 0)
     };
@@ -2125,6 +2130,7 @@ fn wall_limit_inclusive() {
             stdout: b"so far".to_vec(),
             stderr: vec![],
             refusals: refusals(refusal()),
+            throttled: false,
         },
         runs_ms,
         ..program(name, 0)
@@ -2157,6 +2163,7 @@ fn wall_limit_inclusive() {
             stdout: b"so far".to_vec(),
             stderr: vec![],
             refusals: refusals(refusal()),
+            throttled: false,
         })
     );
 }
@@ -2375,7 +2382,7 @@ fn dependency_paths_overlap_refused() {
     ] {
         let got = adapter.seal(&p, &paths);
         assert!(
-            matches!(&got, Err(boneli_app::SandboxError::Failed { detail }) if detail.contains("overlap")),
+            matches!(&got, Err(boneli_app::SandboxError::Failed { detail, .. }) if detail.contains("overlap")),
             "{paths:?}: {got:?}"
         );
     }
@@ -2531,6 +2538,7 @@ fn sandbox_failure_details_are_never_blank() {
             stdout: b"x".to_vec(),
             stderr: vec![],
             refusals: Refusals::none(),
+            throttled: false,
         },
         ..program("noisy", 0)
     }]);
@@ -2581,7 +2589,7 @@ fn sandbox_failure_details_are_never_blank() {
     errors.push(w.adapter.copy_out(&user, &w.path).expect_err("refused"));
     for error in errors {
         match error {
-            SandboxError::Failed { detail } => {
+            SandboxError::Failed { detail, .. } => {
                 assert!(!boneli_domain::values::is_blank(&detail), "{detail:?}");
             }
             other => panic!("expected Failed, got {other:?}"),
