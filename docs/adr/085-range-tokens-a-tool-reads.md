@@ -65,7 +65,7 @@ not on ADR-081's fold:
   the token, no earlier `/*` on that line still open at the opener,
   spelled exactly in ASCII lower case (no case change, no
   default-ignorable, no ADR-013 D4 look-alike, no `_`), and followed by an
-  ASCII space or tab, `*/` or the line end.
+  ASCII space, tab, vertical tab or form feed, `*/` or the line end.
 - **oxlint** (1.53.0, `build_impl`) reads an `eslint-` or `oxlint-` token
   read as for ESLint, or as the first text of the line's first `//` (ASCII
   spaces or tabs between, that `//` not inside a `/*` opened earlier on
@@ -76,25 +76,42 @@ not on ADR-081's fold:
   `/*` (any number of stars, the opener not inside an earlier open `/*`),
   of the line's first `//`, of `<!--` or of `#`, or of a line inside a
   block comment open at the line's start, past ASCII spaces, tabs and
-  `*`; and only followed by an ASCII space or tab and an ASCII letter,
-  a category: Biome ignores a range token without one.
-- A token is **bare** for ESLint when past white space only the line
-  end, `*/` or `--` (a description) follows it; for oxlint when only the
-  line end or `*/` follows, because oxlint 1.53.0 reads
-  `eslint-enable -- reason` as the end of a rule with an empty name, so it
-  closes no bare range (measured, D3). Biome has no bare range token.
+  `*`; and only followed by an ASCII space, tab, vertical tab or form
+  feed and an ASCII letter, a category: Biome ignores a range token
+  without one.
+- An opener after the line's first `//` that no `/*` holds open is text
+  of that line comment, not an opener: a `/*` (with any stars), `<!--`
+  or `#` there reads no token, so `// /* eslint-enable no-console */`,
+  the `//*` idiom and `// see # biome-ignore-end ...` are unread by
+  every tool, as the tools read them (D3).
+- A token is **bare** for ESLint when its rule list is empty, as
+  `parseListConfig` of `@eslint/plugin-kit` reads it: the text from the
+  token to the comment's end (the first `*/` past it, else the line end)
+  or to the first description (white space, two dashes or more, white
+  space; a run of dashes at a line end with no `*/` reads as followed by
+  white space) split on `,`, each name empty once trimmed and stripped of
+  one pair of matching quotes. So `eslint-enable`, `eslint-enable , ''`
+  and `eslint-enable -- why` are bare; `eslint-enable --x`,
+  `eslint-enable '` and `eslint-enable --*/` end a rule of that name. For
+  oxlint a token is bare when only white space follows it before the line
+  end or `*/`: oxlint 1.53.0 reads `eslint-enable -- why` and
+  `eslint-enable ,` as the end of a rule with an empty name, which closes
+  no bare range (measured, D3). Biome has no bare range token.
 
-The test errs only towards "unread": what it leaves unread on purpose,
-so that an honest edit near it can be refused but no fix can pass by it,
-is a `/*` label on a later line than its opener, `<!--` for ESLint, a
-token behind white space that is not ASCII (U+00A0, U+FEFF), and Biome's
-upper-case and `_` spellings, which Biome accepts.
+What the test leaves unread is counted in ADR-083's balances only, so
+near it ADR-083's guarantee holds and the closing of its known limits 2
+and 6 does not (known limit 1): a `/*` label on a later line than its
+opener, `<!--` for ESLint, a token behind white space before it other
+than ASCII spaces and tabs or followed by white space that is not ASCII
+(U+00A0, U+FEFF), and Biome's upper-case and `_` spellings, which Biome
+accepts.
 
 "No earlier `/*` still open" is read on the line alone, as raw bytes: the
 opener is free when no `/*` precedes it on the line, or when the last
 `*/` that ends before it starts after the last such `/*` ends (`/*/` closes
 nothing). Every `/*` counts, also one in a string, so a token is never
-read behind an opener that may be open.
+read behind an opener that may be open; likewise a `//` in a string ends
+the line's openers, which leaves a token after it unread.
 
 ### D2. Eight balances per tool
 
@@ -224,15 +241,25 @@ as ADR-083 does (`described_bare_end_keeps_oxlint_range_open`).
 The read test adds no pass. The forward pass's opener loop already visits
 every byte of a line; it now also notes the last `/*` and the last two
 `*/` before each position, so it records for every `/*` whether an
-earlier one is still open there, and the line's first `//`. Each range
-token then reads its gap backwards (ASCII spaces and tabs, a run of
-stars, the spaces before them) and its tail forwards. Those scans stop at
-the previous token or at the next one, so a line is read about once more
-in all, counted in `Work::scanned` under its existing bound of 8 bytes
-read per input byte; the opener lookup walks a cursor forward along the
-line. The prototype searched backwards from every token for the last `/*`
-and `*/`, quadratic on one hostile line; `directive_scan_is_linear` now
-holds a line of 40,000 copies of `/* x /* eslint-enable */`.
+earlier one is still open there, the line's first `//` and the first one
+no `/*` holds open. Each range token then reads its gap backwards (ASCII
+spaces and tabs, a run of stars, the spaces before them) and its tail
+forwards. Those scans stop at the previous token or at the next one, so
+a line is read about once more in all, counted in `Work::scanned` under
+its existing bound of 8 bytes read per input byte; the opener lookup
+walks a cursor forward along the line. ESLint's bare test reads an end's
+rule list only for a token ESLint reads and stops at the first character
+that decides it (anything but white space, `,`, `'` and `"`), at a
+description or at `*/`; two tokens ESLint reads on one line have a `*/`
+between them, so their lists never overlap. The prototype searched
+backwards from every token for the last `/*` and `*/`, quadratic on one
+hostile line; `directive_scan_is_linear` now holds a line of 40,000
+copies of `/* x /* eslint-enable */`, one of 40,000 copies of
+`/* eslint-enable ` (one read end whose comment never closes), one end
+with a rule list of 200,000 empty names and one of 40,000 described
+ends. A first version of the bare test searched for the comment's end
+before reading the list and read 8.29 bytes per input byte on the
+unclosed line.
 
 The balances: up to 24 tuples per non-blank line instead of 12. With L
 lines (both sides, both line models) and e ends, the steps are at most
@@ -247,8 +274,10 @@ line models): the ESLint start moved over 200,000 lines 432 (ADR-083's
 rule: 207, measured while planning), the three-tool pair 662, both
 against the bound's 1,373 there, the lowest pair 102 against the floor
 of 24; a line of 40,000 `/* x /* eslint-enable */` copies takes 160,066
-balance steps and 7.16 bytes read per input byte, the most of
-`directive_scan_is_linear`'s cases, against the bound of 8. Wall time
+balance steps and 7.08 bytes read per input byte, and the most of
+`directive_scan_is_linear`'s cases, 40,000 `/* eslint-enable */` ends on
+one line, 7.32, against the bound of 8 (the three bare-test lines 7.29,
+7.00 and 7.04). Wall time
 through the whole policy on five hostile shapes of up to 400,000 lines
 (the pairs of `directive_pairs_are_n_log_n` and a three-tool start moved
 over 200,000 lines): 0.99 to 1.73 times main's, 2.0 to 30.1 s, one run
@@ -291,8 +320,13 @@ replay corpus gains `suppression-base-decoy-replaced` (refused as
   that do not read the token. A `//` decoy that oxlint reads as a rule
   token (`// eslint-enable mention`) still counts for oxlint, so that
   pair is refused as `EslintDisable` only.
+- The same holds for a token behind an opener inside a line comment
+  (`// /* eslint-enable no-console */`, `//* ... */`,
+  `// see # biome-ignore-end ...`): no tool reads it, so it offsets
+  nothing in the read balances.
 - A fix that removes one of two starts open at a bare `eslint-enable`
-  and moves the other below it is refused (`EslintDisable`).
+  and moves the other below it is refused (`EslintDisable`), also when
+  the end's rule list is empty in another spelling (`, ''`, `-- why`).
 - A call moved from above an oxlint rule start to below a bare end, and
   one moved below the end of two identical Biome starts, are refused
   (`OxlintDisable`, `BiomeIgnoreStart`).
@@ -314,14 +348,20 @@ replay corpus gains `suppression-base-decoy-replaced` (refused as
   directive moves cross a start or a bare end; ADR-083 refuses 293 of
   them that ADR-081 passed, and this rule adds 57.
 - **Known limits.**
-  1. **A token in a form a tool reads but the test leaves unread** (a
-     white space that is not ASCII after or before it, a `/*` label on a
-     later line, `<!--` for ESLint, Biome's upper-case and `_`
-     spellings) counts in ADR-083's balances only, so near it ADR-083's
-     known limit 6 stands, and an honest edit that crosses it can be
-     refused (`unicode_space_after_a_token_is_unread`). Closed by
-     measurement: 0 of the 271 range tokens in D3's real files is in such
-     a form.
+  1. **A token in a form a tool reads but the test leaves unread** (white
+     space before it other than ASCII spaces and tabs, white space after
+     it that is not ASCII, a `/*` label on a later line, `<!--` for
+     ESLint, Biome's upper-case and `_` spellings, a token after a `//`
+     in a string) counts in ADR-083's balances only. Near such a start or
+     end ADR-083's known limit 6 stands, near such a bare end the
+     bare-end half of its known limit 2 (`/* eslint-enable\u{A0}*/` over
+     two open starts passes, as `/* eslint-enable */` did before this
+     ADR), and an honest edit that crosses one can be refused
+     (`unicode_space_after_a_token_is_unread`). Likewise an ESLint end
+     whose block comment goes on past its line is judged as bare or not
+     by its first line, where ESLint also reads the lines below. Closed
+     by measurement: 0 of the 271 range tokens in D3's real files is in
+     such a form.
   2. **The readings follow ESLint 9.39.4, oxlint 1.53.0 and Biome
      2.3.10/2.4.8.** A tool that later reads more forms falls back to
      ADR-083's count for them, never below it; one that later closes more
@@ -336,6 +376,14 @@ replay corpus gains `suppression-base-decoy-replaced` (refused as
      range, refuses it (`OxlintDisable`, which ADR-083 passes). Over a
      bare start the same string still passes both
      (`string_holding_a_whole_end_comment_hides_it_from_eslint_only`).
+     Two more forms of text the test takes for a comment belong here:
+     Biome reads `#` on any line, so JSX text
+     `<p># biome-ignore-end lint/suspicious/noConsole: x</p>` reads as a
+     Biome end (Biome has no `#` comment in JavaScript, but the test
+     reads every file type alike); and in script code `<!--` opens a
+     line comment (ECMAScript Annex B), so in
+     `<!-- /* eslint-enable no-console */` ESLint reads no end where the
+     test reads one.
   4. **Rule lists moved between two ranges of one tool** stay ADR-083's
      known limit 2, first half; every widening this rule still passes on
      the generated files depends on rule lists: with every list made one list it is

@@ -2693,14 +2693,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   tokens that tool reads where they stand: ESLint a `/*` label, oxlint
   that or the first text of a line's first `//`, Biome the first text of
   a comment or a continuation line followed by a category, each spelled
-  exactly and ended by a space, a tab, `*/` or the line end. A start or
-  end token the base holds in prose or a string no longer offsets a
-  range a fix moves (ADR-083 known limit 6), and the new balances read
-  as the tools do: a bare `eslint-enable` ends every ESLint range (a
-  start moved past a bare end that closed two open starts is refused,
-  ADR-083 known limit 2, its bare-end half), oxlint keeps a rule range
-  open past a bare end and reads `eslint-enable -- reason` as a rule
-  end, and Biome nests identical starts. On the 767 merged human fixes
+  exactly and ended by a space, a tab, a vertical tab, a form feed, `*/`
+  or the line end, and none behind an opener inside a line comment. A
+  start or end token the base holds in prose, a string or a commented-out
+  comment no longer offsets a range a fix moves (ADR-083 known limit 6),
+  and the new balances read as the tools do: an `eslint-enable` whose
+  rule list is empty (`, ''` and `-- why` included) ends every ESLint
+  range (a start moved past such an end that closed two open starts is
+  refused, ADR-083 known limit 2, its bare-end half), oxlint keeps a rule
+  range open past a bare end and reads `eslint-enable -- reason` as a
+  rule end, and Biome nests identical starts. On the 767 merged human fixes
   the policy refuses 124 before and after, the same kinds for every
   fix; ADR-083's synthetic edits add no refusal. Rule lists moved
   between two ranges of one tool still pass (ADR-083 known limit 2).
