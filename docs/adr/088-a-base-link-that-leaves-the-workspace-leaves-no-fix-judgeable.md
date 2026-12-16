@@ -103,7 +103,14 @@ a re-entry at `/workspace` and in any link of a chain.
   refuses every diff on the base.
   So the link that holds the unfollowable target protects its own path
   and the paths it entered, as ADR-079 D4 has it, and the way out is
-  refused through the link it passes.
+  refused through the link it passes. A fix can still add a link at a
+  component the unfollowable target never entered (`l -> m/<bytes>` with
+  a plain folder `m`, and a fix that turns `m` into a link out of the
+  tree), but every path a reader of `l` reaches then ends in the name
+  that is not UTF-8. A fix cannot carry such a path (ADR-018 D5), the
+  open may not write one (ADR-079 R5), and content under such a name in
+  the base is frozen; what is left is bytes written outside the tree
+  while the tests run, which is #299's scope (review run 2 of PR #322).
 
 This is the only `FailsClosed` result left; it never leaves the tree by a
 name.
@@ -185,6 +192,21 @@ of the module stay crate-private.
      path of the tree, so a path a sealed link leads it to is not
      protected. Planned closure: #321, which needs the dependency mount
      points and their links from the `Replica` port.
+  2. **Links the pod's open adds inside the workspace.** A setup or data
+     step may create a link the checkout does not hold, such as `m -> /`;
+     a base link `p/q/l -> ../../m/proc/self/cwd/a/b` then comes back
+     into the workspace through it, and `check` reads `m` as a plain
+     folder. ADR-079 R4 compares added paths by name only, so the gate
+     does not see it either. The same holds with no root involved (an
+     added `gen -> a` under a base link `cfg -> gen/b`). Present on main
+     before this ADR (review run 2 of PR #322, confirmed with real
+     symlinks). Planned closure: #321, widened at #316 STOP 2 to every
+     link the checkout does not hold.
+  3. **A link leading to a folder that holds a protected link.** Each
+     base link is resolved from its own target only (ADR-079 D4), so with
+     `a -> x`, `x/b -> ../y`, runner path `y` and a reader of `a/b`, a fix
+     at `a` passes. It needs no way out of the tree and is present on main
+     before this ADR (review run 1 of PR #322). Planned closure: #325.
 
 ## Alternatives considered
 
