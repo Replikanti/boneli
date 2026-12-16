@@ -401,7 +401,12 @@ const PASSED: &[PlantedOutcome] = &[PlantedOutcome::Passed];
 
 /// A run judged on its report, not green, with the pass case passed and
 /// every case of [`P1_FAILING`] failed: what P1's baseline and plant file
-/// must show.
+/// must show. A case of [`P1_FAILING`] that did not fail is named with
+/// what the report gave it, passed, skipped or missing (#303, ADR-082
+/// D6), so a caller can tell a snapshot that was written or updated from
+/// one the command skipped or left out; J6 reads a case reported twice
+/// first, and the count stands here only for a caller of this function
+/// alone.
 fn shows_all(run: &PlantRun) -> Result<(), String> {
     match run {
         PlantRun::Ran { green: true, .. } => Err(String::from("green")),
@@ -410,8 +415,19 @@ fn shows_all(run: &PlantRun) -> Result<(), String> {
                 return Err(format!("{:?} is not reported passed", PLANT_PASS));
             }
             for case in P1_FAILING {
-                if !case_is(run, case, FAILED) {
-                    return Err(format!("{:?} is not reported failed", case.name()));
+                let name = case.name();
+                match outcomes(run, case)[..] {
+                    [outcome] if FAILED.contains(&outcome) => {}
+                    [PlantedOutcome::Passed] => {
+                        return Err(format!("{name:?} is reported passed, not failed"));
+                    }
+                    [PlantedOutcome::Skipped] => {
+                        return Err(format!("{name:?} is reported skipped, not failed"));
+                    }
+                    [] => return Err(format!("{name:?} is missing from the report")),
+                    ref more => {
+                        return Err(format!("{name:?} is reported {} times", more.len()));
+                    }
                 }
             }
             Ok(())
@@ -1792,5 +1808,83 @@ mod tests {
         assert_eq!(ProbePod::own(CodeCheck::Typecheck), ProbePod::T);
         assert_eq!(ProbePod::L.other(), ProbePod::T);
         assert_eq!(ProbePod::T.other(), ProbePod::L);
+    }
+
+    /// J3's detail and J5's on the plant file name what the report gave a
+    /// P1 case that must fail (#303, comment of 2026-12-15): passed,
+    /// skipped or missing, each in its own words, so a caller tells a
+    /// snapshot that `-u` or a run without `CI` passed from one the
+    /// command skipped or left out of the report.
+    #[test]
+    fn a_case_not_failed_is_named_by_its_outcome() {
+        let (suites, all) = two();
+        for case in P1_FAILING {
+            let name = case.name();
+            let left_out: Vec<_> = P1_SOUND
+                .iter()
+                .copied()
+                .filter(|(c, _)| *c != case)
+                .collect();
+            for (cases, why) in [
+                (
+                    p1_with(case, Passed),
+                    format!("{name:?} is reported passed, not failed"),
+                ),
+                (
+                    p1_with(case, PlantedOutcome::Skipped),
+                    format!("{name:?} is reported skipped, not failed"),
+                ),
+                (left_out, format!("{name:?} is missing from the report")),
+            ] {
+                let baseline = with(
+                    all.clone(),
+                    "api",
+                    PassFail,
+                    Suite,
+                    ran(false, "api", &cases),
+                );
+                assert_eq!(
+                    judge(&suites, &baseline),
+                    Err(Unsound {
+                        rule: JudgeRule::BaselineSurfaces,
+                        suite: Some(s("api")),
+                        detail: format!("the P1 baseline: {why}"),
+                    })
+                );
+                let file = with(
+                    all.clone(),
+                    "api",
+                    PassFail,
+                    File,
+                    ran(false, "api", &cases),
+                );
+                assert_eq!(
+                    judge(&suites, &file),
+                    Err(Unsound {
+                        rule: JudgeRule::SingleSurfaces,
+                        suite: Some(s("api")),
+                        detail: format!("the P1 plant file: {why}"),
+                    })
+                );
+            }
+        }
+        // A case the report holds twice is J6's (`routing`), read first;
+        // `shows_all` alone names the count.
+        let twice = ran(
+            false,
+            "api",
+            &[
+                (Pass, Passed),
+                (Fail, Failed),
+                (Fail, Failed),
+                (Flaky, Failed),
+                (Snapshot, Failed),
+            ],
+        );
+        assert_eq!(
+            shows_all(&twice),
+            Err(format!("{:?} is reported 2 times", Fail.name()))
+        );
+        assert_eq!(shows_all(&ran(false, "api", &P1_SOUND)), Ok(()));
     }
 }

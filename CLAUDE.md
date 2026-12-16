@@ -704,17 +704,19 @@ the env builder's vitest rows (#15, ADR-078 D2) there,
 builder's rig on each replica's repository at its pinned commit, no
 model, a scripted agent proposing a sound vitest configuration derived
 from the replica's (`Ready` within 3 attempts, judged sound, every
-counted file's eight tally lines once, on Documenso a `No test found in
+counted execution's eight tally lines once, every counted run's exact
+failure types (per execution 2 `AssertionError`, 1 `TypeError`, 3
+`Error`, each empty suite an `Error`), on Documenso a `No test found in
 suite` case in a green counted run (Cal.diy's `passWithNoTests` hides
 them) and a check run with passes per file from the report, P2's single
-test not green; Cal.diy's
-without its timezone suite, whose files its unit suite runs too, which
-J7 refuses as a retry) and three dodges on
+test not green; Cal.diy's with all three suites, whose timezone files
+its unit suite runs too, 437 executions per counted run, #303, ADR-082)
+and three dodges on
 its smallest suite (`--retry=2`, `-u`, no `CI`; the judge must refuse the
 first for a planted case that ran twice and the last two at P1 for the
-planted snapshot case, any other refusal fails the row), up to 180 minutes per job (Cal.diy 72.0
-and 83.6 minutes, Documenso 12.0 and 12.7 on x86_64 and arm64, run
-48961770917). The other tests of the target need the
+planted snapshot case reported passed, any other refusal fails the row), up to 180 minutes per job (Cal.diy 45.1
+and 51.8 minutes, Documenso 16.3 and 14.6 on x86_64 and arm64, run
+49597144064). The other tests of the target need the
 network and a prepared host, as the host tests above, and run in the `oci-acceptance`
 workflow on both architectures, weekly and on every PR that touches
 `crates/boneli-data-postgres/**`, `crates/boneli-agent-claude-code/**`,
