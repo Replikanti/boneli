@@ -520,6 +520,7 @@ its version.
      a file its `config_paths` do not list (T6)** pass a build-time
      probe; ADR-075 known limit 3 is the same gap from the operator's
      side. Closure: the per-fix probe in the fix gate, #296.
+     ADR-084 is that probe; what it leaves open is #314.
   2. **A check built for the plants (T4)** passes, and one that draws its
      outcome at random does in one probe of four (D4). The plant texts are
      public: they are in this repository. A command that implements

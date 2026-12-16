@@ -411,10 +411,11 @@ pub fn code_check_label(status: CodeCheckStatus) -> String {
                     changed_files(files)
                 )
             }
-            NotConfiguredReason::NotRead { places, missed } => {
+            NotConfiguredReason::NotRead(misses) => {
                 format!(
-                    "not configured (did not read {missed} of {} probed)",
-                    changed_files(places)
+                    "not configured (did not read {} of {} probed)",
+                    misses.missed(),
+                    changed_files(misses.places())
                 )
             }
             NotConfiguredReason::SetupChangedPlace { places } => format!(

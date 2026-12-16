@@ -2297,6 +2297,10 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     if let Some(places) = &probe_places {
         code_checks::probe_pods(pods, recorder, &held, prepared, workspace, loaded, places);
     }
+    // The per-fix probe's pods (#296, ADR-084 D7), alone.
+    if checks.code_checks.is_some() {
+        code_checks::fix_probe_pods(pods, &held, git, checkout, prepared, loaded, runner_paths);
+    }
 
     // The shapes a failing reproduction test can take, in a pod of their
     // own: in the checkout's pod the baseline would run them too.

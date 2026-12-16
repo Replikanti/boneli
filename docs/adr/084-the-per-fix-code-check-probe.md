@@ -255,11 +255,15 @@ NonZeroU32 }, Failed(CodeCheckFailure), Unknown(UnknownCause),
 NotConfigured(NotConfiguredReason) }`, `CodeCheckFailure { Findings,
 SwitchedOff { missed } }`, `UnknownCause { Outcomes, ProbeBroken }`,
 `NotConfiguredReason { NotDeclared, NotProbed, NoPlace, Unprobeable {
-files }, NotRead { places, missed }, SetupChangedPlace { places },
+files }, NotRead(Misses), SetupChangedPlace { places },
 TooManyPlaces { places } }`, every count `NonZeroU32`. `SwitchedOff`'s
 `missed` counts the changed files planted on the base because the check
 did not read them with the fix, at least one of which it reads on the
-base (D4); `NotRead`'s `missed` is at most its `places`. It replaces `CheckStatus` in
+base (D4). `Misses` holds `NotRead`'s `places` and `missed` as one
+checked value: `Misses::new` refuses a `missed` above `places`, so no
+value with more misses than places can be built, and the in-memory
+store, the file store and the report accept the same values (part 2;
+the run log's form and version stay as below). It replaces `CheckStatus` in
 `FixChecks::lint` and `typecheck`, so a `Passed` without a probe count
 cannot be built and every `NotConfigured` carries its reason.
 `fix_gate` judges `CodeCheckStatus::check_status()`, so the gate's rule
