@@ -1107,7 +1107,8 @@ pub(crate) mod tests {
     fn debug_ticket(world: &World) -> (boneli_app::DebugReport, Vec<boneli_domain::RunEvent>) {
         use boneli_app::{DebugRequest, DebugTicket, EventStore};
         use boneli_domain::{
-            Budget, CheckStatus, CitationStatus, FixChecks, PatchLimits, TestStatus,
+            Budget, CheckStatus, CitationStatus, CodeCheckStatus, FixChecks, PatchLimits,
+            TestStatus,
         };
         use boneli_memory::{
             ForgeScript, MemoryEventStore, MemoryForge, MemoryVerifier, Response, SequentialIds,
@@ -1121,8 +1122,12 @@ pub(crate) mod tests {
                 reproduction_test: TestStatus::Passed,
                 reproduction_test_unchanged: CheckStatus::Passed,
                 previously_green_tests: CheckStatus::Passed,
-                lint: CheckStatus::Passed,
-                typecheck: CheckStatus::Passed,
+                lint: CodeCheckStatus::Passed {
+                    places: std::num::NonZeroU32::MIN,
+                },
+                typecheck: CodeCheckStatus::Passed {
+                    places: std::num::NonZeroU32::MIN,
+                },
             })],
         });
         let forge = MemoryForge::scripted(ForgeScript::default());

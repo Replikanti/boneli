@@ -39,9 +39,10 @@ use boneli_app::{
     Refusal, Refusals, ServiceRefusals, SpecProblem, WorkspaceBytes,
 };
 use boneli_domain::{
-    Budget, BuildEventKind, CheckStatus, Citation, CitationStatus, CommitSha, DomainError,
-    EventKind, EvidenceRef, FixChecks, Patch, PatchLimits, RunEvent, RunId, Stage, TestStatus,
-    Ticket, TicketSource, Transcript, TriageVerdict, UnreadablePath,
+    Budget, BuildEventKind, CheckStatus, Citation, CitationStatus, CodeCheckFailure,
+    CodeCheckStatus, CommitSha, DomainError, EventKind, EvidenceRef, FixChecks, Patch, PatchLimits,
+    RunEvent, RunId, Stage, TestStatus, Ticket, TicketSource, Transcript, TriageVerdict,
+    UnreadablePath,
 };
 use boneli_memory::{
     AgentRequest, AgentScript, ForgeRequest, ForgeScript, GitCommit, MemoryAgent, MemoryEventStore,
@@ -1103,8 +1104,12 @@ fn passing_checks() -> FixChecks {
         reproduction_test: TestStatus::Passed,
         reproduction_test_unchanged: CheckStatus::Passed,
         previously_green_tests: CheckStatus::Passed,
-        lint: CheckStatus::Passed,
-        typecheck: CheckStatus::Passed,
+        lint: CodeCheckStatus::Passed {
+            places: std::num::NonZeroU32::MIN,
+        },
+        typecheck: CodeCheckStatus::Passed {
+            places: std::num::NonZeroU32::MIN,
+        },
     }
 }
 
@@ -1526,7 +1531,7 @@ pub fn hand_written() -> Vec<AppScenario> {
         AppScenario {
             verifier: VerifierScript {
                 verify_fix: vec![Response::Answer(FixChecks {
-                    lint: CheckStatus::Failed,
+                    lint: CodeCheckStatus::Failed(CodeCheckFailure::Findings),
                     ..passing_checks()
                 })],
                 ..delivering_verifier()

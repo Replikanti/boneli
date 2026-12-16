@@ -2662,6 +2662,24 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   detail and J5's on the plant file name a planted case that did not
   fail as reported passed, reported skipped or missing from the report,
   and the snapshot dodges' rows require "passed".
+- Code-check statuses with what the gate observed (#296 part 1, ADR-084
+  proposed): `FixChecks::lint` and `typecheck` are now
+  `boneli_domain::CodeCheckStatus`, whose `Passed` carries the number of
+  changed files the per-fix probe planted, `Failed` a `Findings` or
+  `SwitchedOff { missed }`, `Unknown` its cause (`Outcomes`,
+  `ProbeBroken`) and `NotConfigured` its reason (`NotDeclared`,
+  `NotProbed`, `NoPlace`, `Unprobeable`, `NotRead`, `SetupChangedPlace`,
+  `TooManyPlaces`), every count a `NonZeroU32`; `fix_gate` judges each
+  by its case, so the gate's
+  verdicts do not change. Until the probe lands in part 2, the verifier
+  reports a check that is clean on the fix as `NotConfigured(NotProbed)`,
+  so no code check is `Passed` without it. The run log goes to format
+  version 5 with these statuses as objects, a count of 0 and a `NotRead`
+  that missed more places than it planted refused; version 4 logs are
+  refused by their version. The pull request names the case and the reason with
+  counts only, and `Passed` reads "clean; read every changed file it
+  could be probed in: N". The domain corpus gains nine fix scenarios,
+  one per case and reason not yet in it, so the replay gate renders each.
 
 ### Changed
 

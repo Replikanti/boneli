@@ -21,8 +21,8 @@ use boneli_app::{
     Attached, BranchName, CheckoutId, CommitInfo, Git, GitError, PullRequest, RelativePath, RepoUrl,
 };
 use boneli_domain::{
-    CheckStatus, Citation, CommitSha, EvidenceRef, FixChecks, RunId, TestStatus, Ticket,
-    TicketSource, Usage,
+    CheckStatus, Citation, CodeCheckStatus, CommitSha, EvidenceRef, FixChecks, NotConfiguredReason,
+    RunId, TestStatus, Ticket, TicketSource, Usage,
 };
 use boneli_forge_github::{
     App, ClientId, ForgeConfig, GitHubForge, GitHubRepository, InstallationTokens, Limits,
@@ -547,8 +547,10 @@ pub fn request() -> PullRequest {
             reproduction_test: TestStatus::Passed,
             reproduction_test_unchanged: CheckStatus::Passed,
             previously_green_tests: CheckStatus::Passed,
-            lint: CheckStatus::NotConfigured,
-            typecheck: CheckStatus::Passed,
+            lint: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared),
+            typecheck: CodeCheckStatus::Passed {
+                places: std::num::NonZeroU32::MIN,
+            },
         },
         spent: Usage {
             cost_micro_usd: 1_234_567,

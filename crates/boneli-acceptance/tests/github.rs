@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use boneli_app::{Attached, Forge, Git, PullRequest, RepoUrl, TreePath};
 use boneli_domain::{
-    CheckStatus, Citation, CommitSha, EvidenceRef, FixChecks, RunId, TestStatus, Ticket,
-    TicketSource, Usage,
+    CheckStatus, Citation, CodeCheckStatus, CommitSha, EvidenceRef, FixChecks, NotConfiguredReason,
+    RunId, TestStatus, Ticket, TicketSource, Usage,
 };
 use boneli_forge_github::{
     App, ClientId, ForgeConfig, GitHubForge, GitHubRepository, InstallationTokens, Limits,
@@ -599,8 +599,10 @@ fn opens_a_pull_request_on_the_test_repository() {
             reproduction_test: TestStatus::Passed,
             reproduction_test_unchanged: CheckStatus::Passed,
             previously_green_tests: CheckStatus::Passed,
-            lint: CheckStatus::NotConfigured,
-            typecheck: CheckStatus::Passed,
+            lint: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared),
+            typecheck: CodeCheckStatus::Passed {
+                places: std::num::NonZeroU32::MIN,
+            },
         },
         spent: Usage {
             cost_micro_usd: 1_234_567,
