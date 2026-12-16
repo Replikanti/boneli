@@ -6058,13 +6058,15 @@ pub mod replica {
     /// violation detail starts with its name (ADR-080, D3).
     pub const PROBE_POD_CHECKS: &[&str] = &["after-runs", "after-error", "without-checks"];
 
-    /// The four sub-checks of `probe-checks-creates-an-absent-file`; each
+    /// The six sub-checks of `probe-checks-creates-an-absent-file`; each
     /// violation detail starts with its name (#314, ADR-091 D1).
     pub const PROBE_ABSENT_CHECKS: &[&str] = &[
         "created-before-setup",
         "created-after-setup",
         "absent-for-setup",
         "setup-made-it",
+        "shared-directory",
+        "nested-directories",
     ];
 
     /// The four sub-checks of `probe-checks-names-what-its-output-names`;
@@ -7663,16 +7665,25 @@ pub mod replica {
     /// when setup ran; `setup-made-it`, on [`Replicas::setup_rewrites`],
     /// whose setup writes a file at [`Replicas::made`]'s path, that file
     /// gets no planted bytes: the typecheck is `Clean` and the path is
-    /// named in `skipped`. A fix gate's base pod plants a file the fix
+    /// named in `skipped`. `shared-directory` and `nested-directories`,
+    /// on [`Replicas::probe_config`] as `absent-for-setup`: two files the
+    /// base lacks in one call, [`Replicas::absent_lint`] and a second
+    /// beside it in its directory (`other-<name>`), then
+    /// [`Replicas::absent_lint`] and a second in a directory beneath its
+    /// own (`nested/<name>`), each with [`Replicas::absent_type`]'s bytes,
+    /// still give both runs: the write-back before setup removed both
+    /// files and every directory made for them. A fix gate's base pod plants a file the fix
     /// adds where the base has nothing; a probe that could not create it
     /// would leave every added file without base evidence, one that left
     /// it for setup would build something the base is not, and one that
     /// wrote over what setup made would report a plant the check never
-    /// had to see.
+    /// had to see. A fix that adds a new directory of several files puts
+    /// them all in one pod; a write-back that removed a made directory
+    /// before a later file in it would fail that pod.
     fn probe_checks_creates_an_absent_file<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
         let clause = "probe-checks-creates-an-absent-file";
-        let [before, after, absent, made] = PROBE_ABSENT_CHECKS else {
-            return Err(violation(PORT, clause, String::from("four sub-checks")));
+        let [before, after, absent, made, shared, nested] = PROBE_ABSENT_CHECKS else {
+            return Err(violation(PORT, clause, String::from("six sub-checks")));
         };
         for file in [&r.absent_lint, &r.absent_type, &r.made] {
             ensure(file.base.is_none(), PORT, clause, || {
@@ -7743,7 +7754,51 @@ pub mod replica {
                      gave {got:?}, expected both runs, a clean typecheck and {want:?} skipped"
                 )
             },
-        )
+        )?;
+        let first = r.absent_lint.path.as_str();
+        let (parent, name) = first.rsplit_once('/').ok_or_else(|| {
+            violation(
+                PORT,
+                clause,
+                format!("fixture: {first:?} lies beneath no directory"),
+            )
+        })?;
+        let prepared = prepare(r, clause, &r.probe_config)?;
+        for (sub, second) in [
+            (shared, format!("{parent}/other-{name}")),
+            (nested, format!("{parent}/nested/{name}")),
+        ] {
+            let second = RelativePath::parse(&second).map_err(|problem| {
+                violation(
+                    PORT,
+                    clause,
+                    format!("fixture: {second:?} is no path: {problem:?}"),
+                )
+            })?;
+            let files = [
+                r.absent_lint.clone(),
+                ProbeFile {
+                    path: second,
+                    ..r.absent_type.clone()
+                },
+            ];
+            let got = r.adapter.probe_checks(&prepared, &r.workspace, &files);
+            ensure(
+                got.as_ref().is_ok_and(|p| p.runs.len() == 2),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "{sub}: probe_checks with {:?} and {:?}, both absent from the base, \
+                         gave {got:?}, expected both runs: the write-back removed both files \
+                         and every directory made for them",
+                        files[0].path.as_str(),
+                        files[1].path.as_str()
+                    )
+                },
+            )?;
+        }
+        Ok(())
     }
 
     /// `probe_checks` gives, for each run, the files given whose path its

@@ -67,7 +67,12 @@ anything at the path, fails the call. Where a check after setup follows,
 the file is removed again, and so are exactly the directories made for
 it, deepest first, so setup runs on the base tree; a removal that fails
 (a check before setup wrote into such a directory) fails the call, since
-setup would otherwise see a tree that is not the base. After setup the
+setup would otherwise see a tree that is not the base. The removals go
+in the reverse of the creates' order: a directory one file's create made
+can hold only files created after it and the directories their creates
+made, so it is empty when its own removal comes. Two new files in one
+new directory, the common shape of a fix that adds a module, are one
+call (review run 1 found the creation order failing there). After setup the
 file is created again only when nothing is at the path and every
 existing ancestor is a directory and no link; otherwise setup made
 something there, and the path is named in `skipped` as a file setup
@@ -109,10 +114,26 @@ ANSI CSI sequences are removed first; then the path, bare, after `./` or
 after one of `roots` (the pod adapter passes `/workspace/`), either
 
 - at a token start (start of the output, after a line end, a blank,
-  `(`, `[`, `"` or `'`) and followed by `:` or `(` and an ASCII digit:
-  `tsc` in both modes (`P(12,3)`, `P:12:3`), Biome, oxlint, ESLint's
-  compact format and `node`'s syntax errors; or
-- as a whole line, one trailing `\r` ignored: ESLint's stylish format.
+  `(`, `[`, `"` or `'`) and followed by `:` or `(` and a line number of
+  at least 1: `tsc` in both modes (`P(12,3)`, `P:12:3`), Biome, oxlint,
+  ESLint's unix format and `node`'s syntax errors; or
+- as a whole line, one trailing `\r` ignored, with an indented
+  `line:column` line right under it whose line is at least 1: ESLint's
+  stylish format.
+
+Line 0 is no location, and a header alone is no name. ESLint reports a
+file named on its command line that it did not lint (an ignore
+pattern matches it, or no configuration object covers it) as a warning
+at `0:0`: under the file's absolute path as a header in the stylish
+format (`  0:0  warning  File ignored because of a matching ignore
+pattern. ...`) and as `P:0:0: File ignored ...` in the unix format,
+measured on ESLint 9.39.4 and eslint-formatter-unix 9.0.1 (review run 1
+of the first pull request). Counted, that report would be a name for a
+file the check never read, and on a red base a false `SwitchedOff`. The
+tools above number lines from 1, so a diagnostic in a file they read is
+never lost; ESLint's
+compact format (`P: line 1, col 1, ...`) is in neither form and names
+nothing.
 
 A longer path that ends with the place's path, more after the path, a
 quoted import specifier (`'./x.ts'`) and a mention inside a sentence
@@ -212,7 +233,8 @@ fix and how many places were sampled.
 Two `Replica` clauses, each sub-check with a mutant that fails it and no
 other (ADR-004): `probe-checks-creates-an-absent-file`
 (`created-before-setup`, `created-after-setup`, `absent-for-setup`,
-`setup-made-it`) and `probe-checks-names-what-its-output-names`
+`setup-made-it`, `shared-directory`, `nested-directories`) and
+`probe-checks-names-what-its-output-names`
 (`named`, `unnamed`, `whole-output`, `in-order`). The memory adapter
 models both: an absent file is planted only for the checks it is made
 for, and a check's synthetic output names each file in its scope that

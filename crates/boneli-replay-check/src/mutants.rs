@@ -11,7 +11,7 @@
 //! detail that held an address or other nondeterministic text would fail
 //! the replay like run data does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
@@ -4289,6 +4289,14 @@ enum ReplicaBug {
     ProbeAbsentLeftForSetup,
     /// `probe_checks` plants over what setup made at an absent file's path.
     ProbeAbsentPlantsOverMade,
+    /// `probe_checks` writes back the files the base lacks in the order
+    /// it created them, each file and then its made directories, so a
+    /// directory a later file sits in is not empty (#314, review run 1).
+    ProbeAbsentRemovedInCreationOrder,
+    /// `probe_checks` removes every file the base lacks first, then each
+    /// file's made directories in the order it created the files, so a
+    /// directory another file's create made beneath it is still there.
+    ProbeAbsentDirsAfterFiles,
     /// `probe_checks` names no file (#314, ADR-091 D2).
     ProbeNamesNone,
     /// `probe_checks` names every file given.
@@ -4389,7 +4397,7 @@ struct ReplicaMutant {
     /// The configuration bytes of each layer `prepare` gave
     /// (`ProbeBeforeSetupIgnoresFiles`, `ProbeAfterSetupIgnoresFiles`,
     /// the two `OnPrepared` ones, `ProbeWritesWithoutACheckBefore`,
-    /// `ProbeAbsentBeforeSetupOnly`) and
+    /// `ProbeAbsentBeforeSetupOnly`, the two write-back ones) and
     /// the workspace it was given.
     prepared_from: Mutex<BTreeMap<String, (Vec<u8>, WorkspaceBytes)>>,
 }
@@ -4504,6 +4512,8 @@ impl Replica for ReplicaMutant {
             | ReplicaBug::ProbeBeforeSetupOnPrepared
             | ReplicaBug::ProbeAfterSetupOnPrepared
             | ReplicaBug::ProbeAbsentBeforeSetupOnly
+            | ReplicaBug::ProbeAbsentRemovedInCreationOrder
+            | ReplicaBug::ProbeAbsentDirsAfterFiles
             | ReplicaBug::ProbeWritesWithoutACheckBefore => {
                 let report = self.inner.prepare(config, workspace, egress);
                 if let Ok(prepared) = &report.result {
@@ -4879,6 +4889,32 @@ impl Replica for ReplicaMutant {
                             run.status = ExitStatus::Code(REPLICA_TYPE_FAILURE_EXIT);
                         }
                     }
+                }
+                Ok(got)
+            }
+            ReplicaBug::ProbeAbsentRemovedInCreationOrder
+            | ReplicaBug::ProbeAbsentDirsAfterFiles => {
+                let got = self.inner.probe_checks(prepared, workspace, files)?;
+                let bytes = Mutex::lock(&self.prepared_from)
+                    .expect("not poisoned")
+                    .get(prepared.as_str())
+                    .map(|(bytes, _)| bytes.clone())
+                    .ok_or(ReplicaError::UnknownPrepared)?;
+                let after = replica_after_setup_checks(&bytes);
+                let both_sides = replica_script_of(&bytes).is_some_and(|script| {
+                    !after.is_empty() && script.checks.iter().any(|c| !c.after_setup)
+                });
+                let tree = unpack_tree(workspace.as_bytes()).unwrap_or_default();
+                let absent: Vec<&str> = files
+                    .iter()
+                    .filter(|f| f.base.is_none())
+                    .map(|f| f.path.as_str())
+                    .collect();
+                let files_first = matches!(self.bug, ReplicaBug::ProbeAbsentDirsAfterFiles);
+                if both_sides && replica_write_back_fails(&tree, &absent, files_first) {
+                    return Err(ReplicaError::Failed {
+                        detail: String::from("the removal: rmdir: Directory not empty"),
+                    });
                 }
                 Ok(got)
             }
@@ -6192,12 +6228,8 @@ fn replica_before_setup_failing_script() -> ReplicaScript {
 /// bytes: what the probe mutants that ignore the files on one side of
 /// setup read.
 fn replica_after_setup_checks(bytes: &[u8]) -> Vec<CodeCheck> {
-    let script = match bytes {
-        b"replica-probe" | b"replica-probe-unguarded" => replica_probe_script(),
-        b"replica-probe-after-only" => replica_probe_after_only_script(),
-        b"replica-checks-first" => replica_checks_first_script(),
-        b"replica-checks" => replica_checks_script(),
-        _ => return Vec::new(),
+    let Some(script) = replica_script_of(bytes) else {
+        return Vec::new();
     };
     script
         .checks
@@ -6205,6 +6237,73 @@ fn replica_after_setup_checks(bytes: &[u8]) -> Vec<CodeCheck> {
         .filter(|c| c.after_setup)
         .map(|c| c.check)
         .collect()
+}
+
+/// The script of the configuration whose bytes are `bytes`, for the ones
+/// with checks on a side of setup the probe mutants look at.
+fn replica_script_of(bytes: &[u8]) -> Option<ReplicaScript> {
+    Some(match bytes {
+        b"replica-probe" | b"replica-probe-unguarded" => replica_probe_script(),
+        b"replica-probe-after-only" => replica_probe_after_only_script(),
+        b"replica-checks-first" => replica_checks_first_script(),
+        b"replica-checks" => replica_checks_script(),
+        _ => return None,
+    })
+}
+
+/// Whether a write-back of `paths`, files `tree` lacks and created in
+/// that order with every missing ancestor made, meets an `rmdir` of a
+/// directory something is still beneath (#314, ADR-091 D1). Each file's
+/// made directories go deepest first, file by file in creation order;
+/// `files_first` removes every file before the first directory, else each
+/// file goes just before its own directories.
+fn replica_write_back_fails(
+    tree: &BTreeMap<TreePath, Vec<u8>>,
+    paths: &[&str],
+    files_first: bool,
+) -> bool {
+    let ancestors = |p: &str| -> Vec<String> {
+        p.match_indices('/')
+            .map(|(k, _)| String::from(&p[..k]))
+            .collect()
+    };
+    let mut entries: BTreeSet<String> = BTreeSet::new();
+    for key in tree.keys() {
+        let key = String::from_utf8_lossy(key.as_bytes()).into_owned();
+        entries.extend(ancestors(&key));
+        entries.insert(key);
+    }
+    let mut made: Vec<Vec<String>> = Vec::new();
+    for p in paths {
+        let dirs: Vec<String> = ancestors(p)
+            .into_iter()
+            .filter(|a| !entries.contains(a))
+            .collect();
+        entries.extend(dirs.iter().cloned());
+        entries.insert(String::from(*p));
+        made.push(dirs);
+    }
+    let rmdirs = |entries: &mut BTreeSet<String>, dirs: &[String]| {
+        for d in dirs.iter().rev() {
+            let prefix = format!("{d}/");
+            if entries.iter().any(|e| e.starts_with(&prefix)) {
+                return false;
+            }
+            entries.remove(d);
+        }
+        true
+    };
+    if files_first {
+        for p in paths {
+            entries.remove(*p);
+        }
+        made.iter().any(|dirs| !rmdirs(&mut entries, dirs))
+    } else {
+        paths.iter().zip(&made).any(|(p, dirs)| {
+            entries.remove(*p);
+            !rmdirs(&mut entries, dirs)
+        })
+    }
 }
 
 /// A file of [`replica_workspace`] with a check's finding line planted
@@ -6878,6 +6977,11 @@ pub fn mutants() -> Vec<Mutant> {
         ),
         replica_probe_absent("absent-for-setup", ReplicaBug::ProbeAbsentLeftForSetup),
         replica_probe_absent("setup-made-it", ReplicaBug::ProbeAbsentPlantsOverMade),
+        replica_probe_absent(
+            "shared-directory",
+            ReplicaBug::ProbeAbsentRemovedInCreationOrder,
+        ),
+        replica_probe_absent("nested-directories", ReplicaBug::ProbeAbsentDirsAfterFiles),
         replica_probe_named("named", ReplicaBug::ProbeNamesNone),
         replica_probe_named("unnamed", ReplicaBug::ProbeNamesEveryFile),
         replica_probe_named("whole-output", ReplicaBug::ProbeNamesFromTail),

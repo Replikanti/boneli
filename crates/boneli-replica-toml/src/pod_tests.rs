@@ -5724,6 +5724,85 @@ fn probe_absent_dirs_removed_deepest_first() {
     );
 }
 
+/// Files the base lacks that share a made directory, or lie one in a
+/// directory made beneath another's, are written back in reverse creation
+/// order (#314, ADR-091 D1): each removal takes its file and exactly the
+/// directories its create made, deepest first, after every later file
+/// and its directories are gone, so no `rmdir` meets a directory another
+/// file of the call still holds. Both runs come, each check finds the
+/// plants, and nothing is skipped.
+#[test]
+fn probe_absent_files_sharing_made_dirs_are_written_back() {
+    let rig = probe_rig();
+    let prepared = rig.prepare(&probe_config()).expect("prepare");
+    // Per case: its name, the two files in creation order, and each
+    // removal's arguments: the file, then the directories it made.
+    type Case<'a> = (&'a str, [&'a str; 2], Vec<Vec<&'a str>>);
+    let cases: [Case; 3] = [
+        (
+            "shared",
+            ["src/new/deep/added.ts", "src/new/deep/other.ts"],
+            vec![
+                vec!["/workspace/src/new/deep/other.ts"],
+                vec![
+                    "/workspace/src/new/deep/added.ts",
+                    "/workspace/src/new/deep",
+                    "/workspace/src/new",
+                ],
+            ],
+        ),
+        (
+            "nested",
+            ["src/new/x.ts", "src/new/deep/y.ts"],
+            vec![
+                vec!["/workspace/src/new/deep/y.ts", "/workspace/src/new/deep"],
+                vec!["/workspace/src/new/x.ts", "/workspace/src/new"],
+            ],
+        ),
+        (
+            "nested, deepest given first",
+            ["src/new/deep/y.ts", "src/new/x.ts"],
+            vec![
+                vec!["/workspace/src/new/x.ts"],
+                vec![
+                    "/workspace/src/new/deep/y.ts",
+                    "/workspace/src/new/deep",
+                    "/workspace/src/new",
+                ],
+            ],
+        ),
+    ];
+    for (case, [a, b], want) in cases {
+        let before = rig.sandbox.execs().len();
+        let probed = rig
+            .pods
+            .probe_checks(
+                &prepared,
+                &workspace(),
+                &[
+                    absent_file(a, "lint-finding"),
+                    absent_file(b, "type-finding"),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(probed.skipped, [], "{case}");
+        let got: Vec<_> = probed.runs.iter().map(|r| r.outcome).collect();
+        assert_eq!(
+            got,
+            [CodeCheckOutcome::Findings, CodeCheckOutcome::Findings],
+            "{case}"
+        );
+        let removals: Vec<Vec<String>> = rig.sandbox.execs()[before..]
+            .iter()
+            .filter(|c| c.args.get(1).map(String::as_str) == Some(PROBE_REMOVE))
+            .map(|c| c.args[3..].to_vec())
+            .collect();
+        assert_eq!(removals, want, "{case}");
+    }
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    assert_eq!(rig.pods.release(&prepared), Ok(()));
+}
+
 /// A check before setup that writes into a directory made for a file the
 /// base lacks leaves it not empty: the write-back fails, the probe is
 /// `Failed` naming the file, and no pod is left (#314, ADR-091 D1).

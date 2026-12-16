@@ -2755,13 +2755,17 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   at the path; the pod adapter creates the file and its missing
   directories before the checks (`PROBE_CREATE`), removes exactly those,
   deepest first, before services and setup (`PROBE_REMOVE`, which fails
-  the probe when a check wrote into one), and after setup creates it
+  the probe when a check wrote into one; the files go in reverse creation
+  order, so two new files in one new directory write back), and after
+  setup creates it
   again only where nothing is at the path (`PROBE_LOOK_ABSENT`), else
   names it in `skipped`. `ProbedChecks::named` holds, per run, the given
   files whose path the run's whole standard error or standard output
-  names at a diagnostic location or as a whole line
-  (`boneli_app::output_names`, before the cut to the tail). Two
-  `Replica` contract clauses with eight mutants: 181 clauses and 248
+  names at a diagnostic location of line 1 or more, or as a whole line
+  with such a `line:column` line under it, so ESLint's `0:0` report of a
+  file it did not lint names nothing (`boneli_app::output_names`, before
+  the cut to the tail). Two
+  `Replica` contract clauses with ten mutants: 181 clauses and 250
   mutant cases. No gate uses either yet: the verifier and the env
   builder pass `Some(base)` and ignore `named`.
 

@@ -576,11 +576,20 @@ const TOKEN_STARTS: [u8; 8] = *b"\n\r \t([\"'";
 ///
 /// - **location**: at a token start (the start of the output, or after a
 ///   line end, a blank, `(`, `[`, `"` or `'`) and followed by `:` or `(`
-///   and an ASCII digit, as `tsc` (`P(12,3)`, `P:12:3`), Biome, oxlint,
-///   ESLint's compact format and `node`'s syntax errors print a
-///   diagnostic's file;
+///   and a line number of at least 1, as `tsc` (`P(12,3)`, `P:12:3`),
+///   Biome, oxlint, ESLint's unix format and `node`'s syntax errors print
+///   a diagnostic's file;
 /// - **header**: a whole line, one trailing `\r` ignored, as ESLint's
-///   stylish format prints the file above its diagnostics.
+///   stylish format prints the file above its diagnostics, counted only
+///   when one of the indented `line:column` lines right under it has a
+///   line of at least 1.
+///
+/// Line 0 is no location: ESLint reports a file it did not lint (one an
+/// ignore pattern matches, or one no configuration object covers, when
+/// it is named on the command line) as a warning at `0:0` under the
+/// file's header in the stylish format and as `P:0:0:` in the unix one
+/// (measured on ESLint 9.39.4 and eslint-formatter-unix 9.0.1), and the
+/// tools above number lines from 1.
 ///
 /// A longer path that ends with `path`, a path with more after it (an
 /// extension, a quote, a blank) and a mention inside a sentence never
@@ -593,11 +602,23 @@ pub fn output_names(output: &[u8], path: &RelativePath, roots: &[&str]) -> bool 
     let path = path.as_str().as_bytes();
     let mut prefixes: Vec<&[u8]> = vec![b"", b"./"];
     prefixes.extend(roots.iter().map(|r| r.as_bytes()));
-    let header = text.split(|b| *b == b'\n').any(|line| {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let lines: Vec<&[u8]> = text
+        .split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .collect();
+    let header = lines.iter().enumerate().any(|(k, line)| {
         prefixes.iter().any(|p| {
             line.len() == p.len() + path.len() && line.starts_with(p) && line.ends_with(path)
-        })
+        }) && lines[k + 1..]
+            .iter()
+            .take_while(|l| l.first().is_some_and(|b| *b == b' ' || *b == b'\t'))
+            .any(|l| {
+                let l = l.trim_ascii_start();
+                let digits = l.iter().take_while(|b| b.is_ascii_digit()).count();
+                l.get(digits) == Some(&b':')
+                    && l.get(digits + 1).is_some_and(u8::is_ascii_digit)
+                    && from_line_one(&l[..digits])
+            })
     });
     if header {
         return true;
@@ -608,7 +629,13 @@ pub fn output_names(output: &[u8], path: &RelativePath, roots: &[&str]) -> bool 
         let start = from + k;
         let end = start + path.len();
         let located = matches!(text.get(end), Some(b':' | b'('))
-            && text.get(end + 1).is_some_and(u8::is_ascii_digit);
+            && from_line_one(
+                &text[end + 1..]
+                    .iter()
+                    .copied()
+                    .take_while(u8::is_ascii_digit)
+                    .collect::<Vec<u8>>(),
+            );
         if located
             && prefixes.iter().any(|p| {
                 start >= p.len()
@@ -621,6 +648,12 @@ pub fn output_names(output: &[u8], path: &RelativePath, roots: &[&str]) -> bool 
         from = start + 1;
     }
     false
+}
+
+/// Whether `digits`, ASCII digits, are a line number of at least 1: not
+/// empty and not all `0` (#314, ADR-091 D2).
+fn from_line_one(digits: &[u8]) -> bool {
+    digits.iter().any(|b| (b'1'..=b'9').contains(b))
 }
 
 /// The first position of `needle` in `haystack`, which it must not be
@@ -1514,8 +1547,11 @@ mod tests {
             "header\nsrc/a.ts\n  1:1  error",
             "header\r\nsrc/a.ts\r\n  1:1  error",
             "/workspace/src/a.ts\n  1:1 error",
-            "./src/a.ts",
-            "src/a.ts",
+            "./src/a.ts\n\t3:7  warning",
+            "src/a.ts\n  0:0  warning  File ignored\n  10:2  error",
+            "\x1b[4m/workspace/src/a.ts\x1b[24m\n  \x1b[2m2:1\x1b[22m  \x1b[31merror\x1b[39m",
+            "src/a.ts:10:1",
+            "src/a.ts(01,1)",
             "x\rsrc/a.ts:9",
             "\x1b[96msrc/a.ts\x1b[0m:\x1b[93m1\x1b[0m:\x1b[93m1\x1b[0m",
             " \x1b[1;31msrc/a.ts\x1b[0m(3,1)",
@@ -1539,6 +1575,27 @@ mod tests {
             "src/a.ts\r\r\n",
             "",
             "\x1b[96msrc/a.ts\x1b[0m: \x1b[93m1",
+            // A header counts only with a diagnostic line under it.
+            "./src/a.ts",
+            "src/a.ts",
+            "src/a.ts\n",
+            "src/a.ts\n\n  1:1  error",
+            "src/a.ts\nsrc/b.ts\n  1:1  error",
+            "src/a.ts\n  error 1:1",
+            "src/a.ts\n  1:x",
+            // ESLint's report of a file it did not lint, stylish and unix,
+            // as ESLint 9.39.4 prints it: line 0 is no location.
+            "\n/workspace/src/a.ts\n  0:0  warning  File ignored because of a matching ignore \
+             pattern. Use \"--no-ignore\" to disable file ignore settings or use \
+             \"--no-warn-ignored\" to suppress this warning\n\n\u{2716} 1 problem (0 errors, 1 \
+             warning)\n",
+            "/workspace/src/a.ts\n  0:0  warning  File ignored because no matching configuration \
+             was supplied\n",
+            "/workspace/src/a.ts:0:0: File ignored because of a matching ignore pattern. [Warning]",
+            "src/a.ts:0:0: File ignored because no matching configuration was supplied. [Warning]",
+            "src/a.ts(0,0): x",
+            "src/a.ts:00:1",
+            "src/a.ts:0",
         ] {
             assert!(!named(output), "{output:?} must not name it");
         }

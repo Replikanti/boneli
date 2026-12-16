@@ -2323,8 +2323,12 @@ where
     /// ADR-091 D1) starts with [`PROBE_CREATE`] instead, whose made
     /// directories go into `made` under the file's number, and its base
     /// write is [`PROBE_REMOVE`] of the file and exactly those
-    /// directories, deepest first. Every exec has [`TOOL_WALL_MS`]; the
-    /// first that fails ends the probe as `Failed`.
+    /// directories, deepest first. The base write goes through the files
+    /// in reverse: a directory a file's create made can only hold later
+    /// files of the call and the directories their creates made, so each
+    /// is empty once those are gone, and no removal meets one another
+    /// file still sits in. Every exec has [`TOOL_WALL_MS`]; the first that
+    /// fails ends the probe as `Failed`.
     fn write_probe_files(
         &self,
         id: &SandboxId,
@@ -2338,7 +2342,11 @@ where
             wall_ms: TOOL_WALL_MS,
             output_bytes: SMALL_OUTPUT_BYTES,
         };
-        for (n, file) in files {
+        let order: Vec<&(usize, &ProbeFile)> = match written {
+            Written::Planted => files.iter().collect(),
+            Written::Base => files.iter().rev().collect(),
+        };
+        for (n, file) in order {
             let destination = format!("{WORKSPACE_PREFIX}{}", file.path.as_str());
             let at = format!(
                 "writing the {} bytes of probe file {n} at {:?}",
