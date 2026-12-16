@@ -3287,25 +3287,35 @@
     "debugger"
    ],
    "manual": false
+  },
+  {
+   "issue": 314,
+   "title": "Fix gate: close the per-fix probe's gaps for added files, fixes over the cap and files a fix breaks but does not change",
+   "epic": null,
+   "order": 129,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-16T00:10:12+00:00",
+   "priority": "P3",
+   "size": "medium",
+   "deps": [
+    296
+   ],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-12T10:21:41+00:00",
-   "issue": 299,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-12T10:21:41+00:00",
-   "issue": 299,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-14T16:03:10+00:00",
    "issue": 282,
@@ -3689,6 +3699,22 @@
    "to": "plan-review",
    "by": "150954d2",
    "note": null
+  },
+  {
+   "at": "2026-12-16T00:10:12+00:00",
+   "issue": 314,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-16T00:10:12+00:00",
+   "issue": 314,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3714,10 +3740,11 @@
   299,
   303,
   305,
-  313
+  313,
+  314
  ],
  "xopen": [],
- "updated_at": "2026-12-15T23:31:52+00:00",
+ "updated_at": "2026-12-16T00:10:12+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
