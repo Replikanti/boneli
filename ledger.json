@@ -3321,7 +3321,7 @@
    "title": "Gates: a base link that leaves the workspace can come back through /proc/self/cwd or an image link unseen",
    "epic": null,
    "order": 130,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "d426d337",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3330,7 +3330,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-16T01:38:11+00:00",
+   "updated_at": "2026-12-16T02:02:00+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3342,14 +3342,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-15T03:34:17+00:00",
-   "issue": 306,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-15T03:34:17+00:00",
    "issue": 305,
@@ -3741,6 +3733,14 @@
    "to": "claimed",
    "by": "d426d337",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-16T02:02:00+00:00",
+   "issue": 316,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "d426d337",
+   "note": null
   }
  ],
  "open": [
@@ -3770,7 +3770,7 @@
   316
  ],
  "xopen": [],
- "updated_at": "2026-12-16T01:38:49+00:00",
+ "updated_at": "2026-12-16T02:02:00+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3780,7 +3780,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797364597,
+  "at": 1797386520,
   "private": false
  },
  "schema": 2,
