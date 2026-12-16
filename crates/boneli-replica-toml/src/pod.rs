@@ -26,16 +26,18 @@
 //!   steps, loads it as the snapshot through `DataSnapshot`, drops the
 //!   seed and applies ADR-048's sizing rule to the file system of the
 //!   server's data directory before any copy. Any failure destroys the
-//!   pod. A `Verify` pod is refused, before it exists, when a service runs
-//!   in the first container, which holds the workspace (ADR-079, D1).
-//!   A `Verify` pod's first container gets its scratch storage emptied
+//!   pod. A `Verify` pod, and an `Agent` pod with the tally's broker (the
+//!   env builder's counted and P1 pods), is refused, before it exists,
+//!   when a service runs in the first container, which holds the
+//!   workspace (ADR-079, D1; ADR-086, D1). The first container of such a
+//!   pod gets its scratch storage emptied
 //!   twice (#299, ADR-086): right after the setup steps and again once the
 //!   open is done, each one exec of [`RESET_SCRIPT`] under the tool limits,
 //!   which empties `/tmp` and `/dev/shm`, refuses a System V IPC object
 //!   and makes the configuration's scratch folders again; any other end
 //!   fails the open as `Setup` and destroys the pod, with none of the
-//!   script's output in the detail. An `Agent` pod keeps what its open
-//!   wrote.
+//!   script's output in the detail. Any other `Agent` pod keeps what its
+//!   open wrote.
 //!   **open_checked** opens a `Verify` pod the same way and runs
 //!   every declared check at its time (ADR-075, D3): one with
 //!   `after_setup = false` right after the create, before any service
@@ -100,7 +102,8 @@ use boneli_app::{
     ImageStore, LayerRef, Limits, Phase, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
     PulledExemption, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData,
     Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, SnapshotId, SnapshotSource,
-    SuiteInfo, TestReport, WorkspaceBytes, cap_detail, overlapping_paths, plant_problem,
+    SuiteInfo, TALLY_BROKER, TestReport, WorkspaceBytes, cap_detail, overlapping_paths,
+    plant_problem,
 };
 use boneli_domain::RunId;
 use boneli_https::{Dial, Sha256};
@@ -288,8 +291,8 @@ impl Written {
     }
 }
 
-/// Empties the scratch storage of a `Verify` pod's first container
-/// (#299, ADR-086 D1, D3): run as `/bin/sh -c RESET_SCRIPT boneli-reset
+/// Empties the scratch storage of the first container of a `Verify` pod
+/// or a pod with the tally's broker (#299, ADR-086 D1, D3): run as `/bin/sh -c RESET_SCRIPT boneli-reset
 /// /tmp /dev/shm /proc/sysvipc <folder>...`. For each of the two roots it
 /// gives every folder beneath it that lacks them its owner's rights, one
 /// at a time as `find` reaches it (`\;`, so a folder opens before `find`
@@ -580,12 +583,23 @@ fn database_name_ok(name: &str) -> bool {
             .all(|(k, b)| b.is_ascii_lowercase() || b == b'_' || (k > 0 && b.is_ascii_digit()))
 }
 
-/// Refuses a `Verify` pod of a configuration with a service in the first
-/// container (ADR-079, D1). The gates judge the workspace once, after the
+/// Whether a pod starts its runs with empty scratch storage (#299,
+/// ADR-086, D1): a `Verify` pod, and an `Agent` pod with the tally's
+/// broker, the env builder's counted and P1 pods (ADR-072, D12), whose
+/// runs decide whether a configuration is adopted for the gates' pods.
+/// Every other `Agent` pod keeps what its open wrote.
+fn empties_scratch(phase: Phase, brokers: &[Broker]) -> bool {
+    phase == Phase::Verify || brokers.iter().any(|b| b.name.as_str() == TALLY_BROKER)
+}
+
+/// Refuses a pod of [`empties_scratch`] of a configuration with a service
+/// in the first container. The gates judge the workspace once, after the
 /// open, and a service runs until the pod is destroyed: in that container
 /// it could rewrite `/workspace` after the check and before a run, or
-/// write into a FIFO the open left at a runner path. `probe_checks` opens
-/// its pod as `Verify` too, so it is refused the same way.
+/// write into a FIFO the open left at a runner path (ADR-079, D1). The
+/// reset would also take its files from under it (ADR-086, D1).
+/// `probe_checks` opens its pod as `Verify` too, so it is refused the
+/// same way.
 fn service_beside_workspace(config: &Config) -> Result<(), ReplicaError> {
     let Some(first) = config.containers.first() else {
         return Ok(());
@@ -597,8 +611,10 @@ fn service_beside_workspace(config: &Config) -> Result<(), ReplicaError> {
     {
         Some(n) => Err(ReplicaError::Config {
             detail: format!(
-                "service {n} runs in the container {:?}, which holds the workspace, and outlives \
-                 the check of what the open wrote, so no Verify pod opens with it (ADR-079, D1)",
+                "service {n} runs in the container {:?}, which holds the workspace and the \
+                 scratch storage the open empties, and outlives the check of what the open \
+                 wrote, so no Verify pod and no pod with the tally's broker opens with it \
+                 (ADR-079, D1; ADR-086, D1)",
                 first.name.as_str()
             ),
         }),
@@ -1359,12 +1375,12 @@ where
         Ok(())
     }
 
-    /// Empties the scratch storage of a `Verify` pod's first container
-    /// (#299, ADR-086): one exec of [`RESET_SCRIPT`] there, under the
-    /// tool limits, with no variable. `when` names the point of the open
-    /// in the detail. Any end but exit 0 is a `Setup` error that names the
-    /// reason by the script's exit and carries none of its output: the
-    /// names beneath the roots are the workload's.
+    /// Empties the scratch storage of the first container of a pod of
+    /// [`empties_scratch`] (#299, ADR-086): one exec of [`RESET_SCRIPT`]
+    /// there, under the tool limits, with no variable. `when` names the
+    /// point of the open in the detail. Any end but exit 0 is a `Setup`
+    /// error that names the reason by the script's exit and carries none
+    /// of its output: the names beneath the roots are the workload's.
     fn reset_scratch(
         &self,
         id: &SandboxId,
@@ -1616,6 +1632,7 @@ where
             }
             _ => {}
         }
+        let empties = empties_scratch(phase, &brokers);
         // The layer is counted as in use before the pod exists, so a
         // release in between cannot take it.
         let (config, at_prepare, layer) = {
@@ -1624,7 +1641,7 @@ where
                 .prepared
                 .get_mut(prepared.as_str())
                 .ok_or(ReplicaError::UnknownPrepared)?;
-            if phase == Phase::Verify {
+            if empties {
                 service_beside_workspace(&p.config)?;
             }
             p.open += 1;
@@ -1708,7 +1725,7 @@ where
                 return Err(failed(format!("creating the pod: {e}")));
             }
         };
-        let (data, first) = match self.open_in(&id, &config, phase, opening) {
+        let (data, first) = match self.open_in(&id, &config, empties, opening) {
             Ok(opened) => opened,
             Err(e) => {
                 unuse();
@@ -1745,7 +1762,7 @@ where
         &self,
         id: &SandboxId,
         config: &Config,
-        phase: Phase,
+        empties: bool,
         opening: Opening<'_>,
     ) -> Result<(Option<PodData<D>>, ProbedChecks), ReplicaError> {
         // Each declared check at its time (ADR-075, D3): before any
@@ -1793,12 +1810,11 @@ where
         }
         self.services(id, config)?;
         self.setup(id, config)?;
-        // A `Verify` pod's first container starts its later checks and
-        // the data steps with empty scratch storage, and its runs too
-        // (#299, ADR-086, D1): reset after setup, and again once the open
-        // is done. An `Agent` pod keeps what its open wrote (D4).
-        let verify = phase == Phase::Verify;
-        if verify {
+        // A pod of `empties_scratch` starts its later checks and the data
+        // steps with empty scratch storage in its first container, and its
+        // runs too (#299, ADR-086, D1): reset after setup, and again once
+        // the open is done. Any other pod keeps what its open wrote.
+        if empties {
             self.reset_scratch(id, config, "after setup")?;
         }
         if let Some(files) = &files {
@@ -1821,7 +1837,7 @@ where
             Some(data) => Some(self.data(id, config, data)?),
             None => None,
         };
-        if verify {
+        if empties {
             // The snapshot lives in the pod and goes when it is destroyed.
             self.reset_scratch(id, config, "at the end of the open")?;
         }

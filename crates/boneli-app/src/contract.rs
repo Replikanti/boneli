@@ -5879,6 +5879,7 @@ pub mod replica {
         "verify-runs-see-no-open-scratch",
         "later-checks-see-no-setup-scratch",
         "agent-pods-keep-open-scratch",
+        "tally-pods-see-no-open-scratch",
         "stuck-scratch-fails-the-open",
     ];
 
@@ -6282,6 +6283,7 @@ pub mod replica {
         verify_runs_see_no_open_scratch(&make())?;
         later_checks_see_no_setup_scratch(&make())?;
         agent_pods_keep_open_scratch(&make())?;
+        tally_pods_see_no_open_scratch(&make())?;
         stuck_scratch_fails_the_open(&make())
     }
 
@@ -8838,13 +8840,14 @@ pub mod replica {
         )
     }
 
-    /// An `Agent` pod keeps what its open wrote outside the workspace
-    /// (#299, ADR-086): the `Agent` baseline of
-    /// [`Replicas::open_scratch`] is not green. No gate reads a verdict
-    /// from an `Agent` pod, and a service there may keep its state in
+    /// An `Agent` pod without the tally's broker keeps what its open
+    /// wrote outside the workspace (#299, ADR-086): the `Agent` baseline
+    /// of [`Replicas::open_scratch`] is not green. No gate reads a verdict
+    /// from such a pod, and a service there may keep its state in
     /// `/tmp`. This is also the control of
-    /// `verify-runs-see-no-open-scratch`: a fixture whose suites pass
-    /// whatever the open wrote would pass that clause vacuously.
+    /// `verify-runs-see-no-open-scratch` and
+    /// `tally-pods-see-no-open-scratch`: a fixture whose suites pass
+    /// whatever the open wrote would pass those clauses vacuously.
     fn agent_pods_keep_open_scratch<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
         let clause = "agent-pods-keep-open-scratch";
         let prepared = prepare(r, clause, &r.open_scratch)?;
@@ -8866,6 +8869,62 @@ pub mod replica {
                  is green, so its open's writes are gone or its suites never see them: {report:?}"
             )
         })
+    }
+
+    /// The runs of a pod with the tally's broker see nothing its open
+    /// wrote outside the workspace (#299, ADR-086, D1): the baseline of
+    /// [`Replicas::open_scratch`] in an `Agent` pod given a broker named
+    /// [`crate::tally::TALLY_BROKER`] is green, as in a `Verify` pod. The
+    /// env builder judges an agent's configuration on such pods' runs
+    /// (ADR-072, D12), and adopts it only when they are green; if their
+    /// runs saw what setup left in `/tmp` or `HOME`, a configuration whose
+    /// suites need it would be adopted and every gate pod, which starts
+    /// without it, would run a red baseline. A violation names the first
+    /// suite, in the order of [`SCRATCH_RUN_CHECKS`], whose run is not
+    /// clean.
+    fn tally_pods_see_no_open_scratch<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "tally-pods-see-no-open-scratch";
+        let prepared = prepare(r, clause, &r.open_scratch)?;
+        let tally = Broker {
+            name: crate::sandbox::BrokerName::parse(crate::tally::TALLY_BROKER).map_err(|e| {
+                violation(
+                    PORT,
+                    clause,
+                    format!("fixture: the tally's broker name: {e}"),
+                )
+            })?,
+            socket: r.broker.socket.clone(),
+        };
+        let pod = call(
+            clause,
+            "open",
+            r.adapter
+                .open(&prepared, Phase::Agent, &r.workspace, vec![tally]),
+        )?;
+        let report = call(
+            clause,
+            "the baseline",
+            r.adapter
+                .test(&pod, &run_id("scratch"), &Selection::Baseline),
+        )?;
+        call(clause, "close", r.adapter.close(&pod))?;
+        if report.green {
+            return Ok(());
+        }
+        let sub = report
+            .runs
+            .iter()
+            .zip(SCRATCH_RUN_CHECKS)
+            .find(|(run, _)| !clean_run(run))
+            .map_or("no suite", |(_, sub)| *sub);
+        Err(violation(
+            PORT,
+            clause,
+            format!(
+                "{sub}: the baseline of an Agent pod with the tally's broker, of a configuration \
+                 whose open writes outside the workspace, is not green: {report:?}"
+            ),
+        ))
     }
 
     /// What the open leaves outside the workspace and cannot be removed

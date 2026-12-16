@@ -740,13 +740,16 @@ pub trait Replica {
     /// pod takes no broker; one asked with a broker is `Config`, and so is
     /// a `Prepare` pod.
     ///
-    /// The first container of a `Verify` pod starts its runs with empty
-    /// scratch storage (#299, ADR-086): what setup and the data steps
-    /// left in `/tmp` and `/dev/shm` is gone, and the folders its tests
-    /// expect there (the report's folder, the suites' and checks' literal
-    /// `HOME` and `TMPDIR`) are made again, empty; a System V IPC object
-    /// left in its IPC namespace fails the open. An entry that cannot be
-    /// removed fails the open as `Setup`, and no pod stays. An `Agent` pod
+    /// The first container of a `Verify` pod, and of an `Agent` pod given
+    /// a broker named [`crate::tally::TALLY_BROKER`] (the env builder's
+    /// counted and P1 pods, whose green runs adopt a configuration for the
+    /// gates' pods), starts its runs with empty scratch storage (#299,
+    /// ADR-086, D1): what setup and the data steps left in `/tmp` and
+    /// `/dev/shm` is gone, and the folders its tests expect there (the
+    /// report's folder, the suites' and checks' literal `HOME` and
+    /// `TMPDIR`) are made again, empty; a System V IPC object left in its
+    /// IPC namespace fails the open. An entry that cannot be removed fails
+    /// the open as `Setup`, and no pod stays. Any other `Agent` pod
     /// keeps what its open wrote.
     fn open(
         &self,

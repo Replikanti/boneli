@@ -22,12 +22,28 @@ contract's writable places are those three (`boneli-sandbox-linux`,
 `mounts()`). Tests and checks run only in the first container. An exec
 creates its own PID namespace and is its PID 1 (`boneli-sys`, `spawn.rs`),
 so when it exits the kernel kills the rest of that namespace before the
-exit is reaped (pid_namespaces(7)): no process an open started is alive
-afterwards (derived from kernel semantics; `scratch_late_writer` below
-pins it). What does outlive an exec: files under `/tmp` and `/dev/shm`,
-and System V IPC objects and POSIX message queues in the container's IPC
-namespace, which the seccomp policy allows (only `SHM_HUGETLB` is
-denied).
+exit is reaped (pid_namespaces(7)): no process an exec of the open
+started is alive afterwards (derived from kernel semantics;
+`scratch_late_writer` below pins it). A `Verify` pod has no service in
+the first container (ADR-079, D1), so no process of the open is alive in
+that container at the first run. What does outlive an exec there: files
+under `/tmp` and `/dev/shm`, and System V IPC objects and POSIX message
+queues in the container's IPC namespace, which the seccomp policy allows
+(only `SHM_HUGETLB` is denied).
+
+The other containers are different: their services run for the pod's
+life, and a process a service starts lives with it. A data step can make
+the database server start one. The shipped replicas' data steps connect
+as `postgres` with `--auth=trust` (`replicas/cal-diy.toml`,
+`replicas/documenso.toml`, `[data]` and the service's `initdb`), a
+superuser, and PostgreSQL runs `COPY ... TO PROGRAM` for a superuser as a
+child of the server's backend; a program that detaches is reparented to
+the service, the PID 1 of the service's PID namespace (the sandbox starts
+a service through the same `anchor.exec` as an exec), and runs until the
+pod is destroyed, across every run. Derived from the configurations, the
+sandbox's code and PostgreSQL's documentation of `COPY` (a superuser or a
+member of `pg_execute_server_program` may run a program); not run in a
+pod or against a server. See known limit 3.
 
 ### What the base opens leave there
 
@@ -80,8 +96,24 @@ run on the pod as created, where nothing of the workspace has run yet.
 Runs after the first in a pod get no reset (ADR-065 known limit 2;
 ADR-079 D6). `Agent` pods are not reset: no gate reads a verdict from
 them, and their first container may run a service whose state is in
-`/tmp`. `Prepare` pods are not reset: their artifacts are placed in
-`/tmp` (ADR-070, D4).
+`/tmp`. The exception is an `Agent` pod with the tally's broker
+(`TALLY_BROKER`): the env builder's counted runs and its pod P1 (ADR-072,
+D12, D13), whose green runs adopt an agent's configuration. It is reset
+as a `Verify` pod is, both times, and refused as a `Verify` pod is when
+a service runs in the first container, since the reset would take that
+service's files from under it. Without the reset, an agent's
+configuration whose suites need what setup left in `/tmp` or `HOME` (a
+`git config --global`, a folder setup made) would be green there,
+adopted, and red in every gate pod. The rule is one predicate per
+adapter (`empties_scratch` in `ReplicaPods` and in `MemoryReplica`); the
+port states it on `Replica::open`, and the contract clause
+`tally-pods-see-no-open-scratch` pins it next to
+`agent-pods-keep-open-scratch`, which keeps a pod without that broker
+as it is. The broker marks the pods because it is what makes them
+`Agent` pods at all (the sandbox gives a `Verify` pod no broker,
+ADR-042 D2), so no new phase or port operation is needed. `Prepare`
+pods are not reset: their artifacts are placed in `/tmp` (ADR-070,
+D4).
 
 The script, run as `/bin/sh -c RESET_SCRIPT boneli-reset /tmp /dev/shm
 /proc/sysvipc <folder>...` with `PATH=/usr/bin:/bin`, `umask 022`, no
@@ -150,6 +182,12 @@ over its 5 pods, 642.3 × 0.01 / 5 = 1.2846 s. The 1 % is the planner's
 choice, not derived from a measurement. Small execs (`rm -f`, `cat`,
 `mkdir -p`) took 0.0-0.1 s on both legs in run 49423508927, so the reset
 was expected to be of that order: an inference that "Measured" replaces.
+The env builder's pods with the tally's broker pay both resets too: an
+agent's attempt that gets to the plants opens three counted pods (the
+trial and two confirmations, ADR-072 D13) and one P1 pod per plant
+group, four pods for one group. At the per-pod cost in "Measured" that
+is under a second per attempt (derived from the per-pod figures, not
+measured on a build).
 
 ## Known limits
 
@@ -161,18 +199,40 @@ was expected to be of that order: an inference that "Measured" replaces.
    shipped replica ("Measured"). Any other reader is the fix's own code
    under test, ADR-065 known limit 2's class. Were the count not 0, the
    closure would be an IPC namespace per exec, a sandbox change.
-2. **Folders other than `HOME`, `TMPDIR` and the report's** that a suite
-   expects beneath `/tmp` (an `XDG_CACHE_HOME`, say) are not made.
-   Closure by evidence: no shipped replica sets one, the tools make their
-   cache folders themselves, and the env builder's `Verify` baseline
-   fails a new configuration that needs one at build time.
-3. **The database container** (its `/tmp` and the database) is out of
-   scope: the runs do not read its file system, and the data is the
-   snapshot the data steps built, which ADR-048 copies per run.
+2. **Folders other than `HOME`, `TMPDIR` and the report's**, and files,
+   that a suite expects beneath `/tmp` (an `XDG_CACHE_HOME`, say, or a
+   `git config --global` setup wrote) are not made. Closure by evidence
+   and by the build: no shipped replica needs one, and every run the env
+   builder judges a configuration on starts with the scratch emptied, as
+   a gate pod does: an operator's three runs are `Verify` pods, and an
+   agent's counted runs and P1 pod carry the tally's broker (D1). So a
+   configuration that needs such state is refused at build time
+   (`a_configuration_green_only_on_setup_scratch_is_not_adopted`), never
+   adopted and then red in the gates.
+3. **The other containers**: the database container's `/tmp`, its IPC
+   objects and its processes are not reset. The runs do not read its
+   file system, and the data is the snapshot the data steps built, which
+   ADR-048 copies per run. But a data step that connects as a superuser,
+   as both shipped replicas' do, can make the server start a program
+   (`COPY ... TO PROGRAM`) that lives until the pod is destroyed (Context,
+   derived, not run). Beyond what a seed can already do in SQL, where
+   triggers, functions, views and rules in the template already shape
+   what every run's queries see, such a process adds what SQL cannot:
+   acting at a time of its own choosing during a run (changing a run's
+   copy after the test started), listening on a loopback port or an
+   abstract socket name of the pod's shared network namespace that a
+   run reaches, and writing the server's own files. A fix that changes
+   the seed runs it only in its own pods (F, F2), so the reproduction
+   could pass there through a channel pod T never had. This is not
+   closed here: neither reset, ADR-079's check nor the patch policy sees
+   it. Candidate closures are a role without superuser rights for the
+   data steps and the runs, or a check of the service containers'
+   processes after the open; the choice is the operator's.
 
 ## Consequences
 
-- The open costs two more execs per `Verify` pod ("Measured").
+- The open costs two more execs per `Verify` pod and per pod with the
+  tally's broker ("Measured").
 - A step or check after setup that relied on a cache setup left in
   `/tmp` starts cold: the data steps recompile what setup compiled. The
   shipped replicas' acceptance runs are the check.
@@ -195,7 +255,9 @@ was expected to be of that order: an inference that "Measured" replaces.
 2. **A new `Sandbox` operation that mounts a fresh tmpfs over a running
    container's `/tmp` and `/dev/shm`.** The same effect, but new
    privileged code in `boneli-sys` and `boneli-sandbox-linux` and the
-   isolation suite, for no gain, since no process of the open is alive.
+   isolation suite, for no gain, since no process of the open is alive
+   in the first container. It would not reach a process alive in another
+   container either (known limit 3).
 3. **A fresh `TMPDIR` or `HOME` only.** Fixed paths such as Twenty's
    `--cacheDirectory=/tmp/jest-cache` would stay planted.
 4. **A reset before every run.** Runs after the first are out of scope
@@ -204,8 +266,8 @@ was expected to be of that order: an inference that "Measured" replaces.
 ## Measured
 
 All on commit `b3c6c24d` unless named otherwise (this change before its
-rebase onto `6bcd55a9`, the code-check statuses of ADR-084); every figure is read from the job logs
-of the named run.
+rebase onto `6bcd55a9`, the code-check statuses of ADR-084); every
+figure is read from the job logs of the named run.
 
 **Tests without the fix** (commits `213d8dc6` and `a9609075`,
 `oci-acceptance` runs 49699601491 and 49703040915, both legs):
@@ -227,15 +289,16 @@ replica and leg; listings taken before each reset):
 
 | | Cal.diy x86_64 | Cal.diy arm64 | Documenso x86_64 | Documenso arm64 |
 |---|---|---|---|---|
-| `Verify` pods with a reset | 8 (4 with both) | 8 (4 with both) | 3 | 3 |
+| `Verify` pods with a reset | 8 (4 with both, 4 probe pods with one) | 8 (4 with both, 4 probe pods with one) | 3, all with both | 3, all with both |
 | before the reset after setup: `/tmp` outside `HOME` | 4-6 folders, 3 files, 3,746,979-3,747,099 B | 4-6 folders, 3 files, 3,746,947-3,747,139 B | none | none |
 | same, `HOME` (`/tmp/home`) | 5 folders, no file | 5 folders, no file | 6 folders, 1 file of 13 B | 6 folders, 1 file of 13 B |
-| before the reset at the end: `/tmp` outside `HOME` | 2-4 folders, 2-3 files, 2,423,927-3,747,067 B | 2-4 folders, 2-3 files, 2,423,791-3,747,019 B | 1 folder, 517 files, 4,044,249 B | 1 folder, 517 files, 4,044,249 B |
+| before the reset at the end: `/tmp` outside `HOME` | 2-4 folders, 2-3 files, 2,423,927-3,747,067 B | 2-4 folders, 2-3 files, 2,423,791-3,747,019 B | 1 folder, 517 files (516 modules and the seed log), 4,044,249 B | 1 folder, 517 files (516 modules and the seed log), 4,044,249 B |
 | same, `HOME` | 5 folders, no file | 5 folders, no file | 5 folders, no file | 5 folders, no file |
 | `/dev/shm`, both resets | empty | empty | empty | empty |
 | System V IPC objects | 0 | 0 | 0 | 0 |
 | native addons, those naming `mq_open` | 139, 0 | 137, 0 | 82, 0 | 79, 0 |
-| both resets of a pod, mean and max | 0.099 s, 0.168 s | 0.100 s, 0.155 s | 0.072 s, 0.086 s | 0.087 s, 0.113 s |
+| both resets of a pod, mean and max over the pods with both | 0.133 s, 0.168 s | 0.135 s, 0.155 s | 0.072 s, 0.086 s | 0.087 s, 0.113 s |
+| the one reset of a probe pod, max | 0.068 s | 0.067 s | none | none |
 | after the open (base and main pod) | `/tmp/home` only | `/tmp/home` only | `/tmp/home` only | `/tmp/home` only |
 
 The paths: Cal.diy's files are Node's compile cache
@@ -243,11 +306,39 @@ The paths: Cal.diy's files are Node's compile cache
 1.32 MB) and `v8-compile-cache` blobs and maps
 (`/tmp/v8-compile-cache-999/<v8 version>-node.57/`, about 2.42 MB and
 111 B); Documenso's are Prisma's `last-generate` marker under `HOME`
-after setup and `tsx`'s 517 transpiled modules in `/tmp/tsx-999/` from
-the seed. The System V lines are each file's header only. The fix gate's
-open runs both resets, so its cost is under 0.17 s per pod on every leg,
-against the 1.28 s line (D6). Both replica jobs and both
-`env-builder` jobs per replica passed, every baseline green as before.
+after setup, and from the seed `tsx`'s 516 transpiled modules in
+`/tmp/tsx-999/` and the seed log `/tmp/boneli-seed.log` (the split is
+derived from ADR-079's 516 modules, seed log and 13 B marker,
+4,044,262 B; the job log lists only the first 300 of the 517 files). The
+System V lines are each file's header only.
+
+The two listings hold different files, not the same files twice. On
+Cal.diy the reset after setup removes setup's three (the V8 cache blob
+and map of Prisma's `run-enum-generator.js` and one Node compile-cache
+entry); the files before the reset at the end are the data steps' (the
+V8 cache blob and map of `ts-node`'s `bin.js` and, in most pods, an
+entry under another compile-cache folder), with other names, so nothing
+is overwritten. In three of the four pods with both resets per leg the
+two listings sum to 6 files and 7,494,014 to 7,494,166 B on x86_64 and
+7,493,942 to 7,494,158 B on arm64 (pod `sandbox-2` on x86_64:
+3,747,099 + 3,747,067 = 7,494,166 B), the size of ADR-079's list of 6
+files and 7,493,918 to 7,494,126 B, which listed one open with no reset
+in between; the sizes differ by up to a few hundred bytes from run to
+run, as Context says. The fourth (`sandbox-10`) had no compile-cache
+entry at the end, 5 files and 6,170,946 and 6,170,738 B in all. So the
+whole base open still writes about 7.49 MB, and the resets remove it in
+two halves. A probe
+pod (`probe_checks`) has only the reset after setup.
+
+The fix gate's open runs both resets, so its cost was at most 0.168 s
+per pod in this run, against the 1.28 s line (D6). Both replica jobs
+and both `env-builder` jobs per replica passed, every baseline green as
+before.
+
+On the rebased commit `49452977` (`replica-acceptance` run 49734405072)
+both resets of a pod took at most 0.185 s (Cal.diy x86_64; 0.149 s
+arm64, 0.077 s and 0.094 s Documenso), the probe pods' one reset at most
+0.073 s, and `mq_open` stayed 0.
 
 ## Accept when
 

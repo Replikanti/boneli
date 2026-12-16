@@ -4183,8 +4183,11 @@ enum ReplicaBug {
     ProbeKeepsSetupScratch,
     /// The reset does not make `HOME` again.
     MakesNoHome,
-    /// `Agent` pods are reset too.
+    /// `Agent` pods without the tally's broker are reset too.
     ResetsAgentPods,
+    /// `Agent` pods with the tally's broker are not reset, so the env
+    /// builder's counted runs see what setup left.
+    KeepsTallyScratch,
     /// A reset that leaves an entry is taken as done.
     IgnoresStuckScratch,
 }
@@ -4217,6 +4220,10 @@ fn replica_scratch_reset(bug: ReplicaBug) -> ScratchReset {
         },
         ReplicaBug::ResetsAgentPods => ScratchReset {
             agent_pods: true,
+            ..rule
+        },
+        ReplicaBug::KeepsTallyScratch => ScratchReset {
+            tally_pods: false,
             ..rule
         },
         ReplicaBug::IgnoresStuckScratch => ScratchReset {
@@ -5341,6 +5348,7 @@ fn replica_open_scratch_script() -> ReplicaScript {
     let run = |fails_on: &[&str], needs: &[&str]| ScratchRun {
         fails_on: owned(fails_on),
         needs: owned(needs),
+        needs_files: Vec::new(),
     };
     ReplicaScript {
         min_passed: vec![1; names.len()],
@@ -6576,6 +6584,10 @@ pub fn mutants() -> Vec<Mutant> {
         replica_scratch_check("open-checked", ReplicaBug::ResetsAtTheEndOnly),
         replica_scratch_check("probe", ReplicaBug::ProbeKeepsSetupScratch),
         replica("agent-pods-keep-open-scratch", ReplicaBug::ResetsAgentPods),
+        replica(
+            "tally-pods-see-no-open-scratch",
+            ReplicaBug::KeepsTallyScratch,
+        ),
         replica(
             "stuck-scratch-fails-the-open",
             ReplicaBug::IgnoresStuckScratch,

@@ -476,18 +476,22 @@ fn open_scratch_script() -> ReplicaScript {
                 ScratchRun {
                     fails_on: owned(&setup[..2]),
                     needs: Vec::new(),
+                    needs_files: Vec::new(),
                 },
                 ScratchRun {
                     fails_on: owned(&setup[2..]),
                     needs: Vec::new(),
+                    needs_files: Vec::new(),
                 },
                 ScratchRun {
                     fails_on: owned(&data),
                     needs: Vec::new(),
+                    needs_files: Vec::new(),
                 },
                 ScratchRun {
                     fails_on: Vec::new(),
                     needs: owned(&["/tmp/home"]),
+                    needs_files: Vec::new(),
                 },
             ],
             findings: vec![CodeCheck::Typecheck],

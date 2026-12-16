@@ -8,7 +8,8 @@ use boneli_app::{
     Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseOutcome, CatalogueImage, CheckCommand,
     CodeCheck, CodeCheckOutcome, CodeCheckRun, ContainerName, ExcludedFiles, ExitStatus,
     ImageExemption, ImageOrigin, ImageRef, Limits, Phase, PodLimits, ProbeFile, PulledExemption,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, TALLY_BROKER,
+    WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
@@ -4437,7 +4438,7 @@ fn verify_pod_refuses_a_service_beside_the_workspace() {
         assert!(
             matches!(&got, Err(ReplicaError::Config { detail })
                 if detail.starts_with("service 0 runs in the container \"app\"")
-                    && detail.ends_with("(ADR-079, D1)")),
+                    && detail.ends_with("(ADR-079, D1; ADR-086, D1)")),
             "{got:?}"
         );
     };
@@ -5080,9 +5081,71 @@ fn probe_resets_after_setup_only_with_a_later_check() {
     );
 }
 
-/// `Prepare` and `Agent` pods are never reset: an `Agent` pod of
-/// [`open_scratch`] keeps what its open wrote, so its baseline is red
-/// (ADR-086, D1).
+/// An `Agent` pod with the tally's broker, the env builder's counted and
+/// P1 pods, is reset as a `Verify` pod is: both resets, the last as the
+/// open's last exec, so its baseline of [`open_scratch`] is green; and a
+/// service in the first container refuses it before it exists, as it
+/// refuses a `Verify` pod (ADR-086, D1).
+#[test]
+fn tally_pods_reset_as_verify_pods() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&open_scratch()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    let pod = rig
+        .pods
+        .open(
+            &prepared,
+            Phase::Agent,
+            &workspace(),
+            vec![broker(TALLY_BROKER)],
+        )
+        .expect("open a tally pod");
+    let execs = execs_since(&rig, from);
+    assert_eq!(execs.iter().filter(|(c, _)| is_reset(c)).count(), 2);
+    let (last, _) = execs.last().expect("an exec");
+    assert!(is_reset(last), "{last:?}");
+    assert_eq!(last.args, reset_args(&["/tmp/home"]));
+    let report = rig
+        .pods
+        .test(&pod, &run("tally"), &Selection::Baseline)
+        .expect("baseline");
+    assert!(report.green, "{report:?}");
+    rig.pods.close(&pod).expect("close");
+    // With a service in the first container: refused, no pod created.
+    let config = edited(
+        "name = \"postgres\"\ncontainer = \"db\"",
+        "name = \"postgres\"\ncontainer = \"app\"",
+    );
+    let prepared = rig.prepare(&config).expect("prepare");
+    let creates = rig.sandbox.creates();
+    let got = rig.pods.open(
+        &prepared,
+        Phase::Agent,
+        &workspace(),
+        vec![broker(TALLY_BROKER)],
+    );
+    assert!(
+        matches!(&got, Err(ReplicaError::Config { detail })
+            if detail.starts_with("service 0 runs in the container \"app\"")),
+        "{got:?}"
+    );
+    assert_eq!(rig.sandbox.creates(), creates, "no pod was created");
+    // An `Agent` pod with another broker still opens beside that service.
+    let pod = rig
+        .pods
+        .open(
+            &prepared,
+            Phase::Agent,
+            &workspace(),
+            vec![broker("gateway")],
+        )
+        .expect("an Agent pod without the tally opens");
+    rig.pods.close(&pod).expect("close");
+}
+
+/// `Prepare` pods and `Agent` pods without the tally's broker are never
+/// reset: such an `Agent` pod of [`open_scratch`] keeps what its open
+/// wrote, so its baseline is red (ADR-086, D1).
 #[test]
 fn agent_and_prepare_pods_keep_scratch() {
     let rig = Rig::new();

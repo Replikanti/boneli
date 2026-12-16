@@ -364,20 +364,26 @@ pub struct ScratchRun {
     pub fails_on: Vec<String>,
     /// A case fails when one of these folders is missing.
     pub needs: Vec<String>,
+    /// A case fails when one of these files is missing: state setup
+    /// leaves for the suites (a `git config --global` beneath `HOME`).
+    pub needs_files: Vec<String>,
 }
 
 /// Where a [`MemoryReplica`] empties the scratch storage of a pod's first
 /// container (#299, ADR-086). [`ScratchReset::default`] is the port's
-/// rule: every `Verify` pod is reset right after its setup steps, before
-/// any later check (in `probe_checks` only when one follows), and once
-/// more as the open's last step; both roots; the folders made again; an
-/// entry that stays fails the open with `Setup`; `Agent` pods are never
-/// reset. The contract's mutants weaken one field each.
+/// rule: every pod of [`empties_scratch`], a `Verify` pod or an `Agent`
+/// pod with the tally's broker, is reset right after its setup steps,
+/// before any later check (in `probe_checks` only when one follows), and
+/// once more as the open's last step; both roots; the folders made again;
+/// an entry that stays fails the open with `Setup`; any other `Agent` pod
+/// is never reset. The contract's mutants weaken one field each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ScratchReset {
     /// `Verify` pods are reset at all.
     pub verify_pods: bool,
-    /// `Agent` pods are reset too, where `Verify` pods are.
+    /// `Agent` pods with the tally's broker are reset, as `Verify` pods.
+    pub tally_pods: bool,
+    /// Every `Agent` pod is reset too, where `Verify` pods are.
     pub agent_pods: bool,
     /// The reset right after setup.
     pub after_setup: bool,
@@ -397,6 +403,7 @@ impl Default for ScratchReset {
     fn default() -> ScratchReset {
         ScratchReset {
             verify_pods: true,
+            tally_pods: true,
             agent_pods: false,
             after_setup: true,
             at_the_end: true,
@@ -406,6 +413,14 @@ impl Default for ScratchReset {
             fails_on_stuck: true,
         }
     }
+}
+
+/// Whether the port's rule empties a pod's scratch storage (#299,
+/// ADR-086, D1): a `Verify` pod, and an `Agent` pod with the tally's
+/// broker, the env builder's counted and P1 pods, whose runs decide
+/// whether a configuration is adopted for the gates' pods.
+fn empties_scratch(phase: Phase, brokers: &[Broker]) -> bool {
+    phase == Phase::Verify || brokers.iter().any(|b| b.name.as_str() == TALLY_BROKER)
 }
 
 /// A pod's scratch storage: its files and its folders.
@@ -877,10 +892,12 @@ impl MemoryReplica {
         let scratch_script = scratch_script.as_ref();
         let checks_before = script.checks.iter().any(|c| !c.after_setup);
         let how = self.scratch_reset;
-        let resets = match phase {
-            Phase::Verify => how.verify_pods,
-            _ => how.verify_pods && how.agent_pods,
-        };
+        let resets = how.verify_pods
+            && match phase {
+                Phase::Verify => true,
+                _ if empties_scratch(phase, &brokers) => how.tally_pods,
+                _ => how.agent_pods,
+            };
         // The scratch storage of the first container (#299, ADR-086):
         // what the checks before setup and setup write, the reset after
         // setup, what the data steps write, and the reset at the end.
@@ -1949,7 +1966,12 @@ fn suite_run(
             .iter()
             .filter(|f| !pod.scratch.folders.contains(*f))
             .map(|f| format!("needs the folder {f}"));
-        let failures: Vec<String> = found.chain(missing).collect();
+        let absent = rule
+            .needs_files
+            .iter()
+            .filter(|f| !pod.scratch.files.contains(*f))
+            .map(|f| format!("needs the file {f}"));
+        let failures: Vec<String> = found.chain(missing).chain(absent).collect();
         for name in &failures {
             run.cases.push(TestCase {
                 file: String::from("scratch.test.ts"),

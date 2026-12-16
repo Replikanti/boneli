@@ -2688,15 +2688,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a System V IPC object and makes the report's folder and the suites'
   and checks' literal `HOME` and `TMPDIR` beneath them again; anything
   else fails the open as `Setup` with none of the script's output, and
-  the pod is destroyed. `Agent` and `Prepare` pods keep what they wrote.
-  Four `Replica` contract clauses with fixtures `open_scratch` and
-  `stuck_scratch` and eight mutants: 173 clauses and 234 mutant cases.
+  the pod is destroyed. An `Agent` pod with the tally's broker, the env
+  builder's counted and P1 pods, is reset as a `Verify` pod is and
+  refused as one when a service runs in the first container, so a
+  configuration whose suites need what setup left in `/tmp` or `HOME` is
+  refused at build time; every other `Agent` pod and `Prepare` pods keep
+  what they wrote. Five `Replica` contract clauses with fixtures
+  `open_scratch` and `stuck_scratch` and nine mutants: 174 clauses and
+  235 mutant cases.
   `verifier::gates_end_to_end` gains four fixes whose open leaves a
   preload outside the workspace (81 `Verify` pods), the jest fixture a
   forged transform-cache plant, and the shipped replicas' driver prints
   what each open left before each reset and requires only the folders
   the reset made after the open. Both resets together took at most
-  0.168 s per pod on the shipped replicas on both legs.
+  0.185 s per pod on the shipped replicas on both legs.
 
 ### Changed
 
