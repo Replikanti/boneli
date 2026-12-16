@@ -335,10 +335,19 @@ per pod in this run, against the 1.28 s line (D6). Both replica jobs
 and both `env-builder` jobs per replica passed, every baseline green as
 before.
 
-On the rebased commit `49452977` (`replica-acceptance` run 49734405072)
-both resets of a pod took at most 0.185 s (Cal.diy x86_64; 0.149 s
-arm64, 0.077 s and 0.094 s Documenso), the probe pods' one reset at most
-0.073 s, and `mq_open` stayed 0.
+The 0.168 s holds for that run only. On the rebased commit `49452977`
+(`replica-acceptance` run 49734405072) both resets of a pod took at most
+0.185 s (Cal.diy x86_64; 0.149 s arm64, 0.077 s and 0.094 s Documenso),
+the probe pods' one reset at most 0.073 s, and `mq_open` stayed 0. On
+`11a1947b`, which also resets the tally's pods and has the per-fix
+probe's pods (#320; `replica-acceptance` run 49818041892), both resets
+of a pod took at most 0.193 s (Cal.diy x86_64, mean 0.151 s over its 4
+pods with both; arm64 0.147 s, mean 0.124 s; Documenso 0.137 s and
+0.111 s, means 0.109 s and 0.087 s), the 7 Cal.diy pods per leg with one
+reset at most 0.095 s, and `mq_open` stayed 0. So the largest per-pod
+total measured is 0.193 s, against the 1.28 s line. The `env-builder`
+jobs print no reset times; the tally pods' cost is the per-pod figure
+(D6, derived).
 
 ## Accept when
 

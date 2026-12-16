@@ -2731,7 +2731,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   forged transform-cache plant, and the shipped replicas' driver prints
   what each open left before each reset and requires only the folders
   the reset made after the open. Both resets together took at most
-  0.185 s per pod on the shipped replicas on both legs.
+  0.193 s per pod on the shipped replicas on both legs
+  (`replica-acceptance` run 49818041892).
 
 ### Changed
 
