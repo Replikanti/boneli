@@ -3321,16 +3321,16 @@
    "title": "Gates: a base link that leaves the workspace can come back through /proc/self/cwd or an image link unseen",
    "epic": null,
    "order": 130,
-   "state": "pr-review",
-   "owner": "d426d337",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 322,
    "note": "",
-   "updated_at": "2026-12-16T12:35:52+00:00",
+   "updated_at": "2026-12-16T21:07:19+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3345,7 +3345,7 @@
    "title": "Gates: links the checkout does not hold (sealed dependency folders, links the open adds) can lead a base link back unseen",
    "epic": null,
    "order": 131,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3354,7 +3354,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-16T08:41:25+00:00",
+   "updated_at": "2026-12-16T21:07:22+00:00",
    "priority": "P3",
    "size": "?",
    "deps": [
@@ -3442,22 +3442,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-15T20:16:14+00:00",
-   "issue": 288,
-   "from": "pr-review",
-   "to": "done",
-   "by": "878622e0",
-   "note": null
-  },
-  {
-   "at": "2026-12-15T20:16:18+00:00",
-   "issue": 299,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-15T20:16:18+00:00",
    "issue": 305,
@@ -3841,6 +3825,22 @@
    "to": "implementing",
    "by": "68daa916",
    "note": null
+  },
+  {
+   "at": "2026-12-16T21:07:19+00:00",
+   "issue": 316,
+   "from": "pr-review",
+   "to": "done",
+   "by": "d426d337",
+   "note": null
+  },
+  {
+   "at": "2026-12-16T21:07:22+00:00",
+   "issue": 321,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3865,14 +3865,13 @@
   292,
   305,
   314,
-  316,
   321,
   324,
   325,
   326
  ],
  "xopen": [],
- "updated_at": "2026-12-16T20:34:33+00:00",
+ "updated_at": "2026-12-16T21:07:22+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3882,7 +3881,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797432277,
+  "at": 1797455242,
   "private": false
  },
  "schema": 2,
