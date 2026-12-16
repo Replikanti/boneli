@@ -654,6 +654,10 @@ carries no failure text and nothing of a marked file but counts: part 2's
 redacted output prints no command output of a `Verify` pod, only the
 variant of an adapter error whose detail holds such output, no failure
 text of any report, and a count line for failed cases in marked files.
+A path a pod's open wrote is counted, never named, in the setup and test
+traces and in ADR-079's open check: a build's output carries the name of
+its source, which can be a marked file (twenty-shared's build writes one
+output per source).
 The list of marked files is made on the runner from the fetched checkout
 before anything runs, not in a pod as the plan had it: the screen needs it
 before the first line a pod's work could print.

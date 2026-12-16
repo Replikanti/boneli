@@ -623,12 +623,23 @@ fn workspace_of(path: &str) -> String {
     }
 }
 
-/// Prints `paths` screened: a marked file is counted, never named.
-fn show(out: &Out, what: &str, paths: &BTreeSet<String>) {
+/// Prints `paths` screened: a marked file is counted, never named, and so
+/// is a path the pod's open wrote (`written`): a build's output can be
+/// named after its source, and that source can be a marked file (ADR-077,
+/// D7).
+fn show_written(out: &Out, what: &str, paths: &BTreeSet<String>, written: &BTreeSet<String>) {
     let marked = paths.iter().filter(|p| out.is_marked_file(p)).count();
-    let named: Vec<&String> = paths.iter().filter(|p| !out.is_marked_file(p)).collect();
+    let output = paths
+        .iter()
+        .filter(|p| !out.is_marked_file(p) && written.contains(*p))
+        .count();
+    let named: Vec<&String> = paths
+        .iter()
+        .filter(|p| !out.is_marked_file(p) && !written.contains(*p))
+        .collect();
     out.say(format!(
-        "{what}: {} path(s), {marked} of marked files (not named): {named:?}",
+        "{what}: {} path(s), {marked} of marked files and {output} the open wrote (not named): \
+         {named:?}",
         paths.len()
     ));
 }
@@ -744,16 +755,15 @@ fn setup_trace(check: &PodCheck<'_>) -> usize {
         .collect();
     let judged = |p: &String| covered(p, &runner) || generated.contains(p);
     let uncovered: BTreeSet<String> = all.iter().filter(|p| !judged(p)).cloned().collect();
-    show(
-        out,
-        "setup trace: executed or read, written by the open itself and judged by the gates' \
-         open check (ADR-079)",
-        &all.iter()
+    out.say(format!(
+        "setup trace: {} path(s) executed or read that the open wrote itself, judged by the \
+         gates' open check (ADR-079), not named",
+        all.iter()
             .chain(lines.iter().map(|l| &l.path))
             .filter(|p| generated.contains(*p))
-            .cloned()
-            .collect(),
-    );
+            .collect::<BTreeSet<_>>()
+            .len()
+    ));
     let sources: BTreeSet<String> = all
         .iter()
         .filter(|p| p.split('/').any(|c| c == "src"))
@@ -790,10 +800,11 @@ fn setup_trace(check: &PodCheck<'_>) -> usize {
              src/) {by_workspace:?}",
             what.chars().take(120).collect::<String>()
         ));
-        show(
+        show_written(
             out,
             &format!("setup trace: setup.step[{n}] executed"),
             &here,
+            &generated,
         );
     }
     let read: BTreeSet<String> = lines
@@ -804,11 +815,12 @@ fn setup_trace(check: &PodCheck<'_>) -> usize {
         .map(|l| l.path.clone())
         .filter(|p| !all.contains(p) && !p.starts_with(".cache/"))
         .collect();
-    show(
+    show_written(
         out,
         "setup trace: configuration-like files read or found, not loaded as modules \
          (lingui's configuration runs through jiti)",
         &read,
+        &generated,
     );
     let shadowed: BTreeSet<String> = all.iter().flat_map(|p| shadows(p)).collect();
     let missing: BTreeSet<String> = lines
@@ -842,26 +854,29 @@ fn setup_trace(check: &PodCheck<'_>) -> usize {
         names.len(),
         folders.len()
     ));
-    show(
+    show_written(
         out,
         "setup trace: executed and not a runner path",
         &uncovered,
+        &generated,
     );
     let read_uncovered: BTreeSet<String> = read.iter().filter(|p| !judged(p)).cloned().collect();
-    show(
+    show_written(
         out,
         "setup trace: read or found and not a runner path",
         &read_uncovered,
+        &generated,
     );
     let missing_uncovered: BTreeSet<String> = missing
         .iter()
         .filter(|p| !covered(p, &runner))
         .cloned()
         .collect();
-    show(
+    show_written(
         out,
         "setup trace: looked up, missing and not a runner path",
         &missing_uncovered,
+        &generated,
     );
     let shadowed_uncovered: BTreeSet<String> = shadowed
         .iter()
@@ -872,10 +887,11 @@ fn setup_trace(check: &PodCheck<'_>) -> usize {
         "setup trace: {} name(s) a resolver finds before an executed file",
         shadowed.len()
     ));
-    show(
+    show_written(
         out,
         "setup trace: found by a resolver before an executed file and not a runner path",
         &shadowed_uncovered,
+        &generated,
     );
     uncovered.len() + read_uncovered.len() + missing_uncovered.len() + shadowed_uncovered.len()
 }
@@ -944,25 +960,23 @@ fn test_trace(check: &PodCheck<'_>) -> usize {
     out.say(format!(
         "test trace: the pick with the hook: {status:?}, hooks {hooks:?}"
     ));
-    show(out, "test trace: jest's process executed", &ran);
-    show(out, "test trace: jest's process read", &read);
-    show(
-        out,
-        "test trace: jest's process looked up and missing",
-        &looked,
-    );
-    show(
-        out,
-        "test trace: executed and not a runner path",
-        &uncovered,
-    );
+    let written: BTreeSet<String> = check
+        .added
+        .iter()
+        .filter_map(|p| core::str::from_utf8(p.as_bytes()).ok())
+        .map(str::to_owned)
+        .collect();
+    let show = |what: &str, paths: &BTreeSet<String>| show_written(out, what, paths, &written);
+    show("test trace: jest's process executed", &ran);
+    show("test trace: jest's process read", &read);
+    show("test trace: jest's process looked up and missing", &looked);
+    show("test trace: executed and not a runner path", &uncovered);
     let looked_uncovered: BTreeSet<String> = looked
         .iter()
         .filter(|p| !covered(p, &runner))
         .cloned()
         .collect();
     show(
-        out,
         "test trace: looked up, missing and not a runner path",
         &looked_uncovered,
     );
@@ -1074,6 +1088,27 @@ fn tools(out: &Out, steps: &[Step]) -> Vec<(String, String)> {
 /// The names before an executed file, per resolver order: the bare name
 /// first, then the extensions before its own; an extension no order holds
 /// (`.cjs` is reached only by its full name) and a dot file give none.
+/// A path the pod's open wrote is counted and never named, wherever the
+/// trace lists it (ADR-077, D7): a build's output can carry a marked
+/// source's name.
+#[test]
+fn written_paths_are_counted_not_named() {
+    let out = Out::plain();
+    let set =
+        |paths: &[&str]| -> BTreeSet<String> { paths.iter().map(|p| (*p).to_owned()).collect() };
+    let paths = set(&["pkg/dist/out.mjs", "pkg/src/kept.ts"]);
+    let ((), lines) = out.capture(|| {
+        show_written(&out, "listed", &paths, &set(&["pkg/dist/out.mjs"]));
+    });
+    out.check(
+        lines.len() == 1
+            && !lines[0].contains("out.mjs")
+            && lines[0].contains("pkg/src/kept.ts")
+            && lines[0].contains("2 path(s), 0 of marked files and 1 the open wrote"),
+        || format!("{lines:?}"),
+    );
+}
+
 #[test]
 fn shadows_follow_the_resolver_orders() {
     let out = Out::plain();

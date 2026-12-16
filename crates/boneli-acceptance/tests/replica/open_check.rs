@@ -168,12 +168,15 @@ impl Judge<'_> {
             removed,
             added,
         } = &changes;
+        // On a redacted replica no path the open touched is named: a
+        // build's output can be named after a marked source (ADR-077, D7).
+        let named = if out.is_redacted() { 0 } else { LISTED };
         out.say(format!(
             "open check ({which}): changed {} {:?}, removed {} {:?}, added {}",
             changed.len(),
-            changed.iter().take(LISTED).map(shown).collect::<Vec<_>>(),
+            changed.iter().take(named).map(shown).collect::<Vec<_>>(),
             removed.len(),
-            removed.iter().take(LISTED).map(shown).collect::<Vec<_>>(),
+            removed.iter().take(named).map(shown).collect::<Vec<_>>(),
             added.len()
         ));
         let (folders, single, metadata) = sorted_out(added, &tree);
@@ -182,9 +185,9 @@ impl Judge<'_> {
              path(s) added in folders of the checkout {:?}; {} path(s) beneath .git {:?}",
             folders.len(),
             single.len(),
-            &single[..single.len().min(LISTED)],
+            &single[..single.len().min(named)],
             metadata.len(),
-            &metadata[..metadata.len().min(LISTED)]
+            &metadata[..metadata.len().min(named)]
         ));
         // The names R3 exempts in a generated folder.
         let packages: Vec<String> = added
@@ -195,7 +198,7 @@ impl Judge<'_> {
         out.say(format!(
             "open check ({which}): {} package.json added {:?}",
             packages.len(),
-            &packages[..packages.len().min(LISTED)]
+            &packages[..packages.len().min(named)]
         ));
         if let Err(refusal) = verdict {
             out.fail(format!(
@@ -213,15 +216,18 @@ impl Judge<'_> {
     /// added paths. `first` and `second` are what [`Judge::check`] gave.
     pub(super) fn same_paths(&self, first: &[TreePath], second: &[TreePath]) {
         let (a, b): (BTreeSet<_>, BTreeSet<_>) = (first.iter().collect(), second.iter().collect());
+        let named = if self.out.is_redacted() { 0 } else { LISTED };
         let only = |x: &BTreeSet<&TreePath>, y: &BTreeSet<&TreePath>| -> Vec<String> {
-            x.difference(y).take(LISTED).map(|p| shown(p)).collect()
+            x.difference(y).take(named).map(|p| shown(p)).collect()
         };
         self.out.say(format!(
-            "two base opens (M2, ADR-079): {} and {} path(s) added, only in the first {:?}, only \
-             in the second {:?}",
+            "two base opens (M2, ADR-079): {} and {} path(s) added, only in the first {} {:?}, \
+             only in the second {} {:?}",
             first.len(),
             second.len(),
+            a.difference(&b).count(),
             only(&a, &b),
+            b.difference(&a).count(),
             only(&b, &a)
         ));
         self.out.check(a == b, || {
