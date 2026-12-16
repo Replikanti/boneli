@@ -2680,7 +2680,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   counts only, and `Passed` reads "clean; read every changed file it
   could be probed in: N". The domain corpus gains nine fix scenarios,
   one per case and reason not yet in it, so the replay gate renders each.
-- The per-fix code-check probe (#296 part 2, ADR-084 accepted): after
+- The per-fix code-check probe (#296 part 2, ADR-084): after
   the fix gate's last test pod, when the three test fields pass and a
   declared check is clean on the fix, `boneli-verifier-replica` plants
   ADR-080's findings into each file the fix changes that can carry them
