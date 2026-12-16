@@ -621,15 +621,20 @@ impl fmt::Display for ReplicaError {
 impl core::error::Error for ReplicaError {}
 
 /// A file the code-check probe changes in its pod (ADR-080, D3): the
-/// bytes it holds in the base workspace and the bytes with a plant. The
-/// caller reads both from the commit; the adapter writes back exactly the
-/// base bytes it is given, so it needs no decoder of the workspace.
+/// bytes it holds in the base workspace, or none, and the bytes with a
+/// plant. The caller reads both from the commit; the adapter writes back
+/// exactly the base bytes it is given, or removes what it created, so it
+/// needs no decoder of the workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProbeFile {
-    /// Its path in the workspace, a regular file there.
+    /// Its path in the workspace: a regular file there, or nothing at all
+    /// when [`ProbeFile::base`] is `None`.
     pub path: RelativePath,
-    /// Its bytes in the base workspace.
-    pub base: Vec<u8>,
+    /// Its bytes in the base workspace; `None` when nothing is at its path
+    /// there (#314, ADR-091 D1): the adapter creates the file, and every
+    /// missing directory above it, only around the check runs, as
+    /// [`Replica::probe_checks`] states.
+    pub base: Option<Vec<u8>>,
     /// Its bytes with the plant.
     pub planted: Vec<u8>,
 }
@@ -658,6 +663,24 @@ pub struct ProbedChecks {
     /// given: the checks after setup ran on what setup left there, without
     /// the planted bytes. Always empty when no check runs after setup.
     pub skipped: Vec<RelativePath>,
+    /// One entry per run, in the order of [`ProbedChecks::runs`]: the
+    /// files given whose path that run's whole standard error or whole
+    /// standard output names as a tool names a file it read
+    /// ([`crate::check_probe::output_names`], with the adapter's workspace
+    /// root), in the order given (#314, ADR-091 D2). Computed over the
+    /// whole output, not [`CodeCheckRun::tail`]: a red base's own
+    /// diagnostics can fill the tail and push a planted file's name out of
+    /// it.
+    pub named: Vec<NamedFiles>,
+}
+
+/// The files one run of a code-check probe named (#314, ADR-091 D2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedFiles {
+    /// Which check ran.
+    pub check: CodeCheck,
+    /// The files given whose path its output names, in the order given.
+    pub files: Vec<RelativePath>,
 }
 
 /// Replicas of a repository: prepared once, opened per job, with one copy
@@ -800,7 +823,23 @@ pub trait Replica {
     /// removed or replaced it) gets no planted bytes and is named in
     /// [`ProbedChecks::skipped`]; with every file skipped the checks run
     /// all the same. Every write is read back and compared; a write or a
-    /// read that fails for any other reason fails the call. No data step
+    /// read that fails for any other reason fails the call.
+    ///
+    /// A file whose [`ProbeFile::base`] is `None` is absent from the base
+    /// (#314, ADR-091 D1). Its planted bytes go into a new regular file,
+    /// with every missing directory above it made first; a link or a
+    /// non-directory at an ancestor, or anything at its path, fails the
+    /// call. Where a check after setup follows, the file is removed again
+    /// before setup, and so are exactly the directories made for it,
+    /// deepest first, so setup sees the base; a removal that fails (a
+    /// check before setup wrote into such a directory) fails the call.
+    /// After setup such a file gets its planted bytes only when nothing is
+    /// at its path and every ancestor there is a directory and no link;
+    /// otherwise setup made something there, and it is named in
+    /// [`ProbedChecks::skipped`].
+    ///
+    /// [`ProbedChecks::named`] gives, for each run, the files given whose
+    /// path its whole output names (#314, ADR-091 D2). No data step
     /// runs, no template
     /// database is built, no copy is taken and no broker is given. Returns
     /// one run per declared check, lint before typecheck; a configuration

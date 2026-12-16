@@ -19,20 +19,21 @@ use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
 use boneli_app::contract::{self, SilentFailure, Violation};
 use boneli_app::{
     Adoption, Agent, AgentPolicy, BranchName, Broker, BrokerName, BuildLog, BuildStart, BuildStore,
-    CaseFailure, CaseOutcome, CatalogueImage, CheckCommand, CheckoutId, Clock, CodeCheck,
-    CodeCheckOutcome, CodeCheckRun, Command as SandboxCommand, CommitInfo, ContainerName,
-    ContainerSpec, DataError, DataSnapshot, DatabaseCopy, Egress, EgressError, EgressRecord,
-    EgressSession, EgressSessionId, EnvironmentAgent, EnvironmentRequest, EventStore, Evidence,
-    EvidenceError, ExcludedFiles, ExecResult, ExitStatus, FailureKind, FixRequest, Forge, ForgeRef,
-    Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure,
-    LayerRef, Limits, MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport, PreparedId,
-    ProbeFile, ProbedChecks, ProposalReport, PullRequest, Pulled, PulledExemption, Refusal,
-    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
+    CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome, CatalogueImage, CheckCommand, CheckoutId,
+    Clock, CodeCheck, CodeCheckOutcome, CodeCheckRun, Command as SandboxCommand, CommitInfo,
+    ContainerName, ContainerSpec, DataError, DataSnapshot, DatabaseCopy, Egress, EgressError,
+    EgressRecord, EgressSession, EgressSessionId, EnvironmentAgent, EnvironmentRequest, EventStore,
+    Evidence, EvidenceError, ExcludedFiles, ExecResult, ExitStatus, FailureKind, FixRequest, Forge,
+    ForgeRef, Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore,
+    JobFailure, LayerRef, Limits, MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport,
+    PreparedId, ProbeFile, ProbedChecks, ProposalReport, PullRequest, Pulled, PulledExemption,
+    Refusal, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
     ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart,
     Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SkippedKind,
     SkippedNode, SnapshotId, SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally, TallyError,
     TallyRecord, TallySession, TallySessionId, TestCase, TestReport, TreePath, TriageReport,
     TriageRequest, Verifier, WorkspaceBytes, WorkspaceChanges, WorkspaceExport, Written,
+    output_names,
 };
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, Change, Citation, CitationStatus, CommitSha, Entry,
@@ -4279,6 +4280,23 @@ enum ReplicaBug {
     /// `probe_checks` of a configuration without checks opens and closes
     /// a pod.
     ProbePodWithoutChecks,
+    /// `probe_checks` drops the files the base lacks (#314, ADR-091 D1).
+    ProbeDropsAbsent,
+    /// `probe_checks` creates a file the base lacks for the checks before
+    /// setup only.
+    ProbeAbsentBeforeSetupOnly,
+    /// `probe_checks` leaves a file it created for setup to see.
+    ProbeAbsentLeftForSetup,
+    /// `probe_checks` plants over what setup made at an absent file's path.
+    ProbeAbsentPlantsOverMade,
+    /// `probe_checks` names no file (#314, ADR-091 D2).
+    ProbeNamesNone,
+    /// `probe_checks` names every file given.
+    ProbeNamesEveryFile,
+    /// `probe_checks` names only what a run's tail names.
+    ProbeNamesFromTail,
+    /// `probe_checks` names the files in reverse order.
+    ProbeNamesReversed,
     /// `adopt` drops every code check (ADR-080, D6).
     AdoptDropsChecks,
     /// `adopt` keeps every declared check when it is told to keep none.
@@ -4370,7 +4388,8 @@ struct ReplicaMutant {
     check_runs: Mutex<u64>,
     /// The configuration bytes of each layer `prepare` gave
     /// (`ProbeBeforeSetupIgnoresFiles`, `ProbeAfterSetupIgnoresFiles`,
-    /// the two `OnPrepared` ones, `ProbeWritesWithoutACheckBefore`) and
+    /// the two `OnPrepared` ones, `ProbeWritesWithoutACheckBefore`,
+    /// `ProbeAbsentBeforeSetupOnly`) and
     /// the workspace it was given.
     prepared_from: Mutex<BTreeMap<String, (Vec<u8>, WorkspaceBytes)>>,
 }
@@ -4484,6 +4503,7 @@ impl Replica for ReplicaMutant {
             | ReplicaBug::ProbeAfterSetupIgnoresFiles
             | ReplicaBug::ProbeBeforeSetupOnPrepared
             | ReplicaBug::ProbeAfterSetupOnPrepared
+            | ReplicaBug::ProbeAbsentBeforeSetupOnly
             | ReplicaBug::ProbeWritesWithoutACheckBefore => {
                 let report = self.inner.prepare(config, workspace, egress);
                 if let Ok(prepared) = &report.result {
@@ -4717,6 +4737,7 @@ impl Replica for ReplicaMutant {
                 Ok(ProbedChecks {
                     runs,
                     skipped: right.skipped,
+                    named: right.named,
                 })
             }
             ReplicaBug::ProbeSetupOnEmptied => {
@@ -4726,7 +4747,7 @@ impl Replica for ReplicaMutant {
                     })?;
                 let mut emptied = files.to_vec();
                 for file in &mut emptied {
-                    file.base = Vec::new();
+                    file.base = Some(Vec::new());
                     tree.insert(TreePath::from(&file.path), Vec::new());
                 }
                 let workspace = WorkspaceBytes::new(pack_tree(&tree));
@@ -4773,6 +4794,7 @@ impl Replica for ReplicaMutant {
                 Ok(ProbedChecks {
                     runs,
                     skipped: Vec::new(),
+                    named: Vec::new(),
                 })
             }
             ReplicaBug::ProbeKeepsPod => {
@@ -4796,6 +4818,91 @@ impl Replica for ReplicaMutant {
                         .inner
                         .open(prepared, Phase::Verify, workspace, Vec::new())?;
                     self.inner.close(&pod)?;
+                }
+                Ok(got)
+            }
+            ReplicaBug::ProbeDropsAbsent => {
+                let present: Vec<ProbeFile> =
+                    files.iter().filter(|f| f.base.is_some()).cloned().collect();
+                self.inner.probe_checks(prepared, workspace, &present)
+            }
+            ReplicaBug::ProbeAbsentBeforeSetupOnly => {
+                let right = self.inner.probe_checks(prepared, workspace, files)?;
+                if files.iter().all(|f| f.base.is_some()) {
+                    return Ok(right);
+                }
+                let bytes = Mutex::lock(&self.prepared_from)
+                    .expect("not poisoned")
+                    .get(prepared.as_str())
+                    .map(|(bytes, _)| bytes.clone())
+                    .ok_or(ReplicaError::UnknownPrepared)?;
+                let after_setup = replica_after_setup_checks(&bytes);
+                let present: Vec<ProbeFile> =
+                    files.iter().filter(|f| f.base.is_some()).cloned().collect();
+                let wrong = self.inner.probe_checks(prepared, workspace, &present)?;
+                let runs = right
+                    .runs
+                    .into_iter()
+                    .zip(wrong.runs)
+                    .map(|(r, w)| if after_setup.contains(&r.check) { w } else { r })
+                    .collect();
+                Ok(ProbedChecks { runs, ..right })
+            }
+            ReplicaBug::ProbeAbsentLeftForSetup => {
+                if files.iter().all(|f| f.base.is_some()) {
+                    return self.inner.probe_checks(prepared, workspace, files);
+                }
+                let mut tree =
+                    unpack_tree(workspace.as_bytes()).map_err(|_| ReplicaError::Failed {
+                        detail: String::from("the workspace is no packed tree"),
+                    })?;
+                for file in files.iter().filter(|f| f.base.is_none()) {
+                    tree.insert(TreePath::from(&file.path), file.planted.clone());
+                }
+                let present: Vec<ProbeFile> =
+                    files.iter().filter(|f| f.base.is_some()).cloned().collect();
+                let left = WorkspaceBytes::new(pack_tree(&tree));
+                self.inner.probe_checks(prepared, &left, &present)
+            }
+            ReplicaBug::ProbeAbsentPlantsOverMade => {
+                let mut got = self.inner.probe_checks(prepared, workspace, files)?;
+                let made: Vec<RelativePath> = files
+                    .iter()
+                    .filter(|f| f.base.is_none() && got.skipped.contains(&f.path))
+                    .map(|f| f.path.clone())
+                    .collect();
+                if !made.is_empty() {
+                    got.skipped.retain(|p| !made.contains(p));
+                    for run in &mut got.runs {
+                        if run.check == CodeCheck::Typecheck {
+                            run.outcome = CodeCheckOutcome::Findings;
+                            run.status = ExitStatus::Code(REPLICA_TYPE_FAILURE_EXIT);
+                        }
+                    }
+                }
+                Ok(got)
+            }
+            ReplicaBug::ProbeNamesNone
+            | ReplicaBug::ProbeNamesEveryFile
+            | ReplicaBug::ProbeNamesFromTail
+            | ReplicaBug::ProbeNamesReversed => {
+                let mut got = self.inner.probe_checks(prepared, workspace, files)?;
+                let tails: Vec<String> = got.runs.iter().map(|r| r.tail.clone()).collect();
+                for (entry, tail) in got.named.iter_mut().zip(&tails) {
+                    match self.bug {
+                        ReplicaBug::ProbeNamesNone => entry.files.clear(),
+                        ReplicaBug::ProbeNamesEveryFile => {
+                            entry.files = files.iter().map(|f| f.path.clone()).collect();
+                        }
+                        ReplicaBug::ProbeNamesFromTail => {
+                            entry.files = files
+                                .iter()
+                                .filter(|f| output_names(tail.as_bytes(), &f.path, &[]))
+                                .map(|f| f.path.clone())
+                                .collect();
+                        }
+                        _ => entry.files.reverse(),
+                    }
                 }
                 Ok(got)
             }
@@ -5702,6 +5809,11 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                     b"replica-setup-rewrites".to_vec(),
                     replica_setup_rewrites_script(),
                 ),
+                (b"replica-probe-naming".to_vec(), replica_naming_script(0)),
+                (
+                    b"replica-probe-naming-long".to_vec(),
+                    replica_naming_script(CODE_CHECK_TAIL_BYTES + 1),
+                ),
                 (
                     b"replica-before-setup-failing".to_vec(),
                     replica_before_setup_failing_script(),
@@ -5840,6 +5952,16 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         rewritten: replica_probe_file(REPLICA_REWRITTEN, "type-finding"),
         removed: replica_probe_file(REPLICA_REMOVED, "type-finding"),
         kept: replica_probe_file("src/a.test.ts", "type-finding"),
+        absent_lint: replica_absent_file(REPLICA_ABSENT, "lint-finding"),
+        absent_type: replica_absent_file(REPLICA_ABSENT, "type-finding"),
+        made: replica_absent_file(REPLICA_MADE, "type-finding"),
+        probe_naming: replica_config(b"replica-probe-naming"),
+        probe_naming_long: replica_config(b"replica-probe-naming-long"),
+        named_files: vec![
+            replica_probe_file("src/a.test.ts", "lint-finding"),
+            replica_probe_file("src/b.test.ts", "lint-finding"),
+        ],
+        unnamed_file: replica_probe_file("src/c.test.ts", "lint-finding"),
         checks_before_setup_failing: replica_config(b"replica-before-setup-failing"),
         setup_failing: replica_config(b"replica-setup-failing"),
         data_failing: replica_config(b"replica-data-failing"),
@@ -5892,6 +6014,8 @@ fn replica_checks_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: replica_policy().max_command,
             },
             ScriptCheck {
@@ -5902,6 +6026,8 @@ fn replica_checks_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: replica_policy().max_command,
             },
         ],
@@ -5921,6 +6047,8 @@ fn replica_broken_check_script() -> ReplicaScript {
             scope: Vec::new(),
             finds_plants: false,
             ignores_input: false,
+            names_files: true,
+            trailing_bytes: 0,
             limits: replica_policy().max_command,
         }],
         ..replica_script(3)
@@ -5941,6 +6069,8 @@ fn replica_checks_first_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: replica_policy().max_command,
             },
             ScriptCheck {
@@ -5951,6 +6081,8 @@ fn replica_checks_first_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: replica_policy().max_command,
             },
         ],
@@ -6003,9 +6135,42 @@ fn replica_setup_rewrites_script() -> ReplicaScript {
         setup_writes: vec![
             (path(REPLICA_REWRITTEN), Some(b"generated".to_vec())),
             (path(REPLICA_REMOVED), None),
+            (path(REPLICA_MADE), Some(b"generated".to_vec())),
         ],
         ..replica_checks_first_script()
     }
+}
+
+/// A file [`replica_workspace`] lacks, two directories below `src`
+/// (#314, ADR-091 D1).
+const REPLICA_ABSENT: &str = "src/new/deep/added.ts";
+
+/// The file the setup of [`replica_setup_rewrites_script`] makes.
+const REPLICA_MADE: &str = "src/made/new.ts";
+
+/// A file [`replica_workspace`] lacks, with a check's finding line as its
+/// planted bytes (#314, ADR-091 D1).
+fn replica_absent_file(file: &str, line: &str) -> ProbeFile {
+    ProbeFile {
+        path: path(file),
+        base: None,
+        planted: format!("{line}\n").into_bytes(),
+    }
+}
+
+/// [`replica_probe_unguarded_script`] whose lint reads only
+/// `src/a.test.ts` and `src/b.test.ts` and names the files it finds
+/// something in, with `trailing` bytes of other output after the names
+/// (#314, ADR-091 D2).
+fn replica_naming_script(trailing: usize) -> ReplicaScript {
+    let mut script = replica_probe_unguarded_script();
+    for check in &mut script.checks {
+        if check.check == CodeCheck::Lint {
+            check.scope = vec![String::from("src/a.test.ts"), String::from("src/b.test.ts")];
+            check.trailing_bytes = trailing;
+        }
+    }
+    script
 }
 
 /// [`replica_checks_first_script`]'s lint alone, before setup, with a
@@ -6047,7 +6212,7 @@ fn replica_after_setup_checks(bytes: &[u8]) -> Vec<CodeCheck> {
 fn replica_probe_file(file: &str, line: &str) -> ProbeFile {
     ProbeFile {
         path: path(file),
-        base: b"test".to_vec(),
+        base: Some(b"test".to_vec()),
         planted: format!("test\n{line}\n").into_bytes(),
     }
 }
@@ -6478,6 +6643,22 @@ pub fn mutants() -> Vec<Mutant> {
             contract::replica::run(|| replicas(bug), &ReplicaPods)
         })
     };
+    let replica_probe_absent = |sub, bug| {
+        sub_mutant(
+            "Replica",
+            "probe-checks-creates-an-absent-file",
+            sub,
+            move || contract::replica::run(|| replicas(bug), &ReplicaPods),
+        )
+    };
+    let replica_probe_named = |sub, bug| {
+        sub_mutant(
+            "Replica",
+            "probe-checks-names-what-its-output-names",
+            sub,
+            move || contract::replica::run(|| replicas(bug), &ReplicaPods),
+        )
+    };
     let replica_agent_check = |sub, bug| {
         sub_mutant("Replica", "agent-checks-within-policy", sub, move || {
             contract::replica::run(|| replicas(bug), &ReplicaPods)
@@ -6690,6 +6871,17 @@ pub fn mutants() -> Vec<Mutant> {
         replica_probe_pod("after-runs", ReplicaBug::ProbeKeepsPod),
         replica_probe_pod("after-error", ReplicaBug::ProbeKeepsPodOnError),
         replica_probe_pod("without-checks", ReplicaBug::ProbePodWithoutChecks),
+        replica_probe_absent("created-before-setup", ReplicaBug::ProbeDropsAbsent),
+        replica_probe_absent(
+            "created-after-setup",
+            ReplicaBug::ProbeAbsentBeforeSetupOnly,
+        ),
+        replica_probe_absent("absent-for-setup", ReplicaBug::ProbeAbsentLeftForSetup),
+        replica_probe_absent("setup-made-it", ReplicaBug::ProbeAbsentPlantsOverMade),
+        replica_probe_named("named", ReplicaBug::ProbeNamesNone),
+        replica_probe_named("unnamed", ReplicaBug::ProbeNamesEveryFile),
+        replica_probe_named("whole-output", ReplicaBug::ProbeNamesFromTail),
+        replica_probe_named("in-order", ReplicaBug::ProbeNamesReversed),
         replica_agent_check("within-accepted", ReplicaBug::RefusesAgentChecks),
         replica_agent_check("over-refused", ReplicaBug::AgentChecks),
         replica("run-data-is-per-run", ReplicaBug::SharedRunData),

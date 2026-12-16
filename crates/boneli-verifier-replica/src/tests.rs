@@ -12,10 +12,10 @@ use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
     Adoption, AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckCommand, CheckoutId,
     CodeCheck, CodeCheckOutcome, CodeCheckRun, CommitInfo, ExcludedFiles, ExitStatus, FailureKind,
-    Git, GitError, Limits, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
-    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData,
-    SandboxId, Selection, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, Verifier,
-    WorkspaceBytes,
+    Git, GitError, Limits, NamedFiles, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile,
+    ProbedChecks, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
+    RepoUrl, RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath,
+    Verifier, WorkspaceBytes,
 };
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::patch::patch_policy;
@@ -699,7 +699,7 @@ impl Replica for TreeReplica {
                 .setup_changes
                 .iter()
                 .any(|(w, p)| w == workspace.as_bytes() && *p == f.path.as_str());
-            scripted || base.get(&tree_path(f.path.as_str())) != Some(&f.base)
+            scripted || base.get(&tree_path(f.path.as_str())) != f.base.as_ref()
         };
         let declared = self.checks.clone().unwrap_or_default();
         let mut runs = Vec::new();
@@ -735,7 +735,18 @@ impl Replica for TreeReplica {
         } else {
             Vec::new()
         };
-        Ok(ProbedChecks { runs, skipped })
+        let named = runs
+            .iter()
+            .map(|r: &CodeCheckRun| NamedFiles {
+                check: r.check,
+                files: Vec::new(),
+            })
+            .collect();
+        Ok(ProbedChecks {
+            runs,
+            skipped,
+            named,
+        })
     }
 
     fn open(
@@ -6682,7 +6693,7 @@ fn per_fix_probe_single_place_passes() {
         files,
         &[ProbeFile {
             path: rel("lib/sum.js"),
-            base: FIXED_SUM.to_vec(),
+            base: Some(FIXED_SUM.to_vec()),
             planted: planted_with(std::str::from_utf8(FIXED_SUM).expect("UTF-8"), &BOTH)
                 .into_bytes(),
         }]
@@ -6805,7 +6816,7 @@ fn switched_off_by_an_unlisted_file_fails() {
             got[1].1,
             [ProbeFile {
                 path: rel("lib/sum.js"),
-                base: base_sum.to_vec(),
+                base: Some(base_sum.to_vec()),
                 planted: planted_with(text, &BOTH).into_bytes(),
             }],
             "{check}: the base's bytes with the place pod's plants"
@@ -6851,7 +6862,7 @@ fn file_grown_over_a_size_limit_is_not_switched_off() {
                 assert_eq!(got.len(), 2, "{what}: one base pod");
                 assert!(got[1].0 == gate.b(), "{what}");
                 let file = &got[1].1[0];
-                assert_eq!(file.base, base_sum.as_bytes(), "{what}");
+                assert_eq!(file.base.as_deref(), Some(base_sum.as_bytes()), "{what}");
                 assert_eq!(file.planted.len(), fix_size, "{what}: padded");
                 assert_eq!(
                     file.planted,
@@ -7222,6 +7233,7 @@ fn probe_skipped_must_be_a_given_file() {
             Ok(ProbedChecks {
                 runs: runs(),
                 skipped: skipped.clone(),
+                named: Vec::new(),
             }),
         );
         let (got, _) = gate.verify(replica);
@@ -7256,6 +7268,7 @@ fn probe_runs_must_be_one_per_declared_check() {
             Ok(ProbedChecks {
                 runs,
                 skipped: Vec::new(),
+                named: Vec::new(),
             }),
         );
         let (got, _) = gate.verify(replica);

@@ -3,11 +3,11 @@
 
 use boneli_app::contract;
 use boneli_app::{
-    Adoption, AgentPolicy, Broker, BrokerName, CaseFailure, CaseOutcome, CatalogueImage, CodeCheck,
-    CodeCheckOutcome, ContainerName, ExcludedFiles, ExitStatus, FailureKind, ImageExemption,
-    ImageOrigin, Limits, Phase, PodLimits, ProbeFile, PulledExemption, Refusals, RelativePath,
-    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SkippedKind, SkippedNode,
-    SuiteRun, TestCase, TreePath, WorkspaceBytes,
+    Adoption, AgentPolicy, Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome,
+    CatalogueImage, CodeCheck, CodeCheckOutcome, ContainerName, ExcludedFiles, ExitStatus,
+    FailureKind, ImageExemption, ImageOrigin, Limits, Phase, PodLimits, ProbeFile, PulledExemption,
+    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection,
+    SkippedKind, SkippedNode, SuiteRun, TestCase, TreePath, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 use boneli_memory::{
@@ -349,6 +349,8 @@ fn checks_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: policy().max_command,
             },
             ScriptCheck {
@@ -359,6 +361,8 @@ fn checks_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: policy().max_command,
             },
         ],
@@ -378,6 +382,8 @@ fn broken_check_script() -> ReplicaScript {
             scope: Vec::new(),
             finds_plants: false,
             ignores_input: false,
+            names_files: true,
+            trailing_bytes: 0,
             limits: policy().max_command,
         }],
         ..script(3)
@@ -398,6 +404,8 @@ fn checks_first_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: policy().max_command,
             },
             ScriptCheck {
@@ -408,6 +416,8 @@ fn checks_first_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: policy().max_command,
             },
         ],
@@ -658,9 +668,15 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
                 setup_writes: vec![
                     (path("src/b.test.ts"), Some(b"generated".to_vec())),
                     (path("src/c.test.ts"), None),
+                    (path(MADE), Some(b"generated".to_vec())),
                 ],
                 ..checks_first_script()
             },
+        ),
+        (b"replica-probe-naming".to_vec(), naming_script(0)),
+        (
+            b"replica-probe-naming-long".to_vec(),
+            naming_script(CODE_CHECK_TAIL_BYTES + 1),
         ),
         (b"replica-open-scratch".to_vec(), open_scratch_script()),
         (b"replica-stuck-scratch".to_vec(), stuck_scratch_script()),
@@ -755,6 +771,16 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         rewritten: probe_file("src/b.test.ts", "type-finding"),
         removed: probe_file("src/c.test.ts", "type-finding"),
         kept: probe_file("src/a.test.ts", "type-finding"),
+        absent_lint: absent_file(ABSENT, "lint-finding"),
+        absent_type: absent_file(ABSENT, "type-finding"),
+        made: absent_file(MADE, "type-finding"),
+        probe_naming: config(b"replica-probe-naming"),
+        probe_naming_long: config(b"replica-probe-naming-long"),
+        named_files: vec![
+            probe_file("src/a.test.ts", "lint-finding"),
+            probe_file("src/b.test.ts", "lint-finding"),
+        ],
+        unnamed_file: probe_file("src/c.test.ts", "lint-finding"),
         checks_before_setup_failing: config(b"replica-before-setup-failing"),
         setup_failing: config(b"replica-setup-failing"),
         data_failing: config(b"replica-data-failing"),
@@ -770,7 +796,7 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
 fn probe_file(file: &str, line: &str) -> ProbeFile {
     ProbeFile {
         path: path(file),
-        base: b"test".to_vec(),
+        base: Some(b"test".to_vec()),
         planted: format!("test\n{line}\n").into_bytes(),
     }
 }
@@ -2027,6 +2053,8 @@ fn memory_probe_stand_ins() {
         scope: scope.iter().map(|s| String::from(*s)).collect(),
         finds_plants,
         ignores_input,
+        names_files: true,
+        trailing_bytes: 0,
         limits: policy().max_command,
     };
     let honest = ReplicaScript {
@@ -2075,7 +2103,7 @@ fn memory_probe_stand_ins() {
     let with = |file: &str, check| {
         vec![ProbeFile {
             path: path(file),
-            base: SOURCE.as_bytes().to_vec(),
+            base: Some(SOURCE.as_bytes().to_vec()),
             planted: boneli_app::planted(SOURCE, check).into_bytes(),
         }]
     };
@@ -2119,4 +2147,39 @@ fn memory_probe_stand_ins() {
     );
     assert_eq!(a.pods_created(), pods);
     assert_eq!(a.open_pods(), 0);
+}
+
+/// A file [`workspace`] lacks, two directories below `src` (#314,
+/// ADR-091 D1).
+const ABSENT: &str = "src/new/deep/added.ts";
+
+/// The file the setup of `replica-setup-rewrites` makes.
+const MADE: &str = "src/made/new.ts";
+
+/// A file [`workspace`] lacks, with a check's finding line as its planted
+/// bytes (#314, ADR-091 D1).
+fn absent_file(file: &str, line: &str) -> ProbeFile {
+    ProbeFile {
+        path: path(file),
+        base: None,
+        planted: format!("{line}\n").into_bytes(),
+    }
+}
+
+/// [`checks_first_script`] without setup's writes, whose lint reads only
+/// `src/a.test.ts` and `src/b.test.ts` and names the files it finds
+/// something in, with `trailing` bytes of other output after the names
+/// (#314, ADR-091 D2).
+fn naming_script(trailing: usize) -> ReplicaScript {
+    let mut script = ReplicaScript {
+        setup_writes: Vec::new(),
+        ..checks_first_script()
+    };
+    for check in &mut script.checks {
+        if check.check == CodeCheck::Lint {
+            check.scope = vec![String::from("src/a.test.ts"), String::from("src/b.test.ts")];
+            check.trailing_bytes = trailing;
+        }
+    }
+    script
 }

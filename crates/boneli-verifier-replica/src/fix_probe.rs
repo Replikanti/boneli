@@ -358,7 +358,7 @@ pub fn probe<G: Git + ?Sized, R: Replica + ?Sized>(
         .collect::<Result<_, _>>()?;
     let planted_file = |i: usize, base: &[u8], text: &str| ProbeFile {
         path: places[i].path.clone(),
-        base: base.to_vec(),
+        base: Some(base.to_vec()),
         planted: planted_with(text, &places[i].checks).into_bytes(),
     };
     // A base pod's file (D4): the base's bytes with the same plants,
@@ -366,7 +366,7 @@ pub fn probe<G: Git + ?Sized, R: Replica + ?Sized>(
     // skips both versions or neither.
     let base_file = |i: usize, base: &[u8], text: &str| ProbeFile {
         path: places[i].path.clone(),
-        base: base.to_vec(),
+        base: Some(base.to_vec()),
         planted: planted_padded(
             text,
             &places[i].checks,

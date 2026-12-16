@@ -36,6 +36,7 @@
 //! At most [`PER_FIX_PLACES`] get a pod each.
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 
 use boneli_domain::{Change, Entry, EntryKind};
@@ -559,6 +560,107 @@ pub fn fix_places(
     }
     out.places
         .sort_by(|a, b| a.path.as_str().as_bytes().cmp(b.path.as_str().as_bytes()));
+    out
+}
+
+/// The bytes after which a path starts a token for [`output_names`]: the
+/// start of a line, a blank, an opening bracket or a quote (#314,
+/// ADR-091 D2).
+const TOKEN_STARTS: [u8; 8] = *b"\n\r \t([\"'";
+
+/// Whether `output`, a check's whole standard error or standard output,
+/// names `path` as a tool names a file it read (#314, ADR-091 D2). ANSI
+/// CSI sequences (colours, cursor moves) are removed first; then the path
+/// counts in two forms, each bare, after `./` or after one of `roots`
+/// (the pod adapter passes `/workspace/`):
+///
+/// - **location**: at a token start (the start of the output, or after a
+///   line end, a blank, `(`, `[`, `"` or `'`) and followed by `:` or `(`
+///   and an ASCII digit, as `tsc` (`P(12,3)`, `P:12:3`), Biome, oxlint,
+///   ESLint's compact format and `node`'s syntax errors print a
+///   diagnostic's file;
+/// - **header**: a whole line, one trailing `\r` ignored, as ESLint's
+///   stylish format prints the file above its diagnostics.
+///
+/// A longer path that ends with `path`, a path with more after it (an
+/// extension, a quote, a blank) and a mention inside a sentence never
+/// count: the gate takes a name as evidence that the check read the file,
+/// and a quoted import specifier or a file named in a message about
+/// another file is none. Bytes are compared exactly, so a non-ASCII path
+/// matches only itself and no look-alike separator splits a path.
+pub fn output_names(output: &[u8], path: &RelativePath, roots: &[&str]) -> bool {
+    let text = without_csi(output);
+    let path = path.as_str().as_bytes();
+    let mut prefixes: Vec<&[u8]> = vec![b"", b"./"];
+    prefixes.extend(roots.iter().map(|r| r.as_bytes()));
+    let header = text.split(|b| *b == b'\n').any(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        prefixes.iter().any(|p| {
+            line.len() == p.len() + path.len() && line.starts_with(p) && line.ends_with(path)
+        })
+    });
+    if header {
+        return true;
+    }
+    let token_start = |at: usize| at == 0 || TOKEN_STARTS.contains(&text[at - 1]);
+    let mut from = 0;
+    while let Some(k) = find(&text[from..], path) {
+        let start = from + k;
+        let end = start + path.len();
+        let located = matches!(text.get(end), Some(b':' | b'('))
+            && text.get(end + 1).is_some_and(u8::is_ascii_digit);
+        if located
+            && prefixes.iter().any(|p| {
+                start >= p.len()
+                    && text[start - p.len()..start] == **p
+                    && token_start(start - p.len())
+            })
+        {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// The first position of `needle` in `haystack`, which it must not be
+/// empty for.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let first = *needle.first()?;
+    let mut at = 0;
+    while let Some(k) = haystack[at..].iter().position(|b| *b == first) {
+        let start = at + k;
+        if haystack[start..].starts_with(needle) {
+            return Some(start);
+        }
+        at = start + 1;
+    }
+    None
+}
+
+/// `output` without its ANSI CSI sequences: `ESC [`, parameter bytes
+/// (`0x30` to `0x3F`), intermediate bytes (`0x20` to `0x2F`) and one final
+/// byte (`0x40` to `0x7E`). An unfinished sequence stays as it is.
+fn without_csi(output: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(output.len());
+    let mut i = 0;
+    while i < output.len() {
+        if output[i] == 0x1b && output.get(i + 1) == Some(&b'[') {
+            let mut j = i + 2;
+            while output.get(j).is_some_and(|b| (0x30..=0x3f).contains(b)) {
+                j += 1;
+            }
+            while output.get(j).is_some_and(|b| (0x20..=0x2f).contains(b)) {
+                j += 1;
+            }
+            if output.get(j).is_some_and(|b| (0x40..=0x7e).contains(b)) {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(output[i]);
+        i += 1;
+    }
     out
 }
 
@@ -1387,5 +1489,79 @@ mod tests {
                 assert!(!both.replace("\r\n", "").contains('\n'), "{base:?}");
             }
         }
+    }
+
+    /// The matcher of the per-fix probe's naming evidence (#314, ADR-091
+    /// D2): the location form at a token start, bare, after `./` or after
+    /// a root, and the header form, with colours removed; a longer path,
+    /// more after the path, a quoted specifier, a word in a sentence, a
+    /// header with a trailing blank and an empty output never match.
+    #[test]
+    fn output_names_table() {
+        const ROOTS: [&str; 1] = ["/workspace/"];
+        let p = path("src/a.ts");
+        let named = |output: &str| output_names(output.as_bytes(), &p, &ROOTS);
+        for output in [
+            "src/a.ts:12:3 lint/suspicious/noDebugger",
+            "src/a.ts(12,3): error TS2345: Argument",
+            "/workspace/src/a.ts:1",
+            "./src/a.ts:1",
+            "[src/a.ts:1:1]",
+            "error in (src/a.ts:4)",
+            "\"src/a.ts:1\"",
+            "'src/a.ts(1,1)'",
+            "found\tsrc/a.ts:1",
+            "header\nsrc/a.ts\n  1:1  error",
+            "header\r\nsrc/a.ts\r\n  1:1  error",
+            "/workspace/src/a.ts\n  1:1 error",
+            "./src/a.ts",
+            "src/a.ts",
+            "x\rsrc/a.ts:9",
+            "\x1b[96msrc/a.ts\x1b[0m:\x1b[93m1\x1b[0m:\x1b[93m1\x1b[0m",
+            " \x1b[1;31msrc/a.ts\x1b[0m(3,1)",
+        ] {
+            assert!(named(output), "{output:?} must name it");
+        }
+        for output in [
+            "lib/src/a.ts:1",
+            "/other/src/a.ts:1",
+            "x/workspace/src/a.ts:1",
+            "src/a.ts.x:1",
+            "src/a.tsx:1",
+            "'./src/a.ts'",
+            "import \"./src/a.ts\";",
+            "src/a.ts:x",
+            "src/a.ts: error",
+            "src/a.ts(x)",
+            "the file src/a.ts was read",
+            "src/a.ts \n",
+            " src/a.ts\n",
+            "src/a.ts\r\r\n",
+            "",
+            "\x1b[96msrc/a.ts\x1b[0m: \x1b[93m1",
+        ] {
+            assert!(!named(output), "{output:?} must not name it");
+        }
+        // Without the root the rooted form is a longer path.
+        assert!(!output_names(b"/workspace/src/a.ts:1", &p, &[]));
+        // Bytes are compared exactly: a non-ASCII path matches itself, and
+        // a fullwidth solidus is no separator.
+        let wide = path("src/\u{e9}t\u{e9}.ts");
+        assert!(output_names(
+            "src/\u{e9}t\u{e9}.ts:2:1".as_bytes(),
+            &wide,
+            &[]
+        ));
+        assert!(!output_names("src/ete.ts:2:1".as_bytes(), &wide, &[]));
+        assert!(!output_names("x\u{ff0f}src/a.ts:1".as_bytes(), &p, &[]));
+        assert!(!output_names("src\u{ff0f}a.ts:1".as_bytes(), &p, &[]));
+        // The whole output, not a tail: a name 8 MiB in still counts.
+        let mut long = vec![b'.'; 8 << 20];
+        long.extend_from_slice(b"\nsrc/a.ts:1:1 error\n");
+        long.extend_from_slice(&[b'.'; 8192]);
+        assert!(output_names(&long, &p, &ROOTS));
+        // An unfinished sequence stays as it is.
+        assert_eq!(without_csi(b"a\x1b[96"), b"a\x1b[96");
+        assert!(output_names(b"\x1b[96\nsrc/a.ts:1", &p, &[]));
     }
 }

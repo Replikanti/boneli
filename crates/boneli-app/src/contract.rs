@@ -6011,6 +6011,8 @@ pub mod replica {
         "probe-checks-sees-the-workspace",
         "probe-checks-leaves-what-setup-changed",
         "probe-checks-leaves-no-pod",
+        "probe-checks-creates-an-absent-file",
+        "probe-checks-names-what-its-output-names",
         "release-while-open-fails",
         "suite-selection-runs-one-suite",
         "unknown-suite-is-selection",
@@ -6055,6 +6057,19 @@ pub mod replica {
     /// The three sub-checks of `probe-checks-leaves-no-pod`; each
     /// violation detail starts with its name (ADR-080, D3).
     pub const PROBE_POD_CHECKS: &[&str] = &["after-runs", "after-error", "without-checks"];
+
+    /// The four sub-checks of `probe-checks-creates-an-absent-file`; each
+    /// violation detail starts with its name (#314, ADR-091 D1).
+    pub const PROBE_ABSENT_CHECKS: &[&str] = &[
+        "created-before-setup",
+        "created-after-setup",
+        "absent-for-setup",
+        "setup-made-it",
+    ];
+
+    /// The four sub-checks of `probe-checks-names-what-its-output-names`;
+    /// each violation detail starts with its name (#314, ADR-091 D2).
+    pub const PROBE_NAMED_CHECKS: &[&str] = &["named", "unnamed", "whole-output", "in-order"];
 
     /// The two sub-checks of `agent-checks-within-policy`; each violation
     /// detail starts with its name (ADR-080, D7).
@@ -6325,6 +6340,41 @@ pub mod replica {
         pub removed: ProbeFile,
         /// The same for a file that setup leaves as it is.
         pub kept: ProbeFile,
+        /// A file [`Replicas::workspace`] lacks, beneath at least one
+        /// directory it lacks too, with `base` `None`; its planted bytes
+        /// make the lint of [`Replicas::probe_unguarded`] report
+        /// `Findings` and leave its typecheck `Clean`, and make the setup
+        /// of [`Replicas::probe_config`] fail (#314, ADR-091 D1).
+        pub absent_lint: ProbeFile,
+        /// [`Replicas::absent_lint`]'s path with planted bytes that make
+        /// the typecheck of [`Replicas::probe_unguarded`] report
+        /// `Findings` and leave its lint `Clean`.
+        pub absent_type: ProbeFile,
+        /// A file [`Replicas::workspace`] lacks and the setup of
+        /// [`Replicas::setup_rewrites`] writes, with bytes on which both
+        /// checks are `Clean`; `base` `None`, and its planted bytes make
+        /// the typecheck report `Findings`.
+        pub made: ProbeFile,
+        /// An `Operator` configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], whose lint runs before setup, reads
+        /// [`Replicas::named_files`] and not [`Replicas::unnamed_file`],
+        /// reports `Findings` on a file it reads that holds the lint
+        /// plant of [`Replicas::lint_plants`], and names each such file
+        /// in its output by its workspace path at a diagnostic location;
+        /// whose typecheck runs after setup; and whose setup accepts every
+        /// tree (#314, ADR-091 D2).
+        pub probe_naming: ReplicaConfig,
+        /// [`Replicas::probe_naming`] with more than
+        /// [`crate::replica::CODE_CHECK_TAIL_BYTES`] of other output after
+        /// the lint's names.
+        pub probe_naming_long: ReplicaConfig,
+        /// Two files of [`Replicas::workspace`] or more, in path order,
+        /// that the lint of [`Replicas::probe_naming`] reads, each with
+        /// its base bytes and planted bytes holding the lint plant.
+        pub named_files: Vec<ProbeFile>,
+        /// A file of [`Replicas::workspace`] that lint does not read, with
+        /// the same plant.
+        pub unnamed_file: ProbeFile,
         /// An `Operator` configuration `check` accepts, with the egress of
         /// [`Replicas::config`], whose every code check runs before setup
         /// and whose setup fails on [`Replicas::workspace`] (ADR-080, D3).
@@ -6430,6 +6480,8 @@ pub mod replica {
         probe_checks_sees_the_workspace(&make())?;
         probe_checks_leaves_what_setup_changed(&make())?;
         probe_checks_leaves_no_pod(&make(), probe)?;
+        probe_checks_creates_an_absent_file(&make())?;
+        probe_checks_names_what_its_output_names(&make())?;
         release_while_open_fails(&make())?;
         suite_selection_runs_one_suite(&make())?;
         unknown_suite_is_selection(&make())?;
@@ -7597,6 +7649,200 @@ pub mod replica {
                 )
             },
         )
+    }
+
+    /// `probe_checks` creates a file the base lacks (#314, ADR-091 D1),
+    /// with every directory above it it has to make:
+    /// `created-before-setup`, on [`Replicas::probe_unguarded`] the lint
+    /// before setup reports [`Replicas::absent_lint`]'s plant;
+    /// `created-after-setup`, the typecheck after setup reports
+    /// [`Replicas::absent_type`]'s; `absent-for-setup`, on
+    /// [`Replicas::probe_config`], whose setup fails on a tree holding a
+    /// plant, the probe with [`Replicas::absent_lint`] still gives both
+    /// runs, so the created file and the directories made for it were gone
+    /// when setup ran; `setup-made-it`, on [`Replicas::setup_rewrites`],
+    /// whose setup writes a file at [`Replicas::made`]'s path, that file
+    /// gets no planted bytes: the typecheck is `Clean` and the path is
+    /// named in `skipped`. A fix gate's base pod plants a file the fix
+    /// adds where the base has nothing; a probe that could not create it
+    /// would leave every added file without base evidence, one that left
+    /// it for setup would build something the base is not, and one that
+    /// wrote over what setup made would report a plant the check never
+    /// had to see.
+    fn probe_checks_creates_an_absent_file<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "probe-checks-creates-an-absent-file";
+        let [before, after, absent, made] = PROBE_ABSENT_CHECKS else {
+            return Err(violation(PORT, clause, String::from("four sub-checks")));
+        };
+        for file in [&r.absent_lint, &r.absent_type, &r.made] {
+            ensure(file.base.is_none(), PORT, clause, || {
+                format!(
+                    "fixture: {:?} has base bytes; the clause needs a file the base lacks",
+                    file.path.as_str()
+                )
+            })?;
+        }
+        let outcome = |p: &ProbedChecks, check: CodeCheck| {
+            p.runs.iter().find(|x| x.check == check).map(|x| x.outcome)
+        };
+        let prepared = prepare(r, clause, &r.probe_unguarded)?;
+        for (side, file, check) in [
+            (before, &r.absent_lint, CodeCheck::Lint),
+            (after, &r.absent_type, CodeCheck::Typecheck),
+        ] {
+            let got = r
+                .adapter
+                .probe_checks(&prepared, &r.workspace, core::slice::from_ref(file));
+            ensure(
+                got.as_ref()
+                    .is_ok_and(|p| outcome(p, check) == Some(CodeCheckOutcome::Findings)),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "{side}: probe_checks with {:?}, absent from the base, gave {got:?}, \
+                         expected the {check} check's findings",
+                        file.path.as_str()
+                    )
+                },
+            )?;
+        }
+        let prepared = prepare(r, clause, &r.probe_config)?;
+        let got = r.adapter.probe_checks(
+            &prepared,
+            &r.workspace,
+            core::slice::from_ref(&r.absent_lint),
+        );
+        ensure(
+            got.as_ref().is_ok_and(|p| p.runs.len() == 2),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{absent}: probe_checks with a file absent from the base gave {got:?}, \
+                     expected both runs: setup saw the created file"
+                )
+            },
+        )?;
+        let prepared = prepare(r, clause, &r.setup_rewrites)?;
+        let got = r
+            .adapter
+            .probe_checks(&prepared, &r.workspace, core::slice::from_ref(&r.made));
+        let want = [r.made.path.clone()];
+        ensure(
+            got.as_ref().is_ok_and(|p| {
+                p.runs.len() == 2
+                    && outcome(p, CodeCheck::Typecheck) == Some(CodeCheckOutcome::Clean)
+                    && p.skipped == want
+            }),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{made}: probe_checks with a file absent from the base that setup makes \
+                     gave {got:?}, expected both runs, a clean typecheck and {want:?} skipped"
+                )
+            },
+        )
+    }
+
+    /// `probe_checks` gives, for each run, the files given whose path its
+    /// whole output names, in the order given (#314, ADR-091 D2). On
+    /// [`Replicas::probe_naming`], given [`Replicas::named_files`] in
+    /// reverse with [`Replicas::unnamed_file`] among them: `named`, one
+    /// entry per run in the runs' order, and the lint's holds every file
+    /// of [`Replicas::named_files`]; `unnamed`, it does not hold
+    /// [`Replicas::unnamed_file`]; `in-order`, it is exactly
+    /// [`Replicas::named_files`] in the order given. `whole-output`: on
+    /// [`Replicas::probe_naming_long`], whose names come before more than
+    /// [`crate::replica::CODE_CHECK_TAIL_BYTES`] of other output, the
+    /// lint's entry holds them all the same. The fix gate takes a name on
+    /// a red base as the evidence that the check read the file there; an
+    /// adapter that read names from the tail would lose them behind the
+    /// base's own diagnostics, and one that named files the output does
+    /// not name would make evidence up.
+    fn probe_checks_names_what_its_output_names<R: Replica>(
+        r: &Replicas<R>,
+    ) -> Result<(), Violation> {
+        let clause = "probe-checks-names-what-its-output-names";
+        let [named, unnamed, whole, in_order] = PROBE_NAMED_CHECKS else {
+            return Err(violation(PORT, clause, String::from("four sub-checks")));
+        };
+        ensure(r.named_files.len() >= 2, PORT, clause, || {
+            String::from("fixture: the clause needs two named files at least")
+        })?;
+        let mut files: Vec<ProbeFile> = r.named_files.iter().rev().cloned().collect();
+        files.insert(1, r.unnamed_file.clone());
+        let want: Vec<RelativePath> = files
+            .iter()
+            .filter(|f| *f != &r.unnamed_file)
+            .map(|f| f.path.clone())
+            .collect();
+        let lint = |p: &ProbedChecks| {
+            p.named
+                .iter()
+                .find(|n| n.check == CodeCheck::Lint)
+                .map(|n| n.files.clone())
+                .unwrap_or_default()
+        };
+        let prepared = prepare(r, clause, &r.probe_naming)?;
+        let got = call(
+            clause,
+            "probe_checks",
+            r.adapter.probe_checks(&prepared, &r.workspace, &files),
+        )?;
+        let checks: Vec<CodeCheck> = got.runs.iter().map(|x| x.check).collect();
+        let named_checks: Vec<CodeCheck> = got.named.iter().map(|n| n.check).collect();
+        let lint_files = lint(&got);
+        ensure(
+            named_checks == checks
+                && checks.contains(&CodeCheck::Lint)
+                && want.iter().all(|p| lint_files.contains(p)),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{named}: probe_checks gave the runs {checks:?} and the names {:?}, expected \
+                     one entry per run with the lint's holding {want:?}",
+                    got.named
+                )
+            },
+        )?;
+        ensure(
+            !lint_files.contains(&r.unnamed_file.path),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{unnamed}: the lint's names {lint_files:?} hold {:?}, which its output does \
+                     not name",
+                    r.unnamed_file.path.as_str()
+                )
+            },
+        )?;
+        let prepared = prepare(r, clause, &r.probe_naming_long)?;
+        let long = call(
+            clause,
+            "probe_checks",
+            r.adapter.probe_checks(&prepared, &r.workspace, &files),
+        )?;
+        let long_files = lint(&long);
+        ensure(
+            want.iter().all(|p| long_files.contains(p)),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{whole}: with the names before more than the tail of other output, the \
+                     lint's names are {long_files:?}, expected {want:?}"
+                )
+            },
+        )?;
+        ensure(lint_files == want, PORT, clause, || {
+            format!(
+                "{in_order}: the lint's names are {lint_files:?}, expected {want:?} in the order given"
+            )
+        })
     }
 
     /// A configuration an agent wrote may declare code checks within the
