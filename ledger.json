@@ -3321,16 +3321,16 @@
    "title": "Gates: a base link that leaves the workspace can come back through /proc/self/cwd or an image link unseen",
    "epic": null,
    "order": 130,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "d426d337",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 322,
    "note": "",
-   "updated_at": "2026-12-16T08:37:33+00:00",
+   "updated_at": "2026-12-16T12:35:52+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3368,14 +3368,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-15T07:52:33+00:00",
-   "issue": 306,
-   "from": "pr-review",
-   "to": "done",
-   "by": "49df66eb",
-   "note": null
-  },
   {
    "at": "2026-12-15T08:20:09+00:00",
    "issue": 281,
@@ -3767,6 +3759,14 @@
    "to": "plan-review",
    "by": "679affae",
    "note": null
+  },
+  {
+   "at": "2026-12-16T12:35:52+00:00",
+   "issue": 316,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "d426d337",
+   "note": null
   }
  ],
  "open": [
@@ -3798,7 +3798,7 @@
   321
  ],
  "xopen": [],
- "updated_at": "2026-12-16T08:56:38+00:00",
+ "updated_at": "2026-12-16T12:35:52+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
