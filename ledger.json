@@ -205,9 +205,9 @@
    "order": 21,
    "state": "pr-review",
    "owner": "e7bfafcd",
-   "pr": 311,
-   "note": "PR A #297 merged; next PR B (harness); live run waits on #303",
-   "updated_at": "2026-12-15T11:48:42+00:00",
+   "pr": 317,
+   "note": "PR B split: #317 port (FaultOrigin, ADR-084) in review; #311 harness waits on it",
+   "updated_at": "2026-12-16T02:47:57+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3345,14 +3345,6 @@
   {
    "at": "2026-12-15T03:34:17+00:00",
    "issue": 305,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-15T03:34:17+00:00",
-   "issue": 305,
    "from": "ready",
    "to": "blocked",
    "by": "sync",
@@ -3741,6 +3733,14 @@
    "to": "plan-review",
    "by": "d426d337",
    "note": null
+  },
+  {
+   "at": "2026-12-16T02:47:57+00:00",
+   "issue": 15,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "e7bfafcd",
+   "note": "PR B split: #317 port (FaultOrigin, ADR-084) in review; #311 harness waits on it"
   }
  ],
  "open": [
@@ -3770,7 +3770,7 @@
   316
  ],
  "xopen": [],
- "updated_at": "2026-12-16T02:02:00+00:00",
+ "updated_at": "2026-12-16T02:47:57+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
