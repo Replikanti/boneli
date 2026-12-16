@@ -3295,16 +3295,16 @@
    "title": "Fix gate: close the per-fix probe's gaps for added files, fixes over the cap and files a fix breaks but does not change",
    "epic": null,
    "order": 129,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "68daa916",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 328,
    "note": "parked: one medium task too many for its holder's profile; opens again when there is a place",
-   "updated_at": "2026-12-16T20:29:55+00:00",
+   "updated_at": "2026-12-16T21:28:59+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3442,14 +3442,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-15T20:16:18+00:00",
-   "issue": 305,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-15T20:16:30+00:00",
    "issue": 299,
@@ -3841,6 +3833,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-16T21:28:59+00:00",
+   "issue": 314,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "68daa916",
+   "note": null
   }
  ],
  "open": [
@@ -3871,7 +3871,7 @@
   326
  ],
  "xopen": [],
- "updated_at": "2026-12-16T21:07:22+00:00",
+ "updated_at": "2026-12-16T21:28:59+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
