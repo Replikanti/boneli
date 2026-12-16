@@ -568,7 +568,9 @@ kinds too (D2).
      Exposure, by a text scan: no file at the heads or in the 767's base
      files has a bare end with two or more read starts open (the 767's
      base files hold no end at all, the heads three, each closing one
-     start with its own rule list).
+     start with its own rule list). Its bare-end half is closed by
+     ADR-085 D2 (ESLint's read balance drops to 0 at a bare end); rule
+     lists moved between two ranges stay open.
   3. **A directive under an opener in a string that the fix leaves in
      place**, which the fix then makes inert or live for real, passes,
      because `open` is already set on both sides. Exposure: no range or
@@ -609,7 +611,11 @@ kinds too (D2).
      (three vendored Yarn releases and one mock-data script), no end so
      held, and none of either in the 767's. Open, measured;
      `base_decoy_start_replaced_by_a_real_start_passes` and
-     `base_decoy_end_moved_up_with_a_start_passes` pin it.
+     `base_decoy_end_moved_up_with_a_start_passes` pin it. Closed by
+     ADR-085 D1 and D2 (balances over the tokens each tool reads), except
+     a string that holds a whole comment and a template-literal copy
+     (known limit 1) and the forms ADR-085's read test leaves unread
+     (ADR-085, known limit 1).
 
 ## Alternatives considered
 
