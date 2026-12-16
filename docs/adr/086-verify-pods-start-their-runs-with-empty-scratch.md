@@ -344,8 +344,12 @@ probe's pods (#320; `replica-acceptance` run 49818041892), both resets
 of a pod took at most 0.193 s (Cal.diy x86_64, mean 0.151 s over its 4
 pods with both; arm64 0.147 s, mean 0.124 s; Documenso 0.137 s and
 0.111 s, means 0.109 s and 0.087 s), the 7 Cal.diy pods per leg with one
-reset at most 0.095 s, and `mq_open` stayed 0. So the largest per-pod
-total measured is 0.193 s, against the 1.28 s line. The `env-builder`
+reset at most 0.095 s, and `mq_open` stayed 0. On `f263ec26`, the same
+code with these figures added (run 49830535293), the largest was 0.215 s
+(Cal.diy x86_64, mean 0.173 s; arm64 0.159 s, mean 0.137 s; Documenso
+0.061 s and 0.074 s), one reset at most 0.107 s, `mq_open` 0. The
+largest per-pod total thus varies from run to run, 0.168 s to 0.215 s
+in these four runs, all far under the 1.28 s line. The `env-builder`
 jobs print no reset times; the tally pods' cost is the per-pod figure
 (D6, derived).
 
