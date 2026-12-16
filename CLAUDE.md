@@ -887,6 +887,40 @@ systemd-run --user --scope -q -p Delegate=yes \
   -- --ignored --nocapture --exact env_builder::fixture
 ```
 
+### The onboarding benchmark (#15)
+
+`boneli-acceptance`'s `bench::row` (target
+`boneli_acceptance_claude_code`, `tests/bench/`) runs one row of the
+onboarding benchmark (ADR-078 D3 to D9) on the env builder's rig with
+the real `ClaudeCodeBuilder`: a public row (`cal-diy`, `documenso`, from
+`replicas/`) or a drawn one (`p01` to `p18`) from the operator's private
+list. It needs the live run's variables plus `BONELI_BENCH_RUN` (the
+private run file: playbook version, round and host), `BONELI_BENCH_ROW`,
+`BONELI_BENCH_OUT` (a private directory, mode 0700, outside the target
+directory and every working tree of the repository, locked per row)
+and, for a drawn row, `BONELI_BENCH_LIST`; both files follow the token
+file's rules. The list carries its round and the draw salt, which the
+harness checks against that round's SHA-256 commitment in
+`DRAW_COMMITMENTS` and never prints (the repository holds only the
+commitments; a later playbook version draws as a new round with a fresh
+salt, ADR-078 D3). The run file names the round too, every record carries
+it, and each round has an out directory of its own. Whose a failed port
+call is comes from its typed origin alone (ADR-087), never from its
+text, and whether a clock ended it from its clock mark alone
+(`ReplicaError::timed_out()`, ADR-087 D6), which makes the row
+`clock_bound` whatever the origin.
+`bench::preflight` (the list and the run file; fetches every drawn
+commit) and `bench::aggregate` (no host; the list, the out directory,
+the token file and the playbook directory for its guard) complete it.
+All three are `#[ignore]`d, in no workflow and run by hand; nothing of a
+drawn row is part of this repository, and a drawn row prints only its id
+and class; a `defect` row fails. The input, record, class and aggregate
+rules and the guards' wiring (`bench::edge::`, on an invented salt with
+its own commitment) run in every `cargo test`, and
+`agent::env_builder::bench_row_scripted` runs the fixture as a row with
+a scripted agent in `oci-acceptance`. Formats and commands:
+`docs/env-builder.md`, "The onboarding benchmark".
+
 ### Interop and live test (boneli-https)
 
 The hybrid key exchange X25519MLKEM768 (ADR-016) has two ignored tests

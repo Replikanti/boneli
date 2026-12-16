@@ -24,6 +24,7 @@
 //! one job per replica and architecture; `oci-acceptance` skips them.
 
 use std::io::{Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 use std::time::Duration;
@@ -45,15 +46,23 @@ use boneli_domain::{
 };
 use boneli_replica_toml::{LoadPolicy, load};
 
+use crate::support::bench::classify::CallLog;
+use crate::support::bench::inputs::{OutDir, checkout_and_target, read_run_file};
+use crate::support::bench::record::{Class, RowId, Verdict};
+use crate::support::bench::row::{RowSpec, run_row};
+use crate::support::bench::{AgentSettings, row_budget};
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, EgressProcess};
 use crate::support::env_builder::{
-    BUILD_COST_MICRO_USD, BuildRun, CheckRun, CountedReport, DodgeAgent, JUDGED_TALLY_SESSIONS,
-    NO_TEST_FOUND, Rig, RigRepository, ScriptedAgent, accept, acceptance_policy, bench_policy,
-    budget, build_lines, check_lines, counted_cost_line, hand_config, judged, print_block,
-    red_baseline, report_file, report_files, rule_name, shown, shown_to, tree_bytes, tree_problems,
+    ATTEMPTS, BUILD_COST_MICRO_USD, BuildRun, CheckRun, CountedReport, DodgeAgent,
+    JUDGED_TALLY_SESSIONS, NO_TEST_FOUND, Rig, RigRepository, ScriptedAgent, accept,
+    acceptance_policy, bench_policy, budget, build_lines, check_lines, counted_cost_line,
+    hand_config, judged, print_block, red_baseline, report_file, report_files, rule_name, shown,
+    shown_to, tree_bytes, tree_problems,
 };
 use crate::support::tally::SocketTally;
-use crate::support::{BENCH_CATALOGUE, Scratch, agent_sandbox, named_binary, node_image};
+use crate::support::{
+    AGENT_CATALOGUE, BENCH_CATALOGUE, Scratch, agent_sandbox, named_binary, node_image,
+};
 
 /// The `Tally` contract suite (ADR-072, D12) on real Unix sockets: a test
 /// with no host, run by every `cargo test`.
@@ -295,6 +304,115 @@ fn scripted_fixture() {
         ));
     }
     assert!(failures.is_empty(), "the scripted build: {failures:#?}");
+}
+
+/// The fixture as a benchmark row (#15, ADR-078 D6) with the scripted
+/// agent: a run file in a private temporary directory, the row through
+/// `run_row` as `bench::row` runs it (fetch, operator build and hand
+/// check, agent build, check run, class), its block and record written
+/// to a private out directory under its lock, the record read back and
+/// classed green. So the whole row path runs in `oci-acceptance` before
+/// any paid row.
+#[test]
+#[ignore = "network: pulls node:22 and postgres:17 and runs npm ci through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn bench_row_scripted() {
+    let egress_binary = named_binary(EGRESS_VAR, EGRESS_BUILD);
+    let inputs = Scratch::private("bench-scripted-in");
+    let run_path = inputs.path("run.toml");
+    std::fs::write(
+        &run_path,
+        "format = 1\n[agent]\nplaybook_version = \"sha256-0000000000000000\"\nround = 2\n\
+         [host]\nclass = \"dev\"\nbuild_duration_ms = 30000000\n",
+    )
+    .expect("write the run file");
+    std::fs::set_permissions(&run_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod the run file");
+    let run = read_run_file(&run_path).unwrap_or_else(|e| panic!("the run file: {e}"));
+    let out_scratch = Scratch::private("bench-scripted-out");
+    let (checkout, target) = checkout_and_target();
+    let out = OutDir::open(&out_scratch.path(""), &checkout, &target)
+        .unwrap_or_else(|e| panic!("the out directory: {e}"));
+    let settings = AgentSettings {
+        model: "scripted".to_owned(),
+        max_turns: 0,
+        job_cost_micro_usd: 0,
+        job_wall_ms: 0,
+        attempts: ATTEMPTS,
+        build_cost_micro_usd: BUILD_COST_MICRO_USD,
+        pin: "none".to_owned(),
+        catalogue: AGENT_CATALOGUE
+            .iter()
+            .map(|(image, digest)| ((*image).to_owned(), (*digest).to_owned()))
+            .collect(),
+        playbook_version: run.playbook_version.clone(),
+    };
+
+    let image = node_image();
+    let scratch = Scratch::new("bench-scripted");
+    let sandbox = agent_sandbox(&scratch, &image);
+    let rig = Rig::new(
+        "bens",
+        Arc::clone(&image),
+        sandbox,
+        scratch,
+        &egress_binary,
+        RigRepository::Fixture,
+        acceptance_policy(),
+        row_budget(&run.host),
+    );
+    let agent = ScriptedAgent::new(
+        hand_config().into_bytes(),
+        vec![SuitePlan {
+            suite: "node".to_owned(),
+            runner: "node:test".to_owned(),
+        }],
+    );
+    let spec = RowSpec {
+        id: RowId::Drawn(1),
+        hand: true,
+        agent_hash: settings.hash(),
+        host: run.host,
+        round: run.round,
+    };
+    let calls = CallLog::default();
+    let ran = run_row(&spec, &rig, &agent, &calls);
+    print_block("bench scripted", &ran.lines);
+    let (record, withheld) = ran
+        .write(&out, &|_| false)
+        .unwrap_or_else(|e| panic!("write the row: {e}"));
+    let read = out.records().unwrap_or_else(|e| panic!("rows.tsv: {e}"));
+    let mut failures = Vec::new();
+    if withheld {
+        failures.push("the block was withheld".to_owned());
+    }
+    if read != vec![record.clone()] {
+        failures.push(format!("rows.tsv reads back {read:?}, written {record:?}"));
+    }
+    if !matches!(record.class, Class::Green(_)) {
+        failures.push(format!("class {}, not green", record.class.token()));
+    }
+    // The run file names round 2, so a record of the default round 1
+    // shows that the row dropped it.
+    if record.clock_bound || record.verdict != Verdict::None || record.run != 1 || record.round != 2
+    {
+        failures.push(format!(
+            "clock_bound {}, verdict {}, run {}, round {}",
+            record.clock_bound,
+            record.verdict.name(),
+            record.run,
+            record.round
+        ));
+    }
+    if record.attempts != 1 || record.test_files == 0 {
+        failures.push(format!(
+            "{} attempt(s), {} test file(s)",
+            record.attempts, record.test_files
+        ));
+    }
+    if !out_scratch.path("p01-1.txt").is_file() {
+        failures.push("no block file p01-1.txt".to_owned());
+    }
+    assert!(failures.is_empty(), "the scripted row: {failures:#?}");
 }
 
 // ------------------------------------------------------------ vitest rows

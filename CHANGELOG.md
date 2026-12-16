@@ -2638,6 +2638,34 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   mutants. Split
   from #311 (part 2a of #15) so the port change is reviewed on its own.
   `TreeError::into_sandbox()` replaces its `From` conversion.
+- The onboarding benchmark's harness, part 2 of #15 (ADR-078, still
+  proposed, D3 to D9): `boneli-acceptance`'s `tests/support/bench/` reads
+  the private run file and list (`BONELI_BENCH_RUN`, `BONELI_BENCH_LIST`,
+  with `boneli-toml` under the token file's rules; errors name the field,
+  never a value), keeps one row at a time on the private out directory
+  (`BONELI_BENCH_OUT`, `FileLock`), runs a row through `run_row` (fetch,
+  operator build and hand check of a public row, agent build, check run),
+  classes it from a closed set with `clock_bound` through recording
+  wrappers beside `Metered`, and writes a private block and a `rows.tsv`
+  record of numbers and enums. `bench::row`, `bench::preflight` and
+  `bench::aggregate` (`#[ignore]`) run it by hand; the aggregate pools
+  the records by the superseded and host rules into a type with no row
+  text and withholds the block when a line names a drawn row or holds a
+  secret (the token, the playbook's texts, the draw salt). The draw order
+  comes from a private salt the list carries with its round and the
+  harness checks against that round's SHA-256 commitment in
+  `DRAW_COMMITMENTS`; the salt is published with its round's aggregate,
+  and a later playbook version draws as a new round with a fresh salt
+  committed before its draw. A round names a new playbook version or
+  states why not, its records carry it, and the aggregate refuses another
+  round's records. A port error voids a row exactly when its typed origin
+  is the host's (ADR-087); no detail is read. A replica error with its
+  clock mark (`ReplicaError::timed_out()`, ADR-087 D6) makes the row
+  `clock_bound` whatever its origin, in place of the `Prepare` and
+  `Unhealthy` variants. The sandbox target's
+  `agent::env_builder::bench_row_scripted` runs the fixture as a row with
+  a scripted agent in `oci-acceptance`. The token file reader moved to
+  `tests/support/private_file.rs` so both targets share it.
 - The env builder's vitest rows, part 1 of #15 (ADR-078, proposed, D1
   and D2): `boneli-replica-toml`'s `DataPlan` names the image `open`
   pulled for the `[data]` container (`image`), and both roots of
