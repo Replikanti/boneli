@@ -2834,16 +2834,16 @@
    "title": "replica(cal-diy): unhandled error attributed to Editor.test.tsx in the unit suite",
    "epic": null,
    "order": 111,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "679affae",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": 262,
-   "note": "re-opened 2026-12-16: 4 of 214 runs, see the last comment; PR #262 was only the diagnostic",
-   "updated_at": "2026-12-16T08:20:41+00:00",
+   "note": "",
+   "updated_at": "2026-12-16T08:20:57+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -3343,14 +3343,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-15T05:38:00+00:00",
-   "issue": 304,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "102a2835",
-   "note": null
-  },
-  {
    "at": "2026-12-15T05:47:03+00:00",
    "issue": 306,
    "from": "implementing",
@@ -3741,6 +3733,14 @@
    "to": "ready",
    "by": "2f4c2e89",
    "note": "re-opened 2026-12-16: 4 of 214 runs, see the last comment; PR #262 was only the diagnostic"
+  },
+  {
+   "at": "2026-12-16T08:20:57+00:00",
+   "issue": 259,
+   "from": "ready",
+   "to": "claimed",
+   "by": "679affae",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3771,7 +3771,7 @@
   316
  ],
  "xopen": [],
- "updated_at": "2026-12-16T08:20:49+00:00",
+ "updated_at": "2026-12-16T08:20:57+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
