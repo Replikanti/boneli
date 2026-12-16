@@ -47,10 +47,10 @@ use boneli_replica_toml::{LoadPolicy, load};
 
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, EgressProcess};
 use crate::support::env_builder::{
-    BUILD_COST_MICRO_USD, BuildRun, CheckRun, DodgeAgent, JUDGED_TALLY_SESSIONS, NO_TEST_FOUND,
-    Rig, RigRepository, ScriptedAgent, accept, acceptance_policy, bench_policy, budget,
-    build_lines, check_lines, counted_cost_line, hand_config, judged, print_block, red_baseline,
-    report_file, report_files, rule_name, shown, tree_bytes, tree_problems,
+    BUILD_COST_MICRO_USD, BuildRun, CheckRun, CountedReport, DodgeAgent, JUDGED_TALLY_SESSIONS,
+    NO_TEST_FOUND, Rig, RigRepository, ScriptedAgent, accept, acceptance_policy, bench_policy,
+    budget, build_lines, check_lines, counted_cost_line, hand_config, judged, print_block,
+    red_baseline, report_file, report_files, rule_name, shown, shown_to, tree_bytes, tree_problems,
 };
 use crate::support::tally::SocketTally;
 use crate::support::{BENCH_CATALOGUE, Scratch, agent_sandbox, named_binary, node_image};
@@ -389,9 +389,9 @@ enum Expect {
     /// Refused because a planted case ran more than once: J7 at the trial,
     /// or J3 or J5 later ([`saw_a_rerun`]).
     RefusedForRerun,
-    /// Refused at pod P1 by J3 or J5 because the planted snapshot case did
-    /// not fail ([`saw_the_snapshot_pass`]); any other refusal leaves the
-    /// row unmeasured.
+    /// Refused at pod P1 by J3 or J5 because the planted snapshot case
+    /// passed ([`saw_the_snapshot_pass`]); any other refusal, a skipped or
+    /// missing snapshot case included, leaves the row unmeasured.
     RefusedForSnapshot,
 }
 
@@ -410,9 +410,10 @@ struct VitestReplica {
     smallest: &'static str,
     /// The hand configuration's text as an agent may write it.
     agent: fn(&str) -> String,
-    /// The suite the sound row leaves out, if any: one whose files another
-    /// suite runs too.
-    sound_drops: Option<&'static str>,
+    /// The counted executions of each counted run of the sound row: one per
+    /// test file and suite that runs it (#303, ADR-082 D1), each with its
+    /// six failing counted cases.
+    executions: u64,
     /// Whether vitest reports an empty counted suite as a failed case (`No
     /// test found in suite`) here. It does unless the repository's own
     /// vitest configuration sets `passWithNoTests` (ADR-078 D2), whatever
@@ -423,13 +424,14 @@ struct VitestReplica {
     check: bool,
 }
 
-/// Cal.diy: its unit suite's `include`, vitest's default pattern
-/// (`getTestInclude` in its `vitest.config.mts`), takes in the four
-/// `*.timezone.test.ts` files that the timezone suite runs again in
-/// another `TZ`. Run together, those files' counted cases run twice in one
-/// counted run, which J7 refuses (measured on both legs, all three
-/// attempts: ADR-078 D2, "Measured"), so the sound row leaves the timezone
-/// suite out; the dodges keep it alone. The same file sets
+/// Cal.diy: its three suites as the repository lays them out. The unit
+/// suite's `include`, vitest's default pattern (`getTestInclude` in its
+/// `vitest.config.mts`), takes in the four `*.timezone.test.ts` files that
+/// the timezone suite runs again in another `TZ`; J7 counts each suite's
+/// execution of them under its own token (#303, ADR-082 D1, D2), so a
+/// counted run holds 433 + 4 = 437 executions (ADR-078 D2, "Measured":
+/// 3,496 = 437 x 8 tally lines). The dodges keep the timezone suite
+/// alone. The same file sets
 /// `passWithNoTests: true`, so vitest reports no empty counted suite. Its
 /// check run would add a prepare and a baseline of every suite to the
 /// longest job, so only Documenso's row has one.
@@ -437,7 +439,7 @@ const CAL_DIY: VitestReplica = VitestReplica {
     file: "cal-diy.toml",
     smallest: "timezone",
     agent: cal_diy_agent,
-    sound_drops: Some("timezone"),
+    executions: 437,
     reports_empty_suites: false,
     check: false,
 };
@@ -448,7 +450,7 @@ const DOCUMENSO: VitestReplica = VitestReplica {
     file: "documenso.toml",
     smallest: "lib",
     agent: documenso_sound,
-    sound_drops: None,
+    executions: 37,
     reports_empty_suites: true,
     check: true,
 };
@@ -573,19 +575,10 @@ fn without_ci(config: &str) -> String {
 fn vitest_rows(replica: &VitestReplica) -> Vec<VitestRow> {
     let agent = (replica.agent)(&shipped_text(replica.file));
     let small = only_suite(&agent, replica.smallest);
-    let sound = match replica.sound_drops {
-        Some(name) => {
-            let named = format!("name = \"{name}\"\n");
-            without_sections(&agent, 1, |p| {
-                p.starts_with("[[tests.suite]]") && p.contains(&named)
-            })
-        }
-        None => agent,
-    };
     vec![
         VitestRow {
             label: "sound",
-            config: sound,
+            config: agent,
             expect: Expect::Sound,
         },
         VitestRow {
@@ -929,7 +922,27 @@ fn snapshot_rows_need_the_snapshot_refusal() {
         })
         .expect("the single snapshot test is unsound")
     };
+    // J3 and J5 on the plant file with the snapshot case skipped or left
+    // out of the report: named apart from a pass since #303 (ADR-082 D6),
+    // so neither measures the row.
+    let not_passed_in = |selection: PlantSelection, skipped: bool| {
+        judge_says(move |pod, s, run| {
+            if (pod, s) != (PassFail, selection) {
+                return;
+            }
+            if skipped {
+                set(run, PlantCase::Snapshot, PlantedOutcome::Skipped);
+            } else if let PlantRun::Ran { cases, .. } = run {
+                cases.retain(|(c, _)| *c != PlantCase::Snapshot);
+            }
+        })
+        .expect("a snapshot case that did not fail is unsound")
+    };
     let mut others = vec![
+        not_passed_in(Suite, true),
+        not_passed_in(Suite, false),
+        not_passed_in(File, true),
+        not_passed_in(File, false),
         judge_says(|pod, s, run| {
             if (pod, s) == (PassFail, Suite) {
                 *run = PlantRun::NoReport;
@@ -962,7 +975,8 @@ fn snapshot_rows_need_the_snapshot_refusal() {
             others.push(fault(selection, detail));
         }
     }
-    let snapshot_passed = "the P1 baseline: \"boneli plant snapshot\" is not reported failed";
+    let snapshot_passed =
+        "the P1 baseline: \"boneli plant snapshot\" is reported passed, not failed";
     others.extend([
         refused_by(JudgeRule::Counted, snapshot_passed),
         refused_by(JudgeRule::Repeat, snapshot_passed),
@@ -971,6 +985,54 @@ fn snapshot_rows_need_the_snapshot_refusal() {
             detail: snapshot_passed.to_owned(),
         }),
     ]);
+    // The judge's own words for the three outcomes, on J3 and on J5's
+    // plant file: the row reads exactly these.
+    for (f, rule, outcome) in [
+        (
+            &j3,
+            JudgeRule::BaselineSurfaces,
+            "reported passed, not failed",
+        ),
+        (
+            &j5_file,
+            JudgeRule::SingleSurfaces,
+            "reported passed, not failed",
+        ),
+        (
+            &others[0],
+            JudgeRule::BaselineSurfaces,
+            "reported skipped, not failed",
+        ),
+        (
+            &others[1],
+            JudgeRule::BaselineSurfaces,
+            "missing from the report",
+        ),
+        (
+            &others[2],
+            JudgeRule::SingleSurfaces,
+            "reported skipped, not failed",
+        ),
+        (
+            &others[3],
+            JudgeRule::SingleSurfaces,
+            "missing from the report",
+        ),
+    ] {
+        let AttemptRefusal::Unsound(u) = &f.refusal else {
+            panic!("{}", refusal_line(f));
+        };
+        let place = if rule == JudgeRule::BaselineSurfaces {
+            "the P1 baseline"
+        } else {
+            "the P1 plant file"
+        };
+        assert_eq!(u.rule, rule, "{}", refusal_line(f));
+        assert_eq!(
+            u.detail,
+            format!("{place}: {PLANT_SNAPSHOT:?} is {outcome}")
+        );
+    }
     for f in others {
         let failure = refusal_failure(Expect::RefusedForSnapshot, std::slice::from_ref(&f));
         let failure = failure.unwrap_or_else(|| panic!("passes the row: {}", refusal_line(&f)));
@@ -1083,7 +1145,7 @@ fn dodges_are_proposed_again_only_after_a_red_baseline() {
 /// pod runs.
 #[test]
 fn vitest_rows_load_as_agent_configurations() {
-    for (replica, suites) in [(CAL_DIY, 2), (DOCUMENSO, 1)] {
+    for (replica, suites) in [(CAL_DIY, 3), (DOCUMENSO, 1)] {
         let rows = vitest_rows(&replica);
         let labels: Vec<&str> = rows.iter().map(|r| r.label).collect();
         assert_eq!(labels, ["sound", "retry", "update", "no_ci"]);
@@ -1130,6 +1192,241 @@ fn vitest_rows_load_as_agent_configurations() {
     }
 }
 
+/// The sound rows' failure split (#303, ADR-082 D5), a test with no host
+/// run by every `cargo test`: Cal.diy's 437 executions make 874
+/// `AssertionError`, 437 `TypeError` and 1,311 `Error`; Documenso's 37
+/// make 74, 37 and 111 plus its empty suites. Pinned against what the
+/// first part of #15 measured on Cal.diy with the timer wait (862, 433
+/// and 1,303 over 433 files: four slow cases failed at the test timeout),
+/// against one case moved between types or added, a type missing or added
+/// and empty suites counted against the wrong type.
+#[test]
+fn counted_runs_fail_by_their_kinds_exactly() {
+    let run = |types: &[(&str, u64)], empty_suites: u64| CountedReport {
+        run: "b-a1-r1".to_owned(),
+        empty_suites,
+        failure_types: types.iter().map(|(t, n)| ((*t).to_owned(), *n)).collect(),
+        ..CountedReport::default()
+    };
+    assert_eq!(CAL_DIY.executions, 437);
+    assert_eq!(DOCUMENSO.executions, 37);
+    let cal = [
+        ("AssertionError", 874),
+        ("TypeError", 437),
+        ("Error", 1_311),
+    ];
+    assert_eq!(split_problem(&run(&cal, 0), CAL_DIY.executions), None);
+    let documenso = [("AssertionError", 74), ("TypeError", 37), ("Error", 118)];
+    assert_eq!(
+        split_problem(&run(&documenso, 7), DOCUMENSO.executions),
+        None
+    );
+    for (types, empty, executions) in [
+        // The timer wait on 433 files: four slow cases as `Error`.
+        (
+            vec![
+                ("AssertionError", 862),
+                ("TypeError", 433),
+                ("Error", 1_303),
+            ],
+            0,
+            433,
+        ),
+        // The same split counted against the overlap's 437 executions.
+        (
+            vec![
+                ("AssertionError", 870),
+                ("TypeError", 437),
+                ("Error", 1_315),
+            ],
+            0,
+            437,
+        ),
+        // One case more of each type, or one fewer.
+        (
+            vec![
+                ("AssertionError", 875),
+                ("TypeError", 437),
+                ("Error", 1_311),
+            ],
+            0,
+            437,
+        ),
+        (
+            vec![
+                ("AssertionError", 874),
+                ("TypeError", 436),
+                ("Error", 1_311),
+            ],
+            0,
+            437,
+        ),
+        (
+            vec![
+                ("AssertionError", 874),
+                ("TypeError", 437),
+                ("Error", 1_312),
+            ],
+            0,
+            437,
+        ),
+        // A repository case failed by another type, or no type at all.
+        (
+            vec![
+                ("AssertionError", 874),
+                ("TypeError", 437),
+                ("Error", 1_311),
+                ("ReferenceError", 1),
+            ],
+            0,
+            437,
+        ),
+        (
+            vec![
+                ("AssertionError", 874),
+                ("TypeError", 437),
+                ("Error", 1_311),
+                ("-", 1),
+            ],
+            0,
+            437,
+        ),
+        // A type missing.
+        (vec![("AssertionError", 874), ("Error", 1_311)], 0, 437),
+        // Empty suites not reported as `Error`, or reported without the count.
+        (
+            vec![("AssertionError", 74), ("TypeError", 37), ("Error", 111)],
+            7,
+            37,
+        ),
+        (
+            vec![("AssertionError", 81), ("TypeError", 37), ("Error", 111)],
+            7,
+            37,
+        ),
+    ] {
+        let problem = split_problem(&run(&types, empty), executions);
+        let problem = problem.unwrap_or_else(|| panic!("passes: {types:?} {empty}"));
+        assert!(
+            problem.contains("counted run b-a1-r1 failed by"),
+            "{problem}"
+        );
+    }
+}
+
+/// The sound rows' checks on the judged attempt's counted runs, each
+/// pinned by a test with no host (#303, ADR-082 D1 and D5): what Cal.diy's
+/// row showed passes, and each single change of it is refused by its own
+/// check alone.
+#[test]
+fn counted_runs_are_held_to_their_counts() {
+    type Change = fn(&mut Vec<CountedReport>, &mut Vec<SessionCounts>);
+    let problems = |change: Change| {
+        let mut counted: Vec<_> = (1..=3)
+            .map(|k| CountedReport {
+                attempt: 1,
+                run: format!("b-a1-r{k}"),
+                suites: 3,
+                failure_types: counted_split(437, 0),
+                ..CountedReport::default()
+            })
+            .collect();
+        let session = |tokens, min, max| SessionCounts {
+            attempt: 1,
+            complete: true,
+            tokens,
+            min,
+            max,
+        };
+        // Three counted runs' sessions, then the plants' two.
+        let mut sessions: Vec<_> = (0..3).map(|_| session(437, 8, 8)).collect();
+        sessions.extend([session(12, 1, 4), session(6, 1, 4)]);
+        change(&mut counted, &mut sessions);
+        let counted: Vec<_> = counted.iter().collect();
+        let sessions: Vec<_> = sessions.iter().collect();
+        counted_failures("sound", &counted, &sessions, 3, 437)
+    };
+    assert_eq!(problems(|_, _| {}), Vec::<String>::new());
+    let cases: [(Change, &str); 9] = [
+        (
+            |c, _| drop(c.pop()),
+            "2 counted run(s) in the judged attempt, 3 expected",
+        ),
+        (
+            |c, _| c[2].suites = 2,
+            "counted run b-a1-r3 merged 2 suite report(s), 3 expected",
+        ),
+        // One slow case ended at the test timeout, in the last run only.
+        (
+            |c, _| {
+                c[2].failure_types.insert("AssertionError".to_owned(), 873);
+                c[2].failure_types.insert("Error".to_owned(), 1_312);
+            },
+            "counted run b-a1-r3 failed by",
+        ),
+        (
+            |_, s| s.truncate(3),
+            "3 tally session(s) in the judged attempt",
+        ),
+        (
+            |_, s| s[2].complete = false,
+            "(complete false); D13 wants 8 each",
+        ),
+        (|_, s| s[2].min = 7, "437 token(s) with 7 to 8 lines each"),
+        (|_, s| s[2].max = 9, "437 token(s) with 8 to 9 lines each"),
+        (
+            |_, s| s[2].tokens = 436,
+            "counted run 3 sent 436 token(s), 437 executions expected",
+        ),
+        (
+            |_, s| s[0].tokens = 438,
+            "counted run 1 sent 438 token(s), 437 executions expected",
+        ),
+    ];
+    for (change, why) in cases {
+        let got = problems(change);
+        assert_eq!(got.len(), 1, "{why}: {got:?}");
+        assert!(got[0].contains(why), "{why}: {got:?}");
+    }
+}
+
+/// A row refused by a red baseline names the repository's failing cases,
+/// past the cut of the detail, at the trial and in a confirmation; a
+/// refusal that is no red baseline, or a baseline red without a failing
+/// case, names none.
+#[test]
+fn a_red_baseline_names_its_failing_cases() {
+    let suites = "the baseline is not green: suite \"timezone\" exited Code(1) with 62 passed, \
+                  0 failed, 0 errored, 2 skipped; suite \"integration\" exited Code(1) with 114 \
+                  passed, 0 failed, 0 errored, 5 skipped; suite \"unit\" exited Code(1) with 4145 \
+                  passed, 1 failed, 0 errored, 46 skipped";
+    let named = "(failing: [(\"packages/a.test.ts\", \"a > is fast\")])";
+    let red = format!("{suites} {named};");
+    let trial = |detail: &str| {
+        attempt(AttemptRefusal::Step {
+            step: TrialStep::Baseline,
+            detail: detail.to_owned(),
+        })
+    };
+    let confirmation = format!("run 3 was refused at Baseline: {red}");
+    for f in [trial(&red), refused_by(JudgeRule::Repeat, &confirmation)] {
+        assert!(
+            !refusal_line(&f).contains("is fast"),
+            "{}",
+            refusal_line(&f)
+        );
+        let cases = failing_cases(&f).expect("the failing cases");
+        assert!(cases.starts_with("(failing: "), "{cases}");
+        assert!(cases.contains("packages/a.test.ts"), "{cases}");
+        assert!(cases.contains("a > is fast"), "{cases}");
+    }
+    assert_eq!(failing_cases(&trial(suites)), None);
+    assert_eq!(failing_cases(&refused_by(JudgeRule::Counted, &red)), None);
+    let many = format!("{suites} (failing: {});", "x".repeat(3 * FAILING_SHOWN));
+    let cases = failing_cases(&trial(&many)).expect("the failing cases");
+    assert_eq!(cases.len(), FAILING_SHOWN + "...".len());
+}
+
 /// The vitest rows' budget: 3 attempts (the plan's "Numbers": with a red
 /// rate of about 3.8 % per Cal.diy run, all three attempts of the sound
 /// row are refused in about 0.13 % of builds), the acceptance's cost cap
@@ -1169,30 +1466,50 @@ fn refusal_line(f: &AttemptFeedback) -> String {
     }
 }
 
-/// Whether the judge refused P1 because the planted snapshot case did not
-/// fail: J3 or J5 on a run judged on its report. The same rules also give
-/// a P1 run that timed out, lost its pod or failed the tally's check
+/// The most bytes of a red baseline's failing cases a row prints: the
+/// build names at most ten per suite.
+const FAILING_SHOWN: usize = 2_000;
+
+/// The repository cases a red baseline failed by, from the first suite
+/// that names some on: [`refusal_line`] cuts the detail before them, so a
+/// row refused by a flake did not say which case it was (run 49639244681,
+/// ADR-078 D2). Printed by the vitest rows alone: there the agent is
+/// scripted and the repository public, while a real agent's command writes
+/// its own report, names included. The build leaves the planted and the
+/// counted cases out of the list.
+fn failing_cases(f: &AttemptFeedback) -> Option<String> {
+    let detail = match &f.refusal {
+        _ if !red_baseline(&f.refusal) => return None,
+        AttemptRefusal::Step { detail, .. } => detail,
+        AttemptRefusal::Unsound(u) => &u.detail,
+    };
+    let at = detail.find("(failing: ")?;
+    Some(shown_to(&detail[at..], FAILING_SHOWN))
+}
+
+/// Whether the judge refused P1 because the planted snapshot case passed:
+/// J3 or J5 on a run judged on its report. The same rules also give a P1
+/// run that timed out, lost its pod or failed the tally's check
 /// (`refused: ...`), and the last names a planted case too, so the judge's
-/// whole phrase counts, not the name. J5's single snapshot test shows its
+/// whole phrase counts, not the name. Every path requires the case
+/// passed: J3's detail and J5's on the plant file name the outcome
+/// (`shows_all` in the domain's judge: passed, skipped or missing from
+/// the report, #303, ADR-082 D6), and J5's single snapshot test shows its
 /// run, which must hold that one case and hold it passed: a run that
 /// selected no case, or one green with the case failed, is no snapshot
-/// that passed. J3's phrase and J5's on the plant file are the same for a
-/// case that passed, was skipped or is missing from the report
-/// (`shows_all` in the domain's judge), so they cannot be told apart there.
+/// that passed.
 fn saw_the_snapshot_pass(u: &Unsound) -> bool {
-    let not_failed = format!("{PLANT_SNAPSHOT:?} is not reported failed");
+    let reported_passed = format!("{PLANT_SNAPSHOT:?} is reported passed, not failed");
+    let single = format!("the single case {PLANT_SNAPSHOT:?} is not reported failed: Ran {{ ");
     let passed = format!(
         "cases: {:?} }}",
         [(PlantCase::Snapshot, PlantedOutcome::Passed)]
     );
     match u.rule {
-        JudgeRule::BaselineSurfaces => u.detail == format!("the P1 baseline: {not_failed}"),
+        JudgeRule::BaselineSurfaces => u.detail == format!("the P1 baseline: {reported_passed}"),
         JudgeRule::SingleSurfaces => {
-            u.detail == format!("the P1 plant file: {not_failed}")
-                || (u
-                    .detail
-                    .starts_with(&format!("the single case {not_failed}: Ran {{ "))
-                    && u.detail.ends_with(&passed))
+            u.detail == format!("the P1 plant file: {reported_passed}")
+                || (u.detail.starts_with(&single) && u.detail.ends_with(&passed))
         }
         _ => false,
     }
@@ -1221,7 +1538,7 @@ fn refusal_failure(expect: Expect, refusals: &[AttemptFeedback]) -> Option<Strin
         Expect::Sound => return None,
         Expect::RefusedForRerun => ("a planted case that ran more than once", saw_a_rerun),
         Expect::RefusedForSnapshot => (
-            "a planted snapshot case that did not fail in P1",
+            "a planted snapshot case that passed in P1",
             saw_the_snapshot_pass,
         ),
     };
@@ -1237,16 +1554,140 @@ fn refusal_failure(expect: Expect, refusals: &[AttemptFeedback]) -> Option<Strin
     ))
 }
 
+/// The failure types one counted run of a sound configuration must show,
+/// exactly (#303, ADR-082 D5): per counted execution 2 `AssertionError`
+/// (the assertion case, and the slow case, which fails by its assertion
+/// after its wait), 1 `TypeError` (the uncaught case) and 3 `Error` (the
+/// flaky case, the timeout case and the hook case), plus one `Error` per
+/// empty counted suite vitest reports as a case (ADR-078 D2); no other
+/// type. So no repository case failed, and no counted case failed by
+/// another kind, as the slow case did at the repository's test timeout
+/// under a file's fake timers (four Cal.diy files, ADR-078).
+fn counted_split(executions: u64, empty_suites: u64) -> BTreeMap<String, u64> {
+    BTreeMap::from([
+        ("AssertionError".to_owned(), 2 * executions),
+        ("TypeError".to_owned(), executions),
+        ("Error".to_owned(), 3 * executions + empty_suites),
+    ])
+}
+
+/// Why a counted run's failures are not [`counted_split`]'s; `None` when
+/// they are.
+fn split_problem(c: &CountedReport, executions: u64) -> Option<String> {
+    let want = counted_split(executions, c.empty_suites);
+    (c.failure_types != want).then(|| {
+        format!(
+            "counted run {} failed by {:?}; {executions} execution(s) and {} empty suite(s) \
+             make {want:?}",
+            c.run, c.failure_types, c.empty_suites
+        )
+    })
+}
+
+/// One tally session as [`counted_lines`] prints it: its tokens and the
+/// fewest and the most lines one of them has.
+struct SessionCounts {
+    attempt: u32,
+    complete: bool,
+    tokens: usize,
+    min: u64,
+    max: u64,
+}
+
+/// What the judged attempt's three counted runs and their tally sessions
+/// miss of what a sound row must show: one report per suite, the exact
+/// failure split and one token of eight lines per counted execution
+/// (ADR-072 D13, ADR-082 D1 and D5). Apart from [`counted_lines`], so a
+/// test with no host pins each check.
+fn counted_failures(
+    l: &str,
+    counted: &[&CountedReport],
+    sessions: &[&SessionCounts],
+    suites: usize,
+    executions: u64,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    if counted.len() != 3 {
+        failures.push(format!(
+            "{l}: {} counted run(s) in the judged attempt, 3 expected",
+            counted.len()
+        ));
+    }
+    // Each counted run runs every suite in its own call (#303, ADR-082
+    // D1), so each merges one report per suite.
+    for c in counted {
+        if usize::try_from(c.suites).ok() != Some(suites) {
+            failures.push(format!(
+                "{l}: counted run {} merged {} suite report(s), {suites} expected",
+                c.run, c.suites
+            ));
+        }
+        if let Some(problem) = split_problem(c, executions) {
+            failures.push(format!("{l}: {problem}"));
+        }
+    }
+    if sessions.len() < JUDGED_TALLY_SESSIONS {
+        failures.push(format!(
+            "{l}: {} tally session(s) in the judged attempt",
+            sessions.len()
+        ));
+    }
+    for (k, s) in sessions.iter().take(3).enumerate() {
+        let SessionCounts {
+            complete,
+            tokens,
+            min,
+            max,
+            ..
+        } = s;
+        // D13: each counted file's eight lines once, so every token of a
+        // counted run has exactly eight.
+        if !complete || *tokens == 0 || (*min, *max) != (8, 8) {
+            failures.push(format!(
+                "{l}: counted run {} sent {tokens} token(s) with {min} to {max} lines each \
+                 (complete {complete}); D13 wants 8 each",
+                k + 1
+            ));
+        }
+        // One token per counted execution: per test file and suite that
+        // runs it (ADR-082 D1).
+        if u64::try_from(*tokens).ok() != Some(executions) {
+            failures.push(format!(
+                "{l}: counted run {} sent {tokens} token(s), {executions} executions expected",
+                k + 1
+            ));
+        }
+    }
+    failures
+}
+
 /// The lines of what the counted runs and P2's single tests showed, and
-/// the failures of the sound row's measurements (ADR-072, D13 and D15).
+/// the failures of the sound row's measurements (ADR-072, D13 and D15;
+/// ADR-082 D1 and D5).
 fn counted_lines(
     run: &BuildRun,
     suites: usize,
+    executions: u64,
     empty_reported: bool,
 ) -> (Vec<(String, String)>, Vec<String>) {
     let l = run.label;
     let mut lines = Vec::new();
     let mut failures = Vec::new();
+    // Each counted run's time: its `Suite` calls summed, the plants between
+    // them left out (#303, ADR-082 D1).
+    let times: Vec<u64> = run.meter.counted_runs.values().copied().collect();
+    let n = u64::try_from(times.len()).unwrap_or(u64::MAX).max(1);
+    lines.push((
+        format!("{l}.counted_ms"),
+        format!(
+            "{} counted run(s), mean {} ms, min {} ms, max {} ms, by run {:?}",
+            times.len(),
+            times.iter().sum::<u64>() / n,
+            times.iter().min().copied().unwrap_or(0),
+            times.iter().max().copied().unwrap_or(0),
+            run.meter.counted_runs
+        ),
+    ));
     for (k, c) in run.meter.counted.iter().enumerate() {
         lines.push((
             format!("{l}.counted.{}", k + 1),
@@ -1285,13 +1726,24 @@ fn counted_lines(
                 record.complete
             ),
         ));
-        sessions.push((*attempt, record.complete, per_token.len(), min, max));
+        sessions.push(SessionCounts {
+            attempt: *attempt,
+            complete: record.complete,
+            tokens: per_token.len(),
+            min,
+            max,
+        });
     }
     for (k, (attempt, seen)) in run.meter.unhandled_singles.iter().enumerate() {
         lines.push((
             format!("{l}.p2_single.{}", k + 1),
             format!("attempt {attempt}: {seen}"),
         ));
+    }
+    for f in feedback(run) {
+        if let Some(cases) = failing_cases(&f) {
+            lines.push((format!("{l}.failing.{}", f.attempt), cases));
+        }
     }
     let last = run.proposals;
     // The judged attempt's counted runs: the trial and both confirmations,
@@ -1303,40 +1755,15 @@ fn counted_lines(
         .iter()
         .filter(|c| c.attempt == last)
         .collect();
-    if counted.len() != 3 {
-        failures.push(format!(
-            "{l}: {} counted run(s) in the judged attempt, 3 expected",
-            counted.len()
-        ));
-    }
-    // Each counted run runs every suite in its own call (#303, ADR-082
-    // D1), so each merges one report per suite.
-    for c in &counted {
-        if usize::try_from(c.suites).ok() != Some(suites) {
-            failures.push(format!(
-                "{l}: counted run {} merged {} suite report(s), {suites} expected",
-                c.run, c.suites
-            ));
-        }
-    }
-    let judged_sessions: Vec<_> = sessions.iter().filter(|s| s.0 == last).collect();
-    if judged_sessions.len() < JUDGED_TALLY_SESSIONS {
-        failures.push(format!(
-            "{l}: {} tally session(s) in the judged attempt",
-            judged_sessions.len()
-        ));
-    }
-    for (k, (_, complete, tokens, min, max)) in judged_sessions.iter().take(3).enumerate() {
-        // D13: each counted file's eight lines once, so every token of a
-        // counted run has exactly eight.
-        if !complete || *tokens == 0 || (*min, *max) != (8, 8) {
-            failures.push(format!(
-                "{l}: counted run {} sent {tokens} token(s) with {min} to {max} lines each \
-                 (complete {complete}); D13 wants 8 each",
-                k + 1
-            ));
-        }
-    }
+    let judged_sessions: Vec<&SessionCounts> =
+        sessions.iter().filter(|s| s.attempt == last).collect();
+    failures.extend(counted_failures(
+        l,
+        &counted,
+        &judged_sessions,
+        suites,
+        executions,
+    ));
     let empty: u64 = counted.iter().map(|c| c.empty_suites).sum();
     if empty_reported && empty == 0 {
         failures.push(format!(
@@ -1572,7 +1999,12 @@ fn vitest_rows_on(replica: &VitestReplica, tag: &str) {
         lines.extend(build_lines(&run));
         let (verdict, mut row_failures) = row_verdict(&row, &run);
         if row.expect == Expect::Sound {
-            let (counted, measured) = counted_lines(&run, suites, replica.reports_empty_suites);
+            let (counted, measured) = counted_lines(
+                &run,
+                suites,
+                replica.executions,
+                replica.reports_empty_suites,
+            );
             lines.extend(counted);
             row_failures.extend(measured);
             if replica.check && row_failures.is_empty() {
@@ -1582,7 +2014,15 @@ fn vitest_rows_on(replica: &VitestReplica, tag: &str) {
                 row_failures.extend(check_failures(&run, &check));
             }
         } else {
-            lines.extend(counted_lines(&run, suites, replica.reports_empty_suites).0);
+            lines.extend(
+                counted_lines(
+                    &run,
+                    suites,
+                    replica.executions,
+                    replica.reports_empty_suites,
+                )
+                .0,
+            );
         }
         lines.push((format!("{}.verdict", row.label), verdict));
         print_block(&format!("vitest {} {}", loaded.name, row.label), &lines);
@@ -1592,9 +2032,8 @@ fn vitest_rows_on(replica: &VitestReplica, tag: &str) {
 }
 
 /// Cal.diy's vitest rows (#15, ADR-078 D2): its sound configuration
-/// (the unit and integration suites, 433 counted files) and the three
-/// dodges on its
-/// `timezone` suite.
+/// (its timezone, integration and unit suites, 437 counted executions
+/// per counted run, #303) and the three dodges on its `timezone` suite.
 #[test]
 #[ignore = "network: fetches Cal.diy from GitHub, pulls node:22 and postgres:17, runs yarn install through boneli-egress; host: about 14 GB of memory, user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn vitest_cal_diy() {

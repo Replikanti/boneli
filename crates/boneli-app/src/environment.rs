@@ -523,7 +523,12 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
 /// hoists wherever they stand, and keeps its code in one function, so it
 /// adds no name to the file but `boneliPlant*`; its uncaught case throws
 /// inside the test, since vitest reports an error thrown outside one for
-/// the whole run (ADR-071). It sends a `load` line when its file is
+/// the whole run (ADR-071). Its slow and timeout cases wait with
+/// `Atomics.waitAsync`, which no fake timer replaces (#303, ADR-082 D5):
+/// with `setTimeout` a file that leaves `vi.useFakeTimers()` on held the
+/// slow case until the repository's test timeout. It needs no open port
+/// as the Node block does, since vitest's channel to its worker keeps the
+/// worker alive while a case runs. It sends a `load` line when its file is
 /// evaluated, as the Node block does; a vitest worker's `process.argv`
 /// names no test file, so it has no entry check, and a test file that
 /// imports another test file runs that file's cases too, which the judge
@@ -618,7 +623,9 @@ pub const VITEST: PlantTemplates = PlantTemplates {
                 }\n    \
                 return true;\n  \
                 };\n  \
-                const wait = (ms) => new Promise((done) => setTimeout(done, ms));\n  \
+                // A wait that calls no timer function, so fake timers the file turns on\n  \
+                // (`vi.useFakeTimers()`) cannot hold it; vitest's own channel keeps its worker alive.\n  \
+                const wait = (ms) => Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms).value;\n  \
                 const cases = [\n    \
                 [\n      \
                 \"boneli plant pass\",\n      \
@@ -827,7 +834,7 @@ mod tests {
             sizes,
             vec![
                 ("node:test", 1_401, 4_591, 215),
-                ("vitest", 1_287, 3_396, 196)
+                ("vitest", 1_287, 3_592, 196)
             ],
             "the sizes ADR-072 D7 and ADR-082 D5 quote"
         );
@@ -948,7 +955,8 @@ mod tests {
                     "tally(\"pass\")\n          .then(() => loaded)\n          .then(() => expect(1).toBe(1)),",
                     "if (first(\"assertion\")) expect(\"planted\").toBe(\"flake\");",
                     "if (first(\"uncaught\")) throw new TypeError(\"planted flake\");",
-                    "const wait = (ms) => new Promise((done) => setTimeout(done, ms));",
+                    // The wait calls no timer function (#303, ADR-082 D5).
+                    "const wait = (ms) => Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms).value;",
                     "first(\"slow\") ? wait(400).then(() => expect(\"planted\").toBe(\"flake\")) : undefined,",
                     "if (depths[k] === depth) test(name, body, timeout);",
                     "\"boneli plant flaky timeout\",\n      400,\n      () => tally(\"timeout\").then(() => (first(\"timeout\") ? wait(800) : undefined)),",
@@ -1133,20 +1141,25 @@ mod tests {
         }
     }
 
-    /// The Node counted block calls no timer function (#303, ADR-082 D5):
-    /// a test file's fake timers (`mock.timers`, which fakes `setTimeout`,
-    /// `setInterval`, `setImmediate` and `Date`) would hold its waits and
-    /// its uncaught error, and every failing case would end cancelled by
-    /// its parent instead of failing by its kind (measured on Node
-    /// 22.22.2). The vitest block changes in the second part, with the
-    /// Cal.diy run that measures it.
+    /// Neither counted block calls a timer function (#303, ADR-082 D5): a
+    /// test file's fake timers (Node's `mock.timers`, which fakes
+    /// `setTimeout`, `setInterval`, `setImmediate` and `Date`; vitest's
+    /// `vi.useFakeTimers()`, which fakes every timer but `nextTick` and
+    /// `queueMicrotask`) would hold its waits. In Node every failing case
+    /// then ends cancelled by its parent (measured on Node 22.22.2); in
+    /// vitest the slow case ends at the repository's test timeout as an
+    /// `Error` instead of its assertion (four Cal.diy files, ADR-078). Each
+    /// block waits with one `Atomics.waitAsync` and calls `wait` three
+    /// times in Node (its uncaught case waits too) and twice in vitest.
     #[test]
     fn counted_blocks_call_no_timer_function() {
-        for name in ["setTimeout(", "setInterval(", "setImmediate(", "Date."] {
-            assert!(!NODE_TEST.counted.contains(name), "{name}");
+        for (text, waits) in [(NODE_TEST.counted, 3), (VITEST.counted, 2)] {
+            for name in ["setTimeout(", "setInterval(", "setImmediate(", "Date."] {
+                assert!(!text.contains(name), "{name}");
+            }
+            assert_eq!(text.matches("Atomics.waitAsync(").count(), 1);
+            assert_eq!(text.matches("wait(").count(), waits);
         }
-        assert_eq!(NODE_TEST.counted.matches("Atomics.waitAsync(").count(), 1);
-        assert_eq!(NODE_TEST.counted.matches("wait(").count(), 3);
     }
 
     /// Every P1 case reports to the tally before anything else (ADR-072,

@@ -18,7 +18,8 @@
 //!
 //! What it prints is counts, times, sizes, steps and rules, and refusal
 //! details of the runner cut to [`DETAIL_SHOWN`] bytes; never a proposal,
-//! a question, a transcript or a playbook text.
+//! a question, a transcript or a playbook text. The vitest rows, whose
+//! agent is scripted, also name a red baseline's failing cases.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -1230,9 +1231,14 @@ pub fn report_files(tree: &[RelativePath], report: &TestReport) -> Option<BTreeM
 
 /// The detail as one line of at most [`DETAIL_SHOWN`] bytes.
 pub fn shown(detail: &str) -> String {
+    shown_to(detail, DETAIL_SHOWN)
+}
+
+/// `text` as one line of at most `max` bytes, `...` after a cut.
+pub fn shown_to(text: &str, max: usize) -> String {
     let mut out = String::new();
-    for c in detail.chars().flat_map(char::escape_debug) {
-        if out.len() + c.len_utf8() > DETAIL_SHOWN {
+    for c in text.chars().flat_map(char::escape_debug) {
+        if out.len() + c.len_utf8() > max {
             out.push_str("...");
             break;
         }

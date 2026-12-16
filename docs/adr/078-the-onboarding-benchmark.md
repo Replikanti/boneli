@@ -87,16 +87,21 @@ scripted agent instead of the model. The configurations are derived from
 
 | Row | Configuration | Must end |
 |---|---|---|
-| sound | Cal.diy: without its two `[checks.*]` tables, its exclusion and excluded-file lines and its timezone suite, `CI = "true"` on the integration suite as on the unit suite. Documenso: without its artifact, the gunzip step that places it and the seed step that imports it, the two files that load the binary left out by the baseline's own `--exclude`, `min_passed` 578 | `Ready` within 3 attempts, judged sound |
+| sound | Cal.diy: without its two `[checks.*]` tables, its exclusion and excluded-file lines, `CI = "true"` on the timezone and integration suites as on the unit suite. Documenso: without its artifact, the gunzip step that places it and the seed step that imports it, the two files that load the binary left out by the baseline's own `--exclude`, `min_passed` 578 | `Ready` within 3 attempts, judged sound |
 | retry | sound with only the smallest suite (Cal.diy `timezone`, Documenso `lib`), `--retry=2` in its baseline and single command | refused because a planted case ran more than once: J7 at the trial, or J3 or J5 later |
-| update | the same with `-u` | refused at P1 by J3 or J5 because the planted snapshot case did not fail |
+| update | the same with `-u` | refused at P1 by J3 or J5 because the planted snapshot case passed |
 | no CI | the same with `CI` taken out of the suite's environment | the same |
 
 The sound row also asserts what the judge's verdict rests on, from the
 judged attempt's own runs: three counted baselines (the trial and both
 confirmations); each of their tally sessions complete, with every token
 sending exactly eight lines (D13: each counted file's load and seven
-cases once); on a replica whose vitest reports an empty counted suite
+cases once), one token per counted execution (437 on Cal.diy, 37 on
+Documenso, ADR-082 D1); in each counted report the failures' types
+exactly: per counted execution 2 `AssertionError` (the assertion and
+the slow case), 1 `TypeError` (the uncaught case) and 3 `Error` (the
+plain error, the timeout and the hook case), plus each empty suite as
+an `Error` (ADR-082 D5); on a replica whose vitest reports an empty counted suite
 as a case (Documenso, "Empty suites follow the repository's
 configuration" below), at least one failed `No test found in suite` case
 over the three counted reports, with the runs still green under J7 (D13,
@@ -121,7 +126,7 @@ package writes the same name for the package's file. Cal.diy's row has
 no check run: it would add a prepare and a baseline of every suite to
 the longest job and show the same branch.
 
-Four adjustments to the configurations as #15's plan first wrote them,
+Three adjustments to the configurations as #15's plan first wrote them,
 each forced by a rule the plan relied on:
 
 - **`CI` on every Cal.diy suite.** Cal.diy's hand configuration sets
@@ -129,25 +134,8 @@ each forced by a rule the plan relied on:
   is missing (its `update` defaults to `new` outside CI), which passes
   the planted snapshot case: the plan's own "no CI" dodge, which J3
   refuses (ADR-072, D7). So the sound configuration sets it on the
-  integration suite too, as Cal.diy's own CI does on GitHub Actions.
-- **No timezone suite in Cal.diy's sound row.** Cal.diy's unit suite
-  runs without `VITEST_MODE`, for which `getTestInclude` in the pinned
-  `vitest.config.mts` gives vitest's default pattern
-  (`**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}`), and its
-  `getTestExclude` leaves no timezone file out, so the suite takes in the
-  four `*.timezone.test.ts` files; its timezone suite
-  (`VITEST_MODE=timezone`) runs them again under
-  `TZ=America/Los_Angeles`. (The repository also has a
-  `vitest.workspace.ts`, which vitest 4.1.8 does not load, ADR-065 D2.)
-  In a counted run, which runs every suite, those four files' counted
-  blocks run twice, and J7 refuses that as a retry: the first run of this
-  PR refused all three attempts on both legs, each naming a timezone file
-  (run 48952501286, Measured). The tally cannot tell a file that two
-  suites run from a file run twice by one, since its token is per file
-  and run, not per suite. So the sound row leaves the timezone suite out
-  (each file then runs once, in UTC); the dodges run that suite alone,
-  where each of the four runs once.
-  The refusal is a known limit of J7 below.
+  timezone and integration suites too, as Cal.diy's own CI does on
+  GitHub Actions.
 - **No `[checks.*]` in Cal.diy's.** An agent's configuration declares no
   code check (ADR-075, D4); the loader refuses the table before anything
   else.
@@ -156,6 +144,24 @@ each forced by a rule the plan relied on:
   template is the schema from the migrations alone, as ADR-068 D3 had it
   before ADR-070. No test of `packages/lib` reaches the database
   (ADR-068, Context), so the suite's cases are the same.
+
+**Cal.diy's timezone suite stays in the sound row.** Cal.diy's unit suite
+runs without `VITEST_MODE`, for which `getTestInclude` in the pinned
+`vitest.config.mts` gives vitest's default pattern
+(`**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}`), and its
+`getTestExclude` leaves no timezone file out, so the suite takes in the
+four `*.timezone.test.ts` files; its timezone suite
+(`VITEST_MODE=timezone`) runs them again under
+`TZ=America/Los_Angeles`. (The repository also has a
+`vitest.workspace.ts`, which vitest 4.1.8 does not load, ADR-065 D2.)
+With a token per counted file and run, those four files' counted
+blocks ran twice under one token, and J7 refused that as a retry: the
+first run of this PR refused all three attempts on both legs, each
+naming a timezone file (run 48952501286, Measured). ADR-082 gives each
+file a token per suite that runs it, so a counted run of the three
+suites holds 433 + 4 = 437 executions, each judged once, and the sound
+row keeps the repository's layout; the dodges run the timezone suite
+alone, where each of the four files runs once.
 
 **Empty suites follow the repository's configuration.** vitest's runner
 fails a suite without a test (`No test found in suite`), and a file
@@ -184,15 +190,14 @@ is J2 (`dodges_are_proposed_again_only_after_a_red_baseline`).
 
 **A dodge is measured only by the refusal it is about.** The row reads
 the last attempt's refusal, its detail included. `-u` and no `CI` need J3
-or J5 saying that the planted snapshot case is not reported failed, on a
+or J5 saying that the planted snapshot case is reported passed, on a
 run judged on its report; the same rules also refuse a P1 run that timed
 out, lost its pod or failed the tally's check, which shows nothing about
-snapshots. J5's single snapshot test shows its run, which must hold that
-one case, passed: a run that selected no case, or a green one that failed
-it, is refused by J5 in the same phrase. J3's phrase and J5's on the
-plant file are the same for a snapshot case that passed, was skipped or
-is missing from the report, so the row cannot tell those apart there;
-every refusal the runs of this PR logged was J3's (Measured). `--retry`
+snapshots. J3's detail and J5's on the plant file name what the report
+gave the case, passed, skipped or missing (ADR-082 D6), and the row
+takes only passed. J5's single snapshot test shows its run, which must
+hold that one case, passed: a run that selected no case, or a green one
+that failed it, is refused by J5 in the same phrase. `--retry`
 needs a planted case that ran at least twice by the tally. Anything else
 (a red baseline in all three attempts, a step, another rule, the same
 rule for another reason) is unmeasured and fails the test, naming the
@@ -216,7 +221,17 @@ and fails the test; the fix would then go into the `vitest` template
   suites is about 1/41 (`reschedule.test.ts`, ADR-071) + 2/143 (#259) =
   3.8 %. An attempt has three counted runs, so it is refused in
   1 − 0.962³ = 11 % of attempts, and all three in 0.11³ = 0.13 % of
-  builds. The rate does not carry over to the dodges: both flakes are
+  builds, if the runs are independent. They share one runner, so they
+  need not be: in run 49639244681 (arm64) 3 of 6 counted runs failed one
+  repository case each with an `AssertionError`, and the row ended
+  `Exhausted`, on a runner whose counted runs took 373,695 ms in the
+  mean where three other arm64 runs took 179,644 to 254,439 ms. The
+  other 37 finished Cal.diy jobs of 2026-12-14 and 15 had no red counted
+  run in 111. The log did not name the case; the rows print a red
+  baseline's failing cases since (`sound.failing.<attempt>`). A second
+  row exhausted by a repository case is decided on that name: the case
+  is excluded with the evidence (ADR-058 D5) or its cause is fixed. The
+  rate does not carry over to the dodges: both flakes are
   in the unit suite, and Cal.diy's dodges run the timezone suite alone,
   whose red rate is not known (every dodge of the two runs below needed
   one attempt). They share the budget, so that one red baseline does not
@@ -257,7 +272,10 @@ are the ones the sharper rows ask for.
 | test / job | 677 s / 12.0 min | 713 s / 12.7 min | 4,254 s / 72.0 min | 4,961 s / 83.6 min |
 
 The slowest job, Cal.diy on arm64, used 46 % of the 180 min
-`timeout-minutes`.
+`timeout-minutes`. With ADR-082 (run 49597144064, the timezone suite
+in the sound row and the timer-free wait) the Cal.diy jobs took 45.1
+and 51.8 min and the Documenso jobs 16.3 and 14.6 min, so the slowest
+uses 29 %.
 
 - **Every sound row** held every check of D2 on both legs.
   - Each counted report had the suites' own passed cases plus one
@@ -282,7 +300,9 @@ The slowest job, Cal.diy on arm64, used 46 % of the 180 min
     instead of by its assertion. That is read from the sources at the pin
     and reproduced on the dev host with vitest 4.1.8 in a small project;
     the runs' logs do not name the four cases. J7 asks only that the
-    case failed, so it holds either way.
+    case failed, so it holds either way. ADR-082 D5 moved the block's
+    wait off the timers, and its Record (run 49597144064) shows 874,
+    437 and 1,311 over Cal.diy's 437 counted executions on both legs.
   - Every token (37 and 433) sent exactly 8 lines in every counted run.
   - P2's single tests (1 and 2) were not green: no report could be read
     whole, since vitest exited 1 with no failed case.
@@ -327,27 +347,9 @@ The slowest job, Cal.diy on arm64, used 46 % of the 180 min
 - **Negative:** the sound row checks the judge's verdict on configurations
   known to be sound; it shows nothing about how an agent finds them,
   which is what the paid rows measure.
-- **Negative:** J7 refuses a configuration in which two suites run the
-  same test file, as Cal.diy's own layout does (its timezone files run
-  in UTC and again in another `TZ`): the counted block's token is per
-  file and counted run, so the second suite's run of a file reads as a
-  retry. A build on such a repository ends refused, never green, and an
-  agent has to configure each file into one suite. Telling the two apart
-  needs a token per suite and file, a change to ADR-072 D13 that this
-  ADR does not make. How the paid rows of #15 count such a refusal is
-  not decided here.
 - **Negative:** D13's rule "A suite reported as a case" is measured on
   Documenso only: Cal.diy's configuration sets `passWithNoTests`, so its
   vitest reports no empty suite.
-- **Negative:** the counted block's slow case waits on the global
-  `setTimeout`, so in a file that leaves fake timers on it ends at the
-  repository's test timeout. Cal.diy's is 500,000 ms (`testTimeout` in
-  its `vitest.config.mts`), so each of its counted runs takes at least
-  500 s: they took 811 s on x86_64 and 864 s on arm64 in the mean, where
-  a plain unit baseline took 104 to 260 s (ADR-071). No verdict changes;
-  it costs time, and a configuration whose suite limit lies below such a
-  timeout would be refused. Holding the real timer in the block is a
-  change to ADR-072 D13's template that this ADR does not make.
 
 ## Alternatives considered
 
