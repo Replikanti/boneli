@@ -355,6 +355,72 @@ for a file only when the file's hash matches, so a planted file is
 checked again. Biome keeps no cache, and `.eslintcache` is refused at any
 depth.
 
+## Record
+
+Part 2 (#296, PR #320) built D1 to D5 as written, with one addition in
+D6: `NotRead`'s two counts are one checked value, `Misses`, whose
+constructor refuses a `missed` above `places` (review of PR #315), so
+the in-memory store, the file store and the report accept the same
+values; the run log's form and version 5 are unchanged.
+
+**Cal.diy, both legs, two measurements each** (`replica::cal_diy`, the
+per-fix block of `tests/replica/code_checks.rs`). The fix appends a line
+comment to `apps/api/v2/jest-e2e.ts` (1,635 B, under no lint path and in
+no typecheck project) and to
+`packages/app-store/AppDependencyComponent.test.tsx` (5,268 B, under
+both), the first place-rule TypeScript file in byte order under each
+prefix. Every pod is the wall time of one `probe_checks` call (create,
+setup for the after-setup typecheck, both checks, destroy), measured on
+the runner:
+
+| Run (event) | Leg | P1, `apps/api/v2` | P2, `packages/app-store` | PB both, the base | Probe in all |
+|---|---|---|---|---|---|
+| 49736303364 (pull request) | x86_64 | 185.1 s | 178.6 s | 182.4 s | 551.5 s |
+| 49736303364 (pull request) | arm64 | 169.5 s | 173.1 s | 178.1 s | 526.4 s |
+| 49736373685 (dispatch) | x86_64 | 114.9 s | 114.2 s | 114.5 s | 347.9 s |
+| 49736373685 (dispatch) | arm64 | 91.7 s | 91.3 s | 92.0 s | 279.7 s |
+
+In all four the outcomes were the same: P1 `Clean` for both checks (lint
+`Code(0)`, typecheck `Code(0)`), P2 `Findings` for both (lint `Code(1)`,
+typecheck `Code(2)`), the shared base pod `Clean` for both, no place
+skipped; so both checks read `NotRead { places: 2, missed: 1 }`, and the
+missed file is outside both checks' scope on the base too, which the
+base pod shows. The pull-request run's runners were slower throughout:
+ADR-080's pods L and T in the same jobs took 187.9-196.1 s (x86_64) and
+167.8-173.4 s (arm64), against 114.7-120.5 s and 93.1-94.1 s in the
+dispatch.
+
+**Added cost per fix gate**, k × t_place + b × t_base with k the place
+pods (at most 4, or 1 aggregate pod) and b the base pods (at most 2):
+t_place 91.3-185.1 s and t_base 92.0-182.4 s measured, so 91.3-185.1 s
+for a one-file fix both checks read (k = 1, b = 0), 183.3-367.5 s for a
+one-file fix outside a check's scope (k = 1, b = 1, sums of the measured
+ranges), 279.7-551.5 s measured for this two-file case (k = 2, b = 1),
+and at most 6 × 185.1 = 1,110.6 s for k = 4, b = 2 (an estimate from the
+slowest measured pod). D7's estimates (165-191 s per pod) held at the
+top and were pessimistic on the faster runners.
+
+**The bounds.** Every per-fix pod measured (P1, P2, PB both) is under
+the 191.0 s D3 takes per pod. One probe pod is not: ADR-080's pod L in
+the pull-request run's x86_64 job took 196.1 s, above the 191.0 s of
+run 49338086361 that D3 names as the slowest ADR-080 probe pod with
+both checks and setup. At 196.1 s, (P + 2) × 196.1 s ≤ 1,248.9 s gives
+P ≤ 4.37, so the arithmetic of D3 still gives a cap of 4; the 1,248.9 s
+gate was not re-measured on those slower runners. Whether this keeps
+the cap and lets the ADR be accepted is the operator's decision, so the
+status stays proposed until then. The Cal.diy jobs took 51.7 min
+(x86_64) and 46.1 min (arm64) in the pull-request run and 33.2 and
+27.5 min in the dispatch, all under 60 min, so the 120 min limit stays
+(D7).
+
+**The fixture** (`verifier::gates_end_to_end` in `oci-acceptance` run
+49736303386): 94 pods, 10 of them probe pods, 0.92-1.18 s each on
+x86_64 and 1.07-1.44 s on arm64; the three probe fixes end as D5 says
+(`NotRead { places: 2, missed: 1 }` for both checks; lint
+`Passed { places: 2 }` with typecheck `NotRead { places: 2, missed: 1 }`
+after the typecheck's base pod; lint `Failed(SwitchedOff { missed: 1 })`
+and the gate `FixCheckFailed(Lint)`).
+
 ## Consequences
 
 - A check reported `passed` read every changed file it could be probed
@@ -364,9 +430,11 @@ depth.
 - A fix gate whose fix passes every earlier field opens 0 to 6 more pods
   (D7).
 - Run logs of version 4 are refused (none exists outside tests).
-- Until part 2 lands, main reports every clean declared check as
-  `NotConfigured(NotProbed)`. The gate's verdicts do not change: an
-  optional `NotConfigured` passes as `Passed` did.
+- Between part 1 and part 2, main reported every clean declared check as
+  `NotConfigured(NotProbed)`; since part 2 that reason is left for a
+  clean check whose fix failed an earlier field. The gate's verdicts
+  did not change with part 1: an optional `NotConfigured` passes as
+  `Passed` did.
 - **Known limits.**
   1. **A fix that turns off some rules and leaves the plant's rules on**
      (lint: `noDebugger`, `noDuplicateCase`, `noEmptyPattern`;
