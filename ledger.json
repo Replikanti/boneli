@@ -684,7 +684,7 @@
    "manual": false,
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": false,
+   "session": true,
    "dispatched": true,
    "parked": null
   },
@@ -3342,7 +3342,7 @@
   },
   {
    "issue": 321,
-   "title": "Gates: links in sealed dependency folders can lead a base link back into the workspace unseen",
+   "title": "Gates: links the checkout does not hold (sealed dependency folders, links the open adds) can lead a base link back unseen",
    "epic": null,
    "order": 131,
    "state": "blocked",
@@ -3365,41 +3365,83 @@
     "debugger"
    ],
    "manual": false
+  },
+  {
+   "issue": 326,
+   "title": "Flaky host-load test: witness_records_units_and_stops_on_drop needs 10 units in 1 s",
+   "epic": null,
+   "order": 132,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-16T18:06:47+00:00",
+   "priority": "P3",
+   "size": "?",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "ci"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 325,
+   "title": "Gates: a base link leading to a folder that holds a protected link is not protected itself",
+   "epic": null,
+   "order": 133,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-16T18:06:47+00:00",
+   "priority": "P3",
+   "size": "?",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 324,
+   "title": "Gates: a fix's code can start a process in the database container that outlives the open and reaches the runs",
+   "epic": null,
+   "order": 134,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-16T18:06:47+00:00",
+   "priority": "P3",
+   "size": "medium",
+   "deps": [
+    299
+   ],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-15T14:17:53+00:00",
-   "issue": 281,
-   "from": "pr-review",
-   "to": "done",
-   "by": "fa21e3b3",
-   "note": null
-  },
-  {
-   "at": "2026-12-15T14:17:56+00:00",
-   "issue": 296,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-15T14:18:05+00:00",
-   "issue": 296,
-   "from": "ready",
-   "to": "claimed",
-   "by": "2f4c2e89",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-15T14:38:40+00:00",
-   "issue": 303,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "2c0e0f6e",
-   "note": "PR 1 of 2 (#309): review run 2 approve, QA recheck ok; second rebase over #308; PR 2 = vitest block, Cal.diy timezone row, J3/J5 details"
-  },
   {
    "at": "2026-12-15T14:44:15+00:00",
    "issue": 296,
@@ -3767,6 +3809,38 @@
    "to": "plan-review",
    "by": "dispatch",
    "note": "parked: one medium task too many for its holder's profile; opens again when there is a place"
+  },
+  {
+   "at": "2026-12-16T18:06:47+00:00",
+   "issue": 326,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-16T18:06:47+00:00",
+   "issue": 325,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-16T18:06:47+00:00",
+   "issue": 324,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-16T18:06:47+00:00",
+   "issue": 324,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -3794,10 +3868,13 @@
   313,
   314,
   316,
-  321
+  321,
+  324,
+  325,
+  326
  ],
  "xopen": [],
- "updated_at": "2026-12-16T18:05:30+00:00",
+ "updated_at": "2026-12-16T18:06:47+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
