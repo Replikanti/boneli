@@ -3419,7 +3419,7 @@
    "title": "Gates: a fix's code can start a process in the database container that outlives the open and reaches the runs",
    "epic": null,
    "order": 134,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "d3cb75a0",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3428,7 +3428,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-16T19:49:21+00:00",
+   "updated_at": "2026-12-16T20:17:25+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3442,14 +3442,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-15T17:14:11+00:00",
-   "issue": 313,
-   "from": "ready",
-   "to": "claimed",
-   "by": "8ca03d53",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-15T19:56:37+00:00",
    "issue": 313,
@@ -3841,6 +3833,14 @@
    "to": "claimed",
    "by": "d3cb75a0",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-16T20:17:25+00:00",
+   "issue": 324,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "d3cb75a0",
+   "note": null
   }
  ],
  "open": [
@@ -3872,7 +3872,7 @@
   326
  ],
  "xopen": [],
- "updated_at": "2026-12-16T19:50:01+00:00",
+ "updated_at": "2026-12-16T20:17:25+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
