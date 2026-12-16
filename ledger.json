@@ -3269,16 +3269,16 @@
    "title": "Patch policy: base tokens no tool reads and a bare end over two starts still hide a widened range (ADR-083 known limits 2 and 6)",
    "epic": null,
    "order": 128,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "8ca03d53",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 319,
    "note": "",
-   "updated_at": "2026-12-16T01:36:15+00:00",
+   "updated_at": "2026-12-16T04:54:19+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3342,14 +3342,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-15T03:34:17+00:00",
-   "issue": 306,
-   "from": "ready",
-   "to": "claimed",
-   "by": "49df66eb",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-15T03:44:20+00:00",
    "issue": 282,
@@ -3741,6 +3733,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #318 open"
+  },
+  {
+   "at": "2026-12-16T04:54:19+00:00",
+   "issue": 313,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "8ca03d53",
+   "note": null
   }
  ],
  "open": [
@@ -3770,7 +3770,7 @@
   316
  ],
  "xopen": [],
- "updated_at": "2026-12-16T03:51:10+00:00",
+ "updated_at": "2026-12-16T04:54:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
