@@ -100,15 +100,19 @@ pub enum NotConfiguredReason {
     /// did not pass, or no per-fix probe ran.
     NotProbed,
     /// The fix changes no file of the check's extension family except the
-    /// reproduction test, so the probe has nothing to cover.
+    /// reproduction test, and for the typecheck no JavaScript file either,
+    /// so the probe has nothing to cover.
     NoPlace,
     /// Changed files of the check's extension family that are not the
     /// reproduction test and cannot be places: a path rule refuses them (a
     /// declaration extension, a `.config.` name, a component starting with
     /// `.`, `node_modules`, over 1,024 bytes), or their content does (not
-    /// UTF-8, a suppression token, too large with the plants). Runner paths
-    /// never count here: the gate refuses a fix that changes one before
-    /// any pod (ADR-084, D1).
+    /// UTF-8, a suppression token, 1,048,576 bytes or more with the
+    /// plants). For the typecheck in a tree whose typecheck family is
+    /// TypeScript only, every changed JavaScript file but the reproduction
+    /// test counts too: `tsc` may read it under `allowJs`, and it is never
+    /// a typecheck place. Runner paths never count here: the gate refuses
+    /// a fix that changes one before any pod (ADR-084, D1).
     Unprobeable {
         /// How many.
         files: NonZeroU32,

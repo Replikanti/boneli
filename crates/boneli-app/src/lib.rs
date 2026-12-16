@@ -71,7 +71,8 @@ pub use build_environment::{
 pub use build_store::{BuildLog, BuildStart, BuildStore, replay_build};
 pub use check_probe::{
     Candidates, Family, FixPlace, FixPlaces, PER_FIX_PLACES, PROBE_PLACES, PROBE_READS, Place,
-    candidates, fix_places, holds_plant, place_order, places, planted, planted_with,
+    candidates, fix_places, holds_plant, place_order, places, planted, planted_padded,
+    planted_with,
 };
 pub use clock::Clock;
 pub use data::{DataError, DataSnapshot, DatabaseCopy, SnapshotId, SnapshotSource};

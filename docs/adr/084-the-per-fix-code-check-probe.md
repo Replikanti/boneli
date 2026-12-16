@@ -1,6 +1,6 @@
 # ADR-084: The per-fix code-check probe
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-16
 
 #296. Since ADR-075 the fix gate runs the replica's lint and typecheck in
@@ -84,7 +84,11 @@ changes:
   changes is a place, and no test runs in a probe pod.
 - The extension family is per check: the lint takes TypeScript and
   JavaScript; the typecheck takes TypeScript only when F's tree has a
-  TypeScript candidate (ADR-080 D1's family), else both.
+  TypeScript candidate (ADR-080 D1's family), else both. In such a
+  TypeScript-only tree a changed JavaScript file is still no typecheck
+  place, but it is unprobeable for the typecheck (below): `tsc` reads it
+  under `allowJs` or `checkJs`, so leaving it out without a count would
+  let `Passed` hide that it was never probed.
 
 The plant goes into the changed file itself: the fix's bytes with the
 plants appended (D2). A sibling file would show that the check reads the
@@ -92,31 +96,40 @@ folder, not the file (a per-file exclude such as `**/*.stories.tsx`
 passes a sibling), and ADR-080 rejects a new file for the same reason.
 
 **The size rule counts the plants.** A file is a place only while its
-planted bytes are at most 1,048,576 B (`MAX_PLACE_BYTES`, Biome's
-documented default `files.maxSize`, as ADR-080 D1). Above it a default
-Biome skips the planted file: that reads as a miss with the fix and,
-when the base's smaller file is read, as a false `SwitchedOff` (D4),
-which costs a good fix. ADR-080 D1 checks the unplanted bytes only,
-because there a skipped place costs a blind place and nothing else. With
-both plants, LF line ends, `;` and no trailing whitespace the plants add
-245 B (the lint plant 2 + 120 + 1 = 123, the type plant 122 more after
-the trailing line end is trimmed), so the largest such place is
-1,048,331 B; with CRLF they add 266 B, so 1,048,310 B. The rule is
+planted bytes are below 1,048,576 B (`MAX_PLACE_BYTES`, Biome's
+documented default `files.maxSize`, as ADR-080 D1). Biome 2.3.10 skips
+a file of `files.maxSize` bytes or more, not only above it: measured at
+the review of PR #320, a file of 1,048,575 B was read and one of
+1,048,576 B skipped with exit 0, and the same at a configured limit of
+2,000 B. A skipped planted file reads as a miss with the fix. ADR-080 D1
+keeps its inclusive check on the unplanted bytes, because there a
+skipped place costs a blind place and nothing else. With both plants,
+LF line ends, `;` and no trailing whitespace the plants add 245 B (the
+lint plant 2 + 120 + 1 = 123, the type plant 122 more after the
+trailing line end is trimmed), so the largest such place is
+1,048,330 B; with CRLF they add 266 B, so 1,048,309 B. The rule is
 checked on the planted output itself, never by a constant, so a plant
-text that changes cannot move the bound unnoticed.
+text that changes cannot move the bound unnoticed. The limit can also
+be set lower in the repository's own configuration, which no constant
+of ours can follow; D4's padding keeps such a limit from giving a false
+`SwitchedOff`, and a fix that grows a file past the tool's own limit
+reads `NotRead`.
 
 A changed path whose entry after the fix is a regular file of the check's
 extension family, that is not the reproduction test and is not a place,
 is *unprobeable*: a path rule refuses it (a declaration extension, a
 `.config.` file name, a component starting with `.`, a `node_modules`
-component, over 1,024 B), its content does (planted bytes over the
-bound, fix bytes that are not UTF-8 or hold one of ADR-080 D1's six
-suppression tokens), or `RelativePath` does. A runner path cannot occur
-here: the gate refuses a fix that changes one, a path above one or one
-beneath one before any pod (ADR-065 D5). So `NoPlace` (D5 row 7) means
-the fix changed no file of the check's family but the reproduction test,
-and a check is `Passed` only when every other changed file of its family
-was a place.
+component, over 1,024 B), its content does (planted bytes at or over
+the bound, fix bytes that are not UTF-8 or hold one of ADR-080 D1's six
+suppression tokens), or `RelativePath` does. For the typecheck in a
+TypeScript-only tree, a changed regular JavaScript file that is not the
+reproduction test is unprobeable too, once, whatever it is for the
+lint (it stays a lint place). A runner path cannot occur here: the gate
+refuses a fix that changes one, a path above one or one beneath one
+before any pod (ADR-065 D5). So `NoPlace` (D5 row 7) means the fix
+changed no file of the check's family but the reproduction test, and for
+the typecheck no JavaScript file either, and a check is `Passed` only
+when every other changed file of its family was a place.
 
 ### D2. Plants
 
@@ -141,10 +154,13 @@ ascending path-byte order (or the one aggregate pod), then the base pods.
   a pod plants a file for every check it is a place for. In a tree with
   both languages the lint can have 5 places and the typecheck 3 of them:
   that is 5 files, so both checks take the aggregate pod.
-- **Why 4.** (P + 2) × 191.0 s ≤ 1,248.9 s gives P ≤ 4.5: with at most 2
-  base pods (D4) the probe at most doubles the slowest measured gate with
-  checks on Cal.diy (ADR-075 D5: 642.3-1,248.9 s; 191.0 s is the slowest
-  ADR-080 probe pod with both checks and setup, run 49338086361). ADR-013
+- **Why 4.** (P + 2) × 196.1 s ≤ 1,248.9 s gives P ≤ 4.37, and
+  6 × 196.1 s = 1,176.6 s: with at most 2 base pods (D4) the probe at
+  most doubles the slowest measured gate with checks on Cal.diy (ADR-075
+  D5: 642.3-1,248.9 s; 196.1 s is the slowest measured probe pod with
+  both checks and setup, ADR-080's pod L on x86_64 in run 49736303364,
+  the Record; before it 191.0 s, run 49338086361, gave P ≤ 4.5). The
+  1,248.9 s gate was not re-measured on those slower runners. ADR-013
   D8's merged human fixes change a median of 2 files (p90 12) including
   tests and non-code files, so most fixes stay under the cap. At 5 the
   worst case exceeds the doubling; at 3 more fixes fall to the aggregate
@@ -165,7 +181,20 @@ such a check, a missed place whose entry at the base is a regular file
 whose base bytes are accepted (D1's content rules) and whose planted base
 bytes pass the size rule is planted once more, on a fresh snapshot of the
 base, with the same plants its place pod had; all of the check's such
-places go into one base pod. A plant reported there means the check reads
+places go into one base pod. **Padding.** When the planted base bytes
+are shorter than the same file as planted in its place pod, the last
+plant's closing comment is extended by `PLANT_FILL` before its line end
+to that size: the plants' text stays the same, the fill stays inside a
+comment so the file still parses, and both versions fall on the same
+side of any size limit of the check, the default one or one the
+repository configures. A file the fix pushed over the limit is then
+skipped on the base too and stays `NotRead`; without the padding the
+base's smaller file is read and gives a false `SwitchedOff`, which
+costs a good fix. `ProbeFile::base` stays the file's real base bytes.
+Dropping the base reference for fixes that grow a file instead would
+remove the switch-off check from most fixes, since most fixes grow the
+files they change. A base whose planted bytes are longer is not cut;
+over a limit it is skipped there and the place stays `NotRead`. A plant reported there means the check reads
 at least one of them on the base and read none of them with the fix: the
 fix's change stopped the check reading it, the check is
 `Failed(SwitchedOff { missed })` with `missed` the number of files
@@ -230,10 +259,12 @@ For each declared check, after ADR-075 D3's table:
      as any miss does, and a base pod's `Findings` gives `SwitchedOff`
      with `missed` the places planted there, of which the check reads at
      least one on the base, as for place pods.
-  6. An unprobeable changed file (D1):
+  6. An unprobeable changed file (D1), for the typecheck in a
+     TypeScript-only tree also a changed JavaScript file:
      `NotConfigured(Unprobeable { files })`.
   7. No place: `NotConfigured(NoPlace)`; the fix changed no file of the
-     check's family but the reproduction test (D1).
+     check's family but the reproduction test, and for the typecheck no
+     JavaScript file either (D1).
   8. Otherwise `Passed { places }`: clean, and read every changed file it
      could be probed in.
 - Not declared: `NotConfigured(NotDeclared)`.
@@ -321,14 +352,17 @@ says the same.
 ### D7. The numbers
 
 - **4 places per fix** and **at most 2 base pods**: D3 and D4.
-- **1,048,576 B** with the plants: D1.
-- **Cost** (estimates until part 2's Record; ADR-080 Record, probe pods
-  with both checks and setup on the base 168.9-191.0 s, about 3-6 s less
-  with one place instead of 8): 0 to 6 more pods per fix gate, none when
-  the fix has no place; 165-191 s on Cal.diy for a one-file fix both
-  checks read; 330-382 s for a one-file fix outside a check's scope
-  (place pod and base pod); 660-764 s for 4 places all read; at most
-  990-1,146 s for 4 places and 2 base pods. Part 2 measures, on both
+- **Below 1,048,576 B** with the plants: D1.
+- **Cost** (estimates before part 2; ADR-080 Record, probe pods with
+  both checks and setup on the base 168.9-191.0 s, about 3-6 s less with
+  one place instead of 8): 0 to 6 more pods per fix gate, none when the
+  fix has no place; 165-191 s on Cal.diy for a one-file fix both checks
+  read; 330-382 s for a one-file fix outside a check's scope (place pod
+  and base pod); 660-764 s for 4 places all read; at most 990-1,146 s
+  for 4 places and 2 base pods. Measured since (the Record): per-fix
+  pods 91.3-185.1 s, and the slowest probe pod with both checks and
+  setup 196.1 s, so at most 6 × 196.1 s = 1,176.6 s for 4 places and 2
+  base pods (estimate from that pod). Part 2 measures, on both
   legs of `replica-acceptance`, one place under `packages/app-store`
   (read by both checks), one under `apps/api/v2` (read by neither) and
   the shared base pod, each pod's wall time printed, and states the
@@ -357,14 +391,22 @@ depth.
 
 ## Record
 
-Part 2 (#296, PR #320) built D1 to D5 as written, with one addition in
-D6: `NotRead`'s two counts are one checked value, `Misses`, whose
+Part 2 (#296, PR #320) built D1 to D5, with one addition in D6:
+`NotRead`'s two counts are one checked value, `Misses`, whose
 constructor refuses a `missed` above `places` (review of PR #315), so
 the in-memory store, the file store and the report accept the same
-values; the run log's form and version 5 are unchanged.
+values; the run log's form and version 5 are unchanged. Its review
+added three changes before acceptance: the size rule became strict
+(D1, Biome 2.3.10 skips a file at `files.maxSize`), base pods pad the
+planted base to the planted fix's size (D4), and a changed JavaScript
+file in a TypeScript-only tree counts as unprobeable for the typecheck
+(D1, D5 rows 6 and 7).
 
 **Cal.diy, both legs, two measurements each** (`replica::cal_diy`, the
-per-fix block of `tests/replica/code_checks.rs`). The fix appends a line
+per-fix block of `tests/replica/code_checks.rs`), both on commit
+ed0b20d8, before the review's changes; the padding adds no pod and the
+two places are TypeScript files under the old and the new size rule
+alike, so they need no new measurement. The fix appends a line
 comment to `apps/api/v2/jest-e2e.ts` (1,635 B, under no lint path and in
 no typecheck project) and to
 `packages/app-store/AppDependencyComponent.test.tsx` (5,268 B, under
@@ -396,22 +438,22 @@ t_place 91.3-185.1 s and t_base 92.0-182.4 s measured, so 91.3-185.1 s
 for a one-file fix both checks read (k = 1, b = 0), 183.3-367.5 s for a
 one-file fix outside a check's scope (k = 1, b = 1, sums of the measured
 ranges), 279.7-551.5 s measured for this two-file case (k = 2, b = 1),
-and at most 6 × 185.1 = 1,110.6 s for k = 4, b = 2 (an estimate from the
-slowest measured pod). D7's estimates (165-191 s per pod) held at the
-top and were pessimistic on the faster runners.
+and at most 6 × 196.1 = 1,176.6 s for k = 4, b = 2 (an estimate from the
+slowest measured probe pod, ADR-080's pod L below). D7's estimates
+(165-191 s per pod) held for the per-fix pods and were pessimistic on
+the faster runners.
 
 **The bounds.** Every per-fix pod measured (P1, P2, PB both) is under
-the 191.0 s D3 takes per pod. One probe pod is not: ADR-080's pod L in
-the pull-request run's x86_64 job took 196.1 s, above the 191.0 s of
-run 49338086361 that D3 names as the slowest ADR-080 probe pod with
-both checks and setup. At 196.1 s, (P + 2) × 196.1 s ≤ 1,248.9 s gives
-P ≤ 4.37, so the arithmetic of D3 still gives a cap of 4; the 1,248.9 s
-gate was not re-measured on those slower runners. Whether this keeps
-the cap and lets the ADR be accepted is the operator's decision, so the
-status stays proposed until then. The Cal.diy jobs took 51.7 min
-(x86_64) and 46.1 min (arm64) in the pull-request run and 33.2 and
-27.5 min in the dispatch, all under 60 min, so the 120 min limit stays
-(D7).
+the 191.0 s D3 first took per pod. Two probe pods are not, both
+ADR-080's in the pull-request run's x86_64 job: pod L took 196.1 s and
+pod L with a place setup compiles 192.1 s, above the 191.0 s of run
+49338086361 (pods T 187.9 s and 189.2 s). D3 now takes the slowest,
+196.1 s: (P + 2) × 196.1 s ≤
+1,248.9 s gives P ≤ 4.37, so the cap stays 4, as approved ("at most
+4"); the 1,248.9 s gate was not re-measured on those slower runners.
+The Cal.diy jobs took 51.7 min (x86_64) and 46.1 min (arm64) in the
+pull-request run and 33.2 and 27.5 min in the dispatch, all under 60
+min, so the 120 min limit stays (D7).
 
 **The fixture** (`verifier::gates_end_to_end` in `oci-acceptance` run
 49736303386): 94 pods, 10 of them probe pods, 0.92-1.18 s each on
@@ -472,7 +514,12 @@ and the gate `FixCheckFailed(Lint)`).
   unmeasured, and the log's `SwitchedOff { missed }` names the cause. A
   second one: a fix that adds a module-level `Math` binding to the file
   it changes hides the type plant there and not on the base; unmeasured.
-  Closed by design: a planted file pushed past Biome's size limit (D1),
+  Closed by design: a planted file pushed to or past Biome's default
+  size limit (D1, strict bound) and a file the fix grows past a limit
+  the repository configures, whose base copy the base pod pads to the
+  same size and so skips too (D4); the remaining truth is that a fix
+  that grows a file past the tool's own limit reads `NotRead`, not
+  `Passed`. Also closed:
   plants that differ between the place pod and the base pod (D2), a
   base place the base pod skips or cannot plant (D4), a place setup
   changed with the fix, in the aggregate pod too (D5 row 5), and a base where

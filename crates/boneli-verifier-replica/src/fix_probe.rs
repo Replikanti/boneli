@@ -6,9 +6,10 @@
 //!
 //! - **Places** ([`fix_places`], D1): the changed regular files of each
 //!   probed check's extension family, but the reproduction test, under
-//!   ADR-080 D1's path and content rules, each at most
+//!   ADR-080 D1's path and content rules, each below
 //!   [`MAX_PLACE_BYTES`](boneli_app::check_probe::MAX_PLACE_BYTES) with
-//!   its plants; the others count as unprobeable.
+//!   its plants; the others count as unprobeable, and so does, for a
+//!   TypeScript-only typecheck, a changed JavaScript file.
 //! - **Place pods** (D3): up to [`PER_FIX_PLACES`] places, one pod each,
 //!   P1, P2, ... in ascending path-byte order, each from a fresh snapshot
 //!   of F with that one file planted for every check it is a place for;
@@ -16,7 +17,8 @@
 //!   only that it read some of them.
 //! - **Base pods** (D4): for a check that was `Clean` in pod B, its missed
 //!   places that the base holds as a plantable regular file, planted with
-//!   the same plants on a fresh snapshot of the base: one pod `PB both`
+//!   the same plants, padded to the planted fix's size so a size limit
+//!   treats both alike, on a fresh snapshot of the base: one pod `PB both`
 //!   when both checks missed the same such set, else `PB lint` and
 //!   `PB typecheck`, lint first, each judging its own check only.
 //! - **The judge** (D5): the first row that holds of
@@ -38,7 +40,7 @@
 
 use std::num::NonZeroU32;
 
-use boneli_app::check_probe::{FixPlace, PER_FIX_PLACES, fix_places, planted_with};
+use boneli_app::check_probe::{FixPlace, PER_FIX_PLACES, fix_places, planted_padded, planted_with};
 use boneli_app::{
     CheckCommand, CheckoutId, CodeCheck, CodeCheckOutcome, Git, JobFailure, PreparedId, ProbeFile,
     RelativePath, Replica, TreeFiles, WorkspaceBytes,
@@ -359,6 +361,19 @@ pub fn probe<G: Git + ?Sized, R: Replica + ?Sized>(
         base: base.to_vec(),
         planted: planted_with(text, &places[i].checks).into_bytes(),
     };
+    // A base pod's file (D4): the base's bytes with the same plants,
+    // padded to the size of the planted fix, so a size limit of the check
+    // skips both versions or neither.
+    let base_file = |i: usize, base: &[u8], text: &str| ProbeFile {
+        path: places[i].path.clone(),
+        base: base.to_vec(),
+        planted: planted_padded(
+            text,
+            &places[i].checks,
+            planted_with(&places[i].content, &places[i].checks).len(),
+        )
+        .into_bytes(),
+    };
     let groups: Vec<Vec<usize>> = if cap == 0 {
         Vec::new()
     } else if cap <= PER_FIX_PLACES {
@@ -487,7 +502,7 @@ pub fn probe<G: Git + ?Sized, R: Replica + ?Sized>(
         for i in set {
             let text = places[*i].base.as_deref().unwrap_or_default();
             let bytes = read_place(git, fix.base, &places[*i], text, "the base")?;
-            files.push(planted_file(*i, &bytes, text));
+            files.push(base_file(*i, &bytes, text));
         }
         let runs = probe_pod(
             git, replica, prepared, fix.base, "the base", name, &declared, &files,

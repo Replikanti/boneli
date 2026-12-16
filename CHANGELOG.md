@@ -2680,15 +2680,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   counts only, and `Passed` reads "clean; read every changed file it
   could be probed in: N". The domain corpus gains nine fix scenarios,
   one per case and reason not yet in it, so the replay gate renders each.
-- The per-fix code-check probe (#296 part 2, ADR-084): after
+- The per-fix code-check probe (#296 part 2, ADR-084 accepted): after
   the fix gate's last test pod, when the three test fields pass and a
   declared check is clean on the fix, `boneli-verifier-replica` plants
   ADR-080's findings into each file the fix changes that can carry them
   (`boneli_app::check_probe::fix_places`, the size rule on the planted
-  bytes), one pod per file up to 4 (`PER_FIX_PLACES`), else one pod for
-  all, through `Replica::probe_checks`; a check clean in pod B that
-  missed a file the base holds gets one more pod on the base with the
-  same plants, shared when both checks missed the same files. A check
+  bytes, strictly below 1,048,576 B since Biome skips a file at its
+  `files.maxSize`), one pod per file up to 4 (`PER_FIX_PLACES`), else one
+  pod for all, through `Replica::probe_checks`; a check clean in pod B
+  that missed a file the base holds gets one more pod on the base with
+  the same plants, padded to the planted fix's size
+  (`check_probe::planted_padded`) so a file the fix grows past a check's
+  size limit is skipped on the base too and stays `NotRead`, shared when
+  both checks missed the same files. In a tree whose typecheck family is
+  TypeScript only, a changed JavaScript file counts as `Unprobeable` for
+  the typecheck. A check
   is `Passed { places }` only when it reported its plant in every such
   file; a plant it reports on the base and not with the fix is
   `Failed(SwitchedOff)`, which fails the gate; other misses, files setup

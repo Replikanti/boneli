@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use boneli_app::check_probe::{MAX_PLACE_BYTES, planted_with};
+use boneli_app::check_probe::{MAX_PLACE_BYTES, planted_padded, planted_with};
 use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
     Adoption, AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckCommand, CheckoutId,
@@ -87,6 +87,8 @@ struct GitFaults {
     apply: Option<GitError>,
     snapshot: Option<GitError>,
     read: Option<GitError>,
+    /// What `read` answers for this path instead of its bytes.
+    read_bytes: Option<(RelativePath, Vec<u8>)>,
     files: Option<GitError>,
     /// What `patch_between` answers instead of the trees' patch: the
     /// symlinks, executables, gitlinks and base links `MemoryGit` cannot
@@ -141,9 +143,10 @@ impl Git for TestGit {
         path: &RelativePath,
     ) -> Result<Option<Vec<u8>>, GitError> {
         self.record(format!("read {}", path.as_str()));
-        match &self.faults.read {
-            Some(e) => Err(e.clone()),
-            None => self.inner.read(checkout, path),
+        match (&self.faults.read, &self.faults.read_bytes) {
+            (Some(e), _) => Err(e.clone()),
+            (None, Some((at, bytes))) if at == path => Ok(Some(bytes.clone())),
+            (None, _) => self.inner.read(checkout, path),
         }
     }
 
@@ -303,9 +306,18 @@ struct ProbeModel {
     /// The run of a check the n-th probe call, counted from 1, gives
     /// instead of the model's.
     runs: Vec<(usize, CodeCheckRun)>,
+    /// A check's file size limit: it does not read a file of this many
+    /// bytes or more, as Biome's `files.maxSize` (2.3.10 measured).
+    size_limits: Vec<(CodeCheck, usize)>,
 }
 
 impl ProbeModel {
+    fn too_large(&self, check: CodeCheck, content: &[u8]) -> bool {
+        self.size_limits
+            .iter()
+            .any(|(c, limit)| *c == check && content.len() >= *limit)
+    }
+
     fn reads(&self, check: CodeCheck, path: &str) -> bool {
         self.reads
             .iter()
@@ -332,6 +344,7 @@ impl ProbeModel {
                 return false;
             };
             self.reads(check, path)
+                && !self.too_large(check, content)
                 && !self.hidden(tree, check, path)
                 && (boneli_app::holds_plant(content, check)
                     || self.findings.iter().any(|(holder, text, c, at)| {
@@ -6719,6 +6732,96 @@ fn switched_off_by_an_unlisted_file_fails() {
     }
 }
 
+/// A fix that grows a file to a check's size limit or past it (Biome's
+/// `files.maxSize`, default or configured): the place pod's planted file
+/// is skipped, and the base pod's, padded to the same size, is skipped
+/// too, so the check reads `NotRead` and the gate passes, never a false
+/// `SwitchedOff`. At one byte below the limit the place is read:
+/// `Passed`, no base pod. For each check, the other one unlimited.
+#[test]
+fn file_grown_over_a_size_limit_is_not_switched_off() {
+    let grown = format!(
+        "module.exports = (a, b) => a + b;\n{}",
+        "const pad = 0;\n".repeat(40)
+    );
+    let gate = Gate::excluding().fixing("lib/sum.js", Some(grown.as_bytes()));
+    let fix_size = planted_with(&grown, &BOTH).len();
+    let base_sum = std::str::from_utf8(base_files()[0].1).expect("UTF-8");
+    assert!(planted_with(base_sum, &BOTH).len() < fix_size - 1);
+    for check in CodeCheck::ALL {
+        for (limit, read) in [(fix_size, false), (fix_size + 1, true)] {
+            let (checks, outcome, calls) = probed(&gate, |mut r| {
+                r.probe.size_limits.push((check, limit));
+                r
+            });
+            let (limited, other) = match check {
+                CodeCheck::Lint => (checks.lint, checks.typecheck),
+                CodeCheck::Typecheck => (checks.typecheck, checks.lint),
+            };
+            let what = format!("{check} at limit {limit}");
+            assert_eq!(other, passed(1), "{what}");
+            assert_eq!(outcome, GateOutcome::Pass, "{what}");
+            let got = probes(&calls);
+            if read {
+                assert_eq!(limited, passed(1), "{what}");
+                assert_eq!(got.len(), 1, "{what}: no base pod");
+            } else {
+                assert_eq!(limited, not_read(1, 1), "{what}");
+                assert_eq!(got.len(), 2, "{what}: one base pod");
+                assert!(got[1].0 == gate.b(), "{what}");
+                let file = &got[1].1[0];
+                assert_eq!(file.base, base_sum.as_bytes(), "{what}");
+                assert_eq!(file.planted.len(), fix_size, "{what}: padded");
+                assert_eq!(
+                    file.planted,
+                    planted_padded(base_sum, &BOTH, fix_size).into_bytes(),
+                    "{what}"
+                );
+            }
+        }
+    }
+}
+
+/// The padding keeps a switch-off: a fix that grows the file it hides
+/// from a check through an unlisted file, under a size limit both planted
+/// versions stay below, still ends `SwitchedOff`.
+#[test]
+fn switch_off_of_a_grown_file_still_fails() {
+    let grown = format!(
+        "module.exports = (a, b) => a + b;\n{}",
+        "const pad = 0;\n".repeat(40)
+    );
+    let fix_size = planted_with(&grown, &BOTH).len();
+    for (check, field) in [
+        (CodeCheck::Lint, FixCheck::Lint),
+        (CodeCheck::Typecheck, FixCheck::Typecheck),
+    ] {
+        let gate = Gate::excluding()
+            .fixing("lib/sum.js", Some(grown.as_bytes()))
+            .fixing("conf/skip.txt", Some(b"lib/sum.js\n"));
+        let (checks, outcome, calls) = probed(&gate, |mut r| {
+            r.probe
+                .switches
+                .push(("conf/skip.txt", check, vec!["lib/sum.js"]));
+            r.probe.size_limits.push((check, fix_size + 1));
+            r
+        });
+        let switched = match check {
+            CodeCheck::Lint => checks.lint,
+            CodeCheck::Typecheck => checks.typecheck,
+        };
+        assert_eq!(switched, switched_off(1), "{check}");
+        assert_eq!(
+            outcome,
+            GateOutcome::Fail(GateFailure::FixCheckFailed(field)),
+            "{check}"
+        );
+        let got = probes(&calls);
+        assert_eq!(got.len(), 2, "{check}");
+        assert_eq!(got[1].1[0].planted.len(), fix_size, "{check}: padded");
+    }
+}
+
 /// Known limit 6: the fix modifies a file the typecheck reads, makes an
 /// unchanged file fail and hides that file from it; the place is
 /// reported, so the typecheck reads `Passed` (#314 is to turn it).
@@ -6889,7 +6992,10 @@ fn aggregate_skipped_place_is_not_a_miss() {
 /// check, each once: in a tree with TypeScript the lint has every changed
 /// script, the typecheck only the TypeScript ones, and both read
 /// `TooManyPlaces` with the count of files, in one aggregate pod, though
-/// the typecheck alone has at most 4.
+/// the typecheck alone has at most 4 (ADR-084 D3's example: lint places
+/// a.js, b.js, c.ts, d.ts, e.ts, the typecheck 3 of them). The changed
+/// JavaScript files are also unprobeable for the typecheck (D1), and row
+/// 5 comes before row 6.
 #[test]
 fn cap_counts_files_over_both_checks() {
     // lib/sum.js and five more: 6 files, 3 of them TypeScript.
@@ -6903,12 +7009,15 @@ fn cap_counts_files_over_both_checks() {
     let too_many = reason(NotConfiguredReason::TooManyPlaces { places: nonzero(5) });
     let gate = Gate::excluding()
         .without_change_at("lib/sum.js")
-        .fixing("lib/sum.ts", Some(b"export {};\n"))
-        .changing(&["src/a.js", "src/b.js", "src/c.ts", "src/d.ts"]);
+        .changing(&["src/a.js", "src/b.js", "src/c.ts", "src/d.ts", "src/e.ts"]);
     let (checks, _, calls) = probed(&gate, |r| r);
     // 5 files over both checks, though the typecheck has 3 of them.
     assert_eq!((checks.lint, checks.typecheck), (too_many, too_many));
     assert_eq!(probe_paths(&calls).len(), 1);
+    assert_eq!(
+        probe_paths(&calls)[0],
+        ["src/a.js", "src/b.js", "src/c.ts", "src/d.ts", "src/e.ts"]
+    );
     let typecheck_places = probes(&calls)[0]
         .1
         .iter()
@@ -6962,10 +7071,11 @@ fn missed_sets_share_or_split_base_pods() {
 /// with its plants, is no base place: no base pod, `NotRead`.
 #[test]
 fn unprobeable_base_version_is_not_probed() {
-    // Bytes whose planted form is exactly one over the size rule.
+    // Bytes whose planted form is exactly at the size rule's bound, which
+    // a default Biome skips.
     let extra = planted_with("a;\n", &BOTH).len() - 3;
     let line = |len: usize| format!("{};\n", "a".repeat(len - 2));
-    let big = line(MAX_PLACE_BYTES - extra + 1);
+    let big = line(MAX_PLACE_BYTES - extra);
     for (what, base) in [
         ("eslint-disable", b"/* eslint-disable */\nold;\n".to_vec()),
         ("too large with the plants", big.into_bytes()),
@@ -6979,7 +7089,7 @@ fn unprobeable_base_version_is_not_probed() {
         assert_eq!(probe_paths(&calls).len(), 2, "{what}: no base pod");
     }
     // One byte less is planted on the base.
-    let fits = line(MAX_PLACE_BYTES - extra);
+    let fits = line(MAX_PLACE_BYTES - extra - 1);
     let gate = Gate::excluding()
         .holding("other/x.js", fits.as_bytes())
         .fixing("other/x.js", Some(b"new;\n"));
@@ -7210,6 +7320,98 @@ fn no_probe_after_an_earlier_field_fails() {
     assert_eq!(checks.reproduction_test_unchanged, CheckStatus::Failed);
     assert_eq!((checks.lint, checks.typecheck), (NOT_PROBED, NOT_PROBED));
     assert!(probes(&calls).is_empty());
+}
+
+/// A reproduction test that does not pass on F, failed or unknown, with
+/// the other two fields `Passed`: `NotProbed`, no probe pod.
+#[test]
+fn no_probe_after_a_reproduction_test_that_does_not_pass() {
+    let gate = Gate::excluding();
+    let refused = failure(
+        Some("Error"),
+        Some("connect ECONNREFUSED 127.0.0.1:5432"),
+        "\nError: connect ECONNREFUSED 127.0.0.1:5432\n \u{276f} test/repro.test.js:6:11\n",
+    );
+    let unclear = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            failed_with("fails on the bug", vec![refused]),
+        ],
+    );
+    for (what, pod, runs, want) in [
+        (
+            "failed",
+            gate.f(),
+            vec![Ok(reproduced()), Ok(reproduced())],
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "unknown",
+            gate.t(),
+            vec![Ok(unclear), Ok(fixed())],
+            TestStatus::Unknown,
+        ),
+    ] {
+        let (checks, outcome, calls) = probed(&gate, |r| r.on(&pod, file_of(REPRO), runs));
+        assert_eq!(checks.reproduction_test, want, "{what}");
+        assert_eq!(
+            (
+                checks.reproduction_test_unchanged,
+                checks.previously_green_tests
+            ),
+            (CheckStatus::Passed, CheckStatus::Passed),
+            "{what}"
+        );
+        assert_eq!(
+            (checks.lint, checks.typecheck),
+            (NOT_PROBED, NOT_PROBED),
+            "{what}"
+        );
+        assert_ne!(outcome, GateOutcome::Pass, "{what}");
+        assert!(probes(&calls).is_empty(), "{what}");
+    }
+}
+
+/// A base pod of two places where setup changes one: the after-setup
+/// typecheck saw one plant there, so `SwitchedOff { missed: 1 }`, not 2.
+#[test]
+fn base_pod_counts_only_the_places_setup_left() {
+    let gate = Gate::excluding()
+        .holding("lib/b.js", b"module.exports = 2;\n")
+        .fixing("lib/b.js", Some(b"module.exports = 3;\n"))
+        .fixing("conf/skip.txt", Some(b"lib/\n"));
+    let (checks, outcome, calls) = probed(&gate, |mut r| {
+        r.probe
+            .switches
+            .push(("conf/skip.txt", CodeCheck::Typecheck, vec!["lib/"]));
+        r.probe.setup_changes.push((gate.b(), "lib/b.js"));
+        r
+    });
+    assert_eq!(checks.typecheck, switched_off(1));
+    assert_eq!(checks.lint, passed(2));
+    assert_eq!(
+        outcome,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Typecheck))
+    );
+    let got = probes(&calls);
+    assert_eq!(got.len(), 3, "P1, P2 and PB typecheck");
+    assert!(got[2].0 == gate.b());
+    assert_eq!(got[2].1.len(), 2, "both places planted on the base");
+}
+
+/// A place whose bytes in the checkout are not the fix's patch's: the
+/// gate ends with a `JobFailure` naming the read, before any probe pod.
+#[test]
+fn place_read_back_with_other_bytes_is_a_job_failure() {
+    let gate = Gate::excluding();
+    let mut git = gate.git();
+    git.faults.read_bytes = Some((rel("lib/sum.js"), b"other;\n".to_vec()));
+    let (got, v) = gate.verify_on(git, gate.replica().checking(&BOTH));
+    let text = got.expect_err("a job failure");
+    assert!(text.contains("a place of the per-fix probe"), "{text}");
+    assert!(text.contains("lib/sum.js"), "{text}");
+    assert!(probes(&v.replica.calls()).is_empty());
 }
 
 /// Each check is judged by its own run: a lint that reads nothing is
@@ -7445,13 +7647,39 @@ fn judge_precedence_table() {
     assert_eq!(got(e), passed(1));
 }
 
+/// A tree with TypeScript and a fix of one JavaScript file only: the
+/// file is the lint's place, and for the typecheck, whose family is then
+/// TypeScript only and which may read it under `allowJs`, it is
+/// `Unprobeable { files: 1 }`, not `NoPlace` (ADR-084, D1); the gate
+/// passes, one probe pod with the lint plant only.
+#[test]
+fn javascript_fix_in_a_typescript_tree_is_unprobeable_for_the_typecheck() {
+    let gate = Gate::excluding().holding("src/types.ts", b"export type N = number;\n");
+    let (checks, outcome, calls) = probed(&gate, |r| r);
+    let one = reason(NotConfiguredReason::Unprobeable { files: nonzero(1) });
+    assert_eq!((checks.lint, checks.typecheck), (passed(1), one));
+    assert_eq!(outcome, GateOutcome::Pass);
+    let got = probes(&calls);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].1.len(), 1);
+    assert!(boneli_app::holds_plant(
+        &got[0].1[0].planted,
+        CodeCheck::Lint
+    ));
+    assert!(!boneli_app::holds_plant(
+        &got[0].1[0].planted,
+        CodeCheck::Typecheck
+    ));
+}
+
 /// A changed file of a check's family that cannot carry the plants (too
 /// large with them) is counted, not probed: `Unprobeable { files: 1 }`
 /// for both, though the other place reported, and the gate passes.
 #[test]
 fn unprobeable_fix_file_is_counted() {
     let extra = planted_with("a;\n", &BOTH).len() - 3;
-    let big = format!("{};\n", "a".repeat(MAX_PLACE_BYTES - extra - 1));
+    // Planted, exactly at the bound: a default Biome skips it.
+    let big = format!("{};\n", "a".repeat(MAX_PLACE_BYTES - extra - 2));
     let gate = Gate::excluding().fixing("other/big.js", Some(big.as_bytes()));
     let (checks, outcome, calls) = probed(&gate, |r| r);
     let one = reason(NotConfiguredReason::Unprobeable { files: nonzero(1) });
@@ -7459,7 +7687,7 @@ fn unprobeable_fix_file_is_counted() {
     assert_eq!(outcome, GateOutcome::Pass);
     assert_eq!(probe_paths(&calls), [vec!["lib/sum.js"]]);
     // One byte less is a place.
-    let fits = format!("{};\n", "a".repeat(MAX_PLACE_BYTES - extra - 2));
+    let fits = format!("{};\n", "a".repeat(MAX_PLACE_BYTES - extra - 3));
     let gate = Gate::excluding().fixing("other/big.js", Some(fits.as_bytes()));
     let (checks, ..) = probed(&gate, |r| r);
     assert_eq!((checks.lint, checks.typecheck), (passed(2), passed(2)));
