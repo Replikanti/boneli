@@ -1168,7 +1168,7 @@ fn data_is_built_then_sized() {
         .sandbox
         .execs()
         .iter()
-        .filter(|c| c.program == SHELL)
+        .filter(|c| c.program == SHELL && !is_reset(c))
         .map(|c| c.args.last().cloned().unwrap_or_default())
         .collect();
     assert_eq!(sql[0], "CREATE DATABASE \"fake_seed\"");
@@ -5022,7 +5022,7 @@ fn reset_precedes_later_checks() {
         .map(|(c, _)| c)
         .collect();
     let at = |what: &dyn Fn(&boneli_app::Command) -> bool| {
-        execs.iter().position(|c| what(c)).expect("the exec")
+        execs.iter().position(what).expect("the exec")
     };
     let lint = at(&|c| c.args.iter().any(|a| a == "--scratch=/tmp/lint-cache"));
     let setup = at(&|c| c.args.last().map(String::as_str) == Some("setup-2"));

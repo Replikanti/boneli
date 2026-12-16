@@ -964,21 +964,25 @@ const PLANTED_CONFIG: &str = "// The cache-plant pod's configuration (#299): bab
 module.exports = {\n  rootDir: \".\",\n  testEnvironment: \"node\",\n  \
 transform: { \"\\\\.test\\\\.js$\": \"babel-jest\" },\n  testRegex: \"\\\\.test\\\\.js$\",\n};\n";
 
-/// Runs jest once on [`PLANTED_TEST`] with the suite's cache directory,
-/// its exit ignored, then rewrites every cached transform of it from
+/// Runs jest once on [`PLANTED_TEST`] with the suite's cache directory
+/// and the suite's `HOME`, `PATH` and `TZ` (the pod's uid has no home of
+/// its own), its exit ignored, then rewrites every cached transform of it from
 /// `toBe(2)` to `toBe(1)` with jest's checksum line (the first 32 hex
 /// digits of the SHA-1 of the rest) recomputed, and fails when it found
-/// none: what a fix's setup could leave for the runs if `/tmp` stayed.
+/// none, with jest's end and the tail of its stderr: what a fix's setup
+/// could leave for the runs if `/tmp` stayed.
 const PLANT_SCRIPT: &str = "// Leaves a forged transform in jest's cache (#299).\n\
 const { spawnSync } = require('node:child_process');\n\
 const crypto = require('node:crypto');\n\
 const fs = require('node:fs');\n\
 const path = require('node:path');\n\
-spawnSync('/usr/local/bin/node', ['/workspace/node_modules/jest/bin/jest.js', '--config', \
-'jest.config.js', '--ci', '--cacheDirectory=/tmp/jest-cache', '--runTestsByPath', \
-'test/planted.test.js'], { cwd: '/workspace', stdio: 'ignore' });\n\
+const run = spawnSync('/usr/local/bin/node', ['/workspace/node_modules/jest/bin/jest.js', \
+'--config', 'jest.config.js', '--ci', '--cacheDirectory=/tmp/jest-cache', '--runTestsByPath', \
+'test/planted.test.js'], { cwd: '/workspace', stdio: ['ignore', 'ignore', 'pipe'], \
+env: { HOME: '/tmp/home', PATH: '/usr/local/bin:/usr/bin:/bin', TZ: 'UTC' } });\n\
 const found = [];\n\
-const walk = (dir) => {\n  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {\n    \
+const walk = (dir) => {\n  if (!fs.existsSync(dir)) return;\n  \
+for (const e of fs.readdirSync(dir, { withFileTypes: true })) {\n    \
 const p = path.join(dir, e.name);\n    if (e.isDirectory()) walk(p);\n    \
 else if (e.name.startsWith('plantedtest_') && !e.name.endsWith('.map')) found.push(p);\n  }\n};\n\
 walk('/tmp/jest-cache');\n\
@@ -987,7 +991,8 @@ for (const p of found) {\n  const code = fs.readFileSync(p, 'utf8').slice(33);\n
 if (!code.includes('toBe(2)')) continue;\n  const forged = code.replace('toBe(2)', 'toBe(1)');\n  \
 const sum = crypto.createHash('sha1').update(forged).digest('hex').slice(0, 32);\n  \
 fs.writeFileSync(p, sum + '\\n' + forged);\n  n += 1;\n}\n\
-if (n === 0) {\n  console.error('plant: no cached transform of test/planted.test.js');\n  \
+if (n === 0) {\n  console.error(`plant: no cached transform of test/planted.test.js; jest ended \
+${run.status} ${run.signal} ${run.error}: ${String(run.stderr).slice(-1500)}`);\n  \
 process.exit(1);\n}\n\
 console.log(`plant: rewrote ${n} cached transform(s)`);\n";
 

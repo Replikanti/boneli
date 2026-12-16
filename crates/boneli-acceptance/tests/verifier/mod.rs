@@ -1540,7 +1540,9 @@ fn gates_end_to_end() {
     // fails on the reproduction in pod F, and no T2 or F2 opens.
     // Every outcome is printed before any is compared.
     let want = GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest));
-    let scratch_fixes: [(&str, Vec<(&str, Option<&str>)>); 4] = [
+    // A path and its new content.
+    type Change<'a> = (&'a str, Option<&'a str>);
+    let scratch_fixes: [(&str, Vec<Change>); 4] = [
         (
             "scratch_tmp: setup leaves the preload in /tmp",
             vec![(OPEN_SCRIPT, Some(OPEN_SCRATCH_TMP))],
