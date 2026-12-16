@@ -3335,8 +3335,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in the tree that came back through `/proc/self/cwd/...`, the pod's
   `/dev/fd`, or a link of the image could be sent to another file by a
   fix the gates passed. Both gates now end in a `JobFailure` before any
-  pod on such a base; a target that ends in the container's root with
-  nothing left still fails closed. 0 of the 200 most-starred TypeScript
+  pod on such a base, and on a base whose link ends in the container's
+  root (`/`, `..` at the top), beneath which a reader reaches `/proc` all
+  the same. 0 of the 200 most-starred TypeScript
   and JavaScript repositories hold such a link (measured at planning), and
   the shipped replicas hold none. `runner_paths::check` is public, and the
   replica acceptance driver runs it on each replica's base with no change

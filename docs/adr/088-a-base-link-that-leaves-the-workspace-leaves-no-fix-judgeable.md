@@ -1,6 +1,6 @@
 # ADR-088: A base link that leaves the workspace leaves no fix judgeable
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-16
 
 Amends ADR-079 D4 (the base-link rule). ADR-079 stays unchanged as a
@@ -60,7 +60,8 @@ knowing the pod.
 
 In `resolve_base_link`, a step in the container's root into any name
 other than `workspace`, compared exactly, ends the resolution with
-`Unresolved::MayComeBack`, whatever follows. A target the resolution
+`Unresolved::MayComeBack`, whatever follows; so does a resolution that
+ends in the container's root (D2). A target the resolution
 cannot follow (not UTF-8, over 4,095 bytes, or past the 40th
 substitution; the bounds are ADR-079 D4's, from Linux's `ENAMETOOLONG`
 and `ELOOP`) gives `MayComeBack` too when it is absolute. `check` already
@@ -77,26 +78,41 @@ knowing the image or the mounts. The same rule applies wherever the step
 happens: at the target's start, after a `..` past the tree's root, after
 a re-entry at `/workspace` and in any link of a chain.
 
-### D2. What still fails closed
+### D2. A link into the container's root, and what still fails closed
 
 - **A target that ends in the container's root with nothing pending**
-  (`/`, `/..`, `/workspace/..`, `../../..` from `p/q/l`): the link names a
-  folder above the workspace and no component that could lead back. The
-  root is above every runner path, so ADR-079 D4's fail-closed treatment
-  protects the link and every path it entered, which is all a reader of it
-  can reach in the tree.
+  (`/`, `/..`, `/workspace/..`, `..` at the tree's root, `../../..` from
+  `p/q/l`) is `MayComeBack` too. Its target names no way back, but a
+  reader does not stop at the link: it reads a path beneath it, and
+  beneath a link to `/` every name of the container's root is open,
+  `proc` included. With `a -> x`, `x/b -> ../y` and `m -> /` in the base,
+  a reader of `m/proc/self/cwd/a/b` whose working folder is the
+  workspace's root reads `y`, exactly as a reader of `m/a/b` does under
+  `m -> /proc/self/cwd`, which D1 refuses. A fix that replaces `a` by a
+  folder holding `a/b`, or retargets `a` to an added `evil/b`, changes
+  what it reads; the kernel confirmed both (review run 1 of PR #322).
+  The paths the resolution entered before the root are still given to
+  the caller, as for every `MayComeBack`.
 - **A relative target that cannot be followed and has neither `..` nor
-  `workspace` left**: it stays beneath the folder of the link that holds
-  it, so it cannot leave the tree; the link fails closed as before.
+  `workspace` left** still fails closed. Its components are names in the
+  tree. Without a `..` such a path leaves the tree only through a base
+  link whose own target leaves it: one of its components, such as `m` in
+  `l -> m/proc/self/cwd/<bytes that are not UTF-8>` with `m -> /`, or a
+  link a component's chain of links reaches. `check` resolves that link
+  on its own, and by D1 or by the bullet above it is `MayComeBack` and
+  refuses every diff on the base.
+  So the link that holds the unfollowable target protects its own path
+  and the paths it entered, as ADR-079 D4 has it, and the way out is
+  refused through the link it passes.
 
-These are the only `FailsClosed` results left; neither leaves the tree by
-a name.
+This is the only `FailsClosed` result left; it never leaves the tree by a
+name.
 
 ### D3. Cost
 
-**Per base, derived.** Before, a base link such as `/usr/lib/x` refused
-only a diff at, above or beneath the link (it enters no path before it
-leaves). Now both gates end in a `JobFailure` before any pod on every
+**Per base, derived.** Before, a base link such as `/usr/lib/x` or `/`
+refused only a diff at, above or beneath the link (it enters no path
+before it leaves). Now both gates end in a `JobFailure` before any pod on every
 base that holds it: no reproduction and no fix can be verified there. The
 refusal costs no pod time and 0 µUSD for the verifier. As a yardstick,
 Cal.diy's one base link into a runner path was touched by 0 of its 4,986
@@ -113,8 +129,11 @@ refuse all 4,986.
   by this rule's algorithm: link substitution, `..` past the root standing
   in the container's root, re-entry at `workspace`.
 - Result: 50 repositories hold at least one symlink, 398 in all; 347
-  targets contain `..`, none is absolute, and 0 of 398 leave the tree. So
-  0 of 200 repositories would be refused.
+  targets contain `..`, none is absolute, and all 398 resolve to a path
+  in the tree: 0 take another name in the container's root and 0 end in
+  it. So 0 of 200 repositories would be refused, by D1 or by D2's first
+  case (the measurement's own resolver reports the two apart; recounted
+  from its output after review run 1 of PR #322).
 - One-sided 95 % upper bounds, from 1 − 0.05^(1/n) with 0 events: 1.49 %
   of repositories (n = 200), 5.82 % of the repositories that hold a
   symlink (n = 50), 0.75 % of links (n = 398).
@@ -146,7 +165,8 @@ of the module stay crate-private.
 ## Consequences
 
 - A repository whose base holds a link out of the tree by any name but
-  `workspace` cannot be verified at that base; the `JobFailure` names the
+  `workspace`, or one that ends in the container's root, cannot be
+  verified at that base; the `JobFailure` names the
   link and this ADR. Measured at 0 of 200 repositories (D3).
 - The base-link rule no longer depends on the image or the mounts of the
   `Sandbox` adapter: another adapter's `/proc` or `/dev` changes nothing.
@@ -197,3 +217,7 @@ of the module stay crate-private.
 The planted tests are green and fail on main, and `replica-acceptance` is
 green on x86_64 and arm64 with the base-link step `ok` on Cal.diy and
 Documenso.
+
+Met: run 49797778585 on the PR's first head, before D2's first case
+moved from `FailsClosed` to `MayComeBack`. That move changes no verdict on
+either replica, whose links all resolve inside the tree (D3).

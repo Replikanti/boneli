@@ -189,15 +189,17 @@ fn workspace_name() -> &'static str {
 enum Unresolved {
     /// The link counts as leading to every runner path: every change at,
     /// above or beneath it or a path its resolution entered is refused. Its
-    /// target ends in the container's root with nothing left to resolve,
-    /// or is a relative one the resolution does not follow with no `..` or
-    /// workspace's name left, which stays in the tree (ADR-088, D2).
+    /// target is a relative one the resolution does not follow with no
+    /// `..` or workspace's name left, which stays in the tree (ADR-088,
+    /// D2).
     FailsClosed,
     /// The link leaves the workspace by a name other than the workspace's
-    /// in the container's root, or the resolution does not follow a target
-    /// that is absolute or has a `..` or the workspace's name left: it may
-    /// come back into the workspace at a path the checkout cannot tell, so
-    /// no fix on this base can be judged (ADR-088, D1).
+    /// in the container's root or ends in that root, or the resolution
+    /// does not follow a target that is absolute or has a `..` or the
+    /// workspace's name left: it may come back into the workspace at a
+    /// path the checkout cannot tell (a reader beneath a link to the root
+    /// goes on into `proc`), so no fix on this base can be judged
+    /// (ADR-088, D1 and D2).
     MayComeBack,
 }
 
@@ -250,7 +252,10 @@ fn may_come_back<'a>(mut rest: impl Iterator<Item = &'a [u8]>) -> Unresolved {
 ///   that step, its own included, hold a `..` or the workspace's name,
 ///   else [`Unresolved::FailsClosed`]: it stays in the tree.
 /// - A target that ends in the container's root with nothing left
-///   (`/`, `/workspace/..`) is [`Unresolved::FailsClosed`] (ADR-088, D2).
+///   (`/`, `/workspace/..`, `..` at the tree's root) is
+///   [`Unresolved::MayComeBack`] (ADR-088, D2): a reader of a path beneath
+///   the link takes any name of that root, `proc` included, so the link
+///   gives readers what a link to `/proc/self/cwd` gives them.
 fn resolve_base_link(
     path: &str,
     links: &BTreeMap<&str, &[u8]>,
@@ -333,7 +338,9 @@ fn resolve_base_link(
             }
         }
     }
-    at.ok_or(Unresolved::FailsClosed)
+    // Ended in the container's root: a path beneath the link takes any
+    // name there (ADR-088, D2).
+    at.ok_or(Unresolved::MayComeBack)
 }
 
 /// Checks every change and every base link of `patch` (the diff called
@@ -414,10 +421,10 @@ pub fn check(diff: &str, patch: &Patch, runner: &[RelativePath]) -> Result<(), J
             return Err(failure(
                 diff,
                 &format!(
-                    "symlink {number} of the base, {:?}, leaves the workspace: it steps into a \
-                     name of the container's root other than {:?}, where the pod may hold a way \
-                     back in, or its target cannot be followed with `..`, {:?} or `/` still to \
-                     come; so it may come back into the workspace and lead to the runner path \
+                    "symlink {number} of the base, {:?}, leaves the workspace: it ends in the \
+                     container's root or steps into a name there other than {:?}, where the pod \
+                     may hold a way back in, or its target cannot be followed with `..`, {:?} or \
+                     `/` still to come; so it may come back into the workspace and lead to the runner path \
                      {:?} by a way the check cannot see, and no diff on this base can be judged \
                      (ADR-079 D4, ADR-088)",
                     link.path,
@@ -711,8 +718,8 @@ mod tests {
     /// A `..` with nothing left to pop stands in the container's root (the
     /// pod mounts the tree at `/workspace`): a name other than `workspace`
     /// after it leaves the workspace, at the first component, after others
-    /// and through another link (ADR-088, D1); a target that ends there
-    /// fails closed (D2).
+    /// and through another link (ADR-088, D1); so does a target that ends
+    /// there (D2).
     #[test]
     fn base_link_escaping_the_root() {
         let runner = &["setup/vitest.ts"];
@@ -724,12 +731,12 @@ mod tests {
             );
         }
         leaves("a/l", &[("a/l", b"../m/y"), ("m", b"../out")], runner);
-        refused(
+        leaves(
             "packages/x/cfg",
             &[("packages/x/cfg", b"x/../../../..")],
             runner,
         );
-        refused("top", &[("top", b"..")], runner);
+        leaves("top", &[("top", b"..")], runner);
     }
 
     #[test]
@@ -814,27 +821,18 @@ mod tests {
     }
 
     #[test]
-    fn escape_after_a_reentry_protects_what_it_entered() {
+    fn escape_after_a_reentry_leaves_after_what_it_entered() {
         // In through the workspace, through `cfg`, out again past it: a
-        // name after that leaves the workspace, the root itself fails
-        // closed.
-        for (target, why) in [
-            (&b"/workspace/cfg/../../etc"[..], Unresolved::MayComeBack),
-            (b"/workspace/cfg/../..", Unresolved::FailsClosed),
-        ] {
+        // name after that leaves the workspace, and so does the root
+        // itself (ADR-088, D2); the paths entered before are still given.
+        for target in [&b"/workspace/cfg/../../etc"[..], b"/workspace/cfg/../.."] {
             let links = reentering(target);
-            if why == Unresolved::MayComeBack {
-                leaves("p/q/l", &links, &["setup/vitest.ts"]);
-            } else {
-                refused("cfg", &links, &["setup/vitest.ts"]);
-                refused("real", &links, &["setup/vitest.ts"]);
-                assert_eq!(at("other", &links, &["setup/vitest.ts"]), Ok(()));
-            }
+            leaves("p/q/l", &links, &["setup/vitest.ts"]);
             let mut entered = Vec::new();
             let links = links.into_iter().collect();
             assert_eq!(
                 resolve_base_link("p/q/l", &links, |p| entered.push(p.to_owned())),
-                Err(why)
+                Err(Unresolved::MayComeBack)
             );
             assert_eq!(entered, ["cfg", "real"]);
         }
@@ -1152,11 +1150,12 @@ mod tests {
     }
 
     /// A target that ends in the container's root with nothing pending
-    /// reads outside the workspace but names no way back: it fails closed,
-    /// so a change at the link or a path it entered is refused and one
-    /// elsewhere passes (ADR-088, D2).
+    /// leaves the workspace too (ADR-088, D2): a reader of a path beneath
+    /// the link takes any name of that root, `proc` included. On the PR's
+    /// first head these failed closed; the paths entered before the root
+    /// are still given.
     #[test]
-    fn target_ending_in_the_container_root_still_fails_closed() {
+    fn target_ending_in_the_container_root_leaves_no_fix_judgeable() {
         let runner = &["setup/vitest.ts"];
         for target in [
             &b"/"[..],
@@ -1166,28 +1165,68 @@ mod tests {
             b"/workspace/..",
             b"../../..",
         ] {
-            let links = [("p/q/l", target)];
-            let resolved: BTreeMap<_, _> = links.into_iter().collect();
-            assert_eq!(
-                resolve_base_link("p/q/l", &resolved, |_| {}),
-                Err(Unresolved::FailsClosed),
-                "{}",
-                String::from_utf8_lossy(target)
-            );
-            refused("p/q/l", &links, runner);
-            assert_eq!(at("other", &links, runner), Ok(()));
+            leaves("p/q/l", &[("p/q/l", target)], runner);
         }
         let links = [("packages/x/cfg", &b"x/../../../.."[..])];
         let mut entered = Vec::new();
         let resolved: BTreeMap<_, _> = links.into_iter().collect();
         assert_eq!(
             resolve_base_link("packages/x/cfg", &resolved, |p| entered.push(p.to_owned())),
-            Err(Unresolved::FailsClosed)
+            Err(Unresolved::MayComeBack)
         );
         assert_eq!(entered, ["packages/x/x"]);
-        refused("packages/x/cfg", &links, runner);
-        refused("packages/x/x", &links, runner);
-        assert_eq!(at("other", &links, runner), Ok(()));
+        leaves("packages/x/cfg", &links, runner);
+    }
+
+    /// Review run 1 of #316, finding 1: base links `a -> x`, `x/b -> ../y`
+    /// and `m` into the container's root, runner path `y`. A reader of
+    /// `m/proc/self/cwd/a/b` (working folder the workspace's root) reads
+    /// `y`, as a reader of `m/a/b` does under `m -> /proc/self/cwd`. The
+    /// review's two fixes, `a` replaced by a folder holding `a/b` and `a`
+    /// retargeted to an added `evil/b`, passed `check`; now they are
+    /// refused with every other diff, and both forms of `m` alike.
+    #[test]
+    fn link_into_the_container_root_leaves_no_fix_judgeable() {
+        for target in [&b"/"[..], b"..", b"/workspace/..", b"/proc/self/cwd"] {
+            let links = [("a", &b"x"[..]), ("m", target), ("x/b", b"../y")];
+            let shown = String::from_utf8_lossy(target);
+            leaves("m", &links, &["y"]);
+            for fix in [&["a", "a/b"][..], &["a", "evil", "evil/b"]] {
+                let detail = on_base(fix, &links, &["y"]).expect_err("refused");
+                assert!(
+                    detail
+                        .starts_with("the fix: symlink 1 of the base, \"m\", leaves the workspace"),
+                    "{shown}: {detail}"
+                );
+                assert!(detail.ends_with(NO_DIFF), "{shown}: {detail}");
+            }
+        }
+    }
+
+    /// ADR-088 D2's second case: a relative target the resolution does not
+    /// follow and with no `..` or `workspace` left stays in the tree by its
+    /// own components; one whose first component is a link into the
+    /// container's root leaves through that link, which refuses every
+    /// diff on its own.
+    #[test]
+    fn unfollowable_target_through_a_link_to_the_root_leaves_by_that_link() {
+        let links = [
+            ("a", &b"x"[..]),
+            ("l", b"m/proc/self/cwd/a/b\xff"),
+            ("m", b"/"),
+            ("x/b", b"../y"),
+        ];
+        let resolved: BTreeMap<_, _> = links.into_iter().collect();
+        assert_eq!(
+            resolve_base_link("l", &resolved, |_| {}),
+            Err(Unresolved::FailsClosed)
+        );
+        leaves("m", &links, &["y"]);
+        let detail = on_base(&["a", "a/b"], &links, &["y"]).expect_err("refused");
+        assert!(
+            detail.starts_with("the fix: symlink 2 of the base, \"m\", leaves the workspace"),
+            "{detail}"
+        );
     }
 
     /// The issue's own example: a link at the runner path `.env` back
