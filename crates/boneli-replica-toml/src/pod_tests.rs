@@ -8,19 +8,21 @@ use boneli_app::{
     Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseOutcome, CatalogueImage, CheckCommand,
     CodeCheck, CodeCheckOutcome, CodeCheckRun, ContainerName, ExcludedFiles, ExitStatus,
     ImageExemption, ImageOrigin, ImageRef, Limits, Phase, PodLimits, ProbeFile, PulledExemption,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, WorkspaceBytes,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, TALLY_BROKER,
+    WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
 use crate::artifact::ArtifactTimeouts;
 use crate::fake::{
-    Call, DataLog, FakeData, FakeImages, FakeSandbox, FakeTimer, Knobs, ROOMY_STAT, SHELL, SHIM,
-    SMALL_SIZES,
+    Call, DataLog, FakeData, FakeImages, FakeSandbox, FakeTimer, Knobs, RESET_PLANTED_NAME,
+    ROOMY_STAT, SHELL, SHIM, SMALL_SIZES,
 };
 use crate::fake_http::{FakeHttp, Reply, Shared};
 use crate::pod::{
     ArtifactFetch, CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS, PROBE_LOOK,
-    PROBE_NOT_LEFT, PROBE_START, Parts, PartsProblem, RM, ReplicaPods,
+    PROBE_NOT_LEFT, PROBE_START, Parts, PartsProblem, RESET_NAME, RESET_SCRIPT, RM, ReplicaPods,
+    SMALL_OUTPUT_BYTES, TOOL_WALL_MS,
 };
 use crate::template::MATCH_ALL;
 use crate::{LoadPolicy, readback};
@@ -622,7 +624,104 @@ fn replicas() -> contract::replica::Replicas<Pods> {
             r#""--exit=3", "seed""#,
             1,
         )),
+        open_scratch: open_scratch(),
+        stuck_scratch: stuck_scratch(),
     }
+}
+
+/// The files the open of [`open_scratch`] writes outside the workspace:
+/// setup's, then the data step's, each in `/tmp`, `HOME` and `/dev/shm`.
+const SCRATCH_SETUP: [&str; 3] = ["/tmp/setup", "/tmp/home/setup", "/dev/shm/setup"];
+const SCRATCH_DATA: [&str; 3] = ["/tmp/data", "/tmp/home/data", "/dev/shm/data"];
+
+/// [`HEAD`] whose open writes outside the workspace (#299, ADR-086): the
+/// first setup step makes `HOME` (`/tmp/home`) and writes
+/// [`SCRATCH_SETUP`], the data step runs in the first container and
+/// writes [`SCRATCH_DATA`]; a lint before setup writes `/tmp/lint-cache`
+/// and is clean, a typecheck after setup reports findings (exit 2) when
+/// any file is in `/tmp` or `/dev/shm`; and one suite per sub-check of
+/// `verify-runs-see-no-open-scratch`, each with `HOME` and failing a case
+/// on what it names.
+fn open_scratch() -> ReplicaConfig {
+    let setup = r#""--exit=0", "setup-1""#;
+    let seed = "container = \"db\"\nrun = [\"/fake/step\", \"--exit=0\", \"seed\"";
+    assert!(
+        HEAD.contains(setup) && HEAD.contains(seed),
+        "the fixture's steps"
+    );
+    let head = HEAD
+        .replacen(
+            setup,
+            &format!(
+                r#""--exit=0", "--scratch-dir=/tmp/home", "--scratch={}", "setup-1""#,
+                SCRATCH_SETUP.join(",")
+            ),
+            1,
+        )
+        .replacen(
+            seed,
+            &format!(
+                "container = \"app\"\nrun = [\"/fake/step\", \"--exit=0\", \"--scratch={}\", \"seed\"",
+                SCRATCH_DATA.join(",")
+            ),
+            1,
+        );
+    let suites: String = [
+        (
+            "tmp",
+            format!(
+                r#", "--fails-on={},{}""#,
+                SCRATCH_SETUP[0], SCRATCH_SETUP[1]
+            ),
+        ),
+        ("shm", format!(r#", "--fails-on={}""#, SCRATCH_SETUP[2])),
+        (
+            "data",
+            format!(r#", "--fails-on={}""#, SCRATCH_DATA.join(",")),
+        ),
+        ("home", String::from(r#", "--needs-dir=/tmp/home""#)),
+    ]
+    .iter()
+    .map(|(name, reads)| {
+        suite(
+            name,
+            &format!(".{name}.js"),
+            &format!(r#", "--pass=1"{reads}"#),
+            "",
+            1,
+            true,
+        )
+        .replacen(
+            r#"environment = { DATABASE_URL = "{database_url}" }"#,
+            r#"environment = { DATABASE_URL = "{database_url}", HOME = "/tmp/home" }"#,
+            1,
+        )
+    })
+    .collect();
+    operator(&format!(
+        "{head}{suites}{}{}",
+        check_table_at(
+            "lint",
+            "\"--exit=0\", \"--scratch=/tmp/lint-cache\"",
+            1,
+            false
+        ),
+        check_table_at(
+            "typecheck",
+            "\"--exit=0\", \"--scratch-findings=2\"",
+            2,
+            true
+        )
+    ))
+}
+
+/// [`green`] whose first setup step leaves an entry in `/tmp` that no
+/// reset removes (#299, ADR-086).
+fn stuck_scratch() -> ReplicaConfig {
+    edited(
+        r#""--exit=0", "setup-1""#,
+        r#""--exit=0", "--stuck-scratch", "setup-1""#,
+    )
 }
 
 /// [`probe_config_after`] with a first setup step that fails when it sees
@@ -1070,7 +1169,7 @@ fn data_is_built_then_sized() {
         .sandbox
         .execs()
         .iter()
-        .filter(|c| c.program == SHELL)
+        .filter(|c| c.program == SHELL && !is_reset(c))
         .map(|c| c.args.last().cloned().unwrap_or_default())
         .collect();
     assert_eq!(sql[0], "CREATE DATABASE \"fake_seed\"");
@@ -4339,7 +4438,7 @@ fn verify_pod_refuses_a_service_beside_the_workspace() {
         assert!(
             matches!(&got, Err(ReplicaError::Config { detail })
                 if detail.starts_with("service 0 runs in the container \"app\"")
-                    && detail.ends_with("(ADR-079, D1)")),
+                    && detail.ends_with("(ADR-079, D1; ADR-086, D1)")),
             "{got:?}"
         );
     };
@@ -4829,4 +4928,611 @@ fn adopt_keeps_only_kept_checks() {
         want.sort();
         assert_eq!(rig.pods.code_checks(&prepared), Ok(want));
     }
+}
+
+// ------------------------------------------------- scratch reset (#299)
+
+/// Whether `c` is the scratch reset (ADR-086, D1).
+fn is_reset(c: &boneli_app::Command) -> bool {
+    c.program == SHELL && c.args.get(1).map(String::as_str) == Some(RESET_SCRIPT)
+}
+
+/// The reset's arguments with `folders` to make.
+fn reset_args(folders: &[&str]) -> Vec<String> {
+    [
+        "-c",
+        RESET_SCRIPT,
+        RESET_NAME,
+        "/tmp",
+        "/dev/shm",
+        "/proc/sysvipc",
+    ]
+    .iter()
+    .chain(folders)
+    .map(|a| String::from(*a))
+    .collect()
+}
+
+/// The execs from call `from` on, with their limits.
+fn execs_since(rig: &Rig, from: usize) -> Vec<(boneli_app::Command, Limits)> {
+    rig.sandbox.calls()[from..]
+        .iter()
+        .filter_map(|c| match c {
+            Call::Exec {
+                command, limits, ..
+            } => Some((command.clone(), *limits)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A `Verify` open's last exec is the reset, in the first container,
+/// with no variable, under the tool limits, making the folders the
+/// configuration names; a plain open and `open_checked` alike, each with
+/// two resets (ADR-086, D1).
+#[test]
+fn verify_open_resets_scratch_last() {
+    let rig = Rig::new();
+    for (config, folders, checked) in [
+        (green(), &[][..], false),
+        (with_checks(), &[][..], true),
+        (open_scratch(), &["/tmp/home"][..], false),
+        (open_scratch(), &["/tmp/home"][..], true),
+    ] {
+        let prepared = rig.prepare(&config).expect("prepare");
+        let from = rig.sandbox.calls().len();
+        let pod = if checked {
+            rig.pods
+                .open_checked(&prepared, &workspace())
+                .expect("open_checked")
+                .0
+        } else {
+            rig.pods
+                .open(&prepared, Phase::Verify, &workspace(), Vec::new())
+                .expect("open")
+        };
+        let execs = execs_since(&rig, from);
+        let (last, limits) = execs.last().expect("an exec");
+        assert!(is_reset(last), "{last:?}");
+        assert_eq!(last.args, reset_args(folders));
+        assert_eq!(last.container.as_str(), "app");
+        assert!(last.environment.is_empty(), "{:?}", last.environment);
+        assert_eq!(
+            (limits.wall_ms, limits.output_bytes),
+            (TOOL_WALL_MS, SMALL_OUTPUT_BYTES)
+        );
+        assert_eq!(execs.iter().filter(|(c, _)| is_reset(c)).count(), 2);
+        rig.pods.close(&pod).expect("close");
+    }
+}
+
+/// The first reset comes right after the last setup step and before the
+/// first check after setup, and the check before setup comes before it
+/// (ADR-086, D1).
+#[test]
+fn reset_precedes_later_checks() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&open_scratch()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    let (pod, runs) = rig
+        .pods
+        .open_checked(&prepared, &workspace())
+        .expect("open_checked");
+    let execs: Vec<_> = execs_since(&rig, from)
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    let at = |what: &dyn Fn(&boneli_app::Command) -> bool| {
+        execs.iter().position(what).expect("the exec")
+    };
+    let lint = at(&|c| c.args.iter().any(|a| a == "--scratch=/tmp/lint-cache"));
+    let setup = at(&|c| c.args.last().map(String::as_str) == Some("setup-2"));
+    let reset = at(&is_reset);
+    let typecheck = at(&|c| c.args.iter().any(|a| a == "--scratch-findings=2"));
+    assert!(lint < setup, "{execs:?}");
+    assert_eq!(reset, setup + 1, "{execs:?}");
+    assert_eq!(typecheck, reset + 1, "{execs:?}");
+    assert!(
+        runs.iter().all(|r| r.outcome == CodeCheckOutcome::Clean),
+        "{runs:?}"
+    );
+    rig.pods.close(&pod).expect("close");
+}
+
+/// `probe_checks` resets after setup when a check after setup follows,
+/// before the probe's look, and never at its end; with no check after
+/// setup it runs no setup and no reset (ADR-086, D1).
+#[test]
+fn probe_resets_after_setup_only_with_a_later_check() {
+    let rig = probe_rig();
+    let prepared = rig.prepare(&probe_config()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    let got = rig
+        .pods
+        .probe_checks(&prepared, &workspace(), &probe_files("type-finding"))
+        .expect("probe");
+    assert_eq!(got.runs.len(), 2);
+    let execs: Vec<_> = execs_since(&rig, from)
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    let resets: Vec<usize> = (0..execs.len()).filter(|k| is_reset(&execs[*k])).collect();
+    let setup = execs
+        .iter()
+        .position(|c| c.args.last().map(String::as_str) == Some("setup-2"))
+        .expect("setup ran");
+    assert_eq!(resets, [setup + 1], "{execs:?}");
+    assert_eq!(
+        execs[setup + 2].args.get(1).map(String::as_str),
+        Some(PROBE_LOOK)
+    );
+
+    let early = with_check_tables(&check_table_at("lint", "\"--exit=0\"", 1, false));
+    let prepared = rig.prepare(&early).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    rig.pods
+        .probe_checks(&prepared, &workspace(), &[])
+        .expect("probe");
+    let execs = execs_since(&rig, from);
+    assert!(!execs.iter().any(|(c, _)| is_reset(c)), "{execs:?}");
+    assert!(
+        !execs.iter().any(|(c, _)| c.program == "/fake/step"),
+        "{execs:?}"
+    );
+}
+
+/// An `Agent` pod with the tally's broker, the env builder's counted and
+/// P1 pods, is reset as a `Verify` pod is: both resets, the last as the
+/// open's last exec, so its baseline of [`open_scratch`] is green; and a
+/// service in the first container refuses it before it exists, as it
+/// refuses a `Verify` pod (ADR-086, D1).
+#[test]
+fn tally_pods_reset_as_verify_pods() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&open_scratch()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    let pod = rig
+        .pods
+        .open(
+            &prepared,
+            Phase::Agent,
+            &workspace(),
+            vec![broker(TALLY_BROKER)],
+        )
+        .expect("open a tally pod");
+    let execs = execs_since(&rig, from);
+    assert_eq!(execs.iter().filter(|(c, _)| is_reset(c)).count(), 2);
+    let (last, _) = execs.last().expect("an exec");
+    assert!(is_reset(last), "{last:?}");
+    assert_eq!(last.args, reset_args(&["/tmp/home"]));
+    let report = rig
+        .pods
+        .test(&pod, &run("tally"), &Selection::Baseline)
+        .expect("baseline");
+    assert!(report.green, "{report:?}");
+    rig.pods.close(&pod).expect("close");
+    // With a service in the first container: refused, no pod created.
+    let config = edited(
+        "name = \"postgres\"\ncontainer = \"db\"",
+        "name = \"postgres\"\ncontainer = \"app\"",
+    );
+    let prepared = rig.prepare(&config).expect("prepare");
+    let creates = rig.sandbox.creates();
+    let got = rig.pods.open(
+        &prepared,
+        Phase::Agent,
+        &workspace(),
+        vec![broker(TALLY_BROKER)],
+    );
+    assert!(
+        matches!(&got, Err(ReplicaError::Config { detail })
+            if detail.starts_with("service 0 runs in the container \"app\"")),
+        "{got:?}"
+    );
+    assert_eq!(rig.sandbox.creates(), creates, "no pod was created");
+    // An `Agent` pod with another broker still opens beside that service.
+    let pod = rig
+        .pods
+        .open(
+            &prepared,
+            Phase::Agent,
+            &workspace(),
+            vec![broker("gateway")],
+        )
+        .expect("an Agent pod without the tally opens");
+    rig.pods.close(&pod).expect("close");
+}
+
+/// `Prepare` pods and `Agent` pods without the tally's broker are never
+/// reset: such an `Agent` pod of [`open_scratch`] keeps what its open
+/// wrote, so its baseline is red (ADR-086, D1).
+#[test]
+fn agent_and_prepare_pods_keep_scratch() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&open_scratch()).expect("prepare");
+    assert!(!rig.sandbox.execs().iter().any(is_reset));
+    let pod = rig
+        .pods
+        .open(
+            &prepared,
+            Phase::Agent,
+            &workspace(),
+            vec![broker("gateway")],
+        )
+        .expect("open agent");
+    assert!(!rig.sandbox.execs().iter().any(is_reset));
+    let report = rig
+        .pods
+        .test(&pod, &run("agent"), &Selection::Baseline)
+        .expect("baseline");
+    assert!(!report.green, "{report:?}");
+    let failed: Vec<&str> = report.runs[0]
+        .cases
+        .iter()
+        .filter(|c| c.outcome == CaseOutcome::Failed)
+        .map(|c| c.name.as_str())
+        .collect();
+    assert_eq!(failed, ["reads /tmp/setup", "reads /tmp/home/setup"]);
+}
+
+/// A reset that fails ends the open with `Setup` naming when and why,
+/// with none of the reset's output, and the pod is destroyed; the layer
+/// stays releasable (ADR-086, D3).
+#[test]
+fn failed_reset_destroys_the_pod() {
+    for (exit, why) in [
+        (3, "an entry stayed"),
+        (4, "a System V IPC object"),
+        (5, "a folder could not be made"),
+        (6, "a tool is missing"),
+        (1, "the reset failed"),
+    ] {
+        let rig = Rig::knobs(|k| k.reset_exit = Some(exit));
+        let prepared = rig.prepare(&green()).expect("prepare");
+        let got = rig
+            .pods
+            .open(&prepared, Phase::Verify, &workspace(), Vec::new());
+        let Err(ReplicaError::Setup { detail }) = &got else {
+            panic!("{exit}: {got:?}");
+        };
+        assert!(
+            detail.starts_with("scratch reset after setup: ") && detail.contains(why),
+            "{exit}: {detail}"
+        );
+        assert!(!detail.contains(RESET_PLANTED_NAME), "{exit}: {detail}");
+        assert!(matches!(rig.sandbox.calls().last(), Some(Call::Destroy(_))));
+        assert_eq!(rig.sandbox.live_pods(), 0);
+        rig.pods.release(&prepared).expect("release");
+    }
+    // A data step that leaves a stuck entry: the first reset passes, the
+    // one at the end of the open fails.
+    let late = edited(
+        r#""--exit=0", "seed""#,
+        r#""--exit=0", "--stuck-scratch", "seed""#,
+    );
+    let rig = Rig::new();
+    let got = rig.open(&late);
+    let Err(ReplicaError::Setup { detail }) = &got else {
+        panic!("{got:?}");
+    };
+    assert!(
+        detail.starts_with("scratch reset at the end of the open: ")
+            && detail.contains("an entry stayed"),
+        "{detail}"
+    );
+    assert_eq!(rig.sandbox.live_pods(), 0);
+}
+
+/// A reset that reaches its wall limit or passes its output bound is a
+/// `Setup` error under the tool limits, with none of its output
+/// (ADR-086, D3).
+#[test]
+fn reset_timeout_is_a_setup_error() {
+    for floods in [false, true] {
+        let rig = Rig::knobs(|k| {
+            k.reset_times_out = !floods;
+            k.reset_floods = floods;
+        });
+        let prepared = rig.prepare(&green()).expect("prepare");
+        let from = rig.sandbox.calls().len();
+        let got = rig
+            .pods
+            .open(&prepared, Phase::Verify, &workspace(), Vec::new());
+        let Err(ReplicaError::Setup { detail }) = &got else {
+            panic!("{floods}: {got:?}");
+        };
+        assert!(
+            detail.starts_with("scratch reset after setup: "),
+            "{detail}"
+        );
+        assert!(!detail.contains(RESET_PLANTED_NAME), "{detail}");
+        let execs = execs_since(&rig, from);
+        let (_, limits) = execs.iter().find(|(c, _)| is_reset(c)).expect("a reset");
+        assert_eq!(limits.wall_ms, 120_000);
+        assert_eq!(limits.output_bytes, 65_536);
+        assert_eq!(rig.sandbox.live_pods(), 0);
+    }
+}
+
+/// Runs [`RESET_SCRIPT`] on the host's shell over `roots` (the stand-ins
+/// of `/tmp` and `/dev/shm`), `sysvipc` and `folders`, with no `PATH`:
+/// the script sets its own.
+fn reset_on_host(
+    roots: [&std::path::Path; 2],
+    sysvipc: &std::path::Path,
+    folders: &[&std::path::Path],
+) -> std::process::Output {
+    std::process::Command::new("/usr/bin/timeout")
+        .args([
+            "60",
+            crate::placement::SHELL,
+            "-c",
+            RESET_SCRIPT,
+            RESET_NAME,
+        ])
+        .args(roots)
+        .arg(sysvipc)
+        .args(folders)
+        .env_clear()
+        .env("PATH", "/nowhere")
+        .output()
+        .expect("timeout and sh run")
+}
+
+/// A scratch directory of one test, removed on drop with every mode bit
+/// given back first.
+struct HostScratch(std::path::PathBuf);
+
+impl HostScratch {
+    fn new(name: &str) -> HostScratch {
+        let dir = std::env::temp_dir().join(format!(
+            "boneli-replica-reset-{name}-{}",
+            std::process::id()
+        ));
+        let scratch = HostScratch(dir);
+        scratch.clean();
+        std::fs::create_dir_all(&scratch.0).expect("scratch");
+        scratch
+    }
+
+    fn at(&self, name: &str) -> std::path::PathBuf {
+        self.0.join(name)
+    }
+
+    fn dir(&self, name: &str) -> std::path::PathBuf {
+        let path = self.at(name);
+        std::fs::create_dir_all(&path).expect("dir");
+        path
+    }
+
+    fn clean(&self) {
+        if self.0.exists() {
+            let _ = std::process::Command::new("/usr/bin/chmod")
+                .args(["-R", "u+rwx"])
+                .arg(&self.0)
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Drop for HostScratch {
+    fn drop(&mut self) {
+        self.clean();
+    }
+}
+
+fn set_mode(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+}
+
+/// The names in `dir`.
+fn names_in(dir: &std::path::Path) -> Vec<std::ffi::OsString> {
+    std::fs::read_dir(dir)
+        .expect("read_dir")
+        .map(|e| e.expect("entry").file_name())
+        .collect()
+}
+
+/// Whether the host user is root, who passes every mode bit.
+fn host_root() -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(std::env::temp_dir())
+        .is_ok_and(|_| std::fs::metadata("/proc/self").is_ok_and(|m| m.uid() == 0))
+}
+
+/// Empty roots and no System V lists: exit 0, nothing printed, the roots
+/// still empty folders and the named folder made.
+#[test]
+fn reset_script_on_empty_roots() {
+    let s = HostScratch::new("empty");
+    let (tmp, shm, ipc) = (s.dir("tmp"), s.dir("shm"), s.at("sysvipc"));
+    let home = tmp.join("home");
+    let out = reset_on_host([&tmp, &shm], &ipc, &[&home]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+    assert_eq!(names_in(&tmp), ["home"]);
+    assert!(names_in(&home).is_empty());
+    assert!(names_in(&shm).is_empty());
+}
+
+/// Every kind of entry, hostile names and modes, a file in the root and
+/// one 200 folders deep, in both roots: all removed.
+#[test]
+fn reset_script_empties_hostile_trees() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+    let s = HostScratch::new("hostile");
+    let (tmp, shm, ipc) = (s.dir("tmp"), s.dir("shm"), s.at("sysvipc"));
+    for root in [&tmp, &shm] {
+        std::fs::write(root.join("top"), b"x").expect("top");
+        let mut deep = root.join("deep");
+        for _ in 0..200 {
+            deep = deep.join("d");
+        }
+        std::fs::create_dir_all(&deep).expect("deep");
+        std::fs::write(deep.join("bottom"), b"x").expect("bottom");
+        let names: Vec<&[u8]> = vec![
+            b".x",
+            b"..x",
+            b"...",
+            b"-rf",
+            b"--",
+            b"new\nline",
+            b"\xff",
+            b" ",
+            "\u{200B}".as_bytes(),
+        ];
+        for name in names {
+            let path = root.join(std::ffi::OsStr::from_bytes(name));
+            std::fs::create_dir(&path).expect("named dir");
+            std::fs::write(path.join(std::ffi::OsStr::from_bytes(name)), b"x").expect("named");
+        }
+        let outer = root.join("outer-0000");
+        let inner = outer.join("inner-0000");
+        std::fs::create_dir_all(&inner).expect("nested");
+        std::fs::write(inner.join("held"), b"x").expect("held");
+        set_mode(&inner, 0o000);
+        set_mode(&outer, 0o000);
+        let wx = root.join("dir-0300");
+        std::fs::create_dir(&wx).expect("0300");
+        std::fs::write(wx.join("hidden"), b"x").expect("hidden");
+        set_mode(&wx, 0o300);
+        std::fs::write(root.join("file-0000"), b"x").expect("file");
+        set_mode(&root.join("file-0000"), 0o000);
+        let fifo = std::process::Command::new("/usr/bin/mkfifo")
+            .arg(root.join("fifo"))
+            .status()
+            .expect("mkfifo runs");
+        assert!(fifo.success());
+        drop(std::os::unix::net::UnixListener::bind(root.join("socket")).expect("socket"));
+        std::fs::hard_link(root.join("top"), root.join("hard")).expect("hard link");
+        symlink(root.join("nowhere"), root.join("dangling")).expect("dangling");
+        symlink(root.join("loop-b"), root.join("loop-a")).expect("loop a");
+        symlink(root.join("loop-a"), root.join("loop-b")).expect("loop b");
+    }
+    let out = reset_on_host([&tmp, &shm], &ipc, &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+    assert!(names_in(&tmp).is_empty(), "{:?}", names_in(&tmp));
+    assert!(names_in(&shm).is_empty(), "{:?}", names_in(&shm));
+}
+
+/// A link in a root to a folder or a file outside it is removed, and what
+/// it led to stays as it was.
+#[test]
+fn reset_script_keeps_link_targets_outside() {
+    use std::os::unix::fs::symlink;
+    let s = HostScratch::new("links");
+    let (tmp, shm, ipc) = (s.dir("tmp"), s.dir("shm"), s.at("sysvipc"));
+    let outside = s.dir("outside");
+    std::fs::write(outside.join("kept"), b"kept").expect("kept");
+    symlink(&outside, tmp.join("to-dir")).expect("link to dir");
+    symlink(outside.join("kept"), shm.join("to-file")).expect("link to file");
+    let out = reset_on_host([&tmp, &shm], &ipc, &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(names_in(&tmp).is_empty() && names_in(&shm).is_empty());
+    assert_eq!(std::fs::read(outside.join("kept")).expect("kept"), b"kept");
+    assert_eq!(names_in(&outside), ["kept"]);
+}
+
+/// An entry the script cannot remove (its root made read-only, which the
+/// script never changes) ends it with 3, and nothing of the name is
+/// printed.
+#[test]
+fn reset_script_fails_closed_when_an_entry_stays() {
+    if host_root() {
+        eprintln!("skipped: root removes past the mode bits");
+        return;
+    }
+    let s = HostScratch::new("stays");
+    let (tmp, shm, ipc) = (s.dir("tmp"), s.dir("shm"), s.at("sysvipc"));
+    std::fs::write(tmp.join(RESET_PLANTED_NAME), b"x").expect("planted");
+    set_mode(&tmp, 0o555);
+    let out = reset_on_host([&tmp, &shm], &ipc, &[]);
+    set_mode(&tmp, 0o755);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+    let printed = [out.stdout.as_slice(), out.stderr.as_slice()].concat();
+    assert!(
+        !printed
+            .windows(RESET_PLANTED_NAME.len())
+            .any(|w| w == RESET_PLANTED_NAME.as_bytes()),
+        "{out:?}"
+    );
+    assert_eq!(names_in(&tmp), [RESET_PLANTED_NAME]);
+    // A root that cannot be read cannot be shown empty.
+    set_mode(&shm, 0o300);
+    let out = reset_on_host([&tmp, &shm], &ipc, &[]);
+    set_mode(&shm, 0o755);
+    assert_eq!(out.status.code(), Some(3), "{out:?}");
+}
+
+/// The System V lists: a header alone passes, with or without its line
+/// end, so do missing lists; a second line or a list that cannot be read
+/// ends it with 4.
+#[test]
+fn reset_script_refuses_sysv_objects() {
+    let s = HostScratch::new("sysv");
+    let (tmp, shm, ipc) = (s.dir("tmp"), s.dir("shm"), s.dir("sysvipc"));
+    let header = "       key      shmid perms       size  cpid  lpid nattch\n";
+    let run = || reset_on_host([&tmp, &shm], &ipc, &[]);
+    assert_eq!(run().status.code(), Some(0), "no list");
+    for list in ["shm", "msg", "sem"] {
+        std::fs::write(ipc.join(list), header).expect("header");
+    }
+    assert_eq!(run().status.code(), Some(0), "headers");
+    std::fs::write(ipc.join("msg"), header.trim_end()).expect("no line end");
+    assert_eq!(
+        run().status.code(),
+        Some(0),
+        "a header without its line end"
+    );
+    for list in ["shm", "msg", "sem"] {
+        std::fs::write(
+            ipc.join(list),
+            format!("{header}         0          1   600    4096  12  12  0\n"),
+        )
+        .expect("an object");
+        let out = run();
+        assert_eq!(out.status.code(), Some(4), "{list}: {out:?}");
+        assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+        std::fs::write(ipc.join(list), header).expect("header");
+    }
+    if !host_root() {
+        set_mode(&ipc.join("sem"), 0o000);
+        assert_eq!(run().status.code(), Some(4), "an unreadable list");
+        set_mode(&ipc.join("sem"), 0o644);
+    }
+}
+
+/// The folders are made with their parents, mode 0755 under the script's
+/// own umask, after the roots were emptied; one that cannot be made ends
+/// it with 5.
+#[test]
+fn reset_script_makes_the_folders() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = HostScratch::new("folders");
+    let (tmp, shm, ipc) = (s.dir("tmp"), s.dir("shm"), s.at("sysvipc"));
+    std::fs::write(tmp.join("home"), b"a file where the folder goes").expect("file");
+    let (home, deep, shm_home) = (tmp.join("home"), tmp.join("a/b/c"), shm.join("h"));
+    let out = reset_on_host([&tmp, &shm], &ipc, &[&home, &deep, &shm_home]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    for dir in [&home, &tmp.join("a"), &tmp.join("a/b"), &deep, &shm_home] {
+        let meta = std::fs::metadata(dir).expect("made");
+        assert!(meta.is_dir(), "{}", dir.display());
+        assert_eq!(
+            meta.permissions().mode() & 0o777,
+            0o755,
+            "{}",
+            dir.display()
+        );
+        assert!(names_in(dir).len() <= 1);
+    }
+    assert!(names_in(&deep).is_empty() && names_in(&home).is_empty());
+    let blocker = s.at("blocker");
+    std::fs::write(&blocker, b"x").expect("blocker");
+    let out = reset_on_host([&tmp, &shm], &ipc, &[&blocker.join("home")]);
+    assert_eq!(out.status.code(), Some(5), "{out:?}");
 }

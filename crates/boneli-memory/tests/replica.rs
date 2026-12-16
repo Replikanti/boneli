@@ -11,8 +11,8 @@ use boneli_app::{
 };
 use boneli_domain::RunId;
 use boneli_memory::{
-    MemoryReplica, Pipeline, ReplicaScript, ScriptCheck, Surface, Tree, pack_tree, script_command,
-    unpack_tree,
+    MemoryReplica, Pipeline, ReplicaScript, ScratchReset, ScratchRun, ScriptCheck, ScriptScratch,
+    Surface, Tree, pack_tree, script_command, unpack_tree,
 };
 
 /// A case as a report gives it: a failed or errored case with the one
@@ -106,6 +106,7 @@ fn script(min_passed: u64) -> ReplicaScript {
         data_fails: false,
         overlapping: false,
         suite_pipelines: Vec::new(),
+        scratch: None,
     }
 }
 
@@ -435,6 +436,84 @@ fn agent_check_over_script() -> ReplicaScript {
     script
 }
 
+/// The contract's configuration whose open writes outside the workspace
+/// (#299, ADR-086): a lint before setup and a typecheck after it that
+/// reports findings when any file is in the scratch storage, and one
+/// suite per sub-check of `verify-runs-see-no-open-scratch`, each failing
+/// on what it names.
+fn open_scratch_script() -> ReplicaScript {
+    let names = ["tmp", "shm", "data", "home"];
+    let setup = ["/tmp/setup", "/tmp/home/setup", "/dev/shm/setup"];
+    let data = ["/tmp/data", "/tmp/home/data", "/dev/shm/data"];
+    let owned = |list: &[&str]| list.iter().map(|p| String::from(*p)).collect::<Vec<_>>();
+    ReplicaScript {
+        min_passed: vec![1; names.len()],
+        suites: names
+            .iter()
+            .map(|name| {
+                suite(
+                    name,
+                    ExitStatus::Code(0),
+                    vec![case(
+                        &format!("src/a.{name}.test.ts"),
+                        "reads its scratch",
+                        CaseOutcome::Passed,
+                    )],
+                )
+            })
+            .collect(),
+        suffixes: names
+            .iter()
+            .map(|name| vec![format!(".{name}.test.ts")])
+            .collect(),
+        checks: checks_first_script().checks,
+        scratch: Some(ScriptScratch {
+            checks: owned(&["/tmp/lint-cache"]),
+            setup: owned(&setup),
+            data: owned(&data),
+            folders: owned(&["/tmp/home"]),
+            runs: vec![
+                ScratchRun {
+                    fails_on: owned(&setup[..2]),
+                    needs: Vec::new(),
+                    needs_files: Vec::new(),
+                },
+                ScratchRun {
+                    fails_on: owned(&setup[2..]),
+                    needs: Vec::new(),
+                    needs_files: Vec::new(),
+                },
+                ScratchRun {
+                    fails_on: owned(&data),
+                    needs: Vec::new(),
+                    needs_files: Vec::new(),
+                },
+                ScratchRun {
+                    fails_on: Vec::new(),
+                    needs: owned(&["/tmp/home"]),
+                    needs_files: Vec::new(),
+                },
+            ],
+            findings: vec![CodeCheck::Typecheck],
+            stuck: false,
+        }),
+        ..script(1)
+    }
+}
+
+/// The contract's configuration whose setup leaves an entry that cannot
+/// be removed (#299, ADR-086).
+fn stuck_scratch_script() -> ReplicaScript {
+    ReplicaScript {
+        scratch: Some(ScriptScratch {
+            setup: vec![String::from("/tmp/stuck")],
+            stuck: true,
+            ..ScriptScratch::default()
+        }),
+        ..script(3)
+    }
+}
+
 /// The configurations the fixture's adapter knows.
 fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
     vec![
@@ -554,6 +633,8 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
                 ..checks_first_script()
             },
         ),
+        (b"replica-open-scratch".to_vec(), open_scratch_script()),
+        (b"replica-stuck-scratch".to_vec(), stuck_scratch_script()),
     ]
 }
 
@@ -648,6 +729,8 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         checks_before_setup_failing: config(b"replica-before-setup-failing"),
         setup_failing: config(b"replica-setup-failing"),
         data_failing: config(b"replica-data-failing"),
+        open_scratch: config(b"replica-open-scratch"),
+        stuck_scratch: config(b"replica-stuck-scratch"),
     }
 }
 
@@ -699,6 +782,43 @@ impl contract::replica::Probe<MemoryReplica> for Pods {
 #[test]
 fn in_memory_replica_passes_contract() {
     assert_eq!(contract::replica::run(replicas, &Pods), Ok(()));
+}
+
+/// An adapter that never empties the scratch storage, as every adapter
+/// did before #299, fails the first scratch clause on the suite that reads
+/// what setup left in `/tmp`; one that resets but makes no folder fails it
+/// on `HOME` (ADR-086).
+#[test]
+fn scratch_clauses_need_the_reset() {
+    for (reset, sub) in [
+        (
+            ScratchReset {
+                verify_pods: false,
+                ..ScratchReset::default()
+            },
+            "tmp:",
+        ),
+        (
+            ScratchReset {
+                folders: false,
+                ..ScratchReset::default()
+            },
+            "home:",
+        ),
+    ] {
+        let fixture = || contract::replica::Replicas {
+            adapter: MemoryReplica::new(configs())
+                .with_policy(policy())
+                .with_scratch_reset(reset),
+            ..replicas()
+        };
+        let violation = contract::replica::run(fixture, &Pods).expect_err("no reset must fail");
+        assert_eq!(
+            violation.clause, "verify-runs-see-no-open-scratch",
+            "{violation:?}"
+        );
+        assert!(violation.detail.starts_with(sub), "{violation:?}");
+    }
 }
 
 /// The suite rejected the fixture itself, at `clause`.

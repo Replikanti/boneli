@@ -582,7 +582,9 @@ outside the gates. ADR-065 known limit 2 is unchanged.
      a link of the image under another name) is not seen. One with such
      a component refuses every fix on the base instead, since following
      it lexically outside the tree is not sound where the image's folders
-     are links (`/var/run`).
+     are links (`/var/run`). ADR-086 closes the `/tmp`, `HOME` and
+     `/dev/shm` part, which every `Verify` open now empties after setup
+     and at its end; the way back in is #316.
   2. **The contents of additions R4 allows.** R4 lets through an added
      path only where the base's own open adds it, or beneath a folder
      the base's open generates and the checkout does not track, and it

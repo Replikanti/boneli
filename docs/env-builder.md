@@ -40,6 +40,18 @@ With an operator's configuration (`OnboardRequest::operator`) the build
 runs it unjudged: three green baselines in `Verify` pods and the
 minimums the operator wrote. Without one the agent writes it.
 
+Every pod a build judges a configuration on starts its runs as a gate
+pod does (ADR-086, D1): the operator's `Verify` pods, and the agent's
+counted pods and pod P1, which carry the tally's broker. In the first
+container `/tmp` and `/dev/shm` are emptied after the setup steps and
+again at the end of the open, and only the report's folder and the
+suites' and checks' literal `HOME` and `TMPDIR` are made again, empty;
+a service in the first container refuses such a pod. So a configuration
+whose suites need what setup left there (a `git config --global`, a
+folder setup made beneath `/tmp`) is red in the build, not only later in
+the gates: what the suites need must be in the workspace, in an image,
+or made by the suite's own command.
+
 ## The policy
 
 `LoadPolicy::new(egress, images, max_pod, max_command)` is what the

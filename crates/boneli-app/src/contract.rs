@@ -5814,7 +5814,7 @@ pub mod replica {
         Adoption, CaseOutcome, CatalogueImage, CheckCommand, CodeCheck, CodeCheckOutcome,
         CodeCheckRun, ExcludedFiles, FailureKind, MAX_ADOPTED_MIN_PASSED, PreparedId, ProbeFile,
         ProbedChecks, PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-        Selection, SuiteInfo, TestCase, TestReport,
+        Selection, SuiteInfo, SuiteRun, TestCase, TestReport,
     };
     use crate::sandbox::{Broker, ExitStatus, Phase, WorkspaceBytes};
 
@@ -5876,6 +5876,11 @@ pub mod replica {
         "adopt-keeps-the-rest",
         "adopt-refuses-partial-minimums",
         "adopt-keeps-only-kept-checks",
+        "verify-runs-see-no-open-scratch",
+        "later-checks-see-no-setup-scratch",
+        "agent-pods-keep-open-scratch",
+        "tally-pods-see-no-open-scratch",
+        "stuck-scratch-fails-the-open",
     ];
 
     /// The four sub-checks of `probe-checks-sees-the-workspace`: the files
@@ -5915,6 +5920,19 @@ pub mod replica {
         "undeclared-refused",
         "twice-refused",
     ];
+
+    /// The four sub-checks of `verify-runs-see-no-open-scratch`, in the
+    /// order of [`Replicas::open_scratch`]'s suites, one suite each: what
+    /// setup left in `/tmp` and beneath `HOME`, what it left in
+    /// `/dev/shm`, what a data step left, and `HOME` made again. Each
+    /// violation detail starts with the name of the first suite whose run
+    /// is not clean (#299, ADR-086).
+    pub const SCRATCH_RUN_CHECKS: &[&str] = &["tmp", "shm", "data", "home"];
+
+    /// The two sub-checks of `later-checks-see-no-setup-scratch`: the
+    /// check after setup in `open_checked` and in `probe_checks`; each
+    /// violation detail starts with its name (#299, ADR-086).
+    pub const SCRATCH_CHECK_CHECKS: &[&str] = &["open-checked", "probe"];
 
     /// The most live copies a fixture may declare: the clause asks for
     /// one run more than the bound, so the bound keeps it short. The
@@ -6174,6 +6192,26 @@ pub mod replica {
         /// [`Replicas::workspace`], and whose data steps fail:
         /// `open_checked` of it is an error (ADR-080, D3).
         pub data_failing: ReplicaConfig,
+        /// An `Operator` configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], whose open writes outside the workspace in
+        /// the first container (#299, ADR-086): its lint runs before setup,
+        /// writes a file into `/tmp` and is `Clean`; its setup writes files
+        /// into `/tmp`, beneath its suites' `HOME` (a folder beneath `/tmp`
+        /// that setup makes) and into `/dev/shm`; a data step writes other
+        /// files into all three; and its typecheck runs after setup and
+        /// reports `Findings` when any file is in `/tmp` or `/dev/shm`. It
+        /// has one suite per entry of [`SCRATCH_RUN_CHECKS`], in that
+        /// order, each at its minimum of passing cases with nothing there,
+        /// and each failing a case when: `tmp`, a file setup wrote into
+        /// `/tmp` or `HOME` is there; `shm`, the one setup wrote into
+        /// `/dev/shm`; `data`, a file a data step wrote; `home`, `HOME` is
+        /// no folder.
+        pub open_scratch: ReplicaConfig,
+        /// An `Operator` configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], whose setup leaves an entry in `/tmp` of
+        /// the first container that nothing in the pod can remove (#299,
+        /// ADR-086).
+        pub stuck_scratch: ReplicaConfig,
     }
 
     /// What only the adapter's own test can see.
@@ -6241,7 +6279,12 @@ pub mod replica {
         adopt_sets_minimums(&make())?;
         adopt_keeps_the_rest(&make())?;
         adopt_refuses_partial_minimums(&make())?;
-        adopt_keeps_only_kept_checks(&make())
+        adopt_keeps_only_kept_checks(&make())?;
+        verify_runs_see_no_open_scratch(&make())?;
+        later_checks_see_no_setup_scratch(&make())?;
+        agent_pods_keep_open_scratch(&make())?;
+        tally_pods_see_no_open_scratch(&make())?;
+        stuck_scratch_fails_the_open(&make())
     }
 
     fn call<T>(
@@ -8674,6 +8717,242 @@ pub mod replica {
         let got = adopt_with(&r.with_checks, vec![CodeCheck::Lint, CodeCheck::Lint])?;
         ensure(refused_with_detail(&got), PORT, clause, || {
             format!("{twice}: adopt keeping the lint twice gave {got:?}, expected Config")
+        })
+    }
+
+    /// Whether a suite's run is clean: exit 0 and no failed or errored
+    /// case.
+    fn clean_run(run: &SuiteRun) -> bool {
+        run.status == ExitStatus::Code(0)
+            && !run
+                .cases
+                .iter()
+                .any(|c| matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored))
+    }
+
+    /// The runs of a `Verify` pod see nothing its open wrote outside the
+    /// workspace (#299, ADR-086): the `Verify` baseline of
+    /// [`Replicas::open_scratch`] is green, so no file setup or a data
+    /// step wrote into `/tmp`, beneath `HOME` or into `/dev/shm` is there
+    /// at the first run, and `HOME` is a folder. A test runner that loads
+    /// a cache or a preload from those places would otherwise load what
+    /// the fix's open-time code planted there, which no check of the
+    /// workspace sees. A violation names the first suite, in the order of
+    /// [`SCRATCH_RUN_CHECKS`], whose run is not clean.
+    fn verify_runs_see_no_open_scratch<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "verify-runs-see-no-open-scratch";
+        let (_, pod) = opened(r, clause, &r.open_scratch)?;
+        let report = call(
+            clause,
+            "the baseline",
+            r.adapter
+                .test(&pod, &run_id("scratch"), &Selection::Baseline),
+        )?;
+        ensure(
+            report.runs.len() == SCRATCH_RUN_CHECKS.len(),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the baseline gave {} suite runs, expected one per sub-check {:?}",
+                    report.runs.len(),
+                    SCRATCH_RUN_CHECKS
+                )
+            },
+        )?;
+        if report.green {
+            return Ok(());
+        }
+        let sub = report
+            .runs
+            .iter()
+            .zip(SCRATCH_RUN_CHECKS)
+            .find(|(run, _)| !clean_run(run))
+            .map_or("no suite", |(_, sub)| *sub);
+        Err(violation(
+            PORT,
+            clause,
+            format!(
+                "{sub}: the Verify baseline of a configuration whose open writes outside the \
+                 workspace is not green: {report:?}"
+            ),
+        ))
+    }
+
+    /// A code check after setup sees nothing the open wrote outside the
+    /// workspace before it (#299, ADR-086): on
+    /// [`Replicas::open_scratch`], the typecheck, which reports findings
+    /// when any file is in `/tmp` or `/dev/shm`, is `Clean` in
+    /// `open_checked` (sub-check `open-checked`) and in `probe_checks`
+    /// with no file (`probe`), though the lint before setup and setup
+    /// itself wrote there. Such a check (TypeScript's compile cache in
+    /// `/tmp`) would otherwise run what the fix's setup planted.
+    fn later_checks_see_no_setup_scratch<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "later-checks-see-no-setup-scratch";
+        let [checked, probed] = SCRATCH_CHECK_CHECKS else {
+            return Err(violation(PORT, clause, String::from("two sub-checks")));
+        };
+        let prepared = prepare(r, clause, &r.open_scratch)?;
+        let outcome = |runs: &[CodeCheckRun], check: CodeCheck| {
+            runs.iter().find(|x| x.check == check).map(|x| x.outcome)
+        };
+        let (pod, runs) = call(
+            clause,
+            "open_checked",
+            r.adapter.open_checked(&prepared, &r.workspace),
+        )?;
+        call(clause, "close", r.adapter.close(&pod))?;
+        ensure(
+            outcome(&runs, CodeCheck::Lint) == Some(CodeCheckOutcome::Clean),
+            PORT,
+            clause,
+            || format!("fixture: open_checked gave {runs:?}, expected a clean lint"),
+        )?;
+        ensure(
+            outcome(&runs, CodeCheck::Typecheck) == Some(CodeCheckOutcome::Clean),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{checked}: open_checked gave the check after setup {:?}, expected Clean: it \
+                     saw what the open wrote outside the workspace",
+                    outcome(&runs, CodeCheck::Typecheck)
+                )
+            },
+        )?;
+        let got = call(
+            clause,
+            "probe_checks",
+            r.adapter.probe_checks(&prepared, &r.workspace, &[]),
+        )?
+        .runs;
+        ensure(
+            outcome(&got, CodeCheck::Typecheck) == Some(CodeCheckOutcome::Clean),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{probed}: probe_checks gave the check after setup {:?}, expected Clean: it \
+                     saw what the open wrote outside the workspace",
+                    outcome(&got, CodeCheck::Typecheck)
+                )
+            },
+        )
+    }
+
+    /// An `Agent` pod without the tally's broker keeps what its open
+    /// wrote outside the workspace (#299, ADR-086): the `Agent` baseline
+    /// of [`Replicas::open_scratch`] is not green. No gate reads a verdict
+    /// from such a pod, and a service there may keep its state in
+    /// `/tmp`. This is also the control of
+    /// `verify-runs-see-no-open-scratch` and
+    /// `tally-pods-see-no-open-scratch`: a fixture whose suites pass
+    /// whatever the open wrote would pass those clauses vacuously.
+    fn agent_pods_keep_open_scratch<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "agent-pods-keep-open-scratch";
+        let prepared = prepare(r, clause, &r.open_scratch)?;
+        let pod = call(
+            clause,
+            "open",
+            r.adapter
+                .open(&prepared, Phase::Agent, &r.workspace, Vec::new()),
+        )?;
+        let report = call(
+            clause,
+            "the baseline",
+            r.adapter
+                .test(&pod, &run_id("scratch"), &Selection::Baseline),
+        )?;
+        ensure(!report.green, PORT, clause, || {
+            format!(
+                "the Agent baseline of a configuration whose open writes outside the workspace \
+                 is green, so its open's writes are gone or its suites never see them: {report:?}"
+            )
+        })
+    }
+
+    /// The runs of a pod with the tally's broker see nothing its open
+    /// wrote outside the workspace (#299, ADR-086, D1): the baseline of
+    /// [`Replicas::open_scratch`] in an `Agent` pod given a broker named
+    /// [`crate::tally::TALLY_BROKER`] is green, as in a `Verify` pod. The
+    /// env builder judges an agent's configuration on such pods' runs
+    /// (ADR-072, D12), and adopts it only when they are green; if their
+    /// runs saw what setup left in `/tmp` or `HOME`, a configuration whose
+    /// suites need it would be adopted and every gate pod, which starts
+    /// without it, would run a red baseline. A violation names the first
+    /// suite, in the order of [`SCRATCH_RUN_CHECKS`], whose run is not
+    /// clean.
+    fn tally_pods_see_no_open_scratch<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "tally-pods-see-no-open-scratch";
+        let prepared = prepare(r, clause, &r.open_scratch)?;
+        let tally = Broker {
+            name: crate::sandbox::BrokerName::parse(crate::tally::TALLY_BROKER).map_err(|e| {
+                violation(
+                    PORT,
+                    clause,
+                    format!("fixture: the tally's broker name: {e}"),
+                )
+            })?,
+            socket: r.broker.socket.clone(),
+        };
+        let pod = call(
+            clause,
+            "open",
+            r.adapter
+                .open(&prepared, Phase::Agent, &r.workspace, vec![tally]),
+        )?;
+        let report = call(
+            clause,
+            "the baseline",
+            r.adapter
+                .test(&pod, &run_id("scratch"), &Selection::Baseline),
+        )?;
+        call(clause, "close", r.adapter.close(&pod))?;
+        if report.green {
+            return Ok(());
+        }
+        let sub = report
+            .runs
+            .iter()
+            .zip(SCRATCH_RUN_CHECKS)
+            .find(|(run, _)| !clean_run(run))
+            .map_or("no suite", |(_, sub)| *sub);
+        Err(violation(
+            PORT,
+            clause,
+            format!(
+                "{sub}: the baseline of an Agent pod with the tally's broker, of a configuration \
+                 whose open writes outside the workspace, is not green: {report:?}"
+            ),
+        ))
+    }
+
+    /// What the open leaves outside the workspace and cannot be removed
+    /// fails the open (#299, ADR-086): `open` of a `Verify` pod of
+    /// [`Replicas::stuck_scratch`] is `Setup`, and the layer can be
+    /// released afterwards, so no pod is left. A pod whose scratch storage
+    /// is not empty at its first run would judge a fix on what its open
+    /// left there.
+    fn stuck_scratch_fails_the_open<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "stuck-scratch-fails-the-open";
+        let prepared = prepare(r, clause, &r.stuck_scratch)?;
+        let got = r
+            .adapter
+            .open(&prepared, Phase::Verify, &r.workspace, Vec::new());
+        ensure(
+            matches!(&got, Err(ReplicaError::Setup { detail }) if !is_blank(detail)),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "open of a configuration whose open leaves an entry that cannot be removed \
+                     gave {got:?}, expected Setup with a detail"
+                )
+            },
+        )?;
+        let released = r.adapter.release(&prepared);
+        ensure(released.is_ok(), PORT, clause, || {
+            format!("release after the failed open gave {released:?}; a pod still uses the layer")
         })
     }
 }

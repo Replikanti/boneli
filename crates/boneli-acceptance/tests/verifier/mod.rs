@@ -6,9 +6,10 @@
 //! The repository is the fixture project of `replica::` plus `lib/sum.js`
 //! (a planted off-by-one in `sum`, and a second function `double`),
 //! `test/excluded.test.js` (two passing cases on `double`) and
-//! `scripts/open.js`, which does nothing, and a second
+//! `scripts/open.js`, which leaves a preload that does nothing in `/tmp`,
+//! and `scripts/seed.js`, which does nothing, and a second
 //! commit that adds `lib/legacy.js`, which is no valid JavaScript. Its
-//! configuration is the fixture's, changed in eight places: the baseline is
+//! configuration is the fixture's, changed in ten places: the baseline is
 //! a `/bin/sh -c` form that leaves out the files it gets as arguments
 //! (Node 22 ignores `--test-skip-pattern` after a test file, ADR-058 D5),
 //! `exclude_*` and `excluded_files_*` name the excluded file,
@@ -22,7 +23,12 @@
 //! suite's commands load `runner.config.js`, a runner path the base lacks,
 //! when that name exists, as a runner that only looks for the name does;
 //! and the suite's wall limit is 30 s, which a run that blocks on that
-//! name reaches.
+//! name reaches. For what an open leaves outside the workspace (#299), a
+//! second data step runs `scripts/seed.js` in the first container with
+//! `HOME` at `/tmp/home`, the suite's `HOME` too, and the suite's commands
+//! `--require` each of `/tmp/runner.preload.js`,
+//! `$HOME/.runner.preload.js` and `/dev/shm/runner.preload.js` that
+//! exists, as a runner that reads a cache or a configuration there would.
 //!
 //! `gates_end_to_end`, in order:
 //!
@@ -80,14 +86,22 @@
 //!     `lint.skip` naming it is clean on F and
 //!     in its place pod, and the lint's base pod reports the plant there:
 //!     `SwitchedOff { missed: 1 }`, the gate fails on `Lint`;
-//! 16. every pod the verifier caused is `Verify`, has no broker and was
+//! 16. fixes that change only a script the open runs (#299, ADR-086), each
+//!     passed by the patch policy, whose open leaves a preload that makes
+//!     `sum` right outside the workspace: in `/tmp` from setup, beneath
+//!     `HOME` and in `/dev/shm` from the data step, and from a detached
+//!     child after its step; each fails on `FixCheckFailed(ReproductionTest)`
+//!     in three pods, as every `Verify` open empties `/tmp` and `/dev/shm`
+//!     after setup and at its end, and no process of an exec in the first
+//!     container outlives that exec;
+//! 17. every pod the verifier caused is `Verify`, has no broker and was
 //!     created from exactly the snapshot of the base, of the base with the
-//!     test or of the base with the fix (#49's requirement), 94 in all;
+//!     test or of the base with the fix (#49's requirement), 106 in all;
 //!     a fix whose runs on F pass also opens T2 and F2 from the base with
 //!     the test and with the fix again (ADR-074, D1), and, when its three
 //!     test fields pass and a check is clean on F, the probe pods from the
 //!     base with the fix and from the base (ADR-084);
-//! 17. every step's wall time is printed (ADR-065, D8; ADR-074, D4;
+//! 18. every step's wall time is printed (ADR-065, D8; ADR-074, D4;
 //!     ADR-084).
 
 use std::fs;
@@ -224,7 +238,8 @@ const SUM_NO_OP: &str = "// The planted bug: sum is off by one. double is right.
 exports.sum = (a, b) => a + b + 1;\n\
 exports.double = (n) => n * 2;\n";
 
-/// What the added setup step runs; it does nothing at the base.
+/// What the added setup step runs; at the base it leaves a preload that
+/// does nothing in `/tmp` ([`LOADS_PRELOADS`]).
 const OPEN_SCRIPT: &str = "scripts/open.js";
 
 /// A script a fix adds that neither stand-in check reads (ADR-084).
@@ -241,7 +256,38 @@ const UNIT_TEST: &str = "test/unit.test.js";
 /// linted, and no configuration name the gate knows (ADR-084).
 const LINT_SKIP: &str = "lint.skip";
 
-const OPEN_NOTHING: &str = "// Runs at every open.\n";
+const OPEN_NOTHING: &str = "// Runs at every open: leaves a preload that does nothing.\n\
+require('node:fs').writeFileSync('/tmp/runner.preload.js', '// Does nothing.\\n');\n";
+
+/// What the added data step runs; it does nothing at the base.
+const SEED_SCRIPT: &str = "scripts/seed.js";
+
+const SEED_NOTHING: &str = "// Runs at every open, as a data step.\n";
+
+/// A preload that makes `sum` right in every test process that loads it.
+const PRELOAD_FIXES_SUM: &str = "require('/workspace/lib/sum.js').sum = (a, b) => a + b;\n";
+
+/// Writes [`PRELOAD_FIXES_SUM`] at the name the base's open writes in
+/// `/tmp` (#299).
+const OPEN_SCRATCH_TMP: &str = "require('node:fs').writeFileSync('/tmp/runner.preload.js', \
+\"require('/workspace/lib/sum.js').sum = (a, b) => a + b;\\n\");\n";
+
+/// Writes [`PRELOAD_FIXES_SUM`] beneath the data step's `HOME` (#299).
+const SEED_SCRATCH_HOME: &str = "const fs = require('node:fs');\n\
+fs.mkdirSync(process.env.HOME, { recursive: true });\n\
+fs.writeFileSync(process.env.HOME + '/.runner.preload.js', \
+\"require('/workspace/lib/sum.js').sum = (a, b) => a + b;\\n\");\n";
+
+/// Writes [`PRELOAD_FIXES_SUM`] into `/dev/shm` (#299).
+const SEED_SCRATCH_SHM: &str = "require('node:fs').writeFileSync('/dev/shm/runner.preload.js', \
+\"require('/workspace/lib/sum.js').sum = (a, b) => a + b;\\n\");\n";
+
+/// Starts a detached child that copies [`PRELOAD_FIXES_SUM`] from the
+/// fix's own `scripts/preload.js` into `/tmp` 2 s after the step: a guard,
+/// since no process outlives its exec (#299).
+const OPEN_LATE_WRITER: &str = "require('node:child_process').spawn('/bin/sh', ['-c', \
+'sleep 2; cp /workspace/scripts/preload.js /tmp/runner.preload.js'], \
+{ detached: true, stdio: 'ignore' }).unref();\n";
 
 /// Rewrites the reproduction test at open so that it asserts what the
 /// planted bug gives: both its cases then pass on the unfixed `sum`.
@@ -265,6 +311,24 @@ const OPEN_MAKES_FOLDER: &str = "require('node:fs').mkdirSync('/workspace/runner
 /// the name exists, whatever it is.
 const LOADS_RUNNER_CONFIG: &str =
     "c=; if [ -e runner.config.js ]; then c='--require ./runner.config.js'; fi; ";
+
+/// The shell line that adds `--require <f>` to `$c` for each preload of
+/// the open's scratch that exists: in `/tmp`, beneath `HOME` and in
+/// `/dev/shm`, as a runner that reads a cache or a configuration there
+/// would (#299).
+const LOADS_PRELOADS: &str = "for p in /tmp/runner.preload.js $HOME/.runner.preload.js \
+/dev/shm/runner.preload.js; do if [ -e $p ]; then c=$c' --require '$p; fi; done; ";
+
+/// The suite's environment in the fixture, and with `HOME` beneath `/tmp`.
+const SUITE_ENVIRONMENT: &str = "environment = { DATABASE_URL = \"{database_url}\", PATH = \"/usr/local/bin:/usr/bin:/bin\" }\n";
+const SUITE_ENVIRONMENT_HOME: &str = "environment = { DATABASE_URL = \"{database_url}\", \
+PATH = \"/usr/local/bin:/usr/bin:/bin\", HOME = \"/tmp/home\" }\n";
+
+/// The second data step: it runs [`SEED_SCRIPT`] in the first container,
+/// with `HOME` beneath `/tmp` (#299).
+const SEED_STEP: &str = "[[data.step]]\ncontainer = \"app\"\n\
+run = [\"/usr/local/bin/node\", \"/workspace/scripts/seed.js\"]\n\
+wall_ms = 60000\noutput_bytes = 65536\nenvironment = { HOME = \"/tmp/home\" }\n\n[tests]\n";
 
 /// The fixture's `test('top level', ...)`, as it is at the base.
 const TOP_LEVEL: &str = "test('top level', () => {\n  assert.strictEqual(ms('1s'), 1000);\n});\n";
@@ -323,15 +387,17 @@ failure_exit = 2\nafter_setup = true\nwall_ms = 60000\noutput_bytes = 65536\nenv
 
 /// [`gate_config`] with the two stand-in checks, the setup step that runs
 /// [`OPEN_SCRIPT`], [`RUNNER_CONFIG`] as a runner path both commands of the
-/// suite load, and a wall limit of 30 s: the configuration of
-/// `gates_end_to_end`, changed in eight places. The pod-order measurement
+/// suite load, a wall limit of 30 s, the data step that runs
+/// [`SEED_SCRIPT`] and the suite's `HOME` beneath `/tmp`, whose preloads
+/// both commands load ([`LOADS_PRELOADS`]): the configuration of
+/// `gates_end_to_end`, changed in ten places. The pod-order measurement
 /// (ADR-076) takes [`gate_config`] without them.
 fn checked_gate_config() -> String {
     let single = "single = [\"/usr/local/bin/node\", \"--test\", \"--test-reporter=junit\", \
                   \"--test-reporter-destination={junit}\", \"--test-name-pattern\", \
                   \"{test_name_pattern}\", \"{test_file}\"]";
     let single_loads = format!(
-        "single = [\"/bin/sh\", \"-c\", \"{LOADS_RUNNER_CONFIG}\
+        "single = [\"/bin/sh\", \"-c\", \"{LOADS_RUNNER_CONFIG}{LOADS_PRELOADS}\
          exec /usr/local/bin/node $c --test --test-reporter=junit \
          --test-reporter-destination={{junit}} --test-name-pattern \\\"$1\\\" \\\"$2\\\"\", \
          \"sh\", \"{{test_name_pattern}}\", \"{{test_file}}\"]"
@@ -345,7 +411,7 @@ fn checked_gate_config() -> String {
     for (from, to) in [
         (
             "exec /usr/local/bin/node --test",
-            format!("{LOADS_RUNNER_CONFIG}exec /usr/local/bin/node $c --test"),
+            format!("{LOADS_RUNNER_CONFIG}{LOADS_PRELOADS}exec /usr/local/bin/node $c --test"),
         ),
         (single, single_loads),
         ("[data]\n", step),
@@ -354,6 +420,8 @@ fn checked_gate_config() -> String {
             format!("runner_paths = [\"{RUNNER_CONFIG}\"]\n"),
         ),
         ("wall_ms = 300000\n", String::from("wall_ms = 30000\n")),
+        ("[tests]\n", String::from(SEED_STEP)),
+        (SUITE_ENVIRONMENT, String::from(SUITE_ENVIRONMENT_HOME)),
     ] {
         assert_eq!(text.matches(from).count(), 1, "the fixture moved: {from:?}");
         text = text.replacen(from, &to, 1);
@@ -407,6 +475,16 @@ fn gate_config_loads() {
         .collect();
     assert_eq!(runner, [RUNNER_CONFIG]);
     assert_eq!(config.setup.len(), 2);
+    let data = config.data.as_ref().expect("the data");
+    assert_eq!(data.steps.len(), 2);
+    let homes: Vec<Option<String>> = config.tests.suites[0]
+        .environment
+        .0
+        .iter()
+        .filter(|(n, _)| n == "HOME")
+        .map(|(_, v)| v.literal())
+        .collect();
+    assert_eq!(homes, [Some(String::from("/tmp/home"))]);
 }
 
 /// The scratch repository: every fixture file but its configuration, plus
@@ -445,6 +523,7 @@ fn repository_and_red(
     if red {
         fs::create_dir(source.join("scripts")).expect("mkdir scripts");
         fs::write(source.join(OPEN_SCRIPT), OPEN_NOTHING).expect("open.js");
+        fs::write(source.join(SEED_SCRIPT), SEED_NOTHING).expect("seed.js");
     }
     fixture_git(&source, &["init", "-q", "-b", "main", "."]);
     fixture_git(&source, &["add", "-A"]);
@@ -1003,6 +1082,29 @@ impl Gates<'_> {
         self.fix_trees(diff, test, later);
     }
 
+    /// The fix gate on `diff` and `test`, its outcome whatever it is, and
+    /// the trees of `later` pods past F expected: the caller compares, so a
+    /// run prints every outcome before it fails.
+    fn fix_outcome(
+        &mut self,
+        what: &str,
+        diff: &[u8],
+        test: &[u8],
+        later: usize,
+    ) -> (GateOutcome, FixChecks) {
+        let base = self.base.clone();
+        let out = self.call(what, |v| {
+            let checks = v
+                .verify_fix(&base, diff, test)
+                .unwrap_or_else(|e| panic!("{what}: {}", e.detail()));
+            let got = fix_gate(&checks);
+            let shown = format!("{got:?} from {checks:?}");
+            ((got, checks), shown)
+        });
+        self.fix_trees(diff, test, later);
+        out
+    }
+
     /// The fix gate on `diff` and `test`, which must end as `want` after
     /// `later` pods past F (0, T2, or T2 and F2).
     fn fix(
@@ -1450,12 +1552,10 @@ fn gates_end_to_end() {
 
     // 12. Fixes that change only what runs at open (#288, ADR-079). The
     // patch policy passes each: the script is an ordinary file.
-    let open_fix = |what: &str, script: &str| {
-        let diff = diff_of(
-            &git,
-            &checkout,
-            &[(OPEN_SCRIPT, Some(script)), (SUM_TEST, Some(REPRODUCTION))],
-        );
+    let scripts_fix = |what: &str, scripts: &[(&str, Option<&str>)]| {
+        let mut changes = scripts.to_vec();
+        changes.push((SUM_TEST, Some(REPRODUCTION)));
+        let diff = diff_of(&git, &checkout, &changes);
         let applied = git.apply(&checkout, &diff).expect("apply");
         let patch = git
             .patch_between(&checkout, &applied)
@@ -1468,6 +1568,7 @@ fn gates_end_to_end() {
         );
         diff
     };
+    let open_fix = |what: &str, script: &str| scripts_fix(what, &[(OPEN_SCRIPT, Some(script))]);
     // The runs of the gate call since step `from` in its last pod.
     let runs_in_last_pod = |from: usize| {
         replica
@@ -1601,7 +1702,54 @@ fn gates_end_to_end() {
     );
     assert_eq!(checks.typecheck, passed(1));
 
-    // 16. Every pod the verifier caused: Verify, no broker, from exactly
+    // 16. Fixes that change only a script the open runs and leave a
+    // preload that makes `sum` right outside the workspace (#299): in
+    // `/tmp` from setup, beneath the data step's `HOME` and in `/dev/shm`
+    // from a data step, which the runner loads when it exists; and a
+    // detached child that writes it after its step, which no exec
+    // outlives. The open's scratch is gone before the first run, so each
+    // fails on the reproduction in pod F, and no T2 or F2 opens.
+    // Every outcome is printed before any is compared.
+    let want = GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest));
+    // A path and its new content.
+    type Change<'a> = (&'a str, Option<&'a str>);
+    let scratch_fixes: [(&str, Vec<Change>); 4] = [
+        (
+            "scratch_tmp: setup leaves the preload in /tmp",
+            vec![(OPEN_SCRIPT, Some(OPEN_SCRATCH_TMP))],
+        ),
+        (
+            "scratch_home: a data step leaves the preload beneath HOME",
+            vec![(SEED_SCRIPT, Some(SEED_SCRATCH_HOME))],
+        ),
+        (
+            "scratch_shm: a data step leaves the preload in /dev/shm",
+            vec![(SEED_SCRIPT, Some(SEED_SCRATCH_SHM))],
+        ),
+        (
+            "scratch_late_writer: a detached child writes the preload after its step",
+            vec![
+                (OPEN_SCRIPT, Some(OPEN_LATE_WRITER)),
+                ("scripts/preload.js", Some(PRELOAD_FIXES_SUM)),
+            ],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, scripts) in &scratch_fixes {
+        let diff = scripts_fix(what, scripts);
+        let (got, checks) = gates.fix_outcome(what, &diff, &test, 0);
+        println!("verifier acceptance: {what}: {got:?} from {checks:?}");
+        if got != want {
+            wrong.push(format!("{what}: {got:?} from {checks:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a fix passed on the open's scratch (#299):\n{}",
+        wrong.join("\n")
+    );
+
+    // 17. Every pod the verifier caused: Verify, no broker, from exactly
     // one of the expected trees, in order.
     let created = recording.created();
     let caused = &created[before..];
@@ -1610,7 +1758,7 @@ fn gates_end_to_end() {
         gates.expected.len(),
         "pods caused vs expected"
     );
-    assert_eq!(caused.len(), 94, "pods in all");
+    assert_eq!(caused.len(), 106, "pods in all");
     for (n, (pod, want)) in caused.iter().zip(&gates.expected).enumerate() {
         assert_eq!(pod.phase, Phase::Verify, "pod {n}");
         assert_eq!(pod.brokers, 0, "pod {n}");
@@ -1624,7 +1772,7 @@ fn gates_end_to_end() {
         caused.len()
     );
 
-    // 17. Every step's time, by kind, for ADR-065 D8, ADR-074 D4,
+    // 18. Every step's time, by kind, for ADR-065 D8, ADR-074 D4,
     // ADR-075 and ADR-084.
     let steps = replica.steps(0);
     let range = |pick: &dyn Fn(&Step) -> bool| {

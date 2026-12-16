@@ -2709,6 +2709,31 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pods with three probe fixes (a file no check reads, a file only the
   lint reads, a fix that switches the lint off for its file), and
   `replica::cal_diy` times the probe's three pods on Cal.diy.
+- `Verify` pods start their runs with empty scratch storage (#299,
+  ADR-086, accepted): the pod adapter runs `RESET_SCRIPT` in the first
+  container right after the setup steps and again as the last exec of
+  `open` and `open_checked` (`probe_checks` once, after setup, when a
+  check after setup follows). It empties `/tmp` and `/dev/shm`, refuses
+  a System V IPC object and makes the report's folder and the suites'
+  and checks' literal `HOME` and `TMPDIR` beneath them again; anything
+  else fails the open as `Setup` with none of the script's output, and
+  the pod is destroyed. An `Agent` pod with the tally's broker, the env
+  builder's counted and P1 pods, is reset as a `Verify` pod is and
+  refused as one when a service runs in the first container, so a
+  configuration whose suites need what setup left in `/tmp` or `HOME` is
+  refused at build time; every other `Agent` pod and `Prepare` pods keep
+  what they wrote. Five `Replica` contract clauses with fixtures
+  `open_scratch` and `stuck_scratch` and nine mutants: 174 clauses and
+  235 mutant cases.
+  `verifier::gates_end_to_end` gains four fixes whose open leaves a
+  preload outside the workspace (106 `Verify` pods with the per-fix
+  probe's fixes), the jest fixture a
+  forged transform-cache plant, and the shipped replicas' driver prints
+  what each open left before each reset and requires only the folders
+  the reset made after the open. Both resets together took at most
+  0.215 s per pod on the shipped replicas on both legs
+  (`replica-acceptance` runs 49712926715, 49734405072, 49818041892 and
+  49830535293).
 
 ### Changed
 

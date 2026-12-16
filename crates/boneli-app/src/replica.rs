@@ -739,6 +739,18 @@ pub trait Replica {
     /// is created (ADR-072, D1). A `Verify`
     /// pod takes no broker; one asked with a broker is `Config`, and so is
     /// a `Prepare` pod.
+    ///
+    /// The first container of a `Verify` pod, and of an `Agent` pod given
+    /// a broker named [`crate::tally::TALLY_BROKER`] (the env builder's
+    /// counted and P1 pods, whose green runs adopt a configuration for the
+    /// gates' pods), starts its runs with empty scratch storage (#299,
+    /// ADR-086, D1): what setup and the data steps left in `/tmp` and
+    /// `/dev/shm` is gone, and the folders its tests expect there (the
+    /// report's folder, the suites' and checks' literal `HOME` and
+    /// `TMPDIR`) are made again, empty; a System V IPC object left in its
+    /// IPC namespace fails the open. An entry that cannot be removed fails
+    /// the open as `Setup`, and no pod stays. Any other `Agent` pod
+    /// keeps what its open wrote.
     fn open(
         &self,
         prepared: &PreparedId,
@@ -757,7 +769,8 @@ pub trait Replica {
     ///   before any service starts and before any setup or data step, so
     ///   no code of the workspace has run when it reads the tree;
     /// - a check that reads what setup writes runs right after the setup
-    ///   steps and before any data step.
+    ///   steps and before any data step, on scratch storage emptied after
+    ///   setup as [`Replica::open`] empties it (ADR-086).
     ///
     /// Returns the pod and one run per declared check, lint before
     /// typecheck; none when the configuration declares none. A check takes
@@ -779,8 +792,9 @@ pub trait Replica {
     /// path, those checks run, and, when a check after setup follows, each
     /// file's [`ProbeFile::base`] bytes are written back. When a declared
     /// check reads what setup writes, the services and the setup steps run
-    /// on the base tree, then the planted bytes are written and those
-    /// checks run. Setup never sees a planted byte, and what setup left is
+    /// on the base tree, the scratch storage is emptied as
+    /// [`Replica::open`] empties it (ADR-086), then the planted bytes are
+    /// written and those checks run. Setup never sees a planted byte, and what setup left is
     /// never overwritten: a file that is no longer a regular file with
     /// exactly its [`ProbeFile::base`] bytes after setup (setup changed,
     /// removed or replaced it) gets no planted bytes and is named in

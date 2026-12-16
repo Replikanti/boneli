@@ -490,7 +490,45 @@ pub(crate) struct Recorder {
     /// The code checks (ADR-075): each one's name and whole command,
     /// whose exec is `check <name>`.
     checks: Vec<(String, Vec<String>)>,
+    /// The suites' literal `HOME`, listed as a location of its own.
+    home: Option<String>,
+    /// What each open left outside the workspace before each reset of its
+    /// scratch (#299, ADR-086), by sandbox.
+    scratch: Mutex<Vec<ScratchListing>>,
 }
+
+/// What a pod's first container held in `/tmp`, `HOME` and `/dev/shm`
+/// right before one reset of its scratch (#299, ADR-086), and the reset.
+#[derive(Clone)]
+pub(crate) struct ScratchListing {
+    pub(crate) sandbox: String,
+    /// The folders the reset makes, its arguments after the three roots.
+    pub(crate) folders: Vec<String>,
+    /// Each entry as `<location> <type> <size> <sha256 or -> <path>`.
+    pub(crate) entries: Vec<String>,
+    pub(crate) reset_millis: u64,
+}
+
+/// Lists, in a pod's first container, every entry of `/tmp` outside
+/// `HOME` (`$1`, empty for none), of `HOME` and of `/dev/shm`, one line
+/// each with its type, its size and a file's SHA-256, then the lines of
+/// `/proc/sysvipc/{shm,msg,sem}` and the native addons beneath
+/// `/workspace` (the sealed layers included) whose bytes name `mq_open`
+/// (#299, ADR-086 known limit 1). It writes nothing.
+const SCRATCH_LISTING: &str = "PATH=/usr/bin:/bin; h=$1; \
+one() { if [ ! -d \"$2\" ]; then echo \"absent $1\"; return 0; fi; \
+if [ \"$1\" = tmp ] && [ -n \"$h\" ]; then \
+find \"$2\" -xdev -mindepth 1 -path \"$h\" -prune -o -printf '%y %s %p\\n'; \
+else find \"$2\" -xdev -mindepth 1 -printf '%y %s %p\\n'; fi | \
+while IFS=' ' read -r y z p; do \
+if [ \"$y\" = f ]; then x=$(sha256sum < \"$p\" | cut -c1-64); else x=-; fi; \
+echo \"entry $1 $y $z $x $p\"; done; }; \
+one tmp /tmp; [ -z \"$h\" ] || one home \"$h\"; one shm /dev/shm; \
+for f in shm msg sem; do if [ -r /proc/sysvipc/$f ]; then \
+echo \"sysvipc $f $(wc -l < /proc/sysvipc/$f)\"; else echo \"sysvipc $f absent\"; fi; done; \
+echo \"addons $(find /workspace -name '*.node' -type f 2>/dev/null | wc -l)\"; \
+find /workspace -name '*.node' -type f -exec grep -l -a mq_open {} + 2>/dev/null | \
+while IFS= read -r f; do echo \"mq_open $f\"; done; echo end";
 
 impl Recorder {
     /// Leaves out (or prints again) the line of every exec and the tails
@@ -525,6 +563,13 @@ impl Recorder {
         if words.first() == Some(&"/bin/sh") && words.get(3) == Some(&"boneli-artifact") {
             let kind = if words.len() == 5 { "start" } else { "append" };
             return format!("artifact {kind}");
+        }
+        // The reset of the open's scratch (#299, ADR-086): the script with
+        // the name `boneli-reset` as `$0`.
+        if words.first() == Some(&"/bin/sh")
+            && words.get(3) == Some(&boneli_replica_toml::pod::RESET_NAME)
+        {
+            return String::from("reset");
         }
         // The code-check probe's writes (ADR-080, D3): the look after
         // setup, the start line and the appends under the name
@@ -609,7 +654,120 @@ impl Recorder {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
+    /// The listings before each reset of `sandbox`'s scratch, in order.
+    pub(crate) fn scratch_of(&self, sandbox: &SandboxId) -> Vec<ScratchListing> {
+        self.scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|l| l.sandbox == sandbox.as_str())
+            .cloned()
+            .collect()
+    }
+
+    /// Lists what the open left before the reset `command` (#299,
+    /// ADR-086), in its container, prints the counts per location and
+    /// every file, and keeps the entries.
+    fn list_scratch(&self, id: &SandboxId, command: &Command, folders: Vec<String>) -> Vec<String> {
+        let listing = Command {
+            container: command.container.clone(),
+            program: String::from("/bin/sh"),
+            args: vec![
+                String::from("-c"),
+                String::from(SCRATCH_LISTING),
+                String::from("boneli-listing"),
+                self.home.clone().unwrap_or_default(),
+            ],
+            environment: Vec::new(),
+        };
+        let limits = Limits {
+            wall_ms: 600_000,
+            output_bytes: 64 << 20,
+        };
+        let out = match self.pod.exec(id, &listing, &limits) {
+            Ok(out) if out.status == ExitStatus::Code(0) => out,
+            other => panic!(
+                "listing the scratch: {:?}",
+                other.map(|o| (o.status, Recorder::tail(&o.stderr)))
+            ),
+        };
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(text.ends_with("end\n"), "the listing ended early: {text}");
+        let n = self
+            .scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|l| l.sandbox == id.as_str())
+            .count();
+        let when = if n == 0 {
+            "the first reset (after setup, or the only one)"
+        } else {
+            "the second reset (at the end of the open)"
+        };
+        let entries: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("entry "))
+            .map(str::to_owned)
+            .collect();
+        for location in ["tmp", "home", "shm"] {
+            let of: Vec<Vec<&str>> = entries
+                .iter()
+                .map(|e| e.splitn(5, ' ').collect::<Vec<_>>())
+                .filter(|f| f.len() == 5 && f[0] == location)
+                .collect();
+            let count = |kind: &str| of.iter().filter(|f| f[1] == kind).count();
+            let files: Vec<&Vec<&str>> = of.iter().filter(|f| f[1] == "f").collect();
+            let bytes: u64 = files.iter().filter_map(|f| f[2].parse::<u64>().ok()).sum();
+            let absent = text.lines().any(|l| l == format!("absent {location}"));
+            println!(
+                "replica acceptance: scratch before {when} in {}: {location}{}: {} folder(s), {} \
+                 file(s), {} other, {bytes} B in files",
+                id.as_str(),
+                if absent { " (absent)" } else { "" },
+                count("d"),
+                files.len(),
+                of.len() - count("d") - files.len()
+            );
+            for f in files.iter().take(LISTED_FILES) {
+                println!(
+                    "replica acceptance:   {location} file {} {} B sha256 {}",
+                    f[4], f[2], f[3]
+                );
+            }
+            if files.len() > LISTED_FILES {
+                println!(
+                    "replica acceptance:   and {} more file(s)",
+                    files.len() - LISTED_FILES
+                );
+            }
+            for f in of.iter().filter(|f| f[1] != "d" && f[1] != "f") {
+                println!(
+                    "replica acceptance:   {location} {} {} B {}",
+                    f[1], f[2], f[4]
+                );
+            }
+        }
+        let others: Vec<&str> = text
+            .lines()
+            .filter(|l| {
+                l.starts_with("sysvipc ") || l.starts_with("addons ") || l.starts_with("mq_open ")
+            })
+            .collect();
+        println!(
+            "replica acceptance: scratch before {when} in {}: {}; addons with mq_open: {}; \
+             made folders {folders:?}",
+            id.as_str(),
+            others.join(", "),
+            others.iter().filter(|l| l.starts_with("mq_open ")).count()
+        );
+        entries
+    }
 }
+
+/// How many files of one location a listing prints.
+const LISTED_FILES: usize = 300;
 
 impl Sandbox for Recorder {
     fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
@@ -622,10 +780,43 @@ impl Sandbox for Recorder {
         command: &Command,
         limits: &Limits,
     ) -> Result<ExecResult, SandboxError> {
+        let what = self.what(command);
+        // Before a reset of the open's scratch, what the open left there
+        // (#299, ADR-086).
+        let listed = (what == "reset" && !self.quiet.load(Ordering::Relaxed)).then(|| {
+            let words: Vec<&str> = command.args.iter().map(String::as_str).collect();
+            let at = words
+                .iter()
+                .position(|w| *w == boneli_replica_toml::pod::RESET_NAME)
+                .expect("the reset's name");
+            let folders: Vec<String> = words[at + 4..].iter().map(|w| (*w).to_owned()).collect();
+            let entries = self.list_scratch(id, command, folders.clone());
+            (folders, entries)
+        });
         let started = Instant::now();
         let result = self.pod.exec(id, command, limits);
         let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let what = self.what(command);
+        if let Some((folders, entries)) = listed {
+            let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+            scratch.push(ScratchListing {
+                sandbox: id.as_str().to_owned(),
+                folders,
+                entries,
+                reset_millis: millis,
+            });
+            let of_pod: Vec<u64> = scratch
+                .iter()
+                .filter(|l| l.sandbox == id.as_str())
+                .map(|l| l.reset_millis)
+                .collect();
+            println!(
+                "replica acceptance: scratch reset {} of {}: {:.3} s, {:.3} s for the pod so far",
+                of_pod.len(),
+                id.as_str(),
+                millis as f64 / 1_000.0,
+                of_pod.iter().sum::<u64>() as f64 / 1_000.0
+            );
+        }
         let data_step = command
             .environment
             .iter()
@@ -1317,6 +1508,12 @@ pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>) -> Shipped {
             .map(|a| a.destination.clone())
             .collect(),
         seed_suffix: format!("/{}", data.seed_database),
+        home: Named::of(&loaded)
+            .iter()
+            .flat_map(|n| n.environment.iter())
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| v.clone()),
+        scratch: Mutex::new(Vec::new()),
         checks: loaded
             .checks
             .declared()
@@ -1585,9 +1782,11 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     };
     let mut first_added = Vec::new();
     let mut first_outside = std::collections::BTreeSet::new();
+    let mut first_scratch = Vec::new();
     let mut first_open = |pod: &ReplicaPodId| {
         first_added = judge.check(pod, "the first base pod", workspace, &[], None);
         first_outside = open_check::outside_workspace(pods, pod, "the first base pod");
+        first_scratch = recorder.scratch_of(&pods.sandbox(pod).expect("the pod's sandbox"));
     };
     // Pod K: the checks on the base in a pod of their own, before the
     // main pod, whose runs must equal them. Without checks the first pod on
@@ -1655,6 +1854,40 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     let added = judge.check(&pod, "the main pod", workspace, &[], Some(&first_added));
     judge.same_paths(&first_added, &added);
     let outside = open_check::outside_workspace(pods, &pod, "the main pod");
+    // What the two base opens left before each of their resets (#299,
+    // ADR-086), by entry with its SHA-256: printed, not asserted.
+    let main_scratch = recorder.scratch_of(&pods.sandbox(&pod).expect("the pod's sandbox"));
+    for (n, (a, b)) in first_scratch.iter().zip(&main_scratch).enumerate() {
+        let (a, b): (
+            std::collections::BTreeSet<&String>,
+            std::collections::BTreeSet<&String>,
+        ) = (a.entries.iter().collect(), b.entries.iter().collect());
+        println!(
+            "replica acceptance: scratch before reset {} of the two base opens: {} and {} \
+             entries, {} the same (type, size, SHA-256, path), only in the first {:?}, only in \
+             the second {:?}",
+            n + 1,
+            a.len(),
+            b.len(),
+            a.intersection(&b).count(),
+            a.difference(&b).take(50).collect::<Vec<_>>(),
+            b.difference(&a).take(50).collect::<Vec<_>>()
+        );
+    }
+    println!(
+        "replica acceptance: scratch resets: {} in the first base pod ({:?} ms), {} in the main \
+         pod ({:?} ms)",
+        first_scratch.len(),
+        first_scratch
+            .iter()
+            .map(|l| l.reset_millis)
+            .collect::<Vec<_>>(),
+        main_scratch.len(),
+        main_scratch
+            .iter()
+            .map(|l| l.reset_millis)
+            .collect::<Vec<_>>()
+    );
     println!(
         "replica acceptance: outside the workspace: {} entries in one base open and not in the \
          other: {:?}",

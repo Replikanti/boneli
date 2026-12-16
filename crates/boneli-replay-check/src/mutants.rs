@@ -43,9 +43,9 @@ use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryBuildStore,
     MemoryDataSnapshot, MemoryEgress, MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence,
     MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica, MemorySandbox, MemoryTally,
-    MemoryVerifier, Pipeline, Program, ReplicaScript, Response, ScriptCheck, ScriptedFailure,
-    SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, script_command,
-    tree_patch, unpack_tree,
+    MemoryVerifier, Pipeline, Program, ReplicaScript, Response, ScratchReset, ScratchRun,
+    ScriptCheck, ScriptScratch, ScriptedFailure, SequentialIds, StepClock, Tree, VerifierScript,
+    WORKSPACE, Write, pack_tree, script_command, tree_patch, unpack_tree,
 };
 
 use crate::isolation;
@@ -4166,6 +4166,72 @@ enum ReplicaBug {
     AdoptSkipsUndeclared,
     /// `adopt` keeps a check named twice once instead of refusing it.
     AdoptDedupsChecks,
+    /// A `Verify` pod's scratch storage is never emptied: its runs see
+    /// what setup and the data steps left in `/tmp`, beneath `HOME` and in
+    /// `/dev/shm` (#299, ADR-086).
+    KeepsScratch,
+    /// The reset empties `/tmp` and leaves `/dev/shm`.
+    ResetsOnlyTmp,
+    /// The reset runs after setup only, so what the data steps write
+    /// stays.
+    ResetsAfterSetupOnly,
+    /// The reset runs at the end of the open only, so a check after setup
+    /// sees what setup wrote.
+    ResetsAtTheEndOnly,
+    /// `probe_checks` does not reset after setup, so its check after
+    /// setup sees what setup wrote.
+    ProbeKeepsSetupScratch,
+    /// The reset does not make `HOME` again.
+    MakesNoHome,
+    /// `Agent` pods without the tally's broker are reset too.
+    ResetsAgentPods,
+    /// `Agent` pods with the tally's broker are not reset, so the env
+    /// builder's counted runs see what setup left.
+    KeepsTallyScratch,
+    /// A reset that leaves an entry is taken as done.
+    IgnoresStuckScratch,
+}
+
+/// How the adapter of `bug` empties the scratch storage: the port's
+/// rule with the one part `bug` drops (#299, ADR-086).
+fn replica_scratch_reset(bug: ReplicaBug) -> ScratchReset {
+    let rule = ScratchReset::default();
+    match bug {
+        ReplicaBug::KeepsScratch => ScratchReset {
+            verify_pods: false,
+            ..rule
+        },
+        ReplicaBug::ResetsOnlyTmp => ScratchReset { shm: false, ..rule },
+        ReplicaBug::ResetsAfterSetupOnly => ScratchReset {
+            at_the_end: false,
+            ..rule
+        },
+        ReplicaBug::ResetsAtTheEndOnly => ScratchReset {
+            after_setup: false,
+            ..rule
+        },
+        ReplicaBug::ProbeKeepsSetupScratch => ScratchReset {
+            probe: false,
+            ..rule
+        },
+        ReplicaBug::MakesNoHome => ScratchReset {
+            folders: false,
+            ..rule
+        },
+        ReplicaBug::ResetsAgentPods => ScratchReset {
+            agent_pods: true,
+            ..rule
+        },
+        ReplicaBug::KeepsTallyScratch => ScratchReset {
+            tally_pods: false,
+            ..rule
+        },
+        ReplicaBug::IgnoresStuckScratch => ScratchReset {
+            fails_on_stuck: false,
+            ..rule
+        },
+        _ => rule,
+    }
 }
 
 struct ReplicaMutant {
@@ -5073,6 +5139,7 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         data_fails: false,
         overlapping: false,
         suite_pipelines: Vec::new(),
+        scratch: None,
     }
 }
 
@@ -5268,6 +5335,73 @@ fn replica_file_failure_script() -> ReplicaScript {
     s
 }
 
+/// The contract's configuration whose open writes outside the workspace
+/// (#299, ADR-086): [`replica_checks_first_script`]'s checks without its
+/// setup writes, the typecheck reporting findings when any file is in the
+/// scratch storage, and one suite per sub-check of
+/// `verify-runs-see-no-open-scratch`, each failing on what it names.
+fn replica_open_scratch_script() -> ReplicaScript {
+    let names = ["tmp", "shm", "data", "home"];
+    let setup = ["/tmp/setup", "/tmp/home/setup", "/dev/shm/setup"];
+    let data = ["/tmp/data", "/tmp/home/data", "/dev/shm/data"];
+    let owned = |list: &[&str]| list.iter().map(|p| String::from(*p)).collect::<Vec<_>>();
+    let run = |fails_on: &[&str], needs: &[&str]| ScratchRun {
+        fails_on: owned(fails_on),
+        needs: owned(needs),
+        needs_files: Vec::new(),
+    };
+    ReplicaScript {
+        min_passed: vec![1; names.len()],
+        suites: names
+            .iter()
+            .map(|name| {
+                replica_suite(
+                    name,
+                    ExitStatus::Code(0),
+                    vec![replica_case(
+                        &format!("src/a.{name}.test.ts"),
+                        "reads its scratch",
+                        CaseOutcome::Passed,
+                    )],
+                )
+            })
+            .collect(),
+        suffixes: names
+            .iter()
+            .map(|name| vec![format!(".{name}.test.ts")])
+            .collect(),
+        checks: replica_checks_first_script().checks,
+        scratch: Some(ScriptScratch {
+            checks: owned(&["/tmp/lint-cache"]),
+            setup: owned(&setup),
+            data: owned(&data),
+            folders: owned(&["/tmp/home"]),
+            runs: vec![
+                run(&setup[..2], &[]),
+                run(&setup[2..], &[]),
+                run(&data, &[]),
+                run(&[], &["/tmp/home"]),
+            ],
+            findings: vec![CodeCheck::Typecheck],
+            stuck: false,
+        }),
+        ..replica_script(1)
+    }
+}
+
+/// The contract's configuration whose setup leaves an entry that cannot
+/// be removed (#299, ADR-086).
+fn replica_stuck_scratch_script() -> ReplicaScript {
+    ReplicaScript {
+        scratch: Some(ScriptScratch {
+            setup: vec![String::from("/tmp/stuck")],
+            stuck: true,
+            ..ScriptScratch::default()
+        }),
+        ..replica_script(3)
+    }
+}
+
 fn replica_config(bytes: &[u8]) -> ReplicaConfig {
     ReplicaConfig {
         bytes: bytes.to_vec(),
@@ -5393,6 +5527,14 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                 ),
                 (b"replica-probe".to_vec(), replica_probe_script()),
                 (
+                    b"replica-open-scratch".to_vec(),
+                    replica_open_scratch_script(),
+                ),
+                (
+                    b"replica-stuck-scratch".to_vec(),
+                    replica_stuck_scratch_script(),
+                ),
+                (
                     b"replica-probe-after-only".to_vec(),
                     replica_probe_after_only_script(),
                 ),
@@ -5443,7 +5585,8 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                     }
                 }),
             ])
-            .with_policy(policy),
+            .with_policy(policy)
+            .with_scratch_reset(replica_scratch_reset(bug)),
             extra_pods: Mutex::new(0),
             first: Mutex::new(None),
             last_prepared: Mutex::new(None),
@@ -5544,6 +5687,8 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         checks_before_setup_failing: replica_config(b"replica-before-setup-failing"),
         setup_failing: replica_config(b"replica-setup-failing"),
         data_failing: replica_config(b"replica-data-failing"),
+        open_scratch: replica_config(b"replica-open-scratch"),
+        stuck_scratch: replica_config(b"replica-stuck-scratch"),
     }
 }
 
@@ -6169,6 +6314,22 @@ pub fn mutants() -> Vec<Mutant> {
             contract::replica::run(|| replicas(bug), &ReplicaPods)
         })
     };
+    let replica_scratch_run = |sub, bug| {
+        sub_mutant(
+            "Replica",
+            "verify-runs-see-no-open-scratch",
+            sub,
+            move || contract::replica::run(|| replicas(bug), &ReplicaPods),
+        )
+    };
+    let replica_scratch_check = |sub, bug| {
+        sub_mutant(
+            "Replica",
+            "later-checks-see-no-setup-scratch",
+            sub,
+            move || contract::replica::run(|| replicas(bug), &ReplicaPods),
+        )
+    };
     all.extend([
         sandbox("distinct-ids", SandboxBug::SameId),
         sandbox("copy-out-after-write", SandboxBug::Truncates),
@@ -6416,6 +6577,21 @@ pub fn mutants() -> Vec<Mutant> {
         replica_adopt_check("none-kept", ReplicaBug::AdoptKeepsAllWhenNone),
         replica_adopt_check("undeclared-refused", ReplicaBug::AdoptSkipsUndeclared),
         replica_adopt_check("twice-refused", ReplicaBug::AdoptDedupsChecks),
+        replica_scratch_run("tmp", ReplicaBug::KeepsScratch),
+        replica_scratch_run("shm", ReplicaBug::ResetsOnlyTmp),
+        replica_scratch_run("data", ReplicaBug::ResetsAfterSetupOnly),
+        replica_scratch_run("home", ReplicaBug::MakesNoHome),
+        replica_scratch_check("open-checked", ReplicaBug::ResetsAtTheEndOnly),
+        replica_scratch_check("probe", ReplicaBug::ProbeKeepsSetupScratch),
+        replica("agent-pods-keep-open-scratch", ReplicaBug::ResetsAgentPods),
+        replica(
+            "tally-pods-see-no-open-scratch",
+            ReplicaBug::KeepsTallyScratch,
+        ),
+        replica(
+            "stuck-scratch-fails-the-open",
+            ReplicaBug::IgnoresStuckScratch,
+        ),
     ]);
     let build_store = |clause, bug| {
         mutant("BuildStore", clause, move || {

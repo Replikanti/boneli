@@ -27,8 +27,9 @@ use boneli_domain::{
 };
 use boneli_memory::{
     GitCommit, MemoryBuildStore, MemoryEgress, MemoryEnvironmentAgent, MemoryEvidence, MemoryGit,
-    MemoryReplica, MemoryTally, Pipeline, Racy, ReplicaScript, Rerun, Response, ScriptedFailure,
-    SequentialIds, SetupCopy, StepClock, Surface, Tree, UnhandledShape,
+    MemoryReplica, MemoryTally, Pipeline, Racy, ReplicaScript, Rerun, Response, ScratchRun,
+    ScriptScratch, ScriptedFailure, SequentialIds, SetupCopy, StepClock, Surface, Tree,
+    UnhandledShape,
 };
 use std::sync::Arc;
 
@@ -180,6 +181,7 @@ fn sound() -> ReplicaScript {
         data_fails: false,
         overlapping: false,
         suite_pipelines: Vec::new(),
+        scratch: None,
     }
 }
 
@@ -1456,6 +1458,54 @@ fn counted_and_p1_pods_take_the_tally() {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_empty()
+    );
+}
+
+/// An agent's configuration whose suite is green only with what its setup
+/// left in the scratch storage (a `git config --global` beneath `HOME`)
+/// is not adopted: its counted runs, in pods with the tally's broker,
+/// start with that storage empty as every gate pod does, so the trial is
+/// red and names the missing file (#299, ADR-086, D1).
+#[test]
+fn a_configuration_green_only_on_setup_scratch_is_not_adopted() {
+    let config = "/tmp/home/.gitconfig";
+    let (_, report) = judged(ReplicaScript {
+        scratch: Some(ScriptScratch {
+            setup: vec![s(config)],
+            folders: vec![s("/tmp/home")],
+            runs: vec![ScratchRun {
+                needs_files: vec![s(config)],
+                ..ScratchRun::default()
+            }],
+            ..ScriptScratch::default()
+        }),
+        ..sound()
+    });
+    assert!(
+        !matches!(outcome(&report), BuildOutcome::Ready { .. }),
+        "adopted: {:?}",
+        outcome(&report)
+    );
+    assert_eq!(outcome(&report), BuildOutcome::Exhausted { attempts: 1 });
+    let refusal = format!("{:?}", report.build.feedback()[0].refusal);
+    assert!(
+        refusal.contains(&format!("needs the file {config}")),
+        "{refusal}"
+    );
+    // Without the file's need, the same configuration is adopted: the
+    // refusal is the reset's doing.
+    let (_, report) = judged(ReplicaScript {
+        scratch: Some(ScriptScratch {
+            setup: vec![s(config)],
+            folders: vec![s("/tmp/home")],
+            ..ScriptScratch::default()
+        }),
+        ..sound()
+    });
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { .. }),
+        "{:?}",
+        outcome(&report)
     );
 }
 

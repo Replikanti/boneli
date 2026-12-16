@@ -138,6 +138,14 @@ fn mutant_table_covers_every_clause() {
                     "adopt-keeps-only-kept-checks",
                     contract::replica::ADOPT_CHECK_CHECKS,
                 ),
+                (
+                    "verify-runs-see-no-open-scratch",
+                    contract::replica::SCRATCH_RUN_CHECKS,
+                ),
+                (
+                    "later-checks-see-no-setup-scratch",
+                    contract::replica::SCRATCH_CHECK_CHECKS,
+                ),
             ],
         ),
         // The isolation suite (ADR-055): every clause has sub-checks.

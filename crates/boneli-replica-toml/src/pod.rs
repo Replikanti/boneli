@@ -26,14 +26,26 @@
 //!   steps, loads it as the snapshot through `DataSnapshot`, drops the
 //!   seed and applies ADR-048's sizing rule to the file system of the
 //!   server's data directory before any copy. Any failure destroys the
-//!   pod. A `Verify` pod is refused, before it exists, when a service runs
-//!   in the first container, which holds the workspace (ADR-079, D1).
+//!   pod. A `Verify` pod, and an `Agent` pod with the tally's broker (the
+//!   env builder's counted and P1 pods), is refused, before it exists,
+//!   when a service runs in the first container, which holds the
+//!   workspace (ADR-079, D1; ADR-086, D1). The first container of such a
+//!   pod gets its scratch storage emptied
+//!   twice (#299, ADR-086): right after the setup steps and again once the
+//!   open is done, each one exec of [`RESET_SCRIPT`] under the tool limits,
+//!   which empties `/tmp` and `/dev/shm`, refuses a System V IPC object
+//!   and makes the configuration's scratch folders again; any other end
+//!   fails the open as `Setup` and destroys the pod, with none of the
+//!   script's output in the detail. Any other `Agent` pod keeps what its
+//!   open wrote.
 //!   **open_checked** opens a `Verify` pod the same way and runs
 //!   every declared check at its time (ADR-075, D3): one with
 //!   `after_setup = false` right after the create, before any service
 //!   starts and before any setup or data step, so no code of the
 //!   workspace has run when it reads the tree; one with `after_setup =
-//!   true` right after the setup steps, before the data steps.
+//!   true` right after the setup steps and the first reset, before the
+//!   data steps. **probe_checks** resets after setup only when a check
+//!   after setup follows, and not again: its pod ends after that check.
 //! - **run_data** and **test** make the run's copy on its first use, at most
 //!   `max_live_copies` of them. Before every suite command the report path
 //!   is removed, and after it the report is read with `cat` under
@@ -72,8 +84,10 @@
 //! (ADR-072, D4), `/bin/sh`, `/bin/mkdir` and `base64` when it declares
 //! artifacts (ADR-070, D4), and `/bin/sh`, `base64` and `head` when its
 //! code checks are probed (ADR-080, D3); `base64` and `head` in `/usr/bin`
-//! or `/bin`. A missing one fails the first exec that needs it, named in
-//! the detail. The database container must have the shell the data adapter
+//! or `/bin`; and for every `Verify` pod `/bin/sh`, with `find`, `chmod`,
+//! `mkdir` and `head` in `/usr/bin` or `/bin` (the scratch reset,
+//! ADR-086), whose absence fails the open as `Setup`. A missing one fails
+//! the first exec that needs it, named in the detail. The database container must have the shell the data adapter
 //! is built with, and `psql` and `stat` on the data environment's `PATH`.
 
 use std::collections::BTreeMap;
@@ -88,7 +102,8 @@ use boneli_app::{
     ImageStore, LayerRef, Limits, Phase, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
     PulledExemption, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData,
     Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, SnapshotId, SnapshotSource,
-    SuiteInfo, TestReport, WorkspaceBytes, cap_detail, overlapping_paths, plant_problem,
+    SuiteInfo, TALLY_BROKER, TestReport, WorkspaceBytes, cap_detail, overlapping_paths,
+    plant_problem,
 };
 use boneli_domain::RunId;
 use boneli_https::{Dial, Sha256};
@@ -275,6 +290,40 @@ impl Written {
         }
     }
 }
+
+/// Empties the scratch storage of the first container of a `Verify` pod
+/// or a pod with the tally's broker (#299, ADR-086 D1, D3): run as `/bin/sh -c RESET_SCRIPT boneli-reset
+/// /tmp /dev/shm /proc/sysvipc <folder>...`. For each of the two roots it
+/// gives every folder beneath it that lacks them its owner's rights, one
+/// at a time as `find` reaches it (`\;`, so a folder opens before `find`
+/// reads it), removes everything beneath it without following a link and
+/// without leaving its file system, and requires it to be an empty folder
+/// (exit 3). Then each System V IPC list (`$3/shm`, `msg`, `sem`) must
+/// hold its header line alone, read by the shell itself (exit 4; a list
+/// the kernel lacks passes). Last it makes each folder, its parents
+/// included, mode 0755 (exit 5). Exit 6: a tool it needs is missing. It
+/// prints nothing, on success or failure: the names beneath the roots
+/// are the workload's text. `find`, `chmod`, `mkdir` and `head` are
+/// looked up in `/usr/bin` and `/bin`, and only operators GNU and BusyBox
+/// `find` share are used.
+pub const RESET_SCRIPT: &str = "PATH=/usr/bin:/bin; umask 022; exec >/dev/null 2>&1; \
+for t in find chmod mkdir head; do command -v \"$t\" || exit 6; done; \
+for r in \"$1\" \"$2\"; do \
+[ -d \"$r\" ] && [ ! -L \"$r\" ] || exit 3; \
+find \"$r\" -xdev -mindepth 1 -type d ! -perm -700 -exec chmod u+rwx {} \\;; \
+find \"$r\" -xdev -mindepth 1 -delete; \
+[ -z \"$({ find \"$r\" -xdev -mindepth 1 || echo f; } | head -c 1)\" ] || exit 3; \
+done; \
+for f in shm msg sem; do [ -e \"$3/$f\" ] || continue; n=0; \
+while IFS= read -r l || [ -n \"$l\" ]; do n=$((n + 1)); [ \"$n\" -le 1 ] || exit 4; \
+done < \"$3/$f\" || exit 4; done; \
+shift 3; for d in \"$@\"; do mkdir -p -- \"$d\" && [ -d \"$d\" ] || exit 5; done";
+
+/// The name the scratch reset's shell runs under (`$0`).
+pub const RESET_NAME: &str = "boneli-reset";
+
+/// The shell [`RESET_SCRIPT`] runs under.
+pub const RESET_SHELL: &str = "/bin/sh";
 
 /// The variable [`PLANT_SCRIPT`] reads the content from.
 pub const PLANT_VARIABLE: &str = "C";
@@ -534,12 +583,23 @@ fn database_name_ok(name: &str) -> bool {
             .all(|(k, b)| b.is_ascii_lowercase() || b == b'_' || (k > 0 && b.is_ascii_digit()))
 }
 
-/// Refuses a `Verify` pod of a configuration with a service in the first
-/// container (ADR-079, D1). The gates judge the workspace once, after the
+/// Whether a pod starts its runs with empty scratch storage (#299,
+/// ADR-086, D1): a `Verify` pod, and an `Agent` pod with the tally's
+/// broker, the env builder's counted and P1 pods (ADR-072, D12), whose
+/// runs decide whether a configuration is adopted for the gates' pods.
+/// Every other `Agent` pod keeps what its open wrote.
+fn empties_scratch(phase: Phase, brokers: &[Broker]) -> bool {
+    phase == Phase::Verify || brokers.iter().any(|b| b.name.as_str() == TALLY_BROKER)
+}
+
+/// Refuses a pod of [`empties_scratch`] of a configuration with a service
+/// in the first container. The gates judge the workspace once, after the
 /// open, and a service runs until the pod is destroyed: in that container
 /// it could rewrite `/workspace` after the check and before a run, or
-/// write into a FIFO the open left at a runner path. `probe_checks` opens
-/// its pod as `Verify` too, so it is refused the same way.
+/// write into a FIFO the open left at a runner path (ADR-079, D1). The
+/// reset would also take its files from under it (ADR-086, D1).
+/// `probe_checks` opens its pod as `Verify` too, so it is refused the
+/// same way.
 fn service_beside_workspace(config: &Config) -> Result<(), ReplicaError> {
     let Some(first) = config.containers.first() else {
         return Ok(());
@@ -551,8 +611,10 @@ fn service_beside_workspace(config: &Config) -> Result<(), ReplicaError> {
     {
         Some(n) => Err(ReplicaError::Config {
             detail: format!(
-                "service {n} runs in the container {:?}, which holds the workspace, and outlives \
-                 the check of what the open wrote, so no Verify pod opens with it (ADR-079, D1)",
+                "service {n} runs in the container {:?}, which holds the workspace and the \
+                 scratch storage the open empties, and outlives the check of what the open \
+                 wrote, so no Verify pod and no pod with the tally's broker opens with it \
+                 (ADR-079, D1; ADR-086, D1)",
                 first.name.as_str()
             ),
         }),
@@ -1313,6 +1375,59 @@ where
         Ok(())
     }
 
+    /// Empties the scratch storage of the first container of a pod of
+    /// [`empties_scratch`] (#299, ADR-086): one exec of [`RESET_SCRIPT`]
+    /// there, under the tool limits, with no variable. `when` names the
+    /// point of the open in the detail. Any end but exit 0 is a `Setup`
+    /// error that names the reason by the script's exit and carries none
+    /// of its output: the names beneath the roots are the workload's.
+    fn reset_scratch(
+        &self,
+        id: &SandboxId,
+        config: &Config,
+        when: &str,
+    ) -> Result<(), ReplicaError> {
+        let mut args = vec![
+            String::from("-c"),
+            String::from(RESET_SCRIPT),
+            String::from(RESET_NAME),
+            String::from("/tmp"),
+            String::from("/dev/shm"),
+            String::from("/proc/sysvipc"),
+        ];
+        args.extend(crate::config::scratch_folders(config));
+        let limits = Limits {
+            wall_ms: TOOL_WALL_MS,
+            output_bytes: SMALL_OUTPUT_BYTES,
+        };
+        let first = &config.containers[0].name;
+        let reason = match self.exec(id, first, RESET_SHELL, args, Vec::new(), limits) {
+            Ok(out) => match out.status {
+                ExitStatus::Code(0) => return Ok(()),
+                ExitStatus::Code(3) => {
+                    String::from("an entry stayed beneath /tmp or /dev/shm, or a root is no folder")
+                }
+                ExitStatus::Code(4) => String::from("a System V IPC object stayed"),
+                ExitStatus::Code(5) => String::from("a folder could not be made"),
+                ExitStatus::Code(6) => {
+                    String::from("a tool is missing (find, chmod, mkdir or head)")
+                }
+                ExitStatus::TimedOut => {
+                    format!("the reset reached its wall limit of {TOOL_WALL_MS} ms")
+                }
+                status => format!("the reset failed ({status:?})"),
+            },
+            // The sandbox's own detail is left out: an output bound it
+            // names may quote what the script printed.
+            Err(_) => String::from(
+                "the reset failed: the sandbox refused the exec or its output passed the bound",
+            ),
+        };
+        Err(ReplicaError::Setup {
+            detail: format!("scratch reset {when}: {reason} (ADR-086)"),
+        })
+    }
+
     /// One of the replica's own commands in the database container.
     fn data_command(
         &self,
@@ -1517,6 +1632,7 @@ where
             }
             _ => {}
         }
+        let empties = empties_scratch(phase, &brokers);
         // The layer is counted as in use before the pod exists, so a
         // release in between cannot take it.
         let (config, at_prepare, layer) = {
@@ -1525,7 +1641,7 @@ where
                 .prepared
                 .get_mut(prepared.as_str())
                 .ok_or(ReplicaError::UnknownPrepared)?;
-            if phase == Phase::Verify {
+            if empties {
                 service_beside_workspace(&p.config)?;
             }
             p.open += 1;
@@ -1609,7 +1725,7 @@ where
                 return Err(failed(format!("creating the pod: {e}")));
             }
         };
-        let (data, first) = match self.open_in(&id, &config, opening) {
+        let (data, first) = match self.open_in(&id, &config, empties, opening) {
             Ok(opened) => opened,
             Err(e) => {
                 unuse();
@@ -1646,6 +1762,7 @@ where
         &self,
         id: &SandboxId,
         config: &Config,
+        empties: bool,
         opening: Opening<'_>,
     ) -> Result<(Option<PodData<D>>, ProbedChecks), ReplicaError> {
         // Each declared check at its time (ADR-075, D3): before any
@@ -1693,6 +1810,13 @@ where
         }
         self.services(id, config)?;
         self.setup(id, config)?;
+        // A pod of `empties_scratch` starts its later checks and the data
+        // steps with empty scratch storage in its first container, and its
+        // runs too (#299, ADR-086, D1): reset after setup, and again once
+        // the open is done. Any other pod keeps what its open wrote.
+        if empties {
+            self.reset_scratch(id, config, "after setup")?;
+        }
         if let Some(files) = &files {
             let mut kept = Vec::with_capacity(files.len());
             for (n, file) in files {
@@ -1713,6 +1837,10 @@ where
             Some(data) => Some(self.data(id, config, data)?),
             None => None,
         };
+        if empties {
+            // The snapshot lives in the pod and goes when it is destroyed.
+            self.reset_scratch(id, config, "at the end of the open")?;
+        }
         runs.sort_by_key(|r| r.check);
         Ok((data, ProbedChecks { runs, skipped }))
     }
