@@ -3115,16 +3115,16 @@
    "title": "Fix gate: a per-fix probe proves each configured check reads the files the fix changes",
    "epic": null,
    "order": 122,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "2f4c2e89",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 315,
    "note": "",
-   "updated_at": "2026-12-16T00:16:38+00:00",
+   "updated_at": "2026-12-16T01:30:36+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3316,14 +3316,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-14T23:25:15+00:00",
-   "issue": 288,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #302 open"
-  },
   {
    "at": "2026-12-15T03:23:58+00:00",
    "issue": 304,
@@ -3715,6 +3707,14 @@
    "to": "plan-review",
    "by": "7a741493",
    "note": null
+  },
+  {
+   "at": "2026-12-16T01:30:36+00:00",
+   "issue": 296,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "2f4c2e89",
+   "note": null
   }
  ],
  "open": [
@@ -3743,7 +3743,7 @@
   314
  ],
  "xopen": [],
- "updated_at": "2026-12-16T01:15:00+00:00",
+ "updated_at": "2026-12-16T01:30:36+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
