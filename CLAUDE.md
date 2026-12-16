@@ -619,7 +619,11 @@ path at the end of the main pod, and pods L and T through
 `probe_checks`, where the lint must report L and stay clean on T and the
 typecheck the other way round (T's TypeScript codes and the writes'
 execs and seconds printed), once on the drawn places and once with one
-place in `packages/platform/types`, which setup compiles. On both
+place in `packages/platform/types`, which setup compiles; then the
+per-fix probe of the fix gate (#296, ADR-084 D7) on a fix that appends
+a line comment to one file under `apps/api/v2` and one under
+`packages/app-store`: place pods P1 and P2 and one base pod for both
+checks, each timed, both checks `NotRead { places: 2, missed: 1 }`. On both
 replicas the driver judges what each open wrote into the workspace as
 the gates do (`open_check.rs`, ADR-079): two base opens must add the
 same paths and change or remove none, `.git` included; it prints the
@@ -641,12 +645,15 @@ of every `open`; `oci-acceptance` runs it too (about 4 to 5 minutes). Its
 the real `boneli-git-cli` over a `file://` scratch repository (the host's
 `git`) and the pod adapter: the fixture project plus a planted
 off-by-one and an excluded test file, prepared once through the egress,
-then the reproduction gate, three citations and the fix gate on sixteen
-fixes (it passes; it edits the test; the two backstop forms after the
+then the reproduction gate, three citations and the fix gate on
+nineteen fixes (it passes, both checks `Passed { places: 1 }` after the
+per-fix probe, ADR-084; it edits the test; the two backstop forms after the
 patch policy passed them; it breaks only the excluded file; its second
 case exits the process after a timer, and after a microtask, which fails
 the job; a test that fails only on its first run in a pod; with lint and
-typecheck stand-ins (`node --check`, ADR-075), a fix that adds a file
+typecheck stand-ins (`node --check`, ADR-075, each also failing on its
+own plant line, the lint skipping what `lint.skip` names), a fix that
+adds a file
 that is no valid JavaScript and, on a second commit whose base fails
 both checks, a fix that keeps it and one that repairs it; and a fix
 that adds a comment, under a cause shared by a whole pod, a flag file
@@ -655,14 +662,18 @@ and F2, where ADR-065's two-pod rule gives `Passed` and the gate is
 inconclusive, ADR-074; and three fixes that change only a script setup
 runs, ADR-079: its open rewrites the test file, which fails the job in
 pod F before any run, or makes an absent runner path a FIFO or an empty
-folder, which the check cannot see and no run passes), 69 `Verify`
-pods in all (a fix that passes on the fix's pod also opens T2 and F2,
-ADR-074), each checked to be `Verify`, without a
+folder, which the check cannot see and no run passes; and three fixes
+of the per-fix probe, ADR-084: one that adds a script no check reads,
+`NotRead`, one that also changes a test file only the lint reads, the
+typecheck `NotRead` after a base pod, and one that adds `lint.skip`
+naming the file it fixes, `SwitchedOff`, which fails the gate), 94
+`Verify` pods in all (a fix that passes on the fix's pod also opens T2
+and F2, ADR-074, then its probe pods, ADR-084), each checked to be
+`Verify`, without a
 broker and from the base, the base with the test or the base with the
 fix. It needs `BONELI_SHIM_BINARY` and `BONELI_EGRESS_BINARY` and prints
-every open, export, run and close with its time and report, each gate's
-total
-and the ranges ADR-065 D8 and ADR-074 D4 take. Its `pod_order::*`
+every open, export, run, close and probe pod with its time and report,
+each gate's total and the ranges ADR-065 D8, ADR-074 D4 and ADR-084 take. Its `pod_order::*`
 tests (#285, ADR-076) measure whether a pod's outcome depends on the
 pod before it: chains of the gate's pod B (through `open_checked` when
 the configuration declares code checks, as the fix gate opens it,

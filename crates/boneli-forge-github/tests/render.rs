@@ -4,8 +4,8 @@ mod support;
 
 use boneli_domain::{
     Budget, BudgetDimension, CheckStatus, Citation, CodeCheckFailure, CodeCheckStatus, CommitSha,
-    EvidenceRef, NotConfiguredReason, Overrun, RunId, TestStatus, TicketSource, UnknownCause,
-    Usage,
+    EvidenceRef, Misses, NotConfiguredReason, Overrun, RunId, TestStatus, TicketSource,
+    UnknownCause, Usage,
 };
 use boneli_forge_github::render::{
     self, MAX_BODY, MAX_FIXED, MAX_QUESTIONS, MAX_TITLE, check_status_label, code_check_label,
@@ -563,10 +563,10 @@ fn every_status_has_a_distinct_label() {
     let text = pull_request_body(&request, &repository()).text;
     assert!(text.contains("| Reproduction test | fails on an assertion | times out |"));
     assert!(text.contains("| Lint | not run | failed (findings with the fix) |"));
-    request.checks.typecheck = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead {
-        places: NonZeroU32::new(3).expect("not 0"),
-        missed: NonZeroU32::MIN,
-    });
+    request.checks.typecheck = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead(
+        Misses::new(NonZeroU32::new(3).expect("not 0"), NonZeroU32::MIN)
+            .expect("missed at most places"),
+    ));
     let text = pull_request_body(&request, &repository()).text;
     assert!(text.contains(
         "| Typecheck | not run | not configured (did not read 1 of 3 changed files probed) |"
@@ -588,10 +588,9 @@ fn every_code_check_status(n: u32) -> Vec<CodeCheckStatus> {
         S::NotConfigured(R::NotProbed),
         S::NotConfigured(R::NoPlace),
         S::NotConfigured(R::Unprobeable { files: n }),
-        S::NotConfigured(R::NotRead {
-            places: n,
-            missed: n,
-        }),
+        S::NotConfigured(R::NotRead(
+            Misses::new(n, n).expect("missed at most places"),
+        )),
         S::NotConfigured(R::SetupChangedPlace { places: n }),
         S::NotConfigured(R::TooManyPlaces { places: n }),
     ]
@@ -648,8 +647,8 @@ fn code_check_labels_name_their_reason() {
                     vec![1, missed.get()]
                 }
                 CodeCheckStatus::NotConfigured(R::Unprobeable { files }) => vec![files.get()],
-                CodeCheckStatus::NotConfigured(R::NotRead { places, missed }) => {
-                    vec![missed.get(), places.get()]
+                CodeCheckStatus::NotConfigured(R::NotRead(m)) => {
+                    vec![m.missed().get(), m.places().get()]
                 }
                 CodeCheckStatus::NotConfigured(
                     R::SetupChangedPlace { places } | R::TooManyPlaces { places },

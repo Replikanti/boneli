@@ -100,27 +100,25 @@ pub enum NotConfiguredReason {
     /// did not pass, or no per-fix probe ran.
     NotProbed,
     /// The fix changes no file of the check's extension family except the
-    /// reproduction test, so the probe has nothing to cover.
+    /// reproduction test, and for the typecheck no JavaScript file either,
+    /// so the probe has nothing to cover.
     NoPlace,
     /// Changed files of the check's extension family that are not the
     /// reproduction test and cannot be places: a path rule refuses them (a
     /// declaration extension, a `.config.` name, a component starting with
     /// `.`, `node_modules`, over 1,024 bytes), or their content does (not
-    /// UTF-8, a suppression token, too large with the plants). Runner paths
-    /// never count here: the gate refuses a fix that changes one before
-    /// any pod (ADR-084, D1).
+    /// UTF-8, a suppression token, 1,048,576 bytes or more with the
+    /// plants). For the typecheck in a tree whose typecheck family is
+    /// TypeScript only, every changed JavaScript file but the reproduction
+    /// test counts too: `tsc` may read it under `allowJs`, and it is never
+    /// a typecheck place. Runner paths never count here: the gate refuses
+    /// a fix that changes one before any pod (ADR-084, D1).
     Unprobeable {
         /// How many.
         files: NonZeroU32,
     },
     /// The check did not report its plant in some changed files.
-    NotRead {
-        /// The changed files the check's runs saw planted; a place setup
-        /// changed is not one of them.
-        places: NonZeroU32,
-        /// Those whose plant the check did not report, at most `places`.
-        missed: NonZeroU32,
-    },
+    NotRead(Misses),
     /// Setup changed a place, so a check after setup saw no plant there.
     SetupChangedPlace {
         /// The changed files planted.
@@ -133,6 +131,41 @@ pub enum NotConfiguredReason {
         /// typecheck, each once: what the cap counts (ADR-084, D3).
         places: NonZeroU32,
     },
+}
+
+/// The counts of [`NotConfiguredReason::NotRead`] (ADR-084, D5 row 3):
+/// the changed files the check's runs saw planted and those whose plant it
+/// did not report, at most as many. One checked value, so every holder of
+/// a `NotRead` (the gate, the in-memory store, the run log's decoder)
+/// accepts exactly the same counts: `missed` above `places` cannot be
+/// built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Misses {
+    places: NonZeroU32,
+    missed: NonZeroU32,
+}
+
+impl Misses {
+    /// The counts, or `None` when `missed` exceeds `places`.
+    pub const fn new(places: NonZeroU32, missed: NonZeroU32) -> Option<Misses> {
+        if missed.get() <= places.get() {
+            Some(Misses { places, missed })
+        } else {
+            None
+        }
+    }
+
+    /// The changed files the check's runs saw planted; a place setup
+    /// changed is not one of them.
+    pub const fn places(self) -> NonZeroU32 {
+        self.places
+    }
+
+    /// Those whose plant the check did not report, at most
+    /// [`Misses::places`].
+    pub const fn missed(self) -> NonZeroU32 {
+        self.missed
+    }
 }
 
 impl CodeCheckStatus {
@@ -475,10 +508,9 @@ pub(crate) fn every_code_check_status() -> Vec<CodeCheckStatus> {
         all.push(S::Passed { places: n });
         all.push(S::Failed(CodeCheckFailure::SwitchedOff { missed: n }));
         all.push(S::NotConfigured(R::Unprobeable { files: n }));
-        all.push(S::NotConfigured(R::NotRead {
-            places: n,
-            missed: n,
-        }));
+        all.push(S::NotConfigured(R::NotRead(
+            Misses::new(n, n).expect("missed equal to places"),
+        )));
         all.push(S::NotConfigured(R::SetupChangedPlace { places: n }));
         all.push(S::NotConfigured(R::TooManyPlaces { places: n }));
     }
@@ -836,5 +868,27 @@ mod tests {
             fix_gate(&checks),
             GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint))
         );
+    }
+
+    /// `NotRead`'s counts: `missed` up to `places` is built, one more is
+    /// refused, at 1 and at the largest counts (ADR-084, D6).
+    #[test]
+    fn misses_refuse_more_missed_than_places() {
+        let n = |v: u32| NonZeroU32::new(v).expect("not 0");
+        for (places, missed, built) in [
+            (1, 1, true),
+            (3, 1, true),
+            (3, 3, true),
+            (3, 4, false),
+            (1, 2, false),
+            (u32::MAX, u32::MAX, true),
+            (u32::MAX - 1, u32::MAX, false),
+        ] {
+            let got = Misses::new(n(places), n(missed));
+            assert_eq!(got.is_some(), built, "{places} {missed}");
+            if let Some(m) = got {
+                assert_eq!((m.places().get(), m.missed().get()), (places, missed));
+            }
+        }
     }
 }

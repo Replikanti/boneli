@@ -622,6 +622,12 @@ ADR is accepted on that evidence.
      check runs another tool needs that tool's names, caches included,
      added to the list, from its documentation, in the pull request that
      declares the check; #233's second part declares Biome and tsc only.
+     ADR-084 narrows this: its per-fix probe fails a fix that switches a
+     check off for a file it modifies, up to 4 changed files, on a base
+     where the check is clean. What stays open is in ADR-084's known
+     limits; #314 takes those for files the fix adds, fixes over the cap
+     of 4 places, files the fix does not change and a red or broken
+     base, and the others close as they state.
   4. **A check with `after_setup = true` runs after setup's commands**,
      which execute files of the tree, and before the data steps, whose
      seed program imports most of the repository (D3). **Closed by the
