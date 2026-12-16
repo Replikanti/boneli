@@ -220,18 +220,19 @@ measured on a build).
    as its superuser and make it start a program (`COPY ... TO PROGRAM`)
    that lives until the pod is destroyed (Context, derived, not run).
    Beyond what a fix can already do in SQL, where triggers, functions,
-   views and rules in the template shape what every run's queries see, such a process adds what SQL cannot:
-   acting at a time of its own choosing during a run (changing a run's
-   copy after the test started), listening on a loopback port or an
-   abstract socket name of the pod's shared network namespace that a
-   run reaches, and writing the server's own files. A fix's code runs
-   only in the fix's own pods, so the reproduction could pass there
-   through a channel pod T never had. This needs a deliberately hostile
-   fix and is not closed here: neither reset, ADR-079's check nor the
-   patch policy sees it. Closure: #324 (operator decision on PR #318).
-   It has to be on the server's side: another role in the data steps' and
-   the runs' URLs does not help while any process in the pod can still
-   log in as the superuser over loopback.
+   views and rules in the template shape what every run's queries see,
+   such a process adds what SQL cannot: acting at a time of its own
+   choosing during a run (changing a run's copy after the test started),
+   listening on a loopback port or an abstract socket name of the pod's
+   shared network namespace that a run reaches, and writing the server's
+   own files. A fix's code runs only in the fix's own pods, so the
+   reproduction could pass there through a channel pod T never had. This
+   needs a deliberately hostile fix and is not closed here: neither
+   reset, ADR-079's check nor the patch policy sees it. Closure: #324
+   (operator decision on PR #318). It has to be on the server's side:
+   another role in the data steps' and the runs' URLs does not help
+   while any process in the pod can still log in as the superuser over
+   loopback.
 
 ## Consequences
 
