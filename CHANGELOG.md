@@ -2734,6 +2734,19 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   0.215 s per pod on the shipped replicas on both legs
   (`replica-acceptance` runs 49712926715, 49734405072, 49818041892 and
   49830535293).
+- `Sandbox::export_with_skipped` and `Replica::export_with_skipped` (#305
+  part 1, ADR-089, proposed): the workspace `export` gives and, from the
+  same walk under the same freeze, the nodes the export skips, each
+  FIFO, socket and device and each directory that holds no name, at its
+  path with its kind, in git tree order. Mount points and what lies
+  beneath them are not listed. Each listed node is charged as an empty
+  file at its path against the export's byte cap. `export` is unchanged
+  and the gates do not call the new method yet (part 2). Contract clauses
+  `export-with-skipped-agrees-with-export`, `export-lists-skipped-nodes`
+  (Sandbox), `export-with-skipped-agrees` and
+  `closed-pod-export-with-skipped-is-unknown` (Replica), each with a
+  mutant, and regression mutants for a listing of the wrong kinds, in
+  byte order, with filled directories or with mount points.
 
 ### Changed
 

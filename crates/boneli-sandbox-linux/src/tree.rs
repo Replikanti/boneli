@@ -1,5 +1,6 @@
-//! Reading the trees a pod wrote: `copy_out`, `export` and `seal`'s copier
-//! (ADR-042, D5 and D6).
+//! Reading the trees a pod wrote: `copy_out`, `export`,
+//! `export_with_skipped` and `seal`'s copier (ADR-042, D5 and D6;
+//! ADR-089).
 //!
 //! The workspace is agent-written, and the runner that reads it holds the
 //! git token, so nothing here follows what the tree holds:
@@ -16,11 +17,15 @@
 //!   the same inode, a symlink is read with `readlinkat(fd, "")` and
 //!   carried raw.
 //! - FIFOs, sockets, devices (the 0:0 whiteout included) and empty
-//!   directories are skipped, as git skips them (ADR-010 left this to #8).
-//!   A mount point (`EXDEV`, a dependency bind) is not part of the
-//!   workspace and is skipped too. A hardlink is read as its content, once
-//!   per name. A file is `x` when its owner may execute it, else `f`; the
-//!   setuid, setgid and sticky bits do not count.
+//!   directories are skipped, as git skips them (ADR-010 left this to #8);
+//!   [`export_with_skipped`] lists them beside the export, each at its
+//!   path with its kind, from the same walk, charged against the byte cap
+//!   as an empty file's entry (ADR-089). A type the walk does not know
+//!   fails it. A mount point (`EXDEV`, a dependency bind) is not part of
+//!   the workspace and is skipped, never listed, with what lies beneath
+//!   it. A hardlink is read as its content, once per name. A file is `x`
+//!   when its owner may execute it, else `f`; the setuid, setgid and
+//!   sticky bits do not count.
 //! - Siblings are taken in the order of a git tree, where a directory sorts
 //!   as `name/`, so the entries come out in the byte order of their full
 //!   paths; the export encodes each into its output as it comes, under the
@@ -47,11 +52,14 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use boneli_app::{RelativePath, SandboxError, TreePath, TreePathProblem, overlapping_paths};
+use boneli_app::{
+    RelativePath, SandboxError, SkippedKind, SkippedNode, TreePath, TreePathProblem,
+    overlapping_paths,
+};
 use boneli_sys::fs::{Met, Open, open_beneath, read_dir, read_link};
 use boneli_workspace::{DEFAULT_MAX_NODES, Kind, MAGIC, PathRule};
 
@@ -350,6 +358,13 @@ pub enum Problem {
     MountPoint,
     /// It is a FIFO, a socket or a device, not a regular file.
     Special,
+    /// Its file type (`st_mode & S_IFMT`) is none the walk knows: no
+    /// directory, regular file, symlink, FIFO, socket or device (ADR-089,
+    /// D1). Linux has no other today, so this fails closed only.
+    UnknownType {
+        /// The type bits.
+        mode: u32,
+    },
     /// It is not a directory of the workspace (a seal path).
     NotADirectory,
     /// The file or directory cannot be read (its mode).
@@ -426,6 +441,9 @@ impl fmt::Display for Problem {
                 "is or lies beneath a mount point (a dependency), which is not part of the workspace",
             ),
             Problem::Special => f.write_str("is a FIFO, a socket or a device, not a file"),
+            Problem::UnknownType { mode } => {
+                write!(f, "is of a file type the walk does not know ({mode:o})")
+            }
             Problem::NotADirectory => f.write_str("is not a directory of the workspace"),
             Problem::Unreadable => f.write_str("cannot be read (its mode)"),
             Problem::Changed => f.write_str("changed while it was read"),
@@ -620,7 +638,26 @@ fn same(fd: &OwnedFd, before: &fs::Metadata, path: &[u8]) -> Result<(), TreeErro
 /// Repository metadata is carried: the snapshot's `.git` is part of the
 /// workspace, and `Git::diff` drops it (ADR-010, D1).
 pub fn export(root: BorrowedFd<'_>, caps: &Caps) -> Result<Vec<u8>, TreeError> {
-    export_measured(root, caps).map(|(bytes, _)| bytes)
+    export_walk(root, caps, false).map(|(bytes, _, _)| bytes)
+}
+
+/// [`export`] and the nodes it skipped, from the same walk (ADR-089, D1):
+/// every FIFO, socket and device and every directory that holds no name,
+/// at its path with its kind, in the order of a git tree
+/// ([`SkippedNode::tree_cmp`]), strictly ascending. A mount point and
+/// what lies beneath it, a directory that holds any name and the root are
+/// not listed. The export's bytes are exactly [`export`]'s.
+///
+/// Each listed node is charged [`ENTRY_BYTES`] and its path's length
+/// against `caps.bytes`, as an empty file at its path would be, and is
+/// not counted as a node (ADR-089, D2); a node past the cap is refused
+/// with [`Problem::TooManyBytes`] at its path. The listing is reserved
+/// once, at `caps.names` entries, so it never grows by a copy.
+pub fn export_with_skipped(
+    root: BorrowedFd<'_>,
+    caps: &Caps,
+) -> Result<(Vec<u8>, Vec<SkippedNode>), TreeError> {
+    export_walk(root, caps, true).map(|(bytes, skipped, _)| (bytes, skipped))
 }
 
 /// What a walk measured, for the tests of its bounds.
@@ -641,13 +678,22 @@ pub(crate) struct Measure {
 /// path checks. The reservation is address space; its pages become
 /// resident as they are written. A reservation the allocator refuses
 /// fails the export, it never aborts the runner.
+#[cfg(test)]
 pub(crate) fn export_measured(
     root: BorrowedFd<'_>,
     caps: &Caps,
 ) -> Result<(Vec<u8>, Measure), TreeError> {
-    let reserve = usize::try_from(caps.bytes.saturating_add(1)).unwrap_or(usize::MAX);
-    let mut out = Vec::new();
-    out.try_reserve_exact(reserve).map_err(|e| {
+    export_walk(root, caps, false).map(|(bytes, _, measure)| (bytes, measure))
+}
+
+/// The export's walk; with `lists`, the skipped nodes are listed and
+/// charged too ([`export_with_skipped`]).
+fn export_walk(
+    root: BorrowedFd<'_>,
+    caps: &Caps,
+    lists: bool,
+) -> Result<(Vec<u8>, Vec<SkippedNode>, Measure), TreeError> {
+    let reserve_failed = |e: std::collections::TryReserveError| {
         TreeError::at(
             b"",
             Problem::Io {
@@ -655,13 +701,26 @@ pub(crate) fn export_measured(
                 detail: e.to_string(),
             },
         )
-    })?;
+    };
+    let reserve = usize::try_from(caps.bytes.saturating_add(1)).unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    out.try_reserve_exact(reserve).map_err(reserve_failed)?;
     out.extend_from_slice(MAGIC);
     let mut walk = Walk::new(caps, MAGIC.len() as u64);
+    let mut sink = Encode::new(out);
+    if lists {
+        // Every listed node is a name the walk saw, so at most the name
+        // cap: reserved once, address space until it is written.
+        let mut skipped = Vec::new();
+        skipped
+            .try_reserve_exact(caps.names)
+            .map_err(reserve_failed)?;
+        sink.skipped = Some(skipped);
+        walk = walk.listing();
+    }
     let top = root
         .try_clone_to_owned()
         .map_err(|e| TreeError::at(b"", io_problem("dup", &e)))?;
-    let mut sink = Encode::new(out);
     walk.walk(top, b"", &mut sink)?;
     let mut encoded = sink.out;
     if encoded.len() as u64 > caps.bytes {
@@ -671,8 +730,11 @@ pub(crate) fn export_measured(
         ));
     }
     encoded.shrink_to_fit();
+    let mut skipped = sink.skipped.unwrap_or_default();
+    skipped.shrink_to_fit();
     Ok((
         encoded,
+        skipped,
         Measure {
             work: walk.work,
             held: walk.max_held,
@@ -799,6 +861,10 @@ trait Sink {
 
     /// The symlink at `path` with its raw target.
     fn link(&mut self, path: &[u8], target: Vec<u8>) -> Result<(), TreeError>;
+
+    /// The node at `path` the export skips, of `kind` (ADR-089, D1); the
+    /// walk hands it over only when it lists.
+    fn skipped(&mut self, path: &[u8], kind: SkippedKind) -> Result<(), TreeError>;
 }
 
 /// Bytes a file is read in, into the export's output.
@@ -810,12 +876,16 @@ const READ_CHUNK: usize = 64 << 10;
 /// passes the tree path rule, sorts after the one before it, and lies
 /// beneath no earlier entry. The nesting check keeps, as `from_sorted`
 /// does, only the earlier paths that are a string prefix of the previous
-/// one, at most 4,095 paths of at most [`PATH_MAX`] bytes.
+/// one, at most 4,095 paths of at most [`PATH_MAX`] bytes. With
+/// `skipped`, it lists the skipped nodes the walk hands it, each a tree
+/// path strictly after the one before in [`SkippedNode::tree_cmp`]'s
+/// order, so a walk that broke it fails closed too (ADR-089, D1).
 struct Encode {
     out: Vec<u8>,
     previous: Option<Vec<u8>>,
     prefixes: Vec<Vec<u8>>,
     chunk: Vec<u8>,
+    skipped: Option<Vec<SkippedNode>>,
 }
 
 impl Encode {
@@ -825,6 +895,7 @@ impl Encode {
             previous: None,
             prefixes: Vec::new(),
             chunk: vec![0; READ_CHUNK],
+            skipped: None,
         }
     }
 
@@ -901,6 +972,25 @@ impl Sink for Encode {
         self.out
             .extend_from_slice(&(target.len() as u64).to_be_bytes());
         self.out.extend_from_slice(&target);
+        Ok(())
+    }
+
+    fn skipped(&mut self, path: &[u8], kind: SkippedKind) -> Result<(), TreeError> {
+        let bad = |why: &str| TreeError::at(path, Problem::Format(why.to_string()));
+        let Some(listing) = self.skipped.as_mut() else {
+            return Err(bad("a skipped node handed to an export that does not list"));
+        };
+        let node = SkippedNode {
+            path: TreePath::parse(path).map_err(|e| bad(&format!("{e:?}")))?,
+            kind,
+        };
+        if listing
+            .last()
+            .is_some_and(|last| last.tree_cmp(&node) != cmp::Ordering::Less)
+        {
+            return Err(bad("not after the previous skipped node"));
+        }
+        listing.push(node);
         Ok(())
     }
 }
@@ -1157,6 +1247,14 @@ impl Sink for CopyInto<'_> {
             .map_err(|e| TreeError::at(path, io_problem("symlink", &e)))?;
         self.charge(path, fs::FileType::is_symlink)
     }
+
+    /// A seal lists nothing (ADR-089, D2): its walk never hands one over.
+    fn skipped(&mut self, path: &[u8], _: SkippedKind) -> Result<(), TreeError> {
+        Err(TreeError::at(
+            path,
+            Problem::Format("a seal lists no skipped node".to_string()),
+        ))
+    }
 }
 
 /// What a name of a directory is, by `fstat` of the name opened as itself.
@@ -1167,8 +1265,11 @@ enum Node {
         exec: bool,
     },
     Symlink,
-    /// A FIFO, a socket, a device or a mount point.
-    Skipped,
+    /// A FIFO, a socket or a device: skipped, and listed by
+    /// [`export_with_skipped`].
+    Special(SkippedKind),
+    /// A mount point: skipped, never listed.
+    MountPoint,
 }
 
 /// A name of a directory with what it is and its inode.
@@ -1270,6 +1371,9 @@ struct Walk<'c> {
     /// A seal's stop flag, set when the pod is being destroyed (ADR-057);
     /// `None` for the export, which runs to its end.
     stop: Option<&'c AtomicBool>,
+    /// Whether the walk hands the nodes it skips to its sink and charges
+    /// them ([`export_with_skipped`], ADR-089); never for a seal.
+    lists: bool,
 }
 
 impl<'c> Walk<'c> {
@@ -1283,7 +1387,44 @@ impl<'c> Walk<'c> {
             held: 0,
             max_held: 0,
             stop: None,
+            lists: false,
         }
+    }
+
+    /// The walk, listing the nodes it skips.
+    fn listing(self) -> Walk<'c> {
+        Walk {
+            lists: true,
+            ..self
+        }
+    }
+
+    /// Lists the skipped node at `path` when the walk lists: charges its
+    /// entry, [`ENTRY_BYTES`] and the path, against the byte cap and hands
+    /// it to `sink` (ADR-089, D2).
+    fn skip(
+        &mut self,
+        sink: &mut dyn Sink,
+        path: &[u8],
+        kind: SkippedKind,
+    ) -> Result<(), TreeError> {
+        if !self.lists {
+            return Ok(());
+        }
+        self.work += path.len() as u64;
+        let need = ENTRY_BYTES + path.len() as u64;
+        match self.caps.bytes.checked_sub(self.bytes) {
+            Some(left) if left >= need => self.bytes += need,
+            _ => {
+                return Err(TreeError::at(
+                    path,
+                    Problem::TooManyBytes {
+                        max: self.caps.bytes,
+                    },
+                ));
+            }
+        }
+        sink.skipped(path, kind)
     }
 
     /// The walk, stopping at the next name once `stop` is set.
@@ -1349,7 +1490,11 @@ impl<'c> Walk<'c> {
                 return Err(TreeError::at(&path, Problem::PathTooLong { max: PATH_MAX }));
             }
             let open = match node {
-                Node::Skipped => continue,
+                Node::MountPoint => continue,
+                Node::Special(kind) => {
+                    self.skip(sink, &path, kind)?;
+                    continue;
+                }
                 Node::Directory => Open::Directory,
                 Node::File { .. } => Open::Read,
                 Node::Symlink => Open::Path,
@@ -1363,9 +1508,13 @@ impl<'c> Walk<'c> {
             })?;
             let fd = self.reopen(parent, &name, &path, open, dev, ino)?;
             match node {
-                Node::Skipped => {}
+                Node::MountPoint | Node::Special(_) => {}
                 Node::Directory => {
                     let children = self.list(&fd, &mut path)?;
+                    if children.is_empty() {
+                        // No name at all, a mount point included.
+                        self.skip(sink, &path, SkippedKind::EmptyDirectory)?;
+                    }
                     self.hold();
                     // The parent stays open only as a checkpoint.
                     if depth % CHECKPOINT != 0 && stack[depth].dir.take().is_some() {
@@ -1529,7 +1678,7 @@ impl<'c> Walk<'c> {
             let opened = open_beneath(dir.as_fd(), &name, Open::Path);
             let (node, dev, ino) = match opened {
                 // A mount point: not part of the workspace.
-                Err(e) if Met::of(&e) == Met::MountPoint => (Node::Skipped, 0, 0),
+                Err(e) if Met::of(&e) == Met::MountPoint => (Node::MountPoint, 0, 0),
                 Err(e) => {
                     push_name(path, &name);
                     let problem = problem_of("openat2", &e, self.caps);
@@ -1538,7 +1687,6 @@ impl<'c> Walk<'c> {
                 Ok(fd) => {
                     push_name(path, &name);
                     let meta = stat(&fd, path)?;
-                    path.truncate(base);
                     let kind = meta.file_type();
                     let node = if kind.is_dir() {
                         Node::Directory
@@ -1548,9 +1696,23 @@ impl<'c> Walk<'c> {
                         }
                     } else if kind.is_symlink() {
                         Node::Symlink
+                    } else if kind.is_fifo() {
+                        Node::Special(SkippedKind::Fifo)
+                    } else if kind.is_socket() {
+                        Node::Special(SkippedKind::Socket)
+                    } else if kind.is_char_device() || kind.is_block_device() {
+                        Node::Special(SkippedKind::Device)
                     } else {
-                        Node::Skipped
+                        // No catch-all skip: a type the walk does not
+                        // know fails it (ADR-089, D1).
+                        return Err(TreeError::at(
+                            path,
+                            Problem::UnknownType {
+                                mode: meta.mode() & 0o170_000,
+                            },
+                        ));
                     };
+                    path.truncate(base);
                     (node, meta.dev(), meta.ino())
                 }
             };

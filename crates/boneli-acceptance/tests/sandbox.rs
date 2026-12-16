@@ -1103,6 +1103,13 @@ impl Sandbox for Timed {
         self.pod.export(id)
     }
 
+    fn export_with_skipped(
+        &self,
+        id: &SandboxId,
+    ) -> Result<boneli_app::WorkspaceExport, SandboxError> {
+        self.pod.export_with_skipped(id)
+    }
+
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         self.pod.seal(id, paths)
     }
@@ -1266,6 +1273,13 @@ impl Sandbox for Late {
 
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
         self.pod.export(id)
+    }
+
+    fn export_with_skipped(
+        &self,
+        id: &SandboxId,
+    ) -> Result<boneli_app::WorkspaceExport, SandboxError> {
+        self.pod.export_with_skipped(id)
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {

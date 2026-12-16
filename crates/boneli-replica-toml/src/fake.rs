@@ -93,7 +93,7 @@ use boneli_app::{
     CaseOutcome, Command, DataError, DataSnapshot, DatabaseCopy, ExecResult, ExitStatus,
     ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits, Phase, Pulled,
     Refusals, RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId, SandboxSpec,
-    ServiceRefusals, SnapshotId, SnapshotSource, TestCase,
+    ServiceRefusals, SkippedNode, SnapshotId, SnapshotSource, TestCase, WorkspaceExport,
 };
 use boneli_domain::RunId;
 
@@ -252,6 +252,8 @@ pub(crate) struct Knobs {
     pub(crate) reset_times_out: bool,
     /// [`RESET_SCRIPT`]'s output passes its limit.
     pub(crate) reset_floods: bool,
+    /// What `export_with_skipped` lists beside the workspace (ADR-089).
+    pub(crate) skipped: Vec<SkippedNode>,
 }
 
 /// What the fake reset prints when it fails: a name the workload chose,
@@ -1075,6 +1077,13 @@ impl Sandbox for FakeSandbox {
             .get(id.as_str())
             .map(|p| p.spec.workspace.as_bytes().to_vec())
             .ok_or(SandboxError::UnknownSandbox)
+    }
+
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        Ok(WorkspaceExport {
+            workspace: self.export(id)?,
+            skipped: self.inner().knobs.skipped.clone(),
+        })
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {

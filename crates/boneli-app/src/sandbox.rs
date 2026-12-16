@@ -19,10 +19,11 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::fmt;
 
 use crate::image::RootfsRef;
-use crate::path::RelativePath;
+use crate::path::{RelativePath, TreePath};
 
 /// The phase a sandbox serves (`docs/ARCHITECTURE.md`, "Isolation").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -226,6 +227,71 @@ impl WorkspaceBytes {
 impl fmt::Debug for WorkspaceBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "WorkspaceBytes({} bytes)", self.0.len())
+    }
+}
+
+/// What a node of the workspace is that the export skips, as git does
+/// (ADR-010; ADR-089, D1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkippedKind {
+    /// A directory that holds no name at all.
+    EmptyDirectory,
+    /// A FIFO.
+    Fifo,
+    /// A Unix socket.
+    Socket,
+    /// A character or block device, the 0:0 whiteout included.
+    Device,
+}
+
+/// A node of the workspace the export skips, at its full path
+/// ([`Sandbox::export_with_skipped`]; ADR-089, D1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedNode {
+    /// Its path in the workspace.
+    pub path: TreePath,
+    /// What it is.
+    pub kind: SkippedKind,
+}
+
+impl SkippedNode {
+    /// The order of a git tree, which a listing is in: by the bytes of the
+    /// path, with `/` appended for an empty directory. So an empty
+    /// directory `e` sorts after a FIFO `e.p` (`.` is below `/`), and two
+    /// nodes are equal in it only at the same path of the same directory
+    /// or non-directory sort (ADR-089, D1).
+    pub fn tree_cmp(&self, other: &SkippedNode) -> Ordering {
+        fn key(node: &SkippedNode) -> impl Iterator<Item = &u8> {
+            let slash: &[u8] = if node.kind == SkippedKind::EmptyDirectory {
+                b"/"
+            } else {
+                b""
+            };
+            node.path.as_bytes().iter().chain(slash)
+        }
+        key(self).cmp(key(other))
+    }
+}
+
+/// What [`Sandbox::export_with_skipped`] gives: the export and the nodes
+/// it skipped, from one walk of the workspace at one moment (ADR-089).
+/// Its `Debug` prints the workspace's length only, as
+/// [`WorkspaceBytes`]'s does.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WorkspaceExport {
+    /// The workspace, byte for byte what [`Sandbox::export`] gives.
+    pub workspace: Vec<u8>,
+    /// The nodes the export skipped, in the order of
+    /// [`SkippedNode::tree_cmp`], strictly ascending.
+    pub skipped: Vec<SkippedNode>,
+}
+
+impl fmt::Debug for WorkspaceExport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceExport")
+            .field("workspace", &format_args!("{} bytes", self.workspace.len()))
+            .field("skipped", &self.skipped)
+            .finish()
     }
 }
 
@@ -741,6 +807,27 @@ pub trait Sandbox {
     /// exports the workspace it was created from, byte for byte.
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError>;
 
+    /// The export and the nodes of the workspace it skipped, from one walk
+    /// at one moment (ADR-089, D1): [`WorkspaceExport::workspace`] is byte
+    /// for byte what [`Sandbox::export`] gives at that moment, and
+    /// [`WorkspaceExport::skipped`] lists
+    ///
+    /// - every FIFO, socket and device (character or block, the 0:0
+    ///   whiteout included), classified by what the node is, never by its
+    ///   name, at its full path, and
+    /// - every empty directory: one that holds no name at all.
+    ///
+    /// It lists no dependency mount point and nothing beneath one, no
+    /// directory that holds any name (its entries, its listed nodes or a
+    /// mount point imply it) and not the workspace's root. Hard links of
+    /// one node are one entry per name. The order is
+    /// [`SkippedNode::tree_cmp`]'s, strictly ascending. A walk that meets a
+    /// node of a kind it does not know fails rather than skips it. The
+    /// listing is charged against the same byte bound as the export, each
+    /// node as an empty file at its path (ADR-089, D2), so it can make the
+    /// call fail where `export` alone would not.
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError>;
+
     /// Seals these directories of a `Prepare` sandbox's workspace into a
     /// new layer, with a handle never issued before. Any other phase, no
     /// path, and two paths that overlap are `Failed`.
@@ -1163,5 +1250,25 @@ mod tests {
         for text in texts {
             assert!(!boneli_domain::values::is_blank(&text), "{text:?}");
         }
+    }
+
+    /// Tree order puts `/` after an empty directory's path, as git sorts
+    /// a tree's names (ADR-089, D1): `e.p` before `e`, `a/y` after `a.b`,
+    /// and two kinds at one path tell apart by the directory's slash.
+    #[test]
+    fn skipped_nodes_sort_in_tree_order() {
+        let node = |path: &[u8], kind| SkippedNode {
+            path: TreePath::parse(path).expect("a tree path"),
+            kind,
+        };
+        let empty = |path: &[u8]| node(path, SkippedKind::EmptyDirectory);
+        let fifo = |path: &[u8]| node(path, SkippedKind::Fifo);
+        assert_eq!(fifo(b"e.p").tree_cmp(&empty(b"e")), Ordering::Less);
+        assert_eq!(empty(b"e").tree_cmp(&fifo(b"e.p")), Ordering::Greater);
+        assert_eq!(fifo(b"a.b").tree_cmp(&empty(b"a/y")), Ordering::Less);
+        assert_eq!(fifo(b"e").tree_cmp(&empty(b"e")), Ordering::Less);
+        assert_eq!(fifo(b"e").tree_cmp(&fifo(b"e")), Ordering::Equal);
+        assert_eq!(empty(b"e").tree_cmp(&empty(b"e0")), Ordering::Less);
+        assert_eq!(fifo(b"e0").tree_cmp(&empty(b"e")), Ordering::Greater);
     }
 }

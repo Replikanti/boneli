@@ -29,10 +29,10 @@ use boneli_app::{
     ProbeFile, ProbedChecks, ProposalReport, PullRequest, Pulled, PulledExemption, Refusal,
     Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
     ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart,
-    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId,
-    SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession,
-    TallySessionId, TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier,
-    WorkspaceBytes, WorkspaceChanges, Written,
+    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SkippedKind,
+    SkippedNode, SnapshotId, SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally, TallyError,
+    TallyRecord, TallySession, TallySessionId, TestCase, TestReport, TreePath, TriageReport,
+    TriageRequest, Verifier, WorkspaceBytes, WorkspaceChanges, WorkspaceExport, Written,
 };
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, Change, Citation, CitationStatus, CommitSha, Entry,
@@ -1418,6 +1418,18 @@ enum SandboxBug {
     HidesFileAtParent,
     /// Regression: no layer is mounted over a workspace that holds files.
     RefusesTrackedWorkspaces,
+    /// `export_with_skipped` lists nothing (ADR-089).
+    SkippedNone,
+    /// Every listed node is an empty directory.
+    SkippedAllAsDirectory,
+    /// The listing is in the byte order of its paths, not tree order.
+    SkippedByteOrder,
+    /// A directory that holds only listed nodes is listed too.
+    SkippedFilledDirectory,
+    /// The dependency mount points are listed as empty directories.
+    SkippedMountPoint,
+    /// The workspace beside the listing drops the export's last entry.
+    SkippedWorkspaceDiffers,
 }
 
 /// Limits with room for anything the suite builds.
@@ -2256,6 +2268,52 @@ impl Sandbox for SandboxMutant {
         }
     }
 
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        let mut got = self.inner.export_with_skipped(id)?;
+        got.workspace = self.export(id)?;
+        let directory = |path: TreePath| SkippedNode {
+            path,
+            kind: SkippedKind::EmptyDirectory,
+        };
+        match self.bug {
+            SandboxBug::SkippedNone => got.skipped.clear(),
+            SandboxBug::SkippedAllAsDirectory => {
+                for node in &mut got.skipped {
+                    node.kind = SkippedKind::EmptyDirectory;
+                }
+            }
+            SandboxBug::SkippedByteOrder => got.skipped.sort_by(|a, b| a.path.cmp(&b.path)),
+            SandboxBug::SkippedFilledDirectory => {
+                let parents: Vec<SkippedNode> = got
+                    .skipped
+                    .iter()
+                    .flat_map(|node| tree_parents(&node.path))
+                    .map(directory)
+                    .collect();
+                for parent in parents {
+                    if !got.skipped.contains(&parent) {
+                        got.skipped.push(parent);
+                    }
+                }
+                got.skipped.sort_by(SkippedNode::tree_cmp);
+            }
+            SandboxBug::SkippedMountPoint => {
+                if let Some(spec) = self.spec_of(id) {
+                    got.skipped
+                        .extend(self.mounts(&spec).into_iter().map(directory));
+                    got.skipped.sort_by(SkippedNode::tree_cmp);
+                }
+            }
+            SandboxBug::SkippedWorkspaceDiffers => {
+                let mut tree = unpack_tree(&got.workspace).unwrap_or_default();
+                tree.pop_last();
+                got.workspace = pack_tree(&tree);
+            }
+            _ => {}
+        }
+        Ok(got)
+    }
+
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         if self.bug == SandboxBug::SealFollowsLinks
             && let Some(spec) = self.spec_of(id)
@@ -2420,6 +2478,10 @@ impl Sandbox for PooledSandbox {
         self.inner.export(&self.inner_of(id)?)
     }
 
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        self.inner.export_with_skipped(&self.inner_of(id)?)
+    }
+
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         self.inner.seal(&self.inner_of(id)?, paths)
     }
@@ -2502,6 +2564,17 @@ fn tree_beneath(inner: &TreePath, outer: &TreePath) -> bool {
         .as_bytes()
         .strip_prefix(outer.as_bytes())
         .is_some_and(|rest| rest.first() == Some(&b'/'))
+}
+
+/// Every proper parent of `path`, the shortest first.
+fn tree_parents(path: &TreePath) -> Vec<TreePath> {
+    let bytes = path.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'/')
+        .map(|(k, _)| tpath(&bytes[..k]))
+        .collect()
 }
 
 /// What the fixture's `refused` is refused.
@@ -2597,10 +2670,49 @@ fn sandbox_program(name: &str, code: i32) -> Program {
     }
 }
 
+/// What the fixture's `skip` writes (ADR-089, D4): a file and an empty
+/// directory in `skips/a`, an empty directory `skips/e` and a FIFO
+/// `skips/e.p`, which sort the other way round in tree order, a socket and
+/// a device.
+fn skip_writes() -> Vec<(RelativePath, Write)> {
+    vec![
+        (path("skips/a/x"), Write::File(b"x".to_vec())),
+        (
+            path("skips/a/y"),
+            Write::Skipped(SkippedKind::EmptyDirectory),
+        ),
+        (path("skips/e"), Write::Skipped(SkippedKind::EmptyDirectory)),
+        (path("skips/e.p"), Write::Skipped(SkippedKind::Fifo)),
+        (path("skips/sock"), Write::Skipped(SkippedKind::Socket)),
+        (path("skips/w"), Write::Skipped(SkippedKind::Device)),
+    ]
+}
+
+/// The listing `skip` leaves, in tree order.
+fn skip_listing() -> Vec<SkippedNode> {
+    [
+        ("skips/a/y", SkippedKind::EmptyDirectory),
+        ("skips/e.p", SkippedKind::Fifo),
+        ("skips/e", SkippedKind::EmptyDirectory),
+        ("skips/sock", SkippedKind::Socket),
+        ("skips/w", SkippedKind::Device),
+    ]
+    .into_iter()
+    .map(|(at, kind)| SkippedNode {
+        path: TreePath::from(path(at)),
+        kind,
+    })
+    .collect()
+}
+
 /// The sandbox fixture around `adapter`, built from the scripted programs:
 /// the ones of `boneli-memory`'s own contract test.
 fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbox::Workspace<S> {
     let inner = MemorySandbox::new(vec![
+        Program {
+            writes: skip_writes(),
+            ..sandbox_program("skip", 0)
+        },
         Program {
             writes: vec![(path("out/sub/result.txt"), Write::File(b"written".to_vec()))],
             ..sandbox_program("write", 0)
@@ -2814,6 +2926,8 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
         },
         end: sandbox_command(END),
         unstartable: sandbox_command("no-such-program"),
+        skip: sandbox_command("skip"),
+        skipped: skip_listing(),
     }
 }
 
@@ -4108,6 +4222,12 @@ enum ReplicaBug {
     PlantRefusalSwallowed,
     /// `export` of a closed pod is an empty workspace.
     ExportAfterClose,
+    /// `export_with_skipped` lists a node no open made (ADR-089).
+    ReplicaSkippedPhantom,
+    /// `export_with_skipped`'s workspace drops the export's last entry.
+    ReplicaSkippedWorkspaceDiffers,
+    /// `export_with_skipped` of a closed pod gives an empty export.
+    ReplicaSkippedClosedKnown,
     /// `adopt` keeps the input's minimums (ADR-072, D5).
     AdoptKeepsMinimums,
     /// `adopt` gives a configuration of the operator, whatever the input's
@@ -4912,6 +5032,31 @@ impl Replica for ReplicaMutant {
             (ReplicaBug::ExportAfterClose, Err(ReplicaError::UnknownPod)) => Ok(Vec::new()),
             (_, got) => got,
         }
+    }
+
+    fn export_with_skipped(&self, pod: &ReplicaPodId) -> Result<WorkspaceExport, ReplicaError> {
+        let mut got = match (self.bug, self.inner.export_with_skipped(pod)) {
+            (ReplicaBug::ReplicaSkippedClosedKnown, Err(ReplicaError::UnknownPod)) => {
+                return Ok(WorkspaceExport {
+                    workspace: Vec::new(),
+                    skipped: Vec::new(),
+                });
+            }
+            (_, got) => got?,
+        };
+        match self.bug {
+            ReplicaBug::ReplicaSkippedPhantom => got.skipped.push(SkippedNode {
+                path: tpath(b"phantom"),
+                kind: SkippedKind::Fifo,
+            }),
+            ReplicaBug::ReplicaSkippedWorkspaceDiffers => {
+                let mut tree = unpack_tree(&got.workspace).unwrap_or_default();
+                tree.pop_last();
+                got.workspace = pack_tree(&tree);
+            }
+            _ => {}
+        }
+        Ok(got)
     }
 
     fn adopt(
@@ -6348,6 +6493,11 @@ pub fn mutants() -> Vec<Mutant> {
         sandbox("limits-checked", SandboxBug::UncheckedLimits),
         sandbox("export-round-trip", SandboxBug::ExportEmpty),
         sandbox("export-sees-write", SandboxBug::ExportStale),
+        sandbox(
+            "export-with-skipped-agrees-with-export",
+            SandboxBug::SkippedWorkspaceDiffers,
+        ),
+        sandbox("export-lists-skipped-nodes", SandboxBug::SkippedNone),
         sandbox("copy-out-no-symlink", SandboxBug::FollowsLinks),
         sandbox("verify-without-brokers", SandboxBug::VerifyKeepsBrokers),
         sandbox("seal-prepare-only", SandboxBug::SealsAnyPhase),
@@ -6567,6 +6717,14 @@ pub fn mutants() -> Vec<Mutant> {
             ReplicaBug::PlantRefusalSwallowed,
         ),
         replica("closed-pod-export-is-unknown", ReplicaBug::ExportAfterClose),
+        replica(
+            "export-with-skipped-agrees",
+            ReplicaBug::ReplicaSkippedPhantom,
+        ),
+        replica(
+            "closed-pod-export-with-skipped-is-unknown",
+            ReplicaBug::ReplicaSkippedClosedKnown,
+        ),
         replica("adopt-sets-minimums", ReplicaBug::AdoptKeepsMinimums),
         replica("adopt-keeps-the-rest", ReplicaBug::AdoptAsOperator),
         replica(
@@ -6735,6 +6893,24 @@ pub fn regression_mutants() -> Vec<Mutant> {
         })
     };
     let mut all = vec![
+        // ADR-089 D4: a listing of the wrong kinds, in byte order, with the
+        // directories that hold listed nodes, or with the mount points.
+        sandbox(
+            "export-lists-skipped-nodes",
+            SandboxBug::SkippedAllAsDirectory,
+        ),
+        sandbox("export-lists-skipped-nodes", SandboxBug::SkippedByteOrder),
+        sandbox(
+            "export-lists-skipped-nodes",
+            SandboxBug::SkippedFilledDirectory,
+        ),
+        sandbox("export-without-mounts", SandboxBug::SkippedMountPoint),
+        mutant("Replica", "export-with-skipped-agrees", || {
+            contract::replica::run(
+                || replicas(ReplicaBug::ReplicaSkippedWorkspaceDiffers),
+                &ReplicaPods,
+            )
+        }),
         // Review of #298: the base written back before setup as no bytes.
         sub_mutant(
             "Replica",

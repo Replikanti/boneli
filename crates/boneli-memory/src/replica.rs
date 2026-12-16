@@ -9,7 +9,8 @@ use boneli_app::{
     PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile,
     ProbedChecks, PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError,
     ReplicaPodId, RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase,
-    TestReport, TreePath, WorkspaceBytes, adopted_values, holds_plant, plant_problem,
+    TestReport, TreePath, WorkspaceBytes, WorkspaceExport, adopted_values, holds_plant,
+    plant_problem,
 };
 use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun};
 use boneli_domain::RunId;
@@ -2407,6 +2408,16 @@ impl Replica for MemoryReplica {
             (Some(tree), true) => Ok(pack_tree(tree)),
             _ => Ok(entry.workspace.clone()),
         }
+    }
+
+    /// The workspace as [`Replica::export`] gives it and an empty listing:
+    /// this adapter models files only, so no open leaves a node the export
+    /// would skip (ADR-089, D1).
+    fn export_with_skipped(&self, pod: &ReplicaPodId) -> Result<WorkspaceExport, ReplicaError> {
+        Ok(WorkspaceExport {
+            workspace: self.export(pod)?,
+            skipped: Vec::new(),
+        })
     }
 
     fn adopt(

@@ -271,7 +271,7 @@ pub fn prepare_binary(
 mod tests {
     use super::*;
     use crate::pin::tests::test_pin;
-    use boneli_app::{Command, ExecResult, Limits, SandboxId, ServiceRefusals};
+    use boneli_app::{Command, ExecResult, Limits, SandboxId, ServiceRefusals, WorkspaceExport};
     use std::sync::Mutex;
 
     /// A sandbox that records what it is asked and fails the steps it is
@@ -341,6 +341,11 @@ mod tests {
         }
         fn export(&self, _: &SandboxId) -> Result<Vec<u8>, SandboxError> {
             Err(SandboxError::NotFound)
+        }
+        fn export_with_skipped(&self, _: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+            Err(SandboxError::Failed {
+                detail: String::from("not in the test: only the gates read the listing"),
+            })
         }
         fn seal(&self, _: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
             assert_eq!(paths.len(), 1);

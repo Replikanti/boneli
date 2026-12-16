@@ -9,7 +9,8 @@ use boneli_app::{
     BranchName, Broker, BrokerName, Command, ContainerName, ContainerSpec, DatabaseCopy,
     ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef, Limits, Phase, PodLimits,
     Refusal, Refusals, RelativePath, RepoUrl, RootCauseReport, RootfsRef, SandboxId, SandboxSpec,
-    ServiceRefusals, SnapshotSource, TreePath, TriageReport, WorkspaceBytes, Written,
+    ServiceRefusals, SkippedKind, SkippedNode, SnapshotSource, TreePath, TriageReport,
+    WorkspaceBytes, Written,
 };
 use boneli_domain::{CitationStatus, CommitSha, FixChecks, Transcript, TriageVerdict};
 use boneli_memory::{
@@ -586,6 +587,41 @@ fn refusals(refusal: Refusal) -> Refusals {
     }
 }
 
+/// What the fixture's `skip` writes (ADR-089, D4): a file and an empty
+/// directory in `skips/a`, an empty directory `skips/e` and a FIFO
+/// `skips/e.p`, which sort the other way round in tree order, a socket and
+/// a device.
+fn skip_writes() -> Vec<(RelativePath, Write)> {
+    vec![
+        (path("skips/a/x"), Write::File(b"x".to_vec())),
+        (
+            path("skips/a/y"),
+            Write::Skipped(SkippedKind::EmptyDirectory),
+        ),
+        (path("skips/e"), Write::Skipped(SkippedKind::EmptyDirectory)),
+        (path("skips/e.p"), Write::Skipped(SkippedKind::Fifo)),
+        (path("skips/sock"), Write::Skipped(SkippedKind::Socket)),
+        (path("skips/w"), Write::Skipped(SkippedKind::Device)),
+    ]
+}
+
+/// The listing `skip` leaves, in tree order.
+fn skip_listing() -> Vec<SkippedNode> {
+    [
+        ("skips/a/y", SkippedKind::EmptyDirectory),
+        ("skips/e.p", SkippedKind::Fifo),
+        ("skips/e", SkippedKind::EmptyDirectory),
+        ("skips/sock", SkippedKind::Socket),
+        ("skips/w", SkippedKind::Device),
+    ]
+    .into_iter()
+    .map(|(at, kind)| SkippedNode {
+        path: TreePath::from(path(at)),
+        kind,
+    })
+    .collect()
+}
+
 /// The programs of the sandbox fixture: `write` writes `out/sub/result.txt`,
 /// `exit-3` exits 3, `plant` writes `/tmp/planted/sub/result.txt` outside the
 /// workspace, `link` makes `out/sub/result.txt` a symlink to it, `through`
@@ -605,6 +641,10 @@ fn refusals(refusal: Refusal) -> Refusals {
 /// and `end` ends the service `serve-ending`, refused [`ending_refusal`].
 pub fn sandbox_programs() -> Vec<Program> {
     vec![
+        Program {
+            writes: skip_writes(),
+            ..program("skip", 0)
+        },
         Program {
             writes: vec![(path("out/sub/result.txt"), Write::File(b"written".to_vec()))],
             ..program("write", 0)
@@ -800,6 +840,8 @@ pub fn workspace() -> contract::sandbox::Workspace<MemorySandbox> {
         },
         end: command("end"),
         unstartable: command("no-such-program"),
+        skip: command("skip"),
+        skipped: skip_listing(),
     }
 }
 

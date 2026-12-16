@@ -563,6 +563,14 @@ pub(crate) mod tests {
             }
             Ok(pack_tree(&tree))
         }
+        fn export_with_skipped(
+            &self,
+            _: &SandboxId,
+        ) -> Result<boneli_app::WorkspaceExport, SandboxError> {
+            Err(SandboxError::Failed {
+                detail: String::from("not in the test: only the gates read the listing"),
+            })
+        }
         fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
             self.inner.seal(id, paths)
         }

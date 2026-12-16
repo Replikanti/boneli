@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use boneli_app::{
     Command, ExecResult, ExitStatus, LayerRef, Limits, Refusals, RelativePath, Sandbox,
-    SandboxError, SandboxId, SandboxSpec, ServiceRefusals,
+    SandboxError, SandboxId, SandboxSpec, ServiceRefusals, WorkspaceExport,
 };
 use boneli_sigstore::base64::decode;
 
@@ -861,6 +861,12 @@ impl Sandbox for FakePod {
             out.extend_from_slice(&bytes);
         }
         Ok(out)
+    }
+
+    fn export_with_skipped(&self, _id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        Err(SandboxError::Failed {
+            detail: String::from("not in the fake: only the gates read the listing"),
+        })
     }
 
     fn seal(&self, _id: &SandboxId, _paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {

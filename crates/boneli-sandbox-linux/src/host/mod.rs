@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLo
 use boneli_app::{
     Command, ContainerName, ContainerSpec, ExecResult, ExitStatus, LayerRef, Limits, Phase,
     PodLimits, RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId, SandboxSpec,
-    ServiceRefusals, TreePath, WorkspaceBytes,
+    ServiceRefusals, TreePath, WorkspaceBytes, WorkspaceExport,
 };
 use boneli_private_dir::remove_tree;
 use boneli_sys::Parent;
@@ -575,6 +575,10 @@ impl Sandbox for Host {
 
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
         self.adapter.export(id)
+    }
+
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        self.adapter.export_with_skipped(id)
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {

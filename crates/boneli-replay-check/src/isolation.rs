@@ -22,7 +22,7 @@ use boneli_app::contract::isolation::{self, Fixture, Outside, PodMount, Target};
 use boneli_app::{
     Broker, BrokerName, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus, LayerRef,
     Limits, Phase, PodLimits, Refusals, RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId,
-    SandboxSpec, ServiceRefusals, TreePath, WorkspaceBytes,
+    SandboxSpec, ServiceRefusals, TreePath, WorkspaceBytes, WorkspaceExport,
 };
 use boneli_memory::{MemorySandbox, Tree, pack_tree, unpack_tree};
 
@@ -1267,6 +1267,10 @@ impl Sandbox for ModelSandbox {
 
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
         self.inner.export(id)
+    }
+
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        self.inner.export_with_skipped(id)
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
