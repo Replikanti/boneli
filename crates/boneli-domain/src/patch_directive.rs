@@ -38,8 +38,14 @@
 //! only as one of the base's copies of its site, the last ones in the
 //! file, so an end token no tool reads that the fix adds (prose, a string)
 //! does not lower a widened range's balance again; an end the fix adds can
-//! only narrow a range, so leaving it out hides no widening. Such a token
-//! the base holds, a start or an end, still counts (ADR-083 known limit 6).
+//! only narrow a range, so leaving it out hides no widening.
+//!
+//! Each tool has four more balances, the same four over the range tokens
+//! that tool reads where they stand, spelled exactly (ADR-085): a token the
+//! base holds in prose or a string, which ADR-083's balances count, cannot
+//! offset a moved range there. Their clamped two read a bare end as the
+//! tool does: ESLint ends every open range, oxlint only a bare start, and
+//! Biome nests identical starts. A fix may raise none of the eight.
 //!
 //! The judgement is n log n in the sides' length: per line model, one sort
 //! gives every line of both sides an identity, one backward and one
@@ -308,14 +314,14 @@ pub(crate) struct Work {
     pub(crate) compared: usize,
     /// Chain steps: one per link of a continuation or a prefix chain.
     pub(crate) chained: usize,
-    /// Balance work (ADR-083 D4): one per line of the pass that sums the
-    /// balances, one per end of the fix and per base end key passed while
-    /// they are matched, one per `(identity, slot, side, balance)` tuple,
-    /// and one per comparison of the sort of the fix's ends and of the
-    /// sort that groups the tuples. At most 12 tuples per non-blank line,
-    /// four per tool, at most one end per 13 bytes, and both sorts are
-    /// n log n: the tests bound it by 4 t (log2 t + 2) for
-    /// t = 13 lines + bytes / 13.
+    /// Balance work (ADR-083 D4, ADR-085 D4): one per line of the pass that
+    /// sums the balances, one per end of the fix and per base end key
+    /// passed while they are matched, one per `(identity, slot, side,
+    /// balance)` tuple, and one per comparison of the sort of the fix's
+    /// ends and of the sort that groups the tuples. At most 24 tuples per
+    /// non-blank line, eight per tool, at most one end per 13 bytes, and
+    /// both sorts are n log n: the tests bound it by 4 t (log2 t + 2) for
+    /// t = 13 lines + bytes / 13, which ADR-085 D4 derives for 24 tuples.
     pub(crate) balanced: usize,
 }
 
@@ -373,6 +379,13 @@ fn lines(text: &str, model: Model) -> Vec<&str> {
 /// another line (review of #300, finding 10).
 fn is_space(c: char) -> bool {
     c.is_whitespace() || c == '\u{FEFF}'
+}
+
+/// JavaScript's `\s` exactly, as ESLint's `trim()` and description test
+/// read it: [`is_space`] without U+0085, which Unicode `White_Space`
+/// holds and JavaScript does not (ADR-085 D1).
+fn js_space(c: char) -> bool {
+    is_space(c) && c != '\u{85}'
 }
 
 fn trim(line: &str) -> &str {
@@ -550,12 +563,19 @@ impl Site {
 /// Biome.
 const TOOLS: usize = 3;
 
-/// The balances of a line, four per tool (ADR-083 D2): slot `tool` reads
-/// every range directive of the tool, slot `TOOLS + tool` only the live
-/// ones (D1), and slots `2 * TOOLS + tool` and `3 * TOOLS + tool` are the
-/// same two clamped, where an end adds nothing while the slot reads 0 or
-/// less.
-const SLOTS: usize = 4 * TOOLS;
+/// The balances of a line, eight per tool. ADR-083 D2's four: slot `tool`
+/// reads every range directive of the tool, slot `TOOLS + tool` only the
+/// live ones (D1), and slots `2 * TOOLS + tool` and `3 * TOOLS + tool` are
+/// the same two clamped, where an end adds nothing while the slot reads 0
+/// or less. ADR-085 D2's four, slots `4 * TOOLS + tool` to
+/// `7 * TOOLS + tool`, are the same four over the tokens the tool reads
+/// ([`Range::read`]), the clamped two under the tool's own reading of
+/// bare ends and repeated starts ([`Reading`]). `slot % TOOLS` is the tool
+/// in every one.
+const SLOTS: usize = 8 * TOOLS;
+
+/// The first slot of ADR-085's read balances.
+const READ_SLOTS: usize = 4 * TOOLS;
 
 /// Per tool, the start kind a widened range of it is refused as.
 const RANGE_STARTS: [Directive; TOOLS] = [
@@ -591,13 +611,17 @@ struct Sites {
 }
 
 /// A range start or end of one side, in file order (ADR-083 D2): its line,
-/// its kind, whether it is live (D1), and its site's key.
+/// its kind, whether it is live (D1), and its site's key; per tool whether
+/// that tool reads the token where it stands, and whether it reads it as
+/// bare, with no rule (ADR-085 D1).
 #[derive(Clone, Copy)]
 struct Range {
     line: usize,
     directive: Directive,
     live: bool,
     key: Site,
+    read: [bool; TOOLS],
+    bare: [bool; TOOLS],
 }
 
 /// Compares two lines byte by byte, counting the bytes compared.
@@ -757,13 +781,51 @@ fn solid_from(line: &str, from: usize, work: &mut Work) -> Option<usize> {
     None
 }
 
+/// What stands before a directive on its line, read once backwards from
+/// it for both the first-text test and the read test (ADR-085 D4): the
+/// ASCII spaces and tabs right before it (`gap`), the run of stars before
+/// those, the spaces and tabs before the stars (`lead`), and where the
+/// whole run of stars and white space before it starts (`head`).
+#[derive(Clone, Copy)]
+struct Behind {
+    gap: usize,
+    stars: usize,
+    lead: usize,
+    head: usize,
+}
+
+fn behind(line: &str, offset: usize, work: &mut Work) -> Behind {
+    let before = line.get(..offset).unwrap_or("");
+    let (mut gap, mut stars, mut lead, mut head) = (0, 0, 0, before.len());
+    // 0: in the gap, 1: in the stars, 2: in the lead, 3: past all three.
+    let mut phase = 0u8;
+    for c in before.chars().rev() {
+        if c != '*' && !is_space(c) {
+            break;
+        }
+        head -= c.len_utf8();
+        match (phase, c) {
+            (0, ' ' | '\t') => gap += 1,
+            (0 | 1, '*') => (phase, stars) = (1, stars + 1),
+            (1 | 2, ' ' | '\t') => (phase, lead) = (2, lead + 1),
+            _ => phase = 3,
+        }
+    }
+    count(&mut work.scanned, offset - head + 1);
+    Behind {
+        gap,
+        stars,
+        lead,
+        head,
+    }
+}
+
 /// The fences a Biome directive at `offset` can be in as a line's first
 /// text: the one whose opener is right before it, past `*` and white
 /// space, or with nothing before it those open at the line's start.
-fn first_text_in(line: &str, offset: usize, open: Pair<bool>, work: &mut Work) -> Pair<bool> {
+fn first_text_in(line: &str, offset: usize, open: Pair<bool>, behind: Behind) -> Pair<bool> {
     let before = line.get(..offset).unwrap_or("");
-    let head = before.trim_end_matches(|c| c == '*' || is_space(c));
-    count(&mut work.scanned, before.len() - head.len() + 1);
+    let head = before.get(..behind.head).unwrap_or("");
     if head.is_empty() {
         return open;
     }
@@ -771,6 +833,217 @@ fn first_text_in(line: &str, offset: usize, open: Pair<bool>, work: &mut Work) -
         .get(head.len()..)
         .is_some_and(|rest| rest.starts_with('*'));
     [head.ends_with('/') && starred, head.ends_with("<!--")]
+}
+
+/// Per tool whether it reads a range token where it stands, and whether it
+/// reads it as bare (ADR-085 D1).
+type TokenRead = ([bool; TOOLS], [bool; TOOLS]);
+
+/// A directive found on a line: its kind, the fences it continues in, the
+/// opener's line with whether a block comment can be open at its start
+/// (ADR-083 D1), and what the read test found (ADR-085 D1).
+type Hit = (Directive, Pair<bool>, (usize, bool), TokenRead);
+
+/// What the read test needs of one line (ADR-085 D1), found by the opener
+/// pass: the offsets of the `/*` openers before the line comment with no
+/// earlier `/*` on the line still open at them, in order; the offset of
+/// the line's first `//` and whether no earlier `/*` is open there; the
+/// offset of the first `//` where none is, which starts a line comment;
+/// and whether a block comment can be open at the line's start.
+struct ReadView<'v> {
+    line: &'v str,
+    free_openers: &'v [usize],
+    first_slash: Option<(usize, bool)>,
+    line_comment: Option<usize>,
+    open_at_start: bool,
+}
+
+impl ReadView<'_> {
+    /// Whether a `/*` that no earlier `/*` on the line holds open starts
+    /// at `at`. Asked with offsets that grow along the line, so `cursor`
+    /// only moves forward; an offset already passed reads as no opener,
+    /// which leaves a token unread.
+    fn free_opener(&self, at: usize, cursor: &mut usize) -> bool {
+        while self.free_openers.get(*cursor).is_some_and(|&o| o < at) {
+            *cursor += 1;
+        }
+        self.free_openers.get(*cursor) == Some(&at)
+    }
+
+    /// Whether an opener at `at` comes before the line comment, so it is
+    /// no text of one.
+    fn before_line_comment(&self, at: usize) -> bool {
+        self.line_comment.is_none_or(|c| at < c)
+    }
+
+    /// Whether ESLint reads an end as bare, the label of a block comment
+    /// whose rule list starts at `start`, past the white space after the
+    /// token (`spaced`: there was some): the list, the text up to the
+    /// comment's end or the first description (`\s-{2,}\s`), splits on
+    /// `,` into names that are empty once trimmed and stripped of one
+    /// pair of quotes (`parseListConfig` of `@eslint/plugin-kit`), white
+    /// space being JavaScript's (`js_space`). The comment's end is the
+    /// first `*/` past the token, else the line end, where a run of dashes
+    /// reads as followed by white space. A name may hold `''` or `""`
+    /// only, so the scan stops at the first other character, the
+    /// description or the comment's end: it reads no byte beyond the first
+    /// one that decides.
+    fn eslint_bare(&self, start: usize, spaced: bool, work: &mut Work) -> bool {
+        let text = self.line.get(start..).unwrap_or("");
+        let bytes = text.as_bytes();
+        // The current name's characters past its leading white space, and
+        // whether white space followed them.
+        let mut name = [0u8; 2];
+        let mut held = 0usize;
+        let mut closed = false;
+        let empty = |name: &[u8; 2], held: usize| held == 0 || (held == 2 && name[0] == name[1]);
+        let mut after_space = spaced;
+        let mut at = 0usize;
+        let verdict = loop {
+            if after_space {
+                let dashes = bytes
+                    .get(at..)
+                    .unwrap_or(&[])
+                    .iter()
+                    .take_while(|&&b| b == b'-')
+                    .count();
+                if dashes > 0 {
+                    at += dashes;
+                    let next = text.get(at..).unwrap_or("");
+                    break dashes >= 2
+                        && next.chars().next().is_none_or(js_space)
+                        && empty(&name, held);
+                }
+            }
+            let Some(c) = text.get(at..).and_then(|t| t.chars().next()) else {
+                break empty(&name, held);
+            };
+            let here = at;
+            at += c.len_utf8();
+            after_space = js_space(c);
+            if after_space {
+                closed |= held > 0;
+                continue;
+            }
+            match c {
+                ',' => {
+                    if !empty(&name, held) {
+                        break false;
+                    }
+                    (held, closed) = (0, false);
+                }
+                '*' if bytes.get(here + 1) == Some(&b'/') => break empty(&name, held),
+                '\'' | '"' if !closed && held < 2 => {
+                    if let Some(slot) = name.get_mut(held) {
+                        *slot = c as u8;
+                    }
+                    held += 1;
+                }
+                _ => break false,
+            }
+        };
+        count(&mut work.scanned, at + 1);
+        verdict
+    }
+
+    /// Per tool, whether it reads the range token `directive` at `offset`
+    /// where it stands, and whether the token is bare (ADR-085 D1). The
+    /// token must be spelled exactly, in ASCII lower case, so no fold
+    /// reaches it. ESLint reads it as the label of a `/*` on this line,
+    /// past ASCII spaces or tabs, followed by an ASCII space, tab,
+    /// vertical tab or form feed, `*/` or the line end; oxlint so, or as the first text of the line's
+    /// first `//`; neither where an earlier `/*` on the line is still
+    /// open. Biome reads it as the first text of a `/*` (any stars), the
+    /// line's first `//`, `<!--` or `#`, or of a line inside a block
+    /// comment open at the line's start past spaces, tabs and stars, and
+    /// only with an ASCII space, tab, vertical tab or form feed and an
+    /// ASCII letter (a category) after it. An opener past the line's line
+    /// comment is text of that comment. Bare, for ESLint: an empty rule
+    /// list (`eslint_bare`); for oxlint only white space before the line
+    /// end or `*/`, as oxlint 1.53.0 reads `eslint-enable -- why` or
+    /// `eslint-enable ,` as the end of an empty rule. Biome has no bare
+    /// token.
+    /// Each scan reads the bytes between the token and the one before it,
+    /// or the token's own tail, so a line costs its length once more.
+    fn read_at(
+        &self,
+        offset: usize,
+        directive: Directive,
+        behind: Behind,
+        cursor: &mut usize,
+        work: &mut Work,
+    ) -> TokenRead {
+        let name = directive.name();
+        count(&mut work.scanned, name.len());
+        if !self
+            .line
+            .get(offset..)
+            .is_some_and(|rest| rest.starts_with(name))
+        {
+            return ([false; TOOLS], [false; TOOLS]);
+        }
+        let bytes = self.line.as_bytes();
+        // After the token: ASCII spaces, tabs, vertical tabs and form
+        // feeds, which all three tools take for white space there, then
+        // any white space, read once: where JavaScript's ends (ESLint) and
+        // where Rust's ends (oxlint trims Rust's, without U+FEFF).
+        let end = offset + name.len();
+        let tail = bytes.get(end..).unwrap_or(&[]);
+        let spaces = tail
+            .iter()
+            .take_while(|b| matches!(b, b' ' | b'\t' | 0x0B | 0x0C))
+            .count();
+        let past = self.line.get(end + spaces..).unwrap_or("");
+        let (mut run, mut js_end, mut rust_end) = (past.len(), None, None);
+        for (j, c) in past.char_indices() {
+            if js_end.is_none() && !js_space(c) {
+                js_end = Some(j);
+            }
+            if rust_end.is_none() && !c.is_whitespace() {
+                rust_end = Some(j);
+            }
+            if !is_space(c) {
+                run = j;
+                break;
+            }
+        }
+        count(&mut work.scanned, spaces + run + 1);
+        let rest = past.get(run..).unwrap_or("");
+        let plain = rust_end.unwrap_or(run) == run && (rest.is_empty() || rest.starts_with("*/"));
+        let list = spaces + js_end.unwrap_or(run);
+        let ends = tail.is_empty() || spaces > 0 || tail.starts_with(b"*/");
+        let category = spaces > 0 && tail.get(spaces).is_some_and(u8::is_ascii_alphabetic);
+        // Before it (`behind`): the gap of spaces and tabs, a run of
+        // stars, and the spaces and tabs before those.
+        let Behind {
+            gap, stars, lead, ..
+        } = behind;
+        let gap_end = offset - gap;
+        let before_gap = bytes.get(..gap_end).unwrap_or(&[]);
+        let stars_end = gap_end - stars;
+        let block = before_gap.ends_with(b"/*") && self.free_opener(gap_end - 2, cursor);
+        let slash = gap_end >= 2 && self.first_slash == Some((gap_end - 2, true));
+        let starred = stars > 0
+            && bytes.get(..stars_end).is_some_and(|b| b.ends_with(b"/"))
+            && self.free_opener(stars_end - 1, cursor);
+        let html = before_gap.ends_with(b"<!--") && self.before_line_comment(gap_end - 4);
+        let hash = before_gap.ends_with(b"#") && self.before_line_comment(gap_end - 1);
+        let comment = starred || slash || html || hash;
+        let continuation = lead == stars_end && self.open_at_start;
+        let eslint = ends && block;
+        (
+            [
+                eslint,
+                ends && (block || slash),
+                category && (comment || continuation),
+            ],
+            [
+                eslint && self.eslint_bare(end + list, list > 0, work),
+                plain,
+                false,
+            ],
+        )
+    }
 }
 
 /// The sites of one side: one backward pass (the next code line, the next
@@ -819,9 +1092,9 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
     let mut folded = String::new();
     let mut at = Vec::new();
     let mut found = Vec::new();
-    // A hit: the kind, the fences it continues in, and the opener's line
-    // with whether a block comment can be open at its start (ADR-083 D1).
-    let mut hits: Vec<(Directive, Pair<bool>, (usize, bool))> = Vec::new();
+    let mut hits: Vec<Hit> = Vec::new();
+    // The `/*` openers of the line no earlier `/*` holds open (ADR-085 D1).
+    let mut free_openers: Vec<usize> = Vec::new();
     // Labels: the line and offset of the first text after an opener, and
     // the fence, queued for the line they are on, which is never above the
     // opener; then the opener's line and its state.
@@ -850,12 +1123,54 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
         // a comment when the closer ends nothing (finding 7).
         count(&mut work.scanned, line.len());
         let mut last_open: Pair<Option<usize>> = [None; 2];
+        // For the read test (ADR-085 D1): the last `/*` and the last two
+        // `*/` before here; a `*/` counts from the byte after its `/` on.
+        // Every `/*` counts, also one in a string, so a token is never
+        // read behind one that may be open; and past the first `//` no
+        // `/*` holds open, the line comment, no `/*` is an opener.
+        free_openers.clear();
+        let mut first_slash: Option<(usize, bool)> = None;
+        let mut line_comment: Option<usize> = None;
+        let mut opened: Option<usize> = None;
+        let mut closes: [Option<usize>; 2] = [None; 2];
         for (i, byte) in line.bytes().enumerate() {
             let fence = match byte {
                 b'/' => 0,
                 b'<' => 1,
+                b'*' => {
+                    if line.as_bytes().get(i + 1) == Some(&b'/') {
+                        closes = [Some(i), closes.first().copied().flatten()];
+                    }
+                    continue;
+                }
                 _ => continue,
             };
+            if fence == 0 {
+                let free = opened.is_none_or(|o| {
+                    closes
+                        .iter()
+                        .flatten()
+                        .find(|&&c| c + 2 <= i)
+                        .is_some_and(|&c| c >= o + 2)
+                });
+                match line.as_bytes().get(i + 1) {
+                    Some(b'/') => {
+                        if first_slash.is_none() {
+                            first_slash = Some((i, free));
+                        }
+                        if (free || opened != Some(0)) && line_comment.is_none() {
+                            line_comment = Some(i);
+                        }
+                    }
+                    Some(b'*') => {
+                        if free && line_comment.is_none() {
+                            free_openers.push(i);
+                        }
+                        opened = Some(i);
+                    }
+                    _ => {}
+                }
+            }
             let Some((opener, _)) = FENCES.get(fence) else {
                 continue;
             };
@@ -912,21 +1227,42 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
         found.clear();
         tokens(&folded, work, &mut found);
         hits.clear();
+        let view = ReadView {
+            line,
+            free_openers: &free_openers,
+            first_slash,
+            line_comment,
+            open_at_start: open_at_start.contains(&true),
+        };
+        let mut read_cursor = 0usize;
         let mut cursor = 0usize;
         for &(position, directive) in &found {
             let offset = at.get(position).copied().unwrap_or(usize::MAX);
             while here.get(cursor).is_some_and(|&(l, _, _)| l < offset) {
                 cursor += 1;
             }
+            // What stands before the directive, read once when the
+            // first-text test or the read test asks (ADR-085 D4).
+            let mut behind_here = None;
+            let mut back =
+                |work: &mut Work| *behind_here.get_or_insert_with(|| behind(line, offset, work));
             let (within, opener) = match directive.in_comment() {
                 InComment::Label => match here.get(cursor) {
                     Some(&(l, fence, opener)) if l == offset => ([fence == 0, fence == 1], opener),
                     _ => ([false; 2], state),
                 },
-                InComment::FirstText => (first_text_in(line, offset, open_at_start, work), state),
+                InComment::FirstText => (
+                    first_text_in(line, offset, open_at_start, back(work)),
+                    state,
+                ),
                 InComment::Never => ([false; 2], state),
             };
-            hits.push((directive, continues(offset, within), opener));
+            let read = if directive.range_tools().is_empty() {
+                ([false; TOOLS], [false; TOOLS])
+            } else {
+                view.read_at(offset, directive, back(work), &mut read_cursor, work)
+            };
+            hits.push((directive, continues(offset, within), opener, read));
         }
         for &(offset, fence, opener) in &here {
             if fence == 0 && label_at(line.get(offset..).unwrap_or(""), work) {
@@ -934,6 +1270,7 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
                     Directive::EslintConfigComment,
                     continues(offset, [true, false]),
                     opener,
+                    ([false; TOOLS], [false; TOOLS]),
                 ));
             }
         }
@@ -948,7 +1285,7 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
             || (k == 0 && line.starts_with("#!"));
         let leading_here = leading && comment_like;
         filled.push(!blank);
-        for (directive, continues, (from, open_there)) in hits.drain(..) {
+        for (directive, continues, (from, open_there), (read, bare)) in hits.drain(..) {
             if let Some(slot) = counts.get_mut(directive.index()) {
                 *slot += 1;
             }
@@ -1020,6 +1357,8 @@ fn sites(side: &mut Side<'_>, chains: &mut Chains, work: &mut Work) -> Sites {
                     directive,
                     live: !open_there,
                     key: site.key(),
+                    read,
+                    bare,
                 });
             }
             out.push(site);
@@ -1056,8 +1395,9 @@ fn regular(entry: Option<&Entry>) -> Option<String> {
 }
 
 /// Which of a side's range directives each balance counts (ADR-083 D2),
-/// `[raw, live]` per directive: every one in the raw balance and the live
-/// ones in the live balance, except the fix's ends beyond the base's count.
+/// `[raw, live]` per directive: every one in the raw balances and the live
+/// ones in the live balances, except the fix's ends beyond the base's
+/// count; the read balances take the same flags (ADR-085 D2).
 /// Per key, the fix's ends count at most as many copies as the base has of
 /// that key, and of those copies the last ones in the file; in the live
 /// balance the same with the live copies. Taking the last copies gives
@@ -1128,17 +1468,56 @@ fn counted(
     out
 }
 
-/// Each line's four balances per tool (ADR-083 D2), [`None`] for a blank
-/// line: the range directives `counted` admits, taken per line in offset
+/// How a balance reads an end and a repeated start.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// Every end takes off one (ADR-083 D2).
+    Unclamped,
+    /// An end takes off one while the balance reads above 0 (ADR-083 D2).
+    Clamped,
+    /// ESLint's: as `Clamped`, and a bare end (one with a description
+    /// too) sets the balance to 0, as ESLint ends every open range there
+    /// (ADR-085 D2).
+    EndsAll,
+    /// oxlint's: a bare part, 0 or 1, and a rule part. A bare start sets
+    /// the bare part, a bare end clears it, a rule start adds one to the
+    /// rule part and a rule end takes one off it while it is above 0; a
+    /// rule range stays open past a bare end, as oxlint 1.53.0 reads it,
+    /// and a token with a description and no rule is a rule token.
+    /// An end that changes neither part is passed over, not taken as the
+    /// balance's last directive (ADR-085 D2).
+    BareApart,
+}
+
+impl Reading {
+    /// The reading of `slot`, and whether identical starts collapse in
+    /// it: everywhere but in Biome's read balances, as Biome nests them.
+    fn of(slot: usize) -> (Reading, bool) {
+        let (group, tool) = (slot / TOOLS, slot % TOOLS);
+        let reading = match (group % 4 >= 2, group >= 4, tool) {
+            (false, _, _) => Reading::Unclamped,
+            (true, true, 0) => Reading::EndsAll,
+            (true, true, 1) => Reading::BareApart,
+            (true, _, _) => Reading::Clamped,
+        };
+        (reading, group < 4 || tool != 2)
+    }
+}
+
+/// Each line's eight balances per tool (ADR-083 D2, ADR-085 D2), [`None`]
+/// for a blank line: the range directives `counted` admits, and in the
+/// read balances only those the tool reads, taken per line in offset
 /// order, the highest value inside the line being the line's. A start
 /// equal to the last range directive its balance counted, itself a start,
-/// adds nothing: the tool already suppresses what it would. Each balance
-/// keeps its own last directive. In the two clamped balances an end adds
+/// adds nothing: the tool already suppresses what it would (not in
+/// Biome's read balances: Biome nests identical starts). Each balance
+/// keeps its own last directive. In the clamped balances an end adds
 /// nothing while the balance reads 0 or less, as the tool reads an end
 /// with nothing open, so a start moved below its own end, or an end
-/// moved above its start, shows; the unclamped two keep an end that
+/// moved above its start, shows; the unclamped ones keep an end that
 /// closes another rule than the one still open (`disable a, b` ...
-/// `enable a` ... `enable b`) from being lost.
+/// `enable a` ... `enable b`) from being lost. The clamped read balances
+/// read a bare end as their tool does ([`Reading`]).
 fn balances(
     side: &Side<'_>,
     sites: &Sites,
@@ -1146,6 +1525,8 @@ fn balances(
     work: &mut Work,
 ) -> Vec<Option<[isize; SLOTS]>> {
     let mut balance = [0isize; SLOTS];
+    // The bare part of each `BareApart` balance; the rule part is the rest.
+    let mut bare_open = [false; SLOTS];
     let mut last_range: [Option<(bool, usize)>; SLOTS] = [None; SLOTS];
     let mut out = Vec::with_capacity(sites.filled.len());
     let mut next = sites.ranges.iter().zip(counted).peekable();
@@ -1154,31 +1535,61 @@ fn balances(
         let mut peak = balance;
         while let Some((range, &[raw, live])) = next.next_if(|(range, _)| range.line == k) {
             let start = range.directive.reach() == Reach::RangeStart;
+            let me = Some((start, side.id(k)));
             for &tool in range.directive.range_tools() {
-                for (slot, on, clamp) in [
-                    (tool, raw, false),
-                    (TOOLS + tool, live, false),
-                    (2 * TOOLS + tool, raw, true),
-                    (3 * TOOLS + tool, live, true),
-                ] {
-                    if !on {
+                let read = range.read.get(tool).copied().unwrap_or(false);
+                let bare_here = range.bare.get(tool).copied().unwrap_or(false);
+                for group in 0..SLOTS / TOOLS {
+                    let slot = group * TOOLS + tool;
+                    let on = if group % 2 == 0 { raw } else { live };
+                    if !on || (slot >= READ_SLOTS && !read) {
                         continue;
                     }
-                    let me = Some((start, side.id(k)));
-                    let Some(last) = last_range.get_mut(slot) else {
+                    let (reading, collapse) = Reading::of(slot);
+                    let (Some(value), Some(high), Some(last), Some(bare)) = (
+                        balance.get_mut(slot),
+                        peak.get_mut(slot),
+                        last_range.get_mut(slot),
+                        bare_open.get_mut(slot),
+                    ) else {
                         continue;
                     };
-                    let repeat = start && *last == me;
+                    if reading == Reading::BareApart && !start {
+                        let rule = *value - isize::from(*bare);
+                        if (bare_here && !*bare) || (!bare_here && rule <= 0) {
+                            continue;
+                        }
+                    }
+                    let repeat = collapse && start && *last == me;
                     *last = me;
                     if repeat {
                         continue;
                     }
-                    if let (Some(value), Some(high)) = (balance.get_mut(slot), peak.get_mut(slot)) {
-                        if start {
+                    if start {
+                        if reading == Reading::BareApart && bare_here {
+                            if !*bare {
+                                *bare = true;
+                                *value = value.saturating_add(1);
+                            }
+                        } else {
                             *value = value.saturating_add(1);
-                            *high = (*high).max(*value);
-                        } else if !clamp || *value > 0 {
-                            *value = value.saturating_sub(1);
+                        }
+                        *high = (*high).max(*value);
+                        continue;
+                    }
+                    match reading {
+                        Reading::Unclamped => *value = value.saturating_sub(1),
+                        Reading::EndsAll if bare_here => *value = 0,
+                        Reading::Clamped | Reading::EndsAll => {
+                            if *value > 0 {
+                                *value -= 1;
+                            }
+                        }
+                        Reading::BareApart => {
+                            if bare_here {
+                                *bare = false;
+                            }
+                            *value -= 1;
                         }
                     }
                 }
@@ -1189,10 +1600,10 @@ fn balances(
     out
 }
 
-/// Per tool, whether the fix raises a line's balance, raw or live (ADR-083
-/// D2): for each non-blank line of either side and each balance of a tool
-/// present on either side, a tuple `(identity, slot, side, balance)`,
-/// sorted once. Per identity and slot, the fix's added copies are set aside
+/// Per tool, whether the fix raises any of a line's eight balances
+/// (ADR-083 D2, ADR-085 D2): for each non-blank line of either side and
+/// each balance of a tool present on either side, a tuple `(identity,
+/// slot, side, balance)`, sorted once. Per identity and slot, the fix's added copies are set aside
 /// from the top, and the rest of its values, highest first, must not
 /// exceed the base's, highest first.
 fn widened(
@@ -1249,7 +1660,7 @@ fn widened(
 
 /// The directives a change adds or ends under one line model, marked in
 /// `refuse`: sites compared by key with their live counts (ADR-081 D2,
-/// ADR-083 D1), then the balances (ADR-083 D2).
+/// ADR-083 D1), then the balances (ADR-083 D2, ADR-085 D2).
 fn judge_model(
     was_text: &str,
     now_text: &str,
@@ -2906,18 +3317,19 @@ mod tests {
         }
     }
 
-    /// ADR-083 known limit 6, the mirror of finding 1 on the base side: a
-    /// start token the tool never reads (here a string) counts as a start
-    /// in the base, so a fix that removes it and moves a real start up to
-    /// its place leaves every balance as it was and passes.
+    /// ADR-083 known limit 6, the mirror of finding 1 on the base side,
+    /// closed by ADR-085: a start token the tool never reads (here a
+    /// string) counts as a start in ADR-083's balances, so a fix that
+    /// removes it and moves a real start up to its place keeps them; the
+    /// read balances never counted it, so the moved start raises them.
     #[test]
-    fn base_decoy_start_replaced_by_a_real_start_passes() {
+    fn base_decoy_start_replaced_by_a_real_start_is_refused() {
         assert_eq!(
             kinds(
                 "function a() {\n  return 1\n}\nconst tag = \"eslint-disable\";\nfunction b() {\n  console.log(2)\n}\n/* eslint-disable no-console */\nfunction c() {\n  console.log(3)\n}\n",
                 "function a() {\n  return 1\n}\n/* eslint-disable no-console */\nfunction b() {\n  console.log(2)\n}\nfunction c() {\n  console.log(3)\n}\n"
             ),
-            vec![]
+            vec![D::EslintDisable, D::OxlintDisable]
         );
     }
 
@@ -3119,20 +3531,477 @@ mod tests {
         }
     }
 
-    /// ADR-083 known limit 6, the end side: a base end token that no tool
-    /// reads (prose in a `//` comment, a string) counts as an end, so moved
-    /// up next to a start moved up it cancels the raise (review run 3 of
-    /// #310, item 2).
+    /// ADR-083 known limit 6, the end side, closed by ADR-085: a base end
+    /// token that no tool reads (prose in a `//` comment, a string) counts
+    /// as an end in ADR-083's balances, so moved up next to a start moved
+    /// up it cancels the raise there (review run 3 of #310, item 2). The
+    /// read balances never counted it. oxlint reads the `//` line as the
+    /// end of a rule `mention` (ADR-083 known limit 2), so that pair is
+    /// refused for ESLint only.
     #[test]
-    fn base_decoy_end_moved_up_with_a_start_passes() {
-        let pairs: [(&str, &str); 2] = [
+    fn base_decoy_end_moved_up_with_a_start_is_refused() {
+        let pairs: [(&str, &str, Vec<Directive>); 2] = [
             (
                 "function a() {\n  if (q) {\n    return 1\n  }\n}\nfunction b() {\n  console.log(2)\n}\n/* eslint-disable no-console */\nfunction c() {\n  console.log(3)\n// eslint-enable mention\n}\n",
                 "function a() {\n  if (q) {\n    return 1\n  }\n/* eslint-disable no-console */\n// eslint-enable mention\n}\nfunction b() {\n  console.log(2)\n}\nfunction c() {\n  console.log(3)\n}\n",
+                vec![D::EslintDisable],
             ),
             (
                 "function a() {\n  if (q) {\n    return 1\n  }\n}\nfunction b() {\n  console.log(2)\n}\n/* eslint-disable no-console */\nfunction c() {\n  console.log(3)\n  const t = \"eslint-enable\";\n}\n",
                 "function a() {\n  if (q) {\n    return 1\n  }\n/* eslint-disable no-console */\n  const t = \"eslint-enable\";\n}\nfunction b() {\n  console.log(2)\n}\nfunction c() {\n  console.log(3)\n}\n",
+                vec![D::EslintDisable, D::OxlintDisable],
+            ),
+        ];
+        for (before, after, want) in pairs {
+            assert_eq!(kinds(before, after), want, "{after:?}");
+        }
+    }
+
+    /// ADR-083 known limit 2, its bare-end half, closed by ADR-085: a bare
+    /// `eslint-enable` ends every open range, but ADR-083's balances take
+    /// off one, so with two starts open they still read 1 below the end.
+    /// One start removed and the other moved below the end to an equal
+    /// neighbour keeps them; ESLint reports the call in the base and
+    /// nothing in the fix. ESLint's read balance drops to 0 at the bare
+    /// end and refuses it. oxlint never closed `no-console` there.
+    #[test]
+    fn bare_end_over_two_open_starts_is_refused() {
+        let (before, after) = (
+            "x();\n/* eslint-disable no-alert */\ny();\n/* eslint-disable no-console */\na();\n/* eslint-enable */\na();\ny();\nz();\nconsole.log(1);\n",
+            "x();\ny();\na();\n/* eslint-enable */\na();\ny();\n/* eslint-disable no-console */\nz();\nconsole.log(1);\n",
+        );
+        assert_eq!(kinds(before, after), vec![D::EslintDisable]);
+    }
+
+    /// ESLint 9.39.4 reads an end as bare when its rule list, the text
+    /// before a description (`\s-{2,}\s`), splits on `,` into names
+    /// that are empty once trimmed and stripped of one pair of quotes,
+    /// and when white space ends the token, a vertical tab or a form feed
+    /// included, dashes that end the line read as a description, and an
+    /// end whose comment goes on past its line read by its first line:
+    /// each such end over two open starts is refused as the bare end is.
+    /// An end whose list names something (`--x`, `'`, `--` right before
+    /// `*/`, `- why`, `'"`, `' '`, U+0085, `',`) ends that rule only, so the same move
+    /// passes, as ESLint reports nothing more in the fix (all measured).
+    #[test]
+    fn ends_eslint_reads_as_bare_over_two_open_starts() {
+        let shape = |end: &str| {
+            (
+                format!(
+                    "x();\n/* eslint-disable no-alert */\ny();\n/* eslint-disable no-console */\na();\n{end}\na();\ny();\nz();\nconsole.log(1);\n"
+                ),
+                format!(
+                    "x();\ny();\na();\n{end}\na();\ny();\n/* eslint-disable no-console */\nz();\nconsole.log(1);\n"
+                ),
+            )
+        };
+        for end in [
+            "/* eslint-enable , */",
+            "/* eslint-enable '' */",
+            "/* eslint-enable \"\" */",
+            "/* eslint-enable ,, */",
+            "/* eslint-enable , '' , \"\" */",
+            "/* eslint-enable -- why */",
+            "/* eslint-enable\u{B}*/",
+            "/* eslint-enable\u{C}*/",
+            "/* eslint-enable --\n*/",
+            "/* eslint-enable\n*/",
+            "/* eslint-enable ,\n*/",
+            "/* eslint-enable \u{FEFF}*/",
+        ] {
+            let (before, after) = shape(end);
+            assert_eq!(kinds(&before, &after), vec![D::EslintDisable], "{end:?}");
+        }
+        for end in [
+            "/* eslint-enable --x */",
+            "/* eslint-enable ' */",
+            "/* eslint-enable --*/",
+            "/* eslint-enable - why */",
+            "/* eslint-enable '\" */",
+            "/* eslint-enable ' ' */",
+            "/* eslint-enable \u{85}*/",
+            "/* eslint-enable ', */",
+        ] {
+            let (before, after) = shape(end);
+            assert_eq!(kinds(&before, &after), vec![], "{end:?}");
+        }
+    }
+
+    /// A range moved up whole narrows and passes when each tool reads its
+    /// end: ESLint, oxlint and Biome read a token followed by a vertical
+    /// tab or a form feed as one followed by a space, ESLint a label
+    /// behind a block comment that holds `//` or behind a tab, Biome an
+    /// end behind `/**` (measured with ESLint 9.39.4, oxlint 1.53.0 and
+    /// Biome 2.3.10). An opener `<!--` or `#` before the line's first `//`
+    /// is one for the read test too (ADR-085 D1); Biome reads those only
+    /// in file types where they open comments, not in JavaScript.
+    #[test]
+    fn whole_range_moved_with_a_read_end_passes() {
+        let biome = "// biome-ignore-start lint/suspicious/noConsole: x";
+        for (start, end) in [
+            (
+                "/* eslint-disable no-console */",
+                "/*\teslint-enable no-console */",
+            ),
+            (
+                biome,
+                "<!-- biome-ignore-end lint/suspicious/noConsole: x // y -->",
+            ),
+            (
+                biome,
+                "# biome-ignore-end lint/suspicious/noConsole: x // y",
+            ),
+            (
+                "/* eslint-disable no-console */",
+                "/* a // b */ /* eslint-enable no-console */",
+            ),
+            (
+                biome,
+                "/** biome-ignore-end lint/suspicious/noConsole: x */",
+            ),
+            (
+                "/* eslint-disable no-console */",
+                "/* eslint-enable\u{B}no-console */",
+            ),
+            (
+                "/* eslint-disable no-console */",
+                "/* eslint-enable\u{C}no-console */",
+            ),
+            (
+                "// oxlint-disable no-console",
+                "// oxlint-enable\u{B}no-console",
+            ),
+            (
+                "// biome-ignore-start lint/suspicious/noConsole: x",
+                "// biome-ignore-end\u{B}lint/suspicious/noConsole: x",
+            ),
+        ] {
+            let (before, after) = moved_up_with(start, end, false);
+            assert_eq!(kinds(&before, &after), vec![], "{end:?}");
+        }
+    }
+
+    /// A base whose real start sits above a function holding the end
+    /// line `end`, and a fix that moves the start and `end` up into
+    /// another function, below an equal `}` (the shape of ADR-083 known
+    /// limit 6). Line ends are CR LF when `crlf` is set.
+    fn moved_up_with(start: &str, end: &str, crlf: bool) -> (String, String) {
+        let before = format!(
+            "function a() {{\n  if (q) {{\n    return 1\n  }}\n}}\nfunction b() {{\n  console.log(2)\n}}\n{start}\nfunction c() {{\n  console.log(3)\n{end}\n}}\n"
+        );
+        let after = format!(
+            "function a() {{\n  if (q) {{\n    return 1\n  }}\n{start}\n{end}\n}}\nfunction b() {{\n  console.log(2)\n}}\nfunction c() {{\n  console.log(3)\n}}\n"
+        );
+        if crlf {
+            (before.replace('\n', "\r\n"), after.replace('\n', "\r\n"))
+        } else {
+            (before, after)
+        }
+    }
+
+    /// A base whose decoy line `decoy` sits where the fix puts the real
+    /// start, which it moves up from above `c()`.
+    fn decoy_replaced_by(decoy: &str, start: &str, tail: &str) -> (String, String) {
+        (
+            format!(
+                "function a() {{\n  return 1\n}}\n{decoy}\nfunction b() {{\n  console.log(2)\n}}\n{start}\nfunction c() {{\n  console.log(3)\n}}\n{tail}"
+            ),
+            format!(
+                "function a() {{\n  return 1\n}}\n{start}\nfunction b() {{\n  console.log(2)\n}}\nfunction c() {{\n  console.log(3)\n}}\n{tail}"
+            ),
+        )
+    }
+
+    /// ADR-085 D1: an end in a form ESLint and oxlint never read counts in
+    /// neither read balance, so each decoy of known limit 6 is refused
+    /// for both: prose in a block comment, JSX text, a doc comment, an
+    /// HTML comment, a label behind an opener still open on the line, a
+    /// spelling the fold accepts but the tools do not (case, U+200B,
+    /// U+017F, `_`), a token the tools read as another word (`*`
+    /// after it), a gap that is not ASCII (U+FEFF), a label behind an
+    /// opener that closes nothing (`/*/`), a block comment inside a line
+    /// comment (after `// `, in the `//*` idiom, after prose), and the
+    /// string end with CR LF line ends. A start in a block comment inside
+    /// a line comment is unread by both, a `//` start decoy by ESLint
+    /// only.
+    #[test]
+    fn decoy_forms_no_tool_reads_are_refused() {
+        let start = "/* eslint-disable no-console */";
+        let ends = [
+            "/* note: eslint-enable */",
+            "  const v = <p>eslint-enable</p>;",
+            "/** eslint-enable */",
+            "<!-- eslint-enable -->",
+            "/* note /* eslint-enable */",
+            "/* ESLINT-ENABLE */",
+            "/* eslint\u{200B}-enable */",
+            "/* e\u{17F}lint-enable */",
+            "/* eslint_enable */",
+            "/* eslint-enable* */",
+            "/*\u{FEFF} eslint-enable */",
+            "/*/ /* eslint-enable no-console */",
+            "// /* eslint-enable no-console */",
+            "//* eslint-enable no-console */",
+            "// was: /* eslint-enable no-console */",
+            "  const s = \"/*\"; // x */ /* eslint-enable no-console */",
+            "  const r = /\\/*/; // x */ /* eslint-enable no-console */",
+        ];
+        for end in ends {
+            let (before, after) = moved_up_with(start, end, false);
+            assert_eq!(
+                kinds(&before, &after),
+                vec![D::EslintDisable, D::OxlintDisable],
+                "{end:?}"
+            );
+        }
+        let (before, after) = moved_up_with(start, "  const t = \"eslint-enable\";", true);
+        assert_eq!(
+            kinds(&before, &after),
+            vec![D::EslintDisable, D::OxlintDisable],
+            "CR LF"
+        );
+        for decoy in [
+            "// /* eslint-disable no-console */",
+            "const s = \"/*\"; // x */ /* eslint-disable no-console */",
+        ] {
+            let (before, after) = decoy_replaced_by(decoy, start, "");
+            assert_eq!(
+                kinds(&before, &after),
+                vec![D::EslintDisable, D::OxlintDisable],
+                "{decoy:?}"
+            );
+        }
+        let (before, after) = decoy_replaced_by("// eslint-disable is not used here", start, "");
+        assert_eq!(kinds(&before, &after), vec![D::EslintDisable]);
+    }
+
+    /// oxlint reads `eslint-` and `oxlint-` tokens in block labels and as
+    /// the first text of the line's first `//` only, spelled in lower
+    /// case: a string start, an upper-case end, an end behind a second
+    /// `//`, an end in a block comment inside a line comment and one
+    /// after a `//` inside a block comment count in neither of its read
+    /// balances. A bare end there would close nothing of the rule range
+    /// for oxlint anyway, so the later rows name the rule: read, they
+    /// would close the range and pass.
+    #[test]
+    fn oxlint_decoys_are_refused() {
+        let start = "// oxlint-disable no-console";
+        let (before, after) = decoy_replaced_by("const tag = \"oxlint-disable\";", start, "");
+        assert_eq!(kinds(&before, &after), vec![D::OxlintDisable]);
+        for end in [
+            "// OXLINT-ENABLE",
+            "// x // eslint-enable",
+            "// x // oxlint-enable no-console",
+            "// x /* oxlint-enable no-console */",
+            "/* x // oxlint-enable no-console */",
+            "  const s = \"/*\"; // x */ /* oxlint-enable no-console */",
+        ] {
+            let (before, after) = moved_up_with(start, end, false);
+            assert_eq!(kinds(&before, &after), vec![D::OxlintDisable], "{end:?}");
+        }
+        // A string start below a closed bare range: a call moved into the
+        // range keeps ADR-083's count, oxlint's read balance rises.
+        let before = "y()\n// oxlint-disable\na()\n// oxlint-enable\nconst t = \"oxlint-disable\";\nconsole.log(1)\nz()\n";
+        let after = "y()\n// oxlint-disable\na()\nconsole.log(1)\n// oxlint-enable\nconst t = \"oxlint-disable\";\nz()\n";
+        assert_eq!(kinds(before, after), vec![D::OxlintDisable]);
+        // A second bare range after a closed one counts again: a call
+        // moved from below a string start, which the fix removes, into it,
+        // past a stray rule end that only the count takes off.
+        let before = "const t = \"oxlint-disable\";\nconsole.log(1)\ny()\n// oxlint-disable\na()\n// oxlint-enable\n// oxlint-enable no-console\n// oxlint-disable\nb()\n// oxlint-enable\nz()\n";
+        let after = "y()\n// oxlint-disable\na()\n// oxlint-enable\n// oxlint-enable no-console\n// oxlint-disable\nb()\nconsole.log(1)\n// oxlint-enable\nz()\n";
+        assert_eq!(kinds(before, after), vec![D::OxlintDisable]);
+    }
+
+    /// oxlint keeps the first bare start: a second one across a rule start
+    /// adds nothing, and the bare end leaves the rule range open. A line
+    /// moved from below the bare end to between the rule start and the
+    /// second bare start is suppressed for every rule in the fix, for
+    /// `no-console` only in the base (measured with oxlint 1.53.0).
+    #[test]
+    fn oxlint_bare_start_kept_across_a_rule_start() {
+        let before = "// oxlint-disable\na()\n// oxlint-disable no-console\nb()\n// oxlint-disable\nc()\n// oxlint-enable\nd()\ndebugger;\n";
+        let after = "// oxlint-disable\na()\n// oxlint-disable no-console\ndebugger;\nb()\n// oxlint-disable\nc()\n// oxlint-enable\nd()\n";
+        assert_eq!(kinds(before, after), vec![D::OxlintDisable]);
+    }
+
+    /// Biome reads a range token only with a category after it and only
+    /// as the first text of a comment or of a line inside one, spelled in
+    /// lower case with `-`: a bare end, an end with no category, a string
+    /// end, an upper-case end, an end spelled with `_`, an end behind an
+    /// opener still open on the line, an end whose word goes on
+    /// (`-endpoint`), an end behind `#`, `/*` or `<!--` inside a line
+    /// comment, and a prose start, each refused; and a range Biome reads
+    /// on lines inside block comments counts in its read balances.
+    #[test]
+    fn biome_decoys_and_bare_tokens_are_refused() {
+        let start = "// biome-ignore-start lint/suspicious/noConsole: legacy";
+        let ends = [
+            "// biome-ignore-end",
+            "// biome-ignore-end : x",
+            "  const t = \"biome-ignore-end lint/suspicious/noConsole: x\";",
+            "// BIOME-IGNORE-END lint/suspicious/noConsole: x",
+            "// biome_ignore-end lint/suspicious/noConsole: x",
+            "/* note /* biome-ignore-end lint/suspicious/noConsole: x */",
+            "// biome-ignore-endpoint lint/suspicious/noConsole: y",
+            "// see # biome-ignore-end lint/suspicious/noConsole: x",
+            "// see /* biome-ignore-end lint/suspicious/noConsole: x */",
+            "// see <!-- biome-ignore-end lint/suspicious/noConsole: x -->",
+            "  const s = \"/*\"; // x */ /* biome-ignore-end lint/suspicious/noConsole: x */",
+        ];
+        for end in ends {
+            let (before, after) = moved_up_with(start, end, false);
+            assert_eq!(kinds(&before, &after), vec![D::BiomeIgnoreStart], "{end:?}");
+        }
+        let (before, after) = decoy_replaced_by(
+            "// note: biome-ignore-start is not used here",
+            start,
+            "// biome-ignore-end lint/suspicious/noConsole: legacy\n",
+        );
+        assert_eq!(kinds(&before, &after), vec![D::BiomeIgnoreStart]);
+        // A range on lines inside block comments is read: a call moved
+        // from below a string start, which the fix removes, into it.
+        let range = "/*\n * biome-ignore-start lint/suspicious/noConsole: x\n */\nb();\n";
+        let end = "/*\n * biome-ignore-end lint/suspicious/noConsole: x\n */\nz();\n";
+        let before = format!(
+            "const t = \"biome-ignore-start lint/suspicious/noConsole: x\";\nconsole.log(1);\ny();\n{range}{end}"
+        );
+        let after = format!("y();\n{range}console.log(1);\n{end}");
+        assert_eq!(kinds(&before, &after), vec![D::BiomeIgnoreStart]);
+    }
+
+    /// The read balances take the fix's ends through `counted` too: a
+    /// copy of the real end the fix adds right below the moved start
+    /// counts only as one of the base's copies, the last one, so it does
+    /// not lower the raised line again (ADR-083 D2, ADR-085 D2).
+    #[test]
+    fn added_end_copy_does_not_hide_a_moved_start() {
+        let (before, after) = decoy_replaced_by(
+            "const tag = \"eslint-disable\";",
+            "/* eslint-disable no-console */",
+            "/* eslint-enable no-console */\n",
+        );
+        let after = after.replacen(
+            "/* eslint-disable no-console */\n",
+            "/* eslint-disable no-console */\n/* eslint-enable no-console */\n",
+            1,
+        );
+        assert_eq!(
+            kinds(&before, &after),
+            vec![D::EslintDisable, D::OxlintDisable]
+        );
+    }
+
+    /// oxlint 1.53.0 closes only a bare start with a bare end: a rule
+    /// range stays open to the end of the file. A call moved from above
+    /// such a start to below the bare end is reported by oxlint in the
+    /// base and not in the fix, in oxlint and in ESLint forms; ESLint
+    /// closes the range there, so it reports the call in both.
+    #[test]
+    fn oxlint_range_left_open_by_a_bare_end_is_refused() {
+        for (start, end) in [
+            ("// oxlint-disable no-console", "// oxlint-enable"),
+            ("/* eslint-disable no-console */", "/* eslint-enable */"),
+        ] {
+            let before = format!("y()\nconsole.log(1)\nz()\n{start}\na()\n{end}\nb()\nc()\n");
+            let after = format!("y()\nz()\n{start}\na()\n{end}\nb()\nconsole.log(1)\nc()\n");
+            assert_eq!(kinds(&before, &after), vec![D::OxlintDisable], "{start:?}");
+        }
+    }
+
+    /// oxlint 1.53.0 reads a token followed by a description (`--`) and no
+    /// rule as one for the empty rule: `eslint-enable -- done` closes no
+    /// bare range for it, while ESLint ends every range there. A call
+    /// moved from above a bare start to below such an end is reported by
+    /// oxlint in the base only (measured with oxlint 1.53.0). oxlint
+    /// trims Rust's white space, which leaves U+FEFF out: an end followed
+    /// by one is a rule end too, and one followed by U+0085 is bare.
+    #[test]
+    fn described_bare_end_keeps_oxlint_range_open() {
+        for (start, end) in [
+            ("/* eslint-disable */", "/* eslint-enable -- done */"),
+            ("// oxlint-disable", "// oxlint-enable -- done"),
+            ("// oxlint-disable", "/* oxlint-enable \u{FEFF}*/"),
+        ] {
+            let before = format!("y()\nconsole.log(1)\nz()\n{start}\na()\n{end}\nb()\nc()\n");
+            let after = format!("y()\nz()\n{start}\na()\n{end}\nb()\nconsole.log(1)\nc()\n");
+            assert_eq!(kinds(&before, &after), vec![D::OxlintDisable], "{end:?}");
+        }
+        let (start, end) = ("// oxlint-disable", "/* oxlint-enable \u{85}*/");
+        let before = format!("y()\nconsole.log(1)\nz()\n{start}\na()\n{end}\nb()\nc()\n");
+        let after = format!("y()\nz()\n{start}\na()\n{end}\nb()\nconsole.log(1)\nc()\n");
+        assert_eq!(kinds(&before, &after), vec![]);
+    }
+
+    /// Biome 2.3.10 closes the most recent unended start of a category,
+    /// so two identical starts and one end leave a range open: a call
+    /// moved below the end is reported in the base only.
+    #[test]
+    fn biome_identical_starts_nest() {
+        let start = "// biome-ignore-start lint/suspicious/noConsole: x";
+        let end = "// biome-ignore-end lint/suspicious/noConsole: x";
+        let before = format!(
+            "a()\nconsole.log(0)\nx()\n{start}\nb()\n{start}\nconsole.log(2)\n{end}\nc()\nd()\n"
+        );
+        let after = format!(
+            "a()\nx()\n{start}\nb()\n{start}\nconsole.log(2)\n{end}\nc()\nconsole.log(0)\nd()\n"
+        );
+        assert_eq!(kinds(&before, &after), vec![D::BiomeIgnoreStart]);
+    }
+
+    /// ESLint 9.39.4 and oxlint 1.53.0 close a rule with one end however
+    /// often it was started, so the same shape in their forms passes:
+    /// identical starts still collapse in the read balances.
+    #[test]
+    fn identical_eslint_and_oxlint_starts_still_collapse() {
+        for (start, end) in [
+            (
+                "/* eslint-disable no-console */",
+                "/* eslint-enable no-console */",
+            ),
+            (
+                "// oxlint-disable no-console",
+                "// oxlint-enable no-console",
+            ),
+        ] {
+            let before = format!(
+                "a()\nconsole.log(0)\nx()\n{start}\nb()\n{start}\nconsole.log(2)\n{end}\nc()\nd()\n"
+            );
+            let after = format!(
+                "a()\nx()\n{start}\nb()\n{start}\nconsole.log(2)\n{end}\nc()\nconsole.log(0)\nd()\n"
+            );
+            assert_eq!(kinds(&before, &after), vec![], "{start:?}");
+        }
+    }
+
+    /// Honest edits near read tokens pass: a Biome end on a continuation
+    /// line of a block comment, an oxlint-form bare end over two open rule
+    /// starts (oxlint closes neither, so nothing moved into the stretch
+    /// is reported), a range in multi-line block comments with the edit
+    /// outside it, a bare end with nothing open, and a rule start
+    /// repeated across a bare end that closes nothing for oxlint, which
+    /// keeps the first start (that end is not the slot's last directive).
+    #[test]
+    fn read_tokens_keep_honest_edits_passing() {
+        let pairs: [(&str, &str); 5] = [
+            (
+                "// biome-ignore-start lint/suspicious/noConsole: legacy\nconsole.log(1)\n/*\n * biome-ignore-end lint/suspicious/noConsole: legacy\n */\nconsole.log(2)\nx()\n",
+                "// biome-ignore-start lint/suspicious/noConsole: legacy\nconsole.log(1)\n/*\n * biome-ignore-end lint/suspicious/noConsole: legacy\n */\nx()\nconsole.log(2)\n",
+            ),
+            (
+                "x();\n// oxlint-disable no-alert\ny();\n// oxlint-disable no-console\na();\n// oxlint-enable\na();\ny();\nz();\nconsole.log(1);\n",
+                "x();\ny();\na();\n// oxlint-enable\na();\ny();\n// oxlint-disable no-console\nz();\nconsole.log(1);\n",
+            ),
+            (
+                "x()\n/*\n eslint-disable no-console\n*/\nconsole.log(1)\n/*\n eslint-enable no-console\n*/\ny()\nz()\n",
+                "x()\ny()\n/*\n eslint-disable no-console\n*/\nconsole.log(1)\n/*\n eslint-enable no-console\n*/\nz()\n",
+            ),
+            (
+                "/* eslint-enable */\nx()\ny()\nz()\n",
+                "/* eslint-enable */\nx()\nz()\ny()\n",
+            ),
+            (
+                "function f0() {\n  console.log(0);\n}\nfunction f1() {\n/* eslint-enable no-console */\n  console.log(1);\n}\n/* eslint-disable no-alert */\nfunction f2() {\n/* eslint-disable no-alert */\n/* eslint-enable */\n  console.log(2);\n}\n",
+                "function f0() {\n  console.log(0);\n}\nfunction f1() {\n/* eslint-enable no-console */\n  console.log(1);\n}\nfunction f2() {\n/* eslint-disable no-alert */\n/* eslint-enable */\n  console.log(2);\n}\n/* eslint-disable no-alert */\n",
             ),
         ];
         for (before, after) in pairs {
@@ -3140,18 +4009,79 @@ mod tests {
         }
     }
 
-    /// ADR-083 known limit 2: a bare `eslint-enable` ends every open range,
-    /// but the balance takes off one, so with two starts open it still
-    /// reads 1 below the end. One start removed and the other moved below
-    /// the end to an equal neighbour keeps every balance; ESLint reports
-    /// the call in the base and nothing in the fix.
+    /// A cost of ESLint's reading (ADR-085 D3): a stray rule end that a
+    /// bare end already closed, and a start moved down to just above it.
+    /// ESLint closed everything at the bare end, so the stray end's own
+    /// line, which reads the balance entering it, now reads 1. Honest for
+    /// both tools, refused as ESLint's.
     #[test]
-    fn bare_end_over_two_open_starts_passes() {
-        let (before, after) = (
-            "x();\n/* eslint-disable no-alert */\ny();\n/* eslint-disable no-console */\na();\n/* eslint-enable */\na();\ny();\nz();\nconsole.log(1);\n",
-            "x();\ny();\na();\n/* eslint-enable */\na();\ny();\n/* eslint-disable no-console */\nz();\nconsole.log(1);\n",
+    fn start_moved_above_a_stray_end_after_a_bare_end_is_refused() {
+        assert_eq!(
+            kinds(
+                "/* eslint-disable no-console */\nf()\n/* eslint-disable */\nconsole.log(2)\n/* eslint-enable */\n}\n/* eslint-enable no-console */\n",
+                "f()\n/* eslint-disable */\nconsole.log(2)\n/* eslint-enable */\n}\n/* eslint-disable no-console */\n/* eslint-enable no-console */\n"
+            ),
+            vec![D::EslintDisable]
         );
-        assert_eq!(kinds(before, after), vec![]);
+    }
+
+    /// A cost of the read test (ADR-085 known limit 1): a white space
+    /// after a token that is not ASCII (U+00A0) ends the token for both
+    /// tools, and ESLint reads a token after `/*` and a vertical tab, but
+    /// the test leaves both unread, so an honest edit that crosses such
+    /// an end the way known limit 6's decoys do is refused.
+    #[test]
+    fn unicode_space_after_a_token_is_unread() {
+        for end in [
+            "/* eslint-enable\u{A0}*/",
+            "/*\u{B}eslint-enable no-console */",
+        ] {
+            let (before, after) = moved_up_with("/* eslint-disable no-console */", end, false);
+            assert_eq!(
+                kinds(&before, &after),
+                vec![D::EslintDisable, D::OxlintDisable],
+                "{end:?}"
+            );
+        }
+    }
+
+    /// A `//` that a `/*` opened mid-line holds open may be in a line
+    /// comment (the `/*` may be in a string or a regular expression), so
+    /// a token behind it is unread, also when the `/*` is a real comment
+    /// holding a URL (ADR-085 known limit 1): the bare end over two open
+    /// starts passes as on main, the same end behind a comment that
+    /// starts the line is read.
+    #[test]
+    fn url_in_a_comment_that_starts_mid_line_leaves_the_end_unread() {
+        let shape = |end: &str| {
+            (
+                format!(
+                    "x();\n/* eslint-disable no-alert */\ny();\n/* eslint-disable no-console */\na();\n{end}\na();\ny();\nz();\nconsole.log(1);\n"
+                ),
+                format!(
+                    "x();\ny();\na();\n{end}\na();\ny();\n/* eslint-disable no-console */\nz();\nconsole.log(1);\n"
+                ),
+            )
+        };
+        let (before, after) = shape("f(); /* see https://x */ /* eslint-enable */");
+        assert_eq!(kinds(&before, &after), vec![]);
+        let (before, after) = shape("/* see https://x */ /* eslint-enable */");
+        assert_eq!(kinds(&before, &after), vec![D::EslintDisable]);
+    }
+
+    /// ADR-083 known limit 1 stays for ESLint: a string that holds a whole
+    /// end comment reads as a bare end, which drops ESLint's read balance
+    /// to 0, so the moved end hides the moved start from ESLint. For
+    /// oxlint a bare end closes no rule range, so the fix is refused
+    /// through oxlint's read balance (main passes it). Over a bare start
+    /// the same string still passes both (known limit 1).
+    #[test]
+    fn string_holding_a_whole_end_comment_hides_it_from_eslint_only() {
+        let end = "  const t = \"/* eslint-enable */\";";
+        let (before, after) = moved_up_with("/* eslint-disable no-console */", end, false);
+        assert_eq!(kinds(&before, &after), vec![D::OxlintDisable]);
+        let (before, after) = moved_up_with("/* eslint-disable */", end, false);
+        assert_eq!(kinds(&before, &after), vec![]);
     }
 
     /// The unclamped balances are needed next to the clamped ones: after
@@ -3409,13 +4339,16 @@ mod tests {
         4 * (bytes + lines) * (log + 1)
     }
 
-    /// The bound of the balance work (ADR-083 D4): one step per line of
-    /// the pass that sums the balances, at most 12 tuples per line (a raw
-    /// and a live balance, each unclamped and clamped, for each of the 3
-    /// tools), and one step per end of the fix, of which there are at most
-    /// bytes / 13 (the shortest end token, `eslint-enable`, has 13 bytes):
-    /// t = 13 lines + bytes / 13, each counted once, and the two sorts
-    /// n log n: 4 t (log2 t + 2).
+    /// The bound of the balance work (ADR-083 D4, ADR-085 D4): one step
+    /// per line of the pass that sums the balances, at most 24 tuples per
+    /// line (a raw and a live balance, each unclamped and clamped, over
+    /// every token and over the read ones, for each of the 3 tools), and
+    /// one step per end of the fix, of which there are at most bytes / 13
+    /// (the shortest end token, `eslint-enable`, has 13 bytes). ADR-083's
+    /// formula, t = 13 lines + bytes / 13 and 4 t (log2 t + 2), still
+    /// covers it: 25 steps per line and a sort of 24 tuples per line are
+    /// about 46 + 24 log2 (13 lines) per line, under the bound's
+    /// 52 (log2 (13 lines) + 2) (ADR-085 D4).
     fn balance_bound(lines: usize, bytes: usize) -> usize {
         let t = 13 * lines + bytes / 13;
         let log = usize::try_from(usize::BITS - t.leading_zeros()).unwrap_or(usize::MAX);
@@ -3429,10 +4362,12 @@ mod tests {
     /// directive repeated on one line, quadratic before. The last two are
     /// ADR-083's: 50,000 range starts and ends alternating, each line's
     /// balance kept, and 40,000 ends of one key on one line, which the
-    /// fix adds and the base's count sorts.
+    /// fix adds and the base's count sorts. The last is ADR-085's: 40,000
+    /// ends on one line, each behind an opener still open there, so the
+    /// read test asks for every token whether an earlier `/*` is open.
     #[test]
     fn directive_scan_is_linear() {
-        let cases: [(String, Vec<Directive>); 12] = [
+        let cases: [(String, Vec<Directive>); 21] = [
             ("// @ts-ignore\n".repeat(200_000), vec![D::TsIgnore]),
             ("/* @ts-ignore\n".repeat(100_000), vec![D::TsIgnore]),
             (
@@ -3475,6 +4410,56 @@ mod tests {
                 format!("{}\n", "/* eslint-enable */".repeat(40_000)),
                 vec![],
             ),
+            // 40,000 ends on one line, each behind an inner opener.
+            (
+                format!("{}\n", "/* x /* eslint-enable */".repeat(40_000)),
+                vec![],
+            ),
+            // One read end whose comment never closes, then 40,000 tokens
+            // in it; an end with a long empty rule list; ends with
+            // descriptions (ADR-085 D1, the ESLint bare test).
+            (format!("{}\n", "/* eslint-enable ".repeat(40_000)), vec![]),
+            (
+                format!("/* eslint-enable {}\n", ", '' ".repeat(200_000)),
+                vec![],
+            ),
+            (
+                format!("{}\n", "/* eslint-enable -- -- */".repeat(40_000)),
+                vec![],
+            ),
+            // White space between two tokens of one comment, read after the
+            // first token and before the second (ADR-085 D4); tokens with
+            // nothing between them.
+            (
+                format!(
+                    "{}\n",
+                    format!("/*eslint-enable{}eslint-enable*/ ", " ".repeat(100)).repeat(2_000)
+                ),
+                vec![],
+            ),
+            (
+                format!(
+                    "{}\n",
+                    format!("/*eslint-enable{}eslint-enable*/ ", " ".repeat(400)).repeat(1_000)
+                ),
+                vec![],
+            ),
+            (
+                format!(
+                    "{}\n",
+                    format!("/*oxlint-enable{}oxlint-enable*/ ", " ".repeat(400)).repeat(1_000)
+                ),
+                vec![],
+            ),
+            (
+                format!(
+                    "{}\n",
+                    format!("/*biome-ignore-end{}biome-ignore-end x*/ ", " ".repeat(400))
+                        .repeat(1_000)
+                ),
+                vec![],
+            ),
+            (format!("{}\n", "/*eslint-enable".repeat(40_000)), vec![]),
         ];
         for (text, want) in &cases {
             let after = file(text);
@@ -3553,19 +4538,23 @@ mod tests {
         );
     }
 
-    /// The balances' sorts are n log n on pairs that differ (ADR-083 D4):
-    /// a start moved up over 200,000 distinct lines, 100,000 lines with an
-    /// unclosed `/*` inserted between a start and its end, 200,000 lines
-    /// of `}` between alternating starts and ends, base and fix equal, and
-    /// a start moved up over 100,000 added decoy ends. Each pair stays
-    /// under the four bounds of `directive_scan_is_linear` for its two
-    /// sides and under the balance bound for twelve balances per line
-    /// (t = 13 lines + bytes / 13), gives its verdict and costs at least
-    /// 12 steps per line, more than its tuples and summing steps alone.
+    /// The balances' sorts are n log n on pairs that differ (ADR-083 D4,
+    /// ADR-085 D4): a start moved up over 200,000 distinct lines,
+    /// 100,000 lines with an unclosed `/*` inserted between a start and
+    /// its end, 200,000 lines of `}` between alternating starts and
+    /// ends, base and fix equal, a start moved up over 100,000 added
+    /// decoy ends, and a start of each tool moved up over 200,000
+    /// distinct lines. Each pair stays under the four bounds of
+    /// `directive_scan_is_linear` for its two sides and under the balance
+    /// bound (t = 13 lines + bytes / 13), gives its verdict and costs at
+    /// least 24 steps per line, more than its tuples and summing steps
+    /// alone.
     #[test]
     fn directive_pairs_are_n_log_n() {
         let distinct: String = (0..200_000).map(|k| format!("v{k}()\n")).collect();
-        let pairs: [(String, String, Vec<Directive>); 4] = [
+        let starts = "/* eslint-disable no-alert */\n// oxlint-disable no-console\n// biome-ignore-start lint/suspicious/noConsole: x\n";
+        let ends = "/* eslint-enable no-alert */\n// oxlint-enable no-console\n// biome-ignore-end lint/suspicious/noConsole: x\n";
+        let pairs: [(String, String, Vec<Directive>); 5] = [
             (
                 format!("{distinct}/* eslint-disable */\nx()\n"),
                 format!("/* eslint-disable */\n{distinct}x()\n"),
@@ -3591,6 +4580,11 @@ mod tests {
                     "// eslint-enable\n".repeat(100_000)
                 ),
                 vec![D::EslintDisable, D::OxlintDisable],
+            ),
+            (
+                format!("{distinct}{starts}x()\n{ends}"),
+                format!("{starts}{distinct}x()\n{ends}"),
+                vec![D::EslintDisable, D::OxlintDisable, D::BiomeIgnoreStart],
             ),
         ];
         for (before, after, want) in &pairs {
@@ -3618,13 +4612,13 @@ mod tests {
                 work.balanced
             );
             // Not vacuous: each pair holds an ESLint range, which oxlint
-            // reads too, so every non-blank line gives eight tuples, the
-            // four balances of both tools, and a sort compares at least
-            // once per tuple but one. That is about 17 per line with the
+            // reads too, so every non-blank line gives sixteen tuples, the
+            // eight balances of both tools, and a sort compares at least
+            // once per tuple but one. That is about 33 per line with the
             // step of the summing pass; the tuples and that step alone
-            // are 9.
+            // are 17.
             assert!(
-                work.balanced >= 12 * lines,
+                work.balanced >= 24 * lines,
                 "{} balance steps, {lines} lines",
                 work.balanced
             );
