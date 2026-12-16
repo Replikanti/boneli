@@ -136,7 +136,11 @@ ascending path-byte order (or the one aggregate pod), then the base pods.
   place on a fresh `Git::snapshot` of the fix, so each check's exit code
   says whether it read that file. Above 4 places: one pod with every
   place planted (the aggregate pod), which shows that the check read at
-  least one of them and nothing per file.
+  least one of them and nothing per file. The cap counts the changed
+  files that are a place for at least one probed check, each once, since
+  a pod plants a file for every check it is a place for. In a tree with
+  both languages the lint can have 5 places and the typecheck 3 of them:
+  that is 5 files, so both checks take the aggregate pod.
 - **Why 4.** (P + 2) × 191.0 s ≤ 1,248.9 s gives P ≤ 4.5: with at most 2
   base pods (D4) the probe at most doubles the slowest measured gate with
   checks on Cal.diy (ADR-075 D5: 642.3-1,248.9 s; 191.0 s is the slowest
@@ -208,18 +212,24 @@ For each declared check, after ADR-075 D3's table:
      its exit: `Unknown(ProbeBroken)`.
   3. A place where the check's run was `Clean` (a miss), with no base
      pod or a clean one: `NotConfigured(NotRead { places, missed })`,
-     `missed` at most `places`.
+     `missed` at most `places`. Both count only places the check's runs
+     saw planted, never one row 4 speaks of.
   4. A place the probe skipped because setup changed it, for a check with
      `after_setup = true`: `NotConfigured(SetupChangedPlace { places })`.
-     That run saw no plant, so it is neither a hit nor a miss; a check
-     before setup keeps its run.
+     That run saw no plant, so it is neither a hit nor a miss, in a
+     place pod and in the aggregate pod alike, and the place never goes
+     to a base pod for that check; a check before setup keeps its run.
   5. Above the cap and the aggregate pod `Findings`:
-     `NotConfigured(TooManyPlaces { places })`. An aggregate `Clean`
-     shows that the check read none of the places with the fix, so every
-     place is a miss: it takes the base reference as a miss does, and a
-     base pod's `Findings` gives `SwitchedOff` with `missed` the places
-     planted there, of which the check reads at least one on the base, as
-     for place pods.
+     `NotConfigured(TooManyPlaces { places })`, with `places` the files
+     the cap counted (D3), over both checks. An aggregate `Clean` shows
+     that the check read none of the places it saw planted, so each of
+     those is a miss, and a place setup changed is not (row 4): an honest
+     fix of a tracked file that setup writes again would otherwise be
+     planted on the base, where setup leaves the file as it is, and read
+     there as a false `SwitchedOff`. The misses take the base reference
+     as any miss does, and a base pod's `Findings` gives `SwitchedOff`
+     with `missed` the places planted there, of which the check reads at
+     least one on the base, as for place pods.
   6. An unprobeable changed file (D1):
      `NotConfigured(Unprobeable { files })`.
   7. No place: `NotConfigured(NoPlace)`; the fix changed no file of the
@@ -387,10 +397,13 @@ depth.
 - **A false `SwitchedOff` costs a good fix** (Context). Known route: an
   honest fix that makes tsc stop reaching a file outside every project's
   `include` by removing its only import while editing it; rare and
-  unmeasured, and the log's `SwitchedOff { missed }` names the cause.
+  unmeasured, and the log's `SwitchedOff { missed }` names the cause. A
+  second one: a fix that adds a module-level `Math` binding to the file
+  it changes hides the type plant there and not on the base; unmeasured.
   Closed by design: a planted file pushed past Biome's size limit (D1),
   plants that differ between the place pod and the base pod (D2), a
-  base place the base pod skips or cannot plant (D4), and a base where
+  base place the base pod skips or cannot plant (D4), a place setup
+  changed with the fix, in the aggregate pod too (D5 row 5), and a base where
   the check already reports findings or breaks, whose base pod would
   report the base's own findings rather than the plant (no base pod
   there, D4).

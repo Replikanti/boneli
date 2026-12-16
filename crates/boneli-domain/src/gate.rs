@@ -115,7 +115,8 @@ pub enum NotConfiguredReason {
     },
     /// The check did not report its plant in some changed files.
     NotRead {
-        /// The changed files planted.
+        /// The changed files the check's runs saw planted; a place setup
+        /// changed is not one of them.
         places: NonZeroU32,
         /// Those whose plant the check did not report, at most `places`.
         missed: NonZeroU32,
@@ -128,7 +129,8 @@ pub enum NotConfiguredReason {
     /// More places than the probe plants one pod each; the one pod with
     /// every place planted makes no claim per file.
     TooManyPlaces {
-        /// The changed files planted.
+        /// The changed files that are a place for the lint or the
+        /// typecheck, each once: what the cap counts (ADR-084, D3).
         places: NonZeroU32,
     },
 }
