@@ -2747,7 +2747,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `export-with-skipped-lists-nodes` and
   `closed-pod-export-with-skipped-is-unknown` (Replica), each with a
   mutant, and regression mutants for a listing of the wrong kinds, in
-  byte order, with filled directories or with mount points.
+  byte order, with filled directories or with mount points: 179 clauses
+  and 240 mutant cases.
 
 ### Changed
 

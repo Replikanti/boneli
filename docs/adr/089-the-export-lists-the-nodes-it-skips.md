@@ -202,13 +202,14 @@ hold listed nodes listed too) for `export-lists-skipped-nodes`,
 `SkippedMountPoint` (the dependency mount points listed as empty
 directories) for `export-without-mounts`, and
 `ReplicaSkippedWorkspaceDiffers` for `export-with-skipped-agrees`. The
-suites go from 169 clauses and 226 mutant cases to 174 and 231. The in-memory sandbox models
-skipped nodes (`Write::Skipped`); the in-memory replica lists what its
-configuration's script names (`ReplicaScript::skipped_nodes`), and the
-pod adapter's fake sandbox lists what a setup step `/fake/step
---skip=<kind>:<path>` left in the pod. The Linux fixture makes them with
-`mkdir`, `mkfifo`, `mknod <name> c 0 0` (an unprivileged whiteout since
-Linux 5.8, the floor is 6.1) and a Perl `IO::Socket::UNIX`.
+suites go from 174 clauses and 235 mutant cases to 179 and 240. The
+in-memory sandbox models skipped nodes (`Write::Skipped`); the in-memory
+replica lists what its configuration's script names
+(`ReplicaScript::skipped_nodes`), and the pod adapter's fake sandbox
+lists what a setup step `/fake/step --skip=<kind>:<path>` left in
+the pod. The Linux fixture makes them with `mkdir`, `mkfifo`,
+`mknod <name> c 0 0` (an unprivileged whiteout since Linux 5.8, the
+floor is 6.1) and a Perl `IO::Socket::UNIX`.
 
 ## Consequences
 
