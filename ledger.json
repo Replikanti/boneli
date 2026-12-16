@@ -3241,7 +3241,7 @@
    "title": "Gates: the pod export skips empty folders, FIFOs, sockets and devices, so the open-time check cannot see them",
    "epic": null,
    "order": 127,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "7a741493",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3250,7 +3250,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-16T00:57:14+00:00",
+   "updated_at": "2026-12-16T01:15:00+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3316,14 +3316,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-14T22:34:38+00:00",
-   "issue": 288,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "878622e0",
-   "note": "PR 1 (#301) merged; PR 2 (gates, ADR-079 accepted) in progress"
-  },
   {
    "at": "2026-12-14T23:25:15+00:00",
    "issue": 288,
@@ -3715,6 +3707,14 @@
    "to": "claimed",
    "by": "7a741493",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-16T01:15:00+00:00",
+   "issue": 305,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "7a741493",
+   "note": null
   }
  ],
  "open": [
@@ -3743,7 +3743,7 @@
   314
  ],
  "xopen": [],
- "updated_at": "2026-12-16T00:57:41+00:00",
+ "updated_at": "2026-12-16T01:15:00+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
