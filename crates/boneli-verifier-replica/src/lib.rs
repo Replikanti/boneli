@@ -67,7 +67,7 @@ pub mod open_writes;
 pub mod outcome;
 mod previously_green;
 mod reproduction;
-mod runner_paths;
+pub mod runner_paths;
 mod shape;
 #[cfg(test)]
 mod tests;
