@@ -37,8 +37,8 @@ use crate::command::RunCommand;
 use crate::error::DomainError;
 use crate::event::{EventKind, RunEvent, TriageVerdict};
 use crate::gate::{
-    CheckStatus, CitationStatus, CodeCheckFailure, CodeCheckStatus, FixChecks, NotConfiguredReason,
-    PatchCheck, TestStatus, UnknownCause,
+    CheckStatus, CitationStatus, CodeCheckFailure, CodeCheckStatus, FixChecks, Misses,
+    NotConfiguredReason, PatchCheck, TestStatus, UnknownCause,
 };
 use crate::patch::{PatchLimits, PatchVerdict, PatchViolation, TestDisabling, UnreadablePath};
 use crate::patch_path::ForbiddenClass;
@@ -486,10 +486,12 @@ const NOT_PROBED: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfigured
 const NO_PLACE: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredReason::NoPlace);
 const UNPROBEABLE: CodeCheckStatus =
     CodeCheckStatus::NotConfigured(NotConfiguredReason::Unprobeable { files: count(3) });
-const NOT_READ: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead {
-    places: count(3),
-    missed: count(1),
-});
+const NOT_READ: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead(
+    match Misses::new(count(3), count(1)) {
+        Some(misses) => misses,
+        None => panic!("1 missed of 3 places"),
+    },
+));
 const SETUP_CHANGED: CodeCheckStatus =
     CodeCheckStatus::NotConfigured(NotConfiguredReason::SetupChangedPlace { places: count(2) });
 const TOO_MANY: CodeCheckStatus =
@@ -2587,7 +2589,7 @@ mod tests {
                     R::NotProbed => 1,
                     R::NoPlace => 2,
                     R::Unprobeable { .. } => 3,
-                    R::NotRead { .. } => 4,
+                    R::NotRead(_) => 4,
                     R::SetupChangedPlace { .. } => 5,
                     R::TooManyPlaces { .. } => 6,
                 },

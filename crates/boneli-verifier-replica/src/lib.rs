@@ -36,10 +36,14 @@
 //!   ([`previously_green`]). Each code check the replica declares
 //!   (ADR-075) runs first in the base's pod and first in the fix's, lint
 //!   before typecheck: findings on a clean base fail, findings on a red
-//!   base and a broken tool are `Unknown` ([`code_checks`]); a clean fix is
-//!   `NotConfigured(NotProbed)` until the per-fix probe of ADR-084 shows
-//!   that the check reads the files the fix changes, and a check not
-//!   declared is `NotConfigured(NotDeclared)`.
+//!   base and a broken tool are `Unknown` ([`code_checks`]); a clean fix
+//!   passes only when the per-fix probe ([`fix_probe`], ADR-084) shows
+//!   that the check reported its plant in every file the fix changes that
+//!   could carry one, after every test pod and only when the test fields
+//!   passed (else `NotConfigured(NotProbed)`): a miss the base pod reports
+//!   fails the gate (`SwitchedOff`), any other miss or a file it could not
+//!   probe is `NotConfigured` with its reason; a check not declared is
+//!   `NotConfigured(NotDeclared)`.
 //!
 //! - **What an open writes** (ADR-079, [`open_writes`]): in every pod of
 //!   both gates, after the open and before the first run, the pod's
@@ -58,6 +62,7 @@
 mod citations;
 mod code_checks;
 mod fix;
+pub mod fix_probe;
 pub mod open_writes;
 pub mod outcome;
 mod previously_green;
