@@ -2681,7 +2681,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   could be probed in: N". The domain corpus gains nine fix scenarios,
   one per case and reason not yet in it, so the replay gate renders each.
 - `Verify` pods start their runs with empty scratch storage (#299,
-  ADR-086, proposed): the pod adapter runs `RESET_SCRIPT` in the first
+  ADR-086, accepted): the pod adapter runs `RESET_SCRIPT` in the first
   container right after the setup steps and again as the last exec of
   `open` and `open_checked` (`probe_checks` once, after setup, when a
   check after setup follows). It empties `/tmp` and `/dev/shm`, refuses
@@ -2695,7 +2695,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   preload outside the workspace (81 `Verify` pods), the jest fixture a
   forged transform-cache plant, and the shipped replicas' driver prints
   what each open left before each reset and requires only the folders
-  the reset made after the open.
+  the reset made after the open. Both resets together took at most
+  0.168 s per pod on the shipped replicas on both legs.
 
 ### Changed
 

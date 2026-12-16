@@ -1,6 +1,6 @@
 # ADR-086: Verify pods start their runs with empty scratch
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-16
 
 #299. Before a gate's first run in a `Verify` pod, the open runs code of
@@ -203,8 +203,51 @@ was expected to be of that order: an inference that "Measured" replaces.
 
 ## Measured
 
-Pending this pull request's `oci-acceptance` and `replica-acceptance`
-runs.
+All on commit `b3c6c24d` unless named otherwise (this change before its
+rebase onto `6bcd55a9`, the code-check statuses of ADR-084); every figure is read from the job logs
+of the named run.
+
+**Tests without the fix** (commits `213d8dc6` and `a9609075`,
+`oci-acceptance` runs 49699601491 and 49703040915, both legs):
+`scratch_tmp`, `scratch_home` and `scratch_shm` were `Pass` in 5 pods each,
+`scratch_late_writer` failed on the reproduction in 3 pods, the Jest
+plant's file was green after an open whose setup planted the cache
+(run 49703040915), and Documenso's open left 518 files and 8 folders
+after the open.
+
+**With the fix** (`oci-acceptance` run 49712926870, both legs): the four
+scratch fixes end `Fail(FixCheckFailed(ReproductionTest))`, in 81 `Verify`
+pods; the Jest plant's file is not green after the planting open, the
+cache plant pod's `/tmp` holds only `/tmp/home`, and the same plant as an
+exec after the open rewrites 1 cached transform and makes the file green
+(the control).
+
+**Shipped replicas** (`replica-acceptance` run 49712926715, one job per
+replica and leg; listings taken before each reset):
+
+| | Cal.diy x86_64 | Cal.diy arm64 | Documenso x86_64 | Documenso arm64 |
+|---|---|---|---|---|
+| `Verify` pods with a reset | 8 (4 with both) | 8 (4 with both) | 3 | 3 |
+| before the reset after setup: `/tmp` outside `HOME` | 4-6 folders, 3 files, 3,746,979-3,747,099 B | 4-6 folders, 3 files, 3,746,947-3,747,139 B | none | none |
+| same, `HOME` (`/tmp/home`) | 5 folders, no file | 5 folders, no file | 6 folders, 1 file of 13 B | 6 folders, 1 file of 13 B |
+| before the reset at the end: `/tmp` outside `HOME` | 2-4 folders, 2-3 files, 2,423,927-3,747,067 B | 2-4 folders, 2-3 files, 2,423,791-3,747,019 B | 1 folder, 517 files, 4,044,249 B | 1 folder, 517 files, 4,044,249 B |
+| same, `HOME` | 5 folders, no file | 5 folders, no file | 5 folders, no file | 5 folders, no file |
+| `/dev/shm`, both resets | empty | empty | empty | empty |
+| System V IPC objects | 0 | 0 | 0 | 0 |
+| native addons, those naming `mq_open` | 139, 0 | 137, 0 | 82, 0 | 79, 0 |
+| both resets of a pod, mean and max | 0.099 s, 0.168 s | 0.100 s, 0.155 s | 0.072 s, 0.086 s | 0.087 s, 0.113 s |
+| after the open (base and main pod) | `/tmp/home` only | `/tmp/home` only | `/tmp/home` only | `/tmp/home` only |
+
+The paths: Cal.diy's files are Node's compile cache
+(`/tmp/node-compile-cache/<version>-<hash>-999/`, one file of about
+1.32 MB) and `v8-compile-cache` blobs and maps
+(`/tmp/v8-compile-cache-999/<v8 version>-node.57/`, about 2.42 MB and
+111 B); Documenso's are Prisma's `last-generate` marker under `HOME`
+after setup and `tsx`'s 517 transpiled modules in `/tmp/tsx-999/` from
+the seed. The System V lines are each file's header only. The fix gate's
+open runs both resets, so its cost is under 0.17 s per pod on every leg,
+against the 1.28 s line (D6). Both replica jobs and both
+`env-builder` jobs per replica passed, every baseline green as before.
 
 ## Accept when
 
