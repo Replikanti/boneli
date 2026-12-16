@@ -2680,6 +2680,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   counts only, and `Passed` reads "clean; read every changed file it
   could be probed in: N". The domain corpus gains nine fix scenarios,
   one per case and reason not yet in it, so the replay gate renders each.
+- `Verify` pods start their runs with empty scratch storage (#299,
+  ADR-086, proposed): the pod adapter runs `RESET_SCRIPT` in the first
+  container right after the setup steps and again as the last exec of
+  `open` and `open_checked` (`probe_checks` once, after setup, when a
+  check after setup follows). It empties `/tmp` and `/dev/shm`, refuses
+  a System V IPC object and makes the report's folder and the suites'
+  and checks' literal `HOME` and `TMPDIR` beneath them again; anything
+  else fails the open as `Setup` with none of the script's output, and
+  the pod is destroyed. `Agent` and `Prepare` pods keep what they wrote.
+  Four `Replica` contract clauses with fixtures `open_scratch` and
+  `stuck_scratch` and eight mutants: 173 clauses and 234 mutant cases.
+  `verifier::gates_end_to_end` gains four fixes whose open leaves a
+  preload outside the workspace (81 `Verify` pods), the jest fixture a
+  forged transform-cache plant, and the shipped replicas' driver prints
+  what each open left before each reset and requires only the folders
+  the reset made after the open.
 
 ### Changed
 

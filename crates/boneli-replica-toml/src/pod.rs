@@ -28,12 +28,22 @@
 //!   server's data directory before any copy. Any failure destroys the
 //!   pod. A `Verify` pod is refused, before it exists, when a service runs
 //!   in the first container, which holds the workspace (ADR-079, D1).
+//!   A `Verify` pod's first container gets its scratch storage emptied
+//!   twice (#299, ADR-086): right after the setup steps and again once the
+//!   open is done, each one exec of [`RESET_SCRIPT`] under the tool limits,
+//!   which empties `/tmp` and `/dev/shm`, refuses a System V IPC object
+//!   and makes the configuration's scratch folders again; any other end
+//!   fails the open as `Setup` and destroys the pod, with none of the
+//!   script's output in the detail. An `Agent` pod keeps what its open
+//!   wrote.
 //!   **open_checked** opens a `Verify` pod the same way and runs
 //!   every declared check at its time (ADR-075, D3): one with
 //!   `after_setup = false` right after the create, before any service
 //!   starts and before any setup or data step, so no code of the
 //!   workspace has run when it reads the tree; one with `after_setup =
-//!   true` right after the setup steps, before the data steps.
+//!   true` right after the setup steps and the first reset, before the
+//!   data steps. **probe_checks** resets after setup only when a check
+//!   after setup follows, and not again: its pod ends after that check.
 //! - **run_data** and **test** make the run's copy on its first use, at most
 //!   `max_live_copies` of them. Before every suite command the report path
 //!   is removed, and after it the report is read with `cat` under
@@ -72,8 +82,10 @@
 //! (ADR-072, D4), `/bin/sh`, `/bin/mkdir` and `base64` when it declares
 //! artifacts (ADR-070, D4), and `/bin/sh`, `base64` and `head` when its
 //! code checks are probed (ADR-080, D3); `base64` and `head` in `/usr/bin`
-//! or `/bin`. A missing one fails the first exec that needs it, named in
-//! the detail. The database container must have the shell the data adapter
+//! or `/bin`; and for every `Verify` pod `/bin/sh`, with `find`, `chmod`,
+//! `mkdir` and `head` in `/usr/bin` or `/bin` (the scratch reset,
+//! ADR-086), whose absence fails the open as `Setup`. A missing one fails
+//! the first exec that needs it, named in the detail. The database container must have the shell the data adapter
 //! is built with, and `psql` and `stat` on the data environment's `PATH`.
 
 use std::collections::BTreeMap;
@@ -306,6 +318,9 @@ shift 3; for d in \"$@\"; do mkdir -p -- \"$d\" && [ -d \"$d\" ] || exit 5; done
 
 /// The name the scratch reset's shell runs under (`$0`).
 pub const RESET_NAME: &str = "boneli-reset";
+
+/// The shell [`RESET_SCRIPT`] runs under.
+pub const RESET_SHELL: &str = "/bin/sh";
 
 /// The variable [`PLANT_SCRIPT`] reads the content from.
 pub const PLANT_VARIABLE: &str = "C";
@@ -1344,6 +1359,59 @@ where
         Ok(())
     }
 
+    /// Empties the scratch storage of a `Verify` pod's first container
+    /// (#299, ADR-086): one exec of [`RESET_SCRIPT`] there, under the
+    /// tool limits, with no variable. `when` names the point of the open
+    /// in the detail. Any end but exit 0 is a `Setup` error that names the
+    /// reason by the script's exit and carries none of its output: the
+    /// names beneath the roots are the workload's.
+    fn reset_scratch(
+        &self,
+        id: &SandboxId,
+        config: &Config,
+        when: &str,
+    ) -> Result<(), ReplicaError> {
+        let mut args = vec![
+            String::from("-c"),
+            String::from(RESET_SCRIPT),
+            String::from(RESET_NAME),
+            String::from("/tmp"),
+            String::from("/dev/shm"),
+            String::from("/proc/sysvipc"),
+        ];
+        args.extend(crate::config::scratch_folders(config));
+        let limits = Limits {
+            wall_ms: TOOL_WALL_MS,
+            output_bytes: SMALL_OUTPUT_BYTES,
+        };
+        let first = &config.containers[0].name;
+        let reason = match self.exec(id, first, RESET_SHELL, args, Vec::new(), limits) {
+            Ok(out) => match out.status {
+                ExitStatus::Code(0) => return Ok(()),
+                ExitStatus::Code(3) => {
+                    String::from("an entry stayed beneath /tmp or /dev/shm, or a root is no folder")
+                }
+                ExitStatus::Code(4) => String::from("a System V IPC object stayed"),
+                ExitStatus::Code(5) => String::from("a folder could not be made"),
+                ExitStatus::Code(6) => {
+                    String::from("a tool is missing (find, chmod, mkdir or head)")
+                }
+                ExitStatus::TimedOut => {
+                    format!("the reset reached its wall limit of {TOOL_WALL_MS} ms")
+                }
+                status => format!("the reset failed ({status:?})"),
+            },
+            // The sandbox's own detail is left out: an output bound it
+            // names may quote what the script printed.
+            Err(_) => String::from(
+                "the reset failed: the sandbox refused the exec or its output passed the bound",
+            ),
+        };
+        Err(ReplicaError::Setup {
+            detail: format!("scratch reset {when}: {reason} (ADR-086)"),
+        })
+    }
+
     /// One of the replica's own commands in the database container.
     fn data_command(
         &self,
@@ -1640,7 +1708,7 @@ where
                 return Err(failed(format!("creating the pod: {e}")));
             }
         };
-        let (data, first) = match self.open_in(&id, &config, opening) {
+        let (data, first) = match self.open_in(&id, &config, phase, opening) {
             Ok(opened) => opened,
             Err(e) => {
                 unuse();
@@ -1677,6 +1745,7 @@ where
         &self,
         id: &SandboxId,
         config: &Config,
+        phase: Phase,
         opening: Opening<'_>,
     ) -> Result<(Option<PodData<D>>, ProbedChecks), ReplicaError> {
         // Each declared check at its time (ADR-075, D3): before any
@@ -1724,6 +1793,14 @@ where
         }
         self.services(id, config)?;
         self.setup(id, config)?;
+        // A `Verify` pod's first container starts its later checks and
+        // the data steps with empty scratch storage, and its runs too
+        // (#299, ADR-086, D1): reset after setup, and again once the open
+        // is done. An `Agent` pod keeps what its open wrote (D4).
+        let verify = phase == Phase::Verify;
+        if verify {
+            self.reset_scratch(id, config, "after setup")?;
+        }
         if let Some(files) = &files {
             let mut kept = Vec::with_capacity(files.len());
             for (n, file) in files {
@@ -1744,6 +1821,10 @@ where
             Some(data) => Some(self.data(id, config, data)?),
             None => None,
         };
+        if verify {
+            // The snapshot lives in the pod and goes when it is destroyed.
+            self.reset_scratch(id, config, "at the end of the open")?;
+        }
         runs.sort_by_key(|r| r.check);
         Ok((data, ProbedChecks { runs, skipped }))
     }

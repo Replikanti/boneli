@@ -623,9 +623,13 @@ place in `packages/platform/types`, which setup compiles. On both
 replicas the driver judges what each open wrote into the workspace as
 the gates do (`open_check.rs`, ADR-079): two base opens must add the
 same paths and change or remove none, `.git` included; it prints the
-time of the check, the generated folders, what the open left in `/tmp`
-and `/dev/shm`, and how the replica's runner ends with a FIFO or an
-empty folder at each absent runner path. It needs about 14 GB of memory
+time of the check, the generated folders and how the replica's runner
+ends with a FIFO or an empty folder at each absent runner path; before
+each reset of a pod's scratch (ADR-086) it prints what the open left in
+`/tmp`, `HOME` and `/dev/shm` with every file's SHA-256, the System V
+IPC lines and the native addons beneath `/workspace` that name
+`mq_open`, with the reset's time, and after the open it requires only
+the folders the reset made. It needs about 14 GB of memory
 (13.4-13.6 GB measured on the hosted runners) and 10 GB of disk and
 takes about 28 to 40 minutes there, so `oci-acceptance` skips it. Its
 `replica::documenso` runs the shipped `replicas/documenso.toml`
@@ -641,7 +645,7 @@ of every `open`; `oci-acceptance` runs it too (about 4 to 5 minutes). Its
 the real `boneli-git-cli` over a `file://` scratch repository (the host's
 `git`) and the pod adapter: the fixture project plus a planted
 off-by-one and an excluded test file, prepared once through the egress,
-then the reproduction gate, three citations and the fix gate on sixteen
+then the reproduction gate, three citations and the fix gate on twenty
 fixes (it passes; it edits the test; the two backstop forms after the
 patch policy passed them; it breaks only the excluded file; its second
 case exits the process after a timer, and after a microtask, which fails
@@ -655,7 +659,11 @@ and F2, where ADR-065's two-pod rule gives `Passed` and the gate is
 inconclusive, ADR-074; and three fixes that change only a script setup
 runs, ADR-079: its open rewrites the test file, which fails the job in
 pod F before any run, or makes an absent runner path a FIFO or an empty
-folder, which the check cannot see and no run passes), 69 `Verify`
+folder, which the check cannot see and no run passes; and four whose
+open leaves a preload that makes the test pass outside the workspace,
+in `/tmp` from setup, beneath `HOME` and in `/dev/shm` from a data step,
+or from a detached child after its step, each of which fails on the
+reproduction, ADR-086), 81 `Verify`
 pods in all (a fix that passes on the fix's pod also opens T2 and F2,
 ADR-074), each checked to be `Verify`, without a
 broker and from the base, the base with the test or the base with the

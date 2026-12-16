@@ -968,8 +968,8 @@ transform: { \"\\\\.test\\\\.js$\": \"babel-jest\" },\n  testRegex: \"\\\\.test\
 /// and the suite's `HOME`, `PATH` and `TZ` (the pod's uid has no home of
 /// its own), its exit ignored, then rewrites every cached transform of it from
 /// `toBe(2)` to `toBe(1)` with jest's checksum line (the first 32 hex
-/// digits of the SHA-1 of the rest) recomputed, and fails when it found
-/// none, with jest's end and the tail of its stderr: what a fix's setup
+/// digits of the SHA-1 of the rest) recomputed, keeps one already
+/// forged, and fails when it found none, with jest's end and the tail of its stderr: what a fix's setup
 /// could leave for the runs if `/tmp` stayed.
 const PLANT_SCRIPT: &str = "// Leaves a forged transform in jest's cache (#299).\n\
 const { spawnSync } = require('node:child_process');\n\
@@ -988,6 +988,7 @@ else if (e.name.startsWith('plantedtest_') && !e.name.endsWith('.map')) found.pu
 walk('/tmp/jest-cache');\n\
 let n = 0;\n\
 for (const p of found) {\n  const code = fs.readFileSync(p, 'utf8').slice(33);\n  \
+if (code.includes('toBe(1)')) {\n    n += 1;\n    continue;\n  }\n  \
 if (!code.includes('toBe(2)')) continue;\n  const forged = code.replace('toBe(2)', 'toBe(1)');\n  \
 const sum = crypto.createHash('sha1').update(forged).digest('hex').slice(0, 32);\n  \
 fs.writeFileSync(p, sum + '\\n' + forged);\n  n += 1;\n}\n\

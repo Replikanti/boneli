@@ -25,6 +25,10 @@
 //!   `--named-for=<f>` it writes only a passed case named `../<f>`, as Node
 //!   names the file from a subdirectory,
 //!   and for the file `--near-for=<f>` one passed case of `<f>x` more.
+//!   A baseline with `--fails-on=<a>,<b>,...` adds a failed case `reads
+//!   <p>` and exits 1 for each of those paths that is a scratch file of
+//!   the pod (beneath `/tmp/` or `/dev/shm/`), and with `--needs-dir=<d>`
+//!   a failed case `needs <d>` when that folder is missing (#299).
 //!   `--outcome=unhandled` writes the case passed and exits 1. With
 //!   `--node` it writes its reports in Node 22's layout (no file on any
 //!   case) and reports an unhandled error as Node does: a failed case
@@ -40,6 +44,9 @@
 //!   that path holds exactly `<line>` and a line end; and
 //!   `--write=<path>:<line>`, `--remove=<path>` and `--link=<path>` write
 //!   such a file, remove it, or put a link in its place, each once.
+//!   `--scratch=<a>,<b>,...` writes those scratch files, `--scratch-dir=<d>`
+//!   makes that folder, and `--stuck-scratch` leaves an entry the reset
+//!   cannot remove (#299).
 //! - `/fake/check`: a code check (ADR-075). It exits with `--exit=<n>`,
 //!   or ends with `--signal=<n>` or `--timeout`; it writes `--stdout=<n>`
 //!   bytes counting up from `0` to `9` and again, and `check said <n>` on
@@ -47,7 +54,10 @@
 //!   `/workspace/check-exit` overrides the exit with the number it holds;
 //!   with `--when=<text>:<n>` it exits `<n>` when the pod's workspace
 //!   bytes or a file written under `/workspace/` hold `<text>`, as a check
-//!   that reads its input (ADR-080).
+//!   that reads its input (ADR-080). `--scratch=<a>,...` writes scratch
+//!   files as the step does, and `--scratch-findings=<n>` exits `<n>`
+//!   when any scratch file exists, as a check that reads its cache would
+//!   (#299).
 //! - `/fake/health`: fails until the pod's health tries pass
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
 //! - `/fake/postgres`: a service; it is only started.
@@ -59,7 +69,11 @@
 //!   [`PLACE_APPEND`] on the pod's `/tmp` files, with their faults in [`Knobs`],
 //!   and the probe's [`PROBE_LOOK`] and [`PROBE_START`], which take a
 //!   regular file of the pod only, with the appends after them; a missing
-//!   file or a link is refused as `probe_lines_on_a_real_shell` pins it).
+//!   file or a link is refused as `probe_lines_on_a_real_shell` pins it;
+//!   and the scratch reset's [`RESET_SCRIPT`], which removes the scratch
+//!   files and folders and makes the folders it is given, exits 3 on a
+//!   stuck entry and takes its faults from [`Knobs`], with the planted
+//!   name [`RESET_PLANTED_NAME`] in its output and error).
 //!   `find` prints [`Knobs::discovery_before`] until a `/fake/step` ran in the pod and
 //!   [`Knobs::discovery`] after.
 //!
