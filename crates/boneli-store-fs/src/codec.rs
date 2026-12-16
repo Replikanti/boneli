@@ -61,9 +61,9 @@ use std::num::NonZeroU32;
 use boneli_domain::{
     Budget, ChangeProblem, CheckStatus, Citation, CitationProblem, CitationStatus,
     CodeCheckFailure, CodeCheckStatus, CommitSha, Directive, EventKind, EvidenceRef, FixChecks,
-    ForbiddenClass, LinkProblem, Marker, NotConfiguredReason, NotText, PatchCheck, PatchLimits,
-    PatchVerdict, PatchViolation, RunEvent, RunId, TestDisabling, TestStatus, Ticket, TicketSource,
-    Transcript, TriageVerdict, UnknownCause, UnreadablePath, Usage,
+    ForbiddenClass, LinkProblem, Marker, Misses, NotConfiguredReason, NotText, PatchCheck,
+    PatchLimits, PatchVerdict, PatchViolation, RunEvent, RunId, TestDisabling, TestStatus, Ticket,
+    TicketSource, Transcript, TriageVerdict, UnknownCause, UnreadablePath, Usage,
 };
 use boneli_json::{Limits, Object, Value};
 
@@ -562,10 +562,10 @@ fn not_configured_value(reason: NotConfiguredReason) -> Value {
             o.insert("kind", "Unprobeable");
             o.insert("files", u64::from(files.get()));
         }
-        NotConfiguredReason::NotRead { places, missed } => {
+        NotConfiguredReason::NotRead(misses) => {
             o.insert("kind", "NotRead");
-            o.insert("places", u64::from(places.get()));
-            o.insert("missed", u64::from(missed.get()));
+            o.insert("places", u64::from(misses.places().get()));
+            o.insert("missed", u64::from(misses.missed().get()));
         }
         NotConfiguredReason::SetupChangedPlace { places } => {
             o.insert("kind", "SetupChangedPlace");
@@ -957,10 +957,11 @@ fn not_configured(value: &Value) -> Decoded<NotConfiguredReason> {
             let o = with(&["kind", "places", "missed"])?;
             let places = count(o, "places")?;
             let missed = count(o, "missed")?;
-            if missed > places {
-                return Err(Malformed::Field("missed", "more than the places planted"));
-            }
-            NotConfiguredReason::NotRead { places, missed }
+            // The one rule of `Misses`, which refuses the same values the
+            // gate and every other store cannot hold.
+            let misses = Misses::new(places, missed)
+                .ok_or(Malformed::Field("missed", "more than the places planted"))?;
+            NotConfiguredReason::NotRead(misses)
         }
         "SetupChangedPlace" => {
             let o = with(&["kind", "places"])?;
@@ -1889,10 +1890,9 @@ mod tests {
             all.push(S::Passed { places: n });
             all.push(S::Failed(CodeCheckFailure::SwitchedOff { missed: n }));
             all.push(S::NotConfigured(R::Unprobeable { files: n }));
-            all.push(S::NotConfigured(R::NotRead {
-                places: n,
-                missed: n,
-            }));
+            all.push(S::NotConfigured(R::NotRead(
+                Misses::new(n, n).expect("missed at most places"),
+            )));
             all.push(S::NotConfigured(R::SetupChangedPlace { places: n }));
             all.push(S::NotConfigured(R::TooManyPlaces { places: n }));
         }
@@ -2201,10 +2201,9 @@ mod tests {
                         reproduction_test: TestStatus::Passed,
                         reproduction_test_unchanged: CheckStatus::Passed,
                         previously_green_tests: CheckStatus::Failed,
-                        lint: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead {
-                            places: nonzero(3),
-                            missed: nonzero(1),
-                        }),
+                        lint: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead(
+                            Misses::new(nonzero(3), nonzero(1)).expect("missed at most places"),
+                        )),
                         typecheck: CodeCheckStatus::Unknown(UnknownCause::ProbeBroken),
                     },
                     usage: usage(11, 12),
@@ -2353,17 +2352,15 @@ mod tests {
                 r#"{"kind":"NotConfigured","reason":{"kind":"Unprobeable","files":2}}"#,
             ),
             (
-                S::NotConfigured(R::NotRead {
-                    places: nonzero(3),
-                    missed: nonzero(1),
-                }),
+                S::NotConfigured(R::NotRead(
+                    Misses::new(nonzero(3), nonzero(1)).expect("missed at most places"),
+                )),
                 r#"{"kind":"NotConfigured","reason":{"kind":"NotRead","places":3,"missed":1}}"#,
             ),
             (
-                S::NotConfigured(R::NotRead {
-                    places: nonzero(3),
-                    missed: nonzero(3),
-                }),
+                S::NotConfigured(R::NotRead(
+                    Misses::new(nonzero(3), nonzero(3)).expect("missed at most places"),
+                )),
                 r#"{"kind":"NotConfigured","reason":{"kind":"NotRead","places":3,"missed":3}}"#,
             ),
             (

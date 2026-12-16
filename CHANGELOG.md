@@ -2680,6 +2680,35 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   counts only, and `Passed` reads "clean; read every changed file it
   could be probed in: N". The domain corpus gains nine fix scenarios,
   one per case and reason not yet in it, so the replay gate renders each.
+- The per-fix code-check probe (#296 part 2, ADR-084 accepted): after
+  the fix gate's last test pod, when the three test fields pass and a
+  declared check is clean on the fix, `boneli-verifier-replica` plants
+  ADR-080's findings into each file the fix changes that can carry them
+  (`boneli_app::check_probe::fix_places`, the size rule on the planted
+  bytes, strictly below 1,048,576 B since Biome skips a file at its
+  `files.maxSize`), one pod per file up to 4 (`PER_FIX_PLACES`), else one
+  pod for all, through `Replica::probe_checks`; a check clean in pod B
+  that missed a file the base holds gets one more pod on the base with
+  the same plants, padded to the planted fix's size
+  (`check_probe::planted_padded`) so a file the fix grows past a check's
+  size limit is skipped on the base too and stays `NotRead`, shared when
+  both checks missed the same files. In a tree whose typecheck family is
+  TypeScript only, a changed JavaScript file counts as `Unprobeable` for
+  the typecheck. A check
+  is `Passed { places }` only when it reported its plant in every such
+  file; a plant it reports on the base and not with the fix is
+  `Failed(SwitchedOff)`, which fails the gate; other misses, files setup
+  changed, more than 4 files, files that cannot be planted and none at
+  all are `NotConfigured` with their reason. The gate checks
+  `check_commands` against the declared checks before any pod, and every
+  probe error, a run set that is not one per declared check and a skip
+  list that is not a subsequence of the files given fail the job, naming
+  the pod. `NotRead`'s counts are one checked value,
+  `boneli_domain::Misses` (more misses than places cannot be built); the
+  run log's form and version stay. `verifier::gates_end_to_end` has 94
+  pods with three probe fixes (a file no check reads, a file only the
+  lint reads, a fix that switches the lint off for its file), and
+  `replica::cal_diy` times the probe's three pods on Cal.diy.
 - `Verify` pods start their runs with empty scratch storage (#299,
   ADR-086, accepted): the pod adapter runs `RESET_SCRIPT` in the first
   container right after the setup steps and again as the last exec of
@@ -2697,7 +2726,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `open_scratch` and `stuck_scratch` and nine mutants: 174 clauses and
   235 mutant cases.
   `verifier::gates_end_to_end` gains four fixes whose open leaves a
-  preload outside the workspace (81 `Verify` pods), the jest fixture a
+  preload outside the workspace (106 `Verify` pods with the per-fix
+  probe's fixes), the jest fixture a
   forged transform-cache plant, and the shipped replicas' driver prints
   what each open left before each reset and requires only the folders
   the reset made after the open. Both resets together took at most

@@ -77,7 +77,8 @@ pub use error::DomainError;
 pub use event::{EventKind, RunEvent, TriageVerdict};
 pub use gate::{
     CheckStatus, CitationProblem, CitationStatus, CodeCheckFailure, CodeCheckStatus, FixCheck,
-    FixChecks, GateFailure, GateOutcome, NotConfiguredReason, PatchCheck, TestStatus, UnknownCause,
+    FixChecks, GateFailure, GateOutcome, Misses, NotConfiguredReason, PatchCheck, TestStatus,
+    UnknownCause,
 };
 pub use patch::{
     BaseLink, Change, ChangeProblem, Entry, EntryKind, LinkProblem, NotText, Patch, PatchLimits,
