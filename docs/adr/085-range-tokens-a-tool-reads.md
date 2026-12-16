@@ -270,7 +270,9 @@ byte outside a token once and every token once. Beyond those:
   starts where the tail stopped). Each starts at the nearest opener or
   token before the byte and stops at the first byte that is not white
   space (for the bare test: not white space, `,`, `'` or `"`), so none
-  passes the next opener or token and no two reach the same byte;
+  passes the next opener or token and no two reach the same byte. One
+  exception: U+0085 after a token is white space for the tail and not for
+  ESLint, so the bare test starts at it and reads its 2 bytes once more;
 - backwards, a byte is read by at most one scan: the run of stars and
   white space before a directive, read once for both the first-text test
   and the read test (`behind`), which stops at the first other byte, so
@@ -282,17 +284,20 @@ So a byte outside a token is read at most 8 times, and a byte of a token
 at most 7 times (the five passes, its own name and a label word). What
 is left is the byte each scan reads past its run and the token scan's
 one step onto a token: at most 4 per range token (that step, the tail,
-the bare test, `behind`), which its at least 13 bytes cover at the one
-read each has to spare, and 2 per opener (`solid_from` and `label_at`),
-which its own bytes cover (a `/*` is read at most 7 and 6 times). Two scans read the same bytes
-before this was counted out: the tail and the bare test both read the
+the bare test, `behind`), and the 2 bytes of a U+0085 after it, which its
+at least 13 bytes cover at the one read each has to spare, and 2 per
+opener (`solid_from` and `label_at`), which its own bytes cover (a `/*`
+is read at most 7 and 6 times). Two scans read the same bytes before
+this was counted out: the tail and the bare test both read the
 white space after an ESLint end, and the first-text test and the read
 test both read the stars and white space before a Biome or oxlint token,
 so one comment holding two tokens with white space between them read
 8.47 bytes per input byte with 100 spaces and up to 8.84 with 400 (review
 of this ADR). `directive_scan_is_linear` holds those lines for ESLint,
 oxlint and Biome, and the plain repeated `/*eslint-enable`; the most of
-its cases is now 7.91 (the ESLint and oxlint lines with 400 spaces; Biome 7.89, ESLint with 100 spaces 7.71, the plain `/*eslint-enable` line 7.33), against the bound of 8. A first version of the
+its cases is now 7.91 (the ESLint and oxlint lines with 400 spaces;
+Biome 7.89, ESLint with 100 spaces 7.71, the plain `/*eslint-enable` line
+7.33), against the bound of 8. A first version of the
 bare test also searched for the comment's end before reading the list
 (8.29 on an unclosed line), and the prototype searched backwards from
 every token for the last `/*` and `*/`, quadratic on one hostile line;
