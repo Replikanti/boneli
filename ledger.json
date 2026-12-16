@@ -2834,16 +2834,16 @@
    "title": "replica(cal-diy): unhandled error attributed to Editor.test.tsx in the unit suite",
    "epic": null,
    "order": 111,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "679affae",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 262,
+   "pr": 327,
    "note": "",
-   "updated_at": "2026-12-16T16:19:04+00:00",
+   "updated_at": "2026-12-16T18:26:42+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3443,14 +3443,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-15T16:40:18+00:00",
-   "issue": 303,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "2c0e0f6e",
-   "note": "PR 1 (#309) merged 3b5a6f4b; PR 2 = vitest block, Cal.diy timezone row, J3/J5 details, ADR-082 accepted"
-  },
-  {
    "at": "2026-12-15T17:11:40+00:00",
    "issue": 303,
    "from": "implementing",
@@ -3841,6 +3833,14 @@
    "to": "done",
    "by": "8ca03d53",
    "note": null
+  },
+  {
+   "at": "2026-12-16T18:26:42+00:00",
+   "issue": 259,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "679affae",
+   "note": null
   }
  ],
  "open": [
@@ -3873,7 +3873,7 @@
   326
  ],
  "xopen": [],
- "updated_at": "2026-12-16T18:23:00+00:00",
+ "updated_at": "2026-12-16T18:26:42+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
