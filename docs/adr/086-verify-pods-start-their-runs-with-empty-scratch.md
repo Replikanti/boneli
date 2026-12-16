@@ -32,15 +32,18 @@ queues in the container's IPC namespace, which the seccomp policy allows
 (only `SHM_HUGETLB` is denied).
 
 The other containers are different: their services run for the pod's
-life, and a process a service starts lives with it. A data step can make
-the database server start one. The shipped replicas' data steps connect
-as `postgres` with `--auth=trust` (`replicas/cal-diy.toml`,
-`replicas/documenso.toml`, `[data]` and the service's `initdb`), a
-superuser, and PostgreSQL runs `COPY ... TO PROGRAM` for a superuser as a
-child of the server's backend; a program that detaches is reparented to
-the service, the PID 1 of the service's PID namespace (the sandbox starts
-a service through the same `anchor.exec` as an exec), and runs until the
-pod is destroyed, across every run. Derived from the configurations, the
+life, and a process a service starts lives with it. Code of the tree
+under verification can make the database server start one. Both shipped
+replicas run the server with `initdb -U postgres --auth=trust` on
+`127.0.0.1` (`replicas/cal-diy.toml`, `replicas/documenso.toml`), and an
+open starts the services before setup (`open_in`), so the setup steps,
+the checks after setup, the data steps and the runs can all log in as the
+superuser `postgres` without a password. PostgreSQL runs `COPY ... TO
+PROGRAM` for a superuser as a child of the server's backend; a program
+that detaches is reparented to the service, the PID 1 of the service's
+PID namespace (the sandbox starts a service through the same
+`anchor.exec` as an exec), and runs until the pod is destroyed, across
+every run. Derived from the configurations, the
 sandbox's code and PostgreSQL's documentation of `COPY` (a superuser or a
 member of `pg_execute_server_program` may run a program); not run in a
 pod or against a server. See known limit 3.
@@ -212,22 +215,23 @@ measured on a build).
 3. **The other containers**: the database container's `/tmp`, its IPC
    objects and its processes are not reset. The runs do not read its
    file system, and the data is the snapshot the data steps built, which
-   ADR-048 copies per run. But a data step that connects as a superuser,
-   as both shipped replicas' do, can make the server start a program
-   (`COPY ... TO PROGRAM`) that lives until the pod is destroyed (Context,
-   derived, not run). Beyond what a seed can already do in SQL, where
-   triggers, functions, views and rules in the template already shape
-   what every run's queries see, such a process adds what SQL cannot:
+   ADR-048 copies per run. But in both shipped replicas any process of
+   the first container, from the setup steps on, can log in to the server
+   as its superuser and make it start a program (`COPY ... TO PROGRAM`)
+   that lives until the pod is destroyed (Context, derived, not run).
+   Beyond what a fix can already do in SQL, where triggers, functions,
+   views and rules in the template shape what every run's queries see, such a process adds what SQL cannot:
    acting at a time of its own choosing during a run (changing a run's
    copy after the test started), listening on a loopback port or an
    abstract socket name of the pod's shared network namespace that a
-   run reaches, and writing the server's own files. A fix that changes
-   the seed runs it only in its own pods (F, F2), so the reproduction
-   could pass there through a channel pod T never had. This is not
-   closed here: neither reset, ADR-079's check nor the patch policy sees
-   it. Candidate closures are a role without superuser rights for the
-   data steps and the runs, or a check of the service containers'
-   processes after the open; the choice is the operator's.
+   run reaches, and writing the server's own files. A fix's code runs
+   only in the fix's own pods, so the reproduction could pass there
+   through a channel pod T never had. This needs a deliberately hostile
+   fix and is not closed here: neither reset, ADR-079's check nor the
+   patch policy sees it. Closure: #324 (operator decision on PR #318).
+   It has to be on the server's side: another role in the data steps' and
+   the runs' URLs does not help while any process in the pod can still
+   log in as the superuser over loopback.
 
 ## Consequences
 
