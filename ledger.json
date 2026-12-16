@@ -3419,16 +3419,16 @@
    "title": "Gates: a fix's code can start a process in the database container that outlives the open and reaches the runs",
    "epic": null,
    "order": 134,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "d3cb75a0",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-16T21:50:03+00:00",
+   "pr": 331,
+   "note": "PR #331 open",
+   "updated_at": "2026-12-16T23:23:38+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3494,14 +3494,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T00:57:14+00:00",
-   "issue": 305,
-   "from": "ready",
-   "to": "claimed",
-   "by": "7a741493",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-16T01:15:00+00:00",
    "issue": 305,
@@ -3893,6 +3885,14 @@
    "to": "implementing",
    "by": "7a741493",
    "note": "PR 1 #323 merged 7a43834e; PR 2 (gates, acceptance, M1-M3, ADR-089 accepted) in progress"
+  },
+  {
+   "at": "2026-12-16T23:23:38+00:00",
+   "issue": 324,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #331 open"
   }
  ],
  "open": [
@@ -3925,7 +3925,7 @@
   330
  ],
  "xopen": [],
- "updated_at": "2026-12-16T23:22:56+00:00",
+ "updated_at": "2026-12-16T23:23:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
