@@ -2735,7 +2735,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the policy refuses 124 before and after, the same kinds for every
   fix; ADR-083's synthetic edits add no refusal. Rule lists moved
   between two ranges of one tool still pass (ADR-083 known limit 2).
-  The log format (version 4) and the verdict bound stay.
+  The log format does not change and the verdict bound stays.
 - The patch policy refuses a fix that widens a base range directive or
   makes one live or inert (#304, ADR-083, accepted; amends ADR-081 D1, D2
   and D4). A range start, a range end or an ESLint configuration comment
