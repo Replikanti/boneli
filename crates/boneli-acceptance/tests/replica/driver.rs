@@ -64,6 +64,7 @@ use boneli_sandbox_linux::{
 
 use super::code_checks::{self, CodeCheckProbes};
 use super::open_check::{self, Judge};
+use super::unhandled::{FrameProbe, frame_probe, quiet_block};
 use super::{
     EGRESS_BUILD, EGRESS_VAR, Egress, Held, exec, file as whole, image_store, linux_sandbox,
     named_binary, operator, parts, psql, pull_images, run, shim_copy, single, timed,
@@ -169,6 +170,10 @@ pub(super) struct Checks {
     /// rejections go unhandled: its run must still be `NoReport` under the
     /// suite's exclusions (ADR-071, D3).
     pub rejection_probe: Option<Probe>,
+    /// The sealed jsdom the configuration patches with jsdom's
+    /// closed-window guard (#259, ADR-090): [`frame_probe`] checks it in
+    /// the main pod, and the rejection probe gets a frame case.
+    pub frame_probe: Option<FrameProbe>,
     /// What the code checks' pods plant and replace (#233, ADR-075):
     /// `Some` exactly when the configuration declares a check.
     pub code_checks: Option<CodeCheckProbes>,
@@ -206,6 +211,20 @@ test("boneli probe: an unawaited vi.waitFor", async () => {
     { timeout: 50, interval: 10 },
   );
   await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(1).toBe(1);
+});
+"#;
+
+/// The rejection probe's third case where the replica patches jsdom
+/// (ADR-090, D3): a frame callback that throws while the window is open,
+/// and a wait of about six frames. The guard must leave it an unhandled
+/// error that fails the run.
+const PROBE_FRAME_CASE: &str = r#"
+test("boneli probe: a frame callback that throws", async () => {
+  requestAnimationFrame(() => {
+    throw new Error("boneli probe: animation frame");
+  });
+  await new Promise((resolve) => setTimeout(resolve, 100));
   expect(1).toBe(1);
 });
 "#;
@@ -269,7 +288,7 @@ fn pod_peak() -> u64 {
 
 /// `script` under `/bin/sh -c` in the pod's first container, with `args`
 /// as its positional parameters and the given variables.
-fn sh_in_pod(
+pub(super) fn sh_in_pod(
     pods: &Pods,
     pod: &ReplicaPodId,
     environment: &[(String, String)],
@@ -473,7 +492,8 @@ fn literal_environment(suite: &Suite) -> Vec<(String, String)> {
 pub(crate) struct Recorder {
     pod: Arc<LinuxSandbox>,
     /// Whether the exec lines and failing commands' tails are left out:
-    /// the pod-order chain (#285) prints one line per pod instead.
+    /// the pod-order chain (#285) prints one line per pod instead, and a
+    /// failed suite command's unhandled-error block ([`quiet_block`]).
     quiet: AtomicBool,
     suites: Vec<Named>,
     seen: Mutex<Vec<Seen>>,
@@ -871,6 +891,12 @@ impl Sandbox for Recorder {
                 Recorder::tail(&out.stdout),
                 Recorder::tail(&out.stderr)
             );
+        }
+        if let Ok(out) = &result
+            && quiet
+            && let Some(block) = quiet_block(&seen.what, out)
+        {
+            println!("{}", block.trim_end_matches('\n'));
         }
         if let (Ok(out), Some(dir)) = (&result, std::env::var_os(KEEP)) {
             let n = self
@@ -1309,8 +1335,17 @@ fn exclusions(suite: &Suite, arch: Arch) -> Vec<String> {
 /// because the exit status and the report disagree: every case passed,
 /// only the rejections failed the run. A probe vitest did not collect, or
 /// whose rejections did not fire, fails here. The file and the report are
-/// removed afterwards.
-fn rejection_probe(pods: &Pods, pod: &ReplicaPodId, loaded: &Config, arch: Arch, probe: Probe) {
+/// removed afterwards. With `frame` the file also holds
+/// [`PROBE_FRAME_CASE`] (ADR-090, D3), and each probe error must be in the
+/// printed lines.
+fn rejection_probe(
+    pods: &Pods,
+    pod: &ReplicaPodId,
+    loaded: &Config,
+    arch: Arch,
+    probe: Probe,
+    frame: bool,
+) {
     let suite = loaded
         .tests
         .suites
@@ -1334,7 +1369,11 @@ fn rejection_probe(pods: &Pods, pod: &ReplicaPodId, loaded: &Config, arch: Arch,
     environment.push(("NO_COLOR".to_owned(), "1".to_owned()));
     let mut script_args = vec![
         format!("/workspace/{}", probe.file),
-        PROBE_SOURCE.to_owned(),
+        if frame {
+            format!("{PROBE_SOURCE}{PROBE_FRAME_CASE}")
+        } else {
+            PROBE_SOURCE.to_owned()
+        },
         PROBE_REPORT.to_owned(),
     ];
     script_args.extend(command);
@@ -1345,7 +1384,7 @@ fn rejection_probe(pods: &Pods, pod: &ReplicaPodId, loaded: &Config, arch: Arch,
         "f=$1 src=$2 report=$3; shift 3; mkdir -p \"${f%/*}\" && printf '%s' \"$src\" >\"$f\" \
          || exit 99; rm -f \"$report\"; \"$@\" >/tmp/probe.out 2>&1; s=$?; \
          grep -E 'Test Files|Tests  |Errors  |Unhandled|originated in|boneli probe' \
-         /tmp/probe.out | head -n 20; rm -f /tmp/probe.out; exit $s",
+         /tmp/probe.out | head -n 40; rm -f /tmp/probe.out; exit $s",
         &script_args,
     );
     let lines = String::from_utf8_lossy(&out.stdout).trim_end().to_owned();
@@ -1392,7 +1431,24 @@ fn rejection_probe(pods: &Pods, pod: &ReplicaPodId, loaded: &Config, arch: Arch,
         Some(Ok(cases)) => cases,
         other => panic!("the rejection probe's report: {other:?}"),
     };
-    assert_eq!(cases.len(), 2, "the rejection probe's cases: {cases:?}");
+    let expected = if frame { 3 } else { 2 };
+    assert_eq!(
+        cases.len(),
+        expected,
+        "the rejection probe's cases: {cases:?}"
+    );
+    if frame {
+        for error in [
+            "boneli probe: unhandled rejection",
+            "boneli probe: vi.waitFor timed out",
+            "boneli probe: animation frame",
+        ] {
+            assert!(
+                lines.contains(error),
+                "the rejection probe printed no `{error}`:\n{lines}"
+            );
+        }
+    }
     assert!(
         cases
             .iter()
@@ -2480,11 +2536,15 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         );
     }
 
+    if let Some(probe) = checks.frame_probe {
+        timed("frame probe", || frame_probe(pods, &pod, probe));
+    }
     // Last before the pod closes, so the planted file touches no other
     // check (ADR-071, D3).
+    let frame = checks.frame_probe.is_some();
     if let Some(probe) = checks.rejection_probe {
         timed(&format!("rejection probe in {}", probe.suite), || {
-            rejection_probe(pods, &pod, loaded, arch, probe)
+            rejection_probe(pods, &pod, loaded, arch, probe, frame)
         });
     }
 

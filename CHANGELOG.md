@@ -3854,3 +3854,25 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lock and an abandoned pin descriptor are free at once while a child
   holds a copy of it, that `remove` unlinks before it unlocks, and that
   every lock file is `O_CLOEXEC`.
+- Cal.diy's unit runs no longer end on jsdom 22.0.0's `_location` error
+  (#259, ADR-090, proposed; amends ADR-058 D10 and ADR-071 D3). A frame
+  requested after a test file's window was torn down started a new
+  timer, and when its callback threw, jsdom's error report read
+  `location` of the closed window and threw an uncaught `TypeError`, so
+  vitest exited 1 with every case passed (15 of 1,534 full unit runs,
+  both legs, four different files named). A fifth prepare step in
+  `replicas/cal-diy.toml` backports jsdom 31.0.0's closed-window guard
+  (`requestAnimationFrame` returns 0 once the document is gone) into the
+  sealed jsdom, and fails, sealing nothing, unless that jsdom is 22.0.0
+  and its anchor lines are there exactly once. No test file is excluded,
+  and the re-open rule in the configuration now names the error's
+  signature. `replica::cal_diy` probes the patched jsdom in its main pod
+  (no frame after `close()`, frames before it unchanged, vitest resolves
+  that copy) next to a control copy without the guard, which must still
+  throw, and the rejection probe gets a third case, a frame callback that
+  throws on an open window, which must still fail the run. The
+  `pod-order` chain prints a failed suite command's unhandled-error block
+  above its pod line (`unhandled::quiet_block`: colors stripped, at most 40
+  lines). Fourteen host-less tests pin the block helpers and the step
+  script, the script taken from the configuration as the loader renders
+  it.
