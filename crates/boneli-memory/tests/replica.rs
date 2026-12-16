@@ -520,16 +520,21 @@ fn stuck_scratch_script() -> ReplicaScript {
 /// export skips (ADR-089): a FIFO `skips/e.p` and an empty directory
 /// `skips/e`, in tree order.
 fn skips_listing() -> Vec<SkippedNode> {
-    [
+    listing(&[
         ("skips/e.p", SkippedKind::Fifo),
         ("skips/e", SkippedKind::EmptyDirectory),
-    ]
-    .into_iter()
-    .map(|(at, kind)| SkippedNode {
-        path: TreePath::from(path(at)),
-        kind,
-    })
-    .collect()
+    ])
+}
+
+/// A listing of `nodes`, in the order given.
+fn listing(nodes: &[(&str, SkippedKind)]) -> Vec<SkippedNode> {
+    nodes
+        .iter()
+        .map(|&(at, kind)| SkippedNode {
+            path: TreePath::from(path(at)),
+            kind,
+        })
+        .collect()
 }
 
 fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
@@ -1123,6 +1128,37 @@ fn new_clause_fixtures_are_not_vacuous() {
         contract::replica::run(ran, &Pods),
         "skipped-single-is-never-green",
     );
+}
+
+/// Listings that would make `export-with-skipped-lists-nodes` vacuous
+/// or let an adapter that sorts by bytes or drops a kind pass (ADR-089):
+/// each breaks one guard of the clause and keeps the others.
+#[test]
+fn skipped_listing_fixtures_are_not_vacuous() {
+    use SkippedKind::{EmptyDirectory, Fifo};
+    for nodes in [
+        // Empty: nothing to compare.
+        &[][..],
+        // Out of tree order (`skips/d` after `skips/e`), not in byte order.
+        &[
+            ("skips/e.p", Fifo),
+            ("skips/e", EmptyDirectory),
+            ("skips/d", Fifo),
+        ][..],
+        // In tree order and in byte order at once.
+        &[("skips/a", EmptyDirectory), ("skips/b", Fifo)][..],
+        // Empty directories only, in tree order and not in byte order.
+        &[("skips/e.p", EmptyDirectory), ("skips/e", EmptyDirectory)][..],
+    ] {
+        let fixture = || contract::replica::Replicas {
+            skips_listing: listing(nodes),
+            ..replicas()
+        };
+        assert_fixture(
+            contract::replica::run(fixture, &Pods),
+            "export-with-skipped-lists-nodes",
+        );
+    }
 }
 
 /// Fixtures that would make the four clauses of `File` and runner paths

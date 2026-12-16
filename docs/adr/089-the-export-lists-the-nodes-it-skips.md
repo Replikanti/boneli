@@ -180,7 +180,8 @@ exported additions and its listing. The rules:
   `skips` configuration lists exactly the fixture's `skips_listing`
   (paths, kinds, order) beside the workspace `export` gives. The suite
   first checks the fixture: the listing must be strictly in tree order
-  and hold an empty directory and a node of another kind. Without this
+  but not in the byte order of its paths, so a listing sorted by bytes
+  fails here, and hold an empty directory and a node of another kind. Without this
   clause an adapter that always lists nothing passes every `Replica`
   clause (review of part 1).
 - `closed-pod-export-with-skipped-is-unknown`: a closed pod is

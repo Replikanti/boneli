@@ -6368,8 +6368,9 @@ pub mod replica {
         /// skips (ADR-089, D1).
         pub skips: ReplicaConfig,
         /// What `export_with_skipped` of an open pod of [`Replicas::skips`]
-        /// lists: strictly in the order of [`SkippedNode::tree_cmp`], with
-        /// an empty directory and a node of another kind.
+        /// lists: strictly in the order of [`SkippedNode::tree_cmp`] but not
+        /// in the byte order of its paths, with an empty directory and a
+        /// node of another kind.
         pub skips_listing: Vec<SkippedNode>,
     }
 
@@ -8707,7 +8708,9 @@ pub mod replica {
     /// `export_with_skipped` of an open pod of [`Replicas::skips`] lists
     /// exactly the nodes its open left, in tree order, beside the
     /// workspace `export` gives, so an adapter that drops the listing or
-    /// a kind of node fails here (ADR-089, D1 and D4).
+    /// a kind of node fails here (ADR-089, D1 and D4). The fixture's
+    /// listing is not in the byte order of its paths, so an adapter that
+    /// sorts it by bytes fails here too.
     fn export_with_skipped_lists_nodes<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
         let clause = "export-with-skipped-lists-nodes";
         let listing = &r.skips_listing;
@@ -8717,6 +8720,12 @@ pub mod replica {
             .any(|pair| pair[0].tree_cmp(&pair[1]) != core::cmp::Ordering::Less)
         {
             return Err(fixture("the listing is not strictly in tree order"));
+        }
+        if listing.windows(2).all(|pair| pair[0].path < pair[1].path) {
+            return Err(fixture(
+                "the listing is in the byte order of its paths too, so a listing sorted by \
+                 bytes could not be told from one in tree order",
+            ));
         }
         let kind = |k: SkippedKind| listing.iter().any(|n| n.kind == k);
         if !kind(SkippedKind::EmptyDirectory)
