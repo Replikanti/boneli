@@ -340,8 +340,11 @@ min_passed = 4086
 # its exclusions, or a pod-order baseline) prints an unhandled-error block
 # that holds `reading '_location'` together with
 # `runAnimationFrameCallbacks`. Expected after the guard: none. A hit
-# means the guard missed a route: vitest resolved another jsdom, or the
-# frame came from a window the guard does not see. A block with another
+# means the guard missed a route: vitest resolved another jsdom, the
+# frame came from a window the guard does not see, or a frame callback
+# closed the window while other frames of its tick were pending (the
+# step backports jsdom 31.0.0's request guard, not its clearing of
+# pending frames at close; ADR-090 D2). A block with another
 # error after teardown (jsdom's `queueMicrotask` report, a
 # `ReferenceError` from a timer) is a new issue. No exclusion follows
 # from a block unless it names one file and that file's run on its own

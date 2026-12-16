@@ -112,7 +112,16 @@ conversion):
 ```
 
 which is jsdom 31.0.0's behaviour: no frame on a window whose document is
-gone, handle 0. The step runs in the Prepare pod after the install, so
+gone, handle 0. Only this guard is backported. jsdom 31.0.0 also clears
+the pending callbacks in `stopAllTimers` at close; the step does not, so
+a frame callback that closes the window leaves the other frames of the
+same tick to run on the closed window, and a throwing one gives the same
+`_location` error (reproduced on the patched copy at review, #259). No
+such route was found in Cal.diy: vitest's teardown calls `close()`
+outside any frame, and Cal.diy's four `window.close()` calls (three app
+`Setup.tsx`, `bookings-single-view.tsx`) do not run from a frame. The
+clearing stays out because the proof of D4 ran on exactly this step;
+D5 names the route. The step runs in the Prepare pod after the install, so
 the patched file is sealed with `node_modules` and every run pod gets it.
 
 It fails closed: `/bin/sh -c` with `set -eu` and `PATH=/usr/bin:/bin`,
@@ -194,8 +203,10 @@ count; port errors and timeouts do not.
 without the exclusions, or a `pod-order` baseline) prints an
 unhandled-error block that holds `reading '_location'` together with
 `runAnimationFrameCallbacks`. Expected after the guard: none. A hit means
-the guard missed a route: vitest resolved another jsdom, or the frame
-came from a window the guard does not see. A block with another error
+the guard missed a route: vitest resolved another jsdom, the frame
+came from a window the guard does not see, or a frame callback closed
+the window while other frames of its tick were pending (D2: the clearing
+at close is not backported; the remedy is to backport it). A block with another error
 after teardown (jsdom's `queueMicrotask` report, a `ReferenceError` from
 a timer) is a new issue. No exclusion follows from a block unless it
 names one file and that file's run on its own reproduces the error.
@@ -219,6 +230,10 @@ told apart.
   stays unnamed, and that callback's own error stays invisible, as it is
   today (jsdom's TypeError replaced it). Naming it would need the patch
   to log each dropped frame's stack; that was left out (#259 STOP 1).
+- **Negative:** the backport is the request guard of jsdom 31.0.0, not
+  its clearing of pending frames at close (D2). A Cal.diy test that
+  closes the window from inside a frame would still hit the error; none
+  was found.
 - An agent-written configuration could patch a dependency in a prepare
   step too. That is no new power: a configuration's steps already run
   any command in the Prepare pod, and what it does to the verdict is
