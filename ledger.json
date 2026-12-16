@@ -3193,16 +3193,16 @@
    "title": "J7: count planted cases per suite when two suites run the same test file",
    "epic": null,
    "order": 125,
-   "state": "pr-review",
-   "owner": "2c0e0f6e",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 312,
    "note": "PR #312 open",
-   "updated_at": "2026-12-15T17:11:40+00:00",
+   "updated_at": "2026-12-16T00:56:59+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -3316,14 +3316,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-14T17:53:27+00:00",
-   "issue": 288,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "878622e0",
-   "note": null
-  },
   {
    "at": "2026-12-14T18:12:13+00:00",
    "issue": 15,
@@ -3715,6 +3707,14 @@
    "to": "implementing",
    "by": "2f4c2e89",
    "note": null
+  },
+  {
+   "at": "2026-12-16T00:56:59+00:00",
+   "issue": 303,
+   "from": "pr-review",
+   "to": "done",
+   "by": "2c0e0f6e",
+   "note": null
   }
  ],
  "open": [
@@ -3738,13 +3738,12 @@
   292,
   296,
   299,
-  303,
   305,
   313,
   314
  ],
  "xopen": [],
- "updated_at": "2026-12-16T00:16:38+00:00",
+ "updated_at": "2026-12-16T00:57:03+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
