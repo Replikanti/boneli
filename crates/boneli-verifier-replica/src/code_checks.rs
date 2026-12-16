@@ -1,24 +1,39 @@
-//! Lint and typecheck in the fix gate (ADR-075, D3): each declared check
-//! runs first in pod B and first in pod F, and the two outcomes give the
-//! check's status. A clean F passes on its own; F with findings fails on
-//! a clean base and is unknown on a red one; a broken tool says nothing.
+//! Lint and typecheck in the fix gate (ADR-075, D3; ADR-084, D5): each
+//! declared check runs first in pod B and first in pod F, and the two
+//! outcomes decide the check's status unless F is clean. F with findings
+//! fails on a clean base and is unknown on a red one; a broken tool says
+//! nothing. A clean F would pass, but only the per-fix probe can show that
+//! the check read the files the fix changes (ADR-084, D5), so it is a
+//! [`Cell::WouldPass`] for the caller to settle.
 //!
 //! | B \ F | Clean | Findings | Broken |
 //! |---|---|---|---|
-//! | Clean | `Passed` | `Failed` | `Unknown` |
-//! | Findings | `Passed` | `Unknown` | `Unknown` |
-//! | Broken | `Passed` | `Unknown` | `Unknown` |
+//! | Clean | would pass | `Failed(Findings)` | `Unknown(Outcomes)` |
+//! | Findings | would pass | `Unknown(Outcomes)` | `Unknown(Outcomes)` |
+//! | Broken | would pass | `Unknown(Outcomes)` | `Unknown(Outcomes)` |
 
 use boneli_app::{CodeCheckOutcome, CodeCheckRun, ExitStatus};
-use boneli_domain::CheckStatus;
+use boneli_domain::{CodeCheckFailure, CodeCheckStatus, UnknownCause};
 
-/// A check's status from its outcome on the base (B) and on the base with
+/// A check's cell of the table above.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cell {
+    /// F is clean: `Passed` only once the per-fix probe showed that the
+    /// check read every changed file it could be probed in.
+    WouldPass,
+    /// The outcomes decide the status without a probe.
+    Decided(CodeCheckStatus),
+}
+
+/// A check's cell from its outcome on the base (B) and on the base with
 /// the fix (F), by the table above.
-pub(crate) fn status(base: CodeCheckOutcome, fix: CodeCheckOutcome) -> CheckStatus {
+pub(crate) fn status(base: CodeCheckOutcome, fix: CodeCheckOutcome) -> Cell {
     match (base, fix) {
-        (_, CodeCheckOutcome::Clean) => CheckStatus::Passed,
-        (CodeCheckOutcome::Clean, CodeCheckOutcome::Findings) => CheckStatus::Failed,
-        _ => CheckStatus::Unknown,
+        (_, CodeCheckOutcome::Clean) => Cell::WouldPass,
+        (CodeCheckOutcome::Clean, CodeCheckOutcome::Findings) => {
+            Cell::Decided(CodeCheckStatus::Failed(CodeCheckFailure::Findings))
+        }
+        _ => Cell::Decided(CodeCheckStatus::Unknown(UnknownCause::Outcomes)),
     }
 }
 

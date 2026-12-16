@@ -52,8 +52,11 @@
 //!   `Failed`.
 //! - `previously_green_tests`: [`previously_green`] of B's side and F's.
 //! - `lint`, `typecheck`: [`code_checks::status`] of the check's outcome
-//!   in B and in F ([`code_checks::outcome`]); `NotConfigured` when the
-//!   configuration does not declare it (ADR-075, D3).
+//!   in B and in F ([`code_checks::outcome`]): `Failed(Findings)` or
+//!   `Unknown(Outcomes)` as ADR-075 D3's table says, and for a clean F
+//!   `NotConfigured(NotProbed)` until the per-fix probe of ADR-084 runs, so
+//!   no check is `Passed` without it; `NotConfigured(NotDeclared)` when the
+//!   configuration does not declare it.
 //!
 //! No field short-circuits another, so the gate reports the first field
 //! that does not pass in field order. Every port error is a [`JobFailure`]
@@ -72,7 +75,10 @@ use boneli_app::{
     RelativePath, Replica, ReplicaPodId, Selection, TestReport, TreeFiles, TreePath,
     WorkspaceBytes,
 };
-use boneli_domain::{CheckStatus, EntryKind, FixChecks, Patch, RunId, TestStatus};
+use boneli_domain::{
+    CheckStatus, CodeCheckStatus, EntryKind, FixChecks, NotConfiguredReason, Patch, RunId,
+    TestStatus,
+};
 
 use crate::open_writes::{self, Opened};
 use crate::outcome::{FixRuns, Later};
@@ -447,14 +453,22 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
             ))
         },
     )?;
+    // A clean F is `NotProbed` until the per-fix probe runs (ADR-084, D5;
+    // #296's second part): no `Passed` without it.
     let check_status = |wanted: CodeCheck| {
         checks
             .iter()
             .zip(b_checks.iter().zip(&f_checks))
             .find(|(check, _)| **check == wanted)
-            .map_or(CheckStatus::NotConfigured, |(_, (b, f))| {
-                code_checks::status(*b, *f)
-            })
+            .map_or(
+                CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared),
+                |(_, (b, f))| match code_checks::status(*b, *f) {
+                    code_checks::Cell::WouldPass => {
+                        CodeCheckStatus::NotConfigured(NotConfiguredReason::NotProbed)
+                    }
+                    code_checks::Cell::Decided(status) => status,
+                },
+            )
     };
 
     let fix_runs = match &a {

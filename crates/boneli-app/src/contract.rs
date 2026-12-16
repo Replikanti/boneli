@@ -24,8 +24,8 @@ use alloc::vec::Vec;
 
 use boneli_domain::values::is_blank;
 use boneli_domain::{
-    Budget, CheckStatus, Citation, CitationStatus, CommitSha, DomainError, EvidenceRef, FixChecks,
-    RunId, TestStatus, Ticket, TicketSource,
+    Budget, CheckStatus, Citation, CitationStatus, CodeCheckStatus, CommitSha, DomainError,
+    EvidenceRef, FixChecks, NotConfiguredReason, RunId, TestStatus, Ticket, TicketSource,
 };
 
 use crate::job::JobFailure;
@@ -164,8 +164,10 @@ fn sample_checks() -> FixChecks {
         reproduction_test: TestStatus::Passed,
         reproduction_test_unchanged: CheckStatus::Passed,
         previously_green_tests: CheckStatus::Passed,
-        lint: CheckStatus::NotConfigured,
-        typecheck: CheckStatus::Passed,
+        lint: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared),
+        typecheck: CodeCheckStatus::Passed {
+            places: core::num::NonZeroU32::MIN,
+        },
     }
 }
 
@@ -529,8 +531,13 @@ pub mod event_store {
                     reproduction_test: TestStatus::FailedToBuild,
                     reproduction_test_unchanged: CheckStatus::Unknown,
                     previously_green_tests: CheckStatus::Failed,
-                    lint: CheckStatus::NotConfigured,
-                    typecheck: CheckStatus::Passed,
+                    lint: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead {
+                        places: core::num::NonZeroU32::MAX,
+                        missed: core::num::NonZeroU32::MAX,
+                    }),
+                    typecheck: CodeCheckStatus::Passed {
+                        places: core::num::NonZeroU32::MAX,
+                    },
                 },
                 usage: max,
             },
