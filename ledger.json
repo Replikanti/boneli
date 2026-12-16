@@ -2834,7 +2834,7 @@
    "title": "replica(cal-diy): unhandled error attributed to Editor.test.tsx in the unit suite",
    "epic": null,
    "order": 111,
-   "state": "accepting",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -2842,8 +2842,8 @@
    "dispatched": null,
    "parked": null,
    "pr": 262,
-   "note": "done in the ledger but open on GitHub",
-   "updated_at": "2026-12-16T08:20:30+00:00",
+   "note": "re-opened 2026-12-16: 4 of 214 runs, see the last comment; PR #262 was only the diagnostic",
+   "updated_at": "2026-12-16T08:20:41+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [
@@ -3343,14 +3343,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-15T04:33:50+00:00",
-   "issue": 306,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "49df66eb",
-   "note": null
-  },
-  {
    "at": "2026-12-15T05:38:00+00:00",
    "issue": 304,
    "from": "claimed",
@@ -3741,6 +3733,14 @@
    "to": "accepting",
    "by": "sync",
    "note": "done in the ledger but open on GitHub"
+  },
+  {
+   "at": "2026-12-16T08:20:41+00:00",
+   "issue": 259,
+   "from": "accepting",
+   "to": "ready",
+   "by": "2f4c2e89",
+   "note": "re-opened 2026-12-16: 4 of 214 runs, see the last comment; PR #262 was only the diagnostic"
   }
  ],
  "open": [
@@ -3771,7 +3771,7 @@
   316
  ],
  "xopen": [],
- "updated_at": "2026-12-16T08:20:30+00:00",
+ "updated_at": "2026-12-16T08:20:41+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
