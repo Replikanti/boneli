@@ -14,8 +14,9 @@
 //! after, and what the open added: the generated folders (the topmost
 //! folder with no path of the checkout beneath it) with their counts, the
 //! paths added in folders of the checkout, and those beneath `.git`. Of
-//! the base pods also what the open left outside the workspace, in `/tmp`
-//! and `/dev/shm` of the app container (known limit 1).
+//! the base pods also what is left outside the workspace, in `/tmp` and
+//! `/dev/shm` of the app container, once the open emptied them (#299,
+//! ADR-086): the folders it made and nothing else.
 //!
 //! [`skipped_names`] makes each absent runner path the configuration
 //! declares a FIFO and an empty folder in turn, which the export does not
@@ -220,9 +221,11 @@ impl Judge<'_> {
     }
 }
 
-/// What the open left outside the workspace in the app container (known
-/// limit 1): every entry of `/tmp` and `/dev/shm` but folders, with its
-/// type and size, the first [`LISTED`] printed. The names.
+/// What is left outside the workspace in the app container after the
+/// open (#299, ADR-086): every entry of `/tmp` and `/dev/shm` but folders,
+/// with its type and size, the first [`LISTED`] printed, which must be
+/// none, and the folders, which must be those the open's last reset made
+/// (and their parents beneath the roots). The names.
 pub(super) fn outside_workspace(pods: &Pods, pod: &ReplicaPodId, which: &str) -> BTreeSet<String> {
     let (status, text) = sh(
         pods,
@@ -245,8 +248,7 @@ pub(super) fn outside_workspace(pods: &Pods, pod: &ReplicaPodId, which: &str) ->
     let (folders, files): (Vec<_>, Vec<_>) = entries.iter().partition(|(_, kind, _)| *kind == "d");
     println!(
         "replica acceptance: outside the workspace after the open ({which}): {} folder(s), {} \
-         other entries of {} B in /tmp and /dev/shm of the app container (ADR-079, known limit \
-         1)",
+         other entries of {} B in /tmp and /dev/shm of the app container (ADR-086)",
         folders.len(),
         files.len(),
         files.iter().map(|(_, _, size)| size).sum::<u64>()
@@ -257,6 +259,29 @@ pub(super) fn outside_workspace(pods: &Pods, pod: &ReplicaPodId, which: &str) ->
     if files.len() > LISTED {
         println!("replica acceptance:   and {} more", files.len() - LISTED);
     }
+    let id = pods.sandbox(pod).expect("the pod's sandbox");
+    let made: Vec<String> = pods
+        .sandbox_port()
+        .scratch_of(&id)
+        .last()
+        .map(|l| l.folders.clone())
+        .unwrap_or_default();
+    let unmade: Vec<&str> = folders
+        .iter()
+        .map(|(p, _, _)| *p)
+        .filter(|p| {
+            !made
+                .iter()
+                .any(|m| m == p || m.starts_with(&format!("{p}/")))
+        })
+        .collect();
+    println!("replica acceptance:   folders the reset made: {made:?}, others: {unmade:?}");
+    assert!(
+        files.is_empty() && unmade.is_empty(),
+        "the open left entries outside the workspace ({which}, #299): {} not a folder, folders \
+         the reset did not make: {unmade:?}",
+        files.len()
+    );
     entries.iter().map(|(p, _, _)| (*p).to_owned()).collect()
 }
 

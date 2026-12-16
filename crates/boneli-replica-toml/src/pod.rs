@@ -276,6 +276,37 @@ impl Written {
     }
 }
 
+/// Empties the scratch storage of a `Verify` pod's first container
+/// (#299, ADR-086 D1, D3): run as `/bin/sh -c RESET_SCRIPT boneli-reset
+/// /tmp /dev/shm /proc/sysvipc <folder>...`. For each of the two roots it
+/// gives every folder beneath it that lacks them its owner's rights, one
+/// at a time as `find` reaches it (`\;`, so a folder opens before `find`
+/// reads it), removes everything beneath it without following a link and
+/// without leaving its file system, and requires it to be an empty folder
+/// (exit 3). Then each System V IPC list (`$3/shm`, `msg`, `sem`) must
+/// hold its header line alone, read by the shell itself (exit 4; a list
+/// the kernel lacks passes). Last it makes each folder, its parents
+/// included, mode 0755 (exit 5). Exit 6: a tool it needs is missing. It
+/// prints nothing, on success or failure: the names beneath the roots
+/// are the workload's text. `find`, `chmod`, `mkdir` and `head` are
+/// looked up in `/usr/bin` and `/bin`, and only operators GNU and BusyBox
+/// `find` share are used.
+pub const RESET_SCRIPT: &str = "PATH=/usr/bin:/bin; umask 022; exec >/dev/null 2>&1; \
+for t in find chmod mkdir head; do command -v \"$t\" || exit 6; done; \
+for r in \"$1\" \"$2\"; do \
+[ -d \"$r\" ] && [ ! -L \"$r\" ] || exit 3; \
+find \"$r\" -xdev -mindepth 1 -type d ! -perm -700 -exec chmod u+rwx {} \\;; \
+find \"$r\" -xdev -mindepth 1 -delete; \
+[ -z \"$({ find \"$r\" -xdev -mindepth 1 || echo f; } | head -c 1)\" ] || exit 3; \
+done; \
+for f in shm msg sem; do [ -e \"$3/$f\" ] || continue; n=0; \
+while IFS= read -r l || [ -n \"$l\" ]; do n=$((n + 1)); [ \"$n\" -le 1 ] || exit 4; \
+done < \"$3/$f\" || exit 4; done; \
+shift 3; for d in \"$@\"; do mkdir -p -- \"$d\" && [ -d \"$d\" ] || exit 5; done";
+
+/// The name the scratch reset's shell runs under (`$0`).
+pub const RESET_NAME: &str = "boneli-reset";
+
 /// The variable [`PLANT_SCRIPT`] reads the content from.
 pub const PLANT_VARIABLE: &str = "C";
 

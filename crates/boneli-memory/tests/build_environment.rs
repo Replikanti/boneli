@@ -180,6 +180,7 @@ fn sound() -> ReplicaScript {
         data_fails: false,
         overlapping: false,
         suite_pipelines: Vec::new(),
+        scratch: None,
     }
 }
 

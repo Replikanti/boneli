@@ -515,6 +515,48 @@ impl Tests {
     }
 }
 
+/// The folders the scratch reset of a `Verify` pod makes again, empty,
+/// after it emptied `/tmp` and `/dev/shm` (#299, ADR-086 D2), sorted and
+/// each once: the folder of `[tests] junit` when it is not `/tmp` itself,
+/// and every `HOME` and `TMPDIR` of a suite's or a code check's
+/// environment that holds no placeholder and is an absolute canonical
+/// path strictly beneath `/tmp/` or `/dev/shm/` (no empty, `.` or `..`
+/// part, no trailing `/`). Any other value makes nothing: the run then
+/// meets what it would meet without a folder that setup made.
+pub(crate) fn scratch_folders(config: &Config) -> Vec<String> {
+    let beneath_a_root = |path: &str| {
+        ["/tmp/", "/dev/shm/"].iter().any(|root| {
+            path.strip_prefix(root)
+                .is_some_and(|rest| RelativePath::parse(rest).is_ok())
+        })
+    };
+    let mut out = BTreeSet::new();
+    if let Some((parent, _)) = config.tests.junit.rsplit_once('/')
+        && beneath_a_root(parent)
+    {
+        out.insert(String::from(parent));
+    }
+    let environments = config
+        .tests
+        .suites
+        .iter()
+        .map(|s| &s.environment)
+        .chain(config.checks.declared().map(|(_, spec)| &spec.environment));
+    for environment in environments {
+        for (name, value) in &environment.0 {
+            if name != "HOME" && name != "TMPDIR" {
+                continue;
+            }
+            if let Some(path) = value.literal()
+                && beneath_a_root(&path)
+            {
+                out.insert(path);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
 /// Appends each of `paths` that `seen` does not hold yet, in order.
 fn push_new(
     out: &mut Vec<RelativePath>,
