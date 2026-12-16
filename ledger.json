@@ -3143,16 +3143,16 @@
    "title": "Fix gate: open-time writes outside the workspace (/tmp, HOME, /dev/shm) reach the test runs unchecked",
    "epic": null,
    "order": 123,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "150954d2",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-16T01:36:43+00:00",
+   "pr": 318,
+   "note": "PR #318 open",
+   "updated_at": "2026-12-16T03:51:10+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3342,14 +3342,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-15T03:34:17+00:00",
-   "issue": 305,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-15T03:34:17+00:00",
    "issue": 306,
@@ -3741,6 +3733,14 @@
    "to": "pr-review",
    "by": "e7bfafcd",
    "note": "PR B split: #317 port (FaultOrigin, ADR-084) in review; #311 harness waits on it"
+  },
+  {
+   "at": "2026-12-16T03:51:10+00:00",
+   "issue": 299,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #318 open"
   }
  ],
  "open": [
@@ -3770,7 +3770,7 @@
   316
  ],
  "xopen": [],
- "updated_at": "2026-12-16T02:47:57+00:00",
+ "updated_at": "2026-12-16T03:51:10+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
