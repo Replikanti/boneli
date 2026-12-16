@@ -3243,7 +3243,7 @@
    "title": "Gates: the pod export skips empty folders, FIFOs, sockets and devices, so the open-time check cannot see them",
    "epic": null,
    "order": 127,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "7a741493",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3252,7 +3252,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-16T01:15:00+00:00",
+   "updated_at": "2026-12-16T08:18:36+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3342,14 +3342,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-15T03:44:35+00:00",
-   "issue": 304,
-   "from": "ready",
-   "to": "claimed",
-   "by": "102a2835",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-15T03:57:14+00:00",
    "issue": 306,
@@ -3741,6 +3733,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #320 open"
+  },
+  {
+   "at": "2026-12-16T08:18:36+00:00",
+   "issue": 305,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "7a741493",
+   "note": null
   }
  ],
  "open": [
@@ -3770,7 +3770,7 @@
   316
  ],
  "xopen": [],
- "updated_at": "2026-12-16T07:21:26+00:00",
+ "updated_at": "2026-12-16T08:18:36+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3780,7 +3780,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797386520,
+  "at": 1797409116,
   "private": false
  },
  "schema": 2,
