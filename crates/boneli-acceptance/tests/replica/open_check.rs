@@ -150,6 +150,17 @@ fn sorted_out(
     (folders, single, metadata)
 }
 
+/// The generated folders as printed: each with its count, or on a
+/// redacted replica the counts alone, since a folder the open made is a
+/// path it wrote and may be named after a marked source (ADR-077, D7).
+pub(super) fn folders_shown(folders: &BTreeMap<String, usize>, redacted: bool) -> String {
+    if redacted {
+        format!("{:?}", folders.values().collect::<Vec<_>>())
+    } else {
+        format!("{folders:?}")
+    }
+}
+
 /// The mount points beneath `/workspace` in the app container, relative to
 /// it: the dependency binds the adapter makes (ADR-042 D5), read from the
 /// kernel's `/proc/self/mountinfo` with its octal escapes undone.
@@ -301,9 +312,10 @@ impl Judge<'_> {
         ));
         let (folders, single, metadata) = sorted_out(added, &tree);
         out.say(format!(
-            "open check ({which}): {} generated folder(s) {folders:?}; {} path(s) added in \
-             folders of the checkout {:?}; {} path(s) beneath .git {:?}",
+            "open check ({which}): {} generated folder(s) {}; {} path(s) added in folders of \
+             the checkout {:?}; {} path(s) beneath .git {:?}",
             folders.len(),
+            folders_shown(&folders, out.is_redacted()),
             single.len(),
             &single[..single.len().min(named)],
             metadata.len(),

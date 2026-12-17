@@ -812,6 +812,23 @@ fn unhandled_block_matches_the_script() {
     }
 }
 
+/// A generated folder is a path the open wrote: on a redacted replica its
+/// count is printed and its name is not (ADR-077, D7).
+#[test]
+fn generated_folders_are_counted_not_named_when_redacted() {
+    let folders = std::collections::BTreeMap::from([
+        ("packages/a/dist".to_owned(), 12),
+        (".cache".to_owned(), 1),
+    ]);
+    let redacted = open_check::folders_shown(&folders, true);
+    assert_eq!(redacted, "[1, 12]");
+    assert!(!redacted.contains("dist") && !redacted.contains("cache"));
+    assert_eq!(
+        open_check::folders_shown(&folders, false),
+        "{\".cache\": 1, \"packages/a/dist\": 12}"
+    );
+}
+
 /// The summary in plain mode: every failed or errored case named, at
 /// most 100 per suite (#333).
 fn summary_case(file: &str, name: &str, outcome: CaseOutcome) -> boneli_app::TestCase {
