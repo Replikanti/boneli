@@ -3470,7 +3470,7 @@
    "title": "Gates: cluster-level SQL state a fix's seed leaves outside the template reaches the runs",
    "epic": null,
    "order": 136,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "167df155",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3479,7 +3479,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-17T21:15:38+00:00",
+   "updated_at": "2026-12-17T21:43:50+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3643,14 +3643,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-17T01:29:58+00:00",
-   "issue": 333,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "adcfcb24",
-   "note": null
-  },
   {
    "at": "2026-12-17T01:36:35+00:00",
    "issue": 333,
@@ -4042,6 +4034,14 @@
    "to": "plan-review",
    "by": "094d75de",
    "note": null
+  },
+  {
+   "at": "2026-12-17T21:43:50+00:00",
+   "issue": 329,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "167df155",
+   "note": null
   }
  ],
  "open": [
@@ -4073,7 +4073,7 @@
   339
  ],
  "xopen": [],
- "updated_at": "2026-12-17T21:40:50+00:00",
+ "updated_at": "2026-12-17T21:43:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
