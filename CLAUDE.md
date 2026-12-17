@@ -633,10 +633,13 @@ checks, each timed, both checks `NotRead { places: 2, missed: 1 }`. On both
 replicas the driver runs the gates' base-link rule on the replica's base
 links with no change, which must pass (`Judge::base_links`, ADR-088), and
 judges what each open wrote into the workspace as
-the gates do (`open_check.rs`, ADR-079): two base opens must add the
-same paths and change or remove none, `.git` included; it prints the
-time of the check, the generated folders and how the replica's runner
-ends with a FIFO or an empty folder at each absent runner path; before
+the gates do (`open_check.rs`, ADR-079, ADR-089): two base opens must add
+the same paths, list the same nodes the export skips and change or
+remove none, `.git` included, and no listed node may lie at or beneath a
+mount in the workspace; it prints the time of the check, the generated
+folders and the listed nodes, and in the main pod, before any run, each
+absent runner path the configuration lists, made a FIFO and then an
+empty folder, must be refused by the gates' own judgement (R2); before
 each reset of a pod's scratch (ADR-086) it prints what the open left in
 `/tmp`, `HOME` and `/dev/shm` with every file's SHA-256, the System V
 IPC lines and the native addons beneath `/workspace` that name
@@ -674,7 +677,8 @@ and F2, where ADR-065's two-pod rule gives `Passed` and the gate is
 inconclusive, ADR-074; and three fixes that change only a script setup
 runs, ADR-079: its open rewrites the test file, which fails the job in
 pod F before any run, or makes an absent runner path a FIFO or an empty
-folder, which the check cannot see and no run passes; and three fixes
+folder, which the export's listing names and R2 refuses at pod F's open
+with no run (ADR-089); and three fixes
 of the per-fix probe, ADR-084: one that adds a script no check reads,
 `NotRead`, one that also changes a test file only the lint reads, the
 typecheck `NotRead` after a base pod, and one that adds `lint.skip`

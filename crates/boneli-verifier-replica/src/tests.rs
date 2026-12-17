@@ -14,8 +14,8 @@ use boneli_app::{
     CodeCheck, CodeCheckOutcome, CodeCheckRun, CommitInfo, ExcludedFiles, ExitStatus, FailureKind,
     Git, GitError, Limits, NamedFiles, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile,
     ProbedChecks, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-    RepoUrl, RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TestCase, TestReport, TreePath,
-    Verifier, WorkspaceBytes,
+    RepoUrl, RunData, SandboxId, Selection, SkippedKind, SkippedNode, SuiteInfo, SuiteRun,
+    TestCase, TestReport, TreePath, Verifier, WorkspaceBytes, WorkspaceExport,
 };
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::patch::patch_policy;
@@ -391,7 +391,11 @@ struct TreeReplica {
     /// after the workspace is placed, as the setup and data steps may: B
     /// is 1, T 2, F 3, T2 4 and F2 5.
     open_writes: BTreeMap<usize, Writes>,
-    /// What `export` gives instead of the pod's workspace.
+    /// What the n-th open, counted from 1, leaves that the export skips:
+    /// the listing `export_with_skipped` gives with its workspace, in tree
+    /// order (ADR-089).
+    skipping: BTreeMap<usize, Vec<SkippedNode>>,
+    /// What `export_with_skipped` gives instead of the pod's workspace.
     export_override: Option<Result<Vec<u8>, ReplicaError>>,
     /// The bound of live copies per pod: a run past it is `Data`, as the
     /// pod adapter answers (ADR-058, D8).
@@ -426,6 +430,7 @@ impl TreeReplica {
             close_fault: None,
             close_fault_of: BTreeMap::new(),
             open_writes: BTreeMap::new(),
+            skipping: BTreeMap::new(),
             export_override: None,
             max_copies: None,
             calls: Mutex::new(Vec::new()),
@@ -481,6 +486,40 @@ impl TreeReplica {
                 .iter()
                 .map(|(p, c)| (tree_path(p), c.map(<[u8]>::to_vec))),
         );
+        self
+    }
+
+    /// The workspace the pod was opened with, with what its open wrote.
+    fn workspace_of(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
+        let opened = lock(&self.pods)
+            .get(pod)
+            .cloned()
+            .ok_or(ReplicaError::UnknownPod)?;
+        let writes = lock(&self.nth)
+            .get(pod)
+            .and_then(|n| self.open_writes.get(n));
+        let Some(writes) = writes else {
+            return Ok(opened);
+        };
+        let mut tree = unpack_tree(&opened).expect("a packed tree");
+        for (path, content) in writes {
+            match content {
+                Some(content) => tree.insert(path.clone(), content.clone()),
+                None => tree.remove(path),
+            };
+        }
+        Ok(pack_tree(&tree))
+    }
+
+    /// The n-th open, counted from 1, leaves `nodes`, which the export
+    /// skips and its listing names.
+    fn skipping(mut self, nth: usize, nodes: &[(&str, SkippedKind)]) -> TreeReplica {
+        let listed = self.skipping.entry(nth).or_default();
+        listed.extend(nodes.iter().map(|(p, kind)| SkippedNode {
+            path: tree_path(p),
+            kind: *kind,
+        }));
+        listed.sort_by(SkippedNode::tree_cmp);
         self
     }
 
@@ -835,42 +874,28 @@ impl Replica for TreeReplica {
         Err(unused("plant"))
     }
 
-    /// The workspace the pod was opened with, with what its open wrote.
-    fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
-        self.record(Call::Export(pod.clone()));
-        if let Some(answer) = &self.export_override {
-            return answer.clone();
-        }
-        let opened = lock(&self.pods)
-            .get(pod)
-            .cloned()
-            .ok_or(ReplicaError::UnknownPod)?;
-        let writes = lock(&self.nth)
-            .get(pod)
-            .and_then(|n| self.open_writes.get(n));
-        let Some(writes) = writes else {
-            return Ok(opened);
-        };
-        let mut tree = unpack_tree(&opened).expect("a packed tree");
-        for (path, content) in writes {
-            match content {
-                Some(content) => tree.insert(path.clone(), content.clone()),
-                None => tree.remove(path),
-            };
-        }
-        Ok(pack_tree(&tree))
+    /// Never asked: the gates read through `export_with_skipped`, so a gate
+    /// that reads `export` fails every test that opens a pod (ADR-089, D3).
+    fn export(&self, _pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
+        Err(ReplicaError::Failed {
+            detail: String::from("the gates read through export_with_skipped"),
+        })
     }
 
-    /// [`Replica::export`]'s workspace and an empty listing: no scripted
-    /// open makes a node the export skips (ADR-089).
-    fn export_with_skipped(
-        &self,
-        pod: &ReplicaPodId,
-    ) -> Result<boneli_app::WorkspaceExport, ReplicaError> {
-        Ok(boneli_app::WorkspaceExport {
-            workspace: self.export(pod)?,
-            skipped: Vec::new(),
-        })
+    /// The workspace the pod was opened with, with what its open wrote,
+    /// and the nodes its open left that the export skips.
+    fn export_with_skipped(&self, pod: &ReplicaPodId) -> Result<WorkspaceExport, ReplicaError> {
+        self.record(Call::Export(pod.clone()));
+        let skipped = lock(&self.nth)
+            .get(pod)
+            .and_then(|n| self.skipping.get(n))
+            .cloned()
+            .unwrap_or_default();
+        let workspace = match &self.export_override {
+            Some(answer) => answer.clone()?,
+            None => self.workspace_of(pod)?,
+        };
+        Ok(WorkspaceExport { workspace, skipped })
     }
 
     fn adopt(
@@ -5645,6 +5670,180 @@ fn fix_gate_checks_every_pod() {
     assert_eq!(compares(&v), 3);
 }
 
+/// #305: the fix's open leaves a node the export skips at an absent
+/// runner path; refused by R2 at F's open with no run in F, whatever the
+/// node's kind (ADR-089, D3).
+fn fix_open_leaving_at_a_runner_path(kind: SkippedKind) {
+    let mut replica = Gate::new()
+        .replica()
+        .skipping(3, &[("vitest.config.ts", kind)]);
+    replica.runner_paths = Ok(vec![rel("setup/vitest.ts"), rel("vitest.config.ts")]);
+    let detail = refused_open(replica, 3, "F", "R2");
+    assert!(detail.contains("\"vitest.config.ts\""), "{detail}");
+    assert!(
+        detail.contains("1 of them node(s) the export skips"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn fix_gate_open_making_an_absent_runner_path_a_fifo_is_a_job_failure() {
+    fix_open_leaving_at_a_runner_path(SkippedKind::Fifo);
+}
+
+#[test]
+fn fix_gate_open_making_an_absent_runner_path_an_empty_folder_is_a_job_failure() {
+    fix_open_leaving_at_a_runner_path(SkippedKind::EmptyDirectory);
+}
+
+#[test]
+fn fix_gate_open_making_an_absent_runner_path_a_socket_is_a_job_failure() {
+    fix_open_leaving_at_a_runner_path(SkippedKind::Socket);
+}
+
+#[test]
+fn fix_gate_open_making_an_absent_runner_path_a_device_is_a_job_failure() {
+    fix_open_leaving_at_a_runner_path(SkippedKind::Device);
+}
+
+/// Every pod's listing is judged, B's included: a listed node beneath a
+/// runner path is R2 and one at a macro name R3 in each of the five pods,
+/// and a tracked file replaced by a FIFO is R1 before any listing rule.
+#[test]
+fn fix_gate_checks_every_pod_listing() {
+    for (n, name) in [(1, "B"), (2, "T"), (3, "F"), (4, "T2"), (5, "F2")] {
+        let replica = Gate::new()
+            .replica()
+            .skipping(n, &[("setup/vitest.ts/x", SkippedKind::Fifo)]);
+        refused_open(replica, n, name, "R2");
+        let replica = Gate::new()
+            .replica()
+            .skipping(n, &[("gen/x.macro.js", SkippedKind::EmptyDirectory)]);
+        refused_open(replica, n, name, "R3");
+        let replica = Gate::new()
+            .replica()
+            .writing(n, &[(UNIT, None)])
+            .skipping(n, &[(UNIT, SkippedKind::Fifo)]);
+        refused_open(replica, n, name, "R1");
+    }
+}
+
+/// B's listing is handed to every later pod: the same nodes pass there,
+/// a node B did not list is R4 in the pod that lists it, and one B listed
+/// of another kind is too (ADR-089, D3).
+#[test]
+fn pod_b_listing_feeds_r4_in_later_pods() {
+    let gate = Gate::new();
+    let nodes: &[(&str, SkippedKind)] = &[
+        (".git/refs/tags", SkippedKind::EmptyDirectory),
+        ("gen/cache", SkippedKind::EmptyDirectory),
+        ("run/db.sock", SkippedKind::Socket),
+    ];
+    let mut replica = gate.replica();
+    for n in 1..=5 {
+        replica = replica.skipping(n, nodes);
+    }
+    let (got, v) = opened(&gate, replica);
+    assert_eq!(got, Ok(passing()));
+    assert_eq!(v.replica.opens(), 5);
+    for (n, name) in [(2, "T"), (3, "F"), (4, "T2"), (5, "F2")] {
+        // B listed nothing.
+        let detail = refused_open(gate.replica().skipping(n, nodes), n, name, "R4");
+        assert!(
+            detail.contains("3 of them node(s) the export skips (2 empty folder(s), 1 socket(s))"),
+            "{detail}"
+        );
+        // A cache folder B left empty and a later open fills.
+        refused_open(
+            gate.replica()
+                .skipping(1, nodes)
+                .skipping(n, &[("gen/cache/x", SkippedKind::Fifo)]),
+            n,
+            name,
+            "R4",
+        );
+        // The same path of another kind.
+        refused_open(
+            gate.replica()
+                .skipping(1, nodes)
+                .skipping(n, &[("run/db.sock", SkippedKind::Fifo)]),
+            n,
+            name,
+            "R4",
+        );
+    }
+}
+
+/// The reproduction gate's pod judges its listing too, without R4.
+#[test]
+fn reproduction_open_listing_is_judged() {
+    let judged = |nodes: &[(&str, SkippedKind)]| {
+        let v = verifier(
+            TestGit::new(&base_files()),
+            TreeReplica::new(&["setup/vitest.ts", "vitest.config.ts"])
+                .serving(Ok(reproduced()))
+                .skipping(1, nodes),
+        );
+        let got = v
+            .check_reproduction(&sha(BASE), &repro_test())
+            .map_err(|f| String::from(f.detail()));
+        let calls = v.replica.calls();
+        assert_eq!(closes(&calls), 1, "closed");
+        (got, runs_by_pod(&calls)[0].len())
+    };
+    for (node, rule) in [
+        (("vitest.config.ts", SkippedKind::Fifo), "R2"),
+        (("vitest.config.ts", SkippedKind::EmptyDirectory), "R2"),
+        (("lib/package.json", SkippedKind::Fifo), "R3"),
+    ] {
+        let (got, runs) = judged(&[node]);
+        let detail = got.expect_err(rule);
+        assert!(
+            detail.starts_with("the open of pod reproduction: "),
+            "{detail}"
+        );
+        assert!(detail.contains(&format!("(ADR-079, {rule})")), "{detail}");
+        assert_eq!(runs, 0, "no run in a refused pod");
+    }
+    let (got, runs) = judged(&[
+        ("gen/cache", SkippedKind::EmptyDirectory),
+        ("run/db.sock", SkippedKind::Socket),
+    ]);
+    assert_eq!(got, Ok(TestStatus::FailedOnAssertion));
+    assert_eq!(runs, 1);
+}
+
+/// The gates read every pod through `export_with_skipped`: this replica's
+/// `export` fails, and both gates still pass with one read-back per pod.
+#[test]
+fn gates_read_the_listing_not_the_export() {
+    let gate = Gate::new();
+    let replica = gate.replica();
+    assert!(
+        replica
+            .export(&ReplicaPodId::new(String::from("pod-1")))
+            .is_err()
+    );
+    let (got, v) = opened(&gate, replica);
+    assert_eq!(got, Ok(passing()));
+    let exports = |calls: &[Call]| {
+        calls
+            .iter()
+            .filter(|c| matches!(c, Call::Export(_)))
+            .count()
+    };
+    assert_eq!(exports(&v.replica.calls()), 5);
+    let v = verifier(
+        TestGit::new(&base_files()),
+        TreeReplica::new(&[]).serving(Ok(reproduced())),
+    );
+    assert_eq!(
+        v.check_reproduction(&sha(BASE), &repro_test()),
+        Ok(TestStatus::FailedOnAssertion)
+    );
+    assert_eq!(exports(&v.replica.calls()), 1);
+}
+
 /// With code checks the open is `open_checked`, judged the same way.
 #[test]
 fn checked_opens_are_judged() {
@@ -5835,9 +6034,9 @@ fn export_failure_is_a_job_failure() {
     let [fix, reproduction] = both_gates_with_export(&Err(ReplicaError::Failed {
         detail: String::from("freeze timed out"),
     }));
-    assert!(fix.starts_with("export (pod B): "), "{fix}");
+    assert!(fix.starts_with("export_with_skipped (pod B): "), "{fix}");
     assert!(
-        reproduction.starts_with("export (pod reproduction): "),
+        reproduction.starts_with("export_with_skipped (pod reproduction): "),
         "{reproduction}"
     );
     for detail in [fix, reproduction] {

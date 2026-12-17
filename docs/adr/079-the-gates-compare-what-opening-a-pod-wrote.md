@@ -536,7 +536,8 @@ with the name absent (its only change does nothing then), and the folder
 fix a `JobFailure`.
 
 The operator accepted known limit 3 on these measurements, with #305
-as its planned closure.
+as its planned closure. Closed by ADR-089 (#305): the gates read the
+nodes the export skips beside it and judge them as additions.
 
 ## Relation to ADR-075 and ADR-065
 

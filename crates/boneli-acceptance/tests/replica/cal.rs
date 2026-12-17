@@ -108,7 +108,6 @@ pub(super) fn cal_diy() {
                 ],
             }),
             // Every run loads the configuration.
-            skipped_probe: None,
         },
     );
 }

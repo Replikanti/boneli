@@ -56,7 +56,7 @@ pub(crate) fn check<G: Git + ?Sized, R: Replica + ?Sized>(
         name: "reproduction",
         workspace: &workspace,
         tree: &tree,
-        base_added: None,
+        base: None,
         runner: &runner,
     };
     let observed = open_writes::check(git, replica, &pod, &opened).and_then(|_| {
