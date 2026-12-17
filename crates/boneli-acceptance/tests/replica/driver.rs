@@ -43,7 +43,7 @@ use boneli_app::{
     CaseOutcome, CheckoutId, CodeCheck, CodeCheckRun, Command, ExcludedFiles, ExecResult,
     ExitStatus, Git, LayerRef, Limits, Phase, PreparedId, Refusals, RelativePath, Replica,
     ReplicaError, ReplicaPodId, RepoUrl, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
-    ServiceRefusals, TestCase, TestReport, WorkspaceBytes,
+    ServiceRefusals, SuiteRun, TestCase, TestReport, WorkspaceBytes,
 };
 use boneli_domain::CommitSha;
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
@@ -1270,6 +1270,22 @@ fn outcome_counts(cases: &[TestCase]) -> [usize; 4] {
     n
 }
 
+/// The first `cap` failed or errored cases of `run`, one line each, and
+/// how many were left out. `Debug` quotes the names, so a name with a
+/// newline or a control character stays on its line.
+pub(crate) fn failed_cases(run: &SuiteRun, cap: usize) -> (Vec<String>, usize) {
+    let mut failed = run
+        .cases
+        .iter()
+        .filter(|c| matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored));
+    let named: Vec<String> = failed
+        .by_ref()
+        .take(cap)
+        .map(|c| format!("{:?} {:?} {:?}", c.outcome, c.file, c.name))
+        .collect();
+    (named, failed.count())
+}
+
 /// Per suite: status and counts, and the failed or errored cases (at most
 /// 100 per suite) with their files.
 fn summary(report: &TestReport) -> String {
@@ -1288,13 +1304,8 @@ fn summary(report: &TestReport) -> String {
             r.refusals.entries.len(),
             r.refusals.complete
         ));
-        for c in r
-            .cases
-            .iter()
-            .filter(|c| matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored))
-            .take(100)
-        {
-            out.push_str(&format!("\n    {:?} {:?} {:?}", c.outcome, c.file, c.name));
+        for line in failed_cases(r, 100).0 {
+            out.push_str(&format!("\n    {line}"));
         }
     }
     out
@@ -2766,4 +2777,63 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         "replica acceptance: total {:.1} s",
         total.elapsed().as_secs_f64()
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
+        TestCase {
+            file: file.to_owned(),
+            name: name.to_owned(),
+            outcome,
+            failures: Vec::new(),
+        }
+    }
+
+    fn report(cases: Vec<TestCase>) -> TestReport {
+        TestReport {
+            runs: vec![SuiteRun {
+                suite: "unit".to_owned(),
+                status: ExitStatus::Code(1),
+                cases,
+                refusals: Refusals::none(),
+            }],
+            green: false,
+        }
+    }
+
+    #[test]
+    fn summary_output_is_unchanged_by_the_shared_helper() {
+        let got = summary(&report(vec![
+            case("a.test.ts", "passes", CaseOutcome::Passed),
+            case("a.test.ts", "fails", CaseOutcome::Failed),
+            case("b.test.ts", "skipped", CaseOutcome::Skipped),
+            case("b.test.ts", "errs \"quoted\"", CaseOutcome::Errored),
+            case("c.test.ts", "fails\nagain", CaseOutcome::Failed),
+        ]));
+        assert_eq!(
+            got,
+            "green false\n  suite unit Code(1): 5 cases in 3 files: passed 1, failed 2, \
+             errored 1, skipped 1; refusals 0 kind(s), complete true\
+             \n    Failed \"a.test.ts\" \"fails\"\
+             \n    Errored \"b.test.ts\" \"errs \\\"quoted\\\"\"\
+             \n    Failed \"c.test.ts\" \"fails\\nagain\""
+        );
+        // At most 100 named per suite, no trailer.
+        let many: Vec<TestCase> = (0..101)
+            .map(|i| case("d.test.ts", &format!("case {i}"), CaseOutcome::Failed))
+            .collect();
+        let got = summary(&report(many));
+        let named: Vec<&str> = got.lines().filter(|l| l.starts_with("    ")).collect();
+        assert_eq!(named.len(), 100);
+        assert_eq!(named[0], "    Failed \"d.test.ts\" \"case 0\"");
+        assert_eq!(named[99], "    Failed \"d.test.ts\" \"case 99\"");
+        assert_eq!(
+            got.lines().count(),
+            102,
+            "header, suite line, 100 names: {got}"
+        );
+    }
 }

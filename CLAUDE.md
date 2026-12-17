@@ -707,7 +707,11 @@ cycle), and fail, naming the variable, without them; the summary needs
 `BONELI_POD_ORDER_RESULTS`, `BONELI_POD_ORDER_EXPECT`,
 `BONELI_POD_ORDER_JUDGE` and `BONELI_POD_ORDER_OUT` and no host, and
 gives a verdict (`cells`, with `BONELI_POD_ORDER_PROBES`) only on
-ADR-076 D4's cells at their sizes. They run in the `pod-order`
+ADR-076 D4's cells at their sizes. A pod B run that is not green, and a
+probe run whose report could not be read, print their failed and errored
+cases above the pod's line (`Failed "<file>" "<name>"`, at most 40 per
+run, #333); a probe run that was read is the measurement and prints
+none. They run in the `pod-order`
 workflow: a full measurement by hand from `main` (`size` full; the
 first, run 48720801035 on 2026-12-11, found no dependence on either
 leg, ADR-076 accepted, so the gate's pod order stays; the second, run
