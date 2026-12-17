@@ -3,7 +3,7 @@
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 
-use crate::support::{Scratch, boneli, config, events, run, text};
+use crate::support::{Scratch, boneli, config, events, run, stub_egress, text};
 
 fn failed(args: &[&str]) -> (Vec<u8>, boneli_json::Object) {
     let out = run(boneli().args(args));
@@ -80,11 +80,28 @@ fn non_utf8_config_path_is_read() {
     );
 }
 
+/// A check must not call a host ready whose egress is missing.
+#[test]
+fn a_missing_egress_exits_2() {
+    let scratch = Scratch::new();
+    let file = scratch.file("boneli.toml", config(&scratch, "").as_bytes());
+    let out = run(boneli().arg("check").arg("--config").arg(&file));
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let lines = events(&out.stderr);
+    let last = lines.last().expect("a line");
+    assert_eq!(text(last, "event"), "start.failed");
+    let why = text(last, "error");
+    assert!(why.starts_with("egress.binary"), "{why}");
+    assert!(!scratch.work().exists());
+}
+
 /// `boneli` next to another process, this one, in its cgroup: refused
 /// with the way out, and this process is where it was.
 #[test]
 fn a_shared_cgroup_is_refused() {
     let scratch = Scratch::new();
+    stub_egress(&scratch);
     let file = scratch.file("boneli.toml", config(&scratch, "").as_bytes());
     let before = std::fs::read_to_string("/proc/self/cgroup").expect("the cgroup");
     let out = run(boneli().arg("check").arg("--config").arg(&file));

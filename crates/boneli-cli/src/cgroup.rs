@@ -75,13 +75,37 @@ pub(crate) struct Ender {
     pub(crate) lives_below: fn(u32, &Path) -> bool,
 }
 
-/// Whether process `pid` runs in `cgroup` or below it. One whose cgroup
-/// cannot be read, but is there, counts as if it did.
+/// Whether process `pid` runs in `cgroup` or below it. One that is there
+/// but whose cgroup or state cannot be read counts as if it did.
 fn lives_below(pid: u32, cgroup: &Path) -> bool {
-    match fs::read_to_string(format!("/proc/{pid}/cgroup")) {
+    let below = match fs::read_to_string(format!("/proc/{pid}/cgroup")) {
         Ok(text) => own_in(&text, Path::new(CGROUP_MOUNT)).map_or(true, |c| c.starts_with(cgroup)),
-        Err(e) => e.kind() != io::ErrorKind::NotFound,
-    }
+        Err(e) => there(e),
+    };
+    // Bytes: the program's name in it may be anything.
+    below && fs::read(format!("/proc/{pid}/stat")).map_or_else(there, |stat| runs(&stat))
+}
+
+/// Whether a process whose `/proc` file gave this error is there.
+fn there(e: io::Error) -> bool {
+    e.kind() != io::ErrorKind::NotFound
+}
+
+/// Whether a `/proc/<pid>/stat` is that of a process that still runs, not
+/// of one that ended and whose parent has not waited for it: `/proc` shows
+/// such a zombie with its cgroup. The fields are counted from the last
+/// `)`, since the name before it may hold any byte. A zombie with other
+/// threads is a process whose first thread alone ended, so it runs.
+fn runs(stat: &[u8]) -> bool {
+    let Some(name_end) = stat.iter().rposition(|&b| b == b')') else {
+        return true;
+    };
+    // Field 3, then field 20 (proc_pid_stat(5)).
+    let mut fields = stat[name_end + 1..]
+        .split(u8::is_ascii_whitespace)
+        .filter(|f| !f.is_empty());
+    let ended = matches!(fields.next(), Some(b"Z" | b"X"));
+    !(ended && matches!(fields.nth(16), Some(b"0" | b"1")))
 }
 
 impl Ender {
@@ -91,9 +115,9 @@ impl Ender {
         lives_below,
     };
 
-    /// Ends the pod whose cgroup is `dir`: kills every process of it, waits
-    /// until none is left, and removes the cgroup. One that is gone already
-    /// is done.
+    /// Ends the pod whose cgroup is `dir`: kills every process of it, lifts
+    /// its CPU limit, waits until none is left, and removes the cgroup. One
+    /// that is gone already is done.
     pub(crate) fn end(&self, dir: &Path) -> io::Result<()> {
         let done = |e: io::Error| match e.kind() {
             io::ErrorKind::NotFound => Ok(()),
@@ -107,6 +131,15 @@ impl Ender {
         {
             return done(e);
         }
+        // A quota that is used up holds a killed task back until its next
+        // period, so the limit goes as in `Cgroup::destroy` (ADR-007, D8):
+        // after the kill, since nothing of the pod returns to user space
+        // then. `max` alone keeps the period. Without it the end only takes
+        // longer, so a failure is left to the wait below.
+        let _ = OpenOptions::new()
+            .write(true)
+            .open(dir.join("cpu.max"))
+            .and_then(|mut f| f.write_all(b"max"));
         let until = Instant::now() + self.bound;
         loop {
             match fs::read_to_string(dir.join("cgroup.events")) {
@@ -178,6 +211,90 @@ mod tests {
         assert!(lives_below(me, Path::new(CGROUP_MOUNT)));
         assert!(!lives_below(me, &own.join("below")));
         assert!(!lives_below(5_000_000, Path::new(CGROUP_MOUNT)));
+    }
+
+    /// A killed process whose parent has not waited for it still has its
+    /// `/proc` directory and its cgroup there, but it runs no more.
+    #[test]
+    fn an_unreaped_process_does_not_live() {
+        let mount = Path::new(CGROUP_MOUNT);
+        let mut child = std::process::Command::new("sleep")
+            .arg("600")
+            .spawn()
+            .expect("start a child");
+        let pid = child.id();
+        assert!(lives_below(pid, mount), "it runs");
+        child.kill().expect("kill it");
+        let stat = format!("/proc/{pid}/stat");
+        let until = Instant::now() + Duration::from_secs(120);
+        while !fs::read_to_string(&stat)
+            .expect("its stat")
+            .contains(") Z ")
+        {
+            assert!(Instant::now() < until, "it never ended");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(Path::new(&format!("/proc/{pid}/cgroup")).exists());
+        let lives = lives_below(pid, mount);
+        child.wait().expect("wait for it");
+        assert!(!lives, "a zombie counts as alive");
+        assert!(!lives_below(pid, mount), "it is gone");
+    }
+
+    /// Only a zombie or dead process with no other thread ended, whatever
+    /// its name; what cannot be told counts as running.
+    #[test]
+    fn states_that_run() {
+        let stat = |name: &str, state: &str, threads: &str| {
+            format!("7 ({name}) {state} 1 7 7 0 -1 4 0 0 0 0 1 2 3 4 20 0 {threads} 0 99 0\n")
+                .into_bytes()
+        };
+        for name in ["sleep", "a) R 1 (b", "a b)", "\n) S"] {
+            for (state, ended) in [("Z", true), ("X", true), ("R", false), ("D", false)] {
+                assert_eq!(runs(&stat(name, state, "1")), !ended, "{name} {state}");
+            }
+        }
+        let odd = [b"7 (\xff) Z".as_slice(), &stat("a", "Z", "1")[1..]].concat();
+        assert!(!runs(&odd), "a name that is no UTF-8");
+        assert!(!runs(&stat("a", "X", "0")));
+        assert!(runs(&stat("a", "Z", "2")), "another thread runs");
+        for cut in ["", "7 (a", "7 (a)", "7 (a) Z", "7 (a) Z 1 7 7"] {
+            assert!(runs(cut.as_bytes()), "{cut:?}");
+        }
+        assert!(there(io::ErrorKind::PermissionDenied.into()));
+        assert!(!there(io::ErrorKind::NotFound.into()));
+    }
+
+    /// The CPU limit goes once every process is killed, so that none waits
+    /// for its next period to end; a pod that was not killed keeps it.
+    #[test]
+    fn the_cpu_limit_is_lifted_after_the_kill() {
+        let scratch = Scratch::new();
+        let ender = Ender {
+            bound: Duration::from_secs(120),
+            remove: |dir| {
+                assert_eq!(fs::read_to_string(dir.join("cpu.max"))?, "max");
+                fs::remove_dir_all(dir)
+            },
+            lives_below,
+        };
+        let pod = |name: &str| {
+            let pod = scratch.path().join(name);
+            fs::create_dir(&pod).expect("mkdir");
+            fs::write(pod.join("cgroup.events"), "populated 0\n").expect("write");
+            fs::write(pod.join("cpu.max"), "9 9").expect("write");
+            pod
+        };
+        let killed = pod("boneli-12-a-0");
+        fs::write(killed.join("cgroup.kill"), "").expect("write");
+        ender.end(&killed).expect("ended");
+        assert!(!killed.exists());
+
+        let alive = pod("boneli-12-a-1");
+        fs::create_dir(alive.join("cgroup.kill")).expect("mkdir");
+        ender.end(&alive).expect_err("no kill");
+        let limit = fs::read_to_string(alive.join("cpu.max")).expect("read");
+        assert_eq!(limit, "9 9");
     }
 
     /// Any other process in the cgroup refuses it, and reading is all that

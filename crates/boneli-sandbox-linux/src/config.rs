@@ -274,6 +274,58 @@ impl StdError for OpenError {
     }
 }
 
+/// Why a program that root or the runner must be the only ones to change is
+/// refused.
+#[derive(Debug)]
+pub enum ProgramError {
+    /// The file breaks a rule.
+    File {
+        /// The program.
+        path: PathBuf,
+        /// The rule.
+        reason: &'static str,
+    },
+    /// A directory above it breaks the ancestor rule of a store root
+    /// (ADR-021 D2).
+    Ancestor {
+        /// The deepest directory that breaks it.
+        path: PathBuf,
+        /// The rule.
+        reason: &'static str,
+    },
+    /// The file system failed.
+    Io {
+        /// Where.
+        path: PathBuf,
+        /// The error.
+        source: std::io::Error,
+    },
+}
+
+impl fmt::Display for ProgramError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProgramError::File { path, reason } => write!(f, "{}: {reason}", path.display()),
+            ProgramError::Ancestor { path, reason } => write!(
+                f,
+                "its directory {} fails the store roots' ancestor rule, so another user could \
+                 rename a file into its place: {reason}",
+                path.display()
+            ),
+            ProgramError::Io { path, source } => write!(f, "{}: {source}", path.display()),
+        }
+    }
+}
+
+impl StdError for ProgramError {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        match self {
+            ProgramError::Io { source, .. } => Some(source),
+            ProgramError::File { .. } | ProgramError::Ancestor { .. } => None,
+        }
+    }
+}
+
 impl From<boneli_private_dir::Error> for OpenError {
     fn from(e: boneli_private_dir::Error) -> OpenError {
         match e {
@@ -334,23 +386,53 @@ pub(crate) fn shim_owner_and_mode(owner: u32, mode: u32, runner: u32) -> Result<
 }
 
 /// Checks the shim of a configuration (ADR-050) for a runner of uid
-/// `runner`: an absolute path that is its own resolved path, so no symlink
-/// in it, of a regular file under [`shim_owner_and_mode`], in directories
-/// that pass the store roots' ancestor rule (no one else can rename a file
-/// into its place), on a mount that is not `noexec` (a bind keeps the
-/// flag, and every exec of the shim would fail in every pod).
+/// `runner` as [`check_program`] does. A bind keeps `noexec`, so every exec
+/// of a shim on such a mount would fail in every pod.
 pub(crate) fn check_shim(path: &Path, runner: u32) -> Result<(), OpenError> {
     check_shim_on(path, runner, boneli_sys::fs::mounted_noexec)
 }
 
-/// [`check_shim`] with `noexec` asking for the mount flag, so a test can
-/// stand in for a `noexec` mount that an unprivileged test cannot make.
 fn check_shim_on(
     path: &Path,
     runner: u32,
     noexec: impl Fn(&Path) -> boneli_sys::Result<bool>,
 ) -> Result<(), OpenError> {
-    let refuse = |reason: &'static str| OpenError::Shim {
+    check_program_on(path, runner, noexec).map_err(|e| match e {
+        ProgramError::File { path, reason } => OpenError::Shim { path, reason },
+        ProgramError::Ancestor { path, reason } => OpenError::ShimAncestor { path, reason },
+        ProgramError::Io { path, source } => OpenError::Io { path, source },
+    })
+}
+
+/// Checks a program of the operator's configuration that this process
+/// trusts in place, the rules of the shim (ADR-050, D4) for any other such
+/// program, as `boneli-cli`'s egress (ADR-093, D8): an absolute path that
+/// is its own resolved path, so no symlink in it, of a regular file that
+/// root or this process's user owns, that nobody else can write and this
+/// user can execute, in directories that pass the store roots' ancestor
+/// rule (no one else can rename a file into its place), on a mount that is
+/// not `noexec`.
+///
+/// It looks once. Afterwards root and this user can still change the file;
+/// nobody else can.
+pub fn check_program(path: &Path) -> Result<(), ProgramError> {
+    let me = Path::new("/proc/self");
+    let runner = fs::metadata(me).map_err(|source| ProgramError::Io {
+        path: me.to_path_buf(),
+        source,
+    })?;
+    check_program_on(path, runner.uid(), boneli_sys::fs::mounted_noexec)
+}
+
+/// [`check_program`] for the user `runner`, with `noexec` asking for the
+/// mount flag, so a test can stand in for a `noexec` mount that an
+/// unprivileged test cannot make.
+fn check_program_on(
+    path: &Path,
+    runner: u32,
+    noexec: impl Fn(&Path) -> boneli_sys::Result<bool>,
+) -> Result<(), ProgramError> {
+    let refuse = |reason: &'static str| ProgramError::File {
         path: path.to_path_buf(),
         reason,
     };
@@ -362,7 +444,7 @@ fn check_shim_on(
         Ok(_) => return Err(refuse("must be its resolved path, without any symlink")),
         Err(_) => return Err(refuse("does not exist or cannot be resolved")),
     }
-    let meta = fs::symlink_metadata(path).map_err(|source| OpenError::Io {
+    let meta = fs::symlink_metadata(path).map_err(|source| ProgramError::Io {
         path: path.to_path_buf(),
         source,
     })?;
@@ -374,19 +456,17 @@ fn check_shim_on(
         .parent()
         .ok_or_else(|| refuse("must be a regular file"))?;
     boneli_private_dir::check_ancestor_dirs(parent).map_err(|e| match e {
-        boneli_private_dir::Error::Rule { path, reason } => {
-            OpenError::ShimAncestor { path, reason }
-        }
-        boneli_private_dir::Error::Io { path, source } => OpenError::Io { path, source },
+        boneli_private_dir::Error::Rule { path, reason } => ProgramError::Ancestor { path, reason },
+        boneli_private_dir::Error::Io { path, source } => ProgramError::Io { path, source },
     })?;
     match noexec(path) {
         Ok(false) => Ok(()),
         Ok(true) => Err(refuse("is on a mount with noexec, so it could not run")),
-        Err(boneli_sys::Error::Sys { errno, .. }) => Err(OpenError::Io {
+        Err(boneli_sys::Error::Sys { errno, .. }) => Err(ProgramError::Io {
             path: path.to_path_buf(),
             source: std::io::Error::from_raw_os_error(errno),
         }),
-        Err(e) => Err(OpenError::Io {
+        Err(e) => Err(ProgramError::Io {
             path: path.to_path_buf(),
             source: std::io::Error::other(e.to_string()),
         }),

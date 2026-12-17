@@ -154,6 +154,14 @@ pub fn install_shim(scratch: &Scratch) -> PathBuf {
     to
 }
 
+/// A program where [`config`] has the egress, for a `boneli` that starts
+/// none.
+pub fn stub_egress(scratch: &Scratch) -> PathBuf {
+    let path = scratch.file("egress", b"#!/bin/sh\nexit 1\n");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+    path
+}
+
 /// Set to `self` in a delegated scope of the run's own (CLAUDE.md, "Host
 /// tests"); the variable of `boneli-sys`'s harness.
 const TEST_CGROUP_VAR: &str = "BONELI_SYS_TEST_CGROUP";

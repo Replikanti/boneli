@@ -1,6 +1,7 @@
 # ADR-093: `boneli-cli` and its configuration
 
-- Status: proposed
+- Status: accepted (2026-12-17, with the first PR of #32: the host tests
+  passed on x86_64 and arm64; see Accept when)
 - Date: 2026-12-17
 
 #32, part 1 of 7. `boneli-cli` is the first composition root that runs
@@ -117,20 +118,35 @@ run's git root. It holds an exclusive `flock` (`FileLock`, ADR-030) on the
 directory's `lock` file for its whole life and writes `owner`, the boot id,
 its pid and the cgroup its pods lie below.
 
-A start takes the lock of `work`, makes its directory, and tries the lock
-of every other one. A lock that is free has no living owner, because the
-kernel releases it with the process and no child keeps a runner descriptor
+A start takes the lock of `work` and tries the lock of every process
+directory. A lock that is free has no living owner, because the kernel
+releases it with the process and no child keeps a runner descriptor
 (ADR-042 D3, #156). A directory without a lock file is dead too: a live
 process makes both under the lock of `work`. The start keeps the locks it
 got, gives up the one of `work`, ends the pods and removes the directories.
+Then it takes the lock of `work` again and makes its own directory; if
+that fails half way, it removes what it made.
+
+**The sweep comes before the own directory.** The layers of a dead process
+may be what fills the disk. A start that first made its directory would
+fail there on its few bytes of `owner`, every time, and never reach the
+sweep that frees the space. The lock of `work` is not held over the
+removals, which may take 10 s per pod and minutes for a large tree; the
+locks of the dead directories are, so no other start works on the same
+one. A second start at the same time skips them, and on a disk that is
+still full it fails and can be repeated.
 
 - **Pods first.** When the recorded boot is the current one, every cgroup
-  `boneli-<pid>-*` below the recorded parent gets `cgroup.kill`, up to 10 s
-  until it is empty, then `rmdir`. Otherwise the kernel would keep the disk
-  of the removed layers while the anchors live. 10 s is a choice, not a
-  measurement: killed processes normally end within milliseconds, so a pod
-  that takes longer is stuck in the kernel, and a longer wait would only
-  delay the start.
+  `boneli-<pid>-*` below the recorded parent gets `cgroup.kill`, then `max`
+  in `cpu.max`, up to 10 s until it is empty, then `rmdir`. Without this
+  the kernel would keep the disk of the removed layers while the anchors
+  live. The CPU limit goes for the reason `Cgroup::destroy` lifts it
+  (ADR-007 D8): a quota that is used up holds a killed process back until
+  its next period. It goes after the kill, since nothing of the pod reaches
+  user space then. A cgroup without the file, or one that refuses it, only
+  ends later. 10 s is a choice, not a measurement: killed processes
+  normally end within milliseconds, so a pod that takes longer is stuck in
+  the kernel, and a longer wait would only delay the start.
 - **What cannot be removed stays**, logged as `work.stale_kept`, and the
   start goes on: an old directory costs disk, a program that does not start
   costs the operator's work. The next start tries again.
@@ -138,7 +154,12 @@ got, gives up the one of `work`, ends the pods and removes the directories.
   recorded cgroup names its pods like the dead one's. When there are such
   pods, none is killed and the directory stays. The question goes to
   `/proc/<pid>/cgroup`, not to the other directories in `work`, so it also
-  protects a process that uses another `work`.
+  protects a process that uses another `work`. A process that ended and
+  whose parent has not waited for it is not alive, although `/proc` still
+  shows it and its cgroup: `/proc/<pid>/stat` has state `Z` or `X` and no
+  other thread. It is often the dead owner itself, killed a moment ago.
+  What cannot be read counts as alive, because a pod left for the next
+  start costs less than a killed one of a living process.
 - **Anything else in `work`** is logged and left. The names are parsed
   strictly and symlinks are not followed.
 
@@ -156,9 +177,9 @@ process would fail in the middle of a run instead of at the start. `,`, `:`
 and `\` are refused because the adapter's root lies below and they
 separate overlay mount options.
 
-The lock of `work` is waited for at most 10 s. It is held for a listing
-and two small files, never for a removal, so a longer wait means a disk
-that does not answer.
+The lock of `work` is waited for at most 10 s, each of the two times. It
+is held for a listing or for two small files, never for the sweep, so a
+longer wait means a disk that does not answer.
 
 This is the CLI's share of the clean-up after a crash. A service that
 restarts on its own, and the order of its start, stay with #33.
@@ -231,6 +252,25 @@ the acceptance tests' own.
   discovery. Discovery is one `getaddrinfo`, which took 28.0 s with three
   dead name servers, the most glibc asks (ADR-006); twice that, rounded up.
   Less would fail a prepare on a host whose DNS is merely slow.
+- **The program is checked at the start**, before anything is made, with
+  the rules of the shim (ADR-050 D4): its own resolved path, a regular file
+  of root or the runner's user that nobody else can write and the runner
+  can execute, no directory above it that another user can change, no
+  `noexec` mount. It runs outside the sandbox with the runner's rights and
+  decides what a pod reaches, so whoever can replace it has both. A refusal
+  ends the program with 2; without the check, `boneli check` called a host
+  ready whose proxy was not there. The rules are the adapter's own code,
+  `boneli_sandbox_linux::check_program`, made public for this. No
+  dependency edge is new. Rejected: a second copy, which would drift, and a
+  move into `boneli-private-dir`, which depends on `std` alone and cannot
+  ask for `noexec`.
+- **A change after the check is not noticed.** Each session starts what is
+  at the path then. Only root and the runner's user can change that, and
+  either can do more than replace this file. So an upgrade under a running
+  `boneli` takes effect at the next session, and a file that is gone fails
+  the next phase. The check says nothing about which program it is: a digest
+  in the configuration would have to change with every upgrade, and whoever
+  can replace the file can, by the same rules, usually edit that one too.
 - **The proxy gets no environment.** It parses bytes from inside the pod
   and needs nothing of the runner's.
 
@@ -279,7 +319,8 @@ classical retry (D7), a dropped-line cap (D8).
 
 ## Accept when
 
-The host tests of `boneli-cli` pass on x86_64 and arm64 in `oci-acceptance`:
+Met on 2026-12-17 (`oci-acceptance` run 50065545893, both architectures):
+the host tests of `boneli-cli` pass on x86_64 and arm64 in `oci-acceptance`:
 `check_builds_the_linux_adapter`, `leftover_pod_is_killed_first` (a process
 killed with a pod running, then a second start) and
 `real_egress_log_round_trip` (the stored log equals what the proxy wrote).

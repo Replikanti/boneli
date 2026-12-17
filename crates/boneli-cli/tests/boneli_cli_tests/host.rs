@@ -8,6 +8,7 @@ use std::os::unix::fs::symlink;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use boneli_app::{
     ContainerName, ContainerSpec, Evidence, Phase, PodLimits, RootfsRef, Sandbox, SandboxSpec,
@@ -20,19 +21,20 @@ use boneli_cli::{cgroup, egress};
 use boneli_json::Value;
 use boneli_sandbox_linux::{
     DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides, LeasedRootfs,
-    LinuxSandbox, LinuxSandboxConfig, Rootfs, RootfsError,
+    LinuxSandbox, LinuxSandboxConfig, Rootfs, RootfsError, check_program,
 };
 use boneli_store_fs::FsStore;
 use boneli_sys::Parent;
 use boneli_workspace::MAGIC;
 
 use crate::support::{
-    Cgroup, HANG, Scratch, config, events, install_shim, named_binary, run, text,
+    Cgroup, HANG, Scratch, config, events, install_shim, named_binary, run, stub_egress, text,
 };
 
 /// `boneli check` below `scratch`, alone in a cgroup of its own: its
 /// events by name in order, after it ended with 0.
 fn check(scratch: &Scratch) -> Vec<boneli_json::Object> {
+    stub_egress(scratch);
     let file = scratch.file("boneli.toml", config(scratch, "").as_bytes());
     let cgroup = Cgroup::new();
     let out = run(&mut cgroup.command(
@@ -167,6 +169,18 @@ fn holds_a_pod() {
 #[test]
 #[ignore = "host: needs a delegated cgroup and the static shim (CLAUDE.md, \"Host tests (boneli-cli)\")"]
 fn leftover_pod_is_killed_first() {
+    leftover_pod(true);
+}
+
+/// The same while the killed process's parent has not waited for it: its
+/// pid is still taken, by a zombie that has no pod.
+#[test]
+#[ignore = "host: needs a delegated cgroup and the static shim (CLAUDE.md, \"Host tests (boneli-cli)\")"]
+fn leftover_pod_of_an_unreaped_process_is_killed() {
+    leftover_pod(false);
+}
+
+fn leftover_pod(reaped: bool) {
     let scratch = Scratch::new();
     install_shim(&scratch);
     let base = scratch.path().join("base");
@@ -191,7 +205,18 @@ fn leftover_pod_is_killed_first() {
         .expect("the holder has a pod");
     let pid = holder.id();
     holder.kill().expect("kill the holder");
-    holder.wait().expect("wait for the holder");
+    if reaped {
+        holder.wait().expect("wait for the holder");
+    } else {
+        let until = Instant::now() + HANG;
+        while !fs::read_to_string(format!("/proc/{pid}/stat"))
+            .expect("the zombie's stat")
+            .contains(") Z ")
+        {
+            assert!(Instant::now() < until, "the holder never ended");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
     let pod = |children: BTreeMap<String, bool>| {
         let prefix = format!("boneli-{pid}-");
         children
@@ -212,6 +237,107 @@ fn leftover_pod_is_killed_first() {
     assert_eq!(removed, [(String::from("work.stale_removed"), dir_text)]);
     assert_eq!(pod(cgroup.children()), None);
     assert!(!dir.exists());
+    holder.wait().expect("wait for the holder");
+}
+
+/// Set when this binary is re-run in a root of its own.
+const OWN_ROOT_VAR: &str = "BONELI_CLI_TEST_OWN_ROOT";
+
+/// Runs the test `name` of this binary again with a 1 MiB tmpfs as its
+/// root, in a user and mount namespace, so that this user owns every
+/// directory there, after the shell commands `mounts` in it. Says whether
+/// this is that run; the outer one has checked its result.
+fn in_own_root(name: &str, mounts: &str) -> bool {
+    if std::env::var_os(OWN_ROOT_VAR).is_some() {
+        return true;
+    }
+    let scratch = Scratch::new();
+    let script = format!(
+        "set -eu; mount -t tmpfs -o size=1m none \"$1\"; cd \"$1\"
+        mkdir usr proc; mount --rbind /usr usr; mount --rbind /proc proc
+        for l in bin lib lib64; do ln -s usr/$l $l; done
+        : > test; mount --bind \"$2\" test
+        {mounts}
+        exec chroot . /test --exact {name} --ignored --nocapture"
+    );
+    let run = Command::new("unshare")
+        .args(["-Urm", "--", "/bin/sh", "-c", &script, "sh"])
+        .arg(scratch.path())
+        .arg(std::env::current_exe().expect("current_exe"))
+        .env(OWN_ROOT_VAR, "1")
+        .output()
+        .expect("run unshare");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    // Captured, and checked to have run the test.
+    assert!(
+        run.status.success() && text.contains("1 passed"),
+        "the run in the namespace failed: {}\n{text}",
+        run.status
+    );
+    false
+}
+
+/// The check of a start's programs asks the mount for `noexec`.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_program_on_a_noexec_mount_is_refused() {
+    let mounts = "mkdir no; mount -t tmpfs -o noexec,mode=0755 none no
+        : > no/program; chmod 755 no/program; : > program; chmod 755 program";
+    if in_own_root("host::a_program_on_a_noexec_mount_is_refused", mounts) {
+        check_program(Path::new("/program")).expect("an exec mount");
+        let why = check_program(Path::new("/no/program")).expect_err("a noexec mount");
+        assert!(why.to_string().contains("noexec"), "{why}");
+    }
+}
+
+/// `work` on a file system a dead process filled: the start removes that
+/// one's directory first and then has room for its own. On one that others
+/// filled it fails, and leaves no directory of its own.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_full_file_system_is_swept_first() {
+    if !in_own_root("host::a_full_file_system_is_swept_first", "") {
+        return;
+    }
+    let fill = |path: &Path| {
+        let mut file = fs::File::create(path).expect("create");
+        let full = loop {
+            if let Err(e) = file.write_all(&[1; 4096]) {
+                break e;
+            }
+        };
+        assert_eq!(full.raw_os_error(), Some(28), "ENOSPC: {full}");
+    };
+    let process_dirs = || -> Vec<PathBuf> {
+        fs::read_dir("/w")
+            .expect("list")
+            .map(|e| e.expect("an entry").path())
+            .filter(|p| p.is_dir())
+            .collect()
+    };
+    let open = || WorkDir::open(Path::new("/w"), None, &Log::stderr());
+
+    // A dead process's directory: dropped with the adapter's root there.
+    let dead = open().expect("work");
+    let dir = dead.path().to_path_buf();
+    fs::create_dir(dead.sandbox_root()).expect("mkdir");
+    fill(&dead.sandbox_root().join("layer"));
+    drop(dead);
+    assert_eq!(process_dirs(), [dir.as_path()]);
+    let own = open().expect("a start on the full file system");
+    assert!(!dir.exists());
+    assert_eq!(process_dirs(), [own.path()]);
+    drop(own);
+
+    fill(Path::new("/other"));
+    for _ in 0..3 {
+        open().expect_err("no room");
+        assert!(process_dirs().is_empty());
+    }
 }
 
 /// Answers a CONNECT through `socket`: the head the proxy sends.

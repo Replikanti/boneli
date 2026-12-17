@@ -355,6 +355,11 @@ and the static shim, under the overrides every host test of the adapter
 sets; `leftover_pod_is_killed_first` kills a process that holds a pod (the
 test binary again, `holds_a_pod`, which does nothing on its own) and
 expects the next `boneli check` to end the pod and remove the directory;
+`leftover_pod_of_an_unreaped_process_is_killed` does the same while the
+killed process is still a zombie; `a_full_file_system_is_swept_first` runs
+itself again under `unshare -Urm` in a root of its own, a 1 MiB tmpfs that
+a dead process's directory fills, and so does
+`a_program_on_a_noexec_mount_is_refused`;
 `real_egress_log_round_trip` sends one allowed and one refused `CONNECT`
 through the real `boneli-egress` and compares the stored log with what the
 proxy wrote. It connects to registry.npmjs.org and sends it nothing.

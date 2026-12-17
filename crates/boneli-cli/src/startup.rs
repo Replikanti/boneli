@@ -1,11 +1,12 @@
 //! What every command that uses a sandbox starts with (ADR-093, D6): the
-//! choice of the adapter, this process's directory with the sweep, the
-//! image store, and the adapter itself.
+//! choice of the adapter, the rules of the egress program, this process's
+//! directory after the sweep, the image store, and the adapter itself.
 
 use std::sync::Arc;
 
 use boneli_app::Sandbox;
 use boneli_oci::OciImageStore;
+use boneli_sandbox_linux::check_program;
 
 use crate::cgroup;
 use crate::config::Config;
@@ -41,6 +42,9 @@ pub fn start(config: &Config, adapters: &[Adapter], log: &Log) -> Result<Runtime
         "sandbox.selected",
         [("adapter", adapter.into())],
     );
+    // Before anything is made: every session starts this program as this
+    // user, outside the sandbox, and it decides what a pod may reach.
+    check_program(&config.egress.binary).map_err(|e| format!("egress.binary: {e}"))?;
     let cgroup = cgroup::own();
     let work =
         WorkDir::open(&config.work, cgroup.as_deref().ok(), log).map_err(|e| e.to_string())?;
@@ -83,6 +87,63 @@ mod tests {
         crate::config::parse(text.as_bytes()).expect("a configuration")
     }
 
+    /// The program `config` names as the egress.
+    fn egress(scratch: &Scratch) -> std::path::PathBuf {
+        let path = scratch.path().join("egress");
+        std::fs::write(&path, "#!/bin/sh\n").expect("write");
+        chmod(&path, 0o755);
+        path
+    }
+
+    fn chmod(path: &std::path::Path, mode: u32) {
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+        std::fs::set_permissions(path, mode).expect("chmod");
+    }
+
+    /// The egress is the network boundary and runs as this user: one that
+    /// is not there, or that someone else could replace, ends the start
+    /// before anything is made.
+    #[test]
+    fn egress_binary_rules() {
+        fn never(_: Inputs<'_>) -> Result<Box<dyn Sandbox>, String> {
+            panic!("constructed")
+        }
+        type Break = fn(&Scratch);
+        let cases: [(&str, Break); 6] = [
+            ("does not exist", |s| {
+                std::fs::remove_file(s.path().join("egress")).expect("rm");
+            }),
+            ("writable by group or others", |s| {
+                chmod(&s.path().join("egress"), 0o775);
+            }),
+            ("executable", |s| chmod(&s.path().join("egress"), 0o644)),
+            ("symlink", |s| {
+                let path = s.path().join("egress");
+                std::fs::rename(&path, s.path().join("real")).expect("mv");
+                std::os::unix::fs::symlink("real", &path).expect("ln");
+            }),
+            ("regular file", |s| {
+                std::fs::remove_file(s.path().join("egress")).expect("rm");
+                std::fs::create_dir(s.path().join("egress")).expect("mkdir");
+            }),
+            ("another user could", |s| chmod(s.path(), 0o777)),
+        ];
+        for (want, broken) in cases {
+            let scratch = Scratch::new();
+            egress(&scratch);
+            broken(&scratch);
+            let Err(why) = start(&config(&scratch, ""), &[("linux", never)], &Lines::log().0)
+            else {
+                panic!("{want}: started");
+            };
+            assert!(why.starts_with("egress.binary"), "{why}");
+            assert!(why.contains(want), "{want}: {why}");
+            for made in ["w", "i", "s"] {
+                assert!(!scratch.path().join(made).exists(), "{want}: {made}");
+            }
+        }
+    }
+
     /// The line comes first, also before what the sweep logs, and the
     /// directories are there when the constructor runs and gone after.
     #[test]
@@ -94,6 +155,7 @@ mod tests {
             Ok(Box::new(MemorySandbox::new(Vec::new())))
         }
         let scratch = Scratch::new();
+        egress(&scratch);
         let (log, lines) = Lines::log();
         let work = scratch.path().join("w");
         boneli_private_dir::prepare_root(&work, &|_| Ok(())).expect("work");
@@ -121,6 +183,7 @@ mod tests {
             panic!("another adapter was tried")
         }
         let scratch = Scratch::new();
+        egress(&scratch);
         let adapters = [
             ("other", other as _),
             ("linux", failing as _),

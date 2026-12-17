@@ -12,11 +12,11 @@ boneli check --config <file>
 boneli --help
 ```
 
-`check` reads the configuration, removes what dead processes left in
-`work`, opens the image store and builds the selected sandbox adapter,
-which runs its checks of the host. It pulls nothing and starts no pod, and
-it does not open `store.root`, which one process has at a time, so it can
-run while a run is under way.
+`check` reads the configuration, checks the egress program, removes what
+dead processes left in `work`, opens the image store and builds the
+selected sandbox adapter, which checks the shim and the host. It pulls
+nothing and starts no pod, and it does not open `store.root`, which one
+process has at a time, so it can run while a run is under way.
 
 A value is the argument after its flag, exactly as given; `--config=<file>`
 is refused, and so is a flag given twice.
@@ -96,8 +96,18 @@ binary = "/usr/lib/boneli/boneli-egress"
 | `sandbox.linux.overrides.allow_yama_ptrace_scope` | boolean | `false` | as above |
 | `tls.classical_hosts` | array of hosts | `[]` | Hosts dialed without the hybrid post-quantum key exchange (ADR-016), for a server or middlebox that cannot take its larger ClientHello. Exact names: lowercase, no port, no wildcard, an IPv6 address without brackets. A subdomain is a host of its own |
 | `tls.proxy` | `host:port` | none | The HTTP proxy every HTTPS connection of `boneli` itself goes through (ADR-039), without credentials. The egress of a pod does not use it |
-| `egress.binary` | path | required | The `boneli-egress` program |
+| `egress.binary` | path | required | The `boneli-egress` program. It is checked at every start, see below |
 | `egress.nat64_prefixes` | array of prefixes | `[]` | NAT64 prefixes of the network, such as `"64:ff9b::/96"`, next to those the proxy discovers itself (ADR-006). They only add refusals |
+
+**The two programs**, `egress.binary` and `sandbox.linux.shim`, are checked
+at every start by the same rules: the path has no symlink in it, the file
+is a regular one, owned by root or the user `boneli` runs as, not writable
+by group or others, and executable by that user (through the owner's bit
+when it is the owner, else through the others' bit); no directory above it
+can be changed by anyone else; and its mount is not `noexec`. Otherwise
+`boneli` ends with 2. It does not look again: a file that root or that
+user replaces under a running `boneli` is used from the next egress or pod
+on, so upgrade the two between runs.
 
 **A host with 64 KiB blocks** (some arm64 kernels) needs both layer
 budgets raised: a small file takes a whole block, and the defaults are
@@ -135,8 +145,10 @@ root and the sockets of its egress proxies. It is removed at the end.
 A process that was killed leaves it behind, and its pods running. The next
 start of any command finds the directory by its free lock, ends the pods
 the owner left (those below the cgroup it recorded, and only within the
-same boot), then removes it. A pod that does not end within 10 s keeps its
-directory, with a `work.stale_kept` line; the start goes on.
+same boot), then removes it. It does so before it makes a directory of its
+own, so a start also works when the dead one filled the disk. A pod that
+does not end within 10 s keeps its directory, with a `work.stale_kept`
+line; the start goes on.
 
 Do not put anything else there, and do not remove the directory of a
 running process.

@@ -189,6 +189,72 @@ fn dead_process_directory_is_removed() {
     assert_eq!(rig.lines.events(), ["work.stale_removed"]);
 }
 
+/// The sweep comes before this start's own directory: on a full disk there
+/// is room for that one only once the dead ones are gone.
+#[test]
+fn sweep_comes_before_the_own_directory() {
+    let rig = Rig::new();
+    rig.dead(&rig.owner(DEAD_PID));
+    rig.pod(DEAD_PID, "populated 0\n");
+    let own = rig.open(Ender {
+        remove: |pod| {
+            let work = pod.ancestors().nth(2).expect("the scratch").join("w");
+            let dirs: Vec<_> = fs::read_dir(&work)?
+                .map(|e| e.expect("an entry").file_name())
+                .filter(|n| is_process_dir(n))
+                .collect();
+            assert_eq!(dirs.len(), 1, "only the dead one's: {dirs:?}");
+            // Nor is the lock of `work` held over a removal.
+            FileLock::try_take(lock_file(&work.join(LOCK)).expect("open"), Kind::Exclusive)
+                .expect("free");
+            fs::remove_dir_all(pod)
+        },
+        ..FAKE
+    });
+    assert!(own.path().join(OWNER).exists());
+    assert_eq!(rig.lines.events(), ["work.stale_removed"]);
+}
+
+/// A whole second start while the first one sweeps, between its two holds of
+/// the lock of `work`: it leaves the dead directory to the first, whose lock
+/// on it is held since the look, and neither touches the other's own.
+#[test]
+fn a_start_within_the_sweep_of_another_is_safe() {
+    let rig = Rig::new();
+    let dead = rig.dead(&rig.owner(DEAD_PID));
+    rig.pod(DEAD_PID, "populated 0\n");
+    let first = rig.open(Ender {
+        remove: |pod| {
+            let scratch = pod.ancestors().nth(2).expect("the scratch");
+            let owner = Owner {
+                boot: String::from("boot"),
+                pid: DEAD_PID + 1,
+                parent: Some(scratch.join("cg").to_str().expect("UTF-8").to_owned()),
+            };
+            let (log, lines) = Lines::log();
+            // `NO_POD`: it would panic on the dead one's pod.
+            let second = WorkDir::open_as(&scratch.join("w"), owner, NO_POD, &log)
+                .expect("the second start");
+            assert!(lines.events().is_empty(), "{:?}", lines.events());
+            // Lives on, its lock held, past the end of the first start.
+            std::mem::forget(second);
+            fs::remove_dir_all(pod)
+        },
+        ..FAKE
+    });
+    assert!(!dead.exists());
+    let mut owners: Vec<_> = fs::read_dir(rig.work())
+        .expect("list")
+        .map(|e| e.expect("an entry").path())
+        .filter(|p| is_process_dir(p.file_name().expect("a name")))
+        .map(|p| Owner::read(&p).expect("whole").pid)
+        .collect();
+    owners.sort_unstable();
+    assert_eq!(owners, [std::process::id(), DEAD_PID + 1]);
+    assert!(first.path().join(LOCK).exists());
+    assert_eq!(rig.lines.events(), ["work.stale_removed"]);
+}
+
 /// The pid in the name is this very process's, which is alive and, for the
 /// kernel, below the recorded cgroup; but it has no pod yet.
 #[test]

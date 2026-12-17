@@ -2884,7 +2884,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   held by a lock for its whole life. The next start finds a killed
   process's directory by its free lock, ends the pods it left within the
   same boot and removes the directory, so its sealed layers' disk comes
-  back; what cannot be removed is logged and does not stop the start.
+  back; what cannot be removed is logged and does not stop the start. The
+  sweep comes before the start's own directory, so a start succeeds on a
+  disk the dead process filled; a killed owner whose parent has not waited
+  for it yet counts as dead; and a left pod's CPU limit is lifted after the
+  kill.
+- `boneli` checks `egress.binary` at every start, by the rules of the shim
+  (ADR-050 D4), and ends with 2 when it breaks one.
+  `boneli_sandbox_linux::check_program` is those rules as a public
+  function.
 - `boneli-cli`: the TLS dial that takes the classical key exchange for
   exactly the hosts of `tls.classical_hosts` and never repeats a failed
   hybrid handshake with it (ADR-016 D7), and the egress of a run's phases:

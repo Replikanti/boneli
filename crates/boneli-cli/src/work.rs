@@ -6,6 +6,9 @@
 //! directory whose lock is free is therefore a dead process's. Directories
 //! are made, locked and looked at only under the one lock of `work`, so a
 //! start never takes another's half-made directory for a dead one.
+//!
+//! A start sweeps before it makes its own directory: what dead processes
+//! left may be what fills the disk.
 
 use std::ffi::OsStr;
 use std::fmt;
@@ -23,8 +26,9 @@ use crate::cgroup::{self, Ender};
 use crate::config::work_rule;
 use crate::log::{self, Level, Log, unix_ms};
 
-/// How long a start waits for `<work>/lock`. It is held for a listing and a
-/// few small files, never for a removal, so 10 s is a stuck disk.
+/// How long a start waits for `<work>/lock`, each of the two times. It is
+/// held for a listing or for a few small files, never for a sweep, so 10 s
+/// is a stuck disk.
 pub const WORK_LOCK_WAIT: Duration = Duration::from_secs(10);
 
 /// The lock file of `work` and of every process directory.
@@ -143,10 +147,10 @@ struct Dead {
 }
 
 impl WorkDir {
-    /// Makes this process's directory below `work`, whose pods will lie
-    /// below the cgroup `parent`, and removes what dead processes left:
-    /// first their pods, then their directories. What cannot be removed is
-    /// logged and stays; the start goes on.
+    /// Removes what dead processes left below `work`, first their pods,
+    /// then their directories, and makes this process's directory there,
+    /// whose pods will lie below the cgroup `parent`. What cannot be removed
+    /// is logged and stays; the start goes on.
     pub fn open(work: &Path, parent: Option<&Path>, log: &Log) -> Result<WorkDir, WorkError> {
         WorkDir::open_as(work, Owner::current(parent)?, Ender::KERNEL, log)
     }
@@ -158,16 +162,11 @@ impl WorkDir {
         log: &Log,
     ) -> Result<WorkDir, WorkError> {
         let work = prepare_root(work, &work_rule).map_err(WorkError::Root)?;
-        let path = work.join(LOCK);
-        let deadline = Instant::now() + WORK_LOCK_WAIT;
-        let guard = match FileLock::take_until(lock_file(&path)?, Kind::Exclusive, deadline) {
-            Ok(lock) => lock,
-            Err(TakeError::Busy) => return Err(WorkError::Busy),
-            Err(TakeError::Io(e)) => return Err(io_at(&path)(e)),
-        };
-        let own = create(&work, &owner)?;
-        let dead = look(&work, &own.dir, log).map_err(io_at(&work))?;
-        // The removals may take long and need no other start to wait.
+        let guard = lock_work(&work)?;
+        let dead = look(&work, log).map_err(io_at(&work))?;
+        // The removals may take long and need no other start to wait: each
+        // dead directory's own lock, held since the look, keeps it from
+        // being taken twice.
         drop(guard);
         for dead in dead {
             if let Err(why) = remove(&dead.dir, &owner, ender) {
@@ -177,7 +176,8 @@ impl WorkDir {
                 log.event(Level::Info, "work.stale_removed", fields);
             }
         }
-        Ok(own)
+        let _guard = lock_work(&work)?;
+        create(&work, &owner)
     }
 
     /// The directory: the egress sockets and the runs' files lie in it.
@@ -204,6 +204,17 @@ fn kept(log: &Log, path: &Path, why: &str) {
     log.event(Level::Warn, "work.stale_kept", fields);
 }
 
+/// The one lock of `work`, under which directories are made and looked at.
+fn lock_work(work: &Path) -> Result<FileLock, WorkError> {
+    let path = work.join(LOCK);
+    let deadline = Instant::now() + WORK_LOCK_WAIT;
+    match FileLock::take_until(lock_file(&path)?, Kind::Exclusive, deadline) {
+        Ok(lock) => Ok(lock),
+        Err(TakeError::Busy) => Err(WorkError::Busy),
+        Err(TakeError::Io(e)) => Err(io_at(&path)(e)),
+    }
+}
+
 /// The lock file at `path`, made when it is not there.
 fn lock_file(path: &Path) -> Result<File, WorkError> {
     OpenOptions::new()
@@ -216,8 +227,8 @@ fn lock_file(path: &Path) -> Result<File, WorkError> {
         .map_err(io_at(path))
 }
 
-/// Makes `<work>/p-<pid>-<ms>`, locked, with its owner written. Under the
-/// lock of `work`.
+/// Makes `<work>/p-<pid>-<ms>`, locked, with its owner written, or leaves
+/// nothing. Under the lock of `work`.
 fn create(work: &Path, owner: &Owner) -> Result<WorkDir, WorkError> {
     // A name in use is another directory of this pid in this millisecond.
     let dir = (unix_ms()..)
@@ -226,6 +237,18 @@ fn create(work: &Path, owner: &Owner) -> Result<WorkDir, WorkError> {
         .ok_or(WorkError::Busy)?;
     // The rule is `work`'s, which `prepare_root` checked.
     let dir = create_new_root(&dir, &|_| Ok(())).map_err(WorkError::Root)?;
+    match fill(&dir, owner) {
+        Ok(lock) => Ok(WorkDir { dir, _lock: lock }),
+        Err(e) => {
+            // The next start would remove it too; this error is the news.
+            let _ = remove_shared(&dir);
+            Err(e)
+        }
+    }
+}
+
+/// Locks the new directory `dir` and writes its owner.
+fn fill(dir: &Path, owner: &Owner) -> Result<FileLock, WorkError> {
     let path = dir.join(LOCK);
     let lock = FileLock::try_take(lock_file(&path)?, Kind::Exclusive)
         .map_err(|e| io_at(&path)(io::Error::other(e.to_string())))?;
@@ -241,7 +264,7 @@ fn create(work: &Path, owner: &Owner) -> Result<WorkDir, WorkError> {
                 .write_all(&bytes)
         })
         .map_err(io_at(&path))?;
-    Ok(WorkDir { dir, _lock: lock })
+    Ok(lock)
 }
 
 /// Whether `name` is one [`create`] gives: `p-<pid>-<ms>`, both plain
@@ -253,15 +276,15 @@ fn is_process_dir(name: &OsStr) -> bool {
         .is_some_and(|(pid, ms)| number(pid) && number(ms))
 }
 
-/// Every process directory but `own` whose owner is dead, with its lock
-/// taken. Anything else in `work` is logged and left: this program did not
-/// make it.
-fn look(work: &Path, own: &Path, log: &Log) -> io::Result<Vec<Dead>> {
+/// Every process directory whose owner is dead, with its lock taken.
+/// Anything else in `work` is logged and left: this program did not make
+/// it. Under the lock of `work`.
+fn look(work: &Path, log: &Log) -> io::Result<Vec<Dead>> {
     let mut dead = Vec::new();
     for entry in fs::read_dir(work)? {
         let entry = entry?;
         let dir = entry.path();
-        if dir == own || entry.file_name() == LOCK {
+        if entry.file_name() == LOCK {
             continue;
         }
         if !is_process_dir(&entry.file_name()) || !entry.file_type()?.is_dir() {
