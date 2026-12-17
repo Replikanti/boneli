@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "e7bfafcd",
    "pr": 311,
-   "note": "#317 (fault origin, ADR-087) merged 74f209b2; #311 harness next: rebase, drop old ADR-084 copy, QA recheck",
-   "updated_at": "2026-12-17T10:28:30+00:00",
+   "note": "PR A #297, port #317 (ADR-087), PR B #311 merged (a2e5edaa). Next: dev-host qualification (vitest_cal_diy, no model), then PR C screen tool; live run waits on #303",
+   "updated_at": "2026-12-17T11:44:14+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3593,14 +3593,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-16T13:02:59+00:00",
-   "issue": 314,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "68daa916",
-   "note": null
-  },
-  {
    "at": "2026-12-16T14:44:37+00:00",
    "issue": 305,
    "from": "implementing",
@@ -3991,6 +3983,14 @@
    "to": "ready",
    "by": "068be389",
    "note": "delivered by PR 4 of #32 (operator decision at #32 STOP 1); no own flow or PR"
+  },
+  {
+   "at": "2026-12-17T11:44:14+00:00",
+   "issue": 15,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "e7bfafcd",
+   "note": "PR A #297, port #317 (ADR-087), PR B #311 merged (a2e5edaa). Next: dev-host qualification (vitest_cal_diy, no model), then PR C screen tool; live run waits on #303"
   }
  ],
  "open": [
@@ -4024,7 +4024,7 @@
   338
  ],
  "xopen": [],
- "updated_at": "2026-12-17T11:41:09+00:00",
+ "updated_at": "2026-12-17T11:44:14+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
