@@ -684,7 +684,7 @@
    "manual": false,
    "user": "ylohnitram",
    "machine": "df82df",
-   "session": true,
+   "session": false,
    "dispatched": true,
    "parked": null
   },
@@ -3539,25 +3539,33 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 337,
+   "title": "Flaky host test: test_guard::assert_no_children_names_a_live_child saw a live sh child of another test",
+   "epic": null,
+   "order": 139,
+   "state": "claimed",
+   "owner": "8fc94910",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-17T11:08:40+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T08:37:33+00:00",
-   "issue": 316,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "d426d337",
-   "note": null
-  },
-  {
-   "at": "2026-12-16T08:41:25+00:00",
-   "issue": 321,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-16T08:41:25+00:00",
    "issue": 321,
@@ -3941,6 +3949,22 @@
    "to": "implementing",
    "by": "a9cf9864",
    "note": null
+  },
+  {
+   "at": "2026-12-17T11:08:40+00:00",
+   "issue": 337,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-17T11:08:40+00:00",
+   "issue": 337,
+   "from": "ready",
+   "to": "claimed",
+   "by": "8fc94910",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3969,10 +3993,11 @@
   326,
   329,
   330,
-  334
+  334,
+  337
  ],
  "xopen": [],
- "updated_at": "2026-12-17T11:07:42+00:00",
+ "updated_at": "2026-12-17T11:08:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
