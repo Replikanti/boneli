@@ -3497,16 +3497,16 @@
    "title": "pod-order: name the failed cases of a red baseline",
    "epic": null,
    "order": 137,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "adcfcb24",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 335,
    "note": "",
-   "updated_at": "2026-12-17T01:36:35+00:00",
+   "updated_at": "2026-12-17T03:11:36+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3542,14 +3542,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T04:54:19+00:00",
-   "issue": 313,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "8ca03d53",
-   "note": null
-  },
   {
    "at": "2026-12-16T05:09:32+00:00",
    "issue": 296,
@@ -3941,6 +3933,14 @@
    "to": "plan-review",
    "by": "a9cf9864",
    "note": null
+  },
+  {
+   "at": "2026-12-17T03:11:36+00:00",
+   "issue": 333,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "adcfcb24",
+   "note": null
   }
  ],
  "open": [
@@ -3975,7 +3975,7 @@
   334
  ],
  "xopen": [],
- "updated_at": "2026-12-17T02:41:55+00:00",
+ "updated_at": "2026-12-17T03:11:36+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -3985,7 +3985,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797455242,
+  "at": 1797477096,
   "private": false
  },
  "schema": 2,
