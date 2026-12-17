@@ -1334,7 +1334,9 @@ impl Drop for Fill<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_guard::{UnitRoot, cgroup_parent, children, host_lock, sandbox_cgroup};
+    use crate::test_guard::{
+        UnitRoot, cgroup_parent, children, glimpse_children, host_lock, sandbox_cgroup,
+    };
 
     fn null() -> OwnedFd {
         std::fs::File::options()
@@ -1752,7 +1754,7 @@ mod tests {
                 .map(|_| ())
             });
             let deadline = Instant::now() + Duration::from_secs(2);
-            while children().len() < 2 {
+            while glimpse_children().len() < 2 {
                 assert!(Instant::now() < deadline, "no second stage");
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -1805,7 +1807,7 @@ mod tests {
             });
             // Until the second stage hangs: the first exits at once.
             let deadline = Instant::now() + Duration::from_secs(2);
-            while children().len() < 2 {
+            while glimpse_children().len() < 2 {
                 assert!(Instant::now() < deadline, "no second stage");
                 std::thread::sleep(Duration::from_millis(5));
             }
