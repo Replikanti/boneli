@@ -113,7 +113,15 @@ which the server runs as one implicit transaction. In it:
 The same psql session then ends every other client session as
 `boneli_lock` (D4) and prints the data directory (D6). Any end other than
 exit 0 with one valid line fails the open as `Data`, the output escaped
-and cut, and the pod is destroyed.
+and cut, and the pod is destroyed. Under ADR-087 its origin is that of the
+adapter's other psql commands: an exit other than 0 and an output that
+is no valid line are `Workload`, because they are the configuration's
+server and roles answering (a data role without superuser, a reserved
+name already taken, a server that refuses the connection), and one
+that ended at the exec's wall limit carries ADR-087 D6's clock mark too;
+an exec the sandbox refused
+keeps the sandbox error's own origin. The session end after the data
+steps (D4) is classified the same way.
 
 Why rename the superuser rather than log in as a new role: nothing has to
 change in a configuration, a playbook, `[data] url` or a test that names
@@ -193,6 +201,9 @@ A `Verify` pod and an `Agent` pod with the tally's broker are refused as
   runs in `[data] container`;
 - a `[[service]]` runs in a container other than `[data] container`;
 - the configuration has services and no `[data]`.
+
+`Config` is `Workload` under ADR-087: the configuration chose its
+services.
 
 The lock closes the one server the data adapter connects to. Any other
 server would stay unlocked for the pod's life, and the container it runs
