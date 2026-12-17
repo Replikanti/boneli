@@ -2850,7 +2850,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   mutant cases. No gate uses either yet: the verifier and the env
   builder pass `Some(base)` and ignore `named`.
 - The database superuser is locked out of gate pods (#324, ADR-092,
-  proposed): in every `Verify` pod and every pod with the tally's broker,
+  accepted): in every `Verify` pod and every pod with the tally's broker,
   right after the services are healthy and before any setup step, the
   pod adapter runs `server_lock::LOCK_SCRIPT` as the data role, which
   renames the superuser to `boneli_superuser` (`NOLOGIN`), makes every

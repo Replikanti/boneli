@@ -1,6 +1,6 @@
 # ADR-092: The database superuser is locked out of gate pods
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-17
 
 #324, ADR-086 known limit 3. Before a gate's first run in a `Verify` pod,
@@ -293,7 +293,52 @@ estimate.
   passed with the data adapter as a role with `LOGIN CREATEDB` and no
   membership.
 
-**With the fix**: pending this change's second push.
+**With the fix** (commit `ce82a34e`, after rebasing onto `7a43834e`):
+
+`oci-acceptance` run 49943724897, both legs:
+- `service_child_from_setup` and `service_child_from_seed` end
+  `Fail(FixCheckFailed(ReproductionTest))`, in 112 `Verify` pods.
+- Every check of `replica::server_lock` holds:
+  - pod 1:
+    - `postgres|f` is the one login role;
+    - `boneli_superuser` is "not permitted to log in" over `127.0.0.1`
+      and over `/tmp`;
+    - `COPY ... TO PROGRAM` fails with 42501;
+    - the lock, run again as the data role, raises its own superuser
+      check;
+    - the port is refused (`ECONNREFUSED`), and the plant step read
+      `sqlstate 42501`;
+    - no client backend besides the harness's;
+    - one lock (0.084 s x86_64, 0.093 s arm64) and one session end
+      (0.075 s, 0.072 s);
+    - the control server the harness started was read from the first
+      container;
+  - pod 2: `postgres|t` and no lock;
+  - pod 3: `scram-sha-256`, logging in with the password gives
+    `postgres|f`, and without it the login is refused.
+- The four scratch fixes of ADR-086 fail as before, and the contract and
+  forms tests pass as a role without superuser.
+
+`replica-acceptance` run 49943724829 (one job per replica and leg) and
+the `pod-order` smoke run 49943724830 are green. Every suite is green as
+before, and the main pod's one login role is `postgres|f`. The
+env-builder rows of both replicas pass on both legs, so their counted
+and P1 pods, which carry the tally's broker, open locked. The execs, in
+seconds:
+
+| | Cal.diy x86_64 | Cal.diy arm64 | Documenso x86_64 | Documenso arm64 |
+|---|---|---|---|---|
+| locked pods (with a session end) | 12 (4) | 12 (4) | 3 (3) | 3 (3) |
+| one lock or session end | 0.080-0.136 | 0.075-0.099 | 0.035-0.049 | 0.031-0.053 |
+| both, main pod | 0.190 | 0.176 | 0.081 | 0.069 |
+| both, largest pod | 0.270 | 0.181 | 0.093 | 0.099 |
+
+The 8 pods per Cal.diy leg without a session end are its code-check and
+probe pods, which run no data step. The largest pod is 21 % of the
+1.28 s pass line (0.270 / 1.28). Locally (Fedora 44, x86_64),
+`replica::server_lock` gave the same outcomes with a lock of 0.077 s and
+a session end of 0.069 s. PostgreSQL 15 (Documenso) and 17 (Cal.diy,
+the fixture) both take the lock.
 
 ## Accept when
 
