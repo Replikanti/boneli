@@ -2466,7 +2466,18 @@ fn sizing_measures_the_data_directory() {
     // A data directory the reader refuses ends the open before setup,
     // and so before `stat`.
     let rig = Rig::knobs(|k| k.data_directory = b"pgdata\n".to_vec());
-    assert!(matches!(rig.open(&green()), Err(ReplicaError::Data { .. })));
+    let got = rig.open(&green());
+    assert!(
+        matches!(
+            &got,
+            Err(ReplicaError::Data {
+                origin: FaultOrigin::Workload,
+                timed_out: false,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
     assert!(!rig.sandbox.execs().iter().any(|c| {
         c.args.get(1).map(String::as_str) == Some(crate::pod::STAT_SCRIPT)
             || c.program == "/fake/step"
@@ -7326,7 +7337,17 @@ fn sizing_reads_the_directory_after_health() {
     let got = rig
         .pods
         .open(&prepared, Phase::Agent, &workspace(), Vec::new());
-    assert!(matches!(&got, Err(ReplicaError::Data { .. })), "{got:?}");
+    assert!(
+        matches!(
+            &got,
+            Err(ReplicaError::Data {
+                origin: FaultOrigin::Workload,
+                timed_out: false,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
     assert!(
         !rig.sandbox
             .execs()
