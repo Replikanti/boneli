@@ -2955,7 +2955,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   match is dropped, package names resolve through the base's
   `package.json` files (`check_probe::Manifest`), and a dropped import of
   the repository's own that names no file gives
-  `Unknown(DroppedUnplantable)` (review run 3 of PR #336); base pods open on a
+  `Unknown(DroppedUnplantable)` (review run 3 of PR #336), as does every
+  dropped Node subpath import (`#x`), which only a manifest's `imports`
+  maps, and the `package.json` reads, the dropped targets and the scan
+  share the one budget with checked arithmetic (QA of review run 3);
+  base pods open on a
   red or broken base too, where a planted file the check's whole output
   names fails the gate (`SwitchedOff` with `basis: Named`). `NotRead`
   counts changed places only; an unchanged miss claims nothing unless

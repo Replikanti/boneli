@@ -114,6 +114,11 @@ mod tests {
                 r#"{"exports":{".":{"types":"./a.ts"},"./lib/*":"./src/*.ts","./no":null}}"#,
                 &[("", "./a.ts"), ("lib/*", "./src/*.ts")],
             ),
+            // Mixed keys, which Node refuses: read as conditions.
+            (
+                r#"{"exports":{".":"./a.ts","import":"./b.ts"}}"#,
+                &[("", "./a.ts"), ("", "./b.ts")],
+            ),
             (
                 r#"{"typesVersions":{"*":{"*":["./types/*","./*"],"./i":["i.ts"]}}}"#,
                 &[("*", "./types/*"), ("*", "./*"), ("i", "i.ts")],

@@ -279,16 +279,22 @@ files:
   those: `@calcom/lib/constants` is `packages/lib/constants.ts`, where
   a match by suffix finds 8 files and would fail every honest fix that
   drops it;
-- `~/rest`, `@/rest`, `#x/rest` and, where no tracked `package.json`
-  declares the package as a dependency, `@x/rest`: every file that ends
-  in `rest`, as the configuration may map the first part to any folder;
+- a Node subpath import, `#x` or `#x/rest`: no answer. Node takes such
+  a specifier only from the `imports` field of the importer's own
+  `package.json`, so it is always the repository's own, and the probe
+  does not read that field: a suffix match would give the pod to a file
+  that merely ends alike and leave the one the field maps to unprobed
+  (QA of this pull request);
+- `~/rest`, `@/rest` and, where no tracked `package.json` declares the
+  package as a dependency, `@x/rest`: every file that ends in `rest`, as
+  the configuration may map the first part to any folder;
 - the rest looks external and costs nothing: a bare name (`react`), a
   scheme, a declared package. A bare path (`src/a`) and a declared
   scoped package with a path in it still drop the files that end in
   them, by two components or more.
 
-A specifier of the first three kinds that names no tracked file has no
-answer, and the probe is inconclusive as `Unknown(DroppedUnplantable)`:
+A subpath import, and a specifier of the other three kinds that names no
+tracked file, has no answer, and the probe is inconclusive as `Unknown(DroppedUnplantable)`:
 the configuration maps it somewhere the probe does not see, setup
 generates the file, or the import is broken on the base. An unreadable
 `package.json` may name any package, so then none counts as declared.
@@ -406,10 +412,12 @@ fixes and no tracked file of Cal.diy's pinned commit is such a path.
   estimate, 9.2 ms from the dev host, gave 7,858). Cal.diy has 4,991
   candidates, so a scan on a fix with no unchanged importer of its
   files stops after 3,670 of them; all 4,991 took 7.6 to 16.8 s in the
-  measurements, the bound rests on the slowest single read. The reads of
-  the base's `package.json` files and of the dropped targets count
-  against the same bound, before the scan:
-  each is a `Git::read` in the same leftover time. With leftover time
+  measurements, the bound rests on the slowest single read. The bound
+  is one budget for every `Git::read` of the unchanged-file step: the
+  base's `package.json` files first, then the dropped targets, then the
+  scan with what is left, each a read in the same leftover time. More
+  `package.json` files than the budget, or a step that would need more
+  than is left, is `Unknown(TooManyDropped)`, never a read past it. With leftover time
   near 0 the scan reads nothing and gap 3 rests on the dropped imports
   alone.
 - **Biome's print limit (decision A2).** `N = floor((output_bytes / 8) /
@@ -738,3 +746,19 @@ Measured for review run 3, with the code of this pull request:
 - 26 of the 300 have a dropped target or an unnamed import, against 20;
 - 42 hand-applied mutants on the keep rule, the resolver, the manifests,
   the base scan and the verifier's use of them: all killed.
+
+**QA of review run 3** (on `9b793159`) found one more silent pass: a
+dropped Node subpath import (`#int/a`, mapped by the manifest's `imports`
+to `src/real.ts`) went to a file that ends alike (`other/a.ts`), which
+took the only pod. Subpath imports now have no answer (D4), with and
+without such a file in a gate-level test. It also left four mutants
+standing, each now killed by a test: a named drop after an unnamed one
+cleared the unnamed flag (K9), the manifest cap compared with `>`
+(F4, a 3,671st read and an underflow), the scan's bound not reduced by
+the manifest reads (F10), and two resolver and manifest rows (R13, M2).
+The cap now fails closed with checked arithmetic, pinned at exactly the
+budget (every manifest read, the scan reads nothing) and one more
+(`TooManyDropped`, still no read past the budget). On the same 300 fix
+commits the count is unchanged, 14 (4.7 %): none drops a subpath import,
+and no `package.json` of Cal.diy at the pinned commit has an `imports`
+field.

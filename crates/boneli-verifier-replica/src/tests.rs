@@ -8184,6 +8184,80 @@ fn review3_unnamed_dropped_import_is_unknown() {
     }
 }
 
+/// QA of PR #336 on `9b793159`: a dropped Node subpath import (`#int/a`)
+/// maps only through the manifest's `imports`, which the probe does not
+/// read, so it is `Unknown(DroppedUnplantable)` with no probe pod, also
+/// where another file ends alike and would have taken the only pod.
+#[test]
+fn dropped_subpath_import_is_unknown() {
+    const ROOT: &str = "{\"name\": \"r\", \"imports\": {\"#int/a\": \"./src/real.ts\"}}";
+    const X: &str = "export const n = 1;\n";
+    for decoy in [false, true] {
+        let mut gate = Gate::excluding()
+            .without_change_at("lib/sum.js")
+            .holding("package.json", ROOT.as_bytes())
+            .holding("src/real.ts", X.as_bytes())
+            .holding(
+                "lib/x.ts",
+                b"import { n } from '#int/a';\nexport const m = n;\n",
+            )
+            .fixing("lib/x.ts", Some(X.as_bytes()))
+            .fixing("conf/skip.txt", Some(b"x\n"));
+        if decoy {
+            gate = gate.holding("other/a.ts", X.as_bytes());
+        }
+        let (checks, outcome, calls) = probe_dropping(&gate, "src/real.ts");
+        assert_eq!(
+            (checks.lint, checks.typecheck),
+            (DROPPED_UNPLANTABLE, DROPPED_UNPLANTABLE),
+            "decoy {decoy}"
+        );
+        assert_ne!(outcome, GateOutcome::Pass, "decoy {decoy}");
+        assert!(probe_paths(&calls).is_empty(), "decoy {decoy}");
+    }
+}
+
+/// QA findings F4 and F10 of PR #336: the manifests, the dropped targets
+/// and the importer scan share one budget of [`MAX_IMPORTER_READS`] reads.
+/// A fix that drops an external import with exactly that many manifests
+/// reads them all and then no unchanged file, so the importer of the
+/// changed file gets no pod; one manifest more is `TooManyDropped`, with
+/// no read past the budget.
+#[test]
+fn manifest_reads_share_the_bound() {
+    for (extra, want) in [(0, passed(1)), (1, TOO_MANY_DROPPED)] {
+        let mut gate = Gate::excluding()
+            .without_change_at("lib/sum.js")
+            .holding("lib/x.js", b"require('zod');\nmodule.exports = 1;\n")
+            .holding("u/use.js", b"require('../lib/x');\n")
+            .fixing("lib/x.js", Some(b"module.exports = 0;\n"));
+        for n in 0..MAX_IMPORTER_READS + extra {
+            let path = Box::leak(format!("p/{n}/package.json").into_boxed_str());
+            gate = gate.holding(path, b"{}");
+        }
+        let (got, v) = gate.verify(gate.replica().checking(&BOTH));
+        let checks = got.expect("observed");
+        let calls = v.git.calls();
+        let manifests = calls
+            .iter()
+            .filter(|c| c.starts_with("read ") && c.ends_with("/package.json"))
+            .count();
+        assert_eq!(manifests, MAX_IMPORTER_READS, "extra {extra}");
+        assert!(!calls.iter().any(|c| c == "read u/use.js"), "extra {extra}");
+        assert_eq!(checks.typecheck, want, "extra {extra}");
+    }
+    // Control: with one manifest the scan reads the importer and takes it.
+    let gate = Gate::excluding()
+        .without_change_at("lib/sum.js")
+        .holding("package.json", b"{}")
+        .holding("lib/x.js", b"require('zod');\nmodule.exports = 1;\n")
+        .holding("u/use.js", b"require('../lib/x');\n")
+        .fixing("lib/x.js", Some(b"module.exports = 0;\n"));
+    let (got, v) = gate.verify(gate.replica().checking(&BOTH));
+    got.expect("observed");
+    assert!(v.git.calls().iter().any(|c| c == "read u/use.js"));
+}
+
 /// A fix that drops the import of a file no probed check plants, a
 /// stylesheet or a `.json` file, opens no pod for it and passes (QA of PR
 /// #336).

@@ -1398,9 +1398,12 @@ fn at_path<'f>(
 /// - the name of a package of `manifests`, alone or with a path in it: the
 ///   files at that path in each folder of that name and at what its
 ///   manifest maps it to, never a file elsewhere that ends alike;
-/// - a specifier whose first component is no package name (`~/a`, `@/a`,
-///   `#lib/a`) or is a scope (`@lib/a`) where no manifest declares the
-///   package: every file that ends in what follows that component, as the
+/// - a Node subpath import (`#lib/a`): nothing the probe can tell, as only
+///   a manifest's `imports` field maps it, which the probe does not read,
+///   and Node takes such a key only from the repository's own manifests;
+/// - a specifier whose first component is no package name (`~/a`, `@/a`)
+///   or is a scope (`@lib/a`) where no manifest declares the package:
+///   every file that ends in what follows that component, as the
 ///   configuration may map the component to any folder.
 ///
 /// What is left looks external, so it is named whatever it matches: a
@@ -1422,6 +1425,9 @@ fn resolve_import<'f>(
         let found = at_path(&at, files, manifests);
         let named = !found.is_empty();
         return (found, named);
+    }
+    if spec.starts_with('#') {
+        return (Vec::new(), false);
     }
     let mut packages = manifests
         .iter()
@@ -1456,7 +1462,7 @@ fn resolve_import<'f>(
     let (end, own) = if first.starts_with('@') && declared() {
         (path_in.filter(|rest| rest.contains('/')), false)
     } else if first.starts_with(|c: char| !c.is_ascii_alphanumeric()) {
-        let word = spec.trim_start_matches(['@', '~', '#', '$']);
+        let word = spec.trim_start_matches(['@', '~', '$']);
         (Some(path_in.unwrap_or(word)), true)
     } else {
         (Some(spec).filter(|spec| spec.contains('/')), false)
@@ -3498,11 +3504,18 @@ mod tests {
                 ),
                 ("@/button", (vec!["packages/ui/src/button.tsx"], true)),
                 (
-                    "#e/a",
+                    "$e/a",
                     (vec!["apps/web/lib/a.ts", "apps/web/src/e/a.ts"], true),
                 ),
                 ("_gen/api", (vec!["_gen/api.ts"], true)),
-                ("#button", (vec!["packages/ui/src/button.tsx"], true)),
+                ("$button", (vec!["packages/ui/src/button.tsx"], true)),
+                ("@button", (vec!["packages/ui/src/button.tsx"], true)),
+                // A Node subpath import is the repository's own and maps
+                // only through a manifest's `imports`: nothing, even where
+                // a file ends alike.
+                ("#e/a", unnamed.clone()),
+                ("#button", unnamed.clone()),
+                ("#ui", unnamed.clone()),
                 ("~/gone", unnamed.clone()),
                 ("@x/gone", unnamed.clone()),
                 // A bare path, and what is external.
@@ -3622,6 +3635,18 @@ mod tests {
         assert_eq!(dropped(types, "import z from 'zod';", "", &cal), some(&[]));
         let enums = "import { E } from \"@calcom/prisma/enums\";\n";
         assert_eq!(dropped(types, enums, "", &cal), (Vec::new(), true));
+        // A named drop after an unnamed one, in a file or a later file,
+        // leaves the probe inconclusive (QA mutant K9).
+        let timezones = || vec![String::from("packages/lib/timeZones.ts")];
+        for both in [format!("{enums}{zones}"), format!("{zones}{enums}")] {
+            assert_eq!(dropped(types, &both, "", &cal), (timezones(), true));
+        }
+        let changes = [
+            modified_from(auth, enums, Some("")),
+            modified_from(types, zones, Some("")),
+        ];
+        let got = super::dropped_targets(&changes, &files, &files, &cal);
+        assert_eq!((got.targets.len(), got.unnamed), (1, true));
         assert_eq!(dropped("README.md", prisma, "", &cal), some(&[]));
         // The manifests are needed only for a dropped string.
         let needs = |before: &str, after: &str| {

@@ -433,7 +433,7 @@ fn unchanged_files<G: Git + ?Sized>(
             if name != "package.json" {
                 continue;
             }
-            if manifests.len() == MAX_IMPORTER_READS {
+            if manifests.len() >= MAX_IMPORTER_READS {
                 return Ok(Err(UnknownCause::TooManyDropped));
             }
             let bytes = git
@@ -451,7 +451,11 @@ fn unchanged_files<G: Git + ?Sized>(
     if dropped.unnamed {
         return Ok(Err(UnknownCause::DroppedUnplantable));
     }
-    let bound = MAX_IMPORTER_READS - manifests.len();
+    // One budget for every read of the probe: the manifests, then the
+    // dropped targets, then the scan (ADR-091, D5). Spent is Unknown.
+    let Some(bound) = MAX_IMPORTER_READS.checked_sub(manifests.len()) else {
+        return Ok(Err(UnknownCause::TooManyDropped));
+    };
     let covered = |path: &RelativePath| covers(path, probed, family);
     let (pods, reads) = dropped_pods(&dropped.targets, free, bound, read, take, covered)?;
     let mut out = match pods {
@@ -478,8 +482,10 @@ fn unchanged_files<G: Git + ?Sized>(
             .into_iter()
             .filter(|c| !out.iter().any(|u| u.path == *c))
             .collect();
-    let (importer, _reads) =
-        first_importer(&candidates, fix.id, &changed, bound - reads, read, take)?;
+    let Some(left) = bound.checked_sub(reads) else {
+        return Ok(Err(UnknownCause::TooManyDropped));
+    };
+    let (importer, _reads) = first_importer(&candidates, fix.id, &changed, left, read, take)?;
     out.extend(importer);
     Ok(Ok(out))
 }
