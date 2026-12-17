@@ -3616,17 +3616,33 @@
     "runner"
    ],
    "manual": false
+  },
+  {
+   "issue": 342,
+   "title": "Test helpers that list /proc/<pid>/task can miss live threads",
+   "epic": null,
+   "order": 142,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-17T14:01:40+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T18:06:47+00:00",
-   "issue": 324,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-16T18:20:28+00:00",
    "issue": 313,
@@ -4018,6 +4034,14 @@
    "to": "plan-review",
    "by": "8fc94910",
    "note": null
+  },
+  {
+   "at": "2026-12-17T14:01:40+00:00",
+   "issue": 342,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -4048,10 +4072,11 @@
   330,
   337,
   338,
-  339
+  339,
+  342
  ],
  "xopen": [],
- "updated_at": "2026-12-17T13:39:13+00:00",
+ "updated_at": "2026-12-17T14:01:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
