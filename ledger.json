@@ -3444,7 +3444,7 @@
    "title": "Gates: a data service's start command can arm the server before the server lock",
    "epic": null,
    "order": 135,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "094d75de",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3453,7 +3453,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-17T21:15:38+00:00",
+   "updated_at": "2026-12-17T21:40:50+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3643,14 +3643,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-17T01:26:15+00:00",
-   "issue": 333,
-   "from": "ready",
-   "to": "claimed",
-   "by": "adcfcb24",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-17T01:29:58+00:00",
    "issue": 333,
@@ -4042,6 +4034,14 @@
    "to": "claimed",
    "by": "167df155",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-17T21:40:50+00:00",
+   "issue": 330,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "094d75de",
+   "note": null
   }
  ],
  "open": [
@@ -4073,7 +4073,7 @@
   339
  ],
  "xopen": [],
- "updated_at": "2026-12-17T21:16:22+00:00",
+ "updated_at": "2026-12-17T21:40:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
