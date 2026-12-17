@@ -235,6 +235,11 @@ fn schedstat_ns(path: &Path) -> u64 {
 }
 
 /// The CPU time of this process, all its threads.
+///
+/// A listing of `/proc/self/task` can miss a thread only if an older one
+/// ends during it (#342). The one caller is [`burn`], whose threads never
+/// end and which lists them from the thread that started them, so none is
+/// missed.
 fn process_cpu_ns() -> u64 {
     fs::read_dir("/proc/self/task")
         .expect("list the tasks")

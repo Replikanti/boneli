@@ -16,6 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub use super::threads::thread_ids;
+
 /// The second field of a `schedstat` line, in nanoseconds. A kernel that
 /// does not count run delays prints 0 there.
 pub fn parse_run_delay(text: &str) -> Option<Duration> {
@@ -27,18 +29,6 @@ pub fn parse_run_delay(text: &str) -> Option<Duration> {
 /// unknown.
 pub fn own_time(elapsed: Duration, delay: Option<Duration>) -> Duration {
     delay.map_or(elapsed, |d| elapsed.saturating_sub(d))
-}
-
-/// The thread ids of `/proc/<proc>` (`self` or a pid); empty when the
-/// directory cannot be read.
-pub fn thread_ids(proc: &str) -> BTreeSet<i32> {
-    let Ok(tasks) = std::fs::read_dir(format!("/proc/{proc}/task")) else {
-        return BTreeSet::new();
-    };
-    tasks
-        .filter_map(Result::ok)
-        .filter_map(|t| t.file_name().to_str()?.parse().ok())
-        .collect()
 }
 
 /// The run delay of thread `tid` of `/proc/<proc>` so far; `None` where
@@ -285,6 +275,15 @@ fn tasks_of(tree: &Tree) -> Vec<i32> {
 /// The threads of `pid` and of its descendants, by the `children` file of
 /// each thread. A descendant whose parent exited is reparented away and
 /// not found.
+///
+/// The walk is not one moment (#342): a child whose parent thread ends
+/// between two reads moves to another thread of its parent and can be
+/// missed. That changes no verdict: run delays are cumulative, so
+/// [`TaskSum`] counts in the next sample what this one missed, and only
+/// what a child that ends before then waited is lost, as for every task. A
+/// smaller delay makes a bound in own time stricter. The other way, a
+/// child the baseline missed counts from its fork, so by at most the time
+/// from the spawn to the baseline.
 fn descendant_tids(pid: i32) -> Vec<i32> {
     let mut procs = vec![pid];
     let mut seen = BTreeSet::new();

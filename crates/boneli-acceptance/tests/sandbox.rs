@@ -2759,8 +2759,8 @@ impl Judged<'_> {
     }
 
     /// After a starved attempt: the failure cleaned up after itself, and
-    /// the load's reader has ended, so the next load of the same file is
-    /// not refused (ADR-059, D2).
+    /// the load's reader has ended. Only this check says so: every load has
+    /// its own adapter, which knows no earlier reader (ADR-059, D2).
     fn clean(&self, prefix: &str, reader: &Reader) {
         let seed = self.pod.seed_files();
         assert!(seed.is_empty(), "seed files left: {seed}");

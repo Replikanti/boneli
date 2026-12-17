@@ -85,6 +85,8 @@ pub use thread::exit_main_thread;
 
 #[cfg(test)]
 mod test_guard;
+#[cfg(test)]
+mod test_threads;
 
 #[cfg(test)]
 #[global_allocator]
