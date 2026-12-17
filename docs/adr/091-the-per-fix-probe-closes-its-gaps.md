@@ -1,6 +1,6 @@
 # ADR-091: The per-fix probe closes its gaps
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-16
 
 #314. ADR-084's per-fix probe plants a lint and a type finding into each
@@ -201,7 +201,7 @@ rewritten to another string for the same file drops nothing. The
 importer scan resolves against the changed paths only, so an ambiguous
 alias still counts as an importer of a changed file it matches.
 
-### D5. The numbers (to be measured in the second pull request)
+### D5. The numbers
 
 - **The cap.** ADR-084 D3's rule stays: the probe at most doubles the
   slowest measured Cal.diy gate with checks, `T` = 1,248.9 s (ADR-075
@@ -209,28 +209,36 @@ alias still counts as an importer of a changed file it matches.
   more than the gate. `cap = floor(T / t_max) - 2`, where `t_max` is the
   slowest probe pod measured by ADR-080, ADR-084 or the second pull
   request on either leg (196.1 s today) and 2 the number of base pods:
-  6 - 2 = 4 today, for place pods and U pods together. At cap + 1 the
+  6 - 2 = 4, for place pods and U pods together. At cap + 1 the
   worst case exceeds the doubling; at cap - 1, 37 instead of 29 of
   Cal.diy's 291 fixes in the ADR-081 corpus fall to sampling (12.7 %
   against 10.0 %). The cap stays 4 unless a measured pod is slower than
-  208.2 s (1,248.9 / 6), and becomes 3 then (decision D).
+  208.2 s (1,248.9 / 6), and becomes 3 then (decision D). The second
+  pull request's slowest probe pod took 193.4 s, so `t_max` stays
+  196.1 s and the cap stays 4 (Record).
 - **The scan bound.** `MAX_IMPORTER_READS = floor((T - (cap + 2) ×
   t_max) / r_max)`, where `r_max` is the slowest measured `Git::read`:
-  the scan gets what the doubling leaves. Planning estimate: 1,248.9 -
-  6 × 196.1 = 72.3 s; the dev host took 13.8 ms for 3 git processes
-  per read and the adapter starts 2, so about 9.2 ms, which gives about
-  7,858 reads, more than Cal.diy's 4,519 TypeScript candidates. With
+  the scan gets what the doubling leaves: 1,248.9 - 6 × 196.1 = 72.3 s.
+  The slowest measured read took 19.7 ms (Record), so
+  `MAX_IMPORTER_READS` = floor(72.3 / 0.0197) = 3,670 (the planning
+  estimate, 9.2 ms from the dev host, gave 7,858). Cal.diy has 4,991
+  candidates, so a scan on a fix with no unchanged importer of its
+  files stops after 3,670 of them; all 4,991 took 7.6 to 16.8 s in the
+  measurements, the bound rests on the slowest single read. With
   leftover time near 0 the scan reads nothing and gap 3 rests on the
-  dropped imports alone. To be measured.
+  dropped imports alone.
 - **Biome's print limit (decision A2).** `N = floor((output_bytes / 8) /
   b)`, the 1/8 headroom of ADR-075 D5 for the check's output, where `b`
-  is the largest measured bytes per Biome error diagnostic. Planning
-  value: 846 B for the lint plant's 2 diagnostics, so `b` ≈ 423 B and `N`
-  = 2,478. Red-base lint evidence then holds while the base's errors + 2
-  ≤ `N`; Biome's default of 20 holds it only up to 18 base errors. Set as
-  `--max-diagnostics=<N>` in `replicas/cal-diy.toml` after the pod shows
-  that Biome 2.3.10 accepts the value and prints that many. To be
-  measured.
+  is the largest measured bytes per Biome error diagnostic: 555 B (a
+  `noDebugger` at a line number of 4 digits, Record), so `N` =
+  floor(1,048,576 / 555) = 1,889 (the planning value, 423 B from the
+  lint plant's 846 B for 2 diagnostics, gave 2,478). Red-base lint
+  evidence then holds while the base's errors + 2 ≤ `N`; Biome's
+  default of 20 holds it only up to 18 base errors. Set as
+  `--max-diagnostics=1889` in `replicas/cal-diy.toml`; in the pod
+  Biome 2.3.10 accepted 1,989 and printed exactly that many of 2,000.
+  A diagnostic grows with its path and its line numbers; `N` of them
+  fill the whole 8 MiB `output_bytes` only at 8 × 555 B each.
 
 ### D6. The judge (amends ADR-084 D5; second pull request)
 
@@ -323,3 +331,56 @@ measurements of D5 on both legs: the created-file base pod, the dropped
 import's U pod with the importer scan's reads and seconds, a red base
 named by both checks, and Biome above 20 base errors before and after
 the print limit.
+
+## Record
+
+The second pull request (PR #336) built D3 to D7 as decided, with three
+additions. `output_names` also counts a name after `file://` and a root
+that starts with `/` (D2), as `node` names an ES module in a syntax
+error, from review run 2 of the first pull request. A file setup changed
+in a base pod counts neither as seen nor as named (D6). The plant-only
+file of D1 is exactly the block the place pod appends, filled inside its
+last comment to the planted fix's size, so a size limit skips both or
+neither.
+
+**Fixture** (`verifier::gates_end_to_end`, `oci-acceptance` on both legs,
+green): cases 15a to 15d, one per gap, take the gate from 106 to 163
+`Verify` pods. 15a (an added file the lint skips) and 15c (the excluded
+test file as the unchanged importer, skipped by the lint) fail as
+`SwitchedOff { basis: Exit }`; 15b runs twice over the cap with five
+places, once with the skipped file in the sample the gate's id draws
+(`SwitchedOff`) and once out of it (`TooManyPlaces { places: 5, probed:
+4 }`, which passes); 15d on the red commit fails as `SwitchedOff {
+basis: Named }`.
+
+**Cal.diy** (`replica::cal_diy`, `replica-acceptance` on both legs, the
+pull request's run and one dispatch on commit 1b96bd91, and the
+pull request's first run on a9b6a766, which stopped at M2):
+
+| | x86_64 PR | x86_64 dispatch | arm64 PR | arm64 dispatch |
+|---|---|---|---|---|
+| M0 (P1, P2, base pod) | 459.9 s | 551.9 s | 296.5 s | 341.6 s |
+| M1 (added file, its base pod created it) | 472.0 s | 556.8 s | 296.0 s | 353.1 s |
+| M2 (P1, U1 = the dropped target) | 309.6 s | 375.8 s | 198.0 s | 239.3 s |
+| M3 (red base: P1, P2, U1, base pod) | 593.2 s | 757.4 s | 385.7 s | 455.1 s |
+| slowest probe pod | 153.8 s | 190.6 s | 95.0 s | 114.1 s |
+| importer scan, 4,991 reads | 12.7 s | 16.8 s | 7.6 s | 8.5 s |
+| one read, p50 / max | 2.5 / 15.4 ms | 3.2 / 19.7 ms | 1.5 / 7.3 ms | 1.6 / 17.1 ms |
+| job | 70.7 min | 86.3 min | 46.5 min | 53.1 min |
+
+The first run's slowest probe pod took 193.4 s (arm64). Every case gave
+the statuses D7 asks for: M0, M1 and M3 `NotRead { places: 2, missed:
+1 }` for both checks, M2 `Passed { places: 1 }` with its U pod reporting
+both plants in the dropped target (`packages/app-store/InstallAppButton.tsx`),
+and M1's base pod created the added file and found nothing, so it stays
+`NotRead`. On the red base (one Biome error and one TS2322 in an
+app-store file) a direct `probe_checks` named the planted file for both
+checks, and so it did with 25 Biome errors under the print limit;
+without it Biome printed 20 of 2,000 errors. A diagnostic took 547 B at
+line numbers of 3 digits and 555 B at 4 digits, the same on both legs.
+
+Derived numbers (D5): `t_max` = 196.1 s, as no pod of this pull request
+was slower, so the cap stays 4; `r_max` = 19.7 ms, so
+`MAX_IMPORTER_READS` = 3,670; `b` = 555 B, so the print limit is 1,889.
+The Cal.diy jobs passed 60 minutes, so `replica-acceptance` takes twice
+the slowest, 86.3 minutes, rounded up to 180.

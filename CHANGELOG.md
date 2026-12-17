@@ -2941,7 +2941,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   names fails the gate (`SwitchedOff` with `basis: Named`). `NotRead`
   counts changed places only; an unchanged miss claims nothing unless
   the base pod reads it. `output_names` also counts `file://` before a
-  root, as `node` names an ES module.
+  root, as `node` names an ES module. From the Cal.diy measurements on
+  both legs (ADR-091 accepted, its Record): the cap stays 4,
+  `MAX_IMPORTER_READS` is 3,670 (72.3 s over a slowest read of 19.7 ms)
+  and `replicas/cal-diy.toml`'s lint runs with
+  `--max-diagnostics=1889` (8 MiB / 8 over 555 B per diagnostic), so
+  Biome names a red base's planted file past 18 base errors.
 
 - `boneli-cli` with the binary `boneli` (ADR-093, #32 part 1) and its
   first command, `boneli check --config <file>`: it reads the
@@ -2989,6 +2994,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `replica-acceptance` jobs may take 180 minutes (120 before): Cal.diy
+  took 46.5 to 86.3 minutes with ADR-091's per-fix probe cases (#314).
 - The gates read every pod through `Replica::export_with_skipped` (#305
   part 2, ADR-089) and judge the nodes the export skips (empty folders,
   FIFOs, sockets, devices) as additions of the open: R2, R3 and R5 in

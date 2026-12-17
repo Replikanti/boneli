@@ -656,8 +656,9 @@ pub const IMPORTER_PODS: usize = 1;
 /// The most unchanged files the importer scan reads (ADR-091, D5):
 /// `floor((T - (cap + 2) × t_max) / r_max)`, the time the doubling of the
 /// slowest Cal.diy gate leaves after the probe's pods, over the slowest
-/// measured read.
-pub const MAX_IMPORTER_READS: usize = 7_858;
+/// measured read: `floor((1,248.9 - 6 × 196.1) / 0.0197)`, 72.3 s over
+/// 19.7 ms (x86_64, `replica::cal_diy`).
+pub const MAX_IMPORTER_READS: usize = 3_670;
 
 /// The import specifiers of a script, lexically (ADR-091, D4): the string
 /// literal after `from`, after `import(` or `require(`, and after a bare

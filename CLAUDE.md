@@ -693,7 +693,10 @@ the first U pod (M2, `Passed`), a fix on a red base (M3, `NotRead`, its
 base pods naming nothing planted) with one `probe_checks` on that base
 whose two checks must name a planted file, and one on a base with 25
 Biome errors, printed, and the importer scan's reads over the
-candidates, each `Git::read` timed. On every
+candidates, each `Git::read` timed (the slowest read sets
+`MAX_IMPORTER_READS`, ADR-091 D5), and Biome's print limit on a file of
+2,000 errors, which must print 20, 30, the 1,889 of the lint's
+`--max-diagnostics` (decision A2) and all of them. On every
 replica the driver runs the gates' base-link rule on the replica's base
 links with no change, which must pass (`Judge::base_links`, ADR-088), and
 judges what each open wrote into the workspace as
@@ -715,7 +718,9 @@ output. On Twenty it names no path an open wrote or listed and none of
 what it left outside the workspace, only counts (ADR-077, D7). It needs
 about 14 GB of memory
 (13.4-13.6 GB measured on the hosted runners) and 10 GB of disk and
-takes about 28 to 40 minutes there, so `oci-acceptance` skips it. Its
+takes 46.5 to 86.3 minutes there since the per-fix probe's cases of
+ADR-091 (a `replica-acceptance` job may take 180), so `oci-acceptance`
+skips it. Its
 `replica::documenso` runs the shipped `replicas/documenso.toml`
 (Documenso at a pinned commit, ADR-068) on the same driver
 (`tests/replica/driver.rs`): the skia-canvas binary fetched on the

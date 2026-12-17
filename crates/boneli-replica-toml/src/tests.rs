@@ -3703,7 +3703,7 @@ fn cal_diy_declares_its_checks() {
             "lint",
             "--colors=off",
             "--diagnostic-level=error",
-            "--max-diagnostics=1989"
+            "--max-diagnostics=1889"
         ]
     );
     assert_eq!(args[5..], CAL_DIY_LINT_SCOPES);

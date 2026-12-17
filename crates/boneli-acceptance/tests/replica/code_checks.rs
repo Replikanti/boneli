@@ -976,7 +976,7 @@ const PRINT_LIMIT_ERRORS: usize = 2_000;
 
 /// The print limit `replicas/cal-diy.toml` sets on the lint (ADR-091 D5,
 /// decision A2).
-const PRINT_LIMIT: usize = 1_989;
+const PRINT_LIMIT: usize = 1_889;
 
 /// Biome's print limit (ADR-091, A2), in the main pod after
 /// [`biome_per_rule`]: a new file under the first lint path with
