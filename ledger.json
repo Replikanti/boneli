@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "e7bfafcd",
    "pr": 311,
    "note": "#317 (fault origin, ADR-087) merged 74f209b2; #311 harness next: rebase, drop old ADR-084 copy, QA recheck",
-   "updated_at": "2026-12-17T09:56:01+00:00",
+   "updated_at": "2026-12-17T10:28:30+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3543,14 +3543,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-16T08:20:41+00:00",
-   "issue": 259,
-   "from": "accepting",
-   "to": "ready",
-   "by": "2f4c2e89",
-   "note": "re-opened 2026-12-16: 4 of 214 runs, see the last comment; PR #262 was only the diagnostic"
-  },
-  {
    "at": "2026-12-16T08:20:57+00:00",
    "issue": 259,
    "from": "ready",
@@ -3941,6 +3933,14 @@
    "to": "implementing",
    "by": "e7bfafcd",
    "note": "#317 (fault origin, ADR-087) merged 74f209b2; #311 harness next: rebase, drop old ADR-084 copy, QA recheck"
+  },
+  {
+   "at": "2026-12-17T10:28:30+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "e7bfafcd",
+   "note": null
   }
  ],
  "open": [
@@ -3972,7 +3972,7 @@
   334
  ],
  "xopen": [],
- "updated_at": "2026-12-17T09:56:01+00:00",
+ "updated_at": "2026-12-17T10:28:30+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
