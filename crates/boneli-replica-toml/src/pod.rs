@@ -2841,10 +2841,9 @@ where
                     "the create",
                     limits,
                 )?;
-                // Output the runner's own script cannot print is not shown
-                // to be the workload's (ADR-087, fail closed).
-                let dirs = made_dirs(&out, &file.path).map_err(|problem| {
-                    failed(format!("{at}: the create: {problem}"), FaultOrigin::Host)
+                // Whose a list that is no tail is: `made_dirs`.
+                let dirs = made_dirs(&out, &file.path).map_err(|(problem, origin)| {
+                    failed(format!("{at}: the create: {problem}"), origin)
                 })?;
                 made.insert(*n, dirs);
             }
@@ -2996,11 +2995,23 @@ fn probed(
 }
 
 /// The created directories [`PROBE_CREATE`] printed for `path`, or why
-/// they are not what it can have made: the deepest ancestors of `path`
-/// below [`PROBE_ROOT`], top down, each NUL-terminated (#314, ADR-091 D1).
-/// Once one ancestor is missing every deeper one is, so the list is a
-/// tail of the ancestors; anything else fails the probe.
-pub(crate) fn made_dirs(stdout: &[u8], path: &RelativePath) -> Result<Vec<String>, String> {
+/// they are not what it can have made, with whose that is: the deepest
+/// ancestors of `path` below [`PROBE_ROOT`], top down, each NUL-terminated
+/// (#314, ADR-091 D1). Once one ancestor is missing every deeper one is, so
+/// the list is a tail of the ancestors; anything else fails the probe.
+///
+/// A list of ancestors in order that is no tail leaves out a deeper
+/// ancestor than one the line made: that one was missing when the line
+/// looked, so the deeper one appeared while the line ran, between its
+/// `mkdir` of a parent and its look at the child. Only a process of the
+/// pod can make it (the runner runs nothing else there meanwhile), so
+/// that failure is the workload's (ADR-087, D6; QA of #317). Any other
+/// list is output the line cannot print: the host's, fail closed.
+pub(crate) fn made_dirs(
+    stdout: &[u8],
+    path: &RelativePath,
+) -> Result<Vec<String>, (String, FaultOrigin)> {
+    let host = |why: String| Err((why, FaultOrigin::Host));
     let ancestors: Vec<String> = {
         let parts: Vec<&str> = path.as_str().split('/').collect();
         (1..parts.len())
@@ -3011,26 +3022,40 @@ pub(crate) fn made_dirs(stdout: &[u8], path: &RelativePath) -> Result<Vec<String
         return Ok(Vec::new());
     }
     let Some(body) = stdout.strip_suffix(b"\0") else {
-        return Err(String::from("the made directories end without a NUL"));
+        return host(String::from("the made directories end without a NUL"));
     };
     let printed: Vec<&[u8]> = body.split(|b| *b == 0).collect();
-    let tail = ancestors.len().checked_sub(printed.len()).ok_or_else(|| {
-        format!(
+    let Some(tail) = ancestors.len().checked_sub(printed.len()) else {
+        return host(format!(
             "{} directories printed for a path with {} ancestors",
             printed.len(),
             ancestors.len()
-        )
-    })?;
+        ));
+    };
     if printed
         .iter()
         .zip(&ancestors[tail..])
-        .any(|(p, a)| *p != a.as_bytes())
+        .all(|(p, a)| *p == a.as_bytes())
     {
-        return Err(String::from(
-            "the made directories are not the deepest ancestors of the path, top down",
+        return Ok(ancestors[tail..].to_vec());
+    }
+    // Each printed name must be a later ancestor than the one before.
+    let mut rest = ancestors.iter();
+    let in_order = printed
+        .iter()
+        .all(|p| rest.by_ref().any(|a| a.as_bytes() == *p));
+    if in_order {
+        return Err((
+            String::from(
+                "a deeper directory of the path appeared while the create ran, \
+                 after it made a parent of it",
+            ),
+            FaultOrigin::Workload,
         ));
     }
-    Ok(ancestors[tail..].to_vec())
+    host(String::from(
+        "the made directories are not the deepest ancestors of the path, top down",
+    ))
 }
 
 /// What [`ReplicaPods::open_pod`] runs in a new pod.

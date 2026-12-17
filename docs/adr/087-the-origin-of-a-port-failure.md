@@ -350,9 +350,22 @@ status. The smallest typed shape is one `bool`:
   adapter's own ended at `TOOL_WALL_MS`, 120 s (review run 2 of #317,
   finding 3): the `rm` and the read of a suite's report, a plant, the
   code-check probe's look, write and read-back, and for a file the base
-  lacks (ADR-091 D1) its create and removal. A create whose output names
-  directories it cannot have made is `Host`: the runner's own script
-  printed it, so the fault is not shown to be the workload's.
+  lacks (ADR-091 D1) its create and removal. The create prints the
+  folders it made, which must be the deepest ancestors of the path, top
+  down. A list of ancestors in order that is no such tail leaves out a
+  folder deeper than one the create made: that folder was missing when
+  the create looked at its parent, so it appeared while the create ran,
+  between its `mkdir` of the parent and its look at the folder. Only a
+  process of the pod can make it, since the runner runs nothing else
+  there meanwhile, so that failure is `Workload` (QA of #317 at
+  2048f648; `a_folder_made_while_the_create_runs_is_the_workloads` runs
+  that interleaving on the real line through a seam). Any other list is
+  output the runner's own line cannot print: `Host`, since the fault is
+  not shown to be the workload's. A create that ends on its own, such as
+  `mkdir` refused, is `Workload` and unmarked, as every other end of the
+  probe's lines (`probe_absent_create_failures_have_their_origin`); at
+  its wall limit it follows the rule below
+  (`probe_absent_create_and_removal_keep_the_clock`).
 - `DataError::Failed { timed_out }`, set by `from_exec` for every step
   that ended `TimedOut`: a restore at its full `wall_ms` (`Workload`)
   as much as an append cut by `transfer_ms` (by the rule below).

@@ -290,6 +290,12 @@ pub(crate) struct Knobs {
     /// [`PROBE_APPEND`] and [`PROBE_LOOK`] refuse them at once, as their
     /// scripts do with a descriptor that is no regular file.
     pub(crate) fifos: Vec<String>,
+    /// [`PROBE_CREATE`] fails at once, as `mkdir` on a folder it may not
+    /// write, making and printing nothing.
+    pub(crate) probe_create_fails: bool,
+    /// [`PROBE_CREATE`] does its work but prints this list instead of the
+    /// folders it made (QA of #317 at 2048f648).
+    pub(crate) probe_create_prints: Option<Vec<u8>>,
 }
 
 /// What the fake reset prints when it fails: a name the workload chose,
@@ -950,7 +956,14 @@ impl FakeSandbox {
                         }
                     }
                 } else if script == PROBE_CREATE {
-                    Self::probe_create(pod, args)
+                    if knobs.probe_create_fails {
+                        return Ok(result(1, Vec::new(), "mkdir: Permission denied"));
+                    }
+                    let mut out = Self::probe_create(pod, args);
+                    if let Some(printed) = &knobs.probe_create_prints {
+                        out.stdout.clone_from(printed);
+                    }
+                    out
                 } else if script == PROBE_REMOVE {
                     Self::probe_remove(pod, args)
                 } else if script == PROBE_LOOK_ABSENT {

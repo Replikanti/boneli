@@ -6223,6 +6223,106 @@ fn probe_absent_write_back_fails_when_a_dir_is_not_empty() {
     assert_eq!(rig.pods.release(&prepared), Ok(()));
 }
 
+/// The two checks of a pod whose file the base lacks: the lint before
+/// setup, the typecheck after it.
+fn absent_probe_config() -> ReplicaConfig {
+    operator(&format!(
+        "{HEAD}{}{}{}",
+        green_suites(),
+        check_table_at("lint", "\"--exit=0\", \"--when=lint-finding:1\"", 1, false),
+        check_table_at(
+            "typecheck",
+            "\"--exit=0\", \"--when=type-finding:2\"",
+            2,
+            true
+        )
+    ))
+}
+
+/// The create and the removal of a file the base lacks at their wall
+/// limit are judged as the probe's write is (ADR-087, D6; QA of #317 at
+/// 2048f648): the host's when the pod's own CPU limit did not hold the pod
+/// back, the workload's when it did, both with the clock mark, and no pod
+/// is left.
+#[test]
+fn probe_absent_create_and_removal_keep_the_clock() {
+    let config = absent_probe_config();
+    for script in [PROBE_CREATE, PROBE_REMOVE] {
+        for (throttled, origin) in [(false, FaultOrigin::Host), (true, FaultOrigin::Workload)] {
+            let rig = probe_rig();
+            let prepared = rig.prepare(&config).expect("prepare");
+            rig.sandbox.set(|k| {
+                k.times_out = vec![String::from(script)];
+                k.throttled = throttled;
+            });
+            let got = rig.pods.probe_checks(
+                &prepared,
+                &workspace(),
+                &[absent_file(PROBE_ABSENT, "lint-finding")],
+            );
+            let (o, c, _) = origin_clock(&got);
+            assert_eq!((o, c), (origin, true), "{script:?} {throttled}: {got:?}");
+            assert_eq!(rig.sandbox.live_pods(), 0);
+        }
+    }
+}
+
+/// How the create of a file the base lacks fails, and whose that is
+/// (ADR-087, D6; QA of #317 at 2048f648), each unmarked and with no pod
+/// left: a create that ends at once on its own (a folder it may not write)
+/// is the workload's, as every other end of the probe's own lines; a list
+/// of the path's ancestors in order that is no tail, which only a folder
+/// made while the create ran gives, is the workload's; a list the line
+/// cannot print is the host's.
+#[test]
+fn probe_absent_create_failures_have_their_origin() {
+    let config = absent_probe_config();
+    let race = b"/workspace/src/new\0".to_vec();
+    let foreign = b"/workspace/x\0".to_vec();
+    for (what, fails, prints, origin, words) in [
+        (
+            "fails",
+            true,
+            None,
+            FaultOrigin::Workload,
+            "Permission denied",
+        ),
+        (
+            "race",
+            false,
+            Some(race),
+            FaultOrigin::Workload,
+            "appeared while the create ran",
+        ),
+        (
+            "foreign",
+            false,
+            Some(foreign),
+            FaultOrigin::Host,
+            "not the deepest ancestors",
+        ),
+    ] {
+        let rig = probe_rig();
+        let prepared = rig.prepare(&config).expect("prepare");
+        rig.sandbox.set(|k| {
+            k.probe_create_fails = fails;
+            k.probe_create_prints = prints;
+        });
+        let got = rig.pods.probe_checks(
+            &prepared,
+            &workspace(),
+            &[absent_file(PROBE_ABSENT, "lint-finding")],
+        );
+        let (o, c, detail) = origin_clock(&got);
+        assert_eq!((o, c), (origin, false), "{what}: {got:?}");
+        assert!(
+            detail.contains("the create") && detail.contains(words),
+            "{what}: {detail}"
+        );
+        assert_eq!(rig.sandbox.live_pods(), 0, "{what}");
+    }
+}
+
 /// Names come from the whole output, not the tail (#314, ADR-091 D2):
 /// with twice the tail's bytes after the names, the tail holds neither,
 /// and the lint's entry still names both files it named, in the order
@@ -6370,17 +6470,90 @@ fn made_dirs_are_a_tail_of_the_ancestors() {
             String::from("/workspace/a/b")
         ])
     );
+    // Output the line cannot print: the host's.
     for bad in [
-        &b"/workspace/a\0"[..],
-        b"/workspace/a/b",
+        &b"/workspace/a/b"[..],
         b"/workspace/a/b\0/workspace/a\0",
         b"/workspace/a\0/workspace/a/b\0/workspace/a/b/c.ts\0",
         b"/workspace/x\0",
         b"\0",
+        b"/workspace/a\0/workspace/a\0",
     ] {
-        assert!(crate::pod::made_dirs(bad, &p).is_err(), "{bad:?}");
+        let got = crate::pod::made_dirs(bad, &p);
+        assert!(
+            matches!(&got, Err((_, FaultOrigin::Host))),
+            "{bad:?}: {got:?}"
+        );
     }
-    assert!(crate::pod::made_dirs(b"/workspace/a\0", &path("c.ts")).is_err());
+    let got = crate::pod::made_dirs(b"/workspace/a\0", &path("c.ts"));
+    assert!(matches!(&got, Err((_, FaultOrigin::Host))), "{got:?}");
+    // Ancestors in order that are no tail: a deeper folder appeared while
+    // the create ran, the workload's (QA of #317 at 2048f648).
+    let deeper = path("a/b/c/d.ts");
+    for raced in [
+        &b"/workspace/a\0"[..],
+        b"/workspace/a/b\0",
+        b"/workspace/a\0/workspace/a/b\0",
+        b"/workspace/a\0/workspace/a/b/c\0",
+    ] {
+        let got = crate::pod::made_dirs(raced, &deeper);
+        assert!(
+            matches!(&got, Err((_, FaultOrigin::Workload))),
+            "{raced:?}: {got:?}"
+        );
+    }
+}
+
+/// The race of QA's recheck of #317 at 2048f648, on the host's own shell:
+/// a process of the pod that makes the planted file's own folder between
+/// the create's `mkdir` of its parent and its look at that folder. The
+/// seam runs that `mkdir` at exactly that point of the real line, as a
+/// service of the pod can. The line exits 0 and prints the parent only,
+/// which is no tail of the ancestors, and [`made_dirs`] judges it the
+/// workload's (ADR-087, D6).
+///
+/// [`made_dirs`]: crate::pod::made_dirs
+#[test]
+fn a_folder_made_while_the_create_runs_is_the_workloads() {
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("boneli-replica-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("scratch");
+    let scratch = Scratch(dir);
+    let root = scratch.0.to_str().expect("UTF-8 scratch path");
+    let made = "printf '%s\\0' \"$d\"; fi;";
+    assert_eq!(PROBE_CREATE.matches(made).count(), 1, "the seam's point");
+    let seamed = PROBE_CREATE.replacen(
+        made,
+        "printf '%s\\0' \"$d\"; case $d in */src/a) mkdir -- \"$d/b\";; esac; fi;",
+        1,
+    );
+    let place = scratch.0.join("src/a/b/x.ts");
+    let out = probe_line(&seamed, &place, &[root]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, format!("{root}/src/a\0").into_bytes());
+    assert_eq!(std::fs::read(&place).expect("created"), b"");
+    let printed = String::from_utf8(out.stdout)
+        .expect("UTF-8")
+        .replace(root, PROBE_ROOT);
+    let got = crate::pod::made_dirs(printed.as_bytes(), &path("src/a/b/x.ts"));
+    assert!(
+        matches!(&got, Err((why, FaultOrigin::Workload)) if why.contains("appeared")),
+        "{got:?}"
+    );
+    // Without the seam the same line prints both folders it made.
+    std::fs::remove_dir_all(scratch.0.join("src/a")).expect("reset");
+    let plain = probe_line(PROBE_CREATE, &place, &[root]);
+    assert_eq!(plain.status.code(), Some(0), "{plain:?}");
+    assert_eq!(
+        plain.stdout,
+        format!("{root}/src/a\0{root}/src/a/b\0").into_bytes()
+    );
 }
 
 /// Whose a failure is and whether a clock ended it, with its detail.
