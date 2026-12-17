@@ -839,6 +839,10 @@ pub(crate) struct Recorder {
     /// What each open left outside the workspace before each reset of its
     /// scratch (#299, ADR-086), by sandbox.
     scratch: Mutex<Vec<ScratchListing>>,
+    /// Each server lock and session end (#324, ADR-092): the sandbox,
+    /// `server lock` or `session end`, its milliseconds and its standard
+    /// output (the lock's is the data directory).
+    locks: Mutex<Vec<(String, String, u64, String)>>,
 }
 
 /// What a pod's first container held in `/tmp`, `HOME` and `/dev/shm`
@@ -915,6 +919,18 @@ impl Recorder {
             && words.get(3) == Some(&boneli_replica_toml::pod::RESET_NAME)
         {
             return String::from("reset");
+        }
+        // The server lock and the session end after the data steps
+        // (#324, ADR-092): the lock's script, and the one statement that
+        // runs the probe.
+        if words.contains(&boneli_replica_toml::server_lock::LOCK_SCRIPT) {
+            return String::from("server lock");
+        }
+        if words
+            .last()
+            .is_some_and(|w| w.contains(boneli_replica_toml::server_lock::PROBE_NO_PROGRAM))
+        {
+            return String::from("session end");
         }
         // The code-check probe's writes (ADR-080, D3): the look after
         // setup, the start line and the appends under the name
@@ -1046,6 +1062,18 @@ impl Recorder {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// The server locks and session ends of `sandbox` (#324, ADR-092): what
+    /// each was, its milliseconds and its standard output, in order.
+    pub(crate) fn locks_of(&self, sandbox: &SandboxId) -> Vec<(String, u64, String)> {
+        self.locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|l| l.0 == sandbox.as_str())
+            .map(|l| (l.1.clone(), l.2, l.3.clone()))
+            .collect()
     }
 
     /// The listings before each reset of `sandbox`'s scratch, in order.
@@ -1347,6 +1375,26 @@ impl Sandbox for Recorder {
                 self.out
                     .must(fs::write(&path, bytes), &path.display().to_string());
             }
+        }
+        if seen.what == "server lock" || seen.what == "session end" {
+            let stdout = result
+                .as_ref()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                .unwrap_or_default();
+            let mut locks = self.locks.lock().unwrap_or_else(PoisonError::into_inner);
+            locks.push((id.as_str().to_owned(), seen.what.clone(), millis, stdout));
+            let of_pod: u64 = locks
+                .iter()
+                .filter(|l| l.0 == id.as_str())
+                .map(|l| l.2)
+                .sum();
+            self.out.say(format!(
+                "{} of {}: {:.3} s, {:.3} s for the pod's lock and session end so far (ADR-092)",
+                seen.what,
+                id.as_str(),
+                millis as f64 / 1_000.0,
+                of_pod as f64 / 1_000.0
+            ));
         }
         if let Ok(got) = &result
             && seen.what.starts_with("cat")
@@ -2088,6 +2136,7 @@ pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>, out: Arc<Out>
             .find(|(k, _)| k == "HOME")
             .map(|(_, v)| v.clone()),
         scratch: Mutex::new(Vec::new()),
+        locks: Mutex::new(Vec::new()),
         checks: loaded
             .checks
             .declared()
@@ -2575,6 +2624,36 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             }),
             "the maintenance database's URL",
         );
+        // The main pod is locked (#324, ADR-092): it ran the lock once,
+        // which printed the data directory, and the session end once, and
+        // its one login role is the data role without superuser. The data
+        // directory is readable by a superuser only, so it comes from the
+        // lock.
+        let locks = recorder.locks_of(&out.must_replica(pods.sandbox(&pod), "the pod's sandbox"));
+        let kinds: Vec<&str> = locks.iter().map(|l| l.0.as_str()).collect();
+        out.check(kinds == ["server lock", "session end"], || {
+            format!("the main pod's locks: {kinds:?}")
+        });
+        let directory = locks[0].2.clone();
+        let lock_millis: u64 = locks.iter().map(|l| l.1).sum();
+        out.say(format!(
+            "the main pod's lock and session end: {:.3} s together (pass line 1.28 s, ADR-092 \
+             D8)",
+            lock_millis as f64 / 1_000.0
+        ));
+        let roles = psql(
+            out,
+            pods,
+            &pod,
+            data_checks.psql,
+            &maintenance,
+            "SELECT rolname, rolsuper FROM pg_catalog.pg_roles WHERE rolcanlogin ORDER BY \
+             rolname",
+        );
+        out.say(format!("login roles after the open: {roles:?}"));
+        out.check(roles == "postgres|f", || {
+            format!("the one login role (ADR-092, D2): {roles:?}")
+        });
         let sizes = psql(
             out,
             pods,
@@ -2582,12 +2661,12 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             data_checks.psql,
             &maintenance,
             "SELECT datname || ' ' || pg_database_size(datname) || ' ' || \
-             pg_size_bytes(current_setting('max_wal_size')) || ' ' || \
-             current_setting('data_directory') FROM pg_database \
+             pg_size_bytes(current_setting('max_wal_size')) FROM pg_database \
              WHERE datname NOT IN ('postgres', 'template0', 'template1')",
         );
-        let fields: Vec<&str> = sizes.split(' ').collect();
-        out.check(fields.len() == 4, || format!("one template: {sizes:?}"));
+        let mut fields: Vec<&str> = sizes.split(' ').collect();
+        out.check(fields.len() == 3, || format!("one template: {sizes:?}"));
+        fields.push(&directory);
         let (size, wal) = (
             out.must(fields[1].parse::<u64>(), "a size"),
             out.must(fields[2].parse::<u64>(), "max_wal_size"),

@@ -22,8 +22,10 @@
 //!   and, per container, the exemptions of `prepare`, creates an `Agent`
 //!   or `Verify` pod of every container with the sealed layer, starts the
 //!   services and polls each health
-//!   command, runs the setup steps, builds the seed database with the data
-//!   steps, loads it as the snapshot through `DataSnapshot`, drops the
+//!   command, locks the database server (below) or, in any other pod,
+//!   reads its data directory, runs the setup steps, builds the seed
+//!   database with the data steps, loads it as the snapshot through
+//!   `DataSnapshot`, drops the
 //!   seed and applies ADR-048's sizing rule to the file system of the
 //!   server's data directory before any copy. Any failure destroys the
 //!   pod. A `Verify` pod, and an `Agent` pod with the tally's broker (the
@@ -37,7 +39,17 @@
 //!   and makes the configuration's scratch folders again; any other end
 //!   fails the open as `Setup` and destroys the pod, with none of the
 //!   script's output in the detail. Any other `Agent` pod keeps what its
-//!   open wrote.
+//!   open wrote. Such a pod also has its database server locked (#324,
+//!   ADR-092): it is refused, before it exists, when a service runs
+//!   outside `[data] container` or without `[data]` (D5); right after the
+//!   services are healthy, before any code of the tree runs, one exec of
+//!   [`LOCK_SCRIPT`] as the data role renames the superuser out of the
+//!   way, leaves the data role's name to a role with `LOGIN CREATEDB` and
+//!   nothing else, ends every other client session and prints the data
+//!   directory (D1, D6); after the data steps one exec as the data role
+//!   checks that it cannot run a program and ends every other client
+//!   session again (D4). Any other end of either fails the open as
+//!   `Data` and destroys the pod.
 //!   **open_checked** opens a `Verify` pod the same way and runs
 //!   every declared check at its time (ADR-075, D3): one with
 //!   `after_setup = false` right after the create, before any service
@@ -88,7 +100,9 @@
 //! `mkdir` and `head` in `/usr/bin` or `/bin` (the scratch reset,
 //! ADR-086), whose absence fails the open as `Setup`. A missing one fails
 //! the first exec that needs it, named in the detail. The database container must have the shell the data adapter
-//! is built with, and `psql` and `stat` on the data environment's `PATH`.
+//! is built with, and `psql` and `stat` on the data environment's `PATH`;
+//! its server must accept the data role as a superuser when a locked pod
+//! opens (ADR-092, D1).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -117,6 +131,7 @@ use crate::junit::WORKSPACE_PREFIX;
 use crate::placement::{self, NAME, PLACE_APPEND, PLACE_START};
 use crate::readback;
 use crate::render;
+use crate::server_lock::{self, DATA_DIRECTORY, LOCK_SCRIPT};
 use crate::template::{Template, Values, escape_for_detail};
 use crate::verdict::{self, SuiteOutput};
 
@@ -722,6 +737,51 @@ fn service_beside_workspace(config: &Config) -> Result<(), ReplicaError> {
         }),
         None => Ok(()),
     }
+}
+
+/// Refuses a pod of [`empties_scratch`] of a configuration with more than
+/// one service, with a service outside `[data] container`, or with a
+/// service and no `[data]` (#324, ADR-092, D5): the lock closes the one
+/// database server of `[data]` only, and any other server, in that
+/// container or another, would stay open to the tree's code for the
+/// pod's life. The same configuration still opens as any other `Agent`
+/// pod.
+fn service_outside_data(config: &Config) -> Result<(), ReplicaError> {
+    let refused = |n: usize, why: String| ReplicaError::Config {
+        detail: format!(
+            "service {n} {why}, and only the database server of [data] is locked before the \
+             tree's code runs, so no Verify pod and no pod with the tally's broker opens with it \
+             (ADR-092, D5)"
+        ),
+    };
+    if config.services.len() > 1 {
+        return Err(refused(
+            1,
+            String::from("is a second service, and a pod that is locked allows one"),
+        ));
+    }
+    for (n, service) in config.services.iter().enumerate() {
+        match &config.data {
+            None => {
+                return Err(refused(
+                    n,
+                    String::from("runs in a configuration without [data]"),
+                ));
+            }
+            Some(data) if service.container != data.container => {
+                return Err(refused(
+                    n,
+                    format!(
+                        "runs in the container {:?}, not in [data] container {:?}",
+                        service.container.as_str(),
+                        data.container.as_str()
+                    ),
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn failed(detail: String, origin: FaultOrigin) -> ReplicaError {
@@ -1886,34 +1946,9 @@ where
         self.data_command(id, data, adapter, what, args)
     }
 
-    /// Builds the seed database, loads it as the snapshot, drops it and
-    /// applies the sizing rule.
-    fn data(
-        &self,
-        id: &SandboxId,
-        config: &Config,
-        data: &Data,
-    ) -> Result<PodData<D>, ReplicaError> {
-        let data_error = |detail: String, origin| ReplicaError::Data {
-            detail: cap_detail(detail),
-            origin,
-            timed_out: false,
-        };
-        // What the configuration's own server and container answer is the
-        // workload's (ADR-087).
-        let workload = |detail: String| data_error(detail, FaultOrigin::Workload);
-        let seed = &data.seed_database;
-        let seed_url = data
-            .url
-            .render(&Values {
-                database: Some(seed.clone()),
-                ..Values::default()
-            })
-            .map_err(|e| failed(format!("rendering data.url: {e}"), FaultOrigin::Workload))?;
-        let seed_values = Values {
-            seed_url: Some(seed_url),
-            ..Values::default()
-        };
+    /// Builds the data adapter of `[data]` from its plan, with the seed
+    /// database's URL in its environment.
+    fn data_adapter(&self, config: &Config, data: &Data) -> Result<DataAdapter<D>, ReplicaError> {
         // The loader refuses a `[data] container` that names no container,
         // so this finds the one `open` pulled the server's image for.
         let image = config
@@ -1926,13 +1961,112 @@ where
         let plan = DataPlan {
             container: data.container.clone(),
             image,
-            environment: render_environment(&data.environment, &seed_values)?,
+            environment: render_environment(&data.environment, &self.seed_values(data)?)?,
             maintenance_database: data.maintenance_database.clone(),
             prefix: self.data_prefix.clone(),
         };
         // The factory is the runner's wiring: the host's.
-        let adapter =
-            (self.data)(&plan).map_err(|e| host(format!("building the data adapter: {e}")))?;
+        (self.data)(&plan).map_err(|e| host(format!("building the data adapter: {e}")))
+    }
+
+    /// The values of the data steps and the data environment: the seed
+    /// database's URL.
+    fn seed_values(&self, data: &Data) -> Result<Values, ReplicaError> {
+        let seed_url = data
+            .url
+            .render(&Values {
+                database: Some(data.seed_database.clone()),
+                ..Values::default()
+            })
+            .map_err(|e| failed(format!("rendering data.url: {e}"), FaultOrigin::Workload))?;
+        Ok(Values {
+            seed_url: Some(seed_url),
+            ..Values::default()
+        })
+    }
+
+    /// Locks the database superuser out (#324, ADR-092, D1): one exec of
+    /// [`LOCK_SCRIPT`] as the data role, right after the services are
+    /// healthy and before any code of the tree runs; it ends every other
+    /// client session as the lock's role and prints the data directory,
+    /// which only a superuser may read (D6). Any other end fails the open
+    /// as `Data`, with the output escaped and cut.
+    fn lock_server(
+        &self,
+        id: &SandboxId,
+        data: &Data,
+        adapter: &DataAdapter<D>,
+    ) -> Result<String, ReplicaError> {
+        let wall_ms = adapter.limits.wall_ms;
+        let out = self.data_command(
+            id,
+            data,
+            adapter,
+            "locking the database superuser out (ADR-092)",
+            vec![
+                String::from("-c"),
+                String::from(LOCK_SCRIPT),
+                String::from("sh"),
+                data.maintenance_database.clone(),
+                server_lock::lock_statement(wall_ms),
+                server_lock::end_sessions(wall_ms),
+                String::from(DATA_DIRECTORY),
+            ],
+        )?;
+        // What the configuration's server printed: the workload's (ADR-087).
+        readback::data_directory(&out).map_err(|detail| ReplicaError::Data {
+            detail: cap_detail(format!("the server lock's output: {detail}")),
+            origin: FaultOrigin::Workload,
+            timed_out: false,
+        })
+    }
+
+    /// Reads the data directory as the data role right after the services
+    /// are healthy, in a pod that is not locked (ADR-092, D6).
+    fn read_data_directory(
+        &self,
+        id: &SandboxId,
+        data: &Data,
+        adapter: &DataAdapter<D>,
+    ) -> Result<String, ReplicaError> {
+        let out = self.psql(
+            id,
+            data,
+            adapter,
+            "reading the data directory",
+            String::from(DATA_DIRECTORY),
+        )?;
+        readback::data_directory(&out).map_err(|detail| ReplicaError::Data {
+            detail: cap_detail(detail),
+            origin: FaultOrigin::Workload,
+            timed_out: false,
+        })
+    }
+
+    /// Builds the seed database, loads it as the snapshot, drops it and
+    /// applies the sizing rule to `directory`, the data directory read
+    /// before any code of the tree ran. In a locked pod (`locked`) the
+    /// data role then has no superuser, and after the data steps it
+    /// checks that it still cannot run a program and ends every other
+    /// client session, before the snapshot is taken (ADR-092, D4).
+    fn data(
+        &self,
+        id: &SandboxId,
+        data: &Data,
+        adapter: DataAdapter<D>,
+        directory: String,
+        locked: bool,
+    ) -> Result<PodData<D>, ReplicaError> {
+        let data_error = |detail: String, origin| ReplicaError::Data {
+            detail: cap_detail(detail),
+            origin,
+            timed_out: false,
+        };
+        // What the configuration's own server and container answer is the
+        // workload's (ADR-087).
+        let workload = |detail: String| data_error(detail, FaultOrigin::Workload);
+        let seed = &data.seed_database;
+        let seed_values = self.seed_values(data)?;
         // `seed` passed the loader's identifier rule, so the quotes are the
         // only ones in the statement.
         self.psql(
@@ -1960,6 +2094,15 @@ where
                     timed_out: clock_ended(&out),
                 });
             }
+        }
+        if locked {
+            self.psql(
+                id,
+                data,
+                &adapter,
+                "ending the sessions after the data steps (ADR-092)",
+                server_lock::after_data_steps(adapter.limits.wall_ms),
+            )?;
         }
         let snapshot = adapter
             .snapshots
@@ -1992,14 +2135,13 @@ where
             id,
             data,
             &adapter,
-            "reading the snapshot's size, max_wal_size and data_directory",
+            "reading the snapshot's size and max_wal_size",
             format!(
                 "SELECT pg_database_size('{name}'), \
-                 pg_size_bytes(current_setting('max_wal_size')), \
-                 current_setting('data_directory')"
+                 pg_size_bytes(current_setting('max_wal_size'))"
             ),
         )?;
-        let (size, wal, directory) = readback::database_size(&sizes).map_err(workload)?;
+        let (size, wal) = readback::database_size(&sizes).map_err(workload)?;
         // The copies and the WAL land in the data directory, which need
         // not be on `/tmp`: its own file system is measured.
         let at = escape_for_detail(&directory);
@@ -2067,6 +2209,7 @@ where
                 .ok_or(ReplicaError::UnknownPrepared)?;
             if empties {
                 service_beside_workspace(&p.config)?;
+                service_outside_data(&p.config)?;
             }
             p.open += 1;
             let at_prepare = Pulls {
@@ -2246,6 +2389,23 @@ where
             }
         }
         self.services(id, config)?;
+        // The database server is locked before any code of the tree runs:
+        // setup, the checks after setup, the data steps and the runs see a
+        // data role without superuser (#324, ADR-092, D1 and D3). Any other
+        // pod reads the data directory now, as the locked one does in the
+        // lock (D6).
+        let server = match &config.data {
+            Some(data) => {
+                let adapter = self.data_adapter(config, data)?;
+                let directory = if empties {
+                    self.lock_server(id, data, &adapter)?
+                } else {
+                    self.read_data_directory(id, data, &adapter)?
+                };
+                Some((data, adapter, directory))
+            }
+            None => None,
+        };
         self.setup(id, config)?;
         // A pod of `empties_scratch` starts its later checks and the data
         // steps with empty scratch storage in its first container, and its
@@ -2269,8 +2429,10 @@ where
         if files.is_some() {
             return Ok((None, probed(runs, skipped)));
         }
-        let data = match &config.data {
-            Some(data) => Some(self.data(id, config, data)?),
+        let data = match server {
+            Some((data, adapter, directory)) => {
+                Some(self.data(id, data, adapter, directory, empties)?)
+            }
             None => None,
         };
         if empties {

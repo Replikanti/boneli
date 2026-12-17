@@ -2906,6 +2906,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `Replica` contract clauses with ten mutants: 181 clauses and 250
   mutant cases. No gate uses either yet: the verifier and the env
   builder pass `Some(base)` and ignore `named`.
+- The database superuser is locked out of gate pods (#324, ADR-092,
+  accepted): in every `Verify` pod and every pod with the tally's broker,
+  right after the services are healthy and before any setup step, the
+  pod adapter runs `server_lock::LOCK_SCRIPT` as the data role, which
+  renames the superuser to `boneli_superuser` (`NOLOGIN`), makes every
+  other role `NOLOGIN`, gives the data role's name to a new role with
+  `LOGIN CREATEDB` only (password hash kept), ends every other client
+  session and prints the data directory. After the data steps one exec
+  as the data role requires `COPY ... TO PROGRAM` to be refused (42501)
+  and ends every other client session again. Any failure is `Data` and
+  destroys the pod. Such pods refuse, as `Config`, a second service
+  (even in `[data] container`), a service outside `[data] container` or a
+  service without `[data]`. Other pods read the data
+  directory right after health; the sizing query no longer reads it.
+  `verifier::gates_end_to_end` gains two fixes that start a server
+  through `COPY ... TO PROGRAM` from setup and from a data step (112
+  `Verify` pods), `replica::server_lock` checks the lock in real pods
+  (with a control, an `Agent` pod and `scram-sha-256`), the
+  `boneli-data-postgres` contract and forms tests run as a role without
+  superuser, and the replicas' driver times the lock and session end and
+  requires `postgres|f` as the one login role.
 
 ### Changed
 

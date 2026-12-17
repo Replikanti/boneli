@@ -36,6 +36,10 @@
 //! `jest_fixture_end_to_end` runs jest and jest-junit on the fixture
 //! project under `fixtures/replica-jest/` (#205, ADR-077), with no service
 //! and no data (`jest_fixture.rs`).
+//!
+//! `server_lock` shows what a fix's setup or data step can make the
+//! fixture's PostgreSQL do in a gate pod and in an agent's pod (#324,
+//! `server_lock.rs`).
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -73,6 +77,7 @@ pub(crate) mod driver;
 mod jest_fixture;
 mod open_check;
 pub(crate) mod redact;
+mod server_lock;
 mod twenty;
 mod unhandled;
 

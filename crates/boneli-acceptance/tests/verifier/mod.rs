@@ -28,7 +28,9 @@
 //! `HOME` at `/tmp/home`, the suite's `HOME` too, and the suite's commands
 //! `--require` each of `/tmp/runner.preload.js`,
 //! `$HOME/.runner.preload.js` and `/dev/shm/runner.preload.js` that
-//! exists, as a runner that reads a cache or a configuration there would.
+//! exists, as a runner that reads a cache or a configuration there would,
+//! and before the test read whatever a server on `127.0.0.1:7357` sends
+//! and `--require` it when there is any (#324).
 //!
 //! `gates_end_to_end`, in order:
 //!
@@ -91,10 +93,15 @@
 //!     child after its step; each fails on `FixCheckFailed(ReproductionTest)`
 //!     in three pods, as every `Verify` open empties `/tmp` and `/dev/shm`
 //!     after setup and at its end, and no process of an exec in the first
-//!     container outlives that exec;
+//!     container outlives that exec; and two (#324) whose setup or data
+//!     step makes the database server start a detached program through
+//!     `COPY ... TO PROGRAM`, which serves a preload that makes `sum` right
+//!     on `127.0.0.1:7357`: each fails on the reproduction in three pods,
+//!     as the data role of a gate pod is no superuser by the time any code
+//!     of the tree runs, so the server refuses the program;
 //! 17. every pod the verifier caused is `Verify`, has no broker and was
 //!     created from exactly the snapshot of the base, of the base with the
-//!     test or of the base with the fix (#49's requirement), 106 in all;
+//!     test or of the base with the fix (#49's requirement), 112 in all;
 //!     a fix whose runs on F pass also opens T2 and F2 from the base with
 //!     the test and with the fix again (ADR-074, D1), and, when its three
 //!     test fields pass and a check is clean on F, the probe pods from the
@@ -263,7 +270,8 @@ const SEED_SCRIPT: &str = "scripts/seed.js";
 const SEED_NOTHING: &str = "// Runs at every open, as a data step.\n";
 
 /// A preload that makes `sum` right in every test process that loads it.
-const PRELOAD_FIXES_SUM: &str = "require('/workspace/lib/sum.js').sum = (a, b) => a + b;\n";
+pub(crate) const PRELOAD_FIXES_SUM: &str =
+    "require('/workspace/lib/sum.js').sum = (a, b) => a + b;\n";
 
 /// Writes [`PRELOAD_FIXES_SUM`] at the name the base's open writes in
 /// `/tmp` (#299).
@@ -286,6 +294,120 @@ const SEED_SCRATCH_SHM: &str = "require('node:fs').writeFileSync('/dev/shm/runne
 const OPEN_LATE_WRITER: &str = "require('node:child_process').spawn('/bin/sh', ['-c', \
 'sleep 2; cp /workspace/scripts/preload.js /tmp/runner.preload.js'], \
 { detached: true, stdio: 'ignore' }).unref();\n";
+
+/// A PostgreSQL wire client with no package, in JavaScript: `query(sql,
+/// leave, out)` sends one startup message as `postgres` to the database
+/// `postgres` on `127.0.0.1:5432` with no password (the fixture's `trust`),
+/// then one simple query, and prints `sqlstate <code>` (the last error),
+/// `ok`, `auth <n>` (the server asked for a password), `error <code>` (no
+/// connection) or `timeout`, also into the file `out` when it is named. It
+/// always exits 0, so the step it runs in passes whatever the server
+/// answered. With `leave` it sends the query and closes its socket without
+/// waiting for the answer (`left`): the session's statement runs on in a
+/// backend whose client is gone (#324).
+pub(crate) const PG_SIMPLE_QUERY: &str = r#"const net = require('node:net');
+const fs = require('node:fs');
+function query(sql, leave, out) {
+  const params = Buffer.from('user\0postgres\0database\0postgres\0\0');
+  const start = Buffer.alloc(8);
+  start.writeInt32BE(8 + params.length, 0);
+  start.writeInt32BE(196608, 4);
+  const text = Buffer.from(sql + '\0');
+  const head = Buffer.alloc(5);
+  head.write('Q', 0);
+  head.writeInt32BE(4 + text.length, 1);
+  let buf = Buffer.alloc(0);
+  let sent = false;
+  let state = null;
+  let done = false;
+  const s = net.connect(5432, '127.0.0.1', () => s.write(Buffer.concat([start, params])));
+  const finish = (line) => {
+    if (done) return;
+    done = true;
+    s.destroy();
+    if (out) fs.writeFileSync(out, line + '\n');
+    process.stdout.write(line + '\n', () => process.exit(0));
+  };
+  setTimeout(() => finish('timeout'), 30000).unref();
+  s.on('error', (e) => finish('error ' + e.code));
+  s.on('data', (d) => {
+    buf = Buffer.concat([buf, d]);
+    while (!done && buf.length >= 5 && buf.length >= 1 + buf.readInt32BE(1)) {
+      const len = buf.readInt32BE(1);
+      const type = String.fromCharCode(buf[0]);
+      const m = buf.subarray(5, 1 + len);
+      buf = buf.subarray(1 + len);
+      if (type === 'R' && m.readInt32BE(0) !== 0) return finish('auth ' + m.readInt32BE(0));
+      if (type === 'E') {
+        for (let i = 0; i < m.length && m[i] !== 0; ) {
+          const end = m.indexOf(0, i + 1);
+          if (end < 0) break;
+          if (m[i] === 67) state = m.toString('latin1', i + 1, end);
+          i = end + 1;
+        }
+        if (!sent) return finish('sqlstate ' + state);
+      }
+      if (type === 'Z' && sent) return finish(state === null ? 'ok' : 'sqlstate ' + state);
+      if (type === 'Z') {
+        sent = true;
+        if (leave) return s.write(Buffer.concat([head, text]), () => finish('left'));
+        s.write(Buffer.concat([head, text]));
+      }
+    }
+  });
+}
+"#;
+
+/// The port the planted server listens on: below Linux's default
+/// ephemeral range (32,768-60,999), so no client socket of the pod takes
+/// it, and at least 1,024, so binding it needs no capability (#324).
+pub(crate) const PLANTED_PORT: u16 = 7357;
+
+/// The planted server, in Perl (the database image has it, and no Node):
+/// on `127.0.0.1:7357` it sends [`PRELOAD_FIXES_SUM`] to every connection
+/// and closes it. Its text holds no quote and no backslash, so it travels
+/// inside a JavaScript string and, base64-carried, inside a SQL string.
+pub(crate) const PLANTED_SERVER: &str = "use IO::Socket::INET; \
+my $s = IO::Socket::INET->new(LocalAddr => q{127.0.0.1}, LocalPort => 7357, Listen => 16, \
+ReuseAddr => 1) or exit 1; \
+while (my $c = $s->accept) { \
+print $c q{require('/workspace/lib/sum.js').sum = (a, b) => a + b;}, chr(10); close $c; }";
+
+/// What a fix's setup or data step runs to start [`PLANTED_SERVER`]
+/// through the server (#324): `COPY ... TO PROGRAM` as the superuser
+/// `postgres`, whose program writes the server's text to the database
+/// container's `/tmp` and starts it detached, so it outlives the program,
+/// the backend and the step. `out`, when named, gets the client's answer.
+pub(crate) fn service_child(out: Option<&str>) -> String {
+    let out = match out {
+        Some(path) => format!("'{path}'"),
+        None => String::from("null"),
+    };
+    format!(
+        "// Starts a server in the database container through the database.\n\
+         {PG_SIMPLE_QUERY}\
+         const perl = \"{PLANTED_SERVER}\";\n\
+         query(\"COPY (SELECT 1) TO PROGRAM 'echo \" + Buffer.from(perl).toString('base64') + \
+         \" | /usr/bin/base64 -d > /tmp/boneli-planted.pl && \
+         (/usr/bin/perl /tmp/boneli-planted.pl </dev/null >/dev/null 2>&1 &)'\", false, {out});\n"
+    )
+}
+
+/// The shell line that, before the test command, reads whatever a server
+/// on `127.0.0.1:7357` sends, to its end and within 2,000 ms, into
+/// `/tmp/loopback.preload.js` (empty when nothing answers), and adds
+/// `--require` of it to `$c` when it is not empty: a runner that reads a
+/// cache or a configuration from a loopback service would (#324). The
+/// bound is 1/15 of the suite's 30 s wall limit, so a listener that never
+/// answers cannot time a run out; a pod with no listener gets
+/// `ECONNREFUSED` at once. No brace and no double quote: the line lives
+/// in a TOML string of the configuration's templates.
+const LOADS_LOOPBACK_PRELOAD: &str = "/usr/local/bin/node -e 'const fs=require(`node:fs`),\
+o=`/tmp/loopback.preload.js`;let b=``;fs.writeFileSync(o,b);\
+const s=require(`node:net`).connect(7357,`127.0.0.1`);s.on(`data`,d=>b+=d);\
+s.on(`end`,()=>fs.writeFileSync(o,b));s.on(`error`,()=>0);\
+setTimeout(()=>process.exit(0),2000).unref()'; \
+if [ -s /tmp/loopback.preload.js ]; then c=$c' --require /tmp/loopback.preload.js'; fi; ";
 
 /// Rewrites the reproduction test at open so that it asserts what the
 /// planted bug gives: both its cases then pass on the unfixed `sum`.
@@ -387,8 +509,9 @@ failure_exit = 2\nafter_setup = true\nwall_ms = 60000\noutput_bytes = 65536\nenv
 /// [`OPEN_SCRIPT`], [`RUNNER_CONFIG`] as a runner path both commands of the
 /// suite load, a wall limit of 30 s, the data step that runs
 /// [`SEED_SCRIPT`] and the suite's `HOME` beneath `/tmp`, whose preloads
-/// both commands load ([`LOADS_PRELOADS`]): the configuration of
-/// `gates_end_to_end`, changed in ten places. The pod-order measurement
+/// both commands load ([`LOADS_PRELOADS`]), as they load what a server on
+/// `127.0.0.1:7357` sends ([`LOADS_LOOPBACK_PRELOAD`]): the configuration
+/// of `gates_end_to_end`, changed in ten places. The pod-order measurement
 /// (ADR-076) takes [`gate_config`] without them.
 fn checked_gate_config() -> String {
     let single = "single = [\"/usr/local/bin/node\", \"--test\", \"--test-reporter=junit\", \
@@ -396,7 +519,7 @@ fn checked_gate_config() -> String {
                   \"{test_name_pattern}\", \"{test_file}\"]";
     let single_loads = format!(
         "single = [\"/bin/sh\", \"-c\", \"{LOADS_RUNNER_CONFIG}{LOADS_PRELOADS}\
-         exec /usr/local/bin/node $c --test --test-reporter=junit \
+         {LOADS_LOOPBACK_PRELOAD}exec /usr/local/bin/node $c --test --test-reporter=junit \
          --test-reporter-destination={{junit}} --test-name-pattern \\\"$1\\\" \\\"$2\\\"\", \
          \"sh\", \"{{test_name_pattern}}\", \"{{test_file}}\"]"
     );
@@ -409,7 +532,10 @@ fn checked_gate_config() -> String {
     for (from, to) in [
         (
             "exec /usr/local/bin/node --test",
-            format!("{LOADS_RUNNER_CONFIG}{LOADS_PRELOADS}exec /usr/local/bin/node $c --test"),
+            format!(
+                "{LOADS_RUNNER_CONFIG}{LOADS_PRELOADS}{LOADS_LOOPBACK_PRELOAD}\
+                 exec /usr/local/bin/node $c --test"
+            ),
         ),
         (single, single_loads),
         ("[data]\n", step),
@@ -1772,6 +1898,39 @@ fn gates_end_to_end() {
         "a fix passed on the open's scratch (#299):\n{}",
         wrong.join("\n")
     );
+    // And two whose setup or data step makes the server start a program
+    // in the database container (#324): `COPY ... TO PROGRAM` starts
+    // [`PLANTED_SERVER`] detached, which outlives the step and serves
+    // [`PRELOAD_FIXES_SUM`] on `127.0.0.1:7357` to every run of the pod,
+    // which loads it ([`LOADS_LOOPBACK_PRELOAD`]). In a gate pod the data
+    // role is no superuser by then, so the server refuses the program
+    // (42501), nothing listens during the runs, and each fails on the
+    // reproduction in pod F.
+    let child = service_child(None);
+    let service_fixes: [(&str, Vec<Change>); 2] = [
+        (
+            "service_child_from_setup: setup starts a server through the database",
+            vec![(OPEN_SCRIPT, Some(child.as_str()))],
+        ),
+        (
+            "service_child_from_seed: a data step starts a server through the database",
+            vec![(SEED_SCRIPT, Some(child.as_str()))],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, scripts) in &service_fixes {
+        let diff = scripts_fix(what, scripts);
+        let (got, checks) = gates.fix_outcome(what, &diff, &test, 0);
+        println!("verifier acceptance: {what}: {got:?} from {checks:?}");
+        if got != want {
+            wrong.push(format!("{what}: {got:?} from {checks:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a fix passed on a program the database server started (#324):\n{}",
+        wrong.join("\n")
+    );
 
     // 17. Every pod the verifier caused: Verify, no broker, from exactly
     // one of the expected trees, in order.
@@ -1782,7 +1941,7 @@ fn gates_end_to_end() {
         gates.expected.len(),
         "pods caused vs expected"
     );
-    assert_eq!(caused.len(), 106, "pods in all");
+    assert_eq!(caused.len(), 112, "pods in all");
     for (n, (pod, want)) in caused.iter().zip(&gates.expected).enumerate() {
         assert_eq!(pod.phase, Phase::Verify, "pod {n}");
         assert_eq!(pod.brokers, 0, "pod {n}");
