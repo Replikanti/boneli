@@ -3697,15 +3697,16 @@ fn cal_diy_declares_its_checks() {
     assert_eq!(args.len(), lint.run.args.len(), "a literal command");
     assert_eq!(lint.run.program, "/usr/local/bin/node");
     assert_eq!(
-        args[..4],
+        args[..5],
         [
             "/workspace/node_modules/@biomejs/biome/bin/biome",
             "lint",
             "--colors=off",
-            "--diagnostic-level=error"
+            "--diagnostic-level=error",
+            "--max-diagnostics=1989"
         ]
     );
-    assert_eq!(args[4..], CAL_DIY_LINT_SCOPES);
+    assert_eq!(args[5..], CAL_DIY_LINT_SCOPES);
     assert!(!args.iter().any(|a| a == "--error-on-warnings"));
     // The script runs the two trpc builds, then the 7 `--noEmit` runs one
     // at a time, without build info and escape codes.

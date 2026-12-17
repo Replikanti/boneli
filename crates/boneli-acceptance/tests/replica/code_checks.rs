@@ -971,16 +971,21 @@ pub(super) fn biome_per_rule(pods: &Pods, pod: &ReplicaPodId, loaded: &Config, p
 }
 
 /// `debugger;` lines in [`biome_print_limit`]'s file, more than every
-/// limit it tries but `none` and the derived one.
-const PRINT_LIMIT_ERRORS: usize = 40;
+/// limit it tries but `none`.
+const PRINT_LIMIT_ERRORS: usize = 2_000;
+
+/// The print limit `replicas/cal-diy.toml` sets on the lint (ADR-091 D5,
+/// decision A2).
+const PRINT_LIMIT: usize = 1_989;
 
 /// Biome's print limit (ADR-091, A2), in the main pod after
 /// [`biome_per_rule`]: a new file under the first lint path with
 /// [`PRINT_LIMIT_ERRORS`] `debugger;` lines, linted as the lint runs at
-/// `--max-diagnostics` 20 (the default), 30, 2,478 (the planning value
-/// of D5) and `none`. Prints each run's exit, the `noDebugger`
-/// diagnostics it printed and its bytes, and the largest bytes of one
-/// diagnostic: the `b` of D5, from which the limit is derived.
+/// `--max-diagnostics` 20 (the default), 30, [`PRINT_LIMIT`] and `none`.
+/// Prints each run's exit, the `noDebugger` diagnostics it printed and
+/// its bytes, and the largest bytes of one diagnostic: the `b` of D5,
+/// from which the limit is derived. Each run must exit 1 and print the
+/// limit's count, all of them under `none`.
 fn biome_print_limit(pods: &Pods, pod: &ReplicaPodId, lint_paths: &[String]) {
     let root = lint_paths.first().expect("a lint path");
     let file = format!("{root}/boneli-print-limit.ts");
@@ -992,7 +997,13 @@ fn biome_print_limit(pods: &Pods, pod: &ReplicaPodId, lint_paths: &[String]) {
         &[&file, &body],
     );
     assert_eq!(status, ExitStatus::Code(0), "writing {file}: {text}");
-    for limit in ["", "30", "2478", "none"] {
+    let set = PRINT_LIMIT.to_string();
+    for (limit, expected) in [
+        ("", 20),
+        ("30", 30),
+        (set.as_str(), PRINT_LIMIT),
+        ("none", PRINT_LIMIT_ERRORS),
+    ] {
         let flag = format!("--max-diagnostics={limit}");
         let mut args = vec![
             "/workspace/node_modules/@biomejs/biome/bin/biome",
@@ -1026,6 +1037,8 @@ fn biome_print_limit(pods: &Pods, pod: &ReplicaPodId, lint_paths: &[String]) {
             if limit.is_empty() { "default" } else { limit },
             text.len()
         );
+        assert_eq!(status, ExitStatus::Code(1), "biome at {flag}");
+        assert_eq!(shown, expected, "biome at {flag}");
         if limit.is_empty() || limit == "30" {
             println!(
                 "replica acceptance: biome print limit {}: last lines {:?}",
@@ -1034,6 +1047,8 @@ fn biome_print_limit(pods: &Pods, pod: &ReplicaPodId, lint_paths: &[String]) {
             );
         }
     }
+    let (status, text) = sh(pods, pod, "rm -- \"/workspace/$1\"", &[&file]);
+    assert_eq!(status, ExitStatus::Code(0), "removing {file}: {text}");
 }
 
 /// The TypeScript error codes in a tail (`error TS<n>:`), with counts.
@@ -1574,7 +1589,7 @@ pub(super) fn fix_probe_pods(
     runner_paths: &[String],
 ) {
     use boneli_app::check_probe::{
-        MAX_IMPORTER_READS, resolve_specifier, scan_order, unchanged_candidates,
+        MAX_IMPORTER_READS, import_specifiers, resolve_specifier, scan_order, unchanged_candidates,
     };
     use boneli_domain::{CodeCheckStatus, Misses, NotConfiguredReason};
     use std::num::NonZeroU32;
@@ -1685,7 +1700,12 @@ pub(super) fn fix_probe_pods(
     assert_eq!(m1.statuses, each(not_read), "M1");
 
     // M2: base' imports a sibling of the app-store file for its side
-    // effects; the fix drops the import.
+    // effects; the fix drops the import. The sibling must be one the file
+    // does not import already, or dropping the line drops no target.
+    let imported: Vec<&RelativePath> = import_specifiers(&store_text)
+        .iter()
+        .flat_map(|s| resolve_specifier(store.as_str(), s, &tree.files))
+        .collect();
     let dir = store
         .as_str()
         .rsplit_once('/')
@@ -1694,7 +1714,7 @@ pub(super) fn fix_probe_pods(
     let (sibling, stem) = found
         .files
         .iter()
-        .filter(|p| *p != &store)
+        .filter(|p| *p != &store && !imported.contains(p))
         .filter_map(|p| {
             let rest = p.as_str().strip_prefix(&format!("{dir}/"))?;
             let stem = rest
