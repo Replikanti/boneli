@@ -2548,8 +2548,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   an open wrote, listed or left outside the workspace and names none of
   it.
   `replica-acceptance` runs the three replicas on both architectures
-  (its timeout 150 minutes, about 4 times the slowest job, Cal.diy on
-  arm64 at 35 min 52 s; Twenty's at most 17 min 13 s); `oci-acceptance` skips
+  (its timeout 150 minutes, about 2.8 times the slowest job, Twenty on
+  x86_64 at 54 min 24 s, 2,148.0 s of it ADR-089's M3 over 618 cells;
+  Cal.diy on arm64 at 35 min 52 s); `oci-acceptance` skips
   `replica::twenty`, whose Prepare pod takes 13 GiB.
 - `Git::changes_between` (#288 part 1, ADR-079, proposed): what differs
   between two workspaces in the snapshot format, as `WorkspaceChanges`

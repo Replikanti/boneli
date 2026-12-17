@@ -106,10 +106,11 @@ jobs:
   replica:
     name: ${{ matrix.replica }} (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    # About 4 times the slowest measured job: `cal-diy (arm64)`, 35 min 52 s
-    # in run 49493751597, with Cal.diy's code checks (#233, ADR-075);
-    # Twenty's jobs took 13 min 56 s to 17 min 13 s in run 49526497129
-    # (ADR-077, D6).
+    # About 2.8 times the slowest measured job: `twenty (x86_64)`, 54 min
+    # 24 s in run 50140349946, 2,148.0 s of it ADR-089's M3 (618 cells, a
+    # FIFO and an empty folder at each absent runner path); `cal-diy
+    # (arm64)` took 35 min 52 s in run 49493751597, with Cal.diy's code
+    # checks (#233, ADR-075) (ADR-077, D6).
     timeout-minutes: 150
     strategy:
       fail-fast: false
