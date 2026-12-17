@@ -3243,16 +3243,16 @@
    "title": "Gates: the pod export skips empty folders, FIFOs, sockets and devices, so the open-time check cannot see them",
    "epic": null,
    "order": 127,
-   "state": "pr-review",
-   "owner": "7a741493",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 332,
    "note": "PR #332 open",
-   "updated_at": "2026-12-17T00:14:16+00:00",
+   "updated_at": "2026-12-17T06:26:57+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3542,14 +3542,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T08:20:21+00:00",
-   "issue": 296,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "2f4c2e89",
-   "note": "PR 1 #315 merged; PR 2 #320 in review"
-  },
   {
    "at": "2026-12-16T08:20:30+00:00",
    "issue": 259,
@@ -3941,6 +3933,14 @@
    "to": "done",
    "by": "adcfcb24",
    "note": null
+  },
+  {
+   "at": "2026-12-17T06:26:57+00:00",
+   "issue": 305,
+   "from": "pr-review",
+   "to": "done",
+   "by": "7a741493",
+   "note": null
   }
  ],
  "open": [
@@ -3962,7 +3962,6 @@
   290,
   291,
   292,
-  305,
   314,
   321,
   324,
@@ -3973,7 +3972,7 @@
   334
  ],
  "xopen": [],
- "updated_at": "2026-12-17T05:05:20+00:00",
+ "updated_at": "2026-12-17T06:27:01+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
