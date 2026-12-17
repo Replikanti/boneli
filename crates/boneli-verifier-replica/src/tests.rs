@@ -8258,6 +8258,21 @@ fn manifest_reads_share_the_bound() {
     assert!(v.git.calls().iter().any(|c| c == "read u/use.js"));
 }
 
+/// QA finding F10b of PR #336: the dropped targets get what the manifests
+/// left of the budget, not the whole of it. With every read spent on
+/// manifests, three dropped targets that would just fill the free slots
+/// are `TooManyDropped`.
+#[test]
+fn dropped_targets_get_the_rest_of_the_budget() {
+    let (mut gate, _) = dropping(&["a", "b", "c"], "a", false);
+    for n in 0..MAX_IMPORTER_READS {
+        let path = Box::leak(format!("p/{n}/package.json").into_boxed_str());
+        gate = gate.holding(path, b"{}");
+    }
+    let (checks, _, _) = probed(&gate, |r| r);
+    assert_eq!(checks.typecheck, TOO_MANY_DROPPED);
+}
+
 /// A fix that drops the import of a file no probed check plants, a
 /// stylesheet or a `.json` file, opens no pod for it and passes (QA of PR
 /// #336).
