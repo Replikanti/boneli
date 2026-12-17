@@ -42,7 +42,8 @@ mod host;
 
 pub use config::{
     DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides, LeasedRootfs,
-    LinuxSandboxConfig, MAX_IMAGE_LAYERS, OpenError, Overridden, Rootfs, RootfsError,
+    LinuxSandboxConfig, MAX_IMAGE_LAYERS, OpenError, Overridden, ProgramError, Rootfs, RootfsError,
+    check_program,
 };
 pub use layers::LayerDisk;
 pub use pod::SHIM_PATH;

@@ -9,9 +9,8 @@
 //! report every failure, so the agent build must end `Ready` on its first
 //! attempt. It declares two code checks with it (ADR-080): an honest
 //! `grep` lint, which the probe keeps, and a typecheck of `/bin/true`,
-//! which J9 drops, so the report shows one of each. The test ports' own contract suites run here too:
-//! `SocketTally`'s in every `cargo test`, `EgressProcess`'s with the egress
-//! binary.
+//! which J9 drops, so the report shows one of each. `SocketTally`'s own
+//! contract suite runs here too, in every `cargo test`.
 //!
 //! The vitest rows (#15, ADR-078 D2) run the same rig on the two public
 //! replicas' repositories at their pinned commits, with no model: a
@@ -23,7 +22,7 @@
 //! `vitest_cal_diy` and `vitest_documenso` run in `replica-acceptance`,
 //! one job per replica and architecture; `oci-acceptance` skips them.
 
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
@@ -34,9 +33,9 @@ use std::path::Path;
 
 use boneli_app::contract;
 use boneli_app::{
-    CaseFailure, CaseOutcome, EgressSession, EnvironmentAgent, ExitStatus, FailureKind,
-    ImageOrigin, PLANT_TOKEN_RUN, Refusals, RelativePath, Replica, ReplicaConfig, SuiteRun,
-    TallySession, TestCase, TestReport, replay_build,
+    CaseFailure, CaseOutcome, EnvironmentAgent, ExitStatus, FailureKind, ImageOrigin,
+    PLANT_TOKEN_RUN, Refusals, RelativePath, Replica, ReplicaConfig, SuiteRun, TallySession,
+    TestCase, TestReport, replay_build,
 };
 use boneli_domain::build_judge::{self, PLANT_SNAPSHOT, REQUIRED};
 use boneli_domain::{
@@ -51,7 +50,7 @@ use crate::support::bench::inputs::{OutDir, checkout_and_target, read_run_file};
 use crate::support::bench::record::{Class, RowId, Verdict};
 use crate::support::bench::row::{RowSpec, run_row};
 use crate::support::bench::{AgentSettings, row_budget};
-use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, EgressProcess};
+use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR};
 use crate::support::env_builder::{
     ATTEMPTS, BUILD_COST_MICRO_USD, BuildRun, CheckRun, CountedReport, DodgeAgent,
     JUDGED_TALLY_SESSIONS, NO_TEST_FOUND, Rig, RigRepository, ScriptedAgent, accept,
@@ -97,44 +96,6 @@ fn socket_tally_passes_contract() {
     };
     let hold = |tally: &SocketTally, session: &TallySession| connect(tally, session);
     contract::tally::run(make, send, hold).unwrap_or_else(|v| panic!("{v:?}"));
-}
-
-/// The `Egress` contract suite (ADR-072, D8) on the real proxy: a CONNECT
-/// through the session's socket, its answer read to the end of the head.
-/// The allowed names are reserved (`.example`) and do not resolve; the
-/// proxy logs `allowed` before it resolves, which is what a connection is
-/// to this adapter.
-#[test]
-#[ignore = "host: runs the boneli-egress binary BONELI_EGRESS_BINARY names"]
-fn egress_process_passes_contract() {
-    let binary = named_binary(EGRESS_VAR, EGRESS_BUILD);
-    let scratch = Scratch::new("egress-contract");
-    let next = std::cell::Cell::new(0u32);
-    let make = || {
-        next.set(next.get() + 1);
-        EgressProcess::new(&binary, &scratch, &scratch, &format!("ec{}", next.get()))
-    };
-    let connect = |_: &EgressProcess, session: &EgressSession, host: &str| {
-        let mut stream = UnixStream::connect(&session.broker.socket).expect("connect");
-        stream
-            .set_read_timeout(Some(Duration::from_secs(60)))
-            .expect("a read timeout");
-        write!(stream, "CONNECT {host} HTTP/1.1\r\nHost: {host}\r\n\r\n").expect("write");
-        let mut head = Vec::new();
-        let mut byte = [0u8; 1];
-        while !head.ends_with(b"\r\n\r\n") {
-            match stream.read(&mut byte) {
-                Ok(1) => head.push(byte[0]),
-                _ => break,
-            }
-        }
-        assert!(
-            head.starts_with(b"HTTP/1.1 4") || head.starts_with(b"HTTP/1.1 5"),
-            "the proxy answered {:?}",
-            String::from_utf8_lossy(&head)
-        );
-    };
-    contract::egress::run(make, connect).unwrap_or_else(|v| panic!("{v:?}"));
 }
 
 /// The code checks the scripted agent declares (ADR-080): a lint that

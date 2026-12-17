@@ -1,0 +1,292 @@
+//! `boneli check`: everything a run needs of the configuration and the
+//! host, without a run (ADR-093, D6). The store of `store.root` is not
+//! opened: it has one user at a time (ADR-012), and a check must not fail
+//! because a run is under way. Its root is held to the rules only.
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::Path;
+
+use boneli_private_dir::{check_ancestor_dirs, prepare_root};
+use boneli_sys::fs::check_dir_writable;
+
+use crate::log::{self, Level, Log};
+use crate::sandbox::{ADAPTERS, Adapter};
+use crate::{EXIT_CONFIG, EXIT_OK, config, startup};
+
+/// Runs the command and gives its exit code.
+pub fn command(path: &Path, out: &mut dyn Write, log: &Log) -> u8 {
+    with(path, ADAPTERS, out, log)
+}
+
+fn with(path: &Path, adapters: &[Adapter], out: &mut dyn Write, log: &Log) -> u8 {
+    let config = match config::load(path) {
+        Ok(config) => config,
+        Err(e) => {
+            for problem in e.problems {
+                let fields = [("file", log::path(path)), ("error", problem.into())];
+                log.event(Level::Error, "config.error", fields);
+            }
+            return EXIT_CONFIG;
+        }
+    };
+    let started = check_store_root(&config.store_root)
+        .map_err(|e| format!("store.root: {e}"))
+        .and_then(|()| startup::start(&config, adapters, log));
+    let runtime = match started {
+        Ok(runtime) => runtime,
+        Err(why) => {
+            log.event(Level::Error, "start.failed", [("error", why.into())]);
+            return EXIT_CONFIG;
+        }
+    };
+    let adapter = runtime.adapter;
+    drop(runtime);
+    // A closed standard output is the reader's choice; the exit code says
+    // the same.
+    let _ = writeln!(
+        out,
+        "ok: the configuration and this host hold for the sandbox adapter {adapter}"
+    );
+    EXIT_OK
+}
+
+/// Whether the store may open at `root`, by the rules it opens under
+/// (ADR-021, D2) and by what the kernel lets this process do there: a root
+/// that is there is checked as it is, and for one that is missing the
+/// directory it would be made in. Makes nothing and takes no lock. What the
+/// store finds in the root is not looked at.
+fn check_store_root(root: &Path) -> Result<(), String> {
+    let there = |dir: &Path| fs::symlink_metadata(dir).is_ok();
+    let dir = if there(root) {
+        // It makes only a missing root.
+        let root = prepare_root(root, &|_| Ok(())).map_err(|e| e.to_string())?;
+        // The store syncs it, for which it opens it.
+        File::open(&root).map_err(|e| format!("{}: {e}", root.display()))?;
+        root
+    } else {
+        let above = root.ancestors().find(|dir| there(dir));
+        let above = above.unwrap_or(Path::new("/"));
+        let above = above
+            .canonicalize()
+            .map_err(|e| format!("{}: {e}", above.display()))?;
+        check_ancestor_dirs(&above).map_err(|e| e.to_string())?;
+        above
+    };
+    check_dir_writable(&dir)
+        .map_err(|e| format!("{}: this user cannot write there: {e}", dir.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+
+    use boneli_app::Sandbox;
+    use boneli_memory::MemorySandbox;
+    use boneli_store_fs::FsStore;
+
+    use crate::log::tests::{Lines, text};
+    use crate::sandbox::Inputs;
+    use crate::work::tests::Scratch;
+
+    fn memory(_: Inputs<'_>) -> Result<Box<dyn Sandbox>, String> {
+        Ok(Box::new(MemorySandbox::new(Vec::new())))
+    }
+
+    fn chmod(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("chmod");
+    }
+
+    /// `check` on a whole configuration below `scratch` with `store` as
+    /// `store.root`: the exit code and the error, if there is one.
+    fn check(scratch: &Scratch, store: &Path) -> (u8, Option<String>) {
+        let dir = scratch.path().display();
+        let egress = scratch.path().join("egress");
+        fs::write(&egress, "#!/bin/sh\n").expect("write");
+        chmod(&egress, 0o755);
+        let file = scratch.path().join("boneli.toml");
+        let config = format!(
+            "work = \"{dir}/w\"\n[store]\nroot = \"{}\"\n[images]\nroot = \"{dir}/i\"\n\
+             [sandbox.linux]\nshim = \"{dir}/shim\"\n[egress]\nbinary = \"{dir}/egress\"\n",
+            store.display()
+        );
+        fs::write(&file, config).expect("write");
+        chmod(&file, 0o600);
+        let (log, lines) = Lines::log();
+        let mut out = Vec::new();
+        let code = with(&file, &[("linux", memory)], &mut out, &log);
+        assert_eq!(out.is_empty(), code != EXIT_OK);
+        let error = lines
+            .objects()
+            .iter()
+            .find(|o| text(o, "event") == "start.failed")
+            .map(|o| text(o, "error"));
+        (code, error)
+    }
+
+    fn entries(dir: &Path) -> Vec<PathBuf> {
+        let mut entries: Vec<_> = fs::read_dir(dir)
+            .expect("list")
+            .map(|e| e.expect("an entry").path())
+            .collect();
+        entries.sort();
+        entries
+    }
+
+    /// A root the first run would refuse is refused here, before anything
+    /// is made.
+    #[test]
+    fn a_store_root_that_would_be_refused_is_refused() {
+        type Break = fn(&Path) -> PathBuf;
+        let cases: [(&str, Break); 5] = [
+            ("no group or other permission", |s| {
+                fs::create_dir(s.join("s")).expect("mkdir");
+                chmod(&s.join("s"), 0o750);
+                s.join("s")
+            }),
+            ("must be a directory", |s| {
+                fs::write(s.join("s"), "").expect("write");
+                s.join("s")
+            }),
+            // Missing, below a directory anyone may write.
+            ("not be writable by its group or others", |s| {
+                fs::create_dir(s.join("open")).expect("mkdir");
+                chmod(&s.join("open"), 0o777);
+                s.join("open/a/s")
+            }),
+            // The same, reached through a symlink.
+            ("not be writable by its group or others", |s| {
+                fs::create_dir_all(s.join("open/private")).expect("mkdir");
+                chmod(&s.join("open"), 0o777);
+                symlink(s.join("open/private"), s.join("link")).expect("symlink");
+                s.join("link/s")
+            }),
+            ("No such file", |s| {
+                symlink(s.join("nowhere"), s.join("s")).expect("symlink");
+                s.join("s")
+            }),
+        ];
+        for (want, broken) in cases {
+            let scratch = Scratch::new();
+            let store = broken(scratch.path());
+            let (code, error) = check(&scratch, &store);
+            let error = error.unwrap_or_else(|| panic!("{want}: no error"));
+            assert_eq!(code, EXIT_CONFIG, "{error}");
+            assert!(error.starts_with("store.root: "), "{error}");
+            assert!(error.contains(want), "{want}: {error}");
+            for made in ["w", "i"] {
+                assert!(!scratch.path().join(made).exists(), "{want}: {made}");
+            }
+            assert!(!scratch.path().join("open/a").exists());
+        }
+    }
+
+    /// Whether this process is root, which the modes do not bind.
+    fn is_root() -> bool {
+        let me = fs::metadata("/proc/self").expect("/proc/self");
+        std::os::unix::fs::MetadataExt::uid(&me) == 0
+    }
+
+    /// The rules hold but the runner cannot write there: refused here as by
+    /// the store itself, whose own answer is the measure, so that this test
+    /// says something as root too.
+    #[test]
+    fn a_store_root_the_runner_cannot_use_is_refused() {
+        // The mode of the directory `d`, the root in it or itself, and
+        // whether a user that is not root can use that.
+        for (mode, root, ok) in [
+            (0o500, "d", false),
+            (0o600, "d", false),
+            (0o000, "d", false),
+            // The store syncs its root, which opens it for reading.
+            (0o300, "d", false),
+            (0o700, "d", true),
+            (0o500, "d/s", false),
+            (0o500, "d/a/s", false),
+            (0o600, "d/s", false),
+            (0o000, "d/s", false),
+            (0o300, "d/a/s", true),
+        ] {
+            let scratch = Scratch::new();
+            let dir = scratch.path().join("d");
+            let store = scratch.path().join(root);
+            fs::create_dir(&dir).expect("mkdir");
+            chmod(&dir, mode);
+            let (code, error) = check(&scratch, &store);
+            let mode_after = fs::metadata(&dir).expect("stat").permissions().mode() & 0o7777;
+            chmod(&dir, 0o700);
+            let made = entries(&dir);
+            chmod(&dir, mode);
+            let opened = FsStore::open(&store).map(drop);
+            chmod(&dir, 0o700);
+
+            let case = format!("{root}, {mode:o}: {error:?}, the store: {opened:?}");
+            assert_eq!(code == EXIT_OK, opened.is_ok(), "{case}");
+            assert_eq!(code == EXIT_OK, ok || is_root(), "{case}");
+            assert_eq!(mode_after, mode, "{case}");
+            assert_eq!(made, [] as [PathBuf; 0], "{case}");
+            if let Some(error) = error {
+                assert_eq!(code, EXIT_CONFIG, "{case}");
+                let at = format!("store.root: {}: ", dir.display());
+                assert!(error.starts_with(&at), "{case}");
+                assert!(error.contains("Permission denied"), "{case}");
+                assert!(!scratch.path().join("w").exists(), "{case}");
+            }
+        }
+    }
+
+    /// The directories of the system above a missing root.
+    #[test]
+    fn a_store_root_below_a_system_directory_is_refused() {
+        for (above, store) in [
+            ("/", "/boneli-no-such/store"),
+            ("/srv", "/srv/boneli-no-such/store"),
+            ("/root", "/root/store"),
+        ] {
+            let there = Path::new(above).exists();
+            let (code, error) = check(&Scratch::new(), Path::new(store));
+            // Nothing is made, also where root may.
+            assert!(!Path::new("/boneli-no-such").exists());
+            assert!(!Path::new("/srv/boneli-no-such").exists());
+            if is_root() {
+                // Root may write there, or in a user namespace may not.
+                let refused = error.is_some_and(|e| e.starts_with("store.root: "));
+                assert_eq!(code == EXIT_CONFIG, refused, "{store}");
+                continue;
+            }
+            assert_eq!(code, EXIT_CONFIG, "{store}");
+            let error = error.expect("an error");
+            let at = if there { above } else { "/" };
+            assert!(error.starts_with(&format!("store.root: {at}: ")), "{error}");
+            assert!(error.contains("Permission denied"), "{error}");
+        }
+    }
+
+    /// A missing root is fine where a run may make it, and is not made.
+    #[test]
+    fn a_missing_store_root_is_not_made() {
+        let scratch = Scratch::new();
+        for store in ["s", "deep/er/s"] {
+            let store = scratch.path().join(store);
+            assert_eq!(check(&scratch, &store), (EXIT_OK, None));
+            assert!(!store.exists());
+        }
+        assert!(!scratch.path().join("deep").exists());
+    }
+
+    /// A store another process holds passes, and is left as it is.
+    #[test]
+    fn a_held_store_is_ok() {
+        let scratch = Scratch::new();
+        let root = scratch.path().join("s");
+        let held = FsStore::open(&root).expect("the store");
+        let before = entries(&root);
+        assert_eq!(check(&scratch, &root), (EXIT_OK, None));
+        assert_eq!(entries(&root), before);
+        FsStore::open(&root).expect_err("still held");
+        drop(held);
+    }
+}

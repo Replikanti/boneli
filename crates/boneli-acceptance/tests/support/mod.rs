@@ -10,7 +10,7 @@
 //!   with the static shim, the `file://` fixture repository and its
 //!   `GitCli`, an evidence store in memory and the pinned binary;
 //! - [`egress`]: the real `boneli-egress` on a socket of its own, and
-//!   `EgressProcess`, the `Egress` port over it (ADR-072, D8);
+//!   `RecordedEgress`, the `Egress` port over it (ADR-072, D8);
 //! - [`tally`]: `SocketTally`, the `Tally` port on Unix sockets (ADR-072,
 //!   D12);
 //! - [`env_builder`]: the env builder's rig on the real adapters, run by

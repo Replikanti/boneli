@@ -139,7 +139,7 @@ name: oci-acceptance
 # The job pulls postgres:17 into a store of its own (index and
 # manifest), 2 more Docker Hub requests, so at most 41 per architecture
 # per run in all.
-# Not a required check. `pull_request` runs it for seven paths only. This
+# Not a required check. `pull_request` runs it for nine paths only. This
 # file: GitHub dispatches `workflow_dispatch` only for workflows already on
 # the default branch, so the PR that adds or edits this file runs it
 # before merge. And `crates/boneli-data-postgres/**` (ADR-048, D8): the
@@ -156,6 +156,10 @@ name: oci-acceptance
 # And for `crates/boneli-shim/**` (ADR-062): the `agent::` and `replica::`
 # pods run claude and the replica's commands under the shim, and a shim
 # that is not dumpable changes every such exec.
+# And for `crates/boneli-cli/**` and `crates/boneli-egress-process/**`
+# (ADR-093): the program's adapter, its sweep of a killed process's pod and
+# the egress adapter on the real proxy run only here, in a step of their
+# own that pulls nothing.
 # And for `crates/boneli-acceptance/**`: its pod targets, and the code they
 # share with the Claude Code live run (`tests/support/`, ADR-053 part 3b),
 # run only here; the live run itself runs by hand, in no workflow.
@@ -175,6 +179,8 @@ on:
       - crates/boneli-replica-toml/**
       - crates/boneli-verifier-replica/**
       - crates/boneli-shim/**
+      - crates/boneli-cli/**
+      - crates/boneli-egress-process/**
       - crates/boneli-acceptance/**
 
 concurrency:
@@ -222,6 +228,7 @@ jobs:
         run: |
           cargo test -p boneli-oci --test boneli_oci_tests --no-run
           cargo test -p boneli-acceptance --test boneli_acceptance_sandbox --no-run
+          cargo test -p boneli-cli -p boneli-egress-process --no-run
       # The shim as it ships, static for musl, as the sandbox legs of
       # ci.yml build it (ADR-050, D8): the agent pod tests run claude under
       # it. No `--target` build is in the AppArmor profile, and the shim
@@ -314,6 +321,18 @@ jobs:
             --skip pod_order::fixture --skip pod_order::fixture_control --skip pod_order::cal_diy \
             --skip pod_order::summary \
             --skip agent::env_builder::vitest_cal_diy --skip agent::env_builder::vitest_documenso
+      # ADR-093 (#32): `boneli check` on the real adapter, the sweep of a
+      # killed process's pod, and the egress adapter on the real proxy: its
+      # contract suite and one log compared byte for byte, with one
+      # connection to registry.npmjs.org. The log lines of `boneli` and the
+      # proxy's are printed. Also when a step above failed.
+      - name: Run the CLI and its egress adapter
+        if: ${{ !cancelled() }}
+        run: |
+          XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
+            env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
+            BONELI_EGRESS_BINARY=target/release/boneli-egress \
+            cargo test -p boneli-cli -p boneli-egress-process -- --ignored --nocapture
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times
       # and the targets' SHA-256 are printed. They need no host preparation.
