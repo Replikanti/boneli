@@ -3295,16 +3295,16 @@
    "title": "Fix gate: close the per-fix probe's gaps for added files, fixes over the cap and files a fix breaks but does not change",
    "epic": null,
    "order": 129,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "68daa916",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": 328,
-   "note": "PR 1 #328 merged (46d7b1df); PR 2 next",
-   "updated_at": "2026-12-17T02:00:35+00:00",
+   "pr": 336,
+   "note": "PR #336 open",
+   "updated_at": "2026-12-17T04:09:39+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3542,14 +3542,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T06:45:06+00:00",
-   "issue": 296,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #320 open"
-  },
   {
    "at": "2026-12-16T08:18:36+00:00",
    "issue": 305,
@@ -3941,6 +3933,14 @@
    "to": "done",
    "by": "679affae",
    "note": null
+  },
+  {
+   "at": "2026-12-17T04:09:39+00:00",
+   "issue": 314,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #336 open"
   }
  ],
  "open": [
@@ -3974,7 +3974,7 @@
   334
  ],
  "xopen": [],
- "updated_at": "2026-12-17T03:21:00+00:00",
+ "updated_at": "2026-12-17T04:09:39+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
