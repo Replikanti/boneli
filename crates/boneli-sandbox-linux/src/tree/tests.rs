@@ -1554,6 +1554,7 @@ fn failure_details_are_never_blank() {
 /// A tree that changed while it was read is the host's at the seal too
 /// (review run 1 of #317, finding 3): the seal reads a frozen pod, and
 /// three of the `Changed` sites look at the runner's own layer directory.
+/// A file type the walk does not know (ADR-089) is the walk's gap.
 #[test]
 fn problem_origins() {
     use FaultOrigin::{Host, Workload};
@@ -1561,6 +1562,7 @@ fn problem_origins() {
         (Problem::Symlink, Workload),
         (Problem::MountPoint, Workload),
         (Problem::Special, Workload),
+        (Problem::UnknownType { mode: 0o170_000 }, Host),
         (Problem::NotADirectory, Workload),
         (Problem::Unreadable, Workload),
         (Problem::Changed, Host),

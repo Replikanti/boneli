@@ -91,7 +91,9 @@ wherever an error type of a lower layer becomes a port error:
   rules are `Workload`: symlink, mount point, special file, not a
   directory, unreadable, no entries, no paths, overlap, too many nodes,
   names or bytes, a path too long, the layer disk budget. `Changed`,
-  `TotalDiskBudget`, `Target`, `Stopped`, `Format` and `Io` are `Host`.
+  `TotalDiskBudget`, `Target`, `Stopped`, `Format` and `Io` are `Host`,
+  and so is ADR-089's `UnknownType`, a file type the walk does not know:
+  that is the walk's gap, not a node the workload can make.
   `Changed` is `Host` for every read: the export, `copy_out` and the seal
   all read a frozen pod (`Pod::read` freezes the cgroup before the seal's
   copy as before the export's), so the workload cannot change the tree
@@ -347,7 +349,10 @@ status. The smallest typed shape is one `bool`:
 - `ReplicaError::Failed { timed_out }`, set when a command of the
   adapter's own ended at `TOOL_WALL_MS`, 120 s (review run 2 of #317,
   finding 3): the `rm` and the read of a suite's report, a plant, the
-  code-check probe's look, write and read-back.
+  code-check probe's look, write and read-back, and for a file the base
+  lacks (ADR-091 D1) its create and removal. A create whose output names
+  directories it cannot have made is `Host`: the runner's own script
+  printed it, so the fault is not shown to be the workload's.
 - `DataError::Failed { timed_out }`, set by `from_exec` for every step
   that ended `TimedOut`: a restore at its full `wall_ms` (`Workload`)
   as much as an append cut by `transfer_ms` (by the rule below).
@@ -357,7 +362,8 @@ status. The smallest typed shape is one `bool`:
 
 A command of the adapter's own (the `rm` and the read of a suite's
 report, the discovery's `find`, a plant, the code-check probe's look,
-write and read-back, the scratch reset, the data adapter's seed file
+write and read-back, its create and removal of a file the base lacks,
+the scratch reset, the data adapter's seed file
 writes, at the full wall limit or one `transfer_ms` cut) runs inside
 the pod, under the pod's `cpu_millis`, which the configuration chose and
 its services share. So a clock that ends it is not the host's alone: a
@@ -475,7 +481,7 @@ the configuration pinned that does not exist) no longer is.
   `prepare-broker-is-the-runners`, `prepare_without_egress_has_no_broker`,
   `artifacts_need_the_runners_fetcher` and D6's tests.
 - **Positive:** every construction site states a side. Of the 52 runtime
-  errors and the 19 tree problems, each was decided in a `match`, not
+  errors and the 20 tree problems, each was decided in a `match`, not
   left to a default.
 - **Negative:** on kernels before 6.13, and under `pids_localevents`,
   every `EAGAIN` start is `Host` (D2): a workload that fills its own

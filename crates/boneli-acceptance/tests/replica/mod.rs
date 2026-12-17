@@ -812,6 +812,7 @@ fn quiet_block_only_for_failed_suite_commands() {
             Vec::new()
         },
         refusals: boneli_app::Refusals::none(),
+        throttled: false,
     };
     let cases = [
         ("baseline unit", ExitStatus::Code(1), true, true),
