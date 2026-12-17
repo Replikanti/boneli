@@ -258,12 +258,80 @@ pub fn assert_own_fds(before: &std::collections::BTreeSet<FdEntry>, what: &str) 
     );
 }
 
-/// The pids of this process's children, from every thread's list.
+/// The pids of this process's children, in ascending order, from the
+/// parent field of every `/proc/<pid>/stat`.
+///
+/// Not from the `children` file of each thread in `/proc/self/task`: that
+/// listing is cut short when the thread the kernel stands on exits during
+/// it (`next_tid` returns nothing for a task that is no longer alive), so
+/// the threads after it and their children are missing, and a child whose
+/// parent thread exits between two reads moves to another thread's list,
+/// which may have been read already. `/proc` lists processes by pid number,
+/// and the parent field is the process, not the thread (#337). A `/proc`
+/// mounted with `hidepid` may hide a child that is not dumpable.
+///
+/// It reads a file of every process on the host, which a starved host
+/// stretches to a second, so a loop that waits for a short-lived child
+/// polls [`glimpse_children`] instead.
 pub fn children() -> Vec<i32> {
+    // This process as `/proc` names it, which is what the parent fields say
+    // even where the `/proc` mount is of another PID namespace.
+    let me = std::fs::read_link("/proc/self")
+        .ok()
+        .and_then(|link| link.to_str()?.parse::<u32>().ok())
+        .expect("a pid in /proc/self");
+    let mut pids = Vec::new();
+    for entry in std::fs::read_dir("/proc").expect("list /proc") {
+        let entry = entry.expect("a /proc entry");
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let stat = match std::fs::read(format!("/proc/{pid}/stat")) {
+            Ok(stat) => stat,
+            Err(e) if is_no_child(&e) => continue,
+            // Skipping it could hide a live child.
+            Err(e) => panic!("read /proc/{pid}/stat: {e}"),
+        };
+        if parent_of(&stat) == Some(me) {
+            pids.push(pid);
+        }
+    }
+    pids.sort_unstable();
+    pids
+}
+
+/// Whether a failed read of `/proc/<pid>/stat` says that the process is no
+/// child of this one: it ended before the open (ENOENT) or between the open
+/// and the read (ESRCH), or the mount hides it as another user's (EPERM).
+/// Not so EMFILE and the like, which say nothing about the process.
+fn is_no_child(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ENOENT | libc::ESRCH | libc::EPERM | libc::EACCES)
+    )
+}
+
+/// The parent pid in the text of `/proc/<pid>/stat`: the second field after
+/// the command name, which sits in parentheses, may hold spaces, `)` and
+/// bytes that are not UTF-8, so the fields are counted from the last `)`.
+fn parent_of(stat: &[u8]) -> Option<u32> {
+    let close = stat.iter().rposition(|&b| b == b')')?;
+    let rest = std::str::from_utf8(&stat[close + 1..]).ok()?;
+    rest.split_ascii_whitespace().nth(1)?.parse().ok()
+}
+
+/// The children that the `children` files of this process's threads show,
+/// in ascending order, each once. Cheap, however many processes the host
+/// runs, but it may miss a live child while a thread ends ([`children`]
+/// says how): only for loops that poll again, never for a verdict.
+pub fn glimpse_children() -> Vec<i32> {
     let mut pids = Vec::new();
     for task in std::fs::read_dir("/proc/self/task")
-        .into_iter()
-        .flatten()
+        .expect("list /proc/self/task")
         .flatten()
     {
         let list = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
@@ -272,14 +340,20 @@ pub fn children() -> Vec<i32> {
                 .filter_map(|p| p.parse::<i32>().ok()),
         );
     }
+    // A child that moves to another thread during the walk is read twice.
+    pids.sort_unstable();
+    pids.dedup();
     pids
 }
 
-/// The first child that appears within `bound` (a hang bound).
+/// The first child that appears within `bound` (a hang bound). It polls
+/// the cheap listing: its callers look for a child that lives 1.5 s, and
+/// two scans by [`children`] can take longer than that on a starved host
+/// (#337). A child that one look misses is there at the next.
 pub fn wait_for_child(bound: std::time::Duration) -> i32 {
     let deadline = std::time::Instant::now() + bound;
     loop {
-        if let Some(&pid) = children().first() {
+        if let Some(&pid) = glimpse_children().first() {
             return pid;
         }
         assert!(
@@ -715,4 +789,395 @@ fn assert_no_children_names_a_live_child() {
     // own, so only this one is checked.
     let pid = i32::try_from(child.id()).expect("a pid");
     assert!(!children().contains(&pid), "{pid} reaped");
+}
+
+/// A child that is killed and reaped when dropped, also when its test
+/// panics: a `sleep` left behind would hold the test binary's output open
+/// for its 60 s and fail the next host test.
+struct Kid(std::process::Child);
+
+impl Kid {
+    fn pid(&self) -> i32 {
+        i32::try_from(self.0.id()).expect("a pid")
+    }
+}
+
+impl Drop for Kid {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A `sleep` child that outlives any test that does not end it.
+fn sleep_child() -> Kid {
+    Kid(std::process::Command::new("/bin/sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn sleep"))
+}
+
+/// A child with a child of its own, a `sleep` whose pid the shell prints:
+/// the grandchild, which holds none of the test's output, should it be left.
+fn shell_with_a_child() -> (Kid, i32) {
+    let mut shell = Kid(std::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!; wait"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sh"));
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(shell.0.stdout.take().expect("stdout")),
+        &mut line,
+    )
+    .expect("the grandchild's pid");
+    let grandchild: i32 = line.trim().parse().expect("a pid");
+    (shell, grandchild)
+}
+
+/// Sets a flag when dropped, also when the test panics, so a thread that
+/// loops until it is set ends and the scope that joined it can unwind.
+struct SetOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for SetOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The parent field is found after the last `)`, whatever the command name
+/// holds: spaces, parentheses, a fake `) S 1` tail, bytes that are not
+/// UTF-8. A line with no parent field gives nothing.
+#[test]
+fn parent_of_reads_the_field_after_the_last_parenthesis() {
+    let cases: [(&[u8], Option<u32>); 8] = [
+        (b"123 (sleep) S 45 123 123 0 -1 4194304", Some(45)),
+        (b"123 (a b) S 45 123", Some(45)),
+        (b"123 (a) S 1 (b) S 77 5 5 0", Some(77)),
+        (b"123 (a) S 1 2 3 \xff) S 88 5 5", Some(88)),
+        (b"123 (\xff\xfe) R 8 8 8 0", Some(8)),
+        (b"123 (no tail)", None),
+        (b"123 (x) S", None),
+        (b"123 (x) S nope 1", None),
+    ];
+    for (stat, want) in cases {
+        assert_eq!(parent_of(stat), want, "{:?}", String::from_utf8_lossy(stat));
+    }
+    assert_eq!(parent_of(b"no parentheses at all"), None);
+    assert_eq!(parent_of(b""), None);
+}
+
+/// A process that ends between the open and the read of its stat file is
+/// skipped, and so is one that ended before; an error that says nothing
+/// about the process is not.
+#[test]
+fn only_errors_about_the_process_skip_it() {
+    let _kids = share_children();
+    assert_children_shared();
+    let child = sleep_child();
+    let mut stat =
+        std::fs::File::open(format!("/proc/{}/stat", child.pid())).expect("open the stat file");
+    drop(child);
+    let ended = std::io::Read::read_to_end(&mut stat, &mut Vec::new()).expect_err("reaped");
+    assert!(is_no_child(&ended), "{ended:?}");
+    for (errno, want) in [
+        (libc::ENOENT, true),
+        (libc::ESRCH, true),
+        (libc::EPERM, true),
+        (libc::EMFILE, false),
+        (libc::ENFILE, false),
+        (libc::ENOMEM, false),
+    ] {
+        let e = std::io::Error::from_raw_os_error(errno);
+        assert_eq!(is_no_child(&e), want, "{e:?}");
+    }
+}
+
+/// The children of every thread are listed, the main thread's, a spawned
+/// thread's and a thread's that ended, and a grandchild is not.
+#[test]
+fn children_lists_what_every_thread_started() {
+    let _kids = share_children();
+    assert_children_shared();
+    let mine = sleep_child();
+    let (started, theirs) = std::sync::mpsc::channel();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let other = std::thread::spawn(move || {
+        let child = sleep_child();
+        started.send(child.pid()).expect("send");
+        released.recv().expect("released");
+        child
+    });
+    let theirs = theirs.recv().expect("the other thread's child");
+    let (shell, grandchild) = shell_with_a_child();
+    let kids = children();
+    // SAFETY: kill takes plain integers; the grandchild is a `sleep` of ours.
+    unsafe { libc::kill(grandchild, libc::SIGKILL) };
+    assert!(kids.contains(&mine.pid()), "{kids:?}");
+    assert!(kids.contains(&theirs), "{kids:?}");
+    assert!(kids.contains(&shell.pid()), "{kids:?}");
+    assert!(!kids.contains(&grandchild), "{grandchild} in {kids:?}");
+    assert!(kids.windows(2).all(|w| w[0] < w[1]), "ascending: {kids:?}");
+    release.send(()).expect("release");
+    let theirs = other.join().expect("join");
+    // The thread has ended and its child is another thread's now.
+    let kids = children();
+    assert!(kids.contains(&mine.pid()), "{kids:?}");
+    assert!(kids.contains(&theirs.pid()), "{kids:?}");
+}
+
+/// The cheap listing shows a child of a thread that lives and of one that
+/// has ended, in ascending order and once each, and no grandchild. It may
+/// miss a child while other tests' threads end, so it is asked again until
+/// it shows all three, as [`wait_for_child`] does.
+#[test]
+fn glimpse_children_shows_each_child_when_asked_again() {
+    let _kids = share_children();
+    assert_children_shared();
+    let mine = sleep_child();
+    let theirs = std::thread::spawn(sleep_child).join().expect("join");
+    let (shell, grandchild) = shell_with_a_child();
+    let deadline = std::time::Instant::now() + SETUP_TIMEOUT;
+    let kids = loop {
+        let kids = glimpse_children();
+        if [&mine, &theirs, &shell]
+            .iter()
+            .all(|kid| kids.contains(&kid.pid()))
+        {
+            break kids;
+        }
+        assert!(std::time::Instant::now() < deadline, "last saw {kids:?}");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    // SAFETY: kill takes plain integers; the grandchild is a `sleep` of ours.
+    unsafe { libc::kill(grandchild, libc::SIGKILL) };
+    assert!(!kids.contains(&grandchild), "{grandchild} in {kids:?}");
+    assert!(kids.windows(2).all(|w| w[0] < w[1]), "ascending: {kids:?}");
+}
+
+/// A child that has ended and is not reaped is still a child, until it is.
+#[test]
+fn children_lists_a_zombie_until_it_is_reaped() {
+    let _kids = share_children();
+    assert_children_shared();
+    let mut child = Kid(std::process::Command::new("/bin/true")
+        .spawn()
+        .expect("spawn true"));
+    let pid = child.pid();
+    let deadline = std::time::Instant::now() + SETUP_TIMEOUT;
+    loop {
+        let stat = std::fs::read(format!("/proc/{pid}/stat")).expect("stat");
+        let close = stat.iter().rposition(|&b| b == b')').expect("a name");
+        if stat[close + 2] == b'Z' {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "true did not end");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(children().contains(&pid), "a zombie is listed");
+    child.0.wait().expect("reap");
+    assert!(!children().contains(&pid), "gone once reaped");
+}
+
+/// A child whose command name holds `)`, spaces and a byte that is not
+/// UTF-8 is listed: its stat line is the one a parser can get wrong.
+#[test]
+fn children_lists_a_child_with_a_hostile_command_name() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+    let _kids = share_children();
+    assert_children_shared();
+    let dir = std::env::temp_dir().join(format!("boneli-sys-comm-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let name: &[u8] = b"a) S 1 2 3 \xff)";
+    let link = dir.join(std::ffi::OsStr::from_bytes(name));
+    let _ = std::fs::remove_file(&link);
+    std::os::unix::fs::symlink("/bin/sleep", &link).expect("symlink");
+    let child = Kid(std::process::Command::new(&link)
+        .arg0("sleep")
+        .arg("60")
+        .spawn()
+        .expect("spawn through the link"));
+    std::fs::remove_dir_all(&dir).expect("remove the dir");
+    // `exec` lets `spawn` return before it sets the command name
+    // (fs/exec.c, `begin_new_exec`: the old memory and the close-on-exec
+    // descriptors go first), so the name is awaited, as long as a starved
+    // host may take.
+    let deadline = std::time::Instant::now() + SETUP_TIMEOUT;
+    loop {
+        let comm = std::fs::read(format!("/proc/{}/comm", child.pid())).expect("comm");
+        if comm.strip_suffix(b"\n") == Some(name) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the kernel shows {comm:?}, not the name of the link"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    let kids = children();
+    assert!(kids.contains(&child.pid()), "{} in {kids:?}", child.pid());
+}
+
+/// Processes that end while `/proc` is read do not fail the listing or hide
+/// a child: another thread starts and reaps `true` over and over.
+#[test]
+fn children_ignores_processes_ending_during_the_listing() {
+    let _kids = share_children();
+    assert_children_shared();
+    let child = sleep_child();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let stopper = SetOnDrop(&stop);
+        s.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Acquire) {
+                std::process::Command::new("/bin/true")
+                    .status()
+                    .expect("run true");
+            }
+        });
+        for _ in 0..10 {
+            assert!(children().contains(&child.pid()));
+        }
+        drop(stopper);
+    });
+}
+
+/// The time the statistical tests below spend on rounds once they have run
+/// their minimum: a starved host, where a round takes seconds (24 spinners
+/// at 300 %: 0.6 s and 1.3 s), runs fewer rounds, never a failing one.
+const ROUNDS_BUDGET: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// A child is found while the thread that started it ends: the kernel
+/// then moves it to another thread's list, which a reader of per-thread
+/// lists may have read already (#337). The lister is inside a call when
+/// the thread ends; 39 of 100 rounds missed the child with the old reader
+/// (host kernel 7.3.6), so 30 rounds miss it with probability 4e-7.
+#[test]
+fn children_found_while_their_parent_thread_ends() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _kids = share_children();
+    assert_children_shared();
+    let began = std::time::Instant::now();
+    for round in 0..30u64 {
+        if round >= 5 && began.elapsed() > ROUNDS_BUDGET {
+            break;
+        }
+        let (started, child) = std::sync::mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            started.send(sleep_child()).expect("send");
+            std::thread::park();
+        });
+        let child = child.recv().expect("the owner's child");
+        let pid = child.pid();
+        let (begun, stop, missed) = (
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        );
+        std::thread::scope(|s| {
+            let stopper = SetOnDrop(&stop);
+            let lister = s.spawn(|| {
+                loop {
+                    begun.store(true, Ordering::Release);
+                    if !children().contains(&pid) {
+                        missed.store(true, Ordering::Relaxed);
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                }
+            });
+            while !begun.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            // Ends the owner at a different point of the call each round.
+            let wait = std::time::Duration::from_micros(round * 37 % 200);
+            let from = std::time::Instant::now();
+            while from.elapsed() < wait {
+                std::hint::spin_loop();
+            }
+            owner.thread().unpark();
+            owner.join().expect("owner");
+            drop(stopper);
+            lister.join().expect("lister");
+        });
+        assert!(
+            !missed.load(Ordering::Relaxed),
+            "round {round}: the child was not listed"
+        );
+    }
+}
+
+/// A child is found while threads older than the lister end: the old reader
+/// walked `/proc/self/task`, which stops at the thread the kernel stands
+/// on when that one ends, so the younger threads and their children were
+/// missing (#337). Four listers each own a child; 128 older threads end
+/// from the youngest on. 20 of 100 rounds missed a child with the old
+/// reader (host kernel 7.3.6), so 50 rounds miss it with probability 1e-5.
+#[test]
+fn children_found_while_older_threads_end() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let _kids = share_children();
+    assert_children_shared();
+    let began = std::time::Instant::now();
+    for round in 0..50 {
+        if round >= 3 && began.elapsed() > ROUNDS_BUDGET {
+            break;
+        }
+        let older: Vec<_> = (0..128)
+            .map(|_| std::thread::spawn(std::thread::park))
+            .collect();
+        let (begun, stop, missed) = (
+            AtomicUsize::new(0),
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+        );
+        let (ready, listers_ready) = std::sync::mpsc::channel::<()>();
+        std::thread::scope(|s| {
+            let stopper = SetOnDrop(&stop);
+            let listers: Vec<_> = (0..4)
+                .map(|_| {
+                    let ready = ready.clone();
+                    let (begun, stop, missed) = (&begun, &stop, &missed);
+                    s.spawn(move || {
+                        let child = sleep_child();
+                        ready.send(()).expect("ready");
+                        // So the wait below ends if a lister fails to start.
+                        drop(ready);
+                        loop {
+                            begun.fetch_add(1, Ordering::AcqRel);
+                            if !children().contains(&child.pid()) {
+                                missed.store(true, Ordering::Relaxed);
+                            }
+                            if stop.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                    })
+                })
+                .collect();
+            drop(ready);
+            for _ in 0..4 {
+                listers_ready.recv().expect("a lister is ready");
+            }
+            while begun.load(Ordering::Acquire) < 4 {
+                std::hint::spin_loop();
+            }
+            for thread in older.iter().rev() {
+                thread.thread().unpark();
+            }
+            for thread in older {
+                thread.join().expect("older thread");
+            }
+            drop(stopper);
+            for lister in listers {
+                lister.join().expect("lister");
+            }
+        });
+        assert!(
+            !missed.load(Ordering::Relaxed),
+            "round {round}: a child was not listed"
+        );
+    }
 }
