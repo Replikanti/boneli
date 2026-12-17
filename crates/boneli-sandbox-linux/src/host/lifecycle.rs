@@ -36,6 +36,17 @@ fn entries(dir: &str) -> usize {
     fs::read_dir(dir).expect("list").count()
 }
 
+/// The threads of this process, from the `Threads:` line of its status:
+/// the kernel's own count, where a listing of `/proc/self/task` misses a
+/// live thread when an older one ends during it (#342).
+fn thread_count() -> usize {
+    let status = fs::read_to_string("/proc/self/status").expect("read the status");
+    let count = status.lines().find_map(|l| l.strip_prefix("Threads:"));
+    count
+        .and_then(|n| n.trim().parse().ok())
+        .expect("a Threads line")
+}
+
 impl Held {
     fn now(host: &Host) -> Held {
         // Another process's pods come and go meanwhile.
@@ -52,7 +63,7 @@ impl Held {
         drop(parent);
         Held {
             descriptors: entries("/proc/self/fd"),
-            threads: entries("/proc/self/task"),
+            threads: thread_count(),
             cgroups,
             pod_dirs: host.pod_dirs(),
             leases: leases(&host.leases).live,

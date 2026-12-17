@@ -3401,6 +3401,12 @@ fn wait_for_cpu(what: &str, mut ready: impl FnMut() -> Result<(), String>) -> Du
 
 /// The threads of `pid` in the probe's spin, by their name: libtest's own
 /// threads, whose number depends on the CPUs it sees, do not count.
+///
+/// A listing of `/proc/<pid>/task` can miss a thread only if an older one
+/// ends during it (#342, `support/threads.rs`). The threads older than the
+/// spinners are libtest's main thread and the test's, which joins them
+/// (`probe::spin`), so none ends while they run; and a spinner missed all
+/// the same could only fail a caller, which wants all [`SPINNERS`].
 fn spinners(pid: i32) -> usize {
     let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
         return 0;

@@ -15,6 +15,15 @@ use super::{Factor, Unit, WITNESS_CALIBRATION, factor, reader_thread, reference,
 const REST_SLICE: Duration = Duration::from_millis(100);
 
 /// The thread ids of this process now.
+///
+/// A listing of `/proc/self/task` can miss a thread only if an older one
+/// ends during it (#342). The thread looked for is a load's reader, after
+/// that load expired: older than it are the main, the test and the witness
+/// thread and those of the running pods, which live until the test ends,
+/// and those of a witness exec that ran when the load began, which ended
+/// long before the load's limit. The one test that loads runs alone in its
+/// job (#271). A reader missed all the same could only fail the test: the
+/// next load of its file is refused while it runs (ADR-059, D2).
 pub fn thread_ids() -> BTreeSet<i32> {
     let Ok(tasks) = fs::read_dir("/proc/self/task") else {
         return BTreeSet::new();

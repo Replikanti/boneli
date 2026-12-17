@@ -9,6 +9,7 @@ pub mod gated;
 pub mod probe;
 pub mod rootfs;
 pub mod run_delay;
+pub mod threads;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
