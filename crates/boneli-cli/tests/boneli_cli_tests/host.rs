@@ -294,6 +294,60 @@ fn a_program_on_a_noexec_mount_is_refused() {
     }
 }
 
+/// The last error of `boneli check` with these two directories, in a root
+/// of its own ([`in_own_root`]) that has the program as `/boneli`.
+fn check_store(work: &str, store: &str) -> String {
+    let file = format!(
+        "work = \"{work}\"\n[store]\nroot = \"{store}\"\n[images]\nroot = \"/images\"\n\
+         [sandbox.linux]\nshim = \"/shim\"\n[egress]\nbinary = \"/egress\"\n"
+    );
+    fs::write("/boneli.toml", file).expect("write");
+    let out = Command::new("/boneli")
+        .args(["check", "--config", "/boneli.toml"])
+        // There is no `/dev/null` there.
+        .stdin(Stdio::inherit())
+        .output()
+        .expect("run boneli");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let lines = events(&out.stderr);
+    text(lines.last().expect("a line"), "error")
+}
+
+/// What only a mount shows of the run store's root: a file system that is
+/// read-only, whatever the modes say, and a second name for a directory.
+/// The refusals are the configuration's, so nothing needs a sandbox.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn mounts_at_the_store_root_are_seen() {
+    let mounts = format!(
+        ": > boneli; mount --bind '{}' boneli
+        mkdir -p ro rw/a/w again; mount -t tmpfs -o mode=0755 none ro
+        mkdir -m 0700 ro/s; mount -o remount,bind,ro ro; mount --bind rw again",
+        env!("CARGO_BIN_EXE_boneli")
+    );
+    if !in_own_root("host::mounts_at_the_store_root_are_seen", &mounts) {
+        return;
+    }
+    for store in ["/ro/s", "/ro/new"] {
+        let why = check_store("/work", store);
+        assert!(why.starts_with("store.root: /ro"), "{why}");
+        assert!(why.contains("Read-only file system"), "{why}");
+    }
+    // The same on a writable one gets past it.
+    let why = check_store("/work", "/rw/s");
+    assert!(why.starts_with("egress.binary"), "{why}");
+
+    for (work, store, want) in [
+        ("/rw/a/w", "/again/a/w", "be the directory of work"),
+        ("/rw/a/new", "/again/a/new", "be the directory of work"),
+        ("/rw/a", "/again/a/w/s", "lie inside work"),
+        ("/rw/a/w", "/again", "work must not lie inside store.root"),
+    ] {
+        let why = check_store(work, store);
+        assert!(why.contains(want), "{work} {store}: {why}");
+    }
+}
+
 /// `work` on a file system a dead process filled: the start removes that
 /// one's directory first and then has room for its own. On one that others
 /// filled it fails, and leaves no directory of its own.

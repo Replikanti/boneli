@@ -264,6 +264,117 @@ fn work_path_length_bound() {
     ));
 }
 
+/// [`LEAST`] with the three directories.
+fn dirs(work: &str, store: &str, images: &str) -> String {
+    LEAST
+        .replacen("\"/w\"", &format!("\"{work}\""), 1)
+        .replacen("\"/s\"", &format!("\"{store}\""), 1)
+        .replacen("\"/i\"", &format!("\"{images}\""), 1)
+}
+
+/// `work` and the two stores each take or remove names in their directory
+/// as their own, so none may be, hold or lie in another.
+#[test]
+fn the_directories_are_apart() {
+    for (work, store, images, want) in [
+        (
+            "/a",
+            "/a",
+            "/i",
+            "store.root must not be the directory of work",
+        ),
+        (
+            "/a",
+            "/s",
+            "/a",
+            "images.root must not be the directory of work",
+        ),
+        (
+            "/w",
+            "/a",
+            "/a",
+            "images.root must not be the directory of store.root",
+        ),
+        // The sweep would take it for a dead process's.
+        (
+            "/a",
+            "/a/p-1-1",
+            "/i",
+            "store.root must not lie inside work",
+        ),
+        ("/a", "/a/b/c", "/i", "store.root must not lie inside work"),
+        ("/a/b", "/a", "/i", "work must not lie inside store.root"),
+        ("/a", "/s", "/a/b", "images.root must not lie inside work"),
+        ("/a/b", "/s", "/a", "work must not lie inside images.root"),
+        (
+            "/w",
+            "/a",
+            "/a/b",
+            "images.root must not lie inside store.root",
+        ),
+        (
+            "/w",
+            "/a/b",
+            "/a",
+            "store.root must not lie inside images.root",
+        ),
+        ("/", "/s", "/nowhere", "store.root must not lie inside work"),
+        // Spellings of one path.
+        (
+            "/a/",
+            "//a",
+            "/i",
+            "store.root must not be the directory of work",
+        ),
+        (
+            "/a//b",
+            "/a/b/",
+            "/i",
+            "store.root must not be the directory of work",
+        ),
+    ] {
+        let got = problems(&dirs(work, store, images));
+        let want = format!("{want}, also with symlinks resolved");
+        assert_eq!(got[0], want, "{work} {store} {images}: {got:?}");
+        assert_eq!(got.len(), if work == "/" { 2 } else { 1 }, "{got:?}");
+    }
+    // Neighbours, also when one name starts with the other's.
+    load_text(&dirs("/a/w", "/a/w2", "/a/w.i"));
+    load_text(&dirs("/a/b/w", "/a/w", "/a/b/i"));
+}
+
+/// The same through symlinks, above the directories and as one of them,
+/// whether the directories are there or not.
+#[test]
+fn a_symlink_does_not_hide_a_shared_directory() {
+    let scratch = Scratch::new();
+    let real = scratch.path().join("real");
+    fs::create_dir_all(real.join("there")).expect("mkdir");
+    symlink(&real, scratch.path().join("link")).expect("symlink");
+    symlink(real.join("there"), scratch.path().join("direct")).expect("symlink");
+    let at = |p: &str| scratch.path().join(p).to_str().expect("UTF-8").to_owned();
+    let same = "store.root must not be the directory of work";
+    let inside = "store.root must not lie inside work";
+    let around = "work must not lie inside store.root";
+    for (work, store, want) in [
+        ("real/there", "link/there", same),
+        ("link/there", "real/there", same),
+        ("real/there", "direct", same),
+        ("direct", "link/there", same),
+        ("real/new", "link/new", same),
+        ("real/new/er", "link/new/er", same),
+        ("real/there", "direct/new", inside),
+        ("link/new", "real/new/a/b", inside),
+        ("direct/new", "real", around),
+    ] {
+        let got = problems(&dirs(&at(work), &at(store), "/i"));
+        let want = format!("{want}, also with symlinks resolved");
+        assert_eq!(got, [want], "{work} {store}");
+    }
+    load_text(&dirs(&at("real/there"), &at("link/other"), "/i"));
+    load_text(&dirs(&at("direct"), &at("link/there2"), "/i"));
+}
+
 #[test]
 fn layer_budget_defaults_and_passthrough() {
     let budgets = |text: &str| {

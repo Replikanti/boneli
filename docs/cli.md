@@ -20,9 +20,12 @@ the host. It pulls nothing and starts no pod.
 It does not open the run store, which one process has at a time, so it can
 run while a run is under way. It holds `store.root` to the rules a run
 opens it under: a directory of the user `boneli` runs as, without any
-permission for group or others, below directories nobody else can change; a
-missing one passes when a run may make it there. It does not say whether
-the disk has room, or whether what lies in the store can be read.
+permission for group or others, below directories nobody else can change,
+which that user can read and write; a missing one passes when a run may
+make it there, so the deepest directory above it that exists must let the
+user write. A file system mounted read-only is refused too. It does not say
+whether the disk has room, or whether what lies in the store can be read
+and written.
 
 A value is the argument after its flag, exactly as given; `--config=<file>`
 is refused, and so is a flag given twice.
@@ -61,6 +64,13 @@ may be able to change it:
 A key this version does not know is an error, as is a value of the wrong
 type; every problem of the file is reported at once. A path is absolute
 and has no `.` or `..` component; `~` and variables are not expanded.
+
+`work`, `store.root` and `images.root` are three directories apart: no two
+are the same, and none lies inside another, also through a symlink or a
+bind mount. Each is locked and cleaned up by name on its own: a store in
+`work` could be removed as a dead process's directory, and one at `work`
+would hold the lock every start needs. One directory above all three, as
+in the example, is fine.
 
 ```toml
 work = "/var/lib/boneli/work"

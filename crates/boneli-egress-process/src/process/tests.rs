@@ -233,7 +233,8 @@ fn egress_exit_before_start_is_reported() {
             vec!["no start record of version 1"],
         ),
         (
-            "exec >&-; echo gone >&2; exec sleep 600",
+            // Standard error first: the adapter ends it once the log ends.
+            "echo gone >&2; exec >&-; exec sleep 600",
             vec!["before its start record", "gone"],
         ),
     ] {

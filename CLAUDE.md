@@ -358,8 +358,9 @@ expects the next `boneli check` to end the pod and remove the directory;
 `leftover_pod_of_an_unreaped_process_is_killed` does the same while the
 killed process is still a zombie; `a_full_file_system_is_swept_first` runs
 itself again under `unshare -Urm` in a root of its own, a 1 MiB tmpfs that
-a dead process's directory fills, and so does
-`a_program_on_a_noexec_mount_is_refused`;
+a dead process's directory fills, and so do
+`a_program_on_a_noexec_mount_is_refused` and
+`mounts_at_the_store_root_are_seen` (a read-only mount and a bind mount);
 `real_egress_log_round_trip` sends one allowed and one refused `CONNECT`
 through the real `boneli-egress` and compares the stored log with what the
 proxy wrote. It connects to registry.npmjs.org and sends it nothing.

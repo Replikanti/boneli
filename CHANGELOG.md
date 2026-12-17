@@ -2890,8 +2890,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   for it yet counts as dead; and a left pod's CPU limit is lifted after the
   kill.
 - `boneli check` holds `store.root` to the rules a run opens it under
-  (ADR-021 D2) and ends with 2 when it breaks one. It neither opens nor
-  makes the store, so it passes while a run holds it.
+  (ADR-021 D2) and ends with 2 when it breaks one, or when the user cannot
+  write there, also on a read-only mount
+  (`boneli_sys::fs::check_dir_writable`). It neither opens nor makes the
+  store, so it passes while a run holds it.
+- The configuration is refused when two of `work`, `store.root` and
+  `images.root` are one directory or one lies inside another, also through
+  symlinks and bind mounts.
 - `boneli` checks `egress.binary` at every start, by the rules of the shim
   (ADR-050 D4), and ends with 2 when it breaks one.
   `boneli_sandbox_linux::check_program` is those rules as a public

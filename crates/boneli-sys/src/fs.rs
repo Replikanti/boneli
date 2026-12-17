@@ -391,6 +391,23 @@ pub fn mounted_noexec(path: &std::path::Path) -> Result<bool> {
     Ok(st.f_flag & libc::ST_NOEXEC != 0)
 }
 
+/// Whether this process may make entries in the directory `dir`: `Ok` when
+/// `faccessat` grants its effective ids writing and searching, else why
+/// not. The kernel answers, so capabilities, ACLs and a read-only mount
+/// (`EROFS`) count, which the mode alone does not show. Makes nothing.
+/// Follows symlinks.
+pub fn check_dir_writable(dir: &std::path::Path) -> Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(dir.as_os_str().as_bytes()).map_err(|_| Error::Nul("a path"))?;
+    let want = libc::W_OK | libc::X_OK;
+    // SAFETY: c is NUL-terminated and alive for the call, which only checks
+    // permissions.
+    if unsafe { libc::faccessat(libc::AT_FDCWD, c.as_ptr(), want, libc::AT_EACCESS) } < 0 {
+        return Err(Error::last("faccessat"));
+    }
+    Ok(())
+}
+
 /// The file system id `statfs` reports for the file system `path` is on
 /// (`f_fsid`, both halves; 0 where the file system gives none, as a
 /// fuse-overlayfs mount did on 7.3). ecryptfs reports its lower file
@@ -904,6 +921,63 @@ mod tests {
         ));
         assert!(matches!(
             mounted_noexec(std::path::Path::new("/a\0b")),
+            Err(Error::Nul(_))
+        ));
+    }
+
+    /// The mode a directory has for this user decides, unless this user is
+    /// root: then, as for the kernel itself, making an entry is the measure.
+    #[test]
+    fn writable_dirs_are_told() {
+        let scratch = Scratch::new("access");
+        let dir = scratch.0.join("dir");
+        std::fs::create_dir(&dir).expect("mkdir");
+        let link = scratch.0.join("link");
+        symlink(&dir, &link).expect("symlink");
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let root = unsafe { libc::geteuid() } == 0;
+        for (mode, ok) in [
+            (0o700, true),
+            (0o300, true),
+            (0o500, false),
+            (0o600, false),
+            (0o000, false),
+        ] {
+            let chmod = |mode| {
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode))
+                    .expect("chmod");
+            };
+            chmod(mode);
+            let got = check_dir_writable(&dir);
+            let through = check_dir_writable(&link);
+            let made = std::fs::create_dir(dir.join("new"));
+            let _ = std::fs::remove_dir(dir.join("new"));
+            chmod(0o700);
+            assert_eq!(got.is_ok(), made.is_ok(), "{mode:o}: {got:?}, {made:?}");
+            assert_eq!(got.is_ok(), ok || root, "{mode:o}: {got:?}");
+            assert_eq!(through.is_ok(), got.is_ok(), "{mode:o}: {through:?}");
+            if let Err(e) = got {
+                assert!(
+                    matches!(
+                        e,
+                        Error::Sys {
+                            call: "faccessat",
+                            errno: libc::EACCES
+                        }
+                    ),
+                    "{mode:o}: {e:?}"
+                );
+            }
+        }
+        assert!(matches!(
+            check_dir_writable(&scratch.0.join("missing")),
+            Err(Error::Sys {
+                call: "faccessat",
+                errno: libc::ENOENT
+            })
+        ));
+        assert!(matches!(
+            check_dir_writable(std::path::Path::new("/a\0b")),
             Err(Error::Nul(_))
         ));
     }

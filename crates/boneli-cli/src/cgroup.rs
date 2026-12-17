@@ -93,9 +93,14 @@ fn names_below(text: &str, cgroup: &Path) -> bool {
     own_in(text, Path::new(CGROUP_MOUNT)).map_or(true, |c| c.starts_with(cgroup))
 }
 
-/// Whether a process whose `/proc` file gave this error is there.
+/// What the read of an open `/proc/<pid>` file gives once the process was
+/// waited for; `io::ErrorKind` has no name for it.
+const ESRCH: i32 = 3;
+
+/// Whether a process whose `/proc` file gave this error is there. It is
+/// gone before the open with `NotFound`, after it with `ESRCH`.
 fn there(e: io::Error) -> bool {
-    e.kind() != io::ErrorKind::NotFound
+    e.kind() != io::ErrorKind::NotFound && e.raw_os_error() != Some(ESRCH)
 }
 
 /// Whether a `/proc/<pid>/stat` is that of a process that still runs, not
@@ -195,6 +200,8 @@ pub(crate) fn pods_of(parent: &Path, pid: u32) -> io::Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Read;
+
     use crate::work::tests::Scratch;
 
     #[test]
@@ -257,8 +264,13 @@ mod tests {
         }
         assert!(Path::new(&format!("/proc/{pid}/cgroup")).exists());
         let lives = lives_below(pid, mount);
+        let mut opened = fs::File::open(&stat).expect("open its stat");
         child.wait().expect("wait for it");
         assert!(!lives, "a zombie counts as alive");
+        // Waited for between the open and the read: ESRCH, not ENOENT.
+        let gone = opened.read_to_end(&mut Vec::new()).expect_err("its stat");
+        assert_eq!(gone.raw_os_error(), Some(3), "{gone}");
+        assert!(!there(gone), "waited for after the open");
         assert!(!lives_below(pid, mount), "it is gone");
     }
 
@@ -283,6 +295,8 @@ mod tests {
             assert!(runs(cut.as_bytes()), "{cut:?}");
         }
         assert!(there(io::ErrorKind::PermissionDenied.into()));
+        assert!(there(io::Error::from_raw_os_error(5)), "EIO");
+        assert!(!there(io::Error::from_raw_os_error(3)), "ESRCH");
         assert!(!there(io::ErrorKind::NotFound.into()));
     }
 

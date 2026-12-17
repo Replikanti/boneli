@@ -270,6 +270,14 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
     let binary = egress.required(Keys::path, "binary");
     let nat64_prefixes = nat64_prefixes(&mut egress);
     egress.done();
+    apart(
+        &top,
+        &[
+            ("work", work.as_deref()),
+            ("store.root", store_root.as_deref()),
+            ("images.root", images_root.as_deref()),
+        ],
+    );
     top.done();
 
     Some(Config {
@@ -409,6 +417,52 @@ pub(crate) fn work_rule(path: &Path) -> Result<(), &'static str> {
     } else {
         Ok(())
     }
+}
+
+/// Refuses two of `dirs` that are one directory, or of which one lies in
+/// another. `work` and both stores lock, sweep or evict in their directory
+/// by name: the run store takes the lock `work` has at the same path, the
+/// sweep removes what is named like a dead process's directory, and the
+/// image store evicts what is named like a layer. Which names meet depends
+/// on three layouts that may change, so no pair is let through.
+fn apart(top: &Keys<'_>, dirs: &[(&str, Option<&Path>)]) {
+    let places: Vec<_> = dirs
+        .iter()
+        .filter_map(|(key, dir)| {
+            let dir = (*dir)?;
+            Some((*key, resolved_form(dir).unwrap_or(dir.to_path_buf())))
+        })
+        .collect();
+    for (at, (key, dir)) in places.iter().enumerate() {
+        for (other, outer) in &places[..at] {
+            let (key, why) = match (holds(outer, dir), holds(dir, outer)) {
+                (false, false) => continue,
+                (true, true) => (key, format!("must not be the directory of {other}")),
+                (true, false) => (key, format!("must not lie inside {other}")),
+                (false, true) => (other, format!("must not lie inside {key}")),
+            };
+            top.problem(key, &format!("{why}, also with symlinks resolved"));
+        }
+    }
+}
+
+/// Whether `inner` is `outer` or lies in it, both resolved. An existing
+/// directory is told by what it is, since a bind mount gives it a second
+/// path that no resolving shows.
+fn holds(outer: &Path, inner: &Path) -> bool {
+    let id = |dir: &Path| fs::metadata(dir).ok().map(|m| (m.dev(), m.ino()));
+    let existing = outer.ancestors().find_map(|dir| Some((dir, id(dir)?)));
+    let Some((dir, there)) = existing else {
+        return inner.starts_with(outer);
+    };
+    // What of `outer` is still to be made in `dir`.
+    let missing = outer.strip_prefix(dir).unwrap_or(outer);
+    inner.ancestors().any(|at| {
+        id(at) == Some(there)
+            && inner
+                .strip_prefix(at)
+                .is_ok_and(|rest| rest.starts_with(missing))
+    })
 }
 
 /// `path` with its longest existing prefix resolved, or `None` where that

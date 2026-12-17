@@ -94,6 +94,19 @@ has a `.` or `..` component are errors that name the key path, and every
 problem is reported at once. A mistyped `overrides` key that is ignored
 would leave an operator believing in a setting he does not have.
 
+**`work`, `store.root` and `images.root` are apart.** Two that are the same
+directory, or one inside another, are an error. The run store and `work`
+lock the same name, `lock`, so a run that holds a store at `work` would
+make every other start wait 10 s and fail. The sweep removes what is named
+like a dead process's directory, so it would remove a store at
+`work/p-1-1`; the image store evicts what is named like a layer. Other
+nestings only log `work.foreign_kept` at every start, or nothing. They are
+refused as well: telling them apart needs the names of three layouts here,
+and a new name in one would make a configuration that works today lose
+data. A separate directory costs the operator nothing. Compared are the
+resolved paths, and of what exists the device and inode, because a bind
+mount gives a directory a second path that no resolving shows.
+
 **The keys of this part** are `work`, `store.root`, `images.root`,
 `images.cache_budget`, `sandbox.adapter`, `sandbox.linux.*`, `tls.*` and
 `egress.*`. Defaults come from the crates that derived them: the cache
@@ -215,8 +228,16 @@ check that says "ok" for a root with a wrong mode only moves the error to
 the first run. `prepare_root` (ADR-021 D2) judges a root that is there, and
 makes nothing then; for a missing one `check_ancestor_dirs` judges the
 deepest directory above it that exists, resolved, as `prepare_root` would
-before it made the root. No lock is taken. Not seen: a full disk, a
-read-only file system, and what lies in the store.
+before it made the root. The rules say who else may change the root, not
+whether this user can: a mode of 0500, or a missing root below `/srv`,
+passes them. So the root that is there is also opened for reading, since
+the store syncs it, and it, or the directory above a missing one, must let
+the process write and search by `faccessat` with the effective ids
+(`boneli_sys::fs::check_dir_writable`). The kernel answers for
+capabilities, ACLs and a read-only mount as well. Rejected: reading the
+mode, which sees none of these, and making a file to try, since a check
+makes nothing. No lock is taken. Not seen: a full disk or a quota, and what
+lies in the store, with its modes.
 
 ### D7. One TLS dial, the key exchange per host
 
