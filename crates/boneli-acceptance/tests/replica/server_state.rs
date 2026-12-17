@@ -25,9 +25,14 @@
 //! - **S8** a prepared transaction in `postgres`;
 //! - **S9** a password change under `scram-sha-256`.
 //!
-//! Every pod's server state is read as the data role after the open and
-//! printed with the time of each of its server execs; every outcome is
-//! printed before any is compared.
+//! S0 and S6 open, each with the lock, the state check after setup and
+//! the session end with its check once (ADR-094); every other pod is
+//! refused as `Data` of the workload, S1 to S4 and S8 by the check after
+//! the data steps with its counts, S5 by the check after setup before its
+//! check runs, S7 and S9 because no login works after the data steps.
+//! Every opened pod's server state is read as the data role and printed
+//! with the time of each of its server execs; every outcome is printed
+//! before any is compared.
 
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
@@ -55,6 +60,10 @@ const PLANTED_NAME: &str = "boneli-planted";
 /// steps (ADR-092, D1 and D4).
 const LOCK_MARK: &str = server_lock::LOCK_SCRIPT;
 const SESSION_END_MARK: &str = server_lock::PROBE_NO_PROGRAM;
+
+/// The text of the state check (ADR-094), in the exec after setup and
+/// in the session end's after the data steps.
+const STATE_MARK: &str = server_lock::STATE_MESSAGE;
 
 /// The text of the check's exec.
 const CHECK_MARK: &str = "/workspace/scripts/state.js check";
@@ -239,7 +248,7 @@ const PLANTS: [Plant; 10] = [
             "postgres ALTER ROLE CURRENT_USER SET application_name = 'boneli-planted'",
             "postgres ALTER ROLE CURRENT_USER SET search_path = public, pg_catalog",
         ],
-        want: Want::Opens { state: "2 0 0|0" },
+        want: Want::Refused(&["after the data steps", "2 setting(s), 1 database(s)"]),
     },
     Plant {
         name: "S2 a default of the role in postgres",
@@ -249,7 +258,7 @@ const PLANTS: [Plant; 10] = [
         data: &[
             "postgres ALTER ROLE CURRENT_USER IN DATABASE postgres SET TimeZone = 'Pacific/Kiritimati'",
         ],
-        want: Want::Opens { state: "1 0 0|0" },
+        want: Want::Refused(&["after the data steps", "1 setting(s), 1 database(s)"]),
     },
     Plant {
         name: "S3 a second database",
@@ -257,7 +266,7 @@ const PLANTS: [Plant; 10] = [
         opening: Opening::Plain,
         setup: &[],
         data: &["postgres CREATE DATABASE boneli_extra"],
-        want: Want::Opens { state: "0 1 0|0" },
+        want: Want::Refused(&["after the data steps", "0 setting(s), 2 database(s)"]),
     },
     Plant {
         name: "S4 a large object in template1",
@@ -265,7 +274,7 @@ const PLANTS: [Plant; 10] = [
         opening: Opening::Plain,
         setup: &[],
         data: &["template1 SELECT pg_catalog.lo_create(0)"],
-        want: Want::Opens { state: "0 0 0|1" },
+        want: Want::Refused(&["after the data steps", "1 object(s) in other databases"]),
     },
     Plant {
         name: "S5 a default of the role's own from setup",
@@ -273,7 +282,7 @@ const PLANTS: [Plant; 10] = [
         opening: Opening::Checked,
         setup: &["postgres ALTER ROLE CURRENT_USER SET application_name = 'boneli-planted'"],
         data: &[],
-        want: Want::Opens { state: "1 0 0|0" },
+        want: Want::Refused(&["after setup (ADR-094)", "1 setting(s), 0 database(s)"]),
     },
     Plant {
         name: "S6 a setting, a comment, an ACL and a connection limit on the seed",
@@ -302,7 +311,7 @@ const PLANTS: [Plant; 10] = [
         opening: Opening::Plain,
         setup: &[],
         data: &["postgres BEGIN; PREPARE TRANSACTION 'boneli'"],
-        want: Want::Opens { state: "0 0 1|0" },
+        want: Want::Refused(&["after the data steps", "1 prepared transaction(s)"]),
     },
     Plant {
         name: "S9 a password change under scram-sha-256",
@@ -416,11 +425,17 @@ fn server_state() {
                 .collect()
         };
         let (locks, ends) = (times(LOCK_MARK), times(SESSION_END_MARK));
+        let after_setup: Vec<f64> = since
+            .iter()
+            .filter(|(_, args, _)| args.contains(STATE_MARK) && !args.contains(SESSION_END_MARK))
+            .map(|(_, _, seconds)| *seconds)
+            .collect();
         println!(
-            "server state: {}: server execs (seconds): lock {locks:?}, session end {ends:?}, \
-             in all {:.3}",
+            "server state: {}: server execs (seconds): lock {locks:?}, check after setup \
+             {after_setup:?}, session end and check {ends:?}, in all {:.3} (pass line 1.28 s, \
+             ADR-094 D5)",
             plant.name,
-            locks.iter().chain(&ends).sum::<f64>()
+            locks.iter().chain(&after_setup).chain(&ends).sum::<f64>()
         );
         let check_runs = checks() - checks_before;
         match (&plant.want, opened) {
@@ -438,9 +453,12 @@ fn server_state() {
                     read.ok() && objects.ok() && got == *state,
                 );
                 outcomes.check(
-                    &format!("{}: lock and session-end execs", plant.name),
-                    format!("{} and {}", locks.len(), ends.len()),
-                    locks.len() == 1 && ends.len() == 1,
+                    &format!(
+                        "{}: lock, check after setup and session-end execs",
+                        plant.name
+                    ),
+                    format!("{}, {} and {}", locks.len(), after_setup.len(), ends.len()),
+                    locks.len() == 1 && after_setup.len() == 1 && ends.len() == 1,
                 );
                 if plant.opening == Opening::Checked {
                     let tails: Vec<&str> = runs.iter().map(|r| r.tail.as_str()).collect();
@@ -495,7 +513,7 @@ fn server_state() {
                 outcomes.check(
                     &format!("{}: refused", plant.name),
                     format!("{shown}; check runs {check_runs}"),
-                    data && holding.iter().all(|h| shown.contains(h)),
+                    data && check_runs == 0 && holding.iter().all(|h| shown.contains(h)),
                 );
             }
             (Want::Opens { .. }, Err(e)) => {

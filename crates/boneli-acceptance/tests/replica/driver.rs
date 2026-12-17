@@ -860,9 +860,10 @@ pub(crate) struct Recorder {
     /// What each open left outside the workspace before each reset of its
     /// scratch (#299, ADR-086), by sandbox.
     scratch: Mutex<Vec<ScratchListing>>,
-    /// Each server lock and session end (#324, ADR-092): the sandbox,
-    /// `server lock` or `session end`, its milliseconds and its standard
-    /// output (the lock's is the data directory).
+    /// Each server exec (#324, ADR-092; #329, ADR-094): the sandbox,
+    /// `server lock`, `server check` (after setup) or `session end` (after
+    /// the data steps, with its state check), its milliseconds and its
+    /// standard output (the lock's is the data directory).
     locks: Mutex<Vec<(String, String, u64, String)>>,
     /// Each service start not yet followed by an exec that exited 0 in its
     /// container (#330): the sandbox, the container and when it started.
@@ -959,6 +960,14 @@ impl Recorder {
             .is_some_and(|w| w.contains(boneli_replica_toml::server_lock::PROBE_NO_PROGRAM))
         {
             return String::from("session end");
+        }
+        // The session end and state check after setup (#329, ADR-094):
+        // the one statement that holds the check and not the probe.
+        if words
+            .last()
+            .is_some_and(|w| w.contains(boneli_replica_toml::server_lock::STATE_MESSAGE))
+        {
+            return String::from("server check");
         }
         // The code-check probe's writes (ADR-080, D3): the look after
         // setup, the start line and the appends under the name
@@ -1448,7 +1457,7 @@ impl Sandbox for Recorder {
                     .must(fs::write(&path, bytes), &path.display().to_string());
             }
         }
-        if seen.what == "server lock" || seen.what == "session end" {
+        if seen.what == "server lock" || seen.what == "server check" || seen.what == "session end" {
             let stdout = result
                 .as_ref()
                 .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
@@ -1461,7 +1470,7 @@ impl Sandbox for Recorder {
                 .map(|l| l.2)
                 .sum();
             self.out.say(format!(
-                "{} of {}: {:.3} s, {:.3} s for the pod's lock and session end so far (ADR-092)",
+                "{} of {}: {:.3} s, {:.3} s for the pod's server execs so far (ADR-092, ADR-094)",
                 seen.what,
                 id.as_str(),
                 millis as f64 / 1_000.0,
@@ -2748,20 +2757,22 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             "the maintenance database's URL",
         );
         // The main pod is locked (#324, ADR-092): it ran the lock once,
-        // which printed the data directory, and the session end once, and
-        // its one login role is the data role without superuser. The data
-        // directory is readable by a superuser only, so it comes from the
-        // lock.
+        // which printed the data directory, the state check after setup
+        // once (#329, ADR-094) and the session end with its state check
+        // once, and its one login role is the data role without
+        // superuser. The data directory is readable by a superuser only,
+        // so it comes from the lock.
         let locks = recorder.locks_of(&out.must_replica(pods.sandbox(&pod), "the pod's sandbox"));
         let kinds: Vec<&str> = locks.iter().map(|l| l.0.as_str()).collect();
-        out.check(kinds == ["server lock", "session end"], || {
-            format!("the main pod's locks: {kinds:?}")
-        });
+        out.check(
+            kinds == ["server lock", "server check", "session end"],
+            || format!("the main pod's locks: {kinds:?}"),
+        );
         let directory = locks[0].2.clone();
         let lock_millis: u64 = locks.iter().map(|l| l.1).sum();
         out.say(format!(
-            "the main pod's lock and session end: {:.3} s together (pass line 1.28 s, ADR-092 \
-             D8)",
+            "the main pod's lock, check after setup and session end: {:.3} s together (pass line \
+             1.28 s, ADR-094 D5)",
             lock_millis as f64 / 1_000.0
         ));
         let roles = psql(

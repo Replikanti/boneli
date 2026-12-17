@@ -1,0 +1,259 @@
+# ADR-094: The data role leaves nothing on the server outside the template
+
+- Status: proposed
+- Date: 2026-12-17
+
+#329, ADR-092 known limit 1. ADR-092 took the superuser away from the
+code of the tree under verification in a gate pod. The data role it logs
+in as can still leave state on the database server outside the
+template: a default of its own (`ALTER ROLE CURRENT_USER SET ...`), a
+second database, a large object in `template1`, a prepared transaction.
+Such state is SQL, the class #324 left out, and every run of the pod
+sees it: a default of the role applies to every later session of the
+role, those in the runs' copies included. This ADR refuses it. In every
+pod ADR-092 locks, the data role ends every other client session and
+checks the server twice: right after setup, and after the data steps in
+ADR-092 D4's exec. Anything the role left outside the seed fails the
+open as `Data` of the workload, and the gates fail the job.
+
+This ADR amends ADR-092 D4 (two statements added to its exec) and
+supersedes nothing.
+
+## Context
+
+### What the data role can leave
+
+Measured while planning on the two images the replicas pin by digest:
+PostgreSQL 17.12 (Cal.diy and the fixture) and 15.20 (Documenso). Each
+server was started as the replicas start theirs (`initdb -U postgres
+--auth=trust`, `listen_addresses=127.0.0.1`), ADR-092's lock SQL was
+applied verbatim, and each statement then ran in its own session as the
+locked data role. Both versions gave the same outcome on every row
+unless the row says otherwise.
+
+| State | Data role after the lock | Reaches the runs? | This ADR |
+|---|---|---|---|
+| Own default, `ALTER ROLE CURRENT_USER SET p = v` | allowed for user-settable parameters (`TimeZone`, `search_path`, `application_name`, ...) | yes: every later session of the role, the copies' included (a session in a fresh `TEMPLATE` copy showed the role's `TimeZone`) | refused |
+| Own default in one database, `... IN DATABASE d SET` | allowed for `postgres`, `template1`, the seed and its own databases | sessions in `d`: the adapter's psql in `maintenance_database`, any run that connects there | refused |
+| Placeholders (`x.y`), `session_preload_libraries`, `session_replication_role`, `log_statement` | refused ("permission denied to set parameter") | no | none needed |
+| `local_preload_libraries` | allowed; neither image has `$libdir/plugins`, so every later login of the role fails | fails closed | refused (it is a setting) |
+| `ALTER ROLE ALL SET`, another role's defaults, `ALTER DATABASE postgres` / `template1` | refused | no | none needed |
+| Settings, comment, ACL, connection limit of the seed database | allowed (it owns the seed) | no: the copy had `datacl` null, `datconnlimit` -1, no comment and no setting row, and `DROP DATABASE` removed the seed's rows | allowed |
+| Databases it creates (also `OID n`, `IS_TEMPLATE true`); the seed renamed and another made under its name | allowed (`CREATEDB`) | they live for the pod's life; a run that connects by name, or creates a database from `template1`, sees them | refused |
+| The seed dropped and made again (other locale or encoding) | allowed | only through the template | in the template, ADR-092 D7 |
+| Large objects, default privileges in `postgres` or `template1` | allowed (no `CREATE` needed) | `template1`'s large object showed up in a database created from it later | refused |
+| Schemas, tables, extensions in `postgres` | refused (PostgreSQL 15+ grants no `CREATE` on the database or `public`) | no | none needed |
+| Temporary objects | allowed | dropped when their session ends (ADR-092 D4) | allowed |
+| Own password | allowed; `VALID UNTIL`, `CONNECTION LIMIT`, attributes and rename refused | no effect under `trust`; under a password method every later login fails | known limit 1 |
+| Role membership: `GRANT <data role> TO x`, `GRANT pg_* TO <data role>`, `CREATE ROLE` | refused | no | none needed |
+| `COMMENT ON ROLE`, `SECURITY LABEL` | refused (needs `CREATEROLE`; no label provider is loaded) | no | none needed |
+| Tablespaces, replication slots and origins, subscriptions, event triggers | refused | no | none needed |
+| `GRANT SET ON PARAMETER`, `ALTER SYSTEM`, `pg_stat_reset*` | refused | no | none needed |
+| Prepared transactions | refused at `max_prepared_transactions = 0` (every shipped configuration and the fixture); allowed when a configuration raises it (measured at 2) | they outlive the session end; one in the seed made the snapshot's `CREATE DATABASE` fail ("being accessed by other users") | refused |
+| Sessions, session-level advisory locks | allowed | ended by ADR-092 D4; advisory lock tags are per database | a session end also runs after setup (D2) |
+| `NOTIFY` | allowed | no: a session that starts `LISTEN` later got nothing | none needed |
+| Cumulative statistics | changed by any activity | no: the copy showed `n_tup_ins` 0 where the seed showed 1,000 | none needed |
+| Planner statistics | live in the seed | yes, copied with the template | in the template, ADR-092 D7 |
+| OID and XID counters | advanced by any seed | yes | known limit 2 |
+
+### Why no baseline is needed
+
+The lock makes the data role a new role (ADR-092 D1 item 4: the old
+role is renamed and a role with its name is created). Measured after the lock on both
+versions: the role has no row in `pg_db_role_setting` and no row in
+`pg_shdepend` until it creates the seed. So what the role may own is
+known without reading another pod: nothing after setup, the seed after
+the data steps.
+
+### False refusals on the shipped replicas
+
+None expected. The 595 Cal.diy migrations, its Prisma package and its
+seed scripts at the pinned commit contain no `ALTER ROLE`, `ALTER USER`,
+`ALTER DATABASE`, `ALTER DEFAULT PRIVILEGES`, `CREATE DATABASE`,
+large-object call, `PREPARE TRANSACTION` or role `GRANT` (one hit is a
+comment in an operations-only SQL file no step runs); Documenso's 171
+migrations and its seed have none. The fixture's data step only creates
+a table in the seed. Twenty has no `[data]`. "Measured" confirms it on
+both legs.
+
+## Decision
+
+### D1. The rule
+
+The check is one fixed `DO` block run as the data role, which it finds
+in `pg_catalog.pg_roles` by `CURRENT_USER`. It counts:
+- **settings**: the sum of `cardinality(setconfig)` over the role's rows
+  in `pg_db_role_setting`, so every setting counts, not every row, and a
+  default in one database counts as one too;
+- **databases**: the role's `pg_shdepend` owner rows with `dbid = 0` and
+  `classid` `pg_database`;
+- **objects in other databases**: the role's `pg_shdepend` rows whose
+  `dbid` is not 0 and not one of those databases (a large object or
+  default privileges in `postgres` or `template1`);
+- **prepared transactions**: the rows of `pg_prepared_xacts`.
+
+It raises unless settings, objects in other databases and prepared
+transactions are 0 and databases is the expected number: 0 after setup,
+1 (the seed) after the data steps. The message is fixed text with the
+four counts and no name the role chose:
+`boneli: the data role left state on the database server: N setting(s),
+N database(s), N object(s) in other databases, N prepared
+transaction(s) (ADR-094)`.
+
+What the role owns inside the seed is the seed's and goes into the
+template (ADR-092 D7): the seed database's own settings, comment, ACL
+and connection limit pass, since none of them reaches a copy.
+
+The exec pins `search_path` to `pg_catalog, pg_temp` before anything
+else, and every name in the check is qualified. A role default for
+`search_path` is applied at login, so the explicit `SET`s that start
+the exec come after it; so does a default `statement_timeout` (measured:
+`statement_timeout = 1` as the role's default still let the check run
+and refuse). The pin is equivalent in practice, since the role cannot
+create an object in the maintenance database (Context), and the unit
+test pins the text.
+
+### D2. Where
+
+In `ReplicaPods::open_in`, in this order:
+1. services start, then ADR-092's lock;
+2. setup, then ADR-086's scratch reset;
+3. **new**: one exec of `PSQL_SCRIPT` as the data role in the database
+   container, in one query: `SET statement_timeout`, the `search_path`
+   pin, ADR-092 D4's session end, the check expecting 0 databases;
+4. the checks after setup;
+5. the seed's `CREATE DATABASE`, the data steps;
+6. ADR-092 D4's exec, now: `SET statement_timeout`, the `search_path`
+   pin, the program probe, the session end, the check expecting 1
+   database;
+7. the snapshot, the seed dropped, sizing, the final scratch reset.
+
+Each check follows its session end in the same query, so no session the
+code left can act between them; after the lock no other client can log
+in (ADR-092 D2).
+
+The check after setup runs because the checks after setup run before
+D4's exec: a setting or a session that setup left would reach them in
+pods B and F and in the probe pods. It runs in every locked pod with
+`[data]`, not only in those with checks after setup, so a session that
+setup left never lives on into the data steps of some pods and not of
+others.
+
+### D3. Which pods
+
+Every pod ADR-092 D3 locks: each `Verify` pod and each `Agent` pod with
+the tally's broker. `probe_checks` pods run the check after setup when
+they start the services, that is when a check after setup follows, and
+never the one after the data steps, which they never run. Other `Agent`
+pods and pods of a configuration without `[data]` run neither.
+
+### D4. The outcome
+
+A check that raises, cannot connect or ends at its wall limit fails the
+open as `ReplicaError::Data` with origin `Workload`, as ADR-092's execs
+do; the detail names the step (`ending the sessions and checking the
+server after setup (ADR-094)` or `... after the data steps (ADR-092,
+ADR-094)`), escaped and cut, and a wall limit sets the clock mark
+(ADR-087). The pod is destroyed. The verifier turns the failed open into
+a `JobFailure`, as it does for ADR-079's open-time writes, so a fix that
+leaves such state fails the job in pod F with no run there.
+
+Rejected alternatives are below; the operator chose to refuse at STOP 1.
+
+### D5. Cost
+
+A locked pod costs one more exec (D2 step 3), and D4's exec one more
+`DO` block. The pass line is 1.28 s per pod for all three server execs
+together (the lock, the check after setup and the session end with its
+check): ADR-092 D8's line, 1 % of the shortest Cal.diy fix gate with
+checks (642.3 s, ADR-075 D5) over its 5 pods, kept because this ADR
+adds to the same execs and not to another part of the gate. Expected
+before measuring: at most ADR-092's largest pod (0.270 s) plus one more
+session-end exec (at most 0.136 s on CI), so about 0.41 s (estimate).
+"Measured" replaces it.
+
+## Known limits
+
+1. **The role's own password.** The role can change it and cannot read
+   `pg_authid`, so the check cannot see it. Under `trust`, which every
+   shipped configuration and the fixture use, the password is unused;
+   under a password method every later login fails, so the open fails
+   closed (`replica::server_state` S9).
+2. **OID and XID counters** advance with any seed. Pods B, T and F
+   already differ by their own seeds, and no setting is involved.
+3. **In-template state**: planner statistics, locale and whatever the
+   seed shapes stay with ADR-092 D7.
+4. **What only a superuser or `CREATEROLE` could leave** is not
+   counted: the table shows the data role is refused all of it on 15.20
+   and 17.12. A configuration that grants more before the lock is #330's.
+
+## Consequences
+
+- A seed, migration or setup step that sets a role or database default,
+  creates a database other than the seed, leaves a large object or
+  default privileges in `postgres` or `template1`, or leaves a prepared
+  transaction fails the open as `Data`; such a replica cannot run gates.
+  The env builder's tally pods judge under the same rule, so such a
+  configuration is never adopted. `docs/data-postgres.md` states it.
+- A database session that setup leaves open is ended before the checks
+  after setup and the data steps. None of the shipped configurations
+  opens one in setup.
+- The replicas' acceptance driver classifies the new exec as `server
+  check` and prints the three server execs of the main pod together.
+
+## Alternatives considered
+
+1. **Undo** (`RESET ALL`, dropping what the role made): it needs the
+   same list plus a read afterwards to confirm it, adds failure modes of
+   its own (a busy database, `IS_TEMPLATE`), and silently takes from a
+   base the state the agent's own pod still has. ADR-086 empties `/tmp`
+   because legitimate tools write there all the time; seeds make no
+   such state on the server (Context).
+2. **Compare with pod B**: it needs a `Replica` port change with a
+   contract clause and mutants, lets the base's own state through
+   although it is as far outside the template, and covers neither the
+   reproduction gate's single pod nor the tally pods, which have no B.
+3. **The check only in pods with checks after setup, or only after the
+   data steps**: a setting or session that setup left would reach the
+   checks after setup, and a session would outlive setup in some pods
+   and not in others (D2).
+
+## Measured
+
+**Tests without the fix**: commit `3e6a087a` (on `625a8b41`),
+`oci-acceptance` run 50176053147, the acceptance target green on both
+legs (35 passed each).
+- `session_default_from_setup` and `session_default_from_seed` ended
+  `Pass` in the fix gate (all three test fields `Passed`), each with 5
+  test pods and 3 probe pods: the default the fix set reached every run.
+- `replica::server_state` passed with main's expectations: every plant
+  of S1 to S5 and S8 opened with its state readable as the data role
+  after the open (settings, a second database, a large object in
+  `template1`, a prepared transaction), S5's check after setup read the
+  planted `application_name`, and S7 and S9 were refused after the data
+  steps because no login worked.
+- The lock and the session end took 0.098-0.151 s each on x86_64 and
+  0.052-0.094 s on arm64, at most 0.288 s and 0.178 s together per pod.
+- On arm64 the job's earlier step, `boneli-oci`'s
+  `network::signatures_elsewhere`, failed on an HTTP 500 from `cgr.dev`
+  for one blob; it touches nothing of this ADR.
+
+**With the fix**: to be filled from this pull request's runs.
+
+## Accept when
+
+All of the following hold:
+- This pull request's tests-only `oci-acceptance` run shows, on x86_64
+  and arm64, `session_default_from_setup` and `session_default_from_seed`
+  ending `Pass` and every `replica::server_state` plant visible to the
+  harness after the open.
+- Its `oci-acceptance` runs with the fix show both fixes failing the job
+  in pod F with no run there, and every `replica::server_state` plant
+  refused with its counts, S0 and S6 opening.
+- Its `replica-acceptance` runs show, for both shipped replicas and
+  their env-builder rows on both legs, every suite green as before, and
+  the main pod's three server execs at most 1.28 s together.
+
+The numbers are then recorded in "Measured" and the status flips to
+accepted. If one fails, the change goes back to the operator with the
+number.

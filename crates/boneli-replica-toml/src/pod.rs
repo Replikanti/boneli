@@ -50,8 +50,13 @@
 //!   nothing else, ends every other client session and prints the data
 //!   directory (D1, D6); after the data steps one exec as the data role
 //!   checks that it cannot run a program and ends every other client
-//!   session again (D4). Any other end of either fails the open as
-//!   `Data` and destroys the pod.
+//!   session again (D4). Right after the reset that follows setup, and
+//!   at the end of that exec after the data steps, the data role ends
+//!   every other client session and checks what it left on the server
+//!   outside the template (#329, ADR-094): no setting of its own, no
+//!   database but the seed (none after setup), nothing it owns in any
+//!   other database and no prepared transaction. Any other end of any
+//!   of them fails the open as `Data` and destroys the pod.
 //!   **open_checked** opens a `Verify` pod the same way and runs
 //!   every declared check at its time (ADR-075, D3): one with
 //!   `after_setup = false` right after the create, before any service
@@ -114,7 +119,9 @@
 //! the first exec that needs it, named in the detail. The database container must have the shell the data adapter
 //! is built with, and `psql` and `stat` on the data environment's `PATH`;
 //! its server must accept the data role as a superuser when a locked pod
-//! opens (ADR-092, D1).
+//! opens (ADR-092, D1), and in a locked pod setup and the data steps must
+//! leave on it no setting of the data role's own, no database but the
+//! seed and nothing the role owns in another database (ADR-094, D1).
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -2299,8 +2306,10 @@ where
     /// applies the sizing rule to `directory`, the data directory read
     /// before any code of the tree ran. In a locked pod (`locked`) the
     /// data role then has no superuser, and after the data steps it
-    /// checks that it still cannot run a program and ends every other
-    /// client session, before the snapshot is taken (ADR-092, D4).
+    /// checks that it still cannot run a program, ends every other
+    /// client session (ADR-092, D4) and checks that it left nothing on
+    /// the server but the seed (ADR-094, D1), before the snapshot is
+    /// taken.
     fn data(
         &self,
         id: &SandboxId,
@@ -2352,7 +2361,8 @@ where
                 id,
                 data,
                 &adapter,
-                "ending the sessions after the data steps (ADR-092)",
+                "ending the sessions and checking the server after the data steps (ADR-092, \
+                 ADR-094)",
                 server_lock::after_data_steps(adapter.limits.wall_ms),
             )?;
         }
@@ -2695,6 +2705,21 @@ where
         // other pod keeps what its open wrote.
         if empties {
             self.reset_scratch(id, config, "after setup")?;
+        }
+        // What setup left on the database server outside the template
+        // is refused before the checks after setup and the data steps
+        // see it (#329, ADR-094, D1 and D2): one exec as the data role
+        // ends every other client session, then checks that the role has
+        // no setting of its own, owns no database and nothing in any, and
+        // that no transaction is prepared.
+        if empties && let Some((data, adapter, _)) = &server {
+            self.psql(
+                id,
+                data,
+                adapter,
+                "ending the sessions and checking the server after setup (ADR-094)",
+                server_lock::after_setup(adapter.limits.wall_ms),
+            )?;
         }
         if let Some(files) = &files {
             let mut kept = Vec::with_capacity(files.len());

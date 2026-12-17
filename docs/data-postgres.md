@@ -185,15 +185,25 @@ healthy, the pod adapter runs one fixed SQL lock as your `[data]` role:
 - a new role with the old name gets `LOGIN CREATEDB` and nothing else,
   with the old password hash when there was one, so `[data] url` and
   your scripts keep working unchanged;
-- every client session the open started is ended, after the lock and
-  again after the data steps.
+- every client session the open started is ended, after the lock, after
+  setup and again after the data steps;
+- after setup and after the data steps the role must have left nothing on
+  the server outside the seed (ADR-094): no setting of its own (`ALTER
+  ROLE ... SET`, also `IN DATABASE`), no database but the seed (none
+  after setup), nothing it owns in another database (a large object or
+  default privileges in `postgres` or `template1`) and no prepared
+  transaction. The seed database's own settings, comment and privileges
+  are allowed.
 
 So in these pods the setup steps, the data steps, the restore and the
 test runs use a role without superuser. A dump that needs a superuser to
 restore (an extension that is not trusted, `ALTER SYSTEM`, a role it
 creates) fails the open as `Data`; restore it without owners and
 privileges, as the adapter does (`pg_restore --no-owner
---no-privileges`). The names `boneli_lock` and `boneli_superuser` are
+--no-privileges`). A seed, migration or setup step that sets a role or
+database default, creates another database, or leaves a large object in
+`postgres` or `template1` fails the open as `Data` too, with the counts
+of what it left. The names `boneli_lock` and `boneli_superuser` are
 reserved, and a configuration of such pods may run one service only,
 the database server in the `[data]` container. The debugging agent's own pod keeps the superuser.
 

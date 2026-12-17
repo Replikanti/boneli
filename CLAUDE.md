@@ -686,6 +686,16 @@ be refused as `Config` by a `Verify` pod with no pod created, and still
 show its means in a plain `Agent` pod; then the fixture's declared server
 must report the settings main's start command gave
 (`server_settings_match_main`). Its
+`replica::server_state` plants state the data role can leave on the
+server outside the template in real pods (#329, ADR-094) and expects
+each refused with its counts: two role defaults, one in a database, a
+second database, a large object in `template1`, a default from setup
+that a check after setup would read (refused before it runs), a
+prepared transaction under `max_prepared_transactions = 2`, a default
+that breaks every login and a changed password under `scram-sha-256`;
+a clean open and one that sets the seed database's own settings, which
+its copies do not carry, open; it prints the time of each server exec
+per pod against the 1.28 s line. Its
 `replica::check_probe_shapes` probes six shapes of a code check on
 `node:22` alone through `probe_checks` (#281, ADR-080): a vacuous pair,
 a lint that exits 0 on what it finds, honest `grep` stand-ins, the
@@ -758,8 +768,9 @@ each reset of a pod's scratch (ADR-086) it prints what the open left in
 `/tmp`, `HOME` and `/dev/shm` with every file's SHA-256, the System V
 IPC lines and the native addons beneath `/workspace` that name
 `mq_open`, with the reset's time, and after the open it requires only
-the folders the reset made; it prints the time of each server lock and
-session end (ADR-092) and requires the main pod's one login role to be
+the folders the reset made; it prints the time of each server lock,
+state check after setup (ADR-094) and session end (ADR-092), the main
+pod's three together against the 1.28 s line, and requires the main pod's one login role to be
 `postgres` without superuser, taking the data directory from the lock's
 output. On Twenty it names no path an open wrote or listed and none of
 what it left outside the workspace, only counts (ADR-077, D7). It needs
@@ -829,7 +840,7 @@ the real `boneli-git-cli` over a `file://` scratch repository (the host's
 `git`) and the pod adapter: the fixture project plus a planted
 off-by-one and an excluded test file, prepared once through the egress,
 then the reproduction gate, three citations and the fix gate on
-twenty-eight fixes (it passes, both checks `Passed { places: 1 }` after the
+thirty fixes (it passes, both checks `Passed { places: 1 }` after the
 per-fix probe, ADR-084; it edits the test; the two backstop forms after the
 patch policy passed them; it breaks only the excluded file; its second
 case exits the process after a timer, and after a microtask, which fails
@@ -865,7 +876,9 @@ on the reproduction, ADR-086; and two whose setup or a data step makes
 the database server start a program, `COPY ... TO PROGRAM`, that serves
 such a preload on a loopback port the suite reads, each of which fails
 on the reproduction because the server refuses the program to the data
-role of a locked pod, ADR-092), 169
+role of a locked pod, ADR-092; and two whose setup or a data step sets
+the data role's own `application_name` default to such a preload, each
+of which fails the job at pod F's open with no run, ADR-094), 175
 `Verify` pods in all (a fix that passes on the fix's pod also opens T2
 and F2, ADR-074, then its probe pods, ADR-084 and ADR-091), each checked to be
 `Verify`, without a

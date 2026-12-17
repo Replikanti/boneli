@@ -254,7 +254,7 @@ estimate.
 1. **Cluster-level state the open leaves**: the data role's own `ALTER
    ROLE ... SET` defaults, databases it created, and settings a seed
    made. They are SQL, the class #324 leaves out, and they reach every
-   run of the pod. See follow-up #329.
+   run of the pod. See follow-up #329; ADR-094 refuses it.
 2. **A configuration's start command** runs as the server's owner before
    the lock and can arm the server: install an untrusted language, grant
    the data role something, start a second server. This is the

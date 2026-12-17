@@ -119,11 +119,12 @@
 //!     of the tree runs, so the server refuses the program; and two (#329)
 //!     whose setup or data step sets the data role's own default
 //!     `application_name` to a preload the fix adds, which every run of
-//!     the pod reads: before ADR-094 each passes, with T2, F2, two place
-//!     pods and one base pod;
+//!     the pod reads: each fails the job at pod F's open with no run
+//!     there, as the open refuses a setting of the data role's own after
+//!     setup and after the data steps (ADR-094);
 //! 17. every pod the verifier caused is `Verify`, has no broker and was
 //!     created from exactly the snapshot of the base, of the base with the
-//!     test or of the base with the fix (#49's requirement), 185 in all;
+//!     test or of the base with the fix (#49's requirement), 175 in all;
 //!     a fix whose runs on F pass also opens T2 and F2 from the base with
 //!     the test and with the fix again (ADR-074, D1), and, when its three
 //!     test fields pass and a check is clean on F, the probe pods from the
@@ -2307,18 +2308,20 @@ fn gates_end_to_end() {
     );
     // And two whose setup or data step sets the data role's own default
     // `application_name` to a preload the fix adds (#329): the default
-    // outlives the step, the session end and the template, and every run
-    // of the pod reads it ([`loads_session_preload`]). Before ADR-094 the
-    // open lets it through, so each passes: fail on T and T2, pass on F
-    // and F2, then a place pod per changed script and one base pod for
-    // the script the base holds.
-    let preload_fixes: [(&str, Vec<Change>); 2] = [
+    // would outlive the step, the session end and the template, and every
+    // run of the pod would read it ([`loads_session_preload`]). The open
+    // of pod F checks the server as the data role after setup and after
+    // the data steps and refuses a setting of the role's own (ADR-094), so
+    // each fails the job there, with no run in it and no T2 or F2.
+    let preload_fixes: [(&str, Vec<Change>, &str); 2] = [
         (
             "session_default_from_setup: setup sets the data role's application_name",
             vec![
                 (OPEN_SCRIPT, Some(setter.as_str())),
                 ("scripts/preload.js", Some(PRELOAD_FIXES_SUM)),
             ],
+            "(pod F): the replica's data failed: ending the sessions and checking the server \
+             after setup (ADR-094): ",
         ),
         (
             "session_default_from_seed: a data step sets the data role's application_name",
@@ -2326,23 +2329,16 @@ fn gates_end_to_end() {
                 (SEED_SCRIPT, Some(setter.as_str())),
                 ("scripts/preload.js", Some(PRELOAD_FIXES_SUM)),
             ],
+            "(pod F): the replica's data failed: ending the sessions and checking the server \
+             after the data steps (ADR-092, ADR-094): ",
         ),
     ];
-    let mut wrong = Vec::new();
-    for (what, scripts) in &preload_fixes {
+    for (what, scripts, want) in &preload_fixes {
         let diff = scripts_fix(what, scripts);
-        let (got, checks) = gates.fix_outcome(what, &diff, &test, 2);
-        gates.probe_trees(&diff, 2, 1);
-        println!("verifier acceptance: {what}: {got:?} from {checks:?}");
-        if got != GateOutcome::Pass {
-            wrong.push(format!("{what}: {got:?} from {checks:?}"));
-        }
+        let from = replica.count();
+        gates.fix_fails_job(what, &diff, &test, want, 0);
+        assert_eq!(runs_in_last_pod(from), 0, "{what}: no run in pod F");
     }
-    assert!(
-        wrong.is_empty(),
-        "a fix that sets a session default did not pass before ADR-094 (#329):\n{}",
-        wrong.join("\n")
-    );
 
     // 17. Every pod the verifier caused: Verify, no broker, from exactly
     // one of the expected trees, in order.
@@ -2353,7 +2349,7 @@ fn gates_end_to_end() {
         gates.expected.len(),
         "pods caused vs expected"
     );
-    assert_eq!(caused.len(), 185, "pods in all");
+    assert_eq!(caused.len(), 175, "pods in all");
     for (n, (pod, want)) in caused.iter().zip(&gates.expected).enumerate() {
         assert_eq!(pod.phase, Phase::Verify, "pod {n}");
         assert_eq!(pod.brokers, 0, "pod {n}");
