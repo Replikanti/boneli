@@ -3622,16 +3622,16 @@
    "title": "Test helpers that list /proc/<pid>/task can miss live threads",
    "epic": null,
    "order": 142,
-   "state": "pr-review",
-   "owner": "4875b808",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 344,
    "note": "",
-   "updated_at": "2026-12-17T18:02:12+00:00",
+   "updated_at": "2026-12-17T19:25:05+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3643,14 +3643,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T21:50:03+00:00",
-   "issue": 324,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "d3cb75a0",
-   "note": null
-  },
   {
    "at": "2026-12-16T21:52:10+00:00",
    "issue": 330,
@@ -4042,6 +4034,14 @@
    "to": "done",
    "by": "d328180a",
    "note": null
+  },
+  {
+   "at": "2026-12-17T19:25:05+00:00",
+   "issue": 342,
+   "from": "pr-review",
+   "to": "done",
+   "by": "d1ffb8c8",
+   "note": null
   }
  ],
  "open": [
@@ -4071,11 +4071,10 @@
   329,
   330,
   338,
-  339,
-  342
+  339
  ],
  "xopen": [],
- "updated_at": "2026-12-17T18:13:34+00:00",
+ "updated_at": "2026-12-17T19:25:08+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
