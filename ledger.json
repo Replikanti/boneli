@@ -3491,25 +3491,33 @@
     "debugger"
    ],
    "manual": false
+  },
+  {
+   "issue": 333,
+   "title": "pod-order: name the failed cases of a red baseline",
+   "epic": null,
+   "order": 137,
+   "state": "claimed",
+   "owner": "adcfcb24",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-17T01:26:15+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T01:30:36+00:00",
-   "issue": 296,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "2f4c2e89",
-   "note": null
-  },
-  {
-   "at": "2026-12-16T01:36:15+00:00",
-   "issue": 313,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "8ca03d53",
-   "note": null
-  },
   {
    "at": "2026-12-16T01:36:43+00:00",
    "issue": 299,
@@ -3893,6 +3901,22 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #332 open"
+  },
+  {
+   "at": "2026-12-17T01:26:15+00:00",
+   "issue": 333,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-17T01:26:15+00:00",
+   "issue": 333,
+   "from": "ready",
+   "to": "claimed",
+   "by": "adcfcb24",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3922,10 +3946,11 @@
   325,
   326,
   329,
-  330
+  330,
+  333
  ],
  "xopen": [],
- "updated_at": "2026-12-17T00:14:16+00:00",
+ "updated_at": "2026-12-17T01:26:15+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
