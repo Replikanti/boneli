@@ -2771,6 +2771,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- The gates read every pod through `Replica::export_with_skipped` (#305
+  part 2, ADR-089) and judge the nodes the export skips (empty folders,
+  FIFOs, sockets, devices) as additions of the open: R2, R3 and R5 in
+  every pod, R4 after pod B, where a listed node passes only as the same
+  node (path and kind) of B's listing or beneath a folder B's exported
+  additions make generated; B's listing makes no folder generated. A
+  listing out of tree order is a job failure. `judge_open` takes the
+  listing and pod B's `OpenAdded`. Closes ADR-079 known limit 3:
+  `verifier::gates_end_to_end`'s FIFO and empty-folder fixes now fail
+  the job at pod F's open with no run, and the replica driver judges the
+  same 26 planted nodes with the gates' own rules instead of running the
+  replica's runner on them.
 - The build log format goes to version 2 (ADR-080, D8): it adds
   `ChecksProbed`, and a version 1 log is refused by its version. A build
   log holds at most 194 events (162 before), and the longest

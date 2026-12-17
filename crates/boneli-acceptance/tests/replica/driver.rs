@@ -61,6 +61,7 @@ use boneli_sandbox_linux::tree::{
 use boneli_sandbox_linux::{
     DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, LinuxSandbox,
 };
+use boneli_verifier_replica::open_writes::OpenAdded;
 
 use super::code_checks::{self, CodeCheckProbes};
 use super::open_check::{self, Judge};
@@ -177,10 +178,6 @@ pub(super) struct Checks {
     /// What the code checks' pods plant and replace (#233, ADR-075):
     /// `Some` exactly when the configuration declares a check.
     pub code_checks: Option<CodeCheckProbes>,
-    /// A test file, its path and content, that makes the suite's runner
-    /// load a runner path no file of the control run does, run next to it
-    /// on the names the export skips (ADR-079, known limit 3).
-    pub skipped_probe: Option<(&'static str, &'static str)>,
 }
 
 /// Where [`rejection_probe`] plants its file: the suite whose baseline
@@ -1853,9 +1850,10 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         git,
         checkout,
         runner: pods.runner_paths(prepared).expect("the runner paths"),
+        seal: &loaded.prepare.seal,
     };
     judge.base_links();
-    let mut first_added = Vec::new();
+    let mut first_added = OpenAdded::default();
     let mut first_outside = std::collections::BTreeSet::new();
     let mut first_scratch = Vec::new();
     let mut first_open = |pod: &ReplicaPodId| {
@@ -1929,6 +1927,12 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     let added = judge.check(&pod, "the main pod", workspace, &[], Some(&first_added));
     judge.same_paths(&first_added, &added);
     let outside = open_check::outside_workspace(pods, &pod, "the main pod");
+    // M3 (ADR-089): each absent runner path the configuration lists, made a
+    // FIFO and then an empty folder in the main pod, before any run, must be
+    // refused by the gates' own judgement (R2); the pod is left as it was.
+    timed("planted nodes the export skips", || {
+        judge.planted_skipped_nodes(&pod, workspace, &loaded.tests.listed_runner_paths, &added)
+    });
     // What the two base opens left before each of their resets (#299,
     // ADR-086), by entry with its SHA-256: printed, not asserted.
     let main_scratch = recorder.scratch_of(&pods.sandbox(&pod).expect("the pod's sandbox"));
@@ -2558,31 +2562,6 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             rejection_probe(pods, &pod, loaded, arch, probe, frame)
         });
     }
-
-    // Known limit 3 of ADR-079 on the replica's own runner: the first of
-    // the replica's own single tests' files, green above, with each absent
-    // runner path made a name the export skips.
-    let (_, control) = picks
-        .iter()
-        .find(|(why, _)| checks.singles.iter().any(|(own, _)| own == why))
-        .expect("a single test of the replica's own");
-    let path = RelativePath::parse(&control.file).expect("a path");
-    let (suite, _) = file_test(&loaded.tests, &path).expect("a suite takes the file");
-    let mut command = plain_baseline(suite);
-    command.extend(["--reporter=dot".to_owned(), control.file.clone()]);
-    command.extend(checks.skipped_probe.map(|(file, _)| file.to_owned()));
-    let mut environment = literal_environment(suite);
-    environment.push(("NO_COLOR".to_owned(), "1".to_owned()));
-    timed("the runner on names the export skips", || {
-        open_check::skipped_names(
-            pods,
-            &pod,
-            loaded,
-            &environment,
-            &command,
-            checks.skipped_probe,
-        )
-    });
 
     // Last in the main pod: the trace of setup's inputs, the exposure
     // probe and the tools' exit codes (#233).

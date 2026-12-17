@@ -47,9 +47,11 @@
 //!
 //! - **What an open writes** (ADR-079, [`open_writes`]): in every pod of
 //!   both gates, after the open and before the first run, the pod's
-//!   workspace is read back (`Replica::export`) and compared with the one
+//!   workspace is read back with the nodes its export skips
+//!   (`Replica::export_with_skipped`, ADR-089) and compared with the one
 //!   the pod was opened from (`Git::changes_between`). An open that
-//!   changed or removed a path of it, added one at a runner path or a
+//!   changed or removed a path of it, added one (a listed empty folder,
+//!   FIFO, socket or device included) at a runner path or a
 //!   babel-plugin-macros name, or in the fix gate's later pods added one
 //!   the base's own open does not make, is a [`JobFailure`] with no run
 //!   started.

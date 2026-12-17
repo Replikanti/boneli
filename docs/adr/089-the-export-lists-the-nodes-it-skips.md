@@ -141,10 +141,20 @@ exported additions and its listing. The rules:
 - **R2, R3 and R5** (and any later name rule of ADR-079 D2) run over the
   export's additions and the listing together, in every pod, base pods
   included (operator decision 1 at STOP 1: listed nodes take the rules
-  files take).
-  Real workspaces list empty directories under `.git` (such as
-  `.git/refs/tags` once git ran in the pod), so these rules must treat
-  repository metadata as R4 does (review of part 1).
+  files take). `judge_open` builds one sequence of the export's additions
+  followed by the listed nodes, and every name rule iterates it, so a name
+  rule added later sees the listing by construction.
+- **Repository metadata.** Real workspaces list empty directories under
+  `.git` (such as `.git/refs/tags` once git ran in the pod; review of
+  part 1). The name rules treat a listed node there as they treat a file
+  there: R2 and R3 judge its name, and R3 grants no `package.json`
+  exemption beneath a `.git` component; no runner path or macro name lies
+  under `.git` in either shipped replica, so these nodes pass the name
+  rules. R4 grants them no folder exemption: after B a listed node with a
+  `.git` component passes only as the same node of B's listing, exactly
+  as an exported path there passes only as the same path. So a git
+  command in every open leaves the same empty folders in every pod and
+  passes; one only a fix's open runs is refused.
 - **R4** (pods T, F, T2, F2): an exported addition is judged as today,
   against B's exported additions only. A listed node passes only if B's
   listing holds the same path with the same kind, or if it lies beneath

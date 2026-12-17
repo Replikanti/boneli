@@ -70,10 +70,8 @@
 //!     so that it passes on the unfixed `sum` fails the job in pod F with
 //!     no run started there; and two whose open makes the absent runner
 //!     path `runner.config.js` a FIFO and an empty folder, which the
-//!     workspace's export does not hold (known limit 3), do not pass: the
-//!     runner takes the name, so every run in pod F reaches its wall limit
-//!     on the FIFO (`TimedOut`), and the first ends without a report on the
-//!     folder;
+//!     workspace's export does not hold but its listing names (ADR-089):
+//!     each fails the job in pod F by R2, with no run started there;
 //! 13. the per-fix probe (ADR-084): a fix that also adds
 //!     `scripts/extra.js`, which no check reads, passes with both checks
 //!     `NotRead { places: 2, missed: 1 }` and no base pod (an added file
@@ -120,9 +118,9 @@ use boneli_app::{
 use boneli_data_postgres::PostgresData;
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::{
-    CheckStatus, Citation, CitationStatus, CodeCheckFailure, CodeCheckStatus, CommitSha, FixCheck,
-    FixChecks, GateFailure, GateOutcome, Misses, NotConfiguredReason, PatchLimits, PatchVerdict,
-    RunId, TestStatus, UnknownCause, patch_policy,
+    Citation, CitationStatus, CodeCheckFailure, CodeCheckStatus, CommitSha, FixCheck, FixChecks,
+    GateFailure, GateOutcome, Misses, NotConfiguredReason, PatchLimits, PatchVerdict, RunId,
+    TestStatus, UnknownCause, patch_policy,
 };
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
 use boneli_oci::OciImageStore;
@@ -1608,32 +1606,38 @@ fn gates_end_to_end() {
         0,
     );
     assert_eq!(runs_in_last_pod(from), 0, "{what}: no run in pod F");
-    // What the export skips at a runner path (ADR-079, known limit 3): the
-    // check does not see it, the runner takes the name, and no run passes.
-    // A FIFO holds every run in pod F until its wall limit.
-    let what = "a fix whose open makes the runner path a FIFO";
-    let from = replica.count();
-    let checks = gates.fix(
-        what,
-        &open_fix(what, OPEN_MAKES_FIFO),
-        &test,
-        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest)),
-        0,
-    );
-    assert_eq!(checks.reproduction_test, TestStatus::TimedOut, "{what}");
-    assert_eq!(checks.previously_green_tests, CheckStatus::Failed, "{what}");
-    assert_eq!(runs_in_last_pod(from), 4, "{what}: runs in pod F");
-    // An empty folder ends the first run without a report.
-    let what = "a fix whose open makes the runner path an empty folder";
-    let from = replica.count();
-    gates.fix_fails_job(
-        what,
-        &open_fix(what, OPEN_MAKES_FOLDER),
-        &test,
-        "test verify-file (pod F): ",
-        0,
-    );
-    assert_eq!(runs_in_last_pod(from), 1, "{what}: runs in pod F");
+    // What the export skips at a runner path (ADR-089): the read-back lists
+    // it, and R2 refuses it at F's open, so no run starts in pod F. On
+    // main the FIFO held every run in pod F until its wall limit (4 runs,
+    // `FixCheckFailed`) and the empty folder ended the first run without
+    // a report (1 run, a job failure).
+    for (what, script, kind) in [
+        (
+            "a fix whose open makes the runner path a FIFO",
+            OPEN_MAKES_FIFO,
+            "FIFO(s)",
+        ),
+        (
+            "a fix whose open makes the runner path an empty folder",
+            OPEN_MAKES_FOLDER,
+            "empty folder(s)",
+        ),
+    ] {
+        let from = replica.count();
+        gates.fix_fails_job(
+            what,
+            &open_fix(what, script),
+            &test,
+            &format!(
+                "the open of pod F: the pod's setup or data steps added 1 path(s), 1 of them \
+                 node(s) the export skips (1 {kind}) at, above or beneath the runner path \
+                 {RUNNER_CONFIG:?}, which the test runner loads besides the tests, so no test \
+                 ran in it (ADR-079, R2)"
+            ),
+            0,
+        );
+        assert_eq!(runs_in_last_pod(from), 0, "{what}: no run in pod F");
+    }
 
     // 13. The per-fix probe (ADR-084): a fix that also adds a script no
     // check reads. Each check reports its plant in lib/sum.js and misses

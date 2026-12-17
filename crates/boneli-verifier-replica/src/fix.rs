@@ -41,7 +41,9 @@
 //! first run, and an open that changed the tree under verification, added
 //! a path where the test runner loads code or, in the pods after B, added
 //! a path B's open does not make ends the gate with a [`JobFailure`]
-//! ([`open_writes`], ADR-079). The listing of each checkout, which that
+//! ([`open_writes`], ADR-079); the read-back lists the empty folders,
+//! FIFOs, sockets and devices the export skips, and they count as added
+//! paths (ADR-089, D3). The listing of each checkout, which that
 //! check needs, is taken with the checkout's first snapshot.
 //!
 //! - `reproduction_test`: [`outcome::fix_status`] of R, C and what ran on
@@ -78,7 +80,7 @@
 
 use boneli_app::{
     CheckCommand, CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, Git, JobFailure, Phase,
-    PreparedId, RelativePath, Replica, ReplicaPodId, Selection, TestReport, TreeFiles, TreePath,
+    PreparedId, RelativePath, Replica, ReplicaPodId, Selection, TestReport, TreeFiles,
     WorkspaceBytes,
 };
 use boneli_domain::{
@@ -87,7 +89,7 @@ use boneli_domain::{
 };
 
 use crate::fix_probe::{self, Fix, ProbedCheck};
-use crate::open_writes::{self, Opened};
+use crate::open_writes::{self, OpenAdded, Opened};
 use crate::outcome::{FixRuns, Later};
 use crate::previously_green::{Side, previously_green};
 use crate::reproduction::FILE_RUN;
@@ -224,13 +226,13 @@ fn commands<R: Replica + ?Sized>(
 }
 
 /// A pod of the gate: its name, the checkout it is opened from with its
-/// workspace and its listing, and what pod B's open added, for the pods
-/// after B (ADR-079, R4).
+/// workspace and its listing, and what pod B's open added and listed, for
+/// the pods after B (ADR-079, R4; ADR-089, D3).
 struct Pod<'a> {
     name: &'a str,
     workspace: Vec<u8>,
     tree: &'a TreeFiles,
-    base_added: Option<&'a [TreePath]>,
+    base: Option<&'a OpenAdded>,
     /// Opened with the declared code checks (ADR-075, D3).
     checks_first: bool,
 }
@@ -241,7 +243,7 @@ struct Pod<'a> {
 /// and `observe` gets the runs of the code checks it ran (ADR-075, D3);
 /// else from `open`, with none. A refused open runs nothing in the pod. A
 /// close that fails discards what `observe` gave and names both errors.
-/// Gives what `observe` gave and the paths the open added.
+/// Gives what `observe` gave and what the open added (ADR-089, D3).
 fn in_pod<G: Git + ?Sized, R: Replica + ?Sized, T>(
     git: &G,
     replica: &R,
@@ -249,12 +251,12 @@ fn in_pod<G: Git + ?Sized, R: Replica + ?Sized, T>(
     runner: &[RelativePath],
     pod: Pod<'_>,
     observe: impl FnOnce(&ReplicaPodId, &[CodeCheckRun]) -> Result<T, JobFailure>,
-) -> Result<(T, Vec<TreePath>), JobFailure> {
+) -> Result<(T, OpenAdded), JobFailure> {
     let Pod {
         name,
         workspace,
         tree,
-        base_added,
+        base,
         checks_first,
     } = pod;
     let workspace = WorkspaceBytes::new(workspace);
@@ -272,7 +274,7 @@ fn in_pod<G: Git + ?Sized, R: Replica + ?Sized, T>(
         name,
         workspace: &workspace,
         tree,
-        base_added,
+        base,
         runner,
     };
     let observed = open_writes::check(git, replica, &pod, &opened)
@@ -424,7 +426,7 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
             name: "B",
             workspace,
             tree: &base_tree,
-            base_added: None,
+            base: None,
             checks_first,
         },
         |pod, first| {
@@ -445,7 +447,7 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
         name,
         workspace,
         tree,
-        base_added: Some(&base_added),
+        base: Some(&base_added),
         checks_first,
     };
     let ((r, c), _) = in_pod(
