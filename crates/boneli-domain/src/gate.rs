@@ -106,6 +106,11 @@ pub enum UnknownCause {
     Outcomes,
     /// A run of the per-fix probe was broken.
     ProbeBroken,
+    /// The fix stopped importing more unchanged files than the per-fix
+    /// probe has pods left for, or than its read bound lets it read: it
+    /// plants every such file in a pod of its own or none, so it opened
+    /// none (ADR-091, D4 and D5).
+    TooManyDropped,
 }
 
 /// Why a code check is `NotConfigured` for a fix (ADR-084, D5).
@@ -576,6 +581,7 @@ pub(crate) fn every_code_check_status() -> Vec<CodeCheckStatus> {
         S::Failed(CodeCheckFailure::Findings),
         S::Unknown(UnknownCause::Outcomes),
         S::Unknown(UnknownCause::ProbeBroken),
+        S::Unknown(UnknownCause::TooManyDropped),
         S::NotConfigured(R::NotDeclared),
         S::NotConfigured(R::NotProbed),
         S::NotConfigured(R::NoPlace),
@@ -894,7 +900,7 @@ mod tests {
     #[test]
     fn fix_gate_maps_code_check_statuses() {
         let all = every_code_check_status();
-        assert_eq!(all.len(), 20);
+        assert_eq!(all.len(), 21);
         for field in [FixCheck::Lint, FixCheck::Typecheck] {
             for status in all.iter().copied() {
                 let mut checks = passing();

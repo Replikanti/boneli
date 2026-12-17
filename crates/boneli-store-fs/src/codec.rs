@@ -560,6 +560,7 @@ fn unknown_cause_name(cause: UnknownCause) -> &'static str {
     match cause {
         UnknownCause::Outcomes => "Outcomes",
         UnknownCause::ProbeBroken => "ProbeBroken",
+        UnknownCause::TooManyDropped => "TooManyDropped",
     }
 }
 
@@ -899,7 +900,11 @@ fn kind_of<'a>(value: &'a Value, at: &'static str) -> Decoded<&'a str> {
 
 const UNKNOWN_KIND: Malformed = Malformed::Field("kind", "an unknown variant");
 
-const UNKNOWN_CAUSES: [UnknownCause; 2] = [UnknownCause::Outcomes, UnknownCause::ProbeBroken];
+const UNKNOWN_CAUSES: [UnknownCause; 3] = [
+    UnknownCause::Outcomes,
+    UnknownCause::ProbeBroken,
+    UnknownCause::TooManyDropped,
+];
 
 const SWITCH_BASES: [SwitchBasis; 2] = [SwitchBasis::Exit, SwitchBasis::Named];
 
@@ -1940,6 +1945,7 @@ mod tests {
             S::Failed(CodeCheckFailure::Findings),
             S::Unknown(UnknownCause::Outcomes),
             S::Unknown(UnknownCause::ProbeBroken),
+            S::Unknown(UnknownCause::TooManyDropped),
             S::NotConfigured(R::NotDeclared),
             S::NotConfigured(R::NotProbed),
             S::NotConfigured(R::NoPlace),
@@ -2356,7 +2362,7 @@ mod tests {
     #[test]
     fn fix_verified_round_trips_every_code_check_status() {
         let all = every_code_check_status();
-        assert_eq!(all.len(), 20);
+        assert_eq!(all.len(), 21);
         let other = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared);
         for status in all {
             for event in [fix_verified(status, other), fix_verified(other, status)] {
@@ -2393,6 +2399,10 @@ mod tests {
             (
                 S::Unknown(UnknownCause::ProbeBroken),
                 r#"{"kind":"Unknown","cause":"ProbeBroken"}"#,
+            ),
+            (
+                S::Unknown(UnknownCause::TooManyDropped),
+                r#"{"kind":"Unknown","cause":"TooManyDropped"}"#,
             ),
             (
                 S::NotConfigured(R::NotDeclared),

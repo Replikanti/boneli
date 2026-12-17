@@ -163,9 +163,15 @@ switch-off only when every place is a miss too; sampled pods keep the
 per-file claim. With `S` = cap sampled of `N` places, one narrowed file
 is caught with probability `S/N`: 4/5 = 80 % at `N` = 5 and 4/8 = 50 %
 at the median over-cap Cal.diy fix (`N` = 8). The id exists only after
-the fix does, so a fix cannot aim at an unsampled file, provided the
-composition root wires an `Ids` the agent cannot predict (a requirement
-on #32). A sampled run reports `NotConfigured(TooManyPlaces(Sample))`
+the fix does, so a fix cannot aim at an unsampled file, but only while
+the agent cannot predict the id. The sample, and D4's scan order, are
+secret only under an unpredictable `Ids`: the one `Ids` adapter in the
+workspace today, `SequentialIds`, gives `run-1`, `run-2`, ..., and the
+port asks only for ids never issued before, so with it, or with an id
+stream the agent also sees, the agent can compute `place_order` and
+`scan_order` and narrow a file they leave out. The composition root
+(#32) must therefore wire an `Ids` whose values the agent cannot
+predict (review run 1 of this pull request). A sampled run reports `NotConfigured(TooManyPlaces(Sample))`
 when nothing else fails, `Sample::new(places, probed)` refusing
 `probed >= places`. The cap counts the files that are a place for at
 least one probed check, each once, as ADR-084 D3 does; a check none of
@@ -175,20 +181,72 @@ whose places the sample drew reads `TooManyPlaces` too.
 
 The pods the places leave free under the cap take unchanged files:
 first the files a changed file stopped importing (resolved import
-targets of its base version that its fix version lacks, kept only when
-exactly one unchanged regular file matches), in `scan_order(id, ...)`;
+targets of its base version that its fix version does not keep, kept
+only when exactly one unchanged regular file matches), every one that
+takes the place rules in a pod of its own, in path order, none sampled;
 then, while a slot is free, one unchanged importer of any changed path,
-found by reading candidates in `scan_order` up to `MAX_IMPORTER_READS`
-reads. These pods (U1, ...) start from F's snapshot and plant unchanged
+found by reading candidates in `scan_order` with the reads the dropped
+targets left of `MAX_IMPORTER_READS`. When the dropped targets that take
+the place rules are more than the free slots, or the read bound ends
+before each is read, no probe pod opens and every probed check is
+`Unknown(TooManyDropped)`, which fails the gate as inconclusive (the
+operator's decision of 2026-12-17). Review run 1 of this pull request
+found why sampling them fails: the fix sets their number, so it can
+drop the import of a hidden file together with `k` harmless ones
+(an import moved to another changed file, or rewritten to a file that
+re-exports the same module) and the hidden one gets a pod with
+probability `free / (k + 1)`; with 7 dropped targets and 2 free slots, 5
+of 7 hides passed. These pods (U1, ...) start from F's snapshot and plant unchanged
 files under ADR-080 D1's path and content rules, never the reproduction
 test or a runner path, each for the probed checks of its extension
 family. A miss on F goes to the base pods like any miss (decision B); an
 unchanged miss never makes a claim of its own. A narrow hide among `m`
 importers is caught with probability `1/m`.
 
-Imports are read lexically (`import_specifiers`): the string literal
-after `from`, `import(`, `require(` or a bare `import`, outside comments
-and other strings, without escapes or substitutions. A specifier
+Imports are read lexically, on two sides that the fix controls
+differently. The base version of a changed file, and an unchanged file
+in the importer scan, hold no byte of the fix, so they are read broadly
+(`import_specifiers`): the string literal after `from`, `import(`,
+`require(` or a bare `import`, outside comments and other strings,
+without escapes or substitutions. A misread there makes one more
+dropped target or one more importer candidate, which costs a pod or
+makes the probe inconclusive. The fix's version of a changed file is
+the fix's own text, and review run 1 of this pull request found that
+the broad scan subtracted every target a decoy named there: a
+`/'/` regular expression, JSX text or a template nested in a
+substitution makes it read `from "./Y"` as an import, so a fix that
+dropped the only import of `Y` and made `Y` fail passed with the
+typecheck switched off for `Y`, on Cal.diy's alias imports as on
+relative ones. So the fix's version is read by `certain_imports`, which
+counts only tokens it can read without a parse:
+
+- it reads from the start (after a byte order mark and a `#!` line)
+  and stops for good at the first byte where a lexer may disagree with
+  JavaScript: a `/` that starts no comment (a regular expression or a
+  division), `-->`, a backslash or a byte outside ASCII outside
+  literals and comments, a `)`, `]` or `}` with nothing open, a `'` or
+  `"` literal not closed on its line or holding a CR, an unclosed
+  comment or template, a line comment holding a lone CR or U+2028 or
+  U+2029 (JavaScript ends it there), and a `<` in every file but a
+  `.ts`, `.mts` or `.cts` one, where `tsc` parses no JSX; templates are
+  lexed through, their `${ }` substitutions as code under the same
+  rules, at most 16 deep, and nothing inside a template counts;
+- before that byte, with no `.` or `#` before the keyword, it takes a
+  static import (`import` then a literal, or a clause of words, `,`,
+  `{`, `}` and `*` then `from` and a literal) and a re-export (`export`,
+  an optional `type`, `*` or `{`, such a clause, `from` and a literal),
+  both at bracket depth 0; a dynamic import (`import(` and a literal,
+  then `)` or `,`); and, in a JavaScript file only, `require(`, a
+  literal and `)`, the one call shape `tsc` loads there and never in
+  TypeScript;
+- a specifier keeps a target only when it resolves to exactly that one
+  file and is relative or an alias string the base version itself
+  used: another alias for the same file may resolve elsewhere for `tsc`.
+
+Anything doubtful is a dropped target: a pod, or an inconclusive probe,
+never a pass. On Cal.diy at the pinned commit, 17 of 5,077 JavaScript
+and TypeScript files hold a target only the broad scan finds (Record).
+A specifier
 resolves (`resolve_specifier`) when it is relative, joined to the
 importer's folder and normalised with nothing above the root, or an
 alias `@scope/name/rest`, `~/rest` or `@/rest` matched as a
@@ -196,9 +254,9 @@ component-bounded suffix of at least two components; then as the file
 itself, with one of the 8 extensions, as `/index` with one, or as the
 TypeScript counterpart of a `.js`, `.jsx`, `.mjs` or `.cjs` name. Bare
 package names, `node:`, `file:`, absolute paths and URLs resolve to
-nothing. A dropped target is compared after resolution, so a specifier
-rewritten to another string for the same file drops nothing. The
-importer scan resolves against the changed paths only, so an ambiguous
+nothing. A dropped target is compared after resolution, so a relative
+specifier rewritten to another string for the same file drops nothing.
+The importer scan resolves against the changed paths only, so an ambiguous
 alias still counts as an importer of a changed file it matches.
 
 ### D5. The numbers
@@ -216,6 +274,24 @@ alias still counts as an importer of a changed file it matches.
   208.2 s (1,248.9 / 6), and becomes 3 then (decision D). The second
   pull request's slowest probe pod took 193.4 s, so `t_max` stays
   196.1 s and the cap stays 4 (Record).
+- **The dropped targets.** Every one gets a pod, so they come out of
+  the same doubling: with `S` place pods (all places under the cap,
+  `cap` above it), `D` dropped targets and the 2 base pods, `(S + D +
+  2) × t_max ≤ T` gives `D ≤ cap - S` = `4 - S`: 4 when no changed
+  file is a place, 3 with one place, 0 at the cap. A fix over it is
+  `Unknown(TooManyDropped)` before any pod opens; the places keep the
+  first slots, so dropped imports never shrink the sample of D3. The
+  importer pod (decision C1) takes a slot only after them, when `S + D
+  < cap`. One more dropped pod than `cap - S` would exceed the doubling
+  by `t_max` (196.1 s); one fewer would make every fix with that many
+  dropped targets inconclusive. On the 300 most recent non-merge
+  Cal.diy commits titled as fixes before the pinned commit (at most 25
+  files each), 8 (2.7 %) are over the bound: 5 drop more real imports
+  than the free slots (1 to 15 targets that take the place rules; the
+  largest drops 15 with 2 places, so it needs 17 pods), and 3 more
+  because the fix scan stops before an import the base scan sees.
+  Counting every unchanged import target of a changed file instead
+  (review option (a)) puts 178 of the 300 over it (Record).
 - **The scan bound.** `MAX_IMPORTER_READS = floor((T - (cap + 2) ×
   t_max) / r_max)`, where `r_max` is the slowest measured `Git::read`:
   the scan gets what the doubling leaves: 1,248.9 - 6 × 196.1 = 72.3 s.
@@ -224,9 +300,11 @@ alias still counts as an importer of a changed file it matches.
   estimate, 9.2 ms from the dev host, gave 7,858). Cal.diy has 4,991
   candidates, so a scan on a fix with no unchanged importer of its
   files stops after 3,670 of them; all 4,991 took 7.6 to 16.8 s in the
-  measurements, the bound rests on the slowest single read. With
-  leftover time near 0 the scan reads nothing and gap 3 rests on the
-  dropped imports alone.
+  measurements, the bound rests on the slowest single read. The reads of
+  the dropped targets count against the same bound, before the scan:
+  each is a `Git::read` in the same leftover time. With leftover time
+  near 0 the scan reads nothing and gap 3 rests on the dropped imports
+  alone.
 - **Biome's print limit (decision A2).** `N = floor((output_bytes / 8) /
   b)`, the 1/8 headroom of ADR-075 D5 for the check's output, where `b`
   is the largest measured bytes per Biome error diagnostic: 555 B (a
@@ -242,6 +320,8 @@ alias still counts as an importer of a changed file it matches.
 
 ### D6. The judge (amends ADR-084 D5; second pull request)
 
+0. Dropped targets over D5's bound: every probed check
+   `Unknown(TooManyDropped)`, with no probe pod (D4).
 1. A base pod for a check `Clean` in B with `Findings` gives
    `SwitchedOff { missed, basis: Exit }`. A base pod for a check
    `Findings` or `Broken` in B that names at least one planted file gives
@@ -262,9 +342,10 @@ was not given or not in the given order, fails the job naming the pod.
 ### D7. Run log and report (second pull request)
 
 Run log version 6 (`SwitchedOff` with `basis`, `TooManyPlaces` with
-`places` and `probed`, decoded strictly; version 5 refused, as ADR-084
-D6 refused 4), and the report labels that say which evidence failed the
-fix and how many places were sampled.
+`places` and `probed`, the cause `TooManyDropped`, decoded strictly;
+version 5 refused, as ADR-084 D6 refused 4), and the report labels that
+say which evidence failed the fix, how many places were sampled and
+that the fix dropped more imports than the probe could plant.
 
 ### D8. Contracts
 
@@ -290,8 +371,10 @@ bytes that pushes the names out of its tail.
 - `ProbeFile::base` and `ProbedChecks` change shape; the env builder's
   probe passes `Some(base)` and ignores `named`.
 - `ReplicaVerifier::new` takes an `Ids`; one id per probed gate draws the
-  sample and the scan order, so the composition root (#32) must wire one
-  whose values the agent cannot predict.
+  sample and the scan order, which are secret only while the agent
+  cannot predict that id. `SequentialIds` does not qualify, so the
+  composition root (#32) must wire an `Ids` whose values the agent cannot
+  predict.
 - The probe opens more pods than ADR-084's: the free slots under the cap
   take U pods, and base pods open on a red or broken base too, all
   inside the doubling bound of D5.
@@ -300,8 +383,12 @@ bytes that pushes the names out of its tail.
   2. An honest fix that drops the last import of a file no tsc project
      includes fails as `SwitchedOff` (decision B); at most 16 of 291
      Cal.diy fixes (5.5 %) drop any workspace import at all.
-  3. Sampling catches a narrowed file with probability `S/N`, not 1.
-  4. ADR-084's known limits 1, 4 and 5 stay as they are.
+  3. Sampling catches a narrowed place with probability `S/N`, not 1;
+     dropped targets are never sampled.
+  4. An honest fix whose dropped targets are more than D5's bound is
+     inconclusive and does not pass: 8 of 300 recent Cal.diy fix commits
+     (2.7 %), 3 of them only because the fix scan stops early (D4, D5).
+  5. ADR-084's known limits 1, 4 and 5 stay as they are.
 
 ## Alternatives considered
 
@@ -316,6 +403,12 @@ bytes that pushes the names out of its tail.
 - **`NotConfigured` for an unchanged switch-off** (decision B's
   alternative): unchanged misses could then not share the 2 base pods
   with changed ones, so up to 4 base pods and a cap of 2 at 196.1 s.
+- **Sampling the dropped targets** (the pull request's first head):
+  the fix sets their number, so a hidden one is caught with
+  probability `free / (k + 1)` (D4).
+- **Subtracting nothing on the fix side** (review run 1's option a):
+  every unchanged import target of a changed file would need a pod,
+  and 178 of 300 Cal.diy fix commits go over D5's bound (Record).
 - **Dropped imports only (C2)**: costs nothing on at least 94.5 % of
   Cal.diy fixes but leaves an agent-declared check's unlisted skip list
   that hides an importer open. **Importers in every free slot (C3)**: up
@@ -379,8 +472,41 @@ checks, and so it did with 25 Biome errors under the print limit;
 without it Biome printed 20 of 2,000 errors. A diagnostic took 547 B at
 line numbers of 3 digits and 555 B at 4 digits, the same on both legs.
 
+The pull request's head after the measurements, run 49997512847, was
+green on both legs; its slowest probe pod took 181.6 s and its job 80.6
+minutes, both on arm64, inside the values above.
+
 Derived numbers (D5): `t_max` = 196.1 s, as no pod of this pull request
 was slower, so the cap stays 4; `r_max` = 19.7 ms, so
 `MAX_IMPORTER_READS` = 3,670; `b` = 555 B, so the print limit is 1,889.
 The Cal.diy jobs passed 60 minutes, so `replica-acceptance` takes twice
 the slowest, 86.3 minutes, rounded up to 180.
+
+**Review run 1** of this pull request found two ways past D4, both
+fixed before it merged. A decoy in the fix's text (a `/'/` regular
+expression, JSX text, a template nested in a substitution) made the
+broad scan read an import the fix had dropped, so the dropped file got
+no pod: the fix side is now read by `certain_imports` (D4). A fix that
+dropped more targets than free slots diluted a hidden one in a sample:
+every dropped target now gets a pod, and a fix over D5's bound is
+`Unknown(TooManyDropped)` (the operator's decision of 2026-12-17). Both
+reviewer repros are unit tests that fail on the earlier head, with a
+gate-level test at the bound and one over it.
+
+Measured for that decision, with the code of this pull request run on
+the repository's own history (not on the replica):
+
+- the 300 most recent non-merge commits before the pinned commit whose
+  title starts with "fix", at most 25 changed files each, as fixes:
+  places counted by `fix_places` (the first added or changed test file
+  as the reproduction test), dropped targets by `dropped_targets`, each
+  kept only when `unchanged_place` takes its bytes. 11 drop a target
+  under the broad fix-side scan, 18 under `certain_imports`; 8 (2.7 %)
+  exceed `4 - S`, 5 by real drops (the largest 15 targets with 2
+  places) and 3 because the fix scan stops before an import the base
+  scan finds. Under review option (a), every unchanged import target of
+  a changed file, 178 of the 300 (59.3 %) would exceed it.
+- the 5,077 JavaScript and TypeScript files of the pinned commit: 17 hold
+  a resolved target `import_specifiers` finds and `certain_imports` does
+  not, 6 of them 4 or more. Stopping at templates as well would leave 36
+  such files, and stopping at `<` in `.ts` files too 88.

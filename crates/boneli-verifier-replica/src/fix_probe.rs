@@ -18,13 +18,16 @@
 //!   [`place_order`] under the gate's fresh id, one pod each, in path
 //!   order: a sample, so the check reads `TooManyPlaces` when nothing else
 //!   holds.
-//! - **Unchanged pods** (ADR-091, D4): the slots the places leave under the
-//!   cap go to unchanged files, U1, U2, ..., each from a fresh snapshot of
-//!   F: first the files a changed file stopped importing
-//!   ([`dropped_targets`]) in [`scan_order`], then one unchanged importer
-//!   of a changed file ([`first_importer`]), the scan reading at most
-//!   [`MAX_IMPORTER_READS`] files and nothing when no slot is free. A U
-//!   file takes the place rules ([`unchanged_place`]).
+//! - **Unchanged pods** (ADR-091, D4 and D5): the slots the places leave
+//!   under the cap go to unchanged files, U1, U2, ..., each from a fresh
+//!   snapshot of F: first every file a changed file stopped importing
+//!   ([`dropped_targets`]) that takes the place rules ([`unchanged_place`]),
+//!   each in a pod of its own, in path order; when they are more than the
+//!   free slots, or the reads run out before each is read, no probe pod
+//!   opens and every probed check is `Unknown(TooManyDropped)`
+//!   ([`dropped_pods`]). Then, while a slot is free, one unchanged
+//!   importer of a changed file ([`first_importer`]); the dropped targets
+//!   and the scan read at most [`MAX_IMPORTER_READS`] files together.
 //! - **Base pods** (ADR-084 D4, ADR-091 D1 and D6): for each probed check,
 //!   its misses that the base can carry, places and unchanged files alike,
 //!   on a fresh snapshot of the base: a modified place with the base's
@@ -61,9 +64,9 @@
 use std::num::NonZeroU32;
 
 use boneli_app::check_probe::{
-    BaseSide, FixPlace, MAX_IMPORTER_READS, PER_FIX_PLACES, dropped_targets, first_importer,
-    fix_places, place_order, plant_only, planted_padded, planted_with, scan_order,
-    typecheck_family, unchanged_candidates, unchanged_place,
+    BaseSide, DroppedPods, FixPlace, MAX_IMPORTER_READS, PER_FIX_PLACES, dropped_pods,
+    dropped_targets, first_importer, fix_places, place_order, plant_only, planted_padded,
+    planted_with, typecheck_family, unchanged_candidates, unchanged_place,
 };
 use boneli_app::{
     CheckCommand, CheckoutId, CodeCheck, CodeCheckOutcome, Git, JobFailure, PreparedId, ProbeFile,
@@ -107,7 +110,8 @@ pub struct Fix<'a> {
     /// The reproduction test.
     pub test_file: &'a RelativePath,
     /// The id drawn for this gate after F2, which the fix, written before
-    /// it, cannot know.
+    /// it, cannot know while the verifier's `Ids` is one the agent cannot
+    /// predict (ADR-091, D3).
     pub id: &'a str,
 }
 
@@ -378,21 +382,21 @@ enum Item {
     Unchanged(usize),
 }
 
-/// The unchanged files of the probe (ADR-091, D4): up to `free` of them,
-/// the dropped targets first in [`scan_order`], then one importer of a
-/// changed file found by [`first_importer`]; nothing is read when no slot
-/// is free.
+/// The unchanged files of the probe (ADR-091, D4 and D5), or `None` when
+/// the dropped targets do not fit: every dropped target the place rules
+/// take, each in a slot of its own, in path order ([`dropped_pods`]), and
+/// `None` when they are more than `free` or the read bound ends first;
+/// then, while a slot is free, one importer of a changed file found by
+/// [`first_importer`] with the reads left. The dropped targets are read
+/// even when no slot is free, since one that the place rules take makes
+/// the probe inconclusive.
 fn unchanged_files<G: Git + ?Sized>(
     git: &G,
     fix: &Fix<'_>,
     runner: &[RelativePath],
     probed: &[CodeCheck],
     free: usize,
-) -> Result<Vec<FixPlace>, JobFailure> {
-    let mut out: Vec<FixPlace> = Vec::new();
-    if free == 0 {
-        return Ok(out);
-    }
+) -> Result<Option<Vec<FixPlace>>, JobFailure> {
     let family = typecheck_family(fix.tree, runner);
     let take = |path: &RelativePath, content: &[u8]| {
         unchanged_place(path, content, probed, family, fix.test_file, runner)
@@ -403,18 +407,12 @@ fn unchanged_files<G: Git + ?Sized>(
             .map_err(|e| git_failure(step, &e))
     };
     let dropped = dropped_targets(&fix.patch.changes, &fix.base_tree.files, &fix.tree.files);
-    for at in scan_order(fix.id, &dropped) {
-        if out.len() == free {
-            return Ok(out);
-        }
-        if let Some(content) = read(&dropped[at])?
-            && let Some(place) = take(&dropped[at], &content)
-        {
-            out.push(place);
-        }
-    }
+    let (pods, reads) = dropped_pods(&dropped, free, MAX_IMPORTER_READS, read, take)?;
+    let DroppedPods::Fit(mut out) = pods else {
+        return Ok(None);
+    };
     if out.len() == free {
-        return Ok(out);
+        return Ok(Some(out));
     }
     let changed: Vec<RelativePath> = fix
         .patch
@@ -436,12 +434,12 @@ fn unchanged_files<G: Git + ?Sized>(
         &candidates,
         fix.id,
         &changed,
-        MAX_IMPORTER_READS,
+        MAX_IMPORTER_READS - reads,
         read,
         take,
     )?;
     out.extend(importer);
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// The per-fix probe of ADR-084 and ADR-091: the place pods, the unchanged
@@ -494,14 +492,22 @@ pub fn probe<G: Git + ?Sized, R: Replica + ?Sized>(
     };
     sampled.sort_unstable();
     let sample = (total > PER_FIX_PLACES).then_some((total, sampled.len()));
-    // The unchanged files (D4), in the slots left free.
-    let unchanged = unchanged_files(
+    // The unchanged files (D4), in the slots left free; dropped targets
+    // that do not fit make every probed check inconclusive before any pod
+    // opens (D5).
+    let Some(unchanged) = unchanged_files(
         git,
         fix,
         runner,
         &probed_checks,
         PER_FIX_PLACES - sampled.len(),
-    )?;
+    )?
+    else {
+        return Ok(probed_checks
+            .iter()
+            .map(|c| (*c, CodeCheckStatus::Unknown(UnknownCause::TooManyDropped)))
+            .collect());
+    };
 
     // The place and unchanged pods, each from a fresh snapshot of F.
     let fix_bytes: Vec<Option<Vec<u8>>> = (0..total)

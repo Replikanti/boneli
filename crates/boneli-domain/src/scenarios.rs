@@ -487,6 +487,7 @@ const SWITCHED_OFF_NAMED: CodeCheckStatus =
     });
 const OUTCOMES: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::Outcomes);
 const PROBE_BROKEN: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::ProbeBroken);
+const TOO_MANY_DROPPED: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::TooManyDropped);
 const NOT_DECLARED: CodeCheckStatus =
     CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared);
 const NOT_PROBED: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotProbed);
@@ -909,6 +910,10 @@ pub fn all() -> Vec<Scenario> {
         scenario(
             "fix-typecheck-probe-broken",
             with(head(8), vec![verified(typecheck(PROBE_BROKEN), JOB)]),
+        ),
+        scenario(
+            "fix-typecheck-too-many-dropped",
+            with(head(8), vec![verified(typecheck(TOO_MANY_DROPPED), JOB)]),
         ),
         scenario(
             "fix-typecheck-not-probed",
@@ -2302,6 +2307,11 @@ mod tests {
                 j(7),
             ),
             x(
+                "fix-typecheck-too-many-dropped",
+                fix_unsure(FixCheck::Typecheck),
+                j(7),
+            ),
+            x(
                 "fix-typecheck-not-probed",
                 delivered(typecheck(NOT_PROBED)),
                 j(7),
@@ -2609,6 +2619,7 @@ mod tests {
             }) => (1, 2),
             CodeCheckStatus::Unknown(UnknownCause::Outcomes) => (2, 0),
             CodeCheckStatus::Unknown(UnknownCause::ProbeBroken) => (2, 1),
+            CodeCheckStatus::Unknown(UnknownCause::TooManyDropped) => (2, 2),
             CodeCheckStatus::NotConfigured(reason) => (
                 3,
                 match reason {
@@ -2642,7 +2653,7 @@ mod tests {
             .into_iter()
             .map(shape)
             .collect();
-        assert_eq!(every.len(), 13);
+        assert_eq!(every.len(), 14);
         assert_eq!(seen, every);
     }
 
@@ -2650,11 +2661,11 @@ mod tests {
     fn expectations_and_scenarios_are_a_bijection() {
         let scenarios: Vec<&str> = all().iter().map(|s| s.name).collect();
         let expected: Vec<&str> = expectations().iter().map(|e| e.name).collect();
-        assert_eq!(scenarios.len(), 85);
+        assert_eq!(scenarios.len(), 86);
         assert_eq!(scenarios.len(), expected.len());
         let a: BTreeSet<&str> = scenarios.into_iter().collect();
         let b: BTreeSet<&str> = expected.into_iter().collect();
-        assert_eq!(a.len(), 85, "scenario names are unique");
+        assert_eq!(a.len(), 86, "scenario names are unique");
         assert_eq!(a, b);
     }
 
@@ -3169,7 +3180,7 @@ mod tests {
     #[test]
     fn every_answered_agent_job_has_one_entry() {
         let traces = traces();
-        assert_eq!(traces.len(), 85);
+        assert_eq!(traces.len(), 86);
         for (scenario, trace) in traces {
             let name = scenario.name;
             let want: Vec<JobTranscript> = trace

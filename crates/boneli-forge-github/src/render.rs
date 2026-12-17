@@ -405,6 +405,10 @@ pub fn code_check_label(status: CodeCheckStatus) -> String {
         CodeCheckStatus::Unknown(UnknownCause::ProbeBroken) => {
             "unknown (a probe run was broken)".to_owned()
         }
+        CodeCheckStatus::Unknown(UnknownCause::TooManyDropped) => {
+            "unknown (the fix stopped importing more unchanged files than the probe could plant)"
+                .to_owned()
+        }
         CodeCheckStatus::NotConfigured(reason) => match reason {
             NotConfiguredReason::NotDeclared => "not configured".to_owned(),
             NotConfiguredReason::NotProbed => {

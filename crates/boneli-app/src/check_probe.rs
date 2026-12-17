@@ -653,11 +653,12 @@ fn pad_to(out: &mut String, size: usize) {
 /// each in a pod of its own (ADR-091, D4; decision C1 of #314).
 pub const IMPORTER_PODS: usize = 1;
 
-/// The most unchanged files the importer scan reads (ADR-091, D5):
-/// `floor((T - (cap + 2) × t_max) / r_max)`, the time the doubling of the
-/// slowest Cal.diy gate leaves after the probe's pods, over the slowest
-/// measured read: `floor((1,248.9 - 6 × 196.1) / 0.0197)`, 72.3 s over
-/// 19.7 ms (x86_64, `replica::cal_diy`).
+/// The most unchanged files the probe reads, the dropped targets' reads
+/// ([`dropped_pods`]) and the importer scan's ([`first_importer`])
+/// together (ADR-091, D5): `floor((T - (cap + 2) × t_max) / r_max)`, the
+/// time the doubling of the slowest Cal.diy gate leaves after the probe's
+/// pods, over the slowest measured read: `floor((1,248.9 - 6 × 196.1) /
+/// 0.0197)`, 72.3 s over 19.7 ms (x86_64, `replica::cal_diy`).
 pub const MAX_IMPORTER_READS: usize = 3_670;
 
 /// The import specifiers of a script, lexically (ADR-091, D4): the string
@@ -665,8 +666,13 @@ pub const MAX_IMPORTER_READS: usize = 3_670;
 /// `import` (a side-effect import), each keyword a whole word; comments
 /// and the contents of other string literals are skipped, so an import in
 /// a comment or a string is none. A literal with a backslash or a
-/// template substitution is no specifier. No parse: a keyword in a regular
-/// expression literal may be taken, which costs a pod at most.
+/// template substitution is no specifier. No parse: text a fix controls
+/// can make it read an import where JavaScript has none (a quote in a
+/// regular expression, JSX text, a template inside a substitution), so it
+/// reads only bytes the fix does not write: a base version, where a false
+/// import makes one more dropped target, and an unchanged file in the
+/// importer scan, where it makes one more importer candidate. The fix's
+/// own version is read by [`certain_imports`] (review run 1 of PR #336).
 pub fn import_specifiers(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
@@ -748,6 +754,358 @@ fn string_end(bytes: &[u8], at: usize, quote: u8) -> usize {
     bytes.len()
 }
 
+/// The import specifiers of `text`, the version with the fix of the file at
+/// `path`, that `tsc` loads in every program the bytes can be (ADR-091, D4;
+/// review run 1 of PR #336). The fix writes these bytes, so the scan stops
+/// at the first byte where a lexer without a parse may disagree with
+/// JavaScript, and counts only forms whose tokens it read in full before
+/// that byte. A specifier it misses makes its target a dropped target,
+/// which costs a pod or makes the probe inconclusive, never a pass.
+///
+/// The scan reads from the start (after a UTF-8 byte order mark and a
+/// `#!` first line) and stops at:
+///
+/// - a `/` that starts no comment (a division or a regular expression),
+///   `-->` (an HTML-like comment in a script), a backslash, a byte outside
+///   ASCII and a `)`, `]` or `}` with nothing open, and each of these inside
+///   the code of a template's `${ }` substitution too;
+/// - a template that does not close, or one nested in more than
+///   [`MAX_TEMPLATE_NESTING`] substitutions (a template's text may hold
+///   anything; nothing inside a template counts);
+/// - a `<` (JSX text may follow) in every file but a `.ts`, `.mts` or
+///   `.cts` one, where `tsc` parses no JSX and `<` is a comparison or a
+///   type's bracket;
+/// - a `'` or `"` literal that does not close on its line, and a `/* */`
+///   comment that does not close;
+/// - a line comment holding a lone CR or a U+2028 or U+2029, where
+///   JavaScript ends it earlier.
+///
+/// Before that byte, outside comments and literals, and with no `.` or `#`
+/// as the byte before (blanks and comments between them skipped), it takes
+/// the specifier of:
+///
+/// - `import` then a literal, or `import` then a clause of ASCII words,
+///   blanks, comments, `,`, `{`, `}` and `*` that is not empty, then the
+///   word `from` and a literal, at bracket depth 0 (a static import);
+/// - `export`, an optional word `type`, then `*` or `{` and such a clause,
+///   then `from` and a literal, at bracket depth 0 (a re-export);
+/// - `import`, `(`, a literal, then `)` or `,` (a dynamic import);
+/// - in a JavaScript file ([`JAVASCRIPT_EXTENSIONS`]) only, `require`,
+///   `(`, a literal and `)`: `tsc` loads a call of exactly that shape in a
+///   JavaScript file and none in TypeScript.
+///
+/// Each literal is a `'` or `"` literal closed on its line with no
+/// backslash; blanks and comments may stand between the tokens.
+pub fn certain_imports(path: &str, text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let script = has_extension(path, &JAVASCRIPT_EXTENSIONS);
+    // `tsc` parses JSX in `.tsx` and in every JavaScript file, never in a
+    // `.ts`, `.mts` or `.cts` file, where `<` opens no text.
+    let jsx = script || !has_extension(path, &[".ts", ".mts", ".cts"]);
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut out = Vec::new();
+    let mut i = if bytes.starts_with("\u{feff}".as_bytes()) {
+        3
+    } else {
+        0
+    };
+    if bytes[i..].starts_with(b"#!") {
+        match line_comment_end(bytes, i) {
+            Some(end) => i = end,
+            None => return out,
+        }
+    }
+    let mut depth = 0usize;
+    // The last byte outside blanks and comments.
+    let mut prev: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => match skip_trivia(bytes, i) {
+                Some(next) if next > i => i = next,
+                _ => break,
+            },
+            b'\'' | b'"' => match literal(bytes, i) {
+                Some((_, end)) => {
+                    prev = Some(b);
+                    i = end;
+                }
+                None => break,
+            },
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                prev = Some(b);
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                let Some(d) = depth.checked_sub(1) else {
+                    break;
+                };
+                depth = d;
+                prev = Some(b);
+                i += 1;
+            }
+            b'`' => match template_end(bytes, i, jsx, 0) {
+                Some(end) => {
+                    prev = Some(b);
+                    i = end;
+                }
+                None => break,
+            },
+            b'-' if bytes[i..].starts_with(b"-->") => break,
+            b'<' if jsx => break,
+            b'\\' => break,
+            b if !b.is_ascii() => break,
+            b if word(b) => {
+                let start = i;
+                while i < bytes.len() && word(bytes[i]) {
+                    i += 1;
+                }
+                let keyword = &bytes[start..i];
+                let member = matches!(prev, Some(b'.' | b'#'));
+                prev = Some(bytes[i - 1]);
+                if member {
+                    continue;
+                }
+                let found = match keyword {
+                    b"import" => {
+                        let declared = if depth == 0 {
+                            static_import(bytes, i)
+                        } else {
+                            None
+                        };
+                        declared.or_else(|| call_argument(bytes, i, false))
+                    }
+                    b"export" if depth == 0 => re_export(bytes, i),
+                    b"require" if script => call_argument(bytes, i, true),
+                    _ => None,
+                };
+                if let Some(spec) = found {
+                    out.push(spec);
+                }
+            }
+            _ => {
+                prev = Some(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The most templates [`certain_imports`] follows inside one another's
+/// substitutions: a deeper one stops the scan, so a file of nested
+/// templates cannot exhaust the stack.
+const MAX_TEMPLATE_NESTING: usize = 16;
+
+/// The index after the template literal at `at`, or `None` where
+/// [`certain_imports`] stops: its text, a backslash escaping the next byte,
+/// up to the closing backtick, each `${` substitution lexed as code by
+/// [`substitution_end`] at `nesting` + 1; no closing backtick, or more than
+/// [`MAX_TEMPLATE_NESTING`] templates inside one another, is `None`.
+fn template_end(bytes: &[u8], at: usize, jsx: bool, nesting: usize) -> Option<usize> {
+    if nesting == MAX_TEMPLATE_NESTING {
+        return None;
+    }
+    let mut i = at + 1;
+    loop {
+        match *bytes.get(i)? {
+            b'\\' => i += 2,
+            b'`' => return Some(i + 1),
+            b'$' if bytes.get(i + 1) == Some(&b'{') => {
+                i = substitution_end(bytes, i + 2, jsx, nesting + 1)?;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// The index after the `}` that closes the template substitution whose
+/// code starts at `at`, or `None` at any byte [`certain_imports`] stops at
+/// in code, at the end of the text, or at a template nested too deep.
+/// Nothing in a substitution counts as an import.
+fn substitution_end(bytes: &[u8], at: usize, jsx: bool, nesting: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    let mut i = at;
+    loop {
+        match *bytes.get(i)? {
+            b'/' | b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => {
+                let next = skip_trivia(bytes, i)?;
+                if next == i {
+                    return None;
+                }
+                i = next;
+            }
+            b'\'' | b'"' => i = literal(bytes, i)?.1,
+            b'`' => i = template_end(bytes, i, jsx, nesting)?,
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => match depth.checked_sub(1) {
+                Some(d) => {
+                    depth = d;
+                    i += 1;
+                }
+                None => return Some(i + 1),
+            },
+            b'-' if bytes[i..].starts_with(b"-->") => return None,
+            b'<' if jsx => return None,
+            b'\\' => return None,
+            b if !b.is_ascii() => return None,
+            _ => i += 1,
+        }
+    }
+}
+
+/// The index after the line comment or `#!` line at `at`, at its line end,
+/// or `None` when it holds a lone CR or a U+2028 or U+2029, where
+/// JavaScript ends it earlier than at the LF.
+fn line_comment_end(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut i = at;
+    while i < bytes.len() && bytes[i] != b'\n' {
+        let lone_cr = bytes[i] == b'\r' && bytes.get(i + 1) != Some(&b'\n');
+        let separator = bytes[i..].starts_with(&[0xe2, 0x80, 0xa8])
+            || bytes[i..].starts_with(&[0xe2, 0x80, 0xa9]);
+        if lone_cr || separator {
+            return None;
+        }
+        i += 1;
+    }
+    Some(i)
+}
+
+/// The index after the blanks and comments from `at`, `at` itself when
+/// none start there, or `None` at a comment [`certain_imports`] stops at:
+/// an unclosed `/* */` or a line comment [`line_comment_end`] refuses.
+fn skip_trivia(bytes: &[u8], at: usize) -> Option<usize> {
+    let mut i = at;
+    loop {
+        match bytes.get(i) {
+            Some(b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c) => i += 1,
+            Some(b'/') if bytes.get(i + 1) == Some(&b'/') => i = line_comment_end(bytes, i)?,
+            Some(b'/') if bytes.get(i + 1) == Some(&b'*') => {
+                i = i + 2 + find(&bytes[i + 2..], b"*/")? + 2;
+            }
+            _ => return Some(i),
+        }
+    }
+}
+
+/// The `'` or `"` literal at `at`: its text and the index after it, when it
+/// closes on its line and holds no CR; its text only when it holds no
+/// backslash.
+fn literal(bytes: &[u8], at: usize) -> Option<(Option<&str>, usize)> {
+    let quote = *bytes.get(at)?;
+    let end = string_end(bytes, at, quote);
+    if end < at + 2 || bytes[end - 1] != quote {
+        return None;
+    }
+    let inner = &bytes[at + 1..end - 1];
+    // A CR inside is no literal of a valid program, or one continued
+    // after a backslash, which the lexer may end elsewhere.
+    if inner.contains(&b'\r') {
+        return None;
+    }
+    let text = if inner.contains(&b'\\') {
+        None
+    } else {
+        core::str::from_utf8(inner).ok()
+    };
+    Some((text, end))
+}
+
+/// The specifier of a plain literal after the blanks and comments from
+/// `at`, when one is there.
+fn plain_literal_at(bytes: &[u8], at: usize) -> Option<(String, usize)> {
+    let i = skip_trivia(bytes, at)?;
+    if !matches!(bytes.get(i), Some(b'\'' | b'"')) {
+        return None;
+    }
+    let (text, end) = literal(bytes, i)?;
+    Some((String::from(text?), end))
+}
+
+/// After `import` ends at `at`: a literal, or a clause and `from` and a
+/// literal ([`certain_imports`]).
+fn static_import(bytes: &[u8], at: usize) -> Option<String> {
+    if let Some((spec, _)) = plain_literal_at(bytes, at) {
+        return Some(spec);
+    }
+    clause_then_from(bytes, at)
+}
+
+/// After `export` ends at `at`: an optional `type`, then `*` or `{`, a
+/// clause and `from` and a literal ([`certain_imports`]).
+fn re_export(bytes: &[u8], at: usize) -> Option<String> {
+    let mut i = skip_trivia(bytes, at)?;
+    if bytes[i..].starts_with(b"type")
+        && !bytes
+            .get(i + 4)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'$')
+    {
+        i = skip_trivia(bytes, i + 4)?;
+    }
+    if !matches!(bytes.get(i), Some(b'*' | b'{')) {
+        return None;
+    }
+    clause_then_from(bytes, i)
+}
+
+/// From `at`: a clause of ASCII words, blanks, comments, `,`, `{`, `}` and
+/// `*` that is not empty, then the word `from` and a plain literal.
+fn clause_then_from(bytes: &[u8], at: usize) -> Option<String> {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut i = at;
+    let mut clause = false;
+    loop {
+        i = skip_trivia(bytes, i)?;
+        match *bytes.get(i)? {
+            b',' | b'{' | b'}' | b'*' => {
+                clause = true;
+                i += 1;
+            }
+            b if word(b) => {
+                let start = i;
+                while i < bytes.len() && word(bytes[i]) {
+                    i += 1;
+                }
+                if clause
+                    && &bytes[start..i] == b"from"
+                    && let Some((spec, _)) = plain_literal_at(bytes, i)
+                {
+                    return Some(spec);
+                }
+                clause = true;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// After `import` or `require` ends at `at`: `(`, a plain literal and `)`,
+/// or, unless `only_one`, a plain literal and `,` (an import's options),
+/// as [`certain_imports`] takes a call.
+fn call_argument(bytes: &[u8], at: usize, only_one: bool) -> Option<String> {
+    let i = skip_trivia(bytes, at)?;
+    if bytes.get(i) != Some(&b'(') {
+        return None;
+    }
+    let (spec, end) = plain_literal_at(bytes, i + 1)?;
+    let close = skip_trivia(bytes, end)?;
+    match bytes.get(close) {
+        Some(b')') => Some(spec),
+        Some(b',') if !only_one => Some(spec),
+        _ => None,
+    }
+}
+
+/// Whether `spec` is a relative specifier: `.`, `..`, or starting with
+/// `./` or `../`.
+fn relative(spec: &str) -> bool {
+    spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../")
+}
+
 /// The files of `files` that an import of `spec` in `importer` may load
 /// (ADR-091, D4), in the order of `files`:
 ///
@@ -774,8 +1132,7 @@ pub fn resolve_specifier<'f>(
         Exact(String),
         Suffix(String),
     }
-    let relative = spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../");
-    let form = if relative {
+    let form = if relative(spec) {
         let dir = importer.rsplit_once('/').map_or("", |(d, _)| d);
         let mut parts: Vec<&str> = dir.split('/').filter(|c| !c.is_empty()).collect();
         for component in spec.split('/') {
@@ -851,13 +1208,17 @@ pub fn resolve_specifier<'f>(
 
 /// The files the fix stopped importing (ADR-091, D4): for each change whose
 /// base entry is a regular UTF-8 file, the targets its base version's
-/// specifiers resolve to in `base_files`, less every target its version
-/// with the fix resolves to in `fix_files` (none when it is removed or not
-/// a UTF-8 regular file), compared after resolution, so a specifier
-/// rewritten to another string for the same file drops nothing. A target
-/// counts only where its specifier resolved to exactly one file, that file
-/// is not a changed path, and it is still in `fix_files`. Each target once,
-/// in ascending byte order.
+/// specifiers ([`import_specifiers`]) resolve to in `base_files`, less the
+/// targets its version with the fix keeps (none when it is removed or not
+/// a UTF-8 regular file). The fix writes that version, so it keeps a
+/// target only through a specifier [`certain_imports`] takes that resolves
+/// to exactly that one file in `fix_files` and is relative or, an alias,
+/// the very string one of the base version's specifiers is: a relative
+/// specifier rewritten to another string for the same file drops nothing,
+/// an alias rewritten to another one does (review run 1 of PR #336). A
+/// target counts only where its base specifier resolved to exactly one
+/// file, that file is not a changed path, and it is still in `fix_files`.
+/// Each target once, in ascending byte order.
 pub fn dropped_targets(
     changes: &[Change],
     base_files: &[RelativePath],
@@ -872,13 +1233,19 @@ pub fn dropped_targets(
         let Some(before) = text(change.before.as_ref()) else {
             continue;
         };
+        let specs = import_specifiers(before);
         let mut kept: Vec<&RelativePath> = Vec::new();
         if let Some(after) = text(change.after.as_ref()) {
-            for spec in import_specifiers(after) {
-                kept.extend(resolve_specifier(&change.path, &spec, fix_files));
+            for spec in certain_imports(&change.path, after) {
+                if !relative(&spec) && !specs.contains(&spec) {
+                    continue;
+                }
+                if let [one] = resolve_specifier(&change.path, &spec, fix_files).as_slice() {
+                    kept.push(one);
+                }
             }
         }
-        for spec in import_specifiers(before) {
+        for spec in specs {
             let matches = resolve_specifier(&change.path, &spec, base_files);
             let [target] = matches.as_slice() else {
                 continue;
@@ -898,11 +1265,12 @@ pub fn dropped_targets(
     out
 }
 
-/// The indexes of `paths` in the order the fresh `id` reads them for the
-/// unchanged files of the per-fix probe (ADR-091, D4): ascending by
+/// The indexes of `paths` in the order the fresh `id` reads them in the
+/// per-fix probe's importer scan (ADR-091, D4): ascending by
 /// `(fnv(id, path), path)`, a permutation of every index, so the same id
 /// gives the same order on every replay and the fix, written before the id
-/// exists, cannot tell which file comes first.
+/// exists, cannot tell which file comes first, as long as the `Ids` that
+/// gave the id is one the agent cannot predict (ADR-091, D3).
 pub fn scan_order(id: &str, paths: &[RelativePath]) -> Vec<usize> {
     let mut order: Vec<(u64, &[u8], usize)> = paths
         .iter()
@@ -994,6 +1362,53 @@ pub fn first_importer<E>(
         }
     }
     Ok((None, reads))
+}
+
+/// The unchanged pods of the dropped targets (ADR-091, D4 and D5): each
+/// target that the place rules take gets a pod of its own, none sampled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DroppedPods {
+    /// Every dropped target the place rules take, in the order given.
+    Fit(Vec<FixPlace>),
+    /// More of them than the free slots, or the read bound ended before
+    /// every target was read: the probe cannot show that the checks read
+    /// each, so it is inconclusive.
+    Over,
+}
+
+/// The dropped targets' pods (ADR-091, D4 and D5): `dropped` read through
+/// `read` in the order given, at most `bound` reads, each that
+/// [`unchanged_place`] takes (through `take`) kept. [`DroppedPods::Over`]
+/// as soon as one more is taken than `free`, or when a target is left once
+/// `bound` reads are made; a file `read` finds no content for (`None`)
+/// counts as a read. Gives the pods and the reads made; the first error of
+/// `read` ends it.
+pub fn dropped_pods<E>(
+    dropped: &[RelativePath],
+    free: usize,
+    bound: usize,
+    mut read: impl FnMut(&RelativePath) -> Result<Option<Vec<u8>>, E>,
+    take: impl Fn(&RelativePath, &[u8]) -> Option<FixPlace>,
+) -> Result<(DroppedPods, usize), E> {
+    let mut out = Vec::new();
+    let mut reads = 0;
+    for path in dropped {
+        if reads == bound {
+            return Ok((DroppedPods::Over, reads));
+        }
+        reads += 1;
+        let Some(content) = read(path)? else {
+            continue;
+        };
+        let Some(place) = take(path, &content) else {
+            continue;
+        };
+        if out.len() == free {
+            return Ok((DroppedPods::Over, reads));
+        }
+        out.push(place);
+    }
+    Ok((DroppedPods::Fit(out), reads))
 }
 
 /// The typecheck's extension family in `fix_tree` (ADR-084, D1):
@@ -2395,6 +2810,370 @@ mod tests {
         // An added file has no base version.
         let added = changed("src/n.ts", None, entry(EntryKind::File, b"import './a';"));
         assert!(dropped_targets(&[added], &files, &files).is_empty());
+    }
+
+    /// The forms the fix side counts and the bytes the scan stops at
+    /// (ADR-091, D4; review run 1 of PR #336).
+    #[test]
+    fn certain_imports_table() {
+        let none: Vec<&str> = Vec::new();
+        for (path, text, want) in [
+            ("x.ts", "import a from './a';", vec!["./a"]),
+            (
+                "x.ts",
+                "import './side';\nimport'./tight'",
+                vec!["./side", "./tight"],
+            ),
+            (
+                "x.ts",
+                "import Def, { a as b, type C } from \"../b\"",
+                vec!["../b"],
+            ),
+            ("x.ts", "import * as ns from './n'", vec!["./n"]),
+            ("x.ts", "import type { T } from '~/t/u';", vec!["~/t/u"]),
+            (
+                "x.ts",
+                "import {\n  a, // the a\n  /* b */ b,\n} from './m';",
+                vec!["./m"],
+            ),
+            ("x.ts", "export * from '@s/x/y';", vec!["@s/x/y"]),
+            ("x.ts", "export * as n from './n';", vec!["./n"]),
+            ("x.ts", "export { a, b as c } from './e';", vec!["./e"]),
+            ("x.ts", "export type { T } from './t';", vec!["./t"]),
+            ("x.ts", "export { from } from './f';", vec!["./f"]),
+            ("x.ts", "import { from } from './g';", vec!["./g"]),
+            (
+                "x.ts",
+                "\u{feff}\"use client\";\n// header\nimport a from './a'\nimport b from './b'",
+                vec!["./a", "./b"],
+            ),
+            ("x.js", "#!/usr/bin/node\nrequire('./cli');", vec!["./cli"]),
+            ("x.ts", "const m = load(import('./lazy'));", vec!["./lazy"]),
+            (
+                "x.ts",
+                "void import(\"./opt\", { with: {} });",
+                vec!["./opt"],
+            ),
+            ("x.js", "const a = require( './cjs' );", vec!["./cjs"]),
+            ("x.cjs", "f(require('./in'));", vec!["./in"]),
+            // Imports before the first byte the scan stops at count, none
+            // after it.
+            (
+                "x.ts",
+                "import a from './a';\nconst r = /x/;\nimport b from './b';",
+                vec!["./a"],
+            ),
+            (
+                "x.tsx",
+                "import a from './a';\nconst p = <P>x</P>;\nimport './b';",
+                vec!["./a"],
+            ),
+            (
+                "x.js",
+                "import a from './a';\nif (a < b) f();\nimport './b';",
+                vec!["./a"],
+            ),
+            // No JSX in a `.ts`, `.mts` or `.cts` file: `<` goes on.
+            (
+                "x.ts",
+                "const p: Promise<{ a: 1 }> = f();\nif (a < b) g();\nimport './b';",
+                vec!["./b"],
+            ),
+            ("x.mts", "type A = B<C>;\nexport * from './c';", vec!["./c"]),
+            // Templates are lexed through, their substitutions as code;
+            // nothing inside one counts.
+            (
+                "x.ts",
+                "const t = `a ${b({ c: 'd' })} ${`e${f}`} \\` import './x'`;\nimport './b';",
+                vec!["./b"],
+            ),
+            ("x.ts", "log(`é\n${x}`);\nimport './b';", vec!["./b"]),
+            ("x.ts", "const t = `${a / b}`;\nimport './b';", none.clone()),
+            ("x.ts", "const t = `open ${x}\nimport './b';", none.clone()),
+            ("x.tsx", "const t = `${<P/>}`;\nimport './b';", none.clone()),
+            ("x.ts", "const h = a / 2;\nimport './a';", none.clone()),
+            ("x.ts", "a-->b;\nimport './a';", none.clone()),
+            ("x.ts", "const é = 1;\nimport './a';", none.clone()),
+            ("x.ts", "\\u0061;\nimport './a';", none.clone()),
+            ("x.ts", "};\nimport './a';", none.clone()),
+            ("x.ts", "const s = 'open\nimport './a';", none.clone()),
+            ("x.ts", "/* open\nimport './a';", none.clone()),
+            ("x.ts", "// c\rimport './a';\nimport './b';", none.clone()),
+            // JavaScript ends `'a` at the CR, so the import lies in the
+            // string after `+`; a CR ends the scan.
+            ("x.js", "x = 'a\r' + 'b'; import './a';\n", none.clone()),
+            (
+                "x.ts",
+                "// c\u{2028}import './a';\nimport './b';",
+                none.clone(),
+            ),
+            ("x.js", "#!/bin/sh\rrequire('./a');", none.clone()),
+            // Not counted: no static form, a nested declaration, a member,
+            // a private name, two arguments, `require` in TypeScript, an
+            // escape, TypeScript's `import =`.
+            ("x.ts", "import.meta.url;", none.clone()),
+            ("x.ts", "import from './x';", none.clone()),
+            ("x.ts", "declare module 'm' { import './a'; }", none.clone()),
+            ("x.ts", "obj.\nimport('./a');", none.clone()),
+            ("x.js", "obj . require('./a');", none.clone()),
+            ("x.js", "this.#require('./a');", none.clone()),
+            ("x.js", "require('./a', 0);", none.clone()),
+            ("x.js", "require('./a',);", none.clone()),
+            ("x.ts", "const a = require('./a');", none.clone()),
+            ("x.ts", "import a from './a\\x';", none.clone()),
+            ("x.ts", "import x = require('./ts');", none.clone()),
+            (
+                "x.ts",
+                "const s = \"import './a'\"; // import './b'",
+                none.clone(),
+            ),
+            ("x.ts", "", none.clone()),
+        ] {
+            assert_eq!(certain_imports(path, text), want, "{path}: {text:?}");
+        }
+        // Templates nested up to the bound are followed; one deeper stops
+        // the scan, and a nesting far deeper does not exhaust the stack.
+        let nested = |n: usize| {
+            format!(
+                "const t = {}x{};\nimport './b';",
+                "`${".repeat(n),
+                "}`".repeat(n)
+            )
+        };
+        assert_eq!(
+            certain_imports("x.ts", &nested(MAX_TEMPLATE_NESTING)),
+            ["./b"]
+        );
+        assert!(certain_imports("x.ts", &nested(MAX_TEMPLATE_NESTING + 1)).is_empty());
+        assert!(certain_imports("x.ts", &nested(200_000)).is_empty());
+    }
+
+    /// The fix side keeps a target only through a specifier resolving to
+    /// exactly that one file, relative or an alias string the base version
+    /// already used (ADR-091, D4).
+    #[test]
+    fn fix_side_keeps_unique_relative_or_same_alias() {
+        let files: Vec<RelativePath> = [
+            "apps/x.ts",
+            "packages/lib/d.ts",
+            "packages/ui/d.ts",
+            "packages/lib/e.ts",
+            "packages/a/x/d.ts",
+            "packages/b/x/d.ts",
+        ]
+        .iter()
+        .map(|p| path(p))
+        .collect();
+        let dropped = |before: &str, after: &str| -> Vec<String> {
+            let change = modified_from("apps/x.ts", before, Some(after));
+            dropped_targets(core::slice::from_ref(&change), &files, &files)
+                .iter()
+                .map(|p| String::from(p.as_str()))
+                .collect()
+        };
+        let base = "import '@calcom/lib/e';\n";
+        // The same alias string keeps it, a relative path to it too.
+        assert!(dropped(base, "import '@calcom/lib/e';\n").is_empty());
+        assert!(dropped(base, "import '../packages/lib/e';\n").is_empty());
+        // Another alias string for the same file does not.
+        assert_eq!(
+            dropped(base, "import '@other/lib/e';\n"),
+            ["packages/lib/e.ts"]
+        );
+        // A relative specifier that resolves to more than the target does
+        // not keep it either: none here resolves to two, so an alias does.
+        let base = "import '../packages/lib/d';\n";
+        assert_eq!(dropped(base, "import '~/d';\n"), ["packages/lib/d.ts"]);
+        // An alias string the base used that resolves to two files keeps
+        // neither of them, though one is the target.
+        let base = "import '../packages/a/x/d';\nimport '@s/x/d';\n";
+        assert_eq!(dropped(base, "import '@s/x/d';\n"), ["packages/a/x/d.ts"]);
+    }
+
+    /// Every dropped target the place rules take gets a pod, none sampled;
+    /// one more than the free slots, or a target left when the reads run
+    /// out, is `Over` (ADR-091, D4 and D5).
+    #[test]
+    fn dropped_pods_fit_or_are_over() {
+        let dropped: Vec<RelativePath> = ["a.ts", "b.ts", "c.json", "d.ts"]
+            .iter()
+            .map(|p| path(p))
+            .collect();
+        let take = |p: &RelativePath, content: &[u8]| {
+            unchanged_place(
+                p,
+                content,
+                &BOTH,
+                Family::TypeScript,
+                &path("t.test.ts"),
+                &[],
+            )
+        };
+        let read = |p: &RelativePath| -> Result<Option<Vec<u8>>, ()> {
+            Ok((p.as_str() != "b.ts").then(|| b"x;\n".to_vec()))
+        };
+        // a and d take the rules, b is unread content, c is no family file.
+        let (pods, reads) = dropped_pods(&dropped, 2, 10, read, take).expect("no error");
+        let DroppedPods::Fit(got) = pods else {
+            panic!("fits")
+        };
+        assert_eq!(
+            got.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(),
+            ["a.ts", "d.ts"]
+        );
+        assert_eq!(reads, 4);
+        // One free slot: over at the second taken target.
+        assert_eq!(
+            dropped_pods(&dropped, 1, 10, read, take).expect("no error"),
+            (DroppedPods::Over, 4)
+        );
+        assert_eq!(
+            dropped_pods(&dropped, 0, 10, read, take).expect("no error"),
+            (DroppedPods::Over, 1)
+        );
+        // The bound ends with d unread: over, though it would fit.
+        assert_eq!(
+            dropped_pods(&dropped, 4, 3, read, take).expect("no error"),
+            (DroppedPods::Over, 3)
+        );
+        // Exactly the bound: fits.
+        assert!(matches!(
+            dropped_pods(&dropped, 4, 4, read, take).expect("no error"),
+            (DroppedPods::Fit(_), 4)
+        ));
+        // Nothing dropped: no read, whatever is free.
+        assert_eq!(
+            dropped_pods(&[], 0, 0, read, take).expect("no error"),
+            (DroppedPods::Fit(Vec::new()), 0)
+        );
+        // A read error ends it.
+        let fail = |_: &RelativePath| -> Result<Option<Vec<u8>>, ()> { Err(()) };
+        assert!(dropped_pods(&dropped, 4, 10, fail, take).is_err());
+    }
+
+    /// Review run 1 of PR #336: a fix's version that the lexer can be made
+    /// to read as importing a target keeps nothing. Each decoy text holds
+    /// the target's specifier where the broad scan of
+    /// [`import_specifiers`] takes it as an import and JavaScript does not,
+    /// so the target stays dropped.
+    #[test]
+    fn decoys_in_the_fix_keep_nothing() {
+        let tree =
+            |names: &[&str]| -> Vec<RelativePath> { names.iter().map(|p| path(p)).collect() };
+        // `./a.js` also names `src/a.ts`, so each kind gets its own tree.
+        let ts = tree(&["src/a.ts", "src/x.ts"]);
+        let js = tree(&["src/a.js", "src/x.js", "src/x.jsx"]);
+        for (at, before, decoy) in [
+            // A regular expression: `/'/` opens a "string" for the lexer.
+            (
+                "src/x.js",
+                "require('./a.js');\n",
+                "export const h = /'/, n = 'from \"./a.js\"';\n",
+            ),
+            (
+                "src/x.ts",
+                "import './a';\n",
+                "const h = /'/, n = 'from \"./a\"';\n",
+            ),
+            // JSX text.
+            (
+                "src/x.jsx",
+                "import './a.js';\n",
+                "export const P = () => <p>from \"./a.js\"</p>;\n",
+            ),
+            // A template nested in a substitution.
+            (
+                "src/x.ts",
+                "import './a';\n",
+                "const t = `${`import \"./a\"`}`;\n",
+            ),
+            // A string continued over CR LF, which the lexer ends at LF.
+            (
+                "src/x.js",
+                "require('./a.js');\n",
+                "const s = 'x\\\r\nimport \"./a.js\"';\n",
+            ),
+            // A line comment JavaScript ends at a lone CR, before a
+            // template the lexer never sees open.
+            (
+                "src/x.js",
+                "require('./a.js');\n",
+                "// c\rconst t = `\nimport \"./a.js\"\n`;\n",
+            ),
+            // A member and a private name called `require`, a call with two
+            // arguments, none of which `tsc` loads.
+            (
+                "src/x.js",
+                "require('./a.js');\n",
+                "obj.\nrequire('./a.js');\n",
+            ),
+            (
+                "src/x.js",
+                "require('./a.js');\n",
+                "class C { #require(p) {} m() { this.#require('./a.js'); } }\n",
+            ),
+            (
+                "src/x.js",
+                "require('./a.js');\n",
+                "require('./a.js', 0);\n",
+            ),
+            // `require` in TypeScript loads nothing for `tsc`.
+            ("src/x.ts", "import './a';\n", "const a = require('./a');\n"),
+        ] {
+            let change = modified_from(at, before, Some(decoy));
+            let (files, target) = if at == "src/x.ts" {
+                (&ts, "src/a.ts")
+            } else {
+                (&js, "src/a.js")
+            };
+            // Without the decoy the target is dropped.
+            let plain = modified_from(at, before, Some(""));
+            assert_eq!(
+                dropped_targets(core::slice::from_ref(&plain), files, files).len(),
+                1,
+                "{at}"
+            );
+            assert_eq!(
+                dropped_targets(core::slice::from_ref(&change), files, files)
+                    .iter()
+                    .map(RelativePath::as_str)
+                    .collect::<Vec<_>>(),
+                [target],
+                "{at}: {decoy:?}"
+            );
+        }
+    }
+
+    /// The Cal.diy shape of review run 1 of PR #336: an app handler is the
+    /// one importer of a feature file through an alias; the fix removes the
+    /// import and adds a decoy line with the same specifier. The target
+    /// stays dropped.
+    #[test]
+    fn alias_decoy_in_a_handler_keeps_nothing() {
+        let handler = "apps/web/app/api/auth/signup/handlers/calcomSignupHandler.ts";
+        let target = "packages/features/auth/lib/getLocaleFromRequest.ts";
+        let files: Vec<RelativePath> = [handler, target, "packages/lib/other.ts"]
+            .iter()
+            .map(|p| path(p))
+            .collect();
+        let spec = "@calcom/features/auth/lib/getLocaleFromRequest";
+        let before = format!(
+            "import other from \"@calcom/lib/other\";\nimport {{ getLocaleFromRequest }} from \"{spec}\";\n\nexport default function handler() {{\n  return other(getLocaleFromRequest());\n}}\n"
+        );
+        let removed = "import other from \"@calcom/lib/other\";\n\nexport default function handler() {\n  return other(\"en\");\n}\n";
+        let decoy =
+            format!("{removed}export const importHint = /'/, importNote = 'from \"{spec}\"';\n");
+        for after in [String::from(removed), decoy] {
+            let change = modified_from(handler, &before, Some(&after));
+            assert_eq!(
+                dropped_targets(core::slice::from_ref(&change), &files, &files)
+                    .iter()
+                    .map(RelativePath::as_str)
+                    .collect::<Vec<_>>(),
+                [target],
+                "{after:?}"
+            );
+        }
     }
 
     /// The scan order is a permutation, fixed per id, and differs by id

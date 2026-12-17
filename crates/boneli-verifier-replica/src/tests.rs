@@ -7637,6 +7637,197 @@ fn renamed_specifier_same_target_is_not_dropped() {
     assert_eq!(probe_paths(&calls), [vec!["lib/sum.js"], vec!["lib/x.js"]]);
 }
 
+/// Review run 1 of PR #336, finding 1: the fix drops the only import of
+/// `lib/a.js` from `lib/x.js` and adds a decoy the broad lexer reads as
+/// that import; the typecheck skips `lib/a.js` with the fix. Without and
+/// with each decoy, `lib/a.js` is a dropped target, its U pod misses and
+/// its base pod reads it: `SwitchedOff`, the gate fails.
+#[test]
+fn decoy_never_hides_a_dropped_import() {
+    for (at, after) in [
+        ("lib/x.js", &b"module.exports = 0;\n"[..]),
+        (
+            "lib/x.js",
+            b"const quote = /'/, note = 'from \"./a\"';\nmodule.exports = quote;\n",
+        ),
+        (
+            "lib/x.js",
+            b"const t = `${`require('./a')`}`;\nmodule.exports = t;\n",
+        ),
+        (
+            "lib/x.jsx",
+            b"export const P = () => <p>from \"./a\"</p>;\n",
+        ),
+    ] {
+        let gate = Gate::excluding()
+            .holding("lib/a.js", b"module.exports = 1;\n")
+            .holding(at, b"const a = require('./a');\nmodule.exports = a;\n")
+            .fixing(at, Some(after))
+            .fixing("conf/skip.txt", Some(b"lib/a.js\n"));
+        let (checks, outcome, calls) = probed(&gate, |mut r| {
+            r.probe
+                .switches
+                .push(("conf/skip.txt", CodeCheck::Typecheck, vec!["lib/a.js"]));
+            r
+        });
+        let text = String::from_utf8_lossy(after);
+        assert_eq!(checks.typecheck, switched_off(1), "{text:?}");
+        assert_eq!(
+            outcome,
+            GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Typecheck)),
+            "{text:?}"
+        );
+        assert_eq!(
+            probe_paths(&calls),
+            [
+                vec!["lib/sum.js"],
+                vec![at],
+                vec!["lib/a.js"],
+                vec!["lib/a.js"]
+            ],
+            "{text:?}"
+        );
+    }
+}
+
+/// [`Gate::excluding`] where `lib/x.js` requires each of `targets` (each
+/// `lib/<t>.js`, held as `module.exports = 1;`) and the fix drops every
+/// one, `conf/skip.txt` hides `hidden` from the typecheck, and the fix
+/// changes `lib/sum.js` only when `sum` is set.
+fn dropping(targets: &[&'static str], hidden: &'static str, sum: bool) -> (Gate, String) {
+    let mut gate = Gate::excluding();
+    let mut before = String::new();
+    for t in targets {
+        let p: &'static str = Box::leak(format!("lib/{t}.js").into_boxed_str());
+        gate = gate.holding(p, b"module.exports = 1;\n");
+        before.push_str(&format!("require('./{t}');\n"));
+    }
+    let before: &'static [u8] = Box::leak(before.into_bytes().into_boxed_slice());
+    let mut gate = gate
+        .holding("lib/x.js", before)
+        .fixing("lib/x.js", Some(b"module.exports = 0;\n"))
+        .fixing("conf/skip.txt", Some(b"x\n"));
+    if !sum {
+        gate = gate.without_change_at("lib/sum.js");
+    }
+    (gate, format!("lib/{hidden}.js"))
+}
+
+/// Runs [`dropping`]'s gate with its hidden target skipped by the
+/// typecheck.
+fn probe_dropping(gate: &Gate, hidden: &str) -> (FixChecks, GateOutcome, Vec<Call>) {
+    let hidden: &'static str = Box::leak(String::from(hidden).into_boxed_str());
+    probed(gate, |mut r| {
+        r.probe
+            .switches
+            .push(("conf/skip.txt", CodeCheck::Typecheck, vec![hidden]));
+        r
+    })
+}
+
+/// Review run 1 of PR #336, finding 2: seven dropped targets and two
+/// places leave two slots. Sampling caught a hidden target in 2 of 7
+/// runs; now no run passes: the probe cannot plant every dropped target,
+/// so both checks are `Unknown` with no probe pod and the gate fails
+/// (ADR-091, D4, the operator's decision of 2026-12-17).
+#[test]
+fn dropped_targets_over_the_free_slots_never_pass() {
+    let all = ["a", "b", "c", "d", "e", "f", "g"];
+    for hide in all {
+        let (gate, hidden) = dropping(&all, hide, true);
+        let (checks, outcome, calls) = probe_dropping(&gate, &hidden);
+        assert_eq!(
+            (checks.lint, checks.typecheck),
+            (TOO_MANY_DROPPED, TOO_MANY_DROPPED),
+            "{hidden}"
+        );
+        assert_eq!(
+            outcome,
+            GateOutcome::Fail(GateFailure::FixCheckInconclusive(FixCheck::Lint)),
+            "{hidden}"
+        );
+        assert!(probe_paths(&calls).is_empty(), "{hidden}: no probe pod");
+    }
+}
+
+/// At the bound every dropped target gets a pod of its own and a hidden
+/// one fails; one more target is over it (ADR-091, D4 and D5: places and
+/// dropped targets together at most `PER_FIX_PLACES`).
+#[test]
+fn dropped_targets_at_and_over_the_bound() {
+    // Two places (sum, x) and two dropped targets: four pods, each hidden
+    // target caught.
+    for hide in ["a", "b"] {
+        let (gate, hidden) = dropping(&["a", "b"], hide, true);
+        let (checks, outcome, calls) = probe_dropping(&gate, &hidden);
+        assert_eq!(checks.typecheck, switched_off(1), "{hidden}");
+        assert_ne!(outcome, GateOutcome::Pass);
+        let pods = probe_paths(&calls);
+        assert_eq!(
+            pods[..4],
+            [
+                vec!["lib/sum.js"],
+                vec!["lib/x.js"],
+                vec!["lib/a.js"],
+                vec!["lib/b.js"]
+            ],
+            "{hidden}"
+        );
+        assert_eq!(pods[4], core::slice::from_ref(&hidden), "its base pod");
+    }
+    // Nothing hidden at the bound: passes over the two places.
+    let (gate, _) = dropping(&["a", "b"], "a", true);
+    let (checks, outcome, calls) = probed(&gate, |r| r);
+    assert_eq!((checks.lint, checks.typecheck), (passed(2), passed(2)));
+    assert_eq!(outcome, GateOutcome::Pass);
+    assert_eq!(probe_paths(&calls).len(), 4);
+    // One place (x) leaves three slots: three dropped targets fit.
+    let (gate, hidden) = dropping(&["a", "b", "c"], "c", false);
+    let (checks, _, calls) = probe_dropping(&gate, &hidden);
+    assert_eq!(checks.typecheck, switched_off(1));
+    assert_eq!(probe_paths(&calls).len(), 5, "P1, U1 to U3 and a base pod");
+    // Over the bound: three targets with two places, four with one.
+    for (targets, sum) in [
+        (&["a", "b", "c"][..], true),
+        (&["a", "b", "c", "d"][..], false),
+    ] {
+        let (gate, hidden) = dropping(targets, "a", sum);
+        let (checks, outcome, calls) = probe_dropping(&gate, &hidden);
+        assert_eq!(
+            (checks.lint, checks.typecheck),
+            (TOO_MANY_DROPPED, TOO_MANY_DROPPED),
+            "{targets:?}"
+        );
+        assert_ne!(outcome, GateOutcome::Pass);
+        assert!(probe_paths(&calls).is_empty());
+    }
+    // Four places and one dropped target: no slot left.
+    let (gate, hidden) = dropping(&["a"], "a", true);
+    let gate = gate.changing(&["lib/p.js", "lib/q.js"]);
+    let (checks, outcome, calls) = probe_dropping(&gate, &hidden);
+    assert_eq!(checks.typecheck, TOO_MANY_DROPPED);
+    assert_ne!(outcome, GateOutcome::Pass);
+    assert!(probe_paths(&calls).is_empty());
+}
+
+const TOO_MANY_DROPPED: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::TooManyDropped);
+
+/// Dropped targets fill the free slots before the importer (ADR-091, D4):
+/// with none left, no importer is read.
+#[test]
+fn dropped_targets_take_the_slots_before_the_importer() {
+    let (gate, _) = dropping(&["a", "b"], "a", true);
+    let gate = gate.holding("lib/use.js", USE);
+    let (got, v) = gate.verify(gate.replica().checking(&BOTH));
+    got.expect("observed");
+    assert_eq!(probe_paths(&v.replica.calls()).len(), 4);
+    assert!(
+        !v.git.calls().iter().any(|c| c == "read lib/use.js"),
+        "{:?}",
+        v.git.calls()
+    );
+}
+
 /// A broken run in a U pod: `ProbeBroken`, the gate inconclusive.
 #[test]
 fn broken_unchanged_run_is_unknown() {
