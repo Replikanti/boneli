@@ -3589,25 +3589,36 @@
     "runner"
    ],
    "manual": false
+  },
+  {
+   "issue": 339,
+   "title": "boneli onboard: run the env builder from the CLI and keep its result",
+   "epic": 24,
+   "order": 141,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-17T11:49:06+00:00",
+   "priority": "P1",
+   "size": "medium",
+   "deps": [
+    14,
+    32
+   ],
+   "xdeps": [],
+   "areas": [
+    "runner"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T16:19:04+00:00",
-   "issue": 259,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "679affae",
-   "note": null
-  },
-  {
-   "at": "2026-12-16T16:24:17+00:00",
-   "issue": 314,
-   "from": "plan-review",
-   "to": "plan-review",
-   "by": "dispatch",
-   "note": "parked: one medium task too many for its holder's profile; opens again when there is a place"
-  },
   {
    "at": "2026-12-16T18:06:47+00:00",
    "issue": 326,
@@ -3991,6 +4002,22 @@
    "to": "implementing",
    "by": "711cd172",
    "note": "plan revised 2026-12-17 (7 PRs); PR 1 of 7 in progress"
+  },
+  {
+   "at": "2026-12-17T11:49:06+00:00",
+   "issue": 339,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-17T11:49:06+00:00",
+   "issue": 339,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4021,10 +4048,11 @@
   330,
   334,
   337,
-  338
+  338,
+  339
  ],
  "xopen": [],
- "updated_at": "2026-12-17T11:44:45+00:00",
+ "updated_at": "2026-12-17T11:49:06+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
