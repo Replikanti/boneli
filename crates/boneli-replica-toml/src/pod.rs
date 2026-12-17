@@ -98,12 +98,12 @@ use std::time::{Duration, Instant};
 use boneli_app::{
     Adoption, AgentPolicy, Broker, CODE_CHECK_TAIL_BYTES, CheckCommand, CodeCheck,
     CodeCheckOutcome, CodeCheckRun, Command, ContainerName, ContainerSpec, DataSnapshot,
-    DatabaseCopy, ExcludedFiles, ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef,
-    ImageStore, LayerRef, Limits, NamedFiles, Phase, PrepareReport, PreparedId, ProbeFile,
-    ProbedChecks, PulledExemption, RelativePath, Replica, ReplicaConfig, ReplicaError,
-    ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, SnapshotId,
-    SnapshotSource, SuiteInfo, TALLY_BROKER, TestReport, WorkspaceBytes, WorkspaceExport,
-    cap_detail, output_names, overlapping_paths, plant_problem,
+    DatabaseCopy, ExcludedFiles, ExecResult, ExitStatus, FaultOrigin, ImageError, ImageExemption,
+    ImageOrigin, ImageRef, ImageStore, LayerRef, Limits, NamedFiles, Phase, PrepareReport,
+    PreparedId, ProbeFile, ProbedChecks, PulledExemption, RelativePath, Replica, ReplicaConfig,
+    ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
+    SnapshotId, SnapshotSource, SuiteInfo, TALLY_BROKER, TestReport, WorkspaceBytes,
+    WorkspaceExport, cap_detail, output_names, overlapping_paths, plant_problem,
 };
 use boneli_domain::RunId;
 use boneli_https::{Dial, Sha256};
@@ -177,21 +177,33 @@ pub const STAT_SCRIPT: &str = "exec stat -f -c '%a %S' -- \"$1\"";
 /// under `/workspace`, `$C` its content. Anything at the path fails it
 /// before a write: `-e` sees a file, a directory, a FIFO and a link to
 /// anything that exists, `-L` a dangling link. The content then goes into
-/// a private temporary file that `mktemp` creates (`O_EXCL`, mode 0600)
-/// beside the path, and `ln` links that file to the path: `link(2)` fails
-/// on any entry, so one that appeared after the check fails it too. A
-/// directory or a link to one that appeared in between would take the
-/// link inside it, so the path must then be a regular file that is the
-/// temporary one (`-ef`). A missing parent fails `mktemp`. The temporary
-/// name is removed on every exit of the shell; a kill by the exec's wall
-/// limit leaves it, a dot file no runner collects. `noclobber` alone would
-/// not do: it refuses only an existing regular file, and writes into a
-/// FIFO or through a link to a device.
+/// a private temporary file beside the path, written through the one open
+/// that creates it, so no second open by name follows that a FIFO put
+/// there could hold until the wall limit (review run 3 of #317, finding
+/// 2): `mktemp -u` draws a name without creating it, anything at that
+/// name fails the script, and the shell's `>` under `noclobber` (`set
+/// -C`) creates the name with `O_EXCL` when it does not exist (dash and
+/// bash, mode 0600 under the umask), so a regular file or a FIFO that
+/// appeared in between fails the write. Both shells open a FIFO or a
+/// device that is there at their own look without `O_EXCL`, so the
+/// script's look comes first; the window from it to the create needs the
+/// drawn name, which no process of the pod can read: it is in no argument
+/// or environment, and in the directory only once it is created. The
+/// temporary file of the script before (`mktemp` creating it, then a
+/// second open by name) was in the directory before the write, where a
+/// pod process could swap it for a FIFO. `ln` then links that file
+/// to the path: `link(2)` fails on any entry, so one that appeared after
+/// the check fails it too. A directory or a link to one that appeared in
+/// between would take the link inside it, so the path must then be a
+/// regular file that is the temporary one (`-ef`). A missing parent fails
+/// the write. The temporary name is removed on every exit of the shell; a
+/// kill by the exec's wall limit leaves it, a dot file no runner collects.
 pub const PLANT_SCRIPT: &str = "umask 077; \
 if [ -e \"$1\" ] || [ -L \"$1\" ]; then echo \"$0: something exists at $1\" >&2; exit 1; fi; \
-t=$(/bin/mktemp \"${1%/*}/.boneli-plant.XXXXXXXXXX\") || exit 1; \
+t=$(/bin/mktemp -u \"${1%/*}/.boneli-plant.XXXXXXXXXX\") || exit 1; \
+if [ -e \"$t\" ] || [ -L \"$t\" ]; then echo \"$0: something exists at $t\" >&2; exit 1; fi; \
 trap '/bin/rm -f -- \"$t\"' EXIT; \
-printf %s \"$C\" > \"$t\" || exit 1; \
+set -C; printf %s \"$C\" > \"$t\" || exit 1; \
 /bin/ln -- \"$t\" \"$1\" || exit 1; \
 if [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ \"$1\" -ef \"$t\" ]; then exit 0; fi; \
 echo \"$0: $1 is not the planted file\" >&2; exit 1";
@@ -249,9 +261,44 @@ pub const PLANT_POINTER_BYTES: usize = 8;
 /// its bytes. The file is one of the commit's, so it exists in the base;
 /// after setup [`PROBE_LOOK`] comes first, and only a file setup left as
 /// it was is written. Anything else at the path fails the line, and the
-/// probe with it: never a write through a link or into a new file.
-pub const PROBE_START: &str = "if [ -f \"$1\" ] && [ ! -L \"$1\" ]; then : > \"$1\"; \
-else echo \"$0: $1 is no regular file\" >&2; exit 1; fi";
+/// probe with it: never a write through a link or into a new file. The
+/// file is opened once, read and write (`<>`, which never waits on a
+/// FIFO), the open descriptor must be a regular file, and it is emptied
+/// through `/proc/self/fd/3`, the same file, so a FIFO the pod's own
+/// processes put at the path after the check fails the line at once
+/// instead of holding it until its wall limit (review run 3 of #317,
+/// finding 4).
+pub const PROBE_START: &str = "if [ -f \"$1\" ] && [ ! -L \"$1\" ]; then exec 3<>\"$1\"; \
+if [ -f /proc/self/fd/3 ]; then : > /proc/self/fd/3; exit; fi; fi; \
+echo \"$0: $1 is no regular file\" >&2; exit 1";
+
+/// One chunk of a probe file (ADR-080, D3): [`crate::placement::PLACE_APPEND`]
+/// on the descriptor of a single read and write open that must be a
+/// regular file, as [`PROBE_START`] (review run 3 of #317, finding 4).
+/// `$1`: the file; `$2`: the chunk in base64.
+pub const PROBE_APPEND: &str = "PATH=/usr/bin:/bin; \
+if [ -f \"$1\" ] && [ ! -L \"$1\" ]; then exec 3<>\"$1\"; \
+if [ -f /proc/self/fd/3 ]; then printf '%s' \"$2\" | base64 -d >> /proc/self/fd/3; exit; fi; fi; \
+echo \"$0: $1 is no regular file\" >&2; exit 1";
+
+/// Reads a file of the pod's whole to standard output, the suite's report
+/// or a probe file read back: opened once, read and write (`<>`, which
+/// never waits on a FIFO, so a file the pod's user cannot write is not
+/// read), and read only when the open descriptor is a regular file; else
+/// [`NOT_REGULAR`] at once. So a FIFO the pod's own processes put at the
+/// path never holds the read until its wall limit, and the type is the
+/// read's own, not asked again later (review run 3 of #317, finding 4).
+/// Nothing at the path fails it with 1, as `cat` did; one that went
+/// between the look and the open is created empty by `<>`, which the pod's
+/// own processes could as well have written.
+pub const READ_REGULAR: &str = "PATH=/usr/bin:/bin; \
+[ -e \"$1\" ] || { echo \"$0: nothing at $1\" >&2; exit 1; }; exec 3<>\"$1\"; \
+if [ -f /proc/self/fd/3 ]; then exec cat <&3 3<&-; fi; \
+echo \"$0: $1 is no regular file\" >&2; exit 3";
+
+/// [`READ_REGULAR`]'s exit for a path that is no regular file: no exit of
+/// `cat` (0 or 1) nor of a shell that could not run it (2, 126, 127).
+pub const NOT_REGULAR: i32 = 3;
 
 /// Reads what setup left of a probe file (ADR-080, D3): the first `$2`
 /// bytes of `$1`, its absolute path, when that is a regular file and no
@@ -260,9 +307,11 @@ else echo \"$0: $1 is no regular file\" >&2; exit 1; fi";
 /// With `$2` one more than the base bytes, a longer file differs from them
 /// without passing the output limit, which would be a failed exec. `head`
 /// is looked up as [`crate::placement::PLACE_APPEND`] looks up `base64`.
+/// `head` reads the descriptor of one read and write open that must be a
+/// regular file, as [`READ_REGULAR`] (review run 3 of #317, finding 4).
 pub const PROBE_LOOK: &str = "PATH=/usr/bin:/bin; \
 if [ -f \"$1\" ] && [ ! -L \"$1\" ] && [ -r \"$1\" ] && [ -w \"$1\" ]; \
-then exec head -c \"$2\" \"$1\"; fi; \
+then exec 3<>\"$1\"; if [ -f /proc/self/fd/3 ]; then exec head -c \"$2\" <&3 3<&-; fi; fi; \
 echo \"$0: setup did not leave $1 a regular file\" >&2; exit 3";
 
 /// [`PROBE_LOOK`]'s exit for a file setup did not leave in place: no exit
@@ -675,9 +724,216 @@ fn service_beside_workspace(config: &Config) -> Result<(), ReplicaError> {
     }
 }
 
-fn failed(detail: String) -> ReplicaError {
+fn failed(detail: String, origin: FaultOrigin) -> ReplicaError {
     ReplicaError::Failed {
         detail: cap_detail(detail),
+        origin,
+        timed_out: false,
+    }
+}
+
+/// A command of the adapter's own that did not exit 0 (`rm`, `find`, a
+/// plant, a probe file's write or read, the report's read), `detail`
+/// naming it and how it ended: any end but its wall limit is the tree the
+/// configuration's commands left, the workload's, a FIFO at a file it
+/// reads or writes included, which its script refuses at once. One its
+/// wall limit ended carries the clock mark and is judged by
+/// [`tool_clock_origin`] (ADR-087, D6).
+fn tool_ended(detail: String, out: &ExecResult) -> ReplicaError {
+    ReplicaError::Failed {
+        detail: cap_detail(detail),
+        origin: if clock_ended(out) {
+            tool_clock_origin(out)
+        } else {
+            FaultOrigin::Workload
+        },
+        timed_out: clock_ended(out),
+    }
+}
+
+/// Whose a command of the adapter's own is that its wall limit ended
+/// (ADR-087, D6): it runs under the pod's `cpu_millis`, which the
+/// configuration chose and its services share, so it is the workload's
+/// when the pod's own CPU limit held the pod back while it ran
+/// ([`ExecResult::throttled`]; review run 3 of #317, finding 1), and the
+/// host's when it did not: the configuration's limit did not slow it, so
+/// the fault is not shown to be the workload's (fail closed). A read or
+/// write of a regular file, an `rm` and a `find` wait on nothing else the
+/// pod holds.
+fn tool_clock_origin(out: &ExecResult) -> FaultOrigin {
+    if out.throttled {
+        FaultOrigin::Workload
+    } else {
+        FaultOrigin::Host
+    }
+}
+
+/// Whether a command's wall limit ended it (ADR-087, D6): the clock mark
+/// of a `Prepare`, `Setup`, `Data` or `Failed` failure, so a caller can
+/// tell a command a starved host may have slowed from one that failed on
+/// its own.
+fn clock_ended(out: &ExecResult) -> bool {
+    out.status == ExitStatus::TimedOut
+}
+
+/// `error` with `more` appended to its detail, in the same variant with
+/// the same origin and clock mark (ADR-087, D3). A variant without a
+/// detail, an unknown handle, becomes the host's `Failed` with both texts,
+/// as it was the host's before.
+fn appended(error: ReplicaError, more: &str) -> ReplicaError {
+    let join = |detail: String| cap_detail(format!("{detail}; {more}"));
+    match error {
+        ReplicaError::Config { detail } => ReplicaError::Config {
+            detail: join(detail),
+        },
+        ReplicaError::Prepare {
+            detail,
+            origin,
+            timed_out,
+        } => ReplicaError::Prepare {
+            detail: join(detail),
+            origin,
+            timed_out,
+        },
+        ReplicaError::Unhealthy { service, detail } => ReplicaError::Unhealthy {
+            service,
+            detail: join(detail),
+        },
+        ReplicaError::Setup {
+            detail,
+            origin,
+            timed_out,
+        } => ReplicaError::Setup {
+            detail: join(detail),
+            origin,
+            timed_out,
+        },
+        ReplicaError::Data {
+            detail,
+            origin,
+            timed_out,
+        } => ReplicaError::Data {
+            detail: join(detail),
+            origin,
+            timed_out,
+        },
+        ReplicaError::NoReport { detail, origin } => ReplicaError::NoReport {
+            detail: join(detail),
+            origin,
+        },
+        ReplicaError::Selection { detail } => ReplicaError::Selection {
+            detail: join(detail),
+        },
+        ReplicaError::Failed {
+            detail,
+            origin,
+            timed_out,
+        } => ReplicaError::Failed {
+            detail: join(detail),
+            origin,
+            timed_out,
+        },
+        unknown @ (ReplicaError::UnknownPrepared | ReplicaError::UnknownPod) => {
+            host(format!("{unknown}; {more}"))
+        }
+    }
+}
+
+/// A `Failed` of the adapter's own, its caller's or the host's (ADR-087).
+fn host(detail: String) -> ReplicaError {
+    failed(detail, FaultOrigin::Host)
+}
+
+/// A `Failed` of a sandbox call, `what` first: whose it is the sandbox
+/// says (ADR-087).
+fn sandbox_failed(what: &str, error: &SandboxError) -> ReplicaError {
+    failed(format!("{what}: {error}"), error.origin())
+}
+
+/// A failure's detail and whose it is (ADR-087), for the helpers whose
+/// caller names the step it was in.
+#[derive(Debug)]
+struct Why {
+    detail: String,
+    origin: FaultOrigin,
+    /// A clock ended it (ADR-087, D6).
+    timed_out: bool,
+}
+
+impl Why {
+    fn host(detail: String) -> Why {
+        Why {
+            detail,
+            origin: FaultOrigin::Host,
+            timed_out: false,
+        }
+    }
+
+    fn workload(detail: String) -> Why {
+        Why {
+            detail,
+            origin: FaultOrigin::Workload,
+            timed_out: false,
+        }
+    }
+
+    /// A clock ended it, the origin's as given (ADR-087, D6).
+    fn clock(detail: String, origin: FaultOrigin) -> Why {
+        Why {
+            detail,
+            origin,
+            timed_out: true,
+        }
+    }
+
+    /// A sandbox call failed: `what`, then the error, with its origin.
+    fn sandbox(what: &str, error: &SandboxError) -> Why {
+        Why {
+            detail: format!("{what}: {error}"),
+            origin: error.origin(),
+            timed_out: false,
+        }
+    }
+
+    /// The same detail, `what` first.
+    fn at(self, what: &str) -> Why {
+        Why {
+            detail: format!("{what}: {}", self.detail),
+            origin: self.origin,
+            timed_out: self.timed_out,
+        }
+    }
+
+    /// `Prepare` with this detail, origin and mark.
+    fn prepare(self) -> ReplicaError {
+        ReplicaError::Prepare {
+            detail: cap_detail(self.detail),
+            origin: self.origin,
+            timed_out: self.timed_out,
+        }
+    }
+}
+
+impl From<ReplicaError> for Why {
+    fn from(error: ReplicaError) -> Why {
+        Why {
+            origin: error.origin(),
+            timed_out: error.timed_out(),
+            detail: error.to_string(),
+        }
+    }
+}
+
+/// Whose a failed pull is (ADR-087): an image the registry does not have
+/// under the reference the configuration pinned is the workload's; a pull
+/// or an unpacking that failed is the store's, the registry's or the
+/// host's disk, the host's. The store's `Failed` cannot tell a refused
+/// signature from a broken network: both are the host's, as the trust is
+/// the operator's (ADR-029).
+fn image_origin(error: &ImageError) -> FaultOrigin {
+    match error {
+        ImageError::NotFound => FaultOrigin::Workload,
+        ImageError::Failed { .. } => FaultOrigin::Host,
     }
 }
 
@@ -712,7 +968,7 @@ fn render_all(templates: &[Template], values: &Values) -> Result<Vec<String>, Re
         .iter()
         .map(|t| t.render(values))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| failed(format!("rendering a command: {e}")))
+        .map_err(|e| failed(format!("rendering a command: {e}"), FaultOrigin::Workload))
 }
 
 fn render_environment(
@@ -724,7 +980,12 @@ fn render_environment(
         .iter()
         .map(|(k, v)| v.render(values).map(|v| (k.clone(), v)))
         .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| failed(format!("rendering an environment: {e}")))
+        .map_err(|e| {
+            failed(
+                format!("rendering an environment: {e}"),
+                FaultOrigin::Workload,
+            )
+        })
 }
 
 /// The proxy variables of a prepare step (ADR-058, D4): every request to
@@ -808,11 +1069,17 @@ where
     /// configuration with artifacts needs a runner that fetches them.
     fn load(&self, config: &ReplicaConfig) -> Result<Config, ReplicaError> {
         let loaded = load(config, &self.policy)?;
+        // Only an operator's configuration declares artifacts (`load`
+        // refuses them in an agent's), so a runner without a fetcher is the
+        // runner's own composition: the host's (ADR-087, D1; review run 2 of
+        // #317, finding 2).
         if !loaded.prepare.artifacts.is_empty() && self.artifacts.is_none() {
-            return Err(ReplicaError::Config {
+            return Err(ReplicaError::Failed {
                 detail: String::from(
                     "prepare.artifact: this runner fetches no artifacts (ADR-070, D3)",
                 ),
+                origin: FaultOrigin::Host,
+                timed_out: false,
             });
         }
         if let Some(data) = &loaded.data {
@@ -868,11 +1135,14 @@ where
     }
 
     /// Destroys a pod an operation failed in, and returns that failure,
-    /// with the destroy's own failure appended.
+    /// with the destroy's own failure appended. The failure stays what and
+    /// whose it was (ADR-087, D3): the destroy that failed after it is not
+    /// why the operation failed, so its variant, origin and clock mark are
+    /// kept (review run 1 of #317, finding 2).
     fn abandon(&self, id: &SandboxId, error: ReplicaError) -> ReplicaError {
         match self.sandbox.destroy(id) {
             Ok(()) => error,
-            Err(e) => failed(format!("{error}; destroying the pod failed too: {e}")),
+            Err(e) => appended(error, &format!("destroying the pod failed too: {e}")),
         }
     }
 
@@ -898,14 +1168,16 @@ where
     /// `pulls` holds every pull before it. A warm pull of an operator's
     /// reference, or of an agent's that the store pins as the operator's
     /// catalogue (ADR-072, D15), makes no registry request.
-    fn pull_all(&self, config: &Config, pulls: &mut Pulls) -> Result<(), String> {
+    fn pull_all(&self, config: &Config, pulls: &mut Pulls) -> Result<(), Why> {
         for c in &config.containers {
             let image = self.image_ref(config, c);
-            let pulled = self.images.pull(&image).map_err(|e| {
-                format!(
+            let pulled = self.images.pull(&image).map_err(|e| Why {
+                detail: format!(
                     "pulling {}@{} for {}: {e}",
                     c.image, c.digest, self.platform
-                )
+                ),
+                origin: image_origin(&e),
+                timed_out: false,
             })?;
             pulls.containers.push(ContainerSpec {
                 name: c.name.clone(),
@@ -923,14 +1195,15 @@ where
                 && let Some(exemption) = &pulled.exemption
             {
                 pulls.exemptions.push(pulled.exemption.clone());
-                return Err(format!(
+                // The store broke its contract: the host's.
+                return Err(Why::host(format!(
                     "{}@{} is the operator's reference, and the image store reported the \
                      exemption {:?} for it, which only an agent's reference can have \
                      (ADR-032 S5)",
                     c.image,
                     c.digest,
                     exemption_text(exemption)
-                ));
+                )));
             }
             pulls.exemptions.push(pulled.exemption);
         }
@@ -943,7 +1216,7 @@ where
         id: &SandboxId,
         config: &Config,
         name: &str,
-    ) -> Result<Vec<RelativePath>, String> {
+    ) -> Result<Vec<RelativePath>, Why> {
         let args = vec![
             String::from("."),
             String::from("-name"),
@@ -960,15 +1233,22 @@ where
         let first = &config.containers[0].name;
         let out = self
             .exec(id, first, FIND, args, Vec::new(), limits)
-            .map_err(|e| format!("discovering {:?}: {e}", escape_for_detail(name)))?;
+            .map_err(|e| Why::sandbox(&format!("discovering {:?}", escape_for_detail(name)), &e))?;
+        // `find` reads the tree the configuration's steps left: a failure
+        // there, or names it cannot report, are the workload's.
         if out.status != ExitStatus::Code(0) {
-            return Err(format!(
-                "discovering {:?}: {}",
-                escape_for_detail(name),
-                ended(&out)
-            ));
+            let detail = format!("discovering {:?}: {}", escape_for_detail(name), ended(&out));
+            // `find` itself, the runner's, past its own wall limit, with
+            // the clock mark, judged by the pod's CPU limit (ADR-087, D6).
+            // It never opens a file, so nothing the tree holds can keep it
+            // waiting.
+            return Err(if clock_ended(&out) {
+                Why::clock(detail, tool_clock_origin(&out))
+            } else {
+                Why::workload(detail)
+            });
         }
-        readback::discovered(&out.stdout, name)
+        readback::discovered(&out.stdout, name).map_err(Why::workload)
     }
 
     /// One prepare step: under the shim with the proxy variables when the
@@ -979,11 +1259,10 @@ where
         config: &Config,
         step: &Step,
         broker: bool,
-    ) -> Result<ExecResult, String> {
+    ) -> Result<ExecResult, Why> {
         let none = Values::default();
-        let args = render_all(&step.run.args, &none).map_err(|e| e.to_string())?;
-        let mut environment =
-            render_environment(&step.environment, &none).map_err(|e| e.to_string())?;
+        let args = render_all(&step.run.args, &none)?;
+        let mut environment = render_environment(&step.environment, &none)?;
         if !broker {
             return self
                 .exec(
@@ -994,7 +1273,11 @@ where
                     environment,
                     step.limits,
                 )
-                .map_err(|e| e.to_string());
+                .map_err(|e| Why {
+                    detail: e.to_string(),
+                    origin: e.origin(),
+                    timed_out: false,
+                });
         }
         let port = config.prepare.egress_port;
         let mut shim = vec![
@@ -1013,7 +1296,11 @@ where
             environment,
             step.limits,
         )
-        .map_err(|e| e.to_string())
+        .map_err(|e| Why {
+            detail: e.to_string(),
+            origin: e.origin(),
+            timed_out: false,
+        })
     }
 
     /// Fetches every artifact that has a source on this platform, in file
@@ -1068,7 +1355,7 @@ where
         artifact: &Artifact,
         source: &Source,
         bytes: &[u8],
-    ) -> Result<(), String> {
+    ) -> Result<(), Why> {
         let first = &config.containers[0].name;
         let destination = &artifact.destination;
         let timeouts = self
@@ -1080,12 +1367,26 @@ where
             .timer
             .now_ms()
             .saturating_add(timeouts.placement_ms(source.bytes));
-        let left = |what: &str| -> Result<u64, String> {
+        // An artifact is the operator's and its placement the runner's
+        // (ADR-070, D2): every failure is the host's, and one a clock
+        // ended, the deadline or an exec's wall limit, carries the mark
+        // (ADR-087, D6).
+        let ended_by = |detail: String, out: &ExecResult| {
+            if clock_ended(out) {
+                Why::clock(detail, FaultOrigin::Host)
+            } else {
+                Why::host(detail)
+            }
+        };
+        let left = |what: &str| -> Result<u64, Why> {
             let now = self.timer.now_ms();
             if now >= deadline {
-                Err(format!(
-                    "{at}: the placement deadline of {} ms passed before {what}",
-                    timeouts.placement_ms(source.bytes)
+                Err(Why::clock(
+                    format!(
+                        "{at}: the placement deadline of {} ms passed before {what}",
+                        timeouts.placement_ms(source.bytes)
+                    ),
+                    FaultOrigin::Host,
                 ))
             } else {
                 Ok(deadline - now)
@@ -1105,11 +1406,11 @@ where
             };
             let out = self
                 .exec(id, first, placement::SHELL, args, Vec::new(), limits)
-                .map_err(|e| format!("{at}: {what}: {e}"))?;
+                .map_err(|e| Why::host(format!("{at}: {what}: {e}")))?;
             if out.status == ExitStatus::Code(0) {
                 Ok(())
             } else {
-                Err(format!("{at}: {what}: {}", ended(&out)))
+                Err(ended_by(format!("{at}: {what}: {}", ended(&out)), &out))
             }
         };
         run(PLACE_START, Vec::new(), left("the start")?, "the start")?;
@@ -1125,21 +1426,24 @@ where
         let args = vec![String::from("--"), destination.clone()];
         let out = self
             .exec(id, first, CAT, args, Vec::new(), limits)
-            .map_err(|e| format!("{at}: reading {destination} back: {e}"))?;
+            .map_err(|e| Why::host(format!("{at}: reading {destination} back: {e}")))?;
         if out.status != ExitStatus::Code(0) {
-            return Err(format!("{at}: reading {destination} back: {}", ended(&out)));
+            return Err(ended_by(
+                format!("{at}: reading {destination} back: {}", ended(&out)),
+                &out,
+            ));
         }
         let len = u64::try_from(out.stdout.len()).unwrap_or(u64::MAX);
         if len != source.bytes {
-            return Err(format!(
+            return Err(Why::host(format!(
                 "{at}: {destination} holds {len} bytes in the pod, not the pinned {}",
                 source.bytes
-            ));
+            )));
         }
         if Sha256::digest(&out.stdout) != source.sha256 {
-            return Err(format!(
+            return Err(Why::host(format!(
                 "{at}: {destination} in the pod is not the pinned SHA-256"
-            ));
+            )));
         }
         Ok(())
     }
@@ -1153,17 +1457,20 @@ where
         broker: bool,
         fetched: Vec<Fetched>,
     ) -> Result<LayerRef, ReplicaError> {
-        let prepare = |detail: String| ReplicaError::Prepare {
-            detail: cap_detail(detail),
-        };
+        let prepare = Why::prepare;
         // Before anything else runs in the pod: the destination is in a
         // fresh `/tmp`, so nothing can be at it yet (ADR-070, D4). Each
         // artifact's bytes are dropped once it is placed.
         for Fetched { index, bytes } in fetched {
             let artifact = &config.prepare.artifacts[index];
             let at = self.artifact_at(index, artifact);
+            // An artifact is the operator's alone (ADR-070, D2): no agent's
+            // configuration reaches its placement, whose failures are the
+            // host's.
             let Some(source) = artifact.source_on(self.arch) else {
-                return Err(prepare(format!("{at}: no source on this platform")));
+                return Err(prepare(Why::host(format!(
+                    "{at}: no source on this platform"
+                ))));
             };
             self.place(id, config, &at, artifact, source, &bytes)
                 .map_err(prepare)?;
@@ -1176,11 +1483,19 @@ where
             None => Vec::new(),
         };
         for (k, step) in config.prepare.steps.iter().enumerate() {
+            let at = format!("prepare.step[{k}]");
             let out = self
                 .prepare_step(id, config, step, broker)
-                .map_err(|e| prepare(format!("prepare.step[{k}]: {e}")))?;
+                .map_err(|why| prepare(why.at(&at)))?;
+            // A step of the configuration's own that ended badly; one its
+            // wall limit ended carries the clock mark (ADR-087, D6).
             if out.status != ExitStatus::Code(0) {
-                return Err(prepare(format!("prepare.step[{k}]: {}", ended(&out))));
+                let detail = format!("{at}: {}", ended(&out));
+                return Err(prepare(if clock_ended(&out) {
+                    Why::clock(detail, FaultOrigin::Workload)
+                } else {
+                    Why::workload(detail)
+                }));
             }
         }
         let mut paths = config.prepare.seal.paths.clone();
@@ -1191,28 +1506,29 @@ where
         }
         paths.sort();
         paths.dedup();
+        // What to seal is the configuration's and what its steps left.
         if paths.is_empty() {
-            return Err(prepare(String::from(
+            return Err(prepare(Why::workload(String::from(
                 "nothing to seal: no path is configured and the discovery found none",
-            )));
+            ))));
         }
         if paths.len() > crate::config::MAX_SEAL_PATHS {
-            return Err(prepare(format!(
+            return Err(prepare(Why::workload(format!(
                 "{} paths to seal, at most {}",
                 paths.len(),
                 crate::config::MAX_SEAL_PATHS
-            )));
+            ))));
         }
         if let Some((a, b)) = overlapping_paths(&paths) {
-            return Err(prepare(format!(
+            return Err(prepare(Why::workload(format!(
                 "the seal paths {:?} and {:?} are equal or one lies beneath the other",
                 a.as_str(),
                 b.as_str()
-            )));
+            ))));
         }
         self.sandbox
             .seal(id, &paths)
-            .map_err(|e| prepare(format!("sealing {} paths: {e}", paths.len())))
+            .map_err(|e| prepare(Why::sandbox(&format!("sealing {} paths", paths.len()), &e)))
     }
 
     /// `Replica::prepare` with its pulls kept in `pulls`, so the caller
@@ -1226,40 +1542,41 @@ where
     ) -> Result<PreparedId, ReplicaError> {
         let loaded = self.load(config)?;
         let wants = !loaded.prepare.egress.is_empty();
+        // The runner chooses the broker and its name (the egress adapter's):
+        // each refusal below only a runner bug causes, so it is the host's
+        // (ADR-087, D1; review run 2 of #317, finding 2).
+        let refused = |detail: String| {
+            Err(ReplicaError::Failed {
+                detail,
+                origin: FaultOrigin::Host,
+                timed_out: false,
+            })
+        };
         match (&egress, wants) {
             (Some(_), false) => {
-                return Err(ReplicaError::Config {
-                    detail: String::from(
-                        "prepare.egress is empty, so the Prepare pod takes no broker",
-                    ),
-                });
+                return refused(String::from(
+                    "prepare.egress is empty, so the Prepare pod takes no broker",
+                ));
             }
             (None, true) => {
-                return Err(ReplicaError::Config {
-                    detail: String::from(
-                        "prepare.egress names hosts, so the Prepare pod needs the egress broker",
-                    ),
-                });
+                return refused(String::from(
+                    "prepare.egress names hosts, so the Prepare pod needs the egress broker",
+                ));
             }
             (Some(b), true) if b.name.as_str() != EGRESS_BROKER => {
-                return Err(ReplicaError::Config {
-                    detail: format!(
-                        "the egress broker is named {:?}; the shim forwards to {EGRESS_BROKER:?}",
-                        b.name.as_str()
-                    ),
-                });
+                return refused(format!(
+                    "the egress broker is named {:?}; the shim forwards to {EGRESS_BROKER:?}",
+                    b.name.as_str()
+                ));
             }
             _ => {}
         }
+        // The runner fetches the operator's artifacts (ADR-070, D2): the
+        // host's.
         let fetched = self
             .fetch_all(&loaded)
-            .map_err(|detail| ReplicaError::Prepare {
-                detail: cap_detail(detail),
-            })?;
-        self.pull_all(&loaded, pulls)
-            .map_err(|detail| ReplicaError::Prepare {
-                detail: cap_detail(detail),
-            })?;
+            .map_err(|detail| Why::host(detail).prepare())?;
+        self.pull_all(&loaded, pulls).map_err(Why::prepare)?;
         let spec = SandboxSpec {
             phase: Phase::Prepare,
             containers: pulls.containers.iter().take(1).cloned().collect(),
@@ -1273,16 +1590,15 @@ where
         let id = self
             .sandbox
             .create(&spec)
-            .map_err(|e| ReplicaError::Prepare {
-                detail: cap_detail(format!("creating the Prepare pod: {e}")),
-            })?;
+            .map_err(|e| Why::sandbox("creating the Prepare pod", &e).prepare())?;
         let layer = match self.prepare_in(&id, &loaded, broker, fetched) {
             Ok(layer) => layer,
             Err(e) => return Err(self.abandon(&id, e)),
         };
         if let Err(e) = self.sandbox.destroy(&id) {
             let released = self.sandbox.release(&layer);
-            return Err(failed(format!(
+            // A destroy after a seal that went through: the host's.
+            return Err(host(format!(
                 "destroying the Prepare pod after the seal failed: {e}; releasing the layer: \
                  {released:?}"
             )));
@@ -1314,10 +1630,13 @@ where
                 environment: render_environment(&service.environment, &none)?,
             };
             self.sandbox.start(id, &command).map_err(|e| {
-                failed(format!(
-                    "starting the service {:?}: {e}",
-                    escape_for_detail(&service.name)
-                ))
+                sandbox_failed(
+                    &format!(
+                        "starting the service {:?}",
+                        escape_for_detail(&service.name)
+                    ),
+                    &e,
+                )
             })?;
         }
         for service in &config.services {
@@ -1367,10 +1686,13 @@ where
                     limits,
                 )
                 .map_err(|e| {
-                    failed(format!(
-                        "the health command of {:?}: {e}",
-                        escape_for_detail(&service.name)
-                    ))
+                    sandbox_failed(
+                        &format!(
+                            "the health command of {:?}",
+                            escape_for_detail(&service.name)
+                        ),
+                        &e,
+                    )
                 })?;
             if out.status == ExitStatus::Code(0) {
                 return Ok(());
@@ -1418,10 +1740,14 @@ where
                 )
                 .map_err(|e| ReplicaError::Setup {
                     detail: cap_detail(format!("setup.step[{k}]: {e}")),
+                    origin: e.origin(),
+                    timed_out: false,
                 })?;
             if out.status != ExitStatus::Code(0) {
                 return Err(ReplicaError::Setup {
                     detail: cap_detail(format!("setup.step[{k}]: {}", ended(&out))),
+                    origin: FaultOrigin::Workload,
+                    timed_out: clock_ended(&out),
                 });
             }
         }
@@ -1434,6 +1760,12 @@ where
     /// point of the open in the detail. Any end but exit 0 is a `Setup`
     /// error that names the reason by the script's exit and carries none
     /// of its output: the names beneath the roots are the workload's.
+    /// Whose it is (ADR-087): every exit the script names, and any other
+    /// end of its own, the workload's (an entry or an IPC object the open
+    /// left, a folder something the open left behind keeps from being
+    /// made, an image without the tools); its wall limit, with the clock
+    /// mark, by the pod's own CPU limit as every command of the adapter's
+    /// own (D6); a refused exec by the sandbox's origin.
     fn reset_scratch(
         &self,
         id: &SandboxId,
@@ -1454,30 +1786,46 @@ where
             output_bytes: SMALL_OUTPUT_BYTES,
         };
         let first = &config.containers[0].name;
-        let reason = match self.exec(id, first, RESET_SHELL, args, Vec::new(), limits) {
-            Ok(out) => match out.status {
-                ExitStatus::Code(0) => return Ok(()),
-                ExitStatus::Code(3) => {
-                    String::from("an entry stayed beneath /tmp or /dev/shm, or a root is no folder")
+        let (reason, origin, timed_out) =
+            match self.exec(id, first, RESET_SHELL, args, Vec::new(), limits) {
+                Ok(out) => {
+                    let reason = match out.status {
+                        ExitStatus::Code(0) => return Ok(()),
+                        ExitStatus::Code(3) => String::from(
+                            "an entry stayed beneath /tmp or /dev/shm, or a root is no folder",
+                        ),
+                        ExitStatus::Code(4) => String::from("a System V IPC object stayed"),
+                        ExitStatus::Code(5) => String::from("a folder could not be made"),
+                        ExitStatus::Code(6) => {
+                            String::from("a tool is missing (find, chmod, mkdir or head)")
+                        }
+                        ExitStatus::TimedOut => {
+                            format!("the reset reached its wall limit of {TOOL_WALL_MS} ms")
+                        }
+                        status => format!("the reset failed ({status:?})"),
+                    };
+                    let origin = if clock_ended(&out) {
+                        tool_clock_origin(&out)
+                    } else {
+                        FaultOrigin::Workload
+                    };
+                    (reason, origin, clock_ended(&out))
                 }
-                ExitStatus::Code(4) => String::from("a System V IPC object stayed"),
-                ExitStatus::Code(5) => String::from("a folder could not be made"),
-                ExitStatus::Code(6) => {
-                    String::from("a tool is missing (find, chmod, mkdir or head)")
-                }
-                ExitStatus::TimedOut => {
-                    format!("the reset reached its wall limit of {TOOL_WALL_MS} ms")
-                }
-                status => format!("the reset failed ({status:?})"),
-            },
-            // The sandbox's own detail is left out: an output bound it
-            // names may quote what the script printed.
-            Err(_) => String::from(
-                "the reset failed: the sandbox refused the exec or its output passed the bound",
-            ),
-        };
+                // The sandbox's own detail is left out: an output bound it
+                // names may quote what the script printed.
+                Err(e) => (
+                    String::from(
+                        "the reset failed: the sandbox refused the exec or its output passed the \
+                         bound",
+                    ),
+                    e.origin(),
+                    false,
+                ),
+            };
         Err(ReplicaError::Setup {
             detail: format!("scratch reset {when}: {reason} (ADR-086)"),
+            origin,
+            timed_out,
         })
     }
 
@@ -1490,8 +1838,10 @@ where
         what: &str,
         args: Vec<String>,
     ) -> Result<Vec<u8>, ReplicaError> {
-        let data_error = |detail: String| ReplicaError::Data {
+        let data_error = |detail: String, origin| ReplicaError::Data {
             detail: cap_detail(detail),
+            origin,
+            timed_out: false,
         };
         let limits = Limits {
             wall_ms: adapter.limits.wall_ms,
@@ -1506,9 +1856,14 @@ where
                 adapter.environment.clone(),
                 limits,
             )
-            .map_err(|e| data_error(format!("{what}: {e}")))?;
+            .map_err(|e| data_error(format!("{what}: {e}"), e.origin()))?;
+        // The configuration's database server answered with an error.
         if out.status != ExitStatus::Code(0) {
-            return Err(data_error(format!("{what}: {}", ended(&out))));
+            return Err(ReplicaError::Data {
+                detail: cap_detail(format!("{what}: {}", ended(&out))),
+                origin: FaultOrigin::Workload,
+                timed_out: clock_ended(&out),
+            });
         }
         Ok(out.stdout)
     }
@@ -1539,9 +1894,14 @@ where
         config: &Config,
         data: &Data,
     ) -> Result<PodData<D>, ReplicaError> {
-        let data_error = |detail: String| ReplicaError::Data {
+        let data_error = |detail: String, origin| ReplicaError::Data {
             detail: cap_detail(detail),
+            origin,
+            timed_out: false,
         };
+        // What the configuration's own server and container answer is the
+        // workload's (ADR-087).
+        let workload = |detail: String| data_error(detail, FaultOrigin::Workload);
         let seed = &data.seed_database;
         let seed_url = data
             .url
@@ -1549,7 +1909,7 @@ where
                 database: Some(seed.clone()),
                 ..Values::default()
             })
-            .map_err(|e| failed(format!("rendering data.url: {e}")))?;
+            .map_err(|e| failed(format!("rendering data.url: {e}"), FaultOrigin::Workload))?;
         let seed_values = Values {
             seed_url: Some(seed_url),
             ..Values::default()
@@ -1561,7 +1921,8 @@ where
             .iter()
             .find(|c| c.name == data.container)
             .map(|c| self.image_ref(config, c))
-            .ok_or_else(|| failed(String::from("[data] container names no container")))?;
+            // The loader refused such a configuration: the adapter's.
+            .ok_or_else(|| host(String::from("[data] container names no container")))?;
         let plan = DataPlan {
             container: data.container.clone(),
             image,
@@ -1569,8 +1930,9 @@ where
             maintenance_database: data.maintenance_database.clone(),
             prefix: self.data_prefix.clone(),
         };
+        // The factory is the runner's wiring: the host's.
         let adapter =
-            (self.data)(&plan).map_err(|e| failed(format!("building the data adapter: {e}")))?;
+            (self.data)(&plan).map_err(|e| host(format!("building the data adapter: {e}")))?;
         // `seed` passed the loader's identifier rule, so the quotes are the
         // only ones in the statement.
         self.psql(
@@ -1590,15 +1952,23 @@ where
                     render_environment(&step.environment, &seed_values)?,
                     step.limits,
                 )
-                .map_err(|e| data_error(format!("data.step[{k}]: {e}")))?;
+                .map_err(|e| data_error(format!("data.step[{k}]: {e}"), e.origin()))?;
             if out.status != ExitStatus::Code(0) {
-                return Err(data_error(format!("data.step[{k}]: {}", ended(&out))));
+                return Err(ReplicaError::Data {
+                    detail: cap_detail(format!("data.step[{k}]: {}", ended(&out))),
+                    origin: FaultOrigin::Workload,
+                    timed_out: clock_ended(&out),
+                });
             }
         }
         let snapshot = adapter
             .snapshots
             .load(id, &SnapshotSource::new(format!("database:{seed}")))
-            .map_err(|e| data_error(format!("loading the snapshot from {seed:?}: {e}")))?;
+            .map_err(|e| ReplicaError::Data {
+                detail: cap_detail(format!("loading the snapshot from {seed:?}: {e}")),
+                origin: e.origin(),
+                timed_out: e.timed_out(),
+            })?;
         self.psql(
             id,
             data,
@@ -1608,11 +1978,15 @@ where
         )?;
         // The sizing rule of ADR-048, before any copy.
         let name = snapshot.as_str();
+        // The data adapter named it: the host's.
         if !database_name_ok(name) {
-            return Err(data_error(format!(
-                "the snapshot {:?} is not a database name the sizing rule can read",
-                escape_for_detail(name)
-            )));
+            return Err(data_error(
+                format!(
+                    "the snapshot {:?} is not a database name the sizing rule can read",
+                    escape_for_detail(name)
+                ),
+                FaultOrigin::Host,
+            ));
         }
         let sizes = self.psql(
             id,
@@ -1625,7 +1999,7 @@ where
                  current_setting('data_directory')"
             ),
         )?;
-        let (size, wal, directory) = readback::database_size(&sizes).map_err(data_error)?;
+        let (size, wal, directory) = readback::database_size(&sizes).map_err(workload)?;
         // The copies and the WAL land in the data directory, which need
         // not be on `/tmp`: its own file system is measured.
         let at = escape_for_detail(&directory);
@@ -1641,9 +2015,9 @@ where
                 directory.clone(),
             ],
         )?;
-        let free = readback::free_bytes(&stat).map_err(data_error)?;
+        let free = readback::free_bytes(&stat).map_err(workload)?;
         readback::sizing(free, size, data.max_live_copies, wal)
-            .map_err(|e| data_error(format!("data directory {at:?}: {e}")))?;
+            .map_err(|e| workload(format!("data directory {at:?}: {e}")))?;
         Ok(PodData {
             adapter,
             snapshot,
@@ -1667,21 +2041,18 @@ where
         brokers: Vec<Broker>,
         opening: Opening<'_>,
     ) -> Result<(Option<ReplicaPodId>, ProbedChecks), ReplicaError> {
+        // Calls no configuration causes: the runner's, the host's (ADR-087).
         match phase {
             Phase::Prepare => {
-                return Err(ReplicaError::Config {
-                    detail: String::from(
-                        "a Prepare pod comes from prepare, the one phase with the egress broker",
-                    ),
-                });
+                return Err(host(String::from(
+                    "a Prepare pod comes from prepare, the one phase with the egress broker",
+                )));
             }
             Phase::Verify if !brokers.is_empty() => {
-                return Err(ReplicaError::Config {
-                    detail: format!(
-                        "a Verify pod takes no broker, {} were given (ADR-042, D2)",
-                        brokers.len()
-                    ),
-                });
+                return Err(host(format!(
+                    "a Verify pod takes no broker, {} were given (ADR-042, D2)",
+                    brokers.len()
+                )));
             }
             _ => {}
         }
@@ -1719,9 +2090,12 @@ where
         // included (ADR-058, D9; ADR-072, D1): the record `prepare` gave
         // stays the record of every pod.
         let mut pulled = Pulls::default();
-        if let Err(detail) = self.pull_all(&config, &mut pulled) {
+        if let Err(why) = self.pull_all(&config, &mut pulled) {
             unuse();
-            return Err(failed(format!("opening the pod: {detail}")));
+            return Err(failed(
+                format!("opening the pod: {}", why.detail),
+                why.origin,
+            ));
         }
         if pulled.containers != at_prepare.containers {
             unuse();
@@ -1735,7 +2109,8 @@ where
                 .iter()
                 .map(|c| c.rootfs.as_str())
                 .collect();
-            return Err(failed(format!(
+            // The store broke its contract: the host's.
+            return Err(host(format!(
                 "the image store gave the root filesystems {:?}, not those of prepare {:?}",
                 escape_for_detail(&shown.join(" ")),
                 escape_for_detail(&was.join(" "))
@@ -1752,7 +2127,7 @@ where
                 Some(e) => exemption_text(e),
                 None => String::from("none"),
             };
-            return Err(failed(format!(
+            return Err(host(format!(
                 "the image store reported the exemption {:?} for {}@{} of container {:?}, \
                  where prepare saw {:?} (ADR-072, D1)",
                 text(now),
@@ -1775,7 +2150,7 @@ where
             Ok(id) => id,
             Err(e) => {
                 unuse();
-                return Err(failed(format!("creating the pod: {e}")));
+                return Err(sandbox_failed("creating the pod", &e));
             }
         };
         let (data, first) = match self.open_in(&id, &config, empties, opening) {
@@ -1793,7 +2168,7 @@ where
             unuse();
             return match destroyed {
                 Ok(()) => Ok((None, first)),
-                Err(e) => Err(failed(format!(
+                Err(e) => Err(host(format!(
                     "destroying the probe's pod after its checks: {e}"
                 ))),
             };
@@ -1919,12 +2294,15 @@ where
         }
         let live = u64::try_from(data.copies.len()).unwrap_or(u64::MAX);
         if live >= data.max_live_copies {
+            // The configuration's own bound.
             return Err(ReplicaError::Data {
                 detail: format!(
                     "the pod holds {live} live copies, max_live_copies {}: run {:?} gets none",
                     data.max_live_copies,
                     escape_for_detail(run.as_str())
                 ),
+                origin: FaultOrigin::Workload,
+                timed_out: false,
             });
         }
         let copy = data
@@ -1933,6 +2311,8 @@ where
             .copy(&data.snapshot, run)
             .map_err(|e| ReplicaError::Data {
                 detail: cap_detail(format!("copying the snapshot: {e}")),
+                origin: e.origin(),
+                timed_out: e.timed_out(),
             })?;
         if !database_name_ok(copy.as_str()) {
             let detail = format!(
@@ -1940,7 +2320,12 @@ where
                 escape_for_detail(copy.as_str())
             );
             let _ = data.adapter.snapshots.remove_copy(&copy);
-            return Err(ReplicaError::Data { detail });
+            // The data adapter named it: the host's.
+            return Err(ReplicaError::Data {
+                detail,
+                origin: FaultOrigin::Host,
+                timed_out: false,
+            });
         }
         let url = data
             .url
@@ -1948,7 +2333,7 @@ where
                 database: Some(String::from(copy.as_str())),
                 ..Values::default()
             })
-            .map_err(|e| failed(format!("rendering data.url: {e}")))?;
+            .map_err(|e| failed(format!("rendering data.url: {e}"), FaultOrigin::Workload))?;
         data.copies.insert(
             run.clone(),
             RunCopy {
@@ -1979,8 +2364,20 @@ where
         let first = &pod.config.containers[0].name;
         let judged =
             status == ExitStatus::Code(0) || status == ExitStatus::Code(tests.failure_exit);
-        let args = vec![String::from("--"), tests.junit.clone()];
-        match self.exec(&pod.sandbox, first, CAT, args, Vec::new(), limits) {
+        let args = vec![
+            String::from("-c"),
+            String::from(READ_REGULAR),
+            String::from(NAME),
+            tests.junit.clone(),
+        ];
+        match self.exec(
+            &pod.sandbox,
+            first,
+            placement::SHELL,
+            args,
+            Vec::new(),
+            limits,
+        ) {
             Ok(out) if out.status == ExitStatus::Code(0) => {
                 if u64::try_from(out.stdout.len()).unwrap_or(u64::MAX) > tests.report_bytes {
                     if judged {
@@ -1990,12 +2387,35 @@ where
                                 escape_for_detail(suite),
                                 tests.report_bytes
                             ),
+                            origin: FaultOrigin::Workload,
                         });
                     }
                     return Ok(None);
                 }
                 Ok(Some(out.stdout))
             }
+            // The read at its wall limit: that is not the suite's leaving
+            // no report (review run 2 of #317, finding 3). Under a status
+            // the verdict does not judge the run stands on its status, as
+            // with any report that cannot be read (review run 3, finding
+            // 3); under one it judges, the read's own failure with the
+            // clock mark, by the pod's CPU limit (ADR-087, D6).
+            Ok(out) if clock_ended(&out) => {
+                if !judged {
+                    return Ok(None);
+                }
+                Err(tool_ended(
+                    format!(
+                        "reading the report of suite {:?} after it exited with {status:?}: {}",
+                        escape_for_detail(suite),
+                        ended(&out)
+                    ),
+                    &out,
+                ))
+            }
+            // Nothing at the path, a FIFO or anything else that is no
+            // regular file (NOT_REGULAR), or a file the read cannot open:
+            // no report.
             Ok(_) => Ok(None),
             Err(e) if judged => Err(ReplicaError::NoReport {
                 detail: cap_detail(format!(
@@ -2004,6 +2424,7 @@ where
                     escape_for_detail(suite),
                     tests.report_bytes
                 )),
+                origin: e.origin(),
             }),
             Err(_) => Ok(None),
         }
@@ -2027,14 +2448,22 @@ where
         let rm = vec![String::from("-f"), String::from("--"), tests.junit.clone()];
         let removed = self
             .exec(&pod.sandbox, first, RM, rm, Vec::new(), small)
-            .map_err(|e| failed(format!("removing the report path {:?}: {e}", tests.junit)))?;
+            .map_err(|e| {
+                sandbox_failed(&format!("removing the report path {:?}", tests.junit), &e)
+            })?;
+        // The configuration's report path, in the tree its commands left;
+        // `rm` opens no file there, so its wall limit is the host's clock
+        // (ADR-087, D6).
         if removed.status != ExitStatus::Code(0) {
-            return Err(failed(format!(
-                "removing the report path {:?} before suite {:?}: {}",
-                tests.junit,
-                escape_for_detail(&suite.name),
-                ended(&removed)
-            )));
+            return Err(tool_ended(
+                format!(
+                    "removing the report path {:?} before suite {:?}: {}",
+                    tests.junit,
+                    escape_for_detail(&suite.name),
+                    ended(&removed)
+                ),
+                &removed,
+            ));
         }
         let out = self
             .exec(
@@ -2046,10 +2475,10 @@ where
                 suite.limits,
             )
             .map_err(|e| {
-                failed(format!(
-                    "running suite {:?}: {e}",
-                    escape_for_detail(&suite.name)
-                ))
+                sandbox_failed(
+                    &format!("running suite {:?}", escape_for_detail(&suite.name)),
+                    &e,
+                )
             })?;
         let report = self.read_report(pod, &suite.name, out.status)?;
         Ok(SuiteOutput {
@@ -2133,8 +2562,9 @@ where
         pod: &Pod<D>,
         files: &[(RelativePath, Vec<u8>)],
     ) -> Result<(), ReplicaError> {
+        // The caller's files: the host's.
         if let Some(problem) = plant_problem(files) {
-            return Err(failed(problem));
+            return Err(host(problem));
         }
         let argument = |path: &RelativePath| format!("{WORKSPACE_PREFIX}{}", path.as_str());
         let mut n = 0;
@@ -2186,7 +2616,7 @@ where
             escape_for_detail(path.as_str())
         );
         let content = String::from_utf8(content.to_vec())
-            .map_err(|_| failed(format!("{at}: its content is not UTF-8")))?;
+            .map_err(|_| host(format!("{at}: its content is not UTF-8")))?;
         let args = vec![
             String::from("-c"),
             String::from(PLANT_SCRIPT),
@@ -2204,9 +2634,12 @@ where
                 environment,
                 Self::plant_limits(),
             )
-            .map_err(|e| failed(format!("{at}: {e}")))?;
+            .map_err(|e| sandbox_failed(&at, &e))?;
+        // The tree the configuration left refused the write; the script
+        // writes only the file its own exclusive create made, so its wall
+        // limit is judged by the pod's CPU limit (ADR-087, D6).
         if out.status != ExitStatus::Code(0) {
-            return Err(failed(format!("{at}: {}", ended(&out))));
+            return Err(tool_ended(format!("{at}: {}", ended(&out)), &out));
         }
         Ok(())
     }
@@ -2242,9 +2675,12 @@ where
                 Vec::new(),
                 Self::plant_limits(),
             )
-            .map_err(|e| failed(format!("{at}: {e}")))?;
+            .map_err(|e| sandbox_failed(&at, &e))?;
+        // The tree the configuration left refused the write; the script
+        // writes only the file its own exclusive create made, so its wall
+        // limit is judged by the pod's CPU limit (ADR-087, D6).
         if out.status != ExitStatus::Code(0) {
-            return Err(failed(format!("{at}: {}", ended(&out))));
+            return Err(tool_ended(format!("{at}: {}", ended(&out)), &out));
         }
         Ok(())
     }
@@ -2305,12 +2741,13 @@ where
         let container = &config.containers[0].name;
         let out = self
             .exec(id, container, placement::SHELL, args, Vec::new(), limits)
-            .map_err(|e| failed(format!("{at}: {e}")))?;
+            .map_err(|e| sandbox_failed(&at, &e))?;
         match (out.status, &file.base) {
             (ExitStatus::Code(0), Some(base)) => Ok(out.stdout == *base),
             (ExitStatus::Code(0), None) => Ok(true),
             (ExitStatus::Code(PROBE_NOT_LEFT), _) => Ok(false),
-            _ => Err(failed(format!("{at}: {}", ended(&out)))),
+            // The tree setup left could not be read.
+            _ => Err(tool_ended(format!("{at}: {}", ended(&out)), &out)),
         }
     }
 
@@ -2363,11 +2800,12 @@ where
                 args.extend(extra);
                 let out = self
                     .exec(id, first, placement::SHELL, args, Vec::new(), limits)
-                    .map_err(|e| failed(format!("{at}: {what}: {e}")))?;
+                    .map_err(|e| sandbox_failed(&format!("{at}: {what}"), &e))?;
                 if out.status == ExitStatus::Code(0) {
                     Ok(out.stdout)
                 } else {
-                    Err(failed(format!("{at}: {what}: {}", ended(&out))))
+                    // The tree setup left refused the write.
+                    Err(tool_ended(format!("{at}: {what}: {}", ended(&out)), &out))
                 }
             };
             let bytes = match (written, &file.base) {
@@ -2403,13 +2841,15 @@ where
                     "the create",
                     limits,
                 )?;
-                let dirs = made_dirs(&out, &file.path)
-                    .map_err(|problem| failed(format!("{at}: the create: {problem}")))?;
+                // Whose a list that is no tail is: `made_dirs`.
+                let dirs = made_dirs(&out, &file.path).map_err(|(problem, origin)| {
+                    failed(format!("{at}: the create: {problem}"), origin)
+                })?;
                 made.insert(*n, dirs);
             }
             for (k, chunk) in placement::chunks(bytes).enumerate() {
                 run(
-                    PLACE_APPEND,
+                    PROBE_APPEND,
                     vec![placement::encode(chunk)],
                     &format!("chunk {k}"),
                     small,
@@ -2419,19 +2859,32 @@ where
                 wall_ms: TOOL_WALL_MS,
                 output_bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX).max(1),
             };
-            let args = vec![String::from("--"), destination.clone()];
+            let args = vec![
+                String::from("-c"),
+                String::from(READ_REGULAR),
+                String::from(PROBE_NAME),
+                destination.clone(),
+            ];
             let out = self
-                .exec(id, first, CAT, args, Vec::new(), limits)
-                .map_err(|e| failed(format!("{at}: reading it back: {e}")))?;
+                .exec(id, first, placement::SHELL, args, Vec::new(), limits)
+                .map_err(|e| sandbox_failed(&format!("{at}: reading it back"), &e))?;
+            // A file the pod's own processes changed or hid is the
+            // workload's.
             if out.status != ExitStatus::Code(0) {
-                return Err(failed(format!("{at}: reading it back: {}", ended(&out))));
+                return Err(tool_ended(
+                    format!("{at}: reading it back: {}", ended(&out)),
+                    &out,
+                ));
             }
             if out.stdout != *bytes {
-                return Err(failed(format!(
-                    "{at}: the file holds {} bytes in the pod that are not the {} written",
-                    out.stdout.len(),
-                    bytes.len()
-                )));
+                return Err(failed(
+                    format!(
+                        "{at}: the file holds {} bytes in the pod that are not the {} written",
+                        out.stdout.len(),
+                        bytes.len()
+                    ),
+                    FaultOrigin::Workload,
+                ));
             }
         }
         Ok(())
@@ -2464,7 +2917,7 @@ where
                 render_environment(&spec.environment, &values)?,
                 spec.limits,
             )
-            .map_err(|e| failed(format!("running the {check} check: {e}")))?;
+            .map_err(|e| sandbox_failed(&format!("running the {check} check"), &e))?;
         let named = given
             .iter()
             .filter(|f| {
@@ -2485,11 +2938,21 @@ where
         Ok((run, named))
     }
 
+    /// Removes the copies and destroys the pod. A failed destroy is the
+    /// host's; a copy's removal is whose its error says; one of the host's
+    /// makes the whole failure the host's (ADR-087).
     fn close_pod(&self, sandbox: &SandboxId, data: Option<PodData<D>>) -> Result<(), ReplicaError> {
         let mut problems = Vec::new();
+        let mut origin = FaultOrigin::Workload;
+        let mut whose = |o: FaultOrigin| {
+            if o == FaultOrigin::Host {
+                origin = FaultOrigin::Host;
+            }
+        };
         if let Some(data) = &data {
             for (run, c) in &data.copies {
                 if let Err(e) = data.adapter.snapshots.remove_copy(&c.copy) {
+                    whose(e.origin());
                     problems.push(format!(
                         "removing the copy of run {:?}: {e}",
                         escape_for_detail(run.as_str())
@@ -2498,12 +2961,13 @@ where
             }
         }
         if let Err(e) = self.sandbox.destroy(sandbox) {
+            whose(FaultOrigin::Host);
             problems.push(format!("destroying the pod: {e}"));
         }
         if problems.is_empty() {
             Ok(())
         } else {
-            Err(failed(problems.join("; ")))
+            Err(failed(problems.join("; "), origin))
         }
     }
 }
@@ -2531,11 +2995,23 @@ fn probed(
 }
 
 /// The created directories [`PROBE_CREATE`] printed for `path`, or why
-/// they are not what it can have made: the deepest ancestors of `path`
-/// below [`PROBE_ROOT`], top down, each NUL-terminated (#314, ADR-091 D1).
-/// Once one ancestor is missing every deeper one is, so the list is a
-/// tail of the ancestors; anything else fails the probe.
-pub(crate) fn made_dirs(stdout: &[u8], path: &RelativePath) -> Result<Vec<String>, String> {
+/// they are not what it can have made, with whose that is: the deepest
+/// ancestors of `path` below [`PROBE_ROOT`], top down, each NUL-terminated
+/// (#314, ADR-091 D1). Once one ancestor is missing every deeper one is, so
+/// the list is a tail of the ancestors; anything else fails the probe.
+///
+/// A list of ancestors in order that is no tail leaves out a deeper
+/// ancestor than one the line made: that one was missing when the line
+/// looked, so the deeper one appeared while the line ran, between its
+/// `mkdir` of a parent and its look at the child. Only a process of the
+/// pod can make it (the runner runs nothing else there meanwhile), so
+/// that failure is the workload's (ADR-087, D6; QA of #317). Any other
+/// list is output the line cannot print: the host's, fail closed.
+pub(crate) fn made_dirs(
+    stdout: &[u8],
+    path: &RelativePath,
+) -> Result<Vec<String>, (String, FaultOrigin)> {
+    let host = |why: String| Err((why, FaultOrigin::Host));
     let ancestors: Vec<String> = {
         let parts: Vec<&str> = path.as_str().split('/').collect();
         (1..parts.len())
@@ -2546,26 +3022,40 @@ pub(crate) fn made_dirs(stdout: &[u8], path: &RelativePath) -> Result<Vec<String
         return Ok(Vec::new());
     }
     let Some(body) = stdout.strip_suffix(b"\0") else {
-        return Err(String::from("the made directories end without a NUL"));
+        return host(String::from("the made directories end without a NUL"));
     };
     let printed: Vec<&[u8]> = body.split(|b| *b == 0).collect();
-    let tail = ancestors.len().checked_sub(printed.len()).ok_or_else(|| {
-        format!(
+    let Some(tail) = ancestors.len().checked_sub(printed.len()) else {
+        return host(format!(
             "{} directories printed for a path with {} ancestors",
             printed.len(),
             ancestors.len()
-        )
-    })?;
+        ));
+    };
     if printed
         .iter()
         .zip(&ancestors[tail..])
-        .any(|(p, a)| *p != a.as_bytes())
+        .all(|(p, a)| *p == a.as_bytes())
     {
-        return Err(String::from(
-            "the made directories are not the deepest ancestors of the path, top down",
+        return Ok(ancestors[tail..].to_vec());
+    }
+    // Each printed name must be a later ancestor than the one before.
+    let mut rest = ancestors.iter();
+    let in_order = printed
+        .iter()
+        .all(|p| rest.by_ref().any(|a| a.as_bytes() == *p));
+    if in_order {
+        return Err((
+            String::from(
+                "a deeper directory of the path appeared while the create ran, \
+                 after it made a parent of it",
+            ),
+            FaultOrigin::Workload,
         ));
     }
-    Ok(ancestors[tail..].to_vec())
+    host(String::from(
+        "the made directories are not the deepest ancestors of the path, top down",
+    ))
 }
 
 /// What [`ReplicaPods::open_pod`] runs in a new pod.
@@ -2677,7 +3167,7 @@ where
     ) -> Result<ReplicaPodId, ReplicaError> {
         match self.open_pod(prepared, phase, workspace, brokers, Opening::Plain)? {
             (Some(pod), _) => Ok(pod),
-            (None, _) => Err(failed(String::from("opening the pod gave no handle"))),
+            (None, _) => Err(host(String::from("opening the pod gave no handle"))),
         }
     }
 
@@ -2694,7 +3184,7 @@ where
             Opening::Checked,
         )? {
             (Some(pod), probed) => Ok((pod, probed.runs)),
-            (None, _) => Err(failed(String::from("opening the pod gave no handle"))),
+            (None, _) => Err(host(String::from("opening the pod gave no handle"))),
         }
     }
 
@@ -2764,17 +3254,15 @@ where
         let pod = pod.lock().unwrap_or_else(PoisonError::into_inner);
         self.sandbox
             .export(&pod.sandbox)
-            .map_err(|e| failed(format!("exporting the workspace: {e}")))
+            .map_err(|e| sandbox_failed("exporting the workspace", &e))
     }
 
     fn export_with_skipped(&self, pod: &ReplicaPodId) -> Result<WorkspaceExport, ReplicaError> {
         let pod = self.pod(pod)?;
         let pod = pod.lock().unwrap_or_else(PoisonError::into_inner);
-        self.sandbox.export_with_skipped(&pod.sandbox).map_err(|e| {
-            failed(format!(
-                "exporting the workspace with its skipped nodes: {e}"
-            ))
-        })
+        self.sandbox
+            .export_with_skipped(&pod.sandbox)
+            .map_err(|e| sandbox_failed("exporting the workspace with its skipped nodes", &e))
     }
 
     fn adopt(
@@ -2826,7 +3314,8 @@ where
                 .get(prepared.as_str())
                 .ok_or(ReplicaError::UnknownPrepared)?;
             if p.open > 0 {
-                return Err(failed(format!(
+                // The caller's: the host's.
+                return Err(host(format!(
                     "the prepared layer is in use by {} open pods",
                     p.open
                 )));
@@ -2842,7 +3331,7 @@ where
                 self.state()
                     .prepared
                     .insert(String::from(prepared.as_str()), entry);
-                Err(failed(format!("releasing the layer: {e}")))
+                Err(host(format!("releasing the layer: {e}")))
             }
         }
     }

@@ -7,7 +7,8 @@
 //! returns what these functions return.
 
 use boneli_app::{
-    CaseOutcome, ExitStatus, Refusals, RelativePath, ReplicaError, SuiteRun, TestCase, TestReport,
+    CaseOutcome, ExitStatus, FaultOrigin, Refusals, RelativePath, ReplicaError, SuiteRun, TestCase,
+    TestReport,
 };
 
 use crate::config::{Suite, Tests};
@@ -159,6 +160,7 @@ fn cases_of(tests: &Tests, out: &SuiteOutput) -> Result<Option<Vec<TestCase>>, R
                 escape_for_detail(&out.suite),
                 out.status
             ),
+            origin: FaultOrigin::Workload,
         }),
         Err(_) => Ok(None),
     }
@@ -175,6 +177,7 @@ fn agree(tests: &Tests, out: &SuiteOutput, cases: &[TestCase]) -> Result<(), Rep
                 escape_for_detail(&out.suite),
                 tests.failure_exit
             ),
+            origin: FaultOrigin::Workload,
         });
     }
     Ok(())
@@ -200,6 +203,8 @@ pub fn baseline(tests: &Tests, outputs: Vec<SuiteOutput>) -> Result<TestReport, 
                 "the baseline ran suites {:?}, the configuration has {:?}",
                 names, wanted
             ),
+            origin: FaultOrigin::Host,
+            timed_out: false,
         });
     }
     let mut green = !tests.suites.is_empty();
@@ -266,6 +271,8 @@ pub fn suite(tests: &Tests, name: &str, output: SuiteOutput) -> Result<TestRepor
                 escape_for_detail(&suite.name),
                 escape_for_detail(&output.suite)
             ),
+            origin: FaultOrigin::Host,
+            timed_out: false,
         });
     }
     let (run, green) = judged(tests, suite, output)?;

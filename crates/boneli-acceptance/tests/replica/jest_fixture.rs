@@ -1548,7 +1548,7 @@ fn tools_dir_taken_fails_prepare(
         });
         println!("replica acceptance: prepare with {what}: {got:?}");
         assert!(
-            matches!(&got, Err(ReplicaError::Prepare { detail })
+            matches!(&got, Err(ReplicaError::Prepare { detail, .. })
                 if detail.contains("prepare.step[") && detail.contains("File exists")),
             "{what}: {got:?}"
         );

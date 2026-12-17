@@ -7,9 +7,9 @@ use boneli_app::contract;
 use boneli_app::{
     Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseOutcome, CatalogueImage, CheckCommand,
     CodeCheck, CodeCheckOutcome, CodeCheckRun, ContainerName, ExcludedFiles, ExitStatus,
-    ImageExemption, ImageOrigin, ImageRef, Limits, Phase, PodLimits, ProbeFile, PulledExemption,
-    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, TALLY_BROKER,
-    WorkspaceBytes,
+    FaultOrigin, ImageExemption, ImageOrigin, ImageRef, Limits, Phase, PodLimits, ProbeFile,
+    PulledExemption, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection,
+    TALLY_BROKER, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 
@@ -21,9 +21,9 @@ use crate::fake::{
 use crate::fake_http::{FakeHttp, Reply, Shared};
 use crate::pod::{
     ArtifactFetch, CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS,
-    PROBE_CREATE, PROBE_LOOK, PROBE_LOOK_ABSENT, PROBE_NOT_LEFT, PROBE_REMOVE, PROBE_ROOT,
-    PROBE_START, Parts, PartsProblem, RESET_NAME, RESET_SCRIPT, RM, ReplicaPods,
-    SMALL_OUTPUT_BYTES, TOOL_WALL_MS,
+    NOT_REGULAR, PROBE_APPEND, PROBE_CREATE, PROBE_LOOK, PROBE_LOOK_ABSENT, PROBE_NOT_LEFT,
+    PROBE_REMOVE, PROBE_ROOT, PROBE_START, Parts, PartsProblem, READ_REGULAR, RESET_NAME,
+    RESET_SCRIPT, RM, ReplicaPods, SMALL_OUTPUT_BYTES, TOOL_WALL_MS,
 };
 use crate::template::MATCH_ALL;
 use crate::{LoadPolicy, readback};
@@ -1075,22 +1075,32 @@ fn prepare_steps_go_through_the_shim() {
 
 /// A configuration without egress takes no broker and runs its steps
 /// without the shim; one with egress needs the broker, named `egress`.
-/// Each refusal is `Config` and comes before any pod.
+/// The runner chooses the broker and its name, so each refusal is
+/// `Failed` by the host (ADR-087, D1; review run 2 of #317, finding 2)
+/// and comes before any pod.
 #[test]
 fn prepare_without_egress_has_no_broker() {
     let offline = edited(r#"egress = ["registry.npmjs.org:443"]"#, "egress = []");
     let rig = Rig::new();
-    assert!(matches!(
+    let by_the_host = |got: Result<boneli_app::PreparedId, ReplicaError>| {
+        assert!(
+            matches!(
+                &got,
+                Err(ReplicaError::Failed {
+                    origin: FaultOrigin::Host,
+                    ..
+                })
+            ),
+            "{got:?}"
+        );
+    };
+    by_the_host(
         rig.pods
             .prepare(&offline, &workspace(), Some(broker(EGRESS_BROKER)))
             .result,
-        Err(ReplicaError::Config { .. })
-    ));
+    );
     for egress in [None, Some(broker("gateway"))] {
-        assert!(matches!(
-            rig.pods.prepare(&green(), &workspace(), egress).result,
-            Err(ReplicaError::Config { .. })
-        ));
+        by_the_host(rig.pods.prepare(&green(), &workspace(), egress).result);
     }
     assert_eq!(rig.sandbox.creates(), 0);
     assert!(rig.images.pulls().is_empty());
@@ -1175,7 +1185,7 @@ fn setup_runs_in_order_and_stops_at_failure() {
     let rig = Rig::new();
     let got = rig.open(&failing);
     assert!(
-        matches!(&got, Err(ReplicaError::Setup { detail })
+        matches!(&got, Err(ReplicaError::Setup { detail, .. })
             if detail.contains("setup.step[0]") && detail.contains("Code(4)")
                 && detail.contains("step said 4")),
         "{got:?}"
@@ -1202,7 +1212,7 @@ fn close_always_destroys() {
     rig.sandbox.set(|k| k.destroy_fails = true);
     let got = rig.pods.close(&pod);
     assert!(
-        matches!(&got, Err(ReplicaError::Failed { detail })
+        matches!(&got, Err(ReplicaError::Failed { detail, origin: FaultOrigin::Host, .. })
             if detail.contains("removing the copy of run \"r1\"")
                 && detail.contains("removing the copy of run \"r2\"")
                 && detail.contains("destroying the pod")),
@@ -1358,7 +1368,7 @@ fn sizing_applies_before_any_copy() {
     let rig = Rig::knobs(|k| k.stat = format!("{} 1\n", need - 1).into_bytes());
     let got = rig.open(&green());
     assert!(
-        matches!(&got, Err(ReplicaError::Data { detail }) if detail.contains("need 156814937")),
+        matches!(&got, Err(ReplicaError::Data { detail, .. }) if detail.contains("need 156814937")),
         "{got:?}"
     );
     assert!(rig.data().copies.is_empty());
@@ -1389,7 +1399,7 @@ fn failed_seed_leaves_no_snapshot() {
     let rig = Rig::new();
     let got = rig.open(&failing);
     assert!(
-        matches!(&got, Err(ReplicaError::Data { detail })
+        matches!(&got, Err(ReplicaError::Data { detail, .. })
             if detail.contains("data.step[0]") && detail.contains("step said 3")),
         "{got:?}"
     );
@@ -1398,7 +1408,7 @@ fn failed_seed_leaves_no_snapshot() {
     let rig = Rig::knobs(|k| k.create_database_fails = true);
     let got = rig.open(&green());
     assert!(
-        matches!(&got, Err(ReplicaError::Data { detail }) if detail.contains("permission denied")),
+        matches!(&got, Err(ReplicaError::Data { detail, .. }) if detail.contains("permission denied")),
         "{got:?}"
     );
     assert!(rig.data().loads.is_empty());
@@ -1460,7 +1470,7 @@ fn prepare_without_a_seal_refused() {
     let rig = Rig::knobs(|k| k.discovery = Vec::new());
     let got = rig.prepare(&green());
     assert!(
-        matches!(&got, Err(ReplicaError::Prepare { detail }) if detail.contains("nothing to seal")),
+        matches!(&got, Err(ReplicaError::Prepare { detail, .. }) if detail.contains("nothing to seal")),
         "{got:?}"
     );
     assert_eq!(rig.sandbox.live_pods(), 0);
@@ -1473,15 +1483,162 @@ fn prepare_without_a_seal_refused() {
 #[test]
 fn seal_refuses_tracked_directory() {
     let rig = Rig::knobs(|k| {
-        k.seal_fails = Some(String::from("node_modules holds a file of the workspace"));
+        k.seal_fails = Some((
+            String::from("node_modules holds a file of the workspace"),
+            FaultOrigin::Workload,
+        ));
     });
     let got = rig.prepare(&green());
     assert!(
-        matches!(&got, Err(ReplicaError::Prepare { detail })
+        matches!(&got, Err(ReplicaError::Prepare { detail, origin: FaultOrigin::Workload, .. })
             if detail.contains("holds a file of the workspace")),
         "{got:?}"
     );
     assert_eq!(rig.sandbox.live_pods(), 0);
+}
+
+/// Whose a failure is passes through the adapter unchanged (ADR-087): a
+/// seal the sandbox refuses for the host stays the host's, and so does it
+/// when the destroy after it fails too (review run 3 of #311, finding 2):
+/// the destroy that failed after it is not why `prepare` failed. A seal
+/// refused for the workload stays the workload's under a failed destroy.
+/// The variant stays too (review run 1 of #317, finding 2): a caller that
+/// reads `Prepare` as a clock-bound failure still finds it.
+#[test]
+fn a_failed_destroy_keeps_the_origin() {
+    for origin in [FaultOrigin::Host, FaultOrigin::Workload] {
+        for destroy_fails in [false, true] {
+            let rig = Rig::knobs(|k| {
+                k.seal_fails = Some((
+                    String::from("write failed: No space left on device (os error 28)"),
+                    origin,
+                ));
+                k.destroy_fails = destroy_fails;
+            });
+            let got = rig.prepare(&green());
+            let e = got.expect_err("the seal fails");
+            assert!(
+                matches!(&e, ReplicaError::Prepare { origin: o, .. } if *o == origin),
+                "{destroy_fails}: {e:?}"
+            );
+            let detail = e.to_string();
+            assert!(
+                detail.contains("No space left")
+                    && detail.contains("destroying the pod failed too") == destroy_fails,
+                "{origin:?} {destroy_fails}: {e:?}"
+            );
+        }
+    }
+}
+
+/// An `open` whose setup step or data step ended at its wall limit is
+/// `Setup` or `Data` with the clock mark, the workload's, and stays so
+/// when the destroy after it fails too (ADR-087, D3 and D6; review run 1
+/// of #317, findings 2 and 4). A step that ended with a code carries no
+/// mark.
+#[test]
+fn a_timed_out_step_keeps_its_variant_and_clock() {
+    let cases = [
+        (
+            r#""--exit=0", "setup-1""#,
+            r#""--timeout", "setup-1""#,
+            true,
+        ),
+        (
+            r#""--exit=0", "setup-1""#,
+            r#""--exit=4", "setup-1""#,
+            false,
+        ),
+        (r#""--exit=0", "seed""#, r#""--timeout", "seed""#, true),
+        (r#""--exit=0", "seed""#, r#""--exit=3", "seed""#, false),
+    ];
+    for (from, to, clock) in cases {
+        let setup = from.contains("setup");
+        for destroy_fails in [false, true] {
+            let rig = Rig::new();
+            let config = edited(from, to);
+            let prepared = rig.prepare(&config).expect("prepare");
+            rig.sandbox.set(|k| k.destroy_fails = destroy_fails);
+            let e = rig
+                .pods
+                .open(&prepared, Phase::Verify, &workspace(), Vec::new())
+                .expect_err("the step fails");
+            let kept = match &e {
+                ReplicaError::Setup {
+                    origin, timed_out, ..
+                } if setup => (*origin, *timed_out),
+                ReplicaError::Data {
+                    origin, timed_out, ..
+                } if !setup => (*origin, *timed_out),
+                other => panic!("{to} {destroy_fails}: {other:?}"),
+            };
+            assert_eq!(kept, (FaultOrigin::Workload, clock), "{to} {destroy_fails}");
+            assert_eq!(e.timed_out(), clock, "{to}");
+            assert_eq!(
+                e.to_string().contains("destroying the pod failed too"),
+                destroy_fails,
+                "{to}: {e}"
+            );
+        }
+    }
+}
+
+/// Whose a failed pull is (ADR-087, D2): a reference the registry does
+/// not have is the configuration's, the workload's; a pull that failed is
+/// the host's (QA of #317).
+#[test]
+fn a_failed_pull_is_judged_by_its_kind() {
+    for (broken, origin) in [(false, FaultOrigin::Workload), (true, FaultOrigin::Host)] {
+        let rig = Rig::new();
+        if broken {
+            rig.images.break_on("library/postgres");
+        } else {
+            rig.images.fail_on("library/postgres");
+        }
+        let got = rig.prepare(&green());
+        assert!(
+            matches!(&got, Err(ReplicaError::Prepare { detail, origin: o, .. })
+                if *o == origin && detail.contains("library/postgres")),
+            "{broken}: {got:?}"
+        );
+    }
+}
+
+/// An export the sandbox refuses keeps the sandbox's origin (ADR-087): a
+/// workspace the agent's own commands left unexportable is the
+/// workload's, as its seal is (review run 3 of #311, finding 1).
+#[test]
+fn export_keeps_the_origin() {
+    for origin in [FaultOrigin::Host, FaultOrigin::Workload] {
+        let rig = Rig::new();
+        let pod = rig.open(&green()).expect("open");
+        rig.sandbox.set(|k| {
+            k.export_fails = Some((
+                String::from("\"tmp/locked\" cannot be read (its mode)"),
+                origin,
+            ));
+        });
+        let got = rig.pods.export(&pod);
+        assert!(
+            matches!(&got, Err(ReplicaError::Failed { origin: o, detail, .. })
+                if *o == origin && detail.starts_with("exporting the workspace: ")),
+            "{origin:?}: {got:?}"
+        );
+    }
+}
+
+/// A Prepare pod the sandbox cannot create is whose the sandbox says
+/// (ADR-087); a step that ends badly is pinned by the contract's
+/// `prepare-reports-exemptions`.
+#[test]
+fn create_failures_have_the_sandbox_origin() {
+    let rig = Rig::knobs(|k| k.create_fails = true);
+    let got = rig.prepare(&green());
+    assert_eq!(
+        got.as_ref().err().map(ReplicaError::origin),
+        Some(FaultOrigin::Host),
+        "{got:?}"
+    );
 }
 
 /// The discovery's output is read strictly: a bad name and a count past
@@ -1507,7 +1664,7 @@ fn discovery_results_are_checked() {
     let rig = Rig::knobs(|k| k.discovery = b"./tools/node_modules\0".to_vec());
     let got = rig.prepare(&tools);
     assert!(
-        matches!(&got, Err(ReplicaError::Prepare { detail }) if detail.contains("lies beneath")),
+        matches!(&got, Err(ReplicaError::Prepare { detail, .. }) if detail.contains("lies beneath")),
         "{got:?}"
     );
     let same = edited("paths = []", r#"paths = ["node_modules"]"#);
@@ -1627,8 +1784,8 @@ fn health_timeout_is_a_failed_try() {
 // ---------------------------------------------------------------- tests
 
 /// Before every suite command the report path is removed and after it the
-/// report is read with `cat` in the first container: `rm`, the suite,
-/// `cat`, for each suite in order.
+/// report is read with [`READ_REGULAR`] in the first container: `rm`, the
+/// suite, the read, for each suite in order.
 #[test]
 fn report_is_removed_before_every_suite() {
     let rig = Rig::new();
@@ -1640,13 +1797,23 @@ fn report_is_removed_before_every_suite() {
         .expect("baseline");
     assert!(report.green, "{report:?}");
     let execs = rig.sandbox.execs();
-    let programs: Vec<&str> = execs[before..].iter().map(|c| c.program.as_str()).collect();
-    assert_eq!(programs, [RM, "/fake/runner", CAT, RM, "/fake/runner", CAT]);
+    let programs: Vec<&str> = execs[before..]
+        .iter()
+        .map(|c| match c.args.get(1).map(String::as_str) {
+            Some(READ_REGULAR) => "read",
+            _ => c.program.as_str(),
+        })
+        .collect();
+    assert_eq!(
+        programs,
+        [RM, "/fake/runner", "read", RM, "/fake/runner", "read"]
+    );
     for c in &execs[before..] {
         assert_eq!(c.container, ContainerName::parse("app").expect("name"));
     }
     assert_eq!(execs[before].args, ["-f", "--", "/tmp/junit.xml"]);
-    assert_eq!(execs[before + 2].args, ["--", "/tmp/junit.xml"]);
+    assert_eq!(execs[before + 2].program, SHELL);
+    assert_eq!(execs[before + 2].args[3], "/tmp/junit.xml");
     let unit = &execs[before + 1];
     assert_eq!(
         unit.environment,
@@ -1699,7 +1866,9 @@ fn report_at_output_limit() {
         .filter_map(|c| match c {
             Call::Exec {
                 command, limits, ..
-            } if command.program == CAT => Some(limits.output_bytes),
+            } if command.args.get(1).map(String::as_str) == Some(READ_REGULAR) => {
+                Some(limits.output_bytes)
+            }
             _ => None,
         })
         .collect();
@@ -1708,7 +1877,7 @@ fn report_at_output_limit() {
     let pod = rig.open(&sized(65_537)).expect("open");
     let got = rig.pods.test(&pod, &run("r1"), &Selection::Baseline);
     assert!(
-        matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("report_bytes 65536")),
+        matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("report_bytes 65536")),
         "{got:?}"
     );
 }
@@ -1978,7 +2147,7 @@ fn exemption_reported_when_a_step_fails() {
     };
     let report = rig.report(&config);
     assert!(
-        matches!(&report.result, Err(ReplicaError::Prepare { detail }) if detail.contains("prepare.step[1]")),
+        matches!(&report.result, Err(ReplicaError::Prepare { detail, .. }) if detail.contains("prepare.step[1]")),
         "{report:?}"
     );
     assert_eq!(report.exemptions, [node_exemption("docker.io", "library/")]);
@@ -1992,7 +2161,7 @@ fn exemption_reported_when_a_step_fails() {
     rig.images.fail_on("library/postgres");
     let report = rig.report(&agent_green());
     assert!(
-        matches!(&report.result, Err(ReplicaError::Prepare { detail }) if detail.contains("library/postgres")),
+        matches!(&report.result, Err(ReplicaError::Prepare { detail, .. }) if detail.contains("library/postgres")),
         "{report:?}"
     );
     assert_eq!(report.exemptions, [node_exemption("docker.io", "library/")]);
@@ -2009,7 +2178,7 @@ fn operator_pull_with_an_exemption_fails_closed() {
     rig.images.exempt_operator_too();
     let report = rig.report(&green());
     assert!(
-        matches!(&report.result, Err(ReplicaError::Prepare { detail })
+        matches!(&report.result, Err(ReplicaError::Prepare { detail, .. })
             if detail.contains("library/node@sha256:1111") && detail.contains("operator")),
         "{report:?}"
     );
@@ -2032,7 +2201,7 @@ fn open_refuses_a_changed_exemption() {
         .pods
         .open(&prepared, Phase::Verify, &workspace(), Vec::new());
     assert!(
-        matches!(&got, Err(ReplicaError::Failed { detail })
+        matches!(&got, Err(ReplicaError::Failed { detail, .. })
             if detail.contains("exemption") && detail.contains("docker.io/library/node\"")),
         "{got:?}"
     );
@@ -2054,7 +2223,7 @@ fn open_refuses_a_lost_exemption() {
         .pods
         .open(&prepared, Phase::Verify, &workspace(), Vec::new());
     assert!(
-        matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("exemption")),
+        matches!(&got, Err(ReplicaError::Failed { detail, .. }) if detail.contains("exemption")),
         "{got:?}"
     );
     assert_eq!(rig.sandbox.creates(), creates);
@@ -2068,7 +2237,7 @@ fn open_refuses_a_lost_exemption() {
         .pods
         .open(&prepared, Phase::Verify, &workspace(), Vec::new());
     assert!(
-        matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("exemption")),
+        matches!(&got, Err(ReplicaError::Failed { detail, .. }) if detail.contains("exemption")),
         "{got:?}"
     );
     assert_eq!(rig.sandbox.creates(), creates);
@@ -2170,7 +2339,7 @@ fn open_refuses_other_images_than_at_prepare() {
         .pods
         .open(&prepared, Phase::Verify, &workspace(), Vec::new());
     assert!(
-        matches!(&got, Err(ReplicaError::Failed { detail })
+        matches!(&got, Err(ReplicaError::Failed { detail, .. })
             if detail.contains("rootfs:library/node:moved")),
         "{got:?}"
     );
@@ -2196,7 +2365,7 @@ fn failed_open_leaves_the_layer_releasable() {
         .pods
         .open(&prepared, Phase::Verify, &workspace(), Vec::new());
     assert!(
-        matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("creating the pod")),
+        matches!(&got, Err(ReplicaError::Failed { detail, .. }) if detail.contains("creating the pod")),
         "{got:?}"
     );
     rig.pods
@@ -2227,7 +2396,7 @@ fn failed_prepare_destroy_releases_the_layer() {
     let rig = Rig::knobs(|k| k.destroy_fails = true);
     let got = rig.prepare(&green());
     assert!(
-        matches!(&got, Err(ReplicaError::Failed { detail })
+        matches!(&got, Err(ReplicaError::Failed { detail, .. })
             if detail.contains("destroying the Prepare pod")),
         "{got:?}"
     );
@@ -2266,7 +2435,7 @@ fn sizing_measures_the_data_directory() {
     });
     let got = rig.open(&green());
     assert!(
-        matches!(&got, Err(ReplicaError::Data { detail })
+        matches!(&got, Err(ReplicaError::Data { detail, .. })
             if detail.contains("/dev/shm/pgdata") && detail.contains("need 156814937")),
         "{got:?}"
     );
@@ -2340,7 +2509,7 @@ fn discovery_leaves_out_what_the_workspace_carried() {
     });
     let got = rig.prepare(&green());
     assert!(
-        matches!(&got, Err(ReplicaError::Prepare { detail }) if detail.contains("nothing to seal")),
+        matches!(&got, Err(ReplicaError::Prepare { detail, .. }) if detail.contains("nothing to seal")),
         "{got:?}"
     );
     // The first listing is read as strictly as the second.
@@ -2458,7 +2627,7 @@ fn file_selection_failed_or_skipped_case_is_not_green() {
     let (rig, pod) = file_rig(r#", "--cases=pp", "--exit=1""#);
     let got = rig.pods.test(&pod, &run("r1"), &file("t/a.test.js"));
     assert!(
-        matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
         "{got:?}"
     );
 }
@@ -2952,7 +3121,7 @@ fn one_asset_config(len: usize) -> (ReplicaConfig, Vec<u8>) {
 #[track_caller]
 fn prepare_refused(got: &Result<boneli_app::PreparedId, ReplicaError>, needle: &str) -> String {
     match got {
-        Err(ReplicaError::Prepare { detail }) => {
+        Err(ReplicaError::Prepare { detail, .. }) => {
             assert!(detail.contains(needle), "{needle:?} not in {detail:?}");
             detail.clone()
         }
@@ -3240,8 +3409,11 @@ fn failed_fetch_places_nothing() {
 }
 
 /// A configuration that declares artifacts needs a runner that fetches
-/// them: without one, `check`, `egress` and `prepare` are `Config` and no
-/// pod is made. One without artifacts is served as before.
+/// them: without one, `check`, `egress` and `prepare` are `Failed` by the
+/// host, as only an operator's configuration declares artifacts and the
+/// runner was composed without a fetcher (ADR-087, D1; review run 2 of
+/// #317, finding 2), and no pod is made. One without artifacts is served
+/// as before.
 #[test]
 fn artifacts_need_the_runners_fetcher() {
     let rig = Rig::fetching(knobs(), FakeImages::default(), "linux/amd64", None);
@@ -3251,12 +3423,22 @@ fn artifacts_need_the_runners_fetcher() {
         rig.pods.egress(&config).map(|_| ()),
     ] {
         assert!(
-            matches!(&got, Err(ReplicaError::Config { detail }) if detail.contains("fetches no artifacts")),
+            matches!(&got, Err(ReplicaError::Failed { detail, origin: FaultOrigin::Host, .. })
+                if detail.contains("fetches no artifacts")),
             "{got:?}"
         );
     }
     let got = rig.prepare(&config);
-    assert!(matches!(got, Err(ReplicaError::Config { .. })), "{got:?}");
+    assert!(
+        matches!(
+            got,
+            Err(ReplicaError::Failed {
+                origin: FaultOrigin::Host,
+                ..
+            })
+        ),
+        "{got:?}"
+    );
     assert_eq!(rig.sandbox.creates(), 0);
     rig.prepare(&green())
         .expect("no artifacts, no fetcher needed");
@@ -3601,7 +3783,7 @@ fn plant_refusals() {
         let before = plant_execs(&rig).len();
         let got = rig.pods.plant(&pod, &files);
         assert!(
-            matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains(why)),
+            matches!(&got, Err(ReplicaError::Failed { detail, .. }) if detail.contains(why)),
             "{why}: {got:?}"
         );
         assert_eq!(plant_execs(&rig).len() - before, written, "{why}");
@@ -3735,6 +3917,50 @@ fn plant_on_a_real_shell(path: &std::path::Path, content: &str) -> std::process:
         .env(crate::pod::PLANT_VARIABLE, content)
         .output()
         .expect("timeout and sh run")
+}
+
+/// The plant script writes its content through the one open that creates
+/// the temporary file, exclusively (review run 3 of #317, finding 2): with
+/// the drawn name taken by a FIFO, as if a pod process had guessed it, the
+/// script fails at once instead of waiting on the FIFO until the wall
+/// limit, and nothing is planted. `mktemp -u` is replaced by `echo`, so
+/// the drawn name is the template itself, where the FIFO sits.
+#[test]
+fn plant_script_writes_through_one_exclusive_open() {
+    let script = crate::pod::PLANT_SCRIPT;
+    assert!(script.contains("/bin/mktemp -u "), "{script}");
+    assert!(
+        script.contains("set -C; printf %s \"$C\" > \"$t\""),
+        "{script}"
+    );
+    assert_eq!(script.matches("\"$t\"").count(), 6, "{script}");
+    let dir = std::env::temp_dir().join(format!("boneli-replica-plant-x-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let fifo = dir.join(".boneli-plant.XXXXXXXXXX");
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success());
+    let target = dir.join("planted.test.js");
+    let out = std::process::Command::new("/usr/bin/timeout")
+        .args([
+            "10",
+            crate::placement::SHELL,
+            "-c",
+            &script.replacen("/bin/mktemp -u", "/bin/echo", 1),
+        ])
+        .arg(crate::pod::PLANT_NAME)
+        .arg(&target)
+        .env_clear()
+        .env(crate::pod::PLANT_VARIABLE, "x\n")
+        .output()
+        .expect("timeout and sh run");
+    let left = std::fs::symlink_metadata(&target).is_ok();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(!left, "nothing is planted");
 }
 
 /// What is at a path, without following a link: the file type, the
@@ -4113,7 +4339,7 @@ fn plant_batch_refusals() {
             .pods
             .plant(&pod, &[empty(&before), empty(bad), empty(&after)]);
         assert!(
-            matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains(why)),
+            matches!(&got, Err(ReplicaError::Failed { detail, .. }) if detail.contains(why)),
             "{bad}: {got:?}"
         );
         // The one before stays; the one after was never written.
@@ -4421,7 +4647,7 @@ fn code_check_exec_error_is_failed() {
         let prepared = rig.prepare(&config).expect("prepare");
         let got = rig.pods.open_checked(&prepared, &workspace());
         assert!(
-            matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("lint check")),
+            matches!(&got, Err(ReplicaError::Failed { detail, .. }) if detail.contains("lint check")),
             "{got:?}"
         );
         let calls = rig.sandbox.calls();
@@ -4618,8 +4844,8 @@ fn probe_order(rig: &Rig) -> Vec<&'static str> {
             Call::Exec { command, .. } => match command.program.as_str() {
                 "/fake/step" => Some("step"),
                 "/fake/check" => Some("check"),
-                CAT => Some("read"),
                 _ => match command.args.get(1).map(String::as_str) {
+                    Some(READ_REGULAR) => Some("read"),
                     Some(PROBE_START) => Some("write"),
                     Some(PROBE_LOOK) => Some("look"),
                     Some(PROBE_CREATE) => Some("create"),
@@ -4754,7 +4980,7 @@ fn probe_checks_write_is_read_back() {
         .pods
         .probe_checks(&prepared, &workspace(), &probe_files("lint-finding"));
     assert!(
-        matches!(&got, Err(ReplicaError::Failed { detail })
+        matches!(&got, Err(ReplicaError::Failed { detail, .. })
             if detail.contains("probe file 0") && detail.contains("not the")),
         "{got:?}"
     );
@@ -4865,7 +5091,7 @@ fn probe_checks_failure_is_no_skip() {
             .pods
             .probe_checks(&prepared, &workspace(), &probe_files("lint-finding"));
         assert!(
-            matches!(&got, Err(ReplicaError::Failed { detail })
+            matches!(&got, Err(ReplicaError::Failed { detail, .. })
                 if detail.contains(want) && detail.contains("src/a.ts")),
             "{want}: {got:?}"
         );
@@ -4981,6 +5207,131 @@ fn probe_lines_on_a_real_shell() {
     }
 }
 
+/// The lines that open a file of the pod's decide on the descriptor of
+/// their one open (review run 3 of #317, finding 4), on the host's own
+/// shell. [`READ_REGULAR`] reads a regular file whole, ends with 1 where
+/// nothing is, and refuses a FIFO at once with [`NOT_REGULAR`], with no
+/// writer on it (an open for reading alone would wait for one until the
+/// wall limit) and with no second look. The probe's start, append and
+/// look, with their look at the path taken out, as if a FIFO came between
+/// that look and the open, refuse a FIFO at once too and still write and
+/// read a regular file. `timeout` ends a line that waits with 124.
+#[test]
+fn opened_lines_decide_on_their_descriptor() {
+    use std::os::unix::fs::PermissionsExt;
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("boneli-replica-opened-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let scratch = Scratch(dir);
+    let at = |name: &str| scratch.0.join(name);
+    let fifo = at("fifo");
+    let made = std::process::Command::new("/usr/bin/mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("mkfifo runs");
+    assert!(made.success());
+
+    std::fs::write(at("report.xml"), b"<testsuites/>\n").expect("report");
+    let out = probe_line(READ_REGULAR, &at("report.xml"), &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, b"<testsuites/>\n");
+    let out = probe_line(READ_REGULAR, &at("missing.xml"), &[]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        !at("missing.xml").exists(),
+        "nothing is created where nothing was"
+    );
+    let out = probe_line(READ_REGULAR, &fifo, &[]);
+    assert_eq!(out.status.code(), Some(NOT_REGULAR), "{out:?}");
+    std::fs::create_dir(at("directory.xml")).expect("directory");
+    let out = probe_line(READ_REGULAR, &at("directory.xml"), &[]);
+    assert!(
+        !matches!(out.status.code(), Some(0 | 124)),
+        "a directory is no report: {out:?}"
+    );
+
+    let look = "[ -f \"$1\" ] && [ ! -L \"$1\" ] && [ -r \"$1\" ] && [ -w \"$1\" ]";
+    let write = "[ -f \"$1\" ] && [ ! -L \"$1\" ]";
+    for (script, check, extra, refused) in [
+        (PROBE_START, write, &[][..], 1),
+        (PROBE_APPEND, write, &["eA=="][..], 1),
+        (PROBE_LOOK, look, &["100"][..], PROBE_NOT_LEFT),
+    ] {
+        assert!(script.contains(check), "{script}");
+        let opened = script.replacen(check, "true", 1);
+        let out = probe_line(&opened, &fifo, extra);
+        assert_eq!(out.status.code(), Some(refused), "{script}: {out:?}");
+    }
+    let file = at("a.ts");
+    std::fs::write(&file, b"base\n").expect("probe file");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+    let line = |script: &str, check: &str, extra: &[&str]| {
+        probe_line(&script.replacen(check, "true", 1), &file, extra)
+    };
+    let out = line(PROBE_LOOK, look, &["100"]);
+    assert_eq!(
+        (out.status.code(), &out.stdout[..]),
+        (Some(0), &b"base\n"[..]),
+        "{out:?}"
+    );
+    let out = line(PROBE_START, write, &[]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(std::fs::read(&file).expect("read"), b"");
+    let out = line(PROBE_APPEND, write, &["eA=="]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    let out = line(PROBE_APPEND, write, &["eQ=="]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(std::fs::read(&file).expect("read"), b"xy");
+}
+
+/// After their one open the lines use only its descriptor, never the
+/// path again (review run 3 of #317, finding 4), on the host's own shell:
+/// each runs with a seam after its `exec 3<>` that moves the file away and
+/// puts a decoy at the path, as a pod process could between the open and
+/// the use. The read and the look still give the opened file's bytes, the
+/// start empties it and the append appends to it, and the decoy stays as
+/// it was. The seam is the test's copy of the script; the production text
+/// is unchanged.
+#[test]
+fn opened_lines_ignore_a_swap_after_the_open() {
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("boneli-replica-swap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let scratch = Scratch(dir);
+    let file = scratch.0.join("a.ts");
+    let moved = scratch.0.join("a.ts.old");
+    let open = "exec 3<>\"$1\"; ";
+    let seam = "/usr/bin/mv -- \"$1\" \"$1.old\"; printf decoy > \"$1\"; ";
+    for (script, extra, out, left) in [
+        (READ_REGULAR, &[][..], &b"base\n"[..], &b"base\n"[..]),
+        (PROBE_LOOK, &["100"][..], &b"base\n"[..], &b"base\n"[..]),
+        (PROBE_START, &[][..], &b""[..], &b""[..]),
+        (PROBE_APPEND, &["eA=="][..], &b""[..], &b"base\nx"[..]),
+    ] {
+        assert_eq!(script.matches(open).count(), 1, "{script}");
+        let swapped = script.replacen(open, &format!("{open}{seam}"), 1);
+        let _ = std::fs::remove_file(&moved);
+        std::fs::write(&file, b"base\n").expect("the file");
+        let got = probe_line(&swapped, &file, extra);
+        assert_eq!(got.status.code(), Some(0), "{script}: {got:?}");
+        assert_eq!(got.stdout, out, "{script}");
+        assert_eq!(std::fs::read(&moved).expect("moved"), left, "{script}");
+        assert_eq!(std::fs::read(&file).expect("decoy"), b"decoy", "{script}");
+    }
+}
+
 /// A probe whose pod cannot be destroyed is `Failed` naming it, and the
 /// layer is not left in use, as `close` leaves it.
 #[test]
@@ -4990,7 +5341,7 @@ fn probe_checks_destroy_failure_is_failed() {
     rig.sandbox.set(|k| k.destroy_fails = true);
     let got = rig.pods.probe_checks(&prepared, &workspace(), &[]);
     assert!(
-        matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("probe's pod")),
+        matches!(&got, Err(ReplicaError::Failed { detail, .. }) if detail.contains("probe's pod")),
         "{got:?}"
     );
     rig.sandbox.set(|k| k.destroy_fails = false);
@@ -5310,7 +5661,14 @@ fn failed_reset_destroys_the_pod() {
         let got = rig
             .pods
             .open(&prepared, Phase::Verify, &workspace(), Vec::new());
-        let Err(ReplicaError::Setup { detail }) = &got else {
+        // Every end of the script's own is the workload's, unmarked
+        // (ADR-087).
+        let Err(ReplicaError::Setup {
+            detail,
+            origin: FaultOrigin::Workload,
+            timed_out: false,
+        }) = &got
+        else {
             panic!("{exit}: {got:?}");
         };
         assert!(
@@ -5330,7 +5688,12 @@ fn failed_reset_destroys_the_pod() {
     );
     let rig = Rig::new();
     let got = rig.open(&late);
-    let Err(ReplicaError::Setup { detail }) = &got else {
+    let Err(ReplicaError::Setup {
+        detail,
+        origin: FaultOrigin::Workload,
+        timed_out: false,
+    }) = &got
+    else {
         panic!("{got:?}");
     };
     assert!(
@@ -5343,20 +5706,30 @@ fn failed_reset_destroys_the_pod() {
 
 /// A reset that reaches its wall limit or passes its output bound is a
 /// `Setup` error under the tool limits, with none of its output
-/// (ADR-086, D3).
+/// (ADR-086, D3). At its wall limit it carries the clock mark and is the
+/// host's unless the pod's own CPU limit held the pod back meanwhile, as
+/// every command of the adapter's own (ADR-087, D6); the bound the
+/// sandbox enforces keeps the sandbox's origin, unmarked.
 #[test]
 fn reset_timeout_is_a_setup_error() {
-    for floods in [false, true] {
+    for (floods, throttled, origin, timed_out) in [
+        (false, false, FaultOrigin::Host, true),
+        (false, true, FaultOrigin::Workload, true),
+        (true, false, FaultOrigin::Workload, false),
+    ] {
         let rig = Rig::knobs(|k| {
             k.reset_times_out = !floods;
             k.reset_floods = floods;
+            k.throttled = throttled;
         });
         let prepared = rig.prepare(&green()).expect("prepare");
         let from = rig.sandbox.calls().len();
         let got = rig
             .pods
             .open(&prepared, Phase::Verify, &workspace(), Vec::new());
-        let Err(ReplicaError::Setup { detail }) = &got else {
+        let (o, c, _) = origin_clock(&got);
+        assert_eq!((o, c), (origin, timed_out), "{floods} {throttled}: {got:?}");
+        let Err(ReplicaError::Setup { detail, .. }) = &got else {
             panic!("{floods}: {got:?}");
         };
         assert!(
@@ -5805,7 +6178,8 @@ fn probe_absent_files_sharing_made_dirs_are_written_back() {
 
 /// A check before setup that writes into a directory made for a file the
 /// base lacks leaves it not empty: the write-back fails, the probe is
-/// `Failed` naming the file, and no pod is left (#314, ADR-091 D1).
+/// `Failed` naming the file, and no pod is left (#314, ADR-091 D1). What
+/// the configuration's check left is the workload's (ADR-087, D6).
 #[test]
 fn probe_absent_write_back_fails_when_a_dir_is_not_empty() {
     let rig = probe_rig();
@@ -5832,7 +6206,11 @@ fn probe_absent_write_back_fails_when_a_dir_is_not_empty() {
         &[absent_file(PROBE_ABSENT, "lint-finding")],
     );
     assert!(
-        matches!(&got, Err(ReplicaError::Failed { detail })
+        matches!(&got, Err(ReplicaError::Failed {
+            detail,
+            origin: FaultOrigin::Workload,
+            timed_out: false,
+        })
             if detail.contains("probe file 0") && detail.contains("the removal")
                 && detail.contains("not empty")),
         "{got:?}"
@@ -5843,6 +6221,106 @@ fn probe_absent_write_back_fails_when_a_dir_is_not_empty() {
     );
     assert_eq!(rig.sandbox.live_pods(), 0);
     assert_eq!(rig.pods.release(&prepared), Ok(()));
+}
+
+/// The two checks of a pod whose file the base lacks: the lint before
+/// setup, the typecheck after it.
+fn absent_probe_config() -> ReplicaConfig {
+    operator(&format!(
+        "{HEAD}{}{}{}",
+        green_suites(),
+        check_table_at("lint", "\"--exit=0\", \"--when=lint-finding:1\"", 1, false),
+        check_table_at(
+            "typecheck",
+            "\"--exit=0\", \"--when=type-finding:2\"",
+            2,
+            true
+        )
+    ))
+}
+
+/// The create and the removal of a file the base lacks at their wall
+/// limit are judged as the probe's write is (ADR-087, D6; QA of #317 at
+/// 2048f648): the host's when the pod's own CPU limit did not hold the pod
+/// back, the workload's when it did, both with the clock mark, and no pod
+/// is left.
+#[test]
+fn probe_absent_create_and_removal_keep_the_clock() {
+    let config = absent_probe_config();
+    for script in [PROBE_CREATE, PROBE_REMOVE] {
+        for (throttled, origin) in [(false, FaultOrigin::Host), (true, FaultOrigin::Workload)] {
+            let rig = probe_rig();
+            let prepared = rig.prepare(&config).expect("prepare");
+            rig.sandbox.set(|k| {
+                k.times_out = vec![String::from(script)];
+                k.throttled = throttled;
+            });
+            let got = rig.pods.probe_checks(
+                &prepared,
+                &workspace(),
+                &[absent_file(PROBE_ABSENT, "lint-finding")],
+            );
+            let (o, c, _) = origin_clock(&got);
+            assert_eq!((o, c), (origin, true), "{script:?} {throttled}: {got:?}");
+            assert_eq!(rig.sandbox.live_pods(), 0);
+        }
+    }
+}
+
+/// How the create of a file the base lacks fails, and whose that is
+/// (ADR-087, D6; QA of #317 at 2048f648), each unmarked and with no pod
+/// left: a create that ends at once on its own (a folder it may not write)
+/// is the workload's, as every other end of the probe's own lines; a list
+/// of the path's ancestors in order that is no tail, which only a folder
+/// made while the create ran gives, is the workload's; a list the line
+/// cannot print is the host's.
+#[test]
+fn probe_absent_create_failures_have_their_origin() {
+    let config = absent_probe_config();
+    let race = b"/workspace/src/new\0".to_vec();
+    let foreign = b"/workspace/x\0".to_vec();
+    for (what, fails, prints, origin, words) in [
+        (
+            "fails",
+            true,
+            None,
+            FaultOrigin::Workload,
+            "Permission denied",
+        ),
+        (
+            "race",
+            false,
+            Some(race),
+            FaultOrigin::Workload,
+            "appeared while the create ran",
+        ),
+        (
+            "foreign",
+            false,
+            Some(foreign),
+            FaultOrigin::Host,
+            "not the deepest ancestors",
+        ),
+    ] {
+        let rig = probe_rig();
+        let prepared = rig.prepare(&config).expect("prepare");
+        rig.sandbox.set(|k| {
+            k.probe_create_fails = fails;
+            k.probe_create_prints = prints;
+        });
+        let got = rig.pods.probe_checks(
+            &prepared,
+            &workspace(),
+            &[absent_file(PROBE_ABSENT, "lint-finding")],
+        );
+        let (o, c, detail) = origin_clock(&got);
+        assert_eq!((o, c), (origin, false), "{what}: {got:?}");
+        assert!(
+            detail.contains("the create") && detail.contains(words),
+            "{what}: {detail}"
+        );
+        assert_eq!(rig.sandbox.live_pods(), 0, "{what}");
+    }
 }
 
 /// Names come from the whole output, not the tail (#314, ADR-091 D2):
@@ -5992,15 +6470,340 @@ fn made_dirs_are_a_tail_of_the_ancestors() {
             String::from("/workspace/a/b")
         ])
     );
+    // Output the line cannot print: the host's.
     for bad in [
-        &b"/workspace/a\0"[..],
-        b"/workspace/a/b",
+        &b"/workspace/a/b"[..],
         b"/workspace/a/b\0/workspace/a\0",
         b"/workspace/a\0/workspace/a/b\0/workspace/a/b/c.ts\0",
         b"/workspace/x\0",
         b"\0",
+        b"/workspace/a\0/workspace/a\0",
     ] {
-        assert!(crate::pod::made_dirs(bad, &p).is_err(), "{bad:?}");
+        let got = crate::pod::made_dirs(bad, &p);
+        assert!(
+            matches!(&got, Err((_, FaultOrigin::Host))),
+            "{bad:?}: {got:?}"
+        );
     }
-    assert!(crate::pod::made_dirs(b"/workspace/a\0", &path("c.ts")).is_err());
+    let got = crate::pod::made_dirs(b"/workspace/a\0", &path("c.ts"));
+    assert!(matches!(&got, Err((_, FaultOrigin::Host))), "{got:?}");
+    // Ancestors in order that are no tail: a deeper folder appeared while
+    // the create ran, the workload's (QA of #317 at 2048f648).
+    let deeper = path("a/b/c/d.ts");
+    for raced in [
+        &b"/workspace/a\0"[..],
+        b"/workspace/a/b\0",
+        b"/workspace/a\0/workspace/a/b\0",
+        b"/workspace/a\0/workspace/a/b/c\0",
+    ] {
+        let got = crate::pod::made_dirs(raced, &deeper);
+        assert!(
+            matches!(&got, Err((_, FaultOrigin::Workload))),
+            "{raced:?}: {got:?}"
+        );
+    }
+}
+
+/// The race of QA's recheck of #317 at 2048f648, on the host's own shell:
+/// a process of the pod that makes the planted file's own folder between
+/// the create's `mkdir` of its parent and its look at that folder. The
+/// seam runs that `mkdir` at exactly that point of the real line, as a
+/// service of the pod can. The line exits 0 and prints the parent only,
+/// which is no tail of the ancestors, and [`made_dirs`] judges it the
+/// workload's (ADR-087, D6).
+///
+/// [`made_dirs`]: crate::pod::made_dirs
+#[test]
+fn a_folder_made_while_the_create_runs_is_the_workloads() {
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("boneli-replica-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("scratch");
+    let scratch = Scratch(dir);
+    let root = scratch.0.to_str().expect("UTF-8 scratch path");
+    let made = "printf '%s\\0' \"$d\"; fi;";
+    assert_eq!(PROBE_CREATE.matches(made).count(), 1, "the seam's point");
+    let seamed = PROBE_CREATE.replacen(
+        made,
+        "printf '%s\\0' \"$d\"; case $d in */src/a) mkdir -- \"$d/b\";; esac; fi;",
+        1,
+    );
+    let place = scratch.0.join("src/a/b/x.ts");
+    let out = probe_line(&seamed, &place, &[root]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(out.stdout, format!("{root}/src/a\0").into_bytes());
+    assert_eq!(std::fs::read(&place).expect("created"), b"");
+    let printed = String::from_utf8(out.stdout)
+        .expect("UTF-8")
+        .replace(root, PROBE_ROOT);
+    let got = crate::pod::made_dirs(printed.as_bytes(), &path("src/a/b/x.ts"));
+    assert!(
+        matches!(&got, Err((why, FaultOrigin::Workload)) if why.contains("appeared")),
+        "{got:?}"
+    );
+    // Without the seam the same line prints both folders it made.
+    std::fs::remove_dir_all(scratch.0.join("src/a")).expect("reset");
+    let plain = probe_line(PROBE_CREATE, &place, &[root]);
+    assert_eq!(plain.status.code(), Some(0), "{plain:?}");
+    assert_eq!(
+        plain.stdout,
+        format!("{root}/src/a\0{root}/src/a/b\0").into_bytes()
+    );
+}
+
+/// Whose a failure is and whether a clock ended it, with its detail.
+fn origin_clock(got: &Result<impl std::fmt::Debug, ReplicaError>) -> (FaultOrigin, bool, String) {
+    match got {
+        Err(e) => (e.origin(), e.timed_out(), e.to_string()),
+        Ok(v) => panic!("expected a failure, got {v:?}"),
+    }
+}
+
+/// The adapter's own commands on a suite at their wall limit (review runs
+/// 2 and 3 of #317): always with the clock mark, the host's only where the
+/// pod's own CPU limit did not hold the pod back meanwhile, else the
+/// workload's (finding 1), and a timed-out read under an exit the verdict
+/// judges is that failure, never a `NoReport`. A report path that is no
+/// regular file (a FIFO the suite left) is refused at once by the read
+/// itself (finding 4): no report, unmarked. A starved pod, every exec at
+/// 200 s, is the host's clock from the first `rm` on.
+#[test]
+fn suite_tool_timeouts_keep_the_clock() {
+    type Fault = fn(&mut Knobs);
+    let rm: Fault = |k| k.times_out = vec![String::from(RM)];
+    let read: Fault = |k| k.times_out = vec![String::from(READ_REGULAR)];
+    let cases: [(Fault, bool, FaultOrigin, bool, bool, &str); 6] = [
+        (
+            rm,
+            false,
+            FaultOrigin::Host,
+            true,
+            false,
+            "removing the report path",
+        ),
+        (
+            rm,
+            true,
+            FaultOrigin::Workload,
+            true,
+            false,
+            "removing the report path",
+        ),
+        (
+            read,
+            false,
+            FaultOrigin::Host,
+            true,
+            false,
+            "reading the report",
+        ),
+        (
+            read,
+            true,
+            FaultOrigin::Workload,
+            true,
+            false,
+            "reading the report",
+        ),
+        (
+            |k| k.fifos = vec![String::from("/tmp/junit.xml")],
+            false,
+            FaultOrigin::Workload,
+            false,
+            true,
+            "unit",
+        ),
+        (
+            |k| k.exec_ms = 200_000,
+            false,
+            FaultOrigin::Host,
+            true,
+            false,
+            "removing the report path",
+        ),
+    ];
+    for (fault, throttled, origin, clock, no_report, want) in cases {
+        let rig = Rig::new();
+        let pod = rig.open(&green()).expect("open");
+        rig.sandbox.set(fault);
+        rig.sandbox.set(|k| k.throttled = throttled);
+        let got = rig.pods.test(&pod, &run("r1"), &Selection::Baseline);
+        let (o, c, text) = origin_clock(&got);
+        assert_eq!((o, c), (origin, clock), "{want} {throttled}: {got:?}");
+        assert_eq!(
+            matches!(got, Err(ReplicaError::NoReport { .. })),
+            no_report,
+            "{want}: {text}"
+        );
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    // Any other end of `rm` stays the workload's, unmarked.
+    let rig = Rig::knobs(|k| k.rm_fails = true);
+    let pod = rig.open(&green()).expect("open");
+    let got = rig.pods.test(&pod, &run("r1"), &Selection::Baseline);
+    let (o, c, _) = origin_clock(&got);
+    assert_eq!((o, c), (FaultOrigin::Workload, false), "{got:?}");
+}
+
+/// A suite exit the verdict does not judge (a crash, exit 2) stands on
+/// its status when the report's read then ends at its wall limit, as it
+/// does when the read fails otherwise (review run 3 of #317, finding 3):
+/// the run is red, never a port failure.
+#[test]
+fn an_unjudged_exit_ignores_the_reads_clock() {
+    let crashed = with_suites(&suite(
+        "unit",
+        ".test.js",
+        r#", "--pass=2", "--exit=2""#,
+        "",
+        2,
+        true,
+    ));
+    for throttled in [false, true] {
+        let rig = Rig::new();
+        let pod = rig.open(&crashed).expect("open");
+        let alone = rig
+            .pods
+            .test(&pod, &run("r1"), &Selection::Baseline)
+            .expect("a crash alone is a red run");
+        rig.sandbox.set(|k| {
+            k.times_out = vec![String::from(READ_REGULAR)];
+            k.throttled = throttled;
+        });
+        let cut = rig
+            .pods
+            .test(&pod, &run("r1"), &Selection::Baseline)
+            .expect("a crash whose report read timed out is a red run");
+        assert!(!cut.green, "{cut:?}");
+        assert_eq!(cut.runs.len(), 1, "{cut:?}");
+        assert_eq!(cut.runs[0].status, ExitStatus::Code(2), "{cut:?}");
+        assert_eq!(alone.runs[0].status, cut.runs[0].status);
+    }
+}
+
+/// The probe's look, writes and read-back and a plant at their wall limit
+/// (review runs 2 and 3 of #317): the host's with the clock mark when the
+/// pod's CPU limit did not hold the pod back, the workload's with it when
+/// it did. A probe path the pod made a FIFO is refused at once by each
+/// line itself, unmarked, the workload's (finding 4).
+#[test]
+fn probe_and_plant_timeouts_keep_the_clock() {
+    for script in [PROBE_LOOK, PROBE_START, PROBE_APPEND, READ_REGULAR] {
+        for (throttled, origin) in [(false, FaultOrigin::Host), (true, FaultOrigin::Workload)] {
+            let rig = probe_rig();
+            let prepared = rig.prepare(&probe_config()).expect("prepare");
+            rig.sandbox.set(|k| {
+                k.times_out = vec![String::from(script)];
+                k.throttled = throttled;
+            });
+            let got = rig
+                .pods
+                .probe_checks(&prepared, &workspace(), &probe_files("lint-finding"));
+            let (o, c, text) = origin_clock(&got);
+            assert_eq!((o, c), (origin, true), "{script:?} {throttled}: {got:?}");
+            assert!(text.contains("src/a.ts"), "{text}");
+            assert_eq!(rig.sandbox.live_pods(), 0);
+        }
+    }
+    // A FIFO at the probe file: no line waits on it.
+    let rig = probe_rig();
+    let prepared = rig.prepare(&probe_config()).expect("prepare");
+    rig.sandbox
+        .set(|k| k.fifos = vec![String::from("/workspace/src/a.ts")]);
+    let got = rig
+        .pods
+        .probe_checks(&prepared, &workspace(), &probe_files("lint-finding"));
+    if let Err(e) = &got {
+        assert_eq!(
+            (e.origin(), e.timed_out()),
+            (FaultOrigin::Workload, false),
+            "{got:?}"
+        );
+    }
+    // The destroy after it failing too keeps both (D3).
+    let rig = probe_rig();
+    let prepared = rig.prepare(&probe_config()).expect("prepare");
+    rig.sandbox.set(|k| {
+        k.times_out = vec![String::from(PROBE_LOOK)];
+        k.destroy_fails = true;
+    });
+    let got = rig
+        .pods
+        .probe_checks(&prepared, &workspace(), &probe_files("lint-finding"));
+    let (o, c, text) = origin_clock(&got);
+    assert_eq!((o, c), (FaultOrigin::Host, true), "{got:?}");
+    assert!(text.contains("failed too"), "{text}");
+    for (throttled, origin) in [(false, FaultOrigin::Host), (true, FaultOrigin::Workload)] {
+        let rig = Rig::new();
+        let pod = rig.open(&green()).expect("open");
+        rig.sandbox.set(|k| {
+            k.times_out = vec![String::from(crate::pod::PLANT_SCRIPT)];
+            k.throttled = throttled;
+        });
+        let got = rig
+            .pods
+            .plant(&pod, &[(path("boneli-plant.test.js"), b"x\n".to_vec())]);
+        let (o, c, _) = origin_clock(&got);
+        assert_eq!((o, c), (origin, true), "{throttled}: {got:?}");
+    }
+}
+
+/// Prepare's clock (review runs 2 and 3 of #317): a step of the
+/// configuration's at its wall limit is the workload's with the mark; the
+/// discovery's `find` at its own is the host's with it unless the pod's
+/// CPU limit held the pod back, then the workload's; an artifact's
+/// placement, before anything of the configuration's runs, the host's
+/// with it.
+#[test]
+fn prepare_timeouts_keep_the_clock() {
+    for (program, throttled, origin) in [
+        ("/fake/step", false, FaultOrigin::Workload),
+        (FIND, false, FaultOrigin::Host),
+        (FIND, true, FaultOrigin::Workload),
+    ] {
+        // The destroy after it failing too keeps both (D3).
+        for destroy_fails in [false, true] {
+            let rig = Rig::knobs(|k| {
+                k.times_out = vec![String::from(program)];
+                k.destroy_fails = destroy_fails;
+                k.throttled = throttled;
+            });
+            let got = rig.prepare(&green());
+            let (o, c, text) = origin_clock(&got);
+            assert_eq!((o, c), (origin, true), "{program} {destroy_fails}: {got:?}");
+            assert!(matches!(got, Err(ReplicaError::Prepare { .. })), "{got:?}");
+            assert_eq!(
+                text.contains("destroying the pod failed too"),
+                destroy_fails,
+                "{text}"
+            );
+        }
+    }
+    let (config, bytes) = one_asset_config(200_000);
+    for script in [
+        crate::placement::PLACE_START,
+        crate::placement::PLACE_APPEND,
+    ] {
+        let rig = Rig::knobs(|k| k.times_out = vec![String::from(script)]);
+        serving(&rig, "/a/x64.gz", &bytes);
+        let got = rig.prepare(&config);
+        let (o, c, _) = origin_clock(&got);
+        assert_eq!((o, c), (FaultOrigin::Host, true), "{script}: {got:?}");
+    }
+    let rig = Rig::knobs(|k| k.times_out = vec![String::from(CAT)]);
+    serving(&rig, "/a/x64.gz", &bytes);
+    let got = rig.prepare(&config);
+    let (o, c, _) = origin_clock(&got);
+    assert_eq!((o, c), (FaultOrigin::Host, true), "read-back: {got:?}");
+    // Any other end of a placement stays the host's, unmarked.
+    let rig = Rig::knobs(|k| k.place_start_fails = true);
+    serving(&rig, "/a/x64.gz", &bytes);
+    let got = rig.prepare(&config);
+    let (o, c, _) = origin_clock(&got);
+    assert_eq!((o, c), (FaultOrigin::Host, false), "{got:?}");
 }

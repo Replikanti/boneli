@@ -991,6 +991,50 @@ fn export_unreadable_fails_closed() {
     }
 }
 
+/// Review run 3 of #311, finding 1 (ADR-087): a tree the workload's own
+/// commands left that the export cannot carry (a directory of mode 000, a
+/// path over 4,096 bytes, more nodes than the cap) fails the export as
+/// the workload's, as the same tree fails a seal, never as the host's.
+#[test]
+fn unexportable_trees_are_the_workloads() {
+    let unreadable = Scratch::new("origin-000");
+    unreadable.write("d/f", b"x");
+    unreadable.chmod("d", 0o000);
+    let long = Scratch::new("origin-path");
+    chain(&long.0, &"d".repeat(250), 16, &"f".repeat(80));
+    let many = Scratch::new("origin-nodes");
+    many.write("d/f1", b"1");
+    many.write("d/f2", b"2");
+    many.write("g", b"3");
+    for (what, s, caps, problem) in [
+        ("directory 000", &unreadable, caps(), Problem::Unreadable),
+        (
+            "path over 4,096 bytes",
+            &long,
+            caps(),
+            Problem::PathTooLong { max: PATH_MAX },
+        ),
+        (
+            "more nodes than the cap",
+            &many,
+            small(3, 100, 1 << 20),
+            Problem::TooManyNodes { max: 3 },
+        ),
+    ] {
+        let error = export(s.fd().as_fd(), &caps).expect_err(what);
+        assert!(
+            matches!(&error, TreeError::Refused { problem: p, .. } if *p == problem),
+            "{what}: {error:?}"
+        );
+        let failed = error.clone().into_sandbox();
+        assert_eq!(failed.origin(), FaultOrigin::Workload, "{what}");
+        assert!(
+            matches!(&failed, SandboxError::Failed { .. }),
+            "{what}: {failed:?}"
+        );
+    }
+}
+
 fn small(nodes: usize, names: usize, bytes: u64) -> Caps {
     Caps {
         nodes,
@@ -1488,8 +1532,11 @@ fn failure_details_are_never_blank() {
             let e = TreeError::at(path, problem.clone());
             let text = e.to_string();
             assert!(!text.trim().is_empty(), "{e:?}");
-            match SandboxError::from(e) {
-                SandboxError::Failed { detail } => assert_eq!(detail, text),
+            match e.clone().into_sandbox() {
+                SandboxError::Failed { detail, origin } => {
+                    assert_eq!(detail, text);
+                    assert_eq!(origin, problem.origin());
+                }
                 other => panic!("{other:?}"),
             }
         }
@@ -1498,11 +1545,50 @@ fn failure_details_are_never_blank() {
         TreeError::at(b"a/\xff", Problem::Symlink).to_string(),
         "\"a/\\xff\" is or passes a symlink, which is never followed"
     );
-    assert_eq!(
-        SandboxError::from(TreeError::NotFound),
-        SandboxError::NotFound
-    );
+    assert_eq!(TreeError::NotFound.into_sandbox(), SandboxError::NotFound);
     assert!(!TreeError::NotFound.to_string().trim().is_empty());
+}
+
+/// Whose a problem is (ADR-087): what the workload left is its own, so an
+/// export the agent's own commands made unreadable is judged as its seal.
+/// A tree that changed while it was read is the host's at the seal too
+/// (review run 1 of #317, finding 3): the seal reads a frozen pod, and
+/// three of the `Changed` sites look at the runner's own layer directory.
+/// A file type the walk does not know (ADR-089) is the walk's gap.
+#[test]
+fn problem_origins() {
+    use FaultOrigin::{Host, Workload};
+    let rows = [
+        (Problem::Symlink, Workload),
+        (Problem::MountPoint, Workload),
+        (Problem::Special, Workload),
+        (Problem::UnknownType { mode: 0o170_000 }, Host),
+        (Problem::NotADirectory, Workload),
+        (Problem::Unreadable, Workload),
+        (Problem::Changed, Host),
+        (Problem::NoEntries, Workload),
+        (Problem::NoPaths, Workload),
+        (Problem::Overlap { other: Vec::new() }, Workload),
+        (Problem::TooManyNodes { max: 1 }, Workload),
+        (Problem::TooManyNames { max: 1 }, Workload),
+        (Problem::TooManyBytes { max: 1 }, Workload),
+        (Problem::PathTooLong { max: 1 }, Workload),
+        (Problem::DiskBudget { max: 1 }, Workload),
+        (Problem::TotalDiskBudget { max: 2, granted: 1 }, Host),
+        (Problem::Target, Host),
+        (Problem::Stopped, Host),
+        (Problem::Format(String::new()), Host),
+        (
+            Problem::Io {
+                call: "read",
+                detail: String::new(),
+            },
+            Host,
+        ),
+    ];
+    for (problem, origin) in rows {
+        assert_eq!(problem.origin(), origin, "{problem:?}");
+    }
 }
 
 /// A new, empty layer directory of mode 0700 next to the test binary.

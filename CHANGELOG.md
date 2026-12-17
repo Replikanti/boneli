@@ -2585,6 +2585,59 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that artifacts share now finds `base64` in `/usr/bin` or `/bin`, so an
   image without a merged `/usr` (Alpine) has the tools too. An agent's
   configuration still declares no check.
+- `boneli_app::FaultOrigin` (ADR-087, proposed): `SandboxError::Failed`,
+  `DataError::Failed` and `ReplicaError::{Prepare, Setup, Data,
+  NoReport, Failed}` carry whose failure they are, `Host` or `Workload`,
+  and each of the three types has `origin()`. Every adapter sets it where
+  the error is made, by exhaustive matches over `tree::Problem` and
+  `boneli_sys::Error`; cleanup after a failure keeps the first failure's
+  variant, origin and clock mark, a failed destroy alone is the host's, an
+  OOM kill read across a statistics keeper gap is the host's, and a
+  pod's anchor that a verified OOM group kill ended is the workload's,
+  as that kill is; a file type the export's walk does not know (ADR-089)
+  is the host's. A command
+  that cannot start is the workload's only when the pod's own limit
+  refused something while it ran: `EAGAIN` when the `max` count of the
+  pod's `pids.events.local` rose, `ENOMEM` when its `memory.events`
+  `oom` count did, both read before the start and after the failure
+  (`pids.events.local` opened beneath the pod's cgroup for each read, so
+  a pod holds no descriptor past ADR-042 D10's budget); on
+  a kernel without `pids.events.local` (before 6.13, so the 6.1 floor)
+  or under `pids_localevents`, which a failed start reads from
+  mountinfo again, every `EAGAIN` start is the host's.
+  `E2BIG` and a failed `execve` of the runner's shim are the host's; a
+  copy-in is the workload's only for the source tree's content and the
+  tmpfs limits the caller set; a spec's brokers, layers and user, an
+  `open` of a `Prepare` pod or of a `Verify` pod with a broker, a
+  `prepare` with the wrong brokers and a `prepare` with artifacts on a
+  runner that fetches none (`Failed`, no longer `Config`) are the
+  host's. `ReplicaError::{Prepare, Setup, Data, Failed}` and
+  `DataError::Failed` carry `timed_out`, set when a clock ended the step
+  or the adapter's own command (ADR-087 D6); `Unhealthy` reads as
+  clock-ended. `ExecResult` gains `throttled`: whether the pod's own
+  CPU limit held it back while the command ran (the Linux adapter reads
+  `nr_throttled` of the pod's `cpu.stat` before and after, without a
+  held descriptor). A command of the adapter's own at its wall limit
+  (`rm`, the read of a report, `find`, a plant, the probe's look, write
+  and read-back, its create and removal of a file the base lacks
+  (ADR-091), the scratch reset of ADR-086, the data adapter's seed
+  file writes, an append of a registered dump that `transfer_ms` cut) is
+  the workload's
+  when the pod was throttled and the host's when it was not, and a
+  timed-out report read is no longer `NoReport`; under a suite exit the
+  verdict does not judge it leaves the run to its status. The scripts
+  that open a file of the pod's open it once, read and write, and use
+  the descriptor only when it is a regular file, so a FIFO fails them
+  at once; a plant writes its temporary file through one exclusive
+  create (`mktemp -u`, `set -C`). `boneli_sys::Cgroup` gains
+  `pids_max_hits()`, `pids_max_hits_rechecked()`, `mountinfo()`,
+  `memory_oom_events()` and `cpu_throttled()`. The `Sandbox` and `Replica` contracts check one
+  host and one workload failure each, with four mutants, hold three
+  refusals of a runner's call to the host, and gain the clauses
+  `prepare-broker-is-the-runners` and `exec-unthrottled` with their
+  mutants. Split
+  from #311 (part 2a of #15) so the port change is reviewed on its own.
+  `TreeError::into_sandbox()` replaces its `From` conversion.
 - The env builder's vitest rows, part 1 of #15 (ADR-078, proposed, D1
   and D2): `boneli-replica-toml`'s `DataPlan` names the image `open`
   pulled for the `[data]` container (`image`), and both roots of

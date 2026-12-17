@@ -1350,9 +1350,9 @@ pub mod sandbox {
     use super::*;
     use crate::path::{RelativePath, TreePath};
     use crate::sandbox::{
-        Broker, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus, LayerRef, Limits,
-        Phase, Refusal, Refusals, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals,
-        SkippedKind, SkippedNode, WorkspaceBytes, WorkspaceExport,
+        Broker, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus, FaultOrigin,
+        LayerRef, Limits, Phase, Refusal, Refusals, Sandbox, SandboxError, SandboxId, SandboxSpec,
+        ServiceRefusals, SkippedKind, SkippedNode, WorkspaceBytes, WorkspaceExport,
     };
 
     const PORT: &str = "Sandbox";
@@ -1362,7 +1362,7 @@ pub mod sandbox {
     /// `destroyed-is-unknown` are stronger since ADR-042 (D2), which adds
     /// twenty-one more, four of them with part 5 of #8 (D2, D10); ADR-089
     /// (D4) adds `export-with-skipped-agrees-with-export` and
-    /// `export-lists-skipped-nodes`.
+    /// `export-lists-skipped-nodes`; `exec-unthrottled` is ADR-087's (D6).
     pub const CLAUSES: &[&str] = &[
         "distinct-ids",
         "copy-out-after-write",
@@ -1370,6 +1370,7 @@ pub mod sandbox {
         "isolated",
         "fresh-after-destroy",
         "exit-status",
+        "exec-unthrottled",
         "destroyed-is-unknown",
         "unknown-container",
         "limits-checked",
@@ -1601,6 +1602,7 @@ pub mod sandbox {
         isolated(&make())?;
         fresh_after_destroy(&make())?;
         exit_status(&make())?;
+        exec_unthrottled(&make())?;
         destroyed_is_unknown(&make())?;
         unknown_container(&make())?;
         limits_checked(&make())?;
@@ -1888,6 +1890,23 @@ pub mod sandbox {
         )
     }
 
+    /// `result` is `Failed` with `origin` (ADR-087): whose the failure is
+    /// is part of the answer, so a caller can tell a workload over its own
+    /// limit from a sandbox that could not do what was asked.
+    fn expect_failed_by<T: core::fmt::Debug>(
+        clause: &'static str,
+        what: &str,
+        result: Result<T, SandboxError>,
+        origin: FaultOrigin,
+    ) -> Result<(), Violation> {
+        ensure(
+            matches!(&result, Err(SandboxError::Failed { origin: got, .. }) if *got == origin),
+            PORT,
+            clause,
+            || format!("{what} gave {result:?}, expected Failed with the origin {origin:?}"),
+        )
+    }
+
     fn distinct_ids<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
         let clause = "distinct-ids";
         let a = create(w, clause)?;
@@ -1986,6 +2005,31 @@ pub mod sandbox {
                 w.exit.program, result.status, w.status
             )
         })
+    }
+
+    /// In a pod where nothing else runs, under the fixture's limits, a
+    /// command that exits and one its wall limit ends are not reported as
+    /// held back by the pod's own CPU limit (ADR-087, D6): a caller reads
+    /// [`ExecResult::throttled`] to charge a timed-out command of its own
+    /// to the workload, so an adapter that sets it on every command would
+    /// charge every such timeout to one.
+    fn exec_unthrottled<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
+        let clause = "exec-unthrottled";
+        let id = create(w, clause)?;
+        let exited = exec(w, clause, &id, &w.exit)?;
+        let hung = w.adapter.exec(&id, &w.hang, &w.hang_limits);
+        ensure(
+            !exited.throttled && hung.as_ref().is_ok_and(|r| !r.throttled),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "in an otherwise idle pod, exec of {:?} gave {exited:?} and exec of {:?} under \
+                     wall_ms {} gave {hung:?}, expected neither held back by the pod's CPU limit",
+                    w.exit.program, w.hang.program, w.hang_limits.wall_ms
+                )
+            },
+        )
     }
 
     fn destroyed_is_unknown<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
@@ -2207,7 +2251,8 @@ pub mod sandbox {
     /// Output of exactly `output_bytes` is returned whole, one byte more
     /// fails the exec: a cut transcript is never returned as a whole one.
     /// Each stream is capped on its own; test runners put their failure
-    /// output on the error stream.
+    /// output on the error stream. The failure is the workload's
+    /// (ADR-087).
     fn output_cap<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
         let clause = "output-cap";
         ensure(!w.printed.is_empty(), PORT, clause, || {
@@ -2236,10 +2281,12 @@ pub mod sandbox {
                     )
                 },
             )?;
-            expect_failed(
+            // The command passed a limit its caller set: the workload's.
+            expect_failed_by(
                 clause,
                 &format!("exec of {name} with output_bytes {}", n - 1),
                 w.adapter.exec(&id, command, &at(n - 1)),
+                FaultOrigin::Workload,
             )?;
         }
         Ok(())
@@ -2983,33 +3030,39 @@ pub mod sandbox {
 
     /// A `Verify` spec with a broker is refused, and an `Agent` spec with
     /// the same broker is not, so an adapter that refused every broker
-    /// fails too ("without either socket", invariant 6).
+    /// fails too ("without either socket", invariant 6). The refusal is
+    /// the host's: the runner chooses the brokers, no workload does
+    /// (ADR-087).
     fn verify_without_brokers<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
         let clause = "verify-without-brokers";
         let with = |phase| SandboxSpec {
             brokers: vec![w.broker.clone()],
             ..in_phase(w, phase)
         };
-        expect_failed(
+        expect_failed_by(
             clause,
             "create of a verify sandbox with a broker",
             w.adapter.create(&with(Phase::Verify)),
+            FaultOrigin::Host,
         )?;
         create_from(w, clause, &with(Phase::Agent)).map(|_| ())
     }
 
     /// Only a `Prepare` sandbox can be sealed, so nothing the agent wrote
-    /// becomes a layer the verify sandbox trusts (invariant 6).
+    /// becomes a layer the verify sandbox trusts (invariant 6). The refusal
+    /// is the host's: no workload asks for a seal (ADR-087).
     fn seal_prepare_only<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
         let clause = "seal-prepare-only";
         dependency_fixture(w, clause)?;
         for phase in [Phase::Agent, Phase::Verify] {
             let id = create_from(w, clause, &in_phase(w, phase))?;
             exec(w, clause, &id, &w.write)?;
-            expect_failed(
+            // No workload asks for a seal: the caller's, the host's.
+            expect_failed_by(
                 clause,
                 &format!("seal of a {phase:?} sandbox"),
                 w.adapter.seal(&id, core::slice::from_ref(&w.dependency)),
+                FaultOrigin::Host,
             )?;
         }
         sealed(w, clause).map(|_| ())
@@ -5961,7 +6014,9 @@ pub mod replica {
         ProbedChecks, PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
         Selection, SuiteInfo, SuiteRun, TestCase, TestReport,
     };
-    use crate::sandbox::{Broker, ExitStatus, Phase, SkippedKind, SkippedNode, WorkspaceBytes};
+    use crate::sandbox::{
+        Broker, ExitStatus, FaultOrigin, Phase, SkippedKind, SkippedNode, WorkspaceBytes,
+    };
 
     const PORT: &str = "Replica";
 
@@ -6002,6 +6057,7 @@ pub mod replica {
         "missing-report-is-no-report",
         "open-refuses-prepare-phase",
         "verify-pod-takes-no-broker",
+        "prepare-broker-is-the-runners",
         "closed-pod-is-unknown",
         "code-checks-run-at-their-time",
         "probe-checks-runs-what-open-checked-runs",
@@ -6473,6 +6529,7 @@ pub mod replica {
         missing_report_is_no_report(&make())?;
         open_refuses_prepare_phase(&make(), probe)?;
         verify_pod_takes_no_broker(&make(), probe)?;
+        prepare_broker_is_the_runners(&make(), probe)?;
         closed_pod_is_unknown(&make())?;
         code_checks_run_at_their_time(&make())?;
         probe_checks_runs_what_open_checked_runs(&make())?;
@@ -6585,6 +6642,15 @@ pub mod replica {
 
     fn refused_with_detail(got: &Result<impl core::fmt::Debug, ReplicaError>) -> bool {
         matches!(got, Err(ReplicaError::Config { detail }) if !is_blank(detail))
+    }
+
+    /// A call the runner made in a shape no configuration causes: `Failed`
+    /// with the origin `Host` and a detail (ADR-087, D1).
+    fn refused_by_the_host(got: &Result<impl core::fmt::Debug, ReplicaError>) -> bool {
+        matches!(
+            got,
+            Err(ReplicaError::Failed { detail, origin: FaultOrigin::Host, .. }) if !is_blank(detail)
+        )
     }
 
     /// What `check` refuses, `prepare` refuses with `Config` too, before
@@ -6739,6 +6805,7 @@ pub mod replica {
     /// `Prepare` pod once it was pulled, so a record that only a
     /// successful `prepare` carried would leave a run of an exempted image
     /// unrecorded.
+    /// The failed step is the workload's (ADR-087).
     fn prepare_reports_exemptions<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
         let clause = "prepare-reports-exemptions";
         ensure(
@@ -6773,13 +6840,27 @@ pub mod replica {
             .adapter
             .prepare(&r.agent_failing, &r.workspace, r.egress.clone());
         ensure(
-            matches!(&failed.result, Err(ReplicaError::Prepare { detail }) if !is_blank(detail)),
+            matches!(&failed.result, Err(ReplicaError::Prepare { detail, .. }) if !is_blank(detail)),
             PORT,
             clause,
             || {
                 format!(
                     "fixture: prepare of the failing agent configuration gave {:?}, expected \
                      Prepare",
+                    failed.result
+                )
+            },
+        )?;
+        // A step of the configuration's own that ended badly is the
+        // workload's, not the host's (ADR-087).
+        ensure(
+            failed.result.as_ref().err().map(ReplicaError::origin) == Some(FaultOrigin::Workload),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "prepare of the failing agent configuration gave {:?}, expected the origin \
+                     Workload",
                     failed.result
                 )
             },
@@ -7225,7 +7306,7 @@ pub mod replica {
         let past = run_id(&format!("checked-{max}"));
         let got = r.adapter.run_data(&pod, &past);
         ensure(
-            matches!(&got, Err(ReplicaError::Data { detail }) if !is_blank(detail)),
+            matches!(&got, Err(ReplicaError::Data { detail, .. }) if !is_blank(detail)),
             PORT,
             clause,
             || {
@@ -8096,7 +8177,7 @@ pub mod replica {
         let past = run_id(&format!("bounded-{max}"));
         let got = r.adapter.run_data(&pod, &past);
         ensure(
-            matches!(&got, Err(ReplicaError::Data { detail }) if !is_blank(detail)),
+            matches!(&got, Err(ReplicaError::Data { detail, .. }) if !is_blank(detail)),
             PORT,
             clause,
             || {
@@ -8259,7 +8340,7 @@ pub mod replica {
             .adapter
             .test(&pod, &run_id("nonzero"), &Selection::Baseline)
         {
-            Err(ReplicaError::NoReport { detail }) if !is_blank(&detail) => return Ok(()),
+            Err(ReplicaError::NoReport { detail, .. }) if !is_blank(&detail) => return Ok(()),
             got => call(clause, "test", got)?,
         };
         let min = r.min_passed;
@@ -8630,7 +8711,7 @@ pub mod replica {
         let (_, pod) = opened(r, clause, &r.silent)?;
         let no_report = |what: &str, got: Result<TestReport, ReplicaError>| {
             ensure(
-                matches!(&got, Err(ReplicaError::NoReport { detail }) if !is_blank(detail)),
+                matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if !is_blank(detail)),
                 PORT,
                 clause,
                 || {
@@ -8653,7 +8734,9 @@ pub mod replica {
 
     /// `open` makes `Agent` and `Verify` pods only: a `Prepare` pod, the
     /// one phase with the egress broker, comes from `prepare` and nowhere
-    /// else (ADR-058, D1). It is `Config`, and no pod is created for it.
+    /// else (ADR-058, D1). It is `Failed` with the origin `Host`, a call in
+    /// the wrong phase that no configuration causes (ADR-087, D1), and no
+    /// pod is created for it.
     fn open_refuses_prepare_phase<R: Replica>(
         r: &Replicas<R>,
         probe: &impl Probe<R>,
@@ -8664,8 +8747,8 @@ pub mod replica {
         let got = r
             .adapter
             .open(&prepared, Phase::Prepare, &r.workspace, Vec::new());
-        ensure(refused_with_detail(&got), PORT, clause, || {
-            format!("open of a Prepare pod gave {got:?}, expected Config")
+        ensure(refused_by_the_host(&got), PORT, clause, || {
+            format!("open of a Prepare pod gave {got:?}, expected Failed by the host")
         })?;
         let after = pods(r, probe, clause)?;
         ensure(after == before, PORT, clause, || {
@@ -8677,8 +8760,9 @@ pub mod replica {
     }
 
     /// The gates run "without any broker socket" (ADR-042, D2): an `open`
-    /// of a `Verify` pod with a broker is `Config`, and no pod is created
-    /// for it.
+    /// of a `Verify` pod with a broker is `Failed` with the origin `Host`,
+    /// since the runner chooses the brokers (ADR-087, D1), and no pod is
+    /// created for it.
     fn verify_pod_takes_no_broker<R: Replica>(
         r: &Replicas<R>,
         probe: &impl Probe<R>,
@@ -8692,13 +8776,43 @@ pub mod replica {
             &r.workspace,
             vec![r.broker.clone()],
         );
-        ensure(refused_with_detail(&got), PORT, clause, || {
-            format!("open of a Verify pod with a broker gave {got:?}, expected Config")
+        ensure(refused_by_the_host(&got), PORT, clause, || {
+            format!("open of a Verify pod with a broker gave {got:?}, expected Failed by the host")
         })?;
         let after = pods(r, probe, clause)?;
         ensure(after == before, PORT, clause, || {
             format!(
                 "open of a Verify pod with a broker created {} pods before it refused",
+                after.saturating_sub(before)
+            )
+        })
+    }
+
+    /// The runner chooses `prepare`'s egress broker (ADR-087, D1): a
+    /// configuration with egress prepared without one, or one without
+    /// egress prepared with one, is `Failed` with the origin `Host`, which
+    /// no configuration causes, and no pod is left for it (review run 2 of
+    /// #317, finding 2).
+    fn prepare_broker_is_the_runners<R: Replica>(
+        r: &Replicas<R>,
+        probe: &impl Probe<R>,
+    ) -> Result<(), Violation> {
+        let clause = "prepare-broker-is-the-runners";
+        let wrong = match &r.egress {
+            Some(_) => None,
+            None => Some(r.broker.clone()),
+        };
+        let before = pods(r, probe, clause)?;
+        let got = r.adapter.prepare(&r.config, &r.workspace, wrong).result;
+        ensure(refused_by_the_host(&got), PORT, clause, || {
+            format!(
+                "prepare with the wrong egress broker gave {got:?}, expected Failed by the host"
+            )
+        })?;
+        let after = pods(r, probe, clause)?;
+        ensure(after == before, PORT, clause, || {
+            format!(
+                "prepare with the wrong egress broker left {} pods",
                 after.saturating_sub(before)
             )
         })
@@ -8725,18 +8839,24 @@ pub mod replica {
         unknown("close", r.adapter.close(&pod))
     }
 
-    /// A prepared layer an open pod mounts stays: `release` is `Failed`
-    /// and the pod keeps working. Once the pod is closed the release goes
+    /// A prepared layer an open pod mounts stays: `release` is `Failed`,
+    /// the caller's and so the host's (ADR-087), and the pod keeps working. Once the pod is closed the release goes
     /// through, and the handle is unknown after it.
     fn release_while_open_fails<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
         let clause = "release-while-open-fails";
         let (prepared, pod) = opened(r, clause, &r.config)?;
         let got = r.adapter.release(&prepared);
         ensure(
-            matches!(&got, Err(ReplicaError::Failed { detail }) if !is_blank(detail)),
+            matches!(&got, Err(ReplicaError::Failed { detail, origin: FaultOrigin::Host, .. })
+                if !is_blank(detail)),
             PORT,
             clause,
-            || format!("release of a layer an open pod uses gave {got:?}, expected Failed"),
+            || {
+                format!(
+                    "release of a layer an open pod uses gave {got:?}, expected Failed with the \
+                     origin Host"
+                )
+            },
         )?;
         call(clause, "sandbox", r.adapter.sandbox(&pod))?;
         call(clause, "close", r.adapter.close(&pod))?;
@@ -8803,7 +8923,7 @@ pub mod replica {
         )?;
         let silent = r.adapter.test(&pod, &run, &one(&last.name));
         ensure(
-            matches!(&silent, Err(ReplicaError::NoReport { detail }) if !is_blank(detail)),
+            matches!(&silent, Err(ReplicaError::NoReport { detail, .. }) if !is_blank(detail)),
             PORT,
             clause,
             || {
@@ -8922,7 +9042,7 @@ pub mod replica {
         )?;
         let refused = |what: &str, got: Result<(), ReplicaError>| {
             ensure(
-                matches!(&got, Err(ReplicaError::Failed { detail }) if !is_blank(detail)),
+                matches!(&got, Err(ReplicaError::Failed { detail, .. }) if !is_blank(detail)),
                 PORT,
                 clause,
                 || format!("plant of {what} gave {got:?}, expected Failed"),
@@ -9493,7 +9613,8 @@ pub mod replica {
 
     /// What the open leaves outside the workspace and cannot be removed
     /// fails the open (#299, ADR-086): `open` of a `Verify` pod of
-    /// [`Replicas::stuck_scratch`] is `Setup`, and the layer can be
+    /// [`Replicas::stuck_scratch`] is `Setup`, the workload's (ADR-087),
+    /// and the layer can be
     /// released afterwards, so no pod is left. A pod whose scratch storage
     /// is not empty at its first run would judge a fix on what its open
     /// left there.
@@ -9504,13 +9625,21 @@ pub mod replica {
             .adapter
             .open(&prepared, Phase::Verify, &r.workspace, Vec::new());
         ensure(
-            matches!(&got, Err(ReplicaError::Setup { detail }) if !is_blank(detail)),
+            matches!(
+                &got,
+                Err(ReplicaError::Setup {
+                    detail,
+                    origin: FaultOrigin::Workload,
+                    ..
+                }) if !is_blank(detail)
+            ),
             PORT,
             clause,
             || {
                 format!(
                     "open of a configuration whose open leaves an entry that cannot be removed \
-                     gave {got:?}, expected Setup with a detail"
+                     gave {got:?}, expected Setup with a detail, the workload's: its open left \
+                     the entry (ADR-087)"
                 )
             },
         )?;

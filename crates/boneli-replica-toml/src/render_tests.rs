@@ -558,7 +558,7 @@ fn adopt_fails_closed_on_a_writer_fault() {
         let got = adopt(&input, &values, &LoadPolicy::default());
         crate::render::WRITER_FAULT.with(|f| f.set(None));
         assert!(
-            matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains(why)),
+            matches!(&got, Err(ReplicaError::Failed { detail, .. }) if detail.contains(why)),
             "{why}: {got:?}"
         );
     }

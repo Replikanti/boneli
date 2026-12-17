@@ -57,7 +57,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use boneli_app::{
-    RelativePath, SandboxError, SkippedKind, SkippedNode, TreePath, TreePathProblem,
+    FaultOrigin, RelativePath, SandboxError, SkippedKind, SkippedNode, TreePath, TreePathProblem,
     overlapping_paths,
 };
 use boneli_sys::fs::{Met, Open, open_beneath, read_dir, read_link};
@@ -520,14 +520,53 @@ impl fmt::Display for TreeError {
 
 impl std::error::Error for TreeError {}
 
-/// `NotFound` stays `NotFound`; every refusal is `Failed` with the
-/// error's text, which is never blank (ADR-004, D4).
-impl From<TreeError> for SandboxError {
-    fn from(e: TreeError) -> SandboxError {
-        match e {
+impl Problem {
+    /// Whose the problem is (ADR-087): a tree the workload left that the
+    /// read refuses (a link, a mode it cannot read, a cap it passes) is the
+    /// workload's, so the export of such a tree is judged as its seal is; a
+    /// failing call, a budget other layers share, a target or a walk of the
+    /// runner's, a destroy and a tree that changed while it was read are
+    /// the host's. Every read is of a frozen pod (ADR-042, D5; the seal
+    /// too, inside `Pod::read`), and three of the `Changed` sites look at
+    /// the seal's own layer directory, so only the host changes either.
+    pub fn origin(&self) -> FaultOrigin {
+        match self {
+            Problem::Symlink
+            | Problem::MountPoint
+            | Problem::Special
+            | Problem::NotADirectory
+            | Problem::Unreadable
+            | Problem::NoEntries
+            | Problem::NoPaths
+            | Problem::Overlap { .. }
+            | Problem::TooManyNodes { .. }
+            | Problem::TooManyNames { .. }
+            | Problem::TooManyBytes { .. }
+            | Problem::PathTooLong { .. }
+            | Problem::DiskBudget { .. } => FaultOrigin::Workload,
+            // A file type the walk does not know is the walk's gap, not
+            // a node the workload can make (ADR-089, D1): fail closed.
+            Problem::UnknownType { .. }
+            | Problem::Changed
+            | Problem::TotalDiskBudget { .. }
+            | Problem::Target
+            | Problem::Stopped
+            | Problem::Format(_)
+            | Problem::Io { .. } => FaultOrigin::Host,
+        }
+    }
+}
+
+impl TreeError {
+    /// The port's error: `NotFound` stays `NotFound`; every refusal is
+    /// `Failed` with the error's text, which is never blank (ADR-004, D4),
+    /// and the problem's origin.
+    pub fn into_sandbox(self) -> SandboxError {
+        match self {
             TreeError::NotFound => SandboxError::NotFound,
-            refused => SandboxError::Failed {
-                detail: refused.to_string(),
+            TreeError::Refused { ref problem, .. } => SandboxError::Failed {
+                origin: problem.origin(),
+                detail: self.to_string(),
             },
         }
     }

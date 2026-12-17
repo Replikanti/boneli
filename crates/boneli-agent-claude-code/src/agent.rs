@@ -539,6 +539,7 @@ pub(crate) mod tests {
             if self.echo_argv && command.program == "/run/boneli/shim" {
                 return Err(SandboxError::Failed {
                     detail: format!("cannot run {:?}", command.args),
+                    origin: boneli_app::FaultOrigin::Host,
                 });
             }
             self.inner.exec(id, command, limits)
@@ -569,6 +570,7 @@ pub(crate) mod tests {
         ) -> Result<boneli_app::WorkspaceExport, SandboxError> {
             Err(SandboxError::Failed {
                 detail: String::from("not in the test: only the gates read the listing"),
+                origin: boneli_app::FaultOrigin::Host,
             })
         }
         fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
@@ -583,6 +585,7 @@ pub(crate) mod tests {
             if self.fail_destroy {
                 return Err(SandboxError::Failed {
                     detail: "the pod's cgroup stayed populated".to_owned(),
+                    origin: boneli_app::FaultOrigin::Host,
                 });
             }
             Ok(())
@@ -834,6 +837,7 @@ pub(crate) mod tests {
                     stdout: Vec::new(),
                     stderr: b"sh: cannot create".to_vec(),
                     refusals: Refusals::none(),
+                    throttled: false,
                 };
                 let p = program(&command, result, 0, Vec::new());
                 programs.insert((p.name.clone(), p.args.clone()), p);
@@ -848,6 +852,7 @@ pub(crate) mod tests {
                 stdout: fake.stdout,
                 stderr: fake.stderr,
                 refusals: Refusals::none(),
+                throttled: false,
             };
             let p = program(&command, result, fake.runs_ms, fake.writes);
             programs.insert((p.name.clone(), p.args.clone()), p);
@@ -858,6 +863,7 @@ pub(crate) mod tests {
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 refusals: Refusals::none(),
+                throttled: false,
             };
             let p = program(service, result, 0, Vec::new());
             programs.insert((p.name.clone(), p.args.clone()), p);

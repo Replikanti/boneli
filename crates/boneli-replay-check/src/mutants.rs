@@ -1252,6 +1252,17 @@ enum SandboxBug {
     /// Regression (review run 2 of #147): the error output is not capped:
     /// it is cut and returned as whole.
     ErrorOutputUncapped,
+    /// Every command is reported as held back by the pod's CPU limit, so
+    /// a caller charges every timed-out command of its own to the
+    /// workload (ADR-087, D6).
+    ThrottlesAll,
+    /// An exec's failure is the host's whatever it was: a command over
+    /// its own output cap is not told from a sandbox that failed
+    /// (ADR-087).
+    ExecFailureIsHost,
+    /// A seal's refusal is the workload's whatever it was: a seal no
+    /// workload asked for is charged to one (ADR-087).
+    SealRefusalIsWorkload,
     /// A command runs as long as it likes.
     IgnoresWallLimit,
     /// Regression: the wall limit's kill is reported as the signal it was.
@@ -1683,6 +1694,7 @@ impl Sandbox for SandboxMutant {
             SandboxBug::SealsAnyPhase => {
                 spec.check().map_err(|problem| SandboxError::Failed {
                     detail: format!("{problem}"),
+                    origin: problem.origin(),
                 })?;
                 given.phase = Phase::Prepare;
             }
@@ -1694,6 +1706,7 @@ impl Sandbox for SandboxMutant {
                     .check(spec.containers.len())
                     .map_err(|problem| SandboxError::Failed {
                         detail: format!("{problem}"),
+                        origin: boneli_app::FaultOrigin::Workload,
                     })?;
                 let mut names = Vec::new();
                 given.containers.retain(|c| {
@@ -1777,6 +1790,7 @@ impl Sandbox for SandboxMutant {
             SandboxBug::RefusesAnyPair if given.dependencies.len() > 1 => {
                 return Err(SandboxError::Failed {
                     detail: String::from("two dependencies"),
+                    origin: boneli_app::FaultOrigin::Host,
                 });
             }
             SandboxBug::PrefixOverlaps => {
@@ -1789,6 +1803,7 @@ impl Sandbox for SandboxMutant {
                 }) {
                     return Err(SandboxError::Failed {
                         detail: String::from("the dependency paths overlap"),
+                        origin: boneli_app::FaultOrigin::Workload,
                     });
                 }
             }
@@ -1823,6 +1838,7 @@ impl Sandbox for SandboxMutant {
             {
                 return Err(SandboxError::Failed {
                     detail: String::from("a dependency over a workspace with files"),
+                    origin: boneli_app::FaultOrigin::Host,
                 });
             }
             SandboxBug::MountsAll => {
@@ -1855,6 +1871,15 @@ impl Sandbox for SandboxMutant {
         command: &SandboxCommand,
         limits: &Limits,
     ) -> Result<ExecResult, SandboxError> {
+        if self.bug == SandboxBug::ExecFailureIsHost {
+            return self.inner.exec(id, command, limits).map_err(|e| match e {
+                SandboxError::Failed { detail, .. } => SandboxError::Failed {
+                    detail,
+                    origin: boneli_app::FaultOrigin::Host,
+                },
+                other => other,
+            });
+        }
         let mut command = command.clone();
         if self.bug == SandboxBug::IgnoresContainer
             && let Some(spec) = self.spec_of(id)
@@ -1874,6 +1899,7 @@ impl Sandbox for SandboxMutant {
             if u64::try_from(result.stdout.len()).map_or(true, |n| n > limits.output_bytes) {
                 return Err(SandboxError::Failed {
                     detail: String::from("the standard output passed output_bytes"),
+                    origin: boneli_app::FaultOrigin::Workload,
                 });
             }
             result
@@ -1920,6 +1946,9 @@ impl Sandbox for SandboxMutant {
         };
         if matches!(self.bug, SandboxBug::ReportsSuccess) {
             result.status = ExitStatus::Code(0);
+        }
+        if self.bug == SandboxBug::ThrottlesAll {
+            result.throttled = true;
         }
         if self.bug == SandboxBug::WallIsSignal && result.status == ExitStatus::TimedOut {
             result.status = ExitStatus::Signal(9);
@@ -2024,6 +2053,7 @@ impl Sandbox for SandboxMutant {
                 Some(spec) if spec.containers.iter().all(|c| c.name != command.container) => {
                     Err(SandboxError::Failed {
                         detail: String::from("no such container"),
+                        origin: boneli_app::FaultOrigin::Host,
                     })
                 }
                 Some(_) => Ok(()),
@@ -2316,6 +2346,15 @@ impl Sandbox for SandboxMutant {
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
+        if self.bug == SandboxBug::SealRefusalIsWorkload {
+            return self.inner.seal(id, paths).map_err(|e| match e {
+                SandboxError::Failed { detail, .. } => SandboxError::Failed {
+                    detail,
+                    origin: boneli_app::FaultOrigin::Workload,
+                },
+                other => other,
+            });
+        }
         if self.bug == SandboxBug::SealFollowsLinks
             && let Some(spec) = self.spec_of(id)
             && paths.iter().any(|p| {
@@ -2661,6 +2700,7 @@ fn sandbox_program(name: &str, code: i32) -> Program {
             stdout: vec![],
             stderr: vec![],
             refusals: Refusals::none(),
+            throttled: false,
         },
         runs_ms: 0,
         writes: vec![],
@@ -2767,6 +2807,7 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
                 stdout: b"printed".to_vec(),
                 stderr: vec![],
                 refusals: Refusals::none(),
+                throttled: false,
             },
             ..sandbox_program("print", 0)
         },
@@ -2776,6 +2817,7 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
                 stdout: vec![],
                 stderr: b"printed".to_vec(),
                 refusals: Refusals::none(),
+                throttled: false,
             },
             ..sandbox_program("print-err", 0)
         },
@@ -4208,10 +4250,19 @@ enum ReplicaBug {
     PrepareAsAgent,
     /// A `Verify` pod asked with a broker is opened with it.
     VerifyKeepsBroker,
+    /// `prepare` refuses the runner's wrong egress broker as the
+    /// configuration's (`Config`), the workload's (ADR-087).
+    BrokerRefusalIsConfig,
     /// `close` does nothing.
     CloseIgnored,
     /// `release` drops a layer an open pod uses.
     ReleasesOpen,
+    /// `release` refuses a layer an open pod uses as the workload's
+    /// failure, though no workload asked for it (ADR-087).
+    ReleaseRefusalIsWorkload,
+    /// A `prepare` whose step ended badly is the host's failure: a
+    /// configuration's own failure is not told from the host's (ADR-087).
+    PrepareFailureIsHost,
     /// A suite selection runs the whole baseline (ADR-072, D4).
     SuiteRunsBaseline,
     /// A suite name is matched after trimming blanks, dropping zero-width
@@ -4494,6 +4545,24 @@ impl Replica for ReplicaMutant {
                 }
                 report
             }
+            ReplicaBug::BrokerRefusalIsConfig => {
+                let mut report = self.inner.prepare(config, workspace, egress);
+                if let Err(ReplicaError::Failed { detail, .. }) = report.result {
+                    report.result = Err(ReplicaError::Config { detail });
+                }
+                report
+            }
+            ReplicaBug::PrepareFailureIsHost => {
+                let mut report = self.inner.prepare(config, workspace, egress);
+                if let Err(ReplicaError::Prepare { detail, .. }) = report.result {
+                    report.result = Err(ReplicaError::Prepare {
+                        detail,
+                        origin: boneli_app::FaultOrigin::Host,
+                        timed_out: false,
+                    });
+                }
+                report
+            }
             ReplicaBug::ExemptsOperator if config.origin == ImageOrigin::Operator => {
                 let mut report = self.inner.prepare(config, workspace, egress);
                 report.exemptions.push(replica_exemption());
@@ -4687,6 +4756,8 @@ impl Replica for ReplicaMutant {
                 let mut tree =
                     unpack_tree(workspace.as_bytes()).map_err(|_| ReplicaError::Failed {
                         detail: String::from("the workspace is no packed tree"),
+                        origin: boneli_app::FaultOrigin::Host,
+                        timed_out: false,
                     })?;
                 for file in files {
                     tree.insert(TreePath::from(&file.path), file.planted.clone());
@@ -4754,6 +4825,8 @@ impl Replica for ReplicaMutant {
                 let mut tree =
                     unpack_tree(workspace.as_bytes()).map_err(|_| ReplicaError::Failed {
                         detail: String::from("the workspace is no packed tree"),
+                        origin: boneli_app::FaultOrigin::Host,
+                        timed_out: false,
                     })?;
                 let mut emptied = files.to_vec();
                 for file in &mut emptied {
@@ -4780,6 +4853,8 @@ impl Replica for ReplicaMutant {
                 if got.skipped.contains(&path(REPLICA_REMOVED)) {
                     return Err(ReplicaError::Failed {
                         detail: String::from("a probe file is no regular file"),
+                        origin: boneli_app::FaultOrigin::Host,
+                        timed_out: false,
                     });
                 }
                 Ok(got)
@@ -4865,6 +4940,8 @@ impl Replica for ReplicaMutant {
                 let mut tree =
                     unpack_tree(workspace.as_bytes()).map_err(|_| ReplicaError::Failed {
                         detail: String::from("the workspace is no packed tree"),
+                        origin: boneli_app::FaultOrigin::Host,
+                        timed_out: false,
                     })?;
                 for file in files.iter().filter(|f| f.base.is_none()) {
                     tree.insert(TreePath::from(&file.path), file.planted.clone());
@@ -4914,6 +4991,9 @@ impl Replica for ReplicaMutant {
                 if both_sides && replica_write_back_fails(&tree, &absent, files_first) {
                     return Err(ReplicaError::Failed {
                         detail: String::from("the removal: rmdir: Directory not empty"),
+                        // As the pod adapter judges an end of its own script.
+                        origin: boneli_app::FaultOrigin::Workload,
+                        timed_out: false,
                     });
                 }
                 Ok(got)
@@ -5297,6 +5377,13 @@ impl Replica for ReplicaMutant {
     fn release(&self, prepared: &PreparedId) -> Result<(), ReplicaError> {
         match (self.bug, self.inner.release(prepared)) {
             (ReplicaBug::ReleasesOpen, Err(ReplicaError::Failed { .. })) => Ok(()),
+            (ReplicaBug::ReleaseRefusalIsWorkload, Err(ReplicaError::Failed { detail, .. })) => {
+                Err(ReplicaError::Failed {
+                    detail,
+                    origin: boneli_app::FaultOrigin::Workload,
+                    timed_out: false,
+                })
+            }
             (_, got) => got,
         }
     }
@@ -6797,6 +6884,7 @@ pub fn mutants() -> Vec<Mutant> {
             })
         }),
         sandbox("exit-status", SandboxBug::ReportsSuccess),
+        sandbox("exec-unthrottled", SandboxBug::ThrottlesAll),
         sandbox("destroyed-is-unknown", SandboxBug::DestroyIgnored),
         sandbox("unknown-container", SandboxBug::IgnoresContainer),
         sandbox("limits-checked", SandboxBug::UncheckedLimits),
@@ -7029,6 +7117,10 @@ pub fn mutants() -> Vec<Mutant> {
         replica("missing-report-is-no-report", ReplicaBug::JudgesStaleReport),
         replica("open-refuses-prepare-phase", ReplicaBug::PrepareAsAgent),
         replica("verify-pod-takes-no-broker", ReplicaBug::VerifyKeepsBroker),
+        replica(
+            "prepare-broker-is-the-runners",
+            ReplicaBug::BrokerRefusalIsConfig,
+        ),
         replica("closed-pod-is-unknown", ReplicaBug::CloseIgnored),
         replica("release-while-open-fails", ReplicaBug::ReleasesOpen),
         replica(
@@ -7310,6 +7402,9 @@ pub fn regression_mutants() -> Vec<Mutant> {
         // Review run 2 of #147.
         sandbox("seal-no-symlink", SandboxBug::SealFollowsRelativeLinks),
         sandbox("output-cap", SandboxBug::ErrorOutputUncapped),
+        // Review run 3 of #311 (ADR-087): whose a failure is.
+        sandbox("output-cap", SandboxBug::ExecFailureIsHost),
+        sandbox("seal-prepare-only", SandboxBug::SealRefusalIsWorkload),
         // Part 5 of #8 (ADR-042, D2 and D10).
         sandbox("wall-limit", SandboxBug::WallIsSignal),
         sandbox("wall-limit", SandboxBug::FixedWallLimit),
@@ -7481,6 +7576,18 @@ pub fn regression_mutants() -> Vec<Mutant> {
         }),
         mutant("Tally", "connections-are-bounded", || {
             tally_suite(TallyBug::SilentDiscard)
+        }),
+        // Review run 3 of #311 (ADR-087): whose a failure is, a host
+        // refusal named the workload's and a workload's step named the
+        // host's.
+        mutant("Replica", "release-while-open-fails", || {
+            contract::replica::run(
+                || replicas(ReplicaBug::ReleaseRefusalIsWorkload),
+                &ReplicaPods,
+            )
+        }),
+        mutant("Replica", "prepare-reports-exemptions", || {
+            contract::replica::run(|| replicas(ReplicaBug::PrepareFailureIsHost), &ReplicaPods)
         }),
     ];
     all.extend(isolation_regressions());

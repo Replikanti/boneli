@@ -90,6 +90,10 @@ harness. Rust workspace, hexagonal architecture. Public repository
    (ADR-004). A `Sandbox` adapter also passes the isolation suite
    `boneli_app::contract::isolation`, whose every sub-check has a mutant
    that fails it and no other (ADR-055).
+   A port error that can be either side's (`SandboxError::Failed`,
+   `DataError::Failed`, `ReplicaError`'s failures) carries a
+   `FaultOrigin`, `Host` or `Workload`, set where it is made; no caller
+   reads a detail to find whose a failure is (ADR-087).
 8. **File locks only through `boneli_private_dir::lock`** (ADR-030), rule
    `file-lock`: its `FileLock` and `HandOff` hold the release rule (unlock
    before close, only the owner unlocks, owner = pid + pid namespace).

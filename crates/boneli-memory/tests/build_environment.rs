@@ -1662,6 +1662,8 @@ impl Replica for Faulty<'_> {
         if self.probe_fails.contains(&call) {
             return Err(ReplicaError::Setup {
                 detail: format!("probe pod {call} lost"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         let probed = self.inner.probe_checks(prepared, workspace, files)?;
@@ -1688,6 +1690,8 @@ impl Replica for Faulty<'_> {
         {
             return Err(ReplicaError::Failed {
                 detail: format!("the suite {suite:?} could not start"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         self.inner.test(pod, run, selection)
@@ -1709,6 +1713,8 @@ impl Replica for Faulty<'_> {
             let first = files.first().map_or("", |(p, _)| p.as_str());
             return Err(ReplicaError::Failed {
                 detail: format!("planting file 0 at {first:?}: no space left"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         if self.plant_rewrites.contains(&n) {
@@ -1749,6 +1755,8 @@ impl Replica for Faulty<'_> {
         if self.close_fails.contains(&n) {
             return Err(ReplicaError::Failed {
                 detail: s("the pod did not report its end"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         Ok(())
@@ -1757,6 +1765,8 @@ impl Replica for Faulty<'_> {
         if self.release_fails {
             return Err(ReplicaError::Failed {
                 detail: s("the layer is busy"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         self.inner.release(prepared)
@@ -3025,6 +3035,8 @@ impl Replica for Bloated<'_> {
         if let Some(detail) = &self.fails {
             return Err(ReplicaError::Failed {
                 detail: detail.clone(),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         let mut report = self.inner.test(pod, run, selection)?;
@@ -3082,6 +3094,8 @@ impl Replica for Bloated<'_> {
         match &self.close {
             Some(detail) if planted => Err(ReplicaError::Failed {
                 detail: detail.clone(),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             }),
             _ => Ok(()),
         }
@@ -3090,6 +3104,8 @@ impl Replica for Bloated<'_> {
         if self.release_fails {
             return Err(ReplicaError::Failed {
                 detail: s("the layer is busy"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         self.inner.release(prepared)
@@ -4077,6 +4093,8 @@ fn probe_texts_are_cut_to_their_cap() {
         } else {
             Err(ReplicaError::Setup {
                 detail: format!("head{}end", "y".repeat(10_000)),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             })
         }
     });

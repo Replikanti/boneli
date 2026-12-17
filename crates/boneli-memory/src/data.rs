@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use boneli_app::{DataError, DataSnapshot, DatabaseCopy, SandboxId, SnapshotId, SnapshotSource};
+use boneli_app::{
+    DataError, DataSnapshot, DatabaseCopy, FaultOrigin, SandboxId, SnapshotId, SnapshotSource,
+};
 use boneli_domain::RunId;
 
 use crate::lock;
@@ -76,8 +78,12 @@ impl DataSnapshot for MemoryDataSnapshot {
             .sources
             .get(source)
             .cloned()
+            // A source that does not load is what the caller asked to run
+            // in the server: the workload's (ADR-087).
             .ok_or_else(|| DataError::Failed {
                 detail: format!("unknown source {:?}", source.as_str()),
+                origin: FaultOrigin::Workload,
+                timed_out: false,
             })?;
         let mut state = lock(&self.state);
         let id = SnapshotId::new(format!("snapshot-{}", state.issue()));

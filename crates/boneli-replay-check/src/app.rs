@@ -781,6 +781,7 @@ pub fn render_app_errors() -> String {
         SandboxError::NotFound,
         SandboxError::Failed {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
         },
     ];
     let git = [
@@ -802,6 +803,8 @@ pub fn render_app_errors() -> String {
         DataError::InvalidRunId,
         DataError::Failed {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         },
     ];
     let replica = [
@@ -810,6 +813,8 @@ pub fn render_app_errors() -> String {
         },
         ReplicaError::Prepare {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         },
         ReplicaError::Unhealthy {
             service: String::from("postgres"),
@@ -817,12 +822,17 @@ pub fn render_app_errors() -> String {
         },
         ReplicaError::Setup {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         },
         ReplicaError::Data {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         },
         ReplicaError::NoReport {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
         },
         ReplicaError::Selection {
             detail: unavailable(),
@@ -831,6 +841,8 @@ pub fn render_app_errors() -> String {
         ReplicaError::UnknownPod,
         ReplicaError::Failed {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         },
     ];
     let mut out = String::new();
@@ -969,6 +981,7 @@ pub fn render_app_errors() -> String {
             entries: vec![refusal.clone()],
             complete: true,
         },
+        throttled: false,
     };
     let _ = writeln!(out, "debug app: {result:?}\n{:?}", Refusals::none());
     if let Ok(container) = ContainerName::parse("db") {

@@ -9,18 +9,29 @@ use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use boneli_app::{DataError, ExecResult, ExitStatus, Limits, SandboxError, cap_detail};
+use boneli_app::{
+    DataError, ExecResult, ExitStatus, FaultOrigin, Limits, SandboxError, cap_detail,
+};
 
-/// A failure with this detail, capped.
-pub(crate) fn failed(detail: String) -> DataError {
+/// A failure with this detail, capped, and whose it is (ADR-087); no
+/// clock ended it.
+pub(crate) fn failed(detail: String, origin: FaultOrigin) -> DataError {
     DataError::Failed {
         detail: cap_detail(detail),
+        origin,
+        timed_out: false,
     }
 }
 
-/// The sandbox did not run the step.
+/// A failure of the adapter's own, the runner's files or the host: the
+/// host's (ADR-087).
+pub(crate) fn host(detail: String) -> DataError {
+    failed(detail, FaultOrigin::Host)
+}
+
+/// The sandbox did not run the step: whose that is the sandbox says.
 pub(crate) fn from_sandbox(step: &str, error: &SandboxError) -> DataError {
-    failed(format!("{step}: {error}"))
+    failed(format!("{step}: {error}"), error.origin())
 }
 
 /// The step that opens a registered dump on the host (ADR-056, D2).
@@ -126,12 +137,15 @@ fn status(status: ExitStatus, limits: &Limits) -> String {
 }
 
 /// The step ran and failed, or gave output the adapter refuses
-/// (`problem`).
+/// (`problem`). `origin` is whose that is: the database server's answer
+/// in the configuration's container is the workload's; a step killed at a
+/// wall time the host's transport cut is the host's.
 pub(crate) fn from_exec(
     step: &str,
     result: &ExecResult,
     limits: &Limits,
     problem: Option<&str>,
+    origin: FaultOrigin,
 ) -> DataError {
     let mut detail = format!("{step}: {}", status(result.status, limits));
     if let Some(problem) = problem {
@@ -155,7 +169,13 @@ pub(crate) fn from_exec(
             let _ = write!(detail, " {} {} x{};", r.row, r.syscall, r.count);
         }
     }
-    failed(detail)
+    // A step its wall limit ended carries the clock mark, whoever's it is
+    // (ADR-087, D6): a restore at its full wall_ms as much as a cut one.
+    DataError::Failed {
+        detail: cap_detail(detail),
+        origin,
+        timed_out: result.status == ExitStatus::TimedOut,
+    }
 }
 
 #[cfg(test)]
@@ -177,12 +197,13 @@ mod tests {
             stdout: vec![],
             stderr: stderr.to_vec(),
             refusals: Refusals::none(),
+            throttled: false,
         }
     }
 
     fn text(error: DataError) -> String {
         match error {
-            DataError::Failed { detail } => detail,
+            DataError::Failed { detail, .. } => detail,
             other => panic!("{other:?}"),
         }
     }
@@ -194,6 +215,7 @@ mod tests {
             &result(ExitStatus::Code(3), b"a\x1b[2J\rb\0c\xff"),
             &limits(),
             None,
+            FaultOrigin::Workload,
         ));
         assert!(d.contains("a\\x1b[2J\\rb\\x00c\\xff"), "{d}");
         assert!(
@@ -209,6 +231,7 @@ mod tests {
             &result(ExitStatus::Code(3), b""),
             &limits(),
             None,
+            FaultOrigin::Workload,
         ));
         assert!(!is_blank(&d) && d.contains("exit code 3"), "{d}");
         let d = text(from_exec(
@@ -216,6 +239,7 @@ mod tests {
             &result(ExitStatus::TimedOut, b""),
             &limits(),
             None,
+            FaultOrigin::Workload,
         ));
         assert!(d.contains("timed out after 4321 ms"), "{d}");
         let d = text(from_exec(
@@ -223,6 +247,7 @@ mod tests {
             &result(ExitStatus::Signal(9), b""),
             &limits(),
             None,
+            FaultOrigin::Workload,
         ));
         assert!(d.contains("signal 9"), "{d}");
         let d = text(from_sandbox("copy_out", &SandboxError::NotFound));
@@ -236,6 +261,7 @@ mod tests {
             &result(ExitStatus::Code(1), &vec![b'e'; 2 << 20]),
             &limits(),
             None,
+            FaultOrigin::Workload,
         ));
         assert!(d.len() <= MAX_DETAIL_BYTES, "{}", d.len());
         assert!(d.ends_with(" bytes in all]"), "{}", &d[d.len() - 40..]);
@@ -256,7 +282,13 @@ mod tests {
             }],
             complete: false,
         };
-        let d = text(from_exec("restore", &r, &limits(), None));
+        let d = text(from_exec(
+            "restore",
+            &r,
+            &limits(),
+            None,
+            FaultOrigin::Workload,
+        ));
         assert!(
             d.contains("refused calls (incomplete): NewUserNamespace unshare x2;"),
             "{d}"

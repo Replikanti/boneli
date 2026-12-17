@@ -1469,7 +1469,7 @@ fn rejection_probe(
         "the rejection probe's exit"
     );
     assert!(
-        matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
         "the rejection probe: {got:?}"
     );
 }
@@ -2247,7 +2247,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
                         file.as_str()
                     );
                 }
-                Err(ReplicaError::NoReport { detail }) => println!(
+                Err(ReplicaError::NoReport { detail, .. }) => println!(
                     "replica acceptance: File of the excluded {}: NoReport (ADR-071): {detail}",
                     file.as_str()
                 ),
