@@ -209,7 +209,14 @@ sealed layers after the constructor, after every seal and at the end
 
 `boneli check` does all this and ends. It does not open `store.root`:
 that store has one process at a time (ADR-012), and a check should not
-fail because a run is under way.
+fail because a run is under way. But it holds the root to the rules the
+store opens it under, with their own code, and ends with 2 otherwise: a
+check that says "ok" for a root with a wrong mode only moves the error to
+the first run. `prepare_root` (ADR-021 D2) judges a root that is there, and
+makes nothing then; for a missing one `check_ancestor_dirs` judges the
+deepest directory above it that exists, resolved, as `prepare_root` would
+before it made the root. No lock is taken. Not seen: a full disk, a
+read-only file system, and what lies in the store.
 
 ### D7. One TLS dial, the key exchange per host
 

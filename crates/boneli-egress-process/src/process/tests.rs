@@ -150,6 +150,7 @@ fn arguments_and_an_empty_environment() {
 /// `close` and hands back the prefix of the cap, marked.
 #[test]
 fn log_cap_is_inclusive() {
+    assert_eq!(MAX_LOG_BYTES, 67_108_864, "ADR-093, D8");
     let rest = MAX_LOG_BYTES - START.len() - 1;
     for (extra, want) in [(0, SessionEnd::Whole), (1, SessionEnd::Truncated)] {
         let scratch = Scratch::new();

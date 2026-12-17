@@ -79,11 +79,18 @@ pub(crate) struct Ender {
 /// but whose cgroup or state cannot be read counts as if it did.
 fn lives_below(pid: u32, cgroup: &Path) -> bool {
     let below = match fs::read_to_string(format!("/proc/{pid}/cgroup")) {
-        Ok(text) => own_in(&text, Path::new(CGROUP_MOUNT)).map_or(true, |c| c.starts_with(cgroup)),
+        Ok(text) => names_below(&text, cgroup),
         Err(e) => there(e),
     };
     // Bytes: the program's name in it may be anything.
     below && fs::read(format!("/proc/{pid}/stat")).map_or_else(there, |stat| runs(&stat))
+}
+
+/// Whether a `/proc/<pid>/cgroup` text names `cgroup` or one below it. One
+/// that names none this process can see, as from outside its cgroup
+/// namespace, may be there.
+fn names_below(text: &str, cgroup: &Path) -> bool {
+    own_in(text, Path::new(CGROUP_MOUNT)).map_or(true, |c| c.starts_with(cgroup))
 }
 
 /// Whether a process whose `/proc` file gave this error is there.
@@ -211,6 +218,20 @@ mod tests {
         assert!(lives_below(me, Path::new(CGROUP_MOUNT)));
         assert!(!lives_below(me, &own.join("below")));
         assert!(!lives_below(5_000_000, Path::new(CGROUP_MOUNT)));
+    }
+
+    /// What cannot be told is no reason to kill.
+    #[test]
+    fn a_cgroup_that_cannot_be_told_counts_as_below() {
+        let cgroup = Path::new("/sys/fs/cgroup/a/b");
+        for text in ["", "0::\n", "1:cpu:/a/b\n", "0::/../a/b\n", "0::/a/../c\n"] {
+            assert!(names_below(text, cgroup), "{text:?}");
+        }
+        assert!(names_below("0::/a/b\n", cgroup));
+        assert!(names_below("0::/a/b/leaf\n", cgroup));
+        for text in ["0::/a\n", "0::/a/bc\n", "0::/\n", "0::/c/a/b\n"] {
+            assert!(!names_below(text, cgroup), "{text:?}");
+        }
     }
 
     /// A killed process whose parent has not waited for it still has its

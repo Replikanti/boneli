@@ -12,11 +12,17 @@ boneli check --config <file>
 boneli --help
 ```
 
-`check` reads the configuration, checks the egress program, removes what
-dead processes left in `work`, opens the image store and builds the
-selected sandbox adapter, which checks the shim and the host. It pulls
-nothing and starts no pod, and it does not open `store.root`, which one
-process has at a time, so it can run while a run is under way.
+`check` reads the configuration, checks the root of the run store and the
+egress program, removes what dead processes left in `work`, opens the image
+store and builds the selected sandbox adapter, which checks the shim and
+the host. It pulls nothing and starts no pod.
+
+It does not open the run store, which one process has at a time, so it can
+run while a run is under way. It holds `store.root` to the rules a run
+opens it under: a directory of the user `boneli` runs as, without any
+permission for group or others, below directories nobody else can change; a
+missing one passes when a run may make it there. It does not say whether
+the disk has room, or whether what lies in the store can be read.
 
 A value is the argument after its flag, exactly as given; `--config=<file>`
 is refused, and so is a flag given twice.

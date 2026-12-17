@@ -266,7 +266,8 @@ fn reused_pid_does_not_protect() {
         lives_below: |_, _| true,
         ..FAKE
     });
-    assert!(!dir.exists());
+    // Not its name: within one millisecond the own directory gets the same.
+    assert!(!dir.join("sandbox").exists());
     assert!(!pod.exists());
 }
 
@@ -387,6 +388,25 @@ fn earlier_boot_touches_no_cgroup() {
         fs::read_to_string(pod.join("cgroup.kill")).expect("read"),
         ""
     );
+}
+
+/// This program records an absolute cgroup. A relative one would name
+/// whatever lies there from the directory the next start runs in.
+#[test]
+fn a_relative_parent_names_no_cgroup() {
+    let rig = Rig::new();
+    let here = std::env::current_dir().expect("the working directory");
+    let mut relative: PathBuf = here.ancestors().skip(1).map(|_| "..").collect();
+    relative.push(rig.cgroup().strip_prefix("/").expect("absolute"));
+    assert!(relative.is_dir(), "{}", relative.display());
+    let mut owner = rig.owner(DEAD_PID);
+    owner.parent = Some(relative.to_str().expect("UTF-8").to_owned());
+    let dir = rig.dead(&owner);
+    let pod = rig.pod(DEAD_PID, "populated 0\n");
+    let _own = rig.open(NO_POD);
+    assert!(!dir.exists());
+    let kill = fs::read_to_string(pod.join("cgroup.kill")).expect("read");
+    assert_eq!(kill, "");
 }
 
 #[test]

@@ -195,9 +195,12 @@ impl Sessions for Noted<'_> {
     }
 }
 
+/// What [`finished`] gives: no UTF-8, and cut within a line.
+const LOG: &[u8] = b"start\xff\ncut";
+
 fn finished(end: SessionEnd) -> Result<Finished, EgressError> {
     Ok(Finished {
-        log: b"start\xff\ncut".to_vec(),
+        log: LOG.to_vec(),
         end,
     })
 }
@@ -244,9 +247,37 @@ fn egress_stops_after_the_pods() {
         assert_eq!(got.value, result);
         assert_eq!(got.problem, None);
         let kept = evidence.get(&got.log.expect("a log")).expect("stored");
-        assert_eq!(kept, b"start\xff\ncut");
+        assert_eq!(kept, LOG);
         assert_eq!(lines.events(), ["egress.opened", "egress.closed"]);
         assert_eq!(text(&lines.objects()[1], "level"), "info");
+    }
+}
+
+/// Every byte is kept, also the last line's end, and none is added.
+#[test]
+fn a_log_is_stored_as_written() {
+    for written in [LOG, b"start\n", b"\n", b"start\r\n\n", b"", b" start \n "] {
+        let events = RefCell::default();
+        let sessions = Noted {
+            events: &events,
+            end: Ok(Finished {
+                log: written.to_vec(),
+                end: SessionEnd::Whole,
+            }),
+        };
+        let evidence = MemoryEvidence::new();
+        let hosts = [String::from("a.example:443")];
+        let got = phase(
+            &sessions,
+            &evidence,
+            &Lines::log().0,
+            "agent",
+            &hosts,
+            |_| (),
+        )
+        .expect("a phase");
+        let kept = evidence.get(&got.log.expect("a log")).expect("stored");
+        assert_eq!(kept, written);
     }
 }
 

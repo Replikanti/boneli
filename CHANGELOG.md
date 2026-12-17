@@ -2889,6 +2889,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   disk the dead process filled; a killed owner whose parent has not waited
   for it yet counts as dead; and a left pod's CPU limit is lifted after the
   kill.
+- `boneli check` holds `store.root` to the rules a run opens it under
+  (ADR-021 D2) and ends with 2 when it breaks one. It neither opens nor
+  makes the store, so it passes while a run holds it.
 - `boneli` checks `egress.binary` at every start, by the rules of the shim
   (ADR-050 D4), and ends with 2 when it breaks one.
   `boneli_sandbox_linux::check_program` is those rules as a public

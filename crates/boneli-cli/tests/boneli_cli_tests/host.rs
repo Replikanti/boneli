@@ -329,7 +329,8 @@ fn a_full_file_system_is_swept_first() {
     drop(dead);
     assert_eq!(process_dirs(), [dir.as_path()]);
     let own = open().expect("a start on the full file system");
-    assert!(!dir.exists());
+    // Not its name: within one millisecond the own directory gets the same.
+    assert!(!dir.join("sandbox").exists());
     assert_eq!(process_dirs(), [own.path()]);
     drop(own);
 
