@@ -319,16 +319,15 @@
    "title": "Playbook format: id, content-hash version, stage, loaded by the CLI from a local directory",
    "epic": 25,
    "order": 18,
-   "state": "blocked",
-   "owner": null,
+   "state": "claimed",
+   "owner": "068be389",
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-12T07:00:29+00:00",
+   "updated_at": "2026-12-17T11:40:12+00:00",
    "priority": "P1",
    "size": "small",
    "deps": [
     2,
-    32,
     34
    ],
    "xdeps": [],
@@ -336,10 +335,10 @@
     "agent"
    ],
    "manual": false,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null
   },
   {
@@ -3563,41 +3562,36 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 338,
+   "title": "boneli debug: wire DebugTicket, the gates and the GitHub forge into the CLI",
+   "epic": 25,
+   "order": 140,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-17T11:40:12+00:00",
+   "priority": "P1",
+   "size": "medium",
+   "deps": [
+    17,
+    32
+   ],
+   "xdeps": [],
+   "areas": [
+    "runner"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T08:56:38+00:00",
-   "issue": 259,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "679affae",
-   "note": null
-  },
-  {
-   "at": "2026-12-16T12:35:52+00:00",
-   "issue": 316,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "d426d337",
-   "note": null
-  },
-  {
-   "at": "2026-12-16T12:38:30+00:00",
-   "issue": 296,
-   "from": "pr-review",
-   "to": "done",
-   "by": "2f4c2e89",
-   "note": null
-  },
-  {
-   "at": "2026-12-16T12:38:34+00:00",
-   "issue": 314,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-16T12:38:47+00:00",
    "issue": 314,
@@ -3965,6 +3959,38 @@
    "to": "plan-review",
    "by": "711cd172",
    "note": "STOP 1 decided 2026-12-08; plan being revised to match (place free since 2026-12-10)"
+  },
+  {
+   "at": "2026-12-17T11:40:12+00:00",
+   "issue": 338,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-17T11:40:12+00:00",
+   "issue": 11,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-17T11:40:12+00:00",
+   "issue": 338,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-17T11:40:12+00:00",
+   "issue": 11,
+   "from": "ready",
+   "to": "claimed",
+   "by": "068be389",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3994,10 +4020,11 @@
   329,
   330,
   334,
-  337
+  337,
+  338
  ],
  "xopen": [],
- "updated_at": "2026-12-17T11:27:14+00:00",
+ "updated_at": "2026-12-17T11:40:12+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
