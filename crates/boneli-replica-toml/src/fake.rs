@@ -69,7 +69,10 @@
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
 //! - `/fake/postgres`: a service; it is only started.
 //! - `/bin/rm`, `/bin/cat`, `/usr/bin/find`, the shim, and the shell with
-//!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`],
+//!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`], the
+//!   server lock's [`LOCK_SCRIPT`] and the session end after the data
+//!   steps, which answer only once a service was started in the pod and
+//!   take their faults from [`Knobs`] (ADR-092),
 //!   [`PLANT_SCRIPT`] over [`Knobs::workspace_files`], refusing any entry
 //!   at the path, [`PLANT_EMPTY_SCRIPT`] the same way path by path, and
 //!   the placement's [`PLACE_START`] and
@@ -118,6 +121,7 @@ use crate::pod::{
     PROBE_CREATE, PROBE_LOOK, PROBE_LOOK_ABSENT, PROBE_NOT_LEFT, PROBE_REMOVE, PROBE_START,
     PSQL_SCRIPT, READ_REGULAR, RESET_SCRIPT, RM, STAT_SCRIPT, Timer,
 };
+use crate::server_lock::{DATA_DIRECTORY, LOCK_SCRIPT, PROBE_NO_PROGRAM};
 use crate::template::{MATCH_ALL, name_from_pattern};
 
 /// The shim's path in the fake pods.
@@ -215,6 +219,8 @@ struct FakePod {
     /// lacks (#314, ADR-091 D1); every other directory is implied by the
     /// files and links beneath it.
     made_dirs: BTreeSet<String>,
+    /// A service was started in the pod: the database answers.
+    serving: bool,
 }
 
 /// What the fake sandbox does, set by a test.
@@ -296,7 +302,20 @@ pub(crate) struct Knobs {
     /// [`PROBE_CREATE`] does its work but prints this list instead of the
     /// folders it made (QA of #317 at 2048f648).
     pub(crate) probe_create_prints: Option<Vec<u8>>,
+    /// What the server lock and the read of the data directory print
+    /// (ADR-092, D6).
+    pub(crate) data_directory: Vec<u8>,
+    /// The server lock ([`LOCK_SCRIPT`]) ends with this exit and this
+    /// error instead, naming [`LOCK_PLANTED_NAME`] (ADR-092, D1).
+    pub(crate) lock_fails: Option<(i32, String)>,
+    /// The session end after the data steps ends with this exit instead
+    /// (ADR-092, D4).
+    pub(crate) session_end_exit: Option<i32>,
 }
+
+/// A role name the workload chose, printed by a failing lock: the detail
+/// carries it escaped and cut, as any output.
+pub(crate) const LOCK_PLANTED_NAME: &str = "planted-role-9c1e";
 
 /// What the fake reset prints when it fails: a name the workload chose,
 /// which no detail may carry (#299, ADR-086 D3).
@@ -323,9 +342,10 @@ pub(crate) struct FakeSandbox {
 }
 
 /// A stdout of 600 MB free, and a snapshot of 7.5 MB with a
-/// `max_wal_size` of 128 MiB in the data directory `/tmp/pgdata`.
+/// `max_wal_size` of 128 MiB, and the data directory `/tmp/pgdata`.
 pub(crate) const ROOMY_STAT: &[u8] = b"153600 4096\n";
-pub(crate) const SMALL_SIZES: &[u8] = b"7532403|134217728|/tmp/pgdata\n";
+pub(crate) const SMALL_SIZES: &[u8] = b"7532403|134217728\n";
+pub(crate) const DATA_DIRECTORY_LINE: &[u8] = b"/tmp/pgdata\n";
 
 fn result(code: i32, stdout: Vec<u8>, stderr: &str) -> ExecResult {
     ExecResult {
@@ -895,8 +915,33 @@ impl FakeSandbox {
                         result(0, Vec::new(), "")
                     } else if sql.starts_with("SELECT pg_database_size") {
                         result(0, knobs.sizes.clone(), "")
+                    } else if sql == DATA_DIRECTORY {
+                        if pod.serving {
+                            result(0, knobs.data_directory.clone(), "")
+                        } else {
+                            result(2, Vec::new(), "psql: error: connection refused")
+                        }
+                    } else if sql.starts_with("SET statement_timeout")
+                        && sql.contains(PROBE_NO_PROGRAM)
+                    {
+                        match knobs.session_end_exit {
+                            Some(exit) => result(exit, Vec::new(), "ERROR: canceling statement"),
+                            None => result(0, Vec::new(), ""),
+                        }
                     } else {
                         result(3, Vec::new(), "unknown SQL")
+                    }
+                } else if script == LOCK_SCRIPT {
+                    let wanted = args.get(6).map(String::as_str) == Some(DATA_DIRECTORY);
+                    match (&knobs.lock_fails, pod.serving, wanted) {
+                        (_, _, false) => result(3, Vec::new(), "unknown SQL"),
+                        (_, false, _) => result(2, Vec::new(), "psql: error: connection refused"),
+                        (Some((exit, error)), _, _) => result(
+                            *exit,
+                            LOCK_PLANTED_NAME.as_bytes().to_vec(),
+                            &format!("{error} {LOCK_PLANTED_NAME}"),
+                        ),
+                        (None, true, true) => result(0, knobs.data_directory.clone(), ""),
                     }
                 } else if script == PLACE_START {
                     let path = args.get(3).cloned().unwrap_or_default();
@@ -1240,6 +1285,7 @@ impl Sandbox for FakeSandbox {
                 stuck: false,
                 skipped: Vec::new(),
                 made_dirs: BTreeSet::new(),
+                serving: false,
             },
         );
         Ok(SandboxId::new(id))
@@ -1334,7 +1380,8 @@ impl Sandbox for FakeSandbox {
             pod: String::from(id.as_str()),
             command: command.clone(),
         });
-        if inner.pods.contains_key(id.as_str()) {
+        if let Some(pod) = inner.pods.get_mut(id.as_str()) {
+            pod.serving = true;
             Ok(())
         } else {
             Err(SandboxError::UnknownSandbox)

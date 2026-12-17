@@ -15,8 +15,8 @@ use boneli_domain::RunId;
 
 use crate::artifact::ArtifactTimeouts;
 use crate::fake::{
-    Call, DataLog, FakeData, FakeImages, FakeSandbox, FakeTimer, Knobs, RESET_PLANTED_NAME,
-    ROOMY_STAT, SHELL, SHIM, SMALL_SIZES,
+    Call, DATA_DIRECTORY_LINE, DataLog, FakeData, FakeImages, FakeSandbox, FakeTimer, Knobs,
+    RESET_PLANTED_NAME, ROOMY_STAT, SHELL, SHIM, SMALL_SIZES,
 };
 use crate::fake_http::{FakeHttp, Reply, Shared};
 use crate::pod::{
@@ -25,6 +25,7 @@ use crate::pod::{
     PROBE_REMOVE, PROBE_ROOT, PROBE_START, Parts, PartsProblem, READ_REGULAR, RESET_NAME,
     RESET_SCRIPT, RM, ReplicaPods, SMALL_OUTPUT_BYTES, TOOL_WALL_MS,
 };
+use crate::server_lock::{self, DATA_DIRECTORY, LOCK_SCRIPT};
 use crate::template::MATCH_ALL;
 use crate::{LoadPolicy, readback};
 
@@ -235,6 +236,7 @@ fn knobs() -> Knobs {
         discovery: b"./node_modules\0".to_vec(),
         sizes: SMALL_SIZES.to_vec(),
         stat: ROOMY_STAT.to_vec(),
+        data_directory: DATA_DIRECTORY_LINE.to_vec(),
         ..Knobs::default()
     }
 }
@@ -1250,10 +1252,11 @@ fn config_origin_reaches_every_pull() {
 
 // ----------------------------------------------------------------- data
 
-/// The data is built in order: the seed database, the data steps with the
-/// seed's URL, the snapshot from `database:<seed>`, the seed dropped, the
-/// size and free-space reads; the plan the root builds the data adapter
-/// from carries the prefix and the rendered environment.
+/// The data is built in order: the server lock, which prints the data
+/// directory (ADR-092), the seed database, the data steps with the seed's
+/// URL, the session end, the snapshot from `database:<seed>`, the seed
+/// dropped, the size and free-space reads; the plan the root builds the
+/// data adapter from carries the prefix and the rendered environment.
 #[test]
 fn data_is_built_then_sized() {
     let rig = Rig::new();
@@ -1265,13 +1268,16 @@ fn data_is_built_then_sized() {
         .filter(|c| c.program == SHELL && !is_reset(c))
         .map(|c| c.args.last().cloned().unwrap_or_default())
         .collect();
-    assert_eq!(sql[0], "CREATE DATABASE \"fake_seed\"");
-    assert_eq!(sql[1], "DROP DATABASE \"fake_seed\" WITH (FORCE)");
-    assert!(
-        sql[2].starts_with("SELECT pg_database_size('rp_s1')"),
-        "{sql:?}"
+    assert_eq!(sql[0], DATA_DIRECTORY);
+    assert_eq!(sql[1], "CREATE DATABASE \"fake_seed\"");
+    assert!(sql[2].starts_with("SET statement_timeout"), "{sql:?}");
+    assert_eq!(sql[3], "DROP DATABASE \"fake_seed\" WITH (FORCE)");
+    assert_eq!(
+        sql[4],
+        "SELECT pg_database_size('rp_s1'), pg_size_bytes(current_setting('max_wal_size'))"
     );
-    assert_eq!(sql[3], "/tmp/pgdata");
+    assert_eq!(sql[5], "/tmp/pgdata");
+    assert_eq!(sql.len(), 6, "{sql:?}");
     let seed = rig
         .sandbox
         .execs()
@@ -1313,33 +1319,43 @@ fn data_plan_names_the_data_containers_image() {
             "linux/amd64",
             "library/postgres",
             image("postgres", '2').digest,
+            Phase::Verify,
         ),
         (
             edited(&image("postgres", '2').digest, &four),
             "linux/arm64",
             "library/postgres",
             four.clone(),
+            Phase::Verify,
         ),
         (
             // The data on the node container: the plan follows `[data]
-            // container`, not the container named `db` or the last one.
+            // container`, not the container named `db` or the last one. Its
+            // service then runs outside `[data] container`, which only an
+            // `Agent` pod without the tally's broker opens with (ADR-092,
+            // D5).
             edited("[data]\ncontainer = \"db\"", "[data]\ncontainer = \"app\""),
             "linux/amd64",
             "library/node",
             image("node", '1').digest,
+            Phase::Agent,
         ),
         (
             agent_green(),
             "linux/amd64",
             "library/postgres",
             image("postgres", '2').digest,
+            Phase::Verify,
         ),
     ];
-    for (config, platform, name, digest) in cases {
+    for (config, platform, name, digest, phase) in cases {
         let rig = Rig::with(knobs(), FakeImages::default(), platform);
         rig.images.exempt("library/node");
         rig.images.exempt("library/postgres");
-        rig.open(&config).expect("open");
+        let prepared = rig.prepare(&config).expect("prepare");
+        rig.pods
+            .open(&prepared, phase, &workspace(), Vec::new())
+            .expect("open");
         let plans = rig.plans.lock().unwrap_or_else(PoisonError::into_inner);
         assert_eq!(plans.len(), 1);
         assert_eq!(
@@ -2430,7 +2446,7 @@ fn health_try_capped_at_ten_seconds() {
 #[test]
 fn sizing_measures_the_data_directory() {
     let rig = Rig::knobs(|k| {
-        k.sizes = b"7532403|134217728|/dev/shm/pgdata\n".to_vec();
+        k.data_directory = b"/dev/shm/pgdata\n".to_vec();
         k.stat_at = vec![(String::from("/dev/shm/pgdata"), b"16384 4096\n".to_vec())];
     });
     let got = rig.open(&green());
@@ -2447,15 +2463,14 @@ fn sizing_measures_the_data_directory() {
         .find(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::STAT_SCRIPT))
         .expect("the free-space read");
     assert_eq!(stat.args[2..], ["sh", "/dev/shm/pgdata"]);
-    // A data directory the reader refuses ends the open before `stat`.
-    let rig = Rig::knobs(|k| k.sizes = b"7532403|134217728|pgdata\n".to_vec());
+    // A data directory the reader refuses ends the open before setup,
+    // and so before `stat`.
+    let rig = Rig::knobs(|k| k.data_directory = b"pgdata\n".to_vec());
     assert!(matches!(rig.open(&green()), Err(ReplicaError::Data { .. })));
-    assert!(
-        !rig.sandbox
-            .execs()
-            .iter()
-            .any(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::STAT_SCRIPT))
-    );
+    assert!(!rig.sandbox.execs().iter().any(|c| {
+        c.args.get(1).map(String::as_str) == Some(crate::pod::STAT_SCRIPT)
+            || c.program == "/fake/step"
+    }));
 }
 
 /// The text of the sizing check's script measures the file system of its
@@ -6806,4 +6821,494 @@ fn prepare_timeouts_keep_the_clock() {
     let got = rig.prepare(&config);
     let (o, c, _) = origin_clock(&got);
     assert_eq!((o, c), (FaultOrigin::Host, false), "{got:?}");
+}
+
+// ---------------------------------------------- server lock (ADR-092)
+
+/// The data role and wall limit of the fixture's data adapter.
+const DATA_WALL_MS: u64 = 60_000;
+
+/// The server lock (ADR-092, D1).
+fn is_lock(c: &boneli_app::Command) -> bool {
+    c.program == SHELL && c.args.get(1).map(String::as_str) == Some(LOCK_SCRIPT)
+}
+
+/// The session end after the data steps (ADR-092, D4).
+fn is_session_end(c: &boneli_app::Command) -> bool {
+    c.program == SHELL
+        && c.args.get(1).map(String::as_str) == Some(crate::pod::PSQL_SCRIPT)
+        && c.args.last().map(String::as_str)
+            == Some(server_lock::after_data_steps(DATA_WALL_MS).as_str())
+}
+
+/// The read of the data directory in a pod that is not locked (ADR-092,
+/// D6).
+fn is_directory_read(c: &boneli_app::Command) -> bool {
+    c.program == SHELL
+        && c.args.get(1).map(String::as_str) == Some(crate::pod::PSQL_SCRIPT)
+        && c.args.last().map(String::as_str) == Some(DATA_DIRECTORY)
+}
+
+/// How many locks, session ends and directory reads `execs` hold.
+fn lock_counts(execs: &[(boneli_app::Command, Limits)]) -> (usize, usize, usize) {
+    let count =
+        |what: fn(&boneli_app::Command) -> bool| execs.iter().filter(|(c, _)| what(c)).count();
+    (
+        count(is_lock),
+        count(is_session_end),
+        count(is_directory_read),
+    )
+}
+
+/// `text` without the part from `from` up to `to` (not included).
+fn cut(text: &str, from: &str, to: &str) -> String {
+    let start = text.find(from).expect(from);
+    let end = start + text[start..].find(to).expect(to);
+    format!("{}{}", &text[..start], &text[end..])
+}
+
+/// [`green`]'s text, with the code checks of [`with_checks`] when
+/// `checks`, so `probe_checks` opens a pod of it.
+fn green_text(checks: bool) -> String {
+    let tables = if checks {
+        checks_tables()
+    } else {
+        String::new()
+    };
+    format!("{HEAD}{}{tables}", green_suites())
+}
+
+/// [`green`] with an empty list of data steps.
+fn without_data_steps() -> ReplicaConfig {
+    let text = cut(&green_text(false), "[[data.step]]", "[tests]");
+    operator(&text.replacen(
+        "max_live_copies = 3\n",
+        "max_live_copies = 3\nstep = []\n",
+        1,
+    ))
+}
+
+/// [`green`] without its service.
+fn without_services() -> ReplicaConfig {
+    operator(&cut(&green_text(false), "[[service]]", "[prepare]"))
+}
+
+/// [`green`] (with code checks when `checks`) without `[data]` and its
+/// step, and without the suites' database URL: the service has no
+/// `[data]`.
+fn without_data(checks: bool) -> ReplicaConfig {
+    let text = cut(&green_text(checks), "[data]", "[tests]");
+    operator(&text.replace("{ DATABASE_URL = \"{database_url}\" }", "{}"))
+}
+
+/// [`green`] (with code checks when `checks`) with its data on the first
+/// container: the service runs outside `[data] container`.
+fn data_beside_the_service(checks: bool) -> ReplicaConfig {
+    let text = green_text(checks);
+    let from = "[data]\ncontainer = \"db\"";
+    assert!(text.contains(from));
+    operator(&text.replacen(from, "[data]\ncontainer = \"app\"", 1))
+}
+
+/// The open's order in a `Verify` pod: the services start and are
+/// healthy, then the lock, as the data role in the database container
+/// with the adapter's environment and limits, before the first setup
+/// step and so before any code of the tree; after the data steps the
+/// session end, then the seed's drop, the size read and the reset
+/// (ADR-092, D1 and D4).
+#[test]
+fn verify_open_locks_before_setup() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&green()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    let pod = rig
+        .pods
+        .open(&prepared, Phase::Verify, &workspace(), Vec::new())
+        .expect("open");
+    let calls = rig.sandbox.calls()[from..].to_vec();
+    let at = |what: &dyn Fn(&Call) -> bool| calls.iter().position(what).expect("the call");
+    let last = |what: &dyn Fn(&Call) -> bool| calls.iter().rposition(what).expect("the call");
+    let exec = |what: fn(&boneli_app::Command) -> bool| move |c: &Call| matches!(c, Call::Exec { command, .. } if what(command));
+    let word = |w: &'static str| {
+        move |c: &Call| {
+            matches!(c, Call::Exec { command, .. }
+                if command.args.last().map(String::as_str) == Some(w))
+        }
+    };
+    let start = at(&|c| matches!(c, Call::Start { .. }));
+    let health =
+        last(&|c| matches!(c, Call::Exec { command, .. } if command.program == "/fake/health"));
+    let locked = at(&exec(is_lock));
+    let setup = at(&word("setup-1"));
+    let create = at(&word("CREATE DATABASE \"fake_seed\""));
+    let seed = at(
+        &|c| matches!(c, Call::Exec { command, .. } if command.args.iter().any(|a| a == "seed")),
+    );
+    let end = at(&exec(is_session_end));
+    let drop = at(&word("DROP DATABASE \"fake_seed\" WITH (FORCE)"));
+    let reset = last(&exec(is_reset));
+    let order = [start, health, locked, setup, create, seed, end, drop, reset];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?} {calls:?}");
+    assert_eq!(locked, health + 1, "{calls:?}");
+    assert_eq!(end, seed + 1, "{calls:?}");
+    let execs = execs_since(&rig, from);
+    assert_eq!(lock_counts(&execs), (1, 1, 0));
+    let (locked, limits) = execs.iter().find(|(c, _)| is_lock(c)).expect("the lock");
+    assert_eq!(locked.container.as_str(), "db");
+    assert_eq!(
+        locked.args,
+        [
+            String::from("-c"),
+            String::from(LOCK_SCRIPT),
+            String::from("sh"),
+            String::from("postgres"),
+            server_lock::lock_statement(DATA_WALL_MS),
+            server_lock::end_sessions(DATA_WALL_MS),
+            String::from(DATA_DIRECTORY),
+        ]
+    );
+    assert_eq!(
+        locked.environment,
+        [(String::from("PGUSER"), String::from("postgres"))]
+    );
+    assert_eq!(
+        (limits.wall_ms, limits.output_bytes),
+        (DATA_WALL_MS, SMALL_OUTPUT_BYTES)
+    );
+    rig.pods.close(&pod).expect("close");
+}
+
+/// The session end runs after the last data step and before the snapshot
+/// is taken: when it fails, the open is `Data` naming it, the data step
+/// ran, no snapshot was loaded and no pod is left (ADR-092, D4).
+#[test]
+fn session_end_runs_after_the_data_steps() {
+    let rig = Rig::knobs(|k| k.session_end_exit = Some(3));
+    let got = rig.open(&green());
+    assert!(
+        matches!(&got, Err(ReplicaError::Data { detail, origin: FaultOrigin::Workload, timed_out: false })
+            if detail.starts_with("ending the sessions after the data steps (ADR-092): Code(3)")
+                && detail.contains("canceling statement")),
+        "{got:?}"
+    );
+    assert!(rig.data().loads.is_empty(), "no snapshot");
+    assert!(
+        rig.sandbox
+            .execs()
+            .iter()
+            .any(|c| c.args.iter().any(|a| a == "seed"))
+    );
+    assert_eq!(rig.sandbox.live_pods(), 0);
+}
+
+/// `[data]` with no data step cannot reach a pod: the format takes 1 to
+/// 32 data steps, so the session end always follows at least one
+/// (ADR-092, D4; the plan's "no data steps" case).
+#[test]
+fn lock_runs_without_data_steps() {
+    let rig = Rig::new();
+    let got = rig.pods.check(&without_data_steps());
+    assert!(
+        matches!(&got, Err(ReplicaError::Config { detail })
+            if detail == "data.step: 0 entries, the format allows 1 to 32"),
+        "{got:?}"
+    );
+}
+
+/// `[data]` with no service answering: the lock cannot connect, the open
+/// is `Data` naming the lock, no setup step ran and no pod is left
+/// (ADR-092, D1).
+#[test]
+fn lock_without_a_server_fails_as_data() {
+    let rig = Rig::new();
+    let got = rig.open(&without_services());
+    assert!(
+        matches!(&got, Err(ReplicaError::Data { detail, origin: FaultOrigin::Workload, timed_out: false })
+            if detail.starts_with("locking the database superuser out (ADR-092): Code(2)")
+                && detail.contains("connection refused")),
+        "{got:?}"
+    );
+    assert!(
+        !rig.sandbox
+            .execs()
+            .iter()
+            .any(|c| c.program == "/fake/step")
+    );
+    assert_eq!(rig.sandbox.live_pods(), 0);
+}
+
+/// A lock that fails (a role of its names already there, or a data role
+/// without superuser, each one transaction that commits nothing) ends the
+/// open as `Data` with its error escaped and cut, before any setup step;
+/// the pod is destroyed and the layer stays releasable (ADR-092, D1).
+#[test]
+fn lock_failure_abandons_the_pod() {
+    for error in [
+        "ERROR:  role \"boneli_lock\" already exists",
+        "ERROR:  role \"boneli_superuser\" already exists",
+        "ERROR:  boneli: the data role is no superuser, so the database server cannot be locked \
+         (ADR-092)\x1b[2J",
+    ] {
+        let rig = Rig::knobs(|k| k.lock_fails = Some((3, String::from(error))));
+        let prepared = rig.prepare(&green()).expect("prepare");
+        let got = rig
+            .pods
+            .open(&prepared, Phase::Verify, &workspace(), Vec::new());
+        let Err(ReplicaError::Data {
+            detail,
+            origin: FaultOrigin::Workload,
+            timed_out: false,
+        }) = &got
+        else {
+            panic!("{got:?}");
+        };
+        assert!(
+            detail.starts_with("locking the database superuser out (ADR-092): Code(3); stderr: "),
+            "{detail}"
+        );
+        assert!(detail.contains("already exists") || detail.contains("no superuser"));
+        assert!(detail.contains(crate::fake::LOCK_PLANTED_NAME), "{detail}");
+        assert!(!detail.contains('\x1b'), "{detail:?}");
+        assert!(
+            !rig.sandbox
+                .execs()
+                .iter()
+                .any(|c| c.program == "/fake/step")
+        );
+        assert_eq!(rig.sandbox.live_pods(), 0);
+        rig.pods.release(&prepared).expect("release");
+        assert_eq!(rig.sandbox.live_layers(), 0);
+    }
+}
+
+/// The data role in a refused lock: the fake prints what the server
+/// would, and the statement checks the superuser attribute before it
+/// changes any role (ADR-092, D1).
+#[test]
+fn lock_refuses_a_data_role_without_superuser() {
+    let locked = server_lock::lock_statement(DATA_WALL_MS);
+    let check = locked
+        .find("r.rolsuper) THEN RAISE EXCEPTION 'boneli: the data role is no superuser")
+        .expect("the check");
+    for change in ["CREATE ROLE", "ALTER ROLE", "SET SESSION AUTHORIZATION"] {
+        assert!(check < locked.find(change).expect(change), "{change}");
+    }
+    let rig = Rig::knobs(|k| {
+        k.lock_fails = Some((
+            3,
+            String::from("ERROR:  boneli: the data role is no superuser"),
+        ));
+    });
+    assert!(matches!(
+        rig.open(&green()),
+        Err(ReplicaError::Data { detail, origin: FaultOrigin::Workload, timed_out: false }) if detail.contains("no superuser")
+    ));
+}
+
+/// `probe_checks` locks when it starts the services, that is when a check
+/// after setup follows, and never ends the sessions: it runs no data
+/// step. With no check after setup it starts no service and locks
+/// nothing (ADR-092, D3).
+#[test]
+fn probe_pod_locks_only_when_services_start() {
+    let rig = probe_rig();
+    let prepared = rig.prepare(&probe_config()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    rig.pods
+        .probe_checks(&prepared, &workspace(), &probe_files("type-finding"))
+        .expect("probe");
+    let execs = execs_since(&rig, from);
+    assert_eq!(lock_counts(&execs), (1, 0, 0));
+    let locked = execs.iter().position(|(c, _)| is_lock(c)).expect("lock");
+    let setup = execs
+        .iter()
+        .position(|(c, _)| c.program == "/fake/step")
+        .expect("setup");
+    assert!(locked < setup, "{execs:?}");
+
+    let early = with_check_tables(&check_table_at("lint", "\"--exit=0\"", 1, false));
+    let prepared = rig.prepare(&early).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    rig.pods
+        .probe_checks(&prepared, &workspace(), &[])
+        .expect("probe");
+    assert_eq!(lock_counts(&execs_since(&rig, from)), (0, 0, 0));
+    assert!(
+        !rig.sandbox.calls()[from..]
+            .iter()
+            .any(|c| matches!(c, Call::Start { .. }))
+    );
+}
+
+/// An `Agent` pod without the tally's broker is not locked and ends no
+/// session: the debugging agent keeps the superuser (ADR-092, D3).
+#[test]
+fn agent_pod_keeps_the_superuser() {
+    for brokers in [Vec::new(), vec![broker("gateway")]] {
+        let rig = Rig::new();
+        let prepared = rig.prepare(&green()).expect("prepare");
+        let pod = rig
+            .pods
+            .open(&prepared, Phase::Agent, &workspace(), brokers)
+            .expect("open agent");
+        assert_eq!(lock_counts(&execs_since(&rig, 0)), (0, 0, 1));
+        rig.pods.close(&pod).expect("close");
+    }
+}
+
+/// An `Agent` pod with the tally's broker is locked as a `Verify` pod is
+/// (ADR-092, D3).
+#[test]
+fn tally_pod_is_locked() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&green()).expect("prepare");
+    let pod = rig
+        .pods
+        .open(
+            &prepared,
+            Phase::Agent,
+            &workspace(),
+            vec![broker(TALLY_BROKER)],
+        )
+        .expect("open a tally pod");
+    assert_eq!(lock_counts(&execs_since(&rig, 0)), (1, 1, 0));
+    rig.pods.close(&pod).expect("close");
+}
+
+/// A service outside `[data] container`, and a service without `[data]`,
+/// refuse a `Verify` pod through `open`, `open_checked` and
+/// `probe_checks`, and a tally pod, before any pod exists (ADR-092, D5).
+#[test]
+fn service_outside_data_is_refused_in_verify_pods() {
+    for (config, why) in [
+        (
+            data_beside_the_service(true),
+            "service 0 runs in the container \"db\", not in [data] container \"app\"",
+        ),
+        (
+            without_data(true),
+            "service 0 runs in a configuration without [data]",
+        ),
+    ] {
+        let rig = Rig::new();
+        let prepared = rig.prepare(&config).expect("prepare");
+        let creates = rig.sandbox.creates();
+        let refused = |got: Result<ReplicaPodId, ReplicaError>| {
+            assert!(
+                matches!(&got, Err(ReplicaError::Config { detail })
+                    if detail.starts_with(why) && detail.ends_with("(ADR-092, D5)")),
+                "{got:?}"
+            );
+        };
+        refused(
+            rig.pods
+                .open(&prepared, Phase::Verify, &workspace(), Vec::new()),
+        );
+        refused(
+            rig.pods
+                .open_checked(&prepared, &workspace())
+                .map(|(pod, _)| pod),
+        );
+        refused(
+            rig.pods
+                .probe_checks(&prepared, &workspace(), &[])
+                .map(|_| ReplicaPodId::new(String::from("none"))),
+        );
+        refused(rig.pods.open(
+            &prepared,
+            Phase::Agent,
+            &workspace(),
+            vec![broker(TALLY_BROKER)],
+        ));
+        assert_eq!(rig.sandbox.creates(), creates, "no pod was created");
+    }
+}
+
+/// The configurations [`service_outside_data_is_refused_in_verify_pods`]
+/// refuses still open as an `Agent` pod without the tally's broker, which
+/// is not locked (ADR-092, D5).
+#[test]
+fn agent_pod_keeps_services_outside_data() {
+    for config in [data_beside_the_service(false), without_data(false)] {
+        let rig = Rig::new();
+        let prepared = rig.prepare(&config).expect("prepare");
+        let pod = rig
+            .pods
+            .open(
+                &prepared,
+                Phase::Agent,
+                &workspace(),
+                vec![broker("gateway")],
+            )
+            .expect("an Agent pod opens");
+        assert_eq!(lock_counts(&execs_since(&rig, 0)).0, 0);
+        rig.pods.close(&pod).expect("close");
+        rig.pods.release(&prepared).expect("release");
+    }
+}
+
+/// A locked pod sizes the data directory the lock printed: no other read
+/// of it, and `stat` measures that path (ADR-092, D6).
+#[test]
+fn sizing_takes_the_directory_from_the_lock() {
+    let rig = Rig::knobs(|k| k.data_directory = b"/srv/locked|dir\n".to_vec());
+    let pod = rig.open(&green()).expect("open");
+    let execs = execs_since(&rig, 0);
+    assert_eq!(lock_counts(&execs), (1, 1, 0));
+    let stat = execs
+        .iter()
+        .find(|(c, _)| c.args.get(1).map(String::as_str) == Some(crate::pod::STAT_SCRIPT))
+        .expect("the free-space read");
+    assert_eq!(stat.0.args[2..], ["sh", "/srv/locked|dir"]);
+    rig.pods.close(&pod).expect("close");
+}
+
+/// A pod that is not locked reads the data directory as the data role
+/// right after the services are healthy and before setup, and sizes that
+/// path (ADR-092, D6); a directory the reader refuses ends the open there.
+#[test]
+fn sizing_reads_the_directory_after_health() {
+    let rig = Rig::knobs(|k| k.data_directory = b"/srv/agent\n".to_vec());
+    let prepared = rig.prepare(&green()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    let pod = rig
+        .pods
+        .open(&prepared, Phase::Agent, &workspace(), Vec::new())
+        .expect("open agent");
+    let execs: Vec<_> = execs_since(&rig, from)
+        .into_iter()
+        .map(|(c, _)| c)
+        .collect();
+    let read = execs.iter().position(is_directory_read).expect("the read");
+    let health = execs
+        .iter()
+        .rposition(|c| c.program == "/fake/health")
+        .expect("health");
+    let setup = execs
+        .iter()
+        .position(|c| c.program == "/fake/step")
+        .expect("setup");
+    assert_eq!(read, health + 1, "{execs:?}");
+    assert!(read < setup);
+    assert_eq!(execs[read].container.as_str(), "db");
+    let stat = execs
+        .iter()
+        .find(|c| c.args.get(1).map(String::as_str) == Some(crate::pod::STAT_SCRIPT))
+        .expect("the free-space read");
+    assert_eq!(stat.args[2..], ["sh", "/srv/agent"]);
+    rig.pods.close(&pod).expect("close");
+
+    let rig = Rig::knobs(|k| k.data_directory = b"relative\n".to_vec());
+    let prepared = rig.prepare(&green()).expect("prepare");
+    let got = rig
+        .pods
+        .open(&prepared, Phase::Agent, &workspace(), Vec::new());
+    assert!(matches!(&got, Err(ReplicaError::Data { .. })), "{got:?}");
+    assert!(
+        !rig.sandbox
+            .execs()
+            .iter()
+            .any(|c| c.program == "/fake/step")
+    );
+    assert_eq!(rig.sandbox.live_pods(), 0);
 }

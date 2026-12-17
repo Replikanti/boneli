@@ -11,8 +11,9 @@
 //!   `postgres` without superuser; `boneli_superuser` refused over
 //!   `127.0.0.1` and over the `/tmp` socket; `COPY ... TO PROGRAM` refused
 //!   with 42501; nothing on port 7357; no client backend but the harness's;
-//!   the data step's answer 42501; the lock and the session end each ran
-//!   once. Then the control: the harness starts the same server with
+//!   the data step's answer 42501; the lock run again as the data role
+//!   refused by its own superuser check; the lock and the session end
+//!   each ran once. Then the control: the harness starts the same server with
 //!   `Sandbox::start` in `db`, and the first container reads its preload,
 //!   so the channel works in a locked pod and the lock is what stops it.
 //! - **Pod 2** (`Agent`, no broker): the same configuration keeps its
@@ -32,7 +33,7 @@ use boneli_app::{
 };
 use boneli_data_postgres::PostgresData;
 use boneli_oci::OciImageStore;
-use boneli_replica_toml::ReplicaPods;
+use boneli_replica_toml::{ReplicaPods, server_lock};
 use boneli_sandbox_linux::LinuxSandbox;
 
 use super::{
@@ -133,6 +134,13 @@ impl Sandbox for Execs {
 
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
         self.pod.export(id)
+    }
+
+    fn export_with_skipped(
+        &self,
+        id: &SandboxId,
+    ) -> Result<boneli_app::WorkspaceExport, SandboxError> {
+        self.pod.export_with_skipped(id)
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
@@ -251,9 +259,10 @@ const BACKENDS: &str = "SELECT backend_type, usesysid IS NULL, pid = pg_catalog.
 const OTHER_CLIENTS: &str = "SELECT count(*) FROM pg_catalog.pg_stat_activity \
      WHERE backend_type = 'client backend' AND pid <> pg_catalog.pg_backend_pid()";
 
-/// The text the lock's exec carries, and the session end's.
-const LOCK_MARK: &str = "boneli_lock";
-const SESSION_END_MARK: &str = "'client backend'";
+/// The text the lock's exec carries, and the session end's after the
+/// data steps: only that one runs the probe (ADR-092, D1 and D4).
+const LOCK_MARK: &str = server_lock::LOCK_SCRIPT;
+const SESSION_END_MARK: &str = server_lock::PROBE_NO_PROGRAM;
 
 /// What a check found next to what it must be.
 struct Outcomes(Vec<(String, String, bool)>);
@@ -367,6 +376,20 @@ fn server_lock() {
         "pod 1: COPY TO PROGRAM as postgres",
         program.shown(),
         !program.ok() && program.stderr().contains("42501"),
+    );
+    // The lock again, as the data role it left: refused by its own
+    // superuser check, in one transaction that commits nothing.
+    let again = psql_as(
+        &pods,
+        &pod,
+        "127.0.0.1",
+        "postgres",
+        &server_lock::lock_statement(60_000),
+    );
+    outcomes.check(
+        "pod 1: the lock as the locked data role",
+        again.shown(),
+        !again.ok() && again.stderr().contains("the data role is no superuser"),
     );
     let fetch = loopback_fetch();
     let port = run(&pods, &pod, "app", "/usr/local/bin/node", &["-e", &fetch]);

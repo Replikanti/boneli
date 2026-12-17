@@ -170,3 +170,29 @@ stop-gap until the sandbox can pass an input to a command (#13).
   compresses, so its database is larger than its dump.
 - **`memory_bytes`** of the pod must cover the workspace and every
   container's `tmp_bytes` and `shm_bytes` (`PodLimits::check`).
+
+## The role in gate pods
+
+In every `Verify` pod, and in the env builder's pods with the tally's
+broker, the replica's database server is locked before any code of the
+tree under verification runs (ADR-092). Right after the services are
+healthy, the pod adapter runs one fixed SQL lock as your `[data]` role:
+
+- the role must be the server's superuser at that moment (the shipped
+  replicas start PostgreSQL with `initdb -U postgres --auth=trust`);
+- it is renamed to `boneli_superuser` and can no longer log in, and every
+  other role is made `NOLOGIN` too;
+- a new role with the old name gets `LOGIN CREATEDB` and nothing else,
+  with the old password hash when there was one, so `[data] url` and
+  your scripts keep working unchanged;
+- every client session the open started is ended, after the lock and
+  again after the data steps.
+
+So in these pods the setup steps, the data steps, the restore and the
+test runs use a role without superuser. A dump that needs a superuser to
+restore (an extension that is not trusted, `ALTER SYSTEM`, a role it
+creates) fails the open as `Data`; restore it without owners and
+privileges, as the adapter does (`pg_restore --no-owner
+--no-privileges`). The names `boneli_lock` and `boneli_superuser` are
+reserved, and a configuration of such pods may run a service only in the
+`[data]` container. The debugging agent's own pod keeps the superuser.

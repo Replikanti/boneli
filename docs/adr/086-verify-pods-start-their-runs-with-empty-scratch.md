@@ -232,7 +232,8 @@ measured on a build).
    (operator decision on PR #318). It has to be on the server's side:
    another role in the data steps' and the runs' URLs does not help
    while any process in the pod can still log in as the superuser over
-   loopback.
+   loopback. Closed by ADR-092 for a process the server starts and for a
+   session that outlives its client.
 
 ## Consequences
 
