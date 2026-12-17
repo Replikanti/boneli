@@ -3544,16 +3544,16 @@
    "title": "Flaky host test: test_guard::assert_no_children_names_a_live_child saw a live sh child of another test",
    "epic": null,
    "order": 139,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "8fc94910",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-17T14:01:52+00:00",
+   "pr": 343,
+   "note": "PR #343 open",
+   "updated_at": "2026-12-17T15:34:04+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3643,14 +3643,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T20:29:55+00:00",
-   "issue": 314,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "68daa916",
-   "note": null
-  },
   {
    "at": "2026-12-16T21:07:19+00:00",
    "issue": 316,
@@ -4042,6 +4034,14 @@
    "to": "pr-review",
    "by": "711cd172",
    "note": "PR 1 of 7; review run 1 of 3: 4 findings, fix round 1 running"
+  },
+  {
+   "at": "2026-12-17T15:34:04+00:00",
+   "issue": 337,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #343 open"
   }
  ],
  "open": [
@@ -4076,7 +4076,7 @@
   342
  ],
  "xopen": [],
- "updated_at": "2026-12-17T14:53:00+00:00",
+ "updated_at": "2026-12-17T15:34:04+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
