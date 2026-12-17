@@ -27,7 +27,7 @@ use boneli_app::{
     Selection, Source, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord,
     TallySession, TestCase, TestReport, TreePath, WorkspaceBytes,
 };
-use boneli_app::{Broker, CaseOutcome, CodeCheck, CodeCheckRun, ExcludedFiles};
+use boneli_app::{Broker, CaseOutcome, CodeCheck, CodeCheckRun, ExcludedFiles, WorkspaceExport};
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, CommitSha, EvidenceRef, Patch, RunId, SuitePlan,
     UnreadablePath,
@@ -140,18 +140,37 @@ pub fn every_replica_error() -> Vec<ReplicaError> {
     let mut next = Some(ReplicaError::Config { detail: detail() });
     while let Some(error) = next {
         next = match &error {
-            ReplicaError::Config { .. } => Some(ReplicaError::Prepare { detail: detail() }),
+            ReplicaError::Config { .. } => Some(ReplicaError::Prepare {
+                detail: detail(),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
+            }),
             ReplicaError::Prepare { .. } => Some(ReplicaError::Unhealthy {
                 service: String::from("db"),
                 detail: detail(),
             }),
-            ReplicaError::Unhealthy { .. } => Some(ReplicaError::Setup { detail: detail() }),
-            ReplicaError::Setup { .. } => Some(ReplicaError::Data { detail: detail() }),
-            ReplicaError::Data { .. } => Some(ReplicaError::NoReport { detail: detail() }),
+            ReplicaError::Unhealthy { .. } => Some(ReplicaError::Setup {
+                detail: detail(),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
+            }),
+            ReplicaError::Setup { .. } => Some(ReplicaError::Data {
+                detail: detail(),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
+            }),
+            ReplicaError::Data { .. } => Some(ReplicaError::NoReport {
+                detail: detail(),
+                origin: boneli_app::FaultOrigin::Host,
+            }),
             ReplicaError::NoReport { .. } => Some(ReplicaError::Selection { detail: detail() }),
             ReplicaError::Selection { .. } => Some(ReplicaError::UnknownPrepared),
             ReplicaError::UnknownPrepared => Some(ReplicaError::UnknownPod),
-            ReplicaError::UnknownPod => Some(ReplicaError::Failed { detail: detail() }),
+            ReplicaError::UnknownPod => Some(ReplicaError::Failed {
+                detail: detail(),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
+            }),
             ReplicaError::Failed { .. } => None,
         };
         all.push(error);
@@ -543,6 +562,11 @@ impl Replica for Recording<'_, MemoryReplica> {
     }
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
         self.replica(BuildCall::Export, || self.inner.export(pod))
+    }
+    /// Only the gates read the listing (ADR-089); the env builder never
+    /// calls it, so it has no fault point.
+    fn export_with_skipped(&self, pod: &ReplicaPodId) -> Result<WorkspaceExport, ReplicaError> {
+        self.inner.export_with_skipped(pod)
     }
     fn adopt(
         &self,
@@ -936,6 +960,8 @@ pub fn sound() -> ReplicaScript {
         data_fails: false,
         overlapping: false,
         suite_pipelines: Vec::new(),
+        scratch: None,
+        skipped_nodes: Vec::new(),
     }
 }
 

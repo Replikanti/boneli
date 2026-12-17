@@ -54,6 +54,7 @@ use boneli_sandbox_linux::{LinuxSandbox, SHIM_PATH};
 use boneli_store_fs::FsStore;
 use boneli_workspace::DEFAULT_MAX_NODES;
 
+use super::bench::classify::{CallLog, RecAgent, RecEgress, RecGit, RecReplica, RecTally};
 use super::egress::EgressProcess;
 use super::tally::SocketTally;
 use super::{
@@ -698,6 +699,22 @@ impl Replica for Metered<'_> {
         }
         out
     }
+    fn export_with_skipped(
+        &self,
+        pod: &ReplicaPodId,
+    ) -> Result<boneli_app::WorkspaceExport, ReplicaError> {
+        let out = self.timed("export_with_skipped", || {
+            self.inner.export_with_skipped(pod)
+        });
+        if let Ok(export) = &out {
+            self.meter
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .export_bytes
+                .push(export.workspace.len() as u64);
+        }
+        out
+    }
     fn adopt(
         &self,
         config: &ReplicaConfig,
@@ -974,6 +991,20 @@ impl Rig {
         agent: &dyn EnvironmentAgent,
         operator: Option<ReplicaConfig>,
     ) -> BuildRun {
+        self.onboard_logged(label, agent, operator, None)
+    }
+
+    /// [`Rig::onboard`], with every port call of the build also recorded
+    /// in `log` when one is given (the benchmark's class, #15, ADR-078
+    /// D6): the agent, the replica adapter (around `Metered`), git, the
+    /// egress and the tally.
+    pub fn onboard_logged(
+        &self,
+        label: &'static str,
+        agent: &dyn EnvironmentAgent,
+        operator: Option<ReplicaConfig>,
+        log: Option<&CallLog>,
+    ) -> BuildRun {
         let attempt = AtomicU32::new(0);
         let metered = Metered::counting(&self.pods, &attempt);
         let egress_before = self.egress.closed().len();
@@ -987,12 +1018,28 @@ impl Rig {
             attempt: &attempt,
             closed: Mutex::new(Vec::new()),
         };
+        let fallback = CallLog::default();
+        let log = log.unwrap_or(&fallback);
+        let rec_agent = RecAgent { inner: &agent, log };
+        let rec_replica = RecReplica {
+            inner: &metered,
+            log,
+        };
+        let rec_git = RecGit {
+            inner: &self.git,
+            log,
+        };
+        let rec_egress = RecEgress {
+            inner: &self.egress as &dyn EgressPort,
+            log,
+        };
+        let rec_tally = RecTally { inner: &tally, log };
         let builder = BuildEnvironment {
-            agent: &agent,
-            replica: &metered,
-            git: &self.git,
-            egress: &self.egress as &dyn EgressPort,
-            tally: &tally,
+            agent: &rec_agent,
+            replica: &rec_replica,
+            git: &rec_git,
+            egress: &rec_egress,
+            tally: &rec_tally,
             builds: &self.builds,
             evidence: &self.evidence,
             clock: &self.clock,
@@ -1037,6 +1084,29 @@ impl Rig {
     /// One baseline of `config` in a fresh `Verify` pod on the commit, with
     /// its prepare through an egress session of its own hosts.
     pub fn check_run(&self, config: &ReplicaConfig) -> CheckRun {
+        self.check_run_logged(config, None)
+    }
+
+    /// [`Rig::check_run`], with its replica, git and egress calls also
+    /// recorded in `log` when one is given (the benchmark's `clock_bound`
+    /// and adapter faults, #15, ADR-078 D5 and D6).
+    pub fn check_run_logged(&self, config: &ReplicaConfig, log: Option<&CallLog>) -> CheckRun {
+        let fallback = CallLog::default();
+        let log = log.unwrap_or(&fallback);
+        let ports = CheckPorts {
+            pods: &RecReplica {
+                inner: &self.pods,
+                log,
+            },
+            git: &RecGit {
+                inner: &self.git,
+                log,
+            },
+            egress: &RecEgress {
+                inner: &self.egress as &dyn EgressPort,
+                log,
+            },
+        };
         let started = Instant::now();
         let mut run = CheckRun {
             green: false,
@@ -1047,20 +1117,26 @@ impl Rig {
             baseline_ms: 0,
             failure: None,
         };
-        if let Err(e) = self.check_run_into(config, &mut run) {
+        if let Err(e) = self.check_run_into(config, &mut run, &ports) {
             run.failure = Some(e);
         }
         run.wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         run
     }
 
-    fn check_run_into(&self, config: &ReplicaConfig, run: &mut CheckRun) -> Result<(), String> {
+    fn check_run_into(
+        &self,
+        config: &ReplicaConfig,
+        run: &mut CheckRun,
+        ports: &CheckPorts<'_>,
+    ) -> Result<(), String> {
         let checkout = self
             .git
             .fetch_base(&self.repo, &self.commit)
             .map_err(|e| format!("fetch: {e}"))?;
         let workspace = WorkspaceBytes::new(
-            self.git
+            ports
+                .git
                 .snapshot(&checkout)
                 .map_err(|e| format!("snapshot: {e}"))?,
         );
@@ -1072,24 +1148,32 @@ impl Rig {
             None
         } else {
             Some(
-                self.egress
+                ports
+                    .egress
                     .open(&hosts)
                     .map_err(|e| format!("egress: {e}"))?,
             )
         };
-        let report = self.pods.prepare(
+        let report = ports.pods.prepare(
             config,
             &workspace,
             session.as_ref().map(|s| s.broker.clone()),
         );
         if let Some(session) = &session {
-            self.egress
+            ports
+                .egress
                 .close(session)
                 .map_err(|e| format!("egress close: {e}"))?;
         }
         let prepared = report.result.map_err(|e| format!("prepare: {e}"))?;
-        let suites = self.pods.suites(config).map_err(|e| format!("suites: {e}"));
-        let tree = self.git.files(&checkout).map_err(|e| format!("files: {e}"));
+        let suites = ports
+            .pods
+            .suites(config)
+            .map_err(|e| format!("suites: {e}"));
+        let tree = ports
+            .git
+            .files(&checkout)
+            .map_err(|e| format!("files: {e}"));
         let tested = suites.and_then(|suites| {
             let tree = tree?.files;
             // A pod in its own: a pod holds at most `max_live_copies`
@@ -1105,7 +1189,7 @@ impl Rig {
                     .test(&pod, &RunId::new(run.to_owned()), selection)
                     .map_err(|e| format!("test {run}: {e}"));
                 let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let closed = self.pods.close(&pod).map_err(|e| format!("close: {e}"));
+                let closed = ports.pods.close(&pod).map_err(|e| format!("close: {e}"));
                 let out = out?;
                 closed?;
                 Ok::<_, String>((out, ms))
@@ -1178,6 +1262,13 @@ impl Rig {
         }
         Ok(())
     }
+}
+
+/// The ports a check run calls.
+struct CheckPorts<'a> {
+    pods: &'a dyn Replica,
+    git: &'a dyn Git,
+    egress: &'a dyn EgressPort,
 }
 
 /// Where a check run's passes per file come from.

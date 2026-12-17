@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use boneli_app::{
-    Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, CheckCommand,
-    ExcludedFiles, ExitStatus, FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES,
-    PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile,
-    ProbedChecks, PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError,
-    ReplicaPodId, RunData, SandboxId, Selection, SuiteInfo, SuiteRun, TALLY_BROKER, TestCase,
-    TestReport, TreePath, WorkspaceBytes, adopted_values, holds_plant, plant_problem,
+    Adoption, AgentPolicy, Broker, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome, CatalogueImage,
+    CheckCommand, ExcludedFiles, ExitStatus, FailureKind, ImageOrigin, Limits,
+    MAX_ADOPTED_CONFIG_BYTES, NamedFiles, PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, Phase, PodLimits,
+    PrepareReport, PreparedId, ProbeFile, ProbedChecks, PulledExemption, Refusals, RelativePath,
+    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId, Selection, SkippedNode,
+    SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport, TreePath, WorkspaceBytes,
+    WorkspaceExport, adopted_values, holds_plant, output_names, plant_problem,
 };
-use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun};
+use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun, FaultOrigin};
 use boneli_domain::RunId;
 
 use crate::git::{Tree, pack_tree, unpack_tree};
@@ -322,6 +323,153 @@ pub struct ReplicaScript {
     /// suite name, when it differs from [`pipeline`](ReplicaScript::pipeline):
     /// a rerun or a retry in one suite only (#303).
     pub suite_pipelines: Vec<(String, Pipeline)>,
+    /// What its open writes outside the workspace in the first container
+    /// and what its suites and checks make of it (#299, ADR-086); `None`,
+    /// nothing.
+    pub scratch: Option<ScriptScratch>,
+    /// The nodes every opened pod's workspace holds that the export skips
+    /// (ADR-089, D1): what `export_with_skipped` lists, strictly in the
+    /// order of [`SkippedNode::tree_cmp`]. This adapter models them by
+    /// name and kind only; `export` and the tree never see them.
+    pub skipped_nodes: Vec<SkippedNode>,
+}
+
+/// What a [`ReplicaScript`]'s open writes outside the workspace, into
+/// the scratch storage of its first container (`/tmp`, `/dev/shm`), as
+/// absolute paths, and what its suites and checks read there (#299,
+/// ADR-086). A pod holds the files and the folders written so far; the
+/// adapter's reset ([`ScratchReset`]) removes them all and makes
+/// [`ScriptScratch::folders`] again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScriptScratch {
+    /// The files a code check before setup writes, in `open_checked` and
+    /// `probe_checks`.
+    pub checks: Vec<String>,
+    /// The files setup writes.
+    pub setup: Vec<String>,
+    /// The files the data steps write.
+    pub data: Vec<String>,
+    /// The folders setup makes, which the reset makes again: the suites'
+    /// `HOME`.
+    pub folders: Vec<String>,
+    /// Per suite, in the order of [`ReplicaScript::suites`], what fails a
+    /// case of its run: a suite without an entry reads nothing there.
+    pub runs: Vec<ScratchRun>,
+    /// The code checks after setup that report findings when any file is
+    /// there when they run.
+    pub findings: Vec<CodeCheck>,
+    /// Setup leaves an entry nothing in the pod can remove: every reset
+    /// fails.
+    pub stuck: bool,
+}
+
+/// What fails one case of a suite's run in the scratch storage.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScratchRun {
+    /// A case fails when one of these files is there.
+    pub fails_on: Vec<String>,
+    /// A case fails when one of these folders is missing.
+    pub needs: Vec<String>,
+    /// A case fails when one of these files is missing: state setup
+    /// leaves for the suites (a `git config --global` beneath `HOME`).
+    pub needs_files: Vec<String>,
+}
+
+/// Where a [`MemoryReplica`] empties the scratch storage of a pod's first
+/// container (#299, ADR-086). [`ScratchReset::default`] is the port's
+/// rule: every pod of [`empties_scratch`], a `Verify` pod or an `Agent`
+/// pod with the tally's broker, is reset right after its setup steps,
+/// before any later check (in `probe_checks` only when one follows), and
+/// once more as the open's last step; both roots; the folders made again;
+/// an entry that stays fails the open with `Setup`; any other `Agent` pod
+/// is never reset. The contract's mutants weaken one field each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScratchReset {
+    /// `Verify` pods are reset at all.
+    pub verify_pods: bool,
+    /// `Agent` pods with the tally's broker are reset, as `Verify` pods.
+    pub tally_pods: bool,
+    /// Every `Agent` pod is reset too, where `Verify` pods are.
+    pub agent_pods: bool,
+    /// The reset right after setup.
+    pub after_setup: bool,
+    /// The reset at the end of the open.
+    pub at_the_end: bool,
+    /// The reset after setup in `probe_checks`, when a check follows.
+    pub probe: bool,
+    /// `/dev/shm` is emptied as well as `/tmp`.
+    pub shm: bool,
+    /// The folders are made again.
+    pub folders: bool,
+    /// An entry that stays fails the open.
+    pub fails_on_stuck: bool,
+}
+
+impl Default for ScratchReset {
+    fn default() -> ScratchReset {
+        ScratchReset {
+            verify_pods: true,
+            tally_pods: true,
+            agent_pods: false,
+            after_setup: true,
+            at_the_end: true,
+            probe: true,
+            shm: true,
+            folders: true,
+            fails_on_stuck: true,
+        }
+    }
+}
+
+/// Whether the port's rule empties a pod's scratch storage (#299,
+/// ADR-086, D1): a `Verify` pod, and an `Agent` pod with the tally's
+/// broker, the env builder's counted and P1 pods, whose runs decide
+/// whether a configuration is adopted for the gates' pods.
+fn empties_scratch(phase: Phase, brokers: &[Broker]) -> bool {
+    phase == Phase::Verify || brokers.iter().any(|b| b.name.as_str() == TALLY_BROKER)
+}
+
+/// A pod's scratch storage: its files and its folders.
+#[derive(Clone, Debug, Default)]
+struct Scratch {
+    files: BTreeSet<String>,
+    folders: BTreeSet<String>,
+}
+
+impl Scratch {
+    fn write(&mut self, script: Option<&ScriptScratch>, pick: fn(&ScriptScratch) -> &Vec<String>) {
+        if let Some(s) = script {
+            self.files.extend(pick(s).iter().cloned());
+        }
+    }
+
+    /// The reset of `how` on a pod of `script`, at `when`: `Setup` when an
+    /// entry stays and `how` fails on that.
+    fn reset(
+        &mut self,
+        script: Option<&ScriptScratch>,
+        how: ScratchReset,
+        when: &str,
+    ) -> Result<(), ReplicaError> {
+        let Some(script) = script else {
+            return Ok(());
+        };
+        if script.stuck && how.fails_on_stuck {
+            // The workload's entry stayed beneath its own scratch (ADR-087).
+            return Err(ReplicaError::Setup {
+                detail: format!("scratch reset {when}: an entry stayed"),
+                origin: FaultOrigin::Workload,
+                timed_out: false,
+            });
+        }
+        let kept = |p: &String| !how.shm && p.starts_with("/dev/shm/");
+        self.files.retain(kept);
+        self.folders.retain(kept);
+        if how.folders {
+            self.folders.extend(script.folders.iter().cloned());
+        }
+        Ok(())
+    }
 }
 
 /// One code check of a [`ReplicaScript`] and what its command does on a
@@ -355,6 +503,14 @@ pub struct ScriptCheck {
     pub finds_plants: bool,
     /// Whether it ends as [`ScriptCheck::otherwise`] on every workspace.
     pub ignores_input: bool,
+    /// Whether its output names each file it reads that holds a finding
+    /// line or, under [`ScriptCheck::finds_plants`], its plant, as
+    /// `<path>:1:1 <word>-finding`, at the start (#314, ADR-091 D2); a
+    /// check that ignores its input names none.
+    pub names_files: bool,
+    /// How many bytes of other output follow the names: more than
+    /// [`CODE_CHECK_TAIL_BYTES`] push them out of [`CodeCheckRun::tail`].
+    pub trailing_bytes: usize,
     /// Its wall time and output bounds: an agent's configuration holds
     /// them to the policy's `max_command` (ADR-080, D7).
     pub limits: Limits,
@@ -406,10 +562,14 @@ fn files_of(tree: Option<&Tree>, bytes: &[u8]) -> Files {
     }
 }
 
-/// The run of `declared` on a workspace of `files`.
-fn judge(declared: &ScriptCheck, files: &Files) -> CodeCheckRun {
+/// The run of `declared` on a workspace of `files`, with its whole
+/// output: the names of the files it found something in, when it names
+/// them ([`ScriptCheck::names_files`]), then its trailing bytes, then a
+/// line with its outcome; the run's tail is the output's last
+/// [`CODE_CHECK_TAIL_BYTES`].
+fn judge(declared: &ScriptCheck, files: &Files) -> (CodeCheckRun, Vec<u8>) {
     let word = declared.word();
-    let seen: Vec<&[u8]> = files
+    let seen: Vec<(Option<&[u8]>, &[u8])> = files
         .iter()
         .filter(|(path, _)| {
             declared.scope.is_empty()
@@ -420,33 +580,80 @@ fn judge(declared: &ScriptCheck, files: &Files) -> CodeCheckRun {
                         .any(|prefix| p.starts_with(prefix.as_bytes()))
                 })
         })
-        .map(|(_, content)| content.as_slice())
+        .map(|(path, content)| (path.as_deref(), content.as_slice()))
         .collect();
-    let holds = |line: String| seen.iter().any(|f| holds_line(f, &line));
-    let plant = || declared.finds_plants && seen.iter().any(|f| holds_plant(f, declared.check));
+    let finding = format!("{word}-finding");
+    let found = |f: &[u8]| {
+        holds_line(f, &finding) || (declared.finds_plants && holds_plant(f, declared.check))
+    };
+    let holds = |line: String| seen.iter().any(|(_, f)| holds_line(f, &line));
     let outcome = if declared.ignores_input {
         declared.otherwise
     } else if holds(format!("{word}-broken")) {
         CodeCheckOutcome::Broken
-    } else if holds(format!("{word}-finding")) || plant() {
+    } else if seen.iter().any(|(_, f)| found(f)) {
         CodeCheckOutcome::Findings
     } else {
         declared.otherwise
     };
     let status = ExitStatus::Code(declared.exit(outcome));
     let check = declared.check;
-    CodeCheckRun {
+    let mut output = Vec::new();
+    if declared.names_files && !declared.ignores_input {
+        for (path, content) in &seen {
+            if let Some(path) = path
+                && found(content)
+            {
+                output.extend_from_slice(path);
+                output.extend_from_slice(format!(":1:1 {finding}\n").as_bytes());
+            }
+        }
+    }
+    if declared.trailing_bytes > 0 {
+        output.extend(core::iter::repeat_n(b'.', declared.trailing_bytes));
+        output.push(b'\n');
+    }
+    output.extend_from_slice(format!("{check}: {outcome:?}").as_bytes());
+    let tail = &output[output.len().saturating_sub(CODE_CHECK_TAIL_BYTES)..];
+    let run = CodeCheckRun {
         check,
         status,
         outcome: CodeCheckOutcome::of(status, declared.failure_exit),
-        tail: format!("{check}: {outcome:?}"),
+        tail: String::from_utf8_lossy(tail).into_owned(),
         refusals: Refusals::none(),
+    };
+    (run, output)
+}
+
+/// `runs` with every check after setup that [`ScriptScratch::findings`]
+/// names reporting findings, when a file was in the scratch storage as
+/// it ran (#299, ADR-086).
+fn scratch_findings(script: &ReplicaScript, files_there: bool, runs: &mut [CodeCheckRun]) {
+    let Some(scratch) = &script.scratch else {
+        return;
+    };
+    if !files_there {
+        return;
+    }
+    for run in runs.iter_mut() {
+        let Some(declared) = script.checks.iter().find(|d| d.check == run.check) else {
+            continue;
+        };
+        if declared.after_setup && scratch.findings.contains(&run.check) {
+            run.status = ExitStatus::Code(declared.failure_exit);
+            run.outcome = CodeCheckOutcome::of(run.status, declared.failure_exit);
+            run.tail = format!("{}: Findings in the scratch storage", run.check);
+        }
     }
 }
 
 /// The runs of `declared`, lint first: a check before setup on `before`,
-/// one after it on `after` (ADR-075, D3).
-fn check_runs(declared: &[ScriptCheck], before: &Files, after: &Files) -> Vec<CodeCheckRun> {
+/// one after it on `after` (ADR-075, D3), each with its whole output.
+fn check_runs(
+    declared: &[ScriptCheck],
+    before: &Files,
+    after: &Files,
+) -> Vec<(CodeCheckRun, Vec<u8>)> {
     CodeCheck::ALL
         .into_iter()
         .filter_map(|c| declared.iter().find(|d| d.check == c))
@@ -466,8 +673,11 @@ fn set_up(
     for line in &script.setup_fails_on {
         let files = files_of(tree.as_ref(), workspace.as_bytes());
         if files.iter().any(|(_, content)| holds_line(content, line)) {
+            // A setup step of the configuration's own ended badly.
             return Err(ReplicaError::Setup {
                 detail: format!("setup fails on a file holding the line {line:?}"),
+                origin: FaultOrigin::Workload,
+                timed_out: false,
             });
         }
     }
@@ -476,6 +686,8 @@ fn set_up(
         if tree.as_ref().and_then(|t| t.get(&at)) != Some(bytes) {
             return Err(ReplicaError::Setup {
                 detail: format!("setup needs {:?} with its own bytes", path.as_str()),
+                origin: FaultOrigin::Workload,
+                timed_out: false,
             });
         }
     }
@@ -502,18 +714,36 @@ fn set_up(
 
 /// `files` split by what setup left of them in `tree`: those it left as
 /// they were, and the paths of those it changed or removed (ADR-080, D3).
+/// A file absent from the base was left as it was when nothing is at its
+/// path and no ancestor is a file (#314, ADR-091 D1): anything there is
+/// what setup made.
 fn left_by_setup(tree: Option<&Tree>, files: &[ProbeFile]) -> (Vec<ProbeFile>, Vec<RelativePath>) {
-    let (kept, changed): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|f| {
-        tree.is_none_or(|t| {
-            t.get(&TreePath::from(&f.path))
-                .is_some_and(|bytes| *bytes == f.base)
-        })
-    });
+    let (kept, changed): (Vec<_>, Vec<_>) =
+        files.iter().cloned().partition(|f| match (tree, &f.base) {
+            (None, _) => true,
+            (Some(t), Some(base)) => t.get(&TreePath::from(&f.path)) == Some(base),
+            (Some(t), None) => nothing_at(t, &f.path),
+        });
     (kept, changed.into_iter().map(|f| f.path).collect())
 }
 
+/// Whether nothing is at `path` in `tree` (no file, no directory a file
+/// lies beneath) and no ancestor of it is a file, so a new file can be
+/// made there (#314, ADR-091 D1).
+fn nothing_at(tree: &Tree, path: &RelativePath) -> bool {
+    let path = path.as_str().as_bytes();
+    tree.keys().all(|k| {
+        let k = k.as_bytes();
+        let beneath = k.len() > path.len() && k.starts_with(path) && k[path.len()] == b'/';
+        let above = path.len() > k.len() && path.starts_with(k) && path[k.len()] == b'/';
+        k != path && !beneath && !above
+    })
+}
+
 /// `tree` with each file's planted bytes written at its path, which must
-/// be a file of it (ADR-080, D3); no files leave any workspace as it is.
+/// be a file of it, or, for a file absent from the base, a path where
+/// [`nothing_at`] holds (ADR-080, D3; #314, ADR-091 D1); no files leave
+/// any workspace as it is.
 fn planted_over(tree: Option<Tree>, files: &[ProbeFile]) -> Result<Option<Tree>, ReplicaError> {
     if files.is_empty() {
         return Ok(tree);
@@ -525,10 +755,19 @@ fn planted_over(tree: Option<Tree>, files: &[ProbeFile]) -> Result<Option<Tree>,
     };
     for file in files {
         let at = TreePath::from(&file.path);
-        if !tree.contains_key(&at) {
+        let fits = match file.base {
+            Some(_) => tree.contains_key(&at),
+            None => nothing_at(&tree, &file.path),
+        };
+        if !fits {
             return Err(failed(format!(
-                "the probe's file {:?} is no file of the workspace",
-                file.path.as_str()
+                "the probe's file {:?} is {} the workspace",
+                file.path.as_str(),
+                if file.base.is_some() {
+                    "no file of"
+                } else {
+                    "not absent from"
+                }
             )));
         }
         tree.insert(at, file.planted.clone());
@@ -565,6 +804,11 @@ struct Pod {
     racy_ran: bool,
     /// The copy of the workspace a setup step kept ([`Pipeline::setup_copy`]).
     setup_copy: Option<Tree>,
+    /// What the open left in the first container's scratch storage
+    /// (#299, ADR-086).
+    scratch: Scratch,
+    /// Whether a file was there when the checks after setup ran.
+    scratch_at_checks: bool,
 }
 
 #[derive(Debug, Default)]
@@ -632,6 +876,8 @@ pub struct MemoryReplica {
     /// Every workspace `prepare` (`None`) and `open` (the pod's phase)
     /// got, in order.
     workspaces: Mutex<Vec<(Option<Phase>, Vec<u8>)>>,
+    /// Where it empties a pod's scratch storage (#299, ADR-086).
+    scratch_reset: ScratchReset,
 }
 
 impl Default for MemoryReplica {
@@ -664,9 +910,14 @@ fn refusing_policy() -> AgentPolicy {
     }
 }
 
+/// A `Failed` of this adapter: every one refuses what its caller asked
+/// (a plant, a layer, a workspace that is no packed tree), never what a
+/// configuration ran, so each is the host's (ADR-087).
 fn failed(detail: impl Into<String>) -> ReplicaError {
     ReplicaError::Failed {
         detail: detail.into(),
+        origin: FaultOrigin::Host,
+        timed_out: false,
     }
 }
 
@@ -685,7 +936,143 @@ impl MemoryReplica {
             tally: None,
             opens: Mutex::new(Vec::new()),
             workspaces: Mutex::new(Vec::new()),
+            scratch_reset: ScratchReset::default(),
         }
+    }
+
+    /// `open`, with the checks' runs when `checked` (`open_checked`):
+    /// the checks before setup write into the scratch storage then.
+    fn open_in(
+        &self,
+        prepared: &PreparedId,
+        phase: Phase,
+        workspace: &WorkspaceBytes,
+        brokers: Vec<Broker>,
+        checked: bool,
+    ) -> Result<ReplicaPodId, ReplicaError> {
+        lock(&self.workspaces).push((Some(phase), workspace.as_bytes().to_vec()));
+        let mut state = lock(&self.state);
+        let Some(index) = state.prepared.get(prepared).copied() else {
+            return Err(ReplicaError::UnknownPrepared);
+        };
+        match phase {
+            // The caller's call in the wrong shape: the host's (ADR-087).
+            Phase::Prepare => {
+                return Err(ReplicaError::Failed {
+                    detail: String::from("open makes Agent and Verify pods only"),
+                    origin: FaultOrigin::Host,
+                    timed_out: false,
+                });
+            }
+            Phase::Verify if !brokers.is_empty() => {
+                return Err(ReplicaError::Failed {
+                    detail: String::from("a Verify pod runs without any broker"),
+                    origin: FaultOrigin::Host,
+                    timed_out: false,
+                });
+            }
+            Phase::Agent | Phase::Verify => {}
+        }
+        let script = self.entry(&state, index);
+        let written = !script.setup_writes.is_empty();
+        let data_fails = script.data_fails;
+        let scratch_script = script.scratch.clone();
+        let scratch_script = scratch_script.as_ref();
+        let checks_before = script.checks.iter().any(|c| !c.after_setup);
+        let how = self.scratch_reset;
+        let resets = how.verify_pods
+            && match phase {
+                Phase::Verify => true,
+                _ if empties_scratch(phase, &brokers) => how.tally_pods,
+                _ => how.agent_pods,
+            };
+        // The scratch storage of the first container (#299, ADR-086):
+        // what the checks before setup and setup write, the reset after
+        // setup, what the data steps write, and the reset at the end.
+        let mut scratch = Scratch::default();
+        if checked && checks_before {
+            scratch.write(scratch_script, |s| &s.checks);
+        }
+        let set = set_up(script, workspace).and_then(|tree| {
+            scratch.write(scratch_script, |s| &s.setup);
+            if let Some(s) = scratch_script {
+                scratch.folders.extend(s.folders.iter().cloned());
+            }
+            if resets && how.after_setup {
+                scratch.reset(scratch_script, how, "after setup")?;
+            }
+            Ok(tree)
+        });
+        let scratch_at_checks = !scratch.files.is_empty();
+        let set = set.and_then(|tree| {
+            if data_fails {
+                return Err(ReplicaError::Data {
+                    detail: String::from("the script's data steps fail"),
+                    origin: FaultOrigin::Workload,
+                    timed_out: false,
+                });
+            }
+            scratch.write(scratch_script, |s| &s.data);
+            if resets && how.at_the_end {
+                scratch.reset(scratch_script, how, "at the end of the open")?;
+            }
+            Ok(tree)
+        });
+        if matches!(
+            set,
+            Err(ReplicaError::Setup { .. } | ReplicaError::Data { .. })
+        ) {
+            // The pod was created; a failed setup step, reset or data
+            // step destroys it.
+            state.pods_created = state.pods_created.saturating_add(1);
+        }
+        let tree = set?;
+        let setup_copy = match self.entry(&state, index).pipeline.setup_copy {
+            None => None,
+            Some(SetupCopy::Whole) => tree.clone(),
+            Some(SetupCopy::WithoutTokens) => tree.clone().map(|mut copy| {
+                copy.retain(|path, _| !path.as_bytes().windows(5).any(|w| w == b"-run-"));
+                copy
+            }),
+        };
+        state.pods_created = state.pods_created.saturating_add(1);
+        let n = state.issue();
+        let id = ReplicaPodId::new(format!("pod-{n}"));
+        let pod = Pod {
+            prepared: prepared.clone(),
+            sandbox: SandboxId::new(format!("sandbox-{n}")),
+            copies: Vec::new(),
+            workspace: workspace.as_bytes().to_vec(),
+            tree,
+            written,
+            planted: Vec::new(),
+            outside: BTreeSet::new(),
+            tally: brokers
+                .iter()
+                .find(|b| b.name.as_str() == TALLY_BROKER)
+                .map(|b| b.socket.clone()),
+            sent: Vec::new(),
+            racy_ran: false,
+            setup_copy,
+            scratch,
+            scratch_at_checks,
+        };
+        lock(&self.opens).push((
+            phase,
+            brokers
+                .iter()
+                .map(|b| String::from(b.name.as_str()))
+                .collect(),
+        ));
+        state.pods.insert(id.clone(), pod);
+        Ok(id)
+    }
+
+    /// The adapter emptying a pod's scratch storage as `reset` says
+    /// (#299, ADR-086); without it, as [`ScratchReset::default`].
+    pub fn with_scratch_reset(mut self, reset: ScratchReset) -> MemoryReplica {
+        self.scratch_reset = reset;
+        self
     }
 
     /// The adapter with the tally behind the brokers named `tally` its
@@ -906,8 +1293,11 @@ impl MemoryReplica {
             return Ok(data.clone());
         }
         if u64::try_from(entry.copies.len()).unwrap_or(u64::MAX) >= max {
+            // The configuration's own bound.
             return Err(ReplicaError::Data {
                 detail: format!("the pod holds {max} live copies, its bound"),
+                origin: FaultOrigin::Workload,
+                timed_out: false,
             });
         }
         let n = state.issue();
@@ -1077,6 +1467,7 @@ fn first_with(
 fn no_report(suite: &str) -> ReplicaError {
     ReplicaError::NoReport {
         detail: format!("suite {suite:?} exited 0 and wrote no report"),
+        origin: FaultOrigin::Workload,
     }
 }
 
@@ -1617,6 +2008,7 @@ fn unhandled(suite: &str) -> ReplicaError {
             "suite {suite:?} exited with {MEMORY_FAILURE_EXIT} on an unhandled error, and its \
              report holds no failed case"
         ),
+        origin: FaultOrigin::Workload,
     }
 }
 
@@ -1655,6 +2047,37 @@ fn suite_run(
     run.cases.extend(planted.cases);
     if run.status == ExitStatus::Code(0) && planted_failure {
         run.status = ExitStatus::Code(MEMORY_FAILURE_EXIT);
+    }
+    // What the open left in the scratch storage and this suite reads
+    // (#299, ADR-086).
+    if let Some(rule) = script.scratch.as_ref().and_then(|s| s.runs.get(index)) {
+        let found = rule
+            .fails_on
+            .iter()
+            .filter(|f| pod.scratch.files.contains(*f))
+            .map(|f| format!("reads {f}"));
+        let missing = rule
+            .needs
+            .iter()
+            .filter(|f| !pod.scratch.folders.contains(*f))
+            .map(|f| format!("needs the folder {f}"));
+        let absent = rule
+            .needs_files
+            .iter()
+            .filter(|f| !pod.scratch.files.contains(*f))
+            .map(|f| format!("needs the file {f}"));
+        let failures: Vec<String> = found.chain(missing).chain(absent).collect();
+        for name in &failures {
+            run.cases.push(TestCase {
+                file: String::from("scratch.test.ts"),
+                name: name.clone(),
+                outcome: CaseOutcome::Failed,
+                failures: planted_failures(CaseOutcome::Failed, "Error"),
+            });
+        }
+        if !failures.is_empty() {
+            run.status = ExitStatus::Code(MEMORY_FAILURE_EXIT);
+        }
     }
     let passed = run
         .cases
@@ -1788,11 +2211,15 @@ impl Replica for MemoryReplica {
             Err(e) => return refused(e),
         };
         let script = self.entry(&state, index);
+        // The runner chooses the broker: a wrong one is the host's
+        // (ADR-087, D1).
         if script.egress.is_empty() == egress.is_some() {
-            return refused(ReplicaError::Config {
+            return refused(ReplicaError::Failed {
                 detail: String::from(
                     "a configuration with egress takes exactly one broker, one without takes none",
                 ),
+                origin: FaultOrigin::Host,
+                timed_out: false,
             });
         }
         // The pulls: an operator's references are never exempted.
@@ -1805,8 +2232,11 @@ impl Replica for MemoryReplica {
         if fails {
             return PrepareReport {
                 exemptions,
+                // A step of the configuration's own: the workload's.
                 result: Err(ReplicaError::Prepare {
                     detail: String::from("prepare.step[0] exited 1"),
+                    origin: FaultOrigin::Workload,
+                    timed_out: false,
                 }),
             };
         }
@@ -1903,7 +2333,7 @@ impl Replica for MemoryReplica {
         prepared: &PreparedId,
         workspace: &WorkspaceBytes,
     ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
-        let pod = self.open(prepared, Phase::Verify, workspace, Vec::new())?;
+        let pod = self.open_in(prepared, Phase::Verify, workspace, Vec::new(), true)?;
         let state = lock(&self.state);
         let index = self.pod_script(&state, &pod)?;
         let entry = state.pods.get(&pod).ok_or(ReplicaError::UnknownPod)?;
@@ -1912,7 +2342,12 @@ impl Replica for MemoryReplica {
         let given = unpack_tree(workspace.as_bytes()).ok();
         let before = files_of(given.as_ref(), workspace.as_bytes());
         let after = files_of(entry.tree.as_ref(), &entry.workspace);
-        let runs = check_runs(&self.entry(&state, index).checks, &before, &after);
+        let script = self.entry(&state, index);
+        let mut runs: Vec<CodeCheckRun> = check_runs(&script.checks, &before, &after)
+            .into_iter()
+            .map(|(run, _)| run)
+            .collect();
+        scratch_findings(script, entry.scratch_at_checks, &mut runs);
         Ok((pod, runs))
     }
 
@@ -1937,6 +2372,9 @@ impl Replica for MemoryReplica {
         // over it around the check runs only, so setup sees the base, and
         // never over what setup changed (ADR-080, D3). Nothing is written
         // before setup when no check runs there.
+        // A file absent from the base is made for the checks before setup
+        // only: setup runs on the workspace as given, so it never sees one
+        // (#314, ADR-091 D1).
         let written: &[ProbeFile] = if script.checks.iter().any(|c| !c.after_setup) {
             files
         } else {
@@ -1944,17 +2382,53 @@ impl Replica for MemoryReplica {
         };
         let given = unpack_tree(workspace.as_bytes()).ok();
         let before = files_of(planted_over(given, written)?.as_ref(), workspace.as_bytes());
-        let (after, skipped) = if script.checks.iter().any(|c| c.after_setup) {
+        let checks_after = script.checks.iter().any(|c| c.after_setup);
+        // The scratch storage the checks after setup see (#299, ADR-086):
+        // what the checks before it and setup wrote, emptied after setup
+        // when a check follows.
+        let mut scratch = Scratch::default();
+        if script.checks.iter().any(|c| !c.after_setup) {
+            scratch.write(script.scratch.as_ref(), |s| &s.checks);
+        }
+        let (after, skipped) = if checks_after {
             let tree = set_up(&script, workspace)?;
+            scratch.write(script.scratch.as_ref(), |s| &s.setup);
+            if let Some(s) = &script.scratch {
+                scratch.folders.extend(s.folders.iter().cloned());
+            }
+            let how = self.scratch_reset;
+            if how.verify_pods && how.after_setup && how.probe {
+                scratch.reset(script.scratch.as_ref(), how, "after setup")?;
+            }
             let (kept, skipped) = left_by_setup(tree.as_ref(), files);
             let tree = planted_over(tree, &kept)?;
             (files_of(tree.as_ref(), workspace.as_bytes()), skipped)
         } else {
             (before.clone(), Vec::new())
         };
+        let (mut runs, outputs): (Vec<CodeCheckRun>, Vec<Vec<u8>>) =
+            check_runs(&script.checks, &before, &after)
+                .into_iter()
+                .unzip();
+        scratch_findings(&script, !scratch.files.is_empty(), &mut runs);
+        // The files each run's whole output names, in the order given
+        // (#314, ADR-091 D2); a memory check has no workspace root.
+        let named = runs
+            .iter()
+            .zip(&outputs)
+            .map(|(run, output)| NamedFiles {
+                check: run.check,
+                files: files
+                    .iter()
+                    .filter(|f| output_names(output, &f.path, &[]))
+                    .map(|f| f.path.clone())
+                    .collect(),
+            })
+            .collect();
         Ok(ProbedChecks {
-            runs: check_runs(&script.checks, &before, &after),
+            runs,
             skipped,
+            named,
         })
     }
 
@@ -1965,75 +2439,7 @@ impl Replica for MemoryReplica {
         workspace: &WorkspaceBytes,
         brokers: Vec<Broker>,
     ) -> Result<ReplicaPodId, ReplicaError> {
-        lock(&self.workspaces).push((Some(phase), workspace.as_bytes().to_vec()));
-        let mut state = lock(&self.state);
-        let Some(index) = state.prepared.get(prepared).copied() else {
-            return Err(ReplicaError::UnknownPrepared);
-        };
-        match phase {
-            Phase::Prepare => {
-                return Err(ReplicaError::Config {
-                    detail: String::from("open makes Agent and Verify pods only"),
-                });
-            }
-            Phase::Verify if !brokers.is_empty() => {
-                return Err(ReplicaError::Config {
-                    detail: String::from("a Verify pod runs without any broker"),
-                });
-            }
-            Phase::Agent | Phase::Verify => {}
-        }
-        let script = self.entry(&state, index);
-        let written = !script.setup_writes.is_empty();
-        let data_fails = script.data_fails;
-        let set = set_up(script, workspace);
-        if matches!(set, Err(ReplicaError::Setup { .. })) || (set.is_ok() && data_fails) {
-            // The pod was created; a failed setup or data step destroys it.
-            state.pods_created = state.pods_created.saturating_add(1);
-        }
-        let tree = set?;
-        if data_fails {
-            return Err(ReplicaError::Data {
-                detail: String::from("the script's data steps fail"),
-            });
-        }
-        let setup_copy = match self.entry(&state, index).pipeline.setup_copy {
-            None => None,
-            Some(SetupCopy::Whole) => tree.clone(),
-            Some(SetupCopy::WithoutTokens) => tree.clone().map(|mut copy| {
-                copy.retain(|path, _| !path.as_bytes().windows(5).any(|w| w == b"-run-"));
-                copy
-            }),
-        };
-        state.pods_created = state.pods_created.saturating_add(1);
-        let n = state.issue();
-        let id = ReplicaPodId::new(format!("pod-{n}"));
-        let pod = Pod {
-            prepared: prepared.clone(),
-            sandbox: SandboxId::new(format!("sandbox-{n}")),
-            copies: Vec::new(),
-            workspace: workspace.as_bytes().to_vec(),
-            tree,
-            written,
-            planted: Vec::new(),
-            outside: BTreeSet::new(),
-            tally: brokers
-                .iter()
-                .find(|b| b.name.as_str() == TALLY_BROKER)
-                .map(|b| b.socket.clone()),
-            sent: Vec::new(),
-            racy_ran: false,
-            setup_copy,
-        };
-        lock(&self.opens).push((
-            phase,
-            brokers
-                .iter()
-                .map(|b| String::from(b.name.as_str()))
-                .collect(),
-        ));
-        state.pods.insert(id.clone(), pod);
-        Ok(id)
+        self.open_in(prepared, phase, workspace, brokers, false)
     }
 
     fn run_data(&self, pod: &ReplicaPodId, run: &RunId) -> Result<RunData, ReplicaError> {
@@ -2130,6 +2536,23 @@ impl Replica for MemoryReplica {
             (Some(tree), true) => Ok(pack_tree(tree)),
             _ => Ok(entry.workspace.clone()),
         }
+    }
+
+    /// The workspace as [`Replica::export`] gives it and the pod's
+    /// configuration's [`ReplicaScript::skipped_nodes`]: what its open left
+    /// that the export skips (ADR-089, D1).
+    fn export_with_skipped(&self, pod: &ReplicaPodId) -> Result<WorkspaceExport, ReplicaError> {
+        let workspace = self.export(pod)?;
+        let state = lock(&self.state);
+        let entry = state.pods.get(pod).ok_or(ReplicaError::UnknownPod)?;
+        let index = *state
+            .prepared
+            .get(&entry.prepared)
+            .ok_or_else(|| failed("the pod's prepared repository is unknown"))?;
+        Ok(WorkspaceExport {
+            workspace,
+            skipped: self.entry(&state, index).skipped_nodes.clone(),
+        })
     }
 
     fn adopt(

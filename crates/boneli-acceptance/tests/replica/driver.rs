@@ -50,7 +50,7 @@ use boneli_app::{
     CaseOutcome, CheckoutId, CodeCheck, CodeCheckRun, Command, ExcludedFiles, ExecResult,
     ExitStatus, Git, LayerRef, Limits, Phase, PreparedId, Refusals, RelativePath, Replica,
     ReplicaError, ReplicaPodId, RepoUrl, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
-    ServiceRefusals, TestCase, TestReport, TreePath, WorkspaceBytes,
+    ServiceRefusals, SuiteRun, TestCase, TestReport, TreePath, WorkspaceBytes,
 };
 use boneli_domain::CommitSha;
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
@@ -68,10 +68,12 @@ use boneli_sandbox_linux::tree::{
 use boneli_sandbox_linux::{
     DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, LinuxSandbox,
 };
+use boneli_verifier_replica::open_writes::OpenAdded;
 
 use super::code_checks::{self, CodeCheckProbes};
 use super::open_check::{self, Judge};
 use super::redact::{Marked, Out};
+use super::unhandled::{FrameProbe, frame_probe, quiet_block};
 use super::{
     EGRESS_BUILD, EGRESS_VAR, Egress, Held, file as whole, image_store, linux_sandbox,
     named_binary, operator, parts, pull_images, run, shim_copy, single,
@@ -176,8 +178,8 @@ pub(crate) type SealedFile = (&'static str, [&'static str; 2]);
 
 /// What a replica's own check in the first open pod gets: the adapter,
 /// the pod, the loaded configuration, the baseline's report, the output
-/// and the paths the pod's open added to its workspace, which the gates
-/// judge by ADR-079.
+/// and the paths the pod's open added to its workspace, the nodes its
+/// export skips included, which the gates judge by ADR-079 and ADR-089.
 pub(super) struct PodCheck<'a> {
     pub pods: &'a Pods,
     pub pod: &'a ReplicaPodId,
@@ -244,13 +246,13 @@ pub(super) struct Checks {
     /// rejections go unhandled: its run must still be `NoReport` under the
     /// suite's exclusions (ADR-071, D3).
     pub rejection_probe: Option<Probe>,
+    /// The sealed jsdom the configuration patches with jsdom's
+    /// closed-window guard (#259, ADR-090): [`frame_probe`] checks it in
+    /// the main pod, and the rejection probe gets a frame case.
+    pub frame_probe: Option<FrameProbe>,
     /// What the code checks' pods plant and replace (#233, ADR-075):
     /// `Some` exactly when the configuration declares a check.
     pub code_checks: Option<CodeCheckProbes>,
-    /// A test file, its path and content, that makes the suite's runner
-    /// load a runner path no file of the control run does, run next to it
-    /// on the names the export skips (ADR-079, known limit 3).
-    pub skipped_probe: Option<(&'static str, &'static str)>,
 }
 
 /// Where [`rejection_probe`] plants its file: the suite whose baseline
@@ -281,6 +283,20 @@ test("boneli probe: an unawaited vi.waitFor", async () => {
     { timeout: 50, interval: 10 },
   );
   await new Promise((resolve) => setTimeout(resolve, 500));
+  expect(1).toBe(1);
+});
+"#;
+
+/// The rejection probe's third case where the replica patches jsdom
+/// (ADR-090, D3): a frame callback that throws while the window is open,
+/// and a wait of about six frames. The guard must leave it an unhandled
+/// error that fails the run.
+const PROBE_FRAME_CASE: &str = r#"
+test("boneli probe: a frame callback that throws", async () => {
+  requestAnimationFrame(() => {
+    throw new Error("boneli probe: animation frame");
+  });
+  await new Promise((resolve) => setTimeout(resolve, 100));
   expect(1).toBe(1);
 });
 "#;
@@ -418,7 +434,7 @@ fn pod_peak() -> u64 {
 
 /// `script` under `/bin/sh -c` in the pod's first container, with `args`
 /// as its positional parameters and the given variables.
-fn sh_in_pod(
+pub(super) fn sh_in_pod(
     out: &Out,
     pods: &Pods,
     pod: &ReplicaPodId,
@@ -789,7 +805,8 @@ pub(crate) struct Recorder {
     /// Where it prints.
     out: Arc<Out>,
     /// Whether the exec lines and failing commands' tails are left out:
-    /// the pod-order chain (#285) prints one line per pod instead.
+    /// the pod-order chain (#285) prints one line per pod instead, and a
+    /// failed suite command's unhandled-error block ([`quiet_block`]).
     quiet: AtomicBool,
     /// Whether the suites run jest: then every suite command's guard
     /// messages and jest's force-exit notice are counted (ADR-077, D4).
@@ -817,7 +834,45 @@ pub(crate) struct Recorder {
     /// The code checks (ADR-075): each one's name and whole command,
     /// whose exec is `check <name>`.
     checks: Vec<(String, Vec<String>)>,
+    /// The suites' literal `HOME`, listed as a location of its own.
+    home: Option<String>,
+    /// What each open left outside the workspace before each reset of its
+    /// scratch (#299, ADR-086), by sandbox.
+    scratch: Mutex<Vec<ScratchListing>>,
 }
+
+/// What a pod's first container held in `/tmp`, `HOME` and `/dev/shm`
+/// right before one reset of its scratch (#299, ADR-086), and the reset.
+#[derive(Clone)]
+pub(crate) struct ScratchListing {
+    pub(crate) sandbox: String,
+    /// The folders the reset makes, its arguments after the three roots.
+    pub(crate) folders: Vec<String>,
+    /// Each entry as `<location> <type> <size> <sha256 or -> <path>`.
+    pub(crate) entries: Vec<String>,
+    pub(crate) reset_millis: u64,
+}
+
+/// Lists, in a pod's first container, every entry of `/tmp` outside
+/// `HOME` (`$1`, empty for none), of `HOME` and of `/dev/shm`, one line
+/// each with its type, its size and a file's SHA-256, then the lines of
+/// `/proc/sysvipc/{shm,msg,sem}` and the native addons beneath
+/// `/workspace` (the sealed layers included) whose bytes name `mq_open`
+/// (#299, ADR-086 known limit 1). It writes nothing.
+const SCRATCH_LISTING: &str = "PATH=/usr/bin:/bin; h=$1; \
+one() { if [ ! -d \"$2\" ]; then echo \"absent $1\"; return 0; fi; \
+if [ \"$1\" = tmp ] && [ -n \"$h\" ]; then \
+find \"$2\" -xdev -mindepth 1 -path \"$h\" -prune -o -printf '%y %s %p\\n'; \
+else find \"$2\" -xdev -mindepth 1 -printf '%y %s %p\\n'; fi | \
+while IFS=' ' read -r y z p; do \
+if [ \"$y\" = f ]; then x=$(sha256sum < \"$p\" | cut -c1-64); else x=-; fi; \
+echo \"entry $1 $y $z $x $p\"; done; }; \
+one tmp /tmp; [ -z \"$h\" ] || one home \"$h\"; one shm /dev/shm; \
+for f in shm msg sem; do if [ -r /proc/sysvipc/$f ]; then \
+echo \"sysvipc $f $(wc -l < /proc/sysvipc/$f)\"; else echo \"sysvipc $f absent\"; fi; done; \
+echo \"addons $(find /workspace -name '*.node' -type f 2>/dev/null | wc -l)\"; \
+find /workspace -name '*.node' -type f -exec grep -l -a mq_open {} + 2>/dev/null | \
+while IFS= read -r f; do echo \"mq_open $f\"; done; echo end";
 
 impl Recorder {
     /// Leaves out (or prints again) the line of every exec and the tails
@@ -853,6 +908,13 @@ impl Recorder {
         if words.first() == Some(&"/bin/sh") && words.get(3) == Some(&"boneli-artifact") {
             let kind = if words.len() == 5 { "start" } else { "append" };
             return format!("artifact {kind}");
+        }
+        // The reset of the open's scratch (#299, ADR-086): the script with
+        // the name `boneli-reset` as `$0`.
+        if words.first() == Some(&"/bin/sh")
+            && words.get(3) == Some(&boneli_replica_toml::pod::RESET_NAME)
+        {
+            return String::from("reset");
         }
         // The code-check probe's writes (ADR-080, D3): the look after
         // setup, the start line and the appends under the name
@@ -985,7 +1047,141 @@ impl Recorder {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
+
+    /// The listings before each reset of `sandbox`'s scratch, in order.
+    pub(crate) fn scratch_of(&self, sandbox: &SandboxId) -> Vec<ScratchListing> {
+        self.scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|l| l.sandbox == sandbox.as_str())
+            .cloned()
+            .collect()
+    }
+
+    /// Lists what the open left before the reset `command` (#299,
+    /// ADR-086), in its container, prints the counts per location and
+    /// every file, and keeps the entries. On a redacted replica the counts
+    /// only: the names are what the open wrote, and a cache names its
+    /// entries after the sources (ADR-077, D7).
+    fn list_scratch(&self, id: &SandboxId, command: &Command, folders: Vec<String>) -> Vec<String> {
+        let printer = &self.out;
+        let listing = Command {
+            container: command.container.clone(),
+            program: String::from("/bin/sh"),
+            args: vec![
+                String::from("-c"),
+                String::from(SCRATCH_LISTING),
+                String::from("boneli-listing"),
+                self.home.clone().unwrap_or_default(),
+            ],
+            environment: Vec::new(),
+        };
+        let limits = Limits {
+            wall_ms: 600_000,
+            output_bytes: 64 << 20,
+        };
+        let out = match self.pod.exec(id, &listing, &limits) {
+            Ok(out) if out.status == ExitStatus::Code(0) => out,
+            Ok(out) if printer.is_redacted() => {
+                printer.fail(format!("listing the scratch: {:?}", out.status))
+            }
+            Ok(out) => printer.fail(format!(
+                "listing the scratch: {:?}: {}",
+                out.status,
+                Recorder::tail(&out.stderr)
+            )),
+            Err(e) => printer.fail(format!("listing the scratch: {e}")),
+        };
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        printer.check(text.ends_with("end\n"), || {
+            if printer.is_redacted() {
+                format!(
+                    "the listing ended early, after {} line(s)",
+                    text.lines().count()
+                )
+            } else {
+                format!("the listing ended early: {text}")
+            }
+        });
+        let named = if printer.is_redacted() {
+            0
+        } else {
+            LISTED_FILES
+        };
+        let n = self
+            .scratch
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|l| l.sandbox == id.as_str())
+            .count();
+        let when = if n == 0 {
+            "the first reset (after setup, or the only one)"
+        } else {
+            "the second reset (at the end of the open)"
+        };
+        let entries: Vec<String> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("entry "))
+            .map(str::to_owned)
+            .collect();
+        for location in ["tmp", "home", "shm"] {
+            let of: Vec<Vec<&str>> = entries
+                .iter()
+                .map(|e| e.splitn(5, ' ').collect::<Vec<_>>())
+                .filter(|f| f.len() == 5 && f[0] == location)
+                .collect();
+            let count = |kind: &str| of.iter().filter(|f| f[1] == kind).count();
+            let files: Vec<&Vec<&str>> = of.iter().filter(|f| f[1] == "f").collect();
+            let bytes: u64 = files.iter().filter_map(|f| f[2].parse::<u64>().ok()).sum();
+            let absent = text.lines().any(|l| l == format!("absent {location}"));
+            printer.say(format!(
+                "scratch before {when} in {}: {location}{}: {} folder(s), {} file(s), {} other, \
+                 {bytes} B in files",
+                id.as_str(),
+                if absent { " (absent)" } else { "" },
+                count("d"),
+                files.len(),
+                of.len() - count("d") - files.len()
+            ));
+            for f in files.iter().take(named) {
+                printer.say(format!(
+                    "  {location} file {} {} B sha256 {}",
+                    f[4], f[2], f[3]
+                ));
+            }
+            if files.len() > named {
+                printer.say(format!("  and {} more file(s)", files.len() - named));
+            }
+            let others: Vec<&Vec<&str>> =
+                of.iter().filter(|f| f[1] != "d" && f[1] != "f").collect();
+            for f in others.iter().take(named) {
+                printer.say(format!("  {location} {} {} B {}", f[1], f[2], f[4]));
+            }
+        }
+        let others: Vec<&str> = text
+            .lines()
+            .filter(|l| l.starts_with("sysvipc ") || l.starts_with("addons "))
+            .collect();
+        let addons: Vec<&str> = text.lines().filter(|l| l.starts_with("mq_open ")).collect();
+        printer.say(format!(
+            "scratch before {when} in {}: {}{}; addons with mq_open: {}; made folders {folders:?}",
+            id.as_str(),
+            others.join(", "),
+            addons
+                .iter()
+                .take(named)
+                .map(|l| format!(", {l}"))
+                .collect::<String>(),
+            addons.len()
+        ));
+        entries
+    }
 }
+
+/// How many files of one location a listing prints.
+const LISTED_FILES: usize = 300;
 
 impl Sandbox for Recorder {
     fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
@@ -1006,10 +1202,45 @@ impl Sandbox for Recorder {
         command: &Command,
         limits: &Limits,
     ) -> Result<ExecResult, SandboxError> {
+        let what = self.what(command);
+        // Before a reset of the open's scratch, what the open left there
+        // (#299, ADR-086).
+        let listed = (what == "reset" && !self.quiet.load(Ordering::Relaxed)).then(|| {
+            let words: Vec<&str> = command.args.iter().map(String::as_str).collect();
+            let at = self.out.some(
+                words
+                    .iter()
+                    .position(|w| *w == boneli_replica_toml::pod::RESET_NAME),
+                "the reset's name",
+            );
+            let folders: Vec<String> = words[at + 4..].iter().map(|w| (*w).to_owned()).collect();
+            let entries = self.list_scratch(id, command, folders.clone());
+            (folders, entries)
+        });
         let started = Instant::now();
         let result = self.pod.exec(id, command, limits);
         let millis = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let what = self.what(command);
+        if let Some((folders, entries)) = listed {
+            let mut scratch = self.scratch.lock().unwrap_or_else(PoisonError::into_inner);
+            scratch.push(ScratchListing {
+                sandbox: id.as_str().to_owned(),
+                folders,
+                entries,
+                reset_millis: millis,
+            });
+            let of_pod: Vec<u64> = scratch
+                .iter()
+                .filter(|l| l.sandbox == id.as_str())
+                .map(|l| l.reset_millis)
+                .collect();
+            self.out.say(format!(
+                "scratch reset {} of {}: {:.3} s, {:.3} s for the pod so far",
+                of_pod.len(),
+                id.as_str(),
+                millis as f64 / 1_000.0,
+                of_pod.iter().sum::<u64>() as f64 / 1_000.0
+            ));
+        }
         let data_step = self.seed_suffix.as_ref().is_some_and(|suffix| {
             command
                 .environment
@@ -1096,6 +1327,13 @@ impl Sandbox for Recorder {
                 Recorder::tail(&got.stderr)
             ));
         }
+        if let Ok(got) = &result
+            && quiet
+            && !self.out.is_redacted()
+            && let Some(block) = quiet_block(&seen.what, got)
+        {
+            self.out.say(block.trim_end_matches('\n'));
+        }
         if let (Ok(got), Some(dir)) = (&result, std::env::var_os(KEEP)) {
             let n = self
                 .seen
@@ -1136,6 +1374,13 @@ impl Sandbox for Recorder {
 
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
         self.pod.export(id)
+    }
+
+    fn export_with_skipped(
+        &self,
+        id: &SandboxId,
+    ) -> Result<boneli_app::WorkspaceExport, SandboxError> {
+        self.pod.export_with_skipped(id)
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
@@ -1482,6 +1727,22 @@ fn outcome_counts(cases: &[TestCase]) -> [usize; 4] {
     n
 }
 
+/// The first `cap` failed or errored cases of `run`, one line each, and
+/// how many were left out. `Debug` quotes the names, so a name with a
+/// newline or a control character stays on its line.
+pub(crate) fn failed_cases(run: &SuiteRun, cap: usize) -> (Vec<String>, usize) {
+    let mut failed = run
+        .cases
+        .iter()
+        .filter(|c| matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored));
+    let named: Vec<String> = failed
+        .by_ref()
+        .take(cap)
+        .map(|c| format!("{:?} {:?} {:?}", c.outcome, c.file, c.name))
+        .collect();
+    (named, failed.count())
+}
+
 /// Per suite: status and counts, and the failed or errored cases (at most
 /// 100 per suite) with their files; never a failure's text. In redacted
 /// mode a failed or errored case of a marked file is no line of its own
@@ -1564,7 +1825,9 @@ fn exclusions(suite: &Suite, arch: Arch) -> Vec<String> {
 /// because the exit status and the report disagree: every case passed,
 /// only the rejections failed the run. A probe vitest did not collect, or
 /// whose rejections did not fire, fails here. The file and the report are
-/// removed afterwards.
+/// removed afterwards. With `frame` the file also holds
+/// [`PROBE_FRAME_CASE`] (ADR-090, D3), and each probe error must be in the
+/// printed lines.
 fn rejection_probe(
     out: &Out,
     pods: &Pods,
@@ -1572,6 +1835,7 @@ fn rejection_probe(
     loaded: &Config,
     arch: Arch,
     probe: Probe,
+    frame: bool,
 ) {
     let suite = out.some(
         loaded.tests.suites.iter().find(|s| s.name == probe.suite),
@@ -1594,7 +1858,11 @@ fn rejection_probe(
     environment.push(("NO_COLOR".to_owned(), "1".to_owned()));
     let mut script_args = vec![
         format!("/workspace/{}", probe.file),
-        PROBE_SOURCE.to_owned(),
+        if frame {
+            format!("{PROBE_SOURCE}{PROBE_FRAME_CASE}")
+        } else {
+            PROBE_SOURCE.to_owned()
+        },
         PROBE_REPORT.to_owned(),
     ];
     script_args.extend(command);
@@ -1606,7 +1874,7 @@ fn rejection_probe(
         "f=$1 src=$2 report=$3; shift 3; mkdir -p \"${f%/*}\" && printf '%s' \"$src\" >\"$f\" \
          || exit 99; rm -f \"$report\"; \"$@\" >/tmp/probe.out 2>&1; s=$?; \
          grep -E 'Test Files|Tests  |Errors  |Unhandled|originated in|boneli probe' \
-         /tmp/probe.out | head -n 20; rm -f /tmp/probe.out; exit $s",
+         /tmp/probe.out | head -n 40; rm -f /tmp/probe.out; exit $s",
         &script_args,
     );
     let lines = String::from_utf8_lossy(&got.stdout).trim_end().to_owned();
@@ -1659,9 +1927,21 @@ fn rejection_probe(
         .iter()
         .map(|c| (c.file.as_str(), c.name.as_str(), c.outcome))
         .collect();
-    out.check(cases.len() == 2, || {
+    let expected = if frame { 3 } else { 2 };
+    out.check(cases.len() == expected, || {
         format!("the rejection probe's cases: {shown:?}")
     });
+    if frame {
+        for error in [
+            "boneli probe: unhandled rejection",
+            "boneli probe: vi.waitFor timed out",
+            "boneli probe: animation frame",
+        ] {
+            out.check(lines.contains(error), || {
+                format!("the rejection probe printed no `{error}`:\n{lines}")
+            });
+        }
+    }
     out.check(
         cases
             .iter()
@@ -1673,7 +1953,7 @@ fn rejection_probe(
         || format!("the rejection probe's exit: {:?}", got.status),
     );
     out.check(
-        matches!(&verdict, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        matches!(&verdict, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
         || match &verdict {
             Ok(r) => format!("the rejection probe: {}", summary(out, r)),
             Err(e) => format!("the rejection probe: {}", out.error(e)),
@@ -1802,6 +2082,12 @@ pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>, out: Arc<Out>
             .map(|a| a.destination.clone())
             .collect(),
         seed_suffix: data.map(|d| format!("/{}", d.seed_database)),
+        home: Named::of(&loaded)
+            .iter()
+            .flat_map(|n| n.environment.iter())
+            .find(|(k, _)| k == "HOME")
+            .map(|(_, v)| v.clone()),
+        scratch: Mutex::new(Vec::new()),
         checks: loaded
             .checks
             .declared()
@@ -2116,13 +2402,18 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         git,
         checkout,
         runner: out.must_replica(pods.runner_paths(prepared), "the runner paths"),
+        seal: &loaded.prepare.seal,
         out,
     };
-    let mut first_added = Vec::new();
+    judge.base_links();
+    let mut first_added = OpenAdded::default();
     let mut first_outside = BTreeSet::new();
+    let mut first_scratch = Vec::new();
     let mut first_open = |pod: &ReplicaPodId| {
         first_added = judge.check(pod, "the first base pod", workspace, &[], None);
         first_outside = open_check::outside_workspace(out, pods, pod, "the first base pod");
+        first_scratch =
+            recorder.scratch_of(&out.must_replica(pods.sandbox(pod), "the pod's sandbox"));
     };
     // Pod K: the checks on the base in a pod of their own, before the
     // main pod, whose runs must equal them. Without checks the first pod on
@@ -2200,18 +2491,63 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     // additions as the gate judges its later pods.
     let added = judge.check(&pod, "the main pod", workspace, &[], Some(&first_added));
     judge.same_paths(&first_added, &added);
+    // Every path the main pod's open wrote: the export's additions and the
+    // nodes it skips (ADR-089), for the replica's own check.
+    let mut written: Vec<TreePath> = added
+        .exported
+        .iter()
+        .cloned()
+        .chain(added.skipped.iter().map(|n| n.path.clone()))
+        .collect();
+    written.sort();
     let outside = open_check::outside_workspace(out, pods, &pod, "the main pod");
-    // Names from a command in the pod: counted only on a redacted replica
-    // (ADR-077, D7, R1).
+    // M3 (ADR-089): each absent runner path the configuration lists, made a
+    // FIFO and then an empty folder in the main pod, before any run, must be
+    // refused by the gates' own judgement (R2); the pod is left as it was.
+    out.timed("planted nodes the export skips", || {
+        judge.planted_skipped_nodes(&pod, workspace, &loaded.tests.listed_runner_paths, &added)
+    });
+    // Names from a command in the pod or written by the open: counted only
+    // on a redacted replica (ADR-077, D7, R1).
+    let shown_max = if out.is_redacted() { 0 } else { 50 };
+    // What the two base opens left before each of their resets (#299,
+    // ADR-086), by entry with its SHA-256: printed, not asserted.
+    let main_scratch =
+        recorder.scratch_of(&out.must_replica(pods.sandbox(&pod), "the pod's sandbox"));
+    for (n, (a, b)) in first_scratch.iter().zip(&main_scratch).enumerate() {
+        let (a, b): (BTreeSet<&String>, BTreeSet<&String>) =
+            (a.entries.iter().collect(), b.entries.iter().collect());
+        out.say(format!(
+            "scratch before reset {} of the two base opens: {} and {} entries, {} the same \
+             (type, size, SHA-256, path), only in the first {} {:?}, only in the second {} {:?}",
+            n + 1,
+            a.len(),
+            b.len(),
+            a.intersection(&b).count(),
+            a.difference(&b).count(),
+            a.difference(&b).take(shown_max).collect::<Vec<_>>(),
+            b.difference(&a).count(),
+            b.difference(&a).take(shown_max).collect::<Vec<_>>()
+        ));
+    }
+    out.say(format!(
+        "scratch resets: {} in the first base pod ({:?} ms), {} in the main pod ({:?} ms)",
+        first_scratch.len(),
+        first_scratch
+            .iter()
+            .map(|l| l.reset_millis)
+            .collect::<Vec<_>>(),
+        main_scratch.len(),
+        main_scratch
+            .iter()
+            .map(|l| l.reset_millis)
+            .collect::<Vec<_>>()
+    ));
     let differ: Vec<&String> = outside.symmetric_difference(&first_outside).collect();
     out.say(format!(
         "outside the workspace: {} entries in one base open and not in the other: {:?}",
         differ.len(),
-        &differ[..if out.is_redacted() {
-            0
-        } else {
-            differ.len().min(50)
-        }]
+        &differ[..differ.len().min(shown_max)]
     ));
     if checks.code_checks.is_some() {
         code_checks::after_open(pods, &pod, loaded, workspace, runner_paths);
@@ -2560,7 +2896,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
                         format!("{}: {}", file.as_str(), summary(out, &r))
                     });
                 }
-                Err(ReplicaError::NoReport { detail }) => out.say(format!(
+                Err(ReplicaError::NoReport { detail, .. }) => out.say(format!(
                     "File of the excluded {}: NoReport (ADR-071): {detail}",
                     file.as_str()
                 )),
@@ -2716,7 +3052,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             config: loaded,
             report: &report,
             out,
-            added: &added,
+            added: &written,
         });
     }
 
@@ -2940,50 +3276,16 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         });
     }
 
+    if let Some(probe) = checks.frame_probe {
+        out.timed("frame probe", || frame_probe(out, pods, &pod, probe));
+    }
     // Last before the pod closes, so the planted file touches no other
     // check (ADR-071, D3).
+    let frame = checks.frame_probe.is_some();
     if let Some(probe) = checks.rejection_probe {
         out.timed(&format!("rejection probe in {}", probe.suite), || {
-            rejection_probe(out, pods, &pod, loaded, arch, probe)
+            rejection_probe(out, pods, &pod, loaded, arch, probe, frame)
         });
-    }
-
-    // Known limit 3 of ADR-079 on the replica's own runner: the first of
-    // the replica's own single tests' files, green above, with each absent
-    // runner path made a name the export skips. On vitest's replicas only:
-    // the runs print the runner's output, which a redacted replica never
-    // prints (ADR-077, D7, R1).
-    if matches!(runner, Runner::Vitest) && !out.is_redacted() {
-        let (_, control) = out.some(
-            picks
-                .iter()
-                .find(|(why, _)| checks.singles.iter().any(|(own, _)| own == why)),
-            "a single test of the replica's own",
-        );
-        let path = out.some(RelativePath::parse(&control.file).ok(), "a path");
-        let (suite, _) =
-            out.must_replica(file_test(&loaded.tests, &path), "a suite takes the file");
-        let mut command = plain_baseline(suite);
-        command.extend(["--reporter=dot".to_owned(), control.file.clone()]);
-        command.extend(checks.skipped_probe.map(|(file, _)| file.to_owned()));
-        let mut environment = literal_environment(suite);
-        environment.push(("NO_COLOR".to_owned(), "1".to_owned()));
-        out.timed("the runner on names the export skips", || {
-            open_check::skipped_names(
-                out,
-                pods,
-                &pod,
-                loaded,
-                &environment,
-                &command,
-                checks.skipped_probe,
-            )
-        });
-    } else {
-        out.say(
-            "the runner on names the export skips: not run, a jest replica's output is not \
-             printed (ADR-079 known limit 3 is measured on the vitest replicas)",
-        );
     }
 
     // Last in the main pod: the trace of setup's inputs, the exposure
@@ -3010,6 +3312,10 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     // Pods L and T of the code-check probe (#281, ADR-080), each alone.
     if let Some(places) = &probe_places {
         code_checks::probe_pods(pods, recorder, &held, prepared, workspace, loaded, places);
+    }
+    // The per-fix probe's pods (#296, ADR-084 D7), alone.
+    if checks.code_checks.is_some() {
+        code_checks::fix_probe_pods(pods, &held, git, checkout, prepared, loaded, runner_paths);
     }
 
     // The shapes a failing reproduction test can take, in a pod of their

@@ -25,12 +25,17 @@
 //!   `--named-for=<f>` it writes only a passed case named `../<f>`, as Node
 //!   names the file from a subdirectory,
 //!   and for the file `--near-for=<f>` one passed case of `<f>x` more.
+//!   A baseline with `--fails-on=<a>,<b>,...` adds a failed case `reads
+//!   <p>` and exits 1 for each of those paths that is a scratch file of
+//!   the pod (beneath `/tmp/` or `/dev/shm/`), and with `--needs-dir=<d>`
+//!   a failed case `needs <d>` when that folder is missing (#299).
 //!   `--outcome=unhandled` writes the case passed and exits 1. With
 //!   `--node` it writes its reports in Node 22's layout (no file on any
 //!   case) and reports an unhandled error as Node does: a failed case
 //!   named after the file, whatever the name filter, beside the passed
 //!   one (ADR-072, D15).
-//! - `/fake/step`: exits with `--exit=<n>` and says so on stderr;
+//! - `/fake/step`: exits with `--exit=<n>` and says so on stderr, or ends
+//!   at its wall limit with `--timeout`;
 //!   `--check-exit=<n>` writes `<n>` to `/workspace/check-exit` first, as
 //!   a setup program of the workspace could rewrite what a check reads;
 //!   `--fail-when=<a>,<b>,...` exits 1 when the pod's workspace bytes or a
@@ -39,7 +44,12 @@
 //!   `--needs=<path>:<line>` exits 1 unless the file of the workspace at
 //!   that path holds exactly `<line>` and a line end; and
 //!   `--write=<path>:<line>`, `--remove=<path>` and `--link=<path>` write
-//!   such a file, remove it, or put a link in its place, each once.
+//!   such a file, remove it, or put a link in its place, each once; each
+//!   `--skip=<kind>:<path>` (`dir`, `fifo`, `socket` or `device`) leaves
+//!   such a node there, which `export_with_skipped` lists (ADR-089).
+//!   `--scratch=<a>,<b>,...` writes those scratch files, `--scratch-dir=<d>`
+//!   makes that folder, and `--stuck-scratch` leaves an entry the reset
+//!   cannot remove (#299).
 //! - `/fake/check`: a code check (ADR-075). It exits with `--exit=<n>`,
 //!   or ends with `--signal=<n>` or `--timeout`; it writes `--stdout=<n>`
 //!   bytes counting up from `0` to `9` and again, and `check said <n>` on
@@ -47,7 +57,14 @@
 //!   `/workspace/check-exit` overrides the exit with the number it holds;
 //!   with `--when=<text>:<n>` it exits `<n>` when the pod's workspace
 //!   bytes or a file written under `/workspace/` hold `<text>`, as a check
-//!   that reads its input (ADR-080).
+//!   that reads its input (ADR-080). `--scratch=<a>,...` writes scratch
+//!   files as the step does, and `--scratch-findings=<n>` exits `<n>`
+//!   when any scratch file exists, as a check that reads its cache would
+//!   (#299). `--write=<path>:<line>` writes such a file of the workspace as
+//!   the step does, and `--names=<text>@<p1>,<p2>,...` prints
+//!   `/workspace/<p>:1:1 found <text>` on stdout for each listed file that
+//!   holds `<text>`, before the `--stdout` bytes, as a tool names the
+//!   files it reports (#314, ADR-091 D2).
 //! - `/fake/health`: fails until the pod's health tries pass
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
 //! - `/fake/postgres`: a service; it is only started.
@@ -57,9 +74,19 @@
 //!   at the path, [`PLANT_EMPTY_SCRIPT`] the same way path by path, and
 //!   the placement's [`PLACE_START`] and
 //!   [`PLACE_APPEND`] on the pod's `/tmp` files, with their faults in [`Knobs`],
-//!   and the probe's [`PROBE_LOOK`] and [`PROBE_START`], which take a
-//!   regular file of the pod only, with the appends after them; a missing
-//!   file or a link is refused as `probe_lines_on_a_real_shell` pins it).
+//!   and the probe's [`PROBE_LOOK`], [`PROBE_START`] and [`PROBE_APPEND`],
+//!   which take a regular file of the pod only; a missing file or a link
+//!   is refused as `probe_lines_on_a_real_shell` pins it, and a path in
+//!   [`Knobs::fifos`] at once, as `opened_lines_decide_on_their_descriptor`
+//!   pins it; [`READ_REGULAR`] reads the report and a probe file back the
+//!   same way; the probe's [`PROBE_CREATE`], [`PROBE_REMOVE`] and
+//!   [`PROBE_LOOK_ABSENT`] for a file the base lacks, over the files,
+//!   links and the folders the create made, as
+//!   `absent_probe_lines_on_a_real_shell` pins them (#314, ADR-091 D1);
+//!   and the scratch reset's [`RESET_SCRIPT`], which removes the scratch
+//!   files and folders and makes the folders it is given, exits 3 on a
+//!   stuck entry and takes its faults from [`Knobs`], with the planted
+//!   name [`RESET_PLANTED_NAME`] in its output and error).
 //!   `find` prints [`Knobs::discovery_before`] until a `/fake/step` ran in the pod and
 //!   [`Knobs::discovery`] after.
 //!
@@ -77,17 +104,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::{
     CaseOutcome, Command, DataError, DataSnapshot, DatabaseCopy, ExecResult, ExitStatus,
-    ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits, Phase, Pulled,
-    Refusals, RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId, SandboxSpec,
-    ServiceRefusals, SnapshotId, SnapshotSource, TestCase,
+    FaultOrigin, ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, LayerRef, Limits,
+    Phase, Pulled, Refusals, RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId,
+    SandboxSpec, ServiceRefusals, SkippedKind, SkippedNode, SnapshotId, SnapshotSource, TestCase,
+    TreePath, WorkspaceExport,
 };
 use boneli_domain::RunId;
 
 use crate::junit::{write_node_shape, write_vitest_shape};
 use crate::placement::{PLACE_APPEND, PLACE_START, decode};
 use crate::pod::{
-    CAT, FIND, PLANT_EMPTY_SCRIPT, PLANT_SCRIPT, PLANT_VARIABLE, PROBE_LOOK, PROBE_NOT_LEFT,
-    PROBE_START, PSQL_SCRIPT, RM, STAT_SCRIPT, Timer,
+    CAT, FIND, NOT_REGULAR, PLANT_EMPTY_SCRIPT, PLANT_SCRIPT, PLANT_VARIABLE, PROBE_APPEND,
+    PROBE_CREATE, PROBE_LOOK, PROBE_LOOK_ABSENT, PROBE_NOT_LEFT, PROBE_REMOVE, PROBE_START,
+    PSQL_SCRIPT, READ_REGULAR, RESET_SCRIPT, RM, STAT_SCRIPT, Timer,
 };
 use crate::template::{MATCH_ALL, name_from_pattern};
 
@@ -173,6 +202,19 @@ struct FakePod {
     stepped: bool,
     /// Placement appends run in the pod, failed or not.
     appends: usize,
+    /// The folders made in the scratch storage (#299): no file holds
+    /// them.
+    dirs: BTreeSet<String>,
+    /// A `/fake/step --stuck-scratch` ran: an entry stays in `/tmp` that
+    /// no reset removes.
+    stuck: bool,
+    /// The nodes `/fake/step --skip=` left in the workspace, in tree
+    /// order.
+    skipped: Vec<SkippedNode>,
+    /// The workspace directories the probe made for a file the base
+    /// lacks (#314, ADR-091 D1); every other directory is implied by the
+    /// files and links beneath it.
+    made_dirs: BTreeSet<String>,
 }
 
 /// What the fake sandbox does, set by a test.
@@ -197,8 +239,10 @@ pub(crate) struct Knobs {
     pub(crate) create_fails: bool,
     /// `destroy` fails (and still removes the pod).
     pub(crate) destroy_fails: bool,
-    /// `seal` fails with this detail.
-    pub(crate) seal_fails: Option<String>,
+    /// `seal` fails with this detail and origin.
+    pub(crate) seal_fails: Option<(String, FaultOrigin)>,
+    /// `export` fails with this detail and origin.
+    pub(crate) export_fails: Option<(String, FaultOrigin)>,
     /// `rm` exits 1.
     pub(crate) rm_fails: bool,
     /// `CREATE DATABASE` exits 1.
@@ -225,7 +269,38 @@ pub(crate) struct Knobs {
     pub(crate) workspace_files: Vec<(String, Vec<u8>)>,
     /// [`PROBE_LOOK`] ends with this exit instead.
     pub(crate) look_exit: Option<i32>,
+    /// [`RESET_SCRIPT`] ends with this exit instead, naming a planted
+    /// entry on both outputs.
+    pub(crate) reset_exit: Option<i32>,
+    /// [`RESET_SCRIPT`] reaches its wall limit.
+    pub(crate) reset_times_out: bool,
+    /// [`RESET_SCRIPT`]'s output passes its limit.
+    pub(crate) reset_floods: bool,
+    /// What `export_with_skipped` lists beside the workspace (ADR-089).
+    pub(crate) skipped: Vec<SkippedNode>,
+    /// Every exec whose program (under the shim, the one it runs), or whose
+    /// `-c` script, is one of these ends
+    /// at its wall limit (`ExitStatus::TimedOut`), the fake clock moved by
+    /// that limit.
+    pub(crate) times_out: Vec<String>,
+    /// Every exec that ends at its wall limit reports the pod's CPU limit
+    /// as holding it back ([`ExecResult::throttled`]).
+    pub(crate) throttled: bool,
+    /// Paths that are FIFOs in the pod: [`READ_REGULAR`], [`PROBE_START`],
+    /// [`PROBE_APPEND`] and [`PROBE_LOOK`] refuse them at once, as their
+    /// scripts do with a descriptor that is no regular file.
+    pub(crate) fifos: Vec<String>,
+    /// [`PROBE_CREATE`] fails at once, as `mkdir` on a folder it may not
+    /// write, making and printing nothing.
+    pub(crate) probe_create_fails: bool,
+    /// [`PROBE_CREATE`] does its work but prints this list instead of the
+    /// folders it made (QA of #317 at 2048f648).
+    pub(crate) probe_create_prints: Option<Vec<u8>>,
 }
+
+/// What the fake reset prints when it fails: a name the workload chose,
+/// which no detail may carry (#299, ADR-086 D3).
+pub(crate) const RESET_PLANTED_NAME: &str = "planted-name-7f3a";
 
 #[derive(Debug, Default)]
 struct Inner {
@@ -258,6 +333,7 @@ fn result(code: i32, stdout: Vec<u8>, stderr: &str) -> ExecResult {
         stdout,
         stderr: stderr.as_bytes().to_vec(),
         refusals: Refusals::none(),
+        throttled: false,
     }
 }
 
@@ -355,6 +431,20 @@ impl FakeSandbox {
                 .any(|(path, bytes)| path.starts_with("/workspace/") && holds(bytes))
     }
 
+    /// The node of a `--skip=<kind>:<path>` argument of `/fake/step`.
+    fn skipped_node(skip: &str) -> Option<SkippedNode> {
+        let (kind, path) = skip.split_once(':')?;
+        let kind = match kind {
+            "dir" => SkippedKind::EmptyDirectory,
+            "fifo" => SkippedKind::Fifo,
+            "socket" => SkippedKind::Socket,
+            "device" => SkippedKind::Device,
+            _ => return None,
+        };
+        let path = TreePath::parse(path.as_bytes()).ok()?;
+        Some(SkippedNode { path, kind })
+    }
+
     fn plant(pod: &mut FakePod, args: &[String], environment: &[(String, String)]) -> ExecResult {
         let Some(path) = args.get(3) else {
             return result(2, Vec::new(), "sh: no path");
@@ -382,6 +472,108 @@ impl FakeSandbox {
             }
         }
         result(0, Vec::new(), "")
+    }
+
+    /// Whether `dir` is a directory of the pod: the workspace, one the
+    /// probe made, or one a file, a link or a made directory lies beneath.
+    fn dir_at(pod: &FakePod, dir: &str) -> bool {
+        let beneath = format!("{dir}/");
+        dir == "/workspace"
+            || pod.made_dirs.contains(dir)
+            || pod.files.keys().any(|k| k.starts_with(&beneath))
+            || pod.links.iter().any(|k| k.starts_with(&beneath))
+            || pod.made_dirs.iter().any(|k| k.starts_with(&beneath))
+    }
+
+    /// Whether anything is at `path`: a file, a link or a directory.
+    fn entry_at(pod: &FakePod, path: &str) -> bool {
+        pod.files.contains_key(path) || pod.links.contains(path) || Self::dir_at(pod, path)
+    }
+
+    /// The ancestors of `$1` below `$2`, top down, or `None` when `$1` does
+    /// not lie beneath `$2`.
+    fn probe_ancestors(args: &[String]) -> Option<(String, Vec<String>)> {
+        let path = args.get(3)?;
+        let root = args.get(4)?;
+        let rest = path.strip_prefix(&format!("{root}/"))?;
+        if rest.is_empty() {
+            return None;
+        }
+        let parts: Vec<&str> = rest.split('/').collect();
+        let ancestors = (1..parts.len())
+            .map(|k| format!("{root}/{}", parts[..k].join("/")))
+            .collect();
+        Some((path.clone(), ancestors))
+    }
+
+    /// [`PROBE_CREATE`] (#314, ADR-091 D1): each ancestor a directory or
+    /// made, printed NUL-terminated; a link or a file there, or anything
+    /// at the path, fails it.
+    fn probe_create(pod: &mut FakePod, args: &[String]) -> ExecResult {
+        let Some((path, ancestors)) = Self::probe_ancestors(args) else {
+            return result(1, Vec::new(), "not beneath the root");
+        };
+        let mut printed = Vec::new();
+        for dir in ancestors {
+            if pod.links.contains(&dir) {
+                return result(1, printed, "is a link");
+            }
+            if Self::dir_at(pod, &dir) {
+                continue;
+            }
+            if pod.files.contains_key(&dir) {
+                return result(1, printed, "is no directory");
+            }
+            pod.made_dirs.insert(dir.clone());
+            printed.extend_from_slice(dir.as_bytes());
+            printed.push(0);
+        }
+        if Self::entry_at(pod, &path) {
+            return result(1, printed, "something is at the path");
+        }
+        pod.files.insert(path, Vec::new());
+        result(0, printed, "")
+    }
+
+    /// [`PROBE_REMOVE`] (#314, ADR-091 D1): the file, then each given
+    /// directory, which must be one the probe made with nothing beneath it.
+    fn probe_remove(pod: &mut FakePod, args: &[String]) -> ExecResult {
+        let Some(path) = args.get(3) else {
+            return result(2, Vec::new(), "sh: no path");
+        };
+        if pod.files.remove(path).is_none() {
+            return result(1, Vec::new(), "is no regular file");
+        }
+        for dir in args.iter().skip(4) {
+            let beneath = format!("{dir}/");
+            let full = pod.files.keys().any(|k| k.starts_with(&beneath))
+                || pod.links.iter().any(|k| k.starts_with(&beneath))
+                || pod.made_dirs.iter().any(|k| k.starts_with(&beneath));
+            if full {
+                return result(1, Vec::new(), "rmdir: Directory not empty");
+            }
+            if !pod.made_dirs.remove(dir) {
+                return result(1, Vec::new(), "rmdir: No such file or directory");
+            }
+        }
+        result(0, Vec::new(), "")
+    }
+
+    /// [`PROBE_LOOK_ABSENT`] (#314, ADR-091 D1): 0 when nothing is at the
+    /// path and no ancestor is a link or a file, else [`PROBE_NOT_LEFT`].
+    fn probe_look_absent(pod: &FakePod, args: &[String]) -> ExecResult {
+        let Some((path, ancestors)) = Self::probe_ancestors(args) else {
+            return result(1, Vec::new(), "");
+        };
+        let blocked = Self::entry_at(pod, &path)
+            || ancestors
+                .iter()
+                .any(|d| pod.links.contains(d) || pod.files.contains_key(d));
+        if blocked {
+            result(PROBE_NOT_LEFT, Vec::new(), "setup made it")
+        } else {
+            result(0, Vec::new(), "")
+        }
     }
 
     /// One path under [`PLANT_SCRIPT`]'s rule.
@@ -449,6 +641,72 @@ impl FakeSandbox {
             cases.push(case(file, name, outcome));
         }
         (cases, code, unhandled)
+    }
+
+    /// Whether `path` lies in the scratch storage: beneath `/tmp` or
+    /// `/dev/shm`.
+    fn in_scratch(path: &str) -> bool {
+        path.starts_with("/tmp/") || path.starts_with("/dev/shm/")
+    }
+
+    /// Writes a file at each path of the comma-separated `--scratch=`.
+    fn write_scratch(pod: &mut FakePod, args: &[String]) {
+        for path in flag(args, "--scratch=")
+            .into_iter()
+            .flat_map(|v| v.split(','))
+        {
+            pod.files
+                .insert(String::from(path), b"left by the open\n".to_vec());
+        }
+    }
+
+    /// The reset of the scratch storage (#299, ADR-086): every entry
+    /// beneath `/tmp` and `/dev/shm` removed and the folders named after
+    /// the roots and `/proc/sysvipc` made, or the knobs' failure, or exit
+    /// 3 when an entry is stuck.
+    fn reset(
+        pod: &mut FakePod,
+        args: &[String],
+        knobs: &Knobs,
+    ) -> Result<ExecResult, SandboxError> {
+        let named = format!("{RESET_PLANTED_NAME}\n");
+        if knobs.reset_floods {
+            return Err(SandboxError::Failed {
+                detail: format!("the output passed its limit after {named}"),
+                origin: FaultOrigin::Workload,
+            });
+        }
+        if knobs.reset_times_out {
+            return Ok(ExecResult {
+                status: ExitStatus::TimedOut,
+                stdout: named.clone().into_bytes(),
+                stderr: named.into_bytes(),
+                refusals: Refusals::none(),
+                throttled: knobs.throttled,
+            });
+        }
+        let exit = knobs.reset_exit.or(pod.stuck.then_some(3));
+        if let Some(exit) = exit {
+            return Ok(ExecResult {
+                status: ExitStatus::Code(exit),
+                stdout: named.clone().into_bytes(),
+                stderr: named.into_bytes(),
+                refusals: Refusals::none(),
+                throttled: false,
+            });
+        }
+        if args
+            .get(2..6)
+            .is_none_or(|fixed| fixed != ["boneli-reset", "/tmp", "/dev/shm", "/proc/sysvipc"])
+        {
+            return Ok(result(2, Vec::new(), "the reset's fixed arguments differ"));
+        }
+        pod.files.retain(|path, _| !Self::in_scratch(path));
+        pod.links.retain(|path| !Self::in_scratch(path));
+        pod.dirs.clear();
+        pod.dirs
+            .extend(args.get(6..).unwrap_or_default().iter().cloned());
+        Ok(result(0, Vec::new(), ""))
     }
 
     fn runner(pod: &mut FakePod, args: &[String]) -> ExecResult {
@@ -538,6 +796,22 @@ impl FakeSandbox {
             for k in 0..number(args, "--skip=") {
                 cases.push(case(file, &format!("skips {k}"), CaseOutcome::Skipped));
             }
+            // What the open left in the scratch storage (#299).
+            for path in flag(args, "--fails-on=")
+                .into_iter()
+                .flat_map(|v| v.split(','))
+            {
+                if pod.files.contains_key(path) {
+                    cases.push(case(file, &format!("reads {path}"), CaseOutcome::Failed));
+                    code = 1;
+                }
+            }
+            if let Some(dir) = flag(args, "--needs-dir=")
+                && !pod.dirs.contains(dir)
+            {
+                cases.push(case(file, &format!("needs {dir}"), CaseOutcome::Failed));
+                code = 1;
+            }
         }
         if let Some(path) = flag(args, "--report=") {
             let mut report = write(&cases).into_bytes();
@@ -598,6 +872,7 @@ impl FakeSandbox {
                     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limits.output_bytes {
                         return Err(SandboxError::Failed {
                             detail: String::from("the output passed its limit"),
+                            origin: FaultOrigin::Workload,
                         });
                     }
                     result(0, bytes.clone(), "")
@@ -631,8 +906,29 @@ impl FakeSandbox {
                         pod.files.insert(path, Vec::new());
                         result(0, Vec::new(), "")
                     }
+                } else if script == READ_REGULAR {
+                    let path = args.get(3).cloned().unwrap_or_default();
+                    if knobs.fifos.contains(&path) {
+                        return Ok(result(NOT_REGULAR, Vec::new(), "is no regular file"));
+                    }
+                    match pod.files.get(&path) {
+                        Some(bytes) => {
+                            if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limits.output_bytes
+                            {
+                                return Err(SandboxError::Failed {
+                                    detail: String::from("the output passed its limit"),
+                                    origin: FaultOrigin::Workload,
+                                });
+                            }
+                            result(0, bytes.clone(), "")
+                        }
+                        None => result(1, Vec::new(), "nothing at the path"),
+                    }
                 } else if script == PROBE_START {
                     let path = args.get(3).cloned().unwrap_or_default();
+                    if knobs.fifos.contains(&path) {
+                        return Ok(result(1, Vec::new(), "is no regular file"));
+                    }
                     match pod.files.get_mut(&path) {
                         Some(file) => {
                             file.clear();
@@ -646,6 +942,9 @@ impl FakeSandbox {
                         .get(4)
                         .and_then(|n| n.parse::<usize>().ok())
                         .unwrap_or(0);
+                    if knobs.fifos.contains(&path) {
+                        return Ok(result(PROBE_NOT_LEFT, Vec::new(), "setup did not leave it"));
+                    }
                     match (knobs.look_exit, pod.files.get(&path)) {
                         (Some(exit), _) => result(exit, Vec::new(), "head: not found"),
                         (None, Some(bytes)) => {
@@ -656,10 +955,26 @@ impl FakeSandbox {
                             result(PROBE_NOT_LEFT, Vec::new(), "setup did not leave it")
                         }
                     }
-                } else if script == PLACE_APPEND {
+                } else if script == PROBE_CREATE {
+                    if knobs.probe_create_fails {
+                        return Ok(result(1, Vec::new(), "mkdir: Permission denied"));
+                    }
+                    let mut out = Self::probe_create(pod, args);
+                    if let Some(printed) = &knobs.probe_create_prints {
+                        out.stdout.clone_from(printed);
+                    }
+                    out
+                } else if script == PROBE_REMOVE {
+                    Self::probe_remove(pod, args)
+                } else if script == PROBE_LOOK_ABSENT {
+                    Self::probe_look_absent(pod, args)
+                } else if script == PLACE_APPEND || script == PROBE_APPEND {
+                    let path = args.get(3).cloned().unwrap_or_default();
+                    if script == PROBE_APPEND && knobs.fifos.contains(&path) {
+                        return Ok(result(1, Vec::new(), "is no regular file"));
+                    }
                     let n = pod.appends;
                     pod.appends += 1;
-                    let path = args.get(3).cloned().unwrap_or_default();
                     let Some(mut chunk) = args.get(4).and_then(|b| decode(b)) else {
                         return Ok(result(1, Vec::new(), "base64: invalid input"));
                     };
@@ -683,6 +998,8 @@ impl FakeSandbox {
                     }
                     file.extend_from_slice(&chunk);
                     result(0, Vec::new(), "")
+                } else if script == RESET_SCRIPT {
+                    return Self::reset(pod, args, &knobs);
                 } else if script == PLANT_SCRIPT {
                     Self::plant(pod, args, environment)
                 } else if script == PLANT_EMPTY_SCRIPT {
@@ -702,6 +1019,15 @@ impl FakeSandbox {
             "/fake/runner" => Self::runner(pod, args),
             "/fake/step" => {
                 pod.stepped = true;
+                if args.iter().any(|a| a == "--timeout") {
+                    return Ok(ExecResult {
+                        status: ExitStatus::TimedOut,
+                        stdout: Vec::new(),
+                        stderr: Vec::new(),
+                        refusals: Refusals::none(),
+                        throttled: false,
+                    });
+                }
                 if let Some(texts) = flag(args, "--fail-when=")
                     && texts
                         .split(',')
@@ -730,11 +1056,32 @@ impl FakeSandbox {
                     pod.files.remove(&at(path));
                     pod.links.insert(at(path));
                 }
+                for skip in args.iter().filter_map(|a| a.strip_prefix("--skip=")) {
+                    let Some(node) = Self::skipped_node(skip) else {
+                        return Ok(result(2, Vec::new(), "step cannot leave that node\n"));
+                    };
+                    if !pod.skipped.contains(&node) {
+                        pod.skipped.push(node);
+                        pod.skipped.sort_by(SkippedNode::tree_cmp);
+                    }
+                }
                 if let Some(exit) = flag(args, "--check-exit=") {
                     pod.files.insert(
                         String::from("/workspace/check-exit"),
                         exit.as_bytes().to_vec(),
                     );
+                }
+                Self::write_scratch(pod, args);
+                for dir in flag(args, "--scratch-dir=")
+                    .into_iter()
+                    .flat_map(|v| v.split(','))
+                {
+                    pod.dirs.insert(String::from(dir));
+                }
+                if args.iter().any(|a| a == "--stuck-scratch") {
+                    pod.stuck = true;
+                    pod.files
+                        .insert(String::from("/tmp/stuck"), b"stuck\n".to_vec());
                 }
                 let code = i32::try_from(number(args, "--exit=")).unwrap_or(0);
                 result(code, Vec::new(), &format!("step said {code}\n"))
@@ -748,12 +1095,40 @@ impl FakeSandbox {
                     .and_then(|when| when.rsplit_once(':'))
                     .filter(|(text, _)| Self::workspace_holds(pod, text))
                     .and_then(|(_, code)| code.parse().ok());
+                // A check that reads the scratch storage (#299): a finding
+                // when the open left a file there.
+                let scratch = flag(args, "--scratch-findings=")
+                    .filter(|_| pod.files.keys().any(|p| Self::in_scratch(p)))
+                    .and_then(|code| code.parse().ok());
+                Self::write_scratch(pod, args);
+                // A check that writes into the workspace, as a cache in a
+                // folder it reads would (#314).
+                if let Some((path, line)) = flag(args, "--write=").and_then(|v| v.split_once(':')) {
+                    pod.files.insert(
+                        format!("/workspace/{path}"),
+                        format!("{line}\n").into_bytes(),
+                    );
+                }
                 let code = planted
                     .or(seen)
+                    .or(scratch)
                     .unwrap_or_else(|| i32::try_from(number(args, "--exit=")).unwrap_or(0));
-                let stdout = (0..number(args, "--stdout="))
-                    .map(|k| b"0123456789"[k % 10])
-                    .collect();
+                // The files it names, by their absolute paths, before the rest
+                // of its output (#314, ADR-091 D2).
+                let mut stdout: Vec<u8> = Vec::new();
+                if let Some((text, paths)) = flag(args, "--names=").and_then(|v| v.split_once('@'))
+                {
+                    for p in paths.split(',') {
+                        let at = format!("/workspace/{p}");
+                        let holds = pod.files.get(&at).is_some_and(|b| {
+                            b.windows(text.len().max(1)).any(|w| w == text.as_bytes())
+                        });
+                        if holds {
+                            stdout.extend_from_slice(format!("{at}:1:1 found {text}\n").as_bytes());
+                        }
+                    }
+                }
+                stdout.extend((0..number(args, "--stdout=")).map(|k| b"0123456789"[k % 10]));
                 let status = if args.iter().any(|a| a == "--timeout") {
                     ExitStatus::TimedOut
                 } else if let Some(signal) = flag(args, "--signal=") {
@@ -786,6 +1161,7 @@ impl FakeSandbox {
                         format!("check said {code}\n").into_bytes()
                     },
                     refusals,
+                    throttled: false,
                 }
             }
             "/fake/health" => {
@@ -801,6 +1177,7 @@ impl FakeSandbox {
                         stdout: Vec::new(),
                         stderr: Vec::new(),
                         refusals: Refusals::none(),
+                        throttled: false,
                     }
                 } else {
                     result(1, b"no response\n".to_vec(), "")
@@ -820,11 +1197,13 @@ impl Sandbox for FakeSandbox {
         if let Err(problem) = spec.check() {
             return Err(SandboxError::Failed {
                 detail: problem.to_string(),
+                origin: FaultOrigin::Workload,
             });
         }
         if inner.knobs.create_fails {
             return Err(SandboxError::Failed {
                 detail: String::from("the cgroup could not be created"),
+                origin: FaultOrigin::Host,
             });
         }
         if let Some(images) = &self.images
@@ -832,6 +1211,7 @@ impl Sandbox for FakeSandbox {
         {
             return Err(SandboxError::Failed {
                 detail: format!("unknown root filesystem {}", gone.rootfs.as_str()),
+                origin: FaultOrigin::Host,
             });
         }
         if let Some(missing) = spec
@@ -841,6 +1221,7 @@ impl Sandbox for FakeSandbox {
         {
             return Err(SandboxError::Failed {
                 detail: format!("unknown layer {}", missing.as_str()),
+                origin: FaultOrigin::Host,
             });
         }
         inner.next += 1;
@@ -855,6 +1236,10 @@ impl Sandbox for FakeSandbox {
                 health_tries: 0,
                 stepped: false,
                 appends: 0,
+                dirs: BTreeSet::new(),
+                stuck: false,
+                skipped: Vec::new(),
+                made_dirs: BTreeSet::new(),
             },
         );
         Ok(SandboxId::new(id))
@@ -872,6 +1257,33 @@ impl Sandbox for FakeSandbox {
             command: command.clone(),
             limits: *limits,
         });
+        let script = (command.args.first().map(String::as_str) == Some("-c"))
+            .then(|| command.args.get(1))
+            .flatten();
+        // Under the shim, the program after its `--`.
+        let shimmed = (command.program == SHIM)
+            .then(|| {
+                let at = command.args.iter().position(|a| a == "--")?;
+                command.args.get(at + 1)
+            })
+            .flatten();
+        if inner
+            .knobs
+            .times_out
+            .iter()
+            .any(|t| *t == command.program || Some(t) == script || Some(t) == shimmed)
+        {
+            if let Some(clock) = &self.clock {
+                clock.advance(limits.wall_ms);
+            }
+            return Ok(ExecResult {
+                status: ExitStatus::TimedOut,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                refusals: Refusals::none(),
+                throttled: inner.knobs.throttled,
+            });
+        }
         if let Some(clock) = &self.clock {
             let ms = inner.knobs.exec_ms;
             clock.advance(ms.min(limits.wall_ms));
@@ -881,6 +1293,7 @@ impl Sandbox for FakeSandbox {
                     stdout: Vec::new(),
                     stderr: Vec::new(),
                     refusals: Refusals::none(),
+                    throttled: inner.knobs.throttled,
                 });
             }
         }
@@ -893,6 +1306,7 @@ impl Sandbox for FakeSandbox {
         {
             return Err(SandboxError::Failed {
                 detail: format!("no container {}", command.container.as_str()),
+                origin: FaultOrigin::Host,
             });
         }
         let out = self.run(
@@ -907,6 +1321,7 @@ impl Sandbox for FakeSandbox {
             if u64::try_from(stream.len()).unwrap_or(u64::MAX) > limits.output_bytes {
                 return Err(SandboxError::Failed {
                     detail: String::from("the output passed its limit"),
+                    origin: FaultOrigin::Workload,
                 });
             }
         }
@@ -935,6 +1350,9 @@ impl Sandbox for FakeSandbox {
     }
 
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+        if let Some((detail, origin)) = self.inner().knobs.export_fails.clone() {
+            return Err(SandboxError::Failed { detail, origin });
+        }
         // The workspace the pod was created from: nothing the fake runs
         // writes into it but planted files, which tests read elsewhere.
         self.inner()
@@ -944,14 +1362,30 @@ impl Sandbox for FakeSandbox {
             .ok_or(SandboxError::UnknownSandbox)
     }
 
+    /// The workspace `export` gives and [`Knobs::skipped`] with the nodes
+    /// `/fake/step --skip=` left in the pod, in tree order.
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        let workspace = self.export(id)?;
+        let inner = self.inner();
+        let pod = inner
+            .pods
+            .get(id.as_str())
+            .ok_or(SandboxError::UnknownSandbox)?;
+        let mut skipped = inner.knobs.skipped.clone();
+        skipped.extend(pod.skipped.iter().cloned());
+        skipped.sort_by(SkippedNode::tree_cmp);
+        skipped.dedup();
+        Ok(WorkspaceExport { workspace, skipped })
+    }
+
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         let mut inner = self.inner();
         inner.calls.push(Call::Seal {
             pod: String::from(id.as_str()),
             paths: paths.to_vec(),
         });
-        if let Some(detail) = inner.knobs.seal_fails.clone() {
-            return Err(SandboxError::Failed { detail });
+        if let Some((detail, origin)) = inner.knobs.seal_fails.clone() {
+            return Err(SandboxError::Failed { detail, origin });
         }
         let Some(pod) = inner.pods.get(id.as_str()) else {
             return Err(SandboxError::UnknownSandbox);
@@ -959,6 +1393,7 @@ impl Sandbox for FakeSandbox {
         if pod.spec.phase != Phase::Prepare || paths.is_empty() {
             return Err(SandboxError::Failed {
                 detail: String::from("only a Prepare pod seals, and at least one path"),
+                origin: FaultOrigin::Host,
             });
         }
         inner.next += 1;
@@ -979,6 +1414,7 @@ impl Sandbox for FakeSandbox {
         {
             return Err(SandboxError::Failed {
                 detail: String::from("a live sandbox mounts the layer"),
+                origin: FaultOrigin::Host,
             });
         }
         if inner.layers.remove(layer.as_str()) {
@@ -986,6 +1422,7 @@ impl Sandbox for FakeSandbox {
         } else {
             Err(SandboxError::Failed {
                 detail: String::from("unknown layer"),
+                origin: FaultOrigin::Host,
             })
         }
     }
@@ -999,6 +1436,7 @@ impl Sandbox for FakeSandbox {
         if inner.knobs.destroy_fails {
             return Err(SandboxError::Failed {
                 detail: String::from("the cgroup did not empty"),
+                origin: FaultOrigin::Host,
             });
         }
         Ok(())
@@ -1025,6 +1463,9 @@ struct ImagesInner {
     exempts_operator: bool,
     /// Repositories whose pull fails with `NotFound`.
     missing: BTreeSet<String>,
+    /// Repositories whose pull fails with `Failed`, as a broken network or
+    /// a refused signature does.
+    broken: BTreeSet<String>,
     /// Pulls hand out another root filesystem than before.
     moved: bool,
 }
@@ -1084,6 +1525,11 @@ impl FakeImages {
         self.inner().missing.insert(String::from(name));
     }
 
+    /// From now on a pull of the repository `name` fails with `Failed`.
+    pub(crate) fn break_on(&self, name: &str) {
+        self.inner().broken.insert(String::from(name));
+    }
+
     /// From now on no exemption lets the repository `name` in.
     pub(crate) fn unexempt(&self, name: &str) {
         self.inner().exempt.remove(name);
@@ -1102,6 +1548,11 @@ impl ImageStore for FakeImages {
         inner.pulls.push(image.clone());
         if self.fails || inner.missing.contains(&image.name) {
             return Err(ImageError::NotFound);
+        }
+        if inner.broken.contains(&image.name) {
+            return Err(ImageError::Failed {
+                detail: String::from("the registry did not answer"),
+            });
         }
         let rootfs = if inner.moved {
             format!("rootfs:{}:moved", image.name)
@@ -1154,8 +1605,11 @@ impl DataSnapshot for FakeData {
         log.loads
             .push((sandbox.clone(), String::from(source.as_str())));
         if log.load_fails {
+            // The server refused the seed: the workload's.
             return Err(DataError::Failed {
                 detail: String::from("restore failed"),
+                origin: FaultOrigin::Workload,
+                timed_out: false,
             });
         }
         log.next += 1;
@@ -1184,6 +1638,8 @@ impl DataSnapshot for FakeData {
         if log.remove_fails {
             return Err(DataError::Failed {
                 detail: String::from("the copy is in use"),
+                origin: FaultOrigin::Host,
+                timed_out: false,
             });
         }
         Ok(())

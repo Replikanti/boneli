@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, RwLockReadGuard, RwLo
 use boneli_app::{
     Command, ContainerName, ContainerSpec, ExecResult, ExitStatus, LayerRef, Limits, Phase,
     PodLimits, RelativePath, RootfsRef, Sandbox, SandboxError, SandboxId, SandboxSpec,
-    ServiceRefusals, TreePath, WorkspaceBytes,
+    ServiceRefusals, TreePath, WorkspaceBytes, WorkspaceExport,
 };
 use boneli_private_dir::remove_tree;
 use boneli_sys::Parent;
@@ -577,6 +577,10 @@ impl Sandbox for Host {
         self.adapter.export(id)
     }
 
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        self.adapter.export_with_skipped(id)
+    }
+
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         self.adapter.seal(id, paths)
     }
@@ -734,7 +738,7 @@ fn workspace(files: &[(&str, &[u8])]) -> WorkspaceBytes {
 /// The detail of a `Failed`.
 fn detail<T: std::fmt::Debug>(result: Result<T, SandboxError>) -> String {
     match result {
-        Err(SandboxError::Failed { detail }) => detail,
+        Err(SandboxError::Failed { detail, .. }) => detail,
         other => panic!("expected Failed, got {other:?}"),
     }
 }

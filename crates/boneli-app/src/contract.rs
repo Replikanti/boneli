@@ -24,8 +24,8 @@ use alloc::vec::Vec;
 
 use boneli_domain::values::is_blank;
 use boneli_domain::{
-    Budget, CheckStatus, Citation, CitationStatus, CommitSha, DomainError, EvidenceRef, FixChecks,
-    RunId, TestStatus, Ticket, TicketSource,
+    Budget, CheckStatus, Citation, CitationStatus, CodeCheckStatus, CommitSha, DomainError,
+    EvidenceRef, FixChecks, Misses, NotConfiguredReason, RunId, TestStatus, Ticket, TicketSource,
 };
 
 use crate::job::JobFailure;
@@ -164,8 +164,10 @@ fn sample_checks() -> FixChecks {
         reproduction_test: TestStatus::Passed,
         reproduction_test_unchanged: CheckStatus::Passed,
         previously_green_tests: CheckStatus::Passed,
-        lint: CheckStatus::NotConfigured,
-        typecheck: CheckStatus::Passed,
+        lint: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared),
+        typecheck: CodeCheckStatus::Passed {
+            places: core::num::NonZeroU32::MIN,
+        },
     }
 }
 
@@ -529,8 +531,13 @@ pub mod event_store {
                     reproduction_test: TestStatus::FailedToBuild,
                     reproduction_test_unchanged: CheckStatus::Unknown,
                     previously_green_tests: CheckStatus::Failed,
-                    lint: CheckStatus::NotConfigured,
-                    typecheck: CheckStatus::Passed,
+                    lint: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead(
+                        Misses::new(core::num::NonZeroU32::MAX, core::num::NonZeroU32::MAX)
+                            .expect("missed at most places"),
+                    )),
+                    typecheck: CodeCheckStatus::Passed {
+                        places: core::num::NonZeroU32::MAX,
+                    },
                 },
                 usage: max,
             },
@@ -1343,9 +1350,9 @@ pub mod sandbox {
     use super::*;
     use crate::path::{RelativePath, TreePath};
     use crate::sandbox::{
-        Broker, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus, LayerRef, Limits,
-        Phase, Refusal, Refusals, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals,
-        WorkspaceBytes,
+        Broker, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus, FaultOrigin,
+        LayerRef, Limits, Phase, Refusal, Refusals, Sandbox, SandboxError, SandboxId, SandboxSpec,
+        ServiceRefusals, SkippedKind, SkippedNode, WorkspaceBytes, WorkspaceExport,
     };
 
     const PORT: &str = "Sandbox";
@@ -1353,7 +1360,9 @@ pub mod sandbox {
     /// The clauses, in the order [`run`] checks them. The first seven are
     /// ADR-004's (D11); `isolated`, `fresh-after-destroy` and
     /// `destroyed-is-unknown` are stronger since ADR-042 (D2), which adds
-    /// the other twenty-one, four of them with part 5 of #8 (D2, D10).
+    /// twenty-one more, four of them with part 5 of #8 (D2, D10); ADR-089
+    /// (D4) adds `export-with-skipped-agrees-with-export` and
+    /// `export-lists-skipped-nodes`; `exec-unthrottled` is ADR-087's (D6).
     pub const CLAUSES: &[&str] = &[
         "distinct-ids",
         "copy-out-after-write",
@@ -1361,6 +1370,7 @@ pub mod sandbox {
         "isolated",
         "fresh-after-destroy",
         "exit-status",
+        "exec-unthrottled",
         "destroyed-is-unknown",
         "unknown-container",
         "limits-checked",
@@ -1371,6 +1381,8 @@ pub mod sandbox {
         "service-refusals-reported",
         "export-round-trip",
         "export-sees-write",
+        "export-with-skipped-agrees-with-export",
+        "export-lists-skipped-nodes",
         "copy-out-no-symlink",
         "verify-without-brokers",
         "seal-prepare-only",
@@ -1552,6 +1564,16 @@ pub mod sandbox {
         /// start (for a real sandbox, a path with nothing there), so that a
         /// `start` of it fails at the program and not at the container.
         pub unstartable: Command,
+        /// A command that makes, in the workspace, nodes the export skips
+        /// (ADR-089, D1): at least an empty directory `e` and a FIFO `e.p`,
+        /// which sort in another order by their paths' bytes than in the
+        /// tree order; a directory that holds a file and an empty directory
+        /// beneath it; and nodes of a kind other than an empty directory
+        /// (a socket and, where the adapter can make one, a device).
+        pub skip: Command,
+        /// The listing `skip` leaves, exactly, in the order of
+        /// [`SkippedNode::tree_cmp`].
+        pub skipped: Vec<SkippedNode>,
     }
 
     /// Checks every clause; each clause gets a fresh adapter from `make`.
@@ -1580,6 +1602,7 @@ pub mod sandbox {
         isolated(&make())?;
         fresh_after_destroy(&make())?;
         exit_status(&make())?;
+        exec_unthrottled(&make())?;
         destroyed_is_unknown(&make())?;
         unknown_container(&make())?;
         limits_checked(&make())?;
@@ -1590,6 +1613,8 @@ pub mod sandbox {
         service_refusals_reported(&make(), &lose)?;
         export_round_trip(&make(), &edit)?;
         export_sees_write(&make(), &edit)?;
+        export_with_skipped_agrees_with_export(&make())?;
+        export_lists_skipped_nodes(&make())?;
         copy_out_no_symlink(&make())?;
         verify_without_brokers(&make())?;
         seal_prepare_only(&make())?;
@@ -1659,6 +1684,20 @@ pub mod sandbox {
         w.adapter
             .export(id)
             .map_err(|error| violation(PORT, clause, format!("export of {id:?} failed: {error:?}")))
+    }
+
+    fn export_with_skipped<S: Sandbox>(
+        w: &Workspace<S>,
+        clause: &'static str,
+        id: &SandboxId,
+    ) -> Result<WorkspaceExport, Violation> {
+        w.adapter.export_with_skipped(id).map_err(|error| {
+            violation(
+                PORT,
+                clause,
+                format!("export_with_skipped of {id:?} failed: {error:?}"),
+            )
+        })
     }
 
     fn seal<S: Sandbox>(
@@ -1851,6 +1890,23 @@ pub mod sandbox {
         )
     }
 
+    /// `result` is `Failed` with `origin` (ADR-087): whose the failure is
+    /// is part of the answer, so a caller can tell a workload over its own
+    /// limit from a sandbox that could not do what was asked.
+    fn expect_failed_by<T: core::fmt::Debug>(
+        clause: &'static str,
+        what: &str,
+        result: Result<T, SandboxError>,
+        origin: FaultOrigin,
+    ) -> Result<(), Violation> {
+        ensure(
+            matches!(&result, Err(SandboxError::Failed { origin: got, .. }) if *got == origin),
+            PORT,
+            clause,
+            || format!("{what} gave {result:?}, expected Failed with the origin {origin:?}"),
+        )
+    }
+
     fn distinct_ids<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
         let clause = "distinct-ids";
         let a = create(w, clause)?;
@@ -1949,6 +2005,31 @@ pub mod sandbox {
                 w.exit.program, result.status, w.status
             )
         })
+    }
+
+    /// In a pod where nothing else runs, under the fixture's limits, a
+    /// command that exits and one its wall limit ends are not reported as
+    /// held back by the pod's own CPU limit (ADR-087, D6): a caller reads
+    /// [`ExecResult::throttled`] to charge a timed-out command of its own
+    /// to the workload, so an adapter that sets it on every command would
+    /// charge every such timeout to one.
+    fn exec_unthrottled<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
+        let clause = "exec-unthrottled";
+        let id = create(w, clause)?;
+        let exited = exec(w, clause, &id, &w.exit)?;
+        let hung = w.adapter.exec(&id, &w.hang, &w.hang_limits);
+        ensure(
+            !exited.throttled && hung.as_ref().is_ok_and(|r| !r.throttled),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "in an otherwise idle pod, exec of {:?} gave {exited:?} and exec of {:?} under \
+                     wall_ms {} gave {hung:?}, expected neither held back by the pod's CPU limit",
+                    w.exit.program, w.hang.program, w.hang_limits.wall_ms
+                )
+            },
+        )
     }
 
     fn destroyed_is_unknown<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
@@ -2170,7 +2251,8 @@ pub mod sandbox {
     /// Output of exactly `output_bytes` is returned whole, one byte more
     /// fails the exec: a cut transcript is never returned as a whole one.
     /// Each stream is capped on its own; test runners put their failure
-    /// output on the error stream.
+    /// output on the error stream. The failure is the workload's
+    /// (ADR-087).
     fn output_cap<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
         let clause = "output-cap";
         ensure(!w.printed.is_empty(), PORT, clause, || {
@@ -2199,10 +2281,12 @@ pub mod sandbox {
                     )
                 },
             )?;
-            expect_failed(
+            // The command passed a limit its caller set: the workload's.
+            expect_failed_by(
                 clause,
                 &format!("exec of {name} with output_bytes {}", n - 1),
                 w.adapter.exec(&id, command, &at(n - 1)),
+                FaultOrigin::Workload,
             )?;
         }
         Ok(())
@@ -2807,6 +2891,102 @@ pub mod sandbox {
         })
     }
 
+    /// The fixture's listing can tell the mutants of
+    /// `export-lists-skipped-nodes` apart: not empty, strictly in tree
+    /// order but not in the byte order of its paths, with an empty
+    /// directory, a node of another kind, and an empty directory beneath a
+    /// directory that is not listed.
+    fn skipped_fixture<S>(w: &Workspace<S>, clause: &'static str) -> Result<(), Violation> {
+        let listing = &w.skipped;
+        let fixture = |why: &str| violation(PORT, clause, format!("fixture: {why}"));
+        if listing
+            .windows(2)
+            .any(|pair| pair[0].tree_cmp(&pair[1]) != core::cmp::Ordering::Less)
+        {
+            return Err(fixture("the listing is not strictly in tree order"));
+        }
+        if listing.windows(2).all(|pair| pair[0].path < pair[1].path) {
+            return Err(fixture(
+                "the listing is in the byte order of its paths too, so a listing sorted by \
+                 bytes could not be told from one in tree order",
+            ));
+        }
+        let kind = |k: SkippedKind| listing.iter().any(|n| n.kind == k);
+        if !kind(SkippedKind::EmptyDirectory)
+            || !listing
+                .iter()
+                .any(|n| n.kind != SkippedKind::EmptyDirectory)
+        {
+            return Err(fixture(
+                "the listing needs an empty directory and a node of another kind",
+            ));
+        }
+        let nested = listing
+            .iter()
+            .any(|n| n.kind == SkippedKind::EmptyDirectory && n.path.as_bytes().contains(&b'/'));
+        if !nested {
+            return Err(fixture(
+                "the listing needs an empty directory beneath a directory, which is not listed",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The nodes the export skips are listed beside it, exactly, in tree
+    /// order, and the listing does not change the export (ADR-089, D1 and
+    /// D4).
+    fn export_lists_skipped_nodes<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
+        let clause = "export-lists-skipped-nodes";
+        skipped_fixture(w, clause)?;
+        let id = create(w, clause)?;
+        exec(w, clause, &id, &w.skip)?;
+        let plain = export(w, clause, &id)?;
+        let got = export_with_skipped(w, clause, &id)?;
+        ensure(got.workspace == plain, PORT, clause, || {
+            format!(
+                "after skip, the workspace of export_with_skipped is {} bytes, the export {} \
+                 bytes",
+                got.workspace.len(),
+                plain.len()
+            )
+        })?;
+        ensure(got.skipped == w.skipped, PORT, clause, || {
+            format!(
+                "after skip, the listing is {:?}, expected {:?}",
+                got.skipped, w.skipped
+            )
+        })
+    }
+
+    /// `export_with_skipped` gives the export's bytes, on a sandbox nothing
+    /// wrote to and after `write`, and lists nothing on a workspace the
+    /// format created, which can hold no skipped node (ADR-089, D1).
+    fn export_with_skipped_agrees_with_export<S: Sandbox>(
+        w: &Workspace<S>,
+    ) -> Result<(), Violation> {
+        let clause = "export-with-skipped-agrees-with-export";
+        let id = create(w, clause)?;
+        for when in ["untouched", "after write"] {
+            if when == "after write" {
+                exec(w, clause, &id, &w.write)?;
+            }
+            let plain = export(w, clause, &id)?;
+            let got = export_with_skipped(w, clause, &id)?;
+            ensure(got.workspace == plain, PORT, clause, || {
+                format!(
+                    "{when}, the workspace of export_with_skipped is {} bytes, the export {} \
+                     bytes",
+                    got.workspace.len(),
+                    plain.len()
+                )
+            })?;
+            ensure(got.skipped.is_empty(), PORT, clause, || {
+                format!("{when}, the listing is {:?}, expected none", got.skipped)
+            })?;
+        }
+        Ok(())
+    }
+
     /// `copy_out` follows no symlink, neither at the path nor at a parent,
     /// and refuses it as `Failed` rather than `NotFound`, so a fixture
     /// that planted nothing cannot pass (ADR-004, D11). The relative link
@@ -2850,33 +3030,39 @@ pub mod sandbox {
 
     /// A `Verify` spec with a broker is refused, and an `Agent` spec with
     /// the same broker is not, so an adapter that refused every broker
-    /// fails too ("without either socket", invariant 6).
+    /// fails too ("without either socket", invariant 6). The refusal is
+    /// the host's: the runner chooses the brokers, no workload does
+    /// (ADR-087).
     fn verify_without_brokers<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
         let clause = "verify-without-brokers";
         let with = |phase| SandboxSpec {
             brokers: vec![w.broker.clone()],
             ..in_phase(w, phase)
         };
-        expect_failed(
+        expect_failed_by(
             clause,
             "create of a verify sandbox with a broker",
             w.adapter.create(&with(Phase::Verify)),
+            FaultOrigin::Host,
         )?;
         create_from(w, clause, &with(Phase::Agent)).map(|_| ())
     }
 
     /// Only a `Prepare` sandbox can be sealed, so nothing the agent wrote
-    /// becomes a layer the verify sandbox trusts (invariant 6).
+    /// becomes a layer the verify sandbox trusts (invariant 6). The refusal
+    /// is the host's: no workload asks for a seal (ADR-087).
     fn seal_prepare_only<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
         let clause = "seal-prepare-only";
         dependency_fixture(w, clause)?;
         for phase in [Phase::Agent, Phase::Verify] {
             let id = create_from(w, clause, &in_phase(w, phase))?;
             exec(w, clause, &id, &w.write)?;
-            expect_failed(
+            // No workload asks for a seal: the caller's, the host's.
+            expect_failed_by(
                 clause,
                 &format!("seal of a {phase:?} sandbox"),
                 w.adapter.seal(&id, core::slice::from_ref(&w.dependency)),
+                FaultOrigin::Host,
             )?;
         }
         sealed(w, clause).map(|_| ())
@@ -2980,11 +3166,30 @@ pub mod sandbox {
 
     /// The export of a sandbox that mounts a layer is its own workspace,
     /// without the layer: the agent's diff never carries the dependencies.
+    /// Its listing names nothing at or beneath the mount either (ADR-089,
+    /// D1).
     fn export_without_mounts<S: Sandbox>(w: &Workspace<S>) -> Result<(), Violation> {
         let clause = "export-without-mounts";
         let layer = sealed(w, clause)?;
         let id = create_from(w, clause, &with_layer(w, &layer))?;
-        export_unchanged(w, clause, &id, "which mounts a layer")
+        export_unchanged(w, clause, &id, "which mounts a layer")?;
+        let listed = export_with_skipped(w, clause, &id)?.skipped;
+        let mount = TreePath::from(&w.dependency);
+        let in_mount = |node: &SkippedNode| {
+            node.path == mount
+                || node
+                    .path
+                    .as_bytes()
+                    .strip_prefix(mount.as_bytes())
+                    .is_some_and(|rest| rest.first() == Some(&b'/'))
+        };
+        ensure(!listed.iter().any(in_mount), PORT, clause, || {
+            format!(
+                "the listing of a sandbox that mounts a layer at {:?} is {listed:?}, which names \
+                 the mount or what lies beneath it",
+                w.dependency
+            )
+        })
     }
 
     /// A path with `suffix` appended to its last component.
@@ -5807,9 +6012,11 @@ pub mod replica {
         Adoption, CaseOutcome, CatalogueImage, CheckCommand, CodeCheck, CodeCheckOutcome,
         CodeCheckRun, ExcludedFiles, FailureKind, MAX_ADOPTED_MIN_PASSED, PreparedId, ProbeFile,
         ProbedChecks, PulledExemption, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-        Selection, SuiteInfo, TestCase, TestReport,
+        Selection, SuiteInfo, SuiteRun, TestCase, TestReport,
     };
-    use crate::sandbox::{Broker, ExitStatus, Phase, WorkspaceBytes};
+    use crate::sandbox::{
+        Broker, ExitStatus, FaultOrigin, Phase, SkippedKind, SkippedNode, WorkspaceBytes,
+    };
 
     const PORT: &str = "Replica";
 
@@ -5850,6 +6057,7 @@ pub mod replica {
         "missing-report-is-no-report",
         "open-refuses-prepare-phase",
         "verify-pod-takes-no-broker",
+        "prepare-broker-is-the-runners",
         "closed-pod-is-unknown",
         "code-checks-run-at-their-time",
         "probe-checks-runs-what-open-checked-runs",
@@ -5859,16 +6067,26 @@ pub mod replica {
         "probe-checks-sees-the-workspace",
         "probe-checks-leaves-what-setup-changed",
         "probe-checks-leaves-no-pod",
+        "probe-checks-creates-an-absent-file",
+        "probe-checks-names-what-its-output-names",
         "release-while-open-fails",
         "suite-selection-runs-one-suite",
         "unknown-suite-is-selection",
         "planted-failure-is-reported",
         "plant-refuses-existing-path",
         "closed-pod-export-is-unknown",
+        "export-with-skipped-agrees",
+        "export-with-skipped-lists-nodes",
+        "closed-pod-export-with-skipped-is-unknown",
         "adopt-sets-minimums",
         "adopt-keeps-the-rest",
         "adopt-refuses-partial-minimums",
         "adopt-keeps-only-kept-checks",
+        "verify-runs-see-no-open-scratch",
+        "later-checks-see-no-setup-scratch",
+        "agent-pods-keep-open-scratch",
+        "tally-pods-see-no-open-scratch",
+        "stuck-scratch-fails-the-open",
     ];
 
     /// The four sub-checks of `probe-checks-sees-the-workspace`: the files
@@ -5896,6 +6114,21 @@ pub mod replica {
     /// violation detail starts with its name (ADR-080, D3).
     pub const PROBE_POD_CHECKS: &[&str] = &["after-runs", "after-error", "without-checks"];
 
+    /// The six sub-checks of `probe-checks-creates-an-absent-file`; each
+    /// violation detail starts with its name (#314, ADR-091 D1).
+    pub const PROBE_ABSENT_CHECKS: &[&str] = &[
+        "created-before-setup",
+        "created-after-setup",
+        "absent-for-setup",
+        "setup-made-it",
+        "shared-directory",
+        "nested-directories",
+    ];
+
+    /// The four sub-checks of `probe-checks-names-what-its-output-names`;
+    /// each violation detail starts with its name (#314, ADR-091 D2).
+    pub const PROBE_NAMED_CHECKS: &[&str] = &["named", "unnamed", "whole-output", "in-order"];
+
     /// The two sub-checks of `agent-checks-within-policy`; each violation
     /// detail starts with its name (ADR-080, D7).
     pub const AGENT_CHECK_CHECKS: &[&str] = &["within-accepted", "over-refused"];
@@ -5908,6 +6141,19 @@ pub mod replica {
         "undeclared-refused",
         "twice-refused",
     ];
+
+    /// The four sub-checks of `verify-runs-see-no-open-scratch`, in the
+    /// order of [`Replicas::open_scratch`]'s suites, one suite each: what
+    /// setup left in `/tmp` and beneath `HOME`, what it left in
+    /// `/dev/shm`, what a data step left, and `HOME` made again. Each
+    /// violation detail starts with the name of the first suite whose run
+    /// is not clean (#299, ADR-086).
+    pub const SCRATCH_RUN_CHECKS: &[&str] = &["tmp", "shm", "data", "home"];
+
+    /// The two sub-checks of `later-checks-see-no-setup-scratch`: the
+    /// check after setup in `open_checked` and in `probe_checks`; each
+    /// violation detail starts with its name (#299, ADR-086).
+    pub const SCRATCH_CHECK_CHECKS: &[&str] = &["open-checked", "probe"];
 
     /// The most live copies a fixture may declare: the clause asks for
     /// one run more than the bound, so the bound keeps it short. The
@@ -5923,7 +6169,8 @@ pub mod replica {
         pub adapter: R,
         /// A configuration `check` accepts, with data, whose baseline is
         /// green with every suite at exactly its own minimum of passing
-        /// cases, [`Replicas::min_passed`] over all suites.
+        /// cases, [`Replicas::min_passed`] over all suites. Its open leaves
+        /// no node the export skips (ADR-089, D1).
         pub config: ReplicaConfig,
         /// A configuration `check` refuses.
         pub refused: ReplicaConfig,
@@ -6151,6 +6398,41 @@ pub mod replica {
         pub removed: ProbeFile,
         /// The same for a file that setup leaves as it is.
         pub kept: ProbeFile,
+        /// A file [`Replicas::workspace`] lacks, beneath at least one
+        /// directory it lacks too, with `base` `None`; its planted bytes
+        /// make the lint of [`Replicas::probe_unguarded`] report
+        /// `Findings` and leave its typecheck `Clean`, and make the setup
+        /// of [`Replicas::probe_config`] fail (#314, ADR-091 D1).
+        pub absent_lint: ProbeFile,
+        /// [`Replicas::absent_lint`]'s path with planted bytes that make
+        /// the typecheck of [`Replicas::probe_unguarded`] report
+        /// `Findings` and leave its lint `Clean`.
+        pub absent_type: ProbeFile,
+        /// A file [`Replicas::workspace`] lacks and the setup of
+        /// [`Replicas::setup_rewrites`] writes, with bytes on which both
+        /// checks are `Clean`; `base` `None`, and its planted bytes make
+        /// the typecheck report `Findings`.
+        pub made: ProbeFile,
+        /// An `Operator` configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], whose lint runs before setup, reads
+        /// [`Replicas::named_files`] and not [`Replicas::unnamed_file`],
+        /// reports `Findings` on a file it reads that holds the lint
+        /// plant of [`Replicas::lint_plants`], and names each such file
+        /// in its output by its workspace path at a diagnostic location;
+        /// whose typecheck runs after setup; and whose setup accepts every
+        /// tree (#314, ADR-091 D2).
+        pub probe_naming: ReplicaConfig,
+        /// [`Replicas::probe_naming`] with more than
+        /// [`crate::replica::CODE_CHECK_TAIL_BYTES`] of other output after
+        /// the lint's names.
+        pub probe_naming_long: ReplicaConfig,
+        /// Two files of [`Replicas::workspace`] or more, in path order,
+        /// that the lint of [`Replicas::probe_naming`] reads, each with
+        /// its base bytes and planted bytes holding the lint plant.
+        pub named_files: Vec<ProbeFile>,
+        /// A file of [`Replicas::workspace`] that lint does not read, with
+        /// the same plant.
+        pub unnamed_file: ProbeFile,
         /// An `Operator` configuration `check` accepts, with the egress of
         /// [`Replicas::config`], whose every code check runs before setup
         /// and whose setup fails on [`Replicas::workspace`] (ADR-080, D3).
@@ -6167,6 +6449,37 @@ pub mod replica {
         /// [`Replicas::workspace`], and whose data steps fail:
         /// `open_checked` of it is an error (ADR-080, D3).
         pub data_failing: ReplicaConfig,
+        /// An `Operator` configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], whose open writes outside the workspace in
+        /// the first container (#299, ADR-086): its lint runs before setup,
+        /// writes a file into `/tmp` and is `Clean`; its setup writes files
+        /// into `/tmp`, beneath its suites' `HOME` (a folder beneath `/tmp`
+        /// that setup makes) and into `/dev/shm`; a data step writes other
+        /// files into all three; and its typecheck runs after setup and
+        /// reports `Findings` when any file is in `/tmp` or `/dev/shm`. It
+        /// has one suite per entry of [`SCRATCH_RUN_CHECKS`], in that
+        /// order, each at its minimum of passing cases with nothing there,
+        /// and each failing a case when: `tmp`, a file setup wrote into
+        /// `/tmp` or `HOME` is there; `shm`, the one setup wrote into
+        /// `/dev/shm`; `data`, a file a data step wrote; `home`, `HOME` is
+        /// no folder.
+        pub open_scratch: ReplicaConfig,
+        /// An `Operator` configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], whose setup leaves an entry in `/tmp` of
+        /// the first container that nothing in the pod can remove (#299,
+        /// ADR-086).
+        pub stuck_scratch: ReplicaConfig,
+        /// A configuration `check` accepts, with the egress of
+        /// [`Replicas::config`], whose open leaves in the workspace of
+        /// [`Replicas::workspace`] the nodes [`Replicas::skips_listing`]
+        /// names: empty directories, FIFOs, sockets or devices the export
+        /// skips (ADR-089, D1).
+        pub skips: ReplicaConfig,
+        /// What `export_with_skipped` of an open pod of [`Replicas::skips`]
+        /// lists: strictly in the order of [`SkippedNode::tree_cmp`] but not
+        /// in the byte order of its paths, with an empty directory and a
+        /// node of another kind.
+        pub skips_listing: Vec<SkippedNode>,
     }
 
     /// What only the adapter's own test can see.
@@ -6216,6 +6529,7 @@ pub mod replica {
         missing_report_is_no_report(&make())?;
         open_refuses_prepare_phase(&make(), probe)?;
         verify_pod_takes_no_broker(&make(), probe)?;
+        prepare_broker_is_the_runners(&make(), probe)?;
         closed_pod_is_unknown(&make())?;
         code_checks_run_at_their_time(&make())?;
         probe_checks_runs_what_open_checked_runs(&make())?;
@@ -6225,16 +6539,26 @@ pub mod replica {
         probe_checks_sees_the_workspace(&make())?;
         probe_checks_leaves_what_setup_changed(&make())?;
         probe_checks_leaves_no_pod(&make(), probe)?;
+        probe_checks_creates_an_absent_file(&make())?;
+        probe_checks_names_what_its_output_names(&make())?;
         release_while_open_fails(&make())?;
         suite_selection_runs_one_suite(&make())?;
         unknown_suite_is_selection(&make())?;
         planted_failure_is_reported(&make())?;
         plant_refuses_existing_path(&make())?;
         closed_pod_export_is_unknown(&make())?;
+        export_with_skipped_agrees(&make())?;
+        export_with_skipped_lists_nodes(&make())?;
+        closed_pod_export_with_skipped_is_unknown(&make())?;
         adopt_sets_minimums(&make())?;
         adopt_keeps_the_rest(&make())?;
         adopt_refuses_partial_minimums(&make())?;
-        adopt_keeps_only_kept_checks(&make())
+        adopt_keeps_only_kept_checks(&make())?;
+        verify_runs_see_no_open_scratch(&make())?;
+        later_checks_see_no_setup_scratch(&make())?;
+        agent_pods_keep_open_scratch(&make())?;
+        tally_pods_see_no_open_scratch(&make())?;
+        stuck_scratch_fails_the_open(&make())
     }
 
     fn call<T>(
@@ -6318,6 +6642,15 @@ pub mod replica {
 
     fn refused_with_detail(got: &Result<impl core::fmt::Debug, ReplicaError>) -> bool {
         matches!(got, Err(ReplicaError::Config { detail }) if !is_blank(detail))
+    }
+
+    /// A call the runner made in a shape no configuration causes: `Failed`
+    /// with the origin `Host` and a detail (ADR-087, D1).
+    fn refused_by_the_host(got: &Result<impl core::fmt::Debug, ReplicaError>) -> bool {
+        matches!(
+            got,
+            Err(ReplicaError::Failed { detail, origin: FaultOrigin::Host, .. }) if !is_blank(detail)
+        )
     }
 
     /// What `check` refuses, `prepare` refuses with `Config` too, before
@@ -6472,6 +6805,7 @@ pub mod replica {
     /// `Prepare` pod once it was pulled, so a record that only a
     /// successful `prepare` carried would leave a run of an exempted image
     /// unrecorded.
+    /// The failed step is the workload's (ADR-087).
     fn prepare_reports_exemptions<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
         let clause = "prepare-reports-exemptions";
         ensure(
@@ -6506,13 +6840,27 @@ pub mod replica {
             .adapter
             .prepare(&r.agent_failing, &r.workspace, r.egress.clone());
         ensure(
-            matches!(&failed.result, Err(ReplicaError::Prepare { detail }) if !is_blank(detail)),
+            matches!(&failed.result, Err(ReplicaError::Prepare { detail, .. }) if !is_blank(detail)),
             PORT,
             clause,
             || {
                 format!(
                     "fixture: prepare of the failing agent configuration gave {:?}, expected \
                      Prepare",
+                    failed.result
+                )
+            },
+        )?;
+        // A step of the configuration's own that ended badly is the
+        // workload's, not the host's (ADR-087).
+        ensure(
+            failed.result.as_ref().err().map(ReplicaError::origin) == Some(FaultOrigin::Workload),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "prepare of the failing agent configuration gave {:?}, expected the origin \
+                     Workload",
                     failed.result
                 )
             },
@@ -6958,7 +7306,7 @@ pub mod replica {
         let past = run_id(&format!("checked-{max}"));
         let got = r.adapter.run_data(&pod, &past);
         ensure(
-            matches!(&got, Err(ReplicaError::Data { detail }) if !is_blank(detail)),
+            matches!(&got, Err(ReplicaError::Data { detail, .. }) if !is_blank(detail)),
             PORT,
             clause,
             || {
@@ -7386,6 +7734,253 @@ pub mod replica {
         )
     }
 
+    /// `probe_checks` creates a file the base lacks (#314, ADR-091 D1),
+    /// with every directory above it it has to make:
+    /// `created-before-setup`, on [`Replicas::probe_unguarded`] the lint
+    /// before setup reports [`Replicas::absent_lint`]'s plant;
+    /// `created-after-setup`, the typecheck after setup reports
+    /// [`Replicas::absent_type`]'s; `absent-for-setup`, on
+    /// [`Replicas::probe_config`], whose setup fails on a tree holding a
+    /// plant, the probe with [`Replicas::absent_lint`] still gives both
+    /// runs, so the created file and the directories made for it were gone
+    /// when setup ran; `setup-made-it`, on [`Replicas::setup_rewrites`],
+    /// whose setup writes a file at [`Replicas::made`]'s path, that file
+    /// gets no planted bytes: the typecheck is `Clean` and the path is
+    /// named in `skipped`. `shared-directory` and `nested-directories`,
+    /// on [`Replicas::probe_config`] as `absent-for-setup`: two files the
+    /// base lacks in one call, [`Replicas::absent_lint`] and a second
+    /// beside it in its directory (`other-<name>`), then
+    /// [`Replicas::absent_lint`] and a second in a directory beneath its
+    /// own (`nested/<name>`), each with [`Replicas::absent_type`]'s bytes,
+    /// still give both runs: the write-back before setup removed both
+    /// files and every directory made for them. A fix gate's base pod plants a file the fix
+    /// adds where the base has nothing; a probe that could not create it
+    /// would leave every added file without base evidence, one that left
+    /// it for setup would build something the base is not, and one that
+    /// wrote over what setup made would report a plant the check never
+    /// had to see. A fix that adds a new directory of several files puts
+    /// them all in one pod; a write-back that removed a made directory
+    /// before a later file in it would fail that pod.
+    fn probe_checks_creates_an_absent_file<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "probe-checks-creates-an-absent-file";
+        let [before, after, absent, made, shared, nested] = PROBE_ABSENT_CHECKS else {
+            return Err(violation(PORT, clause, String::from("six sub-checks")));
+        };
+        for file in [&r.absent_lint, &r.absent_type, &r.made] {
+            ensure(file.base.is_none(), PORT, clause, || {
+                format!(
+                    "fixture: {:?} has base bytes; the clause needs a file the base lacks",
+                    file.path.as_str()
+                )
+            })?;
+        }
+        let outcome = |p: &ProbedChecks, check: CodeCheck| {
+            p.runs.iter().find(|x| x.check == check).map(|x| x.outcome)
+        };
+        let prepared = prepare(r, clause, &r.probe_unguarded)?;
+        for (side, file, check) in [
+            (before, &r.absent_lint, CodeCheck::Lint),
+            (after, &r.absent_type, CodeCheck::Typecheck),
+        ] {
+            let got = r
+                .adapter
+                .probe_checks(&prepared, &r.workspace, core::slice::from_ref(file));
+            ensure(
+                got.as_ref()
+                    .is_ok_and(|p| outcome(p, check) == Some(CodeCheckOutcome::Findings)),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "{side}: probe_checks with {:?}, absent from the base, gave {got:?}, \
+                         expected the {check} check's findings",
+                        file.path.as_str()
+                    )
+                },
+            )?;
+        }
+        let prepared = prepare(r, clause, &r.probe_config)?;
+        let got = r.adapter.probe_checks(
+            &prepared,
+            &r.workspace,
+            core::slice::from_ref(&r.absent_lint),
+        );
+        ensure(
+            got.as_ref().is_ok_and(|p| p.runs.len() == 2),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{absent}: probe_checks with a file absent from the base gave {got:?}, \
+                     expected both runs: setup saw the created file"
+                )
+            },
+        )?;
+        let prepared = prepare(r, clause, &r.setup_rewrites)?;
+        let got = r
+            .adapter
+            .probe_checks(&prepared, &r.workspace, core::slice::from_ref(&r.made));
+        let want = [r.made.path.clone()];
+        ensure(
+            got.as_ref().is_ok_and(|p| {
+                p.runs.len() == 2
+                    && outcome(p, CodeCheck::Typecheck) == Some(CodeCheckOutcome::Clean)
+                    && p.skipped == want
+            }),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{made}: probe_checks with a file absent from the base that setup makes \
+                     gave {got:?}, expected both runs, a clean typecheck and {want:?} skipped"
+                )
+            },
+        )?;
+        let first = r.absent_lint.path.as_str();
+        let (parent, name) = first.rsplit_once('/').ok_or_else(|| {
+            violation(
+                PORT,
+                clause,
+                format!("fixture: {first:?} lies beneath no directory"),
+            )
+        })?;
+        let prepared = prepare(r, clause, &r.probe_config)?;
+        for (sub, second) in [
+            (shared, format!("{parent}/other-{name}")),
+            (nested, format!("{parent}/nested/{name}")),
+        ] {
+            let second = RelativePath::parse(&second).map_err(|problem| {
+                violation(
+                    PORT,
+                    clause,
+                    format!("fixture: {second:?} is no path: {problem:?}"),
+                )
+            })?;
+            let files = [
+                r.absent_lint.clone(),
+                ProbeFile {
+                    path: second,
+                    ..r.absent_type.clone()
+                },
+            ];
+            let got = r.adapter.probe_checks(&prepared, &r.workspace, &files);
+            ensure(
+                got.as_ref().is_ok_and(|p| p.runs.len() == 2),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "{sub}: probe_checks with {:?} and {:?}, both absent from the base, \
+                         gave {got:?}, expected both runs: the write-back removed both files \
+                         and every directory made for them",
+                        files[0].path.as_str(),
+                        files[1].path.as_str()
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `probe_checks` gives, for each run, the files given whose path its
+    /// whole output names, in the order given (#314, ADR-091 D2). On
+    /// [`Replicas::probe_naming`], given [`Replicas::named_files`] in
+    /// reverse with [`Replicas::unnamed_file`] among them: `named`, one
+    /// entry per run in the runs' order, and the lint's holds every file
+    /// of [`Replicas::named_files`]; `unnamed`, it does not hold
+    /// [`Replicas::unnamed_file`]; `in-order`, it is exactly
+    /// [`Replicas::named_files`] in the order given. `whole-output`: on
+    /// [`Replicas::probe_naming_long`], whose names come before more than
+    /// [`crate::replica::CODE_CHECK_TAIL_BYTES`] of other output, the
+    /// lint's entry holds them all the same. The fix gate takes a name on
+    /// a red base as the evidence that the check read the file there; an
+    /// adapter that read names from the tail would lose them behind the
+    /// base's own diagnostics, and one that named files the output does
+    /// not name would make evidence up.
+    fn probe_checks_names_what_its_output_names<R: Replica>(
+        r: &Replicas<R>,
+    ) -> Result<(), Violation> {
+        let clause = "probe-checks-names-what-its-output-names";
+        let [named, unnamed, whole, in_order] = PROBE_NAMED_CHECKS else {
+            return Err(violation(PORT, clause, String::from("four sub-checks")));
+        };
+        ensure(r.named_files.len() >= 2, PORT, clause, || {
+            String::from("fixture: the clause needs two named files at least")
+        })?;
+        let mut files: Vec<ProbeFile> = r.named_files.iter().rev().cloned().collect();
+        files.insert(1, r.unnamed_file.clone());
+        let want: Vec<RelativePath> = files
+            .iter()
+            .filter(|f| *f != &r.unnamed_file)
+            .map(|f| f.path.clone())
+            .collect();
+        let lint = |p: &ProbedChecks| {
+            p.named
+                .iter()
+                .find(|n| n.check == CodeCheck::Lint)
+                .map(|n| n.files.clone())
+                .unwrap_or_default()
+        };
+        let prepared = prepare(r, clause, &r.probe_naming)?;
+        let got = call(
+            clause,
+            "probe_checks",
+            r.adapter.probe_checks(&prepared, &r.workspace, &files),
+        )?;
+        let checks: Vec<CodeCheck> = got.runs.iter().map(|x| x.check).collect();
+        let named_checks: Vec<CodeCheck> = got.named.iter().map(|n| n.check).collect();
+        let lint_files = lint(&got);
+        ensure(
+            named_checks == checks
+                && checks.contains(&CodeCheck::Lint)
+                && want.iter().all(|p| lint_files.contains(p)),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{named}: probe_checks gave the runs {checks:?} and the names {:?}, expected \
+                     one entry per run with the lint's holding {want:?}",
+                    got.named
+                )
+            },
+        )?;
+        ensure(
+            !lint_files.contains(&r.unnamed_file.path),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{unnamed}: the lint's names {lint_files:?} hold {:?}, which its output does \
+                     not name",
+                    r.unnamed_file.path.as_str()
+                )
+            },
+        )?;
+        let prepared = prepare(r, clause, &r.probe_naming_long)?;
+        let long = call(
+            clause,
+            "probe_checks",
+            r.adapter.probe_checks(&prepared, &r.workspace, &files),
+        )?;
+        let long_files = lint(&long);
+        ensure(
+            want.iter().all(|p| long_files.contains(p)),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{whole}: with the names before more than the tail of other output, the \
+                     lint's names are {long_files:?}, expected {want:?}"
+                )
+            },
+        )?;
+        ensure(lint_files == want, PORT, clause, || {
+            format!(
+                "{in_order}: the lint's names are {lint_files:?}, expected {want:?} in the order given"
+            )
+        })
+    }
+
     /// A configuration an agent wrote may declare code checks within the
     /// policy's `max_command` (ADR-080, D7): the probe decides which the
     /// adoption keeps, so the loader admits them. `within-accepted`: the
@@ -7582,7 +8177,7 @@ pub mod replica {
         let past = run_id(&format!("bounded-{max}"));
         let got = r.adapter.run_data(&pod, &past);
         ensure(
-            matches!(&got, Err(ReplicaError::Data { detail }) if !is_blank(detail)),
+            matches!(&got, Err(ReplicaError::Data { detail, .. }) if !is_blank(detail)),
             PORT,
             clause,
             || {
@@ -7745,7 +8340,7 @@ pub mod replica {
             .adapter
             .test(&pod, &run_id("nonzero"), &Selection::Baseline)
         {
-            Err(ReplicaError::NoReport { detail }) if !is_blank(&detail) => return Ok(()),
+            Err(ReplicaError::NoReport { detail, .. }) if !is_blank(&detail) => return Ok(()),
             got => call(clause, "test", got)?,
         };
         let min = r.min_passed;
@@ -8116,7 +8711,7 @@ pub mod replica {
         let (_, pod) = opened(r, clause, &r.silent)?;
         let no_report = |what: &str, got: Result<TestReport, ReplicaError>| {
             ensure(
-                matches!(&got, Err(ReplicaError::NoReport { detail }) if !is_blank(detail)),
+                matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if !is_blank(detail)),
                 PORT,
                 clause,
                 || {
@@ -8139,7 +8734,9 @@ pub mod replica {
 
     /// `open` makes `Agent` and `Verify` pods only: a `Prepare` pod, the
     /// one phase with the egress broker, comes from `prepare` and nowhere
-    /// else (ADR-058, D1). It is `Config`, and no pod is created for it.
+    /// else (ADR-058, D1). It is `Failed` with the origin `Host`, a call in
+    /// the wrong phase that no configuration causes (ADR-087, D1), and no
+    /// pod is created for it.
     fn open_refuses_prepare_phase<R: Replica>(
         r: &Replicas<R>,
         probe: &impl Probe<R>,
@@ -8150,8 +8747,8 @@ pub mod replica {
         let got = r
             .adapter
             .open(&prepared, Phase::Prepare, &r.workspace, Vec::new());
-        ensure(refused_with_detail(&got), PORT, clause, || {
-            format!("open of a Prepare pod gave {got:?}, expected Config")
+        ensure(refused_by_the_host(&got), PORT, clause, || {
+            format!("open of a Prepare pod gave {got:?}, expected Failed by the host")
         })?;
         let after = pods(r, probe, clause)?;
         ensure(after == before, PORT, clause, || {
@@ -8163,8 +8760,9 @@ pub mod replica {
     }
 
     /// The gates run "without any broker socket" (ADR-042, D2): an `open`
-    /// of a `Verify` pod with a broker is `Config`, and no pod is created
-    /// for it.
+    /// of a `Verify` pod with a broker is `Failed` with the origin `Host`,
+    /// since the runner chooses the brokers (ADR-087, D1), and no pod is
+    /// created for it.
     fn verify_pod_takes_no_broker<R: Replica>(
         r: &Replicas<R>,
         probe: &impl Probe<R>,
@@ -8178,13 +8776,43 @@ pub mod replica {
             &r.workspace,
             vec![r.broker.clone()],
         );
-        ensure(refused_with_detail(&got), PORT, clause, || {
-            format!("open of a Verify pod with a broker gave {got:?}, expected Config")
+        ensure(refused_by_the_host(&got), PORT, clause, || {
+            format!("open of a Verify pod with a broker gave {got:?}, expected Failed by the host")
         })?;
         let after = pods(r, probe, clause)?;
         ensure(after == before, PORT, clause, || {
             format!(
                 "open of a Verify pod with a broker created {} pods before it refused",
+                after.saturating_sub(before)
+            )
+        })
+    }
+
+    /// The runner chooses `prepare`'s egress broker (ADR-087, D1): a
+    /// configuration with egress prepared without one, or one without
+    /// egress prepared with one, is `Failed` with the origin `Host`, which
+    /// no configuration causes, and no pod is left for it (review run 2 of
+    /// #317, finding 2).
+    fn prepare_broker_is_the_runners<R: Replica>(
+        r: &Replicas<R>,
+        probe: &impl Probe<R>,
+    ) -> Result<(), Violation> {
+        let clause = "prepare-broker-is-the-runners";
+        let wrong = match &r.egress {
+            Some(_) => None,
+            None => Some(r.broker.clone()),
+        };
+        let before = pods(r, probe, clause)?;
+        let got = r.adapter.prepare(&r.config, &r.workspace, wrong).result;
+        ensure(refused_by_the_host(&got), PORT, clause, || {
+            format!(
+                "prepare with the wrong egress broker gave {got:?}, expected Failed by the host"
+            )
+        })?;
+        let after = pods(r, probe, clause)?;
+        ensure(after == before, PORT, clause, || {
+            format!(
+                "prepare with the wrong egress broker left {} pods",
                 after.saturating_sub(before)
             )
         })
@@ -8211,18 +8839,24 @@ pub mod replica {
         unknown("close", r.adapter.close(&pod))
     }
 
-    /// A prepared layer an open pod mounts stays: `release` is `Failed`
-    /// and the pod keeps working. Once the pod is closed the release goes
+    /// A prepared layer an open pod mounts stays: `release` is `Failed`,
+    /// the caller's and so the host's (ADR-087), and the pod keeps working. Once the pod is closed the release goes
     /// through, and the handle is unknown after it.
     fn release_while_open_fails<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
         let clause = "release-while-open-fails";
         let (prepared, pod) = opened(r, clause, &r.config)?;
         let got = r.adapter.release(&prepared);
         ensure(
-            matches!(&got, Err(ReplicaError::Failed { detail }) if !is_blank(detail)),
+            matches!(&got, Err(ReplicaError::Failed { detail, origin: FaultOrigin::Host, .. })
+                if !is_blank(detail)),
             PORT,
             clause,
-            || format!("release of a layer an open pod uses gave {got:?}, expected Failed"),
+            || {
+                format!(
+                    "release of a layer an open pod uses gave {got:?}, expected Failed with the \
+                     origin Host"
+                )
+            },
         )?;
         call(clause, "sandbox", r.adapter.sandbox(&pod))?;
         call(clause, "close", r.adapter.close(&pod))?;
@@ -8289,7 +8923,7 @@ pub mod replica {
         )?;
         let silent = r.adapter.test(&pod, &run, &one(&last.name));
         ensure(
-            matches!(&silent, Err(ReplicaError::NoReport { detail }) if !is_blank(detail)),
+            matches!(&silent, Err(ReplicaError::NoReport { detail, .. }) if !is_blank(detail)),
             PORT,
             clause,
             || {
@@ -8408,7 +9042,7 @@ pub mod replica {
         )?;
         let refused = |what: &str, got: Result<(), ReplicaError>| {
             ensure(
-                matches!(&got, Err(ReplicaError::Failed { detail }) if !is_blank(detail)),
+                matches!(&got, Err(ReplicaError::Failed { detail, .. }) if !is_blank(detail)),
                 PORT,
                 clause,
                 || format!("plant of {what} gave {got:?}, expected Failed"),
@@ -8462,6 +9096,106 @@ pub mod replica {
         let got = r.adapter.export(&pod);
         ensure(got == Err(ReplicaError::UnknownPod), PORT, clause, || {
             format!("export of a closed pod gave {got:?}, expected UnknownPod")
+        })
+    }
+
+    /// `export_with_skipped` of an open pod gives the workspace `export`
+    /// gives, and lists nothing for a pod of [`Replicas::config`], whose
+    /// open leaves no node the export skips (ADR-089, D1 and D4).
+    fn export_with_skipped_agrees<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "export-with-skipped-agrees";
+        let (_, pod) = opened(r, clause, &r.config)?;
+        let plain = call(clause, "export", r.adapter.export(&pod))?;
+        let got = call(
+            clause,
+            "export_with_skipped",
+            r.adapter.export_with_skipped(&pod),
+        )?;
+        ensure(got.workspace == plain, PORT, clause, || {
+            format!(
+                "the workspace of export_with_skipped is {} bytes, the export {} bytes",
+                got.workspace.len(),
+                plain.len()
+            )
+        })?;
+        ensure(got.skipped.is_empty(), PORT, clause, || {
+            format!(
+                "the listing of an open pod is {:?}, expected none",
+                got.skipped
+            )
+        })
+    }
+
+    /// `export_with_skipped` of an open pod of [`Replicas::skips`] lists
+    /// exactly the nodes its open left, in tree order, beside the
+    /// workspace `export` gives, so an adapter that drops the listing or
+    /// a kind of node fails here (ADR-089, D1 and D4). The fixture's
+    /// listing is not in the byte order of its paths, so an adapter that
+    /// sorts it by bytes fails here too.
+    fn export_with_skipped_lists_nodes<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "export-with-skipped-lists-nodes";
+        let listing = &r.skips_listing;
+        let fixture = |why: &str| violation(PORT, clause, format!("fixture: {why}"));
+        if listing
+            .windows(2)
+            .any(|pair| pair[0].tree_cmp(&pair[1]) != core::cmp::Ordering::Less)
+        {
+            return Err(fixture("the listing is not strictly in tree order"));
+        }
+        if listing.windows(2).all(|pair| pair[0].path < pair[1].path) {
+            return Err(fixture(
+                "the listing is in the byte order of its paths too, so a listing sorted by \
+                 bytes could not be told from one in tree order",
+            ));
+        }
+        let kind = |k: SkippedKind| listing.iter().any(|n| n.kind == k);
+        if !kind(SkippedKind::EmptyDirectory)
+            || !listing
+                .iter()
+                .any(|n| n.kind != SkippedKind::EmptyDirectory)
+        {
+            return Err(fixture(
+                "the listing needs an empty directory and a node of another kind",
+            ));
+        }
+        let (_, pod) = opened(r, clause, &r.skips)?;
+        let plain = call(clause, "export", r.adapter.export(&pod))?;
+        let got = call(
+            clause,
+            "export_with_skipped",
+            r.adapter.export_with_skipped(&pod),
+        )?;
+        ensure(got.workspace == plain, PORT, clause, || {
+            format!(
+                "the workspace of export_with_skipped is {} bytes, the export {} bytes",
+                got.workspace.len(),
+                plain.len()
+            )
+        })?;
+        ensure(got.skipped == *listing, PORT, clause, || {
+            format!(
+                "the listing of an open pod is {:?}, expected {listing:?}",
+                got.skipped
+            )
+        })
+    }
+
+    /// `export_with_skipped` of a closed pod is `UnknownPod`, as `export`'s
+    /// is (ADR-089, D4).
+    fn closed_pod_export_with_skipped_is_unknown<R: Replica>(
+        r: &Replicas<R>,
+    ) -> Result<(), Violation> {
+        let clause = "closed-pod-export-with-skipped-is-unknown";
+        let (_, pod) = opened(r, clause, &r.config)?;
+        call(
+            clause,
+            "export_with_skipped",
+            r.adapter.export_with_skipped(&pod),
+        )?;
+        call(clause, "close", r.adapter.close(&pod))?;
+        let got = r.adapter.export_with_skipped(&pod);
+        ensure(got == Err(ReplicaError::UnknownPod), PORT, clause, || {
+            format!("export_with_skipped of a closed pod gave {got:?}, expected UnknownPod")
         })
     }
 
@@ -8667,6 +9401,251 @@ pub mod replica {
         let got = adopt_with(&r.with_checks, vec![CodeCheck::Lint, CodeCheck::Lint])?;
         ensure(refused_with_detail(&got), PORT, clause, || {
             format!("{twice}: adopt keeping the lint twice gave {got:?}, expected Config")
+        })
+    }
+
+    /// Whether a suite's run is clean: exit 0 and no failed or errored
+    /// case.
+    fn clean_run(run: &SuiteRun) -> bool {
+        run.status == ExitStatus::Code(0)
+            && !run
+                .cases
+                .iter()
+                .any(|c| matches!(c.outcome, CaseOutcome::Failed | CaseOutcome::Errored))
+    }
+
+    /// The runs of a `Verify` pod see nothing its open wrote outside the
+    /// workspace (#299, ADR-086): the `Verify` baseline of
+    /// [`Replicas::open_scratch`] is green, so no file setup or a data
+    /// step wrote into `/tmp`, beneath `HOME` or into `/dev/shm` is there
+    /// at the first run, and `HOME` is a folder. A test runner that loads
+    /// a cache or a preload from those places would otherwise load what
+    /// the fix's open-time code planted there, which no check of the
+    /// workspace sees. A violation names the first suite, in the order of
+    /// [`SCRATCH_RUN_CHECKS`], whose run is not clean.
+    fn verify_runs_see_no_open_scratch<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "verify-runs-see-no-open-scratch";
+        let (_, pod) = opened(r, clause, &r.open_scratch)?;
+        let report = call(
+            clause,
+            "the baseline",
+            r.adapter
+                .test(&pod, &run_id("scratch"), &Selection::Baseline),
+        )?;
+        ensure(
+            report.runs.len() == SCRATCH_RUN_CHECKS.len(),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "fixture: the baseline gave {} suite runs, expected one per sub-check {:?}",
+                    report.runs.len(),
+                    SCRATCH_RUN_CHECKS
+                )
+            },
+        )?;
+        if report.green {
+            return Ok(());
+        }
+        let sub = report
+            .runs
+            .iter()
+            .zip(SCRATCH_RUN_CHECKS)
+            .find(|(run, _)| !clean_run(run))
+            .map_or("no suite", |(_, sub)| *sub);
+        Err(violation(
+            PORT,
+            clause,
+            format!(
+                "{sub}: the Verify baseline of a configuration whose open writes outside the \
+                 workspace is not green: {report:?}"
+            ),
+        ))
+    }
+
+    /// A code check after setup sees nothing the open wrote outside the
+    /// workspace before it (#299, ADR-086): on
+    /// [`Replicas::open_scratch`], the typecheck, which reports findings
+    /// when any file is in `/tmp` or `/dev/shm`, is `Clean` in
+    /// `open_checked` (sub-check `open-checked`) and in `probe_checks`
+    /// with no file (`probe`), though the lint before setup and setup
+    /// itself wrote there. Such a check (TypeScript's compile cache in
+    /// `/tmp`) would otherwise run what the fix's setup planted.
+    fn later_checks_see_no_setup_scratch<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "later-checks-see-no-setup-scratch";
+        let [checked, probed] = SCRATCH_CHECK_CHECKS else {
+            return Err(violation(PORT, clause, String::from("two sub-checks")));
+        };
+        let prepared = prepare(r, clause, &r.open_scratch)?;
+        let outcome = |runs: &[CodeCheckRun], check: CodeCheck| {
+            runs.iter().find(|x| x.check == check).map(|x| x.outcome)
+        };
+        let (pod, runs) = call(
+            clause,
+            "open_checked",
+            r.adapter.open_checked(&prepared, &r.workspace),
+        )?;
+        call(clause, "close", r.adapter.close(&pod))?;
+        ensure(
+            outcome(&runs, CodeCheck::Lint) == Some(CodeCheckOutcome::Clean),
+            PORT,
+            clause,
+            || format!("fixture: open_checked gave {runs:?}, expected a clean lint"),
+        )?;
+        ensure(
+            outcome(&runs, CodeCheck::Typecheck) == Some(CodeCheckOutcome::Clean),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{checked}: open_checked gave the check after setup {:?}, expected Clean: it \
+                     saw what the open wrote outside the workspace",
+                    outcome(&runs, CodeCheck::Typecheck)
+                )
+            },
+        )?;
+        let got = call(
+            clause,
+            "probe_checks",
+            r.adapter.probe_checks(&prepared, &r.workspace, &[]),
+        )?
+        .runs;
+        ensure(
+            outcome(&got, CodeCheck::Typecheck) == Some(CodeCheckOutcome::Clean),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "{probed}: probe_checks gave the check after setup {:?}, expected Clean: it \
+                     saw what the open wrote outside the workspace",
+                    outcome(&got, CodeCheck::Typecheck)
+                )
+            },
+        )
+    }
+
+    /// An `Agent` pod without the tally's broker keeps what its open
+    /// wrote outside the workspace (#299, ADR-086): the `Agent` baseline
+    /// of [`Replicas::open_scratch`] is not green. No gate reads a verdict
+    /// from such a pod, and a service there may keep its state in
+    /// `/tmp`. This is also the control of
+    /// `verify-runs-see-no-open-scratch` and
+    /// `tally-pods-see-no-open-scratch`: a fixture whose suites pass
+    /// whatever the open wrote would pass those clauses vacuously.
+    fn agent_pods_keep_open_scratch<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "agent-pods-keep-open-scratch";
+        let prepared = prepare(r, clause, &r.open_scratch)?;
+        let pod = call(
+            clause,
+            "open",
+            r.adapter
+                .open(&prepared, Phase::Agent, &r.workspace, Vec::new()),
+        )?;
+        let report = call(
+            clause,
+            "the baseline",
+            r.adapter
+                .test(&pod, &run_id("scratch"), &Selection::Baseline),
+        )?;
+        ensure(!report.green, PORT, clause, || {
+            format!(
+                "the Agent baseline of a configuration whose open writes outside the workspace \
+                 is green, so its open's writes are gone or its suites never see them: {report:?}"
+            )
+        })
+    }
+
+    /// The runs of a pod with the tally's broker see nothing its open
+    /// wrote outside the workspace (#299, ADR-086, D1): the baseline of
+    /// [`Replicas::open_scratch`] in an `Agent` pod given a broker named
+    /// [`crate::tally::TALLY_BROKER`] is green, as in a `Verify` pod. The
+    /// env builder judges an agent's configuration on such pods' runs
+    /// (ADR-072, D12), and adopts it only when they are green; if their
+    /// runs saw what setup left in `/tmp` or `HOME`, a configuration whose
+    /// suites need it would be adopted and every gate pod, which starts
+    /// without it, would run a red baseline. A violation names the first
+    /// suite, in the order of [`SCRATCH_RUN_CHECKS`], whose run is not
+    /// clean.
+    fn tally_pods_see_no_open_scratch<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "tally-pods-see-no-open-scratch";
+        let prepared = prepare(r, clause, &r.open_scratch)?;
+        let tally = Broker {
+            name: crate::sandbox::BrokerName::parse(crate::tally::TALLY_BROKER).map_err(|e| {
+                violation(
+                    PORT,
+                    clause,
+                    format!("fixture: the tally's broker name: {e}"),
+                )
+            })?,
+            socket: r.broker.socket.clone(),
+        };
+        let pod = call(
+            clause,
+            "open",
+            r.adapter
+                .open(&prepared, Phase::Agent, &r.workspace, vec![tally]),
+        )?;
+        let report = call(
+            clause,
+            "the baseline",
+            r.adapter
+                .test(&pod, &run_id("scratch"), &Selection::Baseline),
+        )?;
+        call(clause, "close", r.adapter.close(&pod))?;
+        if report.green {
+            return Ok(());
+        }
+        let sub = report
+            .runs
+            .iter()
+            .zip(SCRATCH_RUN_CHECKS)
+            .find(|(run, _)| !clean_run(run))
+            .map_or("no suite", |(_, sub)| *sub);
+        Err(violation(
+            PORT,
+            clause,
+            format!(
+                "{sub}: the baseline of an Agent pod with the tally's broker, of a configuration \
+                 whose open writes outside the workspace, is not green: {report:?}"
+            ),
+        ))
+    }
+
+    /// What the open leaves outside the workspace and cannot be removed
+    /// fails the open (#299, ADR-086): `open` of a `Verify` pod of
+    /// [`Replicas::stuck_scratch`] is `Setup`, the workload's (ADR-087),
+    /// and the layer can be
+    /// released afterwards, so no pod is left. A pod whose scratch storage
+    /// is not empty at its first run would judge a fix on what its open
+    /// left there.
+    fn stuck_scratch_fails_the_open<R: Replica>(r: &Replicas<R>) -> Result<(), Violation> {
+        let clause = "stuck-scratch-fails-the-open";
+        let prepared = prepare(r, clause, &r.stuck_scratch)?;
+        let got = r
+            .adapter
+            .open(&prepared, Phase::Verify, &r.workspace, Vec::new());
+        ensure(
+            matches!(
+                &got,
+                Err(ReplicaError::Setup {
+                    detail,
+                    origin: FaultOrigin::Workload,
+                    ..
+                }) if !is_blank(detail)
+            ),
+            PORT,
+            clause,
+            || {
+                format!(
+                    "open of a configuration whose open leaves an entry that cannot be removed \
+                     gave {got:?}, expected Setup with a detail, the workload's: its open left \
+                     the entry (ADR-087)"
+                )
+            },
+        )?;
+        let released = r.adapter.release(&prepared);
+        ensure(released.is_ok(), PORT, clause, || {
+            format!("release after the failed open gave {released:?}; a pod still uses the layer")
         })
     }
 }

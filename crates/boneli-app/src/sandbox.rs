@@ -19,10 +19,11 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cmp::Ordering;
 use core::fmt;
 
 use crate::image::RootfsRef;
-use crate::path::RelativePath;
+use crate::path::{RelativePath, TreePath};
 
 /// The phase a sandbox serves (`docs/ARCHITECTURE.md`, "Isolation").
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -226,6 +227,71 @@ impl WorkspaceBytes {
 impl fmt::Debug for WorkspaceBytes {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "WorkspaceBytes({} bytes)", self.0.len())
+    }
+}
+
+/// What a node of the workspace is that the export skips, as git does
+/// (ADR-010; ADR-089, D1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SkippedKind {
+    /// A directory that holds no name at all.
+    EmptyDirectory,
+    /// A FIFO.
+    Fifo,
+    /// A Unix socket.
+    Socket,
+    /// A character or block device, the 0:0 whiteout included.
+    Device,
+}
+
+/// A node of the workspace the export skips, at its full path
+/// ([`Sandbox::export_with_skipped`]; ADR-089, D1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SkippedNode {
+    /// Its path in the workspace.
+    pub path: TreePath,
+    /// What it is.
+    pub kind: SkippedKind,
+}
+
+impl SkippedNode {
+    /// The order of a git tree, which a listing is in: by the bytes of the
+    /// path, with `/` appended for an empty directory. So an empty
+    /// directory `e` sorts after a FIFO `e.p` (`.` is below `/`), and two
+    /// nodes are equal in it only at the same path of the same directory
+    /// or non-directory sort (ADR-089, D1).
+    pub fn tree_cmp(&self, other: &SkippedNode) -> Ordering {
+        fn key(node: &SkippedNode) -> impl Iterator<Item = &u8> {
+            let slash: &[u8] = if node.kind == SkippedKind::EmptyDirectory {
+                b"/"
+            } else {
+                b""
+            };
+            node.path.as_bytes().iter().chain(slash)
+        }
+        key(self).cmp(key(other))
+    }
+}
+
+/// What [`Sandbox::export_with_skipped`] gives: the export and the nodes
+/// it skipped, from one walk of the workspace at one moment (ADR-089).
+/// Its `Debug` prints the workspace's length only, as
+/// [`WorkspaceBytes`]'s does.
+#[derive(Clone, PartialEq, Eq)]
+pub struct WorkspaceExport {
+    /// The workspace, byte for byte what [`Sandbox::export`] gives.
+    pub workspace: Vec<u8>,
+    /// The nodes the export skipped, in the order of
+    /// [`SkippedNode::tree_cmp`], strictly ascending.
+    pub skipped: Vec<SkippedNode>,
+}
+
+impl fmt::Debug for WorkspaceExport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkspaceExport")
+            .field("workspace", &format_args!("{} bytes", self.workspace.len()))
+            .field("skipped", &self.skipped)
+            .finish()
     }
 }
 
@@ -435,6 +501,24 @@ pub enum SpecProblem {
     VerifyWithBrokers,
     /// The user is 4,294,967,295.
     User,
+}
+
+impl SpecProblem {
+    /// Whose the refusal is (ADR-087): limits and containers come from
+    /// what the workload asked for (a replica configuration); brokers,
+    /// dependency layers and the user are the runner's own choice, so a
+    /// spec that gets them wrong is a bug of the runner, the host's
+    /// (review run 1 of #317, finding 6).
+    pub fn origin(&self) -> FaultOrigin {
+        match self {
+            SpecProblem::Limits(_) | SpecProblem::DuplicateContainer(_) => FaultOrigin::Workload,
+            SpecProblem::DuplicateBroker(_)
+            | SpecProblem::DuplicateDependency(_)
+            | SpecProblem::BrokerSocket(_)
+            | SpecProblem::VerifyWithBrokers
+            | SpecProblem::User => FaultOrigin::Host,
+        }
+    }
 }
 
 impl fmt::Display for SpecProblem {
@@ -663,6 +747,30 @@ pub struct ExecResult {
     /// The calls the sandbox refused this command and what it started, and
     /// no other command's or service's.
     pub refusals: Refusals,
+    /// Whether the pod's own CPU limit (`cpu_millis`) held its tasks back
+    /// while this command ran (ADR-087, D6): the configuration's services
+    /// share that limit with the command, so a command of the caller's own
+    /// that its wall limit ended was slowed by the workload when this is
+    /// set. `false` where the adapter keeps no such limit or cannot tell,
+    /// so a caller that judges by it fails closed to the host.
+    pub throttled: bool,
+}
+
+/// Whose a failure is (ADR-087): the workload's, what the caller asked to
+/// run or to keep (a configuration's commands, the limits it set and the
+/// tree its commands left, an agent's job), or the host's, the runner,
+/// its machine or an adapter. Set where the error is made, from what the
+/// adapter knows, never read back from a text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FaultOrigin {
+    /// The runner, its host or an adapter failed, or the caller asked
+    /// for something no workload could cause (an operation in the wrong
+    /// phase, a handle it was never given).
+    Host,
+    /// What ran in the sandbox, or what it asked for, failed on its own
+    /// terms: a limit it set, a command of its own, a tree its commands
+    /// left.
+    Workload,
 }
 
 /// Why the sandbox did not do what was asked. A command that ran and
@@ -678,7 +786,22 @@ pub enum SandboxError {
     Failed {
         /// What went wrong, as the sandbox reports it.
         detail: String,
+        /// Whose the failure is.
+        origin: FaultOrigin,
     },
+}
+
+impl SandboxError {
+    /// Whose the failure is: a handle the sandbox does not know is the
+    /// host's (the caller holds it, no workload made it), a missing file
+    /// the workload's (it did not write it), a `Failed` its own origin.
+    pub fn origin(&self) -> FaultOrigin {
+        match self {
+            SandboxError::UnknownSandbox => FaultOrigin::Host,
+            SandboxError::NotFound => FaultOrigin::Workload,
+            SandboxError::Failed { origin, .. } => *origin,
+        }
+    }
 }
 
 impl fmt::Display for SandboxError {
@@ -686,7 +809,7 @@ impl fmt::Display for SandboxError {
         match self {
             SandboxError::UnknownSandbox => f.write_str("unknown sandbox"),
             SandboxError::NotFound => f.write_str("the workspace has no file at this path"),
-            SandboxError::Failed { detail } => write!(f, "the sandbox failed: {detail}"),
+            SandboxError::Failed { detail, .. } => write!(f, "the sandbox failed: {detail}"),
         }
     }
 }
@@ -740,6 +863,27 @@ pub trait Sandbox {
     /// dependency layers mounted into it. A sandbox that nothing wrote to
     /// exports the workspace it was created from, byte for byte.
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError>;
+
+    /// The export and the nodes of the workspace it skipped, from one walk
+    /// at one moment (ADR-089, D1): [`WorkspaceExport::workspace`] is byte
+    /// for byte what [`Sandbox::export`] gives at that moment, and
+    /// [`WorkspaceExport::skipped`] lists
+    ///
+    /// - every FIFO, socket and device (character or block, the 0:0
+    ///   whiteout included), classified by what the node is, never by its
+    ///   name, at its full path, and
+    /// - every empty directory: one that holds no name at all.
+    ///
+    /// It lists no dependency mount point and nothing beneath one, no
+    /// directory that holds any name (its entries, its listed nodes or a
+    /// mount point imply it) and not the workspace's root. Hard links of
+    /// one node are one entry per name. The order is
+    /// [`SkippedNode::tree_cmp`]'s, strictly ascending. A walk that meets a
+    /// node of a kind it does not know fails rather than skips it. The
+    /// listing is charged against the same byte bound as the export, each
+    /// node as an empty file at its path (ADR-089, D2), so it can make the
+    /// call fail where `export` alone would not.
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError>;
 
     /// Seals these directories of a `Prepare` sandbox's workspace into a
     /// new layer, with a handle never issued before. Any other phase, no
@@ -803,6 +947,35 @@ mod tests {
 
     fn path(text: &str) -> RelativePath {
         RelativePath::parse(text).expect("a valid path")
+    }
+
+    /// Whose a refused spec is (ADR-087): limits and containers are what
+    /// the workload asked for; brokers, layers and the user are the
+    /// runner's choice, the host's (review run 1 of #317, finding 6).
+    #[test]
+    fn spec_problem_origins() {
+        let broker = || BrokerName::parse("sql").expect("a valid name");
+        let rows = [
+            (
+                SpecProblem::Limits(LimitProblem::NoContainers),
+                FaultOrigin::Workload,
+            ),
+            (
+                SpecProblem::DuplicateContainer(ContainerName::parse("app").expect("a valid name")),
+                FaultOrigin::Workload,
+            ),
+            (SpecProblem::DuplicateBroker(broker()), FaultOrigin::Host),
+            (
+                SpecProblem::DuplicateDependency(LayerRef::new(String::from("layer-1"))),
+                FaultOrigin::Host,
+            ),
+            (SpecProblem::BrokerSocket(broker()), FaultOrigin::Host),
+            (SpecProblem::VerifyWithBrokers, FaultOrigin::Host),
+            (SpecProblem::User, FaultOrigin::Host),
+        ];
+        for (problem, origin) in rows {
+            assert_eq!(problem.origin(), origin, "{problem:?}");
+        }
     }
 
     #[test]
@@ -1163,5 +1336,25 @@ mod tests {
         for text in texts {
             assert!(!boneli_domain::values::is_blank(&text), "{text:?}");
         }
+    }
+
+    /// Tree order puts `/` after an empty directory's path, as git sorts
+    /// a tree's names (ADR-089, D1): `e.p` before `e`, `a/y` after `a.b`,
+    /// and two kinds at one path tell apart by the directory's slash.
+    #[test]
+    fn skipped_nodes_sort_in_tree_order() {
+        let node = |path: &[u8], kind| SkippedNode {
+            path: TreePath::parse(path).expect("a tree path"),
+            kind,
+        };
+        let empty = |path: &[u8]| node(path, SkippedKind::EmptyDirectory);
+        let fifo = |path: &[u8]| node(path, SkippedKind::Fifo);
+        assert_eq!(fifo(b"e.p").tree_cmp(&empty(b"e")), Ordering::Less);
+        assert_eq!(empty(b"e").tree_cmp(&fifo(b"e.p")), Ordering::Greater);
+        assert_eq!(fifo(b"a.b").tree_cmp(&empty(b"a/y")), Ordering::Less);
+        assert_eq!(fifo(b"e").tree_cmp(&empty(b"e")), Ordering::Less);
+        assert_eq!(fifo(b"e").tree_cmp(&fifo(b"e")), Ordering::Equal);
+        assert_eq!(empty(b"e").tree_cmp(&empty(b"e0")), Ordering::Less);
+        assert_eq!(fifo(b"e0").tree_cmp(&empty(b"e")), Ordering::Greater);
     }
 }

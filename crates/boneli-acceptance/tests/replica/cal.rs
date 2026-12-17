@@ -3,12 +3,15 @@
 //! `driver.rs`, with Cal.diy's own checks; the file of the title with
 //! ` > ` also runs whole (ADR-065, D1). Its lint and typecheck run as the
 //! fix gate runs them (#233, ADR-075), with a planted finding for each
-//! and the guard of `packages/prisma/.env`.
+//! and the guard of `packages/prisma/.env`. The jsdom its fifth prepare
+//! step patches is probed in the pod, with a control that still throws
+//! (#259, ADR-090).
 
 use boneli_app::{CodeCheck, TestCase};
 
 use super::code_checks::CodeCheckProbes;
 use super::driver::{Checks, DataChecks, Probe, Runner, end_to_end};
+use super::unhandled::FrameProbe;
 
 /// The file the unit baseline excludes on both legs (ADR-071, D1): its
 /// helper leaves `vi.waitFor` unawaited, and a late rejection fails a run
@@ -84,6 +87,11 @@ pub(super) fn cal_diy() {
                 suite: "unit",
                 file: "packages/boneli-probe/unhandled-rejection.test.ts",
             }),
+            // The jsdom the fifth prepare step patches (#259, ADR-090).
+            frame_probe: Some(FrameProbe {
+                jsdom: "node_modules/jsdom",
+                version: "22.0.0",
+            }),
             code_checks: Some(CodeCheckProbes {
                 plants: &PLANTS,
                 // The guard step of `cal-diy.toml` (ADR-075, known limit
@@ -106,7 +114,6 @@ pub(super) fn cal_diy() {
                 ],
             }),
             // Every run loads the configuration.
-            skipped_probe: None,
         },
     );
 }

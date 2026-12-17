@@ -109,11 +109,20 @@ macro_rules! restore_end {
 /// statement per pair, run in one session.
 pub(crate) const PSQL: &str = concat!(quiet!(), "exec psql -X -q -A -t -v ON_ERROR_STOP=1 \"$@\"");
 
-/// Makes the directory and an empty file. `$1`: the file.
-pub(crate) const PREPARE: &str = "umask 077 && mkdir -p /tmp/boneli-data && : > \"$1\"";
+/// Makes the directory and an empty file. `$1`: the file. The file is
+/// opened once, read and write (`<>`, which never waits on a FIFO), the
+/// open descriptor must be a regular file, and it is emptied through
+/// `/proc/self/fd/3`, the same file: a FIFO the container's own processes
+/// made at the name fails the step at once instead of holding it until
+/// its wall limit (ADR-087, D6; review run 3 of #317, finding 4).
+pub(crate) const PREPARE: &str = "umask 077 && mkdir -p /tmp/boneli-data && exec 3<>\"$1\" && \
+[ -f /proc/self/fd/3 ] && : > /proc/self/fd/3";
 
-/// Appends one chunk. `$1`: the file; `$2`: the chunk in base64.
-pub(crate) const APPEND: &str = "printf '%s' \"$2\" | base64 -d >> \"$1\"";
+/// Appends one chunk, on the descriptor of one read and write open that
+/// must be a regular file, as [`PREPARE`]. `$1`: the file; `$2`: the chunk
+/// in base64.
+pub(crate) const APPEND: &str = "exec 3<>\"$1\" && [ -f /proc/self/fd/3 ] && \
+printf '%s' \"$2\" | base64 -d >> /proc/self/fd/3";
 
 /// Checks the size, runs the SQL file into the database and removes the
 /// file, also when psql failed. Query results go to `/dev/null`: a seed or
@@ -306,6 +315,101 @@ exit \"$STUB_EXIT\"
             command.env("PGOPTIONS", options);
         }
         command.output().expect("sh runs")
+    }
+
+    /// The seed file's writes decide on the descriptor of their one open
+    /// (ADR-087, D6; review run 3 of #317, finding 4), on a real shell: a
+    /// FIFO at the file fails [`PREPARE`] and [`APPEND`] at once, with no
+    /// reader on it (an open for writing alone would wait for one until
+    /// the wall limit) and the FIFO left as it was; on a regular file
+    /// [`PREPARE`] empties it in place and [`APPEND`] appends. `timeout`
+    /// ends a script that waits with 124. [`PREPARE`]'s directory is the
+    /// scratch one here.
+    #[test]
+    fn seed_writes_refuse_a_fifo_at_once() {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let s = scratch("fifo");
+        let dir = s.0.join("seeds");
+        let dir_text = dir.to_str().expect("UTF-8 scratch path");
+        assert!(PREPARE.contains("mkdir -p /tmp/boneli-data "), "{PREPARE}");
+        let prepare = PREPARE.replacen("/tmp/boneli-data", dir_text, 1);
+        let run = |script: &str, args: &[&str]| {
+            Command::new("/usr/bin/timeout")
+                .args(["10", "sh", "-c", script, NAME])
+                .args(args)
+                .output()
+                .expect("timeout and sh run")
+        };
+        let fifo = dir.join("k_s1");
+        let made = Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success());
+        let fifo_text = fifo.to_str().expect("UTF-8 scratch path");
+        for (script, args) in [
+            (prepare.as_str(), vec![fifo_text]),
+            (APPEND, vec![fifo_text, "eA=="]),
+        ] {
+            let out = run(script, &args);
+            assert!(
+                !matches!(out.status.code(), Some(0 | 124) | None),
+                "{script}: {out:?}"
+            );
+            let meta = std::fs::symlink_metadata(&fifo).expect("the FIFO stays");
+            assert!(meta.file_type().is_fifo(), "{script}");
+        }
+        let file = dir.join("k_s2");
+        std::fs::write(&file, b"old").expect("seed");
+        let inode = std::fs::metadata(&file).expect("seed").ino();
+        let file_text = file.to_str().expect("UTF-8 scratch path");
+        let out = run(&prepare, &[file_text]);
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert_eq!(std::fs::read(&file).expect("read"), b"");
+        for chunk in ["eA==", "eQ=="] {
+            let out = run(APPEND, &[file_text, chunk]);
+            assert_eq!(out.status.code(), Some(0), "{out:?}");
+        }
+        assert_eq!(std::fs::read(&file).expect("read"), b"xy");
+        assert_eq!(std::fs::metadata(&file).expect("seed").ino(), inode);
+    }
+
+    /// After their one open the seed writes use only its descriptor,
+    /// never the path again (review run 3 of #317, finding 4), on a real
+    /// shell: each runs with a seam after its `exec 3<>` that moves the
+    /// file away and puts a decoy at the path, as a container process
+    /// could between the open and the write. [`PREPARE`] empties the
+    /// opened file and [`APPEND`] appends to it; the decoy stays as it
+    /// was. The seam is the test's copy of the script; the production text
+    /// is unchanged.
+    #[test]
+    fn seed_writes_ignore_a_swap_after_the_open() {
+        let s = scratch("swap");
+        let dir = s.0.join("seeds");
+        let dir_text = dir.to_str().expect("UTF-8 scratch path");
+        let file = dir.join("k_s1");
+        let moved = dir.join("k_s1.old");
+        let file_text = file.to_str().expect("UTF-8 scratch path");
+        let open = "exec 3<>\"$1\" && ";
+        let seam = "/usr/bin/mv -- \"$1\" \"$1.old\" && printf decoy > \"$1\" && ";
+        let prepare = PREPARE.replacen("/tmp/boneli-data", dir_text, 1);
+        for (script, args, left) in [
+            (prepare.as_str(), vec![file_text], &b""[..]),
+            (APPEND, vec![file_text, "eA=="], &b"base\nx"[..]),
+        ] {
+            assert_eq!(script.matches(open).count(), 1, "{script}");
+            let swapped = script.replacen(open, &format!("{open}{seam}"), 1);
+            let _ = std::fs::remove_file(&moved);
+            std::fs::write(&file, b"base\n").expect("the file");
+            let out = Command::new("/usr/bin/timeout")
+                .args(["10", "sh", "-c", &swapped, NAME])
+                .args(&args)
+                .output()
+                .expect("timeout and sh run");
+            assert_eq!(out.status.code(), Some(0), "{script}: {out:?}");
+            assert_eq!(std::fs::read(&moved).expect("moved"), left, "{script}");
+            assert_eq!(std::fs::read(&file).expect("decoy"), b"decoy", "{script}");
+        }
     }
 
     /// A restore's error output goes through a 64 KiB tail, not a file

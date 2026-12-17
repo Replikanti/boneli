@@ -1,7 +1,8 @@
 //! The fix gate's observations (ADR-065, D7; ADR-074; ADR-002 D2;
 //! `docs/ARCHITECTURE.md`, "Debugging line", step 5): every field of
 //! [`FixChecks`], measured in up to five `Verify` pods with no broker,
-//! opened one after another, each from exactly one of three trees:
+//! opened one after another, each from exactly one of three trees, and
+//! the per-fix probe's pods after them ([`fix_probe`], ADR-084):
 //!
 //! - B, the base;
 //! - T, the base with the test;
@@ -15,6 +16,8 @@
 //! | F | always | each declared code check as in B, then the test file twice (A, `verify-file`, then A', `verify-file-again`) unless the fix changes nothing outside the test's path or F holds no regular file there, the baseline, then each excluded file F still holds | 3 + n (1 + n without A and A') |
 //! | T2, T's tree | when R, C, A and A' give `Passed` | the test file once: R2 (`verify-file-later`) | 1 |
 //! | F2, F's tree | when R2 reproduces alike R | the test file once: A2 (`verify-file-later`) | 1 |
+//! | P1 to P4, F's tree | when the three test fields pass and a check is clean on F: one per place, or one P1 for all above 4 | the declared checks in `probe_checks`, the places planted around them | 0 |
+//! | PB, the base | for a check clean in B and F that missed a place the base holds | the declared checks in `probe_checks`, its missed places planted | 0 |
 //!
 //! Before any pod: the test's shape (D4) on T's patch, the fix's patch
 //! (a path that is not UTF-8 is a [`JobFailure`]), `unchanged`, the
@@ -23,7 +26,9 @@
 //! a [`JobFailure`] that names the suite and the file, both the operator's,
 //! and the declared code checks (`Replica::code_checks`): an error or a
 //! check listed twice is a [`JobFailure`], and when any is declared, the
-//! code-check name rule on the fix's patch (`runner_paths`, ADR-075 D1).
+//! code-check name rule on the fix's patch (`runner_paths`, ADR-075 D1)
+//! and the checks' commands (`Replica::check_commands`): an error, or not
+//! exactly the declared checks each once, is a [`JobFailure`].
 //!
 //! With a declared check, B and F come from `Replica::open_checked`, which
 //! runs every declared check at its time: one that needs no setup output
@@ -36,7 +41,9 @@
 //! first run, and an open that changed the tree under verification, added
 //! a path where the test runner loads code or, in the pods after B, added
 //! a path B's open does not make ends the gate with a [`JobFailure`]
-//! ([`open_writes`], ADR-079). The listing of each checkout, which that
+//! ([`open_writes`], ADR-079); the read-back lists the empty folders,
+//! FIFOs, sockets and devices the export skips, and they count as added
+//! paths (ADR-089, D3). The listing of each checkout, which that
 //! check needs, is taken with the checkout's first snapshot.
 //!
 //! - `reproduction_test`: [`outcome::fix_status`] of R, C and what ran on
@@ -52,8 +59,12 @@
 //!   `Failed`.
 //! - `previously_green_tests`: [`previously_green`] of B's side and F's.
 //! - `lint`, `typecheck`: [`code_checks::status`] of the check's outcome
-//!   in B and in F ([`code_checks::outcome`]); `NotConfigured` when the
-//!   configuration does not declare it (ADR-075, D3).
+//!   in B and in F ([`code_checks::outcome`]): `Failed(Findings)` or
+//!   `Unknown(Outcomes)` as ADR-075 D3's table says; for a clean F the
+//!   per-fix probe's verdict ([`fix_probe::judge`], ADR-084 D5) when the
+//!   three fields above pass, else `NotConfigured(NotProbed)`, so no check
+//!   is `Passed` without the probe; `NotConfigured(NotDeclared)` when the
+//!   configuration does not declare it.
 //!
 //! No field short-circuits another, so the gate reports the first field
 //! that does not pass in field order. Every port error is a [`JobFailure`]
@@ -68,13 +79,17 @@
 //! across pods.
 
 use boneli_app::{
-    CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, Git, JobFailure, Phase, PreparedId,
-    RelativePath, Replica, ReplicaPodId, Selection, TestReport, TreeFiles, TreePath,
+    CheckCommand, CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, Git, JobFailure, Phase,
+    PreparedId, RelativePath, Replica, ReplicaPodId, Selection, TestReport, TreeFiles,
     WorkspaceBytes,
 };
-use boneli_domain::{CheckStatus, EntryKind, FixChecks, Patch, RunId, TestStatus};
+use boneli_domain::{
+    CheckStatus, CodeCheckStatus, EntryKind, FixChecks, NotConfiguredReason, Patch, RunId,
+    TestStatus,
+};
 
-use crate::open_writes::{self, Opened};
+use crate::fix_probe::{self, Fix, ProbedCheck};
+use crate::open_writes::{self, OpenAdded, Opened};
 use crate::outcome::{FixRuns, Later};
 use crate::previously_green::{Side, previously_green};
 use crate::reproduction::FILE_RUN;
@@ -123,16 +138,17 @@ fn run<R: Replica + ?Sized>(
         .map_err(|e| replica_failure(&format!("test {run} (pod {name})"), &e))
 }
 
-/// The outcome of each of `checks`, in order, from the runs
-/// `open_checked` gave in pod `name`: exactly one run per check. A run of
-/// a check `checks` lacks, a second run of one, or none of a declared
-/// check is a [`JobFailure`] naming the pod.
-fn check_outcomes(
-    name: &str,
+/// The outcome of each of `checks`, in order, from the runs `step` gave
+/// (`open_checked` or `probe_checks` in a named pod): exactly one run per
+/// check, each through [`code_checks::outcome`]. A run of a check `checks`
+/// lacks, a second run of one, or none of a declared check is a
+/// [`JobFailure`] naming the step.
+pub(crate) fn check_outcomes(
+    step: &str,
     checks: &[CodeCheck],
     runs: &[CodeCheckRun],
 ) -> Result<Vec<CodeCheckOutcome>, JobFailure> {
-    let fail = |why: String| failure(&format!("open_checked (pod {name})"), &why);
+    let fail = |why: String| failure(step, &why);
     for (index, run) in runs.iter().enumerate() {
         let check = run.check;
         if !checks.contains(&check) {
@@ -182,14 +198,41 @@ fn declared<R: Replica + ?Sized>(
         .collect())
 }
 
+/// The commands of the declared `checks` (ADR-084, D3): exactly those
+/// checks, each once, whatever the order, else a [`JobFailure`]; the
+/// per-fix probe needs each check's `after_setup` to read a skip.
+fn commands<R: Replica + ?Sized>(
+    replica: &R,
+    prepared: &PreparedId,
+    checks: &[CodeCheck],
+) -> Result<Vec<CheckCommand>, JobFailure> {
+    let commands = replica
+        .check_commands(prepared)
+        .map_err(|e| replica_failure("check_commands", &e))?;
+    let named: Vec<CodeCheck> = commands.iter().map(|c| c.check).collect();
+    let each_once = checks
+        .iter()
+        .all(|c| named.iter().filter(|n| *n == c).count() == 1);
+    if !each_once || named.len() != checks.len() {
+        return Err(failure(
+            "check_commands",
+            &format!(
+                "the adapter gave commands of the checks {named:?}, not of the declared \
+                 {checks:?} each once"
+            ),
+        ));
+    }
+    Ok(commands)
+}
+
 /// A pod of the gate: its name, the checkout it is opened from with its
-/// workspace and its listing, and what pod B's open added, for the pods
-/// after B (ADR-079, R4).
+/// workspace and its listing, and what pod B's open added and listed, for
+/// the pods after B (ADR-079, R4; ADR-089, D3).
 struct Pod<'a> {
     name: &'a str,
     workspace: Vec<u8>,
     tree: &'a TreeFiles,
-    base_added: Option<&'a [TreePath]>,
+    base: Option<&'a OpenAdded>,
     /// Opened with the declared code checks (ADR-075, D3).
     checks_first: bool,
 }
@@ -200,7 +243,7 @@ struct Pod<'a> {
 /// and `observe` gets the runs of the code checks it ran (ADR-075, D3);
 /// else from `open`, with none. A refused open runs nothing in the pod. A
 /// close that fails discards what `observe` gave and names both errors.
-/// Gives what `observe` gave and the paths the open added.
+/// Gives what `observe` gave and what the open added (ADR-089, D3).
 fn in_pod<G: Git + ?Sized, R: Replica + ?Sized, T>(
     git: &G,
     replica: &R,
@@ -208,12 +251,12 @@ fn in_pod<G: Git + ?Sized, R: Replica + ?Sized, T>(
     runner: &[RelativePath],
     pod: Pod<'_>,
     observe: impl FnOnce(&ReplicaPodId, &[CodeCheckRun]) -> Result<T, JobFailure>,
-) -> Result<(T, Vec<TreePath>), JobFailure> {
+) -> Result<(T, OpenAdded), JobFailure> {
     let Pod {
         name,
         workspace,
         tree,
-        base_added,
+        base,
         checks_first,
     } = pod;
     let workspace = WorkspaceBytes::new(workspace);
@@ -231,7 +274,7 @@ fn in_pod<G: Git + ?Sized, R: Replica + ?Sized, T>(
         name,
         workspace: &workspace,
         tree,
-        base_added,
+        base,
         runner,
     };
     let observed = open_writes::check(git, replica, &pod, &opened)
@@ -335,9 +378,12 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
     }
     // The code checks the configuration declares (ADR-075, D2).
     let checks = declared(replica, prepared)?;
-    if !checks.is_empty() {
+    let commands = if checks.is_empty() {
+        Vec::new()
+    } else {
         runner_paths::check_config_names("the fix", &fix_patch)?;
-    }
+        commands(replica, prepared, &checks)?
+    };
     // A fix that changes nothing outside the test's path cannot have
     // fixed anything: the file is not run on F (ADR-065, D7).
     let test_only = fix_patch.changes.iter().all(|c| c.path == file.as_str());
@@ -380,11 +426,11 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
             name: "B",
             workspace,
             tree: &base_tree,
-            base_added: None,
+            base: None,
             checks_first,
         },
         |pod, first| {
-            let checked = check_outcomes("B", &checks, first)?;
+            let checked = check_outcomes("open_checked (pod B)", &checks, first)?;
             let baseline = run(replica, pod, "B", BASELINE_RUN, &Selection::Baseline)?;
             Ok((checked, baseline, excluded_runs(replica, pod, "B", &all)?))
         },
@@ -401,7 +447,7 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
         name,
         workspace,
         tree,
-        base_added: Some(&base_added),
+        base: Some(&base_added),
         checks_first,
     };
     let ((r, c), _) = in_pod(
@@ -430,7 +476,7 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
         &runner,
         after_b("F", workspace, &fix_tree, checks_first),
         |pod, first| {
-            let checked = check_outcomes("F", &checks, first)?;
+            let checked = check_outcomes("open_checked (pod F)", &checks, first)?;
             let a = if fix_runs_test {
                 let a = run(replica, pod, "F", FILE_RUN, &selection)?;
                 let again = run(replica, pod, "F", AGAIN_RUN, &selection)?;
@@ -447,15 +493,14 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
             ))
         },
     )?;
-    let check_status = |wanted: CodeCheck| {
-        checks
-            .iter()
-            .zip(b_checks.iter().zip(&f_checks))
-            .find(|(check, _)| **check == wanted)
-            .map_or(CheckStatus::NotConfigured, |(_, (b, f))| {
-                code_checks::status(*b, *f)
-            })
-    };
+    // Each declared check's cell of ADR-075 D3's table, from B and F
+    // alone: the probe below can only settle a clean F, never promote
+    // another cell (ADR-084, D5).
+    let cells: Vec<(CodeCheck, CodeCheckOutcome, code_checks::Cell)> = checks
+        .iter()
+        .zip(b_checks.iter().zip(&f_checks))
+        .map(|(check, (b, f))| (*check, *b, code_checks::status(*b, *f)))
+        .collect();
 
     let fix_runs = match &a {
         _ if test_only => FixRuns::TestOnly,
@@ -501,19 +546,60 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
         }
         (first, _) => first,
     };
+    let previously_green_tests = previously_green(
+        &Side {
+            baseline: &b_baseline,
+            files: b_files.iter().collect(),
+        },
+        &Side {
+            baseline: &a_baseline,
+            files: a_files.iter().collect(),
+        },
+    );
+    // The per-fix probe (ADR-084, D3): after every test pod, only when
+    // the three earlier fields pass and some check is clean on F.
+    let probed: Vec<ProbedCheck> = cells
+        .iter()
+        .filter(|(_, _, cell)| *cell == code_checks::Cell::WouldPass)
+        .map(|(check, b, _)| ProbedCheck {
+            check: *check,
+            base_clean: *b == CodeCheckOutcome::Clean,
+        })
+        .collect();
+    let earlier_passed = reproduction_test == TestStatus::Passed
+        && unchanged == CheckStatus::Passed
+        && previously_green_tests == CheckStatus::Passed;
+    let probe_statuses = if earlier_passed && !probed.is_empty() {
+        let fix = Fix {
+            base,
+            with_fix: &with_fix,
+            patch: &fix_patch,
+            tree: &fix_tree,
+            test_file: &file,
+        };
+        fix_probe::probe(git, replica, prepared, &fix, &runner, &commands, &probed)?
+    } else {
+        Vec::new()
+    };
+    let check_status = |wanted: CodeCheck| {
+        let Some((_, _, cell)) = cells.iter().find(|(check, _, _)| *check == wanted) else {
+            return CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared);
+        };
+        match cell {
+            code_checks::Cell::Decided(status) => *status,
+            code_checks::Cell::WouldPass => probe_statuses
+                .iter()
+                .find(|(check, _)| *check == wanted)
+                .map_or(
+                    CodeCheckStatus::NotConfigured(NotConfiguredReason::NotProbed),
+                    |(_, status)| *status,
+                ),
+        }
+    };
     Ok(FixChecks {
         reproduction_test,
         reproduction_test_unchanged: unchanged,
-        previously_green_tests: previously_green(
-            &Side {
-                baseline: &b_baseline,
-                files: b_files.iter().collect(),
-            },
-            &Side {
-                baseline: &a_baseline,
-                files: a_files.iter().collect(),
-            },
-        ),
+        previously_green_tests,
         lint: check_status(CodeCheck::Lint),
         typecheck: check_status(CodeCheck::Typecheck),
     })

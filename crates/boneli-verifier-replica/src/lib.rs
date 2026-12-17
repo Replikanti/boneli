@@ -36,15 +36,23 @@
 //!   over the baseline and the excluded files alike
 //!   ([`previously_green`]). Each code check the replica declares
 //!   (ADR-075) runs first in the base's pod and first in the fix's, lint
-//!   before typecheck: a clean fix passes, findings on a clean base fail,
-//!   anything else is `Unknown` ([`code_checks`]); a check not declared is
-//!   `NotConfigured`.
+//!   before typecheck: findings on a clean base fail, findings on a red
+//!   base and a broken tool are `Unknown` ([`code_checks`]); a clean fix
+//!   passes only when the per-fix probe ([`fix_probe`], ADR-084) shows
+//!   that the check reported its plant in every file the fix changes that
+//!   could carry one, after every test pod and only when the test fields
+//!   passed (else `NotConfigured(NotProbed)`): a miss the base pod reports
+//!   fails the gate (`SwitchedOff`), any other miss or a file it could not
+//!   probe is `NotConfigured` with its reason; a check not declared is
+//!   `NotConfigured(NotDeclared)`.
 //!
 //! - **What an open writes** (ADR-079, [`open_writes`]): in every pod of
 //!   both gates, after the open and before the first run, the pod's
-//!   workspace is read back (`Replica::export`) and compared with the one
+//!   workspace is read back with the nodes its export skips
+//!   (`Replica::export_with_skipped`, ADR-089) and compared with the one
 //!   the pod was opened from (`Git::changes_between`). An open that
-//!   changed or removed a path of it, added one at a runner path or a
+//!   changed or removed a path of it, added one (a listed empty folder,
+//!   FIFO, socket or device included) at a runner path or a
 //!   babel-plugin-macros name, or in the fix gate's later pods added one
 //!   the base's own open does not make, is a [`JobFailure`] with no run
 //!   started.
@@ -57,11 +65,12 @@
 mod citations;
 mod code_checks;
 mod fix;
+pub mod fix_probe;
 pub mod open_writes;
 pub mod outcome;
 mod previously_green;
 mod reproduction;
-mod runner_paths;
+pub mod runner_paths;
 mod shape;
 #[cfg(test)]
 mod tests;

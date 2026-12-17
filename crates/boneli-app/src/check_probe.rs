@@ -22,9 +22,24 @@
 //! - **Plants** ([`planted`]): the file with its trailing whitespace
 //!   removed, two line ends, the plant, one line end, in the file's own
 //!   line end and semicolon style.
+//!
+//! The fix gate's per-fix probe (#296, ADR-084 D1 and D2) takes its places
+//! from the fix instead: [`fix_places`] gives the changed regular files of
+//! each probed check's family but the reproduction test, under the path
+//! rules above without the suite rule, each only while its bytes with
+//! every plant it carries ([`planted_with`], lint first) stay below
+//! [`MAX_PLACE_BYTES`]; the base's version of a place is kept when the
+//! same plants fit it too, and a base pod pads it to the planted fix's
+//! size ([`planted_padded`]). Changed files of a family that are no place
+//! are counted per check, and so is, for the typecheck, a changed
+//! JavaScript file in a tree whose typecheck family is TypeScript only.
+//! At most [`PER_FIX_PLACES`] get a pod each.
 
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
+
+use boneli_domain::{Change, Entry, EntryKind};
 
 use crate::build_environment::{pick, route};
 use crate::git::TreeFiles;
@@ -45,9 +60,13 @@ pub const PROBE_READS: usize = 4 * PROBE_PLACES;
 /// The longest path a place may have, in bytes, inclusive (ADR-080, D1).
 pub const MAX_PLACE_PATH_BYTES: usize = 1_024;
 
-/// The largest file a place may be, in bytes, inclusive: Biome's
-/// documented default `files.maxSize`, above which a default Biome skips
-/// the file, so the place would be blind (ADR-080, D1).
+/// Biome's documented default `files.maxSize`, in bytes: a default Biome
+/// skips a file of this size or more (2.3.10 measured: 1,048,575 B read,
+/// 1,048,576 B skipped with exit 0), so a place there would be blind.
+/// ADR-080 D1 takes a place up to it inclusive on its unplanted bytes,
+/// where a skipped place costs a blind place and nothing else; the
+/// per-fix probe takes a place only strictly below it with the plants
+/// (ADR-084, D1).
 pub const MAX_PLACE_BYTES: usize = 1_048_576;
 
 /// The TypeScript extensions a place may have.
@@ -360,6 +379,322 @@ pub fn holds_plant(content: &[u8], check: CodeCheck) -> bool {
             content.windows(text.len()).any(|w| w == text.as_bytes())
         })
     })
+}
+
+/// The most changed files the per-fix probe plants in a pod each
+/// (ADR-084, D3): with up to 2 base pods, `(P + 2) × 196.1 s ≤ 1,248.9 s`
+/// gives `P ≤ 4.37`, so the probe at most doubles the slowest measured fix
+/// gate with checks on Cal.diy (196.1 s: the slowest measured probe pod
+/// with both checks and setup; `6 × 196.1 s = 1,176.6 s`). Above it one
+/// pod plants every place.
+pub const PER_FIX_PLACES: usize = 4;
+
+/// One place of the per-fix probe (ADR-084, D1): a file the fix changes,
+/// its bytes with the fix, the probed checks it is a place for and, for a
+/// base pod (D4), its bytes at the base when it may be planted there.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FixPlace {
+    /// The file.
+    pub path: RelativePath,
+    /// Its bytes with the fix.
+    pub content: String,
+    /// The probed checks whose extension family holds it, lint first:
+    /// every pod that plants it appends each of their plants.
+    pub checks: Vec<CodeCheck>,
+    /// Its bytes at the base when the base holds a regular file there
+    /// whose bytes [`accepted`] takes and whose bytes with the same plants
+    /// stay below [`MAX_PLACE_BYTES`]; `None` otherwise (an added file, a
+    /// link at the base, a suppression token there), and then no base pod
+    /// plants it. A base pod plants it through [`planted_padded`].
+    pub base: Option<String>,
+}
+
+/// The places of one fix and what the probe cannot plant (ADR-084, D1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FixPlaces {
+    /// The places, in ascending byte order of their paths.
+    pub places: Vec<FixPlace>,
+    /// For each probed check, in the order given: the changed regular
+    /// files of its extension family that are neither the reproduction
+    /// test nor a place, and for the typecheck in a tree whose typecheck
+    /// family is TypeScript only also every changed regular JavaScript
+    /// file but the reproduction test, which `tsc` may read under
+    /// `allowJs` and which is never a typecheck place.
+    pub unprobeable: Vec<(CodeCheck, usize)>,
+}
+
+/// `content` with the plant of every check of `checks` appended by
+/// [`planted`], lint first whatever the order given (ADR-084, D2), so a
+/// place pod and a base pod that plant one file for the same checks append
+/// the same text. With no check, `content` as it is.
+pub fn planted_with(content: &str, checks: &[CodeCheck]) -> String {
+    let mut out = String::from(content);
+    for check in CodeCheck::ALL {
+        if checks.contains(&check) {
+            out = planted(&out, check);
+        }
+    }
+    out
+}
+
+/// [`planted_with`] for a base pod (ADR-084, D4): when the planted
+/// `content` is shorter than `size`, the planted bytes of the same file
+/// with the fix, its last line, the last plant's closing comment, is
+/// extended by [`PLANT_FILL`] before its line end to `size` bytes. Both
+/// versions then fall on the same side of any size limit of a check, the
+/// default one or one the repository configures: a file the fix pushed
+/// over it is skipped on the base too and stays a miss, never a false
+/// `SwitchedOff`. The plant texts stay as they are; the fill stays inside
+/// a comment, so the file still parses. Longer or equal, or with no
+/// check, it is [`planted_with`]'s output as it is.
+pub fn planted_padded(content: &str, checks: &[CodeCheck], size: usize) -> String {
+    let mut out = planted_with(content, checks);
+    if checks.is_empty() || out.len() >= size {
+        return out;
+    }
+    let end = if out.ends_with("\r\n") { 2 } else { 1 };
+    let at = out.len() - end;
+    let fill: String = core::iter::repeat_n(PLANT_FILL, size - out.len()).collect();
+    out.insert_str(at, &fill);
+    out
+}
+
+/// `content` when it may carry the plants of `checks` (ADR-084, D1):
+/// [`accepted`] takes it and its bytes with the plants stay below
+/// [`MAX_PLACE_BYTES`], checked on [`planted_with`]'s own output, so a
+/// default Biome, which skips a file of that size or more, never skips the
+/// planted file.
+fn plantable<'a>(content: &'a [u8], checks: &[CodeCheck]) -> Option<&'a str> {
+    let text = accepted(content)?;
+    (planted_with(text, checks).len() < MAX_PLACE_BYTES).then_some(text)
+}
+
+fn regular(entry: Option<&Entry>) -> Option<&Entry> {
+    entry.filter(|e| matches!(e.kind, EntryKind::File | EntryKind::Executable))
+}
+
+/// The places of the per-fix probe for the `probed` checks (ADR-084, D1):
+/// each changed path whose entry after the fix is a regular file (a
+/// mode-only change counts), that is not `test_file`, that is in the
+/// extension family of at least one probed check and that the path rules
+/// of [`candidates`] take, without the suite rule (`runner_paths` as given;
+/// the gate refuses a fix that changes one before this). The lint's family
+/// is TypeScript and JavaScript; the typecheck's is TypeScript alone when
+/// `fix_tree` holds a TypeScript candidate, else both. Its bytes after the
+/// fix must be [`accepted`] and stay below [`MAX_PLACE_BYTES`] with the
+/// plants of every check it is a place for ([`planted_with`]). Every other
+/// changed regular file of a check's family but `test_file` counts as
+/// unprobeable for that check. Where the typecheck's family is TypeScript
+/// only, a changed regular JavaScript file but `test_file` also counts as
+/// unprobeable for the typecheck, once, whatever it is for the lint:
+/// `tsc` reads it under `allowJs` or `checkJs`, and a typecheck place it
+/// never is.
+pub fn fix_places(
+    changes: &[Change],
+    fix_tree: &TreeFiles,
+    probed: &[CodeCheck],
+    test_file: &RelativePath,
+    runner_paths: &[RelativePath],
+) -> FixPlaces {
+    let typecheck_family = candidates(fix_tree, &[CodeCheck::Typecheck], &[], runner_paths).family;
+    let in_family = |check: CodeCheck, path: &str| {
+        has_extension(path, &TYPESCRIPT_EXTENSIONS)
+            || (has_extension(path, &JAVASCRIPT_EXTENSIONS)
+                && (check == CodeCheck::Lint
+                    || typecheck_family == Family::TypeScriptAndJavaScript))
+    };
+    let mut out = FixPlaces {
+        places: Vec::new(),
+        unprobeable: probed.iter().map(|c| (*c, 0)).collect(),
+    };
+    for change in changes {
+        let Some(after) = regular(change.after.as_ref()) else {
+            continue;
+        };
+        if change.path == test_file.as_str() {
+            continue;
+        }
+        let checks: Vec<CodeCheck> = CodeCheck::ALL
+            .into_iter()
+            .filter(|c| probed.contains(c) && in_family(*c, &change.path))
+            .collect();
+        // A JavaScript file the typecheck may read but is no family of.
+        let unseen_js = probed.contains(&CodeCheck::Typecheck)
+            && typecheck_family == Family::TypeScript
+            && has_extension(&change.path, &JAVASCRIPT_EXTENSIONS);
+        if unseen_js {
+            for (check, count) in &mut out.unprobeable {
+                if *check == CodeCheck::Typecheck {
+                    *count += 1;
+                }
+            }
+        }
+        if checks.is_empty() {
+            continue;
+        }
+        let place = RelativePath::parse(&change.path).ok().and_then(|path| {
+            if !eligible(path.as_str(), &[], runner_paths) {
+                return None;
+            }
+            let content = String::from(plantable(&after.data, &checks)?);
+            let base = regular(change.before.as_ref())
+                .and_then(|b| plantable(&b.data, &checks))
+                .map(String::from);
+            Some(FixPlace {
+                path,
+                content,
+                checks: checks.clone(),
+                base,
+            })
+        });
+        match place {
+            Some(place) => out.places.push(place),
+            None => {
+                for (check, count) in &mut out.unprobeable {
+                    if checks.contains(check) {
+                        *count += 1;
+                    }
+                }
+            }
+        }
+    }
+    out.places
+        .sort_by(|a, b| a.path.as_str().as_bytes().cmp(b.path.as_str().as_bytes()));
+    out
+}
+
+/// The bytes after which a path starts a token for [`output_names`]: the
+/// start of a line, a blank, an opening bracket or a quote (#314,
+/// ADR-091 D2).
+const TOKEN_STARTS: [u8; 8] = *b"\n\r \t([\"'";
+
+/// Whether `output`, a check's whole standard error or standard output,
+/// names `path` as a tool names a file it read (#314, ADR-091 D2). ANSI
+/// CSI sequences (colours, cursor moves) are removed first; then the path
+/// counts in two forms, each bare, after `./` or after one of `roots`
+/// (the pod adapter passes `/workspace/`):
+///
+/// - **location**: at a token start (the start of the output, or after a
+///   line end, a blank, `(`, `[`, `"` or `'`) and followed by `:` or `(`
+///   and a line number of at least 1, as `tsc` (`P(12,3)`, `P:12:3`),
+///   Biome, oxlint, ESLint's unix format and `node`'s syntax errors print
+///   a diagnostic's file;
+/// - **header**: a whole line, one trailing `\r` ignored, as ESLint's
+///   stylish format prints the file above its diagnostics, counted only
+///   when one of the indented `line:column` lines right under it has a
+///   line of at least 1.
+///
+/// Line 0 is no location: ESLint reports a file it did not lint (one an
+/// ignore pattern matches, or one no configuration object covers, when
+/// it is named on the command line) as a warning at `0:0` under the
+/// file's header in the stylish format and as `P:0:0:` in the unix one
+/// (measured on ESLint 9.39.4 and eslint-formatter-unix 9.0.1), and the
+/// tools above number lines from 1.
+///
+/// A longer path that ends with `path`, a path with more after it (an
+/// extension, a quote, a blank) and a mention inside a sentence never
+/// count: the gate takes a name as evidence that the check read the file,
+/// and a quoted import specifier or a file named in a message about
+/// another file is none. Bytes are compared exactly, so a non-ASCII path
+/// matches only itself and no look-alike separator splits a path.
+pub fn output_names(output: &[u8], path: &RelativePath, roots: &[&str]) -> bool {
+    let text = without_csi(output);
+    let path = path.as_str().as_bytes();
+    let mut prefixes: Vec<&[u8]> = vec![b"", b"./"];
+    prefixes.extend(roots.iter().map(|r| r.as_bytes()));
+    let lines: Vec<&[u8]> = text
+        .split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .collect();
+    let header = lines.iter().enumerate().any(|(k, line)| {
+        prefixes.iter().any(|p| {
+            line.len() == p.len() + path.len() && line.starts_with(p) && line.ends_with(path)
+        }) && lines[k + 1..]
+            .iter()
+            .take_while(|l| l.first().is_some_and(|b| *b == b' ' || *b == b'\t'))
+            .any(|l| {
+                let l = l.trim_ascii_start();
+                let digits = l.iter().take_while(|b| b.is_ascii_digit()).count();
+                l.get(digits) == Some(&b':')
+                    && l.get(digits + 1).is_some_and(u8::is_ascii_digit)
+                    && from_line_one(&l[..digits])
+            })
+    });
+    if header {
+        return true;
+    }
+    let token_start = |at: usize| at == 0 || TOKEN_STARTS.contains(&text[at - 1]);
+    let mut from = 0;
+    while let Some(k) = find(&text[from..], path) {
+        let start = from + k;
+        let end = start + path.len();
+        let located = matches!(text.get(end), Some(b':' | b'('))
+            && from_line_one(
+                &text[end + 1..]
+                    .iter()
+                    .copied()
+                    .take_while(u8::is_ascii_digit)
+                    .collect::<Vec<u8>>(),
+            );
+        if located
+            && prefixes.iter().any(|p| {
+                start >= p.len()
+                    && text[start - p.len()..start] == **p
+                    && token_start(start - p.len())
+            })
+        {
+            return true;
+        }
+        from = start + 1;
+    }
+    false
+}
+
+/// Whether `digits`, ASCII digits, are a line number of at least 1: not
+/// empty and not all `0` (#314, ADR-091 D2).
+fn from_line_one(digits: &[u8]) -> bool {
+    digits.iter().any(|b| (b'1'..=b'9').contains(b))
+}
+
+/// The first position of `needle` in `haystack`, which it must not be
+/// empty for.
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    let first = *needle.first()?;
+    let mut at = 0;
+    while let Some(k) = haystack[at..].iter().position(|b| *b == first) {
+        let start = at + k;
+        if haystack[start..].starts_with(needle) {
+            return Some(start);
+        }
+        at = start + 1;
+    }
+    None
+}
+
+/// `output` without its ANSI CSI sequences: `ESC [`, parameter bytes
+/// (`0x30` to `0x3F`), intermediate bytes (`0x20` to `0x2F`) and one final
+/// byte (`0x40` to `0x7E`). An unfinished sequence stays as it is.
+fn without_csi(output: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(output.len());
+    let mut i = 0;
+    while i < output.len() {
+        if output[i] == 0x1b && output.get(i + 1) == Some(&b'[') {
+            let mut j = i + 2;
+            while output.get(j).is_some_and(|b| (0x30..=0x3f).contains(b)) {
+                j += 1;
+            }
+            while output.get(j).is_some_and(|b| (0x20..=0x2f).contains(b)) {
+                j += 1;
+            }
+            if output.get(j).is_some_and(|b| (0x40..=0x7e).contains(b)) {
+                i = j + 1;
+                continue;
+            }
+        }
+        out.push(output[i]);
+        i += 1;
+    }
+    out
 }
 
 #[cfg(test)]
@@ -756,5 +1091,534 @@ mod tests {
         assert!(!holds_plant(b"debugger\n", CodeCheck::Lint));
         assert!(!holds_plant(b"Math.max(1)\n", CodeCheck::Typecheck));
         assert_eq!(CodeCheck::Lint.to_string(), "lint");
+    }
+
+    // ------------------------------------------- The per-fix probe ---
+
+    fn entry(kind: EntryKind, data: &[u8]) -> Option<Entry> {
+        Some(Entry {
+            kind,
+            data: data.to_vec(),
+        })
+    }
+
+    /// A change of `path` from `before` to `after`.
+    fn changed(path: &str, before: Option<Entry>, after: Option<Entry>) -> Change {
+        Change {
+            path: String::from(path),
+            before,
+            after,
+        }
+    }
+
+    /// A regular file the fix modifies, from `b"old;\n"` to `data`.
+    fn modified(path: &str, data: &[u8]) -> Change {
+        changed(
+            path,
+            entry(EntryKind::File, b"old;\n"),
+            entry(EntryKind::File, data),
+        )
+    }
+
+    const TEST: &str = "test/sum.test.js";
+
+    fn fix_of(changes: &[Change], tree: &[&str], probed: &[CodeCheck]) -> FixPlaces {
+        fix_places(
+            changes,
+            &self::tree(tree),
+            probed,
+            &path(TEST),
+            &[path("tools")],
+        )
+    }
+
+    fn place_names(got: &FixPlaces) -> Vec<(&str, Vec<CodeCheck>)> {
+        got.places
+            .iter()
+            .map(|p| (p.path.as_str(), p.checks.clone()))
+            .collect()
+    }
+
+    fn unprobeable(got: &FixPlaces, check: CodeCheck) -> usize {
+        got.unprobeable
+            .iter()
+            .find(|(c, _)| *c == check)
+            .map_or(0, |(_, n)| *n)
+    }
+
+    /// Entry kinds, path rules, the reproduction test and its look-alikes,
+    /// and the extension family per check (ADR-084, D1).
+    #[test]
+    fn place_rules_table() {
+        use CodeCheck::{Lint, Typecheck};
+        let long = format!("{}.ts", "a".repeat(1_021));
+        let over = format!("{}.ts", "a".repeat(1_022));
+        assert_eq!((long.len(), over.len()), (1_024, 1_025));
+        let changes = [
+            modified("src/a.ts", b"a;\n"),
+            changed("src/added.ts", None, entry(EntryKind::Executable, b"b;\n")),
+            changed(
+                "src/mode.ts",
+                entry(EntryKind::File, b"c;\n"),
+                entry(EntryKind::Executable, b"c;\n"),
+            ),
+            changed(
+                "src/link.ts",
+                entry(EntryKind::File, b"d;\n"),
+                entry(EntryKind::Symlink, b"a.ts"),
+            ),
+            changed("src/sub.ts", None, entry(EntryKind::Gitlink, b"00ff")),
+            changed("src/gone.ts", entry(EntryKind::File, b"e;\n"), None),
+            modified("src/x.d.ts", b"f;\n"),
+            modified(".storybook/a.ts", b"g;\n"),
+            modified("src/a.config.ts", b"h;\n"),
+            modified(&long, b"i;\n"),
+            modified(&over, b"j;\n"),
+            modified("src/lib.js", b"k;\n"),
+            modified("README.md", b"l\n"),
+            changed(TEST, None, entry(EntryKind::File, b"t;\n")),
+            changed(
+                "test/sum\u{200b}.test.js",
+                None,
+                entry(EntryKind::File, b"t;\n"),
+            ),
+            changed(
+                "test/\u{455}um.test.js",
+                None,
+                entry(EntryKind::File, b"t;\n"),
+            ),
+            changed("test/sum .test.js", None, entry(EntryKind::File, b"t;\n")),
+            // A space after the extension: no file of either family.
+            changed("test/sum.test.js ", None, entry(EntryKind::File, b"t;\n")),
+            modified("test/other.test.js", b"u;\n"),
+        ];
+        // A tree with a TypeScript candidate: the typecheck takes `.ts`
+        // only, the lint both families.
+        let got = fix_of(&changes, &["src/a.ts", "src/lib.js"], &[Lint, Typecheck]);
+        let mut want: Vec<(&str, Vec<CodeCheck>)> = vec![
+            (long.as_str(), vec![Lint, Typecheck]),
+            ("src/a.ts", vec![Lint, Typecheck]),
+            ("src/added.ts", vec![Lint, Typecheck]),
+            ("src/lib.js", vec![Lint]),
+            ("src/mode.ts", vec![Lint, Typecheck]),
+            ("test/other.test.js", vec![Lint]),
+            ("test/sum .test.js", vec![Lint]),
+            ("test/sum\u{200b}.test.js", vec![Lint]),
+            ("test/\u{455}um.test.js", vec![Lint]),
+        ];
+        want.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        assert_eq!(place_names(&got), want);
+        // `x.d.ts`, `.storybook/a.ts`, `a.config.ts` and the 1,025-byte
+        // path, each counted once per check whose family holds it; for the
+        // typecheck also the five JavaScript files but the reproduction
+        // test, which `tsc` may read under `allowJs` (the lint's places).
+        assert_eq!(unprobeable(&got, Lint), 4);
+        assert_eq!(unprobeable(&got, Typecheck), 4 + 5);
+        // The base of a modified place is kept, of an added one not.
+        let base_of = |p: &str| {
+            got.places
+                .iter()
+                .find(|x| x.path.as_str() == p)
+                .and_then(|x| x.base.clone())
+        };
+        assert_eq!(base_of("src/a.ts").as_deref(), Some("old;\n"));
+        assert_eq!(base_of("src/mode.ts").as_deref(), Some("c;\n"));
+        assert_eq!(base_of("src/added.ts"), None);
+        // A tree without a TypeScript candidate: the typecheck takes both
+        // families, the `.js` change is a place for both.
+        let got = fix_of(
+            &[modified("src/lib.js", b"k;\n")],
+            &["src/lib.js"],
+            &[Lint, Typecheck],
+        );
+        assert_eq!(place_names(&got), [("src/lib.js", vec![Lint, Typecheck])]);
+        // A `.ts` file only at a runner path does not count as a candidate.
+        let got = fix_of(
+            &[modified("src/lib.js", b"k;\n")],
+            &["src/lib.js", "tools/gen.ts"],
+            &[Lint, Typecheck],
+        );
+        assert_eq!(place_names(&got), [("src/lib.js", vec![Lint, Typecheck])]);
+        // Only the probed checks count: the typecheck alone, the
+        // JavaScript files counted for it all the same.
+        let got = fix_of(&changes, &["src/a.ts"], &[Typecheck]);
+        assert!(got.places.iter().all(|p| p.checks == [Typecheck]));
+        assert_eq!(unprobeable(&got, Lint), 0);
+        assert_eq!(unprobeable(&got, Typecheck), 4 + 5);
+        // The lint alone: no typecheck count.
+        let got = fix_of(&changes, &["src/a.ts"], &[Lint]);
+        assert_eq!(unprobeable(&got, Lint), 4);
+        assert_eq!(unprobeable(&got, Typecheck), 0);
+        // A TypeScript tree and a fix of one JavaScript file only: a lint
+        // place, and for the typecheck one unprobeable file, not no place;
+        // one the path rules refuse counts once for each check.
+        for ext in JAVASCRIPT_EXTENSIONS {
+            let file = format!("src/only{ext}");
+            let got = fix_of(
+                &[modified(&file, b"k;\n")],
+                &["src/a.ts"],
+                &[Lint, Typecheck],
+            );
+            assert_eq!(place_names(&got), [(file.as_str(), vec![Lint])], "{ext}");
+            assert_eq!(
+                (unprobeable(&got, Lint), unprobeable(&got, Typecheck)),
+                (0, 1),
+                "{ext}"
+            );
+        }
+        let got = fix_of(
+            &[modified(".storybook/a.js", b"k;\n")],
+            &["src/a.ts"],
+            &[Lint, Typecheck],
+        );
+        assert!(got.places.is_empty());
+        assert_eq!(
+            (unprobeable(&got, Lint), unprobeable(&got, Typecheck)),
+            (1, 1)
+        );
+        // The reproduction test, a deleted file and a link are no count.
+        let got = fix_of(
+            &[
+                changed(TEST, None, entry(EntryKind::File, b"t;\n")),
+                changed("src/gone.js", entry(EntryKind::File, b"e;\n"), None),
+                changed("src/l.js", None, entry(EntryKind::Symlink, b"x")),
+            ],
+            &["src/a.ts"],
+            &[Lint, Typecheck],
+        );
+        assert_eq!(
+            (unprobeable(&got, Lint), unprobeable(&got, Typecheck)),
+            (0, 0)
+        );
+        // No place: the test, a `.json`, a deletion, a link.
+        let got = fix_of(
+            &[
+                changed(TEST, None, entry(EntryKind::File, b"t;\n")),
+                modified("package.json", b"{}\n"),
+                changed("src/gone.ts", entry(EntryKind::File, b"e;\n"), None),
+                changed("src/l.ts", None, entry(EntryKind::Symlink, b"x")),
+            ],
+            &["src/a.ts"],
+            &[Lint, Typecheck],
+        );
+        assert!(got.places.is_empty());
+        assert_eq!(
+            (unprobeable(&got, Lint), unprobeable(&got, Typecheck)),
+            (0, 0)
+        );
+    }
+
+    /// Content: not UTF-8, a suppression token anywhere, an empty file.
+    #[test]
+    fn place_content_rules_table() {
+        use CodeCheck::{Lint, Typecheck};
+        let got = fix_of(
+            &[
+                modified("src/a.ts", b"let a = '\xff';\n"),
+                modified("src/b.ts", b"const s = \"@ts-nocheck\";\n"),
+                modified("src/c.ts", b""),
+            ],
+            &["src/a.ts"],
+            &[Lint, Typecheck],
+        );
+        assert_eq!(place_names(&got), [("src/c.ts", vec![Lint, Typecheck])]);
+        assert_eq!(unprobeable(&got, Lint), 2);
+        assert_eq!(unprobeable(&got, Typecheck), 2);
+        // The empty place gets the plants only.
+        let planted = planted_with(&got.places[0].content, &[Lint, Typecheck]);
+        assert!(holds_plant(planted.as_bytes(), Lint));
+        assert!(holds_plant(planted.as_bytes(), Typecheck));
+        // A base that is not accepted is not kept for a base pod.
+        let got = fix_of(
+            &[changed(
+                "src/a.ts",
+                entry(EntryKind::File, b"// eslint-disable\n"),
+                entry(EntryKind::File, b"a;\n"),
+            )],
+            &["src/a.ts"],
+            &[Lint],
+        );
+        assert_eq!(got.places.len(), 1);
+        assert_eq!(got.places[0].base, None);
+    }
+
+    /// The size rule reads the planted bytes and is strict (ADR-084, D1): a
+    /// default Biome skips a file of 1,048,576 bytes or more. Both plants
+    /// on an LF file with `;` add 245 bytes, on CRLF 266, so the largest
+    /// places are 1,048,330 and 1,048,309 bytes; a lint-only place adds
+    /// the lint plant's 123 only. The base's planted bytes are bound the
+    /// same way.
+    #[test]
+    fn place_size_bound_counts_the_plants() {
+        use CodeCheck::{Lint, Typecheck};
+        // `len` bytes: lines of `a;`, the last one ending in `;` with no
+        // line end or whitespace after it, LF or CRLF.
+        let sized = |len: usize, line: &str| {
+            let mut text = line.repeat((len - 1) / line.len());
+            while text.len() < len - 1 {
+                text.push('b');
+            }
+            text.push(';');
+            assert_eq!(text.len(), len);
+            text
+        };
+        let lf = |len: usize| sized(len, "a;\n");
+        let crlf = |len: usize| sized(len, "a;\r\n");
+        let both = [Lint, Typecheck];
+        for (what, text, place) in [
+            ("LF one below the bound", lf(1_048_330), true),
+            ("LF at the bound", lf(1_048_331), false),
+            ("CRLF one below the bound", crlf(1_048_309), true),
+            ("CRLF at the bound", crlf(1_048_310), false),
+        ] {
+            let planted = planted_with(&text, &both);
+            assert_eq!(
+                planted.len() < 1_048_576,
+                place,
+                "{what}: {}",
+                planted.len()
+            );
+            let got = fix_of(
+                &[modified("src/a.ts", text.as_bytes())],
+                &["src/a.ts"],
+                &both,
+            );
+            assert_eq!(got.places.len(), usize::from(place), "{what}");
+            assert_eq!(unprobeable(&got, Lint), usize::from(!place), "{what}");
+            assert_eq!(unprobeable(&got, Typecheck), usize::from(!place), "{what}");
+        }
+        // The exact planted sizes at the bound.
+        assert_eq!(planted_with(&lf(1_048_331), &both).len(), 1_048_576);
+        assert_eq!(planted_with(&crlf(1_048_310), &both).len(), 1_048_576);
+        // A `.js` place for the lint alone, in a TypeScript tree: its lint
+        // plant adds 123 bytes, so 1,048,452 is a place and one more not.
+        for (len, place) in [(1_048_452, true), (1_048_453, false)] {
+            let text = lf(len);
+            assert_eq!(planted_with(&text, &[Lint]).len(), len + 123);
+            let got = fix_of(
+                &[modified("src/a.js", text.as_bytes())],
+                &["src/a.ts"],
+                &both,
+            );
+            assert_eq!(got.places.len(), usize::from(place), "{len}");
+        }
+        // The base of a place: at the bound with the plants, not kept.
+        let got = fix_of(
+            &[changed(
+                "src/a.ts",
+                entry(EntryKind::File, lf(1_048_331).as_bytes()),
+                entry(EntryKind::File, b"a;\n"),
+            )],
+            &["src/a.ts"],
+            &both,
+        );
+        assert_eq!(got.places.len(), 1);
+        assert_eq!(got.places[0].base, None);
+        let got = fix_of(
+            &[changed(
+                "src/a.ts",
+                entry(EntryKind::File, lf(1_048_330).as_bytes()),
+                entry(EntryKind::File, b"a;\n"),
+            )],
+            &["src/a.ts"],
+            &both,
+        );
+        assert_eq!(got.places[0].base.as_deref().map(str::len), Some(1_048_330));
+    }
+
+    /// A place whose base entry is no regular file has no base version
+    /// (ADR-084, D4): a symlink at the base, whose target text would
+    /// otherwise read as plantable bytes, and a gitlink; an executable
+    /// base keeps its bytes.
+    #[test]
+    fn base_of_a_link_is_none() {
+        use CodeCheck::{Lint, Typecheck};
+        for (kind, data, want) in [
+            (EntryKind::Symlink, &b"b.ts"[..], None),
+            (EntryKind::Gitlink, b"00ff", None),
+            (EntryKind::Executable, b"x;\n", Some("x;\n")),
+        ] {
+            let got = fix_of(
+                &[changed(
+                    "src/a.ts",
+                    entry(kind, data),
+                    entry(EntryKind::File, b"a;\n"),
+                )],
+                &["src/a.ts"],
+                &[Lint, Typecheck],
+            );
+            assert_eq!(got.places.len(), 1, "{kind:?}");
+            assert_eq!(got.places[0].base.as_deref(), want, "{kind:?}");
+        }
+    }
+
+    /// A base pod's bytes (ADR-084, D4): padded inside the last plant's
+    /// closing comment, before its line end, to exactly the planted fix's
+    /// size, in both line ends; the plants still found; never cut when
+    /// the base is as long or longer; with no check, as given.
+    #[test]
+    fn planted_padded_reaches_the_planted_fix_size() {
+        use CodeCheck::{Lint, Typecheck};
+        for (base, fix) in [
+            ("a;\n", "a;\nconst grown = 1;\n"),
+            ("a;\r\n", "a;\r\nconst grown = 1;\r\n"),
+            ("a\n", "a\nb\n"),
+            ("", "a;\n"),
+        ] {
+            for checks in [&[Lint][..], &[Typecheck], &[Lint, Typecheck]] {
+                let size = planted_with(fix, checks).len();
+                let plain = planted_with(base, checks);
+                let padded = planted_padded(base, checks, size);
+                assert_eq!(padded.len(), size, "{base:?} {checks:?}");
+                let end = if plain.ends_with("\r\n") { 2 } else { 1 };
+                let (head, tail) = plain.split_at(plain.len() - end);
+                let fill: String = core::iter::repeat_n(PLANT_FILL, size - plain.len()).collect();
+                assert_eq!(padded, format!("{head}{fill}{tail}"), "{base:?} {checks:?}");
+                for check in CodeCheck::ALL {
+                    assert_eq!(
+                        holds_plant(padded.as_bytes(), check),
+                        checks.contains(&check),
+                        "{base:?} {checks:?} {check}"
+                    );
+                }
+                // One byte short of the fix's size would differ.
+                assert_ne!(planted_padded(base, checks, size - 1).len(), size);
+            }
+        }
+        // As long or longer: as planted.
+        let long = planted_with("a;\nb;\n", &[Lint]);
+        assert_eq!(planted_padded("a;\nb;\n", &[Lint], 10), long);
+        assert_eq!(planted_padded("a;\nb;\n", &[Lint], long.len()), long);
+        // No check: as given.
+        assert_eq!(planted_padded("a;\n", &[], 100), "a;\n");
+    }
+
+    /// Both plants appended, lint first, in every style, each found by
+    /// `holds_plant`; the order of the checks given does not matter.
+    #[test]
+    fn planted_with_holds_every_plant_in_every_style() {
+        use CodeCheck::{Lint, Typecheck};
+        for base in [
+            "",
+            "a;\n",
+            "a\n",
+            "a;\r\n",
+            "a\r\n",
+            "let x = 1;",
+            "\u{feff}y\n",
+        ] {
+            let both = planted_with(base, &[Lint, Typecheck]);
+            assert_eq!(both, planted_with(base, &[Typecheck, Lint]), "{base:?}");
+            assert_eq!(both, planted(&planted(base, Lint), Typecheck), "{base:?}");
+            assert!(holds_plant(both.as_bytes(), Lint), "{base:?}");
+            assert!(holds_plant(both.as_bytes(), Typecheck), "{base:?}");
+            let lint = planted_with(base, &[Lint]);
+            assert_eq!(lint, planted(base, Lint));
+            assert!(!holds_plant(lint.as_bytes(), Typecheck), "{base:?}");
+            let type_only = planted_with(base, &[Typecheck]);
+            assert!(!holds_plant(type_only.as_bytes(), Lint), "{base:?}");
+            assert_eq!(planted_with(base, &[]), base, "{base:?}");
+            if base.contains('\r') {
+                assert!(!both.replace("\r\n", "").contains('\n'), "{base:?}");
+            }
+        }
+    }
+
+    /// The matcher of the per-fix probe's naming evidence (#314, ADR-091
+    /// D2): the location form at a token start, bare, after `./` or after
+    /// a root, and the header form, with colours removed; a longer path,
+    /// more after the path, a quoted specifier, a word in a sentence, a
+    /// header with a trailing blank and an empty output never match.
+    #[test]
+    fn output_names_table() {
+        const ROOTS: [&str; 1] = ["/workspace/"];
+        let p = path("src/a.ts");
+        let named = |output: &str| output_names(output.as_bytes(), &p, &ROOTS);
+        for output in [
+            "src/a.ts:12:3 lint/suspicious/noDebugger",
+            "src/a.ts(12,3): error TS2345: Argument",
+            "/workspace/src/a.ts:1",
+            "./src/a.ts:1",
+            "[src/a.ts:1:1]",
+            "error in (src/a.ts:4)",
+            "\"src/a.ts:1\"",
+            "'src/a.ts(1,1)'",
+            "found\tsrc/a.ts:1",
+            "header\nsrc/a.ts\n  1:1  error",
+            "header\r\nsrc/a.ts\r\n  1:1  error",
+            "/workspace/src/a.ts\n  1:1 error",
+            "./src/a.ts\n\t3:7  warning",
+            "src/a.ts\n  0:0  warning  File ignored\n  10:2  error",
+            "\x1b[4m/workspace/src/a.ts\x1b[24m\n  \x1b[2m2:1\x1b[22m  \x1b[31merror\x1b[39m",
+            "src/a.ts:10:1",
+            "src/a.ts(01,1)",
+            "x\rsrc/a.ts:9",
+            "\x1b[96msrc/a.ts\x1b[0m:\x1b[93m1\x1b[0m:\x1b[93m1\x1b[0m",
+            " \x1b[1;31msrc/a.ts\x1b[0m(3,1)",
+        ] {
+            assert!(named(output), "{output:?} must name it");
+        }
+        for output in [
+            "lib/src/a.ts:1",
+            "/other/src/a.ts:1",
+            "x/workspace/src/a.ts:1",
+            "src/a.ts.x:1",
+            "src/a.tsx:1",
+            "'./src/a.ts'",
+            "import \"./src/a.ts\";",
+            "src/a.ts:x",
+            "src/a.ts: error",
+            "src/a.ts(x)",
+            "the file src/a.ts was read",
+            "src/a.ts \n",
+            " src/a.ts\n",
+            "src/a.ts\r\r\n",
+            "",
+            "\x1b[96msrc/a.ts\x1b[0m: \x1b[93m1",
+            // A header counts only with a diagnostic line under it.
+            "./src/a.ts",
+            "src/a.ts",
+            "src/a.ts\n",
+            "src/a.ts\n\n  1:1  error",
+            "src/a.ts\nsrc/b.ts\n  1:1  error",
+            "src/a.ts\n  error 1:1",
+            "src/a.ts\n  1:x",
+            // ESLint's report of a file it did not lint, stylish and unix,
+            // as ESLint 9.39.4 prints it: line 0 is no location.
+            "\n/workspace/src/a.ts\n  0:0  warning  File ignored because of a matching ignore \
+             pattern. Use \"--no-ignore\" to disable file ignore settings or use \
+             \"--no-warn-ignored\" to suppress this warning\n\n\u{2716} 1 problem (0 errors, 1 \
+             warning)\n",
+            "/workspace/src/a.ts\n  0:0  warning  File ignored because no matching configuration \
+             was supplied\n",
+            "/workspace/src/a.ts:0:0: File ignored because of a matching ignore pattern. [Warning]",
+            "src/a.ts:0:0: File ignored because no matching configuration was supplied. [Warning]",
+            "src/a.ts(0,0): x",
+            "src/a.ts:00:1",
+            "src/a.ts:0",
+        ] {
+            assert!(!named(output), "{output:?} must not name it");
+        }
+        // Without the root the rooted form is a longer path.
+        assert!(!output_names(b"/workspace/src/a.ts:1", &p, &[]));
+        // Bytes are compared exactly: a non-ASCII path matches itself, and
+        // a fullwidth solidus is no separator.
+        let wide = path("src/\u{e9}t\u{e9}.ts");
+        assert!(output_names(
+            "src/\u{e9}t\u{e9}.ts:2:1".as_bytes(),
+            &wide,
+            &[]
+        ));
+        assert!(!output_names("src/ete.ts:2:1".as_bytes(), &wide, &[]));
+        assert!(!output_names("x\u{ff0f}src/a.ts:1".as_bytes(), &p, &[]));
+        assert!(!output_names("src\u{ff0f}a.ts:1".as_bytes(), &p, &[]));
+        // The whole output, not a tail: a name 8 MiB in still counts.
+        let mut long = vec![b'.'; 8 << 20];
+        long.extend_from_slice(b"\nsrc/a.ts:1:1 error\n");
+        long.extend_from_slice(&[b'.'; 8192]);
+        assert!(output_names(&long, &p, &ROOTS));
+        // An unfinished sequence stays as it is.
+        assert_eq!(without_csi(b"a\x1b[96"), b"a\x1b[96");
+        assert!(output_names(b"\x1b[96\nsrc/a.ts:1", &p, &[]));
     }
 }

@@ -330,6 +330,36 @@ pub fn cases() -> Vec<PatchCase> {
             )],
             Vec::new(),
         ),
+        // ADR-085 D2: a base start token no tool reads (a string) removed
+        // and a real start moved up to its place.
+        case(
+            "suppression-base-decoy-replaced",
+            vec![change(
+                "src/a.ts",
+                file(
+                    "function a() {\n  return 1\n}\nconst tag = \"eslint-disable\";\nfunction b() {\n  console.log(2)\n}\n/* eslint-disable no-console */\nfunction c() {\n  console.log(3)\n}\n",
+                ),
+                file(
+                    "function a() {\n  return 1\n}\n/* eslint-disable no-console */\nfunction b() {\n  console.log(2)\n}\nfunction c() {\n  console.log(3)\n}\n",
+                ),
+            )],
+            Vec::new(),
+        ),
+        // ADR-085 D2: a bare `eslint-enable` over two open starts, one
+        // start removed and the other moved below the end.
+        case(
+            "suppression-bare-end-over-two-starts",
+            vec![change(
+                "src/a.ts",
+                file(
+                    "x();\n/* eslint-disable no-alert */\ny();\n/* eslint-disable no-console */\na();\n/* eslint-enable */\na();\ny();\nz();\nconsole.log(1);\n",
+                ),
+                file(
+                    "x();\ny();\na();\n/* eslint-enable */\na();\ny();\n/* eslint-disable no-console */\nz();\nconsole.log(1);\n",
+                ),
+            )],
+            Vec::new(),
+        ),
     ]
 }
 
@@ -580,6 +610,17 @@ mod tests {
                     suppresses(0, Directive::EslintDisable),
                     suppresses(0, Directive::OxlintDisable),
                 ]),
+            ),
+            (
+                "suppression-base-decoy-replaced",
+                reject(vec![
+                    suppresses(0, Directive::EslintDisable),
+                    suppresses(0, Directive::OxlintDisable),
+                ]),
+            ),
+            (
+                "suppression-bare-end-over-two-starts",
+                reject(vec![suppresses(0, Directive::EslintDisable)]),
             ),
         ]
     }

@@ -359,12 +359,12 @@ pub(super) fn check_probe_shapes() {
                 .iter()
                 .map(|p| ProbeFile {
                     path: p.path.clone(),
-                    base: p.content.as_bytes().to_vec(),
+                    base: Some(p.content.as_bytes().to_vec()),
                     planted: planted(&p.content, plant).into_bytes(),
                 })
                 .collect();
             let started = Instant::now();
-            let ProbedChecks { runs, skipped } = pods
+            let ProbedChecks { runs, skipped, .. } = pods
                 .probe_checks(&prepared, &base, &files)
                 .unwrap_or_else(|e| panic!("probe_checks ({}, {pod}): {e}", shape.name));
             let seconds = started.elapsed().as_secs_f64();

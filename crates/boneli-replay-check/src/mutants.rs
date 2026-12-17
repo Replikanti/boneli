@@ -11,7 +11,7 @@
 //! detail that held an address or other nondeterministic text would fail
 //! the replay like run data does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::sync::Mutex;
 
@@ -19,20 +19,21 @@ use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
 use boneli_app::contract::{self, SilentFailure, Violation};
 use boneli_app::{
     Adoption, Agent, AgentPolicy, BranchName, Broker, BrokerName, BuildLog, BuildStart, BuildStore,
-    CaseFailure, CaseOutcome, CatalogueImage, CheckCommand, CheckoutId, Clock, CodeCheck,
-    CodeCheckOutcome, CodeCheckRun, Command as SandboxCommand, CommitInfo, ContainerName,
-    ContainerSpec, DataError, DataSnapshot, DatabaseCopy, Egress, EgressError, EgressRecord,
-    EgressSession, EgressSessionId, EnvironmentAgent, EnvironmentRequest, EventStore, Evidence,
-    EvidenceError, ExcludedFiles, ExecResult, ExitStatus, FailureKind, FixRequest, Forge, ForgeRef,
-    Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure,
-    LayerRef, Limits, MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport, PreparedId,
-    ProbeFile, ProbedChecks, ProposalReport, PullRequest, Pulled, PulledExemption, Refusal,
-    Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
+    CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome, CatalogueImage, CheckCommand, CheckoutId,
+    Clock, CodeCheck, CodeCheckOutcome, CodeCheckRun, Command as SandboxCommand, CommitInfo,
+    ContainerName, ContainerSpec, DataError, DataSnapshot, DatabaseCopy, Egress, EgressError,
+    EgressRecord, EgressSession, EgressSessionId, EnvironmentAgent, EnvironmentRequest, EventStore,
+    Evidence, EvidenceError, ExcludedFiles, ExecResult, ExitStatus, FailureKind, FixRequest, Forge,
+    ForgeRef, Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore,
+    JobFailure, LayerRef, Limits, MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport,
+    PreparedId, ProbeFile, ProbedChecks, ProposalReport, PullRequest, Pulled, PulledExemption,
+    Refusal, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
     ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart,
-    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SnapshotId,
-    SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession,
-    TallySessionId, TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier,
-    WorkspaceBytes, WorkspaceChanges, Written,
+    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SkippedKind,
+    SkippedNode, SnapshotId, SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally, TallyError,
+    TallyRecord, TallySession, TallySessionId, TestCase, TestReport, TreePath, TriageReport,
+    TriageRequest, Verifier, WorkspaceBytes, WorkspaceChanges, WorkspaceExport, Written,
+    output_names,
 };
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, Change, Citation, CitationStatus, CommitSha, Entry,
@@ -43,9 +44,9 @@ use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryBuildStore,
     MemoryDataSnapshot, MemoryEgress, MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence,
     MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica, MemorySandbox, MemoryTally,
-    MemoryVerifier, Pipeline, Program, ReplicaScript, Response, ScriptCheck, ScriptedFailure,
-    SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, script_command,
-    tree_patch, unpack_tree,
+    MemoryVerifier, Pipeline, Program, ReplicaScript, Response, ScratchReset, ScratchRun,
+    ScriptCheck, ScriptScratch, ScriptedFailure, SequentialIds, StepClock, Tree, VerifierScript,
+    WORKSPACE, Write, pack_tree, script_command, tree_patch, unpack_tree,
 };
 
 use crate::isolation;
@@ -1251,6 +1252,17 @@ enum SandboxBug {
     /// Regression (review run 2 of #147): the error output is not capped:
     /// it is cut and returned as whole.
     ErrorOutputUncapped,
+    /// Every command is reported as held back by the pod's CPU limit, so
+    /// a caller charges every timed-out command of its own to the
+    /// workload (ADR-087, D6).
+    ThrottlesAll,
+    /// An exec's failure is the host's whatever it was: a command over
+    /// its own output cap is not told from a sandbox that failed
+    /// (ADR-087).
+    ExecFailureIsHost,
+    /// A seal's refusal is the workload's whatever it was: a seal no
+    /// workload asked for is charged to one (ADR-087).
+    SealRefusalIsWorkload,
     /// A command runs as long as it likes.
     IgnoresWallLimit,
     /// Regression: the wall limit's kill is reported as the signal it was.
@@ -1418,6 +1430,18 @@ enum SandboxBug {
     HidesFileAtParent,
     /// Regression: no layer is mounted over a workspace that holds files.
     RefusesTrackedWorkspaces,
+    /// `export_with_skipped` lists nothing (ADR-089).
+    SkippedNone,
+    /// Every listed node is an empty directory.
+    SkippedAllAsDirectory,
+    /// The listing is in the byte order of its paths, not tree order.
+    SkippedByteOrder,
+    /// A directory that holds only listed nodes is listed too.
+    SkippedFilledDirectory,
+    /// The dependency mount points are listed as empty directories.
+    SkippedMountPoint,
+    /// The workspace beside the listing drops the export's last entry.
+    SkippedWorkspaceDiffers,
 }
 
 /// Limits with room for anything the suite builds.
@@ -1670,6 +1694,7 @@ impl Sandbox for SandboxMutant {
             SandboxBug::SealsAnyPhase => {
                 spec.check().map_err(|problem| SandboxError::Failed {
                     detail: format!("{problem}"),
+                    origin: problem.origin(),
                 })?;
                 given.phase = Phase::Prepare;
             }
@@ -1681,6 +1706,7 @@ impl Sandbox for SandboxMutant {
                     .check(spec.containers.len())
                     .map_err(|problem| SandboxError::Failed {
                         detail: format!("{problem}"),
+                        origin: boneli_app::FaultOrigin::Workload,
                     })?;
                 let mut names = Vec::new();
                 given.containers.retain(|c| {
@@ -1764,6 +1790,7 @@ impl Sandbox for SandboxMutant {
             SandboxBug::RefusesAnyPair if given.dependencies.len() > 1 => {
                 return Err(SandboxError::Failed {
                     detail: String::from("two dependencies"),
+                    origin: boneli_app::FaultOrigin::Host,
                 });
             }
             SandboxBug::PrefixOverlaps => {
@@ -1776,6 +1803,7 @@ impl Sandbox for SandboxMutant {
                 }) {
                     return Err(SandboxError::Failed {
                         detail: String::from("the dependency paths overlap"),
+                        origin: boneli_app::FaultOrigin::Workload,
                     });
                 }
             }
@@ -1810,6 +1838,7 @@ impl Sandbox for SandboxMutant {
             {
                 return Err(SandboxError::Failed {
                     detail: String::from("a dependency over a workspace with files"),
+                    origin: boneli_app::FaultOrigin::Host,
                 });
             }
             SandboxBug::MountsAll => {
@@ -1842,6 +1871,15 @@ impl Sandbox for SandboxMutant {
         command: &SandboxCommand,
         limits: &Limits,
     ) -> Result<ExecResult, SandboxError> {
+        if self.bug == SandboxBug::ExecFailureIsHost {
+            return self.inner.exec(id, command, limits).map_err(|e| match e {
+                SandboxError::Failed { detail, .. } => SandboxError::Failed {
+                    detail,
+                    origin: boneli_app::FaultOrigin::Host,
+                },
+                other => other,
+            });
+        }
         let mut command = command.clone();
         if self.bug == SandboxBug::IgnoresContainer
             && let Some(spec) = self.spec_of(id)
@@ -1861,6 +1899,7 @@ impl Sandbox for SandboxMutant {
             if u64::try_from(result.stdout.len()).map_or(true, |n| n > limits.output_bytes) {
                 return Err(SandboxError::Failed {
                     detail: String::from("the standard output passed output_bytes"),
+                    origin: boneli_app::FaultOrigin::Workload,
                 });
             }
             result
@@ -1907,6 +1946,9 @@ impl Sandbox for SandboxMutant {
         };
         if matches!(self.bug, SandboxBug::ReportsSuccess) {
             result.status = ExitStatus::Code(0);
+        }
+        if self.bug == SandboxBug::ThrottlesAll {
+            result.throttled = true;
         }
         if self.bug == SandboxBug::WallIsSignal && result.status == ExitStatus::TimedOut {
             result.status = ExitStatus::Signal(9);
@@ -2011,6 +2053,7 @@ impl Sandbox for SandboxMutant {
                 Some(spec) if spec.containers.iter().all(|c| c.name != command.container) => {
                     Err(SandboxError::Failed {
                         detail: String::from("no such container"),
+                        origin: boneli_app::FaultOrigin::Host,
                     })
                 }
                 Some(_) => Ok(()),
@@ -2256,7 +2299,62 @@ impl Sandbox for SandboxMutant {
         }
     }
 
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        let mut got = self.inner.export_with_skipped(id)?;
+        got.workspace = self.export(id)?;
+        let directory = |path: TreePath| SkippedNode {
+            path,
+            kind: SkippedKind::EmptyDirectory,
+        };
+        match self.bug {
+            SandboxBug::SkippedNone => got.skipped.clear(),
+            SandboxBug::SkippedAllAsDirectory => {
+                for node in &mut got.skipped {
+                    node.kind = SkippedKind::EmptyDirectory;
+                }
+            }
+            SandboxBug::SkippedByteOrder => got.skipped.sort_by(|a, b| a.path.cmp(&b.path)),
+            SandboxBug::SkippedFilledDirectory => {
+                let parents: Vec<SkippedNode> = got
+                    .skipped
+                    .iter()
+                    .flat_map(|node| tree_parents(&node.path))
+                    .map(directory)
+                    .collect();
+                for parent in parents {
+                    if !got.skipped.contains(&parent) {
+                        got.skipped.push(parent);
+                    }
+                }
+                got.skipped.sort_by(SkippedNode::tree_cmp);
+            }
+            SandboxBug::SkippedMountPoint => {
+                if let Some(spec) = self.spec_of(id) {
+                    got.skipped
+                        .extend(self.mounts(&spec).into_iter().map(directory));
+                    got.skipped.sort_by(SkippedNode::tree_cmp);
+                }
+            }
+            SandboxBug::SkippedWorkspaceDiffers => {
+                let mut tree = unpack_tree(&got.workspace).unwrap_or_default();
+                tree.pop_last();
+                got.workspace = pack_tree(&tree);
+            }
+            _ => {}
+        }
+        Ok(got)
+    }
+
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
+        if self.bug == SandboxBug::SealRefusalIsWorkload {
+            return self.inner.seal(id, paths).map_err(|e| match e {
+                SandboxError::Failed { detail, .. } => SandboxError::Failed {
+                    detail,
+                    origin: boneli_app::FaultOrigin::Workload,
+                },
+                other => other,
+            });
+        }
         if self.bug == SandboxBug::SealFollowsLinks
             && let Some(spec) = self.spec_of(id)
             && paths.iter().any(|p| {
@@ -2420,6 +2518,10 @@ impl Sandbox for PooledSandbox {
         self.inner.export(&self.inner_of(id)?)
     }
 
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        self.inner.export_with_skipped(&self.inner_of(id)?)
+    }
+
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         self.inner.seal(&self.inner_of(id)?, paths)
     }
@@ -2502,6 +2604,17 @@ fn tree_beneath(inner: &TreePath, outer: &TreePath) -> bool {
         .as_bytes()
         .strip_prefix(outer.as_bytes())
         .is_some_and(|rest| rest.first() == Some(&b'/'))
+}
+
+/// Every proper parent of `path`, the shortest first.
+fn tree_parents(path: &TreePath) -> Vec<TreePath> {
+    let bytes = path.as_bytes();
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b == b'/')
+        .map(|(k, _)| tpath(&bytes[..k]))
+        .collect()
 }
 
 /// What the fixture's `refused` is refused.
@@ -2587,6 +2700,7 @@ fn sandbox_program(name: &str, code: i32) -> Program {
             stdout: vec![],
             stderr: vec![],
             refusals: Refusals::none(),
+            throttled: false,
         },
         runs_ms: 0,
         writes: vec![],
@@ -2597,10 +2711,49 @@ fn sandbox_program(name: &str, code: i32) -> Program {
     }
 }
 
+/// What the fixture's `skip` writes (ADR-089, D4): a file and an empty
+/// directory in `skips/a`, an empty directory `skips/e` and a FIFO
+/// `skips/e.p`, which sort the other way round in tree order, a socket and
+/// a device.
+fn skip_writes() -> Vec<(RelativePath, Write)> {
+    vec![
+        (path("skips/a/x"), Write::File(b"x".to_vec())),
+        (
+            path("skips/a/y"),
+            Write::Skipped(SkippedKind::EmptyDirectory),
+        ),
+        (path("skips/e"), Write::Skipped(SkippedKind::EmptyDirectory)),
+        (path("skips/e.p"), Write::Skipped(SkippedKind::Fifo)),
+        (path("skips/sock"), Write::Skipped(SkippedKind::Socket)),
+        (path("skips/w"), Write::Skipped(SkippedKind::Device)),
+    ]
+}
+
+/// The listing `skip` leaves, in tree order.
+fn skip_listing() -> Vec<SkippedNode> {
+    [
+        ("skips/a/y", SkippedKind::EmptyDirectory),
+        ("skips/e.p", SkippedKind::Fifo),
+        ("skips/e", SkippedKind::EmptyDirectory),
+        ("skips/sock", SkippedKind::Socket),
+        ("skips/w", SkippedKind::Device),
+    ]
+    .into_iter()
+    .map(|(at, kind)| SkippedNode {
+        path: TreePath::from(path(at)),
+        kind,
+    })
+    .collect()
+}
+
 /// The sandbox fixture around `adapter`, built from the scripted programs:
 /// the ones of `boneli-memory`'s own contract test.
 fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbox::Workspace<S> {
     let inner = MemorySandbox::new(vec![
+        Program {
+            writes: skip_writes(),
+            ..sandbox_program("skip", 0)
+        },
         Program {
             writes: vec![(path("out/sub/result.txt"), Write::File(b"written".to_vec()))],
             ..sandbox_program("write", 0)
@@ -2654,6 +2807,7 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
                 stdout: b"printed".to_vec(),
                 stderr: vec![],
                 refusals: Refusals::none(),
+                throttled: false,
             },
             ..sandbox_program("print", 0)
         },
@@ -2663,6 +2817,7 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
                 stdout: vec![],
                 stderr: b"printed".to_vec(),
                 refusals: Refusals::none(),
+                throttled: false,
             },
             ..sandbox_program("print-err", 0)
         },
@@ -2814,6 +2969,8 @@ fn sandbox_fixture<S>(make: impl FnOnce(MemorySandbox) -> S) -> contract::sandbo
         },
         end: sandbox_command(END),
         unstartable: sandbox_command("no-such-program"),
+        skip: sandbox_command("skip"),
+        skipped: skip_listing(),
     }
 }
 
@@ -4093,10 +4250,19 @@ enum ReplicaBug {
     PrepareAsAgent,
     /// A `Verify` pod asked with a broker is opened with it.
     VerifyKeepsBroker,
+    /// `prepare` refuses the runner's wrong egress broker as the
+    /// configuration's (`Config`), the workload's (ADR-087).
+    BrokerRefusalIsConfig,
     /// `close` does nothing.
     CloseIgnored,
     /// `release` drops a layer an open pod uses.
     ReleasesOpen,
+    /// `release` refuses a layer an open pod uses as the workload's
+    /// failure, though no workload asked for it (ADR-087).
+    ReleaseRefusalIsWorkload,
+    /// A `prepare` whose step ended badly is the host's failure: a
+    /// configuration's own failure is not told from the host's (ADR-087).
+    PrepareFailureIsHost,
     /// A suite selection runs the whole baseline (ADR-072, D4).
     SuiteRunsBaseline,
     /// A suite name is matched after trimming blanks, dropping zero-width
@@ -4108,6 +4274,14 @@ enum ReplicaBug {
     PlantRefusalSwallowed,
     /// `export` of a closed pod is an empty workspace.
     ExportAfterClose,
+    /// `export_with_skipped` lists a node no open made (ADR-089).
+    ReplicaSkippedPhantom,
+    /// `export_with_skipped` lists nothing, whatever the open left.
+    ReplicaSkippedNone,
+    /// `export_with_skipped`'s workspace drops the export's last entry.
+    ReplicaSkippedWorkspaceDiffers,
+    /// `export_with_skipped` of a closed pod gives an empty export.
+    ReplicaSkippedClosedKnown,
     /// `adopt` keeps the input's minimums (ADR-072, D5).
     AdoptKeepsMinimums,
     /// `adopt` gives a configuration of the operator, whatever the input's
@@ -4157,6 +4331,31 @@ enum ReplicaBug {
     /// `probe_checks` of a configuration without checks opens and closes
     /// a pod.
     ProbePodWithoutChecks,
+    /// `probe_checks` drops the files the base lacks (#314, ADR-091 D1).
+    ProbeDropsAbsent,
+    /// `probe_checks` creates a file the base lacks for the checks before
+    /// setup only.
+    ProbeAbsentBeforeSetupOnly,
+    /// `probe_checks` leaves a file it created for setup to see.
+    ProbeAbsentLeftForSetup,
+    /// `probe_checks` plants over what setup made at an absent file's path.
+    ProbeAbsentPlantsOverMade,
+    /// `probe_checks` writes back the files the base lacks in the order
+    /// it created them, each file and then its made directories, so a
+    /// directory a later file sits in is not empty (#314, review run 1).
+    ProbeAbsentRemovedInCreationOrder,
+    /// `probe_checks` removes every file the base lacks first, then each
+    /// file's made directories in the order it created the files, so a
+    /// directory another file's create made beneath it is still there.
+    ProbeAbsentDirsAfterFiles,
+    /// `probe_checks` names no file (#314, ADR-091 D2).
+    ProbeNamesNone,
+    /// `probe_checks` names every file given.
+    ProbeNamesEveryFile,
+    /// `probe_checks` names only what a run's tail names.
+    ProbeNamesFromTail,
+    /// `probe_checks` names the files in reverse order.
+    ProbeNamesReversed,
     /// `adopt` drops every code check (ADR-080, D6).
     AdoptDropsChecks,
     /// `adopt` keeps every declared check when it is told to keep none.
@@ -4166,6 +4365,72 @@ enum ReplicaBug {
     AdoptSkipsUndeclared,
     /// `adopt` keeps a check named twice once instead of refusing it.
     AdoptDedupsChecks,
+    /// A `Verify` pod's scratch storage is never emptied: its runs see
+    /// what setup and the data steps left in `/tmp`, beneath `HOME` and in
+    /// `/dev/shm` (#299, ADR-086).
+    KeepsScratch,
+    /// The reset empties `/tmp` and leaves `/dev/shm`.
+    ResetsOnlyTmp,
+    /// The reset runs after setup only, so what the data steps write
+    /// stays.
+    ResetsAfterSetupOnly,
+    /// The reset runs at the end of the open only, so a check after setup
+    /// sees what setup wrote.
+    ResetsAtTheEndOnly,
+    /// `probe_checks` does not reset after setup, so its check after
+    /// setup sees what setup wrote.
+    ProbeKeepsSetupScratch,
+    /// The reset does not make `HOME` again.
+    MakesNoHome,
+    /// `Agent` pods without the tally's broker are reset too.
+    ResetsAgentPods,
+    /// `Agent` pods with the tally's broker are not reset, so the env
+    /// builder's counted runs see what setup left.
+    KeepsTallyScratch,
+    /// A reset that leaves an entry is taken as done.
+    IgnoresStuckScratch,
+}
+
+/// How the adapter of `bug` empties the scratch storage: the port's
+/// rule with the one part `bug` drops (#299, ADR-086).
+fn replica_scratch_reset(bug: ReplicaBug) -> ScratchReset {
+    let rule = ScratchReset::default();
+    match bug {
+        ReplicaBug::KeepsScratch => ScratchReset {
+            verify_pods: false,
+            ..rule
+        },
+        ReplicaBug::ResetsOnlyTmp => ScratchReset { shm: false, ..rule },
+        ReplicaBug::ResetsAfterSetupOnly => ScratchReset {
+            at_the_end: false,
+            ..rule
+        },
+        ReplicaBug::ResetsAtTheEndOnly => ScratchReset {
+            after_setup: false,
+            ..rule
+        },
+        ReplicaBug::ProbeKeepsSetupScratch => ScratchReset {
+            probe: false,
+            ..rule
+        },
+        ReplicaBug::MakesNoHome => ScratchReset {
+            folders: false,
+            ..rule
+        },
+        ReplicaBug::ResetsAgentPods => ScratchReset {
+            agent_pods: true,
+            ..rule
+        },
+        ReplicaBug::KeepsTallyScratch => ScratchReset {
+            tally_pods: false,
+            ..rule
+        },
+        ReplicaBug::IgnoresStuckScratch => ScratchReset {
+            fails_on_stuck: false,
+            ..rule
+        },
+        _ => rule,
+    }
 }
 
 struct ReplicaMutant {
@@ -4182,7 +4447,8 @@ struct ReplicaMutant {
     check_runs: Mutex<u64>,
     /// The configuration bytes of each layer `prepare` gave
     /// (`ProbeBeforeSetupIgnoresFiles`, `ProbeAfterSetupIgnoresFiles`,
-    /// the two `OnPrepared` ones, `ProbeWritesWithoutACheckBefore`) and
+    /// the two `OnPrepared` ones, `ProbeWritesWithoutACheckBefore`,
+    /// `ProbeAbsentBeforeSetupOnly`, the two write-back ones) and
     /// the workspace it was given.
     prepared_from: Mutex<BTreeMap<String, (Vec<u8>, WorkspaceBytes)>>,
 }
@@ -4279,6 +4545,24 @@ impl Replica for ReplicaMutant {
                 }
                 report
             }
+            ReplicaBug::BrokerRefusalIsConfig => {
+                let mut report = self.inner.prepare(config, workspace, egress);
+                if let Err(ReplicaError::Failed { detail, .. }) = report.result {
+                    report.result = Err(ReplicaError::Config { detail });
+                }
+                report
+            }
+            ReplicaBug::PrepareFailureIsHost => {
+                let mut report = self.inner.prepare(config, workspace, egress);
+                if let Err(ReplicaError::Prepare { detail, .. }) = report.result {
+                    report.result = Err(ReplicaError::Prepare {
+                        detail,
+                        origin: boneli_app::FaultOrigin::Host,
+                        timed_out: false,
+                    });
+                }
+                report
+            }
             ReplicaBug::ExemptsOperator if config.origin == ImageOrigin::Operator => {
                 let mut report = self.inner.prepare(config, workspace, egress);
                 report.exemptions.push(replica_exemption());
@@ -4296,6 +4580,9 @@ impl Replica for ReplicaMutant {
             | ReplicaBug::ProbeAfterSetupIgnoresFiles
             | ReplicaBug::ProbeBeforeSetupOnPrepared
             | ReplicaBug::ProbeAfterSetupOnPrepared
+            | ReplicaBug::ProbeAbsentBeforeSetupOnly
+            | ReplicaBug::ProbeAbsentRemovedInCreationOrder
+            | ReplicaBug::ProbeAbsentDirsAfterFiles
             | ReplicaBug::ProbeWritesWithoutACheckBefore => {
                 let report = self.inner.prepare(config, workspace, egress);
                 if let Ok(prepared) = &report.result {
@@ -4469,6 +4756,8 @@ impl Replica for ReplicaMutant {
                 let mut tree =
                     unpack_tree(workspace.as_bytes()).map_err(|_| ReplicaError::Failed {
                         detail: String::from("the workspace is no packed tree"),
+                        origin: boneli_app::FaultOrigin::Host,
+                        timed_out: false,
                     })?;
                 for file in files {
                     tree.insert(TreePath::from(&file.path), file.planted.clone());
@@ -4529,16 +4818,19 @@ impl Replica for ReplicaMutant {
                 Ok(ProbedChecks {
                     runs,
                     skipped: right.skipped,
+                    named: right.named,
                 })
             }
             ReplicaBug::ProbeSetupOnEmptied => {
                 let mut tree =
                     unpack_tree(workspace.as_bytes()).map_err(|_| ReplicaError::Failed {
                         detail: String::from("the workspace is no packed tree"),
+                        origin: boneli_app::FaultOrigin::Host,
+                        timed_out: false,
                     })?;
                 let mut emptied = files.to_vec();
                 for file in &mut emptied {
-                    file.base = Vec::new();
+                    file.base = Some(Vec::new());
                     tree.insert(TreePath::from(&file.path), Vec::new());
                 }
                 let workspace = WorkspaceBytes::new(pack_tree(&tree));
@@ -4561,6 +4853,8 @@ impl Replica for ReplicaMutant {
                 if got.skipped.contains(&path(REPLICA_REMOVED)) {
                     return Err(ReplicaError::Failed {
                         detail: String::from("a probe file is no regular file"),
+                        origin: boneli_app::FaultOrigin::Host,
+                        timed_out: false,
                     });
                 }
                 Ok(got)
@@ -4585,6 +4879,7 @@ impl Replica for ReplicaMutant {
                 Ok(ProbedChecks {
                     runs,
                     skipped: Vec::new(),
+                    named: Vec::new(),
                 })
             }
             ReplicaBug::ProbeKeepsPod => {
@@ -4608,6 +4903,122 @@ impl Replica for ReplicaMutant {
                         .inner
                         .open(prepared, Phase::Verify, workspace, Vec::new())?;
                     self.inner.close(&pod)?;
+                }
+                Ok(got)
+            }
+            ReplicaBug::ProbeDropsAbsent => {
+                let present: Vec<ProbeFile> =
+                    files.iter().filter(|f| f.base.is_some()).cloned().collect();
+                self.inner.probe_checks(prepared, workspace, &present)
+            }
+            ReplicaBug::ProbeAbsentBeforeSetupOnly => {
+                let right = self.inner.probe_checks(prepared, workspace, files)?;
+                if files.iter().all(|f| f.base.is_some()) {
+                    return Ok(right);
+                }
+                let bytes = Mutex::lock(&self.prepared_from)
+                    .expect("not poisoned")
+                    .get(prepared.as_str())
+                    .map(|(bytes, _)| bytes.clone())
+                    .ok_or(ReplicaError::UnknownPrepared)?;
+                let after_setup = replica_after_setup_checks(&bytes);
+                let present: Vec<ProbeFile> =
+                    files.iter().filter(|f| f.base.is_some()).cloned().collect();
+                let wrong = self.inner.probe_checks(prepared, workspace, &present)?;
+                let runs = right
+                    .runs
+                    .into_iter()
+                    .zip(wrong.runs)
+                    .map(|(r, w)| if after_setup.contains(&r.check) { w } else { r })
+                    .collect();
+                Ok(ProbedChecks { runs, ..right })
+            }
+            ReplicaBug::ProbeAbsentLeftForSetup => {
+                if files.iter().all(|f| f.base.is_some()) {
+                    return self.inner.probe_checks(prepared, workspace, files);
+                }
+                let mut tree =
+                    unpack_tree(workspace.as_bytes()).map_err(|_| ReplicaError::Failed {
+                        detail: String::from("the workspace is no packed tree"),
+                        origin: boneli_app::FaultOrigin::Host,
+                        timed_out: false,
+                    })?;
+                for file in files.iter().filter(|f| f.base.is_none()) {
+                    tree.insert(TreePath::from(&file.path), file.planted.clone());
+                }
+                let present: Vec<ProbeFile> =
+                    files.iter().filter(|f| f.base.is_some()).cloned().collect();
+                let left = WorkspaceBytes::new(pack_tree(&tree));
+                self.inner.probe_checks(prepared, &left, &present)
+            }
+            ReplicaBug::ProbeAbsentPlantsOverMade => {
+                let mut got = self.inner.probe_checks(prepared, workspace, files)?;
+                let made: Vec<RelativePath> = files
+                    .iter()
+                    .filter(|f| f.base.is_none() && got.skipped.contains(&f.path))
+                    .map(|f| f.path.clone())
+                    .collect();
+                if !made.is_empty() {
+                    got.skipped.retain(|p| !made.contains(p));
+                    for run in &mut got.runs {
+                        if run.check == CodeCheck::Typecheck {
+                            run.outcome = CodeCheckOutcome::Findings;
+                            run.status = ExitStatus::Code(REPLICA_TYPE_FAILURE_EXIT);
+                        }
+                    }
+                }
+                Ok(got)
+            }
+            ReplicaBug::ProbeAbsentRemovedInCreationOrder
+            | ReplicaBug::ProbeAbsentDirsAfterFiles => {
+                let got = self.inner.probe_checks(prepared, workspace, files)?;
+                let bytes = Mutex::lock(&self.prepared_from)
+                    .expect("not poisoned")
+                    .get(prepared.as_str())
+                    .map(|(bytes, _)| bytes.clone())
+                    .ok_or(ReplicaError::UnknownPrepared)?;
+                let after = replica_after_setup_checks(&bytes);
+                let both_sides = replica_script_of(&bytes).is_some_and(|script| {
+                    !after.is_empty() && script.checks.iter().any(|c| !c.after_setup)
+                });
+                let tree = unpack_tree(workspace.as_bytes()).unwrap_or_default();
+                let absent: Vec<&str> = files
+                    .iter()
+                    .filter(|f| f.base.is_none())
+                    .map(|f| f.path.as_str())
+                    .collect();
+                let files_first = matches!(self.bug, ReplicaBug::ProbeAbsentDirsAfterFiles);
+                if both_sides && replica_write_back_fails(&tree, &absent, files_first) {
+                    return Err(ReplicaError::Failed {
+                        detail: String::from("the removal: rmdir: Directory not empty"),
+                        // As the pod adapter judges an end of its own script.
+                        origin: boneli_app::FaultOrigin::Workload,
+                        timed_out: false,
+                    });
+                }
+                Ok(got)
+            }
+            ReplicaBug::ProbeNamesNone
+            | ReplicaBug::ProbeNamesEveryFile
+            | ReplicaBug::ProbeNamesFromTail
+            | ReplicaBug::ProbeNamesReversed => {
+                let mut got = self.inner.probe_checks(prepared, workspace, files)?;
+                let tails: Vec<String> = got.runs.iter().map(|r| r.tail.clone()).collect();
+                for (entry, tail) in got.named.iter_mut().zip(&tails) {
+                    match self.bug {
+                        ReplicaBug::ProbeNamesNone => entry.files.clear(),
+                        ReplicaBug::ProbeNamesEveryFile => {
+                            entry.files = files.iter().map(|f| f.path.clone()).collect();
+                        }
+                        ReplicaBug::ProbeNamesFromTail => {
+                            entry.files = files
+                                .iter()
+                                .filter(|f| output_names(tail.as_bytes(), &f.path, &[]))
+                                .map(|f| f.path.clone())
+                                .collect();
+                        }
+                        _ => entry.files.reverse(),
+                    }
                 }
                 Ok(got)
             }
@@ -4848,6 +5259,32 @@ impl Replica for ReplicaMutant {
         }
     }
 
+    fn export_with_skipped(&self, pod: &ReplicaPodId) -> Result<WorkspaceExport, ReplicaError> {
+        let mut got = match (self.bug, self.inner.export_with_skipped(pod)) {
+            (ReplicaBug::ReplicaSkippedClosedKnown, Err(ReplicaError::UnknownPod)) => {
+                return Ok(WorkspaceExport {
+                    workspace: Vec::new(),
+                    skipped: Vec::new(),
+                });
+            }
+            (_, got) => got?,
+        };
+        match self.bug {
+            ReplicaBug::ReplicaSkippedPhantom => got.skipped.push(SkippedNode {
+                path: tpath(b"phantom"),
+                kind: SkippedKind::Fifo,
+            }),
+            ReplicaBug::ReplicaSkippedNone => got.skipped.clear(),
+            ReplicaBug::ReplicaSkippedWorkspaceDiffers => {
+                let mut tree = unpack_tree(&got.workspace).unwrap_or_default();
+                tree.pop_last();
+                got.workspace = pack_tree(&tree);
+            }
+            _ => {}
+        }
+        Ok(got)
+    }
+
     fn adopt(
         &self,
         config: &ReplicaConfig,
@@ -4940,6 +5377,13 @@ impl Replica for ReplicaMutant {
     fn release(&self, prepared: &PreparedId) -> Result<(), ReplicaError> {
         match (self.bug, self.inner.release(prepared)) {
             (ReplicaBug::ReleasesOpen, Err(ReplicaError::Failed { .. })) => Ok(()),
+            (ReplicaBug::ReleaseRefusalIsWorkload, Err(ReplicaError::Failed { detail, .. })) => {
+                Err(ReplicaError::Failed {
+                    detail,
+                    origin: boneli_app::FaultOrigin::Workload,
+                    timed_out: false,
+                })
+            }
             (_, got) => got,
         }
     }
@@ -5073,6 +5517,8 @@ fn replica_script(min_passed: u64) -> ReplicaScript {
         data_fails: false,
         overlapping: false,
         suite_pipelines: Vec::new(),
+        scratch: None,
+        skipped_nodes: Vec::new(),
     }
 }
 
@@ -5268,6 +5714,73 @@ fn replica_file_failure_script() -> ReplicaScript {
     s
 }
 
+/// The contract's configuration whose open writes outside the workspace
+/// (#299, ADR-086): [`replica_checks_first_script`]'s checks without its
+/// setup writes, the typecheck reporting findings when any file is in the
+/// scratch storage, and one suite per sub-check of
+/// `verify-runs-see-no-open-scratch`, each failing on what it names.
+fn replica_open_scratch_script() -> ReplicaScript {
+    let names = ["tmp", "shm", "data", "home"];
+    let setup = ["/tmp/setup", "/tmp/home/setup", "/dev/shm/setup"];
+    let data = ["/tmp/data", "/tmp/home/data", "/dev/shm/data"];
+    let owned = |list: &[&str]| list.iter().map(|p| String::from(*p)).collect::<Vec<_>>();
+    let run = |fails_on: &[&str], needs: &[&str]| ScratchRun {
+        fails_on: owned(fails_on),
+        needs: owned(needs),
+        needs_files: Vec::new(),
+    };
+    ReplicaScript {
+        min_passed: vec![1; names.len()],
+        suites: names
+            .iter()
+            .map(|name| {
+                replica_suite(
+                    name,
+                    ExitStatus::Code(0),
+                    vec![replica_case(
+                        &format!("src/a.{name}.test.ts"),
+                        "reads its scratch",
+                        CaseOutcome::Passed,
+                    )],
+                )
+            })
+            .collect(),
+        suffixes: names
+            .iter()
+            .map(|name| vec![format!(".{name}.test.ts")])
+            .collect(),
+        checks: replica_checks_first_script().checks,
+        scratch: Some(ScriptScratch {
+            checks: owned(&["/tmp/lint-cache"]),
+            setup: owned(&setup),
+            data: owned(&data),
+            folders: owned(&["/tmp/home"]),
+            runs: vec![
+                run(&setup[..2], &[]),
+                run(&setup[2..], &[]),
+                run(&data, &[]),
+                run(&[], &["/tmp/home"]),
+            ],
+            findings: vec![CodeCheck::Typecheck],
+            stuck: false,
+        }),
+        ..replica_script(1)
+    }
+}
+
+/// The contract's configuration whose setup leaves an entry that cannot
+/// be removed (#299, ADR-086).
+fn replica_stuck_scratch_script() -> ReplicaScript {
+    ReplicaScript {
+        scratch: Some(ScriptScratch {
+            setup: vec![String::from("/tmp/stuck")],
+            stuck: true,
+            ..ScriptScratch::default()
+        }),
+        ..replica_script(3)
+    }
+}
+
 fn replica_config(bytes: &[u8]) -> ReplicaConfig {
     ReplicaConfig {
         bytes: bytes.to_vec(),
@@ -5318,6 +5831,13 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
             bug,
             inner: MemoryReplica::new(vec![
                 (b"replica".to_vec(), replica_script(3)),
+                (
+                    b"replica-skips".to_vec(),
+                    ReplicaScript {
+                        skipped_nodes: replica_skips_listing(),
+                        ..replica_script(3)
+                    },
+                ),
                 (b"replica-above".to_vec(), replica_script(4)),
                 (b"replica-silent".to_vec(), replica_silent_script()),
                 (
@@ -5393,6 +5913,14 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                 ),
                 (b"replica-probe".to_vec(), replica_probe_script()),
                 (
+                    b"replica-open-scratch".to_vec(),
+                    replica_open_scratch_script(),
+                ),
+                (
+                    b"replica-stuck-scratch".to_vec(),
+                    replica_stuck_scratch_script(),
+                ),
+                (
                     b"replica-probe-after-only".to_vec(),
                     replica_probe_after_only_script(),
                 ),
@@ -5403,6 +5931,11 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                 (
                     b"replica-setup-rewrites".to_vec(),
                     replica_setup_rewrites_script(),
+                ),
+                (b"replica-probe-naming".to_vec(), replica_naming_script(0)),
+                (
+                    b"replica-probe-naming-long".to_vec(),
+                    replica_naming_script(CODE_CHECK_TAIL_BYTES + 1),
                 ),
                 (
                     b"replica-before-setup-failing".to_vec(),
@@ -5443,7 +5976,8 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
                     }
                 }),
             ])
-            .with_policy(policy),
+            .with_policy(policy)
+            .with_scratch_reset(replica_scratch_reset(bug)),
             extra_pods: Mutex::new(0),
             first: Mutex::new(None),
             last_prepared: Mutex::new(None),
@@ -5541,10 +6075,40 @@ fn replicas(bug: ReplicaBug) -> contract::replica::Replicas<ReplicaMutant> {
         rewritten: replica_probe_file(REPLICA_REWRITTEN, "type-finding"),
         removed: replica_probe_file(REPLICA_REMOVED, "type-finding"),
         kept: replica_probe_file("src/a.test.ts", "type-finding"),
+        absent_lint: replica_absent_file(REPLICA_ABSENT, "lint-finding"),
+        absent_type: replica_absent_file(REPLICA_ABSENT, "type-finding"),
+        made: replica_absent_file(REPLICA_MADE, "type-finding"),
+        probe_naming: replica_config(b"replica-probe-naming"),
+        probe_naming_long: replica_config(b"replica-probe-naming-long"),
+        named_files: vec![
+            replica_probe_file("src/a.test.ts", "lint-finding"),
+            replica_probe_file("src/b.test.ts", "lint-finding"),
+        ],
+        unnamed_file: replica_probe_file("src/c.test.ts", "lint-finding"),
         checks_before_setup_failing: replica_config(b"replica-before-setup-failing"),
         setup_failing: replica_config(b"replica-setup-failing"),
         data_failing: replica_config(b"replica-data-failing"),
+        open_scratch: replica_config(b"replica-open-scratch"),
+        stuck_scratch: replica_config(b"replica-stuck-scratch"),
+        skips: replica_config(b"replica-skips"),
+        skips_listing: replica_skips_listing(),
     }
+}
+
+/// What every open pod of the fixture `replica-skips` leaves that the
+/// export skips (ADR-089): a FIFO `skips/e.p` and an empty directory
+/// `skips/e`, in tree order.
+fn replica_skips_listing() -> Vec<SkippedNode> {
+    [
+        ("skips/e.p", SkippedKind::Fifo),
+        ("skips/e", SkippedKind::EmptyDirectory),
+    ]
+    .into_iter()
+    .map(|(at, kind)| SkippedNode {
+        path: TreePath::from(path(at)),
+        kind,
+    })
+    .collect()
 }
 
 /// The bytes of the fixture an agent may write: a configuration with a
@@ -5573,6 +6137,8 @@ fn replica_checks_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: replica_policy().max_command,
             },
             ScriptCheck {
@@ -5583,6 +6149,8 @@ fn replica_checks_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: replica_policy().max_command,
             },
         ],
@@ -5602,6 +6170,8 @@ fn replica_broken_check_script() -> ReplicaScript {
             scope: Vec::new(),
             finds_plants: false,
             ignores_input: false,
+            names_files: true,
+            trailing_bytes: 0,
             limits: replica_policy().max_command,
         }],
         ..replica_script(3)
@@ -5622,6 +6192,8 @@ fn replica_checks_first_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: replica_policy().max_command,
             },
             ScriptCheck {
@@ -5632,6 +6204,8 @@ fn replica_checks_first_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: replica_policy().max_command,
             },
         ],
@@ -5684,9 +6258,42 @@ fn replica_setup_rewrites_script() -> ReplicaScript {
         setup_writes: vec![
             (path(REPLICA_REWRITTEN), Some(b"generated".to_vec())),
             (path(REPLICA_REMOVED), None),
+            (path(REPLICA_MADE), Some(b"generated".to_vec())),
         ],
         ..replica_checks_first_script()
     }
+}
+
+/// A file [`replica_workspace`] lacks, two directories below `src`
+/// (#314, ADR-091 D1).
+const REPLICA_ABSENT: &str = "src/new/deep/added.ts";
+
+/// The file the setup of [`replica_setup_rewrites_script`] makes.
+const REPLICA_MADE: &str = "src/made/new.ts";
+
+/// A file [`replica_workspace`] lacks, with a check's finding line as its
+/// planted bytes (#314, ADR-091 D1).
+fn replica_absent_file(file: &str, line: &str) -> ProbeFile {
+    ProbeFile {
+        path: path(file),
+        base: None,
+        planted: format!("{line}\n").into_bytes(),
+    }
+}
+
+/// [`replica_probe_unguarded_script`] whose lint reads only
+/// `src/a.test.ts` and `src/b.test.ts` and names the files it finds
+/// something in, with `trailing` bytes of other output after the names
+/// (#314, ADR-091 D2).
+fn replica_naming_script(trailing: usize) -> ReplicaScript {
+    let mut script = replica_probe_unguarded_script();
+    for check in &mut script.checks {
+        if check.check == CodeCheck::Lint {
+            check.scope = vec![String::from("src/a.test.ts"), String::from("src/b.test.ts")];
+            check.trailing_bytes = trailing;
+        }
+    }
+    script
 }
 
 /// [`replica_checks_first_script`]'s lint alone, before setup, with a
@@ -5708,12 +6315,8 @@ fn replica_before_setup_failing_script() -> ReplicaScript {
 /// bytes: what the probe mutants that ignore the files on one side of
 /// setup read.
 fn replica_after_setup_checks(bytes: &[u8]) -> Vec<CodeCheck> {
-    let script = match bytes {
-        b"replica-probe" | b"replica-probe-unguarded" => replica_probe_script(),
-        b"replica-probe-after-only" => replica_probe_after_only_script(),
-        b"replica-checks-first" => replica_checks_first_script(),
-        b"replica-checks" => replica_checks_script(),
-        _ => return Vec::new(),
+    let Some(script) = replica_script_of(bytes) else {
+        return Vec::new();
     };
     script
         .checks
@@ -5723,12 +6326,79 @@ fn replica_after_setup_checks(bytes: &[u8]) -> Vec<CodeCheck> {
         .collect()
 }
 
+/// The script of the configuration whose bytes are `bytes`, for the ones
+/// with checks on a side of setup the probe mutants look at.
+fn replica_script_of(bytes: &[u8]) -> Option<ReplicaScript> {
+    Some(match bytes {
+        b"replica-probe" | b"replica-probe-unguarded" => replica_probe_script(),
+        b"replica-probe-after-only" => replica_probe_after_only_script(),
+        b"replica-checks-first" => replica_checks_first_script(),
+        b"replica-checks" => replica_checks_script(),
+        _ => return None,
+    })
+}
+
+/// Whether a write-back of `paths`, files `tree` lacks and created in
+/// that order with every missing ancestor made, meets an `rmdir` of a
+/// directory something is still beneath (#314, ADR-091 D1). Each file's
+/// made directories go deepest first, file by file in creation order;
+/// `files_first` removes every file before the first directory, else each
+/// file goes just before its own directories.
+fn replica_write_back_fails(
+    tree: &BTreeMap<TreePath, Vec<u8>>,
+    paths: &[&str],
+    files_first: bool,
+) -> bool {
+    let ancestors = |p: &str| -> Vec<String> {
+        p.match_indices('/')
+            .map(|(k, _)| String::from(&p[..k]))
+            .collect()
+    };
+    let mut entries: BTreeSet<String> = BTreeSet::new();
+    for key in tree.keys() {
+        let key = String::from_utf8_lossy(key.as_bytes()).into_owned();
+        entries.extend(ancestors(&key));
+        entries.insert(key);
+    }
+    let mut made: Vec<Vec<String>> = Vec::new();
+    for p in paths {
+        let dirs: Vec<String> = ancestors(p)
+            .into_iter()
+            .filter(|a| !entries.contains(a))
+            .collect();
+        entries.extend(dirs.iter().cloned());
+        entries.insert(String::from(*p));
+        made.push(dirs);
+    }
+    let rmdirs = |entries: &mut BTreeSet<String>, dirs: &[String]| {
+        for d in dirs.iter().rev() {
+            let prefix = format!("{d}/");
+            if entries.iter().any(|e| e.starts_with(&prefix)) {
+                return false;
+            }
+            entries.remove(d);
+        }
+        true
+    };
+    if files_first {
+        for p in paths {
+            entries.remove(*p);
+        }
+        made.iter().any(|dirs| !rmdirs(&mut entries, dirs))
+    } else {
+        paths.iter().zip(&made).any(|(p, dirs)| {
+            entries.remove(*p);
+            !rmdirs(&mut entries, dirs)
+        })
+    }
+}
+
 /// A file of [`replica_workspace`] with a check's finding line planted
 /// after its own bytes (ADR-080, D3).
 fn replica_probe_file(file: &str, line: &str) -> ProbeFile {
     ProbeFile {
         path: path(file),
-        base: b"test".to_vec(),
+        base: Some(b"test".to_vec()),
         planted: format!("test\n{line}\n").into_bytes(),
     }
 }
@@ -6159,6 +6829,22 @@ pub fn mutants() -> Vec<Mutant> {
             contract::replica::run(|| replicas(bug), &ReplicaPods)
         })
     };
+    let replica_probe_absent = |sub, bug| {
+        sub_mutant(
+            "Replica",
+            "probe-checks-creates-an-absent-file",
+            sub,
+            move || contract::replica::run(|| replicas(bug), &ReplicaPods),
+        )
+    };
+    let replica_probe_named = |sub, bug| {
+        sub_mutant(
+            "Replica",
+            "probe-checks-names-what-its-output-names",
+            sub,
+            move || contract::replica::run(|| replicas(bug), &ReplicaPods),
+        )
+    };
     let replica_agent_check = |sub, bug| {
         sub_mutant("Replica", "agent-checks-within-policy", sub, move || {
             contract::replica::run(|| replicas(bug), &ReplicaPods)
@@ -6168,6 +6854,22 @@ pub fn mutants() -> Vec<Mutant> {
         sub_mutant("Replica", "adopt-keeps-only-kept-checks", sub, move || {
             contract::replica::run(|| replicas(bug), &ReplicaPods)
         })
+    };
+    let replica_scratch_run = |sub, bug| {
+        sub_mutant(
+            "Replica",
+            "verify-runs-see-no-open-scratch",
+            sub,
+            move || contract::replica::run(|| replicas(bug), &ReplicaPods),
+        )
+    };
+    let replica_scratch_check = |sub, bug| {
+        sub_mutant(
+            "Replica",
+            "later-checks-see-no-setup-scratch",
+            sub,
+            move || contract::replica::run(|| replicas(bug), &ReplicaPods),
+        )
     };
     all.extend([
         sandbox("distinct-ids", SandboxBug::SameId),
@@ -6182,11 +6884,17 @@ pub fn mutants() -> Vec<Mutant> {
             })
         }),
         sandbox("exit-status", SandboxBug::ReportsSuccess),
+        sandbox("exec-unthrottled", SandboxBug::ThrottlesAll),
         sandbox("destroyed-is-unknown", SandboxBug::DestroyIgnored),
         sandbox("unknown-container", SandboxBug::IgnoresContainer),
         sandbox("limits-checked", SandboxBug::UncheckedLimits),
         sandbox("export-round-trip", SandboxBug::ExportEmpty),
         sandbox("export-sees-write", SandboxBug::ExportStale),
+        sandbox(
+            "export-with-skipped-agrees-with-export",
+            SandboxBug::SkippedWorkspaceDiffers,
+        ),
+        sandbox("export-lists-skipped-nodes", SandboxBug::SkippedNone),
         sandbox("copy-out-no-symlink", SandboxBug::FollowsLinks),
         sandbox("verify-without-brokers", SandboxBug::VerifyKeepsBrokers),
         sandbox("seal-prepare-only", SandboxBug::SealsAnyPhase),
@@ -6350,6 +7058,22 @@ pub fn mutants() -> Vec<Mutant> {
         replica_probe_pod("after-runs", ReplicaBug::ProbeKeepsPod),
         replica_probe_pod("after-error", ReplicaBug::ProbeKeepsPodOnError),
         replica_probe_pod("without-checks", ReplicaBug::ProbePodWithoutChecks),
+        replica_probe_absent("created-before-setup", ReplicaBug::ProbeDropsAbsent),
+        replica_probe_absent(
+            "created-after-setup",
+            ReplicaBug::ProbeAbsentBeforeSetupOnly,
+        ),
+        replica_probe_absent("absent-for-setup", ReplicaBug::ProbeAbsentLeftForSetup),
+        replica_probe_absent("setup-made-it", ReplicaBug::ProbeAbsentPlantsOverMade),
+        replica_probe_absent(
+            "shared-directory",
+            ReplicaBug::ProbeAbsentRemovedInCreationOrder,
+        ),
+        replica_probe_absent("nested-directories", ReplicaBug::ProbeAbsentDirsAfterFiles),
+        replica_probe_named("named", ReplicaBug::ProbeNamesNone),
+        replica_probe_named("unnamed", ReplicaBug::ProbeNamesEveryFile),
+        replica_probe_named("whole-output", ReplicaBug::ProbeNamesFromTail),
+        replica_probe_named("in-order", ReplicaBug::ProbeNamesReversed),
         replica_agent_check("within-accepted", ReplicaBug::RefusesAgentChecks),
         replica_agent_check("over-refused", ReplicaBug::AgentChecks),
         replica("run-data-is-per-run", ReplicaBug::SharedRunData),
@@ -6393,6 +7117,10 @@ pub fn mutants() -> Vec<Mutant> {
         replica("missing-report-is-no-report", ReplicaBug::JudgesStaleReport),
         replica("open-refuses-prepare-phase", ReplicaBug::PrepareAsAgent),
         replica("verify-pod-takes-no-broker", ReplicaBug::VerifyKeepsBroker),
+        replica(
+            "prepare-broker-is-the-runners",
+            ReplicaBug::BrokerRefusalIsConfig,
+        ),
         replica("closed-pod-is-unknown", ReplicaBug::CloseIgnored),
         replica("release-while-open-fails", ReplicaBug::ReleasesOpen),
         replica(
@@ -6406,6 +7134,18 @@ pub fn mutants() -> Vec<Mutant> {
             ReplicaBug::PlantRefusalSwallowed,
         ),
         replica("closed-pod-export-is-unknown", ReplicaBug::ExportAfterClose),
+        replica(
+            "export-with-skipped-agrees",
+            ReplicaBug::ReplicaSkippedPhantom,
+        ),
+        replica(
+            "export-with-skipped-lists-nodes",
+            ReplicaBug::ReplicaSkippedNone,
+        ),
+        replica(
+            "closed-pod-export-with-skipped-is-unknown",
+            ReplicaBug::ReplicaSkippedClosedKnown,
+        ),
         replica("adopt-sets-minimums", ReplicaBug::AdoptKeepsMinimums),
         replica("adopt-keeps-the-rest", ReplicaBug::AdoptAsOperator),
         replica(
@@ -6416,6 +7156,21 @@ pub fn mutants() -> Vec<Mutant> {
         replica_adopt_check("none-kept", ReplicaBug::AdoptKeepsAllWhenNone),
         replica_adopt_check("undeclared-refused", ReplicaBug::AdoptSkipsUndeclared),
         replica_adopt_check("twice-refused", ReplicaBug::AdoptDedupsChecks),
+        replica_scratch_run("tmp", ReplicaBug::KeepsScratch),
+        replica_scratch_run("shm", ReplicaBug::ResetsOnlyTmp),
+        replica_scratch_run("data", ReplicaBug::ResetsAfterSetupOnly),
+        replica_scratch_run("home", ReplicaBug::MakesNoHome),
+        replica_scratch_check("open-checked", ReplicaBug::ResetsAtTheEndOnly),
+        replica_scratch_check("probe", ReplicaBug::ProbeKeepsSetupScratch),
+        replica("agent-pods-keep-open-scratch", ReplicaBug::ResetsAgentPods),
+        replica(
+            "tally-pods-see-no-open-scratch",
+            ReplicaBug::KeepsTallyScratch,
+        ),
+        replica(
+            "stuck-scratch-fails-the-open",
+            ReplicaBug::IgnoresStuckScratch,
+        ),
     ]);
     let build_store = |clause, bug| {
         mutant("BuildStore", clause, move || {
@@ -6559,6 +7314,24 @@ pub fn regression_mutants() -> Vec<Mutant> {
         })
     };
     let mut all = vec![
+        // ADR-089 D4: a listing of the wrong kinds, in byte order, with the
+        // directories that hold listed nodes, or with the mount points.
+        sandbox(
+            "export-lists-skipped-nodes",
+            SandboxBug::SkippedAllAsDirectory,
+        ),
+        sandbox("export-lists-skipped-nodes", SandboxBug::SkippedByteOrder),
+        sandbox(
+            "export-lists-skipped-nodes",
+            SandboxBug::SkippedFilledDirectory,
+        ),
+        sandbox("export-without-mounts", SandboxBug::SkippedMountPoint),
+        mutant("Replica", "export-with-skipped-agrees", || {
+            contract::replica::run(
+                || replicas(ReplicaBug::ReplicaSkippedWorkspaceDiffers),
+                &ReplicaPods,
+            )
+        }),
         // Review of #298: the base written back before setup as no bytes.
         sub_mutant(
             "Replica",
@@ -6629,6 +7402,9 @@ pub fn regression_mutants() -> Vec<Mutant> {
         // Review run 2 of #147.
         sandbox("seal-no-symlink", SandboxBug::SealFollowsRelativeLinks),
         sandbox("output-cap", SandboxBug::ErrorOutputUncapped),
+        // Review run 3 of #311 (ADR-087): whose a failure is.
+        sandbox("output-cap", SandboxBug::ExecFailureIsHost),
+        sandbox("seal-prepare-only", SandboxBug::SealRefusalIsWorkload),
         // Part 5 of #8 (ADR-042, D2 and D10).
         sandbox("wall-limit", SandboxBug::WallIsSignal),
         sandbox("wall-limit", SandboxBug::FixedWallLimit),
@@ -6800,6 +7576,18 @@ pub fn regression_mutants() -> Vec<Mutant> {
         }),
         mutant("Tally", "connections-are-bounded", || {
             tally_suite(TallyBug::SilentDiscard)
+        }),
+        // Review run 3 of #311 (ADR-087): whose a failure is, a host
+        // refusal named the workload's and a workload's step named the
+        // host's.
+        mutant("Replica", "release-while-open-fails", || {
+            contract::replica::run(
+                || replicas(ReplicaBug::ReleaseRefusalIsWorkload),
+                &ReplicaPods,
+            )
+        }),
+        mutant("Replica", "prepare-reports-exemptions", || {
+            contract::replica::run(|| replicas(ReplicaBug::PrepareFailureIsHost), &ReplicaPods)
         }),
     ];
     all.extend(isolation_regressions());

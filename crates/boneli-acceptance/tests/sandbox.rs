@@ -1103,6 +1103,13 @@ impl Sandbox for Timed {
         self.pod.export(id)
     }
 
+    fn export_with_skipped(
+        &self,
+        id: &SandboxId,
+    ) -> Result<boneli_app::WorkspaceExport, SandboxError> {
+        self.pod.export_with_skipped(id)
+    }
+
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         self.pod.seal(id, paths)
     }
@@ -1166,6 +1173,7 @@ impl Late {
             stdout: vec![],
             stderr: vec![],
             refusals,
+            throttled: false,
         })
     }
 }
@@ -1266,6 +1274,13 @@ impl Sandbox for Late {
 
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
         self.pod.export(id)
+    }
+
+    fn export_with_skipped(
+        &self,
+        id: &SandboxId,
+    ) -> Result<boneli_app::WorkspaceExport, SandboxError> {
+        self.pod.export_with_skipped(id)
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
@@ -1560,7 +1575,7 @@ fn postgres_data_forms_and_sessions() {
     // A session on the source: the load fails and names it.
     pod.hold_open("seeded");
     match data.load(&pod.id, &source("database:seeded")) {
-        Err(DataError::Failed { detail }) => {
+        Err(DataError::Failed { detail, .. }) => {
             println!("data acceptance: a busy source: {detail}");
             assert!(detail.contains("being accessed by other users"), "{detail}");
         }
@@ -1571,7 +1586,7 @@ fn postgres_data_forms_and_sessions() {
     // leaves the first adapter's snapshot as it was.
     let other = PostgresData::new(Arc::clone(&pod.sandbox), pod.config("f")).expect("config");
     match other.load(&pod.id, &source("sql:seed.sql")) {
-        Err(DataError::Failed { detail }) => {
+        Err(DataError::Failed { detail, .. }) => {
             assert!(detail.contains("already exists"), "{detail}");
         }
         result => panic!("a colliding prefix gave {result:?}"),
@@ -1631,7 +1646,7 @@ fn postgres_data_forms_and_sessions() {
     assert_eq!(agent_rows, rows);
     let before = timed.execs.load(Ordering::SeqCst);
     match registered.load(&pod.id, &source("registered:absent")) {
-        Err(DataError::Failed { detail }) => {
+        Err(DataError::Failed { detail, .. }) => {
             assert!(detail.contains("is not registered"), "{detail}");
         }
         other => panic!("an unregistered name gave {other:?}"),
@@ -1639,7 +1654,7 @@ fn postgres_data_forms_and_sessions() {
     assert_eq!(timed.execs.load(Ordering::SeqCst), before, "an exec ran");
     let databases = pod.databases("r");
     match registered.load(&pod.id, &source("registered:wrong")) {
-        Err(DataError::Failed { detail }) => {
+        Err(DataError::Failed { detail, .. }) => {
             println!("data acceptance: a wrong digest: {detail}");
             assert!(detail.contains("has SHA-256"), "{detail}");
         }
@@ -1741,7 +1756,7 @@ fn postgres_data_noise_and_late_kills() {
     let copy = data.copy(&noisy, &run("bug-1")).expect("copy");
     assert_eq!(pod.query(copy.as_str(), "SELECT v FROM seed"), "loaded\n");
     match data.load(&pod.id, &source("sql:bad.sql")) {
-        Err(DataError::Failed { detail }) => {
+        Err(DataError::Failed { detail, .. }) => {
             println!(
                 "data acceptance: a noisy failing seed: {} bytes of detail",
                 detail.len()
@@ -1765,7 +1780,7 @@ fn postgres_data_noise_and_late_kills() {
     let kept = sorted(&[noisy.as_str(), snapshot.as_str(), copy.as_str()]);
     late.arm(Kill::After(String::from("CREATE DATABASE")));
     match data.copy(&snapshot, &run("bug-2")) {
-        Err(DataError::Failed { detail }) => {
+        Err(DataError::Failed { detail, .. }) => {
             assert!(detail.starts_with("copy: timed out"), "{detail}");
             assert!(!detail.contains("may remain"), "{detail}");
         }
@@ -1778,7 +1793,7 @@ fn postgres_data_noise_and_late_kills() {
     late.arm(Kill::Before(String::from("CREATE DATABASE")));
     let started = Instant::now();
     match data.copy(&snapshot, &run("bug-3")) {
-        Err(DataError::Failed { detail }) => {
+        Err(DataError::Failed { detail, .. }) => {
             assert!(detail.starts_with("copy: timed out"), "{detail}");
             assert!(!detail.contains("may remain"), "{detail}");
         }
@@ -1791,7 +1806,7 @@ fn postgres_data_noise_and_late_kills() {
     // the cleanup opens again to drop.
     late.arm(Kill::After(String::from("ALTER DATABASE")));
     match data.load(&pod.id, &source("database:seeded")) {
-        Err(DataError::Failed { detail }) => {
+        Err(DataError::Failed { detail, .. }) => {
             assert!(detail.starts_with("make template: timed out"), "{detail}");
             assert!(!detail.contains("may remain"), "{detail}");
         }
@@ -1855,7 +1870,7 @@ fn postgres_data_misconfiguration() {
     late.arm(Kill::Before(String::from("CREATE DATABASE")));
     let started = Instant::now();
     match second.load(&pod.id, &source("database:seeded")) {
-        Err(DataError::Failed { detail }) => {
+        Err(DataError::Failed { detail, .. }) => {
             println!("data acceptance: a killed load under the same prefix: {detail}");
             assert!(detail.starts_with("create: timed out"), "{detail}");
             assert!(detail.contains("not the one this call created"), "{detail}");
@@ -1902,7 +1917,7 @@ fn postgres_data_misconfiguration() {
     ));
     let started = Instant::now();
     match data.copy(&snapshot, &run("bug-2")) {
-        Err(DataError::Failed { detail }) => {
+        Err(DataError::Failed { detail, .. }) => {
             assert!(detail.starts_with("copy: timed out"), "{detail}");
             assert!(!detail.contains("may remain"), "{detail}");
         }
@@ -1911,7 +1926,7 @@ fn postgres_data_misconfiguration() {
     after_the_sleep(started);
     assert_eq!(names("o"), format!("{}\n", snapshot.as_str()));
     match data.copy(&snapshot, &run("bug-3")) {
-        Err(DataError::Failed { detail }) => {
+        Err(DataError::Failed { detail, .. }) => {
             println!("data acceptance: a copy under the service: {detail}");
             assert!(detail.starts_with("copy: exit code 1"), "{detail}");
             assert!(detail.contains("listed as \\\"operator\\\""), "{detail}");
@@ -1938,7 +1953,7 @@ fn postgres_data_misconfiguration() {
     late.arm(Kill::Before(String::from("CREATE DATABASE")));
     let started = Instant::now();
     match data.copy(&snapshot, &run("bug-5")) {
-        Err(DataError::Failed { detail }) => {
+        Err(DataError::Failed { detail, .. }) => {
             assert!(detail.starts_with("copy: timed out"), "{detail}");
             assert!(!detail.contains("may remain"), "{detail}");
         }
@@ -2269,7 +2284,7 @@ fn postgres_data_registered_dump_at_size() {
                             attempt.at,
                         );
                     }
-                    Err(DataError::Failed { detail }) => {
+                    Err(DataError::Failed { detail, .. }) => {
                         // The load's snapshot stays; dropped here, so the
                         // next attempt starts from an empty server.
                         pod.drop_database(snapshot.as_str());
@@ -2636,7 +2651,7 @@ impl Judged<'_> {
         let result = data.load(&self.pod.id, &source);
         let ended = Instant::now();
         let result = result.map_err(|e| match e {
-            DataError::Failed { detail } => detail,
+            DataError::Failed { detail, .. } => detail,
             other => panic!("load {}: {other}", source.as_str()),
         });
         Attempt {

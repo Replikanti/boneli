@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use boneli_app::{
-    Command, ExecResult, ExitStatus, LayerRef, Limits, Refusals, RelativePath, Sandbox,
-    SandboxError, SandboxId, SandboxSpec, ServiceRefusals,
+    Command, ExecResult, ExitStatus, FaultOrigin, LayerRef, Limits, Refusals, RelativePath,
+    Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals, WorkspaceExport,
 };
 use boneli_sigstore::base64::decode;
 
@@ -87,6 +87,9 @@ pub(crate) enum Outcome {
     Status(ExitStatus, Vec<u8>),
     /// The command runs nothing and exits 0 (a chunk lost on the way).
     Lost,
+    /// The command runs nothing and ends at its wall limit while the pod's
+    /// own CPU limit held the pod back ([`ExecResult::throttled`]).
+    Throttled,
     /// The command runs to its end in the pod, then the exec reports a
     /// wall-time kill: a psql killed after the server committed.
     Committed,
@@ -162,6 +165,7 @@ fn killed() -> Result<ExecResult, SandboxError> {
         stdout: vec![],
         stderr: vec![],
         refusals: Refusals::none(),
+        throttled: false,
     })
 }
 
@@ -177,6 +181,7 @@ fn code(code: i32, stdout: &[u8], stderr: &str) -> Result<ExecResult, SandboxErr
         stdout: stdout.to_vec(),
         stderr: stderr.as_bytes().to_vec(),
         refusals: Refusals::none(),
+        throttled: false,
     })
 }
 
@@ -732,6 +737,7 @@ impl Sandbox for FakePod {
     fn create(&self, _spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
         Err(SandboxError::Failed {
             detail: String::from("the fake pod has one sandbox"),
+            origin: FaultOrigin::Host,
         })
     }
 
@@ -781,6 +787,7 @@ impl Sandbox for FakePod {
         if call.container != "db" {
             return Err(SandboxError::Failed {
                 detail: format!("the pod has no container {:?}", call.container),
+                origin: FaultOrigin::Host,
             });
         }
         if command.args.first().map(String::as_str) != Some("-c")
@@ -801,8 +808,16 @@ impl Sandbox for FakePod {
                     stdout: vec![],
                     stderr: stderr.clone(),
                     refusals: Refusals::none(),
+                    throttled: false,
                 }),
                 Outcome::Lost => code(0, b"", ""),
+                Outcome::Throttled => Ok(ExecResult {
+                    status: ExitStatus::TimedOut,
+                    stdout: vec![],
+                    stderr: vec![],
+                    refusals: Refusals::none(),
+                    throttled: true,
+                }),
                 Outcome::Committed => {
                     let _ = pod.interpret(&call);
                     killed()
@@ -863,15 +878,24 @@ impl Sandbox for FakePod {
         Ok(out)
     }
 
+    fn export_with_skipped(&self, _id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        Err(SandboxError::Failed {
+            detail: String::from("not in the fake: only the gates read the listing"),
+            origin: FaultOrigin::Host,
+        })
+    }
+
     fn seal(&self, _id: &SandboxId, _paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         Err(SandboxError::Failed {
             detail: String::from("not in the fake"),
+            origin: FaultOrigin::Host,
         })
     }
 
     fn release(&self, _layer: &LayerRef) -> Result<(), SandboxError> {
         Err(SandboxError::Failed {
             detail: String::from("not in the fake"),
+            origin: FaultOrigin::Host,
         })
     }
 

@@ -1491,7 +1491,7 @@ fn single_vitest_unhandled_is_no_report() {
         output("unit", ExitStatus::Code(1), Some(&cases)),
     );
     assert!(
-        matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
         "{got:?}"
     );
 }
@@ -1549,6 +1549,7 @@ fn old_single(
                  errored case: the exit status and the report disagree",
                 "unit", tests.failure_exit
             ),
+            origin: boneli_app::FaultOrigin::Workload,
         });
     }
     let green = status == ExitStatus::Code(0)
@@ -1692,7 +1693,7 @@ fn exit_outside_the_rule_is_never_green() {
         vec![output("unit", ExitStatus::Code(0), Some(&cases))],
     );
     assert!(
-        matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("report_bytes")),
+        matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("report_bytes")),
         "{got:?}"
     );
 }
@@ -1803,7 +1804,7 @@ fn measured_hidden_failures_are_never_green() {
         };
         let got = judge(alone);
         assert!(
-            matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+            matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
             "{shape}: {got:?}"
         );
     }
@@ -1844,7 +1845,7 @@ fn suite_counts_above_the_cases_are_refused() {
             }],
         );
         assert!(
-            matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("outside every case")),
+            matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("outside every case")),
             "{status:?}: {got:?}"
         );
     }
@@ -1872,7 +1873,7 @@ fn exit_status_and_report_disagree() {
         vec![output("unit", ExitStatus::Code(1), Some(&cases))],
     );
     assert!(
-        matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
         "{got:?}"
     );
     // Exit 0 with a failure: not green.
@@ -3213,7 +3214,7 @@ fn cal_diy_rejection_elsewhere_is_no_report() {
                 .collect();
             let got = baseline(&tests, outputs);
             assert!(
-                matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+                matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
                 "{} (reschedule cases {with_reschedule}): {got:?}",
                 rejected.name
             );
@@ -4612,4 +4613,135 @@ fn render_round_trips_excluded_files() {
             (String::from("unit"), vec![String::from("src/c.test.ts")]),
         ]
     );
+}
+
+// ------------------------------------------------- scratch folders (#299)
+
+/// [`VALID`] with the unit suite's environment given `home` as `HOME`
+/// and `tmpdir` as `TMPDIR` where they are `Some`, and a lint before
+/// setup whose environment has `check_home` as `HOME`.
+fn scratch_config(home: Option<&str>, tmpdir: Option<&str>, check_home: Option<&str>) -> String {
+    let quoted = |name: &str, value: Option<&str>| {
+        value.map_or(String::new(), |v| format!(", {name} = {v:?}"))
+    };
+    let mut text = valid_with(
+        r#"environment = { TZ = "UTC", DATABASE_URL = "{database_url}" }"#,
+        &format!(
+            r#"environment = {{ TZ = "UTC", DATABASE_URL = "{{database_url}}"{}{} }}"#,
+            quoted("HOME", home),
+            quoted("TMPDIR", tmpdir)
+        ),
+    );
+    if let Some(check_home) = check_home {
+        text.push_str(&format!(
+            "\n\n[checks.lint]\nrun = [\"/workspace/node_modules/.bin/biome\", \"lint\"]\n\
+             failure_exit = 1\nafter_setup = false\nwall_ms = 30000\noutput_bytes = 16384\n\
+             environment = {{ HOME = {check_home:?}, XDG_CACHE_HOME = \"/tmp/xdg\" }}\n\
+             config_paths = [\"biome.json\"]\n"
+        ));
+    }
+    text
+}
+
+/// The folders the scratch reset makes for `text` (ADR-086, D2).
+#[track_caller]
+fn scratch_folders_of(text: &str) -> Vec<String> {
+    crate::config::scratch_folders(&accepted(text))
+}
+
+#[test]
+fn scratch_folders_take_literal_home_and_tmpdir() {
+    assert_eq!(
+        scratch_folders_of(&scratch_config(
+            Some("/tmp/home"),
+            Some("/dev/shm/t"),
+            Some("/tmp/home ")
+        )),
+        ["/dev/shm/t", "/tmp/home", "/tmp/home "],
+        "a trailing blank is part of the name; XDG_CACHE_HOME is not taken"
+    );
+    assert_eq!(
+        scratch_folders_of(&scratch_config(None, Some("/tmp/a/b/c"), None)),
+        ["/tmp/a/b/c"]
+    );
+    assert!(scratch_folders_of(VALID).is_empty(), "no HOME, no TMPDIR");
+}
+
+#[test]
+fn scratch_folders_add_the_report_parent() {
+    let nested = valid_with(
+        r#"junit = "/tmp/junit.xml""#,
+        r#"junit = "/tmp/r/junit.xml""#,
+    );
+    assert_eq!(scratch_folders_of(&nested), ["/tmp/r"]);
+    let deeper = valid_with(
+        r#"junit = "/tmp/junit.xml""#,
+        r#"junit = "/tmp/r/s/junit.xml""#,
+    );
+    assert_eq!(scratch_folders_of(&deeper), ["/tmp/r/s"]);
+    assert!(
+        scratch_folders_of(VALID).is_empty(),
+        "/tmp/junit.xml needs no folder"
+    );
+}
+
+#[test]
+fn scratch_folders_skip_the_roots_and_lookalikes() {
+    for home in [
+        "/tmp",
+        "/tmp/",
+        "/dev/shm",
+        "/dev/shm/",
+        "/tmpx/home",
+        "/dev/shmx/home",
+        "/var/tmp/home",
+        "/dev/home",
+        "/home",
+    ] {
+        assert!(
+            scratch_folders_of(&scratch_config(Some(home), Some(home), Some(home))).is_empty(),
+            "{home:?}"
+        );
+    }
+}
+
+#[test]
+fn scratch_folders_skip_templates_and_dot_segments() {
+    for home in [
+        "/tmp/./home",
+        "/tmp/../etc",
+        "/tmp/home/..",
+        "/tmp/home/",
+        "/tmp//home",
+        "//tmp/home",
+        "tmp/home",
+        "~/x",
+        "",
+        "/tmp/{database_url}",
+        "{database_url}",
+        "\u{ff0f}tmp/home",
+        "/tmp\u{2215}home",
+    ] {
+        assert!(
+            scratch_folders_of(&scratch_config(Some(home), Some(home), None)).is_empty(),
+            "{home:?}"
+        );
+    }
+}
+
+#[test]
+fn scratch_folders_are_sorted_and_unique() {
+    let text = edit(
+        &scratch_config(Some("/tmp/home"), Some("/tmp/home"), Some("/tmp/a")),
+        "[[tests.suite]]",
+        &format!(
+            "{}[[tests.suite]]",
+            TIMEZONE_SUITE.replacen(
+                r#"environment = { TZ = "America/Los_Angeles" }"#,
+                r#"environment = { TZ = "America/Los_Angeles", HOME = "/tmp/home" }"#,
+                1
+            )
+        ),
+    );
+    assert_eq!(scratch_folders_of(&text), ["/tmp/a", "/tmp/home"]);
 }

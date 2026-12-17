@@ -36,7 +36,17 @@
 //!   pod the Biome and tsc versions and Biome on the places with the lint
 //!   plant, per rule (printed).
 //!
-//! Pods K, P, G, L and T open only while no other pod of the test is open.
+//! - **The per-fix probe** (#296, ADR-084 D7): a fix that appends a line
+//!   comment to the first place-rule TypeScript file under
+//!   `apps/api/v2/` (no lint path, no typecheck project) and under
+//!   `packages/app-store/` (both), probed by `boneli-verifier-replica`'s
+//!   `fix_probe::probe` as the fix gate probes it: place pods P1 and P2,
+//!   then one base pod for both checks, each timed (the cost ADR-084's
+//!   Record takes); both checks must read the second place only, so each
+//!   is `NotRead { places: 2, missed: 1 }`.
+//!
+//! Pods K, P, G, L, T and the per-fix probe's open only while no other
+//! pod of the test is open.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -717,7 +727,7 @@ pub(super) fn pod_g(
     );
     let before = pod_cgroups();
     match open_checked(pods, recorder, held, prepared, &replaced, "pod G") {
-        Err(ReplicaError::Setup { detail }) => {
+        Err(ReplicaError::Setup { detail, .. }) => {
             println!("replica acceptance: pod G: Setup: {detail}");
             let step = format!("setup.step[{}]:", probes.guard_step);
             assert!(detail.starts_with(&step), "{step}: {detail}");
@@ -1030,14 +1040,14 @@ fn probe_pod(
             .iter()
             .map(|p| ProbeFile {
                 path: p.path.clone(),
-                base: p.content.as_bytes().to_vec(),
+                base: Some(p.content.as_bytes().to_vec()),
                 planted: planted(&p.content, plant).into_bytes(),
             })
             .collect();
         let before = pod_cgroups();
         let mark = recorder.seen().len();
         let started = std::time::Instant::now();
-        let ProbedChecks { runs, skipped } = pods
+        let ProbedChecks { runs, skipped, .. } = pods
             .probe_checks(prepared, workspace, &files)
             .unwrap_or_else(|e| panic!("probe_checks ({pod}): {e}"));
         println!(
@@ -1110,4 +1120,282 @@ fn probe_pod(
             );
         }
     }
+}
+
+/// The replica as the per-fix probe sees it (ADR-084, D7): every call
+/// passed on, each `probe_checks` timed and kept with the paths it
+/// planted and its runs.
+struct ProbeTimes<'a> {
+    inner: &'a Pods,
+    pods: std::sync::Mutex<Vec<ProbePod>>,
+}
+
+/// One pod of the per-fix probe: the paths it planted, its seconds and
+/// what `probe_checks` gave.
+type ProbePod = (Vec<String>, f64, Result<ProbedChecks, ReplicaError>);
+
+impl Replica for ProbeTimes<'_> {
+    fn check(&self, config: &boneli_app::ReplicaConfig) -> Result<(), ReplicaError> {
+        self.inner.check(config)
+    }
+    fn egress(&self, config: &boneli_app::ReplicaConfig) -> Result<Vec<String>, ReplicaError> {
+        self.inner.egress(config)
+    }
+    fn prepare(
+        &self,
+        config: &boneli_app::ReplicaConfig,
+        workspace: &WorkspaceBytes,
+        egress: Option<boneli_app::Broker>,
+    ) -> boneli_app::PrepareReport {
+        self.inner.prepare(config, workspace, egress)
+    }
+    fn agent_policy(&self) -> boneli_app::AgentPolicy {
+        self.inner.agent_policy()
+    }
+    fn runner_paths(&self, prepared: &PreparedId) -> Result<Vec<RelativePath>, ReplicaError> {
+        self.inner.runner_paths(prepared)
+    }
+    fn code_checks(&self, prepared: &PreparedId) -> Result<Vec<CodeCheck>, ReplicaError> {
+        self.inner.code_checks(prepared)
+    }
+    fn check_commands(
+        &self,
+        prepared: &PreparedId,
+    ) -> Result<Vec<boneli_app::CheckCommand>, ReplicaError> {
+        self.inner.check_commands(prepared)
+    }
+    fn excluded_files(
+        &self,
+        prepared: &PreparedId,
+    ) -> Result<Vec<boneli_app::ExcludedFiles>, ReplicaError> {
+        self.inner.excluded_files(prepared)
+    }
+    fn open(
+        &self,
+        prepared: &PreparedId,
+        phase: boneli_app::Phase,
+        workspace: &WorkspaceBytes,
+        brokers: Vec<boneli_app::Broker>,
+    ) -> Result<ReplicaPodId, ReplicaError> {
+        self.inner.open(prepared, phase, workspace, brokers)
+    }
+    fn open_checked(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+    ) -> Result<(ReplicaPodId, Vec<CodeCheckRun>), ReplicaError> {
+        self.inner.open_checked(prepared, workspace)
+    }
+    fn probe_checks(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+        files: &[ProbeFile],
+    ) -> Result<ProbedChecks, ReplicaError> {
+        let paths: Vec<String> = files.iter().map(|f| f.path.as_str().to_owned()).collect();
+        let before = pod_cgroups();
+        let started = std::time::Instant::now();
+        let out = self.inner.probe_checks(prepared, workspace, files);
+        let seconds = started.elapsed().as_secs_f64();
+        assert_eq!(pod_cgroups(), before, "a per-fix probe pod was left behind");
+        println!("replica acceptance: per-fix probe pod planting {paths:?}: {seconds:.1} s");
+        lock(&self.pods).push((paths, seconds, out.clone()));
+        out
+    }
+    fn run_data(
+        &self,
+        pod: &ReplicaPodId,
+        run: &boneli_domain::RunId,
+    ) -> Result<boneli_app::RunData, ReplicaError> {
+        self.inner.run_data(pod, run)
+    }
+    fn test(
+        &self,
+        pod: &ReplicaPodId,
+        run: &boneli_domain::RunId,
+        selection: &boneli_app::Selection,
+    ) -> Result<boneli_app::TestReport, ReplicaError> {
+        self.inner.test(pod, run, selection)
+    }
+    fn suites(&self, config: &boneli_app::ReplicaConfig) -> Result<Vec<SuiteInfo>, ReplicaError> {
+        self.inner.suites(config)
+    }
+    fn plant(
+        &self,
+        pod: &ReplicaPodId,
+        files: &[(RelativePath, Vec<u8>)],
+    ) -> Result<(), ReplicaError> {
+        self.inner.plant(pod, files)
+    }
+    fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
+        self.inner.export(pod)
+    }
+    fn export_with_skipped(
+        &self,
+        pod: &ReplicaPodId,
+    ) -> Result<boneli_app::WorkspaceExport, ReplicaError> {
+        self.inner.export_with_skipped(pod)
+    }
+    fn adopt(
+        &self,
+        config: &boneli_app::ReplicaConfig,
+        adoption: &boneli_app::Adoption,
+    ) -> Result<boneli_app::ReplicaConfig, ReplicaError> {
+        self.inner.adopt(config, adoption)
+    }
+    fn sandbox(&self, pod: &ReplicaPodId) -> Result<boneli_app::SandboxId, ReplicaError> {
+        self.inner.sandbox(pod)
+    }
+    fn close(&self, pod: &ReplicaPodId) -> Result<(), ReplicaError> {
+        self.inner.close(pod)
+    }
+    fn release(&self, prepared: &PreparedId) -> Result<(), ReplicaError> {
+        self.inner.release(prepared)
+    }
+}
+
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The two places of the per-fix probe on Cal.diy (ADR-084, D7): the
+/// first TypeScript file in byte order under each prefix that the place
+/// rules take, `apps/api/v2/` (under no lint path and in no typecheck
+/// project) and `packages/app-store/` (under both).
+const FIX_PROBE_PREFIXES: [&str; 2] = ["apps/api/v2/", "packages/app-store/"];
+
+/// The per-fix probe of the fix gate on Cal.diy (#296, ADR-084 D7): a fix
+/// that appends a line comment to the two files of
+/// [`FIX_PROBE_PREFIXES`], probed through `boneli-verifier-replica`'s
+/// `fix_probe::probe` as the gate probes it after pod F2. Place pods P1
+/// (`apps/api/v2`) and P2 (`packages/app-store`), then one base pod for
+/// both checks, which both missed the first file. Prints every pod's
+/// time and runs, then requires: P2 `Findings` for both checks, P1
+/// `Clean` for both, the base pod `Clean` for both, so each check reads
+/// `NotRead { places: 2, missed: 1 }`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn fix_probe_pods(
+    pods: &Pods,
+    held: &Held<'_, Pods>,
+    git: &GitCli,
+    checkout: &CheckoutId,
+    prepared: &PreparedId,
+    loaded: &Config,
+    runner_paths: &[String],
+) {
+    use boneli_domain::{CodeCheckStatus, Misses, NotConfiguredReason};
+    use boneli_verifier_replica::fix_probe::{Fix, ProbedCheck, probe};
+    use std::num::NonZeroU32;
+
+    assert!(held.open.is_empty(), "the per-fix probe's pods open alone");
+    let declared: Vec<CodeCheck> = loaded.checks.declared().map(|(c, _)| c).collect();
+    let runner: Vec<RelativePath> = runner_paths
+        .iter()
+        .map(|p| RelativePath::parse(p).expect("a runner path"))
+        .collect();
+    let tree = git.files(checkout).expect("the checkout's files");
+    let found = candidates(&tree, &declared, &[], &runner);
+    let mut changes: Vec<(String, String)> = Vec::new();
+    for prefix in FIX_PROBE_PREFIXES {
+        let (path, text) = found
+            .files
+            .iter()
+            .filter(|p| p.as_str().starts_with(prefix))
+            .find_map(|p| {
+                let content = git.read(checkout, p).expect("read")?;
+                let text = boneli_app::check_probe::accepted(&content)?.to_owned();
+                Some((p.as_str().to_owned(), text))
+            })
+            .unwrap_or_else(|| panic!("a place under {prefix}"));
+        println!(
+            "replica acceptance: per-fix probe place {path}: {} B",
+            text.len()
+        );
+        changes.push((path, format!("{text}// A line the fix adds.\n")));
+    }
+    let diff = crate::verifier::diff_of(
+        git,
+        checkout,
+        &changes
+            .iter()
+            .map(|(p, t)| (p.as_str(), Some(t.as_str())))
+            .collect::<Vec<_>>(),
+    );
+    let with_fix = git.apply(checkout, &diff).expect("apply the fix");
+    let patch = git
+        .patch_between(checkout, &with_fix)
+        .expect("the fix's patch")
+        .expect("UTF-8 paths");
+    let fix_tree = git.files(&with_fix).expect("the fix's files");
+    let test_file = RelativePath::parse("packages/boneli-probe/repro.test.ts").expect("a path");
+    let commands = pods.check_commands(prepared).expect("the check commands");
+    let probed: Vec<ProbedCheck> = declared
+        .iter()
+        .map(|check| ProbedCheck {
+            check: *check,
+            // Pod K and the main pod are clean on the base.
+            base_clean: true,
+        })
+        .collect();
+    let timed = ProbeTimes {
+        inner: pods,
+        pods: std::sync::Mutex::new(Vec::new()),
+    };
+    let fix = Fix {
+        base: checkout,
+        with_fix: &with_fix,
+        patch: &patch,
+        tree: &fix_tree,
+        test_file: &test_file,
+    };
+    let started = std::time::Instant::now();
+    let statuses = probe(git, &timed, prepared, &fix, &runner, &commands, &probed);
+    let seconds = started.elapsed().as_secs_f64();
+    let seen = lock(&timed.pods).clone();
+    let names = ["P1", "P2", "PB both"];
+    for (n, (paths, pod_seconds, out)) in seen.iter().enumerate() {
+        let name = names.get(n).copied().unwrap_or("an extra pod");
+        println!("replica acceptance: per-fix probe {name}: {pod_seconds:.1} s, {paths:?}");
+        match out {
+            Ok(ProbedChecks { runs, skipped, .. }) => {
+                for run in runs {
+                    println!(
+                        "replica acceptance: per-fix probe {name}: {} {:?}, {:?}, tail {} B",
+                        run.check,
+                        run.status,
+                        run.outcome,
+                        run.tail.len()
+                    );
+                }
+                println!("replica acceptance: per-fix probe {name}: skipped {skipped:?}");
+            }
+            Err(e) => println!("replica acceptance: per-fix probe {name}: {e}"),
+        }
+    }
+    println!(
+        "replica acceptance: per-fix probe: {} pods in {seconds:.1} s",
+        seen.len()
+    );
+    let statuses = statuses.unwrap_or_else(|e| panic!("the per-fix probe: {}", e.detail()));
+    println!("replica acceptance: per-fix probe statuses: {statuses:?}");
+    let outcomes = |n: usize| -> Vec<CodeCheckOutcome> {
+        match &seen[n].2 {
+            Ok(probed) => probed.runs.iter().map(|r| r.outcome).collect(),
+            Err(e) => panic!("pod {n}: {e}"),
+        }
+    };
+    assert_eq!(seen.len(), 3, "P1, P2 and one base pod for both checks");
+    let clean = vec![CodeCheckOutcome::Clean; declared.len()];
+    let findings = vec![CodeCheckOutcome::Findings; declared.len()];
+    assert_eq!(outcomes(0), clean, "P1 ({})", changes[0].0);
+    assert_eq!(outcomes(1), findings, "P2 ({})", changes[1].0);
+    assert_eq!(outcomes(2), clean, "the base pod ({})", changes[0].0);
+    let n = |v: u32| NonZeroU32::new(v).expect("not 0");
+    let not_read = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead(
+        Misses::new(n(2), n(1)).expect("missed at most places"),
+    ));
+    assert_eq!(
+        statuses,
+        declared.iter().map(|c| (*c, not_read)).collect::<Vec<_>>()
+    );
 }

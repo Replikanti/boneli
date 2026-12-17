@@ -455,12 +455,15 @@ fn reference_order(a: &Child, b: &Child) -> std::cmp::Ordering {
 
 /// Every kind a name can be classified as; the key tells only a directory
 /// apart from the rest.
-const NODES: [Node; 5] = [
+const NODES: [Node; 8] = [
     Node::Directory,
     Node::File { exec: false },
     Node::File { exec: true },
     Node::Symlink,
-    Node::Skipped,
+    Node::Special(SkippedKind::Fifo),
+    Node::Special(SkippedKind::Socket),
+    Node::Special(SkippedKind::Device),
+    Node::MountPoint,
 ];
 
 fn child(name: &[u8], node: Node) -> Child {
@@ -514,7 +517,8 @@ fn tree_order_equals_the_reference_on_every_pair() {
             (Node::Directory, Node::Directory),
             (Node::Directory, Node::File { exec: true }),
             (Node::File { exec: false }, Node::Directory),
-            (Node::Symlink, Node::Skipped),
+            (Node::Symlink, Node::Special(SkippedKind::Fifo)),
+            (Node::MountPoint, Node::Special(SkippedKind::Device)),
         ] {
             let (ca, cb) = (child(a, na), child(b, nb));
             assert_eq!(
@@ -699,6 +703,247 @@ fn export_skips_specials() {
     );
 }
 
+/// The listing of `export_with_skipped` as (path, kind) pairs.
+fn listed(nodes: &[SkippedNode]) -> Vec<(Vec<u8>, SkippedKind)> {
+    nodes
+        .iter()
+        .map(|n| (n.path.as_bytes().to_vec(), n.kind))
+        .collect()
+}
+
+/// `export_with_skipped` on the scratch, on a thread of its own: a walk
+/// that opened a FIFO for reading would block.
+fn with_skipped(s: &Scratch, caps: Caps) -> Result<(Vec<u8>, Vec<SkippedNode>), TreeError> {
+    let fd = s.fd();
+    promptly(move || export_with_skipped(fd.as_fd(), &caps))
+}
+
+/// ADR-089 D1: every FIFO, socket and device (the whiteout) is listed at
+/// its full path with its kind, and of a chain of empty directories only
+/// the innermost, the one that holds no name; the file is exported.
+#[test]
+fn export_with_skipped_lists_every_kind() {
+    let s = Scratch::new("listing");
+    s.write("kept", b"x");
+    boneli_sys::make_fifo(&s.path("fifo"), 0o644).expect("mkfifo");
+    s.mkdir("d");
+    boneli_sys::make_fifo(&s.path("d/fifo"), 0o644).expect("mkfifo");
+    let _listener = s.socket("sock");
+    boneli_sys::make_whiteout(&s.path("whiteout")).expect("mknod 0:0");
+    s.mkdir("empty/deeper/still");
+    let (encoded, skipped) = with_skipped(&s, caps()).expect("export_with_skipped");
+    assert_eq!(decode(&encoded), workspace(&[(b"kept", Kind::File, b"x")]));
+    assert_eq!(
+        listed(&skipped),
+        [
+            (b"d/fifo".to_vec(), SkippedKind::Fifo),
+            (b"empty/deeper/still".to_vec(), SkippedKind::EmptyDirectory),
+            (b"fifo".to_vec(), SkippedKind::Fifo),
+            (b"sock".to_vec(), SkippedKind::Socket),
+            (b"whiteout".to_vec(), SkippedKind::Device),
+        ]
+    );
+}
+
+/// ADR-089 D2: the workspace bytes are exactly the plain export's, on a
+/// tree with specials and on hostile names.
+#[test]
+fn export_with_skipped_workspace_is_the_export() {
+    let s = Scratch::new("listing-same");
+    s.write("kept", b"x");
+    s.write("d/e/f", b"deep");
+    boneli_sys::make_fifo(&s.path("fifo"), 0o644).expect("mkfifo");
+    boneli_sys::make_fifo(&s.path("d/fifo"), 0o644).expect("mkfifo");
+    let _listener = s.socket("sock");
+    boneli_sys::make_whiteout(&s.path("whiteout")).expect("mknod 0:0");
+    s.mkdir("empty/deeper/still");
+    let plain = export(s.fd().as_fd(), &caps()).expect("export");
+    let (encoded, _) = with_skipped(&s, caps()).expect("export_with_skipped");
+    assert_eq!(encoded, plain, "specials");
+    let hostile = workspace(&[
+        (b"\t", Kind::File, b"tab"),
+        (b"\n", Kind::File, b"newline"),
+        (b" ", Kind::Executable, b"blank"),
+        (b"..\\x", Kind::File, b"dots"),
+        (b"a\\b", Kind::Symlink, b"..\\.."),
+        (b"d/\xc0\xae\xc0\xae", Kind::File, b"overlong"),
+        (b"d/\xff\xfe", Kind::File, b"latin"),
+    ]);
+    let s = Scratch::new("listing-hostile");
+    materialize(&hostile, &s.0, &[], DEFAULT_MAX_NODES, Metadata::Carry).expect("materialize");
+    let (encoded, skipped) = with_skipped(&s, caps()).expect("export_with_skipped");
+    assert_eq!(encoded, hostile.encode(), "hostile names");
+    assert_eq!(skipped, [], "nothing skipped");
+}
+
+/// ADR-089 D1: the listing is in git tree order, where an empty directory
+/// sorts as `name/`, so not in the plain byte order of its paths.
+#[test]
+fn listing_is_in_tree_order() {
+    let s = Scratch::new("listing-order");
+    s.mkdir("e");
+    boneli_sys::make_fifo(&s.path("e.p"), 0o644).expect("mkfifo");
+    let (_, skipped) = with_skipped(&s, caps()).expect("export_with_skipped");
+    assert_eq!(
+        listed(&skipped),
+        [
+            (b"e.p".to_vec(), SkippedKind::Fifo),
+            (b"e".to_vec(), SkippedKind::EmptyDirectory),
+        ]
+    );
+    let s = Scratch::new("listing-order");
+    s.write("a/x", b"x");
+    s.mkdir("a/y");
+    boneli_sys::make_fifo(&s.path("a.b"), 0o644).expect("mkfifo");
+    let (_, skipped) = with_skipped(&s, caps()).expect("export_with_skipped");
+    assert_eq!(
+        listed(&skipped),
+        [
+            (b"a.b".to_vec(), SkippedKind::Fifo),
+            (b"a/y".to_vec(), SkippedKind::EmptyDirectory),
+        ]
+    );
+    for pair in skipped.windows(2) {
+        assert_eq!(pair[0].tree_cmp(&pair[1]), std::cmp::Ordering::Less);
+    }
+}
+
+/// ADR-089 D1: a directory that holds a name is not listed, whatever the
+/// name is: one of only a FIFO lists the FIFO, one of only an empty
+/// directory lists the inner one.
+#[test]
+fn filled_directory_is_not_listed() {
+    let s = Scratch::new("listing-filled");
+    s.mkdir("only-fifo");
+    boneli_sys::make_fifo(&s.path("only-fifo/p"), 0o644).expect("mkfifo");
+    s.mkdir("only-dir/inner");
+    let (encoded, skipped) = with_skipped(&s, caps()).expect("export_with_skipped");
+    assert_eq!(encoded, MAGIC);
+    assert_eq!(
+        listed(&skipped),
+        [
+            (b"only-dir/inner".to_vec(), SkippedKind::EmptyDirectory),
+            (b"only-fifo/p".to_vec(), SkippedKind::Fifo),
+        ]
+    );
+}
+
+/// ADR-089 D2: a listed node costs `ENTRY_BYTES` and its path of the byte
+/// cap, an empty file's entry. File `a` of 1 byte and FIFO `p`: 19 + 19 =
+/// 38 bytes of export and 18 more with the listing; 56 passes, 55 is
+/// refused at `p`, and the plain export still passes at 38.
+#[test]
+fn listing_byte_cap_inclusive() {
+    let s = Scratch::new("listing-bytes");
+    s.write("a", b"1");
+    boneli_sys::make_fifo(&s.path("p"), 0o644).expect("mkfifo");
+    assert_eq!(MAGIC.len(), 19);
+    let (encoded, skipped) = with_skipped(&s, small(100, 100, 56)).expect("56 bytes");
+    assert_eq!(encoded.len(), 38);
+    assert_eq!(listed(&skipped), [(b"p".to_vec(), SkippedKind::Fifo)]);
+    assert_eq!(
+        refused(with_skipped(&s, small(100, 100, 55))),
+        (b"p".to_vec(), Problem::TooManyBytes { max: 55 })
+    );
+    assert_eq!(
+        export(s.fd().as_fd(), &small(100, 100, 38)).map(|e| e.len()),
+        Ok(38),
+        "the plain export charges no listing"
+    );
+}
+
+/// ADR-089 D1 and D2: the deepest empty directory, at the path cap's
+/// 4,095 bytes, is listed and charged 17 + 4,095 = 4,112 bytes, so one
+/// byte less fails the walk; the walk holds its bounded descriptors, so it
+/// runs under a soft `RLIMIT_NOFILE` of 64 as
+/// `walk_enters_the_deepest_empty_directory` does.
+#[test]
+fn deepest_empty_directory_is_listed() {
+    if std::env::var_os(UNDER_LIMIT).is_none() {
+        rerun("tree::tests::deepest_empty_directory_is_listed", Some(64));
+        return;
+    }
+    let s = Scratch::new("listing-deepest");
+    chain_with(&s.0, "d", DEPTH_MAX, None, Some("e"));
+    let plain = export(s.fd().as_fd(), &caps()).expect("export");
+    let exact = plain.len() as u64 + ENTRY_BYTES + PATH_MAX as u64;
+    assert_eq!(exact - plain.len() as u64, 4112);
+    let (encoded, skipped) =
+        export_with_skipped(s.fd().as_fd(), &small(DEFAULT_MAX_NODES, 1 << 20, exact))
+            .expect("export_with_skipped at the exact bytes");
+    assert_eq!(encoded, plain);
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].path.as_bytes().len(), PATH_MAX);
+    assert_eq!(skipped[0].kind, SkippedKind::EmptyDirectory);
+    let (at, problem) = refused(export_with_skipped(
+        s.fd().as_fd(),
+        &small(DEFAULT_MAX_NODES, 1 << 20, exact - 1),
+    ));
+    // In tree order the deepest directory comes first (`d/d/` sorts below
+    // `d/e`) and the top sibling last, so the byte short is found there.
+    assert_eq!(at, b"d/e");
+    assert_eq!(problem, Problem::TooManyBytes { max: exact - 1 });
+}
+
+/// ADR-089 D1: hard links of one FIFO are one inode and as many names, and
+/// each name is an entry, charged on its own.
+#[test]
+fn listing_counts_hardlinks_by_name() {
+    let s = Scratch::new("listing-links");
+    boneli_sys::make_fifo(&s.path("p"), 0o644).expect("mkfifo");
+    fs::hard_link(s.path("p"), s.path("q")).expect("hard link");
+    let (encoded, skipped) = with_skipped(&s, caps()).expect("export_with_skipped");
+    assert_eq!(
+        listed(&skipped),
+        [
+            (b"p".to_vec(), SkippedKind::Fifo),
+            (b"q".to_vec(), SkippedKind::Fifo),
+        ]
+    );
+    let both = encoded.len() as u64 + 2 * (ENTRY_BYTES + 1);
+    assert!(with_skipped(&s, small(100, 100, both)).is_ok());
+    assert_eq!(
+        refused(with_skipped(&s, small(100, 100, both - 1))),
+        (b"q".to_vec(), Problem::TooManyBytes { max: both - 1 })
+    );
+}
+
+/// ADR-089 D2: a seal neither lists nor charges skipped nodes. The same
+/// files sealed with FIFOs, a socket, a whiteout and empty directories
+/// beside them make the same layer for the same disk charge, and fit the
+/// byte cap of the files alone.
+#[test]
+fn seal_ignores_skipped_nodes() {
+    let fill = |s: &Scratch| {
+        s.write("node_modules/a/index.js", b"module.exports = 1;\n");
+        s.write("node_modules/b.js", b"b");
+    };
+    let plain = Scratch::new("seal-plain");
+    fill(&plain);
+    let busy = Scratch::new("seal-busy");
+    fill(&busy);
+    boneli_sys::make_fifo(&busy.path("node_modules/p"), 0o644).expect("mkfifo");
+    boneli_sys::make_fifo(&busy.path("node_modules/a/q"), 0o644).expect("mkfifo");
+    let _listener = busy.socket("node_modules/sock");
+    boneli_sys::make_whiteout(&busy.path("node_modules/w")).expect("mknod 0:0");
+    busy.mkdir("node_modules/empty/deeper");
+    // The files' entries alone: (17 + 23 + 20) + (17 + 17 + 1).
+    let bytes = 60 + 35;
+    let seal = |s: &Scratch, tag: &str| {
+        let target = layer(tag);
+        let charge = copy_tree(
+            s.fd().as_fd(),
+            &[rel("node_modules")],
+            &target.0,
+            &small(100, 100, bytes),
+        )
+        .expect("seal");
+        let sealed = export(target.fd().as_fd(), &caps()).expect("export the layer");
+        (charge, sealed)
+    };
+    assert_eq!(seal(&busy, "layer-busy"), seal(&plain, "layer-plain"));
+}
+
 #[test]
 fn export_maps_modes_to_git() {
     let s = Scratch::new("modes");
@@ -742,6 +987,50 @@ fn export_unreadable_fails_closed() {
             refused(export(s.fd().as_fd(), &caps())),
             (at.to_vec(), Problem::Unreadable),
             "{what}: the path is named"
+        );
+    }
+}
+
+/// Review run 3 of #311, finding 1 (ADR-087): a tree the workload's own
+/// commands left that the export cannot carry (a directory of mode 000, a
+/// path over 4,096 bytes, more nodes than the cap) fails the export as
+/// the workload's, as the same tree fails a seal, never as the host's.
+#[test]
+fn unexportable_trees_are_the_workloads() {
+    let unreadable = Scratch::new("origin-000");
+    unreadable.write("d/f", b"x");
+    unreadable.chmod("d", 0o000);
+    let long = Scratch::new("origin-path");
+    chain(&long.0, &"d".repeat(250), 16, &"f".repeat(80));
+    let many = Scratch::new("origin-nodes");
+    many.write("d/f1", b"1");
+    many.write("d/f2", b"2");
+    many.write("g", b"3");
+    for (what, s, caps, problem) in [
+        ("directory 000", &unreadable, caps(), Problem::Unreadable),
+        (
+            "path over 4,096 bytes",
+            &long,
+            caps(),
+            Problem::PathTooLong { max: PATH_MAX },
+        ),
+        (
+            "more nodes than the cap",
+            &many,
+            small(3, 100, 1 << 20),
+            Problem::TooManyNodes { max: 3 },
+        ),
+    ] {
+        let error = export(s.fd().as_fd(), &caps).expect_err(what);
+        assert!(
+            matches!(&error, TreeError::Refused { problem: p, .. } if *p == problem),
+            "{what}: {error:?}"
+        );
+        let failed = error.clone().into_sandbox();
+        assert_eq!(failed.origin(), FaultOrigin::Workload, "{what}");
+        assert!(
+            matches!(&failed, SandboxError::Failed { .. }),
+            "{what}: {failed:?}"
         );
     }
 }
@@ -1217,6 +1506,7 @@ fn failure_details_are_never_blank() {
         Problem::Symlink,
         Problem::MountPoint,
         Problem::Special,
+        Problem::UnknownType { mode: 0o170_000 },
         Problem::NotADirectory,
         Problem::Unreadable,
         Problem::Changed,
@@ -1242,8 +1532,11 @@ fn failure_details_are_never_blank() {
             let e = TreeError::at(path, problem.clone());
             let text = e.to_string();
             assert!(!text.trim().is_empty(), "{e:?}");
-            match SandboxError::from(e) {
-                SandboxError::Failed { detail } => assert_eq!(detail, text),
+            match e.clone().into_sandbox() {
+                SandboxError::Failed { detail, origin } => {
+                    assert_eq!(detail, text);
+                    assert_eq!(origin, problem.origin());
+                }
                 other => panic!("{other:?}"),
             }
         }
@@ -1252,11 +1545,50 @@ fn failure_details_are_never_blank() {
         TreeError::at(b"a/\xff", Problem::Symlink).to_string(),
         "\"a/\\xff\" is or passes a symlink, which is never followed"
     );
-    assert_eq!(
-        SandboxError::from(TreeError::NotFound),
-        SandboxError::NotFound
-    );
+    assert_eq!(TreeError::NotFound.into_sandbox(), SandboxError::NotFound);
     assert!(!TreeError::NotFound.to_string().trim().is_empty());
+}
+
+/// Whose a problem is (ADR-087): what the workload left is its own, so an
+/// export the agent's own commands made unreadable is judged as its seal.
+/// A tree that changed while it was read is the host's at the seal too
+/// (review run 1 of #317, finding 3): the seal reads a frozen pod, and
+/// three of the `Changed` sites look at the runner's own layer directory.
+/// A file type the walk does not know (ADR-089) is the walk's gap.
+#[test]
+fn problem_origins() {
+    use FaultOrigin::{Host, Workload};
+    let rows = [
+        (Problem::Symlink, Workload),
+        (Problem::MountPoint, Workload),
+        (Problem::Special, Workload),
+        (Problem::UnknownType { mode: 0o170_000 }, Host),
+        (Problem::NotADirectory, Workload),
+        (Problem::Unreadable, Workload),
+        (Problem::Changed, Host),
+        (Problem::NoEntries, Workload),
+        (Problem::NoPaths, Workload),
+        (Problem::Overlap { other: Vec::new() }, Workload),
+        (Problem::TooManyNodes { max: 1 }, Workload),
+        (Problem::TooManyNames { max: 1 }, Workload),
+        (Problem::TooManyBytes { max: 1 }, Workload),
+        (Problem::PathTooLong { max: 1 }, Workload),
+        (Problem::DiskBudget { max: 1 }, Workload),
+        (Problem::TotalDiskBudget { max: 2, granted: 1 }, Host),
+        (Problem::Target, Host),
+        (Problem::Stopped, Host),
+        (Problem::Format(String::new()), Host),
+        (
+            Problem::Io {
+                call: "read",
+                detail: String::new(),
+            },
+            Host,
+        ),
+    ];
+    for (problem, origin) in rows {
+        assert_eq!(problem.origin(), origin, "{problem:?}");
+    }
 }
 
 /// A new, empty layer directory of mode 0700 next to the test binary.
@@ -1547,6 +1879,11 @@ impl Sink for StopAt<'_> {
         self.count();
         Ok(())
     }
+
+    fn skipped(&mut self, _: &[u8], _: SkippedKind) -> Result<(), TreeError> {
+        self.count();
+        Ok(())
+    }
 }
 
 /// ADR-057: a seal's walk looks at the stop flag before every name, so once
@@ -1725,15 +2062,27 @@ fn export_skips_dependency_mounts() {
     let dir = dir.to_str().expect("UTF-8 scratch path");
     mount(&["-t", "tmpfs", "none", dir]);
     fs::write(s.path("node_modules/dep.js"), b"dependency").expect("write in the mount");
+    // Beneath a mount: nothing is listed (ADR-089, D1).
+    boneli_sys::make_fifo(&s.path("node_modules/p"), 0o644).expect("mkfifo in the mount");
+    fs::create_dir(s.path("node_modules/empty")).expect("empty directory in the mount");
     let covered = s.path("covered");
     mount(&["--bind", "/etc/hostname", covered.to_str().expect("UTF-8")]);
+    // A directory whose only name is a mount point, itself an empty
+    // directory: neither is listed.
+    s.mkdir("only/m");
+    let only = s.path("only/m");
+    let only = only.to_str().expect("UTF-8 scratch path");
+    mount(&["-t", "tmpfs", "none", only]);
     let fd = s.fd();
     let got = decode(&export(fd.as_fd(), &caps()).expect("export"));
     assert_eq!(
         got,
         workspace(&[(b"a", Kind::File, b"tracked")]),
-        "both mount points skipped"
+        "every mount point skipped"
     );
+    let (encoded, skipped) = export_with_skipped(fd.as_fd(), &caps()).expect("with skipped");
+    assert_eq!(decode(&encoded), got);
+    assert_eq!(skipped, [], "no mount point and nothing beneath one listed");
     assert_eq!(
         refused(read_file(fd.as_fd(), &rel("node_modules/dep.js"), 100)),
         (b"node_modules/dep.js".to_vec(), Problem::MountPoint)
@@ -1752,7 +2101,7 @@ fn export_skips_dependency_mounts() {
         )),
         (b"node_modules".to_vec(), Problem::MountPoint)
     );
-    for d in [dir, covered.to_str().expect("UTF-8")] {
+    for d in [dir, covered.to_str().expect("UTF-8"), only] {
         let _ = std::process::Command::new("umount").arg(d).status();
     }
 }

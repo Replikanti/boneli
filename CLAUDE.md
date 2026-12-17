@@ -90,6 +90,10 @@ harness. Rust workspace, hexagonal architecture. Public repository
    (ADR-004). A `Sandbox` adapter also passes the isolation suite
    `boneli_app::contract::isolation`, whose every sub-check has a mutant
    that fails it and no other (ADR-055).
+   A port error that can be either side's (`SandboxError::Failed`,
+   `DataError::Failed`, `ReplicaError`'s failures) carries a
+   `FaultOrigin`, `Host` or `Workload`, set where it is made; no caller
+   reads a detail to find whose a failure is (ADR-087).
 8. **File locks only through `boneli_private_dir::lock`** (ADR-030), rule
    `file-lock`: its `FileLock` and `HandOff` hold the release rule (unlock
    before close, only the owner unlocks, owner = pid + pid namespace).
@@ -601,7 +605,13 @@ bytes and `memory.peak`, with `reschedule.test.ts` excluded from the
 unit baseline on both legs, listed by `excluded_files` and run alone
 as the fix gate runs it (ADR-065 D7), and a planted probe file that
 checks an unhandled rejection under the unit suite's exclusions is still
-`NoReport` (ADR-071). It also runs Cal.diy's lint and typecheck as the
+`NoReport` (ADR-071). Its fifth prepare step patches the sealed jsdom
+22.0.0 with jsdom 31.0.0's closed-window guard (#259, ADR-090): a frame
+probe in the main pod checks the patched copy (no frame after `close()`,
+frames before it unchanged, the copy vitest resolves) next to a control
+copy without the guard, which must still throw jsdom's `_location`
+error, and the rejection probe gets a third case, a frame callback that
+throws on an open window. It also runs Cal.diy's lint and typecheck as the
 fix gate runs them (#233, ADR-075 accepted): through `open_checked` in a pod K
 and in its main pod, which must both be clean with equal statuses; the
 workspace's size and the tracked files setup wrote, which must be runner
@@ -619,14 +629,28 @@ path at the end of the main pod, and pods L and T through
 `probe_checks`, where the lint must report L and stay clean on T and the
 typecheck the other way round (T's TypeScript codes and the writes'
 execs and seconds printed), once on the drawn places and once with one
-place in `packages/platform/types`, which setup compiles. On every
-replica the driver judges what each open wrote into the workspace as
-the gates do (`open_check.rs`, ADR-079): two base opens must add the
-same paths and change or remove none, `.git` included; it prints the
-time of the check, the generated folders, what the open left in `/tmp`
-and `/dev/shm` (on Twenty the counts only), and, on the vitest
-replicas, how the replica's runner ends with a FIFO or an empty folder
-at each absent runner path. It needs about 14 GB of memory
+place in `packages/platform/types`, which setup compiles; then the
+per-fix probe of the fix gate (#296, ADR-084 D7) on a fix that appends
+a line comment to one file under `apps/api/v2` and one under
+`packages/app-store`: place pods P1 and P2 and one base pod for both
+checks, each timed, both checks `NotRead { places: 2, missed: 1 }`. On every
+replica the driver runs the gates' base-link rule on the replica's base
+links with no change, which must pass (`Judge::base_links`, ADR-088), and
+judges what each open wrote into the workspace as
+the gates do (`open_check.rs`, ADR-079, ADR-089): two base opens must add
+the same paths, list the same nodes the export skips and change or
+remove none, `.git` included, and no listed node may lie at or beneath a
+mount in the workspace; it prints the time of the check, the generated
+folders and the listed nodes, and in the main pod, before any run, each
+absent runner path the configuration lists, made a FIFO and then an
+empty folder, must be refused by the gates' own judgement (R2); before
+each reset of a pod's scratch (ADR-086) it prints what the open left in
+`/tmp`, `HOME` and `/dev/shm` with every file's SHA-256, the System V
+IPC lines and the native addons beneath `/workspace` that name
+`mq_open`, with the reset's time, and after the open it requires only
+the folders the reset made. On Twenty it names no path an open wrote or
+listed and none of what it left outside the workspace, only counts
+(ADR-077, D7). It needs about 14 GB of memory
 (13.4-13.6 GB measured on the hosted runners) and 10 GB of disk and
 takes about 28 to 40 minutes there, so `oci-acceptance` skips it. Its
 `replica::documenso` runs the shipped `replicas/documenso.toml`
@@ -679,12 +703,15 @@ skips it, and the dev host never runs it. Its
 the real `boneli-git-cli` over a `file://` scratch repository (the host's
 `git`) and the pod adapter: the fixture project plus a planted
 off-by-one and an excluded test file, prepared once through the egress,
-then the reproduction gate, three citations and the fix gate on sixteen
-fixes (it passes; it edits the test; the two backstop forms after the
+then the reproduction gate, three citations and the fix gate on
+twenty-three fixes (it passes, both checks `Passed { places: 1 }` after the
+per-fix probe, ADR-084; it edits the test; the two backstop forms after the
 patch policy passed them; it breaks only the excluded file; its second
 case exits the process after a timer, and after a microtask, which fails
 the job; a test that fails only on its first run in a pod; with lint and
-typecheck stand-ins (`node --check`, ADR-075), a fix that adds a file
+typecheck stand-ins (`node --check`, ADR-075, each also failing on its
+own plant line, the lint skipping what `lint.skip` names), a fix that
+adds a file
 that is no valid JavaScript and, on a second commit whose base fails
 both checks, a fix that keeps it and one that repairs it; and a fix
 that adds a comment, under a cause shared by a whole pod, a flag file
@@ -693,21 +720,32 @@ and F2, where ADR-065's two-pod rule gives `Passed` and the gate is
 inconclusive, ADR-074; and three fixes that change only a script setup
 runs, ADR-079: its open rewrites the test file, which fails the job in
 pod F before any run, or makes an absent runner path a FIFO or an empty
-folder, which the check cannot see and no run passes), 69 `Verify`
-pods in all (a fix that passes on the fix's pod also opens T2 and F2,
-ADR-074), each checked to be `Verify`, without a
+folder, which the export's listing names and R2 refuses at pod F's open
+with no run (ADR-089); and three fixes
+of the per-fix probe, ADR-084: one that adds a script no check reads,
+`NotRead`, one that also changes a test file only the lint reads, the
+typecheck `NotRead` after a base pod, and one that adds `lint.skip`
+naming the file it fixes, `SwitchedOff`, which fails the gate; and four
+whose open leaves a preload that makes the test pass outside the
+workspace, in `/tmp` from setup, beneath `HOME` and in `/dev/shm` from a
+data step, or from a detached child after its step, each of which fails
+on the reproduction, ADR-086), 106
+`Verify` pods in all (a fix that passes on the fix's pod also opens T2
+and F2, ADR-074, then its probe pods, ADR-084), each checked to be
+`Verify`, without a
 broker and from the base, the base with the test or the base with the
 fix. It needs `BONELI_SHIM_BINARY` and `BONELI_EGRESS_BINARY` and prints
-every open, export, run and close with its time and report, each gate's
-total
-and the ranges ADR-065 D8 and ADR-074 D4 take. Its `pod_order::*`
+every open, export, run, close and probe pod with its time and report,
+each gate's total and the ranges ADR-065 D8, ADR-074 D4 and ADR-084 take. Its `pod_order::*`
 tests (#285, ADR-076) measure whether a pod's outcome depends on the
 pod before it: chains of the gate's pod B (through `open_checked` when
 the configuration declares code checks, as the fix gate opens it,
 ADR-075 D6) and probe pods of pod T's shape on the fixture (`pod_order::fixture`, and
 `pod_order::fixture_control` with a CPU burner during Q1, the control)
 and on Cal.diy (`pod_order::cal_diy`), one TSV row per run, which
-`pod_order::summary` pools per cell. They need `BONELI_POD_ORDER_CYCLES`
+`pod_order::summary` pools per cell; a baseline or single test that
+does not exit 0 prints vitest's unhandled-error block above its pod's
+line (#259). They need `BONELI_POD_ORDER_CYCLES`
 (more than `BONELI_POD_ORDER_WARMUP`, default 4),
 `BONELI_POD_ORDER_SHARD` and `BONELI_POD_ORDER_OUT` (and optionally
 `BONELI_POD_ORDER_PROBES`, 2 or 3, and `BONELI_POD_ORDER_EXCLUDED`, the
@@ -716,7 +754,11 @@ cycle), and fail, naming the variable, without them; the summary needs
 `BONELI_POD_ORDER_RESULTS`, `BONELI_POD_ORDER_EXPECT`,
 `BONELI_POD_ORDER_JUDGE` and `BONELI_POD_ORDER_OUT` and no host, and
 gives a verdict (`cells`, with `BONELI_POD_ORDER_PROBES`) only on
-ADR-076 D4's cells at their sizes. They run in the `pod-order`
+ADR-076 D4's cells at their sizes. A pod B run that is not green, and a
+probe run whose report could not be read, print their failed and errored
+cases above the pod's line (`Failed "<file>" "<name>"`, at most 40 per
+run, #333); a probe run that was read is the measurement and prints
+none. They run in the `pod-order`
 workflow: a full measurement by hand from `main` (`size` full; the
 first, run 48720801035 on 2026-12-11, found no dependence on either
 leg, ADR-076 accepted, so the gate's pod order stays; the second, run
@@ -883,6 +925,40 @@ systemd-run --user --scope -q -p Delegate=yes \
   cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
   -- --ignored --nocapture --exact env_builder::fixture
 ```
+
+### The onboarding benchmark (#15)
+
+`boneli-acceptance`'s `bench::row` (target
+`boneli_acceptance_claude_code`, `tests/bench/`) runs one row of the
+onboarding benchmark (ADR-078 D3 to D9) on the env builder's rig with
+the real `ClaudeCodeBuilder`: a public row (`cal-diy`, `documenso`, from
+`replicas/`) or a drawn one (`p01` to `p18`) from the operator's private
+list. It needs the live run's variables plus `BONELI_BENCH_RUN` (the
+private run file: playbook version, round and host), `BONELI_BENCH_ROW`,
+`BONELI_BENCH_OUT` (a private directory, mode 0700, outside the target
+directory and every working tree of the repository, locked per row)
+and, for a drawn row, `BONELI_BENCH_LIST`; both files follow the token
+file's rules. The list carries its round and the draw salt, which the
+harness checks against that round's SHA-256 commitment in
+`DRAW_COMMITMENTS` and never prints (the repository holds only the
+commitments; a later playbook version draws as a new round with a fresh
+salt, ADR-078 D3). The run file names the round too, every record carries
+it, and each round has an out directory of its own. Whose a failed port
+call is comes from its typed origin alone (ADR-087), never from its
+text, and whether a clock ended it from its clock mark alone
+(`ReplicaError::timed_out()`, ADR-087 D6), which makes the row
+`clock_bound` whatever the origin.
+`bench::preflight` (the list and the run file; fetches every drawn
+commit) and `bench::aggregate` (no host; the list, the out directory,
+the token file and the playbook directory for its guard) complete it.
+All three are `#[ignore]`d, in no workflow and run by hand; nothing of a
+drawn row is part of this repository, and a drawn row prints only its id
+and class; a `defect` row fails. The input, record, class and aggregate
+rules and the guards' wiring (`bench::edge::`, on an invented salt with
+its own commitment) run in every `cargo test`, and
+`agent::env_builder::bench_row_scripted` runs the fixture as a row with
+a scripted agent in `oci-acceptance`. Formats and commands:
+`docs/env-builder.md`, "The onboarding benchmark".
 
 ### Interop and live test (boneli-https)
 

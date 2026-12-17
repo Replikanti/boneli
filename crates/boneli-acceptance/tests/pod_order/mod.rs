@@ -18,12 +18,19 @@
 //!   `open`: Q1 stands for T and T2, which follow a pod that ran the
 //!   checks and a baseline; Q2 for F2, which runs no check.
 //!
+//! A run of pod B that is not green, and a probe run whose report could
+//! not be read, print their failed and errored cases above the pod's line
+//! (`named_failures`, at most 40, #333).
+//!
 //! Q1 opens right after a full-baseline pod, as T and T2 do; Q2 right
 //! after a one-file pod, as F and F2 do. Each run is one TSV row
 //! (`analysis.rs`), written when its pod has closed; a run that could not
 //! count (a port error, a report of another shape) is a `void` row with
-//! its reason, so the row count is exact. A failed close panics: one live
-//! pod at a time could no longer be shown.
+//! its reason, so the row count is exact. A baseline or single test that
+//! did not exit 0 prints vitest's unhandled-error block (colors stripped,
+//! at most 40 lines) above its pod's line (`unhandled::quiet_block`, #259),
+//! so such a void row can be told apart by its cause. A failed close
+//! panics: one live pod at a time could no longer be shown.
 //!
 //! - `pod_order::fixture`: the fixture replica with `gate_config()` of
 //!   the gate test (one excluded file);
@@ -68,7 +75,8 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 
 use boneli_app::{
-    CheckoutId, Git, Phase, PreparedId, RelativePath, Replica, Selection, WorkspaceBytes,
+    CheckoutId, Git, Phase, PreparedId, RelativePath, Replica, Selection, TestReport,
+    WorkspaceBytes,
 };
 use boneli_data_postgres::PostgresData;
 use boneli_domain::RunId;
@@ -81,16 +89,27 @@ use analysis::{
     Design, Judge, Pod, Row, Run, Settings, Signals, Thresholds, expected_rows, parse,
     parse_expect, settings, signals_from, summarize, void_reason,
 };
-use probe::{COMPONENTS, Outcome, Site, decimal};
+use probe::{COMPONENTS, Component, Outcome, Site, decimal};
 
 use crate::POSTGRES;
-use crate::replica::driver::shipped;
+use crate::replica::driver::{failed_cases, shipped};
 use crate::replica::{
     Held, image_store, linux_sandbox, named_binary, operator, parts, pull_images, shim_copy, timed,
 };
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
 use crate::support::{NODE, Scratch, platform};
 use crate::verifier::{diff_of, gate_config, repository};
+
+/// The most cases one run names: the cap of the unhandled-error block
+/// (#259). One of the 280 Cal.diy baselines of run 49871573948 was red,
+/// and a red run names a handful, so 40 shows the cause and bounds the
+/// log.
+const NAMED_CASES: usize = 40;
+
+/// The most characters of one named case, so a hostile or generated name
+/// cannot flood the log. Cal.diy's longest case line is 464 characters
+/// (measured 2026-12-17), so each of its titles is shown whole.
+const NAMED_LINE: usize = 600;
 
 type FixturePods = ReplicaPods<OciImageStore, LinuxSandbox, PostgresData<LinuxSandbox>>;
 
@@ -288,6 +307,7 @@ impl<G: Git, R: Replica> Chain<'_, G, R> {
         };
         let open_ms = ms(started);
         let mut rows = Vec::new();
+        let mut named: Vec<String> = Vec::new();
         let mut failed: Option<String> = None;
         let mut close_ms = 0;
         match opened {
@@ -313,15 +333,28 @@ impl<G: Git, R: Replica> Chain<'_, G, R> {
                     let started = Instant::now();
                     let got = self.replica.test(&id, &RunId::new(run.name()), selection);
                     row.test_ms = Some(ms(started));
+                    let mut name_cases = |report: &TestReport, read| {
+                        if wants_names(pod, report, read) {
+                            named.extend(named_failures(report).iter().map(|line| {
+                                let (cell, shard) = (&self.cell, &self.settings.shard);
+                                labelled(cell, shard, cycle, pod, *run, line)
+                            }));
+                        }
+                    };
                     match (got, pod) {
                         (Err(e), _) => {
                             let why = format!("test {} (pod {}): {e}", run.name(), pod.name());
                             row.void = Some(void_reason(&why));
                             failed = Some(why);
                         }
-                        (Ok(report), Pod::B) => row.green = Some(report.green),
+                        (Ok(report), Pod::B) => {
+                            name_cases(&report, None);
+                            row.green = Some(report.green);
+                        }
                         (Ok(report), Pod::Q(_)) => {
-                            match probe::read_report(&report, self.site.file) {
+                            let read = probe::read_report(&report, self.site.file);
+                            name_cases(&report, Some(&read));
+                            match read {
                                 Ok(c)
                                     if planted.is_some_and(|p| {
                                         c.iter().zip(p).all(|(c, p)| c.threshold == p)
@@ -376,6 +409,9 @@ impl<G: Git, R: Replica> Chain<'_, G, R> {
                 .and_then(|()| self.out.flush())
                 .unwrap_or_else(|e| panic!("pod order: write a row: {e}"));
             self.rows += 1;
+        }
+        for line in &named {
+            println!("{line}");
         }
         let runs: Vec<String> = rows.iter().map(shown).collect();
         println!(
@@ -463,6 +499,51 @@ fn shown(row: &Row) -> String {
         ),
         (None, None) => row.run.name(),
     }
+}
+
+/// The failed and errored cases of `report`, at most [`NAMED_CASES`] over
+/// all its suites, each cut to [`NAMED_LINE`] characters, then how many
+/// were left out.
+fn named_failures(report: &TestReport) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut left = 0;
+    for run in &report.runs {
+        let (named, more) = failed_cases(run, NAMED_CASES - lines.len());
+        lines.extend(
+            named
+                .iter()
+                .map(|line| line.chars().take(NAMED_LINE).collect::<String>()),
+        );
+        left += more;
+    }
+    if left > 0 {
+        lines.push(format!("... and {left} more failed or errored case(s)"));
+    }
+    lines
+}
+
+/// Whether a run names its failed cases: a run of pod B that is not
+/// green, and a probe run whose report could not be read. A probe run
+/// that was read is the measurement itself, so its failed components are
+/// not named.
+fn wants_names(
+    pod: Pod,
+    report: &TestReport,
+    read: Option<&Result<[Component; 4], String>>,
+) -> bool {
+    match pod {
+        Pod::B => !report.green,
+        Pod::Q(_) => matches!(read, Some(Err(_))),
+    }
+}
+
+/// One named case as the log carries it.
+fn labelled(cell: &str, shard: &str, cycle: u32, pod: Pod, run: Run, line: &str) -> String {
+    format!(
+        "pod order: {cell} {shard} cycle {cycle} {} {}: {line}",
+        pod.name(),
+        run.name()
+    )
 }
 
 /// The TSV file, new, with its header.
@@ -734,4 +815,261 @@ fn summary() {
         "pod order: the summary fails:\n{}",
         failures.join("\n")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use boneli_app::{CaseOutcome, ExitStatus, Refusals, SuiteRun, TestCase};
+
+    use super::*;
+
+    fn case(file: &str, name: &str, outcome: CaseOutcome) -> TestCase {
+        TestCase {
+            file: file.to_owned(),
+            name: name.to_owned(),
+            outcome,
+            failures: Vec::new(),
+        }
+    }
+
+    fn failed(n: usize) -> Vec<TestCase> {
+        (0..n)
+            .map(|i| case("a.test.ts", &format!("case {i}"), CaseOutcome::Failed))
+            .collect()
+    }
+
+    fn suite(name: &str, cases: Vec<TestCase>) -> SuiteRun {
+        SuiteRun {
+            suite: name.to_owned(),
+            status: ExitStatus::Code(1),
+            cases,
+            refusals: Refusals::none(),
+        }
+    }
+
+    fn report(green: bool, runs: Vec<SuiteRun>) -> TestReport {
+        TestReport { runs, green }
+    }
+
+    #[test]
+    fn named_failures_lists_failed_and_errored() {
+        let got = named_failures(&report(
+            false,
+            vec![
+                suite(
+                    "unit",
+                    vec![
+                        case("a.test.ts", "passes", CaseOutcome::Passed),
+                        case("a.test.ts", "one", CaseOutcome::Failed),
+                        case("a.test.ts", "skipped", CaseOutcome::Skipped),
+                    ],
+                ),
+                suite(
+                    "integration",
+                    vec![
+                        case("b.test.ts", "two", CaseOutcome::Errored),
+                        case("c.test.ts", "passes too", CaseOutcome::Passed),
+                        case("c.test.ts", "three", CaseOutcome::Failed),
+                    ],
+                ),
+            ],
+        ));
+        assert_eq!(
+            got,
+            [
+                "Failed \"a.test.ts\" \"one\"",
+                "Errored \"b.test.ts\" \"two\"",
+                "Failed \"c.test.ts\" \"three\"",
+            ]
+        );
+        assert_eq!(
+            labelled("cal-diy-arm64", "s1", 4, Pod::B, Run::Baseline, &got[0]),
+            "pod order: cal-diy-arm64 s1 cycle 4 B verify-baseline: Failed \"a.test.ts\" \"one\""
+        );
+        assert_eq!(
+            labelled("cal-diy-arm64", "s1", 4, Pod::B, Run::Excluded(1), &got[1]),
+            "pod order: cal-diy-arm64 s1 cycle 4 B verify-excluded-1: Errored \"b.test.ts\" \
+             \"two\""
+        );
+        assert_eq!(
+            labelled("fixture-x86_64", "s2", 0, Pod::Q(2), Run::Again, &got[2]),
+            "pod order: fixture-x86_64 s2 cycle 0 Q2 verify-file-again: Failed \"c.test.ts\" \
+             \"three\""
+        );
+    }
+
+    #[test]
+    fn named_failures_green_report_is_empty() {
+        let green = report(
+            true,
+            vec![
+                suite(
+                    "unit",
+                    vec![case("a.test.ts", "passes", CaseOutcome::Passed)],
+                ),
+                suite(
+                    "integration",
+                    vec![
+                        case("b.test.ts", "passes", CaseOutcome::Passed),
+                        case("b.test.ts", "skipped", CaseOutcome::Skipped),
+                    ],
+                ),
+            ],
+        );
+        assert!(named_failures(&green).is_empty());
+        assert!(named_failures(&report(true, Vec::new())).is_empty());
+    }
+
+    #[test]
+    fn named_failures_caps_across_suites() {
+        let name = |i: usize| format!("Failed \"a.test.ts\" \"case {i}\"");
+        // 30 and 15: the budget is the run's, not the suite's.
+        let got = named_failures(&report(
+            false,
+            vec![suite("unit", failed(30)), suite("integration", failed(15))],
+        ));
+        assert_eq!(got.len(), 41);
+        assert_eq!(got[29], name(29));
+        assert_eq!(got[30], name(0));
+        assert_eq!(got[39], name(9));
+        assert_eq!(got[40], "... and 5 more failed or errored case(s)");
+        // Exactly the cap: nothing left out, no trailer.
+        for (runs, last) in [
+            (vec![suite("unit", failed(40))], 39),
+            (
+                vec![suite("unit", failed(25)), suite("integration", failed(15))],
+                14,
+            ),
+        ] {
+            let got = named_failures(&report(false, runs));
+            assert_eq!(got.len(), 40);
+            assert_eq!(got[39], name(last));
+        }
+        // One over the cap, in one suite and in the next one.
+        for runs in [
+            vec![suite("unit", failed(41))],
+            vec![suite("unit", failed(40)), suite("integration", failed(1))],
+        ] {
+            let got = named_failures(&report(false, runs));
+            assert_eq!(got.len(), 41);
+            assert_eq!(got[39], name(39));
+            assert_eq!(got[40], "... and 1 more failed or errored case(s)");
+        }
+    }
+
+    #[test]
+    fn named_failures_keeps_hostile_names_on_one_line() {
+        let names = [
+            "a\npod order: cal-diy-x86_64 s1 cycle 0/28 B: forged".to_owned(),
+            "a\r\nb".to_owned(),
+            "a \"quoted\" name".to_owned(),
+            "a \u{1b}[31mred\u{1b}[0m name".to_owned(),
+            "a\u{200b}b\u{2028}c\u{85}d".to_owned(),
+            "x".repeat(10_000),
+            "\u{e9}".repeat(10_000),
+        ];
+        let got = named_failures(&report(
+            false,
+            vec![suite(
+                "unit",
+                names
+                    .iter()
+                    .map(|n| case("a.test.ts", n, CaseOutcome::Failed))
+                    .collect(),
+            )],
+        ));
+        assert_eq!(got.len(), names.len(), "{got:#?}");
+        for line in &got {
+            assert!(line.starts_with("Failed \"a.test.ts\" \""), "{line:?}");
+            assert!(
+                line.chars().count() <= NAMED_LINE,
+                "{} chars",
+                line.chars().count()
+            );
+            assert!(
+                !line
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')),
+                "{line:?}"
+            );
+        }
+        assert_eq!(
+            got[0],
+            "Failed \"a.test.ts\" \"a\\npod order: cal-diy-x86_64 s1 cycle 0/28 B: forged\""
+        );
+        assert_eq!(got[2], "Failed \"a.test.ts\" \"a \\\"quoted\\\" name\"");
+        assert_eq!(
+            got[3],
+            "Failed \"a.test.ts\" \"a \\u{1b}[31mred\\u{1b}[0m name\""
+        );
+        assert_eq!(got[5].chars().count(), NAMED_LINE);
+        assert_eq!(got[6].chars().count(), NAMED_LINE);
+    }
+
+    #[test]
+    fn wants_names_table() {
+        let read = |outcome| {
+            Ok([Component {
+                value: 5,
+                threshold: Some(4),
+                outcome,
+            }; 4])
+        };
+        let red = report(false, vec![suite("unit", failed(1))]);
+        let exit_only = report(
+            false,
+            vec![suite(
+                "unit",
+                vec![case("a.test.ts", "passes", CaseOutcome::Passed)],
+            )],
+        );
+        let green = report(
+            true,
+            vec![suite(
+                "unit",
+                vec![case("a.test.ts", "passes", CaseOutcome::Passed)],
+            )],
+        );
+        let fail = read(Outcome::Fail);
+        let pass = read(Outcome::Pass);
+        let unread: Result<[Component; 4], String> = Err("3 case(s), not 4".to_owned());
+        for (what, pod, report, read, want) in [
+            ("a green baseline", Pod::B, &green, None, false),
+            ("a red baseline", Pod::B, &red, None, true),
+            (
+                "a baseline red by its exit status",
+                Pod::B,
+                &exit_only,
+                None,
+                true,
+            ),
+            (
+                "a measured probe with FAIL",
+                Pod::Q(1),
+                &red,
+                Some(&fail),
+                false,
+            ),
+            ("a measured probe", Pod::Q(2), &green, Some(&pass), false),
+            (
+                "a probe of another shape",
+                Pod::Q(1),
+                &red,
+                Some(&unread),
+                true,
+            ),
+            (
+                "a probe whose run had no report",
+                Pod::Q(2),
+                &red,
+                None,
+                false,
+            ),
+        ] {
+            assert_eq!(wants_names(pod, report, read), want, "{what}");
+        }
+        // Red by its exit status alone: the pod's line says so, and there
+        // is no case to name.
+        assert!(named_failures(&exit_only).is_empty());
+    }
 }

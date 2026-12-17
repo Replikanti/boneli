@@ -9,8 +9,11 @@
 //! a command in another container writes nothing into it.
 //!
 //! Writes replace and never follow: a write at a path removes what lay
-//! beneath it and turns every file or symlink at a parent into a
-//! directory, so the map stays a tree. `copy_out` refuses a symlink at the
+//! beneath it and turns every file, symlink or skipped node at a parent
+//! into a directory, so the map stays a tree. A skipped node
+//! ([`Write::Skipped`]) is what the Linux export skips, an empty directory,
+//! a FIFO, a socket or a device: the export leaves it out and
+//! `export_with_skipped` lists it (ADR-089). `copy_out` refuses a symlink at the
 //! path or at a parent (ADR-004, D11) and a path beneath a mounted
 //! dependency, which is not part of the workspace (ADR-042, D5).
 
@@ -18,9 +21,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use boneli_app::{
-    Command, ContainerName, ExecResult, ExitStatus, LayerRef, Limits, Phase, Refusal, Refusals,
-    RelativePath, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals, TreePath,
-    overlapping_paths,
+    Command, ContainerName, ExecResult, ExitStatus, FaultOrigin, LayerRef, Limits, Phase, Refusal,
+    Refusals, RelativePath, Sandbox, SandboxError, SandboxId, SandboxSpec, ServiceRefusals,
+    SkippedKind, SkippedNode, TreePath, WorkspaceExport, overlapping_paths,
 };
 
 use crate::git::{Tree, pack_tree, unpack_tree};
@@ -36,6 +39,11 @@ pub enum Write {
     File(Vec<u8>),
     /// A symlink with this target, kept as written.
     Symlink(Vec<u8>),
+    /// A node the export skips and `export_with_skipped` lists (ADR-089,
+    /// D1). An `EmptyDirectory` is a directory with nothing in it; a later
+    /// write beneath any skipped node replaces it with a directory, as it
+    /// does a file at a parent. A seal copies none of them.
+    Skipped(SkippedKind),
 }
 
 /// A scripted program of a [`MemorySandbox`]: what running it returns and
@@ -97,7 +105,7 @@ struct Pod {
     services: Vec<Service>,
     /// Why the pod failed, once it has: a service's recorder was lost, or a
     /// service ended.
-    failed: Option<&'static str>,
+    failed: Option<(&'static str, FaultOrigin)>,
 }
 
 /// A sealed layer: its paths and what lay beneath them.
@@ -137,8 +145,19 @@ pub struct MemorySandbox {
     state: Mutex<State>,
 }
 
-fn failed(detail: String) -> SandboxError {
-    SandboxError::Failed { detail }
+fn failed(detail: String, origin: FaultOrigin) -> SandboxError {
+    SandboxError::Failed { detail, origin }
+}
+
+/// The adapter's own refusal, or the caller's: the host's (ADR-087).
+fn host(detail: String) -> SandboxError {
+    failed(detail, FaultOrigin::Host)
+}
+
+/// What the workload asked for or left does not fit: the workload's
+/// (ADR-087), as the Linux adapter judges the same refusal.
+fn workload(detail: String) -> SandboxError {
+    failed(detail, FaultOrigin::Workload)
 }
 
 /// Whether `inner` lies strictly beneath `outer`.
@@ -278,9 +297,34 @@ impl MemorySandbox {
         if let Some(pod) = lock(&self.state).sandboxes.get_mut(id) {
             for service in &mut pod.services {
                 service.refusals.complete = false;
-                pod.failed = Some("the recorder of a service's refused calls stopped early");
+                pod.failed = Some((
+                    "the recorder of a service's refused calls stopped early",
+                    FaultOrigin::Host,
+                ));
             }
         }
+    }
+
+    /// The workspace of `pod` in the snapshot format: its files, its
+    /// skipped nodes left out, and `Failed` for a symlink, which the format
+    /// cannot carry.
+    fn exported(pod: &Pod) -> Result<Vec<u8>, SandboxError> {
+        let mut tree = Tree::new();
+        for (path, node) in &pod.workspace {
+            match node {
+                Write::File(content) => {
+                    tree.insert(path.clone(), content.clone());
+                }
+                Write::Symlink(_) => {
+                    return Err(workload(format!(
+                        "{} is a symlink, which the in-memory snapshot format cannot carry",
+                        show(path)
+                    )));
+                }
+                Write::Skipped(_) => {}
+            }
+        }
+        Ok(pack_tree(&tree))
     }
 
     /// The live pod, if it has not failed.
@@ -289,8 +333,8 @@ impl MemorySandbox {
             .sandboxes
             .get(id)
             .ok_or(SandboxError::UnknownSandbox)?;
-        if let Some(why) = pod.failed {
-            return Err(failed(String::from(why)));
+        if let Some((why, origin)) = pod.failed {
+            return Err(failed(String::from(why), origin));
         }
         Ok(pod)
     }
@@ -330,7 +374,8 @@ impl MemorySandbox {
         }
         for (name, args) in &program.ends {
             if pod.services.iter().any(|s| named(&s.command, name, args)) {
-                pod.failed = Some("a service ended");
+                // A service the caller started: the workload's (ADR-087).
+                pod.failed = Some(("a service ended", FaultOrigin::Workload));
             }
         }
         Some(program)
@@ -340,7 +385,7 @@ impl MemorySandbox {
     fn check_command(state: &State, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
         let pod = Self::live(state, id)?;
         if !pod.has(&command.container) {
-            return Err(failed(format!(
+            return Err(host(format!(
                 "the pod has no container named {:?}",
                 command.container.as_str()
             )));
@@ -356,11 +401,11 @@ impl MemorySandbox {
         spec: &SandboxSpec,
     ) -> Result<(BTreeMap<TreePath, Write>, Vec<TreePath>), SandboxError> {
         let tree = unpack_tree(spec.workspace.as_bytes())
-            .map_err(|e| failed(format!("the workspace: {e}")))?;
+            .map_err(|e| host(format!("the workspace: {e}")))?;
         let mut mounts = Vec::new();
         for layer in &spec.dependencies {
             let known = state.layers.get(layer).ok_or_else(|| {
-                failed(format!(
+                host(format!(
                     "the layer {:?} is unknown or released",
                     layer.as_str()
                 ))
@@ -372,7 +417,7 @@ impl MemorySandbox {
                 .iter()
                 .find(|b| a == *b || beneath(a, b) || beneath(b, a))
             {
-                return Err(failed(format!(
+                return Err(workload(format!(
                     "the dependency paths {} and {} overlap",
                     show(a),
                     show(b)
@@ -384,7 +429,7 @@ impl MemorySandbox {
                 .keys()
                 .find(|p| *p == mount || beneath(p, mount) || beneath(mount, p))
             {
-                return Err(failed(format!(
+                return Err(workload(format!(
                     "the dependency path {} overlaps the workspace file {}: the mount would \
                      hide it",
                     show(mount),
@@ -402,7 +447,7 @@ impl MemorySandbox {
             .unwrap_or(u64::MAX)
             .saturating_add(1);
         if inodes > spec.limits.workspace_inodes {
-            return Err(failed(format!(
+            return Err(workload(format!(
                 "the workspace needs {inodes} inodes, workspace_inodes is {}",
                 spec.limits.workspace_inodes
             )));
@@ -430,7 +475,7 @@ fn over_cap(result: &ExecResult, cap: u64) -> Option<&'static str> {
 impl Sandbox for MemorySandbox {
     fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
         spec.check()
-            .map_err(|problem| failed(format!("{problem}")))?;
+            .map_err(|problem| failed(problem.to_string(), problem.origin()))?;
         let mut state = lock(&self.state);
         let (workspace, mounts) = Self::admit(&state, spec)?;
         let n = state.next;
@@ -469,11 +514,12 @@ impl Sandbox for MemorySandbox {
                 stdout: Vec::new(),
                 stderr: b"program not found".to_vec(),
                 refusals: Refusals::none(),
+                throttled: false,
             },
         };
         state.commands.push((id.clone(), command.clone()));
         match over_cap(&result, limits.output_bytes) {
-            Some(stream) => Err(failed(format!(
+            Some(stream) => Err(workload(format!(
                 "the command's {stream} passed output_bytes {}; it was killed",
                 limits.output_bytes
             ))),
@@ -487,7 +533,7 @@ impl Sandbox for MemorySandbox {
         let ran = self.run(&mut state, id, command);
         state.commands.push((id.clone(), command.clone()));
         let Some(program) = ran else {
-            return Err(failed(format!(
+            return Err(workload(format!(
                 "the service {:?} exited at once: program not found",
                 command.program
             )));
@@ -525,7 +571,7 @@ impl Sandbox for MemorySandbox {
         let pod = Self::live(&state, id)?;
         let path = TreePath::from(path);
         if let Some(mount) = pod.mount_of(&path) {
-            return Err(failed(format!(
+            return Err(workload(format!(
                 "{} is beneath the dependency mount at {}, which is not part of the workspace",
                 show(&path),
                 show(mount)
@@ -533,59 +579,71 @@ impl Sandbox for MemorySandbox {
         }
         match pod.blocked_parent(&path) {
             Some((parent, Write::Symlink(_))) => {
-                return Err(failed(format!(
+                return Err(workload(format!(
                     "the parent {} of {} is a symlink, which copy_out does not follow",
                     show(&parent),
                     show(&path)
                 )));
             }
-            Some((_, Write::File(_))) => return Err(SandboxError::NotFound),
+            Some((_, Write::File(_) | Write::Skipped(_))) => return Err(SandboxError::NotFound),
             None => {}
         }
         match pod.workspace.get(&path) {
             Some(Write::File(content)) => Ok(content.clone()),
-            Some(Write::Symlink(_)) => Err(failed(format!(
+            Some(Write::Symlink(_)) => Err(workload(format!(
                 "{} is a symlink, which copy_out does not follow",
                 show(&path)
             ))),
-            None => Err(SandboxError::NotFound),
+            Some(Write::Skipped(SkippedKind::EmptyDirectory)) | None => Err(SandboxError::NotFound),
+            Some(Write::Skipped(kind)) => Err(workload(format!(
+                "{} is a {kind:?}, not a file",
+                show(&path)
+            ))),
         }
     }
 
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
         let state = lock(&self.state);
+        Self::exported(Self::live(&state, id)?)
+    }
+
+    fn export_with_skipped(&self, id: &SandboxId) -> Result<WorkspaceExport, SandboxError> {
+        let state = lock(&self.state);
         let pod = Self::live(&state, id)?;
-        let mut tree = Tree::new();
-        for (path, node) in &pod.workspace {
-            match node {
-                Write::File(content) => {
-                    tree.insert(path.clone(), content.clone());
-                }
-                Write::Symlink(_) => {
-                    return Err(failed(format!(
-                        "{} is a symlink, which the in-memory snapshot format cannot carry",
-                        show(path)
-                    )));
-                }
-            }
-        }
-        Ok(pack_tree(&tree))
+        // A write beneath a skipped node removes it, so every listed
+        // empty directory holds nothing.
+        let mut skipped: Vec<SkippedNode> = pod
+            .workspace
+            .iter()
+            .filter_map(|(path, node)| match node {
+                Write::Skipped(kind) => Some(SkippedNode {
+                    path: path.clone(),
+                    kind: *kind,
+                }),
+                Write::File(_) | Write::Symlink(_) => None,
+            })
+            .collect();
+        skipped.sort_by(SkippedNode::tree_cmp);
+        Ok(WorkspaceExport {
+            workspace: Self::exported(pod)?,
+            skipped,
+        })
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
         let mut state = lock(&self.state);
         let pod = Self::live(&state, id)?;
         if pod.spec.phase != Phase::Prepare {
-            return Err(failed(format!(
+            return Err(host(format!(
                 "only a Prepare sandbox can be sealed, this one is {:?}",
                 pod.spec.phase
             )));
         }
         if paths.is_empty() {
-            return Err(failed(String::from("a seal needs at least one path")));
+            return Err(workload(String::from("a seal needs at least one path")));
         }
         if let Some((a, b)) = overlapping_paths(paths) {
-            return Err(failed(format!(
+            return Err(workload(format!(
                 "the paths {:?} and {:?} overlap",
                 a.as_str(),
                 b.as_str()
@@ -598,20 +656,21 @@ impl Sandbox for MemorySandbox {
         for path in paths {
             let path = TreePath::from(path);
             if pod.blocked_parent(&path).is_some() || pod.workspace.contains_key(&path) {
-                return Err(failed(format!(
+                return Err(workload(format!(
                     "{} or one of its parents is not a directory",
                     show(&path)
                 )));
             }
             let before = layer.nodes.len();
+            // A seal copies files and symlinks only (ADR-042, D6).
             layer.nodes.extend(
                 pod.workspace
                     .iter()
-                    .filter(|(p, _)| beneath(p, &path))
+                    .filter(|(p, node)| beneath(p, &path) && !matches!(node, Write::Skipped(_)))
                     .map(|(p, node)| (p.clone(), node.clone())),
             );
             if layer.nodes.len() == before {
-                return Err(failed(format!(
+                return Err(workload(format!(
                     "the workspace has no directory {}",
                     show(&path)
                 )));
@@ -628,7 +687,7 @@ impl Sandbox for MemorySandbox {
     fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
         let mut state = lock(&self.state);
         if !state.layers.contains_key(layer) {
-            return Err(failed(format!(
+            return Err(host(format!(
                 "the layer {:?} is unknown or released",
                 layer.as_str()
             )));
@@ -638,7 +697,7 @@ impl Sandbox for MemorySandbox {
             .iter()
             .find(|(_, pod)| pod.spec.dependencies.contains(layer))
         {
-            return Err(failed(format!(
+            return Err(host(format!(
                 "the layer {:?} is mounted by {:?}",
                 layer.as_str(),
                 id.as_str()

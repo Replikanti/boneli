@@ -74,6 +74,7 @@ mod jest_fixture;
 mod open_check;
 pub(crate) mod redact;
 mod twenty;
+mod unhandled;
 
 use super::{
     NODE, OciRootfs, POSTGRES, Scratch, USER, dial, environment, parent, platform, workspace_plus,
@@ -655,6 +656,430 @@ fn without_exclusions_removes_its_file() {
     }
 }
 
+/// `UNHANDLED_BLOCK` as a run with `CI=true` and without `NO_COLOR`
+/// prints it (tinyrainbow turns colors on for `CI`): escapes around and
+/// inside the header, one between `Unhandled` and `Errors`, and around
+/// the error's name.
+fn colored_block() -> String {
+    let block = UNHANDLED_BLOCK
+        .replacen(
+            "⎯⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯⎯",
+            "\x1b[31m\x1b[1m\x1b[7m⎯⎯⎯⎯⎯⎯ Unhandled\x1b[22m Errors ⎯⎯⎯⎯⎯⎯\x1b[27m\x1b[22m\x1b[39m",
+            1,
+        )
+        .replacen("TypeError:", "\x1b[31m\x1b[1mTypeError\x1b[22m:\x1b[39m", 1);
+    assert_ne!(block, UNHANDLED_BLOCK, "the sample moved");
+    block
+}
+
+/// A clean run, with no header in either stream, has no block (#259).
+#[test]
+fn unhandled_block_none_when_clean() {
+    let out = format!("....\n{SUMMARY}");
+    assert_eq!(unhandled::unhandled_block(out.as_bytes(), b""), None);
+    assert_eq!(unhandled::unhandled_block(b"", out.as_bytes()), None);
+    assert_eq!(unhandled::unhandled_block(b"", b""), None);
+}
+
+/// vitest writes the block to stderr and the summary to stdout: the
+/// block comes from its header on, in order.
+#[test]
+fn unhandled_block_from_stderr() {
+    let stderr = format!("stderr | some.test.ts\nnoise\n{UNHANDLED_BLOCK}");
+    let stdout = format!("....\n{SUMMARY}");
+    assert_eq!(
+        unhandled::unhandled_block(stdout.as_bytes(), stderr.as_bytes()).as_deref(),
+        Some(UNHANDLED_BLOCK)
+    );
+}
+
+/// A merged stream has the block on stdout only; with a block on both,
+/// stderr's is taken.
+#[test]
+fn unhandled_block_from_either_stream() {
+    let stdout = format!("....\n{UNHANDLED_BLOCK}{SUMMARY}");
+    assert_eq!(
+        unhandled::unhandled_block(stdout.as_bytes(), b"").as_deref(),
+        Some(format!("{UNHANDLED_BLOCK}{SUMMARY}").as_str())
+    );
+    let other = "⎯⎯ Unhandled Errors ⎯⎯\nthe other stream\n";
+    assert_eq!(
+        unhandled::unhandled_block(other.as_bytes(), UNHANDLED_BLOCK.as_bytes()).as_deref(),
+        Some(UNHANDLED_BLOCK)
+    );
+}
+
+/// With `CI=true` colors the escapes are stripped and the block is the
+/// plain sample's text.
+#[test]
+fn unhandled_block_strips_colors() {
+    let stderr = format!("\x1b[2mnoise\x1b[22m\n{}", colored_block());
+    assert_eq!(
+        unhandled::unhandled_block(b"", stderr.as_bytes()).as_deref(),
+        Some(UNHANDLED_BLOCK)
+    );
+}
+
+/// An escape that the buffer ends inside is dropped; nothing panics or
+/// loops.
+#[test]
+fn strip_csi_unterminated_escape() {
+    for tail in ["\x1b", "\x1b[", "\x1b[12", "\x1b[12;3"] {
+        let input = format!("keep\x1b[1m this\x1b[22m{tail}");
+        assert_eq!(
+            unhandled::strip_csi(input.as_bytes()),
+            b"keep this",
+            "{tail:?}"
+        );
+    }
+    // A byte that cannot belong to a sequence ends it, and is kept.
+    assert_eq!(unhandled::strip_csi(b"a\x1b[12\nb"), b"a\nb");
+    // An escape that does not start a CSI sequence is kept as it is.
+    assert_eq!(unhandled::strip_csi(b"a\x1b]b"), b"a\x1b]b");
+}
+
+/// Bytes that are not UTF-8 inside the block are replaced, not a panic.
+#[test]
+fn unhandled_block_survives_invalid_utf8() {
+    let mut stderr = b"\xff\xfe\n".to_vec();
+    stderr.extend_from_slice("⎯⎯ Unhandled Errors ⎯⎯\nbad ".as_bytes());
+    stderr.extend_from_slice(b"\xe2\x8e bytes\n");
+    let block = unhandled::unhandled_block(b"", &stderr).expect("a block");
+    assert_eq!(block, "⎯⎯ Unhandled Errors ⎯⎯\nbad \u{fffd} bytes\n");
+}
+
+/// A header followed by 200 lines, with a second header at line 12:
+/// exactly 40 lines from the first header, as the acceptance driver's
+/// script prints them.
+#[test]
+fn unhandled_block_is_capped() {
+    let output = capped_sample();
+    let block = unhandled::unhandled_block(output.as_bytes(), b"").expect("a block");
+    let lines: Vec<&str> = block.lines().collect();
+    assert_eq!(lines.len(), 40, "{block}");
+    assert_eq!(lines[0], CAP_HEADER);
+    assert_eq!(lines[1], "noise 1");
+    assert_eq!(lines[11], CAP_HEADER);
+    assert_eq!(lines[39], "noise 38");
+    assert!(block.ends_with("noise 38\n"), "{block}");
+}
+
+/// The header of the capped sample.
+const CAP_HEADER: &str = "⎯⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯⎯";
+
+/// A header, 200 noise lines and a second header after the tenth.
+fn capped_sample() -> String {
+    let mut output = format!("....\n{CAP_HEADER}\n");
+    for i in 1..=200 {
+        output.push_str(&format!("noise {i}\n"));
+        if i == 10 {
+            output.push_str(&format!("{CAP_HEADER}\n"));
+        }
+    }
+    output
+}
+
+/// The last line without a newline is part of the block.
+#[test]
+fn unhandled_block_without_final_newline() {
+    let stderr = "⎯⎯ Unhandled Errors ⎯⎯\nTypeError: the last line";
+    assert_eq!(
+        unhandled::unhandled_block(b"", stderr.as_bytes()).as_deref(),
+        Some(stderr)
+    );
+}
+
+/// The helper's block is what `WITHOUT_EXCLUSIONS` prints after its
+/// mark, byte for byte, on the clean, hit-B, capped and two-header
+/// samples, and on a last line without a newline.
+#[test]
+fn unhandled_block_matches_the_script() {
+    let scratch = Scratch::new("ub-parity");
+    let two = format!("....\n{UNHANDLED_BLOCK}{SUMMARY}{UNHANDLED_BLOCK}");
+    for output in [
+        format!("....\n{SUMMARY}"),
+        format!("....\n{UNHANDLED_BLOCK}{SUMMARY}     Errors  1 error\n"),
+        capped_sample(),
+        two,
+        String::from("....\n⎯⎯ Unhandled Errors ⎯⎯\nTypeError: no newline"),
+    ] {
+        let (printed, _, _) = without_exclusions_on(&scratch, &output, 1);
+        assert_eq!(
+            unhandled::unhandled_block(output.as_bytes(), b"").as_deref(),
+            unhandled_part(&printed),
+            "{output}"
+        );
+    }
+}
+
+/// The summary in plain mode: every failed or errored case named, at
+/// most 100 per suite (#333).
+fn summary_case(file: &str, name: &str, outcome: CaseOutcome) -> boneli_app::TestCase {
+    boneli_app::TestCase {
+        file: file.to_owned(),
+        name: name.to_owned(),
+        outcome,
+        failures: Vec::new(),
+    }
+}
+
+fn summary_report(cases: Vec<boneli_app::TestCase>) -> TestReport {
+    TestReport {
+        runs: vec![boneli_app::SuiteRun {
+            suite: "unit".to_owned(),
+            status: ExitStatus::Code(1),
+            cases,
+            refusals: boneli_app::Refusals::none(),
+        }],
+        green: false,
+    }
+}
+
+#[test]
+fn summary_output_is_unchanged_by_the_shared_helper() {
+    let got = driver::summary(
+        &redact::Out::plain(),
+        &summary_report(vec![
+            summary_case("a.test.ts", "passes", CaseOutcome::Passed),
+            summary_case("a.test.ts", "fails", CaseOutcome::Failed),
+            summary_case("b.test.ts", "skipped", CaseOutcome::Skipped),
+            summary_case("b.test.ts", "errs \"quoted\"", CaseOutcome::Errored),
+            summary_case("c.test.ts", "fails\nagain", CaseOutcome::Failed),
+        ]),
+    );
+    assert_eq!(
+        got,
+        "green false\n  suite unit Code(1): 5 cases in 3 files: passed 1, failed 2, \
+         errored 1, skipped 1; refusals 0 kind(s), complete true\
+         \n    Failed \"a.test.ts\" \"fails\"\
+         \n    Errored \"b.test.ts\" \"errs \\\"quoted\\\"\"\
+         \n    Failed \"c.test.ts\" \"fails\\nagain\""
+    );
+    // At most 100 named per suite, no trailer.
+    let many: Vec<boneli_app::TestCase> = (0..101)
+        .map(|i| summary_case("d.test.ts", &format!("case {i}"), CaseOutcome::Failed))
+        .collect();
+    let got = driver::summary(&redact::Out::plain(), &summary_report(many));
+    let named: Vec<&str> = got.lines().filter(|l| l.starts_with("    ")).collect();
+    assert_eq!(named.len(), 100);
+    assert_eq!(named[0], "    Failed \"d.test.ts\" \"case 0\"");
+    assert_eq!(named[99], "    Failed \"d.test.ts\" \"case 99\"");
+    assert_eq!(
+        got.lines().count(),
+        102,
+        "header, suite line, 100 names: {got}"
+    );
+}
+
+/// Only a failed suite command prints its block in quiet mode: a
+/// baseline or single test that did not exit 0 and holds a block.
+#[test]
+fn quiet_block_only_for_failed_suite_commands() {
+    let result = |status, block: bool| ExecResult {
+        status,
+        stdout: format!("....\n{SUMMARY}").into_bytes(),
+        stderr: if block {
+            colored_block().into_bytes()
+        } else {
+            Vec::new()
+        },
+        refusals: boneli_app::Refusals::none(),
+        throttled: false,
+    };
+    let cases = [
+        ("baseline unit", ExitStatus::Code(1), true, true),
+        ("single unit", ExitStatus::Code(1), true, true),
+        ("baseline unit", ExitStatus::Signal(9), true, true),
+        ("baseline unit", ExitStatus::TimedOut, true, true),
+        ("baseline unit", ExitStatus::Code(0), true, false),
+        ("baseline unit", ExitStatus::Code(1), false, false),
+        ("check lint", ExitStatus::Code(1), true, false),
+        ("pg_isready", ExitStatus::Code(1), true, false),
+        ("prisma generate", ExitStatus::Code(1), true, false),
+    ];
+    for (what, status, block, printed) in cases {
+        let got = unhandled::quiet_block(what, &result(status, block));
+        if printed {
+            assert_eq!(
+                got,
+                Some(format!(
+                    "replica acceptance: {what} exited {status:?}\n{UNHANDLED_MARK}\n\
+                     {UNHANDLED_BLOCK}"
+                )),
+                "{what} {status:?}"
+            );
+        } else {
+            assert_eq!(got, None, "{what} {status:?} {block}");
+        }
+    }
+}
+
+/// The two lines of jsdom 22.0.0's `requestAnimationFrame` the fifth
+/// prepare step of `replicas/cal-diy.toml` anchors its guard to (#259).
+const RAF_ANCHOR: &str = "    this.requestAnimationFrame = function (callback) {";
+const RAF_CONVERT: &str = "      callback = IDLFunction.convert(this, callback);";
+
+/// jsdom's `package.json` with `version` as given, at its place.
+fn jsdom_package(version: &str) -> String {
+    format!(
+        "{{\n  \"name\": \"jsdom\",\n  \"version\": \"{version}\",\n  \"description\": \
+         \"A JavaScript implementation of many web standards\"\n}}\n"
+    )
+}
+
+/// A minimal `Window.js` around the anchor pair, given line by line.
+fn window_js(pair: &[&str]) -> String {
+    let mut text = String::from(
+        "\"use strict\";\nfunction Window(options) {\n  const window = this;\n  \
+         let animationFrameCallbackId = 0;\n",
+    );
+    for line in pair {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str(
+        "\n      const handle = ++animationFrameCallbackId;\n      return handle;\n    };\n}\n",
+    );
+    text
+}
+
+/// The script of `replicas/cal-diy.toml`'s fifth prepare step as the
+/// loader renders it, so a wrong brace doubling fails here.
+fn jsdom_step() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../replicas/cal-diy.toml");
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let config = load(&operator(&text), &LoadPolicy::default()).expect("cal-diy.toml loads");
+    let step = config.prepare.steps.get(4).expect("a fifth prepare step");
+    assert_eq!(step.run.program, "/bin/sh");
+    assert_eq!(step.run.args.len(), 2, "{:?}", step.run.args);
+    assert_eq!(step.run.args[0].literal().as_deref(), Some("-c"));
+    step.run.args[1]
+        .literal()
+        .expect("a script without placeholders")
+}
+
+/// Runs the step's script under `/bin/sh` in `dir`, a fresh tree with
+/// `node_modules/jsdom` holding `package` (none when `None`) and
+/// `window`, with `PATH` as the step sets it: its exit code,
+/// `Window.js` afterwards, and whether `Window.js.boneli` is left.
+fn jsdom_step_on(dir: &Path, package: Option<&str>, window: &[u8]) -> (i32, Vec<u8>, bool) {
+    let jsdom = dir.join("node_modules/jsdom");
+    let file = jsdom.join("lib/jsdom/browser/Window.js");
+    let _ = fs::remove_dir_all(dir);
+    fs::create_dir_all(file.parent().expect("a parent")).expect("create the tree");
+    if let Some(package) = package {
+        fs::write(jsdom.join("package.json"), package).expect("write package.json");
+    }
+    fs::write(&file, window).expect("write Window.js");
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &jsdom_step()])
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .expect("run /bin/sh");
+    (
+        out.status.code().expect("an exit code"),
+        fs::read(&file).expect("read Window.js"),
+        jsdom.join("lib/jsdom/browser/Window.js.boneli").exists(),
+    )
+}
+
+/// jsdom 22.0.0 with the anchor pair once: the guard right after the
+/// convert line, the file otherwise byte for byte the same, no temporary
+/// file left.
+#[test]
+fn cal_diy_jsdom_step_patches_once() {
+    let scratch = Scratch::new("jsdom-once");
+    let before = window_js(&[RAF_ANCHOR, RAF_CONVERT]);
+    let (code, after, left) = jsdom_step_on(
+        &scratch.path("ws"),
+        Some(&jsdom_package("22.0.0")),
+        before.as_bytes(),
+    );
+    assert_eq!(code, 0);
+    assert!(!left, "Window.js.boneli is left");
+    let guard = format!("{}\n        return 0;\n      }}\n", unhandled::FRAME_GUARD);
+    let expected = before.replacen(
+        &format!("{RAF_CONVERT}\n"),
+        &format!("{RAF_CONVERT}\n{guard}"),
+        1,
+    );
+    assert_eq!(String::from_utf8(after).expect("UTF-8"), expected);
+}
+
+/// The step on its own output fails and leaves the file as it was.
+#[test]
+fn cal_diy_jsdom_step_refuses_a_second_run() {
+    let scratch = Scratch::new("jsdom-twice");
+    let dir = scratch.path("ws");
+    let package = jsdom_package("22.0.0");
+    let (code, once, _) = jsdom_step_on(
+        &dir,
+        Some(&package),
+        window_js(&[RAF_ANCHOR, RAF_CONVERT]).as_bytes(),
+    );
+    assert_eq!(code, 0);
+    let (code, twice, _) = jsdom_step_on(&dir, Some(&package), &once);
+    assert_ne!(code, 0);
+    assert_eq!(twice, once);
+}
+
+/// Another jsdom, the version only in another field or a nested object,
+/// or no `package.json`: the step fails and leaves the file as it was.
+#[test]
+fn cal_diy_jsdom_step_refuses_another_version() {
+    let scratch = Scratch::new("jsdom-version");
+    let window = window_js(&[RAF_ANCHOR, RAF_CONVERT]);
+    let packages = [
+        Some(jsdom_package("25.0.1")),
+        Some(String::from(
+            "{\n  \"name\": \"jsdom\",\n  \"description\": \"22.0.0\",\n  \"version\": \
+             \"25.0.1\",\n  \"engines\": {\n    \"version\": \"22.0.0\",\n    \"node\": \
+             \">=16\"\n  }\n}\n",
+        )),
+        None,
+    ];
+    for (i, package) in packages.iter().enumerate() {
+        let (code, after, _) = jsdom_step_on(
+            &scratch.path(&i.to_string()),
+            package.as_deref(),
+            window.as_bytes(),
+        );
+        assert_ne!(code, 0, "{package:?}");
+        assert_eq!(after, window.as_bytes(), "{package:?}");
+    }
+}
+
+/// The anchor absent, twice, a look-alike (a trailing space, a tab
+/// indent, a no-break space) or the convert line not right after it: the
+/// step fails and leaves the file as it was.
+#[test]
+fn cal_diy_jsdom_step_refuses_a_changed_anchor() {
+    let scratch = Scratch::new("jsdom-anchor");
+    let trailing = format!("{RAF_ANCHOR} ");
+    let tab = RAF_ANCHOR.replacen("    ", "\t", 1);
+    let nbsp = RAF_ANCHOR.replacen(' ', "\u{a0}", 1);
+    let windows = [
+        window_js(&[RAF_CONVERT]),
+        window_js(&[RAF_ANCHOR, RAF_CONVERT, RAF_ANCHOR, RAF_CONVERT]),
+        window_js(&[&trailing, RAF_CONVERT]),
+        window_js(&[&tab, RAF_CONVERT]),
+        window_js(&[&nbsp, RAF_CONVERT]),
+        window_js(&[RAF_ANCHOR, "", RAF_CONVERT]),
+    ];
+    let package = jsdom_package("22.0.0");
+    for (i, window) in windows.iter().enumerate() {
+        let (code, after, _) = jsdom_step_on(
+            &scratch.path(&i.to_string()),
+            Some(&package),
+            window.as_bytes(),
+        );
+        assert_ne!(code, 0, "{window}");
+        assert_eq!(after, window.as_bytes(), "{window}");
+    }
+}
+
 #[test]
 #[ignore = "network: pulls node:22 and postgres:17 from Docker Hub and one npm package through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn node_fixture_end_to_end() {
@@ -1022,7 +1447,7 @@ fn node_fixture_end_to_end() {
     });
     println!("replica acceptance: file hidden/throws.test.js: {throws:?}");
     assert!(
-        matches!(&throws, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        matches!(&throws, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
         "{throws:?}"
     );
     let late = timed("file hidden/late.test.js", || {
@@ -1120,7 +1545,7 @@ fn node_fixture_end_to_end() {
             pods.test(&pod, &run("h"), &Selection::Baseline)
         });
         match (&got, expect) {
-            (Err(ReplicaError::NoReport { detail }), "disagree") => {
+            (Err(ReplicaError::NoReport { detail, .. }), "disagree") => {
                 assert!(detail.contains("disagree"), "{detail}");
             }
             (Ok(report), "failed") => {
@@ -1308,6 +1733,13 @@ impl Sandbox for PlacementTimer {
 
     fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
         self.pod.export(id)
+    }
+
+    fn export_with_skipped(
+        &self,
+        id: &SandboxId,
+    ) -> Result<boneli_app::WorkspaceExport, SandboxError> {
+        self.pod.export_with_skipped(id)
     }
 
     fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {

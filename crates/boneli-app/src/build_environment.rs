@@ -1765,7 +1765,9 @@ impl BuildEnvironment<'_> {
             };
         let (extended, workspace) = self.extended(&base, &files)?;
         // The tally's broker makes this an `Agent` pod: the sandbox gives
-        // a `Verify` pod none (ADR-042, D2; D12).
+        // a `Verify` pod none (ADR-042, D2; D12). Its scratch storage is
+        // emptied as a `Verify` pod's is, so its runs see what a gate
+        // pod's will (ADR-086, D1).
         let tally = self
             .tally
             .open()
@@ -2402,8 +2404,10 @@ impl BuildEnvironment<'_> {
                     g => format!("{kind}-g{g}"),
                 };
                 // P1 takes the tally's broker, and so is an `Agent` pod: the
-                // sandbox gives a `Verify` pod none (ADR-042, D2; D12). P2's
-                // case reports nothing and stays `Verify`.
+                // sandbox gives a `Verify` pod none (ADR-042, D2; D12); its
+                // scratch storage is emptied as a `Verify` pod's is
+                // (ADR-086, D1). P2's case reports nothing and stays
+                // `Verify`.
                 let tally = match pod_kind {
                     PlantPod::PassFail => Some(
                         self.tally
@@ -3134,7 +3138,7 @@ fn probe_files(places: &[ProbePlace], plant: CodeCheck) -> Vec<ProbeFile> {
         .iter()
         .map(|p| ProbeFile {
             path: p.path.clone(),
-            base: p.content.as_bytes().to_vec(),
+            base: Some(p.content.as_bytes().to_vec()),
             planted: planted(&p.content, plant).into_bytes(),
         })
         .collect()

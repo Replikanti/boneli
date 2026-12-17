@@ -59,7 +59,23 @@ pub(crate) enum Fault {
     NextSealWaits,
     /// A seal took [`Fault::NextSealWaits`] and waits.
     SealWaiting,
+    /// A cleanup after a failure (the teardown of a refused `create`, the
+    /// destroy after a failed first check, the removal of a failed seal's
+    /// partial copy) reports a failure after it ran.
+    CleanupFails,
+    /// The first check of a new pod hits for the workload, as a verified
+    /// OOM kill of an anchor would.
+    WorkloadHitInCreate,
+    /// The mountinfo a failed start reads shows the cgroup2 hierarchy
+    /// remounted with `pids_localevents` since the pod's `create`.
+    RemountedLocalEvents,
 }
+
+/// The line [`Fault::RemountedLocalEvents`] appends: a later mount at
+/// `/sys/fs/cgroup`, which wins over the one before it.
+#[cfg(test)]
+const REMOUNT_LINE: &[u8] =
+    b"999 1 0:26 / /sys/fs/cgroup rw,nosuid shared:4 - cgroup2 cgroup2 rw,nsdelegate,pids_localevents\n";
 
 /// The injected faults.
 #[derive(Debug, Default)]
@@ -141,6 +157,32 @@ impl Faults {
         if self.has(Fault::KeeperFailsInCreate) {
             pod.fail_keeper(5);
         }
+        if self.has(Fault::WorkloadHitInCreate) {
+            pod.fail_for_the_workload("an injected hit of the workload's");
+        }
+    }
+
+    /// The mountinfo a failed start read, with [`REMOUNT_LINE`] after it
+    /// under [`Fault::RemountedLocalEvents`].
+    pub(crate) fn mountinfo(
+        &self,
+        read: Result<Vec<u8>, boneli_sys::Error>,
+    ) -> Result<Vec<u8>, boneli_sys::Error> {
+        read.map(|mut m| {
+            if self.has(Fault::RemountedLocalEvents) {
+                m.extend_from_slice(REMOUNT_LINE);
+            }
+            m
+        })
+    }
+
+    /// What a cleanup after a failure gave, or under
+    /// [`Fault::CleanupFails`] a failure after it ran.
+    pub(crate) fn cleaned(&self, cleaned: Result<(), String>) -> Result<(), String> {
+        if self.has(Fault::CleanupFails) {
+            return Err(String::from("an injected cleanup failure"));
+        }
+        cleaned
     }
 
     pub(crate) fn service_started(&self, child: &Child) {
@@ -269,6 +311,17 @@ impl Faults {
     pub(crate) fn exec_started(&self, _: &mut Child, _: &AtomicBool) {}
 
     pub(crate) fn created(&self, _: &Pod) {}
+
+    pub(crate) fn mountinfo(
+        &self,
+        read: Result<Vec<u8>, boneli_sys::Error>,
+    ) -> Result<Vec<u8>, boneli_sys::Error> {
+        read
+    }
+
+    pub(crate) fn cleaned(&self, cleaned: Result<(), String>) -> Result<(), String> {
+        cleaned
+    }
 
     pub(crate) fn service_started(&self, _: &Child) {}
 

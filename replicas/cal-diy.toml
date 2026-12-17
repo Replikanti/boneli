@@ -104,6 +104,31 @@ wall_ms = 60000
 output_bytes = 65536
 environment = {}
 
+# jsdom's closed-window guard, backported into the hoisted jsdom 22.0.0
+# that vitest's jsdom environment loads (#259, ADR-090). In 22.0.0,
+# `requestAnimationFrame` has no check for a window that `close()` has
+# torn down: a frame requested after the environment's teardown starts a
+# new 60 Hz timer, and when its callback throws, jsdom's error report
+# reads `location` of the closed window and throws `Cannot read
+# properties of null (reading '_location')` from `Window.js:392`. That
+# uncaught error ended full unit runs with exit 1 while every case
+# passed (15 of 1,534 runs). jsdom itself returns 0 from
+# `requestAnimationFrame` once the document is gone since 31.0.0; the
+# three lines below do the same. Frames on an open window are unchanged,
+# and a callback that throws there still fails the run (the acceptance's
+# rejection probe pins it). The step runs after the install, so the
+# patched file is sealed with `node_modules`. It fails, and nothing is
+# sealed, unless the hoisted jsdom is 22.0.0, the two anchor lines are
+# there exactly once, in that order, and the guard is not: a pin with
+# another jsdom must drop or redo this step, which then fails, never
+# passes.
+[[prepare.step]]
+container = "app"
+run = ["/bin/sh", "-c", "set -eu; p=node_modules/jsdom; f=$p/lib/jsdom/browser/Window.js; grep -q -x -F '  \"version\": \"22.0.0\",' $p/package.json; a='    this.requestAnimationFrame = function (callback) {{'; b='      callback = IDLFunction.convert(this, callback);'; g='      if (window._document === undefined) {{'; [ \"$(grep -c -x -F \"$a\" $f)\" = 1 ]; [ \"$(grep -c -x -F \"$g\" $f || true)\" = 0 ]; awk -v a=\"$a\" -v b=\"$b\" -v g=\"$g\" '{{ print }} p == a && $0 == b {{ print g; print \"        return 0;\"; print \"      }}\"; n++ }} {{ p = $0 }} END {{ exit (n != 1) }}' $f > $f.boneli; mv $f.boneli $f; [ \"$(grep -c -x -F \"$g\" $f)\" = 1 ]"]
+wall_ms = 60000
+output_bytes = 65536
+environment = { PATH = "/usr/bin:/bin" }
+
 [prepare.seal]
 paths = []
 discover = "node_modules"
@@ -292,17 +317,38 @@ excluded_files_arm64 = ["packages/features/bookings/lib/handleNewBooking/test/re
 wall_ms = 2400000
 output_bytes = 8388608
 min_passed = 4086
-# Not excluded (#259): an unhandled error that vitest attributed to a
-# file under `packages/ui/components/editor/` ended 2 of 143 full unit
-# runs with exit 1 and every case passed, both on arm64, once in a
-# baseline and once in the run without its exclusions (replica-acceptance
-# runs 48193913753 and 48149736999). The one printed text is a jsdom
-# animation-frame timer reading `location` of a window already torn
-# down. The two hits named two different files, so no exclusion can
-# name evidence that it removes the failure (ADR-058 D5). Re-open #259
-# at the next baseline that goes red, or run without its exclusions that
-# exits 1, from such an error: the driver prints the error's block, and
-# if it names the same file again, that file is excluded with evidence.
+# Not excluded (#259, ADR-090): an uncaught `TypeError: Cannot read
+# properties of null (reading '_location')` from jsdom's animation-frame
+# loop (`runAnimationFrameCallbacks`, then `Window.get location`) ended
+# full unit runs with exit 1 while every case passed, on both legs: 4 of
+# 214 runs without the exclusions printed it (replica-acceptance runs
+# 48462022045, 48638283037, 49468705848 and 49573703854, 2026-12-09 to
+# 2026-12-16), 11 of 1,106 pod-order baselines ended with the same exit
+# and a clean report, and the 214 judged baselines of that period were
+# green: 15 of 1,534 runs pooled (0.98 %). Before that, 2 of 143 full
+# unit runs (48149736999, 48193913753). No file is excluded: vitest runs each
+# test file in a process of its own here (`pool: "forks"`, isolated), so
+# each named file is an occurrence of its own, and four files have been
+# named (`Editor.test.tsx`, `users-public-view.test.tsx`,
+# `EditLocationDialog.test.tsx`, `AddVariablesDropdown.test.tsx`), so the
+# cause is code they share and no exclusion has evidence that it removes
+# the failure (ADR-058 D5). The cause is jsdom 22.0.0's: a frame
+# requested after the window's teardown, whose callback throws. The
+# fifth prepare step backports jsdom 31.0.0's closed-window guard, which
+# removes it.
+# Re-open #259 when any full unit run (a judged baseline, the run without
+# its exclusions, or a pod-order baseline) prints an unhandled-error block
+# that holds `reading '_location'` together with
+# `runAnimationFrameCallbacks`. Expected after the guard: none. A hit
+# means the guard missed a route: vitest resolved another jsdom, the
+# frame came from a window the guard does not see, or a frame callback
+# closed the window while other frames of its tick were pending (the
+# step backports jsdom 31.0.0's request guard, not its clearing of
+# pending frames at close; ADR-090 D2). A block with another
+# error after teardown (jsdom's `queueMicrotask` report, a
+# `ReferenceError` from a timer) is a new issue. No exclusion follows
+# from a block unless it names one file and that file's run on its own
+# reproduces the error.
 #
 # Not excluded (#248): the case `handleMarkNoShow > Core Functionality >
 # should mark multiple attendees as no-show` in

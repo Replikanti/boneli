@@ -13,7 +13,7 @@ use core::fmt;
 
 use boneli_domain::RunId;
 
-use crate::sandbox::SandboxId;
+use crate::sandbox::{FaultOrigin, SandboxId};
 
 /// Where the data comes from: seed data in the repository or an anonymized
 /// snapshot. Opaque here; the adapter decides which forms it accepts. The
@@ -84,7 +84,39 @@ pub enum DataError {
     Failed {
         /// What went wrong, as the adapter reports it.
         detail: String,
+        /// Whose the failure is (ADR-087): the database server's own
+        /// answer, or a sandbox failure of the workload's, is the
+        /// workload's; the adapter's, the sandbox's own or the host's
+        /// files the host's.
+        origin: FaultOrigin,
+        /// A command of the adapter ended at its wall limit
+        /// (`ExitStatus::TimedOut`): a clock ended it, which a starved host
+        /// causes too, so a caller judges it by its clock rule (ADR-087,
+        /// D6).
+        timed_out: bool,
     },
+}
+
+impl DataError {
+    /// Whose the failure is (ADR-087): a handle or a run id the adapter
+    /// does not know is the caller's, the host's; a `Failed` its own.
+    pub fn origin(&self) -> FaultOrigin {
+        match self {
+            DataError::UnknownSnapshot | DataError::UnknownCopy | DataError::InvalidRunId => {
+                FaultOrigin::Host
+            }
+            DataError::Failed { origin, .. } => *origin,
+        }
+    }
+
+    /// Whether a clock ended the failure (ADR-087, D6): a command of the
+    /// adapter that ended at its wall limit.
+    pub fn timed_out(&self) -> bool {
+        match self {
+            DataError::UnknownSnapshot | DataError::UnknownCopy | DataError::InvalidRunId => false,
+            DataError::Failed { timed_out, .. } => *timed_out,
+        }
+    }
 }
 
 impl fmt::Display for DataError {
@@ -95,7 +127,7 @@ impl fmt::Display for DataError {
             DataError::InvalidRunId => {
                 f.write_str("the adapter cannot make a copy for this run id")
             }
-            DataError::Failed { detail } => write!(f, "the data snapshot failed: {detail}"),
+            DataError::Failed { detail, .. } => write!(f, "the data snapshot failed: {detail}"),
         }
     }
 }

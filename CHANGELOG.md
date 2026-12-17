@@ -2541,9 +2541,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `tsconfig.<name>.json`, `jsconfig.json`), which vite's library build
   takes from the nearest folder, at any depth, in the reproduction test and the fix
   before any pod, and a pod whose open adds one beside files of the
-  checkout (rule R6 next to ADR-079's open check) (ADR-077, D6). The
-  driver judges every replica's opens as the gates do on Twenty too,
-  printing through the redacted output.
+  checkout, a node the export skips included (rule R6 next to ADR-079's
+  open check, read as R2, R3 and R5 read the listing of ADR-089)
+  (ADR-077, D6). The driver judges every replica's opens as the gates do
+  on Twenty too, printing through the redacted output, which counts what
+  an open wrote, listed or left outside the workspace and names none of
+  it.
   `replica-acceptance` runs the three replicas on both architectures
   (its timeout 150 minutes, about 4 times the slowest job, Cal.diy on
   arm64 at 35 min 52 s; Twenty's at most 17 min 13 s); `oci-acceptance` skips
@@ -2638,6 +2641,87 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   that artifacts share now finds `base64` in `/usr/bin` or `/bin`, so an
   image without a merged `/usr` (Alpine) has the tools too. An agent's
   configuration still declares no check.
+- `boneli_app::FaultOrigin` (ADR-087, proposed): `SandboxError::Failed`,
+  `DataError::Failed` and `ReplicaError::{Prepare, Setup, Data,
+  NoReport, Failed}` carry whose failure they are, `Host` or `Workload`,
+  and each of the three types has `origin()`. Every adapter sets it where
+  the error is made, by exhaustive matches over `tree::Problem` and
+  `boneli_sys::Error`; cleanup after a failure keeps the first failure's
+  variant, origin and clock mark, a failed destroy alone is the host's, an
+  OOM kill read across a statistics keeper gap is the host's, and a
+  pod's anchor that a verified OOM group kill ended is the workload's,
+  as that kill is; a file type the export's walk does not know (ADR-089)
+  is the host's. A command
+  that cannot start is the workload's only when the pod's own limit
+  refused something while it ran: `EAGAIN` when the `max` count of the
+  pod's `pids.events.local` rose, `ENOMEM` when its `memory.events`
+  `oom` count did, both read before the start and after the failure
+  (`pids.events.local` opened beneath the pod's cgroup for each read, so
+  a pod holds no descriptor past ADR-042 D10's budget); on
+  a kernel without `pids.events.local` (before 6.13, so the 6.1 floor)
+  or under `pids_localevents`, which a failed start reads from
+  mountinfo again, every `EAGAIN` start is the host's.
+  `E2BIG` and a failed `execve` of the runner's shim are the host's; a
+  copy-in is the workload's only for the source tree's content and the
+  tmpfs limits the caller set; a spec's brokers, layers and user, an
+  `open` of a `Prepare` pod or of a `Verify` pod with a broker, a
+  `prepare` with the wrong brokers and a `prepare` with artifacts on a
+  runner that fetches none (`Failed`, no longer `Config`) are the
+  host's. `ReplicaError::{Prepare, Setup, Data, Failed}` and
+  `DataError::Failed` carry `timed_out`, set when a clock ended the step
+  or the adapter's own command (ADR-087 D6); `Unhealthy` reads as
+  clock-ended. `ExecResult` gains `throttled`: whether the pod's own
+  CPU limit held it back while the command ran (the Linux adapter reads
+  `nr_throttled` of the pod's `cpu.stat` before and after, without a
+  held descriptor). A command of the adapter's own at its wall limit
+  (`rm`, the read of a report, `find`, a plant, the probe's look, write
+  and read-back, its create and removal of a file the base lacks
+  (ADR-091), the scratch reset of ADR-086, the data adapter's seed
+  file writes, an append of a registered dump that `transfer_ms` cut) is
+  the workload's
+  when the pod was throttled and the host's when it was not, and a
+  timed-out report read is no longer `NoReport`; under a suite exit the
+  verdict does not judge it leaves the run to its status. The scripts
+  that open a file of the pod's open it once, read and write, and use
+  the descriptor only when it is a regular file, so a FIFO fails them
+  at once; a plant writes its temporary file through one exclusive
+  create (`mktemp -u`, `set -C`). `boneli_sys::Cgroup` gains
+  `pids_max_hits()`, `pids_max_hits_rechecked()`, `mountinfo()`,
+  `memory_oom_events()` and `cpu_throttled()`. The `Sandbox` and `Replica` contracts check one
+  host and one workload failure each, with four mutants, hold three
+  refusals of a runner's call to the host, and gain the clauses
+  `prepare-broker-is-the-runners` and `exec-unthrottled` with their
+  mutants. Split
+  from #311 (part 2a of #15) so the port change is reviewed on its own.
+  `TreeError::into_sandbox()` replaces its `From` conversion.
+- The onboarding benchmark's harness, part 2 of #15 (ADR-078, still
+  proposed, D3 to D9): `boneli-acceptance`'s `tests/support/bench/` reads
+  the private run file and list (`BONELI_BENCH_RUN`, `BONELI_BENCH_LIST`,
+  with `boneli-toml` under the token file's rules; errors name the field,
+  never a value), keeps one row at a time on the private out directory
+  (`BONELI_BENCH_OUT`, `FileLock`), runs a row through `run_row` (fetch,
+  operator build and hand check of a public row, agent build, check run),
+  classes it from a closed set with `clock_bound` through recording
+  wrappers beside `Metered`, and writes a private block and a `rows.tsv`
+  record of numbers and enums. `bench::row`, `bench::preflight` and
+  `bench::aggregate` (`#[ignore]`) run it by hand; the aggregate pools
+  the records by the superseded and host rules into a type with no row
+  text and withholds the block when a line names a drawn row or holds a
+  secret (the token, the playbook's texts, the draw salt). The draw order
+  comes from a private salt the list carries with its round and the
+  harness checks against that round's SHA-256 commitment in
+  `DRAW_COMMITMENTS`; the salt is published with its round's aggregate,
+  and a later playbook version draws as a new round with a fresh salt
+  committed before its draw. A round names a new playbook version or
+  states why not, its records carry it, and the aggregate refuses another
+  round's records. A port error voids a row exactly when its typed origin
+  is the host's (ADR-087); no detail is read. A replica error with its
+  clock mark (`ReplicaError::timed_out()`, ADR-087 D6) makes the row
+  `clock_bound` whatever its origin, in place of the `Prepare` and
+  `Unhealthy` variants. The sandbox target's
+  `agent::env_builder::bench_row_scripted` runs the fixture as a row with
+  a scripted agent in `oci-acceptance`. The token file reader moved to
+  `tests/support/private_file.rs` so both targets share it.
 - The env builder's vitest rows, part 1 of #15 (ADR-078, proposed, D1
   and D2): `boneli-replica-toml`'s `DataPlan` names the image `open`
   pulled for the `[data]` container (`image`), and both roots of
@@ -2715,13 +2799,156 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   detail and J5's on the plant file name a planted case that did not
   fail as reported passed, reported skipped or missing from the report,
   and the snapshot dodges' rows require "passed".
+- Code-check statuses with what the gate observed (#296 part 1, ADR-084
+  proposed): `FixChecks::lint` and `typecheck` are now
+  `boneli_domain::CodeCheckStatus`, whose `Passed` carries the number of
+  changed files the per-fix probe planted, `Failed` a `Findings` or
+  `SwitchedOff { missed }`, `Unknown` its cause (`Outcomes`,
+  `ProbeBroken`) and `NotConfigured` its reason (`NotDeclared`,
+  `NotProbed`, `NoPlace`, `Unprobeable`, `NotRead`, `SetupChangedPlace`,
+  `TooManyPlaces`), every count a `NonZeroU32`; `fix_gate` judges each
+  by its case, so the gate's
+  verdicts do not change. Until the probe lands in part 2, the verifier
+  reports a check that is clean on the fix as `NotConfigured(NotProbed)`,
+  so no code check is `Passed` without it. The run log goes to format
+  version 5 with these statuses as objects, a count of 0 and a `NotRead`
+  that missed more places than it planted refused; version 4 logs are
+  refused by their version. The pull request names the case and the reason with
+  counts only, and `Passed` reads "clean; read every changed file it
+  could be probed in: N". The domain corpus gains nine fix scenarios,
+  one per case and reason not yet in it, so the replay gate renders each.
+- The per-fix code-check probe (#296 part 2, ADR-084 accepted): after
+  the fix gate's last test pod, when the three test fields pass and a
+  declared check is clean on the fix, `boneli-verifier-replica` plants
+  ADR-080's findings into each file the fix changes that can carry them
+  (`boneli_app::check_probe::fix_places`, the size rule on the planted
+  bytes, strictly below 1,048,576 B since Biome skips a file at its
+  `files.maxSize`), one pod per file up to 4 (`PER_FIX_PLACES`), else one
+  pod for all, through `Replica::probe_checks`; a check clean in pod B
+  that missed a file the base holds gets one more pod on the base with
+  the same plants, padded to the planted fix's size
+  (`check_probe::planted_padded`) so a file the fix grows past a check's
+  size limit is skipped on the base too and stays `NotRead`, shared when
+  both checks missed the same files. In a tree whose typecheck family is
+  TypeScript only, a changed JavaScript file counts as `Unprobeable` for
+  the typecheck. A check
+  is `Passed { places }` only when it reported its plant in every such
+  file; a plant it reports on the base and not with the fix is
+  `Failed(SwitchedOff)`, which fails the gate; other misses, files setup
+  changed, more than 4 files, files that cannot be planted and none at
+  all are `NotConfigured` with their reason. The gate checks
+  `check_commands` against the declared checks before any pod, and every
+  probe error, a run set that is not one per declared check and a skip
+  list that is not a subsequence of the files given fail the job, naming
+  the pod. `NotRead`'s counts are one checked value,
+  `boneli_domain::Misses` (more misses than places cannot be built); the
+  run log's form and version stay. `verifier::gates_end_to_end` has 94
+  pods with three probe fixes (a file no check reads, a file only the
+  lint reads, a fix that switches the lint off for its file), and
+  `replica::cal_diy` times the probe's three pods on Cal.diy.
+- `Verify` pods start their runs with empty scratch storage (#299,
+  ADR-086, accepted): the pod adapter runs `RESET_SCRIPT` in the first
+  container right after the setup steps and again as the last exec of
+  `open` and `open_checked` (`probe_checks` once, after setup, when a
+  check after setup follows). It empties `/tmp` and `/dev/shm`, refuses
+  a System V IPC object and makes the report's folder and the suites'
+  and checks' literal `HOME` and `TMPDIR` beneath them again; anything
+  else fails the open as `Setup` with none of the script's output, and
+  the pod is destroyed. An `Agent` pod with the tally's broker, the env
+  builder's counted and P1 pods, is reset as a `Verify` pod is and
+  refused as one when a service runs in the first container, so a
+  configuration whose suites need what setup left in `/tmp` or `HOME` is
+  refused at build time; every other `Agent` pod and `Prepare` pods keep
+  what they wrote. Five `Replica` contract clauses with fixtures
+  `open_scratch` and `stuck_scratch` and nine mutants: 174 clauses and
+  235 mutant cases.
+  `verifier::gates_end_to_end` gains four fixes whose open leaves a
+  preload outside the workspace (106 `Verify` pods with the per-fix
+  probe's fixes), the jest fixture a
+  forged transform-cache plant, and the shipped replicas' driver prints
+  what each open left before each reset and requires only the folders
+  the reset made after the open. Both resets together took at most
+  0.215 s per pod on the shipped replicas on both legs
+  (`replica-acceptance` runs 49712926715, 49734405072, 49818041892 and
+  49830535293).
+- `Sandbox::export_with_skipped` and `Replica::export_with_skipped` (#305
+  part 1, ADR-089, proposed): the workspace `export` gives and, from the
+  same walk under the same freeze, the nodes the export skips, each
+  FIFO, socket and device and each directory that holds no name, at its
+  path with its kind, in git tree order. Mount points and what lies
+  beneath them are not listed. Each listed node is charged as an empty
+  file at its path against the export's byte cap. `export` is unchanged
+  and the gates do not call the new method yet (part 2). Contract clauses
+  `export-with-skipped-agrees-with-export`, `export-lists-skipped-nodes`
+  (Sandbox), `export-with-skipped-agrees`,
+  `export-with-skipped-lists-nodes` and
+  `closed-pod-export-with-skipped-is-unknown` (Replica), each with a
+  mutant, and regression mutants for a listing of the wrong kinds, in
+  byte order, with filled directories or with mount points: 179 clauses
+  and 240 mutant cases.
+- `Replica::probe_checks` can plant a file the workspace lacks and says
+  which given files each run's whole output names (#314 part 1, ADR-091
+  proposed): `ProbeFile::base` is an `Option`, `None` meaning nothing is
+  at the path; the pod adapter creates the file and its missing
+  directories before the checks (`PROBE_CREATE`), removes exactly those,
+  deepest first, before services and setup (`PROBE_REMOVE`, which fails
+  the probe when a check wrote into one; the files go in reverse creation
+  order, so two new files in one new directory write back), and after
+  setup creates it
+  again only where nothing is at the path (`PROBE_LOOK_ABSENT`), else
+  names it in `skipped`. `ProbedChecks::named` holds, per run, the given
+  files whose path the run's whole standard error or standard output
+  names at a diagnostic location of line 1 or more, or as a whole line
+  with such a `line:column` line under it, so ESLint's `0:0` report of a
+  file it did not lint names nothing (`boneli_app::output_names`, before
+  the cut to the tail). Two
+  `Replica` contract clauses with ten mutants: 181 clauses and 250
+  mutant cases. No gate uses either yet: the verifier and the env
+  builder pass `Some(base)` and ignore `named`.
 
 ### Changed
 
+- The gates read every pod through `Replica::export_with_skipped` (#305
+  part 2, ADR-089) and judge the nodes the export skips (empty folders,
+  FIFOs, sockets, devices) as additions of the open: R2, R3 and R5 in
+  every pod, R4 after pod B, where a listed node passes only as the same
+  node (path and kind) of B's listing or beneath a folder B's exported
+  additions make generated; B's listing makes no folder generated. A
+  listing out of tree order is a job failure. `judge_open` takes the
+  listing and pod B's `OpenAdded`. Closes ADR-079 known limit 3:
+  `verifier::gates_end_to_end`'s FIFO and empty-folder fixes now fail
+  the job at pod F's open with no run, and the replica driver judges the
+  same 26 planted nodes with the gates' own rules instead of running the
+  replica's runner on them. ADR-089 accepted on replica-acceptance run
+  49938370755 and oci-acceptance run 49938370935: one check with the
+  listing took at most 0.63 s per Cal.diy pod (M1, pass line 6.4 s), two
+  base opens list the same nodes on both replicas and legs (Cal.diy one
+  empty `.vite-temp`, Documenso none; M2), and 26 of 26 planted cells per
+  leg are refused by R2 (M3).
 - The build log format goes to version 2 (ADR-080, D8): it adds
   `ChecksProbed`, and a version 1 log is refused by its version. A build
   log holds at most 194 events (162 before), and the longest
   `ChecksProbed` line is bounded by 278,528 B.
+- The patch policy counts range directives also as each tool reads them
+  (#313, ADR-085, accepted; amends ADR-083 D2, D3 and D4). Next to
+  ADR-083's four balances per tool, four more count only the range
+  tokens that tool reads where they stand: ESLint a `/*` label, oxlint
+  that or the first text of a line's first `//`, Biome the first text of
+  a comment or a continuation line followed by a category, each spelled
+  exactly and ended by a space, a tab, a vertical tab, a form feed, `*/`
+  or the line end, and none behind an opener inside a line comment. A
+  start or end token the base holds in prose, a string or a commented-out
+  comment no longer offsets a range a fix moves (ADR-083 known limit 6),
+  and the new balances read as the tools do: an `eslint-enable` whose
+  rule list is empty (`, ''` and `-- why` included) ends every ESLint
+  range (a start moved past such an end that closed two open starts is
+  refused, ADR-083 known limit 2, its bare-end half), oxlint keeps a rule
+  range open past a bare end and reads `eslint-enable -- reason` as a
+  rule end, and Biome nests identical starts. On the 767 merged human fixes
+  the policy refuses 124 before and after, the same kinds for every
+  fix; ADR-083's synthetic edits add no refusal. Rule lists moved
+  between two ranges of one tool still pass (ADR-083 known limit 2).
+  The log format does not change and the verdict bound stays.
 - The patch policy refuses a fix that widens a base range directive or
   makes one live or inert (#304, ADR-083, accepted; amends ADR-081 D1, D2
   and D4). A range start, a range end or an ESLint configuration comment
@@ -3288,6 +3515,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `boneli-verifier-replica` (#316, ADR-088): a base link that leaves the
+  workspace by any name of the container's root but `workspace` now leaves
+  no fix on its base judgeable, and so does a target the base-link rule
+  cannot follow that is absolute. Before, such a link failed closed and
+  protected only the paths it entered before it left, so a link elsewhere
+  in the tree that came back through `/proc/self/cwd/...`, the pod's
+  `/dev/fd`, or a link of the image could be sent to another file by a
+  fix the gates passed. Both gates now end in a `JobFailure` before any
+  pod on such a base, and on a base whose link ends in the container's
+  root (`/`, `..` at the top), beneath which a reader reaches `/proc` all
+  the same. 0 of the 200 most-starred TypeScript
+  and JavaScript repositories hold such a link (measured at planning), and
+  the shipped replicas hold none. `runner_paths::check` is public, and the
+  replica acceptance driver runs it on each replica's base with no change
+  (`Judge::base_links`), which must pass.
+
 - `boneli-acceptance` test `support::tally::tests::a_failed_read_marks_the_record`
   (#306) no longer fails beside the tests that run the fixture `git`.
   It dropped the peer of a socket pair and expected the next read to
@@ -3765,3 +4008,33 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lock and an abandoned pin descriptor are free at once while a child
   holds a copy of it, that `remove` unlinks before it unlocks, and that
   every lock file is `O_CLOEXEC`.
+- Cal.diy's unit runs no longer end on jsdom 22.0.0's `_location` error
+  (#259, ADR-090, accepted on 306 runs with 0 hits; amends ADR-058 D10 and ADR-071 D3). A frame
+  requested after a test file's window was torn down started a new
+  timer, and when its callback threw, jsdom's error report read
+  `location` of the closed window and threw an uncaught `TypeError`, so
+  vitest exited 1 with every case passed (15 of 1,534 full unit runs,
+  both legs, four different files named). A fifth prepare step in
+  `replicas/cal-diy.toml` backports jsdom 31.0.0's closed-window guard
+  (`requestAnimationFrame` returns 0 once the document is gone) into the
+  sealed jsdom, and fails, sealing nothing, unless that jsdom is 22.0.0
+  and its anchor lines are there exactly once. No test file is excluded,
+  and the re-open rule in the configuration now names the error's
+  signature. `replica::cal_diy` probes the patched jsdom in its main pod
+  (no frame after `close()`, frames before it unchanged, vitest resolves
+  that copy) next to a control copy without the guard, which must still
+  throw, and the rejection probe gets a third case, a frame callback that
+  throws on an open window, which must still fail the run. The
+  `pod-order` chain prints a failed suite command's unhandled-error block
+  above its pod line (`unhandled::quiet_block`: colors stripped, at most 40
+  lines). Fourteen host-less tests pin the block helpers and the step
+  script, the script taken from the configuration as the loader renders
+  it.
+- The `pod-order` chain (#333) names the failed and errored cases of a
+  red baseline or a red excluded-file run above its pod's line, as
+  `Failed "<file>" "<name>"`, at most 40 per run with the count left
+  out, each on one line of at most 600 characters. A probe run names its
+  cases only when its report could not be read, since its failed
+  components are the measurement. Rows, timings and the summary are
+  unchanged. The replica driver's summary shares the helper and prints
+  as before, pinned by a test.

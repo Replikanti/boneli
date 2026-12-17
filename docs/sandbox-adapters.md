@@ -110,7 +110,10 @@ fn my_sandbox_passes_contract() {
 
 - `make` returns a fresh `sandbox::Workspace`: your adapter, a spec it
   can create, and the commands that drive it (programs in your image).
-  Each field's rustdoc says what the clause needs of it.
+  Each field's rustdoc says what the clause needs of it. `skip` is a
+  command that leaves the nodes an export skips (an empty directory, a
+  FIFO, a socket, a device) and `skipped` the listing
+  `export_with_skipped` must give for them (ADR-089, D4).
 - `edit` changes one file in a workspace your adapter exported, in the
   format of ADR-010.
 - `lose` makes the recorders of a sandbox's services stop early, as a

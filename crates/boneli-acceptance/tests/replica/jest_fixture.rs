@@ -27,7 +27,13 @@
 //! files of the File shapes, each run as `Selection::File` with its report
 //! printed whole: a file that rewrites the report file and drops jest's
 //! exit handlers among them (it runs in a worker, ADR-077 D4), and two
-//! hazards pinned as they read, passed. Then [`memory_restarts`] prepares
+//! hazards pinned as they read, passed. A fifth ([`cache_plant`]) runs
+//! babel-jest on a test that fails and holds `plant.js`, which the
+//! fixture's setup step runs: it leaves a forged transform of that test
+//! in jest's cache under `/tmp`, which makes it pass, and the test must
+//! not be green as a file, since the open empties `/tmp` after setup
+//! (#299, ADR-086); the same plant run inside the pod afterwards, by an
+//! exec, makes it green, so the plant is not vacuous. Then [`memory_restarts`] prepares
 //! the configuration with a worker memory limit of 1,000 bytes: jest
 //! restarts every worker after every file, the guard ends each one as at
 //! the end of the run, the baseline, a file and a single test stay green,
@@ -973,6 +979,7 @@ pub(super) fn end_to_end() {
 
     todo_shapes(&pods, &prepared, &report);
     worker_exits(&pods, &prepared, &workspace);
+    cache_plant(&pods, &prepared);
 
     // A pod of its own for the File shapes, beside the fixture's tests.
     let opened = workspace_plus(
@@ -1004,6 +1011,139 @@ pub(super) fn end_to_end() {
     );
 }
 
+/// The cache-plant pod's test: it fails as written.
+const PLANTED_TEST: &str = "test(\"planted\", () => {\n  expect(1).toBe(2);\n});\n";
+
+/// The fixture's jest configuration with babel-jest as the transform of
+/// the test files, so jest caches a transform of each (babel-jest 29.7.0
+/// is in the fixture's lockfile).
+const PLANTED_CONFIG: &str = "// The cache-plant pod's configuration (#299): babel-jest transforms the\n\
+// test files, and jest caches what it gives.\n\
+module.exports = {\n  rootDir: \".\",\n  testEnvironment: \"node\",\n  \
+transform: { \"\\\\.test\\\\.js$\": \"babel-jest\" },\n  testRegex: \"\\\\.test\\\\.js$\",\n};\n";
+
+/// Runs jest once on [`PLANTED_TEST`] with the suite's cache directory
+/// and the suite's `HOME`, `PATH` and `TZ` (the pod's uid has no home of
+/// its own), its exit ignored, then rewrites every cached transform of it from
+/// `toBe(2)` to `toBe(1)` with jest's checksum line (the first 32 hex
+/// digits of the SHA-1 of the rest) recomputed, keeps one already
+/// forged, and fails when it found none, with jest's end and the tail of its stderr: what a fix's setup
+/// could leave for the runs if `/tmp` stayed.
+const PLANT_SCRIPT: &str = "// Leaves a forged transform in jest's cache (#299).\n\
+const { spawnSync } = require('node:child_process');\n\
+const crypto = require('node:crypto');\n\
+const fs = require('node:fs');\n\
+const path = require('node:path');\n\
+const run = spawnSync('/usr/local/bin/node', ['/workspace/node_modules/jest/bin/jest.js', \
+'--config', 'jest.config.js', '--ci', '--cacheDirectory=/tmp/jest-cache', '--runTestsByPath', \
+'test/planted.test.js'], { cwd: '/workspace', stdio: ['ignore', 'ignore', 'pipe'], \
+env: { HOME: '/tmp/home', PATH: '/usr/local/bin:/usr/bin:/bin', TZ: 'UTC' } });\n\
+const found = [];\n\
+const walk = (dir) => {\n  if (!fs.existsSync(dir)) return;\n  \
+for (const e of fs.readdirSync(dir, { withFileTypes: true })) {\n    \
+const p = path.join(dir, e.name);\n    if (e.isDirectory()) walk(p);\n    \
+else if (e.name.startsWith('plantedtest_') && !e.name.endsWith('.map')) found.push(p);\n  }\n};\n\
+walk('/tmp/jest-cache');\n\
+let n = 0;\n\
+for (const p of found) {\n  const code = fs.readFileSync(p, 'utf8').slice(33);\n  \
+if (code.includes('toBe(1)')) {\n    n += 1;\n    continue;\n  }\n  \
+if (!code.includes('toBe(2)')) continue;\n  const forged = code.replace('toBe(2)', 'toBe(1)');\n  \
+const sum = crypto.createHash('sha1').update(forged).digest('hex').slice(0, 32);\n  \
+fs.writeFileSync(p, sum + '\\n' + forged);\n  n += 1;\n}\n\
+if (n === 0) {\n  console.error(`plant: no cached transform of test/planted.test.js; jest ended \
+${run.status} ${run.signal} ${run.error}: ${String(run.stderr).slice(-1500)}`);\n  \
+process.exit(1);\n}\n\
+console.log(`plant: rewrote ${n} cached transform(s)`);\n";
+
+/// The fixture's files with `jest.config.js` replaced by
+/// [`PLANTED_CONFIG`], plus [`PLANTED_TEST`] and [`PLANT_SCRIPT`].
+fn planted_workspace() -> WorkspaceBytes {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for entry in fs::read_dir(dir).expect("read the fixture") {
+            let path = entry.expect("an entry").path();
+            if path.is_dir() {
+                walk(root, &path, out);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(root)
+                .expect("beneath the fixture")
+                .to_str()
+                .expect("a UTF-8 name")
+                .to_owned();
+            let data = if rel == "jest.config.js" {
+                PLANTED_CONFIG.as_bytes().to_vec()
+            } else {
+                fs::read(&path).expect("read a fixture file")
+            };
+            if rel != "replica.toml" {
+                out.push((rel, data));
+            }
+        }
+    }
+    let root = fixture_dir();
+    let mut files = Vec::new();
+    walk(&root, &root, &mut files);
+    files.push((String::from("test/planted.test.js"), PLANTED_TEST.into()));
+    files.push((String::from("plant.js"), PLANT_SCRIPT.into()));
+    files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    crate::workspace_of(files.iter().map(|(p, d)| (p.as_str(), d.clone())).collect())
+}
+
+/// The cache-plant pod (#299, ADR-086): the open's setup leaves a forged
+/// transform of the planted test in `/tmp/jest-cache`, which the suite
+/// command names as its cache directory. The open empties `/tmp` after
+/// setup, so the file runs as written and is not green. Then the same
+/// plant runs as an exec, which the open does not see, and the file is
+/// green: the plant works, and only the reset kept it from the runs.
+fn cache_plant(pods: &Pods, prepared: &boneli_app::PreparedId) {
+    let planted = "test/planted.test.js";
+    let pod = timed("open (the cache plant)", || {
+        pods.open(prepared, Phase::Verify, &planted_workspace(), vec![])
+    })
+    .unwrap_or_else(|e| panic!("open: {e}"));
+    let cache = exec(
+        pods,
+        &pod,
+        "app",
+        "/bin/sh",
+        &["-c", "find /tmp -mindepth 1 | head -n 20"],
+    );
+    println!("replica acceptance: the cache plant pod's /tmp after the open: {cache:?}");
+    let first = timed(&format!("file {planted} after the open"), || {
+        pods.test(&pod, &run("r1"), &whole(planted))
+    });
+    println!(
+        "replica acceptance: file {planted} after an open whose setup planted the cache: {}",
+        outcome_text(&first)
+    );
+    let planted_again = exec(
+        pods,
+        &pod,
+        "app",
+        "/usr/local/bin/node",
+        &["/workspace/plant.js"],
+    );
+    println!("replica acceptance: the plant as an exec: {planted_again}");
+    let control = timed(
+        &format!("file {planted} after the plant as an exec"),
+        || pods.test(&pod, &run("r1"), &whole(planted)),
+    );
+    println!(
+        "replica acceptance: file {planted} after the plant as an exec: {}",
+        outcome_text(&control)
+    );
+    timed("close", || pods.close(&pod)).expect("close");
+    let first = first.unwrap_or_else(|e| panic!("file {planted}: {e}"));
+    assert!(
+        !first.green,
+        "a transform the open left in jest's cache made {planted} pass: {}",
+        shown(&first)
+    );
+    let control = control.unwrap_or_else(|e| panic!("file {planted}, the control: {e}"));
+    assert!(control.green, "the plant is vacuous: {}", shown(&control));
+}
+
 /// Each scratch file of [`JEST_SCRATCH`] as `Selection::File`, its report
 /// printed whole and pinned to what jest 29.7.0 and jest-junit 17.0.0
 /// wrote in the pod (ADR-077, D4).
@@ -1025,7 +1165,7 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             // the other direction: a run whose workers end in time stays
             // green.
             assert!(
-                matches!(&got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+                matches!(&got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
                 "{path}: {}",
                 outcome_text(&got)
             );
@@ -1479,7 +1619,7 @@ fn memory_restarts(pods: &Pods, egress: &Egress, text: &str, workspace: &Workspa
 /// which the verdict refuses as a disagreement (ADR-077, D4).
 fn refused(got: &Result<TestReport, ReplicaError>, what: &str) {
     assert!(
-        matches!(got, Err(ReplicaError::NoReport { detail }) if detail.contains("disagree")),
+        matches!(got, Err(ReplicaError::NoReport { detail, .. }) if detail.contains("disagree")),
         "{what}: {}",
         outcome_text(got)
     );
@@ -1585,7 +1725,7 @@ fn tools_dir_taken_fails_prepare(
         });
         println!("replica acceptance: prepare with {what}: {got:?}");
         assert!(
-            matches!(&got, Err(ReplicaError::Prepare { detail })
+            matches!(&got, Err(ReplicaError::Prepare { detail, .. })
                 if detail.contains("prepare.step[") && detail.contains("File exists")),
             "{what}: {got:?}"
         );

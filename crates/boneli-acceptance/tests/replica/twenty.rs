@@ -1055,8 +1055,8 @@ pub(super) fn twenty() {
             scratch_dir: "packages/twenty-server/boneli-scratch",
             scratch_suffix: ".spec.ts",
             rejection_probe: None,
+            frame_probe: None,
             code_checks: None,
-            skipped_probe: None,
         },
     );
 }

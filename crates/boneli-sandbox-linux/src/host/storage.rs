@@ -868,6 +868,12 @@ fn reads_thaw_on_success_and_error() {
     thawed("copy_out");
     host.adapter.export(&id).expect("export");
     thawed("export");
+    let listed = host
+        .adapter
+        .export_with_skipped(&id)
+        .expect("export_with_skipped");
+    assert_eq!(listed.skipped.len(), 1, "the FIFO: {listed:?}");
+    thawed("export_with_skipped");
     host.adapter.seal(&id, &[path("d")]).expect("seal");
     thawed("seal");
     assert_eq!(
@@ -881,6 +887,9 @@ fn reads_thaw_on_success_and_error() {
     let why = detail(host.adapter.export(&id));
     assert!(why.contains("\"g\""), "{why}");
     thawed("an export that fails");
+    let why = detail(host.adapter.export_with_skipped(&id));
+    assert!(why.contains("\"g\""), "{why}");
+    thawed("an export_with_skipped that fails");
     detail(host.adapter.seal(&id, &[path("none")]));
     thawed("a seal that fails");
 }

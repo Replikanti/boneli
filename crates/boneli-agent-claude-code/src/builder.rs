@@ -327,6 +327,7 @@ mod tests {
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 refusals: Refusals::none(),
+                throttled: false,
             };
             programs.push(program(&command, result, 0));
         }
@@ -339,6 +340,7 @@ mod tests {
             stdout: claude.stdout,
             stderr: claude.stderr,
             refusals: Refusals::none(),
+            throttled: false,
         };
         programs.push(program(&command, result, claude.runs_ms));
         let mut unique: std::collections::BTreeMap<(String, Vec<String>), Program> =

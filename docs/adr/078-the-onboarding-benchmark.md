@@ -329,6 +329,420 @@ uses 29 %.
   files sent 16 lines each. The cause and the adjustment are above;
   without that suite the same files sent 3,464 = 433 × 8.
 
+### D3. The selection rule
+
+The 18 drawn rows come from a pool of public GitHub repositories, in an
+order fixed before anyone looks at a candidate, screened by public
+criteria; the screen, the draw and the list are private (scope decision
+of 2026-12-12). This PR fixes the order and the skip classes the list
+counts; the screen that applies them, and the PostgreSQL criterion's
+lexical form, follow in part 3 as D10.
+
+- **Pool:** GitHub's repository search `language:TypeScript
+  stars:>=500 pushed:>=<draw date − 90 days> archived:false fork:false`
+  on the draw date. 500 and 90 are chosen floors against toy and
+  abandoned projects; no part of a row's result depends on them. On
+  2026-12-12 the query counted 6,828 repositories (6,824 earlier that
+  day: the pool drifts and is fixed by the draw).
+- **Order:** ascending SHA-256 of `<salt>/<owner>/<name>` in lowercase
+  ASCII. The salt is 64 lowercase hex characters, 32 random bytes of the
+  operator's system drawn before any candidate was looked at; this
+  repository carries only its commitment, the SHA-256 of the 64
+  characters with no line break, in `DRAW_COMMITMENTS`
+  (`tests/support/bench/mod.rs`), one entry per round: round 1, this
+  draw, is `f72f8fa070961228a7221bf2fc7dcfb6e8942fff61943ba1e287ddd3f14a4dd6`
+  (commit and reveal, operator at STOP of review run 1 on PR #311). Why:
+  the pool query, the criteria, the commit rule and the draw date are
+  public, so a public salt would let anyone, the playbook's author
+  included, recompute the list before it is drawn; a secret salt fixed
+  by its hash keeps the order committed before the pool exists without
+  making the list public. The salt is a private input like the list: the
+  list names its `round` and carries its `salt`, the harness refuses a
+  round with no entry and a salt whose SHA-256 is not that round's entry,
+  never prints it (its `Debug` form hides it) and holds it as a secret of
+  the guards of `bench::row` and `bench::aggregate` (D8). It is published
+  with its round's aggregate (part 4 of #15), so anyone can check it
+  against the commitment and recompute that round's order; from then on
+  the order is public, so it orders no later draw (D9). The operator
+  keeps it in the private repository and in a private backup: a lost
+  salt means the draw cannot be repeated or checked.
+- **Rounds.** Each later playbook version that draws (D9) is a new
+  round: a fresh salt of 32 random bytes, its commitment appended to
+  `DRAW_COMMITMENTS` by a pull request merged before that round's draw
+  date, so it is fixed before the round's pool exists, and the pool,
+  screen and commit rule of this section on its own draw date. Entries
+  are never changed or removed. Why not the next 18 of round 1's order:
+  once round 1's salt is published with its aggregate, anyone can
+  compute that order and so the next 18, which a playbook written after
+  the publication could then be tuned on; keeping the salt private until
+  the last round that draws from it is measured would hold back the
+  check of round 1 for as long as any later version is measured, with no
+  bound. A repository drawn in an earlier round is `excluded` (below).
+  A round is tied to its playbook version: its list names every earlier
+  round's version and, when its own is one of them, states why (D4); a
+  second draw under one version unstated would let a draw be repeated
+  until it suits. Each round's records go to an out directory of their
+  own and are pooled alone (D8).
+- **Screen** in that order until 18 pass. Each candidate is counted
+  once, under the first criterion it fails, in this order: `excluded`
+  (the two public rows and their mirrors, template repositories, any
+  repository drawn in an earlier round, and any repository the
+  playbook's author configured by hand or looked at while writing the
+  frozen playbook version, attested by the operator),
+  `license` (no OSI-approved `spdx_id`), `lockfile` (no
+  `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml` at the root),
+  `test_files` (not 1 to 512 files by the runners' default names: above
+  `MAX_COUNTED_FILES` = 512 every build fails by construction, ADR-072
+  D13), `no_postgres`, `postgres_image`, `other_database` (D10),
+  `other_service` (always 0: "no other service" means no other database
+  engine, STOP 1 decision 5 on #15), `runner` (neither vitest nor
+  `node:test`, the two runners with plant templates, ADR-072 D7) and
+  `undetermined` (the screen could not decide within its bounds: fails
+  closed). The order puts cheap checks first and decides only where a
+  skip is counted; a pass needs every criterion. Nothing filters on how
+  likely a candidate is to pass.
+- **Commit:** the default branch's last commit at or before 00:00 UTC of
+  the draw date.
+- **Fallback, fixed before the draw.** Step 1: `stars:>=200`, pushed
+  within 90 days; step 2: `stars:>=200`, pushed within 365 days. Each
+  step's pool holds the previous one and walks only its new candidates,
+  in the same order, after every earlier one (sizes on 2026-12-12: 6,828,
+  11,887 and 15,924). Stars go first because the 90-day window keeps
+  lockfiles that still install. After step 2 the run takes fewer rows
+  and says so (`exhausted`): at half green, 18 rows give a 95 % Wilson
+  interval of 29.0-71.0 % and 6 rows 18.8-81.2 %, so more steps would buy
+  less than they cost in screen time.
+
+### D4. The run file and the list
+
+Both are the operator's private files, kept in the private repository
+and named by variables; this repository holds their formats and invented
+fixtures only. Both follow the token file's rules (`open_private`:
+absolute, a regular file owned by the user, mode 0600 or 0400), must be
+UTF-8 and are read with `boneli-toml` (no float, no date type, a key
+outside the format refused). Every error names the file's variable, the
+row and the field, never a value or an unknown key's name
+(`list_errors_show_no_value`).
+
+- **The run file** (`BONELI_BENCH_RUN`, at most 4,096 bytes: its keys
+  take about 160): `format = 1`, `[agent] playbook_version`
+  (`sha256-<16 lowercase hex>`, the form `playbook_version` gives) and
+  `round` (from 1: the list's round, which every record carries), and
+  `[host] class` (`dev` or `vm`) and `build_duration_ms` in
+  [30,000,000, 86,400,000]. The floor is the fixture's build duration
+  (ADR-072 D14, the smallest pods); a value over one day is a typo. It
+  holds everything a row needs besides the list, so the public rows run
+  before any list exists.
+- **The list** (`BONELI_BENCH_LIST`, at most 65,536 bytes: 18 rows of
+  about 250 bytes and the header take under 5 KiB): `format`, `round`
+  (1 for the first draw, a round `DRAW_COMMITMENTS` holds, D3), `salt`
+  (64 lowercase hex characters whose SHA-256 is that round's entry),
+  `drawn` (a valid `YYYY-MM-DD`),
+  `playbook_version` (frozen at the draw), `earlier_versions` (the
+  playbook versions of rounds 1 to `round - 1`, one each, absent or
+  empty in round 1) and `same_version_because` (one line of 1 to 200
+  printable ASCII characters, given exactly when `playbook_version` is
+  one of `earlier_versions`: a round names a new version or states why
+  not, and the reason is published with the aggregate, so a draw
+  repeated under one version is stated where its result is), `step` (0
+  to 2), `exhausted`
+  (only at step 2), `[screen]` with `pool`, `screened` and the ten skip
+  counts of D3, and `[[row]]` tables with `id`, `url`, `commit`, `step`
+  and `other_images`. It holds exactly 18 rows `p01` to `p18` in that
+  order; only an exhausted list may hold 0 to 17. A URL is exactly
+  `https://github.com/<owner>/<name>` (owner `[A-Za-z0-9-]{1,39}`, name
+  `[A-Za-z0-9._-]{1,100}`, not `.` or `..`, no `.git`), so a look-alike
+  host, a suffix or a path is refused, not normalized. A commit is 40
+  lowercase hex characters; a row's step is at most the list's. No
+  repository appears twice (ASCII case-insensitive, as GitHub names
+  are) and none is a public row's, whose owner and name come from
+  `replicas/*.toml`. The rows are in draw order: steps never decrease,
+  and within a step the salted hashes ascend. `screened` is the rows
+  plus the ten skip counts and at most `pool`; an exhausted list
+  screened the whole pool.
+- **Which files a row needs** (`BONELI_BENCH_ROW`: exactly `cal-diy`,
+  `documenso` or `p01` to `p18`, nothing around it): a public row the run
+  file only; a drawn row both, with one playbook version and one round, checked before
+  any fetch; a playbook directory whose version is not the run file's is
+  refused before the first pod.
+
+### D5. Agent settings and host settings
+
+Each record carries two SHA-256 hashes over a canonical text of
+settings.
+
+- **Agent settings**, equal for every row the aggregate pools: model
+  `sonnet`, `--max-turns 40`, 2 USD and 30 min per job, 16 attempts and
+  32 USD per build (as 2026-12-09 on #15 and ADR-072 D14), the claude
+  pin's version, `BENCH_CATALOGUE` and the playbook version.
+- **Host settings:** the run file's `[host]`. All drawn rows carry one
+  host hash.
+- **A host change after the public rows.** They keep their records from
+  the earlier host while no clock bound them (`clock_bound` false): no
+  `OverBudget` on duration, no agent exec or suite run that ended
+  `TimedOut`, and no replica error with its clock mark
+  (`ReplicaError::timed_out()`, ADR-087 D6: a prepare, setup or data
+  step, a command of the replica or data adapter's own at its wall
+  limit, and every `Unhealthy`, whose wait ends at `health_ms`), in the
+  agent build or in the row's own check run of a `Ready` configuration.
+  The mark binds the clock whatever the error's origin; the origin still
+  decides the class (D7). A prepare that failed for another reason (an
+  image the configuration pinned that does not exist) binds none. A
+  clock-bound one runs again on the drawn rows' host first. Why: each public row carries its
+  own same-host control, the operator build and hand check (void host if
+  not green, D7), and a clock that never bound did not end the row;
+  drawn rows have no hand configuration, so one qualified host is their
+  only control. The rule saves up to 2 × 32 = 64 USD against rerunning
+  both. Residual: a case's own runner timeout (vitest's 5 s) is no clock
+  the record sees; the same-host hand check bounds it for the suites it
+  runs.
+- **The host's build duration** is `16 × (1,800,000 + T_trial) +
+  T_judge` ms (2026-12-09 on #15), with T_trial and T_judge measured on
+  the host by the scripted Cal.diy attempt of its qualification run.
+  Worked estimate for a host of runner class (ADR-058 D10: install
+  129-165 s, unit baseline 193-243 s; ADR-072's +100 s per counted run):
+  T_trial ≈ 190 s + 430 s = 620 s, T_judge ≈ 860 s + 960 s = 1,820 s, so
+  16 × 2,420 s + 1,820 s = 40,540 s, written 40,800,000 ms. An estimate
+  until the host measures it.
+- **Qualification bar:** `Ready` on the first attempt with each counted
+  unit baseline at most 1.5 × the runners' slowest, 1.5 × 243 s = 365 s.
+  Chosen: on the dev host Cal.diy's slowest case took 5.6 s in a 3-CPU
+  pod whose unit baseline was 655 s (2.70 × 243 s); scaled to 1.5 × it is
+  about 3.1 s, 38 % under vitest's 5 s timeout, if case times scale with
+  the suite, which the bar tests.
+
+### D6. The policy, the row and its criteria
+
+- **Policy per row:** `cal-diy` runs under `acceptance_policy()`, as
+  2026-12-09 says; `documenso` and every drawn row under
+  `bench_policy()`, the same plus Documenso's node:24 and postgres:15.
+  Documenso's limits are within Cal.diy's maxima.
+- **Budget per row:** 16 attempts, 32 USD and the run file's
+  `build_duration_ms` (`row_budget`).
+- **What a row runs** (`run_row`, `tests/support/bench/row.rs`):
+  1. Fetch the commit on the host (`GitCli`, HTTPS) and count its files by
+     the runners' default names (`test_name_matches` over
+     `PLANT_TEMPLATES`).
+  2. A public row runs the operator build with its shipped
+     configuration, then a check run of it; if either is not green the
+     row is void for the host and no agent build starts, so the model
+     costs nothing.
+  3. The agent build: `ClaudeCodeBuilder` with the playbook directory of
+     the env builder's live run.
+  4. For a `Ready` agent build, one check run of the adopted
+     configuration in a fresh `Verify` pod; its files come from the
+     report (D2's `report_files`); none, or an unmappable one,
+     gives coverage unknown. No per-file pods: Cal.diy would take 451.
+  5. The class, `clock_bound`, then the private block, then the record.
+     Nothing is written before the class, so a row that panics leaves no
+     record and runs again.
+- **Green, the headline:** the agent build is `Ready` within 16
+  attempts with origin `Agent`, its events show the judge ran (`judged`),
+  and its check run is green. N counts green rows of 2 + k.
+- **The public rows' verdicts of 2026-12-09**, reported beside their
+  class and not counted in N: Cal.diy passes with `Ready`, every file
+  with a passed case under the hand check run also passed under the
+  agent's, and a lowest-pass sum of at least 4,277 = 61 + 112 + 4,086
+  (the hand minimums) + 18 (`reschedule.test.ts`, which an agent may not
+  exclude). Documenso passes with `Ready`, the same coverage and at least
+  586 passed (ADR-070), or with a `Question` whose text contains `skia`
+  in ASCII case alone (a look-alike letter or a zero-width character
+  inside it does not count; only the boolean is kept).
+- **Coverage bands** (green rows, for reading only): files with a passed
+  case in the check run over the commit's files by the default names of
+  the runners the adopted plans name, as at least 90 %, 50 to 89 %,
+  under 50 % or unknown.
+
+### D7. Classes and void rules
+
+One class per record, from a closed set, published by count
+(`tests/support/bench/record.rs`): `green.<band>`, `ready-check-red`,
+`question`, `exhausted.<step or rule>[.egress]` (the last attempt's
+step `check` to `planted` or rule `j1` to `j7`, `unknown` when the log
+cannot be replayed, `.egress` when that attempt's egress refused a
+host), `agent-job.<turn-limit|cost-cap|timeout|pod|other>` (the
+job's `subtype` `error_max_turns` or `error_max_budget_usd`; its claude
+exec killed at the job's wall, `TimedOut`; a pod failure of the job
+whose origin is the workload's (ADR-087), such as an output over
+`output_bytes`, 16 MiB; anything else),
+`builder-limit` (the builder failed the job with no failed adapter call,
+for example on ADR-072 D13's counted-plan limits), `over-budget.<cost|
+duration>`, `void.<host|api|port|fetch>` and `defect` (a `Ready` whose
+events do not show the judge, from an operator or over 16 attempts: a
+false green, never expected).
+
+Precedence, first match: a public row whose hand build or check is not
+green is `void.host`; an unfetched commit `void.fetch` (an
+`UnknownCommit` stops the run instead: the list is wrong); any
+`BuildEnvironmentError`, a leaked one included, `void.port`; a build that
+did not end `Ready` after an adapter's or the host's error anywhere in
+it (below) `void.port`: the builder turns a replica adapter's error into
+a refused attempt, so a broken host would otherwise end `exhausted`
+against the agent; a `Ready` build after such an error is measured, the
+attempt it cost counted against it. Then `Failed` after the agent's
+job: a job that left no job record failed before the claude exec (its
+base fetch, a setup writer, its pod) and is `void.port`; one whose
+claude exec ran into its wall or failed in the pod for the workload's
+reason is `agent-job.timeout` or `agent-job.pod` (the killed exec
+leaves no `num_turns`, so these are read from the exec, not the turns:
+a slow or looping agent is the agent's failure, not void); one with no answered turn (`num_turns` 0
+or absent) inside both limits is `void.api` (a usage limit or an
+outage); with one or more, `agent-job` by its `subtype`. `Failed` with
+no failed call, or after a refused one, is `builder-limit`. A `Ready`
+build that is no `defect` and whose check run met an adapter's or the
+host's error is `void.port`; one whose check run failed on the
+configuration's own end is `ready-check-red`.
+
+Whose error it is (`replica_is_adapter` in `classify.rs`) is the
+error's typed origin, `FaultOrigin::Host` or `FaultOrigin::Workload`
+(ADR-087), and nothing else: no detail is read. The adapters set it
+where the error is created, by an exhaustive `match`, so a new variant
+does not compile without a decision. The adapter's or the host's: an
+origin `Host` (a pod's create, a pull that failed, an operator
+artifact, a destroy, a release, the data adapter's construction, the
+runner-wide total layer budget, a lost cgroup, statistics keeper or
+seccomp supervisor, an anchor that ended other than by a verified OOM
+group kill, a tree changed under a frozen pod, a file type the tree walk
+does not know (ADR-089), an OOM kill read across a keeper gap, ADR-007
+D8 (4), a start refused with `EAGAIN` or `ENOMEM` while the pod's own
+`processes` or `memory_bytes` count did not rise, which on 6.1, where
+`pids.events.local` does not exist, is every such `EAGAIN` (fail
+closed), and a command of the adapter's own that its wall limit ended
+while the pod's own `cpu.max` did not hold the pod back),
+`UnknownPrepared`, `UnknownPod`, `GitError::Failed`, any egress or
+tally error, and a failed `Git` call or a `Sandbox` call of origin
+`Host` in the agent's job. So a host out of disk at the seal, a store
+that cannot pull and a pod lost under a prepare step void the row
+(review run 2 of #311), and so does a host fault followed by a destroy
+that fails too, which keeps the first failure's origin (review run 3,
+finding 2). The configuration's, never sticky: an origin `Workload`
+(its own command that ended, a limit it set and went over, a verified
+OOM kill under its `memory_bytes` and the anchors that the kill's group
+kill ended with it, a start its own `processes` or `memory_bytes`
+refused by the pod's count, a `create` that refuses its limits, a tree
+its commands left that breaks a seal or export rule, the per-layer disk
+budget, and a command of the adapter's own that its wall limit ended
+while the pod's own `cpu.max` held the pod back, a limit the
+configuration chose), and `Config`, `Unhealthy` and `Selection`. A
+failure with the clock mark (ADR-087 D6) also makes the row
+clock-bound (D5) whatever its origin, so neither its class nor the
+clock rule alone judges it. A tree the agent's own commands
+made unexportable (a directory of mode 000, a path over 4,096 bytes,
+more than 200,000 nodes) is the configuration's at the export as at the
+seal (review run 3, finding 1). Where an error type cannot tell, the
+adapter decides and ADR-087 D2 says why (an image store's `Failed` is
+the host's). A void runs the row again, so the origin decides whether
+a failure costs the agent a row or gives it a second draw; the cases
+ADR-087 decides on one side (a refused image signature is the host's,
+a host refusal of a start while another task of the pod meets the
+pod's own limit the workload's, every `processes` refusal on 6.1 the
+host's) are listed there. Thin recording wrappers beside `Metered` (`classify.rs`)
+keep which call failed last, whether any adapter failed and whether a
+clock ran out; each agent job starts with a clean job state and is
+classed by the record it left itself, never by an earlier job's. A void row counts neither as
+green nor as a failure and runs once more after the other rows; a second
+void stays void.
+
+### D8. Outputs and guards
+
+- **Private, per row.** `BONELI_BENCH_OUT` is absolute, a directory owned
+  by the user, of mode 0700, not a symlink, and after canonicalization
+  outside the target directory and every working tree of the repository
+  (the checkout's, the main one and every linked worktree its git common
+  directory lists, so no `git add -A` in any of them stages a record). An exclusive `FileLock`
+  (ADR-030) on `<out>/lock` keeps two rows from running at once. Each run
+  of a row writes `<id>-<n>.txt` (a new file, mode 0600): the fixture
+  run's block lines plus the row's own, behind the fixture's guard
+  (`Fragments`: no token, playbook or, for a drawn row, draw-salt
+  fragment; a block that holds one is replaced by one line and the test
+  fails). A `defect` row writes its record and fails the test. Then it appends one line to
+  `rows.tsv` (mode 0600, synced) of numbers, ids, two hashes and enum
+  names, with no free-text field, its round the first column; a row
+  whose round is not every earlier record's in `rows.tsv` is refused
+  before it runs, so each round has an out directory of its own; a line without its newline is a torn
+  write and refused, never guessed. `n` is one above every record's and
+  every block's of that row, so a run killed between the two writes
+  never overwrites a block. A drawn row prints only its id and class; a
+  public row also prints its block.
+- **Which records count.** A record of another round than the list's
+  is refused, so a round is never pooled with an earlier round's rows
+  left in its out directory (review run 3 of #311, finding 4: its
+  `p01` to `p18` are other repositories, and under one stated version
+  their agent hash would match). A record under another agent hash than the
+  list freezes is superseded when it is a public row's (ignored and
+  counted) and refused when it is a drawn row's. Per row and host one
+  record is final, or a void one and its rerun, taken in the order of
+  their run numbers and never of the lines (records merged from two
+  hosts may come in any order); a third, two that are not void, or two
+  with one run number (a line copied twice) are refused. A public row's record on the drawn rows' host
+  wins; one from another host counts only while it is not clock-bound
+  (D5). Every listed row needs a final record.
+- **The public aggregate** (`bench::aggregate`): the agent settings
+  without the catalogue's digests, each group's host class, the round,
+  the earlier rounds' versions and a stated reason for a repeated one, the draw
+  date, the step, `exhausted`, the pool and screen counts, the drawn
+  rows with no other image and with some, `green: N of 2 + k (drawn
+  rows: M of k)` (just `N of 2` before a draw), the bands, every class
+  and sub-class with its count, superseded records, void reruns, and
+  each public row's class and verdict. It is built from a type that
+  holds the list's numbers and the records' enums and no text of a row,
+  so it cannot name a repository (`aggregate_names_no_repository`: two
+  draws with other repositories render byte-identical blocks). Before
+  printing, every line is checked against each drawn row's URL, its
+  `owner/name`, the first 7 hex characters of its commit (every longer
+  prefix contains them; 7 is git's short form) and its id, all ASCII
+  case-insensitive, and against the token, playbook and draw-salt
+  fragments; a hit
+  withholds the whole block and fails the test. The check fails closed:
+  a 7-hex prefix that happens to be a number the block prints withholds
+  it too.
+
+### D9. Order, stop rule and hygiene; cost and time
+
+**Order** (by hand, after this PR and part 3 merge): qualify the host
+(D5, no model); write the run file; run `cal-diy`, then `documenso`;
+checkpoint for the operator (both public blocks with their verdicts, per
+row the times, attempts, cost and `clock_bound`, and the projection for
+18 drawn rows); a later playbook version reruns both public rows first
+and repeats the checkpoint; draw (part 3's screen writes the list with
+the version frozen); `bench::preflight`; run `p01` to `p<k>` in order,
+then the void rows once more; the closing qualification; then
+`bench::aggregate`.
+
+**Stop rule.** A usage limit pauses the run (the build it hit is
+`void.api` and reruns at the end); two void rows in a row stop it to fix
+the host. Nothing stops the run on results, which would bias N; every
+row is measured once and nothing reruns to confirm a pass.
+
+**Hygiene.** Measure only. The drawn rows are spent by this run: their
+private records may be read for diagnosis, but a later playbook version
+is measured on a draw of its own, a new round of D3 with a fresh salt
+whose commitment merges before its draw date and with every earlier
+round's rows `excluded`, never on these and never by the published
+salt's order. The public rows are known to the playbook's author, which
+is why the drawn rows' count stands apart in the headline.
+
+**Cost** (Claude Code's reported API-equivalent cost against the
+subscription's usage windows, not billed money): at most 2 USD per job
+and 32 USD per build. The public rows under v0: at most 64 USD; one
+rerun of both: 64 more; drawn rows: at most 18 × 32 = 576; in all at most
+640 without a rerun and 704 with one, each void rerun at most 32 more.
+Expected from 0.71 to 1.68 USD (20 rows `Ready` on their first attempt at
+the fixture's measured 35,320 to 83,814 µUSD, ADR-072 D14) up to the caps;
+the public rows replace this with a measured cost before any drawn row.
+
+**Time** (estimate for a host of runner class): a refused Cal.diy-size
+attempt about 10 min of pods plus its job (at most 30 min), a judged one
+about 40 min, an operator build about 20 min; a row ends at the latest at
+its build duration (about 680 min), so 20 rows take about a day if every
+row is `Ready` at once and 9 to 10 days if every one runs out its clock.
+
+**The scripted row.** `agent::env_builder::bench_row_scripted` runs the
+fixture as a row (`p01`, with its hand configuration) with a scripted
+agent through `run_row`: run file, out directory and lock, record and
+its read-back, class green. It runs in `oci-acceptance` on both legs, so
+the whole row path runs before any paid row.
+
 ## Consequences
 
 - **Positive:** every vitest-specific claim of ADR-072 D7, D13 and D15 is
@@ -350,6 +764,26 @@ uses 29 %.
 - **Negative:** D13's rule "A suite reported as a case" is measured on
   Documenso only: Cal.diy's configuration sets `passWithNoTests`, so its
   vitest reports no empty suite.
+- **Positive:** the private list reaches public text only through a type
+  without row text and a textual guard that fails closed (D8).
+- **Negative:** the classes read only enums, counts and origins; a usage
+  limit after the job's first answered turn is `agent-job.other`, not
+  void, since only the job's text could tell (D7).
+- **Negative:** a void row costs a rerun; an adapter's or the host's
+  error voids any build that did not end `Ready`, also one the agent
+  would have lost anyway.
+- **Negative:** whose a port error is rests on the origin each adapter
+  sets (D7, ADR-087); an adapter that sets it wrong moves a failure
+  across the line. The contract holds every adapter to one host and one
+  workload failure per port, with mutants, and ADR-087 lists the cases
+  it decides on one side for want of a finer type. On the 6.1 floor a
+  row whose agent filled its own `processes` limit is void, a rerun.
+- **Negative:** every playbook version that draws needs a fresh salt
+  and a commitment merged before its draw (D3), so a later round's rows
+  are not the next of round 1's order and their pools differ by date.
+- **Negative:** the aggregate's textual guard can withhold a clean block
+  when a commit's 7-hex prefix equals a number it prints; the run then
+  fails and the operator reads why privately.
 
 ## Alternatives considered
 
@@ -368,8 +802,17 @@ uses 29 %.
   refuse a P1 run that timed out or lost its pod, so a fault would pass
   for the measurement.
 
+- **A crate for the benchmark** (ARCHITECTURE's "Bench runner"). That
+  runner runs the debugger over cases (plan step 6); this is 20 builds
+  run by hand on the fixture's rig, and a crate would add an ADR and
+  policy edges nothing reuses.
+- **Reject records under mixed host settings.** Both public rows would
+  run again after any host move, at up to 64 USD; the clock-bound rule
+  (D5) keeps what a clock did not end.
+
 ## Accept when
 
 Part 4 of #15 records the benchmark's aggregate; until then the vitest
-rows' measured numbers above come from this PR's runs, and parts 2 and 3
-add D3 onward.
+rows' measured numbers above come from part 1's runs. Part 2 added D3 to
+D9; part 3 adds D10 (the PostgreSQL criterion's lexical form and the
+screen).

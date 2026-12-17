@@ -36,12 +36,14 @@ use boneli_app::{
 };
 use boneli_app::{
     BrokerName, ContainerName, ExecResult, ExitStatus, LayerRef, LimitProblem, NameProblem,
-    Refusal, Refusals, ServiceRefusals, SpecProblem, WorkspaceBytes,
+    Refusal, Refusals, ServiceRefusals, SkippedKind, SkippedNode, SpecProblem, WorkspaceBytes,
+    WorkspaceExport,
 };
 use boneli_domain::{
-    Budget, BuildEventKind, CheckStatus, Citation, CitationStatus, CommitSha, DomainError,
-    EventKind, EvidenceRef, FixChecks, Patch, PatchLimits, RunEvent, RunId, Stage, TestStatus,
-    Ticket, TicketSource, Transcript, TriageVerdict, UnreadablePath,
+    Budget, BuildEventKind, CheckStatus, Citation, CitationStatus, CodeCheckFailure,
+    CodeCheckStatus, CommitSha, DomainError, EventKind, EvidenceRef, FixChecks, Patch, PatchLimits,
+    RunEvent, RunId, Stage, TestStatus, Ticket, TicketSource, Transcript, TriageVerdict,
+    UnreadablePath,
 };
 use boneli_memory::{
     AgentRequest, AgentScript, ForgeRequest, ForgeScript, GitCommit, MemoryAgent, MemoryEventStore,
@@ -779,6 +781,7 @@ pub fn render_app_errors() -> String {
         SandboxError::NotFound,
         SandboxError::Failed {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
         },
     ];
     let git = [
@@ -800,6 +803,8 @@ pub fn render_app_errors() -> String {
         DataError::InvalidRunId,
         DataError::Failed {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         },
     ];
     let replica = [
@@ -808,6 +813,8 @@ pub fn render_app_errors() -> String {
         },
         ReplicaError::Prepare {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         },
         ReplicaError::Unhealthy {
             service: String::from("postgres"),
@@ -815,12 +822,17 @@ pub fn render_app_errors() -> String {
         },
         ReplicaError::Setup {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         },
         ReplicaError::Data {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         },
         ReplicaError::NoReport {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
         },
         ReplicaError::Selection {
             detail: unavailable(),
@@ -829,6 +841,8 @@ pub fn render_app_errors() -> String {
         ReplicaError::UnknownPod,
         ReplicaError::Failed {
             detail: unavailable(),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         },
     ];
     let mut out = String::new();
@@ -967,6 +981,7 @@ pub fn render_app_errors() -> String {
             entries: vec![refusal.clone()],
             complete: true,
         },
+        throttled: false,
     };
     let _ = writeln!(out, "debug app: {result:?}\n{:?}", Refusals::none());
     if let Ok(container) = ContainerName::parse("db") {
@@ -986,6 +1001,18 @@ pub fn render_app_errors() -> String {
     }
     let workspace = WorkspaceBytes::new(b"fn main() {}".to_vec());
     let _ = writeln!(out, "debug app: {workspace:?}");
+    // `WorkspaceExport`'s `Debug` (ADR-089): the workspace as its length,
+    // the listing in full.
+    if let Ok(path) = TreePath::parse(b"cache/e") {
+        let export = WorkspaceExport {
+            workspace: workspace.as_bytes().to_vec(),
+            skipped: vec![SkippedNode {
+                path,
+                kind: SkippedKind::EmptyDirectory,
+            }],
+        };
+        let _ = writeln!(out, "debug app: {export:?}");
+    }
     // `TreePath`'s `Debug` (ADR-018): a UTF-8 path and one that is not.
     for bytes in [&b"src/a\\b.rs"[..], b"x\xff\"\\"] {
         if let Ok(path) = TreePath::parse(bytes) {
@@ -1103,8 +1130,12 @@ fn passing_checks() -> FixChecks {
         reproduction_test: TestStatus::Passed,
         reproduction_test_unchanged: CheckStatus::Passed,
         previously_green_tests: CheckStatus::Passed,
-        lint: CheckStatus::Passed,
-        typecheck: CheckStatus::Passed,
+        lint: CodeCheckStatus::Passed {
+            places: std::num::NonZeroU32::MIN,
+        },
+        typecheck: CodeCheckStatus::Passed {
+            places: std::num::NonZeroU32::MIN,
+        },
     }
 }
 
@@ -1526,7 +1557,7 @@ pub fn hand_written() -> Vec<AppScenario> {
         AppScenario {
             verifier: VerifierScript {
                 verify_fix: vec![Response::Answer(FixChecks {
-                    lint: CheckStatus::Failed,
+                    lint: CodeCheckStatus::Failed(CodeCheckFailure::Findings),
                     ..passing_checks()
                 })],
                 ..delivering_verifier()

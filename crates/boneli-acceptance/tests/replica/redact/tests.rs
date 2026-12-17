@@ -3,7 +3,9 @@
 
 use std::path::Path;
 
-use boneli_app::{CaseOutcome, ExitStatus, Refusals, ReplicaError, SuiteRun, TestCase, TestReport};
+use boneli_app::{
+    CaseOutcome, ExitStatus, FaultOrigin, Refusals, ReplicaError, SuiteRun, TestCase, TestReport,
+};
 
 use super::{Marked, Out, is_marked};
 
@@ -102,18 +104,24 @@ fn verify_pod_errors_print_their_kind() {
             (
                 ReplicaError::Setup {
                     detail: detail.clone(),
+                    origin: FaultOrigin::Workload,
+                    timed_out: false,
                 },
                 "Setup",
             ),
             (
                 ReplicaError::Failed {
                     detail: detail.clone(),
+                    origin: FaultOrigin::Workload,
+                    timed_out: false,
                 },
                 "Failed",
             ),
             (
                 ReplicaError::Data {
                     detail: detail.clone(),
+                    origin: FaultOrigin::Workload,
+                    timed_out: false,
                 },
                 "Data",
             ),
@@ -133,11 +141,14 @@ fn verify_pod_errors_print_their_kind() {
     }
     let refused = ReplicaError::NoReport {
         detail: "suite unit: the report ends early at byte 9".to_owned(),
+        origin: FaultOrigin::Workload,
     };
     assert_eq!(out.error(&refused), refused.to_string());
     assert_eq!(
         Out::plain().error(&ReplicaError::Setup {
-            detail: "boom".to_owned()
+            detail: "boom".to_owned(),
+            origin: FaultOrigin::Workload,
+            timed_out: false,
         }),
         "a setup step failed: boom"
     );

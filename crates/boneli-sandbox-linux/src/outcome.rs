@@ -4,7 +4,8 @@
 
 use std::time::Duration;
 
-use boneli_app::{ExitStatus, Refusal, Refusals};
+use boneli_app::{ExitStatus, FaultOrigin, Refusal, Refusals, SandboxError};
+use boneli_sys::Step;
 use boneli_sys::seccomp::{Arch, Denials};
 use boneli_sys::{KeeperReport, OomKills, STATS_KEEPER_PERIOD};
 
@@ -25,56 +26,321 @@ pub(crate) const FREEZE_BOUND: Duration = Duration::from_secs(86);
 /// `OomKilled`, because the keeper is then its first suspect.
 const STALE_PERIODS: u32 = 10;
 
+/// A check of D8 that hit: why the pod failed and whose the failure is
+/// (ADR-087).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Hit {
+    /// Why, as the port's detail carries it.
+    pub(crate) why: String,
+    /// Whose it is.
+    pub(crate) origin: FaultOrigin,
+}
+
+impl Hit {
+    pub(crate) fn host(why: String) -> Hit {
+        Hit {
+            why,
+            origin: FaultOrigin::Host,
+        }
+    }
+}
+
+/// Whose a pod's failure is when these checks hit (ADR-087): the host's
+/// when any hit is, as what the workload did beside a failure of the
+/// host's may be its consequence (an OOM kill beside a keeper that
+/// stopped); else the workload's.
+pub(crate) fn origin_of(hits: &[Hit]) -> FaultOrigin {
+    if hits.iter().any(|hit| hit.origin == FaultOrigin::Host) {
+        FaultOrigin::Host
+    } else {
+        FaultOrigin::Workload
+    }
+}
+
+/// The pod's failure when the checks hit: the hit the pod keeps, and the
+/// error the operation returns. The hits alone decide whose it is
+/// ([`origin_of`]), whatever the operation's own error said: a verified OOM
+/// group kill takes every process of the pod, so an exec whose own setup
+/// it cut (`setns` on a reaped anchor, a child gone before its report) is
+/// the workload's as much as one that saw the anchor end first (ADR-087,
+/// D2; CI of #317 at 1866e67f). The operation's error joins the detail
+/// unless a hit already says it.
+pub(crate) fn failure(hits: &[Hit], operation: Option<&SandboxError>) -> (Hit, SandboxError) {
+    let why = hits
+        .iter()
+        .map(|hit| hit.why.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let origin = origin_of(hits);
+    let detail = match operation {
+        Some(SandboxError::Failed { detail, .. }) if !hits.iter().any(|h| h.why == *detail) => {
+            format!("{why}; the operation itself: {detail}")
+        }
+        _ => why.clone(),
+    };
+    (Hit { why, origin }, SandboxError::Failed { detail, origin })
+}
+
 /// The OOM killer has killed in the pod, or its counter cannot be read. A
-/// pod starts with both counts at 0.
+/// pod starts with both counts at 0. A kill under the pod's memory limit is
+/// the workload's; one beside a keeper gap past [`STALE_PERIODS`] is the
+/// host's, as ADR-007 D8 (4) calls it `KeeperStalled`: a starved keeper,
+/// whose page-cache throttling then failed, is its first suspect. A counter
+/// that cannot be read is the host's.
 pub(crate) fn oom_hit(
     kills: Result<OomKills, boneli_sys::Error>,
     keeper: &KeeperReport,
-) -> Option<String> {
+) -> Option<Hit> {
     let kills = match kills {
         Ok(OomKills {
             processes: 0,
             groups: 0,
         }) => return None,
         Ok(kills) => kills,
-        Err(e) => return Some(format!("the pod's OOM kills cannot be read: {e}")),
+        Err(e) => {
+            return Some(Hit::host(format!(
+                "the pod's OOM kills cannot be read: {e}"
+            )));
+        }
     };
-    let mut detail = format!(
+    let mut why = format!(
         "an OOM kill: the pod's memory limit killed {} processes ({} group kills)",
         kills.processes, kills.groups
     );
+    let mut origin = FaultOrigin::Workload;
     if keeper.max_gap > STATS_KEEPER_PERIOD * STALE_PERIODS {
-        detail.push_str(&format!(
+        why.push_str(&format!(
             "; unverified, the statistics keeper had a gap of {} ms",
             keeper.max_gap.as_millis()
         ));
+        origin = FaultOrigin::Host;
     }
-    Some(detail)
+    Some(Hit { why, origin })
 }
 
-/// The pod's statistics keeper has stopped.
-pub(crate) fn keeper_hit(keeper: &KeeperReport) -> Option<String> {
+/// Whose an anchor's end is (ADR-087, D2): the workload's when a verified
+/// OOM group kill of the pod is counted, as a group kill (`memory.oom.group`
+/// is 1 on every pod, ADR-042 D8) takes every process of the pod, its
+/// anchors included, so that kill ended it; else the host's, as an anchor
+/// runs no code of the workload's. A kill beside a keeper gap past
+/// [`STALE_PERIODS`] is unverified and leaves it the host's, as does a kill
+/// of single processes (`oom_group_kill` 0), which says nothing of the
+/// anchor, and a counter that cannot be read.
+pub(crate) fn anchor_end_origin(
+    kills: &Result<OomKills, boneli_sys::Error>,
+    keeper: &KeeperReport,
+) -> FaultOrigin {
+    match kills {
+        Ok(kills) if kills.groups > 0 && keeper.max_gap <= STATS_KEEPER_PERIOD * STALE_PERIODS => {
+            FaultOrigin::Workload
+        }
+        _ => FaultOrigin::Host,
+    }
+}
+
+/// The pod's statistics keeper has stopped: the host's.
+pub(crate) fn keeper_hit(keeper: &KeeperReport) -> Option<Hit> {
     keeper.failed.map(|errno| {
-        format!(
+        Hit::host(format!(
             "the pod's statistics keeper stopped: {}",
             std::io::Error::from_raw_os_error(errno)
-        )
+        ))
     })
 }
 
-/// The supervisor of a command's refused calls has stopped.
-pub(crate) fn supervisor_hit(who: &str, denials: &Denials) -> Option<String> {
-    denials
-        .failed()
-        .map(|why| format!("the seccomp supervisor of {who} stopped early: {why:?}"))
+/// The supervisor of a command's refused calls has stopped: the host's.
+pub(crate) fn supervisor_hit(who: &str, denials: &Denials) -> Option<Hit> {
+    denials.failed().map(|why| {
+        Hit::host(format!(
+            "the seccomp supervisor of {who} stopped early: {why:?}"
+        ))
+    })
 }
 
 /// A process that must run has ended, or its pidfd cannot be looked at.
-pub(crate) fn exited_hit(what: &str, exited: Result<bool, boneli_sys::Error>) -> Option<String> {
+/// `ended` is whose an end is: a service's, a program the caller started,
+/// is the workload's; an anchor's by [`anchor_end_origin`]. A pidfd that
+/// cannot be looked at is the host's.
+pub(crate) fn exited_hit(
+    what: &str,
+    exited: Result<bool, boneli_sys::Error>,
+    ended: FaultOrigin,
+) -> Option<Hit> {
     match exited {
         Ok(false) => None,
-        Ok(true) => Some(format!("{what} ended")),
-        Err(e) => Some(format!("{what} cannot be checked: {e}")),
+        Ok(true) => Some(Hit {
+            why: format!("{what} ended"),
+            origin: ended,
+        }),
+        Err(e) => Some(Hit::host(format!("{what} cannot be checked: {e}"))),
+    }
+}
+
+/// The pod's own limit counts, read before a command's start and again
+/// after it failed (ADR-087, D2): each `None` where it cannot be read or
+/// the kernel does not keep it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LimitCounts {
+    /// The forks the pod's own `pids.max` refused (`pids.events.local`
+    /// `max`).
+    pub(crate) pids: Option<u64>,
+    /// The allocations the pod's `memory.max` left without room after
+    /// reclaim (`memory.events` `oom`).
+    pub(crate) oom: Option<u64>,
+}
+
+/// What the pod's own limits did while a command that could not be started
+/// ran (ADR-087, D2): judged by [`spawn_origin`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AtLimit {
+    /// The pod's own `processes` limit refused a fork during the call.
+    pub(crate) tasks: bool,
+    /// The pod's `memory.max` left an allocation without room during the
+    /// call.
+    pub(crate) memory: bool,
+}
+
+impl AtLimit {
+    /// What the counts before and after a failed start show: a limit hit
+    /// only where both reads of its count succeeded and the count rose. A
+    /// count that cannot be read, or that this kernel does not keep apart
+    /// from a limit above the pod, shows none (fail closed: the failure is
+    /// then the host's).
+    pub(crate) fn between(before: LimitCounts, after: LimitCounts) -> AtLimit {
+        AtLimit {
+            tasks: rose(before.pids, after.pids),
+            memory: rose(before.oom, after.oom),
+        }
+    }
+}
+
+/// Whether a count that goes up only rose between two reads: only where
+/// both reads succeeded. One that cannot be read shows nothing, so a
+/// caller that judges by it fails closed to the host (ADR-087, D2 and
+/// D6).
+pub(crate) fn rose(before: Option<u64>, after: Option<u64>) -> bool {
+    before.zip(after).is_some_and(|(b, a)| a > b)
+}
+
+/// Whose a failed start of `program` is (ADR-087, D2): [`sys_origin`],
+/// except where the pod's limits or the runner's own program decide.
+///
+/// - `EAGAIN` of the `clone3`, a setup step or the `execve` is the
+///   workload's only when the pod's own `processes` limit refused a fork
+///   while the call ran; else a limit above the pod, the runner's or the
+///   host's, is what was hit, or it cannot be told, and the failure is the
+///   host's. `ENOMEM` likewise by the pod's `memory.max` (review runs 1
+///   and 2 of #317, finding 1).
+/// - `E2BIG` of the `execve` is the host's: the runner sized the
+///   arguments and the environment against its own stack limit (finding 7).
+/// - An `execve` of the runner's shim at [`crate::SHIM_PATH`] that fails is
+///   the host's: the runner binds the shim, no configuration names it
+///   (finding 7). A workload program that is missing or cannot be executed
+///   stays the workload's.
+pub(crate) fn spawn_origin(e: &boneli_sys::Error, program: &str, at: AtLimit) -> FaultOrigin {
+    use boneli_sys::Error as E;
+    use std::io::ErrorKind;
+    let errno = match e {
+        E::Sys {
+            call: "clone3",
+            errno,
+        }
+        | E::Setup { errno, .. }
+        | E::Exec { errno } => Some(*errno),
+        _ => None,
+    };
+    let kind = errno.map(|errno| std::io::Error::from_raw_os_error(errno).kind());
+    let pod = |at_limit: bool| {
+        if at_limit {
+            FaultOrigin::Workload
+        } else {
+            FaultOrigin::Host
+        }
+    };
+    match kind {
+        Some(ErrorKind::WouldBlock) => return pod(at.tasks),
+        Some(ErrorKind::OutOfMemory) => return pod(at.memory),
+        _ => {}
+    }
+    let execve = matches!(
+        e,
+        E::Exec { .. }
+            | E::Setup {
+                step: Step::Exec,
+                ..
+            }
+    );
+    if execve && (kind == Some(ErrorKind::ArgumentListTooLong) || program == crate::SHIM_PATH) {
+        return FaultOrigin::Host;
+    }
+    sys_origin(e)
+}
+
+/// Whose a failed call of the runtime is when it starts or collects a
+/// caller's command (ADR-087): a command the runtime refuses for its own
+/// shape (a relative program, a NUL, an environment name, an inside path)
+/// and an `execve` of the program that fails are the workload's, as the
+/// caller chose the command; every other error is the host's: the runner,
+/// its kernel or the sandbox's own setup failed. A failed start is judged
+/// by [`spawn_origin`], which narrows the `execve` and adds the limits.
+pub(crate) fn sys_origin(e: &boneli_sys::Error) -> FaultOrigin {
+    use boneli_sys::Error as E;
+    match e {
+        E::RelativeProgram(_)
+        | E::Nul(_)
+        | E::InvalidEnvName(_)
+        | E::InvalidInsidePath { .. }
+        | E::Exec { .. }
+        | E::Setup {
+            step: Step::Exec, ..
+        } => FaultOrigin::Workload,
+        E::InvalidId(_)
+        | E::RunningAsRoot
+        | E::SetuidCaller
+        | E::ZeroSetupTimeout
+        | E::Setup { .. }
+        | E::SetupTimeout(_)
+        | E::Protocol(_)
+        | E::Sys { .. }
+        | E::HostUnsupported(_)
+        | E::AlreadyWaited
+        | E::NotMainThread
+        | E::InvalidHostname(_)
+        | E::InvalidRoot(_)
+        | E::InvalidMount { .. }
+        | E::MountOptionsTooLong { .. }
+        | E::NotCgroup2(_)
+        | E::ControllerMissing(_)
+        | E::InvalidLimits(_)
+        | E::InvalidCgroupName(_)
+        | E::CgroupFile { .. }
+        | E::CgroupReadBack { .. }
+        | E::CgroupKillTimeout(_)
+        | E::KillTimeout(_)
+        | E::CgroupTeardown { .. }
+        | E::NsdelegateMissing(_)
+        | E::AncestorIoLimit { .. }
+        | E::IoLimitUnknown { .. }
+        | E::PartialCgroupMount { .. }
+        | E::StatsKeeper { .. }
+        | E::HugetlbfsSource { .. }
+        | E::CapLastCap(_)
+        | E::SeccompProgram(_)
+        | E::NotifySizes { .. }
+        | E::Supervisor { .. }
+        | E::LandlockUnavailable { .. }
+        | E::LandlockAbiTooOld { .. }
+        | E::LandlockUnsupported { .. }
+        | E::LandlockRuleNotHandled { .. }
+        | E::InvalidAnchor(_)
+        | E::InvalidBeneathPath(_)
+        | E::TooManyEntries { .. }
+        | E::CgroupFreezeTimeout(_)
+        | E::NotInit(_)
+        | E::InvalidSignal(_)
+        | E::ForwardTarget(_)
+        | E::SocketPath(_)
+        | E::OutputSpent => FaultOrigin::Host,
     }
 }
 
@@ -125,21 +391,93 @@ mod tests {
         Ok(OomKills { processes, groups })
     }
 
+    /// The shapes a verified group kill gives an exec (CI of #317 at
+    /// 1866e67f): the anchor seen ended, the exec's own setup cut by the
+    /// kill before the anchor's end shows, its own error the host's, or the
+    /// kill's count alone. Each is the workload's, the operation's words
+    /// kept; beside a keeper gap the kill is unverified and the whole
+    /// failure the host's.
+    #[test]
+    fn a_group_kill_decides_whatever_the_exec_said() {
+        let fresh = keeper(STATS_KEEPER_PERIOD, None);
+        let stale = keeper(
+            STATS_KEEPER_PERIOD * STALE_PERIODS + Duration::from_millis(1),
+            None,
+        );
+        let anchor = "the anchor of container \"app\"";
+        let cut = |detail: &str| SandboxError::Failed {
+            detail: format!("exec of \"/bin/sh\": {detail}"),
+            origin: FaultOrigin::Host,
+        };
+        let setns = cut("setup step setns (item 0) failed: No such process (os error 3)");
+        let report = cut("malformed setup report from the child: no listener message");
+        for (what, keeper, anchor_ended, operation, origin) in [
+            ("setns", &fresh, false, Some(&setns), FaultOrigin::Workload),
+            (
+                "report",
+                &fresh,
+                false,
+                Some(&report),
+                FaultOrigin::Workload,
+            ),
+            ("anchor", &fresh, true, None, FaultOrigin::Workload),
+            ("counted first", &fresh, false, None, FaultOrigin::Workload),
+            (
+                "anchor and setns",
+                &fresh,
+                true,
+                Some(&setns),
+                FaultOrigin::Workload,
+            ),
+            (
+                "unverified setns",
+                &stale,
+                false,
+                Some(&setns),
+                FaultOrigin::Host,
+            ),
+            ("unverified anchor", &stale, true, None, FaultOrigin::Host),
+        ] {
+            let mut hits: Vec<Hit> = oom_hit(kills(3, 1), keeper).into_iter().collect();
+            let ended = anchor_end_origin(&kills(3, 1), keeper);
+            hits.extend(exited_hit(anchor, Ok(anchor_ended), ended));
+            let (kept, error) = failure(&hits, operation);
+            let SandboxError::Failed {
+                detail,
+                origin: got,
+            } = error
+            else {
+                panic!("{what}: {error:?}");
+            };
+            assert_eq!((got, kept.origin), (origin, origin), "{what}: {detail}");
+            assert!(detail.starts_with("an OOM kill"), "{what}: {detail}");
+            assert!(!kept.why.contains("the operation itself"), "{what}");
+            assert_eq!(
+                detail.contains("the operation itself: exec of"),
+                operation.is_some(),
+                "{what}: {detail}"
+            );
+            assert_eq!(detail.contains(anchor), anchor_ended, "{what}: {detail}");
+        }
+    }
+
     #[test]
     fn oom_hit_forms() {
         let fresh = keeper(STATS_KEEPER_PERIOD, None);
         assert_eq!(oom_hit(kills(0, 0), &fresh), None);
         for (p, g) in [(1, 0), (0, 1), (3, 1)] {
-            let why = oom_hit(kills(p, g), &fresh).expect("a kill is a hit");
-            assert!(why.starts_with("an OOM kill"), "{why}");
-            assert!(!why.contains("unverified"), "{why}");
+            let hit = oom_hit(kills(p, g), &fresh).expect("a kill is a hit");
+            assert!(hit.why.starts_with("an OOM kill"), "{hit:?}");
+            assert!(!hit.why.contains("unverified"), "{hit:?}");
+            assert_eq!(hit.origin, FaultOrigin::Workload, "{hit:?}");
         }
         // A counter that cannot be read is no evidence of no kill.
         let unreadable = Err(boneli_sys::Error::CgroupFile {
             file: "memory.events",
             errno: 5,
         });
-        assert!(oom_hit(unreadable, &fresh).is_some());
+        let hit = oom_hit(unreadable, &fresh).expect("a hit");
+        assert_eq!(hit.origin, FaultOrigin::Host, "{hit:?}");
     }
 
     #[test]
@@ -147,33 +485,257 @@ mod tests {
         let at = |ms| oom_hit(kills(1, 1), &keeper(Duration::from_millis(ms), None));
         let ten = u64::try_from((STATS_KEEPER_PERIOD * 10).as_millis()).expect("ms");
         assert_eq!(ten, 50);
-        assert!(!at(ten).expect("a hit").contains("unverified"));
-        let why = at(ten + 1).expect("a hit");
-        assert!(why.contains("unverified") && why.contains("51 ms"), "{why}");
+        let verified = at(ten).expect("a hit");
+        assert!(!verified.why.contains("unverified"), "{verified:?}");
+        assert_eq!(verified.origin, FaultOrigin::Workload);
+        // ADR-007 D8 (4): a kill beside a stalled keeper is the host's.
+        let hit = at(ten + 1).expect("a hit");
+        assert!(
+            hit.why.contains("unverified") && hit.why.contains("51 ms"),
+            "{hit:?}"
+        );
+        assert_eq!(hit.origin, FaultOrigin::Host, "{hit:?}");
+    }
+
+    /// Review run 3 of #311, finding 3: a verified OOM kill beside a
+    /// keeper that stopped is the host's, as is any mix with a host hit.
+    #[test]
+    fn hits_of_the_host_make_the_failure_the_hosts() {
+        let fresh = keeper(STATS_KEEPER_PERIOD, None);
+        let oom = oom_hit(kills(1, 0), &fresh).expect("a hit");
+        let stopped = keeper_hit(&keeper(Duration::ZERO, Some(5))).expect("a hit");
+        assert_eq!(origin_of(std::slice::from_ref(&oom)), FaultOrigin::Workload);
+        assert_eq!(
+            origin_of(&[oom.clone(), stopped.clone()]),
+            FaultOrigin::Host
+        );
+        assert_eq!(origin_of(&[stopped, oom]), FaultOrigin::Host);
     }
 
     #[test]
     fn keeper_hit_forms() {
         assert_eq!(keeper_hit(&keeper(Duration::ZERO, None)), None);
-        let why = keeper_hit(&keeper(Duration::ZERO, Some(5))).expect("a hit");
-        assert!(why.contains("keeper"), "{why}");
+        let hit = keeper_hit(&keeper(Duration::ZERO, Some(5))).expect("a hit");
+        assert!(hit.why.contains("keeper"), "{hit:?}");
+        assert_eq!(hit.origin, FaultOrigin::Host);
     }
 
     #[test]
     fn exited_hit_forms() {
-        assert_eq!(exited_hit("the anchor", Ok(false)), None);
-        assert!(exited_hit("the anchor", Ok(true)).is_some());
-        let unreadable = Err(boneli_sys::Error::Sys {
-            call: "poll",
-            errno: 12,
+        for ended in [FaultOrigin::Host, FaultOrigin::Workload] {
+            assert_eq!(exited_hit("the anchor", Ok(false), ended), None);
+            let hit = exited_hit("the anchor", Ok(true), ended).expect("a hit");
+            assert_eq!(hit.origin, ended);
+            let unreadable = Err(boneli_sys::Error::Sys {
+                call: "poll",
+                errno: 12,
+            });
+            let hit = exited_hit("the anchor", unreadable, ended).expect("a hit");
+            assert_eq!(hit.origin, FaultOrigin::Host);
+        }
+    }
+
+    /// QA of #317 at c2149514: the group kill of a workload's memory
+    /// overrun takes the anchor too, and that end is the workload's; any
+    /// other end of an anchor stays the host's.
+    #[test]
+    fn an_anchor_ended_by_a_verified_group_kill_is_the_workloads() {
+        let fresh = keeper(STATS_KEEPER_PERIOD, None);
+        assert_eq!(
+            anchor_end_origin(&kills(3, 1), &fresh),
+            FaultOrigin::Workload
+        );
+        assert_eq!(anchor_end_origin(&kills(0, 0), &fresh), FaultOrigin::Host);
+        // Single processes killed: nothing says the anchor was one.
+        assert_eq!(anchor_end_origin(&kills(2, 0), &fresh), FaultOrigin::Host);
+        let ten = STATS_KEEPER_PERIOD * 10;
+        assert_eq!(
+            anchor_end_origin(&kills(3, 1), &keeper(ten, None)),
+            FaultOrigin::Workload
+        );
+        let stale = keeper(ten + Duration::from_millis(1), None);
+        assert_eq!(anchor_end_origin(&kills(3, 1), &stale), FaultOrigin::Host);
+        let unreadable = Err(boneli_sys::Error::CgroupFile {
+            file: "memory.events",
+            errno: 5,
         });
-        assert!(exited_hit("the anchor", unreadable).is_some());
+        assert_eq!(anchor_end_origin(&unreadable, &fresh), FaultOrigin::Host);
     }
 
     #[test]
     fn a_record_without_a_loss_is_complete() {
         assert_eq!(refusals(&Denials::default()), Refusals::none());
         assert_eq!(supervisor_hit("x", &Denials::default()), None);
+    }
+
+    /// A command's own shape and its `execve` are the workload's; the
+    /// runtime's setup around it is the host's (ADR-087).
+    #[test]
+    fn sys_origin_forms() {
+        use boneli_sys::Error as E;
+        let workload = [
+            E::RelativeProgram("x".into()),
+            E::Nul("program"),
+            E::InvalidEnvName("".into()),
+            E::Exec { errno: 2 },
+            E::Setup {
+                step: Step::Exec,
+                index: 0,
+                errno: 2,
+            },
+        ];
+        for e in &workload {
+            assert_eq!(sys_origin(e), FaultOrigin::Workload, "{e:?}");
+        }
+        let host = [
+            E::Setup {
+                step: Step::Seccomp,
+                index: 0,
+                errno: 1,
+            },
+            E::SetupTimeout(Duration::from_secs(1)),
+            E::Sys {
+                call: "pipe2",
+                errno: 24,
+            },
+            E::KillTimeout(Duration::from_secs(1)),
+            E::OutputSpent,
+        ];
+        for e in &host {
+            assert_eq!(sys_origin(e), FaultOrigin::Host, "{e:?}");
+        }
+    }
+
+    /// A failed start is judged by the pod's limits and the program
+    /// (review run 1 of #317, findings 1 and 7): `EAGAIN` with the pod's
+    /// tasks at its limit and `ENOMEM` with its memory at `memory.max` are
+    /// the workload's, either without the pod at its limit the host's;
+    /// `E2BIG` and a failed `execve` of the runner's shim are the host's; a
+    /// workload program that cannot be executed stays the workload's.
+    #[test]
+    fn spawn_origin_forms() {
+        use FaultOrigin::{Host, Workload};
+        use boneli_sys::Error as E;
+        const EAGAIN: i32 = 11;
+        const ENOMEM: i32 = 12;
+        const E2BIG: i32 = 7;
+        let clone3 = |errno| E::Sys {
+            call: "clone3",
+            errno,
+        };
+        let step = |step, errno| E::Setup {
+            step,
+            index: 0,
+            errno,
+        };
+        let full = AtLimit {
+            tasks: true,
+            memory: false,
+        };
+        let memory = AtLimit {
+            tasks: false,
+            memory: true,
+        };
+        let none = AtLimit::default();
+        let shell = "/bin/sh";
+        let shim = crate::SHIM_PATH;
+        let rows = [
+            // The pod's own processes filled its limit.
+            (clone3(EAGAIN), shell, full, Workload),
+            (step(Step::InnerClone, EAGAIN), shell, full, Workload),
+            (step(Step::Forked, EAGAIN), shim, full, Workload),
+            // A limit above the pod.
+            (clone3(EAGAIN), shell, none, Host),
+            (clone3(EAGAIN), shell, memory, Host),
+            (step(Step::InnerClone, EAGAIN), shell, none, Host),
+            (step(Step::Exec, EAGAIN), shell, none, Host),
+            // The pod's memory at its limit, or the host's.
+            (clone3(ENOMEM), shell, memory, Workload),
+            (step(Step::Exec, ENOMEM), shell, memory, Workload),
+            (E::Exec { errno: ENOMEM }, shell, memory, Workload),
+            (clone3(ENOMEM), shell, full, Host),
+            (step(Step::Exec, ENOMEM), shell, none, Host),
+            // The runner sized the arguments.
+            (step(Step::Exec, E2BIG), shell, full, Host),
+            (E::Exec { errno: E2BIG }, shell, none, Host),
+            // The runner's shim, missing or not executable.
+            (step(Step::Exec, 2), shim, none, Host),
+            (step(Step::Exec, 8), shim, none, Host),
+            (E::Exec { errno: 13 }, shim, none, Host),
+            // The workload's program, missing, not executable, a directory.
+            (step(Step::Exec, 2), shell, none, Workload),
+            (step(Step::Exec, 8), "/usr/bin/x", none, Workload),
+            (step(Step::Exec, 13), "/run/boneli/shim2", none, Workload),
+            (E::Exec { errno: 2 }, shell, full, Workload),
+            // Neither the limits nor the program change the rest.
+            (E::RelativeProgram("x".into()), shim, none, Workload),
+            (step(Step::Seccomp, 1), shell, full, Host),
+            (
+                E::Sys {
+                    call: "pipe2",
+                    errno: EAGAIN,
+                },
+                shell,
+                full,
+                Host,
+            ),
+            (E::SetupTimeout(Duration::from_secs(1)), shell, full, Host),
+        ];
+        for (e, program, at, origin) in &rows {
+            assert_eq!(
+                spawn_origin(e, program, *at),
+                *origin,
+                "{e:?} {program} {at:?}"
+            );
+        }
+    }
+
+    /// The counts around a failed start: a limit shows only where both
+    /// reads of its count succeeded and it rose; a count the kernel does
+    /// not keep (`None`) shows none, so the failure is the host's (review
+    /// run 2 of #317, finding 1).
+    #[test]
+    fn at_limit_between() {
+        let counts = |pids, oom| LimitCounts { pids, oom };
+        let none = AtLimit::default();
+        let tasks = AtLimit {
+            tasks: true,
+            memory: false,
+        };
+        let memory = AtLimit {
+            tasks: false,
+            memory: true,
+        };
+        for (before, after, want) in [
+            (counts(None, None), counts(None, None), none),
+            (counts(Some(3), Some(4)), counts(Some(3), Some(4)), none),
+            (counts(Some(3), Some(4)), counts(Some(4), Some(4)), tasks),
+            (counts(Some(0), Some(0)), counts(Some(9), Some(0)), tasks),
+            (counts(Some(3), Some(4)), counts(Some(3), Some(5)), memory),
+            (
+                counts(Some(3), Some(4)),
+                counts(Some(4), Some(5)),
+                AtLimit {
+                    tasks: true,
+                    memory: true,
+                },
+            ),
+            // A count that went down is no hit, nor one read on one side.
+            (counts(Some(4), Some(5)), counts(Some(3), Some(4)), none),
+            (counts(None, None), counts(Some(9), Some(9)), none),
+            (counts(Some(0), Some(0)), counts(None, None), none),
+            (
+                counts(Some(u64::MAX - 1), None),
+                counts(Some(u64::MAX), None),
+                tasks,
+            ),
+        ] {
+            assert_eq!(
+                AtLimit::between(before, after),
+                want,
+                "{before:?} {after:?}"
+            );
+        }
     }
 
     #[test]

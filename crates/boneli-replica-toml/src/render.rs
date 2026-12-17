@@ -22,8 +22,8 @@
 use std::fmt::Write as _;
 
 use boneli_app::{
-    Adoption, CodeCheck, MAX_ADOPTED_CONFIG_BYTES, ReplicaConfig, ReplicaError, SuiteInfo,
-    adopted_values, cap_detail,
+    Adoption, CodeCheck, FaultOrigin, MAX_ADOPTED_CONFIG_BYTES, ReplicaConfig, ReplicaError,
+    SuiteInfo, adopted_values, cap_detail,
 };
 
 use crate::config::{
@@ -364,11 +364,15 @@ pub fn adopt(
                 "the canonical form of the adopted configuration loads to another \
                  configuration than the one adopted",
             ),
+            origin: FaultOrigin::Host,
+            timed_out: false,
         }),
         Err(e) => Err(ReplicaError::Failed {
             detail: cap_detail(format!(
                 "the canonical form of the adopted configuration does not load: {e}"
             )),
+            origin: FaultOrigin::Host,
+            timed_out: false,
         }),
     }
 }

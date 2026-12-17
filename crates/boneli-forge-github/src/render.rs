@@ -34,9 +34,14 @@
 //! take at most [`MAX_FIXED`] bytes; the rest is shared by
 //! [`water_fill`], and a cut block ends with a generated marker.
 
+use std::num::NonZeroU32;
+
 use boneli_app::PullRequest;
 use boneli_domain::values::is_default_ignorable;
-use boneli_domain::{BudgetDimension, CheckStatus, RunId, TestStatus, Ticket, TicketSource};
+use boneli_domain::{
+    BudgetDimension, CheckStatus, CodeCheckFailure, CodeCheckStatus, NotConfiguredReason, RunId,
+    TestStatus, Ticket, TicketSource, UnknownCause,
+};
 
 use crate::api::cut;
 use crate::config::GitHubRepository;
@@ -361,6 +366,79 @@ pub fn check_status_label(status: CheckStatus) -> &'static str {
     }
 }
 
+/// The label of a lint or typecheck result (ADR-084, D6): the case, and in
+/// brackets what the gate observed, as counts only, never a path. A
+/// `Passed` claims the check was clean on the fix and reported its plant
+/// in each changed file that could carry one, and nothing about the files
+/// the fix does not change.
+pub fn code_check_label(status: CodeCheckStatus) -> String {
+    match status {
+        CodeCheckStatus::Passed { places } => {
+            format!("passed (clean; read every changed file it could be probed in: {places})")
+        }
+        CodeCheckStatus::Failed(CodeCheckFailure::Findings) => {
+            "failed (findings with the fix)".to_owned()
+        }
+        CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed }) => {
+            // `missed` counts the files planted on the base, of which the
+            // check read at least one there (ADR-084, D4).
+            if missed.get() == 1 {
+                "failed (switched off by the fix: 1 changed file read on the base, not with the fix)"
+                    .to_owned()
+            } else {
+                format!(
+                    "failed (switched off by the fix: at least 1 of {missed} changed files read on the base, not with the fix)"
+                )
+            }
+        }
+        CodeCheckStatus::Unknown(UnknownCause::Outcomes) => {
+            "unknown (its outcomes on the base and with the fix decide nothing)".to_owned()
+        }
+        CodeCheckStatus::Unknown(UnknownCause::ProbeBroken) => {
+            "unknown (a probe run was broken)".to_owned()
+        }
+        CodeCheckStatus::NotConfigured(reason) => match reason {
+            NotConfiguredReason::NotDeclared => "not configured".to_owned(),
+            NotConfiguredReason::NotProbed => {
+                "not configured (clean, not probed for this fix)".to_owned()
+            }
+            NotConfiguredReason::NoPlace => {
+                "not configured (no changed file is one its probe covers)".to_owned()
+            }
+            NotConfiguredReason::Unprobeable { files } => {
+                format!(
+                    "not configured ({} could not be probed)",
+                    changed_files(files)
+                )
+            }
+            NotConfiguredReason::NotRead(misses) => {
+                format!(
+                    "not configured (did not read {} of {} probed)",
+                    misses.missed(),
+                    changed_files(misses.places())
+                )
+            }
+            NotConfiguredReason::SetupChangedPlace { places } => format!(
+                "not configured (setup changed a probed file; {} probed)",
+                changed_files(places)
+            ),
+            NotConfiguredReason::TooManyPlaces { places } => format!(
+                "not configured ({}, too many to probe one by one)",
+                changed_files(places)
+            ),
+        },
+    }
+}
+
+/// `1 changed file`, `n changed files`.
+fn changed_files(n: NonZeroU32) -> String {
+    if n.get() == 1 {
+        "1 changed file".to_owned()
+    } else {
+        format!("{n} changed files")
+    }
+}
+
 /// Micro-USD as dollars with six decimals: `$1.234567`.
 pub fn usd(micro_usd: u64) -> String {
     format!("${}.{:06}", micro_usd / 1_000_000, micro_usd % 1_000_000)
@@ -596,20 +674,20 @@ pub fn pull_request_body(request: &PullRequest, repository: &GitHubRepository) -
         (
             "Reproduction test",
             "fails on an assertion",
-            test_status_label(checks.reproduction_test),
+            test_status_label(checks.reproduction_test).to_owned(),
         ),
         (
             "Reproduction test unchanged by the fix",
             "not run",
-            check_status_label(checks.reproduction_test_unchanged),
+            check_status_label(checks.reproduction_test_unchanged).to_owned(),
         ),
         (
             "Previously green tests",
             "not run",
-            check_status_label(checks.previously_green_tests),
+            check_status_label(checks.previously_green_tests).to_owned(),
         ),
-        ("Lint", "not run", check_status_label(checks.lint)),
-        ("Typecheck", "not run", check_status_label(checks.typecheck)),
+        ("Lint", "not run", code_check_label(checks.lint)),
+        ("Typecheck", "not run", code_check_label(checks.typecheck)),
     ];
     let mut results =
         "### Results\n\n| Check | Before the fix | With the fix |\n| --- | --- | --- |\n"

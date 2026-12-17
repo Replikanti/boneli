@@ -27,8 +27,9 @@ use boneli_domain::{
 };
 use boneli_memory::{
     GitCommit, MemoryBuildStore, MemoryEgress, MemoryEnvironmentAgent, MemoryEvidence, MemoryGit,
-    MemoryReplica, MemoryTally, Pipeline, Racy, ReplicaScript, Rerun, Response, ScriptedFailure,
-    SequentialIds, SetupCopy, StepClock, Surface, Tree, UnhandledShape,
+    MemoryReplica, MemoryTally, Pipeline, Racy, ReplicaScript, Rerun, Response, ScratchRun,
+    ScriptScratch, ScriptedFailure, SequentialIds, SetupCopy, StepClock, Surface, Tree,
+    UnhandledShape,
 };
 use std::sync::Arc;
 
@@ -180,6 +181,8 @@ fn sound() -> ReplicaScript {
         data_fails: false,
         overlapping: false,
         suite_pipelines: Vec::new(),
+        scratch: None,
+        skipped_nodes: Vec::new(),
     }
 }
 
@@ -1459,6 +1462,54 @@ fn counted_and_p1_pods_take_the_tally() {
     );
 }
 
+/// An agent's configuration whose suite is green only with what its setup
+/// left in the scratch storage (a `git config --global` beneath `HOME`)
+/// is not adopted: its counted runs, in pods with the tally's broker,
+/// start with that storage empty as every gate pod does, so the trial is
+/// red and names the missing file (#299, ADR-086, D1).
+#[test]
+fn a_configuration_green_only_on_setup_scratch_is_not_adopted() {
+    let config = "/tmp/home/.gitconfig";
+    let (_, report) = judged(ReplicaScript {
+        scratch: Some(ScriptScratch {
+            setup: vec![s(config)],
+            folders: vec![s("/tmp/home")],
+            runs: vec![ScratchRun {
+                needs_files: vec![s(config)],
+                ..ScratchRun::default()
+            }],
+            ..ScriptScratch::default()
+        }),
+        ..sound()
+    });
+    assert!(
+        !matches!(outcome(&report), BuildOutcome::Ready { .. }),
+        "adopted: {:?}",
+        outcome(&report)
+    );
+    assert_eq!(outcome(&report), BuildOutcome::Exhausted { attempts: 1 });
+    let refusal = format!("{:?}", report.build.feedback()[0].refusal);
+    assert!(
+        refusal.contains(&format!("needs the file {config}")),
+        "{refusal}"
+    );
+    // Without the file's need, the same configuration is adopted: the
+    // refusal is the reset's doing.
+    let (_, report) = judged(ReplicaScript {
+        scratch: Some(ScriptScratch {
+            setup: vec![s(config)],
+            folders: vec![s("/tmp/home")],
+            ..ScriptScratch::default()
+        }),
+        ..sound()
+    });
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { .. }),
+        "{:?}",
+        outcome(&report)
+    );
+}
+
 /// A `Replica` whose `release` fails (`release_fails`), what a layer that
 /// cannot be removed gives, or whose `close` calls numbered in
 /// `close_fails` (from 1) report a failure after the pod did close, so a
@@ -1611,6 +1662,8 @@ impl Replica for Faulty<'_> {
         if self.probe_fails.contains(&call) {
             return Err(ReplicaError::Setup {
                 detail: format!("probe pod {call} lost"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         let probed = self.inner.probe_checks(prepared, workspace, files)?;
@@ -1637,6 +1690,8 @@ impl Replica for Faulty<'_> {
         {
             return Err(ReplicaError::Failed {
                 detail: format!("the suite {suite:?} could not start"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         self.inner.test(pod, run, selection)
@@ -1658,6 +1713,8 @@ impl Replica for Faulty<'_> {
             let first = files.first().map_or("", |(p, _)| p.as_str());
             return Err(ReplicaError::Failed {
                 detail: format!("planting file 0 at {first:?}: no space left"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         if self.plant_rewrites.contains(&n) {
@@ -1671,6 +1728,12 @@ impl Replica for Faulty<'_> {
     }
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
         self.inner.export(pod)
+    }
+    fn export_with_skipped(
+        &self,
+        pod: &ReplicaPodId,
+    ) -> Result<boneli_app::WorkspaceExport, ReplicaError> {
+        self.inner.export_with_skipped(pod)
     }
     fn adopt(
         &self,
@@ -1692,6 +1755,8 @@ impl Replica for Faulty<'_> {
         if self.close_fails.contains(&n) {
             return Err(ReplicaError::Failed {
                 detail: s("the pod did not report its end"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         Ok(())
@@ -1700,6 +1765,8 @@ impl Replica for Faulty<'_> {
         if self.release_fails {
             return Err(ReplicaError::Failed {
                 detail: s("the layer is busy"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         self.inner.release(prepared)
@@ -2968,6 +3035,8 @@ impl Replica for Bloated<'_> {
         if let Some(detail) = &self.fails {
             return Err(ReplicaError::Failed {
                 detail: detail.clone(),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         let mut report = self.inner.test(pod, run, selection)?;
@@ -2999,6 +3068,12 @@ impl Replica for Bloated<'_> {
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
         self.inner.export(pod)
     }
+    fn export_with_skipped(
+        &self,
+        pod: &ReplicaPodId,
+    ) -> Result<boneli_app::WorkspaceExport, ReplicaError> {
+        self.inner.export_with_skipped(pod)
+    }
     fn adopt(
         &self,
         config: &ReplicaConfig,
@@ -3019,6 +3094,8 @@ impl Replica for Bloated<'_> {
         match &self.close {
             Some(detail) if planted => Err(ReplicaError::Failed {
                 detail: detail.clone(),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             }),
             _ => Ok(()),
         }
@@ -3027,6 +3104,8 @@ impl Replica for Bloated<'_> {
         if self.release_fails {
             return Err(ReplicaError::Failed {
                 detail: s("the layer is busy"),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             });
         }
         self.inner.release(prepared)
@@ -3590,6 +3669,8 @@ fn probe_check(check: CodeCheck, honest: bool) -> boneli_memory::ScriptCheck {
         scope: Vec::new(),
         finds_plants: honest,
         ignores_input: !honest,
+        names_files: true,
+        trailing_bytes: 0,
         limits: policy().max_command,
     }
 }
@@ -4012,6 +4093,8 @@ fn probe_texts_are_cut_to_their_cap() {
         } else {
             Err(ReplicaError::Setup {
                 detail: format!("head{}end", "y".repeat(10_000)),
+                origin: boneli_app::FaultOrigin::Host,
+                timed_out: false,
             })
         }
     });

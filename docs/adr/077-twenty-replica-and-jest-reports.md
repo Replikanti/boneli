@@ -579,8 +579,10 @@ limit; PR #295 names the runs at its final head:
   browserslist's lookups go through `fs`, where the trace saw them only
   in the 8 folders the 165 names cover. The same names bind what a
   pod's open writes (ADR-079, rule R6 in `open_writes.rs`, next to its
-  R1 to R5): the gates refuse an open that adds one beside files of the
-  checkout, in every pod, B included, since setup's own write there
+  R1 to R5, over the export's additions and the nodes it skips
+  together, as R2, R3 and R5 read them, ADR-089): the gates refuse an
+  open that adds one beside files of the checkout, in every pod, B
+  included, since setup's own write there
   configures the code beneath as a fix's would; one in a folder the
   checkout has no path beneath (for a name in `.config/`, the folder
   above it) passes, as R3 lets a generated `package.json` pass, since

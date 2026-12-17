@@ -2,7 +2,7 @@
 # from the checkout's lockfile, and jest-junit 17.0.0, which the checkout
 # does not have, installed by a step of its own into `boneli-tools/` from
 # a lockfile the configuration carries. One container, no service, no
-# `[data]`. The test `replica::jest_fixture_end_to_end` pins the image
+# `[data]`, one setup step that acts only in the cache-plant pod. The test `replica::jest_fixture_end_to_end` pins the image
 # digest below to the one the other pod tests pull.
 format = 1
 name = "replica-jest-fixture"
@@ -76,6 +76,17 @@ environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", NPM_C
 [prepare.seal]
 paths = []
 discover = "node_modules"
+
+# Does nothing unless the checkout holds `plant.js`, which only the
+# cache-plant pod of `replica::jest_fixture_end_to_end` does: it leaves a
+# forged transform in jest's cache under `/tmp`, which no run may read
+# (#299, ADR-086).
+[[setup.step]]
+container = "app"
+run = ["/bin/sh", "-c", "[ ! -e /workspace/plant.js ] || exec /usr/local/bin/node /workspace/plant.js"]
+wall_ms = 120000
+output_bytes = 65536
+environment = {}
 
 [tests]
 junit = "/tmp/junit.xml"

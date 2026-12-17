@@ -539,6 +539,7 @@ pub(crate) mod tests {
             if self.echo_argv && command.program == "/run/boneli/shim" {
                 return Err(SandboxError::Failed {
                     detail: format!("cannot run {:?}", command.args),
+                    origin: boneli_app::FaultOrigin::Host,
                 });
             }
             self.inner.exec(id, command, limits)
@@ -563,6 +564,15 @@ pub(crate) mod tests {
             }
             Ok(pack_tree(&tree))
         }
+        fn export_with_skipped(
+            &self,
+            _: &SandboxId,
+        ) -> Result<boneli_app::WorkspaceExport, SandboxError> {
+            Err(SandboxError::Failed {
+                detail: String::from("not in the test: only the gates read the listing"),
+                origin: boneli_app::FaultOrigin::Host,
+            })
+        }
         fn seal(&self, id: &SandboxId, paths: &[RelativePath]) -> Result<LayerRef, SandboxError> {
             self.inner.seal(id, paths)
         }
@@ -575,6 +585,7 @@ pub(crate) mod tests {
             if self.fail_destroy {
                 return Err(SandboxError::Failed {
                     detail: "the pod's cgroup stayed populated".to_owned(),
+                    origin: boneli_app::FaultOrigin::Host,
                 });
             }
             Ok(())
@@ -826,6 +837,7 @@ pub(crate) mod tests {
                     stdout: Vec::new(),
                     stderr: b"sh: cannot create".to_vec(),
                     refusals: Refusals::none(),
+                    throttled: false,
                 };
                 let p = program(&command, result, 0, Vec::new());
                 programs.insert((p.name.clone(), p.args.clone()), p);
@@ -840,6 +852,7 @@ pub(crate) mod tests {
                 stdout: fake.stdout,
                 stderr: fake.stderr,
                 refusals: Refusals::none(),
+                throttled: false,
             };
             let p = program(&command, result, fake.runs_ms, fake.writes);
             programs.insert((p.name.clone(), p.args.clone()), p);
@@ -850,6 +863,7 @@ pub(crate) mod tests {
                 stdout: Vec::new(),
                 stderr: Vec::new(),
                 refusals: Refusals::none(),
+                throttled: false,
             };
             let p = program(service, result, 0, Vec::new());
             programs.insert((p.name.clone(), p.args.clone()), p);
@@ -1107,7 +1121,8 @@ pub(crate) mod tests {
     fn debug_ticket(world: &World) -> (boneli_app::DebugReport, Vec<boneli_domain::RunEvent>) {
         use boneli_app::{DebugRequest, DebugTicket, EventStore};
         use boneli_domain::{
-            Budget, CheckStatus, CitationStatus, FixChecks, PatchLimits, TestStatus,
+            Budget, CheckStatus, CitationStatus, CodeCheckStatus, FixChecks, PatchLimits,
+            TestStatus,
         };
         use boneli_memory::{
             ForgeScript, MemoryEventStore, MemoryForge, MemoryVerifier, Response, SequentialIds,
@@ -1121,8 +1136,12 @@ pub(crate) mod tests {
                 reproduction_test: TestStatus::Passed,
                 reproduction_test_unchanged: CheckStatus::Passed,
                 previously_green_tests: CheckStatus::Passed,
-                lint: CheckStatus::Passed,
-                typecheck: CheckStatus::Passed,
+                lint: CodeCheckStatus::Passed {
+                    places: std::num::NonZeroU32::MIN,
+                },
+                typecheck: CodeCheckStatus::Passed {
+                    places: std::num::NonZeroU32::MIN,
+                },
             })],
         });
         let forge = MemoryForge::scripted(ForgeScript::default());

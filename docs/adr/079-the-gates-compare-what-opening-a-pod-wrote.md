@@ -536,7 +536,8 @@ with the name absent (its only change does nothing then), and the folder
 fix a `JobFailure`.
 
 The operator accepted known limit 3 on these measurements, with #305
-as its planned closure.
+as its planned closure. Closed by ADR-089 (#305): the gates read the
+nodes the export skips beside it and judge them as additions.
 
 ## Relation to ADR-075 and ADR-065
 
@@ -582,7 +583,12 @@ outside the gates. ADR-065 known limit 2 is unchanged.
      a link of the image under another name) is not seen. One with such
      a component refuses every fix on the base instead, since following
      it lexically outside the tree is not sound where the image's folders
-     are links (`/var/run`).
+     are links (`/var/run`). ADR-086 closes the `/tmp`, `HOME` and
+     `/dev/shm` part, which every `Verify` open now empties after setup
+     and at its end. ADR-088 closes the base-link part: a base link that
+     leaves the workspace by any name but `workspace` now leaves no fix on
+     its base judgeable, so neither what it reads outside nor a way back
+     in reaches a verdict.
   2. **The contents of additions R4 allows.** R4 lets through an added
      path only where the base's own open adds it, or beneath a folder
      the base's open generates and the checkout does not track, and it

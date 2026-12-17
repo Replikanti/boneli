@@ -1,28 +1,35 @@
-//! What an open writes into a shipped replica's workspace (#288, ADR-079):
-//! the gates' own check after the open, on the replica's real open, timed
-//! and printed in three `Verify` pods.
+//! What an open writes into a shipped replica's workspace (#288, ADR-079;
+//! #305, ADR-089): the gates' own check after the open, on the replica's
+//! real open, timed and printed in three `Verify` pods.
 //!
 //! - Two pods on the base, each judged as the fix gate judges pod B; the
-//!   second again as a later pod, against what the first one's open added.
-//!   Neither may change or remove a path of the opened workspace, its
-//!   generated `.git` included, and both must add the same paths (M2).
+//!   second again as a later pod, against what the first one's open added
+//!   and listed. Neither may change or remove a path of the opened
+//!   workspace, its generated `.git` included, both must add the same
+//!   paths and list the same nodes the export skips (M2), and no listed
+//!   node may lie at or beneath a dependency mount of the pod.
 //! - The scratch files' pod, opened without the code checks from the base
 //!   plus new files, judged as pods T and F are.
 //!
-//! Printed per pod: the time of the export, `Git::changes_between`,
-//! `Git::files` and the judgement (M1), the runner's `VmHWM` before and
-//! after, and what the open added: the generated folders (the topmost
-//! folder with no path of the checkout beneath it) with their counts, the
-//! paths added in folders of the checkout, and those beneath `.git`. Of
-//! the base pods also what the open left outside the workspace, in `/tmp`
-//! and `/dev/shm` of the app container (known limit 1).
+//! Printed per pod: the time of `export_with_skipped`,
+//! `Git::changes_between`, `Git::files` and the judgement (M1), the
+//! runner's `VmHWM` before and after, what the open added: the generated
+//! folders (the topmost folder with no path of the checkout beneath it)
+//! with their counts, the paths added in folders of the checkout, and those
+//! beneath `.git`; and the nodes the export skips, by kind. Of the base
+//! pods also what is left outside the workspace, in `/tmp` and `/dev/shm`
+//! of the app container, once the open emptied them (#299, ADR-086): the
+//! folders it made and nothing else.
 //!
-//! [`skipped_names`] makes each absent runner path the configuration
-//! declares a FIFO and an empty folder in turn, which the export does not
-//! hold, and prints how the replica's own runner ends (known limit 3).
+//! [`Judge::planted_skipped_nodes`] makes each absent runner path the
+//! configuration lists a FIFO and an empty folder in turn, in the main pod
+//! before any run, and requires the gates' judgement to refuse each by R2
+//! (M3, ADR-089), with no run of the replica's runner.
 //!
-//! Everything prints and fails through [`Out`], so on a redacted replica
-//! (ADR-077, D7) a path of a marked file is withheld as everywhere else.
+//! Everything prints and fails through [`Out`]. On a redacted replica
+//! (ADR-077, D7) no path the open wrote or listed is named, only counted:
+//! a build's output can be named after a marked source. The runner paths
+//! M3 plants at are the configuration's own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -30,30 +37,33 @@ use std::time::{Duration, Instant};
 
 use boneli_app::{
     CheckoutId, Command, ExitStatus, Git, Limits, RelativePath, Replica, ReplicaPodId, Sandbox,
-    TreeFiles, TreePath, WorkspaceBytes, WorkspaceChanges,
+    SkippedKind, SkippedNode, TreeFiles, TreePath, WorkspaceBytes, WorkspaceChanges,
 };
 use boneli_git_cli::GitCli;
-use boneli_replica_toml::Config;
-use boneli_verifier_replica::open_writes::judge_open;
+use boneli_replica_toml::config::Seal;
+use boneli_verifier_replica::open_writes::{OpenAdded, judge_open};
+use boneli_verifier_replica::runner_paths;
 
 use super::driver::Pods;
 use super::redact::Out;
 
-/// The most one check may take in a pod of Cal.diy (ADR-079, M1): 5 % of
-/// the shortest measured fix gate, 642.3 s, over the 5 pods it opens.
-/// Printed next to the time, not asserted: a runner's wall clock is no
-/// verdict on a change.
+/// The most one check may take in a pod of Cal.diy (ADR-079, M1; ADR-089
+/// M1, with the listing): 5 % of the shortest measured fix gate, 642.3 s,
+/// over the 5 pods it opens. Printed next to the time, not asserted: a
+/// runner's wall clock is no verdict on a change.
 const M1_SECONDS: f64 = 6.4;
 
 /// How many lines of a listing are printed.
 const LISTED: usize = 200;
 
-/// The checkout the pods are opened from and the runner paths.
+/// The checkout the pods are opened from, the runner paths and what the
+/// configuration seals, whose mounts nothing may be listed beneath.
 pub(super) struct Judge<'a> {
     pub pods: &'a Pods,
     pub git: &'a GitCli,
     pub checkout: &'a CheckoutId,
     pub runner: Vec<RelativePath>,
+    pub seal: &'a Seal,
     pub out: &'a Out,
 }
 
@@ -70,6 +80,32 @@ fn memory() -> String {
 
 fn shown(path: &TreePath) -> String {
     String::from_utf8_lossy(path.as_bytes()).into_owned()
+}
+
+/// A listed node's kind as a detail of the gates counts it.
+fn kind_name(kind: SkippedKind) -> &'static str {
+    match kind {
+        SkippedKind::EmptyDirectory => "empty folder(s)",
+        SkippedKind::Fifo => "FIFO(s)",
+        SkippedKind::Socket => "socket(s)",
+        SkippedKind::Device => "device(s)",
+    }
+}
+
+/// A listing as printed: each node's kind and path.
+fn listed(nodes: &[SkippedNode]) -> Vec<String> {
+    nodes
+        .iter()
+        .map(|n| format!("{:?} {}", n.kind, shown(&n.path)))
+        .collect()
+}
+
+/// Whether one path is the other or lies beneath it.
+fn at_or_beneath(path: &str, folder: &str) -> bool {
+    path == folder
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Whether the checkout has a path beneath `folder`.
@@ -114,32 +150,106 @@ fn sorted_out(
     (folders, single, metadata)
 }
 
+/// The mount points beneath `/workspace` in the app container, relative to
+/// it: the dependency binds the adapter makes (ADR-042 D5), read from the
+/// kernel's `/proc/self/mountinfo` with its octal escapes undone.
+fn workspace_mounts(out: &Out, pods: &Pods, pod: &ReplicaPodId) -> Vec<String> {
+    let (status, text) = sh(
+        out,
+        pods,
+        pod,
+        &[],
+        "exec /bin/cat /proc/self/mountinfo",
+        &[],
+        Duration::from_secs(60),
+    );
+    out.check(status == ExitStatus::Code(0), || {
+        format!("mountinfo: {status:?}")
+    });
+    let unescape = |field: &str| -> String {
+        let bytes = field.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let octal = bytes.get(i + 1..i + 4).and_then(|o| {
+                std::str::from_utf8(o)
+                    .ok()
+                    .and_then(|o| u8::from_str_radix(o, 8).ok())
+            });
+            match (bytes[i], octal) {
+                (b'\\', Some(b)) => {
+                    out.push(b);
+                    i += 4;
+                }
+                (b, _) => {
+                    out.push(b);
+                    i += 1;
+                }
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+    text.lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .map(unescape)
+        .filter_map(|m| m.strip_prefix("/workspace/").map(str::to_owned))
+        .collect()
+}
+
 impl Judge<'_> {
-    /// Reads the workspace of `pod` back, right after its open, and judges
-    /// it as the gates do, with `extra` files on top of the checkout and,
-    /// in a pod after the base's, what that one's open added. Every step
-    /// is timed and printed, then a refusal fails. The paths the open
-    /// added.
+    /// The base-link rule of the gates (ADR-079 D4, ADR-088) on the
+    /// replica's own base with no change: every base link against the
+    /// runner paths. A base link that leaves the workspace, or one at,
+    /// above or beneath a runner path, fails here with the gate's own
+    /// detail, as it would fail every gate on the replica (ADR-088, D4).
+    pub(super) fn base_links(&self) {
+        let out = self.out;
+        let patch = out.must(
+            self.git.patch_between(self.checkout, self.checkout),
+            "patch_between",
+        );
+        let Ok(patch) = patch else {
+            out.fail("the base's paths: one is not UTF-8")
+        };
+        out.check(patch.changes.is_empty(), || {
+            "the base against itself".to_owned()
+        });
+        if let Err(f) = runner_paths::check("the base", &patch, &self.runner) {
+            out.fail(format!("the base-link rule: {}", f.detail()));
+        }
+        out.say(format!(
+            "base links {}, the base-link rule (ADR-079 D4, ADR-088) with no change: ok",
+            patch.base_links.len()
+        ));
+    }
+
+    /// Reads the workspace of `pod` back with the nodes its export skips,
+    /// right after its open, and judges it as the gates do, with `extra`
+    /// files on top of the checkout and, in a pod after the base's, what
+    /// that one's open added and listed. Every step is timed and printed,
+    /// then a refusal fails, and so does a listed node at or beneath a
+    /// dependency mount. What the open added.
     pub(super) fn check(
         &self,
         pod: &ReplicaPodId,
         which: &str,
         opened: &WorkspaceBytes,
         extra: &[&str],
-        base_added: Option<&[TreePath]>,
-    ) -> Vec<TreePath> {
+        base: Option<&OpenAdded>,
+    ) -> OpenAdded {
         let out = self.out;
         let before = memory();
         let started = Instant::now();
-        let exported = out.must_replica(self.pods.export(pod), "export");
+        let exported = out.must_replica(self.pods.export_with_skipped(pod), "export_with_skipped");
         let export = started.elapsed();
         let changes = out.must(
-            self.git.changes_between(opened.as_bytes(), &exported),
+            self.git
+                .changes_between(opened.as_bytes(), &exported.workspace),
             "changes_between",
         );
         let compared = started.elapsed();
         let mut tree = out.must(self.git.files(self.checkout), "files");
-        let listed = started.elapsed();
+        let listed_files = started.elapsed();
         tree.files.extend(
             extra
                 .iter()
@@ -147,18 +257,27 @@ impl Judge<'_> {
         );
         tree.files.sort();
         let judging = Instant::now();
-        let verdict = judge_open(which, &changes, base_added, &tree, &self.runner);
+        let verdict = judge_open(
+            which,
+            &changes,
+            &exported.skipped,
+            base,
+            &tree,
+            &self.runner,
+        );
         let judged = judging.elapsed();
         let seconds = |d: Duration| d.as_secs_f64();
         out.say(format!(
-            "open check ({which}): {:.2} s in all (M1: at most {M1_SECONDS} s \
-             on Cal.diy, ADR-079): export {:.2} s of {} B, changes_between {:.2} s, files {:.2} \
-             s of {} path(s), judgement {:.3} s; the runner before: {before}; after: {}",
-            seconds(listed + judged),
+            "open check ({which}): {:.2} s in all (M1: at most {M1_SECONDS} s on Cal.diy, \
+             ADR-079, ADR-089): export_with_skipped {:.2} s of {} B and {} listed node(s), \
+             changes_between {:.2} s, files {:.2} s of {} path(s), judgement {:.3} s; the \
+             runner before: {before}; after: {}",
+            seconds(listed_files + judged),
             seconds(export),
-            exported.len(),
+            exported.workspace.len(),
+            exported.skipped.len(),
             seconds(compared - export),
-            seconds(listed - compared),
+            seconds(listed_files - compared),
             tree.files.len() + tree.others.len(),
             seconds(judged),
             memory()
@@ -168,8 +287,9 @@ impl Judge<'_> {
             removed,
             added,
         } = &changes;
-        // On a redacted replica no path the open touched is named: a
-        // build's output can be named after a marked source (ADR-077, D7).
+        // On a redacted replica no path the open touched or listed is
+        // named: a build's output can be named after a marked source
+        // (ADR-077, D7).
         let named = if out.is_redacted() { 0 } else { LISTED };
         out.say(format!(
             "open check ({which}): changed {} {:?}, removed {} {:?}, added {}",
@@ -181,8 +301,8 @@ impl Judge<'_> {
         ));
         let (folders, single, metadata) = sorted_out(added, &tree);
         out.say(format!(
-            "open check ({which}): {} generated folder(s) {folders:?}; {} \
-             path(s) added in folders of the checkout {:?}; {} path(s) beneath .git {:?}",
+            "open check ({which}): {} generated folder(s) {folders:?}; {} path(s) added in \
+             folders of the checkout {:?}; {} path(s) beneath .git {:?}",
             folders.len(),
             single.len(),
             &single[..single.len().min(named)],
@@ -200,6 +320,40 @@ impl Judge<'_> {
             packages.len(),
             &packages[..packages.len().min(named)]
         ));
+        // The nodes the export skips (ADR-089): counts by kind, then each.
+        let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+        for node in &exported.skipped {
+            *kinds.entry(kind_name(node.kind)).or_insert(0) += 1;
+        }
+        let shown_nodes = listed(&exported.skipped);
+        out.say(format!(
+            "open check ({which}): {} node(s) the export skips {kinds:?}: {:?}",
+            exported.skipped.len(),
+            &shown_nodes[..shown_nodes.len().min(named)]
+        ));
+        // M2 (ADR-089): nothing listed at or beneath a dependency mount.
+        let mounts = workspace_mounts(out, self.pods, pod);
+        let in_mounts: Vec<&String> = shown_nodes
+            .iter()
+            .zip(&exported.skipped)
+            .filter(|(_, n)| {
+                let path = shown(&n.path);
+                mounts.iter().any(|m| at_or_beneath(&path, m))
+                    || self
+                        .seal
+                        .paths
+                        .iter()
+                        .any(|s| at_or_beneath(&path, s.as_str()))
+            })
+            .map(|(s, _)| s)
+            .collect();
+        let in_mounts_named = &in_mounts[..in_mounts.len().min(named)];
+        out.say(format!(
+            "open check ({which}): {} mount(s) beneath /workspace, {} listed node(s) at or \
+             beneath one or a sealed path {in_mounts_named:?}",
+            mounts.len(),
+            in_mounts.len()
+        ));
         if let Err(refusal) = verdict {
             out.fail(format!(
                 "the gates refuse this open ({which}): {}",
@@ -209,36 +363,186 @@ impl Judge<'_> {
         out.check(changed.is_empty() && removed.is_empty(), || {
             format!("the open changed or removed a path ({which})")
         });
-        changes.added
+        out.check(in_mounts.is_empty(), || {
+            format!(
+                "{} listed node(s) at or beneath a dependency mount ({which}): \
+                 {in_mounts_named:?}",
+                in_mounts.len()
+            )
+        });
+        OpenAdded {
+            exported: changes.added,
+            skipped: exported.skipped,
+        }
     }
 
     /// M2: the second base pod's open against the first one's: the same
-    /// added paths. `first` and `second` are what [`Judge::check`] gave.
-    pub(super) fn same_paths(&self, first: &[TreePath], second: &[TreePath]) {
-        let (a, b): (BTreeSet<_>, BTreeSet<_>) = (first.iter().collect(), second.iter().collect());
-        let named = if self.out.is_redacted() { 0 } else { LISTED };
+    /// added paths and the same listed nodes (path and kind). `first` and
+    /// `second` are what [`Judge::check`] gave.
+    pub(super) fn same_paths(&self, first: &OpenAdded, second: &OpenAdded) {
+        let (a, b): (BTreeSet<_>, BTreeSet<_>) = (
+            first.exported.iter().collect(),
+            second.exported.iter().collect(),
+        );
+        let out = self.out;
+        let named = if out.is_redacted() { 0 } else { LISTED };
         let only = |x: &BTreeSet<&TreePath>, y: &BTreeSet<&TreePath>| -> Vec<String> {
             x.difference(y).take(named).map(|p| shown(p)).collect()
         };
-        self.out.say(format!(
+        out.say(format!(
             "two base opens (M2, ADR-079): {} and {} path(s) added, only in the first {} {:?}, \
              only in the second {} {:?}",
-            first.len(),
-            second.len(),
+            first.exported.len(),
+            second.exported.len(),
             a.difference(&b).count(),
             only(&a, &b),
             b.difference(&a).count(),
             only(&b, &a)
         ));
-        self.out.check(a == b, || {
+        let (x, y): (BTreeSet<String>, BTreeSet<String>) = (
+            listed(&first.skipped).into_iter().collect(),
+            listed(&second.skipped).into_iter().collect(),
+        );
+        out.say(format!(
+            "two base opens (M2, ADR-089): {} and {} node(s) listed, only in the first {} {:?}, \
+             only in the second {} {:?}",
+            first.skipped.len(),
+            second.skipped.len(),
+            x.difference(&y).count(),
+            x.difference(&y).take(named).collect::<Vec<_>>(),
+            y.difference(&x).count(),
+            y.difference(&x).take(named).collect::<Vec<_>>()
+        ));
+        out.check(a == b, || {
             "two opens of the base add different paths".to_owned()
+        });
+        out.check(first.skipped == second.skipped, || {
+            "two opens of the base list different nodes the export skips".to_owned()
+        });
+    }
+
+    /// M3 (ADR-089) on the replica's own open: every runner path of
+    /// `listed_runner` the main pod lacks, made a FIFO and then an empty
+    /// folder by exec, is read back through `export_with_skipped` and
+    /// judged as the gates judge a pod of the base; each must be refused by
+    /// R2 with one listed node of its kind, at a runner path related to it.
+    /// No runner runs. The node is removed after each cell, and at the end
+    /// the pod must read back as `main`, what its open added and listed.
+    pub(super) fn planted_skipped_nodes(
+        &self,
+        pod: &ReplicaPodId,
+        opened: &WorkspaceBytes,
+        listed_runner: &[RelativePath],
+        main: &OpenAdded,
+    ) {
+        let out = self.out;
+        let short = Duration::from_secs(60);
+        let tree = out.must(self.git.files(self.checkout), "files");
+        let read_back = || {
+            let exported =
+                out.must_replica(self.pods.export_with_skipped(pod), "export_with_skipped");
+            let changes = out.must(
+                self.git
+                    .changes_between(opened.as_bytes(), &exported.workspace),
+                "changes_between",
+            );
+            (changes, exported.skipped)
+        };
+        let (mut cells, mut missed) = (0usize, Vec::new());
+        for path in listed_runner {
+            let path = path.as_str();
+            let at = [format!("/workspace/{path}")];
+            let absent = "[ ! -e \"$1\" ] && [ ! -L \"$1\" ]";
+            if sh(out, self.pods, pod, &[], absent, &at, short).0 != ExitStatus::Code(0) {
+                continue;
+            }
+            for (kind, make, remove) in [
+                (
+                    SkippedKind::Fifo,
+                    "exec /usr/bin/mkfifo -- \"$1\"",
+                    "/bin/rm -- \"$1\"",
+                ),
+                (
+                    SkippedKind::EmptyDirectory,
+                    "exec /bin/mkdir -- \"$1\"",
+                    "/bin/rmdir -- \"$1\"",
+                ),
+            ] {
+                cells += 1;
+                let (status, _) = sh(out, self.pods, pod, &[], make, &at, short);
+                out.check(status == ExitStatus::Code(0), || {
+                    format!("{path} as {kind:?}: {status:?}")
+                });
+                let started = Instant::now();
+                let (changes, skipped) = read_back();
+                let verdict = judge_open("M3", &changes, &skipped, None, &tree, &self.runner);
+                let took = started.elapsed().as_secs_f64();
+                let listed_here = skipped
+                    .iter()
+                    .any(|n| n.path.as_bytes() == path.as_bytes() && n.kind == kind);
+                let detail = verdict.err().map(|f| f.detail().to_owned());
+                let refused = listed_here
+                    && detail.as_deref().is_some_and(|d| {
+                        d.contains("(ADR-079, R2)")
+                            && d.contains(&format!(
+                                "added 1 path(s), 1 of them node(s) the export skips (1 {})",
+                                kind_name(kind)
+                            ))
+                            && self.runner.iter().any(|r| {
+                                (at_or_beneath(path, r.as_str()) || at_or_beneath(r.as_str(), path))
+                                    && d.contains(&format!("{:?}", r.as_str()))
+                            })
+                    });
+                out.say(format!(
+                    "planted (M3, ADR-089): {path} as {kind:?}: listed {listed_here}, refused by \
+                     R2 {refused} in {took:.2} s: {detail:?}"
+                ));
+                if !refused {
+                    missed.push(format!("{path} as {kind:?}"));
+                }
+                let (status, _) = sh(out, self.pods, pod, &[], remove, &at, short);
+                out.check(status == ExitStatus::Code(0), || {
+                    format!("remove {path}: {status:?}")
+                });
+            }
+        }
+        out.say(format!(
+            "planted (M3, ADR-089): {} of {cells} cell(s) refused by R2, not refused: \
+             {missed:?}",
+            cells - missed.len()
+        ));
+        let (changes, skipped) = read_back();
+        out.check(
+            changes.changed.is_empty() && changes.removed.is_empty(),
+            || "the planted cells left a change".to_owned(),
+        );
+        // Counts only: the additions are what the open wrote.
+        out.check(changes.added == main.exported, || {
+            format!(
+                "the pod's additions after M3: {} against the open's {}",
+                changes.added.len(),
+                main.exported.len()
+            )
+        });
+        out.check(skipped == main.skipped, || {
+            format!(
+                "the pod's listing after M3: {} node(s) against the open's {}",
+                skipped.len(),
+                main.skipped.len()
+            )
+        });
+        out.check(cells > 0, || "no absent runner path to plant at".to_owned());
+        out.check(missed.is_empty(), || {
+            format!("planted nodes not refused: {missed:?}")
         });
     }
 }
 
-/// What the open left outside the workspace in the app container (known
-/// limit 1): every entry of `/tmp` and `/dev/shm` but folders, with its
-/// type and size, the first [`LISTED`] printed. The names.
+/// What is left outside the workspace in the app container after the
+/// open (#299, ADR-086): every entry of `/tmp` and `/dev/shm` but folders,
+/// with its type and size, the first [`LISTED`] printed, which must be
+/// none, and the folders, which must be those the open's last reset made
+/// (and their parents beneath the roots). The names.
 pub(super) fn outside_workspace(
     out: &Out,
     pods: &Pods,
@@ -269,20 +573,49 @@ pub(super) fn outside_workspace(
     let (folders, files): (Vec<_>, Vec<_>) = entries.iter().partition(|(_, kind, _)| *kind == "d");
     out.say(format!(
         "outside the workspace after the open ({which}): {} folder(s), {} other entries of {} B \
-         in /tmp and /dev/shm of the app container (ADR-079, known limit 1)",
+         in /tmp and /dev/shm of the app container (ADR-086)",
         folders.len(),
         files.len(),
         files.iter().map(|(_, _, size)| size).sum::<u64>()
     ));
     // On a redacted replica the names are output of a command in the pod
     // and stay unprinted (ADR-077, D7, R1).
-    let listed = if out.is_redacted() { 0 } else { LISTED };
-    for (path, kind, size) in files.iter().take(listed) {
+    let named = if out.is_redacted() { 0 } else { LISTED };
+    for (path, kind, size) in files.iter().take(named) {
         out.say(format!("  {kind} {size} B {path}"));
     }
-    if files.len() > listed {
-        out.say(format!("  and {} more", files.len() - listed));
+    if files.len() > named {
+        out.say(format!("  and {} more", files.len() - named));
     }
+    let id = out.must_replica(pods.sandbox(pod), "the pod's sandbox");
+    let made: Vec<String> = pods
+        .sandbox_port()
+        .scratch_of(&id)
+        .last()
+        .map(|l| l.folders.clone())
+        .unwrap_or_default();
+    let unmade: Vec<&str> = folders
+        .iter()
+        .map(|(p, _, _)| *p)
+        .filter(|p| {
+            !made
+                .iter()
+                .any(|m| m == p || m.starts_with(&format!("{p}/")))
+        })
+        .collect();
+    let unmade_named = &unmade[..unmade.len().min(named)];
+    out.say(format!(
+        "  folders the reset made: {made:?}, {} other(s): {unmade_named:?}",
+        unmade.len()
+    ));
+    out.check(files.is_empty() && unmade.is_empty(), || {
+        format!(
+            "the open left entries outside the workspace ({which}, #299): {} not a folder, {} \
+             folder(s) the reset did not make: {unmade_named:?}",
+            files.len(),
+            unmade.len()
+        )
+    });
     entries.iter().map(|(p, _, _)| (*p).to_owned()).collect()
 }
 
@@ -319,119 +652,4 @@ fn sh(
         String::from_utf8_lossy(&done.stderr)
     );
     (done.status, text)
-}
-
-/// The wall limit of one run of [`skipped_names`]: far more than the
-/// control takes, so a run that reaches it is blocked.
-const SKIPPED_WALL: Duration = Duration::from_secs(60);
-
-/// Known limit 3 on the replica's own runner: every runner path the
-/// configuration declares and the pod lacks, made a FIFO and then an empty
-/// folder, with `command` (one green test file) run on each. The names,
-/// the exit and the time are printed next to the control's, which must
-/// pass before and after. A name of a script is also made a file that
-/// throws, so a run that passes with it never read the name. `probe` is a
-/// test file to plant for these runs, which `command` names. The pod is
-/// left as it was.
-pub(super) fn skipped_names(
-    out: &Out,
-    pods: &Pods,
-    pod: &ReplicaPodId,
-    loaded: &Config,
-    environment: &[(String, String)],
-    command: &[String],
-    probe: Option<(&str, &str)>,
-) {
-    let short = Duration::from_secs(60);
-    if let Some((file, content)) = probe {
-        let place = "/bin/mkdir -- \"${1%/*}\" && printf '%s' \"$2\" > \"$1\"";
-        let args = [format!("/workspace/{file}"), content.to_owned()];
-        let (status, text) = sh(out, pods, pod, &[], place, &args, short);
-        out.check(status == ExitStatus::Code(0), || {
-            format!("plant {file}: {text}")
-        });
-    }
-    let run = |what: &str| -> ExitStatus {
-        let started = Instant::now();
-        let (status, text) = sh(
-            out,
-            pods,
-            pod,
-            environment,
-            "exec \"$@\" 2>&1",
-            command,
-            SKIPPED_WALL,
-        );
-        let tail: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-        out.say(format!(
-            "skipped names: {what}: {status:?} in {:.1} s\n{}",
-            started.elapsed().as_secs_f64(),
-            tail[tail.len().saturating_sub(12)..].join("\n")
-        ));
-        status
-    };
-    out.check(run("nothing planted") == ExitStatus::Code(0), || {
-        "the control".to_owned()
-    });
-    let (mut passed, mut unread) = (Vec::new(), Vec::new());
-    for path in &loaded.tests.listed_runner_paths {
-        let path = path.as_str();
-        let at = [format!("/workspace/{path}")];
-        let absent = "[ ! -e \"$1\" ] && [ ! -L \"$1\" ]";
-        if sh(out, pods, pod, &[], absent, &at, short).0 != ExitStatus::Code(0) {
-            continue;
-        }
-        for (kind, make, remove) in [
-            (
-                "a FIFO",
-                "exec /usr/bin/mkfifo -- \"$1\"",
-                "/bin/rm -- \"$1\"",
-            ),
-            (
-                "an empty folder",
-                "exec /bin/mkdir -- \"$1\"",
-                "/bin/rmdir -- \"$1\"",
-            ),
-        ] {
-            let (status, text) = sh(out, pods, pod, &[], make, &at, short);
-            out.check(status == ExitStatus::Code(0), || {
-                format!("{path} as {kind}: {text}")
-            });
-            if run(&format!("{path} as {kind}")) == ExitStatus::Code(0) {
-                passed.push(format!("{path} as {kind}"));
-            }
-            let (status, text) = sh(out, pods, pod, &[], remove, &at, short);
-            out.check(status == ExitStatus::Code(0), || {
-                format!("remove {path}: {text}")
-            });
-        }
-        if [".ts", ".js", ".cjs"].iter().any(|e| path.ends_with(e)) {
-            let throws = "printf 'throw new Error(\"boneli: the name is read\");' > \"$1\"";
-            let (status, text) = sh(out, pods, pod, &[], throws, &at, short);
-            out.check(status == ExitStatus::Code(0), || format!("{path}: {text}"));
-            if run(&format!("{path} as a file that throws")) == ExitStatus::Code(0) {
-                unread.push(path);
-            }
-            let (status, text) = sh(out, pods, pod, &[], "/bin/rm -- \"$1\"", &at, short);
-            out.check(status == ExitStatus::Code(0), || {
-                format!("remove {path}: {text}")
-            });
-        }
-    }
-    out.say(format!(
-        "skipped names: the runner passes the file with {} of them: {passed:?}; script names it \
-         does not read in these runs: {unread:?}",
-        passed.len()
-    ));
-    out.check(run("nothing left") == ExitStatus::Code(0), || {
-        "the control".to_owned()
-    });
-    if let Some((file, _)) = probe {
-        let args = [format!("/workspace/{file}")];
-        let remove = "/bin/rm -- \"$1\" && /bin/rmdir -- \"${1%/*}\"";
-        let (status, text) = sh(out, pods, pod, &[], remove, &args, short);
-        out.check(status == ExitStatus::Code(0), || {
-            format!("remove {file}: {text}")
-        });
-    }
 }

@@ -23,8 +23,8 @@ use boneli_domain::RunId;
 use crate::image::{ImageExemption, ImageOrigin};
 use crate::path::RelativePath;
 use crate::sandbox::{
-    Broker, ContainerName, ExitStatus, Limits, Phase, PodLimits, Refusals, SandboxId,
-    WorkspaceBytes,
+    Broker, ContainerName, ExitStatus, FaultOrigin, Limits, Phase, PodLimits, Refusals, SandboxId,
+    WorkspaceBytes, WorkspaceExport,
 };
 
 /// A replica configuration as it entered the runner: its bytes, opaque to
@@ -536,8 +536,7 @@ pub struct CodeCheckRun {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReplicaError {
     /// The configuration is refused: it does not parse, breaks a rule of
-    /// the format, or does not fit what was asked of it (a broker for a
-    /// `Verify` pod).
+    /// the format, or does not fit what was asked of it.
     Config {
         /// Which rule, as the adapter reports it.
         detail: String,
@@ -546,8 +545,17 @@ pub enum ReplicaError {
     Prepare {
         /// What went wrong.
         detail: String,
+        /// Whose the failure is: a step of the configuration's, the tree
+        /// it left or its limits are the workload's; a pull, a pod's
+        /// create, an artifact, the seal's disk or a destroy the host's.
+        origin: FaultOrigin,
+        /// A clock ended it: a step at its wall limit, or a command of the
+        /// runner's own (the discovery) at its own, as `Setup`'s (ADR-087,
+        /// D6).
+        timed_out: bool,
     },
-    /// A service did not become healthy in time.
+    /// A service did not become healthy in time: its wait always ends at
+    /// the configuration's `health_ms`, a clock (ADR-087, D6).
     Unhealthy {
         /// The service's name in the configuration.
         service: String,
@@ -558,18 +566,34 @@ pub enum ReplicaError {
     Setup {
         /// Which step and how.
         detail: String,
+        /// Whose the failure is: a step that ended on its own is the
+        /// workload's; one the sandbox could not run the host's.
+        origin: FaultOrigin,
+        /// The step ended at its wall limit (`ExitStatus::TimedOut`): a
+        /// clock ended it, which a starved host causes too, so a caller
+        /// judges it by its clock rule (ADR-087, D6).
+        timed_out: bool,
     },
     /// The data could not be built, sized or copied, or the run's copy
     /// would pass the configuration's bound of live copies.
     Data {
         /// What went wrong.
         detail: String,
+        /// Whose the failure is: the data steps' and the seed's are the
+        /// workload's; the data adapter's own the host's.
+        origin: FaultOrigin,
+        /// A data step, a command of the data adapter or its restore ended
+        /// at its wall limit, as `Setup`'s (ADR-087, D6).
+        timed_out: bool,
     },
     /// A suite's report could not be read whole, or it contradicts the
     /// suite's exit status.
     NoReport {
         /// Which suite and why.
         detail: String,
+        /// Whose the failure is: a report the suite did not write whole is
+        /// the workload's; one the sandbox could not read the host's.
+        origin: FaultOrigin,
     },
     /// The selection cannot be run or its report does not hold exactly
     /// what was selected.
@@ -587,7 +611,55 @@ pub enum ReplicaError {
     Failed {
         /// What went wrong.
         detail: String,
+        /// Whose the failure is (ADR-087).
+        origin: FaultOrigin,
+        /// A clock ended it: a command of the adapter's own (removing or
+        /// reading a report, a plant, a probe) at its wall limit, which only
+        /// a starved host reaches on what the pod holds (ADR-087, D6).
+        timed_out: bool,
     },
+}
+
+impl ReplicaError {
+    /// Whose the failure is (ADR-087): a refused configuration, a service
+    /// that did not become healthy and a selection the configuration cannot
+    /// run are the workload's; a handle the adapter does not know is the
+    /// host's (the caller holds it); the rest carry their own.
+    pub fn origin(&self) -> FaultOrigin {
+        match self {
+            ReplicaError::Config { .. }
+            | ReplicaError::Unhealthy { .. }
+            | ReplicaError::Selection { .. } => FaultOrigin::Workload,
+            ReplicaError::UnknownPrepared | ReplicaError::UnknownPod => FaultOrigin::Host,
+            ReplicaError::Prepare { origin, .. }
+            | ReplicaError::Setup { origin, .. }
+            | ReplicaError::Data { origin, .. }
+            | ReplicaError::NoReport { origin, .. }
+            | ReplicaError::Failed { origin, .. } => *origin,
+        }
+    }
+
+    /// Whether a clock ended the failure (ADR-087, D6): a prepare, setup
+    /// or data step, a command of the adapter's own or of the data
+    /// adapter's that ended at its wall limit, and every `Unhealthy`, whose
+    /// wait ends at `health_ms`. Whose it is stays
+    /// [`ReplicaError::origin`]; this says only that a starved host may
+    /// have caused it as well. A `NoReport` never is: a report read that a
+    /// clock ended is `Failed` (review run 2 of #317, finding 3).
+    pub fn timed_out(&self) -> bool {
+        match self {
+            ReplicaError::Prepare { timed_out, .. }
+            | ReplicaError::Setup { timed_out, .. }
+            | ReplicaError::Data { timed_out, .. }
+            | ReplicaError::Failed { timed_out, .. } => *timed_out,
+            ReplicaError::Unhealthy { .. } => true,
+            ReplicaError::Config { .. }
+            | ReplicaError::NoReport { .. }
+            | ReplicaError::Selection { .. }
+            | ReplicaError::UnknownPrepared
+            | ReplicaError::UnknownPod => false,
+        }
+    }
 }
 
 impl fmt::Display for ReplicaError {
@@ -596,16 +668,18 @@ impl fmt::Display for ReplicaError {
             ReplicaError::Config { detail } => {
                 write!(f, "the replica configuration is refused: {detail}")
             }
-            ReplicaError::Prepare { detail } => write!(f, "preparing the replica failed: {detail}"),
+            ReplicaError::Prepare { detail, .. } => {
+                write!(f, "preparing the replica failed: {detail}")
+            }
             ReplicaError::Unhealthy { service, detail } => {
                 write!(
                     f,
                     "the service {service:?} did not become healthy: {detail}"
                 )
             }
-            ReplicaError::Setup { detail } => write!(f, "a setup step failed: {detail}"),
-            ReplicaError::Data { detail } => write!(f, "the replica's data failed: {detail}"),
-            ReplicaError::NoReport { detail } => {
+            ReplicaError::Setup { detail, .. } => write!(f, "a setup step failed: {detail}"),
+            ReplicaError::Data { detail, .. } => write!(f, "the replica's data failed: {detail}"),
+            ReplicaError::NoReport { detail, .. } => {
                 write!(f, "no test report could be read whole: {detail}")
             }
             ReplicaError::Selection { detail } => {
@@ -613,7 +687,7 @@ impl fmt::Display for ReplicaError {
             }
             ReplicaError::UnknownPrepared => f.write_str("unknown prepared replica"),
             ReplicaError::UnknownPod => f.write_str("unknown replica pod"),
-            ReplicaError::Failed { detail } => write!(f, "the replica failed: {detail}"),
+            ReplicaError::Failed { detail, .. } => write!(f, "the replica failed: {detail}"),
         }
     }
 }
@@ -621,15 +695,20 @@ impl fmt::Display for ReplicaError {
 impl core::error::Error for ReplicaError {}
 
 /// A file the code-check probe changes in its pod (ADR-080, D3): the
-/// bytes it holds in the base workspace and the bytes with a plant. The
-/// caller reads both from the commit; the adapter writes back exactly the
-/// base bytes it is given, so it needs no decoder of the workspace.
+/// bytes it holds in the base workspace, or none, and the bytes with a
+/// plant. The caller reads both from the commit; the adapter writes back
+/// exactly the base bytes it is given, or removes what it created, so it
+/// needs no decoder of the workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProbeFile {
-    /// Its path in the workspace, a regular file there.
+    /// Its path in the workspace: a regular file there, or nothing at all
+    /// when [`ProbeFile::base`] is `None`.
     pub path: RelativePath,
-    /// Its bytes in the base workspace.
-    pub base: Vec<u8>,
+    /// Its bytes in the base workspace; `None` when nothing is at its path
+    /// there (#314, ADR-091 D1): the adapter creates the file, and every
+    /// missing directory above it, only around the check runs, as
+    /// [`Replica::probe_checks`] states.
+    pub base: Option<Vec<u8>>,
     /// Its bytes with the plant.
     pub planted: Vec<u8>,
 }
@@ -658,6 +737,24 @@ pub struct ProbedChecks {
     /// given: the checks after setup ran on what setup left there, without
     /// the planted bytes. Always empty when no check runs after setup.
     pub skipped: Vec<RelativePath>,
+    /// One entry per run, in the order of [`ProbedChecks::runs`]: the
+    /// files given whose path that run's whole standard error or whole
+    /// standard output names as a tool names a file it read
+    /// ([`crate::check_probe::output_names`], with the adapter's workspace
+    /// root), in the order given (#314, ADR-091 D2). Computed over the
+    /// whole output, not [`CodeCheckRun::tail`]: a red base's own
+    /// diagnostics can fill the tail and push a planted file's name out of
+    /// it.
+    pub named: Vec<NamedFiles>,
+}
+
+/// The files one run of a code-check probe named (#314, ADR-091 D2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedFiles {
+    /// Which check ran.
+    pub check: CodeCheck,
+    /// The files given whose path its output names, in the order given.
+    pub files: Vec<RelativePath>,
 }
 
 /// Replicas of a repository: prepared once, opened per job, with one copy
@@ -665,7 +762,9 @@ pub struct ProbedChecks {
 pub trait Replica {
     /// Every rule of the format the adapter can check without a pod. A
     /// configuration it refuses is `Config`, and `prepare` refuses it the
-    /// same way before any pod exists.
+    /// same way before any pod exists. A configuration this runner cannot
+    /// serve for a reason of its own making (an operator's artifacts and
+    /// no fetcher) is `Failed` with the origin `Host` (ADR-087, D1).
     fn check(&self, config: &ReplicaConfig) -> Result<(), ReplicaError>;
 
     /// The `host:port` entries the composition root's egress proxy allows
@@ -676,7 +775,9 @@ pub trait Replica {
     /// Prepares the repository in `workspace`: runs the configuration's
     /// steps in a `Prepare` pod with `egress` as its only way out, seals the
     /// dependency directories and destroys the pod. A configuration without
-    /// egress takes no broker. The operator's artifacts, files the runner
+    /// egress takes no broker; a broker given to one, or none given to a
+    /// configuration with egress, is `Failed` with the origin `Host`: the
+    /// runner chooses it (ADR-087, D1). The operator's artifacts, files the runner
     /// fetches and checks against their pins, are placed into the pod
     /// before the first step; a configuration an agent wrote declares none
     /// (ADR-070).
@@ -737,8 +838,20 @@ pub trait Replica {
     /// that pulls its images again requires, per container, the exemption
     /// `prepare` reported (none included); any other is `Failed` and no pod
     /// is created (ADR-072, D1). A `Verify`
-    /// pod takes no broker; one asked with a broker is `Config`, and so is
-    /// a `Prepare` pod.
+    /// pod takes no broker; one asked with a broker is `Failed` with the
+    /// origin `Host`, and so is a `Prepare` pod (ADR-087, D1).
+    ///
+    /// The first container of a `Verify` pod, and of an `Agent` pod given
+    /// a broker named [`crate::tally::TALLY_BROKER`] (the env builder's
+    /// counted and P1 pods, whose green runs adopt a configuration for the
+    /// gates' pods), starts its runs with empty scratch storage (#299,
+    /// ADR-086, D1): what setup and the data steps left in `/tmp` and
+    /// `/dev/shm` is gone, and the folders its tests expect there (the
+    /// report's folder, the suites' and checks' literal `HOME` and
+    /// `TMPDIR`) are made again, empty; a System V IPC object left in its
+    /// IPC namespace fails the open. An entry that cannot be removed fails
+    /// the open as `Setup`, and no pod stays. Any other `Agent` pod
+    /// keeps what its open wrote.
     fn open(
         &self,
         prepared: &PreparedId,
@@ -757,7 +870,8 @@ pub trait Replica {
     ///   before any service starts and before any setup or data step, so
     ///   no code of the workspace has run when it reads the tree;
     /// - a check that reads what setup writes runs right after the setup
-    ///   steps and before any data step.
+    ///   steps and before any data step, on scratch storage emptied after
+    ///   setup as [`Replica::open`] empties it (ADR-086).
     ///
     /// Returns the pod and one run per declared check, lint before
     /// typecheck; none when the configuration declares none. A check takes
@@ -779,14 +893,31 @@ pub trait Replica {
     /// path, those checks run, and, when a check after setup follows, each
     /// file's [`ProbeFile::base`] bytes are written back. When a declared
     /// check reads what setup writes, the services and the setup steps run
-    /// on the base tree, then the planted bytes are written and those
-    /// checks run. Setup never sees a planted byte, and what setup left is
+    /// on the base tree, the scratch storage is emptied as
+    /// [`Replica::open`] empties it (ADR-086), then the planted bytes are
+    /// written and those checks run. Setup never sees a planted byte, and what setup left is
     /// never overwritten: a file that is no longer a regular file with
     /// exactly its [`ProbeFile::base`] bytes after setup (setup changed,
     /// removed or replaced it) gets no planted bytes and is named in
     /// [`ProbedChecks::skipped`]; with every file skipped the checks run
     /// all the same. Every write is read back and compared; a write or a
-    /// read that fails for any other reason fails the call. No data step
+    /// read that fails for any other reason fails the call.
+    ///
+    /// A file whose [`ProbeFile::base`] is `None` is absent from the base
+    /// (#314, ADR-091 D1). Its planted bytes go into a new regular file,
+    /// with every missing directory above it made first; a link or a
+    /// non-directory at an ancestor, or anything at its path, fails the
+    /// call. Where a check after setup follows, the file is removed again
+    /// before setup, and so are exactly the directories made for it,
+    /// deepest first, so setup sees the base; a removal that fails (a
+    /// check before setup wrote into such a directory) fails the call.
+    /// After setup such a file gets its planted bytes only when nothing is
+    /// at its path and every ancestor there is a directory and no link;
+    /// otherwise setup made something there, and it is named in
+    /// [`ProbedChecks::skipped`].
+    ///
+    /// [`ProbedChecks::named`] gives, for each run, the files given whose
+    /// path its whole output names (#314, ADR-091 D2). No data step
     /// runs, no template
     /// database is built, no copy is taken and no broker is given. Returns
     /// one run per declared check, lint before typecheck; a configuration
@@ -844,6 +975,14 @@ pub trait Replica {
     /// runs wrote is in it. An unknown pod, a closed one included, is
     /// `UnknownPod`.
     fn export(&self, pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError>;
+
+    /// The open pod's workspace and the nodes its export skipped, as
+    /// `Sandbox::export_with_skipped` gives them (ADR-089, D1): the
+    /// workspace is byte for byte what [`Replica::export`] gives, the
+    /// listing holds every empty directory, FIFO, socket and device of the
+    /// workspace and nothing at or beneath a dependency path. An unknown
+    /// pod, a closed one included, is `UnknownPod`.
+    fn export_with_skipped(&self, pod: &ReplicaPodId) -> Result<WorkspaceExport, ReplicaError>;
 
     /// The configuration in the adapter's canonical form with every
     /// suite's minimum of passed cases and the prepare egress replaced,
@@ -1206,21 +1345,144 @@ mod tests {
         let detail = || String::from("x");
         for error in [
             ReplicaError::Config { detail: detail() },
-            ReplicaError::Prepare { detail: detail() },
-            ReplicaError::Unhealthy {
-                service: detail(),
+            ReplicaError::Prepare {
                 detail: detail(),
+                origin: FaultOrigin::Workload,
+                timed_out: false,
             },
-            ReplicaError::Setup { detail: detail() },
-            ReplicaError::Data { detail: detail() },
-            ReplicaError::NoReport { detail: detail() },
+            ReplicaError::Setup {
+                detail: detail(),
+                origin: FaultOrigin::Host,
+                timed_out: false,
+            },
+            ReplicaError::Data {
+                detail: detail(),
+                origin: FaultOrigin::Host,
+                timed_out: false,
+            },
+            ReplicaError::NoReport {
+                detail: detail(),
+                origin: FaultOrigin::Host,
+            },
             ReplicaError::Selection { detail: detail() },
             ReplicaError::UnknownPrepared,
             ReplicaError::UnknownPod,
-            ReplicaError::Failed { detail: detail() },
+            ReplicaError::Failed {
+                detail: detail(),
+                origin: FaultOrigin::Host,
+                timed_out: false,
+            },
         ] {
             let text = format!("{error}");
             assert!(!boneli_domain::values::is_blank(&text), "{error:?}");
+            // No clock ended any of these.
+            assert!(!error.timed_out(), "{error:?}");
+        }
+        let unhealthy = ReplicaError::Unhealthy {
+            service: detail(),
+            detail: detail(),
+        };
+        assert!(!format!("{unhealthy}").trim().is_empty());
+        // Its wait always ends at `health_ms`, a clock.
+        assert!(unhealthy.timed_out(), "{unhealthy:?}");
+    }
+
+    /// The clock mark is read from `Prepare`, `Setup`, `Data` and `Failed`
+    /// as carried (ADR-087, D6; review run 2 of #317, finding 3).
+    #[test]
+    fn timed_out_reads_the_mark() {
+        for timed_out in [false, true] {
+            for error in [
+                ReplicaError::Prepare {
+                    detail: String::from("x"),
+                    origin: FaultOrigin::Workload,
+                    timed_out,
+                },
+                ReplicaError::Failed {
+                    detail: String::from("x"),
+                    origin: FaultOrigin::Host,
+                    timed_out,
+                },
+                ReplicaError::Setup {
+                    detail: String::from("x"),
+                    origin: FaultOrigin::Workload,
+                    timed_out,
+                },
+                ReplicaError::Data {
+                    detail: String::from("x"),
+                    origin: FaultOrigin::Workload,
+                    timed_out,
+                },
+            ] {
+                assert_eq!(error.timed_out(), timed_out, "{error:?}");
+            }
+            let data = crate::DataError::Failed {
+                detail: String::from("x"),
+                origin: FaultOrigin::Workload,
+                timed_out,
+            };
+            assert_eq!(data.timed_out(), timed_out);
+        }
+        assert!(!crate::DataError::UnknownCopy.timed_out());
+    }
+
+    /// The origins a variant carries by itself (ADR-087, D1; QA of #317):
+    /// a configuration, a service that failed its check and a selection are
+    /// the workload's, as is a file the workspace does not have; a handle
+    /// the runner gave that the adapter does not know is the host's.
+    #[test]
+    fn variant_origins() {
+        let x = || String::from("x");
+        for (error, origin) in [
+            (ReplicaError::Config { detail: x() }, FaultOrigin::Workload),
+            (
+                ReplicaError::Unhealthy {
+                    service: x(),
+                    detail: x(),
+                },
+                FaultOrigin::Workload,
+            ),
+            (
+                ReplicaError::Selection { detail: x() },
+                FaultOrigin::Workload,
+            ),
+            (ReplicaError::UnknownPrepared, FaultOrigin::Host),
+            (ReplicaError::UnknownPod, FaultOrigin::Host),
+        ] {
+            assert_eq!(error.origin(), origin, "{error:?}");
+        }
+        for (error, origin) in [
+            (crate::SandboxError::UnknownSandbox, FaultOrigin::Host),
+            (crate::SandboxError::NotFound, FaultOrigin::Workload),
+        ] {
+            assert_eq!(error.origin(), origin, "{error:?}");
+        }
+        for error in [
+            crate::DataError::UnknownSnapshot,
+            crate::DataError::UnknownCopy,
+            crate::DataError::InvalidRunId,
+        ] {
+            assert_eq!(error.origin(), FaultOrigin::Host, "{error:?}");
+        }
+        // A carried origin is read as it was given.
+        for origin in [FaultOrigin::Host, FaultOrigin::Workload] {
+            let failed = ReplicaError::Failed {
+                detail: x(),
+                origin,
+                timed_out: false,
+            };
+            assert_eq!(failed.origin(), origin);
+            let failed = crate::SandboxError::Failed {
+                detail: x(),
+                origin,
+            };
+            assert_eq!(failed.origin(), origin);
+            let failed = crate::DataError::Failed {
+                detail: x(),
+                origin,
+                timed_out: false,
+            };
+            assert_eq!(failed.origin(), origin);
         }
     }
 }

@@ -3,16 +3,16 @@
 
 use boneli_app::contract;
 use boneli_app::{
-    Adoption, AgentPolicy, Broker, BrokerName, CaseFailure, CaseOutcome, CatalogueImage, CodeCheck,
-    CodeCheckOutcome, ContainerName, ExcludedFiles, ExitStatus, FailureKind, ImageExemption,
-    ImageOrigin, Limits, Phase, PodLimits, ProbeFile, PulledExemption, Refusals, RelativePath,
-    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, Selection, SuiteRun, TestCase, TreePath,
-    WorkspaceBytes,
+    Adoption, AgentPolicy, Broker, BrokerName, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome,
+    CatalogueImage, CodeCheck, CodeCheckOutcome, ContainerName, ExcludedFiles, ExitStatus,
+    FailureKind, FaultOrigin, ImageExemption, ImageOrigin, Limits, Phase, PodLimits, ProbeFile,
+    PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
+    Selection, SkippedKind, SkippedNode, SuiteRun, TestCase, TreePath, WorkspaceBytes,
 };
 use boneli_domain::RunId;
 use boneli_memory::{
-    MemoryReplica, Pipeline, ReplicaScript, ScriptCheck, Surface, Tree, pack_tree, script_command,
-    unpack_tree,
+    MemoryReplica, Pipeline, ReplicaScript, ScratchReset, ScratchRun, ScriptCheck, ScriptScratch,
+    Surface, Tree, pack_tree, script_command, unpack_tree,
 };
 
 /// A case as a report gives it: a failed or errored case with the one
@@ -106,6 +106,8 @@ fn script(min_passed: u64) -> ReplicaScript {
         data_fails: false,
         overlapping: false,
         suite_pipelines: Vec::new(),
+        scratch: None,
+        skipped_nodes: Vec::new(),
     }
 }
 
@@ -347,6 +349,8 @@ fn checks_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: policy().max_command,
             },
             ScriptCheck {
@@ -357,6 +361,8 @@ fn checks_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: policy().max_command,
             },
         ],
@@ -376,6 +382,8 @@ fn broken_check_script() -> ReplicaScript {
             scope: Vec::new(),
             finds_plants: false,
             ignores_input: false,
+            names_files: true,
+            trailing_bytes: 0,
             limits: policy().max_command,
         }],
         ..script(3)
@@ -396,6 +404,8 @@ fn checks_first_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: policy().max_command,
             },
             ScriptCheck {
@@ -406,6 +416,8 @@ fn checks_first_script() -> ReplicaScript {
                 scope: Vec::new(),
                 finds_plants: false,
                 ignores_input: false,
+                names_files: true,
+                trailing_bytes: 0,
                 limits: policy().max_command,
             },
         ],
@@ -435,10 +447,116 @@ fn agent_check_over_script() -> ReplicaScript {
     script
 }
 
+/// The contract's configuration whose open writes outside the workspace
+/// (#299, ADR-086): a lint before setup and a typecheck after it that
+/// reports findings when any file is in the scratch storage, and one
+/// suite per sub-check of `verify-runs-see-no-open-scratch`, each failing
+/// on what it names.
+fn open_scratch_script() -> ReplicaScript {
+    let names = ["tmp", "shm", "data", "home"];
+    let setup = ["/tmp/setup", "/tmp/home/setup", "/dev/shm/setup"];
+    let data = ["/tmp/data", "/tmp/home/data", "/dev/shm/data"];
+    let owned = |list: &[&str]| list.iter().map(|p| String::from(*p)).collect::<Vec<_>>();
+    ReplicaScript {
+        min_passed: vec![1; names.len()],
+        suites: names
+            .iter()
+            .map(|name| {
+                suite(
+                    name,
+                    ExitStatus::Code(0),
+                    vec![case(
+                        &format!("src/a.{name}.test.ts"),
+                        "reads its scratch",
+                        CaseOutcome::Passed,
+                    )],
+                )
+            })
+            .collect(),
+        suffixes: names
+            .iter()
+            .map(|name| vec![format!(".{name}.test.ts")])
+            .collect(),
+        checks: checks_first_script().checks,
+        scratch: Some(ScriptScratch {
+            checks: owned(&["/tmp/lint-cache"]),
+            setup: owned(&setup),
+            data: owned(&data),
+            folders: owned(&["/tmp/home"]),
+            runs: vec![
+                ScratchRun {
+                    fails_on: owned(&setup[..2]),
+                    needs: Vec::new(),
+                    needs_files: Vec::new(),
+                },
+                ScratchRun {
+                    fails_on: owned(&setup[2..]),
+                    needs: Vec::new(),
+                    needs_files: Vec::new(),
+                },
+                ScratchRun {
+                    fails_on: owned(&data),
+                    needs: Vec::new(),
+                    needs_files: Vec::new(),
+                },
+                ScratchRun {
+                    fails_on: Vec::new(),
+                    needs: owned(&["/tmp/home"]),
+                    needs_files: Vec::new(),
+                },
+            ],
+            findings: vec![CodeCheck::Typecheck],
+            stuck: false,
+        }),
+        ..script(1)
+    }
+}
+
+/// The contract's configuration whose setup leaves an entry that cannot
+/// be removed (#299, ADR-086).
+fn stuck_scratch_script() -> ReplicaScript {
+    ReplicaScript {
+        scratch: Some(ScriptScratch {
+            setup: vec![String::from("/tmp/stuck")],
+            stuck: true,
+            ..ScriptScratch::default()
+        }),
+        ..script(3)
+    }
+}
+
 /// The configurations the fixture's adapter knows.
+/// What every open pod of the fixture `replica-skips` leaves that the
+/// export skips (ADR-089): a FIFO `skips/e.p` and an empty directory
+/// `skips/e`, in tree order.
+fn skips_listing() -> Vec<SkippedNode> {
+    listing(&[
+        ("skips/e.p", SkippedKind::Fifo),
+        ("skips/e", SkippedKind::EmptyDirectory),
+    ])
+}
+
+/// A listing of `nodes`, in the order given.
+fn listing(nodes: &[(&str, SkippedKind)]) -> Vec<SkippedNode> {
+    nodes
+        .iter()
+        .map(|&(at, kind)| SkippedNode {
+            path: TreePath::from(path(at)),
+            kind,
+        })
+        .collect()
+}
+
 fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
     vec![
         (b"replica".to_vec(), script(3)),
+        (
+            b"replica-skips".to_vec(),
+            ReplicaScript {
+                skipped_nodes: skips_listing(),
+                ..script(3)
+            },
+        ),
         (b"replica-above".to_vec(), script(4)),
         (b"replica-silent".to_vec(), silent_script()),
         (
@@ -550,10 +668,18 @@ fn configs() -> Vec<(Vec<u8>, ReplicaScript)> {
                 setup_writes: vec![
                     (path("src/b.test.ts"), Some(b"generated".to_vec())),
                     (path("src/c.test.ts"), None),
+                    (path(MADE), Some(b"generated".to_vec())),
                 ],
                 ..checks_first_script()
             },
         ),
+        (b"replica-probe-naming".to_vec(), naming_script(0)),
+        (
+            b"replica-probe-naming-long".to_vec(),
+            naming_script(CODE_CHECK_TAIL_BYTES + 1),
+        ),
+        (b"replica-open-scratch".to_vec(), open_scratch_script()),
+        (b"replica-stuck-scratch".to_vec(), stuck_scratch_script()),
     ]
 }
 
@@ -645,9 +771,23 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
         rewritten: probe_file("src/b.test.ts", "type-finding"),
         removed: probe_file("src/c.test.ts", "type-finding"),
         kept: probe_file("src/a.test.ts", "type-finding"),
+        absent_lint: absent_file(ABSENT, "lint-finding"),
+        absent_type: absent_file(ABSENT, "type-finding"),
+        made: absent_file(MADE, "type-finding"),
+        probe_naming: config(b"replica-probe-naming"),
+        probe_naming_long: config(b"replica-probe-naming-long"),
+        named_files: vec![
+            probe_file("src/a.test.ts", "lint-finding"),
+            probe_file("src/b.test.ts", "lint-finding"),
+        ],
+        unnamed_file: probe_file("src/c.test.ts", "lint-finding"),
         checks_before_setup_failing: config(b"replica-before-setup-failing"),
         setup_failing: config(b"replica-setup-failing"),
         data_failing: config(b"replica-data-failing"),
+        open_scratch: config(b"replica-open-scratch"),
+        stuck_scratch: config(b"replica-stuck-scratch"),
+        skips: config(b"replica-skips"),
+        skips_listing: skips_listing(),
     }
 }
 
@@ -656,7 +796,7 @@ fn replicas() -> contract::replica::Replicas<MemoryReplica> {
 fn probe_file(file: &str, line: &str) -> ProbeFile {
     ProbeFile {
         path: path(file),
-        base: b"test".to_vec(),
+        base: Some(b"test".to_vec()),
         planted: format!("test\n{line}\n").into_bytes(),
     }
 }
@@ -699,6 +839,43 @@ impl contract::replica::Probe<MemoryReplica> for Pods {
 #[test]
 fn in_memory_replica_passes_contract() {
     assert_eq!(contract::replica::run(replicas, &Pods), Ok(()));
+}
+
+/// An adapter that never empties the scratch storage, as every adapter
+/// did before #299, fails the first scratch clause on the suite that reads
+/// what setup left in `/tmp`; one that resets but makes no folder fails it
+/// on `HOME` (ADR-086).
+#[test]
+fn scratch_clauses_need_the_reset() {
+    for (reset, sub) in [
+        (
+            ScratchReset {
+                verify_pods: false,
+                ..ScratchReset::default()
+            },
+            "tmp:",
+        ),
+        (
+            ScratchReset {
+                folders: false,
+                ..ScratchReset::default()
+            },
+            "home:",
+        ),
+    ] {
+        let fixture = || contract::replica::Replicas {
+            adapter: MemoryReplica::new(configs())
+                .with_policy(policy())
+                .with_scratch_reset(reset),
+            ..replicas()
+        };
+        let violation = contract::replica::run(fixture, &Pods).expect_err("no reset must fail");
+        assert_eq!(
+            violation.clause, "verify-runs-see-no-open-scratch",
+            "{violation:?}"
+        );
+        assert!(violation.detail.starts_with(sub), "{violation:?}");
+    }
 }
 
 /// The suite rejected the fixture itself, at `clause`.
@@ -979,6 +1156,37 @@ fn new_clause_fixtures_are_not_vacuous() {
     );
 }
 
+/// Listings that would make `export-with-skipped-lists-nodes` vacuous
+/// or let an adapter that sorts by bytes or drops a kind pass (ADR-089):
+/// each breaks one guard of the clause and keeps the others.
+#[test]
+fn skipped_listing_fixtures_are_not_vacuous() {
+    use SkippedKind::{EmptyDirectory, Fifo};
+    for nodes in [
+        // Empty: nothing to compare.
+        &[][..],
+        // Out of tree order (`skips/d` after `skips/e`), not in byte order.
+        &[
+            ("skips/e.p", Fifo),
+            ("skips/e", EmptyDirectory),
+            ("skips/d", Fifo),
+        ][..],
+        // In tree order and in byte order at once.
+        &[("skips/a", EmptyDirectory), ("skips/b", Fifo)][..],
+        // Empty directories only, in tree order and not in byte order.
+        &[("skips/e.p", EmptyDirectory), ("skips/e", EmptyDirectory)][..],
+    ] {
+        let fixture = || contract::replica::Replicas {
+            skips_listing: listing(nodes),
+            ..replicas()
+        };
+        assert_fixture(
+            contract::replica::run(fixture, &Pods),
+            "export-with-skipped-lists-nodes",
+        );
+    }
+}
+
 /// Fixtures that would make the four clauses of `File` and runner paths
 /// vacuous (ADR-065): a failing file whose failure is its first case, a
 /// file with no skip, selections of another kind, no runner path.
@@ -1244,17 +1452,25 @@ fn memory_replica_rules() {
     let r = replicas();
     let a = &r.adapter;
     let ws = &r.workspace;
+    // The runner's broker choice: the host's (ADR-087, D1).
     assert!(matches!(
         a.prepare(&r.config, ws, None).result,
-        Err(ReplicaError::Config { .. })
+        Err(ReplicaError::Failed {
+            origin: FaultOrigin::Host,
+            ..
+        })
     ));
     let prepared = a
         .prepare(&r.config, ws, Some(broker("egress")))
         .result
         .expect("prepared");
+    // A call in the wrong phase: the host's (ADR-087, D1).
     assert!(matches!(
         a.open(&prepared, Phase::Prepare, ws, vec![]),
-        Err(ReplicaError::Config { .. })
+        Err(ReplicaError::Failed {
+            origin: FaultOrigin::Host,
+            ..
+        })
     ));
     let agent = a
         .open(&prepared, Phase::Agent, ws, vec![broker("sql")])
@@ -1822,7 +2038,7 @@ fn memory_probe_of_a_missing_place() {
     };
     let got = probe(b"both-sides");
     assert!(
-        matches!(&got, Err(ReplicaError::Failed { detail }) if detail.contains("src/none.ts")),
+        matches!(&got, Err(ReplicaError::Failed { detail, .. }) if detail.contains("src/none.ts")),
         "{got:?}"
     );
     let got = probe(b"after-only").expect("the place is skipped");
@@ -1845,6 +2061,8 @@ fn memory_probe_stand_ins() {
         scope: scope.iter().map(|s| String::from(*s)).collect(),
         finds_plants,
         ignores_input,
+        names_files: true,
+        trailing_bytes: 0,
         limits: policy().max_command,
     };
     let honest = ReplicaScript {
@@ -1893,7 +2111,7 @@ fn memory_probe_stand_ins() {
     let with = |file: &str, check| {
         vec![ProbeFile {
             path: path(file),
-            base: SOURCE.as_bytes().to_vec(),
+            base: Some(SOURCE.as_bytes().to_vec()),
             planted: boneli_app::planted(SOURCE, check).into_bytes(),
         }]
     };
@@ -1937,4 +2155,39 @@ fn memory_probe_stand_ins() {
     );
     assert_eq!(a.pods_created(), pods);
     assert_eq!(a.open_pods(), 0);
+}
+
+/// A file [`workspace`] lacks, two directories below `src` (#314,
+/// ADR-091 D1).
+const ABSENT: &str = "src/new/deep/added.ts";
+
+/// The file the setup of `replica-setup-rewrites` makes.
+const MADE: &str = "src/made/new.ts";
+
+/// A file [`workspace`] lacks, with a check's finding line as its planted
+/// bytes (#314, ADR-091 D1).
+fn absent_file(file: &str, line: &str) -> ProbeFile {
+    ProbeFile {
+        path: path(file),
+        base: None,
+        planted: format!("{line}\n").into_bytes(),
+    }
+}
+
+/// [`checks_first_script`] without setup's writes, whose lint reads only
+/// `src/a.test.ts` and `src/b.test.ts` and names the files it finds
+/// something in, with `trailing` bytes of other output after the names
+/// (#314, ADR-091 D2).
+fn naming_script(trailing: usize) -> ReplicaScript {
+    let mut script = ReplicaScript {
+        setup_writes: Vec::new(),
+        ..checks_first_script()
+    };
+    for check in &mut script.checks {
+        if check.check == CodeCheck::Lint {
+            check.scope = vec![String::from("src/a.test.ts"), String::from("src/b.test.ts")];
+            check.trailing_bytes = trailing;
+        }
+    }
+    script
 }
