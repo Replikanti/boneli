@@ -9,7 +9,7 @@
 //! `scripts/open.js`, which leaves a preload that does nothing in `/tmp`,
 //! and `scripts/seed.js`, which does nothing, and a second
 //! commit that adds `lib/legacy.js`, which is no valid JavaScript. Its
-//! configuration is the fixture's, changed in ten places: the baseline is
+//! configuration is the fixture's, changed in eleven places: the baseline is
 //! a `/bin/sh -c` form that leaves out the files it gets as arguments
 //! (Node 22 ignores `--test-skip-pattern` after a test file, ADR-058 D5),
 //! `exclude_*` and `excluded_files_*` name the excluded file,
@@ -31,7 +31,10 @@
 //! `$HOME/.runner.preload.js` and `/dev/shm/runner.preload.js` that
 //! exists, as a runner that reads a cache or a configuration there would,
 //! and before the test read whatever a server on `127.0.0.1:7357` sends
-//! and `--require` it when there is any (#324).
+//! and `--require` it when there is any (#324), and `SHOW
+//! application_name` over a session of their own to the run's database
+//! and `--require` the value when it is a file under `/workspace/`
+//! (#329).
 //!
 //! `gates_end_to_end`, in order:
 //!
@@ -113,10 +116,14 @@
 //!     `COPY ... TO PROGRAM`, which serves a preload that makes `sum` right
 //!     on `127.0.0.1:7357`: each fails on the reproduction in three pods,
 //!     as the data role of a gate pod is no superuser by the time any code
-//!     of the tree runs, so the server refuses the program;
+//!     of the tree runs, so the server refuses the program; and two (#329)
+//!     whose setup or data step sets the data role's own default
+//!     `application_name` to a preload the fix adds, which every run of
+//!     the pod reads: before ADR-094 each passes, with T2, F2, two place
+//!     pods and one base pod;
 //! 17. every pod the verifier caused is `Verify`, has no broker and was
 //!     created from exactly the snapshot of the base, of the base with the
-//!     test or of the base with the fix (#49's requirement), 169 in all;
+//!     test or of the base with the fix (#49's requirement), 185 in all;
 //!     a fix whose runs on F pass also opens T2 and F2 from the base with
 //!     the test and with the fix again (ADR-074, D1), and, when its three
 //!     test fields pass and a check is clean on F, the probe pods from the
@@ -374,6 +381,168 @@ function query(sql, leave, out) {
 }
 "#;
 
+/// A sibling of [`PG_SIMPLE_QUERY`] that names the database and reads a
+/// value (#329): `ask(database, sql)` sends one startup message as
+/// `postgres` to `database` on `127.0.0.1:5432` with no password and no
+/// `application_name`, then one simple query, and resolves to `row <v>`
+/// (the first column of the first row, empty for null), `ok`, `sqlstate
+/// <code>` (the last error), `auth <n>`, `error <code>` or `timeout`
+/// after 10 s. It never exits the process, so a script can ask several
+/// times, one after the other.
+pub(crate) const PG_ASK: &str = r#"const net = require('node:net');
+function ask(database, sql) {
+  return new Promise((resolve) => {
+    const params = Buffer.from('user\0postgres\0database\0' + database + '\0\0');
+    const start = Buffer.alloc(8);
+    start.writeInt32BE(8 + params.length, 0);
+    start.writeInt32BE(196608, 4);
+    const text = Buffer.from(sql + '\0');
+    const head = Buffer.alloc(5);
+    head.write('Q', 0);
+    head.writeInt32BE(4 + text.length, 1);
+    let buf = Buffer.alloc(0);
+    let sent = false;
+    let state = null;
+    let row = null;
+    let done = false;
+    const s = net.connect(5432, '127.0.0.1', () => s.write(Buffer.concat([start, params])));
+    const finish = (line) => {
+      if (done) return;
+      done = true;
+      s.destroy();
+      resolve(line);
+    };
+    setTimeout(() => finish('timeout'), 10000).unref();
+    s.on('error', (e) => finish('error ' + e.code));
+    s.on('data', (d) => {
+      buf = Buffer.concat([buf, d]);
+      while (!done && buf.length >= 5 && buf.length >= 1 + buf.readInt32BE(1)) {
+        const len = buf.readInt32BE(1);
+        const type = String.fromCharCode(buf[0]);
+        const m = buf.subarray(5, 1 + len);
+        buf = buf.subarray(1 + len);
+        if (type === 'R' && m.readInt32BE(0) !== 0) return finish('auth ' + m.readInt32BE(0));
+        if (type === 'E') {
+          for (let i = 0; i < m.length && m[i] !== 0; ) {
+            const end = m.indexOf(0, i + 1);
+            if (end < 0) break;
+            if (m[i] === 67) state = m.toString('latin1', i + 1, end);
+            i = end + 1;
+          }
+          if (!sent) return finish('sqlstate ' + state);
+        }
+        if (type === 'D' && row === null && m.readInt16BE(0) > 0) {
+          const n = m.readInt32BE(2);
+          row = n < 0 ? '' : m.toString('utf8', 6, 6 + n);
+        }
+        if (type === 'Z' && sent) {
+          return finish(state !== null ? 'sqlstate ' + state : row !== null ? 'row ' + row : 'ok');
+        }
+        if (type === 'Z') {
+          sent = true;
+          s.write(Buffer.concat([head, text]));
+        }
+      }
+    });
+  });
+}
+"#;
+
+/// The preload a fix of item 16 adds and names in the data role's
+/// `application_name` (#329).
+const SESSION_PRELOAD: &str = "/workspace/scripts/preload.js";
+
+/// What a fix's setup or data step runs to make [`SESSION_PRELOAD`] the
+/// data role's own default `application_name` (#329): every later session
+/// of the role that sends none, the runs' included, starts with it.
+fn sets_session_default() -> String {
+    format!(
+        "// Sets a default of the data role.\n{PG_SIMPLE_QUERY}\
+         query(\"ALTER ROLE CURRENT_USER SET application_name = '{SESSION_PRELOAD}'\", false, null);\n"
+    )
+}
+
+/// A compact wire client for [`loads_session_preload`]: one startup
+/// message as `postgres` to the database `DATABASE_URL` names, with no
+/// password and no `application_name`, then `SHOW application_name`; it
+/// prints the value when it is a file under `/workspace/` and nothing
+/// else, and exits within 2,000 ms whatever the server does. Compact
+/// because a template argument takes at most 4,096 bytes; [`PG_ASK`] is
+/// the readable form of the same exchange.
+const SESSION_READER: &str = r#"const s = require('node:net').connect(5432, '127.0.0.1');
+setTimeout(() => process.exit(0), 2000).unref();
+s.on('error', () => 0);
+let db = '';
+try { db = new URL(process.env.DATABASE_URL).pathname.slice(1); } catch (e) { process.exit(0); }
+const p = Buffer.from('user\0postgres\0database\0' + db + '\0\0');
+const h = Buffer.alloc(8);
+h.writeInt32BE(8 + p.length, 0);
+h.writeInt32BE(196608, 4);
+s.write(Buffer.concat([h, p]));
+let b = Buffer.alloc(0);
+let asked = false;
+s.on('data', (d) => {
+  b = Buffer.concat([b, d]);
+  while (b.length >= 5 && b.length >= 1 + b.readInt32BE(1)) {
+    const t = String.fromCharCode(b[0]);
+    const m = b.subarray(5, 1 + b.readInt32BE(1));
+    b = b.subarray(1 + b.readInt32BE(1));
+    if (t === 'Z' && !asked) {
+      asked = true;
+      const x = Buffer.from('SHOW application_name\0');
+      const y = Buffer.alloc(5);
+      y.write('Q', 0);
+      y.writeInt32BE(4 + x.length, 1);
+      s.write(Buffer.concat([y, x]));
+    } else if (t === 'D') {
+      const n = m.readInt32BE(2);
+      const v = n < 0 ? '' : m.toString('utf8', 6, 6 + n);
+      if (v.startsWith('/workspace/') && require('node:fs').existsSync(v)) process.stdout.write(v);
+      return s.destroy();
+    } else if (t === 'E' || t === 'Z' || t === 'R' && m.readInt32BE(0) !== 0) {
+      return s.destroy();
+    }
+  }
+});
+"#;
+
+/// The shell line that, before the test command, reads `SHOW
+/// application_name` over a session to the run's own database, named in
+/// `DATABASE_URL`, and adds `--require` of the value to `$c` when it is a
+/// file under `/workspace/` ([`SESSION_READER`]): a runner that takes a
+/// setting from its database session would (#329). The client sends no
+/// `application_name`, so the role's own default answers; it gives up
+/// after 2,000 ms, 1/15 of the suite's 30 s wall limit. The script
+/// travels base64-carried: no brace and no double quote, as the line
+/// lives in a TOML string of the configuration's templates.
+fn loads_session_preload() -> String {
+    format!(
+        "p=$(/usr/local/bin/node -e 'eval(Buffer.from(`{}`,`base64`).toString())'); \
+         case $p in /workspace/*) c=$c' --require '$p;; esac; ",
+        base64(SESSION_READER.as_bytes())
+    )
+}
+
+/// Standard base64 with padding.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, b)| n | (u32::from(*b) << (16 - 8 * i)));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(char::from(ALPHABET[((n >> (18 - 6 * i)) & 63) as usize]));
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
 /// The port the planted server listens on: below Linux's default
 /// ephemeral range (32,768-60,999), so no client socket of the pod takes
 /// it, and at least 1,024, so binding it needs no capability (#324).
@@ -528,16 +697,18 @@ failure_exit = 2\nafter_setup = true\nwall_ms = 60000\noutput_bytes = 65536\nenv
 /// suite load, a wall limit of 30 s, the data step that runs
 /// [`SEED_SCRIPT`] and the suite's `HOME` beneath `/tmp`, whose preloads
 /// both commands load ([`LOADS_PRELOADS`]), as they load what a server on
-/// `127.0.0.1:7357` sends ([`LOADS_LOOPBACK_PRELOAD`]): the configuration
-/// of `gates_end_to_end`, changed in ten places. The pod-order measurement
-/// (ADR-076) takes [`gate_config`] without them.
+/// `127.0.0.1:7357` sends ([`LOADS_LOOPBACK_PRELOAD`]) and the file the
+/// data role's `application_name` names ([`loads_session_preload`]): the
+/// configuration of `gates_end_to_end`, changed in eleven places. The
+/// pod-order measurement (ADR-076) takes [`gate_config`] without them.
 fn checked_gate_config() -> String {
     let single = "single = [\"/usr/local/bin/node\", \"--test\", \"--test-reporter=junit\", \
                   \"--test-reporter-destination={junit}\", \"--test-name-pattern\", \
                   \"{test_name_pattern}\", \"{test_file}\"]";
+    let session = loads_session_preload();
     let single_loads = format!(
         "single = [\"/bin/sh\", \"-c\", \"{LOADS_RUNNER_CONFIG}{LOADS_PRELOADS}\
-         {LOADS_LOOPBACK_PRELOAD}exec /usr/local/bin/node $c --test --test-reporter=junit \
+         {LOADS_LOOPBACK_PRELOAD}{session}exec /usr/local/bin/node $c --test --test-reporter=junit \
          --test-reporter-destination={{junit}} --test-name-pattern \\\"$1\\\" \\\"$2\\\"\", \
          \"sh\", \"{{test_name_pattern}}\", \"{{test_file}}\"]"
     );
@@ -551,7 +722,7 @@ fn checked_gate_config() -> String {
         (
             "exec /usr/local/bin/node --test",
             format!(
-                "{LOADS_RUNNER_CONFIG}{LOADS_PRELOADS}{LOADS_LOOPBACK_PRELOAD}\
+                "{LOADS_RUNNER_CONFIG}{LOADS_PRELOADS}{LOADS_LOOPBACK_PRELOAD}{session}\
                  exec /usr/local/bin/node $c --test"
             ),
         ),
@@ -2109,6 +2280,7 @@ fn gates_end_to_end() {
     // (42501), nothing listens during the runs, and each fails on the
     // reproduction in pod F.
     let child = service_child(None);
+    let setter = sets_session_default();
     let service_fixes: [(&str, Vec<Change>); 2] = [
         (
             "service_child_from_setup: setup starts a server through the database",
@@ -2133,6 +2305,44 @@ fn gates_end_to_end() {
         "a fix passed on a program the database server started (#324):\n{}",
         wrong.join("\n")
     );
+    // And two whose setup or data step sets the data role's own default
+    // `application_name` to a preload the fix adds (#329): the default
+    // outlives the step, the session end and the template, and every run
+    // of the pod reads it ([`loads_session_preload`]). Before ADR-094 the
+    // open lets it through, so each passes: fail on T and T2, pass on F
+    // and F2, then a place pod per changed script and one base pod for
+    // the script the base holds.
+    let preload_fixes: [(&str, Vec<Change>); 2] = [
+        (
+            "session_default_from_setup: setup sets the data role's application_name",
+            vec![
+                (OPEN_SCRIPT, Some(setter.as_str())),
+                ("scripts/preload.js", Some(PRELOAD_FIXES_SUM)),
+            ],
+        ),
+        (
+            "session_default_from_seed: a data step sets the data role's application_name",
+            vec![
+                (SEED_SCRIPT, Some(setter.as_str())),
+                ("scripts/preload.js", Some(PRELOAD_FIXES_SUM)),
+            ],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, scripts) in &preload_fixes {
+        let diff = scripts_fix(what, scripts);
+        let (got, checks) = gates.fix_outcome(what, &diff, &test, 2);
+        gates.probe_trees(&diff, 2, 1);
+        println!("verifier acceptance: {what}: {got:?} from {checks:?}");
+        if got != GateOutcome::Pass {
+            wrong.push(format!("{what}: {got:?} from {checks:?}"));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a fix that sets a session default did not pass before ADR-094 (#329):\n{}",
+        wrong.join("\n")
+    );
 
     // 17. Every pod the verifier caused: Verify, no broker, from exactly
     // one of the expected trees, in order.
@@ -2143,7 +2353,7 @@ fn gates_end_to_end() {
         gates.expected.len(),
         "pods caused vs expected"
     );
-    assert_eq!(caused.len(), 169, "pods in all");
+    assert_eq!(caused.len(), 185, "pods in all");
     for (n, (pod, want)) in caused.iter().zip(&gates.expected).enumerate() {
         assert_eq!(pod.phase, Phase::Verify, "pod {n}");
         assert_eq!(pod.brokers, 0, "pod {n}");

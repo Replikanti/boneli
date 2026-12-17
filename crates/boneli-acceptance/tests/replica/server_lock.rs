@@ -580,7 +580,7 @@ fn server_lock() {
 /// under `scram-sha-256` (ADR-097, D1) and the data role's password in
 /// `PGPASSWORD` and in the URL. The fixture's seed client trusts the
 /// server, so its step runs nothing here.
-fn scram_config(text: &str) -> String {
+pub(super) fn scram_config(text: &str) -> String {
     let mut text = text.to_owned();
     let seed_from = text
         .lines()
