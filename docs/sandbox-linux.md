@@ -10,10 +10,13 @@ what each costs, what the runner itself needs, and the known limits. The
 reasons for every rule are in `docs/adr/042-linux-sandbox-pods.md` and
 `docs/adr/007-sandbox-runtime-id-mapping-and-seccomp-policy.md`.
 
-Until `boneli-runner` exists (#32), the adapter is the library call
-`LinuxSandbox::new(LinuxSandboxConfig { parent, root, rootfs, host, shim, layer_disk_budget, total_layer_disk_budget })`,
-and the host tests and the real-image pod (`boneli-acceptance`) are its
-callers.
+The adapter is the library call
+`LinuxSandbox::new(LinuxSandboxConfig { parent, root, rootfs, host, shim, layer_disk_budget, total_layer_disk_budget })`.
+The command line `boneli` builds it from a configuration file: the keys of
+`[sandbox.linux]` are `shim`, `layer_disk_budget` and
+`total_layer_disk_budget`, and `[sandbox.linux.overrides]` has one boolean
+per override below. `boneli check` runs every check of this guide and
+exits ([`cli.md`](cli.md), ADR-093). The long-running runner is #33's.
 
 ## The host
 
@@ -370,9 +373,17 @@ configuration, plus the probe's two short-lived children: 6.1 ms median per
 
 A runner that is killed leaves its pods' anchors and cgroups, the adapter's
 root and the sealed layers behind; the anchors hold their pins, so the image
-cache keeps their layers (ADR-025). Sweeping them is #33's. Until then,
-remove the cgroups named `boneli-<pid>-...` below the parent after their
-processes are gone (`cgroup.kill`, then `rmdir`) and the adapter's root.
+cache keeps their layers (ADR-025).
+
+After a killed `boneli`, the next start of any of its commands with the
+same `work` sweeps them, in the same boot: it ends the pods below the
+cgroup the dead process recorded, then removes its directory
+([`cli.md`](cli.md), "What lies in `work`"; ADR-093, D5). For any other
+program that uses the adapter, and for a directory `boneli` logged as
+`work.stale_kept`, do it by hand: remove the cgroups named
+`boneli-<pid>-...` below the parent after their processes are gone
+(`cgroup.kill`, then `rmdir`) and the adapter's root. The sweep of the
+long-running service is #33's.
 
 ## Known limits
 

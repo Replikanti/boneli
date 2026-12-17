@@ -7,7 +7,7 @@
 //! every host it refused. The builder reports the refused hosts to the
 //! agent (R2 of #14) and adopts only the allowed hosts the prepare
 //! connected to (ADR-072, D5). The production adapter, which starts
-//! `boneli-egress`, belongs to the runner (#32).
+//! `boneli-egress`, is `boneli-egress-process` (ADR-093, D8).
 
 use alloc::string::String;
 use alloc::vec::Vec;

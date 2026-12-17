@@ -1,0 +1,73 @@
+//! Boneli composition root and CLI (ADR-093): the crate of the binary
+//! `boneli`, which wires the adapters from one configuration file and runs
+//! them by hand.
+//!
+//! - [`args`]: the command line; only `--flag value`.
+//! - [`log`]: one JSON object per line on standard error.
+//! - [`config`]: the configuration file, the rules on who may write it and
+//!   every key.
+//! - [`work`]: the directory of one process below `work`, and the sweep of
+//!   the directories and pods a dead process left.
+//! - [`sandbox`]: the sandbox adapters compiled in and the choice between
+//!   them, which never falls back (ADR-054).
+//! - [`tls`]: the dial every HTTPS client of the CLI shares, with the key
+//!   exchange chosen per host (ADR-016, D7) and the customer's proxy.
+//! - [`images`]: the image store on that dial, as the sandbox's source of
+//!   root filesystems.
+//! - [`egress`]: the allowlists of a run's phases and the log each leaves.
+//! - [`startup`]: what every command that uses a sandbox starts with.
+//! - [`check`]: `boneli check`.
+//!
+//! `docs/cli.md` is the operator's side of it.
+#![doc(test(attr(forbid(unsafe_code))))]
+
+pub mod args;
+pub mod cgroup;
+pub mod check;
+pub mod config;
+pub mod egress;
+pub mod images;
+pub mod log;
+pub mod sandbox;
+pub mod startup;
+pub mod tls;
+pub mod work;
+
+use std::ffi::OsString;
+use std::io::Write;
+
+use crate::args::Invocation;
+use crate::log::{Level, Log};
+
+/// The exit code of a command that did what it was asked.
+pub const EXIT_OK: u8 = 0;
+/// The exit code of a check or a run that did not hold. No command of this
+/// version ends with it yet.
+pub const EXIT_FAILED: u8 = 1;
+/// The exit code of a usage or configuration error, a host the selected
+/// sandbox adapter refuses included: nothing was run.
+pub const EXIT_CONFIG: u8 = 2;
+
+/// Runs the command line `args`, without the program's name: results go to
+/// `out`, everything else to `log`. Returns the exit code.
+pub fn run(args: impl IntoIterator<Item = OsString>, out: &mut dyn Write, log: &Log) -> u8 {
+    let invocation = match args::parse(args) {
+        Ok(invocation) => invocation,
+        Err(e) => {
+            log.event(
+                Level::Error,
+                "usage.error",
+                [("error", e.to_string().into())],
+            );
+            return EXIT_CONFIG;
+        }
+    };
+    match invocation {
+        Invocation::Help => {
+            // A closed standard output is the reader's choice.
+            let _ = out.write_all(args::HELP.as_bytes());
+            EXIT_OK
+        }
+        Invocation::Check { config } => check::command(&config, out, log),
+    }
+}

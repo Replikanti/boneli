@@ -345,6 +345,42 @@ systemd-run --user --scope -q -p Delegate=yes \
   cargo test -p boneli-shim --test boneli_shim_tests -- --ignored
 ```
 
+### Host tests (boneli-cli)
+
+The ignored tests of `boneli-cli` (`tests/boneli_cli_tests/host.rs`,
+ADR-093) run the built `boneli` itself, each time in a child cgroup of the
+run's own scope, since it must be alone in its cgroup.
+`check_builds_the_linux_adapter` runs `boneli check` with the real adapter
+and the static shim, under the overrides every host test of the adapter
+sets; `leftover_pod_is_killed_first` kills a process that holds a pod (the
+test binary again, `holds_a_pod`, which does nothing on its own) and
+expects the next `boneli check` to end the pod and remove the directory;
+`leftover_pod_of_an_unreaped_process_is_killed` does the same while the
+killed process is still a zombie; `a_full_file_system_is_swept_first` runs
+itself again under `unshare -Urm` in a root of its own, a 1 MiB tmpfs that
+a dead process's directory fills, and so do
+`a_program_on_a_noexec_mount_is_refused` and
+`mounts_at_the_store_root_are_seen` (a read-only mount and a bind mount);
+`real_egress_log_round_trip` sends one allowed and one refused `CONNECT`
+through the real `boneli-egress` and compares the stored log with what the
+proxy wrote. It connects to registry.npmjs.org and sends it nothing.
+`boneli-egress-process` has one ignored test, the `Egress` contract suite on
+the real proxy. They need the host and the `BONELI_SYS_TEST_CGROUP` of
+boneli-sys's, and fail, naming the variable, when a binary is not named.
+CI runs both in `oci-acceptance`. Everything else, the configuration rules,
+the sweep on a fake cgroup tree and the egress sessions on a fake proxy
+included, runs in every `cargo test`.
+
+```sh
+cargo build --release --locked -p boneli-egress
+cargo build --release --locked -p boneli-shim --target x86_64-unknown-linux-musl
+systemd-run --user --scope -q -p Delegate=yes \
+  env BONELI_SYS_TEST_CGROUP=self \
+  BONELI_EGRESS_BINARY=target/release/boneli-egress \
+  BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
+  cargo test -p boneli-cli -p boneli-egress-process -- --ignored --nocapture
+```
+
 ### Host tests (boneli-oci)
 
 `boneli-oci`'s host and network tests live in one target,
@@ -396,12 +432,14 @@ cargo's target directory; `RUN_USER`, the user who runs the tests;
    is 1): a profile that allows user namespaces for the test binaries of
    `boneli-sys`, `boneli-oci` and `boneli-sandbox-linux`, for the pod
    acceptance and the Claude Code live run of `boneli-acceptance` and for
-   the host tests of `boneli-shim` only,
+   the host tests of `boneli-shim` and `boneli-cli` only,
    `boneli_{sys,oci,sandbox_linux,acceptance_sandbox,acceptance_claude_code}-<hash>` and
-   `boneli_{sys,oci,shim}_tests-<hash>` under `$TARGET_DIR/<profile>/deps/`
+   `boneli_{sys,oci,shim,cli}_tests-<hash>` under `$TARGET_DIR/<profile>/deps/`
    (cargo before 1.100) or
-   `$TARGET_DIR/<profile>/build/boneli-{sys,oci,sandbox-linux,acceptance,shim}/<hash>/out/`
-   (cargo 1.100's build directory layout). The shim binary itself
+   `$TARGET_DIR/<profile>/build/boneli-{sys,oci,sandbox-linux,acceptance,shim,cli}/<hash>/out/`
+   (cargo 1.100's build directory layout), and a second one, `boneli-cli`,
+   for the program itself, `$TARGET_DIR/<profile>/boneli`, whose adapter
+   tries a sandbox at the start. The shim binary itself
    (`boneli_shim-<hash>`) is not matched: it runs inside the sandboxes
    those tests create. Everything else on the host keeps
    the restriction; what the test binaries exec inherits the profile. Undo: `sudo apparmor_parser -R
@@ -457,12 +495,15 @@ check_target_dir() {
 check_target_dir "$TARGET_DIR"
 TARGET_DIR=$(realpath -e -- "$TARGET_DIR")
 check_target_dir "$TARGET_DIR"
-# 1. AppArmor (Ubuntu 23.10+): allow user namespaces for the test binaries of boneli-sys, boneli-oci, boneli-sandbox-linux, the pod acceptance, the Claude Code live run and the shim host tests only.
+# 1. AppArmor (Ubuntu 23.10+): allow user namespaces for the test binaries of boneli-sys, boneli-oci, boneli-sandbox-linux, the pod acceptance, the Claude Code live run, the shim and CLI host tests and the built boneli only.
 if [ "${APPARMOR_USERNS:-$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null || echo 0)}" = 1 ]; then
   sudo tee /etc/apparmor.d/boneli-sys-tests >/dev/null <<EOF
 abi <abi/4.0>,
 include <tunables/global>
-profile boneli-sys-tests $TARGET_DIR/*/{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out,build/boneli-sandbox-linux/[0-9a-f]*/out,build/boneli-acceptance/[0-9a-f]*/out,build/boneli-shim/[0-9a-f]*/out}/boneli_{sys,sys_tests,oci,oci_tests,sandbox_linux,acceptance_sandbox,acceptance_claude_code,shim_tests}-[0-9a-f]* flags=(unconfined) {
+profile boneli-sys-tests $TARGET_DIR/*/{deps,build/boneli-sys/[0-9a-f]*/out,build/boneli-oci/[0-9a-f]*/out,build/boneli-sandbox-linux/[0-9a-f]*/out,build/boneli-acceptance/[0-9a-f]*/out,build/boneli-shim/[0-9a-f]*/out,build/boneli-cli/[0-9a-f]*/out}/boneli_{sys,sys_tests,oci,oci_tests,sandbox_linux,acceptance_sandbox,acceptance_claude_code,shim_tests,cli_tests}-[0-9a-f]* flags=(unconfined) {
+  userns,
+}
+profile boneli-cli $TARGET_DIR/*/boneli flags=(unconfined) {
   userns,
 }
 EOF

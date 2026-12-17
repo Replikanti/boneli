@@ -1,0 +1,47 @@
+[package]
+name = "boneli-cli"
+description = "Boneli composition root and CLI: wires the adapters from one configuration file and runs them by hand (ADR-093)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "boneli"
+path = "src/main.rs"
+# The library documents itself under the crate's name.
+doc = false
+
+[lints]
+workspace = true
+
+[dependencies]
+# The ports and the core types the root hands between adapters.
+boneli-app.workspace = true
+boneli-domain.workspace = true
+# The configuration file (ADR-011) and the log lines on stderr (ADR-008).
+boneli-json.workspace = true
+boneli-toml.workspace = true
+# Dials: a proxy's authority, TLS with a classical list per host (ADR-016,
+# D7) and the private roots with their locks (ADR-021, ADR-030).
+boneli-http.workspace = true
+boneli-https.workspace = true
+boneli-private-dir.workspace = true
+# The runner's own cgroup, vacated and delegated (ADR-007).
+boneli-sys.workspace = true
+# The adapters this root wires.
+boneli-egress-process.workspace = true
+boneli-oci.workspace = true
+boneli-sandbox-linux.workspace = true
+
+[dev-dependencies]
+# The evidence store that keeps an egress log byte for byte, the replica
+# format's broker name and GitHub list compared with this root's, and the
+# in-memory ports.
+boneli-memory.workspace = true
+boneli-replica-toml.workspace = true
+boneli-store-fs.workspace = true
+# The empty workspace of the host tests' pod.
+boneli-workspace.workspace = true

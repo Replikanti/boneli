@@ -50,6 +50,9 @@ boneli-agent-claude-code.workspace = true
 # with the fixture project under `fixtures/replica-node/` (ADR-058, D9).
 # An adapter, no new external edge.
 boneli-replica-toml.workspace = true
+# The `Egress` port over the real egress proxy, one session per prepare of
+# the env builder (ADR-093, D8). An adapter, no new external edge.
+boneli-egress-process.workspace = true
 # The env builder's build logs on disk (ADR-072, D10), which the live
 # acceptance of part 9 reads back for its measurements. An adapter, no new
 # external edge.

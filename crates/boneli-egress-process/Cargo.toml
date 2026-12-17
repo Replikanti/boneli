@@ -1,0 +1,18 @@
+[package]
+name = "boneli-egress-process"
+description = "Boneli adapter: the Egress port over the boneli-egress binary, one process per session, its connection log captured byte for byte (ADR-006, ADR-072, ADR-093)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The `Egress` port this crate adapts (ADR-072, D8). An adapter depends on
+# the core; no external edge. The binary it starts is a root, which nothing
+# depends on, so the log format it reads is named here again (ADR-006, D8).
+boneli-app.workspace = true
