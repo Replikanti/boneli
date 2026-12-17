@@ -1,0 +1,272 @@
+//! Where a directory lies (ADR-095, D5): the file system it is on and its
+//! path in that file system, from the line of its mount in
+//! `/proc/self/mountinfo`. A bind mount shows a directory of a file system
+//! at a second path, and neither resolving the path nor the identity of
+//! its ancestors tells where that directory sits in its file system; the
+//! mount's line does: the mount root (field 4) is the directory of the
+//! file system the mount shows. Two directories whose places share a file
+//! system lie one in the other exactly when one path in it starts with the
+//! other, however each is reached.
+//!
+//! The file system is the line's `major:minor`, the device of the super
+//! block, which one btrfs file system keeps for all its subvolumes (their
+//! `st_dev` differ) and every mount of one file system shares. A stacking
+//! or network file system that shows another one's files under its own
+//! device (an overlay's merged view of its upper directory, two NFS
+//! mounts of one export with other options, FUSE) is not seen through:
+//! its places are its own (ADR-095, known limits).
+
+use std::ffi::OsStr;
+use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+/// The mount table this process sees, as far as a place needs it.
+#[derive(Debug)]
+pub(crate) struct Mounts(Vec<Mount>);
+
+#[derive(Debug)]
+struct Mount {
+    /// Field 1, the number `statx` gives as `stx_mnt_id`.
+    id: u64,
+    /// Field 3, `major:minor`.
+    device: Vec<u8>,
+    /// Field 4, unescaped.
+    root: PathBuf,
+    /// Field 5, unescaped.
+    point: PathBuf,
+}
+
+/// A directory's file system and its path in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Place {
+    device: Vec<u8>,
+    path: PathBuf,
+}
+
+impl Place {
+    /// Whether `inner` is this directory or lies in it.
+    pub(crate) fn holds(&self, inner: &Place) -> bool {
+        self.device == inner.device && inner.path.starts_with(&self.path)
+    }
+}
+
+impl Mounts {
+    /// This process's mount table.
+    pub(crate) fn read() -> Result<Mounts, String> {
+        #[cfg(test)]
+        if let Some(text) = tests::TABLE_OVERRIDE.with(|t| t.borrow().clone()) {
+            return Mounts::parse(&text);
+        }
+        let file = "/proc/self/mountinfo";
+        let text = fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+        Mounts::parse(&text).map_err(|e| format!("{file}: {e}"))
+    }
+
+    /// A mountinfo text, every line parsed strictly: a line this reader
+    /// does not understand could be the one a directory is on.
+    pub(crate) fn parse(text: &[u8]) -> Result<Mounts, String> {
+        let mut mounts = Vec::new();
+        for (n, line) in text.split(|&b| b == b'\n').enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let bad = |what: &str| format!("line {}: {what}", n + 1);
+            let mut fields = line.split(|&b| b == b' ');
+            let mut next = |name: &str| fields.next().ok_or_else(|| bad(&format!("no {name}")));
+            let id = next("mount id")?;
+            next("parent id")?;
+            let device = next("device")?;
+            let root = next("mount root")?;
+            let point = next("mount point")?;
+            let id = std::str::from_utf8(id)
+                .ok()
+                .filter(|t| t.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|t| t.parse().ok())
+                .ok_or_else(|| bad("a mount id that is no number"))?;
+            let numbers = |t: &[u8]| !t.is_empty() && t.iter().all(u8::is_ascii_digit);
+            let well_formed = matches!(device.iter().position(|&b| b == b':'),
+                Some(at) if numbers(&device[..at]) && numbers(&device[at + 1..]));
+            if !well_formed {
+                return Err(bad("a device that is not major:minor"));
+            }
+            let path = |field: &[u8]| -> Result<PathBuf, String> {
+                let bytes = unescape(field).ok_or_else(|| bad("a path with a broken escape"))?;
+                if bytes.first() != Some(&b'/') {
+                    return Err(bad("a path that is not absolute"));
+                }
+                Ok(PathBuf::from(OsStr::from_bytes(&bytes)))
+            };
+            mounts.push(Mount {
+                id,
+                device: device.to_vec(),
+                root: path(root)?,
+                point: path(point)?,
+            });
+        }
+        Ok(Mounts(mounts))
+    }
+
+    /// The place of `existing`, a resolved directory that exists on the
+    /// mount `id` (`boneli_sys::fs::mount_id`), with `missing`, the names
+    /// still to be made below it, appended.
+    pub(crate) fn place(&self, existing: &Path, id: u64, missing: &Path) -> Result<Place, String> {
+        let mut lines = self.0.iter().filter(|m| m.id == id);
+        let (Some(mount), None) = (lines.next(), lines.next()) else {
+            return Err(format!(
+                "{}: its mount has not exactly one line in mountinfo",
+                existing.display()
+            ));
+        };
+        // The mount point is where this process sees the mount, so a
+        // resolved path on it starts with it.
+        let Ok(below) = existing.strip_prefix(&mount.point) else {
+            return Err(format!(
+                "{}: it does not lie below its mount point {}",
+                existing.display(),
+                mount.point.display()
+            ));
+        };
+        let mut path = mount.root.clone();
+        path.extend(below.components());
+        path.extend(missing.components());
+        Ok(Place {
+            device: mount.device.clone(),
+            path,
+        })
+    }
+
+    /// The place of `dir`, resolved where it exists: its deepest existing
+    /// ancestor (itself, if it is there) is asked for its mount.
+    pub(crate) fn locate(&self, dir: &Path) -> Result<Place, String> {
+        let existing = dir
+            .ancestors()
+            .find(|a| fs::symlink_metadata(a).is_ok())
+            .unwrap_or(Path::new("/"));
+        let missing = dir.strip_prefix(existing).unwrap_or(Path::new(""));
+        let id = boneli_sys::fs::mount_id(existing)
+            .map_err(|e| format!("{}: its mount: {e}", existing.display()))?;
+        self.place(existing, id, missing)
+    }
+}
+
+/// A mountinfo path field without the kernel's escapes: `\` and three
+/// octal digits for a space, tab, newline or backslash (`mangle` in
+/// `fs/proc_namespace.c`). `None` for a backslash without them.
+fn unescape(field: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(field.len());
+    let mut at = 0;
+    while at < field.len() {
+        if field[at] != b'\\' {
+            out.push(field[at]);
+            at += 1;
+            continue;
+        }
+        let digits = field.get(at + 1..at + 4)?;
+        if !digits.iter().all(|d| (b'0'..=b'7').contains(d)) {
+            return None;
+        }
+        let value = digits.iter().fold(0u32, |v, d| v * 8 + u32::from(d - b'0'));
+        out.push(u8::try_from(value).ok()?);
+        at += 4;
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    thread_local! {
+        /// A mount table [`Mounts::read`] gives on this thread instead of
+        /// this process's, for the cases no real one shows.
+        pub(crate) static TABLE_OVERRIDE: std::cell::RefCell<Option<Vec<u8>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    const TABLE: &[u8] = b"\
+24 1 0:21 / / rw,relatime shared:1 - btrfs /dev/vda rw,subvol=/root
+25 24 0:21 /home /home rw shared:2 - btrfs /dev/vda rw,subvol=/home
+26 24 0:21 /home/u/data/work/p-1-1 /mnt/s rw shared:3 - btrfs /dev/vda rw
+27 24 0:30 / /tmp rw shared:4 - tmpfs tmpfs rw
+28 27 0:30 /a\\040b /tmp/c\\134d rw shared:5 - tmpfs tmpfs rw
+";
+
+    fn place(device: &str, path: &str) -> Place {
+        Place {
+            device: device.as_bytes().to_vec(),
+            path: PathBuf::from(path),
+        }
+    }
+
+    #[test]
+    fn places_follow_the_mount_root() {
+        let mounts = Mounts::parse(TABLE).expect("a table");
+        let at = |path: &str, id, missing: &str| {
+            mounts
+                .place(Path::new(path), id, Path::new(missing))
+                .expect("a place")
+        };
+        assert_eq!(at("/", 24, "w"), place("0:21", "/w"));
+        assert_eq!(at("/home/u", 25, ""), place("0:21", "/home/u"));
+        assert_eq!(
+            at("/mnt/s/x", 26, "y/z"),
+            place("0:21", "/home/u/data/work/p-1-1/x/y/z")
+        );
+        assert_eq!(at("/tmp/c\\d/e", 28, ""), place("0:30", "/a b/e"));
+        let work = at("/home/u/data/work", 25, "");
+        assert!(work.holds(&at("/mnt/s", 26, "")));
+        assert!(work.holds(&work));
+        assert!(!at("/mnt/s", 26, "").holds(&work));
+        // Another file system, and a name that only starts with another.
+        assert!(!at("/tmp", 27, "").holds(&at("/", 24, "tmp")));
+        assert!(!at("/home/u/data/wor", 25, "").holds(&work));
+    }
+
+    /// A line that is not there, or a path not below its mount point, is
+    /// an error, never a guess.
+    #[test]
+    fn unknown_mounts_are_errors() {
+        let mounts = Mounts::parse(TABLE).expect("a table");
+        for (path, id) in [("/x", 99), ("/elsewhere", 27)] {
+            mounts
+                .place(Path::new(path), id, Path::new(""))
+                .expect_err(path);
+        }
+        let twice = [TABLE, b"27 24 0:31 / /tmp rw - tmpfs t rw\n"].concat();
+        Mounts::parse(&twice)
+            .expect("a table")
+            .place(Path::new("/tmp"), 27, Path::new(""))
+            .expect_err("two lines of one id");
+    }
+
+    #[test]
+    fn broken_lines_are_refused() {
+        for line in [
+            &b"x 1 0:1 / / rw - t t rw"[..],
+            b"1 1 01 / / rw - t t rw",
+            b"1 1 0: / / rw - t t rw",
+            b"1 1 0:1 a / rw - t t rw",
+            b"1 1 0:1 / \\04 rw - t t rw",
+            b"1 1 0:1 / /\\08a rw - t t rw",
+            b"1 1 0:1 / /\\400 rw - t t rw",
+            b"1 1 0:1 /",
+        ] {
+            let got = Mounts::parse(line);
+            assert!(got.is_err(), "{:?}: {got:?}", String::from_utf8_lossy(line));
+        }
+        assert_eq!(unescape(b"/a\\011\\012\\134"), Some(b"/a\t\n\\".to_vec()));
+    }
+
+    /// This process's own table locates its own directories.
+    #[test]
+    fn this_hosts_directories_have_places() {
+        let mounts = Mounts::read().expect("this process's table");
+        let temp = std::env::temp_dir().canonicalize().expect("the temp dir");
+        let here = mounts.locate(&temp).expect("the temp dir's place");
+        let below = mounts.locate(&temp.join("no-such/dir")).expect("a place");
+        assert!(here.holds(&below));
+        assert!(!below.holds(&here));
+        mounts.locate(Path::new("/")).expect("the root's place");
+    }
+}

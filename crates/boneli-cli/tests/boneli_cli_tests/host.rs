@@ -247,7 +247,7 @@ const OWN_ROOT_VAR: &str = "BONELI_CLI_TEST_OWN_ROOT";
 /// root, in a user and mount namespace, so that this user owns every
 /// directory there, after the shell commands `mounts` in it. Says whether
 /// this is that run; the outer one has checked its result.
-fn in_own_root(name: &str, mounts: &str) -> bool {
+pub fn in_own_root(name: &str, mounts: &str) -> bool {
     if std::env::var_os(OWN_ROOT_VAR).is_some() {
         return true;
     }
@@ -346,6 +346,102 @@ fn mounts_at_the_store_root_are_seen() {
         let why = check_store(work, store);
         assert!(why.contains(want), "{work} {store}: {why}");
     }
+}
+
+/// The problems of a configuration with these four directories, `None`
+/// when it loads.
+fn apart(work: &str, store: &str, images: &str, trust: &str) -> Option<Vec<String>> {
+    let text = format!(
+        "work = \"{work}\"\n[store]\nroot = \"{store}\"\n[images]\nroot = \"{images}\"\n\
+         [sandbox.linux]\nshim = \"/shim\"\n[egress]\nbinary = \"/egress\"\n\
+         [trust]\nbase = \"{trust}\"\n"
+    );
+    boneli_cli::config::parse(text.as_bytes())
+        .err()
+        .map(|e| e.problems)
+}
+
+/// A bind mount of a directory *inside* another configured directory gives
+/// it a path no resolving and no ancestor's identity shows (review of
+/// #341): the configuration names a directory below `work` that the sweep
+/// would take for a dead process's. The mount's line in mountinfo does
+/// show it, and so it is refused; a bind of a directory elsewhere is not.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_bind_mount_inside_another_directory_is_refused() {
+    let mounts = "mkdir -p data/work/p-1-1/x data/work/q data/other mnt/s mnt/t mnt/u mnt/v mnt/w
+        mount --bind data/work/p-1-1 mnt/s; mount --bind data/work mnt/t
+        mount --bind data/work/q mnt/u; mount --bind data/other mnt/v
+        mkdir -p sub/d; mount -t tmpfs none sub/d; mkdir sub/d/w; mount --bind sub/d/w mnt/w";
+    if !in_own_root(
+        "host::a_bind_mount_inside_another_directory_is_refused",
+        mounts,
+    ) {
+        return;
+    }
+    let also = ", also with symlinks resolved and through bind mounts";
+    for (work, store, images, trust, want) in [
+        (
+            "/data/work",
+            "/mnt/s",
+            "/i",
+            "/t",
+            "store.root must not lie inside work",
+        ),
+        (
+            "/data/work",
+            "/mnt/s/new/er",
+            "/i",
+            "/t",
+            "store.root must not lie inside work",
+        ),
+        (
+            "/data/work",
+            "/s",
+            "/mnt/t",
+            "/t",
+            "images.root must not be the directory of work",
+        ),
+        (
+            "/mnt/s/x",
+            "/data/work",
+            "/i",
+            "/t",
+            "work must not lie inside store.root",
+        ),
+        (
+            "/data/work",
+            "/s",
+            "/i",
+            "/mnt/u",
+            "trust.base must not lie inside work",
+        ),
+        (
+            "/mnt/u/w",
+            "/s",
+            "/i",
+            "/data/work",
+            "work must not lie inside trust.base",
+        ),
+        // Another file system: its own tmpfs, seen through a bind.
+        (
+            "/sub/d",
+            "/mnt/w",
+            "/i",
+            "/t",
+            "store.root must not lie inside work",
+        ),
+    ] {
+        let got = apart(work, store, images, trust);
+        assert_eq!(
+            got,
+            Some(vec![format!("{want}{also}")]),
+            "{work} {store} {images} {trust}"
+        );
+    }
+    // A bind of a directory beside them is apart, and so are neighbours.
+    assert_eq!(apart("/data/work", "/mnt/v", "/mnt/v2", "/t"), None);
+    assert_eq!(apart("/data/work/q2", "/mnt/u2", "/i", "/data/workx"), None);
 }
 
 /// `work` on a file system a dead process filled: the start removes that

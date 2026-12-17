@@ -449,6 +449,42 @@ pub fn file_system_type(file: BorrowedFd<'_>) -> Result<u64> {
     Ok(st.f_type as u64)
 }
 
+/// The id of the mount `path` is on: `statx`'s `stx_mnt_id`, the number
+/// the first field of `/proc/self/mountinfo` gives the same mount (Linux
+/// 5.8; the floor is 6.1). With its line the caller knows the file
+/// system and the directory of it that the mount shows, which a path
+/// alone does not tell where a bind mount lies (the CLI's directories
+/// apart, ADR-095). A symlink at the end is not followed: the caller
+/// passes a resolved path. An id is reused once its mount is gone, so it
+/// says something only next to a mountinfo read at about the same time.
+pub fn mount_id(path: &std::path::Path) -> Result<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Nul("a path"))?;
+    // SAFETY: an all-zero statx is valid storage for statx to fill.
+    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
+    // SAFETY: c is NUL-terminated and stx is valid storage, both alive for
+    // the call.
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+            libc::STATX_MNT_ID,
+            &mut stx,
+        )
+    };
+    if rc < 0 {
+        return Err(Error::last("statx"));
+    }
+    if stx.stx_mask & libc::STATX_MNT_ID == 0 {
+        return Err(Error::Sys {
+            call: "statx(STATX_MNT_ID)",
+            errno: libc::ENOSYS,
+        });
+    }
+    Ok(stx.stx_mnt_id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1034,5 +1070,44 @@ mod tests {
             kind
         );
         assert_ne!(kind, 0x9fa0);
+    }
+
+    /// The id `statx` gives is the first field of the mountinfo line of the
+    /// mount: `/proc` and the root here are mounts of their own, and a
+    /// symlink at the end is not followed: one to `/proc` is on the
+    /// scratch directory's mount.
+    #[test]
+    fn mount_ids_match_mountinfo() {
+        let text = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
+        let ids_at = |point: &str| -> Vec<u64> {
+            text.lines()
+                .filter(|l| l.split(' ').nth(4) == Some(point))
+                .map(|l| {
+                    l.split(' ')
+                        .next()
+                        .and_then(|f| f.parse().ok())
+                        .expect("an id")
+                })
+                .collect()
+        };
+        for point in ["/proc", "/"] {
+            let id = mount_id(std::path::Path::new(point)).expect("statx");
+            assert!(ids_at(point).contains(&id), "{point}: {id}");
+        }
+        let proc = mount_id(std::path::Path::new("/proc")).expect("statx");
+        let s = Scratch::new("mount-id");
+        let link = s.0.join("link");
+        symlink("/proc", &link).expect("symlink");
+        assert_ne!(mount_id(&link).expect("statx"), proc);
+        assert_eq!(
+            mount_id(&link).expect("statx"),
+            mount_id(&s.0).expect("statx")
+        );
+        assert_ne!(mount_id(std::path::Path::new("/")).expect("statx"), proc);
+        assert!(matches!(
+            mount_id(std::path::Path::new("/a\0b")),
+            Err(Error::Nul(_))
+        ));
+        assert!(mount_id(std::path::Path::new("/no-such-boneli-dir")).is_err());
     }
 }

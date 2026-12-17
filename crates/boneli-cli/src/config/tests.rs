@@ -74,6 +74,7 @@ fn least_config_has_the_defaults() {
                 binary: "/e".into(),
                 nat64_prefixes: Vec::new(),
             },
+            trust: None,
         }
     );
 }
@@ -235,6 +236,40 @@ fn config_paths_are_absolute_and_plain() {
     load_text(&with("\"/w\"", "\"/.w/..a/b..\""));
 }
 
+/// No Linux file system takes a name of more than 255 bytes (`NAME_MAX`),
+/// so such a path cannot be made or opened, and a run would refuse it at
+/// its first `mkdir` (review of #341: `boneli check` let a missing
+/// `store.root` with one through).
+#[test]
+fn path_components_fit_a_name() {
+    let name = |n: usize| "c".repeat(n);
+    for key in ["/s", "/i", "/shim", "/e"] {
+        load_text(&with(
+            &format!("\"{key}\""),
+            &format!("\"/a/{}/b\"", name(255)),
+        ));
+        for long in [
+            format!("/a/{}/b", name(256)),
+            format!("/{}", name(256)),
+            format!("/a/{}", name(4096)),
+        ] {
+            let got = problems(&with(&format!("\"{key}\""), &format!("\"{long}\"")));
+            assert_eq!(got.len(), 1, "{key}: {got:?}");
+            assert!(
+                got[0].ends_with(" must not have a component of more than 255 bytes"),
+                "{key}: {got:?}"
+            );
+        }
+    }
+    // Bytes, not characters: 128 two-byte characters are 256 bytes.
+    let wide = "\u{e9}".repeat(128);
+    let got = problems(&with("\"/s\"", &format!("\"/a/{wide}\"")));
+    assert_eq!(
+        got,
+        ["store.root must not have a component of more than 255 bytes"]
+    );
+}
+
 #[test]
 fn work_path_length_bound() {
     let path = |n: usize| format!("/{}", "w".repeat(n - 1));
@@ -334,7 +369,7 @@ fn the_directories_are_apart() {
         ),
     ] {
         let got = problems(&dirs(work, store, images));
-        let want = format!("{want}, also with symlinks resolved");
+        let want = format!("{want}, also with symlinks resolved and through bind mounts");
         assert_eq!(got[0], want, "{work} {store} {images}: {got:?}");
         assert_eq!(got.len(), if work == "/" { 2 } else { 1 }, "{got:?}");
     }
@@ -368,7 +403,7 @@ fn a_symlink_does_not_hide_a_shared_directory() {
         ("direct/new", "real", around),
     ] {
         let got = problems(&dirs(&at(work), &at(store), "/i"));
-        let want = format!("{want}, also with symlinks resolved");
+        let want = format!("{want}, also with symlinks resolved and through bind mounts");
         assert_eq!(got, [want], "{work} {store}");
     }
     load_text(&dirs(&at("real/there"), &at("link/other"), "/i"));
@@ -616,6 +651,11 @@ fn every_key_is_documented() {
         "tls.proxy",
         "egress.binary",
         "egress.nat64_prefixes",
+        "trust.base",
+        "trust.sigstore.initial_root",
+        "trust.sigstore.pin",
+        "trust.github.initial_root",
+        "trust.github.pin",
     ] {
         assert!(docs.contains(&format!("| `{key}` |")), "{key}");
     }
@@ -639,5 +679,151 @@ fn documented_example_loads() {
         .nth(1)
         .and_then(|t| t.split("```").next())
         .expect("an example");
-    load_text(example);
+    let config = load_text(example);
+    let trust = config.trust.expect("the example has [trust]");
+    assert!(ROOTS.iter().all(|r| trust.root(*r).is_some()));
+}
+
+/// A pin of the right form.
+const PIN: &str = "27aea7e372aa7864065174f0661784fcf8b0e28b1dbfebeada31a0f1fb19167f";
+
+/// `[trust]` with `base` and the root tables `roots` (whole TOML lines).
+fn trusted(roots: &str) -> String {
+    format!("{LEAST}[trust]\nbase = \"/t\"\n{roots}")
+}
+
+#[test]
+fn trust_keys_are_read() {
+    let root =
+        |name: &str| format!("[trust.{name}]\ninitial_root = \"/r/{name}\"\npin = \"{PIN}\"\n");
+    let config = load_text(&trusted(&format!("{}{}", root("sigstore"), root("github"))));
+    let trust = config.trust.expect("trust");
+    assert_eq!(trust.base, Path::new("/t"));
+    for name in ROOTS {
+        let keys = trust.root(name).expect("configured");
+        assert_eq!(keys.initial_root, Path::new("/r").join(name.name()));
+        assert_eq!(keys.pin, PIN);
+        assert_eq!(trust.dir(name), Path::new("/t").join(name.name()));
+    }
+    let only = load_text(&trusted(&root("github"))).trust.expect("trust");
+    assert_eq!(only.sigstore, None);
+    assert!(only.github.is_some());
+    // A base alone, and no table at all.
+    let bare = load_text(&trusted("")).trust.expect("trust");
+    assert_eq!((bare.sigstore, bare.github), (None, None));
+    assert_eq!(load_text(LEAST).trust, None);
+}
+
+#[test]
+fn trust_key_problems() {
+    let pinned = |pin: &str| {
+        trusted(&format!(
+            "[trust.sigstore]\ninitial_root = \"/r\"\npin = \"{pin}\"\n"
+        ))
+    };
+    let bad_pin = "trust.sigstore.pin must be 64 lower-case hex characters, a SHA-256";
+    for (text, want) in [
+        (
+            format!("{LEAST}[trust]\n"),
+            "trust.base is missing".to_owned(),
+        ),
+        (
+            trusted("[trust.sigstore]\n"),
+            "trust.sigstore.initial_root is missing".to_owned(),
+        ),
+        (
+            trusted("[trust.github]\ninitial_root = \"/r\"\n"),
+            "trust.github.pin is missing".to_owned(),
+        ),
+        (pinned(&PIN.to_uppercase()), bad_pin.to_owned()),
+        (pinned(&PIN[1..]), bad_pin.to_owned()),
+        (pinned(&format!("{PIN}0")), bad_pin.to_owned()),
+        (pinned(&format!("{}g", &PIN[1..])), bad_pin.to_owned()),
+        (pinned(""), bad_pin.to_owned()),
+        (
+            trusted("[trust.sigstore]\ninitial_root = \"r\"\npin = \"x\"\n"),
+            "trust.sigstore.initial_root must be an absolute path ('~' is not expanded)".to_owned(),
+        ),
+        (
+            trusted("[trust.Sigstore]\n"),
+            "trust.Sigstore is no key this program knows".to_owned(),
+        ),
+        (
+            trusted("mirror = \"x\"\n"),
+            "trust.mirror is no key this program knows".to_owned(),
+        ),
+        (
+            trusted(&format!(
+                "[trust.github]\ninitial_root = \"/r\"\npin = \"{PIN}\"\nrepository = \"x\"\n"
+            )),
+            "trust.github.repository is no key this program knows".to_owned(),
+        ),
+        (
+            format!("trust = 1\n{LEAST}"),
+            "trust must be a table, it is an integer".to_owned(),
+        ),
+    ] {
+        let got = problems(&text);
+        assert!(got.contains(&want), "{text}\n{got:?}");
+    }
+    // The pin's problem does not echo it.
+    let got = problems(&pinned("not-a-pin"));
+    assert!(got.iter().all(|p| !p.contains("not-a-pin")), "{got:?}");
+}
+
+/// `trust.base` is a directory of its own like the others: a root's remedy
+/// removes its `tuf/`, which must not reach into `work` or a store.
+#[test]
+fn trust_base_is_apart() {
+    let with_base = |work: &str, base: &str| {
+        trusted("")
+            .replacen("\"/w\"", &format!("\"{work}\""), 1)
+            .replacen("\"/t\"", &format!("\"{base}\""), 1)
+    };
+    let also = ", also with symlinks resolved and through bind mounts";
+    for (work, base, want) in [
+        ("/a", "/a", "trust.base must not be the directory of work"),
+        ("/a", "/a/t", "trust.base must not lie inside work"),
+        ("/a/w", "/a", "work must not lie inside trust.base"),
+    ] {
+        assert_eq!(
+            problems(&with_base(work, base)),
+            [format!("{want}{also}")],
+            "{work} {base}"
+        );
+    }
+    let got = problems(&with_base("/w", "/i/t"));
+    assert_eq!(
+        got,
+        [format!("trust.base must not lie inside images.root{also}")]
+    );
+    load_text(&with_base("/a/w", "/a/t"));
+}
+
+/// A directory whose place cannot be told, because the mount table has no
+/// line for its mount or cannot be read, is refused, never let through
+/// as apart.
+#[test]
+fn an_unknown_place_is_refused() {
+    use crate::places::tests::TABLE_OVERRIDE;
+    let at = |table: &[u8]| {
+        TABLE_OVERRIDE.with(|t| *t.borrow_mut() = Some(table.to_vec()));
+        let got = problems(LEAST);
+        TABLE_OVERRIDE.with(|t| *t.borrow_mut() = None);
+        got
+    };
+    for table in [
+        &b""[..],
+        b"4294967295 1 0:1 / /elsewhere rw - t t rw\n",
+        b"not a table\n",
+    ] {
+        let got = at(table);
+        assert_eq!(got.len(), 3, "{got:?}");
+        for (problem, key) in got.iter().zip(["work", "store.root", "images.root"]) {
+            let want = format!("{key} cannot be compared with the other directories: ");
+            assert!(problem.starts_with(&want), "{problem}");
+        }
+    }
+    // This process's own table tells them.
+    load_text(LEAST);
 }

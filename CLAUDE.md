@@ -359,14 +359,22 @@ expects the next `boneli check` to end the pod and remove the directory;
 killed process is still a zombie; `a_full_file_system_is_swept_first` runs
 itself again under `unshare -Urm` in a root of its own, a 1 MiB tmpfs that
 a dead process's directory fills, and so do
-`a_program_on_a_noexec_mount_is_refused` and
-`mounts_at_the_store_root_are_seen` (a read-only mount and a bind mount);
+`a_program_on_a_noexec_mount_is_refused`,
+`mounts_at_the_store_root_are_seen` (a read-only mount and a bind mount)
+and `a_bind_mount_inside_another_directory_is_refused` (ADR-095 D5, bind
+mounts of directories inside other configured ones), and in
+`tests/boneli_cli_tests/trust.rs` `bind_mount_alias_is_refused` (a trust
+directory bound below the other's `tuf/`, ADR-095 D3);
 `real_egress_log_round_trip` sends one allowed and one refused `CONNECT`
 through the real `boneli-egress` and compares the stored log with what the
 proxy wrote. It connects to registry.npmjs.org and sends it nothing.
 `boneli-egress-process` has one ignored test, the `Egress` contract suite on
 the real proxy. They need the host and the `BONELI_SYS_TEST_CGROUP` of
 boneli-sys's, and fail, naming the variable, when a binary is not named.
+`trust::trust_refresh_live` runs `boneli trust refresh` against both
+real TUF repositories, into empty trust directories and once more
+(ADR-095); it is `#[ignore = "network: ..."]`, needs no host preparation,
+and `oci-acceptance` runs it in the TUF step, not in this one.
 CI runs both in `oci-acceptance`. Everything else, the configuration rules,
 the sweep on a fake cgroup tree and the egress sessions on a fake proxy
 included, runs in every `cargo test`.
@@ -378,7 +386,8 @@ systemd-run --user --scope -q -p Delegate=yes \
   env BONELI_SYS_TEST_CGROUP=self \
   BONELI_EGRESS_BINARY=target/release/boneli-egress \
   BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
-  cargo test -p boneli-cli -p boneli-egress-process -- --ignored --nocapture
+  cargo test -p boneli-cli -p boneli-egress-process -- --ignored --nocapture \
+  --skip trust::trust_refresh_live
 ```
 
 ### Host tests (boneli-oci)
@@ -1083,7 +1092,9 @@ private-repository attestations under the installed file with the no-log
 opt-in of ADR-040 (ADR-041). Both print the versions, the run time and
 the target's SHA-256. CI runs them in the weekly `oci-acceptance`
 workflow on both architectures; run them by
-hand before a change under `crates/boneli-tuf/src/` merges. Operator
+hand before a change under `crates/boneli-tuf/src/` merges.
+`boneli-cli`'s `trust::trust_refresh_live` does the same for both roots
+through `boneli trust refresh` (ADR-095), in the same step. Operator
 setup: `docs/sigstore-trust.md`.
 
 ```sh

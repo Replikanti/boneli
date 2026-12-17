@@ -1,0 +1,246 @@
+# ADR-095: The trust refresh command
+
+- Status: proposed
+- Date: 2026-12-18
+
+#32, part 2 of 7. `boneli trust refresh` refreshes the trusted roots of
+image signatures through TUF (ADR-033, ADR-041) from the configuration
+file of ADR-093. It also closes two gaps the review of part 1 found in
+ADR-093 D4. Amends ADR-093 D4 (the rule that keeps the directories
+apart, and the path rule); ADR-093 stays unchanged as a file (README,
+"Lifecycle": it is accepted and has no known limit these close).
+
+## Context
+
+ADR-041 D4 named the command: `boneli trust refresh [--root
+sigstore|github]`, every configured root one after another, each under its
+own lock, one failure not skipping the other, a non-zero exit when any
+failed. ADR-041 left two aliases to it (known limits): a trust directory
+that is, through a mount, a directory *below* the other root's `tuf/`, and
+one set up while the other root runs its very first refresh. Only a
+program that knows both directories can see either; `boneli-tuf` sees one
+at a time.
+
+The review of part 1 found:
+
+1. **A bind mount of a directory inside another is not seen.** ADR-093 D4
+   compares the resolved paths and, of what exists, the device and inode.
+   `mount --bind /data/work/p-1-1 /mnt/s` with `work = "/data/work"` and
+   `store.root = "/mnt/s"` passes: no path is a prefix of the other, and
+   the inode of `/mnt/s` is that of `/data/work/p-1-1`, not of `/data/work`.
+   The sweep then removes the store as a dead process's directory. The
+   planted host test of this ADR fails on main for that reason.
+2. **`check` passes a path component over 255 bytes**, which every later
+   `open` refuses with `ENAMETOOLONG`, so a run fails on a file `check`
+   accepted.
+3. **`check` is stricter than a run on one store**: a used store whose
+   root was set to 0500 later still opens, since its lock file and folders
+   exist, while `check` wants to write in the root.
+
+## Decision
+
+### D1. The keys
+
+```toml
+[trust]
+base = "/var/lib/boneli/trust"
+
+[trust.sigstore]
+initial_root = "/etc/boneli/sigstore-16.root.json"
+pin = "27aea7e3...167f"
+
+[trust.github]
+initial_root = "/etc/boneli/github-3.root.json"
+pin = "98cba97b...1a8d"
+```
+
+`base` is required once `[trust]` is there; the trust directories are
+`<base>/sigstore` and `<base>/github`, ADR-041 D2's sibling layout, never
+chosen per root, so the two can only be made one through a link or a
+mount, which D3 checks. A root table needs both keys. The pin is checked
+for its form (64 lower-case hex characters) when the file loads, so a
+typo is exit 2 with every other problem of the file, not a refresh
+failure later; its value is never echoed. The repositories are fixed per
+name (`https://tuf-repo-cdn.sigstore.dev`, `https://tuf-repo.github.com`)
+and have no key: mirrors stay out (ADR-033), and a key would let the file
+point a root at another repository while the pin still looks right.
+`trust.base` is one more directory under ADR-093 D4's rule (D5 below): a
+root's remedy removes its `tuf/`, which must never reach into `work` or a
+store.
+
+### D2. The command
+
+`--root sigstore` or `--root github` refreshes one; without it every
+configured root runs, sigstore first. A root the file does not configure,
+a file without `[trust]` or with no root in it is exit 2 (a configuration
+error, ADR-093 D3), before any request. Each root then:
+
+1. runs D3's identity check;
+2. reads the initial root fresh, at most 65,536 bytes (`MAX_ROOT_BYTES`
+   of `boneli-tuf`; the file is read with a limit of one byte more, so a
+   larger one fails before `InitialRoot::new` without reading it whole);
+3. calls `refresh_trusted_root` with the configuration's `KexRouter`
+   (ADR-093 D7), so the refresh dials through `tls.proxy` and with the
+   classical key exchange only for a listed host, and with `start_secs`
+   read once per root.
+
+A failure of one root is logged (`trust.failed` with `root`, `step`,
+`error`) and does not skip the other. Standard output gets one line per
+root, `<root>: updated|unchanged: root vN, timestamp vN, snapshot vN,
+targets vN, trusted_root.json sha256 <hex>` or `<root>: failed at
+<step>`, so a cron mail is readable without the log. The exit code is 0
+when every root that ran refreshed, 1 (ADR-093's "did not hold") when any
+failed. Steps of its own are `identity` (D3) and `initial root` (the file
+or its pin); the rest are `boneli-tuf`'s (`docs/sigstore-trust.md`,
+"Failures").
+
+**Deadlines.** Without a proxy the refresh takes `boneli-tuf`'s defaults
+(ADR-033: 30 s per I/O, 30 s per connection setup, 1 MiB/s). Through a
+proxy the setup bound is `boneli-oci`'s `PROXIED_SETUP_TIMEOUT`, 40 s
+(ADR-039 D9: the CONNECT exchange adds one more round trip and the
+proxy's own dial before the handshake), with the same I/O bound and rate.
+
+### D3. The identity check of the trust directories
+
+Before each root, freshly each time, so a directory the first refresh
+made counts for the second:
+
+- every trust directory that exists is taken by `stat` (symlinks
+  followed: what the refresh will open);
+- of each one's `tuf/`, by `lstat`, its own identity and that of every
+  directory beneath it; symlinks are not followed, since the refresh
+  writes through none (ADR-033 item 6), and what is no directory is not
+  walked;
+- refused when two directories have one identity (`(st_dev, st_ino)`) or
+  when one's identity is in the other's `tuf/` set.
+
+Both trust directories are checked, not only the configured ones: an
+unconfigured root's directory may hold state from an earlier
+configuration, and its `tuf/` is still what that root's remedy removes.
+A directory that cannot be read fails the check, never passes it.
+
+**1,024 entries at most in a `tuf/`.** A `tuf/` holds 4 files
+(`root.json`, `timestamp.json`, `snapshot.json`, `pin`) and after a crash
+at most one `.tmp-<name>` per file (ADR-033), so 8; 1,024 is 128 times
+that and keeps the walk short when a trust directory is pointed at a
+large tree by mistake. More is no TUF state and fails the check.
+
+This closes ADR-041's known limit on aliases: (1) a bind mount of a
+directory below the other's `tuf/` has that directory's identity, which
+the walk collects; (2) an alias set up during the other root's first
+refresh is a directory in the other's `tuf/` as soon as that `tuf/` exists,
+and the check runs before each root, so the second root is refused. A
+mount made *while* a root refreshes is not seen by that root (D6).
+
+### D4. Exit codes and logging of a refused configuration
+
+A `--root` the file does not configure is `config.error` naming the key
+that is missing (`trust.github is missing`); a `--root` value other than
+the two names is a usage error (ADR-093 D2), before the file is read.
+
+### D5. Directories apart through bind mounts (amends ADR-093 D4)
+
+ADR-093 D4 refuses two of `work`, `store.root`, `images.root` (and now
+`trust.base`) that are the same or nested, by resolved path and by device
+and inode. A bind mount of a directory *inside* another configured one
+gives it a second path whose inode is not the outer directory's, so the
+inode compare misses it (Context, 1). The rule now compares each
+directory's **place** next to its resolved path: the mount it lies on,
+from `statx(STATX_MNT_ID)` of its deepest existing ancestor
+(`boneli_sys::fs::mount_id`, `AT_SYMLINK_NOFOLLOW`), looked up in
+`/proc/self/mountinfo` by that id, gives the file system's device
+(field 3) and the directory's path within it: the mount's root (field 4)
+joined with the part below the mount point (field 5) and the part that
+does not exist yet. One place holds another when the device is the same
+and the path is a prefix. A bind mount shows its source's root in field
+4, so `/mnt/s` above is `(dev, /work/p-1-1)` under `(dev, /work)`.
+
+- The device of field 3 is per superblock, unlike `st_dev`, which btrfs
+  gives per subvolume: two subvolumes of one btrfs share it, and their
+  mount roots (`/root`, `/home`) keep their paths apart.
+- A directory whose mount has no line (the table changed between `statx`
+  and the read, or a chroot whose root's mounts are outside it), a table
+  that does not parse, or a path below no mount point is refused:
+  "`<key>` cannot be compared with the other directories". The Linux
+  adapter refuses a runner in another mount namespace anyway (ADR-042 D9),
+  so this costs no supported host anything.
+- The table is read only when two or more directories are configured.
+- `STATX_MNT_ID` is Linux 5.8; the floor is 6.1 (ADR-044). A kernel that
+  answers without it is refused as "cannot be compared" (`ENOSYS`).
+
+`mount_id` is a new safe function in `boneli-sys`, next to
+`file_system_id` and `file_system_type`; it adds no crate and no libc
+item beyond `statx`, which the crate already calls.
+
+### D6. A path component of at most 255 bytes (amends ADR-093 D4)
+
+A configured path with a component longer than 255 bytes (`NAME_MAX`, the
+limit of every Linux file system Boneli runs on: ext4, xfs, btrfs, tmpfs)
+is an error that names the key: "must not have a component of more than
+255 bytes". Bytes, not characters: 128 two-byte characters are 256.
+
+### D7. `check` is stricter on a read-only store root
+
+`check` refuses a store root the user cannot write in, also one a run
+still opens because the store's files exist already (Context, 3). That
+stays: `check` may refuse what a run opens, never pass what a run refuses.
+`docs/cli.md` says so and names the remedy (mode 0700 back).
+
+## Consequences
+
+- An operator refreshes both roots with one cron line and reads the
+  outcome from one line per root and the exit code.
+- `docs/sigstore-trust.md` points at the command instead of the library
+  call.
+- Every configuration with two or more directories reads the mount table
+  once per load; a host without `/proc/self/mountinfo` cannot load one.
+- The weekly `oci-acceptance` runs the command against both real
+  repositories next to `boneli-tuf`'s own refreshes, with the same
+  requests (9 to Sigstore, 15 to GitHub with its root v9 current, one
+  more per later root).
+
+### Known limits
+
+1. **File systems that show another's files under a device of their own
+   are not seen through.** An overlay's merged view of its upper
+   directory, FUSE passthrough and two NFS mounts of one export have
+   different devices in mountinfo, so a directory given through one view
+   and another through the other count as apart. Telling them apart needs
+   each file system's own notion of its backing store (ADR-049, ADR-067
+   did it for the sandbox root's upper directory only). An operator who
+   configures directories through two views of one tree is outside the
+   rule; `docs/cli.md` says so.
+2. **A mount made while a root refreshes is not seen by that root.** The
+   check runs before each refresh, not during it. Such a mount costs
+   availability, never trust: each refresh verifies its own chain from
+   its own pin (ADR-041).
+
+## Alternatives considered
+
+- **State the bind-mount gap as a known limit of ADR-093 instead of
+  closing it.** The sweep would then remove a store someone mounted into
+  `work`; the mountinfo compare costs one read per load.
+- **Compare by `st_dev` and the path below the mount point.** `st_dev`
+  differs per btrfs subvolume and a bind mount's source path is not in
+  the stat at all; field 3 and field 4 of mountinfo carry both.
+- **A `repository` key per root.** Refused in D1: it would let a file
+  point a pinned root at another repository.
+- **Check only the configured roots' directories.** An unconfigured
+  root's old directory is still removed by that root's remedy; the cost of
+  checking it is one `stat`.
+
+## Accept when
+
+- `bind_mount_alias_is_refused` and
+  `a_bind_mount_inside_another_directory_is_refused` pass under
+  `unshare -Urm` in `oci-acceptance` on x86_64 and arm64, and
+  `trust_refresh_live` refreshes both real roots there (`updated`, then
+  `unchanged`).
+
+## Record
+
+- 2026-12-18, dev host (x86_64, Linux 7.3), `trust_refresh_live` by hand:
+  sigstore `updated` root v16, timestamp v864, snapshot v166, targets v14;
+  github `updated` root v10, timestamp v1046, snapshot v85, targets v11;
+  7.2 s with 5 + 12 dials; the second run `unchanged` for both, 3.4 s with
+  4 + 4 dials.

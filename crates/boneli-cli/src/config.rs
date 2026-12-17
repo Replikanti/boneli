@@ -25,6 +25,8 @@ use boneli_sandbox_linux::{
 use boneli_toml::{Limits, MAX_DEPTH, Table, Value};
 
 use crate::log::escaped;
+use crate::places::{Mounts, Place};
+use crate::trust::{ROOTS, RootName};
 
 /// The largest configuration file, 1 MiB: 1,000 image policy rules of about
 /// 400 bytes each are 400 KB (ADR-093, D4).
@@ -34,6 +36,12 @@ pub const MAX_CONFIG_BYTES: usize = 1_048_576;
 /// bytes, and the longest socket below `work` takes 34 of them,
 /// `/p-<pid>-<unix ms>/e<n>.sock` with 7, 13 and 3 digits.
 pub const MAX_WORK_BYTES: usize = 73;
+
+/// The longest name of one directory entry, in bytes: Linux's `NAME_MAX`,
+/// which the VFS holds every file system to (`ENAMETOOLONG`). A path with a
+/// longer component can neither be made nor opened, so it is refused at
+/// load and not at a run's first `mkdir` (ADR-095, D6).
+pub const NAME_MAX: usize = 255;
 
 /// The lengths RFC 6052 allows for a NAT64 prefix, as the egress proxy
 /// takes them (ADR-006, D4).
@@ -54,6 +62,45 @@ pub struct Config {
     pub tls: Tls,
     /// `[egress]`.
     pub egress: EgressBinary,
+    /// `[trust]`, absent when the file has no such table.
+    pub trust: Option<Trust>,
+}
+
+/// `[trust]`: the trust directories of the TUF roots (ADR-041, D2) and the
+/// pinned initial root of each one `boneli trust refresh` keeps current
+/// (ADR-095).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Trust {
+    /// `base`: each root's trust directory is `<base>/<root name>`.
+    pub base: PathBuf,
+    /// `[trust.sigstore]`.
+    pub sigstore: Option<TrustRoot>,
+    /// `[trust.github]`.
+    pub github: Option<TrustRoot>,
+}
+
+impl Trust {
+    /// The keys of `root`, when the file configures it.
+    pub fn root(&self, root: RootName) -> Option<&TrustRoot> {
+        match root {
+            RootName::Sigstore => self.sigstore.as_ref(),
+            RootName::Github => self.github.as_ref(),
+        }
+    }
+
+    /// The trust directory of `root`, configured or not.
+    pub fn dir(&self, root: RootName) -> PathBuf {
+        self.base.join(root.name())
+    }
+}
+
+/// `[trust.<root>]`: where a refresh starts from (ADR-033, item 5).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustRoot {
+    /// `initial_root`: the file of the root the operator trusts.
+    pub initial_root: PathBuf,
+    /// `pin`: its SHA-256, 64 lower-case hex characters.
+    pub pin: String,
 }
 
 /// `[images]`: the image store.
@@ -270,12 +317,15 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
     let binary = egress.required(Keys::path, "binary");
     let nat64_prefixes = nat64_prefixes(&mut egress);
     egress.done();
+
+    let (trust, trust_base) = trust(&mut top);
     apart(
         &top,
         &[
             ("work", work.as_deref()),
             ("store.root", store_root.as_deref()),
             ("images.root", images_root.as_deref()),
+            ("trust.base", trust_base.as_deref()),
         ],
     );
     top.done();
@@ -305,7 +355,62 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
             binary: binary?,
             nat64_prefixes,
         },
+        trust: trust?,
     })
+}
+
+/// `[trust]`: `None` inside when a key of it has a problem, and `Some(None)`
+/// when the file has no such table; and `base`, for the directories apart.
+fn trust(top: &mut Keys<'_>) -> (Option<Option<Trust>>, Option<PathBuf>) {
+    if top.table.is_none_or(|t| t.get("trust").is_none()) {
+        // Still read, so the key is known.
+        top.section("trust").done();
+        return (Some(None), None);
+    }
+    let mut keys = top.section("trust");
+    let base = keys.required(Keys::path, "base");
+    let mut roots = [None, None];
+    let mut good = true;
+    for (slot, root) in roots.iter_mut().zip(ROOTS) {
+        let present = keys.table.is_some_and(|t| t.get(root.name()).is_some());
+        let mut root_keys = keys.section(root.name());
+        if present {
+            let initial_root = root_keys.required(Keys::path, "initial_root");
+            let pin = root_keys.required(Keys::text, "pin");
+            if pin.is_some_and(|p| !lower_hex_sha256(p)) {
+                root_keys.problem("pin", "must be 64 lower-case hex characters, a SHA-256");
+            }
+            match (initial_root, pin) {
+                (Some(initial_root), Some(pin)) if lower_hex_sha256(pin) => {
+                    *slot = Some(TrustRoot {
+                        initial_root,
+                        pin: pin.to_owned(),
+                    });
+                }
+                _ => good = false,
+            }
+        }
+        root_keys.done();
+    }
+    keys.done();
+    let [sigstore, github] = roots;
+    let trust = match (&base, good) {
+        (Some(base), true) => Some(Some(Trust {
+            base: base.clone(),
+            sigstore,
+            github,
+        })),
+        _ => None,
+    };
+    (trust, base)
+}
+
+/// Whether `text` is a SHA-256 in the form a pin takes (ADR-033, item 5).
+fn lower_hex_sha256(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Every override with its key. The pattern has no `..`, so a field added
@@ -420,49 +525,62 @@ pub(crate) fn work_rule(path: &Path) -> Result<(), &'static str> {
 }
 
 /// Refuses two of `dirs` that are one directory, or of which one lies in
-/// another. `work` and both stores lock, sweep or evict in their directory
-/// by name: the run store takes the lock `work` has at the same path, the
-/// sweep removes what is named like a dead process's directory, and the
-/// image store evicts what is named like a layer. Which names meet depends
-/// on three layouts that may change, so no pair is let through.
+/// another. `work`, both stores and the trust directories lock, sweep or
+/// evict in their directory by name: the run store takes the lock `work`
+/// has at the same path, the sweep removes what is named like a dead
+/// process's directory, the image store evicts what is named like a layer,
+/// and a trust directory's remedy removes its `tuf/`. Which names meet
+/// depends on layouts that may change, so no pair is let through.
+///
+/// Two are compared by their resolved paths and by their places in their
+/// file systems ([`places`]), which a bind mount does not hide, also of a
+/// directory inside another (ADR-095, D5). One whose place cannot be told
+/// is refused.
 fn apart(top: &Keys<'_>, dirs: &[(&str, Option<&Path>)]) {
-    let places: Vec<_> = dirs
+    let resolved: Vec<_> = dirs
         .iter()
         .filter_map(|(key, dir)| {
             let dir = (*dir)?;
             Some((*key, resolved_form(dir).unwrap_or(dir.to_path_buf())))
         })
         .collect();
-    for (at, (key, dir)) in places.iter().enumerate() {
-        for (other, outer) in &places[..at] {
-            let (key, why) = match (holds(outer, dir), holds(dir, outer)) {
+    if resolved.len() < 2 {
+        return;
+    }
+    let mounts = Mounts::read();
+    let mut seen = Vec::new();
+    for (key, dir) in resolved {
+        let place = mounts
+            .as_ref()
+            .map_err(String::clone)
+            .and_then(|m| m.locate(&dir));
+        match place {
+            Ok(place) => seen.push((key, dir, place)),
+            Err(why) => top.problem(
+                key,
+                &format!("cannot be compared with the other directories: {why}"),
+            ),
+        }
+    }
+    let holds = |(_, outer, outer_place): &(&str, PathBuf, Place),
+                 (_, inner, inner_place): &(&str, PathBuf, Place)| {
+        inner.starts_with(outer) || outer_place.holds(inner_place)
+    };
+    for (at, inner) in seen.iter().enumerate() {
+        for outer in &seen[..at] {
+            let (key, other) = (inner.0, outer.0);
+            let (key, why) = match (holds(outer, inner), holds(inner, outer)) {
                 (false, false) => continue,
                 (true, true) => (key, format!("must not be the directory of {other}")),
                 (true, false) => (key, format!("must not lie inside {other}")),
                 (false, true) => (other, format!("must not lie inside {key}")),
             };
-            top.problem(key, &format!("{why}, also with symlinks resolved"));
+            top.problem(
+                key,
+                &format!("{why}, also with symlinks resolved and through bind mounts"),
+            );
         }
     }
-}
-
-/// Whether `inner` is `outer` or lies in it, both resolved. An existing
-/// directory is told by what it is, since a bind mount gives it a second
-/// path that no resolving shows.
-fn holds(outer: &Path, inner: &Path) -> bool {
-    let id = |dir: &Path| fs::metadata(dir).ok().map(|m| (m.dev(), m.ino()));
-    let existing = outer.ancestors().find_map(|dir| Some((dir, id(dir)?)));
-    let Some((dir, there)) = existing else {
-        return inner.starts_with(outer);
-    };
-    // What of `outer` is still to be made in `dir`.
-    let missing = outer.strip_prefix(dir).unwrap_or(outer);
-    inner.ancestors().any(|at| {
-        id(at) == Some(there)
-            && inner
-                .strip_prefix(at)
-                .is_ok_and(|rest| rest.starts_with(missing))
-    })
 }
 
 /// `path` with its longest existing prefix resolved, or `None` where that
@@ -610,6 +728,8 @@ impl<'a> Keys<'a> {
             "must be an absolute path ('~' is not expanded)"
         } else if text.split('/').any(|c| matches!(c, "." | "..")) {
             "must not have a '.' or '..' component"
+        } else if text.split('/').any(|c| c.len() > NAME_MAX) {
+            "must not have a component of more than 255 bytes"
         } else {
             return Some(PathBuf::from(text));
         };
