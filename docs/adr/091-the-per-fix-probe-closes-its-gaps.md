@@ -180,17 +180,29 @@ whose places the sample drew reads `TooManyPlaces` too.
 ### D4. Unchanged files: dropped imports and one importer (second pull request)
 
 The pods the places leave free under the cap take unchanged files:
-first the files a changed file stopped importing (resolved import
-targets of its base version that its fix version does not keep, kept
-only when exactly one unchanged regular file matches), every one that
-takes the place rules in a pod of its own, in path order, none sampled;
-then, while a slot is free, one unchanged importer of any changed path,
-found by reading candidates in `scan_order` with the reads the dropped
-targets left of `MAX_IMPORTER_READS`. When the dropped targets that take
-the place rules are more than the free slots, or the read bound ends
-before each is read, no probe pod opens and every probed check is
-`Unknown(TooManyDropped)`, which fails the gate as inconclusive (the
-operator's decision of 2026-12-17). Review run 1 of this pull request
+first the dropped targets: the files a changed file stopped importing
+(resolved import targets of its base version that its fix version does
+not keep, below) and the files a file the fix adds may take an
+import's resolution from (below, review run 2 of this pull request),
+every one of a probed check's extension family in a pod of its own, in
+path order, none sampled; then, while a slot is free, one unchanged
+importer of any changed path, found by reading candidates in
+`scan_order` with the reads the dropped targets left of
+`MAX_IMPORTER_READS`. When the dropped targets are more than the free
+slots, or the read bound ends before each is read, no probe pod opens
+and every probed check is `Unknown(TooManyDropped)`, which fails the
+gate as inconclusive (the operator's decision of 2026-12-17); when the
+place rules refuse one (a suppression token in it, more than
+`MAX_PLACE_BYTES`, not UTF-8, a declaration file, a dot component,
+`.config.` in its name, a runner path, the reproduction test) or it
+reads as no regular file, likewise, as `Unknown(DroppedUnplantable)`
+(review run 2 of this pull request: such a target used to get no pod
+and no count, so the check read `Passed`; a changed file in its place
+counts as `Unprobeable`, and a fix can pick a target that is already
+unplantable at no cost, as the place rules refuse it on the base). A
+dropped target of no probed check's family (a `.css` or `.json` file,
+a `.js` file under a TypeScript-only typecheck with no lint) is no file
+those checks plant and is not read. Review run 1 of this pull request
 found why sampling them fails: the fix sets their number, so it can
 drop the import of a hidden file together with `k` harmless ones
 (an import moved to another changed file, or rewritten to a file that
@@ -250,14 +262,61 @@ A specifier
 resolves (`resolve_specifier`) when it is relative, joined to the
 importer's folder and normalised with nothing above the root, or an
 alias `@scope/name/rest`, `~/rest` or `@/rest` matched as a
-component-bounded suffix of at least two components; then as the file
-itself, with one of the 8 extensions, as `/index` with one, or as the
-TypeScript counterpart of a `.js`, `.jsx`, `.mjs` or `.cjs` name. Bare
-package names, `node:`, `file:`, absolute paths and URLs resolve to
-nothing. A dropped target is compared after resolution, so a relative
-specifier rewritten to another string for the same file drops nothing.
-The importer scan resolves against the changed paths only, so an ambiguous
-alias still counts as an importer of a changed file it matches.
+component-bounded suffix of at least two components; then to the
+`candidate_names` of that path: the file itself, the TypeScript and
+declaration counterparts of a `.js`, `.jsx`, `.mjs` or `.cjs` name
+(`.ts`, `.tsx` or `.d.ts` for `.js`, `.d.mts` for `.mjs`, `.d.cts` for
+`.cjs`), the path with one of 11 module extensions (`.ts`, `.tsx`,
+`.d.ts`, `.js`, `.jsx`, `.mts`, `.d.mts`, `.cts`, `.d.cts`, `.mjs`,
+`.cjs`) and `/index` with one. The declaration names came with review
+run 2 of this pull request: `tsc` tries `stem.d.ts` after `stem.ts` and
+`stem.tsx` and before `stem.js` and the folder's index, so a target
+reached through one was invisible. Bare package names, `node:`,
+`file:`, absolute paths and URLs resolve to nothing. A dropped target
+is compared after resolution, so a relative specifier rewritten to
+another string for the same file drops nothing. An alias drops and
+keeps only where it resolves to exactly one file; a relative specifier
+names one folder, so every file it resolves to is dropped or kept
+together (review run 2). The importer scan resolves against the changed
+paths only, so an ambiguous alias still counts as an importer of a
+changed file it matches.
+
+**Files an added file shadows** (review run 2 of this pull request). A
+file the fix adds can take `tsc`'s resolution away from an unchanged
+file with no import line changing: on the base `./y` loads
+`lib/y/index.ts`, and an added `lib/y.ts` or `lib/y.d.ts` comes first,
+so the typecheck stops reading `lib/y/index.ts` (checked by the
+reviewer with `tsc` 5.7.3 and `--listFiles`). `tsconfig*.json` and
+`package.json` redirects are refused by the code-check name rule, which
+leaves added files as the route. So for each path the fix adds (a file
+or a link where the base held no regular file), every base file that is
+another candidate name of a module
+path the added path is a candidate name of is a dropped target, and so
+is every base file an alias of such a path matches by a suffix of at
+least two components, as `resolve_specifier` resolves aliases (an added
+`apps/web/lib/date.ts` makes `@calcom/lib/date` match two files where
+it matched `packages/lib/date.ts` alone). This needs no scan of
+unchanged importers, so it reads nothing and costs no part of
+`MAX_IMPORTER_READS`: a sibling becomes a target whether or not any
+file imports its module path, an over-approximation whose cost the
+Record measures. The rule takes the siblings in either order of
+precedence, as the order is the resolution mode's (`node10` tries the
+folder's TypeScript and declaration names before `stem.js`, `bundler`
+tries `stem.js` first, measured with `tsc` 5.9.3, and Cal.diy uses
+both). A removal takes no resolution from an unchanged file: the removed
+file loses it, and its own base imports are dropped targets already.
+
+A bare package name can be shadowed too: under a `baseUrl` (16 of
+Cal.diy's 39 tsconfig files set one) or from a nearer `node_modules`
+folder, an added `apps/web/@scope/lib.ts` takes the import `@scope/lib`
+from the workspace package's `packages/lib/index.ts` (measured with
+`tsc` 5.9.3). Which file a package name loads stands in its
+`package.json`, and its folder need not bear its name (16 of Cal.diy's
+117 scoped packages), so the hidden file cannot be named from the paths.
+A fix that adds a script or a link beneath a folder whose name starts
+with `@` therefore makes every probed check `Unknown(DroppedUnplantable)`
+with no probe pod (`takes_a_package_name`). None of the 300 measured
+fixes and no tracked file of Cal.diy's pinned commit is such a path.
 
 ### D5. The numbers
 
@@ -291,7 +350,14 @@ alias still counts as an importer of a changed file it matches.
   largest drops 15 with 2 places, so it needs 17 pods), and 3 more
   because the fix scan stops before an import the base scan sees.
   Counting every unchanged import target of a changed file instead
-  (review option (a)) puts 178 of the 300 over it (Record).
+  (review option (a)) puts 178 of the 300 over it (Record). With review
+  run 2's rules, on the same 300 commits by a second harness (which
+  gives 7, not 8, on the earlier head): 9 (3.0 %) are inconclusive. 3
+  have a dropped target the place rules refuse, of which 2 are over the
+  bound anyway; 3 gain targets from the resolution rules (a `.d.ts`
+  target, 1 alias sibling that fits, 10 alias siblings of an added
+  `lib/utils.ts`), of which 2 become inconclusive; folder siblings and
+  relative imports with several targets add none (Record).
 - **The scan bound.** `MAX_IMPORTER_READS = floor((T - (cap + 2) ×
   t_max) / r_max)`, where `r_max` is the slowest measured `Git::read`:
   the scan gets what the doubling leaves: 1,248.9 - 6 × 196.1 = 72.3 s.
@@ -321,7 +387,9 @@ alias still counts as an importer of a changed file it matches.
 ### D6. The judge (amends ADR-084 D5; second pull request)
 
 0. Dropped targets over D5's bound: every probed check
-   `Unknown(TooManyDropped)`, with no probe pod (D4).
+   `Unknown(TooManyDropped)`, with no probe pod (D4); a dropped target
+   the place rules refuse: every probed check
+   `Unknown(DroppedUnplantable)`, with no probe pod (D4, review run 2).
 1. A base pod for a check `Clean` in B with `Findings` gives
    `SwitchedOff { missed, basis: Exit }`. A base pod for a check
    `Findings` or `Broken` in B that names at least one planted file gives
@@ -342,10 +410,12 @@ was not given or not in the given order, fails the job naming the pod.
 ### D7. Run log and report (second pull request)
 
 Run log version 6 (`SwitchedOff` with `basis`, `TooManyPlaces` with
-`places` and `probed`, the cause `TooManyDropped`, decoded strictly;
+`places` and `probed`, the causes `TooManyDropped` and
+`DroppedUnplantable`, decoded strictly;
 version 5 refused, as ADR-084 D6 refused 4), and the report labels that
 say which evidence failed the fix, how many places were sampled and
-that the fix dropped more imports than the probe could plant.
+that the fix dropped more imports than the probe could plant, or may
+hide a file it cannot plant.
 
 ### D8. Contracts
 
@@ -385,10 +455,20 @@ bytes that pushes the names out of its tail.
      Cal.diy fixes (5.5 %) drop any workspace import at all.
   3. Sampling catches a narrowed place with probability `S/N`, not 1;
      dropped targets are never sampled.
-  4. An honest fix whose dropped targets are more than D5's bound is
-     inconclusive and does not pass: 8 of 300 recent Cal.diy fix commits
-     (2.7 %), 3 of them only because the fix scan stops early (D4, D5).
+  4. An honest fix whose dropped targets are more than D5's bound, or
+     one of whose dropped targets the place rules refuse, is
+     inconclusive and does not pass: 9 of 300 recent Cal.diy fix commits
+     (3.0 %) with review run 2's rules (D4, D5, Record).
   5. ADR-084's known limits 1, 4 and 5 stay as they are.
+  6. The resolution rules see module paths, aliases by a suffix of two
+     components and scoped package names, not every option of a
+     configuration: under `rootDirs`, `moduleSuffixes` or a `paths`
+     entry with several targets, and for a workspace package whose name
+     has no scope, an added file could take a resolution they do not
+     see. Cal.diy's tsconfig files at the pinned commit use none of the
+     three options, and its packages without a scope are its root and one
+     app-store app; a fix cannot add the options, as the code-check name
+     rule refuses `tsconfig*.json`.
 
 ## Alternatives considered
 
@@ -409,6 +489,12 @@ bytes that pushes the names out of its tail.
 - **Subtracting nothing on the fix side** (review run 1's option a):
   every unchanged import target of a changed file would need a pod,
   and 178 of 300 Cal.diy fix commits go over D5's bound (Record).
+- **Scanning unchanged importers for a moved resolution** (review run 2):
+  exact, but every fix that adds a file would read up to
+  `MAX_IMPORTER_READS` files, and a scan cut by the bound is
+  inconclusive; Cal.diy has 4,991 candidates, more than the bound, so
+  every fix that adds a script file would fail. The sibling rule reads
+  nothing and over-approximates instead (D4).
 - **Dropped imports only (C2)**: costs nothing on at least 94.5 % of
   Cal.diy fixes but leaves an agent-declared check's unlisted skip list
   that hides an importer open. **Importers in every free slot (C3)**: up
@@ -510,3 +596,37 @@ the repository's own history (not on the replica):
   a resolved target `import_specifiers` finds and `certain_imports` does
   not, 6 of them 4 or more. Stopping at templates as well would leave 36
   such files, and stopping at `<` in `.ts` files too 88.
+
+**Review run 2** of this pull request found two more ways past D4, both
+fixed before it merged. A dropped target the place rules refuse (the
+reviewer's case: `// eslint-disable-next-line` or `// @ts-expect-error`
+in it on the base) got no pod and no count, so the check read `Passed`;
+it is now `Unknown(DroppedUnplantable)`. A file the fix adds took `tsc`'s
+resolution away from an unchanged file with no import line changing
+(an added `lib/y.ts` or `lib/y.d.ts` before `lib/y/index.ts`), and the
+resolver listed no declaration names; the added file's siblings are now
+dropped targets and the declaration names are candidates (D4). Both
+reviewer repros, with a third shape whose only importer of `./y` is an
+unchanged re-export, are gate-level tests that fail on the earlier head.
+Closing the second finding showed its package-name form (an added script
+beneath an `@scope` folder), closed in the same round with a gate-level
+test that fails there too.
+
+Measured for review run 2, with the same method on the same 300 commits
+and a second harness built against each head (on the earlier head it
+finds 17 commits with a dropped target and 7 over the bound, where the
+first harness found 8):
+
+- the place rules refuse a dropped target in 3 commits: a suppression
+  token in two, both over the bound anyway, and a `.d.ts` file in one
+  (`packages/types/App.d.ts`), a target only through the new
+  declaration names;
+- the resolution rules give 3 commits new targets: that `.d.ts` file,
+  1 alias sibling of an added Next.js page (it fits: one more pod) and
+  10 alias siblings of an added `lib/utils.ts` with 3 places (over the
+  bound); folder siblings and relative imports with several targets add
+  none;
+- so 2 more fixes are inconclusive, the `.d.ts` one
+  (`DroppedUnplantable`) and the `lib/utils.ts` one (`TooManyDropped`):
+  9 of 300 (3.0 %), against 7 under the same harness before; the
+  package-name rule matches none of the 300.

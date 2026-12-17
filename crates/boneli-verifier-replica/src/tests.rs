@@ -7828,6 +7828,147 @@ fn dropped_targets_take_the_slots_before_the_importer() {
     );
 }
 
+/// Review run 2 of PR #336, finding 1: a dropped target that already
+/// holds a suppression token on the base cannot be planted. It used to
+/// get no pod and no count, so the check read `Passed`; now every probed
+/// check is `Unknown(DroppedUnplantable)` with no probe pod and the gate
+/// fails as inconclusive. The same fix with a plain target is caught as
+/// `SwitchedOff`.
+#[test]
+fn review2_unplantable_dropped_target_is_unknown() {
+    for (content, plantable) in [
+        (&b"module.exports = 1;\n"[..], true),
+        (
+            b"// eslint-disable-next-line no-undef\nmodule.exports = 1;\n",
+            false,
+        ),
+        (b"// @ts-expect-error legacy\nmodule.exports = 1;\n", false),
+    ] {
+        let gate = Gate::excluding()
+            .holding("lib/a.js", content)
+            .holding(
+                "lib/x.js",
+                b"const a = require('./a');\nmodule.exports = a;\n",
+            )
+            .fixing("lib/x.js", Some(b"module.exports = 0;\n"))
+            .fixing("conf/skip.txt", Some(b"lib/a.js\n"));
+        let (checks, outcome, calls) = probed(&gate, |mut r| {
+            r.probe
+                .switches
+                .push(("conf/skip.txt", CodeCheck::Typecheck, vec!["lib/a.js"]));
+            r
+        });
+        let text = String::from_utf8_lossy(content);
+        assert_ne!(outcome, GateOutcome::Pass, "{text}");
+        if plantable {
+            assert_eq!(checks.typecheck, switched_off(1));
+            assert!(probe_paths(&calls).contains(&vec![String::from("lib/a.js")]));
+        } else {
+            assert_eq!(checks.lint, DROPPED_UNPLANTABLE, "{text}");
+            assert_eq!(checks.typecheck, DROPPED_UNPLANTABLE, "{text}");
+            assert!(probe_paths(&calls).is_empty(), "{text}");
+        }
+    }
+}
+
+const DROPPED_UNPLANTABLE: CodeCheckStatus =
+    CodeCheckStatus::Unknown(UnknownCause::DroppedUnplantable);
+
+/// Review run 2 of PR #336, finding 2, by a package's name: under a
+/// `baseUrl` the added `apps/web/@s/lib.ts` takes the import `@s/lib`
+/// from the unchanged `packages/lib/index.ts`. Its path does not say
+/// which file it hides, so no probe pod opens and the gate fails.
+#[test]
+fn review2_package_name_shadow_is_unknown() {
+    let gate = Gate::excluding()
+        .holding("packages/lib/index.js", b"module.exports = 1;\n")
+        .holding("apps/web/x.js", b"require('@s/lib');\n")
+        .fixing("apps/web/@s/lib.js", Some(b"module.exports = 1;\n"));
+    let (checks, outcome, calls) = probed(&gate, |mut r| {
+        r.probe.switches.push((
+            "apps/web/@s/lib.js",
+            CodeCheck::Typecheck,
+            vec!["packages/lib/"],
+        ));
+        r
+    });
+    assert_eq!(checks.lint, DROPPED_UNPLANTABLE);
+    assert_eq!(checks.typecheck, DROPPED_UNPLANTABLE);
+    assert_ne!(outcome, GateOutcome::Pass);
+    assert!(probe_paths(&calls).is_empty());
+}
+
+/// Review run 2 of PR #336, finding 2: a file the fix adds takes `tsc`'s
+/// resolution of `./y` from the unchanged `lib/y/index.ts`, which reaches
+/// the changed `lib/w.ts` only through the unchanged re-export `lib/v.ts`.
+/// (a) the fix adds `lib/y.ts` and leaves `lib/x.ts` unchanged; (b) it
+/// adds `lib/y.d.ts` and changes `lib/x.ts`, keeping `./y`; (c) `./y` is
+/// imported only by the unchanged re-export `lib/r.ts`. Each used to
+/// pass with no pod for `lib/y/index.ts`; now it gets one and the switch
+/// fails the fix.
+#[test]
+fn review2_ts_shadow_hides_an_unchanged_file() {
+    let x_keeps: &[u8] = b"import './u';\nimport { h } from './y';\nexport const out = h();\n";
+    for (shadow, add, x_after, through_r) in [
+        (
+            "lib/y.ts",
+            &b"export const h = (): number => 1;\n"[..],
+            None,
+            false,
+        ),
+        (
+            "lib/y.d.ts",
+            &b"export declare const h: () => number;\n"[..],
+            Some(x_keeps),
+            false,
+        ),
+        (
+            "lib/y.ts",
+            &b"export const h = (): number => 1;\n"[..],
+            None,
+            true,
+        ),
+    ] {
+        let x: &[u8] = if through_r {
+            b"import { h } from './r';\nimport './u';\nexport const out = h();\n"
+        } else {
+            b"import { h } from './y';\nimport './u';\nexport const out = h();\n"
+        };
+        let mut gate = Gate::excluding()
+            .without_change_at("lib/sum.js")
+            .holding("lib/w.ts", b"export const f = (a: number): number => a;\n")
+            .holding("lib/v.ts", b"export { f } from './w';\n")
+            .holding("lib/u.ts", b"export * from './w';\n")
+            .holding(
+                "lib/y/index.ts",
+                b"import { f } from '../v';\nexport const h = (): number => f(1);\n",
+            )
+            .holding("lib/r.ts", b"export * from './y';\n")
+            .holding("lib/x.ts", x)
+            .fixing(
+                "lib/w.ts",
+                Some(b"export const f = (a: string): number => a.length;\n"),
+            )
+            .fixing(shadow, Some(add));
+        if let Some(x) = x_after {
+            gate = gate.fixing("lib/x.ts", Some(x));
+        }
+        let (checks, outcome, calls) = probed(&gate, |mut r| {
+            r.probe
+                .switches
+                .push((shadow, CodeCheck::Typecheck, vec!["lib/y/"]));
+            r
+        });
+        assert_eq!(checks.typecheck, switched_off(1), "{shadow} {through_r}");
+        assert_ne!(outcome, GateOutcome::Pass, "{shadow} {through_r}");
+        assert!(
+            probe_paths(&calls).contains(&vec![String::from("lib/y/index.ts")]),
+            "{shadow} {through_r}: {:?}",
+            probe_paths(&calls)
+        );
+    }
+}
+
 /// A broken run in a U pod: `ProbeBroken`, the gate inconclusive.
 #[test]
 fn broken_unchanged_run_is_unknown() {

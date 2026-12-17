@@ -21,10 +21,14 @@
 //! - **Unchanged pods** (ADR-091, D4 and D5): the slots the places leave
 //!   under the cap go to unchanged files, U1, U2, ..., each from a fresh
 //!   snapshot of F: first every file a changed file stopped importing
-//!   ([`dropped_targets`]) that takes the place rules ([`unchanged_place`]),
-//!   each in a pod of its own, in path order; when they are more than the
-//!   free slots, or the reads run out before each is read, no probe pod
-//!   opens and every probed check is `Unknown(TooManyDropped)`
+//!   ([`dropped_targets`]), and every file a file the fix adds may take
+//!   an import's resolution from, of a probed check's family, each in a
+//!   pod of its own, in path order; when they are more than the free
+//!   slots, or the reads run out before each is read, no probe pod opens
+//!   and every probed check is `Unknown(TooManyDropped)`, and when the
+//!   place rules ([`unchanged_place`]) refuse one, or the fix adds a
+//!   script at a package's name ([`takes_a_package_name`]),
+//!   `Unknown(DroppedUnplantable)`
 //!   ([`dropped_pods`]). Then, while a slot is free, one unchanged
 //!   importer of a changed file ([`first_importer`]); the dropped targets
 //!   and the scan read at most [`MAX_IMPORTER_READS`] files together.
@@ -64,9 +68,9 @@
 use std::num::NonZeroU32;
 
 use boneli_app::check_probe::{
-    BaseSide, DroppedPods, FixPlace, MAX_IMPORTER_READS, PER_FIX_PLACES, dropped_pods,
+    BaseSide, DroppedPods, FixPlace, MAX_IMPORTER_READS, PER_FIX_PLACES, covers, dropped_pods,
     dropped_targets, first_importer, fix_places, place_order, plant_only, planted_padded,
-    planted_with, typecheck_family, unchanged_candidates, unchanged_place,
+    planted_with, takes_a_package_name, typecheck_family, unchanged_candidates, unchanged_place,
 };
 use boneli_app::{
     CheckCommand, CheckoutId, CodeCheck, CodeCheckOutcome, Git, JobFailure, PreparedId, ProbeFile,
@@ -382,21 +386,26 @@ enum Item {
     Unchanged(usize),
 }
 
-/// The unchanged files of the probe (ADR-091, D4 and D5), or `None` when
-/// the dropped targets do not fit: every dropped target the place rules
-/// take, each in a slot of its own, in path order ([`dropped_pods`]), and
-/// `None` when they are more than `free` or the read bound ends first;
-/// then, while a slot is free, one importer of a changed file found by
-/// [`first_importer`] with the reads left. The dropped targets are read
-/// even when no slot is free, since one that the place rules take makes
-/// the probe inconclusive.
+/// The unchanged files of the probe (ADR-091, D4 and D5), or the cause
+/// that makes every probed check `Unknown`: every dropped target of a
+/// probed check's family, each in a slot of its own, in path order
+/// ([`dropped_pods`]), `TooManyDropped` when they are more than `free` or
+/// the read bound ends first, `DroppedUnplantable` when the place rules
+/// refuse one or the fix may take a package's name
+/// ([`takes_a_package_name`]); then, while a slot is free, one importer
+/// of a changed file found by [`first_importer`] with the reads left. The
+/// dropped targets are read even when no slot is free, since one of them
+/// makes the probe inconclusive.
 fn unchanged_files<G: Git + ?Sized>(
     git: &G,
     fix: &Fix<'_>,
     runner: &[RelativePath],
     probed: &[CodeCheck],
     free: usize,
-) -> Result<Option<Vec<FixPlace>>, JobFailure> {
+) -> Result<Result<Vec<FixPlace>, UnknownCause>, JobFailure> {
+    if takes_a_package_name(&fix.patch.changes) {
+        return Ok(Err(UnknownCause::DroppedUnplantable));
+    }
     let family = typecheck_family(fix.tree, runner);
     let take = |path: &RelativePath, content: &[u8]| {
         unchanged_place(path, content, probed, family, fix.test_file, runner)
@@ -407,12 +416,15 @@ fn unchanged_files<G: Git + ?Sized>(
             .map_err(|e| git_failure(step, &e))
     };
     let dropped = dropped_targets(&fix.patch.changes, &fix.base_tree.files, &fix.tree.files);
-    let (pods, reads) = dropped_pods(&dropped, free, MAX_IMPORTER_READS, read, take)?;
-    let DroppedPods::Fit(mut out) = pods else {
-        return Ok(None);
+    let covered = |path: &RelativePath| covers(path, probed, family);
+    let (pods, reads) = dropped_pods(&dropped, free, MAX_IMPORTER_READS, read, take, covered)?;
+    let mut out = match pods {
+        DroppedPods::Fit(out) => out,
+        DroppedPods::Over => return Ok(Err(UnknownCause::TooManyDropped)),
+        DroppedPods::Unplantable => return Ok(Err(UnknownCause::DroppedUnplantable)),
     };
     if out.len() == free {
-        return Ok(Some(out));
+        return Ok(Ok(out));
     }
     let changed: Vec<RelativePath> = fix
         .patch
@@ -439,7 +451,7 @@ fn unchanged_files<G: Git + ?Sized>(
         take,
     )?;
     out.extend(importer);
-    Ok(Some(out))
+    Ok(Ok(out))
 }
 
 /// The per-fix probe of ADR-084 and ADR-091: the place pods, the unchanged
@@ -493,20 +505,22 @@ pub fn probe<G: Git + ?Sized, R: Replica + ?Sized>(
     sampled.sort_unstable();
     let sample = (total > PER_FIX_PLACES).then_some((total, sampled.len()));
     // The unchanged files (D4), in the slots left free; dropped targets
-    // that do not fit make every probed check inconclusive before any pod
-    // opens (D5).
-    let Some(unchanged) = unchanged_files(
+    // that do not fit, or one the place rules refuse, make every probed
+    // check inconclusive before any pod opens (D5).
+    let unchanged = match unchanged_files(
         git,
         fix,
         runner,
         &probed_checks,
         PER_FIX_PLACES - sampled.len(),
-    )?
-    else {
-        return Ok(probed_checks
-            .iter()
-            .map(|c| (*c, CodeCheckStatus::Unknown(UnknownCause::TooManyDropped)))
-            .collect());
+    )? {
+        Ok(unchanged) => unchanged,
+        Err(cause) => {
+            return Ok(probed_checks
+                .iter()
+                .map(|c| (*c, CodeCheckStatus::Unknown(cause)))
+                .collect());
+        }
     };
 
     // The place and unchanged pods, each from a fresh snapshot of F.

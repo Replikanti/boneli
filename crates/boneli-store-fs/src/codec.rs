@@ -20,7 +20,7 @@
 //! D6): `{"kind":"Passed","places":n}`,
 //! `{"kind":"Failed","failure":{"kind":"Findings"}}` or
 //! `{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":n,"basis":"Exit"|"Named"}}`,
-//! `{"kind":"Unknown","cause":"Outcomes"|"ProbeBroken"}`, and
+//! `{"kind":"Unknown","cause":"Outcomes"|"ProbeBroken"|"TooManyDropped"|"DroppedUnplantable"}`, and
 //! `{"kind":"NotConfigured","reason":{"kind":"<reason>", ...}}` with the
 //! reason's counts (`{"kind":"NotRead","places":n,"missed":n}`,
 //! `{"kind":"TooManyPlaces","places":n,"probed":n}`; a reason
@@ -561,6 +561,7 @@ fn unknown_cause_name(cause: UnknownCause) -> &'static str {
         UnknownCause::Outcomes => "Outcomes",
         UnknownCause::ProbeBroken => "ProbeBroken",
         UnknownCause::TooManyDropped => "TooManyDropped",
+        UnknownCause::DroppedUnplantable => "DroppedUnplantable",
     }
 }
 
@@ -900,10 +901,11 @@ fn kind_of<'a>(value: &'a Value, at: &'static str) -> Decoded<&'a str> {
 
 const UNKNOWN_KIND: Malformed = Malformed::Field("kind", "an unknown variant");
 
-const UNKNOWN_CAUSES: [UnknownCause; 3] = [
+const UNKNOWN_CAUSES: [UnknownCause; 4] = [
     UnknownCause::Outcomes,
     UnknownCause::ProbeBroken,
     UnknownCause::TooManyDropped,
+    UnknownCause::DroppedUnplantable,
 ];
 
 const SWITCH_BASES: [SwitchBasis; 2] = [SwitchBasis::Exit, SwitchBasis::Named];
@@ -1946,6 +1948,7 @@ mod tests {
             S::Unknown(UnknownCause::Outcomes),
             S::Unknown(UnknownCause::ProbeBroken),
             S::Unknown(UnknownCause::TooManyDropped),
+            S::Unknown(UnknownCause::DroppedUnplantable),
             S::NotConfigured(R::NotDeclared),
             S::NotConfigured(R::NotProbed),
             S::NotConfigured(R::NoPlace),
@@ -2362,7 +2365,7 @@ mod tests {
     #[test]
     fn fix_verified_round_trips_every_code_check_status() {
         let all = every_code_check_status();
-        assert_eq!(all.len(), 21);
+        assert_eq!(all.len(), 22);
         let other = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared);
         for status in all {
             for event in [fix_verified(status, other), fix_verified(other, status)] {
@@ -2403,6 +2406,10 @@ mod tests {
             (
                 S::Unknown(UnknownCause::TooManyDropped),
                 r#"{"kind":"Unknown","cause":"TooManyDropped"}"#,
+            ),
+            (
+                S::Unknown(UnknownCause::DroppedUnplantable),
+                r#"{"kind":"Unknown","cause":"DroppedUnplantable"}"#,
             ),
             (
                 S::NotConfigured(R::NotDeclared),

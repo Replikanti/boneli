@@ -409,6 +409,9 @@ pub fn code_check_label(status: CodeCheckStatus) -> String {
             "unknown (the fix stopped importing more unchanged files than the probe could plant)"
                 .to_owned()
         }
+        CodeCheckStatus::Unknown(UnknownCause::DroppedUnplantable) => {
+            "unknown (the fix may hide an unchanged file the probe cannot plant)".to_owned()
+        }
         CodeCheckStatus::NotConfigured(reason) => match reason {
             NotConfiguredReason::NotDeclared => "not configured".to_owned(),
             NotConfiguredReason::NotProbed => {

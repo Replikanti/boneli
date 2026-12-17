@@ -111,6 +111,12 @@ pub enum UnknownCause {
     /// plants every such file in a pod of its own or none, so it opened
     /// none (ADR-091, D4 and D5).
     TooManyDropped,
+    /// The fix stopped importing, or took an import's resolution away
+    /// from, an unchanged file of a probed check's family that the place
+    /// rules refuse, or added a script at a package's name, whose file the
+    /// probe cannot tell: it cannot plant that file, so it opened no pod
+    /// (ADR-091, D4).
+    DroppedUnplantable,
 }
 
 /// Why a code check is `NotConfigured` for a fix (ADR-084, D5).
@@ -582,6 +588,7 @@ pub(crate) fn every_code_check_status() -> Vec<CodeCheckStatus> {
         S::Unknown(UnknownCause::Outcomes),
         S::Unknown(UnknownCause::ProbeBroken),
         S::Unknown(UnknownCause::TooManyDropped),
+        S::Unknown(UnknownCause::DroppedUnplantable),
         S::NotConfigured(R::NotDeclared),
         S::NotConfigured(R::NotProbed),
         S::NotConfigured(R::NoPlace),
@@ -900,7 +907,7 @@ mod tests {
     #[test]
     fn fix_gate_maps_code_check_statuses() {
         let all = every_code_check_status();
-        assert_eq!(all.len(), 21);
+        assert_eq!(all.len(), 22);
         for field in [FixCheck::Lint, FixCheck::Typecheck] {
             for status in all.iter().copied() {
                 let mut checks = passing();

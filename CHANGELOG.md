@@ -2942,7 +2942,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `scan_order`, the two within `MAX_IMPORTER_READS` reads together; more
   dropped targets than the free slots make every probed check
   `Unknown(TooManyDropped)` with no probe pod, so the fix does not pass
-  (review run 1 of PR #336); base pods open on a
+  (review run 1 of PR #336), and so does one the place rules refuse
+  (`Unknown(DroppedUnplantable)`, `check_probe::covers`); a file the fix
+  adds makes every unchanged file it may take an import's resolution
+  from a dropped target too, and a script it adds beneath an `@scope`
+  folder, which may take that package's name, gives
+  `Unknown(DroppedUnplantable)`; `resolve_specifier` knows `tsc`'s
+  declaration names (`.d.ts`, `.d.mts`, `.d.cts`, `candidate_names`),
+  and a relative import that resolves to several files drops or keeps
+  each (review run 2 of PR #336); base pods open on a
   red or broken base too, where a planted file the check's whole output
   names fails the gate (`SwitchedOff` with `basis: Named`). `NotRead`
   counts changed places only; an unchanged miss claims nothing unless
@@ -3021,10 +3029,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   leg are refused by R2 (M3).
 - The run log format goes to version 6 (ADR-091, D7):
   `SwitchedOff` carries `basis` (`Exit` or `Named`), `TooManyPlaces`
-  carries `places` and `probed`, and `Unknown` may carry the cause
-  `TooManyDropped`; a version 5 log is refused by its version. The
-  report says which evidence failed a fix, how many places were sampled
-  and when the fix dropped more imports than the probe could plant.
+  carries `places` and `probed`, and `Unknown` may carry the causes
+  `TooManyDropped` and `DroppedUnplantable`; a version 5 log is refused
+  by its version. The report says which evidence failed a fix, how many
+  places were sampled and when the fix dropped more imports than the
+  probe could plant or one it cannot plant.
 - The build log format goes to version 2 (ADR-080, D8): it adds
   `ChecksProbed`, and a version 1 log is refused by its version. A build
   log holds at most 194 events (162 before), and the longest
