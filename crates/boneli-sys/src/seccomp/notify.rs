@@ -1327,11 +1327,10 @@ mod host {
 
     /// The threads of this process named as the supervisor.
     fn supervisor_threads() -> usize {
-        std::fs::read_dir("/proc/self/task")
-            .expect("list the threads")
-            .flatten()
-            .filter(|t| {
-                std::fs::read_to_string(t.path().join("comm"))
+        crate::test_threads::thread_ids("self")
+            .into_iter()
+            .filter(|tid| {
+                std::fs::read_to_string(format!("/proc/self/task/{tid}/comm"))
                     .is_ok_and(|c| c.trim_end() == THREAD_NAME)
             })
             .count()

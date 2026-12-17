@@ -401,11 +401,10 @@ mod tests {
 
     /// The `memcg-keeper` threads of this process.
     fn keepers() -> usize {
-        std::fs::read_dir("/proc/self/task")
-            .expect("read /proc/self/task")
-            .flatten()
-            .filter(|t| {
-                std::fs::read_to_string(t.path().join("comm"))
+        crate::test_threads::thread_ids("self")
+            .into_iter()
+            .filter(|tid| {
+                std::fs::read_to_string(format!("/proc/self/task/{tid}/comm"))
                     .is_ok_and(|c| c.trim() == "memcg-keeper")
             })
             .count()

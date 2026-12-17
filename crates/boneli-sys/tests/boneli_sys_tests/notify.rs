@@ -426,13 +426,9 @@ fn stacked_filters_never_allow() {
 
 /// The thread ids of this process's threads named [`THREAD`].
 fn supervisor_tids() -> Vec<i32> {
-    std::fs::read_dir("/proc/self/task")
-        .expect("list /proc/self/task")
-        .flatten()
-        .filter(|t| {
-            std::fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.trim_end() == THREAD)
-        })
-        .filter_map(|t| t.file_name().to_str()?.parse().ok())
+    support::threads::thread_ids("self")
+        .into_iter()
+        .filter(|&tid| run_delay::thread_comm("self", tid).is_some_and(|c| c.trim_end() == THREAD))
         .collect()
 }
 
