@@ -3876,3 +3876,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lines). Fourteen host-less tests pin the block helpers and the step
   script, the script taken from the configuration as the loader renders
   it.
+- The `pod-order` chain (#333) names the failed and errored cases of a
+  red baseline or a red excluded-file run above its pod's line, as
+  `Failed "<file>" "<name>"`, at most 40 per run with the count left
+  out, each on one line of at most 300 characters. A probe run names its
+  cases only when its report could not be read, since its failed
+  components are the measurement. Rows, timings and the summary are
+  unchanged. The replica driver's summary shares the helper and prints
+  as before, pinned by a test.
