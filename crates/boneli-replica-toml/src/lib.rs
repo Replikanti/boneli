@@ -22,7 +22,8 @@
 //! - [`pod`]: [`ReplicaPods`], the port itself over the `ImageStore`,
 //!   `Sandbox` and `DataSnapshot` ports (part 3 of #13, ADR-058 D9), and
 //!   [`readback`], the strict readers of what it reads back from a pod
-//!   besides the report;
+//!   besides the report, and [`server_lock`], the SQL that locks the
+//!   database superuser out of a gate pod (#324, ADR-092);
 //! - [`artifact`]: the fetch of an operator artifact on the runner, an
 //!   `https` file pinned by its length and SHA-256, through the
 //!   composition root's `Dial` (#243, ADR-070, D3); the pod adapter
@@ -39,6 +40,7 @@ mod placement;
 pub mod pod;
 pub mod readback;
 pub mod render;
+pub mod server_lock;
 pub mod template;
 pub mod verdict;
 

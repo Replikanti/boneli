@@ -518,7 +518,8 @@ second store's trim that keeps the pod's layers (ADR-042). The same
 target runs `boneli-data-postgres` on PostgreSQL in such pods (ADR-048):
 its contract suite (`postgres_data_passes_contract`, which prints the
 load, copy and remove timings) and its source forms, sessions and
-refusals (`postgres_data_forms_and_sessions`), noisy seeds and late
+refusals (`postgres_data_forms_and_sessions`), both as a role with
+`LOGIN CREATEDB` and no membership, as in a locked gate pod (ADR-092), noisy seeds and late
 kills (`postgres_data_noise_and_late_kills`), late kills under a
 misconfigured prefix or session name (`postgres_data_misconfiguration`,
 ADR-052), and a registered dump of 1 GiB carried from the runner's disk
@@ -587,6 +588,16 @@ Prepare pod of 5 processes, the loader's minimum with artifacts
 (ADR-070, D5), with the image's own `sh`, `mkdir` and `base64`, checks
 it with `sha256sum` in a step and reads the sealed copy in a `Verify`
 pod (ADR-070, D4); it prints the time of every placement exec. Its
+`replica::server_lock` opens the fixture with two more data steps, one
+that makes the server start a program serving a preload on a loopback
+port and one that leaves `pg_sleep(600)` in a session whose client is
+gone, and checks the lock in a real pod (ADR-092): one login role without
+superuser, `boneli_superuser` refused, `COPY ... TO PROGRAM` refused with
+42501, nothing on the port, no other client session, the lock and the
+session end once each, the lock run again refused, and a control server
+the harness starts that the first container does read; then an `Agent`
+pod that keeps the superuser, and a `Verify` pod whose server uses
+`scram-sha-256`, where the data role logs in with its password. Its
 `replica::check_probe_shapes` probes six shapes of a code check on
 `node:22` alone through `probe_checks` (#281, ADR-080): a vacuous pair,
 a lint that exits 0 on what it finds, honest `grep` stand-ins, the
@@ -648,7 +659,10 @@ each reset of a pod's scratch (ADR-086) it prints what the open left in
 `/tmp`, `HOME` and `/dev/shm` with every file's SHA-256, the System V
 IPC lines and the native addons beneath `/workspace` that name
 `mq_open`, with the reset's time, and after the open it requires only
-the folders the reset made. It needs about 14 GB of memory
+the folders the reset made; it prints the time of each server lock and
+session end (ADR-092) and requires the main pod's one login role to be
+`postgres` without superuser, taking the data directory from the lock's
+output. It needs about 14 GB of memory
 (13.4-13.6 GB measured on the hosted runners) and 10 GB of disk and
 takes about 28 to 40 minutes there, so `oci-acceptance` skips it. Its
 `replica::documenso` runs the shipped `replicas/documenso.toml`
@@ -690,7 +704,11 @@ naming the file it fixes, `SwitchedOff`, which fails the gate; and four
 whose open leaves a preload that makes the test pass outside the
 workspace, in `/tmp` from setup, beneath `HOME` and in `/dev/shm` from a
 data step, or from a detached child after its step, each of which fails
-on the reproduction, ADR-086), 106
+on the reproduction, ADR-086; and two whose setup or a data step makes
+the database server start a program, `COPY ... TO PROGRAM`, that serves
+such a preload on a loopback port the suite reads, each of which fails
+on the reproduction because the server refuses the program to the data
+role of a locked pod, ADR-092), 112
 `Verify` pods in all (a fix that passes on the fix's pod also opens T2
 and F2, ADR-074, then its probe pods, ADR-084), each checked to be
 `Verify`, without a
