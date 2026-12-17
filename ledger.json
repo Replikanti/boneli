@@ -319,11 +319,11 @@
    "title": "Playbook format: id, content-hash version, stage, loaded by the CLI from a local directory",
    "epic": 25,
    "order": 18,
-   "state": "claimed",
-   "owner": "068be389",
+   "state": "ready",
+   "owner": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-17T11:40:12+00:00",
+   "note": "delivered by PR 4 of #32 (operator decision at #32 STOP 1); no own flow or PR",
+   "updated_at": "2026-12-17T11:41:01+00:00",
    "priority": "P1",
    "size": "small",
    "deps": [
@@ -335,10 +335,10 @@
     "agent"
    ],
    "manual": false,
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null
   },
   {
@@ -3593,14 +3593,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-16T12:38:47+00:00",
-   "issue": 314,
-   "from": "ready",
-   "to": "claimed",
-   "by": "68daa916",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-16T13:02:59+00:00",
    "issue": 314,
    "from": "claimed",
@@ -3991,6 +3983,14 @@
    "to": "claimed",
    "by": "068be389",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-17T11:41:01+00:00",
+   "issue": 11,
+   "from": "claimed",
+   "to": "ready",
+   "by": "068be389",
+   "note": "delivered by PR 4 of #32 (operator decision at #32 STOP 1); no own flow or PR"
   }
  ],
  "open": [
@@ -4024,7 +4024,7 @@
   338
  ],
  "xopen": [],
- "updated_at": "2026-12-17T11:40:27+00:00",
+ "updated_at": "2026-12-17T11:41:01+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
