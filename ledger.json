@@ -3444,16 +3444,16 @@
    "title": "Gates: a data service's start command can arm the server before the server lock",
    "epic": null,
    "order": 135,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "094d75de",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-17T21:15:29+00:00",
+   "note": "",
+   "updated_at": "2026-12-17T21:15:38+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3470,16 +3470,16 @@
    "title": "Gates: cluster-level SQL state a fix's seed leaves outside the template reaches the runs",
    "epic": null,
    "order": 136,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "167df155",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-17T21:15:29+00:00",
+   "note": "",
+   "updated_at": "2026-12-17T21:15:38+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3643,22 +3643,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-17T00:14:16+00:00",
-   "issue": 305,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #332 open"
-  },
-  {
-   "at": "2026-12-17T01:26:15+00:00",
-   "issue": 333,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-17T01:26:15+00:00",
    "issue": 333,
@@ -4042,6 +4026,22 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-17T21:15:38+00:00",
+   "issue": 330,
+   "from": "ready",
+   "to": "claimed",
+   "by": "094d75de",
+   "note": "dispatched"
+  },
+  {
+   "at": "2026-12-17T21:15:38+00:00",
+   "issue": 329,
+   "from": "ready",
+   "to": "claimed",
+   "by": "167df155",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4073,7 +4073,7 @@
   339
  ],
  "xopen": [],
- "updated_at": "2026-12-17T21:15:29+00:00",
+ "updated_at": "2026-12-17T21:15:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
