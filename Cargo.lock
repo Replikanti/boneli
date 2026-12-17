@@ -28,10 +28,12 @@ dependencies = [
  "boneli-https",
  "boneli-json",
  "boneli-oci",
+ "boneli-private-dir",
  "boneli-replica-toml",
  "boneli-sandbox-linux",
  "boneli-store-fs",
  "boneli-sys",
+ "boneli-toml",
  "boneli-verifier-replica",
  "boneli-workspace",
 ]

@@ -22,10 +22,12 @@
 //!   sandbox target's check T11.
 #![allow(dead_code)]
 
+pub mod bench;
 pub mod egress;
 pub mod env_builder;
 pub mod live;
 pub mod plants;
+pub mod private_file;
 pub mod tally;
 
 use std::fs;

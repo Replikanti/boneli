@@ -217,7 +217,7 @@ pub fn read_playbook_dir(dir: &Path) -> Result<Playbook, PlaybookDirError> {
 
 /// The environment job's pod: `node:22` as one container, the live
 /// jobs' limits, the image's environment.
-fn builder_pod(image: &crate::support::NodeImage) -> Environment {
+pub fn builder_pod(image: &crate::support::NodeImage) -> Environment {
     Environment {
         containers: vec![ContainerSpec {
             name: name("app"),

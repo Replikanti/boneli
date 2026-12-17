@@ -62,6 +62,12 @@ boneli-verifier-replica.workspace = true
 # workspace's magic line (ADR-010, D2). Support crates.
 boneli-sys.workspace = true
 boneli-workspace.workspace = true
+# The onboarding benchmark's private inputs (#15, ADR-078 D4): the run
+# file and the list are TOML, read with the repository's own reader, and
+# one row at a time holds the out directory's lock (ADR-030). Support
+# crates, no new external edge.
+boneli-toml.workspace = true
+boneli-private-dir.workspace = true
 
 # The pod test is `boneli_acceptance_sandbox` so that the host-setup
 # AppArmor glob (CLAUDE.md) can name its binary without matching every

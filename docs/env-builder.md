@@ -372,3 +372,166 @@ configuration as its own. It runs in `oci-acceptance` with the other pod
 tests, so the pods, the tally inside them, the templates, the judge and
 the adoption are checked on every change to `boneli-acceptance` before a
 paid run.
+
+## The onboarding benchmark
+
+#15 measures how many of 2 + k repositories reach a green baseline with
+the agent alone (ADR-078 D3 to D9): the two public replicas, Cal.diy and
+Documenso, and up to 18 repositories drawn by a public rule from a
+private list. Each row is one `cargo test` run of `bench::row` on the
+rig of the live acceptance above, with the real `ClaudeCodeBuilder`.
+Nothing of a drawn row is part of this repository: the run file and the
+list are the operator's and live in the private repository.
+
+**Variables.** Both files follow the token file's rules (an absolute
+path, a regular file owned by the user who runs the test, mode 0600 or
+0400), are UTF-8 TOML and are refused, naming the variable, the row and
+the field but never a value, when they break their format.
+
+- `BONELI_BENCH_RUN`: the run file, at most 4,096 bytes.
+- `BONELI_BENCH_LIST`: the list, at most 65,536 bytes; drawn rows,
+  `bench::preflight` and `bench::aggregate` need it, the public rows do
+  not.
+- `BONELI_BENCH_ROW`: the row, exactly `cal-diy`, `documenso` or `p01` to
+  `p18`.
+- `BONELI_BENCH_OUT`: the private out directory: absolute, owned by the
+  user, mode 0700, not a symlink, outside the target directory and every
+  working tree of the repository (the main one and each linked
+  worktree); one row at a time holds its lock.
+- The live acceptance's variables (token, playbook directory, claude,
+  egress, shim) for `bench::row`; the token file and the playbook
+  directory for `bench::aggregate`, whose guard looks for them.
+
+**The run file:**
+
+```toml
+format = 1
+[agent]
+playbook_version = "sha256-<16 lowercase hex>"  # the playbook directory's
+round = 1                                       # the list's round
+[host]
+class = "dev"                                   # or "vm"
+build_duration_ms = 40800000                    # 30000000 to 86400000
+```
+
+`build_duration_ms` comes from the host's qualification run, by
+`16 × (1,800,000 + T_trial) + T_judge` (ADR-078 D5). A row whose
+playbook directory has another version is refused before its first pod,
+and so is a drawn row whose list names another version or round. Each
+round writes to an out directory of its own: a row refuses one whose
+`rows.tsv` holds another round's record.
+
+**The list**, written by the screen at the draw:
+
+```toml
+format = 1
+round = 1             # the draw's round: its entry in DRAW_COMMITMENTS
+salt = "<64 lowercase hex>"  # its SHA-256 must be that round's entry
+drawn = "YYYY-MM-DD"
+playbook_version = "sha256-<16 lowercase hex>"  # frozen at the draw
+earlier_versions = [] # rounds 1 to round - 1's versions, one each
+# same_version_because = "<one line>"  # only when playbook_version is
+#                                      # one of earlier_versions
+step = 0              # the last fallback step reached: 0, 1 or 2
+exhausted = false     # true only at step 2 with fewer than 18 rows
+[screen]
+pool = 0              # candidates in the pool of the step reached
+screened = 0          # the rows plus the ten skip counts
+excluded = 0
+license = 0
+lockfile = 0
+test_files = 0
+no_postgres = 0
+postgres_image = 0
+other_database = 0
+other_service = 0     # always 0
+runner = 0
+undetermined = 0
+[[row]]
+id = "p01"
+url = "https://github.com/<owner>/<name>"
+commit = "<40 lowercase hex>"
+step = 0
+other_images = 0
+# p02 to p18, in draw order
+```
+
+The salt orders the draw (ADR-078 D3): 32 random bytes of the operator's
+system as 64 lowercase hex characters, drawn before any candidate was
+looked at. The repository holds only its SHA-256, the round's entry in
+`DRAW_COMMITMENTS` (`tests/support/bench/mod.rs`), computed over the 64
+characters without a line break (`printf %s "$salt" | sha256sum`); a
+list whose round has no entry, or whose salt does not hash to its
+round's, is refused. The salt is private until it is published with its
+round's aggregate: no line a row or the aggregate prints may hold it,
+and the operator keeps it in the private repository and a private
+backup, since a lost salt means the draw can neither be repeated nor
+checked. A later playbook version draws as a new round (ADR-078 D9): a
+fresh salt, its commitment appended to `DRAW_COMMITMENTS` by a pull
+request merged before its draw date, never a published salt's order,
+and every earlier round's rows excluded.
+
+**Commands.** Each runs on a prepared host as the live acceptance does;
+`preflight` and `aggregate` start no pod.
+
+```sh
+# Every drawn row's commit can be fetched, the list and the run file agree.
+env BONELI_BENCH_RUN=<run file> BONELI_BENCH_LIST=<list> \
+  cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
+  -- --ignored --nocapture --exact bench::preflight
+
+# One row: the variables of the live acceptance's command, plus
+#   BONELI_BENCH_RUN, BONELI_BENCH_ROW, BONELI_BENCH_OUT
+#   (and BONELI_BENCH_LIST for a drawn row)
+#   ... -- --ignored --nocapture --exact bench::row
+
+# The public aggregate.
+env BONELI_BENCH_LIST=<list> BONELI_BENCH_OUT=<out directory> \
+  BONELI_LIVE_CLAUDE_CODE_TOKEN_FILE=<token file> \
+  BONELI_LIVE_ENV_PLAYBOOK_DIR=<playbook directory> \
+  cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
+  -- --ignored --nocapture --exact bench::aggregate
+```
+
+**What a row leaves.** In the out directory, `<id>-<n>.txt`, the private
+block (the live acceptance's lines plus `row.*`: the fetch, the class,
+`clock_bound`, the verdict, coverage, per-suite passes and, for the
+public rows, hand against agent by file and by suite), and one line in
+`rows.tsv`: round, row, run number, the agent and host settings' hashes, host
+class, class, `clock_bound`, verdict, attempts, cost, duration, wall
+time, test files, covered files and the lowest-pass sum. A drawn row
+prints only its id and class; a public row also prints its block. A
+block that holds the token, a playbook fragment or, for a drawn row, the
+salt is replaced by one line and the row fails; so does a `defect` row,
+after its record is written.
+
+**Classes** (ADR-078 D7, with their precedence), one per row: `void.host` (a public row's hand
+build or check is not green: no agent build runs), `void.fetch`,
+`void.port` (a build error; an adapter's or the host's error anywhere
+in a build that did not end `Ready`, or in the check run of a `Ready`
+one; a job that failed before its claude exec; a port error is the
+host's exactly when its typed origin is `Host`, ADR-087, and no detail
+is read), `void.api` (a job whose claude exec ran
+and failed before its first answered turn, inside its wall and output
+limits), `agent-job.turn-limit|cost-cap|timeout|pod|other` (`pod`: a
+pod failure of the job's claude exec whose origin is the workload's,
+such as its output cap),
+`builder-limit`,
+`over-budget.cost|duration`, `exhausted.<step or rule>[.egress]`,
+`question`, `defect` (a `Ready` without the judge), `ready-check-red`,
+`green.ge90|50-89|under50|unknown`. A void row runs once more after the
+others; a second void stays void.
+
+**The aggregate** prints settings, the draw's numbers, the headline
+`green: N of 2 + k (drawn rows: M of k)`, counts per band and class and
+the public rows' verdicts of 2026-12-09, and nothing of a drawn row. It
+refuses records it cannot pool (a record of another round than the
+list's, a drawn row under other settings or on a second host, a third record, two records with one run number, a missing
+row), reads a row's records in the order of their run numbers, and
+withholds the whole block, failing, when a line holds a drawn row's URL,
+`owner/name`, a 7-hex commit prefix or id, the token, a playbook
+fragment or the salt.
+
+`agent::env_builder::bench_row_scripted` in the sandbox target runs the
+fixture as a row with a scripted agent, from a run file to its record,
+in `oci-acceptance`.
