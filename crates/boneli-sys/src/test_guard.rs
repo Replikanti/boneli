@@ -269,6 +269,10 @@ pub fn assert_own_fds(before: &std::collections::BTreeSet<FdEntry>, what: &str) 
 /// which may have been read already. `/proc` lists processes by pid number,
 /// and the parent field is the process, not the thread (#337). A `/proc`
 /// mounted with `hidepid` may hide a child that is not dumpable.
+///
+/// It reads a file of every process on the host, which a starved host
+/// stretches to a second, so a loop that waits for a short-lived child
+/// polls [`glimpse_children`] instead.
 pub fn children() -> Vec<i32> {
     // This process as `/proc` names it, which is what the parent fields say
     // even where the `/proc` mount is of another PID namespace.
@@ -320,11 +324,36 @@ fn parent_of(stat: &[u8]) -> Option<u32> {
     rest.split_ascii_whitespace().nth(1)?.parse().ok()
 }
 
-/// The first child that appears within `bound` (a hang bound).
+/// The children that the `children` files of this process's threads show,
+/// in ascending order, each once. Cheap, however many processes the host
+/// runs, but it may miss a live child while a thread ends ([`children`]
+/// says how): only for loops that poll again, never for a verdict.
+pub fn glimpse_children() -> Vec<i32> {
+    let mut pids = Vec::new();
+    for task in std::fs::read_dir("/proc/self/task")
+        .expect("list /proc/self/task")
+        .flatten()
+    {
+        let list = std::fs::read_to_string(task.path().join("children")).unwrap_or_default();
+        pids.extend(
+            list.split_whitespace()
+                .filter_map(|p| p.parse::<i32>().ok()),
+        );
+    }
+    // A child that moves to another thread during the walk is read twice.
+    pids.sort_unstable();
+    pids.dedup();
+    pids
+}
+
+/// The first child that appears within `bound` (a hang bound). It polls
+/// the cheap listing: its callers look for a child that lives 1.5 s, and
+/// two scans by [`children`] can take longer than that on a starved host
+/// (#337). A child that one look misses is there at the next.
 pub fn wait_for_child(bound: std::time::Duration) -> i32 {
     let deadline = std::time::Instant::now() + bound;
     loop {
-        if let Some(&pid) = children().first() {
+        if let Some(&pid) = glimpse_children().first() {
             return pid;
         }
         assert!(
@@ -788,6 +817,24 @@ fn sleep_child() -> Kid {
         .expect("spawn sleep"))
 }
 
+/// A child with a child of its own, a `sleep` whose pid the shell prints:
+/// the grandchild, which holds none of the test's output, should it be left.
+fn shell_with_a_child() -> (Kid, i32) {
+    let mut shell = Kid(std::process::Command::new("/bin/sh")
+        .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!; wait"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn sh"));
+    let mut line = String::new();
+    std::io::BufRead::read_line(
+        &mut std::io::BufReader::new(shell.0.stdout.take().expect("stdout")),
+        &mut line,
+    )
+    .expect("the grandchild's pid");
+    let grandchild: i32 = line.trim().parse().expect("a pid");
+    (shell, grandchild)
+}
+
 /// Sets a flag when dropped, also when the test panics, so a thread that
 /// loops until it is set ends and the scope that joined it can unwind.
 struct SetOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
@@ -862,20 +909,7 @@ fn children_lists_what_every_thread_started() {
         child
     });
     let theirs = theirs.recv().expect("the other thread's child");
-    // A child with a child of its own: `sh` prints the grandchild's pid.
-    // The grandchild holds none of the test's output, should it be left.
-    let mut shell = Kid(std::process::Command::new("/bin/sh")
-        .args(["-c", "sleep 60 >/dev/null 2>&1 & echo $!; wait"])
-        .stdout(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn sh"));
-    let mut line = String::new();
-    std::io::BufRead::read_line(
-        &mut std::io::BufReader::new(shell.0.stdout.take().expect("stdout")),
-        &mut line,
-    )
-    .expect("the grandchild's pid");
-    let grandchild: i32 = line.trim().parse().expect("a pid");
+    let (shell, grandchild) = shell_with_a_child();
     let kids = children();
     // SAFETY: kill takes plain integers; the grandchild is a `sleep` of ours.
     unsafe { libc::kill(grandchild, libc::SIGKILL) };
@@ -890,6 +924,35 @@ fn children_lists_what_every_thread_started() {
     let kids = children();
     assert!(kids.contains(&mine.pid()), "{kids:?}");
     assert!(kids.contains(&theirs.pid()), "{kids:?}");
+}
+
+/// The cheap listing shows a child of a thread that lives and of one that
+/// has ended, in ascending order and once each, and no grandchild. It may
+/// miss a child while other tests' threads end, so it is asked again until
+/// it shows all three, as [`wait_for_child`] does.
+#[test]
+fn glimpse_children_shows_each_child_when_asked_again() {
+    let _kids = share_children();
+    assert_children_shared();
+    let mine = sleep_child();
+    let theirs = std::thread::spawn(sleep_child).join().expect("join");
+    let (shell, grandchild) = shell_with_a_child();
+    let deadline = std::time::Instant::now() + SETUP_TIMEOUT;
+    let kids = loop {
+        let kids = glimpse_children();
+        if [&mine, &theirs, &shell]
+            .iter()
+            .all(|kid| kids.contains(&kid.pid()))
+        {
+            break kids;
+        }
+        assert!(std::time::Instant::now() < deadline, "last saw {kids:?}");
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    };
+    // SAFETY: kill takes plain integers; the grandchild is a `sleep` of ours.
+    unsafe { libc::kill(grandchild, libc::SIGKILL) };
+    assert!(!kids.contains(&grandchild), "{grandchild} in {kids:?}");
+    assert!(kids.windows(2).all(|w| w[0] < w[1]), "ascending: {kids:?}");
 }
 
 /// A child that has ended and is not reaped is still a child, until it is.
