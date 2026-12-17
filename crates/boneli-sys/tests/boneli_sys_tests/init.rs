@@ -880,9 +880,10 @@ fn other_probes_reach_libtest() {
     assert_eq!(unknown.status, ExitStatus::Exited(3), "{}", unknown.raw);
 }
 
-/// The two rules of [`SHOW_OUTPUT`]. A run that breaks the first one fails
-/// only when the shell is slow between two forks, so this reads the script
-/// instead of running it.
+/// The two rules of [`SHOW_OUTPUT`]. A run does not always show a broken
+/// one: a pipeline shows only when the shell is slow between two forks, and
+/// `ls` as the last command only when the shell execs it (bash does, dash
+/// does not). So this reads the script instead of running it.
 #[test]
 fn show_output_script_forks_no_pipe() {
     for construct in ["|", "$(", "`", "<(", ">(", "*"] {
