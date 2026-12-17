@@ -22,8 +22,9 @@ const REST_SLICE: Duration = Duration::from_millis(100);
 /// thread and those of the running pods, which live until the test ends,
 /// and those of a witness exec that ran when the load began, which ended
 /// long before the load's limit. The one test that loads runs alone in its
-/// job (#271). A reader missed all the same could only fail the test: the
-/// next load of its file is refused while it runs (ADR-059, D2).
+/// job (#271), so none is missed there. Run by hand beside other tests,
+/// whose threads may end meanwhile, a reader that hangs could be missed,
+/// and [`Reader::wait_gone`] would take it for ended.
 pub fn thread_ids() -> BTreeSet<i32> {
     let Ok(tasks) = fs::read_dir("/proc/self/task") else {
         return BTreeSet::new();
