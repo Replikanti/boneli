@@ -1,6 +1,7 @@
 # ADR-090: Cal.diy's jsdom refuses animation frames after close
 
-- Status: proposed
+- Status: accepted (2026-12-17, with #259: 306 full Cal.diy unit runs,
+  0 hits; see Record)
 - Date: 2026-12-16
 
 Amends ADR-058 D10 (Cal.diy's prepare steps go from 4 to 5: the fifth
@@ -269,3 +270,24 @@ The proof of D4 holds on the PR's head: at least 305 full Cal.diy unit
 runs that ended with an exit status, 0 hits, with the run ids recorded in
 the PR; and `replica::cal_diy` on both legs shows the fifth prepare step,
 the frame probe and the three-case rejection probe passing.
+
+## Record
+
+Accepted on 306 full Cal.diy unit runs that ended with an exit status, 0
+hits of `reading '_location'` with `runAnimationFrameCallbacks`:
+
+| Run | Commit | Full unit runs | Hits |
+| --- | --- | --- | --- |
+| `pod-order` 49871573948 (size full, Cal.diy cells only) | a9a96292 | 280 baselines (140 per leg) | 0 |
+| `replica-acceptance` 49871571720 + `pod-order` smoke 49871571569 | a9a96292 | 4 + 6 | 0 |
+| `replica-acceptance` 49892541093 + `pod-order` smoke 49892540951 (attempts 1 and 2) | head | 4 + 6 + 6 | 0 |
+
+The fifth prepare step is byte for byte the same on a9a96292 and on the
+head: the commits between them change comments and rebase onto main.
+Both `replica::cal_diy` legs of 49892541093 show the step, the frame
+probe (the control copy throwing the `_location` error, the patched one
+not) and the three-case rejection probe passing. One of the 280
+baselines (arm64, shard s1, cycle 4) was not green and printed no
+unhandled-error block, so it ended on a failed case, not on this error;
+`pod-order` does not name the case.
+

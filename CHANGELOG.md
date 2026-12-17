@@ -3855,7 +3855,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   holds a copy of it, that `remove` unlinks before it unlocks, and that
   every lock file is `O_CLOEXEC`.
 - Cal.diy's unit runs no longer end on jsdom 22.0.0's `_location` error
-  (#259, ADR-090, proposed; amends ADR-058 D10 and ADR-071 D3). A frame
+  (#259, ADR-090, accepted on 306 runs with 0 hits; amends ADR-058 D10 and ADR-071 D3). A frame
   requested after a test file's window was torn down started a new
   timer, and when its callback threw, jsdom's error report read
   `location` of the closed window and threw an uncaught `TypeError`, so
