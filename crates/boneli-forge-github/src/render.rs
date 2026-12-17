@@ -40,7 +40,7 @@ use boneli_app::PullRequest;
 use boneli_domain::values::is_default_ignorable;
 use boneli_domain::{
     BudgetDimension, CheckStatus, CodeCheckFailure, CodeCheckStatus, NotConfiguredReason, RunId,
-    TestStatus, Ticket, TicketSource, UnknownCause,
+    SwitchBasis, TestStatus, Ticket, TicketSource, UnknownCause,
 };
 
 use crate::api::cut;
@@ -366,11 +366,13 @@ pub fn check_status_label(status: CheckStatus) -> &'static str {
     }
 }
 
-/// The label of a lint or typecheck result (ADR-084, D6): the case, and in
-/// brackets what the gate observed, as counts only, never a path. A
-/// `Passed` claims the check was clean on the fix and reported its plant
-/// in each changed file that could carry one, and nothing about the files
-/// the fix does not change.
+/// The label of a lint or typecheck result (ADR-084, D6; ADR-091, D7): the
+/// case, and in brackets what the gate observed, as counts only, never a
+/// path. A `Passed` claims the check was clean on the fix and reported its
+/// plant in each changed file that could carry one, and nothing about the
+/// files the fix does not change. A switch-off says which evidence failed
+/// the fix: the base pod's exit or its output's names; a sample says how
+/// many places were probed.
 pub fn code_check_label(status: CodeCheckStatus) -> String {
     match status {
         CodeCheckStatus::Passed { places } => {
@@ -379,16 +381,22 @@ pub fn code_check_label(status: CodeCheckStatus) -> String {
         CodeCheckStatus::Failed(CodeCheckFailure::Findings) => {
             "failed (findings with the fix)".to_owned()
         }
-        CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed }) => {
-            // `missed` counts the files planted on the base, of which the
-            // check read at least one there (ADR-084, D4).
-            if missed.get() == 1 {
-                "failed (switched off by the fix: 1 changed file read on the base, not with the fix)"
-                    .to_owned()
-            } else {
-                format!(
-                    "failed (switched off by the fix: at least 1 of {missed} changed files read on the base, not with the fix)"
-                )
+        CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed, basis }) => {
+            // `missed` counts the files planted on the base, changed,
+            // added or not: by the exit the check read at least one of
+            // them there (ADR-084, D4), by the names each (ADR-091, D6).
+            match basis {
+                SwitchBasis::Exit if missed.get() == 1 => {
+                    "failed (switched off by the fix: 1 file read on the base, not with the fix)"
+                        .to_owned()
+                }
+                SwitchBasis::Exit => format!(
+                    "failed (switched off by the fix: at least 1 of {missed} files read on the base, not with the fix)"
+                ),
+                SwitchBasis::Named => format!(
+                    "failed (switched off by the fix: {} its output named on the base, not read with the fix)",
+                    files(missed)
+                ),
             }
         }
         CodeCheckStatus::Unknown(UnknownCause::Outcomes) => {
@@ -422,11 +430,21 @@ pub fn code_check_label(status: CodeCheckStatus) -> String {
                 "not configured (setup changed a probed file; {} probed)",
                 changed_files(places)
             ),
-            NotConfiguredReason::TooManyPlaces { places } => format!(
-                "not configured ({}, too many to probe one by one)",
-                changed_files(places)
+            NotConfiguredReason::TooManyPlaces(sample) => format!(
+                "not configured ({}; {} of them, drawn at random, probed one by one)",
+                changed_files(sample.places()),
+                sample.probed()
             ),
         },
+    }
+}
+
+/// `1 file`, `n files`.
+fn files(n: NonZeroU32) -> String {
+    if n.get() == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("{n} files")
     }
 }
 

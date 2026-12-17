@@ -90,9 +90,14 @@ only when they are the deepest ancestors of the path, top down: once one
 ancestor is missing every deeper one is, so anything else is no output of
 that line and fails the probe. The fix's own bytes are never written on
 the base: their imports need not resolve there, and a check that breaks
-on them makes the gate inconclusive (`ProbeBroken`). The second pull
-request writes a plant-only file instead, padded to the planted fix's
-size in the fix file's style, as ADR-084 D4 pads a base place.
+on them makes the gate inconclusive (`ProbeBroken`). The gate writes a
+plant-only file instead (`check_probe::plant_only`): exactly the block
+the place pod appends to the fix file, after its byte order mark and in
+its line end and `;` style, with none of the fix's own bytes, filled
+inside its last comment to the planted fix's size, as ADR-084 D4 pads a
+base place, so a size limit skips both or neither. An added file beneath
+a path the base holds as a file, a symlink or a gitlink cannot be
+created and gets no base pod (`BaseSide::NotPlantable`).
 
 Why the port and not the caller: the caller holds no pod and cannot make
 a directory in one; a create through the existing write would need a
@@ -116,7 +121,10 @@ after one of `roots` (the pod adapter passes `/workspace/`), either
 - at a token start (start of the output, after a line end, a blank,
   `(`, `[`, `"` or `'`) and followed by `:` or `(` and a line number of
   at least 1: `tsc` in both modes (`P(12,3)`, `P:12:3`), Biome, oxlint,
-  ESLint's unix format and `node`'s syntax errors; or
+  ESLint's unix format and `node`'s syntax errors, also after `file://`
+  and a root that starts with `/`, as `node` names an ES module
+  (`file:///workspace/P:1`; the second pull request, from review run 2
+  of the first); or
 - as a whole line, one trailing `\r` ignored, with an indented
   `line:column` line right under it whose line is at least 1: ESLint's
   stylish format.
@@ -159,7 +167,9 @@ the fix does, so a fix cannot aim at an unsampled file, provided the
 composition root wires an `Ids` the agent cannot predict (a requirement
 on #32). A sampled run reports `NotConfigured(TooManyPlaces(Sample))`
 when nothing else fails, `Sample::new(places, probed)` refusing
-`probed >= places`.
+`probed >= places`. The cap counts the files that are a place for at
+least one probed check, each once, as ADR-084 D3 does; a check none of
+whose places the sample drew reads `TooManyPlaces` too.
 
 ### D4. Unchanged files: dropped imports and one importer (second pull request)
 
@@ -171,9 +181,25 @@ then, while a slot is free, one unchanged importer of any changed path,
 found by reading candidates in `scan_order` up to `MAX_IMPORTER_READS`
 reads. These pods (U1, ...) start from F's snapshot and plant unchanged
 files under ADR-080 D1's path and content rules, never the reproduction
-test or a runner path. A miss on F goes to the base pods like any miss
-(decision B); an unchanged miss never makes a claim of its own. A narrow
-hide among `m` importers is caught with probability `1/m`.
+test or a runner path, each for the probed checks of its extension
+family. A miss on F goes to the base pods like any miss (decision B); an
+unchanged miss never makes a claim of its own. A narrow hide among `m`
+importers is caught with probability `1/m`.
+
+Imports are read lexically (`import_specifiers`): the string literal
+after `from`, `import(`, `require(` or a bare `import`, outside comments
+and other strings, without escapes or substitutions. A specifier
+resolves (`resolve_specifier`) when it is relative, joined to the
+importer's folder and normalised with nothing above the root, or an
+alias `@scope/name/rest`, `~/rest` or `@/rest` matched as a
+component-bounded suffix of at least two components; then as the file
+itself, with one of the 8 extensions, as `/index` with one, or as the
+TypeScript counterpart of a `.js`, `.jsx`, `.mjs` or `.cjs` name. Bare
+package names, `node:`, `file:`, absolute paths and URLs resolve to
+nothing. A dropped target is compared after resolution, so a specifier
+rewritten to another string for the same file drops nothing. The
+importer scan resolves against the changed paths only, so an ambiguous
+alias still counts as an importer of a changed file it matches.
 
 ### D5. The numbers (to be measured in the second pull request)
 
@@ -212,6 +238,10 @@ hide among `m` importers is caught with probability `1/m`.
    `SwitchedOff { missed, basis: Exit }`. A base pod for a check
    `Findings` or `Broken` in B that names at least one planted file gives
    `SwitchedOff { missed, basis: Named }`, and its exit is not judged.
+   A base pod now opens whatever B gave, which amends ADR-084 D4 (no
+   base pod on a red or broken base). For a check after setup, a file
+   setup changed in the base pod got no plant, so it counts neither as
+   seen nor as named.
 2. Any place or U pod `Broken`, or a clean-base base pod `Broken`, gives
    `ProbeBroken`.
 3. `NotRead` counts changed places only.
@@ -247,12 +277,16 @@ bytes that pushes the names out of its tail.
   planted byte, and a check that writes into a directory made for the
   plant fails the probe rather than leaving setup a tree that is not the
   base.
-- Every probe run carries the files its whole output named; until the
-  second pull request nothing reads them, and the gate's verdicts do not
-  change.
-- `ProbeFile::base` and `ProbedChecks` change shape: every caller (the
-  env builder's probe, the verifier, the acceptance drivers) passes
-  `Some(base)` and ignores `named`.
+- Every probe run carries the files its whole output named; only the
+  base pods' names count, and only to demote.
+- `ProbeFile::base` and `ProbedChecks` change shape; the env builder's
+  probe passes `Some(base)` and ignores `named`.
+- `ReplicaVerifier::new` takes an `Ids`; one id per probed gate draws the
+  sample and the scan order, so the composition root (#32) must wire one
+  whose values the agent cannot predict.
+- The probe opens more pods than ADR-084's: the free slots under the cap
+  take U pods, and base pods open on a red or broken base too, all
+  inside the doubling bound of D5.
 - **Known limits** (of the whole ADR, after the second pull request).
   1. A tool that prints no file paths keeps `NotRead` on a red base.
   2. An honest fix that drops the last import of a file no tsc project

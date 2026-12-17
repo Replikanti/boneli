@@ -1,10 +1,10 @@
-//! The run log format, version 5 (ADR-012, D3; ADR-023, D7; ADR-069, D5;
-//! ADR-081, D5; ADR-084, D6):
+//! The run log format, version 6 (ADR-012, D3; ADR-023, D7; ADR-069, D5;
+//! ADR-081, D5; ADR-084, D6; ADR-091, D7):
 //! one JSON object per line, encoded and decoded by hand over
 //! `boneli_json::Value` (ADR-008).
 //!
 //! Line 1 is the header,
-//! `{"format":"boneli-run-log","version":5,"run":s,"budget":{"cost_micro_usd":n,"duration_ms":n},"previous":null|s}`;
+//! `{"format":"boneli-run-log","version":6,"run":s,"budget":{"cost_micro_usd":n,"duration_ms":n},"previous":null|s}`;
 //! every further line is one event, `{"event":"<RunEvent variant>", ...}`
 //! with the variant's fields in declaration order and named as in
 //! `boneli_domain`. Enums without data are their variant names, numbers
@@ -19,16 +19,19 @@
 //! The lint and the typecheck of `FixVerified` are objects too (ADR-084,
 //! D6): `{"kind":"Passed","places":n}`,
 //! `{"kind":"Failed","failure":{"kind":"Findings"}}` or
-//! `{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":n}}`,
+//! `{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":n,"basis":"Exit"|"Named"}}`,
 //! `{"kind":"Unknown","cause":"Outcomes"|"ProbeBroken"}`, and
 //! `{"kind":"NotConfigured","reason":{"kind":"<reason>", ...}}` with the
-//! reason's counts (`{"kind":"NotRead","places":n,"missed":n}`; a reason
+//! reason's counts (`{"kind":"NotRead","places":n,"missed":n}`,
+//! `{"kind":"TooManyPlaces","places":n,"probed":n}`; a reason
 //! without data is `{"kind":"NotDeclared"}`); the other three fields stay
 //! names.
 //!
 //! Version 2 added `PatchChecked` between `FixWritten` and `FixVerified`,
 //! version 3 the transcripts, version 4 the violation `SuppressesChecks`,
-//! version 5 the code checks' statuses with their observations.
+//! version 5 the code checks' statuses with their observations, version 6
+//! the basis of a `SwitchedOff` and the sample of a `TooManyPlaces`
+//! (ADR-091, D7).
 //! Logs of versions 1 and 2 are refused (ADR-069, D5): their agent events
 //! name no transcript, and reading them would need a value that says "not
 //! recorded", which the domain would then have to accept on events where
@@ -37,13 +40,17 @@
 //! so reading it would record a pass the policy no longer gives. Logs of
 //! version 4 are refused (ADR-084, D6): their lint and typecheck passes
 //! were not probed per fix, and reading one would record a `Passed` the
-//! gate no longer gives. No such log exists outside tests: nothing but the
+//! gate no longer gives. Logs of version 5 are refused (ADR-091, D7): a
+//! `SwitchedOff` there names no basis and a `TooManyPlaces` no sample, and
+//! its `TooManyPlaces` came from one pod over every place, which the gate
+//! no longer opens. No such log exists outside tests: nothing but the
 //! replay gate writes run logs yet.
 //!
 //! Decoding is strict and fails closed: a wrong type, a missing or unknown
 //! key, an unknown variant, a number that is not a `u64` (or a `u32` for a
 //! citation's line, and a `u32` other than 0 for every count of a code
 //! check), a `NotRead` that missed more places than it planted, a
+//! `TooManyPlaces` that probed as many places as it counted or more, a
 //! `CommitSha` or `EvidenceRef` the domain rejects.
 //! On top of that a line must be byte for byte the encoding of what it
 //! decodes to, so whitespace, `\r`, key order and escapes the serializer
@@ -62,8 +69,9 @@ use boneli_domain::{
     Budget, ChangeProblem, CheckStatus, Citation, CitationProblem, CitationStatus,
     CodeCheckFailure, CodeCheckStatus, CommitSha, Directive, EventKind, EvidenceRef, FixChecks,
     ForbiddenClass, LinkProblem, Marker, Misses, NotConfiguredReason, NotText, PatchCheck,
-    PatchLimits, PatchVerdict, PatchViolation, RunEvent, RunId, TestDisabling, TestStatus, Ticket,
-    TicketSource, Transcript, TriageVerdict, UnknownCause, UnreadablePath, Usage,
+    PatchLimits, PatchVerdict, PatchViolation, RunEvent, RunId, Sample, SwitchBasis, TestDisabling,
+    TestStatus, Ticket, TicketSource, Transcript, TriageVerdict, UnknownCause, UnreadablePath,
+    Usage,
 };
 use boneli_json::{Limits, Object, Value};
 
@@ -78,7 +86,8 @@ pub const MAX_LINE_BYTES: usize = 8_388_608;
 /// version 3 keeps the limit (ADR-069, D5), and so does version 4, whose
 /// `SuppressesChecks` names its directive as a string (ADR-081, D5), and
 /// version 5, whose deepest new path is event → `checks` → `lint` →
-/// `reason` (or `failure`), depth 4 (ADR-084, D6).
+/// `reason` (or `failure`), depth 4 (ADR-084, D6), and version 6, whose new
+/// keys sit at that same depth (ADR-091, D7).
 pub const MAX_DEPTH: usize = 6;
 
 /// The most values in one line: 2^16, where the per-value memory term of
@@ -92,8 +101,8 @@ pub const MAX_VALUES: usize = 65_536;
 const FORMAT: &str = "boneli-run-log";
 
 /// The one version this store reads and writes (ADR-069, D5; ADR-081, D5;
-/// ADR-084, D6).
-const VERSION: u64 = 5;
+/// ADR-084, D6; ADR-091, D7).
+const VERSION: u64 = 6;
 
 /// Why a line does not decode. Only static text, so no content of the line
 /// can reach an error detail.
@@ -520,9 +529,10 @@ fn code_check_value(status: CodeCheckStatus) -> Value {
                 CodeCheckFailure::Findings => {
                     f.insert("kind", "Findings");
                 }
-                CodeCheckFailure::SwitchedOff { missed } => {
+                CodeCheckFailure::SwitchedOff { missed, basis } => {
                     f.insert("kind", "SwitchedOff");
                     f.insert("missed", u64::from(missed.get()));
+                    f.insert("basis", switch_basis_name(basis));
                 }
             }
             o.insert("failure", Value::Object(f));
@@ -537,6 +547,13 @@ fn code_check_value(status: CodeCheckStatus) -> Value {
         }
     }
     Value::Object(o)
+}
+
+fn switch_basis_name(basis: SwitchBasis) -> &'static str {
+    match basis {
+        SwitchBasis::Exit => "Exit",
+        SwitchBasis::Named => "Named",
+    }
 }
 
 fn unknown_cause_name(cause: UnknownCause) -> &'static str {
@@ -571,9 +588,10 @@ fn not_configured_value(reason: NotConfiguredReason) -> Value {
             o.insert("kind", "SetupChangedPlace");
             o.insert("places", u64::from(places.get()));
         }
-        NotConfiguredReason::TooManyPlaces { places } => {
+        NotConfiguredReason::TooManyPlaces(sample) => {
             o.insert("kind", "TooManyPlaces");
-            o.insert("places", u64::from(places.get()));
+            o.insert("places", u64::from(sample.places().get()));
+            o.insert("probed", u64::from(sample.probed().get()));
         }
     }
     Value::Object(o)
@@ -883,14 +901,18 @@ const UNKNOWN_KIND: Malformed = Malformed::Field("kind", "an unknown variant");
 
 const UNKNOWN_CAUSES: [UnknownCause; 2] = [UnknownCause::Outcomes, UnknownCause::ProbeBroken];
 
+const SWITCH_BASES: [SwitchBasis; 2] = [SwitchBasis::Exit, SwitchBasis::Named];
+
 /// A code check's count at `key`: a `u32` other than 0 (ADR-084, D6).
 fn count(o: &Object, key: &'static str) -> Decoded<NonZeroU32> {
     NonZeroU32::new(number_u32(o, key)?).ok_or(Malformed::Field(key, "zero"))
 }
 
 /// A code check's status at `key` (ADR-084, D6): exactly the keys of its
-/// case and reason, counts that fit a `u32` and are not 0, and a `NotRead`
-/// that missed at most the places it planted.
+/// case and reason, counts that fit a `u32` and are not 0, a `NotRead`
+/// that missed at most the places it planted, a `SwitchedOff` with its
+/// basis and a `TooManyPlaces` that probed fewer places than it counted
+/// (ADR-091, D7).
 fn code_check(o: &Object, key: &'static str) -> Decoded<CodeCheckStatus> {
     let value = member(o, key)?;
     let status = match kind_of(value, key)? {
@@ -909,9 +931,10 @@ fn code_check(o: &Object, key: &'static str) -> Decoded<CodeCheckStatus> {
                     CodeCheckFailure::Findings
                 }
                 "SwitchedOff" => {
-                    let s = object(failure, "failure", &["kind", "missed"])?;
+                    let s = object(failure, "failure", &["kind", "missed", "basis"])?;
                     CodeCheckFailure::SwitchedOff {
                         missed: count(s, "missed")?,
+                        basis: named(s, "basis", &SWITCH_BASES, switch_basis_name)?,
                     }
                 }
                 _ => return Err(UNKNOWN_KIND),
@@ -970,10 +993,13 @@ fn not_configured(value: &Value) -> Decoded<NotConfiguredReason> {
             }
         }
         "TooManyPlaces" => {
-            let o = with(&["kind", "places"])?;
-            NotConfiguredReason::TooManyPlaces {
-                places: count(o, "places")?,
-            }
+            let o = with(&["kind", "places", "probed"])?;
+            let places = count(o, "places")?;
+            let probed = count(o, "probed")?;
+            // The one rule of `Sample`, as `Misses` above.
+            let sample = Sample::new(places, probed)
+                .ok_or(Malformed::Field("probed", "not fewer than the places"))?;
+            NotConfiguredReason::TooManyPlaces(sample)
         }
         _ => return Err(UNKNOWN_KIND),
     };
@@ -1176,7 +1202,7 @@ fn patch_check(value: &Value) -> Decoded<PatchCheck> {
     }
 }
 
-/// The header: the run id and how the run started, in version 5.
+/// The header: the run id and how the run started, in version 6.
 pub(crate) fn decode_header(value: &Value) -> Decoded<(RunId, RunStart)> {
     let o = value
         .as_object()
@@ -1189,7 +1215,7 @@ pub(crate) fn decode_header(value: &Value) -> Decoded<(RunId, RunStart)> {
         .and_then(Value::as_number)
         .map(|n| n.as_str())
     {
-        Some("5") => {}
+        Some("6") => {}
         Some("1" | "2") => {
             return Err(Malformed::Line(
                 "a log before version 3, whose events name no transcript",
@@ -1203,6 +1229,11 @@ pub(crate) fn decode_header(value: &Value) -> Decoded<(RunId, RunStart)> {
         Some("4") => {
             return Err(Malformed::Line(
                 "a log before version 5, whose lint and typecheck passes were not probed per fix",
+            ));
+        }
+        Some("5") => {
+            return Err(Malformed::Line(
+                "a log before version 6, whose switch-offs name no basis and whose samples no count",
             ));
         }
         _ => return Err(Malformed::Line("an unsupported log version")),
@@ -1511,7 +1542,7 @@ fn read_line<T>(
     Ok(decoded)
 }
 
-/// The header of a stored log; one before version 5 is refused.
+/// The header of a stored log; one before version 6 is refused.
 pub(crate) fn read_header(line: &[u8]) -> Decoded<(RunId, RunStart)> {
     read_line(line, decode_header, |(id, start)| encode_header(id, start))
 }
@@ -1888,13 +1919,22 @@ mod tests {
         let mut all = Vec::new();
         for n in [NonZeroU32::MIN, NonZeroU32::MAX] {
             all.push(S::Passed { places: n });
-            all.push(S::Failed(CodeCheckFailure::SwitchedOff { missed: n }));
+            for basis in [SwitchBasis::Exit, SwitchBasis::Named] {
+                all.push(S::Failed(CodeCheckFailure::SwitchedOff {
+                    missed: n,
+                    basis,
+                }));
+            }
             all.push(S::NotConfigured(R::Unprobeable { files: n }));
             all.push(S::NotConfigured(R::NotRead(
                 Misses::new(n, n).expect("missed at most places"),
             )));
             all.push(S::NotConfigured(R::SetupChangedPlace { places: n }));
-            all.push(S::NotConfigured(R::TooManyPlaces { places: n }));
+        }
+        for (places, probed) in [(2, 1), (u32::MAX, u32::MAX - 1)] {
+            all.push(S::NotConfigured(R::TooManyPlaces(
+                Sample::new(nonzero(places), nonzero(probed)).expect("probed below places"),
+            )));
         }
         all.extend([
             S::Failed(CodeCheckFailure::Findings),
@@ -2096,13 +2136,13 @@ mod tests {
         }
     }
 
-    /// The on-disk format of version 5, pinned: a hand-written log of every
+    /// The on-disk format of version 6, pinned: a hand-written log of every
     /// event kind and every transcript case decodes to a known `RunLog`,
     /// and encoding that log gives the bytes back exactly.
     #[test]
-    fn golden_v5_log() {
+    fn golden_v6_log() {
         let golden = concat!(
-            r#"{"format":"boneli-run-log","version":5,"run":"run-7","budget":{"cost_micro_usd":1000000,"duration_ms":600000},"previous":"run-6"}"#,
+            r#"{"format":"boneli-run-log","version":6,"run":"run-7","budget":{"cost_micro_usd":1000000,"duration_ms":600000},"previous":"run-6"}"#,
             "\n",
             r#"{"event":"TicketReceived","ticket":{"source":"GitLab","key":"BUG-17","title":"Total \"off\"","body":"line 1\nline 2\u0000"},"base":"0123456789abcdef0123456789abcdef01234567"}"#,
             "\n",
@@ -2122,7 +2162,7 @@ mod tests {
             "\n",
             r#"{"event":"FixWritten","diff":"sha256:cc","usage":{"cost_micro_usd":9,"duration_ms":10},"transcript":{"kind":"NotStored"}}"#,
             "\n",
-            r#"{"event":"FixVerified","checks":{"reproduction_test":"Passed","reproduction_test_unchanged":"Passed","previously_green_tests":"Failed","lint":{"kind":"NotConfigured","reason":{"kind":"NotRead","places":3,"missed":1}},"typecheck":{"kind":"Unknown","cause":"ProbeBroken"}},"usage":{"cost_micro_usd":11,"duration_ms":12}}"#,
+            r#"{"event":"FixVerified","checks":{"reproduction_test":"Passed","reproduction_test_unchanged":"Passed","previously_green_tests":"Failed","lint":{"kind":"NotConfigured","reason":{"kind":"NotRead","places":3,"missed":1}},"typecheck":{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":2,"basis":"Named"}}},"usage":{"cost_micro_usd":11,"duration_ms":12}}"#,
             "\n",
             r#"{"event":"PullRequestOpened","reference":"pull/101"}"#,
             "\n",
@@ -2204,7 +2244,10 @@ mod tests {
                         lint: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead(
                             Misses::new(nonzero(3), nonzero(1)).expect("missed at most places"),
                         )),
-                        typecheck: CodeCheckStatus::Unknown(UnknownCause::ProbeBroken),
+                        typecheck: CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+                            missed: nonzero(2),
+                            basis: SwitchBasis::Named,
+                        }),
                     },
                     usage: usage(11, 12),
                 },
@@ -2235,17 +2278,17 @@ mod tests {
         assert_eq!(String::from_utf8(encoded).expect("UTF-8"), golden);
     }
 
-    /// Headers of versions 1 to 4 are refused with static text, and so is
-    /// every other version; version 5 is the one read (ADR-069, D5;
-    /// ADR-081, D5; ADR-084, D6).
+    /// Headers of versions 1 to 5 are refused with static text, and so is
+    /// every other version; version 6 is the one read (ADR-069, D5;
+    /// ADR-081, D5; ADR-084, D6; ADR-091, D7).
     #[test]
-    fn headers_before_version_5_are_refused() {
+    fn headers_before_version_6_are_refused() {
         let header = |version: &str| {
             format!(
                 r#"{{"format":"boneli-run-log","version":{version},"run":"r","budget":{{"cost_micro_usd":1,"duration_ms":1}},"previous":null}}"#
             )
         };
-        assert!(read_header(header("5").as_bytes()).is_ok());
+        assert!(read_header(header("6").as_bytes()).is_ok());
         for old in ["1", "2"] {
             assert_eq!(
                 read_header(header(old).as_bytes()),
@@ -2269,7 +2312,15 @@ mod tests {
                 "a log before version 5, whose lint and typecheck passes were not probed per fix"
             ))
         );
-        for other in ["0", "6", "5.0", "\"5\"", "-5", "null"] {
+        // A version 5 switch-off names no basis, and its `TooManyPlaces`
+        // came from one pod over every place (ADR-091, D7).
+        assert_eq!(
+            read_header(header("5").as_bytes()),
+            Err(Malformed::Line(
+                "a log before version 6, whose switch-offs name no basis and whose samples no count"
+            ))
+        );
+        for other in ["0", "7", "6.0", "\"6\"", "-6", "null"] {
             assert_eq!(
                 read_header(header(other).as_bytes()),
                 Err(Malformed::Line("an unsupported log version")),
@@ -2305,7 +2356,7 @@ mod tests {
     #[test]
     fn fix_verified_round_trips_every_code_check_status() {
         let all = every_code_check_status();
-        assert_eq!(all.len(), 18);
+        assert_eq!(all.len(), 20);
         let other = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared);
         for status in all {
             for event in [fix_verified(status, other), fix_verified(other, status)] {
@@ -2324,8 +2375,16 @@ mod tests {
             (
                 S::Failed(CodeCheckFailure::SwitchedOff {
                     missed: NonZeroU32::MAX,
+                    basis: SwitchBasis::Exit,
                 }),
-                r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":4294967295}}"#,
+                r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":4294967295,"basis":"Exit"}}"#,
+            ),
+            (
+                S::Failed(CodeCheckFailure::SwitchedOff {
+                    missed: nonzero(2),
+                    basis: SwitchBasis::Named,
+                }),
+                r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":2,"basis":"Named"}}"#,
             ),
             (
                 S::Unknown(UnknownCause::Outcomes),
@@ -2368,8 +2427,10 @@ mod tests {
                 r#"{"kind":"NotConfigured","reason":{"kind":"SetupChangedPlace","places":4}}"#,
             ),
             (
-                S::NotConfigured(R::TooManyPlaces { places: nonzero(5) }),
-                r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":5}}"#,
+                S::NotConfigured(R::TooManyPlaces(
+                    Sample::new(nonzero(5), nonzero(4)).expect("probed below places"),
+                )),
+                r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":5,"probed":4}}"#,
             ),
         ];
         for (status, text) in pinned {
@@ -2412,7 +2473,12 @@ mod tests {
             r#"{"kind":"Failed","failure":"Findings"}"#,
             r#"{"kind":"Failed","failure":{"kind":"Findings","missed":1}}"#,
             r#"{"kind":"Failed","failure":{"kind":"SwitchedOff"}}"#,
-            r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":4294967296}}"#,
+            r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":1}}"#,
+            r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":1,"basis":"Seen"}}"#,
+            r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":1,"basis":"exit"}}"#,
+            r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":1,"basis":null}}"#,
+            r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","basis":"Exit","missed":1}}"#,
+            r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":4294967296,"basis":"Exit"}}"#,
             r#"{"kind":"Failed","failure":{"kind":"Broken"}}"#,
             r#"{"kind":"Unknown"}"#,
             r#"{"kind":"Unknown","cause":"Broken"}"#,
@@ -2426,6 +2492,11 @@ mod tests {
             r#"{"kind":"NotConfigured","reason":{"kind":"NotRead","places":4294967296,"missed":1}}"#,
             r#"{"kind":"NotConfigured","reason":{"kind":"SetupChangedPlace","places":-1}}"#,
             r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":null}}"#,
+            r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":5}}"#,
+            r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","probed":4,"places":5}}"#,
+            r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":5,"probed":5}}"#,
+            r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":5,"probed":6}}"#,
+            r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":1,"probed":1}}"#,
             r#"{"kind":"NotConfigured","reason":{"kind":"Ignored"}}"#,
             r#"{"kind":"NotConfigured","reason":{"kind":"NotDeclared"},"places":1}"#,
             r#"{"kind":"NotConfigured","reason":{"kind":"NotRead","places":3,"missed":4}}"#,
@@ -2452,7 +2523,7 @@ mod tests {
                 Malformed::Field("places", "zero"),
             ),
             (
-                r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":0}}"#,
+                r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":0,"basis":"Exit"}}"#,
                 Malformed::Field("missed", "zero"),
             ),
             (
@@ -2472,8 +2543,28 @@ mod tests {
                 Malformed::Field("places", "zero"),
             ),
             (
-                r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":0}}"#,
+                r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":0,"probed":1}}"#,
                 Malformed::Field("places", "zero"),
+            ),
+            (
+                r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":5,"probed":0}}"#,
+                Malformed::Field("probed", "zero"),
+            ),
+            (
+                r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":5,"probed":5}}"#,
+                Malformed::Field("probed", "not fewer than the places"),
+            ),
+            (
+                r#"{"kind":"NotConfigured","reason":{"kind":"TooManyPlaces","places":5,"probed":6}}"#,
+                Malformed::Field("probed", "not fewer than the places"),
+            ),
+            (
+                r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":1}}"#,
+                Malformed::Missing("basis"),
+            ),
+            (
+                r#"{"kind":"Failed","failure":{"kind":"SwitchedOff","missed":1,"basis":"Seen"}}"#,
+                Malformed::Field("basis", "an unknown variant"),
             ),
             (
                 r#"{"kind":"NotConfigured","reason":{"kind":"NotRead","places":3,"missed":4}}"#,
@@ -2691,7 +2782,7 @@ mod tests {
     #[test]
     fn golden_patch_checked_log() {
         let golden = concat!(
-            r#"{"format":"boneli-run-log","version":5,"run":"run-8","budget":{"cost_micro_usd":5,"duration_ms":6},"previous":null}"#,
+            r#"{"format":"boneli-run-log","version":6,"run":"run-8","budget":{"cost_micro_usd":5,"duration_ms":6},"previous":null}"#,
             "\n",
             r#"{"event":"PatchChecked","check":{"kind":"Judged","limits":{"max_changed_files":25,"max_changed_lines":1000,"max_changed_bytes":42000},"verdict":{"kind":"Pass","files":1,"lines":2}},"usage":{"cost_micro_usd":0,"duration_ms":1000}}"#,
             "\n",

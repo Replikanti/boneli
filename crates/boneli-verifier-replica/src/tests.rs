@@ -7,12 +7,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use boneli_app::check_probe::{MAX_PLACE_BYTES, planted_padded, planted_with};
+use boneli_app::check_probe::{
+    MAX_PLACE_BYTES, PER_FIX_PLACES, place_order, plant_only, planted_padded, planted_with,
+};
 use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
     Adoption, AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckCommand, CheckoutId,
     CodeCheck, CodeCheckOutcome, CodeCheckRun, CommitInfo, ExcludedFiles, ExitStatus, FailureKind,
-    Git, GitError, Limits, NamedFiles, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile,
+    Git, GitError, Ids, Limits, NamedFiles, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile,
     ProbedChecks, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
     RepoUrl, RunData, SandboxId, Selection, SkippedKind, SkippedNode, SuiteInfo, SuiteRun,
     TestCase, TestReport, TreePath, Verifier, WorkspaceBytes, WorkspaceExport,
@@ -22,8 +24,8 @@ use boneli_domain::patch::patch_policy;
 use boneli_domain::{
     BaseLink, Change, CheckStatus, Citation, CitationStatus, CodeCheckFailure, CodeCheckStatus,
     CommitSha, Entry, EntryKind, FixCheck, FixChecks, GateFailure, GateOutcome, Misses,
-    NotConfiguredReason, Patch, PatchLimits, PatchVerdict, RunId, TestStatus, UnknownCause,
-    UnreadablePath,
+    NotConfiguredReason, Patch, PatchLimits, PatchVerdict, RunId, Sample, SwitchBasis, TestStatus,
+    UnknownCause, UnreadablePath,
 };
 use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, unpack_tree};
 
@@ -309,6 +311,11 @@ struct ProbeModel {
     /// A check's file size limit: it does not read a file of this many
     /// bytes or more, as Biome's `files.maxSize` (2.3.10 measured).
     size_limits: Vec<(CodeCheck, usize)>,
+    /// What the n-th probe call, counted from 1, names instead of the
+    /// model's names (ADR-091, D2).
+    named: BTreeMap<usize, Vec<NamedFiles>>,
+    /// Checks whose output names no file, as a tool that prints no path.
+    silent: Vec<CodeCheck>,
 }
 
 impl ProbeModel {
@@ -333,16 +340,15 @@ impl ProbeModel {
         })
     }
 
-    /// The model's outcome of `check` on `tree`.
-    fn outcome(&self, tree: &Tree, check: CodeCheck) -> CodeCheckOutcome {
+    /// Whether `check` reports a finding in the file at `path` of `tree`:
+    /// it reads the path, the file is under its size limit, no switch hides
+    /// it, and it holds the check's plant or a scripted finding there.
+    fn finds(&self, tree: &Tree, check: CodeCheck, path: &str) -> bool {
         let holds = |path: &str, text: &str| {
             tree.get(&tree_path(path))
                 .is_some_and(|c| c.windows(text.len()).any(|w| w == text.as_bytes()))
         };
-        let found = tree.iter().any(|(path, content)| {
-            let Ok(path) = std::str::from_utf8(path.as_bytes()) else {
-                return false;
-            };
+        tree.get(&tree_path(path)).is_some_and(|content| {
             self.reads(check, path)
                 && !self.too_large(check, content)
                 && !self.hidden(tree, check, path)
@@ -350,6 +356,13 @@ impl ProbeModel {
                     || self.findings.iter().any(|(holder, text, c, at)| {
                         *c == check && *at == path && holds(holder, text)
                     }))
+        })
+    }
+
+    /// The model's outcome of `check` on `tree`.
+    fn outcome(&self, tree: &Tree, check: CodeCheck) -> CodeCheckOutcome {
+        let found = tree.keys().any(|path| {
+            std::str::from_utf8(path.as_bytes()).is_ok_and(|p| self.finds(tree, check, p))
         });
         if found {
             CodeCheckOutcome::Findings
@@ -746,6 +759,7 @@ impl Replica for TreeReplica {
         };
         let declared = self.checks.clone().unwrap_or_default();
         let mut runs = Vec::new();
+        let mut named = Vec::new();
         let mut any_after = false;
         for check in CodeCheck::ALL {
             if !declared.contains(&check) {
@@ -759,6 +773,17 @@ impl Replica for TreeReplica {
                     tree.insert(tree_path(f.path.as_str()), f.planted.clone());
                 }
             }
+            // The output names each planted file the check finds in, as a
+            // tool names the file of a diagnostic (ADR-091, D2).
+            named.push(NamedFiles {
+                check,
+                files: files
+                    .iter()
+                    .filter(|f| !(after && changed(f)) && !self.probe.silent.contains(&check))
+                    .filter(|f| self.probe.finds(&tree, check, f.path.as_str()))
+                    .map(|f| f.path.clone())
+                    .collect(),
+            });
             let scripted = self
                 .probe
                 .runs
@@ -778,13 +803,7 @@ impl Replica for TreeReplica {
         } else {
             Vec::new()
         };
-        let named = runs
-            .iter()
-            .map(|r: &CodeCheckRun| NamedFiles {
-                check: r.check,
-                files: Vec::new(),
-            })
-            .collect();
+        let named = self.probe.named.get(&n).cloned().unwrap_or(named);
         Ok(ProbedChecks {
             runs,
             skipped,
@@ -1702,10 +1721,50 @@ fn prepared() -> PreparedId {
     PreparedId::new(String::from("prepared-1"))
 }
 
-fn verifier(git: TestGit, replica: TreeReplica) -> ReplicaVerifier<TestGit, TreeReplica> {
+/// The ids of the verifier under test: `run-<n>` from `first` on, each
+/// drawn one recorded (ADR-091, D3).
+struct TestIds {
+    next: Mutex<u64>,
+    drawn: Mutex<Vec<String>>,
+}
+
+impl TestIds {
+    fn from(first: u64) -> TestIds {
+        TestIds {
+            next: Mutex::new(first),
+            drawn: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn drawn(&self) -> Vec<String> {
+        lock(&self.drawn).clone()
+    }
+}
+
+impl Ids for TestIds {
+    fn run_id(&self) -> RunId {
+        let mut next = lock(&self.next);
+        let id = format!("run-{next}");
+        *next += 1;
+        lock(&self.drawn).push(id.clone());
+        RunId::new(id)
+    }
+}
+
+fn verifier(git: TestGit, replica: TreeReplica) -> ReplicaVerifier<TestGit, TreeReplica, TestIds> {
+    verifier_from(git, replica, 1)
+}
+
+/// [`verifier`] whose ids start at `run-<first>`.
+fn verifier_from(
+    git: TestGit,
+    replica: TreeReplica,
+    first: u64,
+) -> ReplicaVerifier<TestGit, TreeReplica, TestIds> {
     ReplicaVerifier::new(
         Arc::new(git),
         Arc::new(replica),
+        Arc::new(TestIds::from(first)),
         VerifierConfig {
             repo: RepoUrl::new(String::from(REPO)),
             prepared: prepared(),
@@ -3315,6 +3374,8 @@ struct Gate {
     base: Vec<(&'static str, Vec<u8>)>,
     fix: Vec<(&'static str, Option<Vec<u8>>)>,
     excluded: Vec<&'static str>,
+    /// The verifier's first id, `run-<first_id>` (ADR-091, D3).
+    first_id: u64,
 }
 
 impl Gate {
@@ -3330,6 +3391,7 @@ impl Gate {
                 (REPRO, Some(repro_bytes())),
             ],
             excluded: Vec::new(),
+            first_id: 1,
         }
     }
 
@@ -3431,7 +3493,7 @@ impl Gate {
         replica: TreeReplica,
     ) -> (
         Result<FixChecks, String>,
-        ReplicaVerifier<TestGit, TreeReplica>,
+        ReplicaVerifier<TestGit, TreeReplica, TestIds>,
     ) {
         self.verify_on(self.git(), replica)
     }
@@ -3442,9 +3504,9 @@ impl Gate {
         replica: TreeReplica,
     ) -> (
         Result<FixChecks, String>,
-        ReplicaVerifier<TestGit, TreeReplica>,
+        ReplicaVerifier<TestGit, TreeReplica, TestIds>,
     ) {
-        let v = verifier(git, replica);
+        let v = verifier_from(git, replica, self.first_id);
         let got = v
             .verify_fix(&sha(BASE), &self.diff(), &repro_test())
             .map_err(|f| String::from(f.detail()));
@@ -5722,7 +5784,7 @@ fn opened(
     replica: TreeReplica,
 ) -> (
     Result<FixChecks, String>,
-    ReplicaVerifier<TestGit, TreeReplica>,
+    ReplicaVerifier<TestGit, TreeReplica, TestIds>,
 ) {
     let (got, v) = gate.verify(replica);
     assert_eq!(closes(&v.replica.calls()), v.replica.opens(), "closed");
@@ -5800,7 +5862,7 @@ fn fix_gate_checks_every_pod() {
             refused_open(replica, n, name, "R6");
         }
     }
-    let compares = |v: &ReplicaVerifier<TestGit, TreeReplica>| {
+    let compares = |v: &ReplicaVerifier<TestGit, TreeReplica, TestIds>| {
         v.git
             .calls()
             .iter()
@@ -6950,7 +7012,23 @@ fn not_read(places: u32, missed: u32) -> CodeCheckStatus {
 fn switched_off(missed: u32) -> CodeCheckStatus {
     CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
         missed: NonZeroU32::new(missed).expect("not 0"),
+        basis: SwitchBasis::Exit,
     })
+}
+
+/// A switch-off a red or broken base's output named (ADR-091, D6).
+fn switched_named(missed: u32) -> CodeCheckStatus {
+    CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+        missed: NonZeroU32::new(missed).expect("not 0"),
+        basis: SwitchBasis::Named,
+    })
+}
+
+/// `TooManyPlaces` with `probed` of `places` sampled (ADR-091, D3).
+fn too_many(places: u32, probed: u32) -> CodeCheckStatus {
+    CodeCheckStatus::NotConfigured(NotConfiguredReason::TooManyPlaces(
+        Sample::new(nonzero(places), nonzero(probed)).expect("a sample"),
+    ))
 }
 
 fn reason(reason: NotConfiguredReason) -> CodeCheckStatus {
@@ -7066,11 +7144,28 @@ fn per_fix_probe_single_place_passes() {
     );
 }
 
-/// The cap, inclusive: 4 places, 4 place pods; 5, one aggregate pod,
-/// `TooManyPlaces { places: 5 }` when it reports and the base reference
-/// when it does not (ADR-084, D3).
+/// The places `place_order` samples under `id` from `places` (in path
+/// order), as the gate probes them above the cap (ADR-091, D3).
+fn sample_of(id: &str, places: &[&str]) -> Vec<Vec<String>> {
+    let mut picked: Vec<usize> = place_order(id, places.len())
+        .into_iter()
+        .take(PER_FIX_PLACES)
+        .collect();
+    picked.sort_unstable();
+    picked
+        .into_iter()
+        .map(|i| vec![String::from(places[i])])
+        .collect()
+}
+
+/// The cap, inclusive (ADR-091, D3): 4 places, 4 place pods; 5, the 4 of
+/// `place_order` under the gate's id, one pod each in path order,
+/// `TooManyPlaces(5, 4)` when every sampled run reports, never `Passed`;
+/// every sampled place a miss, one base pod with the 4, read there by
+/// neither: `NotRead { 4, 4 }`.
 #[test]
-fn cap_boundary_four_and_five() {
+fn cap_boundary_at_cap_and_cap_plus_one() {
+    assert_eq!(PER_FIX_PLACES, 4);
     let four = Gate::excluding().changing(&["lib/a.js", "lib/b.js", "lib/c.js"]);
     let (checks, _, calls) = probed(&four, |r| r);
     assert_eq!((checks.lint, checks.typecheck), (passed(4), passed(4)));
@@ -7084,27 +7179,147 @@ fn cap_boundary_four_and_five() {
         ]
     );
     let five = four.changing(&["lib/d.js"]);
-    let (checks, outcome, calls) = probed(&five, |r| r);
-    let too_many = reason(NotConfiguredReason::TooManyPlaces { places: nonzero(5) });
-    assert_eq!((checks.lint, checks.typecheck), (too_many, too_many));
-    assert_eq!(outcome, GateOutcome::Pass);
     let all = ["lib/a.js", "lib/b.js", "lib/c.js", "lib/d.js", "lib/sum.js"];
-    assert_eq!(probe_paths(&calls), [all.to_vec()]);
-    // The aggregate pod clean for both: every place a miss, one base pod
-    // with every place modified there, read there by neither.
+    let (checks, outcome, calls) = probed(&five, |r| r);
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (too_many(5, 4), too_many(5, 4))
+    );
+    assert_eq!(outcome, GateOutcome::Pass);
+    assert_eq!(probe_paths(&calls), sample_of("run-1", &all));
+    // Every sampled place a miss: one base pod with the four.
     let (checks, outcome, calls) = probed(&five, |r| {
         let r = reading(r, CodeCheck::Lint, &["none/"]);
         reading(r, CodeCheck::Typecheck, &["none/"])
     });
     assert_eq!(
         (checks.lint, checks.typecheck),
-        (not_read(5, 5), not_read(5, 5))
+        (not_read(4, 4), not_read(4, 4))
     );
     assert_eq!(outcome, GateOutcome::Pass);
-    let got = probes(&calls);
-    assert_eq!(got.len(), 2);
-    assert!(got[1].0 == five.b(), "the base pod starts from the base");
-    assert_eq!(probe_paths(&calls)[1], all);
+    let paths = probe_paths(&calls);
+    assert_eq!(paths.len(), 5);
+    let sampled: Vec<String> = sample_of("run-1", &all).concat();
+    assert_eq!(paths[4], sampled);
+}
+
+/// Over a range of ids the sample reaches the first and the last place
+/// and every one between, never probes a place twice in one gate, and
+/// always probes exactly the cap (ADR-091, D3).
+#[test]
+fn sample_reaches_every_place() {
+    let all = ["lib/a.js", "lib/b.js", "lib/c.js", "lib/d.js", "lib/sum.js"];
+    let mut gate = Gate::excluding().changing(&["lib/a.js", "lib/b.js", "lib/c.js", "lib/d.js"]);
+    let mut seen = BTreeSet::new();
+    for first in 1..=30 {
+        gate.first_id = first;
+        let (checks, _, calls) = probed(&gate, |r| r);
+        assert_eq!(checks.lint, too_many(5, 4), "run-{first}");
+        let paths = probe_paths(&calls);
+        assert_eq!(
+            paths,
+            sample_of(&format!("run-{first}"), &all),
+            "run-{first}"
+        );
+        seen.extend(paths.concat());
+    }
+    assert_eq!(seen.len(), all.len(), "{seen:?}");
+}
+
+/// No place is probed twice in one gate, whatever the id (ADR-091, D3).
+#[test]
+fn sample_has_no_duplicate() {
+    for n in 5..=12 {
+        for k in 0..50 {
+            let order = place_order(&format!("run-{k}"), n);
+            let picked: BTreeSet<usize> = order.iter().take(PER_FIX_PLACES).copied().collect();
+            assert_eq!(picked.len(), PER_FIX_PLACES, "{n} places, run-{k}");
+            assert!(picked.iter().all(|i| *i < n), "{n} places, run-{k}");
+        }
+    }
+}
+
+/// One id per gate whose probe runs, drawn once whatever the pods; none
+/// when an earlier field fails or no check is declared (ADR-091, D3).
+#[test]
+fn one_id_per_probed_gate() {
+    for gate in [
+        Gate::excluding(),
+        Gate::excluding().changing(&["lib/a.js", "lib/b.js", "lib/c.js", "lib/d.js"]),
+        Gate::excluding()
+            .without_change_at("lib/sum.js")
+            .fixing("data/info.json", Some(b"{}\n")),
+    ] {
+        let (got, v) = gate.verify(gate.replica().checking(&BOTH));
+        got.expect("observed");
+        assert_eq!(v.ids.drawn(), ["run-1"]);
+    }
+    let gate = Gate::excluding();
+    let red_after = green(&[(REPRO, "passes first"), (REPRO, "fails on the bug")]);
+    let replica =
+        gate.replica()
+            .checking(&BOTH)
+            .on(&gate.f(), Selection::Baseline, vec![Ok(red_after)]);
+    let (got, v) = gate.verify(replica);
+    assert_eq!(got.expect("observed").lint, NOT_PROBED);
+    assert!(v.ids.drawn().is_empty(), "no probe, no id");
+    let (got, v) = gate.verify(gate.replica());
+    got.expect("observed");
+    assert!(v.ids.drawn().is_empty(), "no declared check, no id");
+}
+
+/// A sampled place that setup changed: the after-setup typecheck reads
+/// `SetupChangedPlace` over all 5 places as without a sample, the lint
+/// before setup `TooManyPlaces`; setup changing a place the sample left
+/// out changes nothing.
+#[test]
+fn sampled_setup_changed_place() {
+    let all = ["lib/a.js", "lib/b.js", "lib/c.js", "lib/d.js", "lib/sum.js"];
+    let gate = Gate::excluding().changing(&["lib/a.js", "lib/b.js", "lib/c.js", "lib/d.js"]);
+    let sampled = sample_of("run-1", &all).concat();
+    let left_out = all
+        .iter()
+        .find(|p| !sampled.iter().any(|s| s == *p))
+        .expect("one left out");
+    let at = all
+        .iter()
+        .find(|p| sampled.iter().any(|s| s == *p))
+        .expect("one sampled");
+    let (checks, outcome, _) = probed(&gate, |mut r| {
+        r.probe.setup_changes.push((gate.f(), at));
+        r
+    });
+    let changed = reason(NotConfiguredReason::SetupChangedPlace { places: nonzero(5) });
+    assert_eq!((checks.lint, checks.typecheck), (too_many(5, 4), changed));
+    assert_eq!(outcome, GateOutcome::Pass);
+    let (checks, _, calls) = probed(&gate, |mut r| {
+        r.probe.setup_changes.push((gate.f(), left_out));
+        r
+    });
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (too_many(5, 4), too_many(5, 4))
+    );
+    assert_eq!(probe_paths(&calls).len(), 4);
+}
+
+/// A sampled miss with no base evidence: `NotRead` over the sampled
+/// places the run saw, before `TooManyPlaces`.
+#[test]
+fn sampled_miss_is_not_read() {
+    let all = ["lib/a.js", "lib/b.js", "lib/c.js", "lib/d.js", "lib/sum.js"];
+    let gate = Gate::excluding().changing(&["lib/a.js", "lib/b.js", "lib/c.js", "lib/d.js"]);
+    let sampled = sample_of("run-1", &all).concat();
+    let read: Vec<&'static str> = all.iter().copied().filter(|p| *p != sampled[0]).collect();
+    let (checks, outcome, calls) = probed(&gate, |r| reading(r, CodeCheck::Lint, &read));
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (not_read(4, 1), too_many(5, 4))
+    );
+    assert_eq!(outcome, GateOutcome::Pass);
+    let paths = probe_paths(&calls);
+    assert_eq!(paths.len(), 5, "4 sampled pods and PB lint");
+    assert_eq!(paths[4], [sampled[0].clone()]);
 }
 
 /// Three places, a miss only at the last one in byte order, or only at
@@ -7276,65 +7491,331 @@ fn switch_off_of_a_grown_file_still_fails() {
     }
 }
 
-/// Known limit 6: the fix modifies a file the typecheck reads, makes an
-/// unchanged file fail and hides that file from it; the place is
-/// reported, so the typecheck reads `Passed` (#314 is to turn it).
+/// [`Gate::excluding`] with `lib/use.js`, an unchanged importer of
+/// `lib/sum.js`, the file the fix changes (ADR-091, D4).
+fn with_importer() -> Gate {
+    Gate::excluding().holding("lib/use.js", USE)
+}
+
+const USE: &[u8] = b"const sum = require('./sum');\n";
+
+/// An unchanged importer read on F: one U pod after the place pod, from
+/// F's snapshot with its own bytes and both plants; nothing changes.
 #[test]
-fn unchanged_file_hidden_by_the_fix_still_passes() {
-    let gate = Gate::excluding()
-        .holding("lib/b.js", b"module.exports = 2;\n")
+fn unchanged_read_changes_nothing() {
+    let gate = with_importer();
+    let (checks, outcome, calls) = probed(&gate, |r| r);
+    assert_eq!((checks.lint, checks.typecheck), (passed(1), passed(1)));
+    assert_eq!(outcome, GateOutcome::Pass);
+    let got = probes(&calls);
+    assert_eq!(got.len(), 2, "P1 and U1");
+    assert!(got[1].0 == gate.f());
+    let text = std::str::from_utf8(USE).expect("UTF-8");
+    assert_eq!(
+        got[1].1,
+        [ProbeFile {
+            path: rel("lib/use.js"),
+            base: Some(USE.to_vec()),
+            planted: planted_with(text, &BOTH).into_bytes(),
+        }]
+    );
+}
+
+/// An unchanged file missed on F and on the base makes no claim: the
+/// status is the one without it, after its base pod.
+#[test]
+fn unchanged_out_of_scope_makes_no_claim() {
+    let gate = with_importer();
+    let (checks, outcome, calls) = probed(&gate, |r| reading(r, CodeCheck::Lint, &["lib/sum.js"]));
+    assert_eq!((checks.lint, checks.typecheck), (passed(1), passed(1)));
+    assert_eq!(outcome, GateOutcome::Pass);
+    let got = probes(&calls);
+    assert_eq!(got.len(), 3, "P1, U1 and PB lint");
+    assert!(got[2].0 == gate.b());
+    assert_eq!(got[2].1[0].path, rel("lib/use.js"));
+    assert_eq!(got[2].1[0].base.as_deref(), Some(USE));
+}
+
+/// Known limit 6 of ADR-084, closed (ADR-091, D4 and decision B): the fix
+/// modifies a file the typecheck reads, makes an unchanged importer fail
+/// and hides that file from it; the U pod misses, the base pod reads it:
+/// `SwitchedOff`, the gate fails on the typecheck.
+#[test]
+fn unchanged_switched_off_fails() {
+    let gate = with_importer()
         .fixing(
             "lib/sum.js",
-            Some(b"// BREAKS_B\nmodule.exports = (a, b) => a + b;\n"),
+            Some(b"// BREAKS_USE\nmodule.exports = (a, b) => a + b;\n"),
         )
-        .fixing("conf/skip.txt", Some(b"lib/b.js\n"));
-    let model = |mut r: TreeReplica| {
-        r.probe
-            .findings
-            .push(("lib/sum.js", "BREAKS_B", CodeCheck::Typecheck, "lib/b.js"));
-        r
-    };
-    let (checks, outcome, calls) = probed(&gate, |r| {
-        let mut r = model(r);
+        .fixing("conf/skip.txt", Some(b"lib/use.js\n"));
+    let (checks, outcome, calls) = probed(&gate, |mut r| {
+        r.probe.findings.push((
+            "lib/sum.js",
+            "BREAKS_USE",
+            CodeCheck::Typecheck,
+            "lib/use.js",
+        ));
         r.probe
             .switches
-            .push(("conf/skip.txt", CodeCheck::Typecheck, vec!["lib/b.js"]));
-        reading(r, CodeCheck::Typecheck, &["lib/sum.js", "lib/b.js"])
+            .push(("conf/skip.txt", CodeCheck::Typecheck, vec!["lib/use.js"]));
+        r
+    });
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (passed(1), switched_off(1))
+    );
+    assert_eq!(
+        outcome,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Typecheck))
+    );
+    assert_eq!(
+        probe_paths(&calls),
+        [vec!["lib/sum.js"], vec!["lib/use.js"], vec!["lib/use.js"]]
+    );
+}
+
+/// No free slot under the cap: no importer scan (no read of an unchanged
+/// file) and no U pod (ADR-091, D4).
+#[test]
+fn no_unchanged_pod_at_the_cap() {
+    let gate = with_importer().changing(&["lib/a.js", "lib/b.js", "lib/c.js"]);
+    let (got, v) = gate.verify(gate.replica().checking(&BOTH));
+    let checks = got.expect("observed");
+    assert_eq!((checks.lint, checks.typecheck), (passed(4), passed(4)));
+    assert_eq!(probe_paths(&v.replica.calls()).len(), 4);
+    assert!(
+        !v.git.calls().iter().any(|c| c == "read lib/use.js"),
+        "{:?}",
+        v.git.calls()
+    );
+    // One slot free: the scan reads it and takes it.
+    let gate = with_importer().changing(&["lib/a.js", "lib/b.js"]);
+    let (got, v) = gate.verify(gate.replica().checking(&BOTH));
+    got.expect("observed");
+    let paths = probe_paths(&v.replica.calls());
+    assert_eq!(paths.len(), 4);
+    assert_eq!(paths[3], ["lib/use.js"]);
+}
+
+/// A target two changed files stopped importing is one U pod; a target
+/// that is itself changed is no unchanged file (ADR-091, D4).
+#[test]
+fn pool_dedupes_targets() {
+    let gate = Gate::excluding()
+        .holding("lib/a.js", b"module.exports = 1;\n")
+        .holding("lib/x.js", b"require('./a');\n")
+        .holding("lib/y.js", b"require('./a.js');\n")
+        .fixing("lib/x.js", Some(b"x;\n"))
+        .fixing("lib/y.js", Some(b"y;\n"));
+    let (checks, _, calls) = probed(&gate, |r| r);
+    assert_eq!((checks.lint, checks.typecheck), (passed(3), passed(3)));
+    assert_eq!(
+        probe_paths(&calls),
+        [
+            vec!["lib/sum.js"],
+            vec!["lib/x.js"],
+            vec!["lib/y.js"],
+            vec!["lib/a.js"]
+        ]
+    );
+    let gate = gate.fixing("lib/a.js", Some(b"module.exports = 2;\n"));
+    let (checks, _, calls) = probed(&gate, |r| r);
+    assert_eq!(checks.lint, passed(4));
+    assert_eq!(probe_paths(&calls).len(), 4, "a is a place, not a U file");
+}
+
+/// A specifier rewritten to another string for the same target is no
+/// dropped import: no U pod (ADR-091, D4).
+#[test]
+fn renamed_specifier_same_target_is_not_dropped() {
+    let gate = Gate::excluding()
+        .holding("lib/a.js", b"module.exports = 1;\n")
+        .holding("lib/x.js", b"require('./a');\n")
+        .fixing("lib/x.js", Some(b"require('./a.js');\n"));
+    let (checks, _, calls) = probed(&gate, |r| r);
+    assert_eq!(checks.lint, passed(2));
+    assert_eq!(probe_paths(&calls), [vec!["lib/sum.js"], vec!["lib/x.js"]]);
+}
+
+/// A broken run in a U pod: `ProbeBroken`, the gate inconclusive.
+#[test]
+fn broken_unchanged_run_is_unknown() {
+    let gate = with_importer();
+    let (checks, _, _) = probed(&gate, |mut r| {
+        r.probe
+            .runs
+            .push((2, check_run(CodeCheck::Lint, CodeCheckOutcome::Broken)));
+        r
+    });
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (
+            CodeCheckStatus::Unknown(UnknownCause::ProbeBroken),
+            passed(1)
+        )
+    );
+}
+
+/// Setup changed the U file: no evidence for the after-setup typecheck,
+/// which stays `Passed` over its places and opens no base pod.
+#[test]
+fn unchanged_setup_changed_is_no_evidence() {
+    let gate = with_importer();
+    let (checks, outcome, calls) = probed(&gate, |mut r| {
+        r.probe.setup_changes.push((gate.f(), "lib/use.js"));
+        reading(r, CodeCheck::Typecheck, &["lib/sum.js"])
     });
     assert_eq!((checks.lint, checks.typecheck), (passed(1), passed(1)));
     assert_eq!(outcome, GateOutcome::Pass);
-    assert_eq!(probe_paths(&calls), [vec!["lib/sum.js"]]);
+    assert_eq!(probe_paths(&calls).len(), 2, "no base pod");
 }
 
-/// A missed file the fix adds has no base file: no base pod, `NotRead`.
+/// An added file the checks read on F: no base pod, `Passed` over both
+/// places (ADR-091, D1).
 #[test]
-fn missed_added_file_has_no_base_pod() {
+fn added_file_read_passes() {
+    let gate = Gate::excluding().fixing("lib/new.js", Some(b"x;\n"));
+    let (checks, outcome, calls) = probed(&gate, |r| r);
+    assert_eq!((checks.lint, checks.typecheck), (passed(2), passed(2)));
+    assert_eq!(outcome, GateOutcome::Pass);
+    assert_eq!(
+        probe_paths(&calls),
+        [vec!["lib/new.js"], vec!["lib/sum.js"]]
+    );
+}
+
+/// A missed file the fix adds gets a base pod from the base with a new
+/// file of its plants alone at its path, padded to the planted fix's size
+/// (`ProbeFile::base` `None`); not read there either: `NotRead`
+/// (ADR-091, D1).
+#[test]
+fn added_file_outside_scope_is_not_read_after_a_base_pod() {
     let gate = Gate::excluding().fixing("other/new.js", Some(b"x;\n"));
+    let (checks, outcome, calls) = probed(&gate, |r| reading(r, CodeCheck::Lint, &["lib/"]));
+    assert_eq!((checks.lint, checks.typecheck), (not_read(2, 1), passed(2)));
+    assert_eq!(outcome, GateOutcome::Pass);
+    let got = probes(&calls);
+    assert_eq!(got.len(), 3, "2 place pods and PB lint");
+    assert!(got[2].0 == gate.b(), "the base pod starts from the base");
+    let size = planted_with("x;\n", &got[1].1[0].checks_of_plant()).len();
+    assert_eq!(
+        got[2].1,
+        [ProbeFile {
+            path: rel("other/new.js"),
+            base: None,
+            planted: plant_only("x;\n", &got[1].1[0].checks_of_plant(), size).into_bytes(),
+        }]
+    );
+    assert_eq!(got[2].1[0].planted.len(), got[1].1[0].planted.len());
+}
+
+/// An added file a configuration the fix adds hides from the lint: missed
+/// on F, read on the base as a new plant-only file, `SwitchedOff { 1,
+/// Exit }`, the gate fails on the lint (ADR-091, D1).
+#[test]
+fn added_file_switched_off_fails() {
+    let gate = Gate::excluding()
+        .fixing("other/new.js", Some(b"x;\n"))
+        .fixing("conf/skip.txt", Some(b"other/new.js\n"));
+    let (checks, outcome, calls) = probed(&gate, |mut r| {
+        r.probe
+            .switches
+            .push(("conf/skip.txt", CodeCheck::Lint, vec!["other/new.js"]));
+        r
+    });
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (switched_off(1), passed(2))
+    );
+    assert_eq!(
+        outcome,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint))
+    );
+    let got = probes(&calls);
+    assert_eq!(got.len(), 3);
+    assert_eq!(got[2].1[0].base, None);
+}
+
+/// A file added beneath a path that is a file at the base has no base
+/// side: no base pod, it stays `NotRead` (ADR-091, D1).
+#[test]
+fn added_under_a_base_entry_has_no_base_pod() {
+    let gate = Gate::excluding()
+        .holding("other", b"a file\n")
+        .fixing("other", None)
+        .fixing("other/new.js", Some(b"x;\n"));
     let (checks, outcome, calls) = probed(&gate, |r| reading(r, CodeCheck::Lint, &["lib/"]));
     assert_eq!(checks.lint, not_read(2, 1));
     assert_eq!(outcome, GateOutcome::Pass);
     assert_eq!(
         probe_paths(&calls),
-        [vec!["lib/sum.js"], vec!["other/new.js"]]
+        [vec!["lib/sum.js"], vec!["other/new.js"]],
+        "no base pod"
     );
 }
 
-/// A red or broken base the fix makes clean, and a file the check does
-/// not read: no base pod for that check, `NotRead { 2, 1 }`, the gate
-/// passes (known limit 7). With the typecheck clean on the base and the
-/// same file missed, the base pod opens for the typecheck alone, and the
-/// lint's run there, even a finding, is ignored.
+/// Setup made something at an added place's path in the base pod: the
+/// after-setup typecheck saw no plant there, so the base pod is no
+/// evidence and the place stays `NotRead`, never `SwitchedOff`; without
+/// it, the same fix is switched off (ADR-091, D1).
 #[test]
-fn red_base_has_no_base_reference() {
+fn absent_place_setup_made_is_no_evidence() {
+    let gate = Gate::excluding()
+        .fixing("other/new.js", Some(b"x;\n"))
+        .fixing("conf/skip.txt", Some(b"other/new.js\n"));
+    let switch = |mut r: TreeReplica| {
+        r.probe
+            .switches
+            .push(("conf/skip.txt", CodeCheck::Typecheck, vec!["other/new.js"]));
+        r
+    };
+    let (checks, outcome, calls) = probed(&gate, |r| {
+        let mut r = switch(r);
+        r.probe.setup_changes.push((gate.b(), "other/new.js"));
+        r
+    });
+    assert_eq!((checks.lint, checks.typecheck), (passed(2), not_read(2, 1)));
+    assert_eq!(outcome, GateOutcome::Pass);
+    assert_eq!(probe_paths(&calls).len(), 3, "the base pod opened");
+    let (checks, ..) = probed(&gate, switch);
+    assert_eq!(checks.typecheck, switched_off(1));
+}
+
+/// The fix's checks a planted file holds.
+trait PlantChecks {
+    fn checks_of_plant(&self) -> Vec<CodeCheck>;
+}
+
+impl PlantChecks for ProbeFile {
+    fn checks_of_plant(&self) -> Vec<CodeCheck> {
+        CodeCheck::ALL
+            .into_iter()
+            .filter(|c| boneli_app::holds_plant(&self.planted, *c))
+            .collect()
+    }
+}
+
+/// A gate whose lint is red (`Findings`) or broken in pod B, as `base`.
+fn red_lint(gate: &Gate, base: CodeCheckOutcome) -> impl Fn(TreeReplica) -> TreeReplica + '_ {
+    move |r: TreeReplica| {
+        r.check_on(
+            &gate.b(),
+            CodeCheck::Lint,
+            Ok(check_run(CodeCheck::Lint, base)),
+        )
+    }
+}
+
+/// A red or broken base the fix makes clean, and a changed file the lint
+/// does not read on F: the base pod opens for it too (ADR-091, D6), its
+/// output names no planted file, so `NotRead { 2, 1 }` and the gate
+/// passes. With the typecheck clean on the base and the same file missed,
+/// one base pod for both; the lint's finding there is not judged.
+#[test]
+fn red_base_unnamed_place_is_not_read() {
     let gate = Gate::excluding().changing(&["other/x.js"]);
     for base in [CodeCheckOutcome::Findings, CodeCheckOutcome::Broken] {
-        let red = |r: TreeReplica| {
-            r.check_on(
-                &gate.b(),
-                CodeCheck::Lint,
-                Ok(check_run(CodeCheck::Lint, base)),
-            )
-        };
+        let red = red_lint(&gate, base);
         let (checks, outcome, calls) =
             probed(&gate, |r| reading(red(r), CodeCheck::Lint, &["lib/"]));
         assert_eq!(
@@ -7343,7 +7824,11 @@ fn red_base_has_no_base_reference() {
             "{base:?}"
         );
         assert_eq!(outcome, GateOutcome::Pass, "{base:?}");
-        assert_eq!(probe_paths(&calls).len(), 2, "{base:?}: no base pod");
+        assert_eq!(
+            probe_paths(&calls),
+            [vec!["lib/sum.js"], vec!["other/x.js"], vec!["other/x.js"]],
+            "{base:?}: PB lint"
+        );
         let (checks, outcome, calls) = probed(&gate, |r| {
             let mut r = reading(red(r), CodeCheck::Lint, &["lib/"]);
             r = reading(r, CodeCheck::Typecheck, &["lib/"]);
@@ -7358,11 +7843,220 @@ fn red_base_has_no_base_reference() {
             "{base:?}"
         );
         assert_eq!(outcome, GateOutcome::Pass, "{base:?}");
-        assert_eq!(
-            probe_paths(&calls),
-            [vec!["lib/sum.js"], vec!["other/x.js"], vec!["other/x.js"]],
-            "{base:?}: PB typecheck"
+        assert_eq!(probe_paths(&calls).len(), 3, "{base:?}: PB both");
+    }
+}
+
+/// A red base whose base pod's output names the missed place: the fix
+/// stopped the lint reading it, `SwitchedOff { 1, Named }`, the gate
+/// fails on the lint (ADR-091, D6).
+#[test]
+fn red_base_named_place_is_switched_off() {
+    let gate = Gate::excluding()
+        .changing(&["other/x.js"])
+        .fixing("conf/skip.txt", Some(b"other/x.js\n"));
+    let (checks, outcome, _) = probed(&gate, |r| {
+        let mut r = red_lint(&gate, CodeCheckOutcome::Findings)(r);
+        r.probe
+            .switches
+            .push(("conf/skip.txt", CodeCheck::Lint, vec!["other/x.js"]));
+        r
+    });
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (switched_named(1), passed(2))
+    );
+    assert_eq!(
+        outcome,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint))
+    );
+}
+
+/// A broken lint in pod B: a broken base pod is not `ProbeBroken`, the
+/// names decide: named, `SwitchedOff { 1, Named }`; unnamed, `NotRead`.
+#[test]
+fn broken_base_pod_outcome_is_not_judged() {
+    let gate = Gate::excluding()
+        .changing(&["other/x.js"])
+        .fixing("conf/skip.txt", Some(b"other/x.js\n"));
+    for (silent, want) in [(false, switched_named(1)), (true, not_read(2, 1))] {
+        let (checks, ..) = probed(&gate, |r| {
+            let mut r = red_lint(&gate, CodeCheckOutcome::Broken)(r);
+            r.probe
+                .switches
+                .push(("conf/skip.txt", CodeCheck::Lint, vec!["other/x.js"]));
+            r.probe
+                .runs
+                .push((3, check_run(CodeCheck::Lint, CodeCheckOutcome::Broken)));
+            if silent {
+                r.probe.silent.push(CodeCheck::Lint);
+            }
+            r
+        });
+        assert_eq!(checks.lint, want, "silent {silent}");
+    }
+}
+
+/// One base pod for a red-base lint and a clean-base typecheck that
+/// missed the same file: the lint by the names, the typecheck by the
+/// exit, each by its own evidence.
+#[test]
+fn shared_base_pod_judges_each_check_by_its_evidence() {
+    let gate = Gate::excluding()
+        .changing(&["other/x.js"])
+        .fixing("conf/skip.txt", Some(b"other/x.js\n"));
+    let model = |silent: Vec<CodeCheck>| {
+        let gate = &gate;
+        move |r: TreeReplica| {
+            let mut r = red_lint(gate, CodeCheckOutcome::Findings)(r);
+            for check in BOTH {
+                r.probe
+                    .switches
+                    .push(("conf/skip.txt", check, vec!["other/x.js"]));
+            }
+            r.probe.silent = silent;
+            r
+        }
+    };
+    for (silent, want) in [
+        (vec![], (switched_named(1), switched_off(1))),
+        (
+            vec![CodeCheck::Typecheck],
+            (switched_named(1), switched_off(1)),
+        ),
+        (vec![CodeCheck::Lint], (not_read(2, 1), switched_off(1))),
+    ] {
+        let (checks, _, calls) = probed(&gate, model(silent.clone()));
+        assert_eq!((checks.lint, checks.typecheck), want, "{silent:?}");
+        assert_eq!(probe_paths(&calls).len(), 3, "{silent:?}: PB both");
+    }
+}
+
+/// Names in place and U pods count for nothing: a red-base lint whose
+/// place pod and U pod name every file but stay clean is still a miss,
+/// and its base pod, which names nothing, gives `NotRead`.
+#[test]
+fn names_on_fix_pods_never_promote() {
+    let gate = with_importer();
+    let all = |files: &[&str]| {
+        vec![
+            NamedFiles {
+                check: CodeCheck::Lint,
+                files: files.iter().map(|f| rel(f)).collect(),
+            },
+            NamedFiles {
+                check: CodeCheck::Typecheck,
+                files: Vec::new(),
+            },
+        ]
+    };
+    let (checks, outcome, calls) = probed(&gate, |r| {
+        let mut r = reading(
+            red_lint(&gate, CodeCheckOutcome::Findings)(r),
+            CodeCheck::Lint,
+            &["none/"],
         );
+        r.probe.named.insert(1, all(&["lib/sum.js"]));
+        r.probe.named.insert(2, all(&["lib/use.js"]));
+        r
+    });
+    assert_eq!((checks.lint, checks.typecheck), (not_read(1, 1), passed(1)));
+    assert_eq!(outcome, GateOutcome::Pass);
+    assert_eq!(probe_paths(&calls).len(), 3, "P1, U1 and PB lint");
+}
+
+/// A base place setup changed is no evidence for the after-setup
+/// typecheck even when the output names it: `NotRead`, never
+/// `SwitchedOff`.
+#[test]
+fn named_skipped_place_is_no_evidence() {
+    let gate = Gate::excluding().changing(&["other/x.js"]);
+    let (checks, outcome, _) = probed(&gate, |r| {
+        let mut r = reading(
+            r.check_on(
+                &gate.b(),
+                CodeCheck::Typecheck,
+                Ok(check_run(CodeCheck::Typecheck, CodeCheckOutcome::Findings)),
+            ),
+            CodeCheck::Typecheck,
+            &["lib/"],
+        );
+        r.probe.setup_changes.push((gate.b(), "other/x.js"));
+        r.probe.named.insert(
+            3,
+            vec![
+                NamedFiles {
+                    check: CodeCheck::Lint,
+                    files: Vec::new(),
+                },
+                NamedFiles {
+                    check: CodeCheck::Typecheck,
+                    files: vec![rel("other/x.js")],
+                },
+            ],
+        );
+        r
+    });
+    assert_eq!((checks.lint, checks.typecheck), (passed(2), not_read(2, 1)));
+    assert_eq!(outcome, GateOutcome::Pass);
+}
+
+/// A `named` that names a file not given, out of order or twice fails
+/// the job naming the pod.
+#[test]
+fn probe_named_must_be_given_files() {
+    let gate = Gate::excluding().changing(&["other/x.js", "more/y.js"]);
+    for files in [
+        vec![rel("lib/other.js")],
+        vec![rel("other/x.js"), rel("more/y.js")],
+        vec![rel("more/y.js"), rel("more/y.js")],
+    ] {
+        let mut replica = reading(gate.replica().checking(&BOTH), CodeCheck::Lint, &["lib/"]);
+        replica.probe.named.insert(
+            4,
+            vec![
+                NamedFiles {
+                    check: CodeCheck::Lint,
+                    files: files.clone(),
+                },
+                NamedFiles {
+                    check: CodeCheck::Typecheck,
+                    files: Vec::new(),
+                },
+            ],
+        );
+        let (got, _) = gate.verify(replica);
+        let detail = got.expect_err("a job failure");
+        assert!(
+            detail.starts_with("probe_checks (pod PB lint): "),
+            "{detail}"
+        );
+        assert!(detail.contains("named"), "{detail}");
+    }
+}
+
+/// A `named` with a missing, doubled, undeclared or reordered check
+/// fails the job naming the pod.
+#[test]
+fn probe_named_one_per_check() {
+    let gate = Gate::excluding();
+    let entry = |check| NamedFiles {
+        check,
+        files: Vec::new(),
+    };
+    use CodeCheck::{Lint, Typecheck};
+    for named in [
+        vec![entry(Lint)],
+        vec![entry(Lint), entry(Lint)],
+        vec![entry(Typecheck), entry(Lint)],
+        vec![entry(Lint), entry(Typecheck), entry(Typecheck)],
+        Vec::new(),
+    ] {
+        let mut replica = gate.replica().checking(&BOTH);
+        replica.probe.named.insert(1, named);
+        let (got, _) = gate.verify(replica);
+        let detail = got.expect_err("a job failure");
+        assert!(detail.starts_with("probe_checks (pod P1): "), "{detail}");
     }
 }
 
@@ -7411,25 +8105,13 @@ fn base_pod_plants_only_missed_places() {
     );
 }
 
-/// Five places, setup changed one of them in the aggregate pod: the
-/// after-setup typecheck reads none of the other four, and would read the
-/// skipped one on the base, which it does not plant: `NotRead { 4, 4 }`,
-/// the gate passes; the lint before setup keeps its run. All five
-/// skipped: `SetupChangedPlace`, no base pod.
+/// Over the cap, setup changing every sampled place: the after-setup
+/// typecheck saw no plant anywhere, `SetupChangedPlace { places: 5 }`, no
+/// base pod; a place setup changed in the base pod is no miss there.
 #[test]
-fn aggregate_skipped_place_is_not_a_miss() {
-    let gate = Gate::excluding().changing(&["lib/a.js", "lib/b.js", "lib/c.js", "lib/d.js"]);
-    let (checks, outcome, calls) = probed(&gate, |mut r| {
-        r.probe.setup_changes.push((gate.f(), "lib/a.js"));
-        reading(r, CodeCheck::Typecheck, &["lib/a.js"])
-    });
-    let too_many = reason(NotConfiguredReason::TooManyPlaces { places: nonzero(5) });
-    assert_eq!((checks.lint, checks.typecheck), (too_many, not_read(4, 4)));
-    assert_eq!(outcome, GateOutcome::Pass);
-    let paths = probe_paths(&calls);
-    assert_eq!(paths.len(), 2);
-    assert_eq!(paths[1], ["lib/b.js", "lib/c.js", "lib/d.js", "lib/sum.js"]);
+fn sampled_places_all_setup_changed() {
     let all = ["lib/a.js", "lib/b.js", "lib/c.js", "lib/d.js", "lib/sum.js"];
+    let gate = Gate::excluding().changing(&["lib/a.js", "lib/b.js", "lib/c.js", "lib/d.js"]);
     let (checks, outcome, calls) = probed(&gate, |mut r| {
         for p in all {
             r.probe.setup_changes.push((gate.f(), p));
@@ -7437,47 +8119,60 @@ fn aggregate_skipped_place_is_not_a_miss() {
         r
     });
     let changed = reason(NotConfiguredReason::SetupChangedPlace { places: nonzero(5) });
-    assert_eq!((checks.lint, checks.typecheck), (too_many, changed));
+    assert_eq!((checks.lint, checks.typecheck), (too_many(5, 4), changed));
     assert_eq!(outcome, GateOutcome::Pass);
-    assert_eq!(probe_paths(&calls).len(), 1);
+    assert_eq!(probe_paths(&calls).len(), 4);
 }
 
 /// The cap counts the files that are a place for at least one probed
 /// check, each once: in a tree with TypeScript the lint has every changed
 /// script, the typecheck only the TypeScript ones, and both read
-/// `TooManyPlaces` with the count of files, in one aggregate pod, though
-/// the typecheck alone has at most 4 (ADR-084 D3's example: lint places
-/// a.js, b.js, c.ts, d.ts, e.ts, the typecheck 3 of them). The changed
-/// JavaScript files are also unprobeable for the typecheck (D1), and row
-/// 5 comes before row 6.
+/// `TooManyPlaces` with the count of files and the sample, 4 pods of one
+/// file each, though the typecheck alone has at most 4 (ADR-084 D3's
+/// example: lint places a.js, b.js, c.ts, d.ts, e.ts, the typecheck 3 of
+/// them). The changed JavaScript files are also unprobeable for the
+/// typecheck (D1), and row 5 comes before row 6.
 #[test]
 fn cap_counts_files_over_both_checks() {
     // lib/sum.js and five more: 6 files, 3 of them TypeScript.
     let gate =
         Gate::excluding().changing(&["src/a.js", "src/b.js", "src/c.ts", "src/d.ts", "src/e.ts"]);
     let (checks, _, calls) = probed(&gate, |r| r);
-    let six = reason(NotConfiguredReason::TooManyPlaces { places: nonzero(6) });
-    assert_eq!((checks.lint, checks.typecheck), (six, six));
-    assert_eq!(probe_paths(&calls).len(), 1);
-    assert_eq!(probe_paths(&calls)[0].len(), 6);
-    let too_many = reason(NotConfiguredReason::TooManyPlaces { places: nonzero(5) });
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (too_many(6, 4), too_many(6, 4))
+    );
+    let all6 = [
+        "lib/sum.js",
+        "src/a.js",
+        "src/b.js",
+        "src/c.ts",
+        "src/d.ts",
+        "src/e.ts",
+    ];
+    assert_eq!(probe_paths(&calls), sample_of("run-1", &all6));
     let gate = Gate::excluding()
         .without_change_at("lib/sum.js")
         .changing(&["src/a.js", "src/b.js", "src/c.ts", "src/d.ts", "src/e.ts"]);
+    let all5 = ["src/a.js", "src/b.js", "src/c.ts", "src/d.ts", "src/e.ts"];
     let (checks, _, calls) = probed(&gate, |r| r);
     // 5 files over both checks, though the typecheck has 3 of them.
-    assert_eq!((checks.lint, checks.typecheck), (too_many, too_many));
-    assert_eq!(probe_paths(&calls).len(), 1);
     assert_eq!(
-        probe_paths(&calls)[0],
-        ["src/a.js", "src/b.js", "src/c.ts", "src/d.ts", "src/e.ts"]
+        (checks.lint, checks.typecheck),
+        (too_many(5, 4), too_many(5, 4))
     );
-    let typecheck_places = probes(&calls)[0]
-        .1
+    assert_eq!(probe_paths(&calls), sample_of("run-1", &all5));
+    let typecheck_places = probes(&calls)
         .iter()
+        .flat_map(|(_, files)| files)
         .filter(|f| boneli_app::holds_plant(&f.planted, CodeCheck::Typecheck))
         .count();
-    assert_eq!(typecheck_places, 3);
+    let sampled_ts = sample_of("run-1", &all5)
+        .concat()
+        .iter()
+        .filter(|p| p.ends_with(".ts"))
+        .count();
+    assert_eq!(typecheck_places, sampled_ts);
 }
 
 /// Missed sets equal: one base pod for both; different: two, lint first,
@@ -7867,7 +8562,7 @@ fn place_read_back_with_other_bytes_is_a_job_failure() {
     git.faults.read_bytes = Some((rel("lib/sum.js"), b"other;\n".to_vec()));
     let (got, v) = gate.verify_on(git, gate.replica().checking(&BOTH));
     let text = got.expect_err("a job failure");
-    assert!(text.contains("a place of the per-fix probe"), "{text}");
+    assert!(text.contains("a file of the per-fix probe"), "{text}");
     assert!(text.contains("lib/sum.js"), "{text}");
     assert!(probes(&v.replica.calls()).is_empty());
 }
@@ -7995,88 +8690,142 @@ fn probe_pods_follow_every_test_pod() {
     );
 }
 
-/// The judge's rows in their order (ADR-084, D5): `SwitchedOff` over
-/// `ProbeBroken` over `NotRead` over `SetupChangedPlace` over
-/// `TooManyPlaces` over `Unprobeable` over `NoPlace`, else `Passed`.
+/// The judge's rows in their order (ADR-091 D6, amending ADR-084 D5):
+/// `SwitchedOff` (by the exit of a clean base's pod, by the names of a red
+/// or broken one's) over `ProbeBroken` over `NotRead` (changed places
+/// only) over `SetupChangedPlace` over `TooManyPlaces` over `Unprobeable`
+/// over `NoPlace`, else `Passed`.
 #[test]
 fn judge_precedence_table() {
-    use crate::fix_probe::{BaseRun, Evidence, PlaceRuns, Seen, judge};
+    use crate::fix_probe::{BaseRun, Evidence, Seen, judge};
     use CodeCheckOutcome::{Broken, Clean, Findings};
     let each = |seen: Vec<Seen>| Evidence {
         places: seen.len(),
-        runs: PlaceRuns::Each(seen),
+        runs: seen,
+        unchanged: Vec::new(),
+        base_clean: true,
         base: None,
         unprobeable: 0,
-        cap: 7,
+        sample: None,
     };
-    let base = |outcome, seen| Some(BaseRun { outcome, seen });
+    let base = |outcome, seen, named| {
+        Some(BaseRun {
+            outcome,
+            seen,
+            named,
+        })
+    };
     let got = |e: Evidence| judge(&e).expect("a status");
     use Seen::{Missed, Reported, SetupChanged};
     let all = vec![Missed, Seen::Broken, SetupChanged, Reported];
-    // 1. SwitchedOff over everything.
+    // 1. SwitchedOff over everything, on a clean base by the exit.
     let e = Evidence {
-        base: base(Findings, 2),
+        base: base(Findings, 2, 0),
         unprobeable: 3,
+        unchanged: vec![Seen::Broken],
+        sample: Some((9, 4)),
         ..each(all.clone())
     };
     assert_eq!(got(e), switched_off(2));
     // A base pod that saw no plant gives no evidence.
     let e = Evidence {
-        base: base(Findings, 0),
+        base: base(Findings, 0, 0),
         ..each(vec![Missed])
     };
     assert_eq!(got(e), not_read(1, 1));
-    // 2. ProbeBroken over NotRead, from a place pod or the base pod.
+    // On a clean base names count for nothing; on a red or broken one
+    // only names do, whatever the base pod's outcome.
+    let e = Evidence {
+        base: base(Clean, 2, 2),
+        ..each(vec![Missed])
+    };
+    assert_eq!(got(e), not_read(1, 1));
+    for outcome in [Findings, Broken, Clean] {
+        let red = |seen, named| Evidence {
+            base_clean: false,
+            base: base(outcome, seen, named),
+            ..each(all.clone())
+        };
+        assert_eq!(got(red(2, 1)), switched_named(1), "{outcome:?}");
+        // No name: the outcome is not judged, a broken one included.
+        assert_eq!(
+            got(red(2, 0)),
+            CodeCheckStatus::Unknown(UnknownCause::ProbeBroken),
+            "{outcome:?}: the place pod's broken run"
+        );
+        let e = Evidence {
+            base_clean: false,
+            base: base(outcome, 1, 0),
+            ..each(vec![Missed, Reported])
+        };
+        assert_eq!(got(e), not_read(2, 1), "{outcome:?}");
+    }
+    // 2. ProbeBroken over NotRead: a place pod, an unchanged pod, or the
+    // base pod of a clean base.
     assert_eq!(
         got(each(all.clone())),
         CodeCheckStatus::Unknown(UnknownCause::ProbeBroken)
     );
     let e = Evidence {
-        base: base(Broken, 1),
+        unchanged: vec![Missed, Seen::Broken],
         ..each(vec![Missed])
     };
     assert_eq!(got(e), CodeCheckStatus::Unknown(UnknownCause::ProbeBroken));
-    // 3. NotRead over SetupChangedPlace, counting seen places only.
     let e = Evidence {
-        base: base(Clean, 1),
+        base: base(Broken, 1, 0),
+        ..each(vec![Missed])
+    };
+    assert_eq!(got(e), CodeCheckStatus::Unknown(UnknownCause::ProbeBroken));
+    // 3. NotRead over SetupChangedPlace, counting seen changed places only;
+    // an unchanged miss makes no claim of its own.
+    let e = Evidence {
+        base: base(Clean, 1, 0),
         unprobeable: 2,
+        unchanged: vec![Missed, Missed],
         ..each(vec![Missed, SetupChanged, Reported])
     };
     assert_eq!(got(e), not_read(2, 1));
+    let e = Evidence {
+        unchanged: vec![Missed, SetupChanged],
+        ..each(vec![Reported])
+    };
+    assert_eq!(got(e), passed(1));
     // 4. SetupChangedPlace over TooManyPlaces and Unprobeable.
     let e = Evidence {
         unprobeable: 2,
+        sample: Some((5, 4)),
         ..each(vec![SetupChanged, Reported])
     };
     assert_eq!(
         got(e),
         reason(NotConfiguredReason::SetupChangedPlace { places: nonzero(2) })
     );
-    let together = |outcome, seen, setup_changed| Evidence {
-        places: seen + setup_changed,
-        runs: PlaceRuns::Together {
-            outcome,
-            seen,
-            setup_changed,
-        },
-        base: None,
-        unprobeable: 2,
-        cap: 7,
+    // A sampled miss: NotRead before TooManyPlaces.
+    let e = Evidence {
+        sample: Some((7, 4)),
+        ..each(vec![Missed, Reported, Reported])
     };
-    assert_eq!(
-        got(together(Findings, 4, 1)),
-        reason(NotConfiguredReason::SetupChangedPlace { places: nonzero(5) })
-    );
-    assert_eq!(got(together(Clean, 4, 1)), not_read(4, 4));
-    assert_eq!(
-        got(together(Clean, 0, 5)),
-        reason(NotConfiguredReason::SetupChangedPlace { places: nonzero(5) })
-    );
-    // 5. TooManyPlaces counts the cap, over Unprobeable.
-    assert_eq!(
-        got(together(Findings, 5, 0)),
-        reason(NotConfiguredReason::TooManyPlaces { places: nonzero(7) })
-    );
+    assert_eq!(got(e), not_read(3, 1));
+    // 5. TooManyPlaces with its sample, over Unprobeable.
+    let e = Evidence {
+        unprobeable: 2,
+        sample: Some((7, 4)),
+        ..each(vec![Reported, Reported])
+    };
+    assert_eq!(got(e), too_many(7, 4));
+    // A check none of whose places was sampled reads it too.
+    let e = Evidence {
+        places: 3,
+        sample: Some((7, 4)),
+        ..each(Vec::new())
+    };
+    assert_eq!(got(e), too_many(7, 4));
+    // A sample of every place is no sample: a job failure, never a status.
+    let e = Evidence {
+        sample: Some((4, 4)),
+        ..each(vec![Reported])
+    };
+    assert!(judge(&e).is_err());
     // 6. Unprobeable over NoPlace and Passed.
     let e = Evidence {
         unprobeable: 2,
@@ -8099,7 +8848,7 @@ fn judge_precedence_table() {
     assert_eq!(got(each(vec![Reported, Reported])), passed(2));
     // A base pod's clean run changes nothing.
     let e = Evidence {
-        base: base(Clean, 1),
+        base: base(Clean, 1, 0),
         ..each(vec![Reported])
     };
     assert_eq!(got(e), passed(1));

@@ -628,6 +628,7 @@ ADR is accepted on that evidence.
      limits; #314 takes those for files the fix adds, fixes over the cap
      of 4 places, files the fix does not change and a red or broken
      base, and the others close as they state.
+     ADR-091 takes those four, within its own known limits.
   4. **A check with `after_setup = true` runs after setup's commands**,
      which execute files of the tree, and before the data steps, whose
      seed program imports most of the repository (D3). **Closed by the

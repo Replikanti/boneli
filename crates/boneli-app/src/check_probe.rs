@@ -35,13 +35,14 @@
 //! JavaScript file in a tree whose typecheck family is TypeScript only.
 //! At most [`PER_FIX_PLACES`] get a pod each.
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use boneli_domain::{Change, Entry, EntryKind};
 
-use crate::build_environment::{pick, route};
+use crate::build_environment::{fnv, pick, route};
 use crate::git::TreeFiles;
 use crate::path::RelativePath;
 use crate::replica::{CodeCheck, SuiteInfo};
@@ -401,12 +402,37 @@ pub struct FixPlace {
     /// The probed checks whose extension family holds it, lint first:
     /// every pod that plants it appends each of their plants.
     pub checks: Vec<CodeCheck>,
-    /// Its bytes at the base when the base holds a regular file there
-    /// whose bytes [`accepted`] takes and whose bytes with the same plants
-    /// stay below [`MAX_PLACE_BYTES`]; `None` otherwise (an added file, a
-    /// link at the base, a suppression token there), and then no base pod
-    /// plants it. A base pod plants it through [`planted_padded`].
-    pub base: Option<String>,
+    /// What the base holds at its path, for a base pod (ADR-084, D4;
+    /// ADR-091, D1).
+    pub base: BaseSide,
+}
+
+/// What the base holds at a place's path, for a base pod (ADR-084, D4;
+/// ADR-091, D1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BaseSide {
+    /// A regular file whose bytes [`accepted`] takes and whose bytes with
+    /// the same plants stay below [`MAX_PLACE_BYTES`]: a base pod plants
+    /// them through [`planted_padded`].
+    Regular(String),
+    /// Nothing, and no ancestor of the path is a file, a symlink or a
+    /// gitlink at the base: the fix adds the file, and a base pod creates a
+    /// file of its plants alone there ([`plant_only`]).
+    Absent,
+    /// Anything else (a link, a suppression token, a file too large with
+    /// the plants, an added file beneath an entry of the base): no base
+    /// pod plants it.
+    NotPlantable,
+}
+
+impl BaseSide {
+    /// The base's bytes of a [`BaseSide::Regular`] place.
+    pub fn as_regular(&self) -> Option<&str> {
+        match self {
+            BaseSide::Regular(text) => Some(text),
+            BaseSide::Absent | BaseSide::NotPlantable => None,
+        }
+    }
 }
 
 /// The places of one fix and what the probe cannot plant (ADR-084, D1).
@@ -469,6 +495,20 @@ fn plantable<'a>(content: &'a [u8], checks: &[CodeCheck]) -> Option<&'a str> {
     (planted_with(text, checks).len() < MAX_PLACE_BYTES).then_some(text)
 }
 
+/// Whether an ancestor of `path` is a file, a symlink or a gitlink in
+/// `tree` (its files or its other entries), so nothing can be created at
+/// `path` there (ADR-091, D1).
+fn under_an_entry(path: &str, tree: &TreeFiles) -> bool {
+    path.match_indices('/').any(|(at, _)| {
+        let ancestor = &path[..at];
+        tree.files.iter().any(|f| f.as_str() == ancestor)
+            || tree
+                .others
+                .iter()
+                .any(|o| o.as_bytes() == ancestor.as_bytes())
+    })
+}
+
 fn regular(entry: Option<&Entry>) -> Option<&Entry> {
     entry.filter(|e| matches!(e.kind, EntryKind::File | EntryKind::Executable))
 }
@@ -484,7 +524,10 @@ fn regular(entry: Option<&Entry>) -> Option<&Entry> {
 /// fix must be [`accepted`] and stay below [`MAX_PLACE_BYTES`] with the
 /// plants of every check it is a place for ([`planted_with`]). Every other
 /// changed regular file of a check's family but `test_file` counts as
-/// unprobeable for that check. Where the typecheck's family is TypeScript
+/// unprobeable for that check. A place's [`BaseSide`] comes from the
+/// change's base entry and, for an added file, from `base_tree`: it is
+/// [`BaseSide::Absent`] only when no ancestor of the path is in the base
+/// tree's files or other entries (ADR-091, D1). Where the typecheck's family is TypeScript
 /// only, a changed regular JavaScript file but `test_file` also counts as
 /// unprobeable for the typecheck, once, whatever it is for the lint:
 /// `tsc` reads it under `allowJs` or `checkJs`, and a typecheck place it
@@ -492,6 +535,7 @@ fn regular(entry: Option<&Entry>) -> Option<&Entry> {
 pub fn fix_places(
     changes: &[Change],
     fix_tree: &TreeFiles,
+    base_tree: &TreeFiles,
     probed: &[CodeCheck],
     test_file: &RelativePath,
     runner_paths: &[RelativePath],
@@ -537,9 +581,15 @@ pub fn fix_places(
                 return None;
             }
             let content = String::from(plantable(&after.data, &checks)?);
-            let base = regular(change.before.as_ref())
-                .and_then(|b| plantable(&b.data, &checks))
-                .map(String::from);
+            let base = match &change.before {
+                None if !under_an_entry(path.as_str(), base_tree) => BaseSide::Absent,
+                None => BaseSide::NotPlantable,
+                Some(_) => regular(change.before.as_ref())
+                    .and_then(|b| plantable(&b.data, &checks))
+                    .map_or(BaseSide::NotPlantable, |t| {
+                        BaseSide::Regular(String::from(t))
+                    }),
+            };
             Some(FixPlace {
                 path,
                 content,
@@ -563,6 +613,424 @@ pub fn fix_places(
     out
 }
 
+/// A base pod's file for a place the fix adds (ADR-091, D1): the plant
+/// block [`planted_with`] appends to `fix_content` for `checks`, exactly,
+/// in the fix file's line end and semicolon style and after its UTF-8 byte
+/// order mark when it has one, with nothing of the fix's own bytes, whose
+/// imports need not resolve on the base. Filled by [`PLANT_FILL`] before
+/// its last line end to `size` bytes as [`planted_padded`] fills, so a size
+/// limit of the check treats it as the planted fix. With no check, empty.
+pub fn plant_only(fix_content: &str, checks: &[CodeCheck], size: usize) -> String {
+    if checks.is_empty() {
+        return String::new();
+    }
+    let planted = planted_with(fix_content, checks);
+    let kept = fix_content.trim_end().len();
+    let block = planted[kept..].trim_start_matches(['\r', '\n']);
+    let mut out = String::new();
+    if fix_content.starts_with('\u{feff}') {
+        out.push('\u{feff}');
+    }
+    out.push_str(block);
+    pad_to(&mut out, size);
+    out
+}
+
+/// `out`, which ends in its last plant's line end, with [`PLANT_FILL`]
+/// inserted before that line end until it has `size` bytes; as it is when
+/// it has as many or more.
+fn pad_to(out: &mut String, size: usize) {
+    if out.len() >= size {
+        return;
+    }
+    let end = if out.ends_with("\r\n") { 2 } else { 1 };
+    let at = out.len() - end;
+    let fill: String = core::iter::repeat_n(PLANT_FILL, size - out.len()).collect();
+    out.insert_str(at, &fill);
+}
+
+/// How many unchanged importers of a changed file the per-fix probe plants,
+/// each in a pod of its own (ADR-091, D4; decision C1 of #314).
+pub const IMPORTER_PODS: usize = 1;
+
+/// The most unchanged files the importer scan reads (ADR-091, D5):
+/// `floor((T - (cap + 2) × t_max) / r_max)`, the time the doubling of the
+/// slowest Cal.diy gate leaves after the probe's pods, over the slowest
+/// measured read.
+pub const MAX_IMPORTER_READS: usize = 7_858;
+
+/// The import specifiers of a script, lexically (ADR-091, D4): the string
+/// literal after `from`, after `import(` or `require(`, and after a bare
+/// `import` (a side-effect import), each keyword a whole word; comments
+/// and the contents of other string literals are skipped, so an import in
+/// a comment or a string is none. A literal with a backslash or a
+/// template substitution is no specifier. No parse: a keyword in a regular
+/// expression literal may be taken, which costs a pod at most.
+pub fn import_specifiers(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    while i < bytes.len() {
+        match bytes[i] {
+            b'/' if bytes.get(i + 1) == Some(&b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i = find(&bytes[i + 2..], b"*/").map_or(bytes.len(), |k| i + 2 + k + 2);
+            }
+            quote @ (b'\'' | b'"' | b'`') => {
+                i = string_end(bytes, i, quote);
+            }
+            b if word(b) => {
+                let start = i;
+                while i < bytes.len() && word(bytes[i]) {
+                    i += 1;
+                }
+                let keyword = &bytes[start..i];
+                let after_dot = start > 0 && bytes[start - 1] == b'.';
+                if after_dot || !matches!(keyword, b"from" | b"import" | b"require") {
+                    continue;
+                }
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if keyword != b"from" && bytes.get(j) == Some(&b'(') {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                } else if keyword == b"require" {
+                    continue;
+                }
+                if let Some(quote @ (b'\'' | b'"' | b'`')) = bytes.get(j).copied() {
+                    let end = string_end(bytes, j, quote);
+                    let closed = end > j + 1 && bytes[end - 1] == quote;
+                    let inner = if closed {
+                        &bytes[j + 1..end - 1]
+                    } else {
+                        &[][..]
+                    };
+                    if closed
+                        && !inner.contains(&b'\\')
+                        && !inner.windows(2).any(|w| w == b"${")
+                        && let Ok(spec) = core::str::from_utf8(inner)
+                    {
+                        out.push(String::from(spec));
+                    }
+                    i = end;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// The index after the string literal that opens with `quote` at `at`:
+/// past its closing quote, a backslash escaping the next byte; a `'` or
+/// `"` literal also ends at a line end, as JavaScript's do. An unclosed
+/// literal ends the text.
+fn string_end(bytes: &[u8], at: usize, quote: u8) -> usize {
+    let mut i = at + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => i += 2,
+            b'\n' if quote != b'`' => return i,
+            b if b == quote => return i + 1,
+            _ => i += 1,
+        }
+    }
+    bytes.len()
+}
+
+/// The files of `files` that an import of `spec` in `importer` may load
+/// (ADR-091, D4), in the order of `files`:
+///
+/// - a relative specifier (`./`, `../`, `.` or `..`) joined to the
+///   importer's folder and normalised, none when it climbs above the root;
+/// - an alias, `@scope/name/rest`, `~/rest` or `@/rest`, by its suffix
+///   (`name/rest` or `rest`), which must have at least two components and
+///   matches a file whose path is it or ends in `/` and it;
+/// - a bare package name, `node:`, `file:`, an absolute path, a URL and
+///   anything else resolve to none.
+///
+/// Each form matches the path as written, with one of the
+/// [`TYPESCRIPT_EXTENSIONS`] or [`JAVASCRIPT_EXTENSIONS`] added, with
+/// `/index` and one of them added, and, for a path ending in a JavaScript
+/// extension, with its TypeScript counterpart in its place (`.js` and
+/// `.jsx` by `.ts` and `.tsx`, `.mjs` by `.mts`, `.cjs` by `.cts`), as
+/// TypeScript resolves an ES module import.
+pub fn resolve_specifier<'f>(
+    importer: &str,
+    spec: &str,
+    files: &'f [RelativePath],
+) -> Vec<&'f RelativePath> {
+    enum Form {
+        Exact(String),
+        Suffix(String),
+    }
+    let relative = spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../");
+    let form = if relative {
+        let dir = importer.rsplit_once('/').map_or("", |(d, _)| d);
+        let mut parts: Vec<&str> = dir.split('/').filter(|c| !c.is_empty()).collect();
+        for component in spec.split('/') {
+            match component {
+                "" | "." => {}
+                ".." => {
+                    if parts.pop().is_none() {
+                        return Vec::new();
+                    }
+                }
+                c => parts.push(c),
+            }
+        }
+        if parts.is_empty() {
+            return Vec::new();
+        }
+        Form::Exact(parts.join("/"))
+    } else {
+        let rest = if let Some(rest) = spec.strip_prefix("~/").or_else(|| spec.strip_prefix("@/")) {
+            rest
+        } else if let Some(scoped) = spec.strip_prefix('@') {
+            match scoped.split_once('/') {
+                Some((scope, rest)) if !scope.is_empty() => rest,
+                _ => return Vec::new(),
+            }
+        } else {
+            return Vec::new();
+        };
+        let components: Vec<&str> = rest.split('/').collect();
+        if components.len() < 2
+            || components
+                .iter()
+                .any(|c| c.is_empty() || *c == "." || *c == "..")
+        {
+            return Vec::new();
+        }
+        Form::Suffix(String::from(rest))
+    };
+    let stem = match &form {
+        Form::Exact(s) | Form::Suffix(s) => s.as_str(),
+    };
+    let mut wanted: Vec<String> = vec![String::from(stem)];
+    for x in TYPESCRIPT_EXTENSIONS.iter().chain(&JAVASCRIPT_EXTENSIONS) {
+        wanted.push(format!("{stem}{x}"));
+        wanted.push(format!("{stem}/index{x}"));
+    }
+    for (js, ts) in [
+        (".js", ".ts"),
+        (".js", ".tsx"),
+        (".jsx", ".tsx"),
+        (".mjs", ".mts"),
+        (".cjs", ".cts"),
+    ] {
+        if let Some(base) = stem.strip_suffix(js) {
+            wanted.push(format!("{base}{ts}"));
+        }
+    }
+    files
+        .iter()
+        .filter(|f| {
+            let p = f.as_str();
+            wanted.iter().any(|w| match &form {
+                Form::Exact(_) => p == w,
+                Form::Suffix(_) => {
+                    p == w
+                        || p.strip_suffix(w.as_str())
+                            .is_some_and(|head| head.ends_with('/'))
+                }
+            })
+        })
+        .collect()
+}
+
+/// The files the fix stopped importing (ADR-091, D4): for each change whose
+/// base entry is a regular UTF-8 file, the targets its base version's
+/// specifiers resolve to in `base_files`, less every target its version
+/// with the fix resolves to in `fix_files` (none when it is removed or not
+/// a UTF-8 regular file), compared after resolution, so a specifier
+/// rewritten to another string for the same file drops nothing. A target
+/// counts only where its specifier resolved to exactly one file, that file
+/// is not a changed path, and it is still in `fix_files`. Each target once,
+/// in ascending byte order.
+pub fn dropped_targets(
+    changes: &[Change],
+    base_files: &[RelativePath],
+    fix_files: &[RelativePath],
+) -> Vec<RelativePath> {
+    let changed = |p: &str| changes.iter().any(|c| c.path == p);
+    fn text(e: Option<&Entry>) -> Option<&str> {
+        regular(e).and_then(|e| core::str::from_utf8(&e.data).ok())
+    }
+    let mut out: Vec<RelativePath> = Vec::new();
+    for change in changes {
+        let Some(before) = text(change.before.as_ref()) else {
+            continue;
+        };
+        let mut kept: Vec<&RelativePath> = Vec::new();
+        if let Some(after) = text(change.after.as_ref()) {
+            for spec in import_specifiers(after) {
+                kept.extend(resolve_specifier(&change.path, &spec, fix_files));
+            }
+        }
+        for spec in import_specifiers(before) {
+            let matches = resolve_specifier(&change.path, &spec, base_files);
+            let [target] = matches.as_slice() else {
+                continue;
+            };
+            let target: &RelativePath = target;
+            let still = fix_files.iter().any(|f| f == target);
+            if still
+                && !changed(target.as_str())
+                && !kept.contains(&target)
+                && !out.contains(target)
+            {
+                out.push(target.clone());
+            }
+        }
+    }
+    out.sort_by(|a, b| a.as_str().as_bytes().cmp(b.as_str().as_bytes()));
+    out
+}
+
+/// The indexes of `paths` in the order the fresh `id` reads them for the
+/// unchanged files of the per-fix probe (ADR-091, D4): ascending by
+/// `(fnv(id, path), path)`, a permutation of every index, so the same id
+/// gives the same order on every replay and the fix, written before the id
+/// exists, cannot tell which file comes first.
+pub fn scan_order(id: &str, paths: &[RelativePath]) -> Vec<usize> {
+    let mut order: Vec<(u64, &[u8], usize)> = paths
+        .iter()
+        .enumerate()
+        .map(|(k, p)| {
+            let p = p.as_str().as_bytes();
+            (fnv(&[id.as_bytes(), p]), p, k)
+        })
+        .collect();
+    order.sort_unstable();
+    order.into_iter().map(|(_, _, k)| k).collect()
+}
+
+/// An unchanged file as the per-fix probe plants it (ADR-091, D4), or
+/// `None`: the place rules of [`fix_places`] for a file the fix does not
+/// change, its bytes `content` in the tree with the fix. Not `test_file`,
+/// the path rules of [`candidates`] without the suite rule (`runner_paths`
+/// as given), the extension family of at least one probed check (the
+/// typecheck's in a `typecheck_family` tree), and [`accepted`] content
+/// below [`MAX_PLACE_BYTES`] with every plant it carries. Its base side is
+/// its own bytes: the base holds it as it is.
+pub fn unchanged_place(
+    path: &RelativePath,
+    content: &[u8],
+    probed: &[CodeCheck],
+    typecheck_family: Family,
+    test_file: &RelativePath,
+    runner_paths: &[RelativePath],
+) -> Option<FixPlace> {
+    if path == test_file || !eligible(path.as_str(), &[], runner_paths) {
+        return None;
+    }
+    let p = path.as_str();
+    let checks: Vec<CodeCheck> = CodeCheck::ALL
+        .into_iter()
+        .filter(|c| {
+            probed.contains(c)
+                && (has_extension(p, &TYPESCRIPT_EXTENSIONS)
+                    || (has_extension(p, &JAVASCRIPT_EXTENSIONS)
+                        && (*c == CodeCheck::Lint
+                            || typecheck_family == Family::TypeScriptAndJavaScript)))
+        })
+        .collect();
+    if checks.is_empty() {
+        return None;
+    }
+    let text = String::from(plantable(content, &checks)?);
+    Some(FixPlace {
+        path: path.clone(),
+        base: BaseSide::Regular(text.clone()),
+        content: text,
+        checks,
+    })
+}
+
+/// The first unchanged importer of a changed file (ADR-091, D4): the
+/// `candidates` read through `read` in [`scan_order`]'s order, at most
+/// `bound` reads, the first that [`unchanged_place`] takes (through
+/// `take`) and one of whose [`import_specifiers`] resolves to one of
+/// `changed`. A file `read` finds no content for (`None`) counts as a
+/// read. Gives the importer, if any, and the reads made; the first error
+/// of `read` ends it.
+pub fn first_importer<E>(
+    candidates: &[RelativePath],
+    id: &str,
+    changed: &[RelativePath],
+    bound: usize,
+    mut read: impl FnMut(&RelativePath) -> Result<Option<Vec<u8>>, E>,
+    take: impl Fn(&RelativePath, &[u8]) -> Option<FixPlace>,
+) -> Result<(Option<FixPlace>, usize), E> {
+    let mut reads = 0;
+    for at in scan_order(id, candidates) {
+        if reads == bound {
+            break;
+        }
+        let path = &candidates[at];
+        reads += 1;
+        let Some(content) = read(path)? else {
+            continue;
+        };
+        let Some(place) = take(path, &content) else {
+            continue;
+        };
+        let imports = import_specifiers(&place.content)
+            .iter()
+            .any(|spec| !resolve_specifier(path.as_str(), spec, changed).is_empty());
+        if imports {
+            return Ok((Some(place), reads));
+        }
+    }
+    Ok((None, reads))
+}
+
+/// The typecheck's extension family in `fix_tree` (ADR-084, D1):
+/// TypeScript only when the tree holds a TypeScript candidate.
+pub fn typecheck_family(fix_tree: &TreeFiles, runner_paths: &[RelativePath]) -> Family {
+    candidates(fix_tree, &[CodeCheck::Typecheck], &[], runner_paths).family
+}
+
+/// The files the importer scan may read (ADR-091, D4), in ascending byte
+/// order: the regular files of `fix_tree` that no change touches, that are
+/// not `test_file` and whose path [`unchanged_place`]'s path rules and the
+/// family of a probed check take; their content is judged once read.
+pub fn unchanged_candidates(
+    fix_tree: &TreeFiles,
+    changes: &[Change],
+    probed: &[CodeCheck],
+    test_file: &RelativePath,
+    runner_paths: &[RelativePath],
+) -> Vec<RelativePath> {
+    let family = typecheck_family(fix_tree, runner_paths);
+    let typecheck_js =
+        probed.contains(&CodeCheck::Typecheck) && family == Family::TypeScriptAndJavaScript;
+    let lint = probed.contains(&CodeCheck::Lint);
+    fix_tree
+        .files
+        .iter()
+        .filter(|f| {
+            let p = f.as_str();
+            *f != test_file
+                && !changes.iter().any(|c| c.path == p)
+                && eligible(p, &[], runner_paths)
+                && (has_extension(p, &TYPESCRIPT_EXTENSIONS) && !probed.is_empty()
+                    || has_extension(p, &JAVASCRIPT_EXTENSIONS) && (lint || typecheck_js))
+        })
+        .cloned()
+        .collect()
+}
+
 /// The bytes after which a path starts a token for [`output_names`]: the
 /// start of a line, a blank, an opening bracket or a quote (#314,
 /// ADR-091 D2).
@@ -571,8 +1039,10 @@ const TOKEN_STARTS: [u8; 8] = *b"\n\r \t([\"'";
 /// Whether `output`, a check's whole standard error or standard output,
 /// names `path` as a tool names a file it read (#314, ADR-091 D2). ANSI
 /// CSI sequences (colours, cursor moves) are removed first; then the path
-/// counts in two forms, each bare, after `./` or after one of `roots`
-/// (the pod adapter passes `/workspace/`):
+/// counts in two forms, each bare, after `./`, after one of `roots` (the
+/// pod adapter passes `/workspace/`) or after `file://` and a root that
+/// starts with `/`, as `node` names an ES module in a syntax error
+/// (`file:///workspace/P:1`):
 ///
 /// - **location**: at a token start (the start of the output, or after a
 ///   line end, a blank, `(`, `[`, `"` or `'`) and followed by `:` or `(`
@@ -600,8 +1070,18 @@ const TOKEN_STARTS: [u8; 8] = *b"\n\r \t([\"'";
 pub fn output_names(output: &[u8], path: &RelativePath, roots: &[&str]) -> bool {
     let text = without_csi(output);
     let path = path.as_str().as_bytes();
+    let file_roots: Vec<Vec<u8>> = roots
+        .iter()
+        .filter(|r| r.starts_with('/'))
+        .map(|r| {
+            let mut root = b"file://".to_vec();
+            root.extend_from_slice(r.as_bytes());
+            root
+        })
+        .collect();
     let mut prefixes: Vec<&[u8]> = vec![b"", b"./"];
     prefixes.extend(roots.iter().map(|r| r.as_bytes()));
+    prefixes.extend(file_roots.iter().map(Vec::as_slice));
     let lines: Vec<&[u8]> = text
         .split(|b| *b == b'\n')
         .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
@@ -1122,10 +1602,18 @@ mod tests {
 
     const TEST: &str = "test/sum.test.js";
 
+    /// The places of `changes` on the tree `tree` with the fix; the base
+    /// tree is it without the files the changes add.
     fn fix_of(changes: &[Change], tree: &[&str], probed: &[CodeCheck]) -> FixPlaces {
+        let base: Vec<&str> = tree
+            .iter()
+            .copied()
+            .filter(|p| !changes.iter().any(|c| c.path == *p && c.before.is_none()))
+            .collect();
         fix_places(
             changes,
             &self::tree(tree),
+            &self::tree(&base),
             probed,
             &path(TEST),
             &[path("tools")],
@@ -1219,11 +1707,17 @@ mod tests {
             got.places
                 .iter()
                 .find(|x| x.path.as_str() == p)
-                .and_then(|x| x.base.clone())
+                .map(|x| x.base.clone())
         };
-        assert_eq!(base_of("src/a.ts").as_deref(), Some("old;\n"));
-        assert_eq!(base_of("src/mode.ts").as_deref(), Some("c;\n"));
-        assert_eq!(base_of("src/added.ts"), None);
+        assert_eq!(
+            base_of("src/a.ts"),
+            Some(BaseSide::Regular("old;\n".into()))
+        );
+        assert_eq!(
+            base_of("src/mode.ts"),
+            Some(BaseSide::Regular("c;\n".into()))
+        );
+        assert_eq!(base_of("src/added.ts"), Some(BaseSide::Absent));
         // A tree without a TypeScript candidate: the typecheck takes both
         // families, the `.js` change is a place for both.
         let got = fix_of(
@@ -1339,7 +1833,7 @@ mod tests {
             &[Lint],
         );
         assert_eq!(got.places.len(), 1);
-        assert_eq!(got.places[0].base, None);
+        assert_eq!(got.places[0].base, BaseSide::NotPlantable);
     }
 
     /// The size rule reads the planted bytes and is strict (ADR-084, D1): a
@@ -1413,7 +1907,7 @@ mod tests {
             &both,
         );
         assert_eq!(got.places.len(), 1);
-        assert_eq!(got.places[0].base, None);
+        assert_eq!(got.places[0].base, BaseSide::NotPlantable);
         let got = fix_of(
             &[changed(
                 "src/a.ts",
@@ -1423,7 +1917,10 @@ mod tests {
             &["src/a.ts"],
             &both,
         );
-        assert_eq!(got.places[0].base.as_deref().map(str::len), Some(1_048_330));
+        assert_eq!(
+            got.places[0].base.as_regular().map(str::len),
+            Some(1_048_330)
+        );
     }
 
     /// A place whose base entry is no regular file has no base version
@@ -1448,7 +1945,7 @@ mod tests {
                 &[Lint, Typecheck],
             );
             assert_eq!(got.places.len(), 1, "{kind:?}");
-            assert_eq!(got.places[0].base.as_deref(), want, "{kind:?}");
+            assert_eq!(got.places[0].base.as_regular(), want, "{kind:?}");
         }
     }
 
@@ -1620,5 +2117,466 @@ mod tests {
         // An unfinished sequence stays as it is.
         assert_eq!(without_csi(b"a\x1b[96"), b"a\x1b[96");
         assert!(output_names(b"\x1b[96\nsrc/a.ts:1", &p, &[]));
+    }
+
+    /// `node` names an ES module in a syntax error by its URL,
+    /// `file:///workspace/P:1` (#314, review of PR 1): `file://` before a
+    /// root that starts with `/` counts; anything else before it, a root
+    /// the output does not hold, and `file://` with no root do not.
+    #[test]
+    fn output_names_a_file_url_before_a_root() {
+        const ROOTS: [&str; 1] = ["/workspace/"];
+        let p = path("src/a.mjs");
+        let named = |output: &str| output_names(output.as_bytes(), &p, &ROOTS);
+        for output in [
+            "file:///workspace/src/a.mjs:2",
+            "file:///workspace/src/a.mjs:2\nexports.x = (;\n           ^\n\nSyntaxError: x",
+            "at (file:///workspace/src/a.mjs:7:3)",
+        ] {
+            assert!(named(output), "{output:?} must name it");
+        }
+        for output in [
+            "file:///workspace/src/a.mjs",
+            "file:///workspace/src/a.mjs:0",
+            "xfile:///workspace/src/a.mjs:1",
+            "file://src/a.mjs:1",
+            "file:///src/a.mjs:1",
+            "file:///other/src/a.mjs:1",
+            "file:///workspace/lib/src/a.mjs:1",
+            "http:///workspace/src/a.mjs:1",
+        ] {
+            assert!(!named(output), "{output:?} must not name it");
+        }
+        // No `file://` form without a rooted root.
+        assert!(!output_names(b"file:///workspace/src/a.mjs:1", &p, &[]));
+        assert!(!output_names(b"file://ws/src/a.mjs:1", &p, &["ws/"]));
+    }
+
+    /// The plant-only file of an added place (ADR-091, D1): exactly the
+    /// block the place pod appends to the fix file, in its line end and
+    /// semicolon style, after its byte order mark, with none of the fix's
+    /// own bytes, then filled to the planted fix's size; an empty fix file
+    /// gives the plant alone.
+    #[test]
+    fn plant_only_equals_the_place_pod_block() {
+        use CodeCheck::{Lint, Typecheck};
+        for fix in [
+            "import x from './x';\nx();\n",
+            "import x from './x'\nx()\n",
+            "import x from './x';\r\nx();\r\n",
+            "import x from './x'\r\nx()\r\n",
+            "\u{feff}let a = 1;\n",
+            "",
+            "   \n",
+        ] {
+            for checks in [&[Lint][..], &[Typecheck], &[Lint, Typecheck]] {
+                let planted = planted_with(fix, checks);
+                let size = planted.len();
+                let got = plant_only(fix, checks, size);
+                assert_eq!(got.len(), size, "{fix:?} {checks:?}");
+                // Unpadded, it is the place pod's block exactly.
+                let block = plant_only(fix, checks, 0);
+                let bom = if fix.starts_with('\u{feff}') {
+                    "\u{feff}"
+                } else {
+                    ""
+                };
+                let tail = planted
+                    .strip_prefix(fix.trim_end())
+                    .expect("planted keeps the file");
+                assert_eq!(
+                    block,
+                    format!("{bom}{}", tail.trim_start_matches(['\r', '\n'])),
+                    "{fix:?} {checks:?}"
+                );
+                assert!(
+                    !block.contains("import"),
+                    "{fix:?}: none of the fix's bytes"
+                );
+                for check in CodeCheck::ALL {
+                    assert_eq!(
+                        holds_plant(got.as_bytes(), check),
+                        checks.contains(&check),
+                        "{fix:?} {checks:?} {check}"
+                    );
+                }
+                // Padded inside the last comment, before its line end.
+                let end = if block.ends_with("\r\n") { 2 } else { 1 };
+                assert_eq!(&got[..block.len() - end], &block[..block.len() - end]);
+                assert!(got.ends_with(&block[block.len() - end..]));
+            }
+        }
+        // As the fix's size is below the bound with the plants, so is it.
+        let big = format!("{}\n", "a".repeat(1_000_000));
+        let size = planted_with(&big, &[Lint, Typecheck]).len();
+        assert!(size < MAX_PLACE_BYTES);
+        assert_eq!(plant_only(&big, &[Lint, Typecheck], size).len(), size);
+        assert_eq!(plant_only("a;\n", &[], 100), "");
+    }
+
+    /// The import specifiers, lexically (ADR-091, D4).
+    #[test]
+    fn import_specifiers_table() {
+        for (text, want) in [
+            ("import a from './a';", vec!["./a"]),
+            ("import { a, b } from \"../b\"", vec!["../b"]),
+            ("export * from '@scope/x/y';", vec!["@scope/x/y"]),
+            ("import './side.css';", vec!["./side.css"]),
+            ("import'./tight'", vec!["./tight"]),
+            ("const m = load(import('./lazy'));", vec!["./lazy"]),
+            ("const m = require( \"./cjs\" );", vec!["./cjs"]),
+            ("import x = require('./ts');", vec!["./ts"]),
+            ("import type { T } from '~/t/u';", vec!["~/t/u"]),
+            ("import a from `./tpl`;", vec!["./tpl"]),
+            (
+                "a();\nimport b from './b'\nimport c from './c'",
+                vec!["./b", "./c"],
+            ),
+            // Comments and other strings hold no import.
+            ("// import a from './a';", vec![]),
+            ("/* require('./a') */ x", vec![]),
+            ("const s = \"import './a'\";", vec![]),
+            ("const s = `from './a'`;", vec![]),
+            // Not a specifier: escapes, substitutions, a member, no quote.
+            ("require('./a\\'b')", vec![]),
+            ("import(`./${name}`)", vec![]),
+            ("x.require('./a'); obj.from('./b')", vec![]),
+            ("require(name)", vec![]),
+            ("import.meta.url", vec![]),
+            ("requirement('./a'); imports('./b'); fromage './c'", vec![]),
+            ("import a from './unclosed\n", vec![]),
+            ("", vec![]),
+        ] {
+            assert_eq!(import_specifiers(text), want, "{text:?}");
+        }
+    }
+
+    /// Specifier resolution (ADR-091, D4).
+    #[test]
+    fn resolve_specifier_table() {
+        let files: Vec<RelativePath> = [
+            "packages/lib/date.ts",
+            "packages/lib/index.ts",
+            "packages/lib/util/index.tsx",
+            "packages/lib/esm.mts",
+            "packages/ui/date.ts",
+            "apps/web/lib/x.js",
+            "src/a.ts",
+            "src/b/c.jsx",
+            "top.ts",
+        ]
+        .iter()
+        .map(|p| path(p))
+        .collect();
+        let got = |importer: &str, spec: &str| -> Vec<&str> {
+            resolve_specifier(importer, spec, &files)
+                .into_iter()
+                .map(RelativePath::as_str)
+                .collect()
+        };
+        let none: Vec<&str> = Vec::new();
+        for (importer, spec, want) in [
+            ("src/x.ts", "./a", vec!["src/a.ts"]),
+            ("src/x.ts", "./a.ts", vec!["src/a.ts"]),
+            ("src/x.ts", "./a.js", vec!["src/a.ts"]),
+            ("src/x.ts", "./b/c", vec!["src/b/c.jsx"]),
+            ("src/x.ts", "./b/c.js", none.clone()),
+            ("src/x.ts", "./b/../a", vec!["src/a.ts"]),
+            ("src/x.ts", "../top", vec!["top.ts"]),
+            ("src/x.ts", "../../top", none.clone()),
+            ("top.ts", "./src/a", vec!["src/a.ts"]),
+            ("top.ts", "..", none.clone()),
+            ("packages/lib/x.ts", ".", vec!["packages/lib/index.ts"]),
+            (
+                "packages/lib/x.ts",
+                "./esm.mjs",
+                vec!["packages/lib/esm.mts"],
+            ),
+            (
+                "packages/lib/x.ts",
+                "./util",
+                vec!["packages/lib/util/index.tsx"],
+            ),
+            ("a.ts", "@calcom/lib/date", vec!["packages/lib/date.ts"]),
+            (
+                "a.ts",
+                "@calcom/lib/util",
+                vec!["packages/lib/util/index.tsx"],
+            ),
+            ("a.ts", "~/lib/x", vec!["apps/web/lib/x.js"]),
+            ("a.ts", "@/lib/x", vec!["apps/web/lib/x.js"]),
+            // An ambiguous suffix: every match.
+            ("a.ts", "@any/ui/date", vec!["packages/ui/date.ts"]),
+            ("a.ts", "~/date", none.clone()),
+            ("a.ts", "@calcom/lib", none.clone()),
+            ("a.ts", "@calcom/lib/", none.clone()),
+            ("a.ts", "@scope/x", none.clone()),
+            ("a.ts", "react", none.clone()),
+            ("a.ts", "lib/date", none.clone()),
+            ("a.ts", "node:fs", none.clone()),
+            ("a.ts", "file:///top.ts", none.clone()),
+            ("a.ts", "/top.ts", none.clone()),
+            ("a.ts", "https://x/top.ts", none.clone()),
+            // A component-bounded suffix only.
+            ("a.ts", "@x/ib/date", none.clone()),
+        ] {
+            assert_eq!(got(importer, spec), want, "{importer} {spec}");
+        }
+        // Both `lib/date` files under a suffix both packages end in.
+        let two: Vec<RelativePath> = ["a/lib/date.ts", "b/lib/date.ts"]
+            .iter()
+            .map(|p| path(p))
+            .collect();
+        assert_eq!(resolve_specifier("x.ts", "~/lib/date", &two).len(), 2);
+    }
+
+    fn modified_from(path: &str, before: &str, after: Option<&str>) -> Change {
+        changed(
+            path,
+            entry(EntryKind::File, before.as_bytes()),
+            after.and_then(|a| entry(EntryKind::File, a.as_bytes())),
+        )
+    }
+
+    /// Dropped targets are compared after resolution (ADR-091, D4).
+    #[test]
+    fn dropped_targets_compare_resolved_targets() {
+        let files: Vec<RelativePath> = [
+            "src/a.ts",
+            "src/b.ts",
+            "src/c.ts",
+            "src/x.ts",
+            "src/y.ts",
+            "a/lib/d.ts",
+            "b/lib/d.ts",
+        ]
+        .iter()
+        .map(|p| path(p))
+        .collect();
+        let names = |got: Vec<RelativePath>| -> Vec<String> {
+            got.iter().map(|p| String::from(p.as_str())).collect()
+        };
+        // `./b` dropped; `./c` rewritten to `./c.js` is the same file.
+        let x = modified_from(
+            "src/x.ts",
+            "import './b';\nimport c from './c';\n",
+            Some("import c from './c.js';\n"),
+        );
+        assert_eq!(
+            names(dropped_targets(core::slice::from_ref(&x), &files, &files)),
+            ["src/b.ts"]
+        );
+        // A second change dropping the same target: once.
+        let y = modified_from("src/y.ts", "import './b';", Some(""));
+        assert_eq!(
+            names(dropped_targets(&[x.clone(), y], &files, &files)),
+            ["src/b.ts"]
+        );
+        // A target that is itself changed is not unchanged.
+        let b = modified_from("src/b.ts", "", Some("export {};"));
+        assert!(dropped_targets(&[x.clone(), b], &files, &files).is_empty());
+        // A removed file drops every target of its base version.
+        let gone = modified_from("src/x.ts", "import './a';\nimport './c';", None);
+        assert_eq!(
+            names(dropped_targets(&[gone], &files, &files)),
+            ["src/a.ts", "src/c.ts"]
+        );
+        // An ambiguous alias drops nothing.
+        let alias = modified_from("src/x.ts", "import '~/lib/d';", Some(""));
+        assert!(dropped_targets(&[alias], &files, &files).is_empty());
+        // A target the fix removes from the tree is gone, not dropped.
+        let fewer: Vec<RelativePath> = files
+            .iter()
+            .filter(|p| p.as_str() != "src/b.ts")
+            .cloned()
+            .collect();
+        assert!(dropped_targets(&[x], &files, &fewer).is_empty());
+        // An added file has no base version.
+        let added = changed("src/n.ts", None, entry(EntryKind::File, b"import './a';"));
+        assert!(dropped_targets(&[added], &files, &files).is_empty());
+    }
+
+    /// The scan order is a permutation, fixed per id, and differs by id
+    /// (ADR-091, D4).
+    #[test]
+    fn scan_order_is_a_permutation() {
+        let paths: Vec<RelativePath> = (0..50).map(|k| path(&format!("src/f{k}.ts"))).collect();
+        let mut firsts = Vec::new();
+        for k in 0..40 {
+            let id = format!("run-{k}");
+            let order = scan_order(&id, &paths);
+            assert_eq!(order, scan_order(&id, &paths), "replays alike");
+            let mut sorted = order.clone();
+            sorted.sort_unstable();
+            assert_eq!(sorted, (0..50).collect::<Vec<_>>(), "{id}");
+            firsts.push(order[0]);
+        }
+        firsts.sort_unstable();
+        firsts.dedup();
+        assert!(firsts.len() > 10, "the first file varies with the id");
+        assert!(scan_order("x", &[]).is_empty());
+    }
+
+    /// An added place beneath a file, a symlink or a gitlink of the base
+    /// has no base side; beneath folders only, it is absent (ADR-091, D1).
+    #[test]
+    fn added_under_a_base_entry_is_not_plantable() {
+        use CodeCheck::Lint;
+        let add = |p: &str| changed(p, None, entry(EntryKind::File, b"a;\n"));
+        for (others, files, want) in [
+            (vec![], vec!["src/x.js"], BaseSide::Absent),
+            (vec!["lib"], vec![], BaseSide::NotPlantable),
+            (vec!["lib/deep"], vec![], BaseSide::NotPlantable),
+            (vec![], vec!["lib"], BaseSide::NotPlantable),
+            (vec!["libx"], vec!["lib.js"], BaseSide::Absent),
+        ] {
+            let mut base = tree(&files);
+            base.others = others
+                .iter()
+                .map(|o| crate::path::TreePath::from(path(o)))
+                .collect();
+            let got = fix_places(
+                &[add("lib/deep/new.js")],
+                &tree(&["lib/deep/new.js"]),
+                &base,
+                &[Lint],
+                &path(TEST),
+                &[],
+            );
+            assert_eq!(got.places.len(), 1, "{others:?} {files:?}");
+            assert_eq!(got.places[0].base, want, "{others:?} {files:?}");
+        }
+    }
+
+    /// An unchanged file takes the place rules (ADR-091, D4): never the
+    /// reproduction test, a runner path, a suppression token or a file at
+    /// the size bound with its plants; the checks of its family.
+    #[test]
+    fn unchanged_pool_takes_place_rules() {
+        use CodeCheck::{Lint, Typecheck};
+        let runner = [path("tools")];
+        let take = |p: &str, content: &[u8], family: Family| {
+            unchanged_place(&path(p), content, &BOTH, family, &path(TEST), &runner)
+                .map(|u| u.checks)
+        };
+        assert_eq!(
+            take("src/a.ts", b"a;\n", Family::TypeScript),
+            Some(vec![Lint, Typecheck])
+        );
+        assert_eq!(
+            take("src/a.js", b"a;\n", Family::TypeScript),
+            Some(vec![Lint])
+        );
+        assert_eq!(
+            take("src/a.js", b"a;\n", Family::TypeScriptAndJavaScript),
+            Some(vec![Lint, Typecheck])
+        );
+        assert_eq!(take(TEST, b"a;\n", Family::TypeScript), None);
+        assert_eq!(take("tools/a.ts", b"a;\n", Family::TypeScript), None);
+        assert_eq!(take("src/a.d.ts", b"a;\n", Family::TypeScript), None);
+        assert_eq!(take("src/a.json", b"{}\n", Family::TypeScript), None);
+        assert_eq!(
+            take("src/a.ts", b"// @ts-nocheck\n", Family::TypeScript),
+            None
+        );
+        assert_eq!(take("src/a.ts", b"\xff\n", Family::TypeScript), None);
+        let lf = |n: usize| format!("{}\n", "a".repeat(n - 1));
+        let added = planted_with(&lf(1_000), &BOTH).len() - 1_000;
+        let fits = MAX_PLACE_BYTES - 1 - added;
+        assert!(take("src/a.ts", lf(fits).as_bytes(), Family::TypeScript).is_some());
+        assert_eq!(
+            take("src/a.ts", lf(fits + 1).as_bytes(), Family::TypeScript),
+            None
+        );
+        let got = unchanged_place(
+            &path("src/a.ts"),
+            b"a;\n",
+            &[Lint],
+            Family::TypeScript,
+            &path(TEST),
+            &runner,
+        )
+        .expect("a place");
+        assert_eq!(got.base, BaseSide::Regular("a;\n".into()));
+        assert_eq!(got.content, "a;\n");
+        // The scan's candidates: unchanged, by path and family, not read.
+        let t = tree(&[
+            "src/a.ts",
+            "src/b.ts",
+            "src/c.js",
+            "tools/t.ts",
+            TEST,
+            "x.md",
+        ]);
+        let changes = [modified("src/b.ts", b"b;\n")];
+        let names =
+            |v: Vec<RelativePath>| -> Vec<String> { v.iter().map(|p| p.as_str().into()).collect() };
+        assert_eq!(
+            names(unchanged_candidates(
+                &t,
+                &changes,
+                &BOTH,
+                &path(TEST),
+                &runner
+            )),
+            ["src/a.ts", "src/c.js"]
+        );
+        assert_eq!(
+            names(unchanged_candidates(
+                &t,
+                &changes,
+                &[Typecheck],
+                &path(TEST),
+                &runner
+            )),
+            ["src/a.ts"]
+        );
+    }
+
+    /// The importer scan reads at most its bound, counts a file it cannot
+    /// read, and takes the first importer in the id's order (ADR-091, D4).
+    #[test]
+    fn importer_scan_stops_at_its_bound() {
+        let candidates: Vec<RelativePath> =
+            (0..20).map(|k| path(&format!("src/f{k}.ts"))).collect();
+        let changed = [path("src/target.ts")];
+        let order = scan_order("id", &candidates);
+        // Only the file read last within a bound of 5 imports the target.
+        let importer = candidates[order[4]].clone();
+        let take = |p: &RelativePath, c: &[u8]| {
+            unchanged_place(p, c, &BOTH, Family::TypeScript, &path(TEST), &[])
+        };
+        for (bound, found, reads) in [(5, true, 5), (4, false, 4), (0, false, 0), (100, true, 5)] {
+            let mut seen = Vec::new();
+            let got = first_importer::<()>(
+                &candidates,
+                "id",
+                &changed,
+                bound,
+                |p| {
+                    seen.push(p.clone());
+                    if *p == candidates[order[1]] {
+                        return Ok(None);
+                    }
+                    Ok(Some(if *p == importer {
+                        b"import t from './target';\n".to_vec()
+                    } else {
+                        b"import x from './other';\n".to_vec()
+                    }))
+                },
+                take,
+            )
+            .expect("no error");
+            assert_eq!(got.1, reads, "bound {bound}");
+            assert_eq!(seen.len(), reads, "bound {bound}");
+            assert_eq!(
+                got.0.map(|u| u.path),
+                found.then(|| importer.clone()),
+                "bound {bound}"
+            );
+        }
+        // A read error ends the scan.
+        let err = first_importer(&candidates, "id", &changed, 10, |_| Err("e"), take);
+        assert_eq!(err.map(|_| ()), Err("e"));
     }
 }

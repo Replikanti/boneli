@@ -38,7 +38,7 @@ use crate::error::DomainError;
 use crate::event::{EventKind, RunEvent, TriageVerdict};
 use crate::gate::{
     CheckStatus, CitationStatus, CodeCheckFailure, CodeCheckStatus, FixChecks, Misses,
-    NotConfiguredReason, PatchCheck, TestStatus, UnknownCause,
+    NotConfiguredReason, PatchCheck, Sample, SwitchBasis, TestStatus, UnknownCause,
 };
 use crate::patch::{PatchLimits, PatchVerdict, PatchViolation, TestDisabling, UnreadablePath};
 use crate::patch_path::ForbiddenClass;
@@ -476,8 +476,15 @@ const fn count(n: u32) -> NonZeroU32 {
 // One value of each case and reason of a code check (ADR-084, D6); the
 // default path's `Passed` is in `passing_checks`.
 const FINDINGS: CodeCheckStatus = CodeCheckStatus::Failed(CodeCheckFailure::Findings);
-const SWITCHED_OFF: CodeCheckStatus =
-    CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed: count(2) });
+const SWITCHED_OFF: CodeCheckStatus = CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+    missed: count(2),
+    basis: SwitchBasis::Exit,
+});
+const SWITCHED_OFF_NAMED: CodeCheckStatus =
+    CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+        missed: count(1),
+        basis: SwitchBasis::Named,
+    });
 const OUTCOMES: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::Outcomes);
 const PROBE_BROKEN: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::ProbeBroken);
 const NOT_DECLARED: CodeCheckStatus =
@@ -494,8 +501,12 @@ const NOT_READ: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredRe
 ));
 const SETUP_CHANGED: CodeCheckStatus =
     CodeCheckStatus::NotConfigured(NotConfiguredReason::SetupChangedPlace { places: count(2) });
-const TOO_MANY: CodeCheckStatus =
-    CodeCheckStatus::NotConfigured(NotConfiguredReason::TooManyPlaces { places: count(5) });
+const TOO_MANY: CodeCheckStatus = CodeCheckStatus::NotConfigured(
+    NotConfiguredReason::TooManyPlaces(match Sample::new(count(5), count(4)) {
+        Some(sample) => sample,
+        None => panic!("4 probed of 5 places"),
+    }),
+);
 
 fn scenario(name: &'static str, events: Vec<RunEvent>) -> Scenario {
     Scenario {
@@ -880,7 +891,16 @@ pub fn all() -> Vec<Scenario> {
         // Every other case and reason of a code check (ADR-084, D6).
         scenario(
             "fix-lint-switched-off",
-            with(head(8), vec![verified(lint(SWITCHED_OFF), JOB)]),
+            with(
+                head(8),
+                vec![verified(
+                    fix_checks(|c| {
+                        c.lint = SWITCHED_OFF;
+                        c.typecheck = SWITCHED_OFF_NAMED;
+                    }),
+                    JOB,
+                )],
+            ),
         ),
         scenario(
             "fix-lint-outcomes-unknown",
@@ -2579,7 +2599,14 @@ mod tests {
         match status {
             CodeCheckStatus::Passed { .. } => (0, 0),
             CodeCheckStatus::Failed(CodeCheckFailure::Findings) => (1, 0),
-            CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { .. }) => (1, 1),
+            CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+                basis: SwitchBasis::Exit,
+                ..
+            }) => (1, 1),
+            CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+                basis: SwitchBasis::Named,
+                ..
+            }) => (1, 2),
             CodeCheckStatus::Unknown(UnknownCause::Outcomes) => (2, 0),
             CodeCheckStatus::Unknown(UnknownCause::ProbeBroken) => (2, 1),
             CodeCheckStatus::NotConfigured(reason) => (
@@ -2591,7 +2618,7 @@ mod tests {
                     R::Unprobeable { .. } => 3,
                     R::NotRead(_) => 4,
                     R::SetupChangedPlace { .. } => 5,
-                    R::TooManyPlaces { .. } => 6,
+                    R::TooManyPlaces(_) => 6,
                 },
             ),
         }
@@ -2615,7 +2642,7 @@ mod tests {
             .into_iter()
             .map(shape)
             .collect();
-        assert_eq!(every.len(), 12);
+        assert_eq!(every.len(), 13);
         assert_eq!(seen, every);
     }
 

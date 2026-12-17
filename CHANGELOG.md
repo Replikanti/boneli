@@ -2927,6 +2927,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `boneli-data-postgres` contract and forms tests run as a role without
   superuser, and the replicas' driver times the lock and session end and
   requires `postgres|f` as the one login role.
+- The per-fix probe closes its gaps (#314 part 2, ADR-091): a missed file
+  the fix adds gets a base pod that creates it as a file of its plants
+  alone (`check_probe::plant_only`); above the cap the aggregate pod is
+  gone, and 4 places drawn by `place_order` under an id the verifier
+  draws from its new `Ids` after F2 get a pod each
+  (`ReplicaVerifier::new(git, replica, ids, config)`); the free pods
+  under the cap probe unchanged files, first the files a changed file
+  stopped importing (`dropped_targets`, `resolve_specifier`,
+  `import_specifiers`), then one importer of a changed file found in
+  `scan_order` within `MAX_IMPORTER_READS` reads; base pods open on a
+  red or broken base too, where a planted file the check's whole output
+  names fails the gate (`SwitchedOff` with `basis: Named`). `NotRead`
+  counts changed places only; an unchanged miss claims nothing unless
+  the base pod reads it. `output_names` also counts `file://` before a
+  root, as `node` names an ES module.
 
 - `boneli-cli` with the binary `boneli` (ADR-093, #32 part 1) and its
   first command, `boneli check --config <file>`: it reads the
@@ -2991,6 +3006,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   base opens list the same nodes on both replicas and legs (Cal.diy one
   empty `.vite-temp`, Documenso none; M2), and 26 of 26 planted cells per
   leg are refused by R2 (M3).
+- The run log format goes to version 6 (ADR-091, D7):
+  `SwitchedOff` carries `basis` (`Exit` or `Named`) and `TooManyPlaces`
+  carries `places` and `probed`; a version 5 log is refused by its
+  version. The report says which evidence failed a fix and how many
+  places were sampled.
 - The build log format goes to version 2 (ADR-080, D8): it adds
   `ChecksProbed`, and a version 1 log is refused by its version. A build
   log holds at most 194 events (162 before), and the longest

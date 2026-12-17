@@ -2,7 +2,7 @@
 //! `docs/ARCHITECTURE.md`, "Debugging line", step 5): every field of
 //! [`FixChecks`], measured in up to five `Verify` pods with no broker,
 //! opened one after another, each from exactly one of three trees, and
-//! the per-fix probe's pods after them ([`fix_probe`], ADR-084):
+//! the per-fix probe's pods after them ([`fix_probe`], ADR-084, ADR-091):
 //!
 //! - B, the base;
 //! - T, the base with the test;
@@ -16,8 +16,9 @@
 //! | F | always | each declared code check as in B, then the test file twice (A, `verify-file`, then A', `verify-file-again`) unless the fix changes nothing outside the test's path or F holds no regular file there, the baseline, then each excluded file F still holds | 3 + n (1 + n without A and A') |
 //! | T2, T's tree | when R, C, A and A' give `Passed` | the test file once: R2 (`verify-file-later`) | 1 |
 //! | F2, F's tree | when R2 reproduces alike R | the test file once: A2 (`verify-file-later`) | 1 |
-//! | P1 to P4, F's tree | when the three test fields pass and a check is clean on F: one per place, or one P1 for all above 4 | the declared checks in `probe_checks`, the places planted around them | 0 |
-//! | PB, the base | for a check clean in B and F that missed a place the base holds | the declared checks in `probe_checks`, its missed places planted | 0 |
+//! | P1 to P4, F's tree | when the three test fields pass and a check is clean on F: one per place, above 4 one per place of a sample of 4 drawn by the gate's id | the declared checks in `probe_checks`, the place planted around them | 0 |
+//! | U1 to U4, F's tree | in the slots the P pods leave under 4: an unchanged file a changed file stopped importing, then one unchanged importer of a changed file | the declared checks in `probe_checks`, the file planted around them | 0 |
+//! | PB, the base | for a check clean on F that missed a place or U file the base can carry, whatever B gave | the declared checks in `probe_checks`, its missed files planted, an added place as a new file of its plants | 0 |
 //!
 //! Before any pod: the test's shape (D4) on T's patch, the fix's patch
 //! (a path that is not UTF-8 is a [`JobFailure`]), `unchanged`, the
@@ -61,8 +62,9 @@
 //! - `lint`, `typecheck`: [`code_checks::status`] of the check's outcome
 //!   in B and in F ([`code_checks::outcome`]): `Failed(Findings)` or
 //!   `Unknown(Outcomes)` as ADR-075 D3's table says; for a clean F the
-//!   per-fix probe's verdict ([`fix_probe::judge`], ADR-084 D5) when the
-//!   three fields above pass, else `NotConfigured(NotProbed)`, so no check
+//!   per-fix probe's verdict ([`fix_probe::judge`], ADR-091 D6) when the
+//!   three fields above pass, with one id drawn from the verifier's `Ids`
+//!   after F2 for its sample and scan order (ADR-091, D3), else `NotConfigured(NotProbed)`, so no check
 //!   is `Passed` without the probe; `NotConfigured(NotDeclared)` when the
 //!   configuration does not declare it.
 //!
@@ -79,8 +81,8 @@
 //! across pods.
 
 use boneli_app::{
-    CheckCommand, CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, Git, JobFailure, Phase,
-    PreparedId, RelativePath, Replica, ReplicaPodId, Selection, TestReport, TreeFiles,
+    CheckCommand, CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, Git, Ids, JobFailure,
+    Phase, PreparedId, RelativePath, Replica, ReplicaPodId, Selection, TestReport, TreeFiles,
     WorkspaceBytes,
 };
 use boneli_domain::{
@@ -295,9 +297,10 @@ fn in_pod<G: Git + ?Sized, R: Replica + ?Sized, T>(
     }
 }
 
-pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
+pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
     git: &G,
     replica: &R,
+    ids: &I,
     prepared: &PreparedId,
     base: &CheckoutId,
     diff: &[u8],
@@ -570,12 +573,17 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized>(
         && unchanged == CheckStatus::Passed
         && previously_green_tests == CheckStatus::Passed;
     let probe_statuses = if earlier_passed && !probed.is_empty() {
+        // One fresh id per probed gate, drawn after F2, when the fix
+        // exists: it draws the sample and the scan order (ADR-091, D3).
+        let id = ids.run_id();
         let fix = Fix {
             base,
             with_fix: &with_fix,
             patch: &fix_patch,
             tree: &fix_tree,
+            base_tree: &base_tree,
             test_file: &file,
+            id: id.as_str(),
         };
         fix_probe::probe(git, replica, prepared, &fix, &runner, &commands, &probed)?
     } else {
