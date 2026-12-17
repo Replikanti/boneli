@@ -128,10 +128,13 @@ fn oom_kill_fails_the_pod() {
 /// the default group kill, with no fault injected: the workload's, the
 /// anchor's end that kill caused included (ADR-087, D2; QA of #317 at
 /// c2149514: 6 of 6 exec runs and 12 of 12 service runs were the host's).
-/// A kill beside a keeper gap of a loaded host is unverified and the
-/// host's by design, so these tests run alone (beside the rest of the
-/// suite every kill read gaps of 68 to 83 ms against the 50 ms bound) and
-/// such a run is repeated, at most five pods in all.
+/// The kill shows as the anchor's end, as the setup failure of the exec
+/// it cuts, or as its count alone when the check comes first; each is
+/// the workload's ([`crate::outcome::failure`], CI of #317 at 1866e67f),
+/// and the test prints which it saw. A kill beside a keeper gap of a loaded host is
+/// unverified and the host's by design, so these tests run alone (beside
+/// the rest of the suite every kill read gaps of 68 to 83 ms against the
+/// 50 ms bound) and such a run is repeated, at most five pods in all.
 fn group_kill_origin(host: &Host, mut fail: impl FnMut(&SandboxId) -> SandboxError) {
     for attempt in 1..=5 {
         let mut spec = spec();
@@ -142,16 +145,25 @@ fn group_kill_origin(host: &Host, mut fail: impl FnMut(&SandboxId) -> SandboxErr
         };
         assert!(detail.starts_with("an OOM kill"), "{detail}");
         assert!(!detail.contains("(0 group kills)"), "{detail}");
-        assert!(
-            detail.contains("the anchor of container \"app\" ended"),
-            "{detail}"
-        );
         if detail.contains("unverified") {
             eprintln!("attempt {attempt}: unverified, the keeper had a gap: {detail}");
             assert_eq!(origin, FaultOrigin::Host, "{detail}");
             let _ = host.adapter.destroy(&id);
             continue;
         }
+        // The kill takes the anchor: the check sees it ended, or the
+        // exec's own setup failed first under the kill (CI of #317 at
+        // 1866e67f: `setns` on the reaped anchor, or no listener message),
+        // or the check read the kill's count before either showed (seen
+        // locally beside four spinners). Each is the workload's.
+        let shape = if detail.contains("the anchor of container \"app\" ended") {
+            "the anchor ended"
+        } else if detail.contains("; the operation itself: exec of") {
+            "the exec's setup failed under the kill"
+        } else {
+            "the kill counted before the anchor's end showed"
+        };
+        eprintln!("verified group kill shape: {shape}");
         assert_eq!(origin, FaultOrigin::Workload, "{detail}");
         // Every later operation says the same.
         let next = host.adapter.exec(&id, &sh(":"), &limits());

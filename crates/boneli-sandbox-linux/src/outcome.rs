@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use boneli_app::{ExitStatus, FaultOrigin, Refusal, Refusals};
+use boneli_app::{ExitStatus, FaultOrigin, Refusal, Refusals, SandboxError};
 use boneli_sys::Step;
 use boneli_sys::seccomp::{Arch, Denials};
 use boneli_sys::{KeeperReport, OomKills, STATS_KEEPER_PERIOD};
@@ -55,6 +55,30 @@ pub(crate) fn origin_of(hits: &[Hit]) -> FaultOrigin {
     } else {
         FaultOrigin::Workload
     }
+}
+
+/// The pod's failure when the checks hit: the hit the pod keeps, and the
+/// error the operation returns. The hits alone decide whose it is
+/// ([`origin_of`]), whatever the operation's own error said: a verified OOM
+/// group kill takes every process of the pod, so an exec whose own setup
+/// it cut (`setns` on a reaped anchor, a child gone before its report) is
+/// the workload's as much as one that saw the anchor end first (ADR-087,
+/// D2; CI of #317 at 1866e67f). The operation's error joins the detail
+/// unless a hit already says it.
+pub(crate) fn failure(hits: &[Hit], operation: Option<&SandboxError>) -> (Hit, SandboxError) {
+    let why = hits
+        .iter()
+        .map(|hit| hit.why.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let origin = origin_of(hits);
+    let detail = match operation {
+        Some(SandboxError::Failed { detail, .. }) if !hits.iter().any(|h| h.why == *detail) => {
+            format!("{why}; the operation itself: {detail}")
+        }
+        _ => why.clone(),
+    };
+    (Hit { why, origin }, SandboxError::Failed { detail, origin })
 }
 
 /// The OOM killer has killed in the pod, or its counter cannot be read. A
@@ -365,6 +389,76 @@ mod tests {
 
     fn kills(processes: u64, groups: u64) -> Result<OomKills, boneli_sys::Error> {
         Ok(OomKills { processes, groups })
+    }
+
+    /// The shapes a verified group kill gives an exec (CI of #317 at
+    /// 1866e67f): the anchor seen ended, the exec's own setup cut by the
+    /// kill before the anchor's end shows, its own error the host's, or the
+    /// kill's count alone. Each is the workload's, the operation's words
+    /// kept; beside a keeper gap the kill is unverified and the whole
+    /// failure the host's.
+    #[test]
+    fn a_group_kill_decides_whatever_the_exec_said() {
+        let fresh = keeper(STATS_KEEPER_PERIOD, None);
+        let stale = keeper(
+            STATS_KEEPER_PERIOD * STALE_PERIODS + Duration::from_millis(1),
+            None,
+        );
+        let anchor = "the anchor of container \"app\"";
+        let cut = |detail: &str| SandboxError::Failed {
+            detail: format!("exec of \"/bin/sh\": {detail}"),
+            origin: FaultOrigin::Host,
+        };
+        let setns = cut("setup step setns (item 0) failed: No such process (os error 3)");
+        let report = cut("malformed setup report from the child: no listener message");
+        for (what, keeper, anchor_ended, operation, origin) in [
+            ("setns", &fresh, false, Some(&setns), FaultOrigin::Workload),
+            (
+                "report",
+                &fresh,
+                false,
+                Some(&report),
+                FaultOrigin::Workload,
+            ),
+            ("anchor", &fresh, true, None, FaultOrigin::Workload),
+            ("counted first", &fresh, false, None, FaultOrigin::Workload),
+            (
+                "anchor and setns",
+                &fresh,
+                true,
+                Some(&setns),
+                FaultOrigin::Workload,
+            ),
+            (
+                "unverified setns",
+                &stale,
+                false,
+                Some(&setns),
+                FaultOrigin::Host,
+            ),
+            ("unverified anchor", &stale, true, None, FaultOrigin::Host),
+        ] {
+            let mut hits: Vec<Hit> = oom_hit(kills(3, 1), keeper).into_iter().collect();
+            let ended = anchor_end_origin(&kills(3, 1), keeper);
+            hits.extend(exited_hit(anchor, Ok(anchor_ended), ended));
+            let (kept, error) = failure(&hits, operation);
+            let SandboxError::Failed {
+                detail,
+                origin: got,
+            } = error
+            else {
+                panic!("{what}: {error:?}");
+            };
+            assert_eq!((got, kept.origin), (origin, origin), "{what}: {detail}");
+            assert!(detail.starts_with("an OOM kill"), "{what}: {detail}");
+            assert!(!kept.why.contains("the operation itself"), "{what}");
+            assert_eq!(
+                detail.contains("the operation itself: exec of"),
+                operation.is_some(),
+                "{what}: {detail}"
+            );
+            assert_eq!(detail.contains(anchor), anchor_ended, "{what}: {detail}");
+        }
     }
 
     #[test]

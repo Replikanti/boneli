@@ -193,8 +193,16 @@ wherever an error type of a lower layer becomes a port error:
   that ended beside it stays `Host`; so does one beside an unverified
   kill. Tests: `an_exec_that_fills_the_pod_is_the_workloads`,
   `a_service_that_fills_the_pod_is_the_workloads` (default group kill,
-  no fault injected; a run beside a keeper gap is repeated, at most three
-  pods). A service that ended is `Workload`. When several checks hit together,
+  no fault injected; a run beside a keeper gap is repeated, at most five
+  pods). The exec that follows a service's overrun may be the one the
+  kill cuts: its own setup then fails (`setns` on the reaped anchor, a
+  child gone before its report) before the anchor's end shows, and a
+  check may read the kill's count before either shows. Such an
+  exec error, which on its own is `Host`, never decides: once a check
+  hits, the hits alone decide whose the failure is (`outcome::failure`),
+  and the operation's words only join the detail (CI of #317 at
+  1866e67f; `a_group_kill_decides_whatever_the_exec_said`). A service
+  that ended is `Workload`. When several checks hit together,
   any `Host` hit makes the whole failure `Host` (`origin_of`), because
   what the workload did beside a host fault may be its consequence.
 - **The pod's admission** (`admit`, `Builder::build`). Limits that do not

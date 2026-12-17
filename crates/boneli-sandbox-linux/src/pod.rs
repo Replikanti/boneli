@@ -788,23 +788,9 @@ impl Pod {
             }
             return ran.result;
         }
-        let why = hits
-            .iter()
-            .map(|hit| hit.why.as_str())
-            .collect::<Vec<_>>()
-            .join("; ");
-        let origin = outcome::origin_of(&hits);
-        state.failed = Some(Hit {
-            why: why.clone(),
-            origin,
-        });
-        let detail = match ran.result {
-            Err(SandboxError::Failed { detail, .. }) if !hits.iter().any(|h| h.why == detail) => {
-                format!("{why}; the operation itself: {detail}")
-            }
-            _ => why,
-        };
-        Err(failed(detail, origin))
+        let (kept, error) = outcome::failure(&hits, ran.result.as_ref().err());
+        state.failed = Some(kept);
+        Err(error)
     }
 
     /// The five checks (D8), the OOM kill first: a group kill trips the last
