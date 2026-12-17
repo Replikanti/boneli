@@ -99,11 +99,11 @@ use boneli_app::{
     Adoption, AgentPolicy, Broker, CODE_CHECK_TAIL_BYTES, CheckCommand, CodeCheck,
     CodeCheckOutcome, CodeCheckRun, Command, ContainerName, ContainerSpec, DataSnapshot,
     DatabaseCopy, ExcludedFiles, ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef,
-    ImageStore, LayerRef, Limits, Phase, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
-    PulledExemption, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData,
-    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, SnapshotId, SnapshotSource,
-    SuiteInfo, TALLY_BROKER, TestReport, WorkspaceBytes, WorkspaceExport, cap_detail,
-    overlapping_paths, plant_problem,
+    ImageStore, LayerRef, Limits, NamedFiles, Phase, PrepareReport, PreparedId, ProbeFile,
+    ProbedChecks, PulledExemption, RelativePath, Replica, ReplicaConfig, ReplicaError,
+    ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, SnapshotId,
+    SnapshotSource, SuiteInfo, TALLY_BROKER, TestReport, WorkspaceBytes, WorkspaceExport,
+    cap_detail, output_names, overlapping_paths, plant_problem,
 };
 use boneli_domain::RunId;
 use boneli_https::{Dial, Sha256};
@@ -272,6 +272,59 @@ pub const PROBE_NOT_LEFT: i32 = 3;
 
 /// The name a probe file's shell runs under (`$0`).
 pub const PROBE_NAME: &str = "boneli-probe";
+
+/// The directory a probe file's path lies beneath in the first container,
+/// [`WORKSPACE_PREFIX`] without its `/`: the `$2` of [`PROBE_CREATE`] and
+/// [`PROBE_LOOK_ABSENT`].
+pub const PROBE_ROOT: &str = "/workspace";
+
+/// The start line of a write of a probe file the base lacks (#314,
+/// ADR-091 D1): `$1`, its absolute path, must lie beneath `$2`, the
+/// workspace. Each ancestor below `$2`, top down, must be a directory and
+/// no link, or be missing; a missing one is made with `mkdir` and printed,
+/// NUL-terminated, so the caller knows exactly which to remove. Then
+/// nothing may be at `$1`, and the file is created empty under `set -C`,
+/// which refuses one that appeared in between;
+/// [`crate::placement::PLACE_APPEND`] then writes its bytes. A link or a
+/// non-directory at an ancestor, or anything at `$1`, fails the line:
+/// never a write through a link or over something that is there. `mkdir`
+/// is looked up as [`PROBE_LOOK`] looks up `head`.
+pub const PROBE_CREATE: &str = "PATH=/usr/bin:/bin; \
+case $1 in \"$2\"/?*) ;; *) echo \"$0: $1 is not beneath $2\" >&2; exit 1;; esac; \
+d=$2; r=${1#\"$2\"/}; \
+while [ \"${r#*/}\" != \"$r\" ]; do d=$d/${r%%/*}; r=${r#*/}; \
+if [ -L \"$d\" ]; then echo \"$0: $d is a link\" >&2; exit 1; \
+elif [ -d \"$d\" ]; then :; \
+elif [ -e \"$d\" ]; then echo \"$0: $d is no directory\" >&2; exit 1; \
+else mkdir -- \"$d\" || exit 1; printf '%s\\0' \"$d\"; fi; done; \
+if [ -e \"$1\" ] || [ -L \"$1\" ]; then echo \"$0: something is at $1\" >&2; exit 1; fi; \
+set -C; : > \"$1\"";
+
+/// The write-back of a probe file the base lacks (#314, ADR-091 D1): `$1`,
+/// its absolute path, must be a regular file and no link, and is removed;
+/// then each later argument, the directories [`PROBE_CREATE`] made for it
+/// deepest first, is removed with `rmdir`, which fails on a directory that
+/// is not empty (a check before setup wrote into it) or no directory; and
+/// nothing may be at `$1` after. Any failure fails the line, so setup never
+/// runs on a tree that is not the base.
+pub const PROBE_REMOVE: &str = "PATH=/usr/bin:/bin; \
+if [ -f \"$1\" ] && [ ! -L \"$1\" ]; then rm -f -- \"$1\" || exit 1; \
+else echo \"$0: $1 is no regular file\" >&2; exit 1; fi; \
+f=$1; shift; for d; do rmdir -- \"$d\" || exit 1; done; \
+if [ -e \"$f\" ] || [ -L \"$f\" ]; then echo \"$0: $f is still there\" >&2; exit 1; fi";
+
+/// Whether setup left the path of a probe file the base lacks as the base
+/// has it (#314, ADR-091 D1): exit 0 when nothing is at `$1`, its absolute
+/// path beneath `$2`, and every ancestor below `$2` that exists is a
+/// directory and no link; else [`PROBE_NOT_LEFT`], since setup made
+/// something there. A path not beneath `$2` exits 1.
+pub const PROBE_LOOK_ABSENT: &str = "case $1 in \"$2\"/?*) ;; *) exit 1;; esac; \
+if [ -e \"$1\" ] || [ -L \"$1\" ]; then echo \"$0: setup made $1\" >&2; exit 3; fi; \
+d=$2; r=${1#\"$2\"/}; \
+while [ \"${r#*/}\" != \"$r\" ]; do d=$d/${r%%/*}; r=${r#*/}; \
+if [ -L \"$d\" ] || { [ -e \"$d\" ] && [ ! -d \"$d\" ]; }; \
+then echo \"$0: setup made $d\" >&2; exit 3; fi; \
+[ -d \"$d\" ] || exit 0; done; exit 0";
 
 /// Which bytes of a probe file a write puts in the pod.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1768,18 +1821,27 @@ where
         // Each declared check at its time (ADR-075, D3): before any
         // service, setup or data step, when nothing of the workspace has
         // run yet, or right after setup and before the data steps.
+        // A probe's runs come with the files their whole output names
+        // (#314, ADR-091 D2), found before the output is cut to its tail.
+        let given: &[ProbeFile] = match opening {
+            Opening::Probe(files) => files,
+            _ => &[],
+        };
         let mut runs = Vec::new();
         let mut skipped = Vec::new();
-        let at = |after_setup: bool, runs: &mut Vec<CodeCheckRun>| {
+        let at = |after_setup: bool, runs: &mut Vec<(CodeCheckRun, Vec<RelativePath>)>| {
             if opening != Opening::Plain {
                 for (check, spec) in config.checks.declared() {
                     if spec.after_setup == after_setup {
-                        runs.push(self.code_check_exec(id, config, check, spec)?);
+                        runs.push(self.code_check_exec(id, config, check, spec, given)?);
                     }
                 }
             }
             Ok::<_, ReplicaError>(())
         };
+        // The directories made for each file the base lacks, by its
+        // number, top down (#314, ADR-091 D1).
+        let mut made = BTreeMap::new();
         // The probe's pod starts from the base, and the planted bytes are
         // there only while checks run (ADR-080, D3): written before the
         // checks before setup and the base written back when a check
@@ -1797,15 +1859,15 @@ where
         if let Some(files) = &files
             && before
         {
-            self.write_probe_files(id, config, files, Written::Planted)?;
+            self.write_probe_files(id, config, files, Written::Planted, &mut made)?;
         }
         at(false, &mut runs)?;
         if let Some(files) = &files {
             if !after {
-                return Ok((None, ProbedChecks { runs, skipped }));
+                return Ok((None, probed(runs, skipped)));
             }
             if before {
-                self.write_probe_files(id, config, files, Written::Base)?;
+                self.write_probe_files(id, config, files, Written::Base, &mut made)?;
             }
         }
         self.services(id, config)?;
@@ -1826,12 +1888,11 @@ where
                     skipped.push(file.path.clone());
                 }
             }
-            self.write_probe_files(id, config, &kept, Written::Planted)?;
+            self.write_probe_files(id, config, &kept, Written::Planted, &mut made)?;
         }
         at(true, &mut runs)?;
         if files.is_some() {
-            runs.sort_by_key(|r| r.check);
-            return Ok((None, ProbedChecks { runs, skipped }));
+            return Ok((None, probed(runs, skipped)));
         }
         let data = match &config.data {
             Some(data) => Some(self.data(id, config, data)?),
@@ -1841,8 +1902,7 @@ where
             // The snapshot lives in the pod and goes when it is destroyed.
             self.reset_scratch(id, config, "at the end of the open")?;
         }
-        runs.sort_by_key(|r| r.check);
-        Ok((data, ProbedChecks { runs, skipped }))
+        Ok((data, probed(runs, skipped)))
     }
 
     // ------------------------------------------------------------------ tests
@@ -2190,9 +2250,11 @@ where
     }
 
     /// Whether setup left a probe file as the base has it: a regular file
-    /// with exactly its base bytes ([`PROBE_LOOK`], ADR-080, D3). An exec
-    /// that fails, or that ends in any way but `head`'s 0 and
-    /// [`PROBE_NOT_LEFT`], is `Failed`.
+    /// with exactly its base bytes ([`PROBE_LOOK`], ADR-080, D3), or, for a
+    /// file the base lacks, nothing at its path and no link or
+    /// non-directory above it ([`PROBE_LOOK_ABSENT`], #314, ADR-091 D1). An
+    /// exec that fails, or that ends in any way but `head`'s 0 (the
+    /// look's 0) and [`PROBE_NOT_LEFT`], is `Failed`.
     fn left_by_setup(
         &self,
         id: &SandboxId,
@@ -2204,28 +2266,50 @@ where
             "reading what setup left of probe file {n} at {:?}",
             escape_for_detail(file.path.as_str())
         );
-        // One byte past the base tells a longer file from an equal one.
-        let first = file.base.len().saturating_add(1);
-        let args = vec![
-            String::from("-c"),
-            String::from(PROBE_LOOK),
-            String::from(PROBE_NAME),
-            format!("{WORKSPACE_PREFIX}{}", file.path.as_str()),
-            first.to_string(),
-        ];
-        let limits = Limits {
-            wall_ms: TOOL_WALL_MS,
-            output_bytes: u64::try_from(first)
-                .unwrap_or(u64::MAX)
-                .max(SMALL_OUTPUT_BYTES),
+        let path = format!("{WORKSPACE_PREFIX}{}", file.path.as_str());
+        let (args, limits) = match &file.base {
+            Some(base) => {
+                // One byte past the base tells a longer file from an equal
+                // one.
+                let first = base.len().saturating_add(1);
+                let args = vec![
+                    String::from("-c"),
+                    String::from(PROBE_LOOK),
+                    String::from(PROBE_NAME),
+                    path,
+                    first.to_string(),
+                ];
+                let limits = Limits {
+                    wall_ms: TOOL_WALL_MS,
+                    output_bytes: u64::try_from(first)
+                        .unwrap_or(u64::MAX)
+                        .max(SMALL_OUTPUT_BYTES),
+                };
+                (args, limits)
+            }
+            None => {
+                let args = vec![
+                    String::from("-c"),
+                    String::from(PROBE_LOOK_ABSENT),
+                    String::from(PROBE_NAME),
+                    path,
+                    String::from(PROBE_ROOT),
+                ];
+                let limits = Limits {
+                    wall_ms: TOOL_WALL_MS,
+                    output_bytes: SMALL_OUTPUT_BYTES,
+                };
+                (args, limits)
+            }
         };
         let container = &config.containers[0].name;
         let out = self
             .exec(id, container, placement::SHELL, args, Vec::new(), limits)
             .map_err(|e| failed(format!("{at}: {e}")))?;
-        match out.status {
-            ExitStatus::Code(0) => Ok(out.stdout == file.base),
-            ExitStatus::Code(PROBE_NOT_LEFT) => Ok(false),
+        match (out.status, &file.base) {
+            (ExitStatus::Code(0), Some(base)) => Ok(out.stdout == *base),
+            (ExitStatus::Code(0), None) => Ok(true),
+            (ExitStatus::Code(PROBE_NOT_LEFT), _) => Ok(false),
             _ => Err(failed(format!("{at}: {}", ended(&out)))),
         }
     }
@@ -2235,32 +2319,41 @@ where
     /// start line [`PROBE_START`] empties the file, which must be a
     /// regular file and no link, then one [`PLACE_APPEND`] per chunk of
     /// the bytes in base64 (ADR-070, D4's transport), then `cat` of the
-    /// path, whose output must be the bytes. Every exec has
-    /// [`TOOL_WALL_MS`]; the first that fails ends the probe as `Failed`.
+    /// path, whose output must be the bytes. A file the base lacks (#314,
+    /// ADR-091 D1) starts with [`PROBE_CREATE`] instead, whose made
+    /// directories go into `made` under the file's number, and its base
+    /// write is [`PROBE_REMOVE`] of the file and exactly those
+    /// directories, deepest first. The base write goes through the files
+    /// in reverse: a directory a file's create made can only hold later
+    /// files of the call and the directories their creates made, so each
+    /// is empty once those are gone, and no removal meets one another
+    /// file still sits in. Every exec has [`TOOL_WALL_MS`]; the first that
+    /// fails ends the probe as `Failed`.
     fn write_probe_files(
         &self,
         id: &SandboxId,
         config: &Config,
         files: &[(usize, &ProbeFile)],
         written: Written,
+        made: &mut BTreeMap<usize, Vec<String>>,
     ) -> Result<(), ReplicaError> {
         let first = &config.containers[0].name;
         let small = Limits {
             wall_ms: TOOL_WALL_MS,
             output_bytes: SMALL_OUTPUT_BYTES,
         };
-        for (n, file) in files {
-            let bytes = match written {
-                Written::Planted => &file.planted,
-                Written::Base => &file.base,
-            };
+        let order: Vec<&(usize, &ProbeFile)> = match written {
+            Written::Planted => files.iter().collect(),
+            Written::Base => files.iter().rev().collect(),
+        };
+        for (n, file) in order {
             let destination = format!("{WORKSPACE_PREFIX}{}", file.path.as_str());
             let at = format!(
                 "writing the {} bytes of probe file {n} at {:?}",
                 written.name(),
                 escape_for_detail(file.path.as_str())
             );
-            let run = |script: &str, extra: Option<String>, what: &str| {
+            let run = |script: &str, extra: Vec<String>, what: &str, limits: Limits| {
                 let mut args = vec![
                     String::from("-c"),
                     String::from(script),
@@ -2269,20 +2362,57 @@ where
                 ];
                 args.extend(extra);
                 let out = self
-                    .exec(id, first, placement::SHELL, args, Vec::new(), small)
+                    .exec(id, first, placement::SHELL, args, Vec::new(), limits)
                     .map_err(|e| failed(format!("{at}: {what}: {e}")))?;
                 if out.status == ExitStatus::Code(0) {
-                    Ok(())
+                    Ok(out.stdout)
                 } else {
                     Err(failed(format!("{at}: {what}: {}", ended(&out))))
                 }
             };
-            run(PROBE_START, None, "the start")?;
+            let bytes = match (written, &file.base) {
+                (Written::Planted, _) => &file.planted,
+                (Written::Base, Some(base)) => base,
+                (Written::Base, None) => {
+                    // Exactly what the create made goes, deepest first.
+                    let mut extra = made.remove(n).unwrap_or_default();
+                    extra.reverse();
+                    run(PROBE_REMOVE, extra, "the removal", small)?;
+                    continue;
+                }
+            };
+            if file.base.is_some() {
+                run(PROBE_START, Vec::new(), "the start", small)?;
+            } else {
+                // Each ancestor's path and its NUL, at most.
+                let printed: usize = file
+                    .path
+                    .as_str()
+                    .match_indices('/')
+                    .map(|(k, _)| PROBE_ROOT.len() + 1 + k + 1)
+                    .sum();
+                let limits = Limits {
+                    wall_ms: TOOL_WALL_MS,
+                    output_bytes: u64::try_from(printed)
+                        .unwrap_or(u64::MAX)
+                        .max(SMALL_OUTPUT_BYTES),
+                };
+                let out = run(
+                    PROBE_CREATE,
+                    vec![String::from(PROBE_ROOT)],
+                    "the create",
+                    limits,
+                )?;
+                let dirs = made_dirs(&out, &file.path)
+                    .map_err(|problem| failed(format!("{at}: the create: {problem}")))?;
+                made.insert(*n, dirs);
+            }
             for (k, chunk) in placement::chunks(bytes).enumerate() {
                 run(
                     PLACE_APPEND,
-                    Some(placement::encode(chunk)),
+                    vec![placement::encode(chunk)],
                     &format!("chunk {k}"),
+                    small,
                 )?;
             }
             let limits = Limits {
@@ -2310,13 +2440,19 @@ where
     /// One exec of a declared check in the first container, as the
     /// configuration writes it: no report removed or read, no copy taken
     /// (ADR-075, D2). The exit is classified by the check's failure exit.
+    /// Returned with the files of `given` whose path its whole standard
+    /// error or whole standard output names
+    /// ([`boneli_app::output_names`] with the root [`WORKSPACE_PREFIX`]),
+    /// in the order given, found before the output is cut to its tail
+    /// (#314, ADR-091 D2).
     fn code_check_exec(
         &self,
         sandbox: &SandboxId,
         config: &Config,
         check: CodeCheck,
         spec: &CodeCheckSpec,
-    ) -> Result<CodeCheckRun, ReplicaError> {
+        given: &[ProbeFile],
+    ) -> Result<(CodeCheckRun, Vec<RelativePath>), ReplicaError> {
         let first = &config.containers[0].name;
         let values = Values::default();
         let out = self
@@ -2329,15 +2465,24 @@ where
                 spec.limits,
             )
             .map_err(|e| failed(format!("running the {check} check: {e}")))?;
+        let named = given
+            .iter()
+            .filter(|f| {
+                output_names(&out.stderr, &f.path, &[WORKSPACE_PREFIX])
+                    || output_names(&out.stdout, &f.path, &[WORKSPACE_PREFIX])
+            })
+            .map(|f| f.path.clone())
+            .collect();
         let mut output = out.stderr;
         output.extend_from_slice(&out.stdout);
-        Ok(CodeCheckRun {
+        let run = CodeCheckRun {
             check,
             status: out.status,
             outcome: CodeCheckOutcome::of(out.status, spec.failure_exit),
             tail: readback::tail(&output, CODE_CHECK_TAIL_BYTES),
             refusals: out.refusals,
-        })
+        };
+        Ok((run, named))
     }
 
     fn close_pod(&self, sandbox: &SandboxId, data: Option<PodData<D>>) -> Result<(), ReplicaError> {
@@ -2361,6 +2506,66 @@ where
             Err(failed(problems.join("; ")))
         }
     }
+}
+
+/// The runs of an open, lint first, each with the files given that its
+/// whole output named (#314, ADR-091 D2), and the files setup did not
+/// leave.
+fn probed(
+    mut runs: Vec<(CodeCheckRun, Vec<RelativePath>)>,
+    skipped: Vec<RelativePath>,
+) -> ProbedChecks {
+    runs.sort_by_key(|(r, _)| r.check);
+    let named = runs
+        .iter()
+        .map(|(r, files)| NamedFiles {
+            check: r.check,
+            files: files.clone(),
+        })
+        .collect();
+    ProbedChecks {
+        runs: runs.into_iter().map(|(r, _)| r).collect(),
+        skipped,
+        named,
+    }
+}
+
+/// The created directories [`PROBE_CREATE`] printed for `path`, or why
+/// they are not what it can have made: the deepest ancestors of `path`
+/// below [`PROBE_ROOT`], top down, each NUL-terminated (#314, ADR-091 D1).
+/// Once one ancestor is missing every deeper one is, so the list is a
+/// tail of the ancestors; anything else fails the probe.
+pub(crate) fn made_dirs(stdout: &[u8], path: &RelativePath) -> Result<Vec<String>, String> {
+    let ancestors: Vec<String> = {
+        let parts: Vec<&str> = path.as_str().split('/').collect();
+        (1..parts.len())
+            .map(|k| format!("{PROBE_ROOT}/{}", parts[..k].join("/")))
+            .collect()
+    };
+    if stdout.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(body) = stdout.strip_suffix(b"\0") else {
+        return Err(String::from("the made directories end without a NUL"));
+    };
+    let printed: Vec<&[u8]> = body.split(|b| *b == 0).collect();
+    let tail = ancestors.len().checked_sub(printed.len()).ok_or_else(|| {
+        format!(
+            "{} directories printed for a path with {} ancestors",
+            printed.len(),
+            ancestors.len()
+        )
+    })?;
+    if printed
+        .iter()
+        .zip(&ancestors[tail..])
+        .any(|(p, a)| *p != a.as_bytes())
+    {
+        return Err(String::from(
+            "the made directories are not the deepest ancestors of the path, top down",
+        ));
+    }
+    Ok(ancestors[tail..].to_vec())
 }
 
 /// What [`ReplicaPods::open_pod`] runs in a new pod.

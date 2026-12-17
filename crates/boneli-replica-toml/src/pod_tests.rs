@@ -20,8 +20,9 @@ use crate::fake::{
 };
 use crate::fake_http::{FakeHttp, Reply, Shared};
 use crate::pod::{
-    ArtifactFetch, CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS, PROBE_LOOK,
-    PROBE_NOT_LEFT, PROBE_START, Parts, PartsProblem, RESET_NAME, RESET_SCRIPT, RM, ReplicaPods,
+    ArtifactFetch, CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS,
+    PROBE_CREATE, PROBE_LOOK, PROBE_LOOK_ABSENT, PROBE_NOT_LEFT, PROBE_REMOVE, PROBE_ROOT,
+    PROBE_START, Parts, PartsProblem, RESET_NAME, RESET_SCRIPT, RM, ReplicaPods,
     SMALL_OUTPUT_BYTES, TOOL_WALL_MS,
 };
 use crate::template::MATCH_ALL;
@@ -605,6 +606,16 @@ fn replicas() -> contract::replica::Replicas<Pods> {
         rewritten: probe_file("src/gen.ts", "type-finding"),
         removed: probe_file("src/old.ts", "type-finding"),
         kept: probe_file("src/a.ts", "type-finding"),
+        absent_lint: absent_file(PROBE_ABSENT, "lint-finding"),
+        absent_type: absent_file(PROBE_ABSENT, "type-finding"),
+        made: absent_file(PROBE_MADE, "type-finding"),
+        probe_naming: probe_naming(0),
+        probe_naming_long: probe_naming(CODE_CHECK_TAIL_BYTES + 1),
+        named_files: vec![
+            probe_file("src/a.ts", "lint-finding"),
+            probe_file("src/gen.ts", "lint-finding"),
+        ],
+        unnamed_file: probe_file("src/old.ts", "lint-finding"),
         checks_before_setup_failing: {
             let head = HEAD.replacen(r#""--exit=0", "setup-1""#, r#""--exit=4", "setup-1""#, 1);
             assert_ne!(head, HEAD, "the fixture has no setup-1 step");
@@ -768,9 +779,13 @@ fn probe_after_only() -> ReplicaConfig {
 }
 
 /// [`probe_config_after`] with a setup that writes other bytes into
-/// `src/gen.ts` and removes `src/old.ts` (ADR-080, D3).
+/// `src/gen.ts` and removes `src/old.ts` (ADR-080, D3), and makes
+/// [`PROBE_MADE`] (#314, ADR-091 D1).
 fn setup_rewrites() -> ReplicaConfig {
-    probe_config_after(&["--write=src/gen.ts:generated"], &["--remove=src/old.ts"])
+    probe_config_after(
+        &["--write=src/gen.ts:generated"],
+        &["--remove=src/old.ts", "--write=src/made/new.ts:generated"],
+    )
 }
 
 /// [`green`] with a lint before setup that exits 1 on a workspace holding
@@ -819,13 +834,57 @@ fn probe_file(at: &str, line: &str) -> ProbeFile {
     assert!(PROBE_PATHS.contains(&at), "{at}");
     ProbeFile {
         path: path(at),
-        base: PROBE_BASE.as_bytes().to_vec(),
+        base: Some(PROBE_BASE.as_bytes().to_vec()),
         planted: format!("{PROBE_BASE}{line}\n").into_bytes(),
     }
 }
 
 fn probe_files(line: &str) -> Vec<ProbeFile> {
     vec![probe_file("src/a.ts", line)]
+}
+
+/// A file the probe's workspace lacks, two directories below `src`
+/// (#314, ADR-091 D1).
+const PROBE_ABSENT: &str = "src/new/deep/added.ts";
+
+/// The file the setup of [`setup_rewrites`] makes.
+const PROBE_MADE: &str = "src/made/new.ts";
+
+/// A file the probe's workspace lacks, with a check's finding line as its
+/// planted bytes (#314, ADR-091 D1).
+fn absent_file(at: &str, line: &str) -> ProbeFile {
+    assert!(!PROBE_PATHS.contains(&at), "{at}");
+    ProbeFile {
+        path: path(at),
+        base: None,
+        planted: format!("{line}\n").into_bytes(),
+    }
+}
+
+/// [`probe_config_after`] with no setup arguments whose lint names
+/// `src/a.ts` and `src/gen.ts` by their absolute paths when they hold
+/// `lint-finding`, then writes `trailing` bytes of other output (#314,
+/// ADR-091 D2).
+fn probe_naming(trailing: usize) -> ReplicaConfig {
+    operator(&format!(
+        "{HEAD}{}{}{}",
+        green_suites(),
+        check_table_at(
+            "lint",
+            &format!(
+                "\"--exit=0\", \"--when=lint-finding:1\", \
+                 \"--names=lint-finding@src/a.ts,src/gen.ts\", \"--stdout={trailing}\""
+            ),
+            1,
+            false
+        ),
+        check_table_at(
+            "typecheck",
+            "\"--exit=0\", \"--when=type-finding:2\"",
+            2,
+            true
+        )
+    ))
 }
 
 /// [`knobs`] with [`PROBE_PATHS`] in every pod's workspace.
@@ -4563,6 +4622,9 @@ fn probe_order(rig: &Rig) -> Vec<&'static str> {
                 _ => match command.args.get(1).map(String::as_str) {
                     Some(PROBE_START) => Some("write"),
                     Some(PROBE_LOOK) => Some("look"),
+                    Some(PROBE_CREATE) => Some("create"),
+                    Some(PROBE_REMOVE) => Some("remove"),
+                    Some(PROBE_LOOK_ABSENT) => Some("absent"),
                     _ => None,
                 },
             },
@@ -5591,4 +5653,354 @@ fn reset_script_makes_the_folders() {
     std::fs::write(&blocker, b"x").expect("blocker");
     let out = reset_on_host([&tmp, &shm], &ipc, &[&blocker.join("home")]);
     assert_eq!(out.status.code(), Some(5), "{out:?}");
+}
+
+/// A file the base lacks (#314, ADR-091 D1) is created for the check
+/// before setup, removed before the services and setup, which fail on a
+/// plant, and created again for the check after setup, where nothing is
+/// at its path: each check finds its own plant only, and nothing is
+/// skipped.
+#[test]
+fn probe_absent_file_created_and_removed_before_setup() {
+    let rig = probe_rig();
+    let prepared = rig.prepare(&probe_config()).expect("prepare");
+    for (line, want) in [
+        (
+            "lint-finding",
+            [CodeCheckOutcome::Findings, CodeCheckOutcome::Clean],
+        ),
+        (
+            "type-finding",
+            [CodeCheckOutcome::Clean, CodeCheckOutcome::Findings],
+        ),
+    ] {
+        let probed = rig
+            .pods
+            .probe_checks(&prepared, &workspace(), &[absent_file(PROBE_ABSENT, line)])
+            .expect("probe_checks");
+        assert_eq!(probed.skipped, [], "{line}");
+        let got: Vec<_> = probed.runs.iter().map(|r| r.outcome).collect();
+        assert_eq!(got, want, "{line}");
+        assert_eq!(
+            probe_order(&rig),
+            [
+                "create", "read", "check", "remove", "service", "step", "step", "absent", "create",
+                "read", "check"
+            ],
+            "{line}"
+        );
+    }
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    assert_eq!(rig.pods.release(&prepared), Ok(()));
+}
+
+/// The write-back removes exactly the directories the create made, deepest
+/// first, and never one the base has (#314, ADR-091 D1).
+#[test]
+fn probe_absent_dirs_removed_deepest_first() {
+    let rig = probe_rig();
+    let prepared = rig.prepare(&probe_config()).expect("prepare");
+    rig.pods
+        .probe_checks(
+            &prepared,
+            &workspace(),
+            &[absent_file(PROBE_ABSENT, "lint-finding")],
+        )
+        .expect("probe_checks");
+    let removals: Vec<Vec<String>> = rig
+        .sandbox
+        .execs()
+        .into_iter()
+        .filter(|c| c.args.get(1).map(String::as_str) == Some(PROBE_REMOVE))
+        .map(|c| c.args[3..].to_vec())
+        .collect();
+    assert_eq!(
+        removals,
+        [[
+            "/workspace/src/new/deep/added.ts",
+            "/workspace/src/new/deep",
+            "/workspace/src/new",
+        ]]
+    );
+}
+
+/// Files the base lacks that share a made directory, or lie one in a
+/// directory made beneath another's, are written back in reverse creation
+/// order (#314, ADR-091 D1): each removal takes its file and exactly the
+/// directories its create made, deepest first, after every later file
+/// and its directories are gone, so no `rmdir` meets a directory another
+/// file of the call still holds. Both runs come, each check finds the
+/// plants, and nothing is skipped.
+#[test]
+fn probe_absent_files_sharing_made_dirs_are_written_back() {
+    let rig = probe_rig();
+    let prepared = rig.prepare(&probe_config()).expect("prepare");
+    // Per case: its name, the two files in creation order, and each
+    // removal's arguments: the file, then the directories it made.
+    type Case<'a> = (&'a str, [&'a str; 2], Vec<Vec<&'a str>>);
+    let cases: [Case; 3] = [
+        (
+            "shared",
+            ["src/new/deep/added.ts", "src/new/deep/other.ts"],
+            vec![
+                vec!["/workspace/src/new/deep/other.ts"],
+                vec![
+                    "/workspace/src/new/deep/added.ts",
+                    "/workspace/src/new/deep",
+                    "/workspace/src/new",
+                ],
+            ],
+        ),
+        (
+            "nested",
+            ["src/new/x.ts", "src/new/deep/y.ts"],
+            vec![
+                vec!["/workspace/src/new/deep/y.ts", "/workspace/src/new/deep"],
+                vec!["/workspace/src/new/x.ts", "/workspace/src/new"],
+            ],
+        ),
+        (
+            "nested, deepest given first",
+            ["src/new/deep/y.ts", "src/new/x.ts"],
+            vec![
+                vec!["/workspace/src/new/x.ts"],
+                vec![
+                    "/workspace/src/new/deep/y.ts",
+                    "/workspace/src/new/deep",
+                    "/workspace/src/new",
+                ],
+            ],
+        ),
+    ];
+    for (case, [a, b], want) in cases {
+        let before = rig.sandbox.execs().len();
+        let probed = rig
+            .pods
+            .probe_checks(
+                &prepared,
+                &workspace(),
+                &[
+                    absent_file(a, "lint-finding"),
+                    absent_file(b, "type-finding"),
+                ],
+            )
+            .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        assert_eq!(probed.skipped, [], "{case}");
+        let got: Vec<_> = probed.runs.iter().map(|r| r.outcome).collect();
+        assert_eq!(
+            got,
+            [CodeCheckOutcome::Findings, CodeCheckOutcome::Findings],
+            "{case}"
+        );
+        let removals: Vec<Vec<String>> = rig.sandbox.execs()[before..]
+            .iter()
+            .filter(|c| c.args.get(1).map(String::as_str) == Some(PROBE_REMOVE))
+            .map(|c| c.args[3..].to_vec())
+            .collect();
+        assert_eq!(removals, want, "{case}");
+    }
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    assert_eq!(rig.pods.release(&prepared), Ok(()));
+}
+
+/// A check before setup that writes into a directory made for a file the
+/// base lacks leaves it not empty: the write-back fails, the probe is
+/// `Failed` naming the file, and no pod is left (#314, ADR-091 D1).
+#[test]
+fn probe_absent_write_back_fails_when_a_dir_is_not_empty() {
+    let rig = probe_rig();
+    let config = operator(&format!(
+        "{HEAD}{}{}{}",
+        green_suites(),
+        check_table_at(
+            "lint",
+            "\"--exit=0\", \"--when=lint-finding:1\", \"--write=src/new/cache:x\"",
+            1,
+            false
+        ),
+        check_table_at(
+            "typecheck",
+            "\"--exit=0\", \"--when=type-finding:2\"",
+            2,
+            true
+        )
+    ));
+    let prepared = rig.prepare(&config).expect("prepare");
+    let got = rig.pods.probe_checks(
+        &prepared,
+        &workspace(),
+        &[absent_file(PROBE_ABSENT, "lint-finding")],
+    );
+    assert!(
+        matches!(&got, Err(ReplicaError::Failed { detail })
+            if detail.contains("probe file 0") && detail.contains("the removal")
+                && detail.contains("not empty")),
+        "{got:?}"
+    );
+    assert!(
+        !step_words(&rig).contains(&String::from("setup-1")),
+        "no setup ran"
+    );
+    assert_eq!(rig.sandbox.live_pods(), 0);
+    assert_eq!(rig.pods.release(&prepared), Ok(()));
+}
+
+/// Names come from the whole output, not the tail (#314, ADR-091 D2):
+/// with twice the tail's bytes after the names, the tail holds neither,
+/// and the lint's entry still names both files it named, in the order
+/// given; the typecheck's names none, and a file no output names is not
+/// named.
+#[test]
+fn probe_named_from_the_whole_output() {
+    let rig = probe_rig();
+    let prepared = rig
+        .prepare(&probe_naming(2 * CODE_CHECK_TAIL_BYTES))
+        .expect("prepare");
+    let files = [
+        probe_file("src/gen.ts", "lint-finding"),
+        probe_file("src/old.ts", "lint-finding"),
+        probe_file("src/a.ts", "lint-finding"),
+    ];
+    let probed = rig
+        .pods
+        .probe_checks(&prepared, &workspace(), &files)
+        .expect("probe_checks");
+    let lint = &probed.runs[0];
+    assert_eq!(lint.outcome, CodeCheckOutcome::Findings);
+    assert!(!lint.tail.contains("src/"), "{}", lint.tail);
+    assert_eq!(
+        probed.named,
+        [
+            boneli_app::NamedFiles {
+                check: CodeCheck::Lint,
+                files: vec![path("src/gen.ts"), path("src/a.ts")],
+            },
+            boneli_app::NamedFiles {
+                check: CodeCheck::Typecheck,
+                files: Vec::new(),
+            },
+        ]
+    );
+}
+
+/// The probe's three lines for a file the base lacks on the host's own
+/// shell (#314, ADR-091 D1): the create makes the missing ancestors, top
+/// down, prints each NUL-terminated and creates an empty file; the
+/// removal takes the file and those directories, deepest first, and
+/// fails on one that is not empty; the look exits 0 where nothing is and
+/// [`PROBE_NOT_LEFT`] where setup made something; a link or a file at an
+/// ancestor, or anything at the path, fails the create and leaves what is
+/// there.
+#[test]
+fn absent_probe_lines_on_a_real_shell() {
+    use std::os::unix::fs::symlink;
+    struct Scratch(std::path::PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("boneli-replica-absent-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("src")).expect("scratch");
+    let scratch = Scratch(dir);
+    let root = scratch.0.to_str().expect("UTF-8 scratch path");
+    let at = |name: &str| scratch.0.join(name);
+
+    let place = at("src/n $(true)/d`x`/a.ts");
+    let look = probe_line(PROBE_LOOK_ABSENT, &place, &[root]);
+    assert_eq!(look.status.code(), Some(0), "{look:?}");
+    let create = probe_line(PROBE_CREATE, &place, &[root]);
+    assert_eq!(create.status.code(), Some(0), "{create:?}");
+    let made = [
+        format!("{root}/src/n $(true)"),
+        format!("{root}/src/n $(true)/d`x`"),
+    ];
+    assert_eq!(
+        create.stdout,
+        format!("{}\0{}\0", made[0], made[1]).into_bytes()
+    );
+    assert_eq!(std::fs::read(&place).expect("created"), b"");
+    let look = probe_line(PROBE_LOOK_ABSENT, &place, &[root]);
+    assert_eq!(look.status.code(), Some(PROBE_NOT_LEFT), "{look:?}");
+    // A second create finds the file there.
+    let again = probe_line(PROBE_CREATE, &place, &[root]);
+    assert_eq!(again.status.code(), Some(1), "{again:?}");
+    assert!(again.stdout.is_empty());
+    // Not empty: the removal fails at the directory.
+    std::fs::write(at("src/n $(true)/d`x`/cache"), b"x").expect("cache");
+    let full = probe_line(PROBE_REMOVE, &place, &[&made[1], &made[0]]);
+    assert_eq!(full.status.code(), Some(1), "{full:?}");
+    std::fs::remove_file(at("src/n $(true)/d`x`/cache")).expect("cache");
+    std::fs::write(&place, b"x").expect("place");
+    let removed = probe_line(PROBE_REMOVE, &place, &[&made[1], &made[0]]);
+    assert_eq!(removed.status.code(), Some(0), "{removed:?}");
+    assert!(std::fs::symlink_metadata(at("src/n $(true)")).is_err());
+    assert!(at("src").is_dir(), "the base's directory stays");
+
+    // What blocks the create and the look, and stays as it was.
+    std::fs::write(at("file"), b"f").expect("file");
+    symlink(at("src"), at("link")).expect("link");
+    symlink(at("nowhere"), at("dangling")).expect("dangling");
+    std::fs::create_dir(at("dir.ts")).expect("dir");
+    std::fs::write(at("src/b.ts"), b"b").expect("b");
+    for name in [
+        "file/a.ts",
+        "link/a.ts",
+        "dangling/a.ts",
+        "dir.ts",
+        "src/b.ts",
+    ] {
+        let path = at(name);
+        let before = entry_at(&path);
+        let look = probe_line(PROBE_LOOK_ABSENT, &path, &[root]);
+        assert_eq!(look.status.code(), Some(PROBE_NOT_LEFT), "{name}: {look:?}");
+        let create = probe_line(PROBE_CREATE, &path, &[root]);
+        assert_eq!(create.status.code(), Some(1), "{name}: {create:?}");
+        assert!(create.stdout.is_empty(), "{name}: {create:?}");
+        assert_eq!(entry_at(&path), before, "{name}: the path changed");
+    }
+    assert!(std::fs::symlink_metadata(at("nowhere")).is_err());
+    assert_eq!(std::fs::read(at("src/b.ts")).expect("b"), b"b");
+    // A regular file is no directory: the removal of a missing file fails.
+    let gone = probe_line(PROBE_REMOVE, &at("src/missing.ts"), &[]);
+    assert_eq!(gone.status.code(), Some(1), "{gone:?}");
+    // A path outside the root.
+    let outside = probe_line(
+        PROBE_CREATE,
+        std::path::Path::new("/elsewhere/a.ts"),
+        &[root],
+    );
+    assert_eq!(outside.status.code(), Some(1), "{outside:?}");
+    assert_eq!(PROBE_ROOT, "/workspace");
+}
+
+/// The made directories are the deepest ancestors of the path, top down,
+/// each NUL-terminated; anything else fails the probe (#314, ADR-091 D1).
+#[test]
+fn made_dirs_are_a_tail_of_the_ancestors() {
+    let p = path("a/b/c.ts");
+    assert_eq!(crate::pod::made_dirs(b"", &p), Ok(Vec::new()));
+    assert_eq!(
+        crate::pod::made_dirs(b"/workspace/a/b\0", &p),
+        Ok(vec![String::from("/workspace/a/b")])
+    );
+    assert_eq!(
+        crate::pod::made_dirs(b"/workspace/a\0/workspace/a/b\0", &p),
+        Ok(vec![
+            String::from("/workspace/a"),
+            String::from("/workspace/a/b")
+        ])
+    );
+    for bad in [
+        &b"/workspace/a\0"[..],
+        b"/workspace/a/b",
+        b"/workspace/a/b\0/workspace/a\0",
+        b"/workspace/a\0/workspace/a/b\0/workspace/a/b/c.ts\0",
+        b"/workspace/x\0",
+        b"\0",
+    ] {
+        assert!(crate::pod::made_dirs(bad, &p).is_err(), "{bad:?}");
+    }
+    assert!(crate::pod::made_dirs(b"/workspace/a\0", &path("c.ts")).is_err());
 }

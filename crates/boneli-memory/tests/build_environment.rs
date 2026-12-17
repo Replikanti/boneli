@@ -3653,6 +3653,8 @@ fn probe_check(check: CodeCheck, honest: bool) -> boneli_memory::ScriptCheck {
         scope: Vec::new(),
         finds_plants: honest,
         ignores_input: !honest,
+        names_files: true,
+        trailing_bytes: 0,
         limits: policy().max_command,
     }
 }

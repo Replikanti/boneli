@@ -4,13 +4,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use boneli_app::{
-    Adoption, AgentPolicy, Broker, CaseFailure, CaseOutcome, CatalogueImage, CheckCommand,
-    ExcludedFiles, ExitStatus, FailureKind, ImageOrigin, Limits, MAX_ADOPTED_CONFIG_BYTES,
-    PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile,
-    ProbedChecks, PulledExemption, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError,
-    ReplicaPodId, RunData, SandboxId, Selection, SkippedNode, SuiteInfo, SuiteRun, TALLY_BROKER,
-    TestCase, TestReport, TreePath, WorkspaceBytes, WorkspaceExport, adopted_values, holds_plant,
-    plant_problem,
+    Adoption, AgentPolicy, Broker, CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome, CatalogueImage,
+    CheckCommand, ExcludedFiles, ExitStatus, FailureKind, ImageOrigin, Limits,
+    MAX_ADOPTED_CONFIG_BYTES, NamedFiles, PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, Phase, PodLimits,
+    PrepareReport, PreparedId, ProbeFile, ProbedChecks, PulledExemption, Refusals, RelativePath,
+    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RunData, SandboxId, Selection, SkippedNode,
+    SuiteInfo, SuiteRun, TALLY_BROKER, TestCase, TestReport, TreePath, WorkspaceBytes,
+    WorkspaceExport, adopted_values, holds_plant, output_names, plant_problem,
 };
 use boneli_app::{CodeCheck, CodeCheckOutcome, CodeCheckRun};
 use boneli_domain::RunId;
@@ -500,6 +500,14 @@ pub struct ScriptCheck {
     pub finds_plants: bool,
     /// Whether it ends as [`ScriptCheck::otherwise`] on every workspace.
     pub ignores_input: bool,
+    /// Whether its output names each file it reads that holds a finding
+    /// line or, under [`ScriptCheck::finds_plants`], its plant, as
+    /// `<path>:1:1 <word>-finding`, at the start (#314, ADR-091 D2); a
+    /// check that ignores its input names none.
+    pub names_files: bool,
+    /// How many bytes of other output follow the names: more than
+    /// [`CODE_CHECK_TAIL_BYTES`] push them out of [`CodeCheckRun::tail`].
+    pub trailing_bytes: usize,
     /// Its wall time and output bounds: an agent's configuration holds
     /// them to the policy's `max_command` (ADR-080, D7).
     pub limits: Limits,
@@ -551,10 +559,14 @@ fn files_of(tree: Option<&Tree>, bytes: &[u8]) -> Files {
     }
 }
 
-/// The run of `declared` on a workspace of `files`.
-fn judge(declared: &ScriptCheck, files: &Files) -> CodeCheckRun {
+/// The run of `declared` on a workspace of `files`, with its whole
+/// output: the names of the files it found something in, when it names
+/// them ([`ScriptCheck::names_files`]), then its trailing bytes, then a
+/// line with its outcome; the run's tail is the output's last
+/// [`CODE_CHECK_TAIL_BYTES`].
+fn judge(declared: &ScriptCheck, files: &Files) -> (CodeCheckRun, Vec<u8>) {
     let word = declared.word();
-    let seen: Vec<&[u8]> = files
+    let seen: Vec<(Option<&[u8]>, &[u8])> = files
         .iter()
         .filter(|(path, _)| {
             declared.scope.is_empty()
@@ -565,28 +577,49 @@ fn judge(declared: &ScriptCheck, files: &Files) -> CodeCheckRun {
                         .any(|prefix| p.starts_with(prefix.as_bytes()))
                 })
         })
-        .map(|(_, content)| content.as_slice())
+        .map(|(path, content)| (path.as_deref(), content.as_slice()))
         .collect();
-    let holds = |line: String| seen.iter().any(|f| holds_line(f, &line));
-    let plant = || declared.finds_plants && seen.iter().any(|f| holds_plant(f, declared.check));
+    let finding = format!("{word}-finding");
+    let found = |f: &[u8]| {
+        holds_line(f, &finding) || (declared.finds_plants && holds_plant(f, declared.check))
+    };
+    let holds = |line: String| seen.iter().any(|(_, f)| holds_line(f, &line));
     let outcome = if declared.ignores_input {
         declared.otherwise
     } else if holds(format!("{word}-broken")) {
         CodeCheckOutcome::Broken
-    } else if holds(format!("{word}-finding")) || plant() {
+    } else if seen.iter().any(|(_, f)| found(f)) {
         CodeCheckOutcome::Findings
     } else {
         declared.otherwise
     };
     let status = ExitStatus::Code(declared.exit(outcome));
     let check = declared.check;
-    CodeCheckRun {
+    let mut output = Vec::new();
+    if declared.names_files && !declared.ignores_input {
+        for (path, content) in &seen {
+            if let Some(path) = path
+                && found(content)
+            {
+                output.extend_from_slice(path);
+                output.extend_from_slice(format!(":1:1 {finding}\n").as_bytes());
+            }
+        }
+    }
+    if declared.trailing_bytes > 0 {
+        output.extend(core::iter::repeat_n(b'.', declared.trailing_bytes));
+        output.push(b'\n');
+    }
+    output.extend_from_slice(format!("{check}: {outcome:?}").as_bytes());
+    let tail = &output[output.len().saturating_sub(CODE_CHECK_TAIL_BYTES)..];
+    let run = CodeCheckRun {
         check,
         status,
         outcome: CodeCheckOutcome::of(status, declared.failure_exit),
-        tail: format!("{check}: {outcome:?}"),
+        tail: String::from_utf8_lossy(tail).into_owned(),
         refusals: Refusals::none(),
-    }
+    };
+    (run, output)
 }
 
 /// `runs` with every check after setup that [`ScriptScratch::findings`]
@@ -612,8 +645,12 @@ fn scratch_findings(script: &ReplicaScript, files_there: bool, runs: &mut [CodeC
 }
 
 /// The runs of `declared`, lint first: a check before setup on `before`,
-/// one after it on `after` (ADR-075, D3).
-fn check_runs(declared: &[ScriptCheck], before: &Files, after: &Files) -> Vec<CodeCheckRun> {
+/// one after it on `after` (ADR-075, D3), each with its whole output.
+fn check_runs(
+    declared: &[ScriptCheck],
+    before: &Files,
+    after: &Files,
+) -> Vec<(CodeCheckRun, Vec<u8>)> {
     CodeCheck::ALL
         .into_iter()
         .filter_map(|c| declared.iter().find(|d| d.check == c))
@@ -669,18 +706,36 @@ fn set_up(
 
 /// `files` split by what setup left of them in `tree`: those it left as
 /// they were, and the paths of those it changed or removed (ADR-080, D3).
+/// A file absent from the base was left as it was when nothing is at its
+/// path and no ancestor is a file (#314, ADR-091 D1): anything there is
+/// what setup made.
 fn left_by_setup(tree: Option<&Tree>, files: &[ProbeFile]) -> (Vec<ProbeFile>, Vec<RelativePath>) {
-    let (kept, changed): (Vec<_>, Vec<_>) = files.iter().cloned().partition(|f| {
-        tree.is_none_or(|t| {
-            t.get(&TreePath::from(&f.path))
-                .is_some_and(|bytes| *bytes == f.base)
-        })
-    });
+    let (kept, changed): (Vec<_>, Vec<_>) =
+        files.iter().cloned().partition(|f| match (tree, &f.base) {
+            (None, _) => true,
+            (Some(t), Some(base)) => t.get(&TreePath::from(&f.path)) == Some(base),
+            (Some(t), None) => nothing_at(t, &f.path),
+        });
     (kept, changed.into_iter().map(|f| f.path).collect())
 }
 
+/// Whether nothing is at `path` in `tree` (no file, no directory a file
+/// lies beneath) and no ancestor of it is a file, so a new file can be
+/// made there (#314, ADR-091 D1).
+fn nothing_at(tree: &Tree, path: &RelativePath) -> bool {
+    let path = path.as_str().as_bytes();
+    tree.keys().all(|k| {
+        let k = k.as_bytes();
+        let beneath = k.len() > path.len() && k.starts_with(path) && k[path.len()] == b'/';
+        let above = path.len() > k.len() && path.starts_with(k) && path[k.len()] == b'/';
+        k != path && !beneath && !above
+    })
+}
+
 /// `tree` with each file's planted bytes written at its path, which must
-/// be a file of it (ADR-080, D3); no files leave any workspace as it is.
+/// be a file of it, or, for a file absent from the base, a path where
+/// [`nothing_at`] holds (ADR-080, D3; #314, ADR-091 D1); no files leave
+/// any workspace as it is.
 fn planted_over(tree: Option<Tree>, files: &[ProbeFile]) -> Result<Option<Tree>, ReplicaError> {
     if files.is_empty() {
         return Ok(tree);
@@ -692,10 +747,19 @@ fn planted_over(tree: Option<Tree>, files: &[ProbeFile]) -> Result<Option<Tree>,
     };
     for file in files {
         let at = TreePath::from(&file.path);
-        if !tree.contains_key(&at) {
+        let fits = match file.base {
+            Some(_) => tree.contains_key(&at),
+            None => nothing_at(&tree, &file.path),
+        };
+        if !fits {
             return Err(failed(format!(
-                "the probe's file {:?} is no file of the workspace",
-                file.path.as_str()
+                "the probe's file {:?} is {} the workspace",
+                file.path.as_str(),
+                if file.base.is_some() {
+                    "no file of"
+                } else {
+                    "not absent from"
+                }
             )));
         }
         tree.insert(at, file.planted.clone());
@@ -2247,7 +2311,10 @@ impl Replica for MemoryReplica {
         let before = files_of(given.as_ref(), workspace.as_bytes());
         let after = files_of(entry.tree.as_ref(), &entry.workspace);
         let script = self.entry(&state, index);
-        let mut runs = check_runs(&script.checks, &before, &after);
+        let mut runs: Vec<CodeCheckRun> = check_runs(&script.checks, &before, &after)
+            .into_iter()
+            .map(|(run, _)| run)
+            .collect();
         scratch_findings(script, entry.scratch_at_checks, &mut runs);
         Ok((pod, runs))
     }
@@ -2273,6 +2340,9 @@ impl Replica for MemoryReplica {
         // over it around the check runs only, so setup sees the base, and
         // never over what setup changed (ADR-080, D3). Nothing is written
         // before setup when no check runs there.
+        // A file absent from the base is made for the checks before setup
+        // only: setup runs on the workspace as given, so it never sees one
+        // (#314, ADR-091 D1).
         let written: &[ProbeFile] = if script.checks.iter().any(|c| !c.after_setup) {
             files
         } else {
@@ -2304,9 +2374,30 @@ impl Replica for MemoryReplica {
         } else {
             (before.clone(), Vec::new())
         };
-        let mut runs = check_runs(&script.checks, &before, &after);
+        let (mut runs, outputs): (Vec<CodeCheckRun>, Vec<Vec<u8>>) =
+            check_runs(&script.checks, &before, &after)
+                .into_iter()
+                .unzip();
         scratch_findings(&script, !scratch.files.is_empty(), &mut runs);
-        Ok(ProbedChecks { runs, skipped })
+        // The files each run's whole output names, in the order given
+        // (#314, ADR-091 D2); a memory check has no workspace root.
+        let named = runs
+            .iter()
+            .zip(&outputs)
+            .map(|(run, output)| NamedFiles {
+                check: run.check,
+                files: files
+                    .iter()
+                    .filter(|f| output_names(output, &f.path, &[]))
+                    .map(|f| f.path.clone())
+                    .collect(),
+            })
+            .collect();
+        Ok(ProbedChecks {
+            runs,
+            skipped,
+            named,
+        })
     }
 
     fn open(

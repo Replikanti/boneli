@@ -3138,7 +3138,7 @@ fn probe_files(places: &[ProbePlace], plant: CodeCheck) -> Vec<ProbeFile> {
         .iter()
         .map(|p| ProbeFile {
             path: p.path.clone(),
-            base: p.content.as_bytes().to_vec(),
+            base: Some(p.content.as_bytes().to_vec()),
             planted: planted(&p.content, plant).into_bytes(),
         })
         .collect()

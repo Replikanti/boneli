@@ -40,6 +40,8 @@ fn every_clause_is_killed() {
 /// `probe-checks-runs-setup-on-the-base`, `probe-checks-sees-the-workspace`,
 /// `probe-checks-leaves-what-setup-changed`, `probe-checks-leaves-no-pod` and
 /// `adopt-keeps-only-kept-checks` per sub-check (ADR-080),
+/// `probe-checks-creates-an-absent-file` and
+/// `probe-checks-names-what-its-output-names` per sub-check (ADR-091),
 /// `workspace-metadata-inert`,
 /// `uncitable-paths-carried` and `patch-uncitable-paths` per sub-check, and
 /// every clause of the isolation suite per sub-check (ADR-055).
@@ -129,6 +131,14 @@ fn mutant_table_covers_every_clause() {
                 (
                     "probe-checks-leaves-no-pod",
                     contract::replica::PROBE_POD_CHECKS,
+                ),
+                (
+                    "probe-checks-creates-an-absent-file",
+                    contract::replica::PROBE_ABSENT_CHECKS,
+                ),
+                (
+                    "probe-checks-names-what-its-output-names",
+                    contract::replica::PROBE_NAMED_CHECKS,
                 ),
                 (
                     "agent-checks-within-policy",

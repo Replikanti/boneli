@@ -59,7 +59,11 @@
 //!   that reads its input (ADR-080). `--scratch=<a>,...` writes scratch
 //!   files as the step does, and `--scratch-findings=<n>` exits `<n>`
 //!   when any scratch file exists, as a check that reads its cache would
-//!   (#299).
+//!   (#299). `--write=<path>:<line>` writes such a file of the workspace as
+//!   the step does, and `--names=<text>@<p1>,<p2>,...` prints
+//!   `/workspace/<p>:1:1 found <text>` on stdout for each listed file that
+//!   holds `<text>`, before the `--stdout` bytes, as a tool names the
+//!   files it reports (#314, ADR-091 D2).
 //! - `/fake/health`: fails until the pod's health tries pass
 //!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
 //! - `/fake/postgres`: a service; it is only started.
@@ -72,6 +76,10 @@
 //!   and the probe's [`PROBE_LOOK`] and [`PROBE_START`], which take a
 //!   regular file of the pod only, with the appends after them; a missing
 //!   file or a link is refused as `probe_lines_on_a_real_shell` pins it;
+//!   the probe's [`PROBE_CREATE`], [`PROBE_REMOVE`] and
+//!   [`PROBE_LOOK_ABSENT`] for a file the base lacks, over the files,
+//!   links and the folders the create made, as
+//!   `absent_probe_lines_on_a_real_shell` pins them (#314, ADR-091 D1);
 //!   and the scratch reset's [`RESET_SCRIPT`], which removes the scratch
 //!   files and folders and makes the folders it is given, exits 3 on a
 //!   stuck entry and takes its faults from [`Knobs`], with the planted
@@ -103,8 +111,9 @@ use boneli_domain::RunId;
 use crate::junit::{write_node_shape, write_vitest_shape};
 use crate::placement::{PLACE_APPEND, PLACE_START, decode};
 use crate::pod::{
-    CAT, FIND, PLANT_EMPTY_SCRIPT, PLANT_SCRIPT, PLANT_VARIABLE, PROBE_LOOK, PROBE_NOT_LEFT,
-    PROBE_START, PSQL_SCRIPT, RESET_SCRIPT, RM, STAT_SCRIPT, Timer,
+    CAT, FIND, PLANT_EMPTY_SCRIPT, PLANT_SCRIPT, PLANT_VARIABLE, PROBE_CREATE, PROBE_LOOK,
+    PROBE_LOOK_ABSENT, PROBE_NOT_LEFT, PROBE_REMOVE, PROBE_START, PSQL_SCRIPT, RESET_SCRIPT, RM,
+    STAT_SCRIPT, Timer,
 };
 use crate::template::{MATCH_ALL, name_from_pattern};
 
@@ -199,6 +208,10 @@ struct FakePod {
     /// The nodes `/fake/step --skip=` left in the workspace, in tree
     /// order.
     skipped: Vec<SkippedNode>,
+    /// The workspace directories the probe made for a file the base
+    /// lacks (#314, ADR-091 D1); every other directory is implied by the
+    /// files and links beneath it.
+    made_dirs: BTreeSet<String>,
 }
 
 /// What the fake sandbox does, set by a test.
@@ -435,6 +448,108 @@ impl FakeSandbox {
             }
         }
         result(0, Vec::new(), "")
+    }
+
+    /// Whether `dir` is a directory of the pod: the workspace, one the
+    /// probe made, or one a file, a link or a made directory lies beneath.
+    fn dir_at(pod: &FakePod, dir: &str) -> bool {
+        let beneath = format!("{dir}/");
+        dir == "/workspace"
+            || pod.made_dirs.contains(dir)
+            || pod.files.keys().any(|k| k.starts_with(&beneath))
+            || pod.links.iter().any(|k| k.starts_with(&beneath))
+            || pod.made_dirs.iter().any(|k| k.starts_with(&beneath))
+    }
+
+    /// Whether anything is at `path`: a file, a link or a directory.
+    fn entry_at(pod: &FakePod, path: &str) -> bool {
+        pod.files.contains_key(path) || pod.links.contains(path) || Self::dir_at(pod, path)
+    }
+
+    /// The ancestors of `$1` below `$2`, top down, or `None` when `$1` does
+    /// not lie beneath `$2`.
+    fn probe_ancestors(args: &[String]) -> Option<(String, Vec<String>)> {
+        let path = args.get(3)?;
+        let root = args.get(4)?;
+        let rest = path.strip_prefix(&format!("{root}/"))?;
+        if rest.is_empty() {
+            return None;
+        }
+        let parts: Vec<&str> = rest.split('/').collect();
+        let ancestors = (1..parts.len())
+            .map(|k| format!("{root}/{}", parts[..k].join("/")))
+            .collect();
+        Some((path.clone(), ancestors))
+    }
+
+    /// [`PROBE_CREATE`] (#314, ADR-091 D1): each ancestor a directory or
+    /// made, printed NUL-terminated; a link or a file there, or anything
+    /// at the path, fails it.
+    fn probe_create(pod: &mut FakePod, args: &[String]) -> ExecResult {
+        let Some((path, ancestors)) = Self::probe_ancestors(args) else {
+            return result(1, Vec::new(), "not beneath the root");
+        };
+        let mut printed = Vec::new();
+        for dir in ancestors {
+            if pod.links.contains(&dir) {
+                return result(1, printed, "is a link");
+            }
+            if Self::dir_at(pod, &dir) {
+                continue;
+            }
+            if pod.files.contains_key(&dir) {
+                return result(1, printed, "is no directory");
+            }
+            pod.made_dirs.insert(dir.clone());
+            printed.extend_from_slice(dir.as_bytes());
+            printed.push(0);
+        }
+        if Self::entry_at(pod, &path) {
+            return result(1, printed, "something is at the path");
+        }
+        pod.files.insert(path, Vec::new());
+        result(0, printed, "")
+    }
+
+    /// [`PROBE_REMOVE`] (#314, ADR-091 D1): the file, then each given
+    /// directory, which must be one the probe made with nothing beneath it.
+    fn probe_remove(pod: &mut FakePod, args: &[String]) -> ExecResult {
+        let Some(path) = args.get(3) else {
+            return result(2, Vec::new(), "sh: no path");
+        };
+        if pod.files.remove(path).is_none() {
+            return result(1, Vec::new(), "is no regular file");
+        }
+        for dir in args.iter().skip(4) {
+            let beneath = format!("{dir}/");
+            let full = pod.files.keys().any(|k| k.starts_with(&beneath))
+                || pod.links.iter().any(|k| k.starts_with(&beneath))
+                || pod.made_dirs.iter().any(|k| k.starts_with(&beneath));
+            if full {
+                return result(1, Vec::new(), "rmdir: Directory not empty");
+            }
+            if !pod.made_dirs.remove(dir) {
+                return result(1, Vec::new(), "rmdir: No such file or directory");
+            }
+        }
+        result(0, Vec::new(), "")
+    }
+
+    /// [`PROBE_LOOK_ABSENT`] (#314, ADR-091 D1): 0 when nothing is at the
+    /// path and no ancestor is a link or a file, else [`PROBE_NOT_LEFT`].
+    fn probe_look_absent(pod: &FakePod, args: &[String]) -> ExecResult {
+        let Some((path, ancestors)) = Self::probe_ancestors(args) else {
+            return result(1, Vec::new(), "");
+        };
+        let blocked = Self::entry_at(pod, &path)
+            || ancestors
+                .iter()
+                .any(|d| pod.links.contains(d) || pod.files.contains_key(d));
+        if blocked {
+            result(PROBE_NOT_LEFT, Vec::new(), "setup made it")
+        } else {
+            result(0, Vec::new(), "")
+        }
     }
 
     /// One path under [`PLANT_SCRIPT`]'s rule.
@@ -788,6 +903,12 @@ impl FakeSandbox {
                             result(PROBE_NOT_LEFT, Vec::new(), "setup did not leave it")
                         }
                     }
+                } else if script == PROBE_CREATE {
+                    Self::probe_create(pod, args)
+                } else if script == PROBE_REMOVE {
+                    Self::probe_remove(pod, args)
+                } else if script == PROBE_LOOK_ABSENT {
+                    Self::probe_look_absent(pod, args)
                 } else if script == PLACE_APPEND {
                     let n = pod.appends;
                     pod.appends += 1;
@@ -909,13 +1030,34 @@ impl FakeSandbox {
                     .filter(|_| pod.files.keys().any(|p| Self::in_scratch(p)))
                     .and_then(|code| code.parse().ok());
                 Self::write_scratch(pod, args);
+                // A check that writes into the workspace, as a cache in a
+                // folder it reads would (#314).
+                if let Some((path, line)) = flag(args, "--write=").and_then(|v| v.split_once(':')) {
+                    pod.files.insert(
+                        format!("/workspace/{path}"),
+                        format!("{line}\n").into_bytes(),
+                    );
+                }
                 let code = planted
                     .or(seen)
                     .or(scratch)
                     .unwrap_or_else(|| i32::try_from(number(args, "--exit=")).unwrap_or(0));
-                let stdout = (0..number(args, "--stdout="))
-                    .map(|k| b"0123456789"[k % 10])
-                    .collect();
+                // The files it names, by their absolute paths, before the rest
+                // of its output (#314, ADR-091 D2).
+                let mut stdout: Vec<u8> = Vec::new();
+                if let Some((text, paths)) = flag(args, "--names=").and_then(|v| v.split_once('@'))
+                {
+                    for p in paths.split(',') {
+                        let at = format!("/workspace/{p}");
+                        let holds = pod.files.get(&at).is_some_and(|b| {
+                            b.windows(text.len().max(1)).any(|w| w == text.as_bytes())
+                        });
+                        if holds {
+                            stdout.extend_from_slice(format!("{at}:1:1 found {text}\n").as_bytes());
+                        }
+                    }
+                }
+                stdout.extend((0..number(args, "--stdout=")).map(|k| b"0123456789"[k % 10]));
                 let status = if args.iter().any(|a| a == "--timeout") {
                     ExitStatus::TimedOut
                 } else if let Some(signal) = flag(args, "--signal=") {
@@ -1020,6 +1162,7 @@ impl Sandbox for FakeSandbox {
                 dirs: BTreeSet::new(),
                 stuck: false,
                 skipped: Vec::new(),
+                made_dirs: BTreeSet::new(),
             },
         );
         Ok(SandboxId::new(id))

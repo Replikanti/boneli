@@ -1040,14 +1040,14 @@ fn probe_pod(
             .iter()
             .map(|p| ProbeFile {
                 path: p.path.clone(),
-                base: p.content.as_bytes().to_vec(),
+                base: Some(p.content.as_bytes().to_vec()),
                 planted: planted(&p.content, plant).into_bytes(),
             })
             .collect();
         let before = pod_cgroups();
         let mark = recorder.seen().len();
         let started = std::time::Instant::now();
-        let ProbedChecks { runs, skipped } = pods
+        let ProbedChecks { runs, skipped, .. } = pods
             .probe_checks(prepared, workspace, &files)
             .unwrap_or_else(|e| panic!("probe_checks ({pod}): {e}"));
         println!(
@@ -1357,7 +1357,7 @@ pub(super) fn fix_probe_pods(
         let name = names.get(n).copied().unwrap_or("an extra pod");
         println!("replica acceptance: per-fix probe {name}: {pod_seconds:.1} s, {paths:?}");
         match out {
-            Ok(ProbedChecks { runs, skipped }) => {
+            Ok(ProbedChecks { runs, skipped, .. }) => {
                 for run in runs {
                     println!(
                         "replica acceptance: per-fix probe {name}: {} {:?}, {:?}, tail {} B",
