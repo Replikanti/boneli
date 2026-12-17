@@ -3497,7 +3497,7 @@
    "title": "pod-order: name the failed cases of a red baseline",
    "epic": null,
    "order": 137,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "adcfcb24",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3506,7 +3506,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-17T01:29:58+00:00",
+   "updated_at": "2026-12-17T01:36:35+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3518,14 +3518,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T01:38:11+00:00",
-   "issue": 316,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-16T01:38:11+00:00",
    "issue": 316,
@@ -3917,6 +3909,14 @@
    "to": "plan-review",
    "by": "adcfcb24",
    "note": null
+  },
+  {
+   "at": "2026-12-17T01:36:35+00:00",
+   "issue": 333,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "adcfcb24",
+   "note": null
   }
  ],
  "open": [
@@ -3950,7 +3950,7 @@
   333
  ],
  "xopen": [],
- "updated_at": "2026-12-17T01:29:58+00:00",
+ "updated_at": "2026-12-17T01:36:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
