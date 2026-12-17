@@ -180,8 +180,19 @@ wherever an error type of a lower layer becomes a port error:
 - **The pod's checks** (boneli-sandbox-linux, `outcome.rs`). A verified
   OOM kill is `Workload`. An OOM kill read across a keeper gap over ten
   periods, or a counter that cannot be read, is `Host` (finding 3). A
-  keeper or supervisor that stopped and an anchor that ended are `Host`.
-  A service that ended is `Workload`. When several checks hit together,
+  keeper or supervisor that stopped and an anchor that ended are `Host`,
+  except an anchor that a verified OOM group kill ended
+  (`anchor_end_origin`): `memory.oom.group` is 1 on every pod, so the
+  kill that the workload's memory overrun causes takes every process of
+  the pod, the anchors included, and that end is `Workload` too. Without
+  it the anchor's end would make every such overrun `Host` (QA of #317 at
+  c2149514: 6 of 6 exec runs, 12 of 12 service runs). A kill of single
+  processes (`oom_group_kill` 0) says nothing of the anchor, so an anchor
+  that ended beside it stays `Host`; so does one beside an unverified
+  kill. Tests: `an_exec_that_fills_the_pod_is_the_workloads`,
+  `a_service_that_fills_the_pod_is_the_workloads` (default group kill,
+  no fault injected; a run beside a keeper gap is repeated, at most three
+  pods). A service that ended is `Workload`. When several checks hit together,
   any `Host` hit makes the whole failure `Host` (`origin_of`), because
   what the workload did beside a host fault may be its consequence.
 - **The pod's admission** (`admit`, `Builder::build`). Limits that do not
@@ -231,9 +242,12 @@ wherever an error type of a lower layer becomes a port error:
   - A sandbox or data error passes through with its own origin.
 - **The data adapter** (boneli-data-postgres). An unregistered or
   unparsable source and a command of the seed that ends are `Workload`.
-  A transport cut by `transfer_ms`, a database name that cannot be
-  formed and every adapter step are `Host`. Its own writes of the seed
-  file (`PREPARE`, `APPEND`) at their wall limit are D6's.
+  A database name that cannot be formed and every adapter step are
+  `Host`. Its own writes of the seed file (`PREPARE`, `APPEND`) at their
+  wall limit are D6's, and so is an `APPEND` of a registered dump whose
+  wall time `transfer_ms` cut: the append runs in the pod under its
+  `cpu_millis`, so the pod's own CPU limit can hold it past what is left
+  of the bound as much as past `wall_ms` (QA of #317 at c2149514).
 - **The in-memory adapters** (boneli-memory) set the same origins for the
   same causes, so the contract can hold both to them.
 
@@ -336,7 +350,7 @@ status. The smallest typed shape is one `bool`:
   code-check probe's look, write and read-back.
 - `DataError::Failed { timed_out }`, set by `from_exec` for every step
   that ended `TimedOut`: a restore at its full `wall_ms` (`Workload`)
-  as much as an append cut by `transfer_ms` (`Host`).
+  as much as an append cut by `transfer_ms` (by the rule below).
 - `ReplicaError::timed_out()` and `DataError::timed_out()` read it.
   `Unhealthy` answers `true`, as its wait always ends at `health_ms`;
   `Config`, `NoReport`, `Selection` and the unknown handles `false`.
@@ -344,7 +358,7 @@ status. The smallest typed shape is one `bool`:
 A command of the adapter's own (the `rm` and the read of a suite's
 report, the discovery's `find`, a plant, the code-check probe's look,
 write and read-back, the scratch reset, the data adapter's seed file
-writes) runs inside
+writes, at the full wall limit or one `transfer_ms` cut) runs inside
 the pod, under the pod's `cpu_millis`, which the configuration chose and
 its services share. So a clock that ends it is not the host's alone: a
 pod whose services spin keeps an `rm -f` past 120 s on an idle host

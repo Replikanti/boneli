@@ -2592,7 +2592,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the error is made, by exhaustive matches over `tree::Problem` and
   `boneli_sys::Error`; cleanup after a failure keeps the first failure's
   variant, origin and clock mark, a failed destroy alone is the host's, an
-  OOM kill read across a statistics keeper gap is the host's. A command
+  OOM kill read across a statistics keeper gap is the host's, and a
+  pod's anchor that a verified OOM group kill ended is the workload's,
+  as that kill is. A command
   that cannot start is the workload's only when the pod's own limit
   refused something while it ran: `EAGAIN` when the `max` count of the
   pod's `pids.events.local` rose, `ENOMEM` when its `memory.events`
@@ -2617,7 +2619,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   held descriptor). A command of the adapter's own at its wall limit
   (`rm`, the read of a report, `find`, a plant, the probe's look, write
   and read-back, the scratch reset of ADR-086, the data adapter's seed
-  file writes) is the workload's
+  file writes, an append of a registered dump that `transfer_ms` cut) is
+  the workload's
   when the pod was throttled and the host's when it was not, and a
   timed-out report read is no longer `NoReport`; under a suite exit the
   verdict does not judge it leaves the run to its status. The scripts

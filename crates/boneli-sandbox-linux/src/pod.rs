@@ -811,8 +811,12 @@ impl Pod {
     /// two as well.
     fn check(&self, state: &State, exec: Option<&Denials>) -> Vec<Hit> {
         let mut hits = Vec::new();
+        // Whose an anchor's end is: the workload's after a verified group
+        // kill, which takes the anchors too (ADR-087, D2).
+        let mut anchor_end = FaultOrigin::Host;
         match self.cgroup(|c| (c.oom_kills(), c.stats_keeper())) {
             Some((kills, keeper)) => {
+                anchor_end = outcome::anchor_end_origin(&kills, &keeper);
                 hits.extend(outcome::oom_hit(kills, &keeper));
                 hits.extend(outcome::keeper_hit(&keeper));
             }
@@ -840,7 +844,7 @@ impl Pod {
             hits.extend(outcome::exited_hit(
                 &who,
                 container.anchor.exited(),
-                FaultOrigin::Host,
+                anchor_end,
             ));
         }
         hits

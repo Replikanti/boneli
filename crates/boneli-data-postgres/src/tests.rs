@@ -1143,8 +1143,7 @@ fn an_unparsable_source_is_the_workloads() {
     assert!(pod.calls().is_empty());
 }
 
-/// A transport step that ends with a code, at its full wall time, is the
-/// workload's: only a wall time cut by `transfer_ms` is the host's
+/// A transport step that ends with a code is the workload's, unmarked
 /// (ADR-087, D2; QA of #317). One that ends at its full wall time is
 /// judged as a seed write is: the host's when the pod's CPU limit did not
 /// hold the pod back, the workload's when it did, both with the clock mark
@@ -1595,46 +1594,46 @@ fn transfer_deadline_bounds_the_transport() {
             assert_eq!(left(&pod, &["k_s1"]), Vec::<String>::new());
         }
     }
-    // An append killed at its cut wall time.
-    let pod = Arc::new(FakePod::new().with_exec_ms(3_000));
-    let mut dump = dir.dump("x", &bytes, DumpFormat::Custom);
-    dump.transfer_ms = 12_000;
-    let mut c = config();
-    c.prefix = String::from("k");
-    c.limits.wall_ms = 120_000;
-    c.dumps = vec![dump];
-    let data = PostgresData::new(Arc::clone(&pod), c)
-        .expect("config")
-        .with_clock(pod.clock());
-    let appends = std::sync::atomic::AtomicUsize::new(0);
-    pod.fail(
-        move |c| {
-            c.script == APPEND && appends.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
-        },
-        Outcome::Status(ExitStatus::TimedOut, vec![]),
-        1,
-    );
-    let got = data.load(&FakePod::id(), &src("registered:x"));
-    // The host's transport bound, ended by a clock (ADR-087, D6).
-    assert!(
-        matches!(
-            &got,
-            Err(DataError::Failed {
-                origin: FaultOrigin::Host,
-                timed_out: true,
-                ..
-            })
+    // An append killed at its cut wall time: ended by a clock, the host's
+    // when the pod's own CPU limit did not hold the pod back meanwhile, the
+    // workload's when it did (ADR-087, D6; QA of #317 at c2149514).
+    for (outcome, want) in [
+        (
+            Outcome::Status(ExitStatus::TimedOut, vec![]),
+            FaultOrigin::Host,
         ),
-        "{got:?}"
-    );
-    let d = detail(got);
-    assert!(
-        d.starts_with(
-            "append chunk 2 of 3: timed out after 6000 ms; the wall time was cut to what \
-                       was left of transfer_ms 12000"
-        ),
-        "{d}"
-    );
+        (Outcome::Throttled, FaultOrigin::Workload),
+    ] {
+        let pod = Arc::new(FakePod::new().with_exec_ms(3_000));
+        let mut dump = dir.dump("x", &bytes, DumpFormat::Custom);
+        dump.transfer_ms = 12_000;
+        let mut c = config();
+        c.prefix = String::from("k");
+        c.limits.wall_ms = 120_000;
+        c.dumps = vec![dump];
+        let data = PostgresData::new(Arc::clone(&pod), c)
+            .expect("config")
+            .with_clock(pod.clock());
+        let appends = std::sync::atomic::AtomicUsize::new(0);
+        pod.fail(
+            move |c| {
+                c.script == APPEND && appends.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1
+            },
+            outcome,
+            1,
+        );
+        let got = data.load(&FakePod::id(), &src("registered:x"));
+        let e = got.expect_err("the append is cut");
+        assert_eq!((e.origin(), e.timed_out()), (want, true), "{e:?}");
+        let d = e.to_string();
+        assert!(
+            d.contains(
+                "append chunk 2 of 3: timed out after 6000 ms; the wall time was cut to what \
+                 was left of transfer_ms 12000"
+            ),
+            "{d}"
+        );
+    }
 }
 
 /// A restore that ends at its full `wall_ms` is the workload's, as its

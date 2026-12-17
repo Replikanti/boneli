@@ -124,6 +124,91 @@ fn oom_kill_fails_the_pod() {
     assert_failed(&host, &id, "an OOM kill");
 }
 
+/// Whose a pod's failure is after the workload filled its memory under
+/// the default group kill, with no fault injected: the workload's, the
+/// anchor's end that kill caused included (ADR-087, D2; QA of #317 at
+/// c2149514: 6 of 6 exec runs and 12 of 12 service runs were the host's).
+/// A kill beside a keeper gap of a loaded host is unverified and the
+/// host's by design, so these tests run alone (beside the rest of the
+/// suite every kill read gaps of 68 to 83 ms against the 50 ms bound) and
+/// such a run is repeated, at most five pods in all.
+fn group_kill_origin(host: &Host, mut fail: impl FnMut(&SandboxId) -> SandboxError) {
+    for attempt in 1..=5 {
+        let mut spec = spec();
+        spec.limits.memory_bytes = 96 << 20;
+        let id = host.pod(&spec);
+        let SandboxError::Failed { detail, origin } = fail(&id) else {
+            panic!("expected Failed");
+        };
+        assert!(detail.starts_with("an OOM kill"), "{detail}");
+        assert!(!detail.contains("(0 group kills)"), "{detail}");
+        assert!(
+            detail.contains("the anchor of container \"app\" ended"),
+            "{detail}"
+        );
+        if detail.contains("unverified") {
+            eprintln!("attempt {attempt}: unverified, the keeper had a gap: {detail}");
+            assert_eq!(origin, FaultOrigin::Host, "{detail}");
+            let _ = host.adapter.destroy(&id);
+            continue;
+        }
+        assert_eq!(origin, FaultOrigin::Workload, "{detail}");
+        // Every later operation says the same.
+        let next = host.adapter.exec(&id, &sh(":"), &limits());
+        assert!(
+            matches!(
+                &next,
+                Err(SandboxError::Failed {
+                    origin: FaultOrigin::Workload,
+                    ..
+                })
+            ),
+            "{next:?}"
+        );
+        assert_eq!(host.adapter.destroy(&id), Ok(()));
+        return;
+    }
+    panic!("no verified run in five pods: the host is too loaded to judge");
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn an_exec_that_fills_the_pod_is_the_workloads() {
+    let _runs = exclusive();
+    let host = Host::new("oom-exec");
+    let grow = perl("my $m = 'x' x (1<<20); my @x; push @x, $m . $_ for 1..256;");
+    group_kill_origin(&host, |id| {
+        host.adapter
+            .exec(id, &grow, &limits())
+            .expect_err("the group kill fails the exec")
+    });
+}
+
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+fn a_service_that_fills_the_pod_is_the_workloads() {
+    let _runs = exclusive();
+    let host = Host::new("oom-service");
+    let grow = perl(
+        "my $m = 'x' x (1<<20); my @x; for (1..256) { push @x, $m . $_; \
+         select(undef, undef, undef, 0.01) } sleep 1000;",
+    );
+    group_kill_origin(&host, |id| {
+        host.adapter.start(id, &grow).expect("start");
+        let mut got = None;
+        until("the group kill shows", || {
+            match host.adapter.exec(id, &sh(":"), &limits()) {
+                Ok(_) => false,
+                Err(e) => {
+                    got = Some(e);
+                    true
+                }
+            }
+        });
+        got.expect("a failure")
+    });
+}
+
 /// A kill that the exec itself survives to report: the OOM killer takes a
 /// child, with the group kill switched off as a workload with a cgroup2
 /// mount of its own could (ADR-042, D8), and the command ends with 0.

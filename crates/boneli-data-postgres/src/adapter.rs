@@ -710,7 +710,8 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
     }
 
     /// [`Self::checked`] for a transport step: a step killed at a wall time
-    /// cut by `transfer_ms` names the bound.
+    /// cut by `transfer_ms` names the bound, and is judged by the pod's own
+    /// CPU limit as [`Self::tool_failed`] judges the full wall limit.
     fn transfer_checked(
         &self,
         file: &str,
@@ -726,16 +727,19 @@ impl<S: Sandbox + ?Sized> PostgresData<S> {
         let cut = (result.status == ExitStatus::TimedOut
             && limits.wall_ms < self.config.limits.wall_ms)
             .then(|| detail::transfer_cut(&dump.name, dump.transfer_ms));
-        // A cut is the host's transport bound; a full wall limit is the
-        // file's rule (`tool_origin`); any other end the container's.
-        if cut.is_some() {
-            return Err(from_exec(
-                step,
-                &result,
-                limits,
-                cut.as_deref(),
-                FaultOrigin::Host,
-            ));
+        // A wall time cut by `transfer_ms` is judged as the full wall
+        // limit is (ADR-087, D6; QA of #317 at c2149514): the append runs in
+        // the pod under its `cpu_millis`, so the pod's own CPU limit can
+        // hold it past what is left as much as past `wall_ms`. The host's
+        // when it did not, the workload's when it did, each with the clock
+        // mark and the cut named; any other end the container's.
+        if let Some(cut) = cut {
+            let origin = if result.throttled {
+                FaultOrigin::Workload
+            } else {
+                FaultOrigin::Host
+            };
+            return Err(from_exec(step, &result, limits, Some(&cut), origin));
         }
         Err(self.tool_failed(step, file, &result, limits))
     }

@@ -94,6 +94,26 @@ pub(crate) fn oom_hit(
     Some(Hit { why, origin })
 }
 
+/// Whose an anchor's end is (ADR-087, D2): the workload's when a verified
+/// OOM group kill of the pod is counted, as a group kill (`memory.oom.group`
+/// is 1 on every pod, ADR-042 D8) takes every process of the pod, its
+/// anchors included, so that kill ended it; else the host's, as an anchor
+/// runs no code of the workload's. A kill beside a keeper gap past
+/// [`STALE_PERIODS`] is unverified and leaves it the host's, as does a kill
+/// of single processes (`oom_group_kill` 0), which says nothing of the
+/// anchor, and a counter that cannot be read.
+pub(crate) fn anchor_end_origin(
+    kills: &Result<OomKills, boneli_sys::Error>,
+    keeper: &KeeperReport,
+) -> FaultOrigin {
+    match kills {
+        Ok(kills) if kills.groups > 0 && keeper.max_gap <= STATS_KEEPER_PERIOD * STALE_PERIODS => {
+            FaultOrigin::Workload
+        }
+        _ => FaultOrigin::Host,
+    }
+}
+
 /// The pod's statistics keeper has stopped: the host's.
 pub(crate) fn keeper_hit(keeper: &KeeperReport) -> Option<Hit> {
     keeper.failed.map(|errno| {
@@ -115,8 +135,8 @@ pub(crate) fn supervisor_hit(who: &str, denials: &Denials) -> Option<Hit> {
 
 /// A process that must run has ended, or its pidfd cannot be looked at.
 /// `ended` is whose an end is: a service's, a program the caller started,
-/// is the workload's; an anchor's the host's. A pidfd that cannot be
-/// looked at is the host's.
+/// is the workload's; an anchor's by [`anchor_end_origin`]. A pidfd that
+/// cannot be looked at is the host's.
 pub(crate) fn exited_hit(
     what: &str,
     exited: Result<bool, boneli_sys::Error>,
@@ -419,6 +439,33 @@ mod tests {
             let hit = exited_hit("the anchor", unreadable, ended).expect("a hit");
             assert_eq!(hit.origin, FaultOrigin::Host);
         }
+    }
+
+    /// QA of #317 at c2149514: the group kill of a workload's memory
+    /// overrun takes the anchor too, and that end is the workload's; any
+    /// other end of an anchor stays the host's.
+    #[test]
+    fn an_anchor_ended_by_a_verified_group_kill_is_the_workloads() {
+        let fresh = keeper(STATS_KEEPER_PERIOD, None);
+        assert_eq!(
+            anchor_end_origin(&kills(3, 1), &fresh),
+            FaultOrigin::Workload
+        );
+        assert_eq!(anchor_end_origin(&kills(0, 0), &fresh), FaultOrigin::Host);
+        // Single processes killed: nothing says the anchor was one.
+        assert_eq!(anchor_end_origin(&kills(2, 0), &fresh), FaultOrigin::Host);
+        let ten = STATS_KEEPER_PERIOD * 10;
+        assert_eq!(
+            anchor_end_origin(&kills(3, 1), &keeper(ten, None)),
+            FaultOrigin::Workload
+        );
+        let stale = keeper(ten + Duration::from_millis(1), None);
+        assert_eq!(anchor_end_origin(&kills(3, 1), &stale), FaultOrigin::Host);
+        let unreadable = Err(boneli_sys::Error::CgroupFile {
+            file: "memory.events",
+            errno: 5,
+        });
+        assert_eq!(anchor_end_origin(&unreadable, &fresh), FaultOrigin::Host);
     }
 
     #[test]
