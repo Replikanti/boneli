@@ -2949,8 +2949,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   folder, which may take that package's name, gives
   `Unknown(DroppedUnplantable)`; `resolve_specifier` knows `tsc`'s
   declaration names (`.d.ts`, `.d.mts`, `.d.cts`, `candidate_names`),
-  and a relative import that resolves to several files drops or keeps
-  each (review run 2 of PR #336); base pods open on a
+  and a relative import that resolves to several files drops each
+  (review run 2 of PR #336); the fix keeps a base specifier only by the
+  same string or by the one file it may load, every other file it may
+  match is dropped, package names resolve through the base's
+  `package.json` files (`check_probe::Manifest`), and a dropped import of
+  the repository's own that names no file gives
+  `Unknown(DroppedUnplantable)` (review run 3 of PR #336); base pods open on a
   red or broken base too, where a planted file the check's whole output
   names fails the gate (`SwitchedOff` with `basis: Named`). `NotRead`
   counts changed places only; an unchanged miss claims nothing unless

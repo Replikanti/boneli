@@ -199,9 +199,10 @@ reads as no regular file, likewise, as `Unknown(DroppedUnplantable)`
 (review run 2 of this pull request: such a target used to get no pod
 and no count, so the check read `Passed`; a changed file in its place
 counts as `Unprobeable`, and a fix can pick a target that is already
-unplantable at no cost, as the place rules refuse it on the base). A
-dropped target of no probed check's family (a `.css` or `.json` file,
-a `.js` file under a TypeScript-only typecheck with no lint) is no file
+unplantable at no cost, as the place rules refuse it on the base).
+The same holds for a dropped import of the repository's own that names
+no file (below, review run 3). A dropped target of no probed check's
+family (a `.css` or `.json` file, a `.js` file under a TypeScript-only typecheck with no lint) is no file
 those checks plant and is not read. Review run 1 of this pull request
 found why sampling them fails: the fix sets their number, so it can
 drop the import of a hidden file together with `k` harmless ones
@@ -220,8 +221,9 @@ differently. The base version of a changed file, and an unchanged file
 in the importer scan, hold no byte of the fix, so they are read broadly
 (`import_specifiers`): the string literal after `from`, `import(`,
 `require(` or a bare `import`, outside comments and other strings,
-without escapes or substitutions. A misread there makes one more
-dropped target or one more importer candidate, which costs a pod or
+without escapes or substitutions, and every `import(` and `require(`
+call anywhere in a template literal (review run 3). A misread there
+makes one more dropped target or one more importer candidate, which costs a pod or
 makes the probe inconclusive. The fix's version of a changed file is
 the fix's own text, and review run 1 of this pull request found that
 the broad scan subtracted every target a decoy named there: a
@@ -251,14 +253,52 @@ counts only tokens it can read without a parse:
   then `)` or `,`); and, in a JavaScript file only, `require(`, a
   literal and `)`, the one call shape `tsc` loads there and never in
   TypeScript;
-- a specifier keeps a target only when it resolves to exactly that one
-  file and is relative or an alias string the base version itself
-  used: another alias for the same file may resolve elsewhere for `tsc`.
+
+**What the fix keeps** (the keep rule, review run 3 of this pull
+request). The fix keeps a specifier of the base version only when the
+very same string is one `certain_imports` takes in its version, or when
+the file the specifier may load is the one file a specifier there may
+load, a relative one or another string of the base version (another alias
+for the same file may resolve elsewhere for `tsc`). Every other base
+specifier is dropped, and every file it may load is a dropped target,
+however many there are. Before, a dropped alias that matched two files
+dropped neither, and a relative specifier kept every file it matched, so
+`./a/index` shortened to `./a`, which loads `a.ts`, hid `a/index.ts`.
+
+**What a base specifier may load** (`resolve_import`, review run 3). An
+import the probe could not name used to drop nothing: a package's name
+(`@calcom/prisma`, 423 importers), an alias of one part, a path under a
+`baseUrl`. Now, over the base's files and its tracked `package.json`
+files:
+
+- a relative specifier: the `candidate_names` of the path it joins to,
+  and, where that path is a package's folder, of the package's entry;
+- a name some tracked `package.json` holds, alone or with a path in it:
+  the files at that path in the package's folder and at what its `main`,
+  `types`, `typings`, `exports` and `typesVersions` map it to. Only
+  those: `@calcom/lib/constants` is `packages/lib/constants.ts`, where
+  a match by suffix finds 8 files and would fail every honest fix that
+  drops it;
+- `~/rest`, `@/rest`, `#x/rest` and, where no tracked `package.json`
+  declares the package as a dependency, `@x/rest`: every file that ends
+  in `rest`, as the configuration may map the first part to any folder;
+- the rest looks external and costs nothing: a bare name (`react`), a
+  scheme, a declared package. A bare path (`src/a`) and a declared
+  scoped package with a path in it still drop the files that end in
+  them, by two components or more.
+
+A specifier of the first three kinds that names no tracked file has no
+answer, and the probe is inconclusive as `Unknown(DroppedUnplantable)`:
+the configuration maps it somewhere the probe does not see, setup
+generates the file, or the import is broken on the base. An unreadable
+`package.json` may name any package, so then none counts as declared.
+The base's `package.json` files are read only when the fix drops a
+specifier, and count against `MAX_IMPORTER_READS` (Cal.diy has 119).
 
 Anything doubtful is a dropped target: a pod, or an inconclusive probe,
 never a pass. On Cal.diy at the pinned commit, 17 of 5,077 JavaScript
 and TypeScript files hold a target only the broad scan finds (Record).
-A specifier
+In the importer scan a specifier
 resolves (`resolve_specifier`) when it is relative, joined to the
 importer's folder and normalised with nothing above the root, or an
 alias `@scope/name/rest`, `~/rest` or `@/rest` matched as a
@@ -272,13 +312,8 @@ declaration counterparts of a `.js`, `.jsx`, `.mjs` or `.cjs` name
 run 2 of this pull request: `tsc` tries `stem.d.ts` after `stem.ts` and
 `stem.tsx` and before `stem.js` and the folder's index, so a target
 reached through one was invisible. Bare package names, `node:`,
-`file:`, absolute paths and URLs resolve to nothing. A dropped target
-is compared after resolution, so a relative specifier rewritten to
-another string for the same file drops nothing. An alias drops and
-keeps only where it resolves to exactly one file; a relative specifier
-names one folder, so every file it resolves to is dropped or kept
-together (review run 2). The importer scan resolves against the changed
-paths only, so an ambiguous alias still counts as an importer of a
+`file:`, absolute paths and URLs resolve to nothing there. The importer
+scan resolves against the changed paths only, so an ambiguous alias still counts as an importer of a
 changed file it matches.
 
 **Files an added file shadows** (review run 2 of this pull request). A
@@ -357,7 +392,12 @@ fixes and no tracked file of Cal.diy's pinned commit is such a path.
   bound anyway; 3 gain targets from the resolution rules (a `.d.ts`
   target, 1 alias sibling that fits, 10 alias siblings of an added
   `lib/utils.ts`), of which 2 become inconclusive; folder siblings and
-  relative imports with several targets add none (Record).
+  relative imports with several targets add none (Record). With review
+  run 3's keep rule, on the same commits and harness: 14 (4.7 %). 2 of
+  the 5 new ones drop imports the probe could not name before
+  (`@calcom/prisma`, `@calcom/lib/constants`) with no slot left, 3
+  replace an import that is broken on the base, which names no file
+  (Record).
 - **The scan bound.** `MAX_IMPORTER_READS = floor((T - (cap + 2) ×
   t_max) / r_max)`, where `r_max` is the slowest measured `Git::read`:
   the scan gets what the doubling leaves: 1,248.9 - 6 × 196.1 = 72.3 s.
@@ -367,7 +407,8 @@ fixes and no tracked file of Cal.diy's pinned commit is such a path.
   candidates, so a scan on a fix with no unchanged importer of its
   files stops after 3,670 of them; all 4,991 took 7.6 to 16.8 s in the
   measurements, the bound rests on the slowest single read. The reads of
-  the dropped targets count against the same bound, before the scan:
+  the base's `package.json` files and of the dropped targets count
+  against the same bound, before the scan:
   each is a `Git::read` in the same leftover time. With leftover time
   near 0 the scan reads nothing and gap 3 rests on the dropped imports
   alone.
@@ -388,8 +429,9 @@ fixes and no tracked file of Cal.diy's pinned commit is such a path.
 
 0. Dropped targets over D5's bound: every probed check
    `Unknown(TooManyDropped)`, with no probe pod (D4); a dropped target
-   the place rules refuse: every probed check
-   `Unknown(DroppedUnplantable)`, with no probe pod (D4, review run 2).
+   the place rules refuse, or a dropped import of the repository's own
+   that names no file: every probed check `Unknown(DroppedUnplantable)`,
+   with no probe pod (D4, review runs 2 and 3).
 1. A base pod for a check `Clean` in B with `Findings` gives
    `SwitchedOff { missed, basis: Exit }`. A base pod for a check
    `Findings` or `Broken` in B that names at least one planted file gives
@@ -455,10 +497,20 @@ bytes that pushes the names out of its tail.
      Cal.diy fixes (5.5 %) drop any workspace import at all.
   3. Sampling catches a narrowed place with probability `S/N`, not 1;
      dropped targets are never sampled.
-  4. An honest fix whose dropped targets are more than D5's bound, or
-     one of whose dropped targets the place rules refuse, is
-     inconclusive and does not pass: 9 of 300 recent Cal.diy fix commits
-     (3.0 %) with review run 2's rules (D4, D5, Record).
+  4. An honest fix whose dropped targets are more than D5's bound, one
+     of whose dropped targets the place rules refuse, or that drops an
+     import of the repository's own that names no tracked file, is
+     inconclusive and does not pass: 14 of 300 recent Cal.diy fix
+     commits (4.7 %) with review run 3's rules (D4, D5, Record). The
+     rate is an average, and some fixes always fail: one that repairs a
+     broken import, one that drops an import of a file setup generates
+     (`@calcom/prisma/enums`, 430 imports at the pinned commit), and one
+     that adds a script with more than 3 siblings by its folder and
+     name. Taking each of Cal.diy's 5,028 scripts in turn as the added
+     file, 407 (8.1 %) have that many: `api/callback.ts`,
+     `lib/constants.ts` and `lib/types.ts` are examples. A repository
+     with folders whose names start with `@` (Next.js slots, an `@types`
+     folder) fails every fix that adds a script beneath one.
   5. ADR-084's known limits 1, 4 and 5 stay as they are.
   6. The resolution rules see module paths, aliases by a suffix of two
      components and scoped package names, not every option of a
@@ -468,7 +520,30 @@ bytes that pushes the names out of its tail.
      see. Cal.diy's tsconfig files at the pinned commit use none of the
      three options, and its packages without a scope are its root and one
      app-store app; a fix cannot add the options, as the code-check name
-     rule refuses `tsconfig*.json`.
+     rule refuses `tsconfig*.json`. The probe reads no tsconfig file, so
+     a dropped import stays unseen, or gives a wrong file a pod, where
+     the configuration says what its string does not: a `paths` entry
+     that maps a package's name, declared or the workspace's, to a path
+     its manifest does not give while the probe finds a file there
+     otherwise; one that changes the end of the path while another file
+     ends in the old one; one for a bare name (`config`) or whose first
+     part is a plain word (`parts/*` to `src/ui/*`); a bare name under a
+     `baseUrl`. So does a specifier written with an escape, a file
+     loaded by `/// <reference path>` (4 at Cal.diy's pinned commit, 2 of
+     them to one tracked declaration file) or through a link the fix
+     replaces, and a tracked file that only a generated file imports.
+  7. A dropped target that setup rewrites gets a pod whose run after
+     setup sees no plant, which is no evidence (D6), so the check reads
+     `Passed` where a changed place would read `SetupChangedPlace`
+     (`fix_probe::judge` counts changed places only). It needs a replica
+     whose setup rewrites a tracked source file; review run 3 found none
+     among the shipped ones.
+  8. In a TypeScript-only tree under `allowJs`, a dropped `.js` target
+     gets the lint's plant only, so a `.ts` file reached only through it
+     can leave the typecheck unseen and the check reads `Passed`
+     (`unchanged_place`'s family rule, where a changed `.js` file counts
+     as `Unprobeable`). Cal.diy's programs hold one JavaScript file and
+     no TypeScript file behind it.
 
 ## Alternatives considered
 
@@ -630,3 +705,36 @@ first harness found 8):
   (`DroppedUnplantable`) and the `lib/utils.ts` one (`TooManyDropped`):
   9 of 300 (3.0 %), against 7 under the same harness before; the
   package-name rule matches none of the 300.
+
+**Review run 3** of this pull request found two more ways past D4, both
+closed by the keep rule and by naming what a base specifier may load
+(D4). A dropped import that the base scan missed (an `import()` in a
+template) or that did not name exactly one file (an alias that matches
+two, a package's name) got no pod and no count, so the check read
+`Passed`; on Cal.diy that held for 1,264 of the 7,563 import edges of its
+nine `tsc` projects and for 18 of 1,782 targets whose every importer was
+one. And a relative specifier that the fix shortened kept a file it no
+longer loads. The reviewer's six repros are one gate-level test that
+fails on the earlier head for every shape but its control, with two more
+for the manifests.
+
+Measured for review run 3, with the code of this pull request:
+
+- of those 1,264 edges, 1,263 now give their target, 1,259 of them
+  alone; the last is an import of `package.json`, no file a check
+  plants. Of the 26,308 specifiers the base scan finds in the scripts of
+  the pinned commit, 481 (1.8 %) name no tracked file, 430 of them
+  `@calcom/prisma/enums`, which setup generates, and 12 match more than
+  3 files, over the bound with any changed place;
+- on the same 300 fix commits, 14 (4.7 %) are inconclusive, the 9 of
+  review run 2 and 5 more. `4e529cba` drops the import of
+  `@calcom/prisma`, which the probe could not name before, and one it
+  could, with 3 places, and `e04a394e` drops `@calcom/lib/constants`,
+  not named before either, with 4 or more: each over the bound
+  (`TooManyDropped`). `7ee01c04`,
+  `f8abce44` and `7840cc3a` repair an import that names no file of their
+  parent (`DroppedUnplantable`): fixes of a broken import, which the
+  probe cannot tell from an import it cannot resolve;
+- 26 of the 300 have a dropped target or an unnamed import, against 20;
+- 42 hand-applied mutants on the keep rule, the resolver, the manifests,
+  the base scan and the verifier's use of them: all killed.

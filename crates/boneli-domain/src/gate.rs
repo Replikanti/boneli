@@ -113,9 +113,9 @@ pub enum UnknownCause {
     TooManyDropped,
     /// The fix stopped importing, or took an import's resolution away
     /// from, an unchanged file of a probed check's family that the place
-    /// rules refuse, or added a script at a package's name, whose file the
-    /// probe cannot tell: it cannot plant that file, so it opened no pod
-    /// (ADR-091, D4).
+    /// rules refuse, or dropped an import of the repository's own or added
+    /// a script at a package's name, whose file the probe cannot tell: it
+    /// cannot plant that file, so it opened no pod (ADR-091, D4).
     DroppedUnplantable,
 }
 

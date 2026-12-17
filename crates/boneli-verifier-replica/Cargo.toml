@@ -11,8 +11,8 @@ publish.workspace = true
 [lints]
 workspace = true
 
-# Adapter crate: the domain and the application, both members (ADR-065).
-# No external edge and no support crate: tools/architecture.toml and
+# Adapter crate: the domain and the application (ADR-065) and the support
+# crate boneli-json. No external edge: tools/architecture.toml and
 # deny.toml stay as they are.
 [dependencies]
 # `Citation`, `CitationStatus`, `TestStatus`, `FixChecks`, `CommitSha`,
@@ -23,6 +23,9 @@ boneli-domain.workspace = true
 # The `Verifier` port this crate adapts, and the `Git` and `Replica` ports
 # it runs on (ADR-004, D3; ADR-065).
 boneli-app.workspace = true
+# The base's `package.json` files, read for the names of its workspace
+# packages (ADR-091, D4).
+boneli-json.workspace = true
 
 [dev-dependencies]
 # `MemoryGit` and its diff format, the `Git` the unit tests and the

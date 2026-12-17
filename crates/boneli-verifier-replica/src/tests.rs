@@ -8,7 +8,8 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::check_probe::{
-    MAX_PLACE_BYTES, PER_FIX_PLACES, place_order, plant_only, planted_padded, planted_with,
+    MAX_IMPORTER_READS, MAX_PLACE_BYTES, PER_FIX_PLACES, place_order, plant_only, planted_padded,
+    planted_with,
 };
 use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
@@ -7967,6 +7968,261 @@ fn review2_ts_shadow_hides_an_unchanged_file() {
             probe_paths(&calls)
         );
     }
+}
+
+/// The gate of a fix on `holding` that makes each change of `fix` and
+/// hides `hidden` from the typecheck by a configuration file.
+fn review3_gate(
+    holding: &[(&'static str, &'static str)],
+    fix: &[(&'static str, Option<&'static str>)],
+    hidden: &'static str,
+) -> (FixChecks, GateOutcome, Vec<Vec<String>>) {
+    let mut gate = Gate::excluding().without_change_at("lib/sum.js");
+    for (path, content) in holding {
+        gate = gate.holding(path, content.as_bytes());
+    }
+    for (path, content) in fix {
+        gate = gate.fixing(path, content.map(str::as_bytes));
+    }
+    gate = gate.fixing("conf/skip.txt", Some(b"x\n"));
+    let (checks, outcome, calls) = probe_dropping(&gate, hidden);
+    (checks, outcome, probe_paths(&calls))
+}
+
+/// Review run 3 of PR #336: one ordinary patch drops the only import of an
+/// unchanged file and the typecheck stops reading it. The import is one
+/// the probe used to miss or could not name, so the check read `Passed`;
+/// now the file gets a pod and the fix is `SwitchedOff`.
+#[test]
+fn review3_every_dropped_import_gets_a_pod() {
+    const X: &str = "export const n = 1;\n";
+    const MANIFEST: &str = "{\"name\": \"@c/day\", \"main\": \"./lib/main.ts\"}";
+    const LIB: &str = "{\"name\": \"@c/lib\"}";
+    for (name, holding, at, after, hidden) in [
+        (
+            "control",
+            &[
+                (
+                    "lib/x.ts",
+                    "import { a } from './a';\nexport const n = a;\n",
+                ),
+                ("lib/a.ts", X),
+            ][..],
+            "lib/x.ts",
+            X,
+            "lib/a.ts",
+        ),
+        (
+            "1 an alias that matches two files",
+            &[
+                (
+                    "feat/x.ts",
+                    "import { n } from '@c/lib/tz';\nexport const m = n;\n",
+                ),
+                ("packages/lib/tz.ts", X),
+                ("atoms/lib/tz.ts", X),
+            ],
+            "feat/x.ts",
+            X,
+            "packages/lib/tz.ts",
+        ),
+        (
+            "2 import() in a template",
+            &[
+                (
+                    "lib/x.ts",
+                    "export const u = async () => `/l?t=${(await import('./a')).n}`;\n",
+                ),
+                ("lib/a.ts", X),
+            ],
+            "lib/x.ts",
+            X,
+            "lib/a.ts",
+        ),
+        (
+            "3 ./a/index rewritten to ./a",
+            &[
+                (
+                    "lib/x.ts",
+                    "import { n } from './a/index';\nexport const m = n;\n",
+                ),
+                ("lib/a.ts", X),
+                ("lib/a/index.ts", X),
+            ],
+            "lib/x.ts",
+            "import { n } from './a';\nexport const m = n;\n",
+            "lib/a/index.ts",
+        ),
+        (
+            "4 a package name no package.json holds",
+            &[
+                (
+                    "feat/x.ts",
+                    "import { n } from '@c/dayjs';\nexport const m = n;\n",
+                ),
+                ("packages/dayjs/index.ts", X),
+            ],
+            "feat/x.ts",
+            X,
+            "packages/dayjs/index.ts",
+        ),
+        (
+            "5 an alias of one part",
+            &[
+                (
+                    "web/x.ts",
+                    "import { n } from '@lib/a';\nexport const m = n;\n",
+                ),
+                ("web/lib/a.ts", X),
+            ],
+            "web/x.ts",
+            X,
+            "web/lib/a.ts",
+        ),
+        (
+            "6 a path under baseUrl",
+            &[
+                (
+                    "srv/src/x.ts",
+                    "import { n } from 'src/e/a';\nexport const m = n;\n",
+                ),
+                ("srv/src/e/a.ts", X),
+            ],
+            "srv/src/x.ts",
+            X,
+            "srv/src/e/a.ts",
+        ),
+        (
+            "a package in a folder of another name, by its entry",
+            &[
+                (
+                    "feat/x.ts",
+                    "import { n } from '@c/day';\nexport const m = n;\n",
+                ),
+                ("packages/dates/package.json", MANIFEST),
+                ("packages/dates/lib/main.ts", X),
+                ("other/day.ts", X),
+            ],
+            "feat/x.ts",
+            X,
+            "packages/dates/lib/main.ts",
+        ),
+        (
+            "a path in a package, not the files of that suffix elsewhere",
+            &[
+                (
+                    "feat/x.ts",
+                    "import { n } from '@c/lib/constants';\nexport const m = n;\n",
+                ),
+                ("packages/lib/package.json", LIB),
+                ("packages/lib/constants.ts", X),
+                ("a/lib/constants.ts", X),
+                ("b/lib/constants.ts", X),
+                ("c/lib/constants.ts", X),
+            ],
+            "feat/x.ts",
+            X,
+            "packages/lib/constants.ts",
+        ),
+    ] {
+        let (checks, outcome, pods) = review3_gate(holding, &[(at, Some(after))], hidden);
+        assert_eq!(checks.typecheck, switched_off(1), "{name}: {pods:?}");
+        assert_ne!(outcome, GateOutcome::Pass, "{name}");
+        assert!(
+            pods.contains(&vec![String::from(hidden)]),
+            "{name}: {pods:?}"
+        );
+    }
+}
+
+/// Review run 3 of PR #336, finding 1: a dropped specifier that looks like
+/// the repository's own and names no tracked file makes every probed check
+/// `Unknown(DroppedUnplantable)` with no probe pod; one of a declared
+/// package costs nothing, and so does dropping none, which reads no
+/// `package.json`.
+#[test]
+fn review3_unnamed_dropped_import_is_unknown() {
+    const ROOT: &str = "{\"devDependencies\": {\"@e/kit\": \"1\"}}";
+    const LIB: &str = "{\"name\": \"@c/lib\"}";
+    for (before, after, named, reads) in [
+        ("require('@c/lib/gone');\n", "x;\n", false, true),
+        ("require('./made');\n", "x;\n", false, true),
+        ("require('@e/kit');\n", "x;\n", true, true),
+        (
+            "require('@c/lib/gone');\n",
+            "require('@c/lib/gone');\nx;\n",
+            true,
+            false,
+        ),
+    ] {
+        let gate = Gate::excluding()
+            .without_change_at("lib/sum.js")
+            .holding("package.json", ROOT.as_bytes())
+            .holding("packages/lib/package.json", LIB.as_bytes())
+            .holding("lib/x.js", before.as_bytes())
+            .fixing("lib/x.js", Some(after.as_bytes()));
+        let (got, v) = gate.verify(gate.replica().checking(&BOTH));
+        let checks = got.expect("observed");
+        let pods = probe_paths(&v.replica.calls());
+        let read = v.git.calls().iter().any(|c| c == "read package.json");
+        assert_eq!(read, reads, "{before}");
+        if named {
+            assert_eq!(
+                (checks.lint, checks.typecheck),
+                (passed(1), passed(1)),
+                "{before}"
+            );
+            assert_eq!(pods, [vec!["lib/x.js"]], "{before}");
+        } else {
+            assert_eq!(
+                (checks.lint, checks.typecheck),
+                (DROPPED_UNPLANTABLE, DROPPED_UNPLANTABLE),
+                "{before}"
+            );
+            assert!(pods.is_empty(), "{before}");
+        }
+    }
+}
+
+/// A fix that drops the import of a file no probed check plants, a
+/// stylesheet or a `.json` file, opens no pod for it and passes (QA of PR
+/// #336).
+#[test]
+fn dropped_asset_imports_cost_nothing() {
+    for (spec, asset) in [
+        ("./style.css", "lib/style.css"),
+        ("./data.json", "lib/data.json"),
+        ("~/lib/style.css", "lib/style.css"),
+    ] {
+        let import = format!("import '{spec}';\nx;\n");
+        let gate = Gate::excluding()
+            .without_change_at("lib/sum.js")
+            .holding(asset, b"{}\n")
+            .holding("lib/x.js", import.as_bytes())
+            .fixing("lib/x.js", Some(b"x;\n"));
+        let (checks, outcome, calls) = probed(&gate, |r| r);
+        assert_eq!(
+            (checks.lint, checks.typecheck),
+            (passed(1), passed(1)),
+            "{spec}"
+        );
+        assert_eq!(outcome, GateOutcome::Pass, "{spec}");
+        assert_eq!(probe_paths(&calls), [vec!["lib/x.js"]], "{spec}");
+    }
+}
+
+/// The `package.json` reads count against [`MAX_IMPORTER_READS`]: as many
+/// of them leave no read for the one dropped target, which would fit
+/// (ADR-091, D5).
+#[test]
+fn manifest_reads_count_against_the_bound() {
+    let (mut gate, _) = dropping(&["a"], "a", true);
+    for n in 0..MAX_IMPORTER_READS {
+        let path = Box::leak(format!("p/{n}/package.json").into_boxed_str());
+        gate = gate.holding(path, b"{}");
+    }
+    let (checks, _, _) = probed(&gate, |r| r);
+    assert_eq!(checks.typecheck, TOO_MANY_DROPPED);
 }
 
 /// A broken run in a U pod: `ProbeBroken`, the gate inconclusive.

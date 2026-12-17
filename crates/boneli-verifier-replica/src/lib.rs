@@ -66,6 +66,7 @@ mod citations;
 mod code_checks;
 mod fix;
 pub mod fix_probe;
+mod manifest;
 pub mod open_writes;
 pub mod outcome;
 mod previously_green;

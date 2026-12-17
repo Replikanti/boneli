@@ -23,15 +23,19 @@
 //!   snapshot of F: first every file a changed file stopped importing
 //!   ([`dropped_targets`]), and every file a file the fix adds may take
 //!   an import's resolution from, of a probed check's family, each in a
-//!   pod of its own, in path order; when they are more than the free
+//!   pod of its own, in path order, package names resolved through the
+//!   base's `package.json` files; when they are more than the free
 //!   slots, or the reads run out before each is read, no probe pod opens
 //!   and every probed check is `Unknown(TooManyDropped)`, and when the
-//!   place rules ([`unchanged_place`]) refuse one, or the fix adds a
-//!   script at a package's name ([`takes_a_package_name`]),
-//!   `Unknown(DroppedUnplantable)`
+//!   place rules ([`unchanged_place`]) refuse one, a dropped import of the
+//!   repository's own names no file
+//!   ([`Dropped::unnamed`](boneli_app::check_probe::Dropped::unnamed)), or
+//!   the fix adds a script at a package's name
+//!   ([`takes_a_package_name`]), `Unknown(DroppedUnplantable)`
 //!   ([`dropped_pods`]). Then, while a slot is free, one unchanged
-//!   importer of a changed file ([`first_importer`]); the dropped targets
-//!   and the scan read at most [`MAX_IMPORTER_READS`] files together.
+//!   importer of a changed file ([`first_importer`]); the manifests, the
+//!   dropped targets and the scan read at most [`MAX_IMPORTER_READS`]
+//!   files together.
 //! - **Base pods** (ADR-084 D4, ADR-091 D1 and D6): for each probed check,
 //!   its misses that the base can carry, places and unchanged files alike,
 //!   on a fresh snapshot of the base: a modified place with the base's
@@ -68,9 +72,10 @@
 use std::num::NonZeroU32;
 
 use boneli_app::check_probe::{
-    BaseSide, DroppedPods, FixPlace, MAX_IMPORTER_READS, PER_FIX_PLACES, covers, dropped_pods,
-    dropped_targets, first_importer, fix_places, place_order, plant_only, planted_padded,
-    planted_with, takes_a_package_name, typecheck_family, unchanged_candidates, unchanged_place,
+    BaseSide, DroppedPods, FixPlace, MAX_IMPORTER_READS, Manifest, PER_FIX_PLACES, covers,
+    dropped_pods, dropped_targets, drops_a_specifier, first_importer, fix_places, place_order,
+    plant_only, planted_padded, planted_with, takes_a_package_name, typecheck_family,
+    unchanged_candidates, unchanged_place,
 };
 use boneli_app::{
     CheckCommand, CheckoutId, CodeCheck, CodeCheckOutcome, Git, JobFailure, PreparedId, ProbeFile,
@@ -82,6 +87,7 @@ use boneli_domain::{
 };
 
 use crate::fix::check_outcomes;
+use crate::manifest::manifest;
 use crate::{failure, git_failure, replica_failure};
 
 /// A check the probe covers: one that was clean on F, and whether it was
@@ -391,8 +397,10 @@ enum Item {
 /// probed check's family, each in a slot of its own, in path order
 /// ([`dropped_pods`]), `TooManyDropped` when they are more than `free` or
 /// the read bound ends first, `DroppedUnplantable` when the place rules
-/// refuse one or the fix may take a package's name
-/// ([`takes_a_package_name`]); then, while a slot is free, one importer
+/// refuse one, a dropped import names no file the probe can tell or the
+/// fix may take a package's name ([`takes_a_package_name`]); the base's
+/// `package.json` files are read only when the fix drops a specifier
+/// ([`drops_a_specifier`]); then, while a slot is free, one importer
 /// of a changed file found by [`first_importer`] with the reads left. The
 /// dropped targets are read even when no slot is free, since one of them
 /// makes the probe inconclusive.
@@ -415,9 +423,37 @@ fn unchanged_files<G: Git + ?Sized>(
         git.read(fix.with_fix, path)
             .map_err(|e| git_failure(step, &e))
     };
-    let dropped = dropped_targets(&fix.patch.changes, &fix.base_tree.files, &fix.tree.files);
+    let mut manifests: Vec<Manifest> = Vec::new();
+    if drops_a_specifier(&fix.patch.changes) {
+        for path in &fix.base_tree.files {
+            let (folder, name) = path
+                .as_str()
+                .rsplit_once('/')
+                .unwrap_or(("", path.as_str()));
+            if name != "package.json" {
+                continue;
+            }
+            if manifests.len() == MAX_IMPORTER_READS {
+                return Ok(Err(UnknownCause::TooManyDropped));
+            }
+            let bytes = git
+                .read(fix.base, path)
+                .map_err(|e| git_failure("read (the base, a package.json)", &e))?;
+            manifests.push(manifest(folder, bytes.as_deref()));
+        }
+    }
+    let dropped = dropped_targets(
+        &fix.patch.changes,
+        &fix.base_tree.files,
+        &fix.tree.files,
+        &manifests,
+    );
+    if dropped.unnamed {
+        return Ok(Err(UnknownCause::DroppedUnplantable));
+    }
+    let bound = MAX_IMPORTER_READS - manifests.len();
     let covered = |path: &RelativePath| covers(path, probed, family);
-    let (pods, reads) = dropped_pods(&dropped, free, MAX_IMPORTER_READS, read, take, covered)?;
+    let (pods, reads) = dropped_pods(&dropped.targets, free, bound, read, take, covered)?;
     let mut out = match pods {
         DroppedPods::Fit(out) => out,
         DroppedPods::Over => return Ok(Err(UnknownCause::TooManyDropped)),
@@ -442,14 +478,8 @@ fn unchanged_files<G: Git + ?Sized>(
             .into_iter()
             .filter(|c| !out.iter().any(|u| u.path == *c))
             .collect();
-    let (importer, _reads) = first_importer(
-        &candidates,
-        fix.id,
-        &changed,
-        MAX_IMPORTER_READS - reads,
-        read,
-        take,
-    )?;
+    let (importer, _reads) =
+        first_importer(&candidates, fix.id, &changed, bound - reads, read, take)?;
     out.extend(importer);
     Ok(Ok(out))
 }

@@ -653,9 +653,9 @@ fn pad_to(out: &mut String, size: usize) {
 /// each in a pod of its own (ADR-091, D4; decision C1 of #314).
 pub const IMPORTER_PODS: usize = 1;
 
-/// The most unchanged files the probe reads, the dropped targets' reads
-/// ([`dropped_pods`]) and the importer scan's ([`first_importer`])
-/// together (ADR-091, D5): `floor((T - (cap + 2) × t_max) / r_max)`, the
+/// The most unchanged files the probe reads, the base's `package.json`
+/// files ([`Manifest`]), the dropped targets ([`dropped_pods`]) and the
+/// importer scan ([`first_importer`]) together (ADR-091, D5): `floor((T - (cap + 2) × t_max) / r_max)`, the
 /// time the doubling of the slowest Cal.diy gate leaves after the probe's
 /// pods, over the slowest measured read: `floor((1,248.9 - 6 × 196.1) /
 /// 0.0197)`, 72.3 s over 19.7 ms (x86_64, `replica::cal_diy`).
@@ -663,12 +663,14 @@ pub const MAX_IMPORTER_READS: usize = 3_670;
 
 /// The import specifiers of a script, lexically (ADR-091, D4): the string
 /// literal after `from`, after `import(` or `require(`, and after a bare
-/// `import` (a side-effect import), each keyword a whole word; comments
-/// and the contents of other string literals are skipped, so an import in
-/// a comment or a string is none. A literal with a backslash or a
-/// template substitution is no specifier. No parse: text a fix controls
-/// can make it read an import where JavaScript has none (a quote in a
-/// regular expression, JSX text, a template inside a substitution), so it
+/// `import` (a side-effect import), each keyword a whole word, blanks and
+/// comments between them skipped; comments and the contents of other
+/// string literals are skipped, so an import in a comment or a string is
+/// none. Of a template's contents only `import(` and `require(` calls are
+/// read, in its text as in its substitutions (review run 3 of PR #336). A
+/// literal with a backslash or a template substitution is no specifier. No
+/// parse: text a fix controls can make it read an import where JavaScript
+/// has none (a quote in a regular expression, JSX text), so it
 /// reads only bytes the fix does not write: a base version, where a false
 /// import makes one more dropped target, and an unchanged file in the
 /// importer scan, where it makes one more importer candidate. The fix's
@@ -688,7 +690,13 @@ pub fn import_specifiers(text: &str) -> Vec<String> {
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 i = find(&bytes[i + 2..], b"*/").map_or(bytes.len(), |k| i + 2 + k + 2);
             }
-            quote @ (b'\'' | b'"' | b'`') => {
+            b'`' => {
+                let end =
+                    template_end(bytes, i, false, 0).unwrap_or_else(|| string_end(bytes, i, b'`'));
+                calls_in(&bytes[i..end.min(bytes.len())], &mut out);
+                i = end;
+            }
+            quote @ (b'\'' | b'"') => {
                 i = string_end(bytes, i, quote);
             }
             b if word(b) => {
@@ -697,44 +705,59 @@ pub fn import_specifiers(text: &str) -> Vec<String> {
                     i += 1;
                 }
                 let keyword = &bytes[start..i];
-                let after_dot = start > 0 && bytes[start - 1] == b'.';
+                let before = &bytes[..start];
+                let after_dot = before.ends_with(b".") && !before.ends_with(b"...");
                 if after_dot || !matches!(keyword, b"from" | b"import" | b"require") {
                     continue;
                 }
-                let mut j = i;
-                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                    j += 1;
-                }
-                if keyword != b"from" && bytes.get(j) == Some(&b'(') {
-                    j += 1;
-                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                        j += 1;
-                    }
-                } else if keyword == b"require" {
-                    continue;
-                }
-                if let Some(quote @ (b'\'' | b'"' | b'`')) = bytes.get(j).copied() {
-                    let end = string_end(bytes, j, quote);
-                    let closed = end > j + 1 && bytes[end - 1] == quote;
-                    let inner = if closed {
-                        &bytes[j + 1..end - 1]
-                    } else {
-                        &[][..]
-                    };
-                    if closed
-                        && !inner.contains(&b'\\')
-                        && !inner.windows(2).any(|w| w == b"${")
-                        && let Ok(spec) = core::str::from_utf8(inner)
-                    {
-                        out.push(String::from(spec));
-                    }
-                    i = end;
+                let next = skip_trivia(bytes, i).unwrap_or(i);
+                let called = keyword != b"from" && bytes.get(next) == Some(&b'(');
+                if called || keyword != b"require" {
+                    // The scan goes on before the literal, which it skips.
+                    out.extend(broad_literal(bytes, next + usize::from(called)));
                 }
             }
             _ => i += 1,
         }
     }
     out
+}
+
+/// The specifier of the literal of any quote after the blanks and comments
+/// from `at`, when one is there, closed and without a backslash or a
+/// substitution, as [`import_specifiers`] reads it.
+fn broad_literal(bytes: &[u8], at: usize) -> Option<String> {
+    let at = skip_trivia(bytes, at)?;
+    let quote = *bytes.get(at)?;
+    if !matches!(quote, b'\'' | b'"' | b'`') {
+        return None;
+    }
+    let end = string_end(bytes, at, quote);
+    if end < at + 2 || bytes[end - 1] != quote {
+        return None;
+    }
+    let inner = &bytes[at + 1..end - 1];
+    if inner.contains(&b'\\') || inner.windows(2).any(|w| w == b"${") {
+        return None;
+    }
+    core::str::from_utf8(inner).ok().map(String::from)
+}
+
+/// Adds to `out` the specifier of every `import(` and `require(` call in
+/// `template`, read raw: the text around a call is a template's, where a
+/// quote or a `//` opens nothing.
+fn calls_in(template: &[u8], out: &mut Vec<String>) {
+    for keyword in [&b"import"[..], b"require"] {
+        let mut at = 0;
+        while let Some(k) = find(&template[at..], keyword) {
+            at += k + keyword.len();
+            if let Some(open) = skip_trivia(template, at)
+                && template.get(open) == Some(&b'(')
+            {
+                out.extend(broad_literal(template, open + 1));
+            }
+        }
+    }
 }
 
 /// The index after the string literal that opens with `quote` at `at`:
@@ -1213,6 +1236,33 @@ pub fn takes_a_package_name(changes: &[Change]) -> bool {
     })
 }
 
+/// `path` from the folder `dir`, normalised; `None` when it climbs above
+/// the root, the empty path when it is the root.
+fn joined(dir: &str, path: &str) -> Option<String> {
+    let mut parts: Vec<&str> = dir.split('/').filter(|c| !c.is_empty()).collect();
+    for component in path.split('/') {
+        match component {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            c => parts.push(c),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// The folder of `path`, empty at the root.
+fn folder_of(path: &str) -> &str {
+    path.rsplit_once('/').map_or("", |(folder, _)| folder)
+}
+
+/// Whether `path` is `name` or ends in `/` and it.
+fn ends_in(path: &str, name: &str) -> bool {
+    path.strip_suffix(name)
+        .is_some_and(|head| head.is_empty() || head.ends_with('/'))
+}
+
 /// The files of `files` that an import of `spec` in `importer` may load
 /// (ADR-091, D4), in the order of `files`:
 ///
@@ -1235,23 +1285,10 @@ pub fn resolve_specifier<'f>(
         Suffix(String),
     }
     let form = if relative(spec) {
-        let dir = importer.rsplit_once('/').map_or("", |(d, _)| d);
-        let mut parts: Vec<&str> = dir.split('/').filter(|c| !c.is_empty()).collect();
-        for component in spec.split('/') {
-            match component {
-                "" | "." => {}
-                ".." => {
-                    if parts.pop().is_none() {
-                        return Vec::new();
-                    }
-                }
-                c => parts.push(c),
-            }
+        match joined(folder_of(importer), spec) {
+            Some(path) if !path.is_empty() => Form::Exact(path),
+            _ => return Vec::new(),
         }
-        if parts.is_empty() {
-            return Vec::new();
-        }
-        Form::Exact(parts.join("/"))
     } else {
         let rest = if let Some(rest) = spec.strip_prefix("~/").or_else(|| spec.strip_prefix("@/")) {
             rest
@@ -1283,30 +1320,213 @@ pub fn resolve_specifier<'f>(
             let p = f.as_str();
             wanted.iter().any(|w| match &form {
                 Form::Exact(_) => p == w,
-                Form::Suffix(_) => {
-                    p == w
-                        || p.strip_suffix(w.as_str())
-                            .is_some_and(|head| head.ends_with('/'))
-                }
+                Form::Suffix(_) => ends_in(p, w),
             })
         })
         .collect()
 }
 
-/// The files the fix stopped importing (ADR-091, D4): for each change whose
-/// base entry is a regular UTF-8 file, the targets its base version's
-/// specifiers ([`import_specifiers`]) resolve to in `base_files`, less the
-/// targets its version with the fix keeps (none when it is removed or not
-/// a UTF-8 regular file). The fix writes that version, so it keeps a
-/// target only through a specifier [`certain_imports`] takes that resolves
-/// to it in `fix_files` and is relative or, an alias, the very string one
-/// of the base version's specifiers is: a relative specifier rewritten to
-/// another string for the same file drops nothing, an alias rewritten to
-/// another one does (review run 1 of PR #336). An alias keeps and drops
-/// only where it resolves to exactly one file; a relative specifier names
-/// one folder, so every file it resolves to is a target and is kept,
-/// as which of them `tsc` takes depends on its resolution mode (review
-/// run 2 of PR #336).
+/// A tracked `package.json` of the base, as far as the probe reads it
+/// (ADR-091, D4; review run 3 of PR #336).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Manifest {
+    /// Its folder, empty at the root.
+    pub folder: String,
+    /// Its `name`.
+    pub name: Option<String>,
+    /// What it maps, each a path in the package (`""` for its entry, at
+    /// most one `*`) and a target in its folder, with the key's `*` in it:
+    /// `main`, `types`, `typings`, and each string of `exports` and of
+    /// `typesVersions`.
+    pub maps: Vec<(String, String)>,
+    /// The package names its dependency tables hold.
+    pub declares: Vec<String>,
+    /// It was read whole. One that was not may name any package, so no
+    /// package counts as external then.
+    pub readable: bool,
+}
+
+impl Manifest {
+    /// The module paths, from the root, its maps give the path `rest` in
+    /// the package.
+    fn targets(&self, rest: &str) -> Vec<String> {
+        self.maps
+            .iter()
+            .filter_map(|(key, target)| {
+                let star = match key.split_once('*') {
+                    None => (key == rest).then_some("")?,
+                    Some((head, tail)) => rest
+                        .strip_prefix(head)
+                        .and_then(|r| r.strip_suffix(tail))
+                        .filter(|star| !star.is_empty())?,
+                };
+                joined(&self.folder, &target.replace('*', star))
+            })
+            .collect()
+    }
+}
+
+/// The files of `files` an import of exactly the path `at`, or of the
+/// package whose folder it is, may load: the [`candidate_names`] of `at`
+/// and of what such a package maps as its entry.
+fn at_path<'f>(
+    at: &str,
+    files: &'f [RelativePath],
+    manifests: &[Manifest],
+) -> Vec<&'f RelativePath> {
+    let mut paths = vec![String::from(at)];
+    for m in manifests.iter().filter(|m| m.folder == at) {
+        paths.extend(m.targets(""));
+    }
+    let names: Vec<String> = paths
+        .iter()
+        .flat_map(|p| candidate_names(if p.is_empty() { "index" } else { p }))
+        .collect();
+    files
+        .iter()
+        .filter(|f| names.iter().any(|n| n == f.as_str()))
+        .collect()
+}
+
+/// The files of `files` an import of `spec` in `importer` may load, and
+/// whether the probe can name them all (ADR-091, D4; review run 3 of PR
+/// #336). It names none, and the second is `false`, for a specifier that
+/// looks like one of the repository's own and matches no file:
+///
+/// - a relative specifier: the files [`at_path`] gives for the path it
+///   joins to;
+/// - the name of a package of `manifests`, alone or with a path in it: the
+///   files at that path in each folder of that name and at what its
+///   manifest maps it to, never a file elsewhere that ends alike;
+/// - a specifier whose first component is no package name (`~/a`, `@/a`,
+///   `#lib/a`) or is a scope (`@lib/a`) where no manifest declares the
+///   package: every file that ends in what follows that component, as the
+///   configuration may map the component to any folder.
+///
+/// What is left looks external, so it is named whatever it matches: a
+/// scheme, an absolute path, a bare name of one component, a package a
+/// manifest declares and a bare path. A declared scoped package still
+/// gives the files that end in its name without the scope and a path in
+/// it, and a bare path (`src/a` under a `baseUrl`) the files that end in
+/// it, each of at least two components.
+fn resolve_import<'f>(
+    importer: &str,
+    spec: &str,
+    files: &'f [RelativePath],
+    manifests: &[Manifest],
+) -> (Vec<&'f RelativePath>, bool) {
+    if relative(spec) {
+        let Some(at) = joined(folder_of(importer), spec) else {
+            return (Vec::new(), true);
+        };
+        let found = at_path(&at, files, manifests);
+        let named = !found.is_empty();
+        return (found, named);
+    }
+    let mut packages = manifests
+        .iter()
+        .filter_map(|m| {
+            let rest = spec.strip_prefix(m.name.as_deref()?)?;
+            (rest.is_empty() || rest.starts_with('/')).then(|| (m, rest.trim_start_matches('/')))
+        })
+        .peekable();
+    if packages.peek().is_some() {
+        let mut found: Vec<&RelativePath> = Vec::new();
+        for (m, rest) in packages {
+            let paths = joined(&m.folder, rest).into_iter().chain(m.targets(rest));
+            for file in paths.flat_map(|p| at_path(&p, files, manifests)) {
+                if !found.contains(&file) {
+                    found.push(file);
+                }
+            }
+        }
+        let named = !found.is_empty();
+        return (found, named);
+    }
+    let path_in = spec.split_once('/').map(|(_, rest)| rest);
+    let declared = || {
+        let package: Vec<&str> = spec.splitn(3, '/').take(2).collect();
+        let package = package.join("/");
+        manifests.iter().all(|m| m.readable)
+            && manifests.iter().any(|m| m.declares.contains(&package))
+    };
+    let first = spec.split('/').next().unwrap_or(spec);
+    // The end of the path it may name, and whether it looks like the
+    // repository's own.
+    let (end, own) = if first.starts_with('@') && declared() {
+        (path_in.filter(|rest| rest.contains('/')), false)
+    } else if first.starts_with(|c: char| !c.is_ascii_alphanumeric()) {
+        let word = spec.trim_start_matches(['@', '~', '#', '$']);
+        (Some(path_in.unwrap_or(word)), true)
+    } else {
+        (Some(spec).filter(|spec| spec.contains('/')), false)
+    };
+    let names = end.map_or_else(Vec::new, candidate_names);
+    let found: Vec<&RelativePath> = files
+        .iter()
+        .filter(|f| names.iter().any(|n| ends_in(f.as_str(), n)))
+        .collect();
+    let named = !own || !found.is_empty();
+    (found, named)
+}
+
+/// The specifiers of the base version of a changed script that is a UTF-8
+/// regular file there ([`import_specifiers`]), and those its version with
+/// the fix surely has ([`certain_imports`]; none when it is removed or no
+/// such file). The fix writes that version. A file of none of the
+/// [`MODULE_EXTENSIONS`] imports nothing for `tsc`, whatever a Markdown
+/// file says.
+fn specifiers(change: &Change) -> (Vec<String>, Vec<String>) {
+    if !has_extension(&change.path, &MODULE_EXTENSIONS) {
+        return (Vec::new(), Vec::new());
+    }
+    fn text(e: Option<&Entry>) -> Option<&str> {
+        regular(e).and_then(|e| core::str::from_utf8(&e.data).ok())
+    }
+    (
+        text(change.before.as_ref()).map_or_else(Vec::new, import_specifiers),
+        text(change.after.as_ref())
+            .map_or_else(Vec::new, |after| certain_imports(&change.path, after)),
+    )
+}
+
+/// Whether a changed file lost a specifier its base version has, so that
+/// [`dropped_targets`] needs the base's manifests.
+pub fn drops_a_specifier(changes: &[Change]) -> bool {
+    changes.iter().any(|change| {
+        let (before, after) = specifiers(change);
+        before.iter().any(|spec| !after.contains(spec))
+    })
+}
+
+/// What the fix stopped importing ([`dropped_targets`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Dropped {
+    /// The dropped targets, each once, in ascending byte order.
+    pub targets: Vec<RelativePath>,
+    /// A dropped specifier looks like the repository's own and names no
+    /// file the probe can tell, so the probe is inconclusive (review run
+    /// 3 of PR #336).
+    pub unnamed: bool,
+}
+
+/// The files the fix stopped importing (ADR-091, D4; review run 3 of PR
+/// #336). For each change whose base entry is a script, a regular UTF-8
+/// file, its version with the fix keeps a specifier of its base version
+/// ([`import_specifiers`]) only when
+///
+/// - the very same string is one [`certain_imports`] takes there, so it
+///   loads what it loaded; or
+/// - the one file the specifier may load is the one file a specifier
+///   there may load, a relative one or another string of the base version:
+///   a relative specifier rewritten to another string for the same file
+///   drops nothing, an alias rewritten to another one does, as it may
+///   resolve elsewhere for `tsc` (review run 1 of PR #336).
+///
+/// Every other specifier is dropped, and every file it may load
+/// (`resolve_import`, over the base's `manifests`) is a target, less the
+/// files so kept. A specifier that may load several files keeps none of
+/// them, as which of them `tsc` loads is the configuration's.
 ///
 /// Then the files an added path takes `tsc`'s resolution from (review run
 /// 2 of PR #336): for each path the fix adds ([`adds`]), the base files
@@ -1320,17 +1540,16 @@ pub fn resolve_specifier<'f>(
 /// unchanged file: the removed file loses it.
 ///
 /// A target counts only where it is not a changed path and is still in
-/// `fix_files`. Each target once, in ascending byte order.
+/// `fix_files`.
 pub fn dropped_targets(
     changes: &[Change],
     base_files: &[RelativePath],
     fix_files: &[RelativePath],
-) -> Vec<RelativePath> {
+    manifests: &[Manifest],
+) -> Dropped {
     let changed = |p: &str| changes.iter().any(|c| c.path == p);
-    fn text(e: Option<&Entry>) -> Option<&str> {
-        regular(e).and_then(|e| core::str::from_utf8(&e.data).ok())
-    }
     let mut out: Vec<RelativePath> = Vec::new();
+    let mut unnamed = false;
     let mut add = |target: &RelativePath, kept: &[&RelativePath]| {
         let still = fix_files.iter().any(|f| f == target);
         if still && !changed(target.as_str()) && !kept.contains(&target) && !out.contains(target) {
@@ -1344,34 +1563,30 @@ pub fn dropped_targets(
             }
             continue;
         }
-        let Some(before) = text(change.before.as_ref()) else {
-            continue;
-        };
-        let specs = import_specifiers(before);
+        let (before, after) = specifiers(change);
         let mut kept: Vec<&RelativePath> = Vec::new();
-        if let Some(after) = text(change.after.as_ref()) {
-            for spec in certain_imports(&change.path, after) {
-                let found = resolve_specifier(&change.path, &spec, fix_files);
-                if relative(&spec) {
-                    kept.extend(found);
-                } else if let ([one], true) = (found.as_slice(), specs.contains(&spec)) {
-                    kept.push(one);
-                }
+        for spec in &after {
+            if !relative(spec) && !before.contains(spec) {
+                continue;
+            }
+            let (found, _) = resolve_import(&change.path, spec, fix_files, manifests);
+            if let [one] = found[..] {
+                kept.push(one);
             }
         }
-        for spec in specs {
-            let matches = resolve_specifier(&change.path, &spec, base_files);
-            if relative(&spec) {
-                for target in matches {
-                    add(target, &kept);
-                }
-            } else if let [target] = matches.as_slice() {
+        for spec in before.iter().filter(|spec| !after.contains(spec)) {
+            let (found, named) = resolve_import(&change.path, spec, base_files, manifests);
+            unnamed |= !named;
+            for target in found {
                 add(target, &kept);
             }
         }
     }
     out.sort_by(|a, b| a.as_str().as_bytes().cmp(b.as_str().as_bytes()));
-    out
+    Dropped {
+        targets: out,
+        unnamed,
+    }
 }
 
 /// The indexes of `paths` in the order the fresh `id` reads them in the
@@ -2777,6 +2992,9 @@ mod tests {
             ("import'./tight'", vec!["./tight"]),
             ("const m = load(import('./lazy'));", vec!["./lazy"]),
             ("const m = require( \"./cjs\" );", vec!["./cjs"]),
+            ("import(/* chunk */ './c')", vec!["./c"]),
+            ("import a from // why\n './n';", vec!["./n"]),
+            ("[...require('./s')]", vec!["./s"]),
             ("import x = require('./ts');", vec!["./ts"]),
             ("import type { T } from '~/t/u';", vec!["~/t/u"]),
             ("import a from `./tpl`;", vec!["./tpl"]),
@@ -2789,6 +3007,21 @@ mod tests {
             ("/* require('./a') */ x", vec![]),
             ("const s = \"import './a'\";", vec![]),
             ("const s = `from './a'`;", vec![]),
+            // A template's contents hold calls alone, whatever its text.
+            (
+                "const u = `https://x/l?t=${(import('./a')).n} don't`;",
+                vec!["./a"],
+            ),
+            ("const u = `${f(`${import(\"./b\")}`)}`;", vec!["./b"]),
+            (
+                "const u = `${require(`./c`)}`; import './d'",
+                vec!["./c", "./d"],
+            ),
+            ("const u = `${import(`./${n}`)} import './e'`;", vec![]),
+            (
+                "const u = `${<P a='>don't</P>}${import('./f')}`;",
+                vec!["./f"],
+            ),
             // Not a specifier: escapes, substitutions, a member, no quote.
             ("require('./a\\'b')", vec![]),
             ("import(`./${name}`)", vec![]),
@@ -2882,6 +3115,15 @@ mod tests {
         assert_eq!(resolve_specifier("x.ts", "~/lib/date", &two).len(), 2);
     }
 
+    /// The dropped targets of a tree with no `package.json`.
+    fn dropped_targets(
+        changes: &[Change],
+        base_files: &[RelativePath],
+        fix_files: &[RelativePath],
+    ) -> Vec<RelativePath> {
+        super::dropped_targets(changes, base_files, fix_files, &[]).targets
+    }
+
     fn modified_from(path: &str, before: &str, after: Option<&str>) -> Change {
         changed(
             path,
@@ -2933,9 +3175,12 @@ mod tests {
             names(dropped_targets(&[gone], &files, &files)),
             ["src/a.ts", "src/c.ts"]
         );
-        // An ambiguous alias drops nothing.
+        // An alias that matches several files drops each (review run 3).
         let alias = modified_from("src/x.ts", "import '~/lib/d';", Some(""));
-        assert!(dropped_targets(&[alias], &files, &files).is_empty());
+        assert_eq!(
+            names(dropped_targets(&[alias], &files, &files)),
+            ["a/lib/d.ts", "b/lib/d.ts"]
+        );
         // A target the fix removes from the tree is gone, not dropped.
         let fewer: Vec<RelativePath> = files
             .iter()
@@ -3124,6 +3369,298 @@ mod tests {
         // neither of them, though one is the target.
         let base = "import '../packages/a/x/d';\nimport '@s/x/d';\n";
         assert_eq!(dropped(base, "import '@s/x/d';\n"), ["packages/a/x/d.ts"]);
+    }
+
+    fn manifest(folder: &str, name: &str, maps: &[(&str, &str)], declares: &[&str]) -> Manifest {
+        Manifest {
+            folder: String::from(folder),
+            name: (!name.is_empty()).then(|| String::from(name)),
+            maps: maps
+                .iter()
+                .map(|(a, b)| (String::from(*a), String::from(*b)))
+                .collect(),
+            declares: declares.iter().map(|d| String::from(*d)).collect(),
+            readable: true,
+        }
+    }
+
+    /// What a dropped specifier names over the base's manifests (ADR-091,
+    /// D4; review run 3 of PR #336): the files, or nothing the probe can
+    /// tell.
+    #[test]
+    fn resolve_import_table() {
+        let files: Vec<RelativePath> = [
+            "index.ts",
+            "apps/web/lib/a.ts",
+            "apps/web/src/e/a.ts",
+            "atoms/lib/constants.ts",
+            "packages/dates/entry.ts",
+            "packages/dates/index.ts",
+            "packages/lib/constants.ts",
+            "packages/lib/index.ts",
+            "packages/lib/tool/main.ts",
+            "packages/testing/src/lib/mock.ts",
+            "packages/ui/src/button.tsx",
+            "packages/ui/src/index.ts",
+            "packages/utils/client.ts",
+            "packages/utils/client/enums.ts",
+            "server/adapters/next.ts",
+            "_gen/api.ts",
+        ]
+        .iter()
+        .map(|p| path(p))
+        .collect();
+        let manifests = [
+            manifest(
+                "",
+                "root",
+                &[],
+                &["react", "@prisma/client", "@trpc/server"],
+            ),
+            manifest(
+                "packages/lib",
+                "@c/lib",
+                &[("", "./dist/index.js")],
+                &["@c/day"],
+            ),
+            manifest("packages/lib/tool", "", &[("", "main.ts")], &[]),
+            manifest("packages/dates", "@c/day", &[("", "./entry.ts")], &[]),
+            manifest(
+                "packages/testing",
+                "@c/testing",
+                &[("lib/*", "./src/lib/*"), ("m", "src/lib/mock.ts")],
+                &[],
+            ),
+            manifest("packages/ui", "@u/ui", &[("*", "./src/*")], &[]),
+            manifest("packages/utils", "plain", &[], &[]),
+        ];
+        let none: Vec<&str> = Vec::new();
+        let unnamed = (none.clone(), false);
+        let external = (none, true);
+        let rows = |manifests: &[Manifest], rows: &[(&str, (Vec<&str>, bool))]| {
+            for (spec, want) in rows {
+                let (found, named) = resolve_import("apps/web/x.ts", spec, &files, manifests);
+                let found: Vec<&str> = found.into_iter().map(RelativePath::as_str).collect();
+                assert_eq!((found, named), *want, "{spec}");
+            }
+        };
+        rows(
+            &manifests,
+            &[
+                // Relative: the path, the root, a package's folder.
+                ("./lib/a", (vec!["apps/web/lib/a.ts"], true)),
+                ("../..", (vec!["index.ts"], true)),
+                (
+                    "../../packages/lib/tool",
+                    (vec!["packages/lib/tool/main.ts"], true),
+                ),
+                ("./generated", unnamed.clone()),
+                ("../../../out", external.clone()),
+                // A package by its name: its entry, a path in it, a map's.
+                (
+                    "@c/lib/constants",
+                    (vec!["packages/lib/constants.ts"], true),
+                ),
+                ("@c/lib", (vec!["packages/lib/index.ts"], true)),
+                ("@c/lib/tool", (vec!["packages/lib/tool/main.ts"], true)),
+                (
+                    "@c/day",
+                    (
+                        vec!["packages/dates/entry.ts", "packages/dates/index.ts"],
+                        true,
+                    ),
+                ),
+                (
+                    "@c/testing/lib/mock",
+                    (vec!["packages/testing/src/lib/mock.ts"], true),
+                ),
+                (
+                    "@c/testing/m",
+                    (vec!["packages/testing/src/lib/mock.ts"], true),
+                ),
+                ("@u/ui/button", (vec!["packages/ui/src/button.tsx"], true)),
+                ("plain/client", (vec!["packages/utils/client.ts"], true)),
+                ("@c/lib/gone", unnamed.clone()),
+                ("@u/ui", unnamed.clone()),
+                // Not a longer name that starts alike.
+                ("@c/libconstants", unnamed.clone()),
+                // Aliases: every file that ends in one.
+                (
+                    "@lib/a",
+                    (vec!["apps/web/lib/a.ts", "apps/web/src/e/a.ts"], true),
+                ),
+                (
+                    "~/lib/constants",
+                    (
+                        vec!["atoms/lib/constants.ts", "packages/lib/constants.ts"],
+                        true,
+                    ),
+                ),
+                ("@/button", (vec!["packages/ui/src/button.tsx"], true)),
+                (
+                    "#e/a",
+                    (vec!["apps/web/lib/a.ts", "apps/web/src/e/a.ts"], true),
+                ),
+                ("_gen/api", (vec!["_gen/api.ts"], true)),
+                ("#button", (vec!["packages/ui/src/button.tsx"], true)),
+                ("~/gone", unnamed.clone()),
+                ("@x/gone", unnamed.clone()),
+                // A bare path, and what is external.
+                ("src/e/a", (vec!["apps/web/src/e/a.ts"], true)),
+                ("react", external.clone()),
+                ("fs/promises", external.clone()),
+                ("client", external.clone()),
+                ("@prisma/client", external.clone()),
+                (
+                    "@prisma/client/enums",
+                    (vec!["packages/utils/client/enums.ts"], true),
+                ),
+                ("@trpc/server/adapters/none", external.clone()),
+                (
+                    "@trpc/server/adapters/next",
+                    (vec!["server/adapters/next.ts"], true),
+                ),
+                ("node:fs", external.clone()),
+                ("https://x/lib/a.ts", external.clone()),
+                ("/lib/a", external.clone()),
+                ("", external.clone()),
+            ],
+        );
+        // No package counts as declared once a manifest could not be read.
+        let mut broken = Vec::from(manifests);
+        broken.push(Manifest::default());
+        rows(
+            &broken,
+            &[
+                ("@prisma/client", (vec!["packages/utils/client.ts"], true)),
+                ("@trpc/react", unnamed),
+                ("react", external),
+            ],
+        );
+    }
+
+    /// Review run 3 of PR #336, finding 1, on Cal.diy's shapes: (a) an
+    /// alias that matches two files, (b) an `import()` in a template, (c) a
+    /// package's name, and what a fix may drop at no cost or not at all.
+    #[test]
+    fn review3_dropped_specifiers() {
+        let types = "packages/features/bookings/Booker/types.ts";
+        let auth = "packages/features/auth/lib/next-auth-options.ts";
+        let files: Vec<RelativePath> = [
+            types,
+            auth,
+            "packages/features/auth/lib/signJwt.ts",
+            "packages/lib/timeZones.ts",
+            "packages/platform/atoms/src/lib/timeZones.ts",
+            "packages/prisma/index.ts",
+        ]
+        .iter()
+        .map(|p| path(p))
+        .collect();
+        let cal = [
+            manifest("packages/lib", "@calcom/lib", &[], &[]),
+            manifest(
+                "packages/prisma",
+                "@calcom/prisma",
+                &[("", "index.ts")],
+                &["zod"],
+            ),
+        ];
+        let dropped = |at: &str, before: &str, after: &str, manifests: &[Manifest]| {
+            let change = modified_from(at, before, Some(after));
+            let changes = core::slice::from_ref(&change);
+            let got = super::dropped_targets(changes, &files, &files, manifests);
+            let targets: Vec<String> = got
+                .targets
+                .iter()
+                .map(|t| String::from(t.as_str()))
+                .collect();
+            (targets, got.unnamed)
+        };
+        let some = |targets: &[&str]| -> (Vec<String>, bool) {
+            (targets.iter().map(|t| String::from(*t)).collect(), false)
+        };
+        let zones = "import type { Z } from \"@calcom/lib/timeZones\";\n";
+        assert_eq!(
+            dropped(types, zones, "export type Z = string;\n", &cal),
+            some(&["packages/lib/timeZones.ts"])
+        );
+        assert_eq!(
+            dropped(types, zones, "export type Z = string;\n", &[]),
+            some(&[
+                "packages/lib/timeZones.ts",
+                "packages/platform/atoms/src/lib/timeZones.ts"
+            ])
+        );
+        // The same string stays: nothing dropped, though it matches two.
+        assert_eq!(
+            dropped(types, zones, &format!("{zones}x;\n"), &[]),
+            some(&[])
+        );
+        let call = "f(`t=${encodeURIComponent((import(\"./signJwt\")).default(p))}`);\n";
+        assert_eq!(
+            dropped(auth, call, "f(p);\n", &cal),
+            some(&["packages/features/auth/lib/signJwt.ts"])
+        );
+        let prisma = "import prisma from \"@calcom/prisma\";\n";
+        assert_eq!(
+            dropped(types, prisma, "", &cal),
+            some(&["packages/prisma/index.ts"])
+        );
+        // A relative path to the one file keeps it.
+        assert_eq!(
+            dropped(
+                types,
+                prisma,
+                "import prisma from \"../../../prisma\";\n",
+                &cal
+            ),
+            some(&[])
+        );
+        // External packages cost nothing; a workspace path with no file is
+        // unnamed; a file that is no script imports nothing.
+        assert_eq!(dropped(types, "import z from 'zod';", "", &cal), some(&[]));
+        let enums = "import { E } from \"@calcom/prisma/enums\";\n";
+        assert_eq!(dropped(types, enums, "", &cal), (Vec::new(), true));
+        assert_eq!(dropped("README.md", prisma, "", &cal), some(&[]));
+        // The manifests are needed only for a dropped string.
+        let needs = |before: &str, after: &str| {
+            drops_a_specifier(&[modified_from(types, before, Some(after))])
+        };
+        assert!(needs(prisma, ""));
+        assert!(!needs(prisma, &format!("{prisma}x;\n")));
+        assert!(!needs("", prisma));
+    }
+
+    /// Review run 3 of PR #336, finding 2: a relative specifier of the fix
+    /// keeps a file only when it may load no other, so a shortened one that
+    /// matches two keeps neither, and neither does one of two kept strings.
+    #[test]
+    fn shortened_specifiers_keep_nothing_they_share() {
+        let files: Vec<RelativePath> = ["lib/x.ts", "lib/a.ts", "lib/a/index.ts"]
+            .iter()
+            .map(|p| path(p))
+            .collect();
+        for (before, after, want) in [
+            (
+                "import './a/index';",
+                "import './a';",
+                vec!["lib/a/index.ts"],
+            ),
+            (
+                "import './a';\nimport './a/index';",
+                "import './a';",
+                vec!["lib/a/index.ts"],
+            ),
+            // `./a/index` names one file, so only the other is dropped.
+            ("import './a';", "import './a/index';", vec!["lib/a.ts"]),
+            ("import './a';", "import './a.js';", vec!["lib/a/index.ts"]),
+        ] {
+            let change = modified_from("lib/x.ts", before, Some(after));
+            let got = dropped_targets(core::slice::from_ref(&change), &files, &files);
+            let got: Vec<&str> = got.iter().map(RelativePath::as_str).collect();
+            assert_eq!(got, want, "{before} -> {after}");
+        }
     }
 
     /// Every dropped target the place rules take gets a pod, none sampled;
