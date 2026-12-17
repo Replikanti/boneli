@@ -3521,7 +3521,7 @@
    "title": "boneli-sys: init::spawn_hands_the_output_and_keeps_no_copy sees an extra descriptor 3",
    "epic": null,
    "order": 138,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "a9cf9864",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3530,7 +3530,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-17T02:41:55+00:00",
+   "updated_at": "2026-12-17T11:07:42+00:00",
    "priority": "P2",
    "size": "small",
    "deps": [],
@@ -3542,14 +3542,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T08:20:57+00:00",
-   "issue": 259,
-   "from": "ready",
-   "to": "claimed",
-   "by": "679affae",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-16T08:37:33+00:00",
    "issue": 316,
@@ -3941,6 +3933,14 @@
    "to": "pr-review",
    "by": "e7bfafcd",
    "note": null
+  },
+  {
+   "at": "2026-12-17T11:07:42+00:00",
+   "issue": 334,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "a9cf9864",
+   "note": null
   }
  ],
  "open": [
@@ -3972,7 +3972,7 @@
   334
  ],
  "xopen": [],
- "updated_at": "2026-12-17T10:28:30+00:00",
+ "updated_at": "2026-12-17T11:07:42+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
