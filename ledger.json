@@ -3515,25 +3515,33 @@
     "env-builder"
    ],
    "manual": false
+  },
+  {
+   "issue": 334,
+   "title": "boneli-sys: init::spawn_hands_the_output_and_keeps_no_copy sees an extra descriptor 3",
+   "epic": null,
+   "order": 138,
+   "state": "claimed",
+   "owner": "a9cf9864",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-17T02:27:35+00:00",
+   "priority": "P2",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T02:02:00+00:00",
-   "issue": 316,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "d426d337",
-   "note": null
-  },
-  {
-   "at": "2026-12-16T02:47:57+00:00",
-   "issue": 15,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "e7bfafcd",
-   "note": "PR B split: #317 port (FaultOrigin, ADR-084) in review; #311 harness waits on it"
-  },
   {
    "at": "2026-12-16T03:51:10+00:00",
    "issue": 299,
@@ -3917,6 +3925,22 @@
    "to": "implementing",
    "by": "68daa916",
    "note": "PR 1 #328 merged (46d7b1df); PR 2 next"
+  },
+  {
+   "at": "2026-12-17T02:27:35+00:00",
+   "issue": 334,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-17T02:27:35+00:00",
+   "issue": 334,
+   "from": "ready",
+   "to": "claimed",
+   "by": "a9cf9864",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -3947,10 +3971,11 @@
   326,
   329,
   330,
-  333
+  333,
+  334
  ],
  "xopen": [],
- "updated_at": "2026-12-17T02:00:35+00:00",
+ "updated_at": "2026-12-17T02:27:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
