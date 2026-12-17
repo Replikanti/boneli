@@ -1,7 +1,7 @@
 # ADR-089: The export lists the nodes it skips
 
-- Status: proposed
-- Date: 2026-12-16
+- Status: accepted
+- Date: 2026-12-16 (proposed), 2026-12-17 (accepted)
 
 #305. The open-time check of ADR-079 compares what a `Verify` pod's
 workspace holds after its open with the workspace the pod was opened
@@ -18,8 +18,8 @@ tree reader's walk, the port method `export_with_skipped` on `Sandbox`
 and `Replica` (D1), its bounds (D2) and its contract clauses and mutants
 (D4); nothing in the gates changes yet. The second applies D3 in the
 gates, replaces the replica driver's runner runs of known limit 3 with
-the gates' own judgement and records the measurements this ADR waits for
-(Accept when).
+the gates' own judgement (D5) and records the measurements this ADR
+waited for (Accept when, Record).
 
 ## Context
 
@@ -164,7 +164,10 @@ exported additions and its listing. The rules:
   leaves empty and a fix's open fills is exactly what R4 exists to
   refuse.
 - The `JobFailure` names the pod, the rule, the counts and how many of
-  them are listed nodes, by kind, and never path bytes the open chose.
+  them are listed nodes, by kind (`added 1 path(s), 1 of them node(s)
+  the export skips (1 FIFO(s))`), and never path bytes the open chose.
+- Pod B hands the later pods `OpenAdded { exported, skipped }`: its
+  export's additions and its listing, both as its own check read them.
 
 ### D4. Contract
 
@@ -220,6 +223,23 @@ lists what a setup step `/fake/step --skip=<kind>:<path>` left in
 the pod. The Linux fixture makes them with `mkdir`, `mkfifo`,
 `mknod <name> c 0 0` (an unprivileged whiteout since Linux 5.8, the
 floor is 6.1) and a Perl `IO::Socket::UNIX`.
+
+### D5. The replica driver judges planted nodes instead of running the runner
+
+ADR-079 known limit 3 measured how each shipped replica's runner ends
+with each absent runner path made a FIFO or an empty folder (26 cells,
+three of them 60 s timeouts). Once the gates refuse these nodes, how the
+runner ends on them no longer decides anything, and the cells cost every
+replica-acceptance run at least the three 60 s timeouts plus a test-file
+run per cell (derived from ADR-079's table, not timed as a whole). So the driver now plants the
+same nodes in the main pod before any run, reads the pod back through
+`export_with_skipped`, judges it as the gates judge a pod of the base
+and requires R2 to refuse each cell with one listed node of its kind,
+then removes the node and requires the pod to read back as its open left
+it (operator decision 5 at STOP 1). No runner runs. The driver also
+requires both base opens to list the same nodes and no listed node at or
+beneath a mount beneath `/workspace` (read from the pod's
+`/proc/self/mountinfo`) or a sealed path (M2).
 
 ## Consequences
 
@@ -288,3 +308,71 @@ The second pull request's runs show, on both replicas and both legs
   absent names, Documenso 6, each as a FIFO and as an empty folder) are
   each refused by R2, and the FIFO and empty-folder fixes of
   `gates_end_to_end` end at pod F's open with no run.
+
+## Record
+
+The second pull request's runs: replica-acceptance run 49938370755
+(Cal.diy and Documenso on x86_64 and arm64) and oci-acceptance run
+49938370935 (`verifier::gates_end_to_end` on both legs). Times are the
+driver's `Instant` around each step on the runner.
+
+**M1**, one check with the listing (`export_with_skipped`,
+`changes_between`, `Git::files`, judgement):
+
+| Replica, leg | first base pod | main pod | scratch pod |
+|---|---|---|---|
+| Cal.diy x86_64 | 0.61 s | 0.61 s | 0.60 s |
+| Cal.diy arm64 | 0.63 s | 0.63 s | 0.63 s |
+| Documenso x86_64 | 0.35 s | 0.33 s | 0.33 s |
+| Documenso arm64 | 0.29 s | 0.27 s | 0.28 s |
+
+The largest Cal.diy value, 0.63 s, is 9.8 % of the 6.4 s pass line, and
+no slower than ADR-079's 0.69 s without the listing (its run 49418863888,
+on other runner instances). Split on Cal.diy x86_64's first pod:
+`export_with_skipped` 0.24 s of 353,343,854 B with one listed node,
+`changes_between` 0.34 s, `files` 0.02 s of 7,712 paths, judgement
+0.003 s. So a fix gate of five pods spends 5 × 0.63 = 3.15 s on the
+check (derived), 0.49 % of the shortest Cal.diy fix gate (642.3 s).
+
+**M2**, both replicas, both legs: the two base opens add the same paths
+(Cal.diy 1,176, Documenso 177) and list the same nodes. Cal.diy's every
+open lists exactly one node, the empty folder `.vite-temp` at the
+workspace root, on both legs and in all three pods; Documenso's lists
+none. No listed node lies at, above or beneath a runner path (every
+pod's R2 passed), and none at or beneath one of the mounts beneath
+`/workspace` (Cal.diy 12, Documenso 3, read from each pod's
+`/proc/self/mountinfo`) or a sealed path. So R4 admits `.vite-temp` in
+every later pod as B's own node, and a later open that fills it is
+refused, since B's listing makes no folder generated.
+
+**M3**: 26 of 26 planted cells refused by R2 on each leg (Cal.diy
+`vitest.config.ts`, `.env`, `.env.local`, `.env.`, `.env..local`,
+`.env.test` and `.env.test.local`; Documenso `lingui.config.js`,
+`lingui.config.cjs`, `.env`, `.env.local`, `.env.test` and
+`.env.test.local`; each as a FIFO and as an empty folder), each with the
+detail `added 1 path(s), 1 of them node(s) the export skips (1 FIFO(s))`
+or `(1 empty folder(s))` at its runner path. One cell's read-back and
+judgement took 0.27 to 0.33 s on Documenso and 0.59 to 0.63 s on
+Cal.diy, and each pod read back as its open left it afterwards. In
+`verifier::gates_end_to_end` both fixes end as a `JobFailure` at pod F's
+open by R2 naming `runner.config.js`, with 3 test pods and no run in pod
+F, in 4.61 and 4.62 s on x86_64 and 5.45 and 5.46 s on arm64; on main
+the FIFO fix gave `Fail(FixCheckFailed(ReproductionTest))` after 4 runs
+to their wall limit and the folder fix a `JobFailure` from its first
+run.
+
+**Mutation proof** (hand-applied in `boneli-verifier-replica`, each
+killed by its unit tests): `judge_open` ignoring the listing, main's
+behaviour (16 tests fail, every planted case among them); the name rules
+over the export only (9); R4 ignoring the kind (2); B's listing counted
+for generated folders (5); the check reading `export` (107); B's
+listing not handed to later pods (1); no order check (1); no listed
+count in the detail (13); B's listing never admitting a node (3).
+
+**Known limit 2, evidence per shipped replica**: every suite command of
+`replicas/cal-diy.toml` and `replicas/documenso.toml`, baseline and
+single, runs vitest with `--no-cache`, so vitest's results cache, the
+cache known limit 2 has in view, is off in every run of a shipped
+replica. Other caches of a runner are not measured here; a replica whose
+runner keys one on directory metadata needs the new issue the limit
+names.

@@ -2782,7 +2782,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `verifier::gates_end_to_end`'s FIFO and empty-folder fixes now fail
   the job at pod F's open with no run, and the replica driver judges the
   same 26 planted nodes with the gates' own rules instead of running the
-  replica's runner on them.
+  replica's runner on them. ADR-089 accepted on replica-acceptance run
+  49938370755 and oci-acceptance run 49938370935: one check with the
+  listing took at most 0.63 s per Cal.diy pod (M1, pass line 6.4 s), two
+  base opens list the same nodes on both replicas and legs (Cal.diy one
+  empty `.vite-temp`, Documenso none; M2), and 26 of 26 planted cells per
+  leg are refused by R2 (M3).
 - The build log format goes to version 2 (ADR-080, D8): it adds
   `ChecksProbed`, and a version 1 log is refused by its version. A build
   log holds at most 194 events (162 before), and the longest
