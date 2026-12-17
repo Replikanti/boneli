@@ -108,8 +108,8 @@ const NAMED_CASES: usize = 40;
 
 /// The most characters of one named case, so a hostile or generated name
 /// cannot flood the log. Cal.diy's longest case line is 464 characters
-/// (measured 2026-12-17), so the tail of such a title is cut.
-const NAMED_LINE: usize = 300;
+/// (measured 2026-12-17), so each of its titles is shown whole.
+const NAMED_LINE: usize = 600;
 
 type FixturePods = ReplicaPods<OciImageStore, LinuxSandbox, PostgresData<LinuxSandbox>>;
 

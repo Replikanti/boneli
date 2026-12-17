@@ -3879,7 +3879,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The `pod-order` chain (#333) names the failed and errored cases of a
   red baseline or a red excluded-file run above its pod's line, as
   `Failed "<file>" "<name>"`, at most 40 per run with the count left
-  out, each on one line of at most 300 characters. A probe run names its
+  out, each on one line of at most 600 characters. A probe run names its
   cases only when its report could not be read, since its failed
   components are the measurement. Rows, timings and the summary are
   unchanged. The replica driver's summary shares the helper and prints
