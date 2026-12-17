@@ -668,8 +668,8 @@
    "state": "plan-review",
    "owner": "711cd172",
    "pr": null,
-   "note": "parked: one large task too many for its holder's profile; opens again when there is a place",
-   "updated_at": "2026-12-08T17:20:41+00:00",
+   "note": "STOP 1 decided 2026-12-08; plan being revised to match (place free since 2026-12-10)",
+   "updated_at": "2026-12-17T11:27:14+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3567,14 +3567,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-16T08:41:25+00:00",
-   "issue": 321,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-12-16T08:56:38+00:00",
    "issue": 259,
    "from": "claimed",
@@ -3965,6 +3957,14 @@
    "to": "claimed",
    "by": "8fc94910",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-17T11:27:14+00:00",
+   "issue": 32,
+   "from": "plan-review",
+   "to": "plan-review",
+   "by": "711cd172",
+   "note": "STOP 1 decided 2026-12-08; plan being revised to match (place free since 2026-12-10)"
   }
  ],
  "open": [
@@ -3997,7 +3997,7 @@
   337
  ],
  "xopen": [],
- "updated_at": "2026-12-17T11:12:14+00:00",
+ "updated_at": "2026-12-17T11:27:14+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
