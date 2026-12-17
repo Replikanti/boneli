@@ -22,8 +22,11 @@
 //! after a one-file pod, as F and F2 do. Each run is one TSV row
 //! (`analysis.rs`), written when its pod has closed; a run that could not
 //! count (a port error, a report of another shape) is a `void` row with
-//! its reason, so the row count is exact. A failed close panics: one live
-//! pod at a time could no longer be shown.
+//! its reason, so the row count is exact. A baseline or single test that
+//! did not exit 0 prints vitest's unhandled-error block (colors stripped,
+//! at most 40 lines) above its pod's line (`unhandled::quiet_block`, #259),
+//! so such a void row can be told apart by its cause. A failed close
+//! panics: one live pod at a time could no longer be shown.
 //!
 //! - `pod_order::fixture`: the fixture replica with `gate_config()` of
 //!   the gate test (one excluded file);

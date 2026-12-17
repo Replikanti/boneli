@@ -601,7 +601,13 @@ bytes and `memory.peak`, with `reschedule.test.ts` excluded from the
 unit baseline on both legs, listed by `excluded_files` and run alone
 as the fix gate runs it (ADR-065 D7), and a planted probe file that
 checks an unhandled rejection under the unit suite's exclusions is still
-`NoReport` (ADR-071). It also runs Cal.diy's lint and typecheck as the
+`NoReport` (ADR-071). Its fifth prepare step patches the sealed jsdom
+22.0.0 with jsdom 31.0.0's closed-window guard (#259, ADR-090): a frame
+probe in the main pod checks the patched copy (no frame after `close()`,
+frames before it unchanged, the copy vitest resolves) next to a control
+copy without the guard, which must still throw jsdom's `_location`
+error, and the rejection probe gets a third case, a frame callback that
+throws on an open window. It also runs Cal.diy's lint and typecheck as the
 fix gate runs them (#233, ADR-075 accepted): through `open_checked` in a pod K
 and in its main pod, which must both be clean with equal statuses; the
 workspace's size and the tracked files setup wrote, which must be runner
@@ -690,7 +696,9 @@ the configuration declares code checks, as the fix gate opens it,
 ADR-075 D6) and probe pods of pod T's shape on the fixture (`pod_order::fixture`, and
 `pod_order::fixture_control` with a CPU burner during Q1, the control)
 and on Cal.diy (`pod_order::cal_diy`), one TSV row per run, which
-`pod_order::summary` pools per cell. They need `BONELI_POD_ORDER_CYCLES`
+`pod_order::summary` pools per cell; a baseline or single test that
+does not exit 0 prints vitest's unhandled-error block above its pod's
+line (#259). They need `BONELI_POD_ORDER_CYCLES`
 (more than `BONELI_POD_ORDER_WARMUP`, default 4),
 `BONELI_POD_ORDER_SHARD` and `BONELI_POD_ORDER_OUT` (and optionally
 `BONELI_POD_ORDER_PROBES`, 2 or 3, and `BONELI_POD_ORDER_EXCLUDED`, the
