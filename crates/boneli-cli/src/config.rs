@@ -1,0 +1,586 @@
+//! The configuration file (ADR-093, D4): who may write it, every key with
+//! its type and default, and the checks that need nothing but the file.
+//!
+//! An error names the key and the rule, and collects every problem of the
+//! file at once. A value is echoed only where it is a name of ours to
+//! begin with; a proxy address or a path may hold what nobody wants in a
+//! log.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::fmt;
+use std::fs::{self, File};
+use std::io::Read;
+use std::net::Ipv6Addr;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use boneli_http::Target;
+use boneli_oci::CACHE_BUDGET_BYTES;
+use boneli_private_dir::check_ancestor_dirs;
+use boneli_sandbox_linux::{
+    DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides,
+};
+use boneli_toml::{Limits, MAX_DEPTH, Table, Value};
+
+use crate::log::escaped;
+
+/// The largest configuration file, 1 MiB: 1,000 image policy rules of about
+/// 400 bytes each are 400 KB (ADR-093, D4).
+pub const MAX_CONFIG_BYTES: usize = 1_048_576;
+
+/// The longest `work`, resolved (ADR-093, D5): a socket address holds 107
+/// bytes, and the longest socket below `work` takes 34 of them,
+/// `/p-<pid>-<unix ms>/e<n>.sock` with 7, 13 and 3 digits.
+pub const MAX_WORK_BYTES: usize = 73;
+
+/// The lengths RFC 6052 allows for a NAT64 prefix, as the egress proxy
+/// takes them (ADR-006, D4).
+const NAT64_LENGTHS: [u32; 6] = [32, 40, 48, 56, 64, 96];
+
+/// The whole configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// `work`: the private directory of the per-process directories.
+    pub work: PathBuf,
+    /// `store.root`: the run log and evidence store.
+    pub store_root: PathBuf,
+    /// `[images]`.
+    pub images: Images,
+    /// `[sandbox]`.
+    pub sandbox: SandboxChoice,
+    /// `[tls]`.
+    pub tls: Tls,
+    /// `[egress]`.
+    pub egress: EgressBinary,
+}
+
+/// `[images]`: the image store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Images {
+    /// `root`.
+    pub root: PathBuf,
+    /// `cache_budget`, in bytes (ADR-025, D8).
+    pub cache_budget: u64,
+}
+
+/// `[sandbox]`: which adapter, and the keys of each.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SandboxChoice {
+    /// `adapter` as written; absent means the default (ADR-054, D2).
+    pub adapter: Option<String>,
+    /// `[sandbox.linux]`.
+    pub linux: LinuxKeys,
+}
+
+/// `[sandbox.linux]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinuxKeys {
+    /// `shim`. Never `None` when the adapter is `linux`, named or by
+    /// default.
+    pub shim: Option<PathBuf>,
+    /// `layer_disk_budget`, in bytes (ADR-064, D2).
+    pub layer_disk_budget: u64,
+    /// `total_layer_disk_budget`, in bytes (ADR-073, D1).
+    pub total_layer_disk_budget: u64,
+    /// `[sandbox.linux.overrides]`.
+    pub overrides: HostOverrides,
+}
+
+/// `[tls]`.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct Tls {
+    /// `classical_hosts`: the hosts dialed without the hybrid key exchange
+    /// (ADR-016, D7).
+    pub classical_hosts: BTreeSet<String>,
+    /// `proxy`: the customer's HTTP proxy (ADR-039), as host and port.
+    pub proxy: Option<(String, u16)>,
+}
+
+/// `[egress]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EgressBinary {
+    /// `binary`: the `boneli-egress` to start.
+    pub binary: PathBuf,
+    /// `nat64_prefixes`.
+    pub nat64_prefixes: Vec<String>,
+}
+
+/// Why the configuration is refused: every problem found, at least one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfigError {
+    /// One sentence each.
+    pub problems: Vec<String>,
+}
+
+impl ConfigError {
+    fn one(problem: impl Into<String>) -> ConfigError {
+        ConfigError {
+            problems: vec![problem.into()],
+        }
+    }
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.problems.join("; "))
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Reads and checks the file at `path`. The file chooses the sandbox and
+/// switches host checks off, so only root or the runner's own user may be
+/// able to change it: it is a regular file itself, owned by one of the two,
+/// writable by its owner alone, in a directory under the ancestor rules of
+/// ADR-024.
+pub fn load(path: &Path) -> Result<Config, ConfigError> {
+    parse(&read(path).map_err(ConfigError::one)?)
+}
+
+fn read(path: &Path) -> Result<Vec<u8>, String> {
+    let io = |what: &str, e: std::io::Error| format!("{what}: {e}");
+    let name = path.file_name().ok_or("the path names no file")?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    // Where it really is, so the rules hold for the directories on the way
+    // there and the file is opened where they were checked.
+    let parent = parent.canonicalize().map_err(|e| io("its directory", e))?;
+    check_ancestor_dirs(&parent).map_err(|e| format!("its directory: {e}"))?;
+    let path = parent.join(name);
+    let seen = fs::symlink_metadata(&path).map_err(|e| io("the file", e))?;
+    let kind = seen.file_type();
+    if !kind.is_file() {
+        let what = if kind.is_symlink() {
+            "a symlink"
+        } else if kind.is_dir() {
+            "a directory"
+        } else if kind.is_fifo() {
+            "a FIFO"
+        } else {
+            "a socket or a device"
+        };
+        return Err(format!("it must be a regular file, it is {what}"));
+    }
+    let file = File::open(&path).map_err(|e| io("the file", e))?;
+    let meta = file.metadata().map_err(|e| io("the file", e))?;
+    if (meta.dev(), meta.ino()) != (seen.dev(), seen.ino()) {
+        return Err(String::from("the file was replaced while it was read"));
+    }
+    let uid = fs::metadata("/proc/self")
+        .map_err(|e| io("/proc/self", e))?
+        .uid();
+    if let Some(why) = writer_problem(meta.uid(), meta.mode(), uid) {
+        return Err(String::from(why));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| io("the file", e))?;
+    if bytes.len() > MAX_CONFIG_BYTES {
+        return Err(format!("the file is larger than {MAX_CONFIG_BYTES} bytes"));
+    }
+    Ok(bytes)
+}
+
+/// Who else could write a file of `owner` and `mode`, when the runner is
+/// `uid`.
+fn writer_problem(owner: u32, mode: u32, uid: u32) -> Option<&'static str> {
+    if owner != 0 && owner != uid {
+        Some("it must be owned by root or the user this program runs as")
+    } else if mode & 0o022 != 0 {
+        Some("it must not be writable by group or others")
+    } else {
+        None
+    }
+}
+
+/// Reads the keys. Exposed for tests; [`load`] also checks the file.
+pub fn parse(bytes: &[u8]) -> Result<Config, ConfigError> {
+    // The crate's own depth limit: the file nests four levels, and the size
+    // is what bounds the work.
+    let limits = Limits::new(MAX_CONFIG_BYTES, MAX_DEPTH)
+        .map_err(|e| ConfigError::one(format!("the limits: {e}")))?;
+    let table = boneli_toml::parse(bytes, &limits)
+        .map_err(|e| ConfigError::one(format!("it is no TOML this program reads: {e}")))?;
+    let problems = RefCell::new(Vec::new());
+    let config = read_keys(&table, &problems);
+    let problems = problems.into_inner();
+    match config {
+        Some(config) if problems.is_empty() => Ok(config),
+        _ => Err(ConfigError { problems }),
+    }
+}
+
+/// The keys in the order of `docs/cli.md`. `None` only with a problem.
+fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
+    let mut top = Keys::new(String::new(), Some(table), problems);
+    let work = top.required(Keys::path, "work");
+    if let Some(work) = &work {
+        for path in [Some(work.clone()), resolved_form(work)]
+            .into_iter()
+            .flatten()
+        {
+            if let Err(why) = work_rule(&path) {
+                top.problem("work", why);
+                break;
+            }
+        }
+    }
+
+    let mut store = top.section("store");
+    let store_root = store.required(Keys::path, "root");
+    store.done();
+
+    let mut images = top.section("images");
+    let images_root = images.required(Keys::path, "root");
+    let cache_budget = images.bytes("cache_budget");
+    if cache_budget == Some(0) {
+        images.problem("cache_budget", "must be larger than 0");
+    }
+    images.done();
+
+    let mut sandbox = top.section("sandbox");
+    let adapter = sandbox.text("adapter").map(str::to_owned);
+    let mut linux = sandbox.section("linux");
+    let shim = match adapter.as_deref() {
+        None | Some(crate::sandbox::DEFAULT_ADAPTER) => linux.required(Keys::path, "shim"),
+        Some(_) => linux.path("shim"),
+    };
+    let layer_disk_budget = linux.bytes("layer_disk_budget");
+    let total_layer_disk_budget = linux.bytes("total_layer_disk_budget");
+    let mut overrides = HostOverrides::default();
+    let mut keys = linux.section("overrides");
+    for (key, allowed) in override_keys(&mut overrides) {
+        *allowed = keys.flag(key).unwrap_or(false);
+    }
+    keys.done();
+    linux.done();
+    sandbox.done();
+
+    let mut tls = top.section("tls");
+    let classical_hosts = classical_hosts(&mut tls);
+    let proxy = proxy(&mut tls);
+    tls.done();
+
+    let mut egress = top.section("egress");
+    let binary = egress.required(Keys::path, "binary");
+    let nat64_prefixes = nat64_prefixes(&mut egress);
+    egress.done();
+    top.done();
+
+    Some(Config {
+        work: work?,
+        store_root: store_root?,
+        images: Images {
+            root: images_root?,
+            cache_budget: cache_budget.unwrap_or(CACHE_BUDGET_BYTES),
+        },
+        sandbox: SandboxChoice {
+            adapter,
+            linux: LinuxKeys {
+                shim,
+                layer_disk_budget: layer_disk_budget.unwrap_or(DEFAULT_LAYER_DISK_BUDGET),
+                total_layer_disk_budget: total_layer_disk_budget
+                    .unwrap_or(DEFAULT_TOTAL_LAYER_DISK_BUDGET),
+                overrides,
+            },
+        },
+        tls: Tls {
+            classical_hosts,
+            proxy,
+        },
+        egress: EgressBinary {
+            binary: binary?,
+            nat64_prefixes,
+        },
+    })
+}
+
+/// Every override with its key. The pattern has no `..`, so a field added
+/// to `HostOverrides` does not build until it has a key here.
+fn override_keys(overrides: &mut HostOverrides) -> [(&'static str, &mut bool); 6] {
+    let HostOverrides {
+        allow_runner_swap,
+        allow_module_autoload,
+        allow_supplementary_groups,
+        allow_binfmt_interpreters,
+        allow_ext4_fast_commit,
+        allow_yama_ptrace_scope,
+    } = overrides;
+    [
+        ("allow_runner_swap", allow_runner_swap),
+        ("allow_module_autoload", allow_module_autoload),
+        ("allow_supplementary_groups", allow_supplementary_groups),
+        ("allow_binfmt_interpreters", allow_binfmt_interpreters),
+        ("allow_ext4_fast_commit", allow_ext4_fast_commit),
+        ("allow_yama_ptrace_scope", allow_yama_ptrace_scope),
+    ]
+}
+
+fn classical_hosts(tls: &mut Keys<'_>) -> BTreeSet<String> {
+    let mut hosts = BTreeSet::new();
+    for (at, host) in tls.texts("classical_hosts") {
+        if !canonical_host(host) {
+            tls.problem(
+                &at,
+                "must be a canonical host: lowercase, no port, no wildcard, no final dot, \
+                 an IPv6 address without brackets",
+            );
+        } else if !hosts.insert(host.to_owned()) {
+            tls.problem(&at, "is in the list twice");
+        }
+    }
+    hosts
+}
+
+/// Whether `host` is a host in the form the HTTP layer hands to a dial:
+/// what the CONNECT grammar (ADR-003, item 3) makes of it is itself. The
+/// grammar keeps an IPv6 address as written, so its one canonical text is
+/// required here.
+fn canonical_host(host: &str) -> bool {
+    if host.contains(':') {
+        return host
+            .parse::<Ipv6Addr>()
+            .is_ok_and(|ip| ip.to_string() == host);
+    }
+    let authority = format!("{host}:443");
+    matches!(Target::parse_authority(&authority),
+        Ok(Target::Authority { host: parsed, .. }) if parsed == host)
+}
+
+fn proxy(tls: &mut Keys<'_>) -> Option<(String, u16)> {
+    let value = tls.text("proxy")?;
+    if let Ok(Target::Authority { host, port }) = Target::parse_authority(value) {
+        return Some((host, port));
+    }
+    tls.problem(
+        "proxy",
+        "must be host:port, without a scheme, a path or credentials",
+    );
+    None
+}
+
+fn nat64_prefixes(egress: &mut Keys<'_>) -> Vec<String> {
+    let mut prefixes: Vec<String> = Vec::new();
+    for (at, prefix) in egress.texts("nat64_prefixes") {
+        if !canonical_nat64(prefix) {
+            egress.problem(
+                &at,
+                "must be a canonical IPv6 prefix of 32, 40, 48, 56, 64 or 96 bits with no bit \
+                 set after them",
+            );
+        } else if prefixes.iter().any(|p| p == prefix) {
+            egress.problem(&at, "is in the list twice");
+        } else {
+            prefixes.push(prefix.to_owned());
+        }
+    }
+    prefixes
+}
+
+/// The rule the egress proxy holds its `--nat64-prefix` to (ADR-006, D4),
+/// checked here so that a mistake is refused at load and not at the first
+/// prepare.
+fn canonical_nat64(text: &str) -> bool {
+    let Some((address, length)) = text.split_once('/') else {
+        return false;
+    };
+    let (Ok(address), Ok(length)) = (address.parse::<Ipv6Addr>(), length.parse::<u32>()) else {
+        return false;
+    };
+    NAT64_LENGTHS.contains(&length)
+        && u128::from(address) & (u128::MAX >> length) == 0
+        && text == format!("{address}/{length}")
+}
+
+/// What `work` must be beside a path: short enough for the sockets below
+/// it, and without the characters the Linux adapter refuses in its root,
+/// which lies below (they separate overlay mount options).
+pub(crate) fn work_rule(path: &Path) -> Result<(), &'static str> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.len() > MAX_WORK_BYTES {
+        Err("must have at most 73 bytes, also with its symlinks resolved")
+    } else if bytes.iter().any(|b| matches!(b, b',' | b':' | b'\\')) {
+        Err("must not contain ',', ':' or '\\', also with its symlinks resolved")
+    } else {
+        Ok(())
+    }
+}
+
+/// `path` with its longest existing prefix resolved, or `None` where that
+/// fails; opening the directory reports why.
+fn resolved_form(path: &Path) -> Option<PathBuf> {
+    let existing = path.ancestors().find(|a| fs::symlink_metadata(a).is_ok())?;
+    let missing = path.strip_prefix(existing).ok()?;
+    let resolved = existing.canonicalize().ok()?;
+    // `join("")` would add a slash.
+    Some(if missing.as_os_str().is_empty() {
+        resolved
+    } else {
+        resolved.join(missing)
+    })
+}
+
+/// The keys of one table: each is read through it once, and [`Keys::done`]
+/// names those nobody read.
+struct Keys<'a> {
+    /// The table's path, `""` for the top.
+    at: String,
+    table: Option<&'a Table>,
+    /// The table is there and no table: its missing keys say nothing more.
+    wrong: bool,
+    known: Vec<&'static str>,
+    problems: &'a RefCell<Vec<String>>,
+}
+
+impl<'a> Keys<'a> {
+    fn new(at: String, table: Option<&'a Table>, problems: &'a RefCell<Vec<String>>) -> Keys<'a> {
+        Keys {
+            at,
+            table,
+            wrong: false,
+            known: Vec::new(),
+            problems,
+        }
+    }
+
+    fn at(&self, key: &str) -> String {
+        if self.at.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{}.{key}", self.at)
+        }
+    }
+
+    fn problem(&self, key: &str, why: &str) {
+        let text = format!("{} {why}", self.at(key));
+        self.problems.borrow_mut().push(text);
+    }
+
+    fn get(&mut self, key: &'static str) -> Option<&'a Value> {
+        self.known.push(key);
+        self.table?.get(key)
+    }
+
+    /// `value` as `pick` takes it, or a problem that names both types.
+    fn typed<T>(
+        &self,
+        key: &str,
+        value: &'a Value,
+        want: &str,
+        pick: impl Fn(&'a Value) -> Option<T>,
+    ) -> Option<T> {
+        let picked = pick(value);
+        if picked.is_none() {
+            let is = match value {
+                Value::String(_) => "a string",
+                Value::Integer(_) => "an integer",
+                Value::Boolean(_) => "a boolean",
+                Value::Array(_) => "an array",
+                Value::Table(_) => "a table",
+            };
+            self.problem(key, &format!("must be {want}, it is {is}"));
+        }
+        picked
+    }
+
+    fn section(&mut self, key: &'static str) -> Keys<'a> {
+        let value = self.get(key);
+        let table = value.and_then(|v| self.typed(key, v, "a table", Value::as_table));
+        let mut keys = Keys::new(self.at(key), table, self.problems);
+        keys.wrong = self.wrong || (value.is_some() && table.is_none());
+        keys
+    }
+
+    fn required<T>(
+        &mut self,
+        read: impl FnOnce(&mut Keys<'a>, &'static str) -> Option<T>,
+        key: &'static str,
+    ) -> Option<T> {
+        if self.table.is_none_or(|t| t.get(key).is_none()) && !self.wrong {
+            self.problem(key, "is missing");
+        }
+        read(self, key)
+    }
+
+    fn text(&mut self, key: &'static str) -> Option<&'a str> {
+        let value = self.get(key)?;
+        self.typed(key, value, "a string", Value::as_str)
+    }
+
+    /// The array's strings, each with its place for a problem.
+    fn texts(&mut self, key: &'static str) -> Vec<(String, &'a str)> {
+        let Some(value) = self.get(key) else {
+            return Vec::new();
+        };
+        let Some(items) = self.typed(key, value, "an array of strings", Value::as_array) else {
+            return Vec::new();
+        };
+        items
+            .iter()
+            .enumerate()
+            .filter_map(|(n, item)| {
+                let at = format!("{key}[{n}]");
+                let text = self.typed(&at, item, "a string", Value::as_str)?;
+                Some((at, text))
+            })
+            .collect()
+    }
+
+    fn flag(&mut self, key: &'static str) -> Option<bool> {
+        let value = self.get(key)?;
+        self.typed(key, value, "a boolean", Value::as_bool)
+    }
+
+    /// A number of bytes.
+    fn bytes(&mut self, key: &'static str) -> Option<u64> {
+        let value = self.get(key)?;
+        let number = self.typed(key, value, "an integer", Value::as_integer)?;
+        let bytes = u64::try_from(number).ok();
+        if bytes.is_none() {
+            self.problem(key, "must not be negative");
+        }
+        bytes
+    }
+
+    /// An absolute path in plain form. Nothing is expanded.
+    fn path(&mut self, key: &'static str) -> Option<PathBuf> {
+        let text = self.text(key)?;
+        let why = if text.contains('\0') {
+            "must not contain a NUL byte"
+        } else if !text.starts_with('/') {
+            "must be an absolute path ('~' is not expanded)"
+        } else if text.split('/').any(|c| matches!(c, "." | "..")) {
+            "must not have a '.' or '..' component"
+        } else {
+            return Some(PathBuf::from(text));
+        };
+        self.problem(key, why);
+        None
+    }
+
+    /// Names every key nobody read.
+    fn done(self) {
+        for (key, _) in self.table.into_iter().flat_map(Table::iter) {
+            if !self.known.contains(&key) {
+                let bare = !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+                let shown = if bare {
+                    key.to_owned()
+                } else {
+                    format!("{:?}", escaped(key.as_bytes()))
+                };
+                self.problem(&shown, "is no key this program knows");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;

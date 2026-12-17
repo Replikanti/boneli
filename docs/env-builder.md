@@ -23,9 +23,9 @@ ports (ADR-072, D8 and D9):
 - **`Git`**: the repository at the commit, and the copies the counted
   runs plant into (`with_files`).
 - **`Egress`**: one session of the egress proxy per prepare, with the
-  configuration's hosts allowed. The production adapter, which starts
-  `boneli-egress`, is #32's; the live acceptance has a test adapter
-  (`tests/support/egress.rs`, `EgressProcess`).
+  configuration's hosts allowed. The production adapter is
+  `boneli-egress-process`, which starts one `boneli-egress` per session
+  (ADR-093, D8); the live acceptance runs on it.
 - **`Tally`**: a Unix socket per counted run that the planted cases write
   a line to on every execution, so a rerun the agent's command makes is
   counted outside the pod (ADR-072, D12). The production adapter is

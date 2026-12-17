@@ -3,7 +3,7 @@
 //! `boneli-data-postgres`), `GitCli` on a repository ([`RigRepository`]:
 //! the `file://` repository made from `fixtures/replica-node` without its
 //! `replica.toml` and `hidden/`, or a repository on GitHub at a pinned
-//! commit), the real `boneli-egress` per prepare ([`EgressProcess`]), the
+//! commit), the real `boneli-egress` per prepare ([`RecordedEgress`]), the
 //! tally on Unix sockets ([`SocketTally`]) and the build logs in `FsStore`.
 //!
 //! `claude_code.rs`'s `env_builder::fixture` runs it with the real
@@ -55,7 +55,7 @@ use boneli_store_fs::FsStore;
 use boneli_workspace::DEFAULT_MAX_NODES;
 
 use super::bench::classify::{CallLog, RecAgent, RecEgress, RecGit, RecReplica, RecTally};
-use super::egress::EgressProcess;
+use super::egress::RecordedEgress;
 use super::tally::SocketTally;
 use super::{
     AGENT_CATALOGUE, BENCH_CATALOGUE, MapEvidence, NodeImage, Scratch, dial, environment,
@@ -881,7 +881,7 @@ pub struct Rig {
     pub commit: CommitSha,
     pub evidence: MapEvidence,
     pub builds: FsStore,
-    pub egress: EgressProcess,
+    pub egress: RecordedEgress,
     pub tally: SocketTally,
     pub clock: WallClock,
     pub ids: RandomIds,
@@ -941,7 +941,7 @@ impl Rig {
         };
         let private = Scratch::private(tag);
         let builds = FsStore::open(&private.path("builds")).expect("the build store");
-        let egress = EgressProcess::new(egress_binary, &scratch, &private, &format!("{tag}-prep"));
+        let egress = RecordedEgress::new(egress_binary, &scratch, &format!("{tag}-prep"));
         let tally = SocketTally::new(scratch.path("tally"), &format!("{tag}-tally"));
         Rig {
             scratch,

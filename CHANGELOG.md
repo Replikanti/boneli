@@ -2871,6 +2871,34 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   superuser, and the replicas' driver times the lock and session end and
   requires `postgres|f` as the one login role.
 
+- `boneli-cli` with the binary `boneli` (ADR-093, #32 part 1) and its
+  first command, `boneli check --config <file>`: it reads the
+  configuration, removes what dead processes left, opens the image store,
+  builds the sandbox adapter `sandbox.adapter` names (ADR-054: absent is
+  `linux`, an unknown name or a refused host ends with exit code 2, and no
+  other adapter is tried) and exits. The configuration file is TOML that
+  only root or the program's own user can write, at most 1 MiB, with
+  unknown keys refused and every problem reported at once; `docs/cli.md`
+  lists the keys. The log is one JSON object per line on standard error.
+- Each `boneli` process works in a directory of its own below `work`,
+  held by a lock for its whole life. The next start finds a killed
+  process's directory by its free lock, ends the pods it left within the
+  same boot and removes the directory, so its sealed layers' disk comes
+  back; what cannot be removed is logged and does not stop the start.
+- `boneli-cli`: the TLS dial that takes the classical key exchange for
+  exactly the hosts of `tls.classical_hosts` and never repeats a failed
+  hybrid handshake with it (ADR-016 D7), and the egress of a run's phases:
+  a prepare's hosts come from the replica configuration and never include
+  GitHub, the agent's is `api.anthropic.com:443` alone, and the proxy's
+  log goes to the evidence store however the phase ended.
+- `boneli-egress-process`: the production adapter of the `Egress` port
+  (ADR-072 D8), one `boneli-egress` per session, its log kept byte for byte
+  up to 64 MiB, also when the session failed. It replaces the acceptance
+  tests' own adapter.
+- The host-setup block's AppArmor profiles cover the CLI's host tests and
+  the built `boneli`, and `oci-acceptance` runs the CLI's and the egress
+  adapter's ignored tests on both architectures.
+
 ### Changed
 
 - The gates read every pod through `Replica::export_with_skipped` (#305

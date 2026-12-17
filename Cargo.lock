@@ -22,6 +22,7 @@ dependencies = [
  "boneli-app",
  "boneli-data-postgres",
  "boneli-domain",
+ "boneli-egress-process",
  "boneli-forge-github",
  "boneli-git-cli",
  "boneli-http",
@@ -66,6 +67,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "boneli-cli"
+version = "0.0.0"
+dependencies = [
+ "boneli-app",
+ "boneli-domain",
+ "boneli-egress-process",
+ "boneli-http",
+ "boneli-https",
+ "boneli-json",
+ "boneli-memory",
+ "boneli-oci",
+ "boneli-private-dir",
+ "boneli-replica-toml",
+ "boneli-sandbox-linux",
+ "boneli-store-fs",
+ "boneli-sys",
+ "boneli-toml",
+ "boneli-workspace",
+]
+
+[[package]]
 name = "boneli-data-postgres"
 version = "0.0.0"
 dependencies = [
@@ -88,6 +110,13 @@ dependencies = [
  "boneli-app",
  "boneli-http",
  "boneli-memory",
+]
+
+[[package]]
+name = "boneli-egress-process"
+version = "0.0.0"
+dependencies = [
+ "boneli-app",
 ]
 
 [[package]]

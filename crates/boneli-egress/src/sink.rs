@@ -13,7 +13,7 @@ pub trait LogSink: Send + Sync {
 /// The binary's sink: standard output. Each line is written with one
 /// `write_all` and a `flush` under the stdout lock, so lines of concurrent
 /// connections never interleave. The runner reads the stream and stores
-/// it as evidence (#32).
+/// it as evidence (`boneli-egress-process`, ADR-093 D8).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StdoutSink;
 
