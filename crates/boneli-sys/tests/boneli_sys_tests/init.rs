@@ -413,8 +413,17 @@ fn output_pairs() -> Result<(Pair, Pair), String> {
 
 /// The script whose output the `output` probes compare: its own fds 1 and
 /// 2 as `/proc` shows them, and the list of its descriptors.
+///
+/// `ls` reads the table of the shell (`$$`), so the shell must hold
+/// nothing of its own meanwhile (#334):
+///
+/// - No pipeline, substitution or glob: the shell holds its end of the
+///   pipe, or the directory it globs, as descriptor 3 for a moment, and a
+///   listing taken then shows it.
+/// - `ls` is not the last command: a shell may exec that one instead of
+///   forking, and `$$` is then `ls` with the directory it reads.
 const SHOW_OUTPUT: &str = "printf 'out\\n'; readlink /proc/$$/fd/1; \
-     ls /proc/$$/fd | tr '\\n' ' '; printf 'err\\n' >&2; readlink /proc/$$/fd/2 >&2";
+     ls -1 /proc/$$/fd; printf 'err\\n' >&2; readlink /proc/$$/fd/2 >&2";
 
 /// `Program::with_output` through `Init::spawn` (ADR-062): by
 /// `BONELI_INIT_MODE`, `handed` (sockets above 2, stdout's not
@@ -871,13 +880,37 @@ fn other_probes_reach_libtest() {
     assert_eq!(unknown.status, ExitStatus::Exited(3), "{}", unknown.raw);
 }
 
+/// The two rules of [`SHOW_OUTPUT`]. A run does not always show a broken
+/// one: a pipeline shows only when the shell is slow between two forks, and
+/// `ls` as the last command only when the shell execs it (bash does, dash
+/// does not). So this reads the script instead of running it.
+#[test]
+fn show_output_script_forks_no_pipe() {
+    for construct in ["|", "$(", "`", "<(", ">(", "*"] {
+        assert!(
+            !SHOW_OUTPUT.contains(construct),
+            "{construct:?} gives the shell a descriptor of its own: {SHOW_OUTPUT}"
+        );
+    }
+    let last = SHOW_OUTPUT
+        .split([';', '\n'])
+        .map(str::trim)
+        .rfind(|command| !command.is_empty())
+        .expect("a command");
+    assert!(
+        !last.split_whitespace().any(|word| word == "ls"),
+        "the shell may exec its last command, and $$ is then ls: {last}"
+    );
+}
+
 /// The output `SHOW_OUTPUT` must print on the given sockets: each stream
-/// carries its own link, and the program holds 0, 1 and 2 only.
+/// carries its own link, and the program holds 0, 1 and 2 only. The list
+/// is compared whole: a descriptor `spawn` leaked would be one more line.
 fn assert_shown_output(p: &crate::support::Probe) {
     assert_eq!(p.get("status"), "Exited(0)", "{}", p.raw);
     assert_eq!(
         p.get("stdout"),
-        format!("out|{}|0 1 2 ", p.get("given_out")),
+        format!("out|{}|0|1|2|", p.get("given_out")),
         "{}",
         p.raw
     );
