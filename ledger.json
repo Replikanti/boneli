@@ -2834,16 +2834,16 @@
    "title": "replica(cal-diy): unhandled error attributed to Editor.test.tsx in the unit suite",
    "epic": null,
    "order": 111,
-   "state": "pr-review",
-   "owner": "679affae",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 327,
    "note": "",
-   "updated_at": "2026-12-16T18:26:42+00:00",
+   "updated_at": "2026-12-17T03:20:57+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3543,14 +3543,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-16T05:09:32+00:00",
-   "issue": 296,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "2f4c2e89",
-   "note": "PR 1 #315 merged; PR 2 (the per-fix probe) in implementation"
-  },
-  {
    "at": "2026-12-16T06:45:06+00:00",
    "issue": 296,
    "from": "implementing",
@@ -3941,6 +3933,14 @@
    "to": "pr-review",
    "by": "adcfcb24",
    "note": null
+  },
+  {
+   "at": "2026-12-17T03:20:57+00:00",
+   "issue": 259,
+   "from": "pr-review",
+   "to": "done",
+   "by": "679affae",
+   "note": null
   }
  ],
  "open": [
@@ -3958,7 +3958,6 @@
   69,
   205,
   251,
-  259,
   266,
   290,
   291,
@@ -3975,7 +3974,7 @@
   334
  ],
  "xopen": [],
- "updated_at": "2026-12-17T03:11:36+00:00",
+ "updated_at": "2026-12-17T03:21:00+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
