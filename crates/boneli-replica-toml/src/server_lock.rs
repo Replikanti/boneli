@@ -271,6 +271,9 @@ mod tests {
         );
         has("WHERE a.rolcanlogin) <> 1");
         has("pg_catalog.pg_auth_members m");
+        // The membership check is an alternative of the failing condition
+        // as written, not one a constant can switch off.
+        has("AND NOT a.rolbypassrls) OR EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members m ");
         // In this order: the superuser check before anything changes, the
         // rename before the new role takes the name, the check last.
         let at = |text: &str| lock.find(text).expect(text);
@@ -305,9 +308,21 @@ mod tests {
         let at = |text: &str| end.find(text).expect(text);
         assert!(at("pg_terminate_backend") < at("EXIT WHEN"));
         assert!(at("EXIT WHEN") < at("pg_sleep"));
+        // The loop's one exit is that no other client session is left: it
+        // looks again until then, never after one pass.
+        assert_eq!(end.matches("EXIT").count(), 1);
+        assert!(
+            end.contains("EXIT WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a WHERE")
+        );
+        assert!(end.contains("pg_catalog.pg_sleep(0.01); END LOOP;"));
         // The probe expects exactly the privilege error and raises on a
         // program that ran.
         assert!(PROBE_NO_PROGRAM.contains("EXCEPTION WHEN insufficient_privilege THEN NULL"));
+        // A program that ran is an error that ends the exec, not a notice.
+        assert!(PROBE_NO_PROGRAM.contains(
+            "'; RAISE EXCEPTION 'boneli: the data role ran a program on the database server"
+        ));
+        assert_eq!(PROBE_NO_PROGRAM.matches("RAISE").count(), 1);
         let after = after_data_steps(1_000);
         let probe = after.find(PROBE_NO_PROGRAM).expect("the probe");
         assert!(probe < after.find("pg_terminate_backend").expect("the end"));

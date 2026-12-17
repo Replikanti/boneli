@@ -194,5 +194,5 @@ restore (an extension that is not trusted, `ALTER SYSTEM`, a role it
 creates) fails the open as `Data`; restore it without owners and
 privileges, as the adapter does (`pg_restore --no-owner
 --no-privileges`). The names `boneli_lock` and `boneli_superuser` are
-reserved, and a configuration of such pods may run a service only in the
-`[data]` container. The debugging agent's own pod keeps the superuser.
+reserved, and a configuration of such pods may run one service only,
+the database server in the `[data]` container. The debugging agent's own pod keeps the superuser.

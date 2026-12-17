@@ -146,6 +146,15 @@ superuser: the debugging agent may need it for diagnosis, and nothing it
 does in its own pod reaches a gate. Sharing one rule with the resets
 means a configuration the env builder adopts was judged on locked pods.
 
+The agent's pod and the gate's pods therefore differ in one privilege. A
+reproduction that depends on superuser behaviour can come out
+differently in a gate: a superuser bypasses `FORCE ROW LEVEL SECURITY`,
+and `SET session_replication_role` and `ALTER TABLE ... DISABLE TRIGGER
+ALL` need one. Such a test, or a fix that relies on one of them, fails in
+the gate's pods, so the gate refuses the fix: it fails closed, never open.
+This was chosen at STOP 1 (decision 3) over locking every pod with
+`[data]` (Alternatives, 4), and it is known limit 6.
+
 ### D4. Ending the sessions
 
 After the last data step and before the snapshot is loaded, one exec of
@@ -176,14 +185,23 @@ sessions that can exist.
 The format takes 1 to 32 data steps, so a session end always follows at
 least one.
 
-### D5. Services only in the `[data]` container
+### D5. One service, in the `[data]` container
 
 A `Verify` pod and an `Agent` pod with the tally's broker are refused as
-`Config`, before the pod exists, in two cases:
+`Config`, before the pod exists, in three cases:
+- the configuration has more than one `[[service]]`, even when every one
+  runs in `[data] container`;
 - a `[[service]]` runs in a container other than `[data] container`;
 - the configuration has services and no `[data]`.
 
-Any other server would stay unlocked for the pod's life. The rule holds
+The lock closes the one server the data adapter connects to. Any other
+server would stay unlocked for the pod's life, and the container it runs
+in does not change that: a second trusting PostgreSQL on another loopback
+port in the database container would take `COPY ... TO PROGRAM` from the
+fix's setup again (review of this PR, run 1). The rule counts services,
+not ports or programs, because the adapter cannot tell from a start
+command which servers it will run. Cal.diy, Documenso and the fixture
+each have one service. The rule holds
 for the operator's and the env builder's configurations alike, and the
 same configuration still opens as any other `Agent` pod. A future replica
 with another service (a cache, a mail catcher) needs its own lock and an
@@ -241,6 +259,11 @@ estimate.
    holds for stock PostgreSQL 15 and 17. An image with an extra trusted
    extension or a changed `pg_hba` is the configuration's (known
    limit 2).
+6. **Superuser behaviour differs between the agent and the gates** (D3):
+   a reproduction or fix that needs a superuser (row-level security a
+   superuser bypasses, `session_replication_role`, `DISABLE TRIGGER
+   ALL`) passes in the agent's pod and fails in the gate's, so the fix
+   is refused. This fails closed. Chosen at STOP 1, decision 3.
 
 ## Consequences
 

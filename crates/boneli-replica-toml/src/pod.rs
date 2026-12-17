@@ -739,11 +739,13 @@ fn service_beside_workspace(config: &Config) -> Result<(), ReplicaError> {
     }
 }
 
-/// Refuses a pod of [`empties_scratch`] of a configuration with a service
-/// outside `[data] container`, or with a service and no `[data]` (#324,
-/// ADR-092, D5): the lock closes the database server of `[data]` only,
-/// and any other server would stay open to the tree's code for the pod's
-/// life. The same configuration still opens as any other `Agent` pod.
+/// Refuses a pod of [`empties_scratch`] of a configuration with more than
+/// one service, with a service outside `[data] container`, or with a
+/// service and no `[data]` (#324, ADR-092, D5): the lock closes the one
+/// database server of `[data]` only, and any other server, in that
+/// container or another, would stay open to the tree's code for the
+/// pod's life. The same configuration still opens as any other `Agent`
+/// pod.
 fn service_outside_data(config: &Config) -> Result<(), ReplicaError> {
     let refused = |n: usize, why: String| ReplicaError::Config {
         detail: format!(
@@ -752,6 +754,12 @@ fn service_outside_data(config: &Config) -> Result<(), ReplicaError> {
              (ADR-092, D5)"
         ),
     };
+    if config.services.len() > 1 {
+        return Err(refused(
+            1,
+            String::from("is a second service, and a pod that is locked allows one"),
+        ));
+    }
     for (n, service) in config.services.iter().enumerate() {
         match &config.data {
             None => {

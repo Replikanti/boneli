@@ -6910,6 +6910,21 @@ fn data_beside_the_service(checks: bool) -> ReplicaConfig {
     operator(&text.replacen(from, "[data]\ncontainer = \"app\"", 1))
 }
 
+/// A second server in `[data] container` beside the database, here on
+/// another loopback port: the lock never reaches it (ADR-092, D5).
+fn second_service_in_data(checks: bool) -> ReplicaConfig {
+    let text = green_text(checks);
+    let at = "\n[prepare]\n";
+    assert!(text.contains(at));
+    operator(&text.replacen(
+        at,
+        "\n[[service]]\nname = \"second\"\ncontainer = \"db\"\n\
+         start = [\"/fake/postgres\", \"-p\", \"5433\"]\nhealth = [\"/fake/health\"]\n\
+         health_ms = 1500\n\n[prepare]\n",
+        1,
+    ))
+}
+
 /// The open's order in a `Verify` pod: the services start and are
 /// healthy, then the lock, as the data role in the database container
 /// with the adapter's environment and limits, before the first setup
@@ -7189,6 +7204,10 @@ fn service_outside_data_is_refused_in_verify_pods() {
             without_data(true),
             "service 0 runs in a configuration without [data]",
         ),
+        (
+            second_service_in_data(true),
+            "service 1 is a second service, and a pod that is locked allows one",
+        ),
     ] {
         let rig = Rig::new();
         let prepared = rig.prepare(&config).expect("prepare");
@@ -7229,7 +7248,11 @@ fn service_outside_data_is_refused_in_verify_pods() {
 /// is not locked (ADR-092, D5).
 #[test]
 fn agent_pod_keeps_services_outside_data() {
-    for config in [data_beside_the_service(false), without_data(false)] {
+    for config in [
+        data_beside_the_service(false),
+        without_data(false),
+        second_service_in_data(false),
+    ] {
         let rig = Rig::new();
         let prepared = rig.prepare(&config).expect("prepare");
         let pod = rig

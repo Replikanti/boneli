@@ -2859,8 +2859,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   session and prints the data directory. After the data steps one exec
   as the data role requires `COPY ... TO PROGRAM` to be refused (42501)
   and ends every other client session again. Any failure is `Data` and
-  destroys the pod. Such pods refuse, as `Config`, a service outside
-  `[data] container` or without `[data]`. Other pods read the data
+  destroys the pod. Such pods refuse, as `Config`, a second service
+  (even in `[data] container`), a service outside `[data] container` or a
+  service without `[data]`. Other pods read the data
   directory right after health; the sizing query no longer reads it.
   `verifier::gates_end_to_end` gains two fixes that start a server
   through `COPY ... TO PROGRAM` from setup and from a data step (112
