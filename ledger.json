@@ -3418,16 +3418,16 @@
    "title": "Gates: a fix's code can start a process in the database container that outlives the open and reaches the runs",
    "epic": null,
    "order": 134,
-   "state": "pr-review",
-   "owner": "d3cb75a0",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 331,
    "note": "PR #331 open",
-   "updated_at": "2026-12-16T23:23:38+00:00",
+   "updated_at": "2026-12-17T21:15:26+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3444,7 +3444,7 @@
    "title": "Gates: a data service's start command can arm the server before the server lock",
    "epic": null,
    "order": 135,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3453,7 +3453,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-16T21:52:10+00:00",
+   "updated_at": "2026-12-17T21:15:29+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3470,7 +3470,7 @@
    "title": "Gates: cluster-level SQL state a fix's seed leaves outside the template reaches the runs",
    "epic": null,
    "order": 136,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3479,7 +3479,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-16T21:52:10+00:00",
+   "updated_at": "2026-12-17T21:15:29+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3643,30 +3643,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-16T21:52:10+00:00",
-   "issue": 329,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-16T23:22:56+00:00",
-   "issue": 305,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "7a741493",
-   "note": "PR 1 #323 merged 7a43834e; PR 2 (gates, acceptance, M1-M3, ADR-089 accepted) in progress"
-  },
-  {
-   "at": "2026-12-16T23:23:38+00:00",
-   "issue": 324,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #331 open"
-  },
   {
    "at": "2026-12-17T00:14:16+00:00",
    "issue": 305,
@@ -4042,6 +4018,30 @@
    "to": "pr-review",
    "by": "cd2ea30c",
    "note": "PR 1 of 7; QA ship-it on 11bc16ff, fix round 2 being pushed, review run 3 of 3 running"
+  },
+  {
+   "at": "2026-12-17T21:15:26+00:00",
+   "issue": 324,
+   "from": "pr-review",
+   "to": "done",
+   "by": "e08fae2e",
+   "note": null
+  },
+  {
+   "at": "2026-12-17T21:15:29+00:00",
+   "issue": 330,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-17T21:15:29+00:00",
+   "issue": 329,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4065,7 +4065,6 @@
   292,
   314,
   321,
-  324,
   325,
   326,
   329,
@@ -4074,7 +4073,7 @@
   339
  ],
  "xopen": [],
- "updated_at": "2026-12-17T20:55:18+00:00",
+ "updated_at": "2026-12-17T21:15:29+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
