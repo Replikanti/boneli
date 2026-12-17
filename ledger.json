@@ -334,7 +334,7 @@
    "areas": [
     "agent"
    ],
-   "manual": false,
+   "manual": true,
    "user": null,
    "machine": null,
    "session": null,
@@ -4024,7 +4024,7 @@
   338
  ],
  "xopen": [],
- "updated_at": "2026-12-17T11:41:01+00:00",
+ "updated_at": "2026-12-17T11:41:09+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
