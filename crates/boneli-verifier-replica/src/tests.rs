@@ -887,6 +887,8 @@ impl Replica for TreeReplica {
     fn export(&self, _pod: &ReplicaPodId) -> Result<Vec<u8>, ReplicaError> {
         Err(ReplicaError::Failed {
             detail: String::from("the gates read through export_with_skipped"),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
         })
     }
 
