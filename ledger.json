@@ -664,11 +664,11 @@
    "title": "boneli-cli: composition root for local runs and the M0 demo",
    "epic": 23,
    "order": 14,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "711cd172",
    "pr": 341,
-   "note": "PR 1 of 7; review 3 of 3 approve, rebased on #331, CI and QA recheck running",
-   "updated_at": "2026-12-17T21:49:17+00:00",
+   "note": "PR 1 of 7 merged (#341); PR 2 (trust refresh) next",
+   "updated_at": "2026-12-17T22:49:36+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3644,14 +3644,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-17T02:27:35+00:00",
-   "issue": 334,
-   "from": "ready",
-   "to": "claimed",
-   "by": "a9cf9864",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-17T02:41:55+00:00",
    "issue": 334,
    "from": "claimed",
@@ -4042,6 +4034,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #345 open"
+  },
+  {
+   "at": "2026-12-17T22:49:36+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "cd2ea30c",
+   "note": "PR 1 of 7 merged (#341); PR 2 (trust refresh) next"
   }
  ],
  "open": [
@@ -4073,7 +4073,7 @@
   339
  ],
  "xopen": [],
- "updated_at": "2026-12-17T22:47:39+00:00",
+ "updated_at": "2026-12-17T22:49:36+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
