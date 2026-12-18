@@ -3646,16 +3646,16 @@
    "title": "Per-fix probe: read the module configuration, setup-rewritten and allowJs targets, repaired imports",
    "epic": null,
    "order": 143,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "d16f9a29",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-17T23:59:35+00:00",
+   "note": "",
+   "updated_at": "2026-12-18T00:00:03+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -3667,14 +3667,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-17T03:20:57+00:00",
-   "issue": 259,
-   "from": "pr-review",
-   "to": "done",
-   "by": "679affae",
-   "note": null
-  },
   {
    "at": "2026-12-17T04:09:39+00:00",
    "issue": 314,
@@ -4066,6 +4058,14 @@
    "to": "ready",
    "by": "sync",
    "note": "added"
+  },
+  {
+   "at": "2026-12-18T00:00:03+00:00",
+   "issue": 347,
+   "from": "ready",
+   "to": "claimed",
+   "by": "d16f9a29",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4098,7 +4098,7 @@
   347
  ],
  "xopen": [],
- "updated_at": "2026-12-17T23:59:35+00:00",
+ "updated_at": "2026-12-18T00:00:03+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
