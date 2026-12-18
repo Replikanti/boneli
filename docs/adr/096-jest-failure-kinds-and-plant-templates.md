@@ -146,14 +146,15 @@ which would pass a refused connection or a product error thrown inside
 the case as a reproduction. Cost: a custom matcher whose message does
 not start with a matcher hint is refused (measured: `Error: expected an
 odd number`), so a reproduction written with one fails closed. Twenty's
-server holds no `expect.extend` (the count `replica::twenty` prints at
-the pin, D5).
+server holds no `expect.extend` at the pin (0 lines, the count
+`replica::twenty` prints, D5).
 
 **`node:assert` inside jest is "other".** jest-circus re-formats a
 `node:assert` error into `assert.strictEqual(received, expected)` /
 `assert(received)` text whatever threw it, so a test's own `assert` and
 the product's cannot be told apart, and Twenty's server code imports
-`assert` as a runtime precondition (the count `replica::twenty` prints).
+`assert` as a runtime precondition (at the pin, `replica::twenty` counts
+8 import lines in 7 files outside the spec files, and 1 in a spec file).
 Counting it would let a product precondition that fails in the base
 pass as a reproduction. Rejected: an assertion row for the re-formatted
 text, for that reason. Cost: unlike under vitest and Node (ADR-065), an
@@ -205,7 +206,12 @@ Cost per leg, from ADR-077 D6's measured pod times: each call fetches the
 base again, then opens a pod (36.5 to 62.6 s), runs one file (1.3 to
 2.6 s) and closes it (0.1 to 0.4 s): 37.9 to 65.6 s per call, 113.7 to
 196.8 s for three, plus three fetches, against the job's slowest run of
-54 minutes and its 150-minute timeout.
+54 minutes and its 150-minute timeout. Measured in the PR's run
+(`replica-acceptance`, both legs): a fetch of the base 13.1 to 13.6 s,
+the three calls 81.7 to 90.3 s each, 251.5 s on x86_64 and 263.3 s on
+arm64 in all: above the estimate from ADR-077 D6's pod times (the
+call's parts are not timed apart here), and still far inside the
+timeout; the whole test took 48.4 and 46.4 minutes.
 
 ## Consequences
 
@@ -216,8 +222,8 @@ base again, then opens a pod (36.5 to 62.6 s), runs one file (1.3 to
   failures by how they ended, as it does vitest's.
 - The rows read jest 29.7.0's wording; another version needs its shapes
   measured again (D4, item 5).
-- `replica::twenty` takes about two to three and a half minutes more per
-  leg (D5).
+- `replica::twenty` takes about four and a half minutes more per leg
+  (D5, measured).
 
 ## Alternatives considered
 
