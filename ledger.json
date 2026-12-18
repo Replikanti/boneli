@@ -3690,25 +3690,35 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 349,
+   "title": "feat(env-builder): prove an agent's jest configuration carries the ADR-077 D4 guard before offering jest",
+   "epic": null,
+   "order": 145,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-18T01:32:35+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [
+    290
+   ],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-17T12:35:20+00:00",
-   "issue": 334,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "a9cf9864",
-   "note": null
-  },
-  {
-   "at": "2026-12-17T12:55:27+00:00",
-   "issue": 334,
-   "from": "pr-review",
-   "to": "done",
-   "by": "a9cf9864",
-   "note": null
-  },
   {
    "at": "2026-12-17T13:39:13+00:00",
    "issue": 337,
@@ -4092,6 +4102,22 @@
    "to": "plan-review",
    "by": "aaca5fc2",
    "note": null
+  },
+  {
+   "at": "2026-12-18T01:32:35+00:00",
+   "issue": 349,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-18T01:32:35+00:00",
+   "issue": 349,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4121,10 +4147,11 @@
   338,
   339,
   347,
-  348
+  348,
+  349
  ],
  "xopen": [],
- "updated_at": "2026-12-18T01:29:38+00:00",
+ "updated_at": "2026-12-18T01:32:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
