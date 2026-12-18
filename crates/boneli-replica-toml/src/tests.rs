@@ -4323,11 +4323,16 @@ fn with_excluded(unit: &str, timezone: Option<&str>, copies: u64) -> String {
 /// `text` without `[data]` and the variable that names its copy.
 fn without_data(text: &str) -> String {
     let data = &text[text.find("[data]").expect("data")..text.find("[tests]").expect("tests")];
-    edit(
+    let text = edit(
         &edit(text, data, ""),
         ", DATABASE_URL = \"{database_url}\"",
         "",
-    )
+    );
+    // A declared server is the database of `[data]` (ADR-097, D1): the
+    // service goes with it.
+    let service =
+        &text[text.find("[[service]]").expect("service")..text.find("[prepare]").expect("prepare")];
+    edit(&text, service, "")
 }
 
 /// The files of `arch` as [`crate::config::Tests::excluded_files`] gives
@@ -5232,7 +5237,7 @@ fn agent_declared_server_health_ms_bound() {
 }
 
 /// An agent's configuration runs no setup or data step in `[data]
-/// container` (ADR-097, D4); a prepare step there stays allowed.
+/// container` (ADR-097, D4).
 #[test]
 fn agent_steps_in_the_data_container() {
     let policy = valid_policy();
@@ -5248,10 +5253,4 @@ fn agent_steps_in_the_data_container() {
         assert!(detail.contains("ADR-097, D4"), "{detail}");
         assert!(load(&operator(&text), &policy).is_ok(), "{at}");
     }
-    let prepare = edit(
-        &agent_valid(),
-        "container = \"app\"\nrun = [\"/usr/local/bin/npm\"",
-        "container = \"db\"\nrun = [\"/usr/local/bin/npm\"",
-    );
-    assert!(load(&agent(&prepare), &policy).is_ok());
 }

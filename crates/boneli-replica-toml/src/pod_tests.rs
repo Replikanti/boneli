@@ -7638,11 +7638,16 @@ fn locked_pod_refuses_steps_in_the_data_container() {
     }
 }
 
-/// A configuration with `[data]` and no service at all opens a locked
-/// pod: nothing is started, and the lock runs as before.
+/// A configuration with no service and no `[data]`, Twenty's shape,
+/// opens a locked pod: nothing is started and nothing is locked.
 #[test]
 fn locked_pod_without_services_opens() {
-    let text = cut(&green_text(false), "[[service]]", "[prepare]");
+    let text = cut(
+        &cut(&green_text(false), "[[service]]", "[prepare]"),
+        "[data]",
+        "[tests]",
+    )
+    .replace("{ DATABASE_URL = \"{database_url}\" }", "{}");
     let rig = Rig::new();
     rig.open(&operator(&text)).expect("open");
     assert!(
@@ -7651,5 +7656,5 @@ fn locked_pod_without_services_opens() {
             .iter()
             .any(|c| matches!(c, Call::Start { .. }))
     );
-    assert_eq!(lock_counts(&execs_since(&rig, 0)).0, 1);
+    assert_eq!(lock_counts(&execs_since(&rig, 0)), (0, 0, 0));
 }
