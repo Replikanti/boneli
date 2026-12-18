@@ -667,8 +667,8 @@
    "state": "pr-review",
    "owner": "711cd172",
    "pr": 346,
-   "note": "PR 2 of 7 (#346): fix round 1 after review run 1 (4 findings) + QA",
-   "updated_at": "2026-12-18T00:49:27+00:00",
+   "note": "PR 2 of 7 (#346): fix round 2 after review run 2 (2 findings); QA ship-it on 836f97a",
+   "updated_at": "2026-12-18T02:39:08+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3720,14 +3720,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-17T14:01:48+00:00",
-   "issue": 342,
-   "from": "ready",
-   "to": "claimed",
-   "by": "4875b808",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-17T14:01:52+00:00",
    "issue": 337,
    "from": "plan-review",
@@ -4118,6 +4110,14 @@
    "to": "implementing",
    "by": "e187ff77",
    "note": "PR A #297, port #317, PR B #311 merged. Dev-host qualification 12-18 night void (other tabs' load, starve scripts; counted 461-522 s vs CI 223-228 s). Quiet re-run approved; dispatcher stopped, boneli tabs asked to hold heavy runs. Then PR C."
+  },
+  {
+   "at": "2026-12-18T02:39:08+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 2 of 7 (#346): fix round 2 after review run 2 (2 findings); QA ship-it on 836f97a"
   }
  ],
  "open": [
@@ -4151,7 +4151,7 @@
   349
  ],
  "xopen": [],
- "updated_at": "2026-12-18T02:03:02+00:00",
+ "updated_at": "2026-12-18T02:39:08+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
