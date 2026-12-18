@@ -3646,16 +3646,16 @@
    "title": "Per-fix probe: read the module configuration, setup-rewritten and allowJs targets, repaired imports",
    "epic": null,
    "order": 143,
-   "state": "claimed",
-   "owner": "d16f9a29",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-18T00:00:03+00:00",
+   "note": "waits on #314 (PR #336, same probe code)",
+   "updated_at": "2026-12-18T00:02:03+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -3691,14 +3691,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-17T06:26:57+00:00",
-   "issue": 305,
-   "from": "pr-review",
-   "to": "done",
-   "by": "7a741493",
-   "note": null
-  },
   {
    "at": "2026-12-17T09:56:01+00:00",
    "issue": 15,
@@ -4090,6 +4082,14 @@
    "to": "claimed",
    "by": "c8f8c625",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-18T00:02:03+00:00",
+   "issue": 347,
+   "from": "claimed",
+   "to": "ready",
+   "by": "d16f9a29",
+   "note": "waits on #314 (PR #336, same probe code)"
   }
  ],
  "open": [
@@ -4123,7 +4123,7 @@
   348
  ],
  "xopen": [],
- "updated_at": "2026-12-18T00:01:27+00:00",
+ "updated_at": "2026-12-18T00:02:03+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
