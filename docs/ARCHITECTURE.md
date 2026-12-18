@@ -90,7 +90,7 @@ The MVP runs on a subscription; customers run on their own API key. We never pay
 
 **MVP: Claude Code on a subscription**
 
-- The agent is the official Claude Code inside the sandbox, signed in with a token from `claude setup-token`. The adapter, its pin, its read-only configuration and the environment it owns are ADR-053; the operator guide is `docs/agent-claude-code.md`.
+- The agent is the official Claude Code inside the sandbox, signed in with a token from `claude setup-token`. The adapter, its pin, its read-only configuration and the environment it owns are ADR-053; the debugging jobs run in the replica's own pod, its services, setup, data copy and emptied scratch included, opened by the composition root (ADR-098); the operator guide is `docs/agent-claude-code.md`.
 - Outbound traffic only goes through the egress proxy (CONNECT) with an allowlist for `api.anthropic.com`. This is a standard corporate proxy via `HTTPS_PROXY`; we neither read nor modify the traffic.
 - `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, so no telemetry leaves.
 - Transcript, token usage and cost come from Claude Code's stream-json output.

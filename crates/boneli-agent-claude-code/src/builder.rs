@@ -33,7 +33,7 @@ use crate::credential::Access;
 use crate::invocation::{JobKind, Playbook, check_playbook};
 use crate::layer::BinaryLayer;
 use crate::output::environment_proposal;
-use crate::pod_job::{Common, JobSpec, PodJobs};
+use crate::pod_job::{Common, JobSpec, PodJobs, Pods};
 use crate::request::environment_request_json;
 
 /// Everything the builder is built from: the fields of
@@ -98,11 +98,13 @@ impl<'a> ClaudeCodeBuilder<'a> {
     ) -> Result<ClaudeCodeBuilder<'a>, ConfigProblem> {
         check_playbook(JobKind::Environment, &config.playbook)
             .map_err(ConfigProblem::PlaybookRules)?;
+        // The environment job always runs in a pod of its own (ADR-098, D1).
+        let pods = Pods::Own(config.environment.clone());
         let jobs = PodJobs::new(
             Common {
                 repo: &config.repo,
                 access: &config.access,
-                environment: &config.environment,
+                pods: &pods,
                 binary: &config.binary,
                 egress_socket: &config.egress_socket,
                 proxy_port: config.proxy_port,
@@ -321,7 +323,12 @@ mod tests {
         };
         let mut programs = Vec::new();
         let text = environment_request_json(&config.repo, request).unwrap_or_default();
-        for command in probe.jobs.invocation.setup_commands(&text) {
+        for command in probe
+            .jobs
+            .own_invocation()
+            .expect("own pods")
+            .setup_commands(&text)
+        {
             let result = ExecResult {
                 status: ExitStatus::Code(0),
                 stdout: Vec::new(),
@@ -333,7 +340,8 @@ mod tests {
         }
         let command = probe
             .jobs
-            .invocation
+            .own_invocation()
+            .expect("own pods")
             .claude_command(JobKind::Environment, &config.playbook);
         let result = ExecResult {
             status: claude.status,
@@ -377,6 +385,8 @@ mod tests {
             sandbox: Pods {
                 inner,
                 fail_destroy: false,
+                fail_export: false,
+                log: Mutex::new(Vec::new()),
                 echo_argv: false,
                 drop_on_export: Vec::new(),
                 specs: Mutex::new(Vec::new()),

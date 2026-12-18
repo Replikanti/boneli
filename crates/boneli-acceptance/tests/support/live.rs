@@ -27,8 +27,8 @@ use std::time::{Duration, Instant};
 use boneli_agent_claude_code::{
     Access, BINARY_PROGRAM, BinaryLayer, BuilderConfig, CONFIG_DIR, ClaudeCodeAgent,
     ClaudeCodeBuilder, ClaudeCodeConfig, DEFAULT_PROXY_PORT, ENV_INDIRECTION, ENV_INDIRECTION_PATH,
-    Environment, HOME_DIR, JobKind, JobLimits, JobRecord, Playbook, Playbooks, TOKEN_VARIABLE,
-    VERSION,
+    Environment, HOME_DIR, JobKind, JobLimits, JobRecord, Playbook, Playbooks, Pods,
+    TOKEN_VARIABLE, VERSION,
 };
 use boneli_app::{
     Agent, AgentPolicy, CatalogueImage, Command, ContainerSpec, EnvironmentAgent,
@@ -384,7 +384,7 @@ pub fn config(
         repo: repo.clone(),
         access,
         playbooks: texts.playbooks(),
-        environment: Environment {
+        pods: Pods::Own(Environment {
             containers: vec![ContainerSpec {
                 name: name("app"),
                 rootfs: image.rootfs.clone(),
@@ -402,7 +402,7 @@ pub fn config(
             },
             user: super::AGENT_USER,
             base_environment,
-        },
+        }),
         binary: binary.clone(),
         egress_socket: egress_socket.to_owned(),
         proxy_port: DEFAULT_PROXY_PORT,
@@ -433,7 +433,10 @@ pub fn builder_config(config: &ClaudeCodeConfig, texts: &LiveTexts) -> BuilderCo
             system: texts.system(),
             task: ENVIRONMENT_TASK.to_owned(),
         },
-        environment: config.environment,
+        environment: match config.pods {
+            Pods::Own(environment) => environment,
+            Pods::Provided(_) => panic!("the live jobs run in pods of their own"),
+        },
         binary: config.binary,
         egress_socket: config.egress_socket,
         proxy_port: config.proxy_port,

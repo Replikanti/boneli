@@ -2,7 +2,8 @@
 
 `boneli-agent-claude-code` runs the four agent jobs of the debugging line
 (triage, the reproduction test, the root cause, the fix) on Claude Code,
-one fresh pod and one `claude -p` process per job (ADR-053), and the
+one fresh pod and one `claude -p` process per job (ADR-053), the pod
+its own or the replica's (ADR-098, "Jobs in replica pods"), and the
 environment builder's job the same way (`ClaudeCodeBuilder`, ADR-072
 D11; below). This guide
 covers what the adapter needs, the pinned binary, what a job can and
@@ -138,6 +139,42 @@ tools. The constant settings refuse messages from other sessions.
   In the live run `haiku` read "`probe.sh first`, then `cd src`, then
   `probe.sh second`" written as prose as ordinals and ran the script
   without its argument (ADR-053, "The live run").
+
+## Jobs in replica pods
+
+The debugging jobs can run in the replica's own pod instead of one the
+adapter makes (ADR-098): `ClaudeCodeConfig.pods` is `Pods::Provided`
+with a composition root's `JobPods`, which opens the pod through
+`ReplicaPods::open_agent` (the replica's images, its sealed
+dependencies, its services, setup and data steps and the run's database
+copy, the binary's layer added, `[limits.run]` plus the root's extra for
+claude) and closes it after the job. The environment job always runs in
+a pod of its own (`Pods::Own`).
+
+- **The base environment** is the first container's image `Env` plus the
+  replica's `[agent] environment`, `{database_url}` the job's own copy. It
+  is checked for every job before the writers, under the rules above; a
+  refused entry fails the job before claude, at cost 0. The format refuses
+  every name the adapter owns already, in any ASCII case, and any name
+  beginning with `ANTHROPIC_` or `CLAUDE_`.
+- **`HOME` is the adapter's**: the agent's commands get
+  `/tmp/boneli/home`, writable, from the workload file's first line, and
+  no `[agent]` entry can set it. A suite whose configuration sets another
+  `HOME` (the shipped ones use `/tmp/home`) runs with the adapter's in
+  the agent's commands; only a suite that depends on the exact path needs
+  it on the command (`HOME=/tmp/home ...`).
+- **The scratch is empty**: the open empties the first container's `/tmp`
+  and `/dev/shm` after setup and again at its end, as in the gates'
+  pods, so a job sees what its result will be judged on. What setup wrote
+  into `/workspace` stays, and a file the repository does not ignore
+  enters the fix's diff.
+- **The superuser stays**: the agent's commands can log in to the
+  database as the replica's data role with its superuser, which the
+  gates' pods lock out (ADR-092 D3). A reproduction that needs it fails
+  in the gates.
+- **No service in the first container**: such a replica's agent pod is
+  refused before it exists, since a service there could reach the
+  writers' files (ADR-098 D2).
 
 ## The environment job
 

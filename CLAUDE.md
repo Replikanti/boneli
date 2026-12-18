@@ -632,6 +632,19 @@ refuses `system`-role messages), and T13 runs the environment job of
 `ClaudeCodeBuilder` (ADR-072 D11): a proposal, a question and two
 answers the adapter refuses;
 `--skip real_claude` leaves them out of a run without the binary. Its
+`agent::replica_pod::` tests run the adapter's jobs in replica pods of
+the fixture project below (ADR-098), opened by a test-local `JobPods`
+over `ReplicaPods::open_agent`, prepared through the real
+`boneli-egress` (they need `BONELI_EGRESS_BINARY` too):
+`in_replica_pod` (the fake's fix job reads the run's copy, the seed and
+the superuser, sees setup's output and empty scratch as uid 999, and its
+diff holds its own line only) and `no_process_reaches_the_writers` (a
+detached setup child and a program the database server starts through
+`COPY ... TO PROGRAM` try to write into `/tmp/boneli`, also through
+`/proc/<pid>/root`; none reaches it, the same plant run by the job does,
+and a provider that leaves `/tmp/boneli` fails the job at the first
+writer); `agent::real::real_claude_in_a_replica_pod` (T14) runs the
+pinned binary in such a pod on the fake Messages API. Its
 `replica::node_fixture_end_to_end`
 runs the pod adapter of `boneli-replica-toml` on the fixture project
 `fixtures/replica-node` (ADR-058, D9): `npm ci` of one package through

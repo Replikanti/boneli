@@ -132,6 +132,79 @@ pub const RUNNER_VARIABLES: [&str; 9] = [
     "NPM_CONFIG_NOPROXY",
 ];
 
+/// The names the Claude Code adapter owns in the pod of an agent job, in
+/// ASCII upper case and sorted: the names it sets on the claude exec
+/// (`HOME` and `TMPDIR` among them), its token's, the proxy variables and
+/// the bash names its workload file cannot carry. A copy of
+/// `boneli_agent_claude_code::owned_environment_names()`, which this crate
+/// cannot depend on (ADR-098, D4); a test of `boneli-acceptance`, which
+/// depends on both, requires the two to be equal. `[agent] environment`
+/// refuses each in any ASCII case.
+pub const AGENT_OWNED_NAMES: [&str; 55] = [
+    "ALL_PROXY",
+    "BASHOPTS",
+    "BASHPID",
+    "BASH_ALIASES",
+    "BASH_ARGC",
+    "BASH_ARGV",
+    "BASH_CMDS",
+    "BASH_COMMAND",
+    "BASH_LINENO",
+    "BASH_MONOSECONDS",
+    "BASH_SOURCE",
+    "BASH_SUBSHELL",
+    "BASH_VERSINFO",
+    "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR",
+    "CLAUDE_CODE_CERT_STORE",
+    "CLAUDE_CODE_DISABLE_ARTIFACT",
+    "CLAUDE_CODE_DISABLE_ATTACHMENTS",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+    "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+    "CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING",
+    "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "CLAUDE_CODE_DISABLE_WORKFLOWS",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_SHELL",
+    "CLAUDE_CODE_TMPDIR",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_ENV_FILE",
+    "DIRSTACK",
+    "DISABLE_COMPACT",
+    "DISABLE_UPDATES",
+    "ENABLE_CLAUDEAI_MCP_SERVERS",
+    "EPOCHREALTIME",
+    "EPOCHSECONDS",
+    "EUID",
+    "FUNCNAME",
+    "GROUPS",
+    "HISTCMD",
+    "HOME",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "LINENO",
+    "NO_PROXY",
+    "PIPESTATUS",
+    "POSIXLY_CORRECT",
+    "PPID",
+    "RANDOM",
+    "SECONDS",
+    "SHELLOPTS",
+    "SHLVL",
+    "SRANDOM",
+    "TMPDIR",
+    "UID",
+    "_",
+];
+
+/// The prefixes of the Claude Code adapter's names in the agent's pod, in
+/// ASCII upper case: a copy of
+/// `boneli_agent_claude_code::OWNED_ENVIRONMENT_PREFIXES` (ADR-098, D4).
+/// `[agent] environment` refuses a name that begins with one in any ASCII
+/// case.
+pub const AGENT_OWNED_PREFIXES: [&str; 2] = ["ANTHROPIC_", "CLAUDE_"];
+
 /// The architecture a run is on, as the image platform names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Arch {
@@ -305,6 +378,16 @@ pub struct Argv {
 /// Variables as written, in file order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Environment(pub Vec<(String, Template)>);
+
+/// `[agent]`: what an agent job's pod gets from the replica (ADR-098,
+/// D4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentTable {
+    /// The variables the composition root adds to the first container's
+    /// image `Env` as the job's base environment, `{database_url}` the
+    /// job's own copy. Never a name the agent's adapter owns.
+    pub environment: Environment,
+}
 
 /// A step of `prepare`, `setup` or `data`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -721,6 +804,9 @@ pub struct Config {
     pub data: Option<Data>,
     /// The tests.
     pub tests: Tests,
+    /// The variables of an agent job's pod; none when `[agent]` is
+    /// absent (ADR-098, D4).
+    pub agent: AgentTable,
     /// The code checks; none when `[checks]` is absent.
     pub checks: Checks,
 }
@@ -963,6 +1049,9 @@ enum Place {
     Baseline,
     /// A suite's single-test command.
     Single,
+    /// `[agent] environment`: the variables of an agent job's pod
+    /// (ADR-098, D4).
+    Agent,
 }
 
 impl Place {
@@ -978,6 +1067,7 @@ impl Place {
                 Placeholder::TestFile,
                 Placeholder::TestNamePattern,
             ],
+            Place::Agent => &[Placeholder::DatabaseUrl],
         }
     }
 }
@@ -2287,6 +2377,31 @@ fn uses_data(tests: &Tests) -> Option<String> {
     })
 }
 
+/// `[agent]` (ADR-098, D4): one key, `environment`, a table bounded as a
+/// suite's environment, whose one placeholder is `{database_url}`. Besides
+/// the runner's proxy variables, no name the agent's adapter owns
+/// ([`AGENT_OWNED_NAMES`], or one beginning with [`AGENT_OWNED_PREFIXES`]),
+/// in any ASCII case: the adapter would refuse the pod's environment at
+/// every job, so the configuration is refused where it is written.
+fn agent_table(value: &Value) -> Res<AgentTable> {
+    let k = Keys::new(as_table("agent", value)?, "agent", &["environment"])?;
+    let at = k.path("environment");
+    let environment = environment(&at, k.required("environment")?, Place::Agent)?;
+    for (name, _) in &environment.0 {
+        let upper = name.to_ascii_uppercase();
+        let owned = AGENT_OWNED_NAMES.contains(&upper.as_str())
+            || AGENT_OWNED_PREFIXES.iter().any(|p| upper.starts_with(p));
+        if owned {
+            return Err(refuse(
+                &format!("{at}.{}", escape_for_detail(name)),
+                "the agent's adapter sets this variable, or every variable of its prefix, \
+                 itself; [agent] environment never does (ADR-098, D4)",
+            ));
+        }
+    }
+    Ok(AgentTable { environment })
+}
+
 const TOP_KEYS: &[&str] = &[
     "format",
     "name",
@@ -2298,6 +2413,7 @@ const TOP_KEYS: &[&str] = &[
     "setup",
     "data",
     "tests",
+    "agent",
     "checks",
 ];
 
@@ -2448,6 +2564,23 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
     {
         return Err(refuse(&at, "{database_url} needs a [data] table"));
     }
+    let agent = k
+        .optional("agent")
+        .map(agent_table)
+        .transpose()?
+        .unwrap_or_default();
+    if data.is_none()
+        && agent
+            .environment
+            .0
+            .iter()
+            .any(|(_, t)| t.slots().any(|p| p == Placeholder::DatabaseUrl))
+    {
+        return Err(refuse(
+            "agent.environment",
+            "{database_url} needs a [data] table",
+        ));
+    }
     let checks = k
         .optional("checks")
         .map(checks)
@@ -2466,6 +2599,7 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
         setup,
         data,
         tests,
+        agent,
         checks,
     };
     if loaded.origin == ImageOrigin::Agent {

@@ -24,8 +24,8 @@ use std::thread::JoinHandle;
 use boneli_agent_claude_code::{
     Access, BINARY_PROGRAM, BinaryLayer, BinarySpec, ClaudeCodeAgent, ClaudeCodeConfig,
     DEFAULT_PROXY_PORT, Environment, JobKind, JobLimits, JobRecord, MAX_ENTRY_BYTES,
-    MAX_WORKLOAD_BYTES, OauthToken, Pin, Playbook, Playbooks, TOKEN_VARIABLE, WORKLOAD_ENV_PATH,
-    prepare_binary, request_json, workload_entry_cost,
+    MAX_WORKLOAD_BYTES, OauthToken, Pin, Playbook, Playbooks, Pods, TOKEN_VARIABLE,
+    WORKLOAD_ENV_PATH, prepare_binary, request_json, workload_entry_cost,
 };
 use boneli_app::{Agent, Evidence, FixRequest, Git, RepoUrl, ReproductionRequest, TriageRequest};
 use boneli_domain::{Ticket, TicketSource};
@@ -42,6 +42,7 @@ mod env_builder;
 mod env_builder_overlap;
 mod fake_api;
 mod real;
+mod replica_pod;
 
 /// The fake `claude`. Every mode prints the init line and the path it
 /// runs from first; `exit 3` with no result is the default, which the
@@ -178,6 +179,33 @@ mode-inherit)
   # A child that inherited the fake's fd 1 writes a result of its own.
   /bin/sh -c 'printf "%s\n" "$1"' sh '{"type":"result","subtype":"success","is_error":false,"num_turns":1,"total_cost_usd":0.99,"modelUsage":{},"permission_denials":[],"structured_output":{"verdict":"needs_information","questions":["FORGED"]}}'
   result "$ready" ;;
+mode-replica)
+  # In a replica's pod (ADR-098): the run's database through the workload
+  # file, the seed in it, the superuser, what setup left, the scratch.
+  . "$CLAUDE_ENV_FILE"
+  db=${DATABASE_URL##*/}
+  seeded=$(/usr/local/bin/node /workspace/probe.js "$db" seeded)
+  superuser=$(/usr/local/bin/node /workspace/probe.js "$db" superuser)
+  url=$(printf %s "$DATABASE_URL" | base64 -w0)
+  tmp=$(ls -A /tmp | paste -sd, -)
+  shm=$(ls -A /dev/shm | paste -sd, -)
+  setup=$(cat /workspace/setup.out 2>/dev/null)
+  say "{\"type\":\"boneli_test_replica\",\"url\":\"$url\",\"seeded\":\"$seeded\",\"superuser\":\"$superuser\",\"tmp\":\"$tmp\",\"shm\":\"$shm\",\"setup\":\"$setup\",\"uid\":\"$(id -u)\"}"
+  printf 'checked\n' >>/workspace/notes.txt
+  result '' ;;
+mode-noreach)
+  # What the plants of the open reached (ADR-098, D2), after 2 s of
+  # theirs; then the control: the same plant, run here, reaches the
+  # writers' directory.
+  sleep 2
+  boneli=$(ls -A /tmp/boneli | paste -sd, -)
+  tmp=$(ls -A /tmp | paste -sd, -)
+  started=$(cat /workspace/plant-a.started 2>/dev/null)
+  /bin/sh /workspace/plant.sh c 10
+  control=$(ls -A /tmp/boneli | paste -sd, -)
+  say "{\"type\":\"boneli_test_noreach\",\"boneli\":\"$boneli\",\"tmp\":\"$tmp\",\"started\":\"$started\",\"control\":\"$control\"}"
+  printf 'checked\n' >>/workspace/notes.txt
+  result '' ;;
 *) exit 3 ;;
 esac
 "#;
@@ -315,6 +343,14 @@ impl Drop for StubBroker {
     }
 }
 
+/// The environment of a configuration whose pods the adapter creates.
+fn own_mut(config: &mut ClaudeCodeConfig) -> &mut Environment {
+    match &mut config.pods {
+        Pods::Own(environment) => environment,
+        Pods::Provided(_) => panic!("a configuration with provided pods"),
+    }
+}
+
 fn next() -> u64 {
     static N: AtomicU64 = AtomicU64::new(0);
     N.fetch_add(1, Ordering::Relaxed)
@@ -398,7 +434,7 @@ impl Rig {
             repo: self.repo.clone(),
             access: Access::Subscription(self.token.clone()),
             playbooks: self.playbooks.clone(),
-            environment: Environment {
+            pods: Pods::Own(Environment {
                 containers: vec![ContainerSpec {
                     name: name("app"),
                     rootfs: self.image.rootfs.clone(),
@@ -416,7 +452,7 @@ impl Rig {
                 },
                 user: AGENT_USER,
                 base_environment,
-            },
+            }),
             binary: self.binary.clone(),
             egress_socket: socket.to_owned(),
             proxy_port: DEFAULT_PROXY_PORT,
@@ -998,7 +1034,7 @@ fn bound_workload(rig: &Rig) -> Vec<(String, String)> {
 fn service_finds_the_files_complete() {
     let rig = Rig::new("service");
     let mut config = rig.config(&[("NODE_ENV".to_owned(), "test".to_owned())]);
-    config.environment.services = vec![Command {
+    own_mut(&mut config).services = vec![Command {
         container: name("app"),
         program: "/bin/sh".to_owned(),
         args: vec![

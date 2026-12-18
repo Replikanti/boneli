@@ -20,7 +20,7 @@ use crate::fake::{
 };
 use crate::fake_http::{FakeHttp, Reply, Shared};
 use crate::pod::{
-    ArtifactFetch, CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS,
+    AgentExtra, ArtifactFetch, CAT, DataAdapter, DataPlan, EGRESS_BROKER, FIND, HEALTH_INTERVAL_MS,
     NOT_REGULAR, PROBE_APPEND, PROBE_CREATE, PROBE_LOOK, PROBE_LOOK_ABSENT, PROBE_NOT_LEFT,
     PROBE_REMOVE, PROBE_ROOT, PROBE_START, Parts, PartsProblem, READ_REGULAR, RESET_NAME,
     RESET_SCRIPT, RM, ReplicaPods, SMALL_OUTPUT_BYTES, TOOL_WALL_MS,
@@ -7657,4 +7657,287 @@ fn locked_pod_without_services_opens() {
             .any(|c| matches!(c, Call::Start { .. }))
     );
     assert_eq!(lock_counts(&execs_since(&rig, 0)), (0, 0, 0));
+}
+
+// --------------------------------------------- agent job pods (ADR-098)
+
+/// The binary's layer an agent job's pod gets besides the sealed one.
+const BINARY_LAYER: &str = "claude-binary";
+
+/// The extra of the tests: 2 GiB and 32 tasks.
+const EXTRA: AgentExtra = AgentExtra {
+    memory_bytes: 2 << 30,
+    processes: 32,
+};
+
+/// Opens the agent job's pod of `prepared` with the egress broker, the
+/// binary's layer and [`EXTRA`].
+fn open_agent(rig: &Rig, prepared: &boneli_app::PreparedId) -> Result<ReplicaPodId, ReplicaError> {
+    rig.sandbox.add_layer(BINARY_LAYER);
+    rig.pods.open_agent(
+        prepared,
+        &workspace(),
+        vec![broker(EGRESS_BROKER)],
+        vec![boneli_app::LayerRef::new(String::from(BINARY_LAYER))],
+        EXTRA,
+    )
+}
+
+/// The spec of the last create.
+fn last_spec(rig: &Rig) -> boneli_app::SandboxSpec {
+    rig.sandbox
+        .calls()
+        .into_iter()
+        .rev()
+        .find_map(|c| match c {
+            Call::Create(spec) => Some(spec),
+            _ => None,
+        })
+        .expect("a create")
+}
+
+/// An agent job's pod of [`open_scratch`] gets its scratch emptied after
+/// setup and once its open is done, as a `Verify` pod's: when
+/// `open_agent` returns, the first container's `/tmp` and `/dev/shm` hold
+/// only the folder the configuration names, empty, and its runs see
+/// none of what the open wrote, so its baseline is green (ADR-098, D2).
+#[test]
+fn agent_pod_starts_with_empty_scratch() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&open_scratch()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    let pod = open_agent(&rig, &prepared).expect("open the agent's pod");
+    let execs = execs_since(&rig, from);
+    assert_eq!(execs.iter().filter(|(c, _)| is_reset(c)).count(), 2);
+    let (last, _) = execs.last().expect("an exec");
+    assert!(is_reset(last), "{last:?}");
+    assert_eq!(last.args, reset_args(&["/tmp/home"]));
+    let sandbox = rig.pods.sandbox(&pod).expect("sandbox");
+    assert_eq!(
+        rig.sandbox.scratch(sandbox.as_str()),
+        Some((Vec::new(), vec![String::from("/tmp/home")]))
+    );
+    let report = rig
+        .pods
+        .test(&pod, &run("agent"), &Selection::Baseline)
+        .expect("baseline");
+    assert!(report.green, "{report:?}");
+    rig.pods.close(&pod).expect("close");
+    // A plain `Agent` pod of the same configuration still keeps them.
+    let pod = rig
+        .pods
+        .open(
+            &prepared,
+            Phase::Agent,
+            &workspace(),
+            vec![broker("gateway")],
+        )
+        .expect("a plain Agent pod");
+    let sandbox = rig.pods.sandbox(&pod).expect("sandbox");
+    let (entries, _) = rig.sandbox.scratch(sandbox.as_str()).expect("live");
+    assert!(entries.iter().any(|e| e == "/tmp/setup"), "{entries:?}");
+}
+
+/// An agent job's pod is not locked and ends no session: it keeps the
+/// superuser, which a plain `Agent` pod keeps (ADR-092, D3), though it is
+/// reset as a `Verify` pod is.
+#[test]
+fn agent_job_pod_keeps_the_superuser() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&green()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    let pod = open_agent(&rig, &prepared).expect("open the agent's pod");
+    let execs = execs_since(&rig, from);
+    assert_eq!(lock_counts(&execs), (0, 0, 1));
+    assert_eq!(execs.iter().filter(|(c, _)| is_reset(c)).count(), 2);
+    rig.pods.close(&pod).expect("close");
+    // A second service in the data container, which a locked pod refuses
+    // (ADR-092, D5), leaves an agent job's pod alone: it locks nothing.
+    let rig = Rig::new();
+    let prepared = rig.prepare(&second_service_in_data(true)).expect("prepare");
+    let pod = open_agent(&rig, &prepared).expect("no lock, no D5 rule");
+    rig.pods.close(&pod).expect("close");
+}
+
+/// A service in the first container refuses an agent job's pod before it
+/// exists, as it refuses a `Verify` pod; the layer stays releasable, and
+/// a plain `Agent` pod still opens (ADR-098, D2).
+#[test]
+fn agent_pod_refuses_a_first_container_service() {
+    let rig = Rig::new();
+    let config = edited(
+        "name = \"postgres\"\ncontainer = \"db\"",
+        "name = \"postgres\"\ncontainer = \"app\"",
+    );
+    let prepared = rig.prepare(&config).expect("prepare");
+    let creates = rig.sandbox.creates();
+    let got = open_agent(&rig, &prepared);
+    assert!(
+        matches!(&got, Err(ReplicaError::Config { detail })
+            if detail.starts_with("service 0 runs in the container \"app\"")
+                && detail.contains("no agent job's pod (ADR-098, D2)")),
+        "{got:?}"
+    );
+    assert_eq!(rig.sandbox.creates(), creates, "no pod was created");
+    let pod = rig
+        .pods
+        .open(&prepared, Phase::Agent, &workspace(), Vec::new())
+        .expect("a plain Agent pod opens");
+    rig.pods.close(&pod).expect("close");
+    rig.pods.release(&prepared).expect("release");
+    assert_eq!(rig.sandbox.live_layers(), 1, "the binary's layer alone");
+}
+
+/// The pod's limits are `[limits.run]` plus the extra in memory and
+/// tasks, every other field as it is; its layers the sealed one, then the
+/// extra ones; its phase `Agent` and its brokers those given. An extra
+/// that overflows is the host's failure before any pod, and the layer
+/// stays releasable (ADR-098, D3).
+#[test]
+fn agent_pod_limits_add_the_overhead() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&green()).expect("prepare");
+    let pod = rig
+        .pods
+        .open(&prepared, Phase::Agent, &workspace(), Vec::new())
+        .expect("a plain Agent pod");
+    let plain = last_spec(&rig);
+    rig.pods.close(&pod).expect("close");
+    let pod = open_agent(&rig, &prepared).expect("open the agent's pod");
+    let spec = last_spec(&rig);
+    assert_eq!(spec.phase, Phase::Agent);
+    assert_eq!(spec.brokers, [broker(EGRESS_BROKER)]);
+    let mut layers = plain.dependencies.clone();
+    layers.push(boneli_app::LayerRef::new(String::from(BINARY_LAYER)));
+    assert_eq!(spec.dependencies, layers);
+    assert_eq!(
+        spec.limits,
+        PodLimits {
+            memory_bytes: plain.limits.memory_bytes + EXTRA.memory_bytes,
+            processes: plain.limits.processes + EXTRA.processes,
+            ..plain.limits
+        }
+    );
+    rig.pods.close(&pod).expect("close");
+    // An extra of 0 gives `[limits.run]` as it is.
+    let pod = rig
+        .pods
+        .open_agent(
+            &prepared,
+            &workspace(),
+            Vec::new(),
+            Vec::new(),
+            AgentExtra {
+                memory_bytes: 0,
+                processes: 0,
+            },
+        )
+        .expect("an agent pod without extra");
+    assert_eq!(last_spec(&rig).limits, plain.limits);
+    assert_eq!(last_spec(&rig).dependencies, plain.dependencies);
+    rig.pods.close(&pod).expect("close");
+    for (extra, field) in [
+        (
+            AgentExtra {
+                memory_bytes: u64::MAX,
+                processes: 1,
+            },
+            "memory",
+        ),
+        (
+            AgentExtra {
+                memory_bytes: 1,
+                processes: u32::MAX,
+            },
+            "processes",
+        ),
+    ] {
+        let creates = rig.sandbox.creates();
+        let got = rig
+            .pods
+            .open_agent(&prepared, &workspace(), Vec::new(), Vec::new(), extra);
+        assert!(
+            matches!(&got, Err(ReplicaError::Failed { detail, origin: FaultOrigin::Host, .. })
+                if detail.contains(field) && detail.contains("overflow")),
+            "{got:?}"
+        );
+        assert_eq!(rig.sandbox.creates(), creates, "no pod was created");
+    }
+    rig.pods.release(&prepared).expect("release");
+}
+
+/// `agent_environment` renders `[agent] environment` with the run's
+/// copy, the one `run_data` and the run's tests take; an environment
+/// without `{database_url}` makes no copy (ADR-098, D4).
+#[test]
+fn agent_environment_renders_the_runs_copy() {
+    let rig = Rig::new();
+    let config = operator(&format!(
+        "{HEAD}{}\n[agent]\nenvironment = {{ DATABASE_URL = \"{{database_url}}\", TZ = \"UTC\" }}\n",
+        green_suites()
+    ));
+    let prepared = rig.prepare(&config).expect("prepare");
+    let pod = open_agent(&rig, &prepared).expect("open the agent's pod");
+    let env = rig
+        .pods
+        .agent_environment(&pod, &run("a"))
+        .expect("the environment");
+    let url = rig
+        .pods
+        .run_data(&pod, &run("a"))
+        .expect("run data")
+        .database_url
+        .expect("a URL");
+    assert_eq!(
+        env,
+        [
+            (String::from("DATABASE_URL"), url.clone()),
+            (String::from("TZ"), String::from("UTC"))
+        ]
+    );
+    let copies = rig
+        .data
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .copies
+        .len();
+    assert_eq!(copies, 1, "one copy for the run");
+    // Another run gets its own copy.
+    let other = rig
+        .pods
+        .agent_environment(&pod, &run("b"))
+        .expect("the environment");
+    assert_ne!(other[0].1, url);
+    rig.pods.close(&pod).expect("close");
+    // No `{database_url}`: no copy, and none for a configuration
+    // without `[agent]` either.
+    for config in [
+        operator(&format!(
+            "{HEAD}{}\n[agent]\nenvironment = {{ TZ = \"UTC\" }}\n",
+            green_suites()
+        )),
+        green(),
+    ] {
+        let rig = Rig::new();
+        let prepared = rig.prepare(&config).expect("prepare");
+        let pod = open_agent(&rig, &prepared).expect("open the agent's pod");
+        let env = rig
+            .pods
+            .agent_environment(&pod, &run("a"))
+            .expect("the environment");
+        assert!(env.iter().all(|(n, _)| n == "TZ"), "{env:?}");
+        let copies = rig
+            .data
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .copies
+            .len();
+        assert_eq!(copies, 0, "no copy");
+        rig.pods.close(&pod).expect("close");
+    }
+    assert!(matches!(
+        rig.pods
+            .agent_environment(&ReplicaPodId::new(String::from("pod-x")), &run("a")),
+        Err(ReplicaError::UnknownPod)
+    ));
 }
