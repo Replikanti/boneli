@@ -5336,6 +5336,17 @@ fn agent_environment_is_optional() {
     let none = accepted(VALID);
     assert!(none.agent.environment.0.is_empty());
     assert_eq!(accepted(&with_agent("{}")), none);
+    // The canonical writer leaves an empty table out, as it loaded.
+    for text in [VALID.to_owned(), with_agent("{}")] {
+        let rendered = crate::render::render(&accepted(&text));
+        assert!(!rendered.contains("[agent]"), "{rendered}");
+        assert_eq!(accepted(&rendered), none);
+    }
+    let rendered = crate::render::render(&accepted(&with_agent(r#"{ TZ = "UTC" }"#)));
+    assert!(
+        rendered.contains("\n[agent]\nenvironment = { TZ = \"UTC\" }\n"),
+        "{rendered}"
+    );
     refused_at(&format!("{VALID}\n\n[agent]\n"), "agent");
     refused_at(
         &format!("{VALID}\n\n[agent]\nenvironment = {{}}\nmemory_bytes = 1\n"),
@@ -5439,4 +5450,49 @@ fn shipped_replicas_have_agent_environments() {
             }
         }
     }
+}
+
+/// A folder the scratch reset would make at or beneath the agent
+/// adapter's own folder is refused at load, naming its key (ADR-098, D4):
+/// the reset at the end of an agent job's open would make it, and every
+/// agent job would then fail at the adapter's first writer.
+#[test]
+fn scratch_folders_beside_the_agent_files_are_refused() {
+    let junit =
+        |path: &str| valid_with(r#"junit = "/tmp/junit.xml""#, &format!("junit = {path:?}"));
+    for path in ["/tmp/boneli/junit.xml", "/tmp/boneli/r/junit.xml"] {
+        let detail = refused_at(&junit(path), "tests.junit");
+        assert!(
+            detail.contains("/tmp/boneli") && detail.contains("ADR-098, D4"),
+            "{detail}"
+        );
+    }
+    refused_at(
+        &scratch_config(Some("/tmp/boneli"), None, None),
+        "tests.suite[0].environment.HOME",
+    );
+    refused_at(
+        &scratch_config(None, Some("/tmp/boneli/t"), None),
+        "tests.suite[0].environment.TMPDIR",
+    );
+    refused_at(
+        &scratch_config(None, None, Some("/tmp/boneli/home")),
+        "checks.lint.environment.HOME",
+    );
+    // Neighbours, and a report file named like the folder, make no
+    // folder there and load.
+    assert_eq!(
+        scratch_folders_of(&junit("/tmp/bonelix/junit.xml")),
+        ["/tmp/bonelix"]
+    );
+    assert!(scratch_folders_of(&junit("/tmp/boneli")).is_empty());
+    assert_eq!(
+        scratch_folders_of(&scratch_config(
+            Some("/tmp/boneli2"),
+            Some("/dev/shm/boneli"),
+            None
+        )),
+        ["/dev/shm/boneli", "/tmp/boneli2"]
+    );
+    assert_eq!(crate::config::AGENT_FILES_DIR, "/tmp/boneli");
 }

@@ -156,8 +156,9 @@ pod as `Replica::open` does, with:
 The database server is not locked (ADR-092 D3 keeps the superuser in
 agent pods). #324 (PR #331) made one predicate decide both the reset and the lock;
 `open_pod` now keeps two: `locks` (a `Verify` pod or the tally's broker,
-as before) decides the lock, the session end and ADR-092 D5's one-service
-rule, and `empties` (`locks` or an agent job's pod) decides the reset and
+as before) decides the lock, the session end, ADR-092 D5's one-service
+rule and ADR-097 D3's rules for a locked pod (a declared server, the
+`[data] environment` keys, no step in `[data] container`), and `empties` (`locks` or an agent job's pod) decides the reset and
 the first-container rule. `Replica::open` keeps its behaviour, and the
 clauses `agent-pods-keep-open-scratch` and `tally-pods-see-no-open-scratch`
 do not change.
@@ -165,8 +166,13 @@ do not change.
 `ReplicaPods::agent_environment(pod, run)` renders `[agent] environment`
 (D4) with the run's copy, made on its first use as `run_data` makes it,
 and makes no copy for a table that names no `{database_url}`. The
-provider adds it to the first container's image `Env`. `Replica::sandbox`
-and `Replica::close` serve the rest.
+provider lays it over the first container's image `Env`
+(`overlay_environment`): **a name both set takes the `[agent]` value**, in
+the image's place, and every name comes once. The agent's adapter refuses
+a name given twice (ADR-053 D5), so a plain concatenation would fail every
+job of a replica whose `[agent]` sets a name the image sets too, `PATH`
+on `node` for one (review of this PR); with the overlay, D4's "`PATH`
+passes" holds. `Replica::sandbox` and `Replica::close` serve the rest.
 
 ### D4. `[agent] environment`
 
@@ -181,6 +187,14 @@ environment = { DATABASE_URL = "{database_url}", TZ = "UTC", CI = "true" }
   the argument and variable-name bounds); its one placeholder is
   `{database_url}`, the job's own copy, and it needs `[data]`; `{{` and
   `}}` are literal braces.
+- No folder the scratch reset makes (the parent of `[tests] junit`, a
+  literal `HOME` or `TMPDIR` of a suite or a code check, ADR-086 D2) may
+  lie at or beneath `/tmp/boneli` (`AGENT_FILES_DIR`, a copy of the
+  folder of the adapter's request): the reset at the end of an agent
+  job's open would make it, and the first writer, which creates that
+  folder under `set -C`, would fail every agent job with a detail that
+  names the writer, not the configuration (review of this PR). The
+  loader refuses such a configuration at the key that names the folder.
 - Refused names, in any ASCII case: the runner's proxy variables (refused
   everywhere already) and every name the agent's adapter owns: the names
   it sets on the claude exec (`HOME` and `TMPDIR` among them), its
@@ -190,9 +204,12 @@ environment = { DATABASE_URL = "{database_url}", TZ = "UTC", CI = "true" }
   at every job; the format refuses it where it is written. `PATH` passes,
   and the adapter's `PATH` rule judges it.
 - `boneli-replica-toml` cannot depend on the adapter, so it keeps its own
-  copy (`AGENT_OWNED_NAMES`, `AGENT_OWNED_PREFIXES`); the acceptance test
-  `agent_owned_names_match_the_adapter`, in every `cargo test`, requires
-  the two to be equal.
+  copy (`AGENT_OWNED_NAMES`, `AGENT_OWNED_PREFIXES`, `AGENT_FILES_DIR`);
+  the acceptance test `agent_owned_names_match_the_adapter`, in every
+  `cargo test`, requires each to equal the adapter's. The adapter's check
+  refuses by the very lists it exports (`owned_environment_names`,
+  `OWNED_ENVIRONMENT_PREFIXES`), so the comparison is with what it
+  enforces.
 - The canonical writer renders `[agent]` before `[checks.*]`, only when
   the table has a variable, so `adopt`'s reload compares equal; an
   agent's configuration may carry it.

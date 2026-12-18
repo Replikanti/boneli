@@ -3097,10 +3097,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `boneli-replica-toml`: `ReplicaPods::open_agent` (the extra layers after
   the sealed one, `[limits.run]` plus an `AgentExtra` by `checked_add`, no
   service in the first container, the scratch emptied after setup and at
-  the end of the open, the superuser kept) and `agent_environment`, and
-  the optional `[agent] environment` table (`{database_url}` only, no name
-  the agent's adapter owns in any ASCII case), set in the three shipped
-  replicas and the fixture. Acceptance: `agent::replica_pod::in_replica_pod`,
+  the end of the open, the superuser kept), `agent_environment` and
+  `overlay_environment` (the `[agent]` table laid over the image's `Env`,
+  a name both set taking the `[agent]` value once), and the optional
+  `[agent] environment` table (`{database_url}` only, no name the agent's
+  adapter owns in any ASCII case), set in the three shipped replicas and
+  the fixture. The loader refuses a report folder or a literal suite or
+  check `HOME`/`TMPDIR` at or beneath `/tmp/boneli`, the agent adapter's
+  own folder (`AGENT_FILES_DIR`), which the scratch reset would make. Acceptance: `agent::replica_pod::in_replica_pod`,
   `agent::replica_pod::no_process_reaches_the_writers` and
   `agent::real::real_claude_in_a_replica_pod` (T14).
 

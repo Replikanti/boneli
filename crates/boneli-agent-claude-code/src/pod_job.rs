@@ -88,8 +88,10 @@ pub struct JobPod {
     /// Its first container, which holds the workspace; the writers and
     /// claude run in it.
     pub container: ContainerName,
-    /// Its base environment: the first container's image `Env` and the
-    /// replica's `[agent] environment`. The adapter checks it under
+    /// Its base environment: the first container's image `Env` with the
+    /// replica's `[agent] environment` laid over it, each name once (a
+    /// name both set takes the `[agent]` value; ADR-098, D3), since a name
+    /// given twice is refused. The adapter checks it under
     /// ADR-053 D5's rules for every job before the writers run; a refused
     /// entry fails the job before claude, at cost 0.
     pub base_environment: Vec<(String, String)>,

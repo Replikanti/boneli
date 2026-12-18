@@ -51,7 +51,7 @@ pub mod verdict;
 pub use config::{Arch, Config, LoadPolicy, load};
 pub use pod::{
     AgentExtra, ArtifactFetch, DataAdapter, DataFactory, DataPlan, EGRESS_BROKER, Parts,
-    PartsProblem, ReplicaPods,
+    PartsProblem, ReplicaPods, overlay_environment,
 };
 
 use boneli_app::{ReplicaConfig, ReplicaError};

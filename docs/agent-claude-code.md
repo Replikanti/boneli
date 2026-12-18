@@ -151,12 +151,14 @@ copy, the binary's layer added, `[limits.run]` plus the root's extra for
 claude) and closes it after the job. The environment job always runs in
 a pod of its own (`Pods::Own`).
 
-- **The base environment** is the first container's image `Env` plus the
-  replica's `[agent] environment`, `{database_url}` the job's own copy. It
+- **The base environment** is the first container's image `Env` with the
+  replica's `[agent] environment` laid over it (a name both set takes the
+  `[agent]` value, `PATH` included), `{database_url}` the job's own copy. It
   is checked for every job before the writers, under the rules above; a
   refused entry fails the job before claude, at cost 0. The format refuses
   every name the adapter owns already, in any ASCII case, and any name
-  beginning with `ANTHROPIC_` or `CLAUDE_`.
+  beginning with `ANTHROPIC_` or `CLAUDE_`, and a report folder or a
+  literal `HOME` or `TMPDIR` at or beneath `/tmp/boneli`.
 - **`HOME` is the adapter's**: the agent's commands get
   `/tmp/boneli/home`, writable, from the workload file's first line, and
   no `[agent]` entry can set it. A suite whose configuration sets another

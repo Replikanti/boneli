@@ -181,7 +181,9 @@ mode-inherit)
   result "$ready" ;;
 mode-replica)
   # In a replica's pod (ADR-098): the run's database through the workload
-  # file, the seed in it, the superuser, what setup left, the scratch.
+  # file, the seed in it, the superuser, what setup left, the scratch,
+  # and claude's own PATH, the [agent] value laid over the image's.
+  path=$PATH
   . "$CLAUDE_ENV_FILE"
   db=${DATABASE_URL##*/}
   seeded=$(/usr/local/bin/node /workspace/probe.js "$db" seeded)
@@ -190,7 +192,7 @@ mode-replica)
   tmp=$(ls -A /tmp | paste -sd, -)
   shm=$(ls -A /dev/shm | paste -sd, -)
   setup=$(cat /workspace/setup.out 2>/dev/null)
-  say "{\"type\":\"boneli_test_replica\",\"url\":\"$url\",\"seeded\":\"$seeded\",\"superuser\":\"$superuser\",\"tmp\":\"$tmp\",\"shm\":\"$shm\",\"setup\":\"$setup\",\"uid\":\"$(id -u)\"}"
+  say "{\"type\":\"boneli_test_replica\",\"url\":\"$url\",\"seeded\":\"$seeded\",\"superuser\":\"$superuser\",\"tmp\":\"$tmp\",\"shm\":\"$shm\",\"setup\":\"$setup\",\"uid\":\"$(id -u)\",\"path\":\"$path\"}"
   printf 'checked\n' >>/workspace/notes.txt
   result '' ;;
 mode-noreach)

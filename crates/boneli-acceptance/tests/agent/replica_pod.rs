@@ -128,9 +128,24 @@ pub(super) fn fixture_with(setup: &str, data: &str) -> String {
     let text = fixture_config();
     assert_eq!(text.matches("\n[data]\n").count(), 1, "the fixture moved");
     assert_eq!(text.matches("\n[tests]\n").count(), 1, "the fixture moved");
+    assert_eq!(text.matches(AGENT_TABLE).count(), 1, "the fixture moved");
     text.replacen("\n[data]\n", &format!("\n{setup}[data]\n"), 1)
         .replacen("\n[tests]\n", &format!("\n{data}[tests]\n"), 1)
+        .replacen(
+            AGENT_TABLE,
+            &format!(
+                "[agent]\nenvironment = {{ DATABASE_URL = \"{{database_url}}\", PATH = {AGENT_PATH:?} }}"
+            ),
+            1,
+        )
 }
+
+/// The fixture's `[agent]` table.
+const AGENT_TABLE: &str = "[agent]\nenvironment = { DATABASE_URL = \"{database_url}\" }";
+
+/// The `PATH` the tests' `[agent]` table sets, which node's image `Env`
+/// sets too: laid over it, it comes once (ADR-098, D3).
+pub(super) const AGENT_PATH: &str = "/usr/local/bin:/usr/bin:/bin";
 
 /// The probe of `mode-replica`: the simple query of the verifier's tests
 /// on the database `argv[2]`, `seeded` (the seed's row is in the copy) or
@@ -247,8 +262,8 @@ impl JobPods for ReplicaJobs {
             .unwrap_or_else(PoisonError::into_inner)
             .push((sandbox.clone(), pod.clone()));
         let run = RunId::new(format!("agent-{}", next()));
-        let mut base_environment = self.node_env.clone();
-        base_environment.extend(
+        let base_environment = boneli_replica_toml::overlay_environment(
+            &self.node_env,
             self.pods
                 .agent_environment(&pod, &run)
                 .map_err(|e| e.to_string())?,
@@ -522,6 +537,21 @@ fn in_replica_pod() {
         "{url}"
     );
     assert_eq!(decoded(seen, "url"), url);
+    // node's image sets PATH too; the [agent] value replaced it, once.
+    assert!(
+        rig.node_env
+            .iter()
+            .any(|(n, v)| n == "PATH" && v != AGENT_PATH),
+        "{:?}",
+        rig.node_env
+    );
+    let paths: Vec<&str> = given[0]
+        .iter()
+        .filter(|(n, _)| n == "PATH")
+        .map(|(_, v)| v.as_str())
+        .collect();
+    assert_eq!(paths, [AGENT_PATH]);
+    assert_eq!(field(seen, "path"), AGENT_PATH);
     assert_eq!(field(seen, "seeded"), "ok");
     assert_eq!(field(seen, "superuser"), "ok");
     assert_eq!(field(seen, "setup"), "set-up");
@@ -656,9 +686,10 @@ fn no_process_reaches_the_writers() {
     );
 }
 
-/// The replica format's copy of the names the agent's adapter owns
-/// (`[agent] environment`, ADR-098 D4) is the adapter's own list: a test
-/// with no host, run by every `cargo test`.
+/// The replica format's copies of what the agent's adapter owns (the
+/// names and prefixes `[agent] environment` refuses, the folder no scratch
+/// folder may lie in; ADR-098 D4) are the adapter's own: a test with no
+/// host, run by every `cargo test`.
 #[test]
 fn agent_owned_names_match_the_adapter() {
     let adapter = boneli_agent_claude_code::owned_environment_names();
@@ -668,7 +699,22 @@ fn agent_owned_names_match_the_adapter() {
         .collect();
     assert_eq!(format, adapter);
     assert_eq!(
-        boneli_replica_toml::config::AGENT_OWNED_PREFIXES,
-        boneli_agent_claude_code::OWNED_ENVIRONMENT_PREFIXES
+        boneli_replica_toml::config::AGENT_OWNED_PREFIXES[..],
+        boneli_agent_claude_code::OWNED_ENVIRONMENT_PREFIXES[..]
     );
+    // The folder no scratch folder may lie in holds every file of the
+    // adapter's own in the pod.
+    let dir = boneli_replica_toml::config::AGENT_FILES_DIR;
+    assert_eq!(
+        boneli_agent_claude_code::REQUEST_PATH
+            .rsplit_once('/')
+            .map(|(d, _)| d),
+        Some(dir)
+    );
+    for path in [
+        boneli_agent_claude_code::WORKLOAD_ENV_PATH,
+        boneli_agent_claude_code::COMMANDS_HOME,
+    ] {
+        assert!(path.starts_with(&format!("{dir}/")), "{path}");
+    }
 }

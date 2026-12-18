@@ -770,10 +770,6 @@ impl fmt::Display for EnvironmentProblem {
 /// The proxy variables, matched in any ASCII case.
 const PROXY_NAMES: [&str; 4] = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"];
 
-/// The prefixes of Claude Code's and Anthropic's own variables, matched in
-/// any ASCII case.
-const OWNED_PREFIXES: [&str; 2] = ["anthropic_", "claude_"];
-
 /// The variables bash 5.2 makes readonly ("Bash Variables" of the bash
 /// manual; `node:22` has 5.2.15): exporting one fails and prints an error
 /// before every command of the agent's shell.
@@ -875,7 +871,9 @@ pub(crate) fn split_base_environment(
         let folded = name.to_ascii_lowercase();
         if owned.contains(&folded)
             || PROXY_NAMES.contains(&folded.as_str())
-            || OWNED_PREFIXES.iter().any(|p| folded.starts_with(p))
+            || OWNED_ENVIRONMENT_PREFIXES
+                .iter()
+                .any(|p| name.to_ascii_uppercase().starts_with(p))
         {
             return Err(EnvironmentProblem::Owned { name: name.clone() });
         }
@@ -986,7 +984,9 @@ fn workload_line(name: &str, value: &str) -> String {
 
 /// The prefixes of Claude Code's and Anthropic's own variables in ASCII
 /// upper case: no base environment name may begin with one, in any ASCII
-/// case ([`split_base_environment`]).
+/// case. [`split_base_environment`] refuses by this list itself, so the
+/// format's copy that `boneli-replica-toml` keeps is compared with the
+/// list the adapter enforces (ADR-098, D4).
 pub const OWNED_ENVIRONMENT_PREFIXES: [&str; 2] = ["ANTHROPIC_", "CLAUDE_"];
 
 /// Every name a base environment entry of the agent's pod may not have, in

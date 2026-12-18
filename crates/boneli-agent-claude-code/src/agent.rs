@@ -2330,6 +2330,11 @@ pub(crate) mod tests {
         opened: Mutex<Vec<Opened>>,
         closed: Mutex<Vec<SandboxId>>,
         fail_close: bool,
+        /// `open` fails with this text, `TOKEN` replaced by the token.
+        fail_open: Option<&'static str>,
+        /// A failed `close`'s text, `TOKEN` replaced by the token.
+        close_says: Option<&'static str>,
+        token: String,
     }
 
     impl crate::JobPods for Provider {
@@ -2341,6 +2346,9 @@ pub(crate) mod tests {
             egress: boneli_app::Broker,
         ) -> Result<crate::JobPod, String> {
             lock(&self.sandbox.log).push("open".to_owned());
+            if let Some(says) = self.fail_open {
+                return Err(says.replace("TOKEN", &self.token));
+            }
             lock(&self.opened).push(Opened {
                 job,
                 workspace: workspace.as_bytes().to_vec(),
@@ -2382,7 +2390,10 @@ pub(crate) mod tests {
             lock(&self.closed).push(pod.clone());
             self.sandbox.destroy(pod).map_err(|e| e.to_string())?;
             if self.fail_close {
-                return Err("the replica pod's copy could not be removed".to_owned());
+                return Err(self
+                    .close_says
+                    .unwrap_or("the replica pod's copy could not be removed")
+                    .replace("TOKEN", &self.token));
             }
             Ok(())
         }
@@ -2461,6 +2472,9 @@ pub(crate) mod tests {
             opened: Mutex::new(Vec::new()),
             closed: Mutex::new(Vec::new()),
             fail_close: false,
+            fail_open: None,
+            close_says: None,
+            token: token.clone(),
         };
         edit(&mut provider, &mut sandbox);
         let sandbox = Arc::new(sandbox);
@@ -2618,6 +2632,45 @@ pub(crate) mod tests {
     /// A `close` that fails fails a job that was good otherwise, naming
     /// the error, charged what it cost and naming its transcript, as a
     /// failed `destroy` does (ADR-053, D10).
+    /// A provider's `open` and `close` errors reach the job's detail
+    /// redacted: one that holds the token never shows it, on the path
+    /// before any pod, after a good job and after a failed writer.
+    #[test]
+    fn provider_errors_never_show_the_token() {
+        let says = "the registry answered TOKEN";
+        let world = provided_with(
+            succeeding,
+            ExitStatus::Code(0),
+            vec![provided_base()],
+            |p, _| p.fail_open = Some(says),
+        );
+        let failure = job(&world.agent(), JobKind::Triage).expect_err("open failed");
+        assert!(
+            failure.detail().contains("opening the pod failed"),
+            "{failure:?}"
+        );
+        assert!(!failure.detail().contains(&world.token), "{failure:?}");
+        assert_eq!(world.claude_execs(), 0);
+        for (writer, why) in [
+            (ExitStatus::Code(0), "after a good job"),
+            (ExitStatus::Code(1), "after a failed writer"),
+        ] {
+            let world = provided_with(succeeding, writer, vec![provided_base()], |p, _| {
+                p.fail_close = true;
+                p.close_says = Some(says);
+            });
+            let failure = job(&world.agent(), JobKind::Triage).expect_err(why);
+            assert!(
+                failure.detail().contains("closing the pod failed"),
+                "{why}: {failure:?}"
+            );
+            assert!(
+                !failure.detail().contains(&world.token),
+                "{why}: {failure:?}"
+            );
+        }
+    }
+
     #[test]
     fn provided_close_failure_fails_the_job() {
         let world = provided_with(
@@ -2907,18 +2960,22 @@ pub(crate) mod tests {
             access: &access,
         })
         .expect("fixed");
-        for name in names
+        // Every listed name and every name with a listed prefix, in both
+        // cases: the list the format copies is the one the check enforces.
+        let prefixed = crate::OWNED_ENVIRONMENT_PREFIXES
             .iter()
-            .map(String::as_str)
-            .chain(["ANTHROPIC_X", "CLAUDE_X"])
-        {
+            .flat_map(|p| [format!("{p}X"), format!("{p}x").to_ascii_lowercase()]);
+        for name in names.iter().cloned().chain(prefixed) {
             let mut env = base();
-            env.push((name.to_owned(), "x".to_owned()));
+            env.push((name.clone(), "x".to_owned()));
             assert!(
                 fixed.for_pod(container(), &env, &redactor).is_err(),
                 "{name} passed"
             );
         }
-        assert_eq!(crate::OWNED_ENVIRONMENT_PREFIXES, ["ANTHROPIC_", "CLAUDE_"]);
+        assert_eq!(
+            crate::OWNED_ENVIRONMENT_PREFIXES[..],
+            ["ANTHROPIC_", "CLAUDE_"]
+        );
     }
 }

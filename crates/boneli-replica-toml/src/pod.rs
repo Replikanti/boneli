@@ -722,6 +722,26 @@ fn empties_scratch(phase: Phase, brokers: &[Broker]) -> bool {
     phase == Phase::Verify || brokers.iter().any(|b| b.name.as_str() == TALLY_BROKER)
 }
 
+/// The base environment of an agent job's pod (ADR-098, D3): the first
+/// container's image `Env` with `agent` laid over it. A name `agent` sets
+/// replaces the image's value in the image's place, the rest of `agent`
+/// follows in its own order, and every name stays once, as the agent's
+/// adapter requires (it refuses a name given twice). Names compare
+/// exactly, as the kernel's environment does.
+pub fn overlay_environment(
+    image: &[(String, String)],
+    agent: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = image.to_vec();
+    for (name, value) in agent {
+        match out.iter_mut().find(|(n, _)| *n == name) {
+            Some(entry) => entry.1 = value,
+            None => out.push((name, value)),
+        }
+    }
+    out
+}
+
 /// The limits of an agent job's pod: `[limits.run]` with `extra` added,
 /// each by `checked_add`, under `PodLimits::check` for `containers`
 /// (ADR-098, D3). An error is the composition root's: its extra does not
@@ -1274,7 +1294,8 @@ where
     /// `[agent] environment` of the pod's configuration (ADR-098, D4),
     /// rendered with `run`'s copy when a value names `{database_url}`: the
     /// copy is made on the run's first use, as `run_data` makes it, and no
-    /// copy is made for an environment that names none.
+    /// copy is made for an environment that names none. A provider lays it
+    /// over the first container's image `Env` with [`overlay_environment`].
     pub fn agent_environment(
         &self,
         pod: &ReplicaPodId,

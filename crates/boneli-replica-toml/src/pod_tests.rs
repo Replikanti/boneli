@@ -7765,7 +7765,7 @@ fn agent_job_pod_keeps_the_superuser() {
 #[test]
 fn agent_pod_refuses_a_first_container_service() {
     let rig = Rig::new();
-    let config = edited(
+    let config = edited_free(
         "name = \"postgres\"\ncontainer = \"db\"",
         "name = \"postgres\"\ncontainer = \"app\"",
     );
@@ -7940,4 +7940,43 @@ fn agent_environment_renders_the_runs_copy() {
             .agent_environment(&ReplicaPodId::new(String::from("pod-x")), &run("a")),
         Err(ReplicaError::UnknownPod)
     ));
+}
+
+/// `[agent] environment` laid over the image's `Env` (ADR-098, D3): a
+/// name both set, `PATH` on node, comes once with the `[agent]` value in
+/// the image's place, so the agent's adapter, which refuses a name given
+/// twice, takes it.
+#[test]
+fn agent_environment_overlays_the_image() {
+    let pair = |n: &str, v: &str| (String::from(n), String::from(v));
+    let image = [
+        pair(
+            "PATH",
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        ),
+        pair("NODE_VERSION", "22.0.0"),
+        pair("path", "lower"),
+    ];
+    let agent = vec![
+        pair("TZ", "UTC"),
+        pair("PATH", "/usr/local/bin:/usr/bin:/bin"),
+        pair("NODE_VERSION", "22.1.0"),
+        pair("Path", "mixed"),
+    ];
+    assert_eq!(
+        crate::overlay_environment(&image, agent),
+        [
+            pair("PATH", "/usr/local/bin:/usr/bin:/bin"),
+            pair("NODE_VERSION", "22.1.0"),
+            pair("path", "lower"),
+            pair("TZ", "UTC"),
+            pair("Path", "mixed"),
+        ],
+        "names compare exactly: `Path` is a name of its own"
+    );
+    assert_eq!(crate::overlay_environment(&image, Vec::new()), image);
+    assert_eq!(
+        crate::overlay_environment(&[], vec![pair("TZ", "UTC")]),
+        [pair("TZ", "UTC")]
+    );
 }

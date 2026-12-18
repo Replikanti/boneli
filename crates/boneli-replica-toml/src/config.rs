@@ -205,6 +205,12 @@ pub const AGENT_OWNED_NAMES: [&str; 55] = [
 /// case.
 pub const AGENT_OWNED_PREFIXES: [&str; 2] = ["ANTHROPIC_", "CLAUDE_"];
 
+/// The folder of the Claude Code adapter's own files in the agent's pod
+/// (its request, its workload file and its commands' `HOME`), a copy of
+/// the parent of `boneli_agent_claude_code::REQUEST_PATH` (ADR-098, D4):
+/// no folder the scratch reset makes may lie at or beneath it.
+pub const AGENT_FILES_DIR: &str = "/tmp/boneli";
+
 /// The architecture a run is on, as the image platform names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Arch {
@@ -646,25 +652,43 @@ impl Tests {
 /// part, no trailing `/`). Any other value makes nothing: the run then
 /// meets what it would meet without a folder that setup made.
 pub(crate) fn scratch_folders(config: &Config) -> Vec<String> {
+    scratch_folder_sources(config)
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Each folder of [`scratch_folders`] with the key that names it
+/// (`tests.junit`, `tests.suite[N].environment.HOME`,
+/// `checks.<check>.environment.TMPDIR`), in the configuration's order.
+fn scratch_folder_sources(config: &Config) -> Vec<(String, String)> {
     let beneath_a_root = |path: &str| {
         ["/tmp/", "/dev/shm/"].iter().any(|root| {
             path.strip_prefix(root)
                 .is_some_and(|rest| RelativePath::parse(rest).is_ok())
         })
     };
-    let mut out = BTreeSet::new();
+    let mut out = Vec::new();
     if let Some((parent, _)) = config.tests.junit.rsplit_once('/')
         && beneath_a_root(parent)
     {
-        out.insert(String::from(parent));
+        out.push((String::from("tests.junit"), String::from(parent)));
     }
     let environments = config
         .tests
         .suites
         .iter()
-        .map(|s| &s.environment)
-        .chain(config.checks.declared().map(|(_, spec)| &spec.environment));
-    for environment in environments {
+        .enumerate()
+        .map(|(n, s)| (format!("tests.suite[{n}]"), &s.environment))
+        .chain(
+            config
+                .checks
+                .declared()
+                .map(|(check, spec)| (format!("checks.{check}"), &spec.environment)),
+        );
+    for (at, environment) in environments {
         for (name, value) in &environment.0 {
             if name != "HOME" && name != "TMPDIR" {
                 continue;
@@ -672,11 +696,40 @@ pub(crate) fn scratch_folders(config: &Config) -> Vec<String> {
             if let Some(path) = value.literal()
                 && beneath_a_root(&path)
             {
-                out.insert(path);
+                out.push((format!("{at}.environment.{name}"), path));
             }
         }
     }
-    out.into_iter().collect()
+    out
+}
+
+/// Refuses a folder of [`scratch_folders`] at or beneath
+/// [`AGENT_FILES_DIR`] (ADR-098, D4): the reset at the end of an agent
+/// job's open would make it, and the adapter's first writer, which
+/// creates that folder and refuses one that exists, would then fail
+/// every agent job on the replica.
+fn scratch_beside_agent_files(config: &Config) -> Res<()> {
+    let inside = |path: &str| {
+        path == AGENT_FILES_DIR
+            || path
+                .strip_prefix(AGENT_FILES_DIR)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    match scratch_folder_sources(config)
+        .into_iter()
+        .find(|(_, path)| inside(path))
+    {
+        Some((at, path)) => Err(refuse(
+            &at,
+            format!(
+                "makes the folder {}, at or beneath {AGENT_FILES_DIR}, which the agent's adapter \
+                 creates for its own files in an agent job's pod, so every agent job would fail \
+                 (ADR-098, D4)",
+                escape_for_detail(&path)
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Appends each of `paths` that `seen` does not hold yet, in order.
@@ -2602,6 +2655,7 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
         agent,
         checks,
     };
+    scratch_beside_agent_files(&loaded)?;
     if loaded.origin == ImageOrigin::Agent {
         agent_rules(&loaded, policy)?;
     }
