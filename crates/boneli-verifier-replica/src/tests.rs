@@ -3237,6 +3237,88 @@ fn jest_type_error() -> CaseFailure {
     )
 }
 
+/// `scratch/snapshot-new.test.js`: `toMatchSnapshot` with no snapshot
+/// file under `--ci`, which jest refuses to write (review run 1 of #290
+/// part 1, ADR-096 D1).
+fn jest_snapshot_not_written() -> CaseFailure {
+    jest_failure(
+        r#"Error: expect(received).toMatchSnapshot()
+
+Snapshot name: `shape matches a snapshot it has not 1`
+
+New snapshot was not written. The update flag must be explicitly passed to write a new snapshot.
+
+This is likely because this test is run in a continuous integration (CI) environment in which snapshots are not written by default.
+
+Received: "the output"
+    at Object.<anonymous> (/workspace/scratch/snapshot-new.test.js:3:28)"#,
+    )
+}
+
+/// `scratch/inline-new.test.js`: `toMatchInlineSnapshot()` with no
+/// snapshot under `--ci`.
+fn jest_inline_not_written() -> CaseFailure {
+    jest_failure(
+        r#"Error: expect(received).toMatchInlineSnapshot()
+
+Snapshot name: `shape matches an inline snapshot it has not 1`
+
+New snapshot was not written. The update flag must be explicitly passed to write a new snapshot.
+
+This is likely because this test is run in a continuous integration (CI) environment in which snapshots are not written by default.
+
+Received: "the output"
+    at Object.<anonymous> (/workspace/scratch/inline-new.test.js:3:28)"#,
+    )
+}
+
+/// `scratch/mapped-throw.test.js`: `.not.toThrow()` around a `require` of
+/// a module the configuration's `moduleNameMapper` maps to a file that is
+/// not there (review run 1 of #290 part 1, ADR-096 D1).
+fn jest_mapped_not_to_throw() -> CaseFailure {
+    jest_failure(
+        r#"Error: expect(received).not.toThrow()
+
+Error name:    ""
+Error message: "Configuration error:
+
+Could not locate module mapped/no-such-module mapped as:
+/workspace/scratch/no-such-module.
+
+Please check your configuration for these entries:
+{
+  \"moduleNameMapper\": {
+    \"/^mapped\\/(.*)/\": \"/workspace/scratch/$1\"
+  },
+  \"resolver\": undefined
+}"
+    at Object.<anonymous> (/workspace/scratch/mapped-throw.test.js:3:57)"#,
+    )
+}
+
+/// `scratch/mapped-resolves.test.js`: the same `require` inside an `async`
+/// function whose promise the test awaits with `.resolves`.
+fn jest_mapped_resolves() -> CaseFailure {
+    jest_failure(
+        r#"Error: expect(received).resolves.toBeDefined()
+
+Received promise rejected instead of resolved
+Rejected to value: [Configuration error:
+
+Could not locate module mapped/no-such-module mapped as:
+/workspace/scratch/no-such-module.
+
+Please check your configuration for these entries:
+{
+  "moduleNameMapper": {
+    "/^mapped\/(.*)/": "/workspace/scratch/$1"
+  },
+  "resolver": undefined
+}]
+    at Object.<anonymous> (/workspace/scratch/mapped-resolves.test.js:3:84)"#,
+    )
+}
+
 /// The jest case named after the `afterAll` failure (ADR-077, D3: a
 /// top-level name starts with a space).
 const JEST_AFTER_ALL_CASE: &str =
@@ -3292,6 +3374,30 @@ fn jest_vectors() -> Vec<(&'static str, CaseFailure, Ended, TestStatus)> {
             Errored,
         ),
         ("TypeError", jest_type_error(), Other, Errored),
+        (
+            "snapshot not written",
+            jest_snapshot_not_written(),
+            Other,
+            Errored,
+        ),
+        (
+            "inline snapshot not written",
+            jest_inline_not_written(),
+            Other,
+            Errored,
+        ),
+        (
+            "not.toThrow, missing mapped module",
+            jest_mapped_not_to_throw(),
+            Other,
+            Errored,
+        ),
+        (
+            "resolves, missing mapped module",
+            jest_mapped_resolves(),
+            Other,
+            Errored,
+        ),
         ("empty text", jest_failure(""), Other, Errored),
     ]
 }
@@ -3600,6 +3706,67 @@ fn jest_reproductions_through_the_gate() {
             "{want:?}"
         );
     }
+}
+
+/// Review run 1 of #290 part 1: a reproduction whose only failure is a
+/// snapshot jest did not write under `--ci` is no reproduction (ADR-096,
+/// D2), so a fix that ships the snapshot file with the base's output
+/// cannot pass. Both forms of the text fail the reproduction gate, R and
+/// C that both hold it judge no fix even when A and A' pass, and the
+/// phrase decides alone: the same text without it is an assertion.
+#[test]
+fn jest_unwritten_snapshot_is_no_reproduction() {
+    use CaseOutcome::Passed;
+    use ExitStatus::Code;
+    let p = rel(REPRO);
+    let with = |failure: CaseFailure| {
+        report(
+            Code(1),
+            vec![
+                case(REPRO, "shape passes first", Passed),
+                failed_with("shape fails", vec![failure]),
+            ],
+        )
+    };
+    let passed = report(
+        Code(0),
+        vec![
+            case(REPRO, "shape passes first", Passed),
+            case(REPRO, "shape fails", Passed),
+        ],
+    );
+    for failure in [jest_snapshot_not_written(), jest_inline_not_written()] {
+        let v = verifier(
+            TestGit::new(&base_files()),
+            TreeReplica::new(&[]).serving(Ok(with(failure.clone()))),
+        );
+        let status = v.check_reproduction(&sha(BASE), &repro_test());
+        assert_eq!(status, Ok(TestStatus::Errored));
+        assert!(matches!(
+            reproduction_gate(TestStatus::Errored),
+            GateOutcome::Fail(_)
+        ));
+        let r = with(failure.clone());
+        assert_eq!(
+            fix_status(&r, &r, FixRuns::Ran(&passed, &passed), &p),
+            TestStatus::Unknown
+        );
+        let without = jest_failure(&failure.text.replace("New snapshot was not written.", ""));
+        assert_eq!(failure_ended(&without), Ended::Assertion);
+    }
+}
+
+/// What stays open of the same hole under vitest (ADR-096, D4): vitest
+/// 4.1.12 under `CI` writes a snapshot it does not have as the same
+/// `Error` with the same message as a snapshot that differs, so the map
+/// reads it as an assertion, as ADR-065 D6's row 10 does for every plain
+/// `Error`. Built from `@vitest/snapshot` 4.1.12's source
+/// (`Snapshot \`<name>\` mismatched`, no diff since the expected value is
+/// undefined), not captured from a pod.
+#[test]
+fn vitest_unwritten_snapshot_stays_an_assertion() {
+    let missing = vitest_failure("Error", "Snapshot `shape fails 1` mismatched", "");
+    assert_eq!(failure_ended(&missing), Ended::Assertion);
 }
 
 /// The fix gate's agreement reads jest's failures by how they ended
