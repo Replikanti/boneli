@@ -3603,12 +3603,13 @@ mod tests {
         );
     }
 
-    /// Under jest (ADR-096, D6; review run 1 of #290 part 2) a regular file
-    /// its haste map never lists is no test file, by default names or by
-    /// the configuration's suffixes: one below a `.hg` or `.sl` directory
-    /// and one whose name is a `.` and its extension alone count nothing
-    /// and give no place, one below `.git2` does both. A plant name the
-    /// haste map would not list gives no place either.
+    /// Under jest (ADR-096, D6; review runs 1 and 2 of #290 part 2) a
+    /// regular file its haste map never lists is no test file, by default
+    /// names or by the configuration's suffixes: one below a `.hg` or `.sl`
+    /// directory counts nothing and gives no place, one below `.git2` does
+    /// both. A file whose name is a `.` and its extension alone is one,
+    /// since native `find` lists it. A plant name the haste map would not
+    /// list gives no place either.
     #[test]
     fn jest_test_files_follow_its_haste_map() {
         let jest = RunnerPlants::from(crate::JEST);
@@ -3629,8 +3630,31 @@ mod tests {
             .iter()
             .map(|f| (f.file.as_str(), f.place.is_some()))
             .collect();
-        assert_eq!(seen, [(".git2/a.test.js", true), ("__tests__/..js", false)]);
-        assert_eq!(named, 2);
+        assert_eq!(
+            seen,
+            [
+                (".git2/a.test.js", true),
+                ("__tests__/.js", false),
+                ("__tests__/..js", false),
+            ]
+        );
+        assert_eq!(named, 3);
+        // Routed by a `.js` suffix, a bare-extension file is a test file of
+        // the suite with a place, as `__tests__/a.js` is (review run 2).
+        let js = [info("unit", &[".js"], 1)];
+        let files = [rel("__tests__/.js"), rel("__tests__/a.js")];
+        let (got, _) = test_files(&files, &js, &[&jest], &[&jest]);
+        let seen: Vec<(&str, Option<usize>, bool)> = got
+            .iter()
+            .map(|f| (f.file.as_str(), f.routed, f.place.is_some()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("__tests__/.js", Some(0), true),
+                ("__tests__/a.js", Some(0), true),
+            ]
+        );
         // A suffix whose plant name has no extension: the file it routes is
         // listed (`a.xjs`), `boneli-plantjs` would not be.
         let bare = [info("unit", &["js"], 1)];

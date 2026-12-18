@@ -338,21 +338,35 @@ timeout; the whole test took 48.4 and 46.4 minutes.
   `.mjs`, `.cjs`, `.mts`, `.cts`, `a-test.js`, `a.tests.js`, `latest.js`,
   `test/x.js`, `__tests__/x.json`, `src/A.TEST.js`, `a.test.d.ts` or
   `node_modules/`; `jest_names_match_its_discovery` pins every path.
-- **What jest's crawl leaves out** (review run 1 of part 2). jest finds
-  its tests through its haste map, which lists regular files only (no
-  symlink to a file or a directory, dangling or not; `haste.enableSymlinks`
-  is off by default), no file below a `.git`, `.hg` or `.sl` directory at
-  any depth (jest-haste-map's `VCS_DIRECTORIES`, added to every
-  `ignorePattern`), and no file whose name is a `.` and its extension
-  alone, where Node's `path.extname` reads none, so the crawl's
-  `moduleFileExtensions` filter drops it. The builder had taken jest's
+- **What jest's crawl leaves out** (review runs 1 and 2 of part 2). jest
+  finds its tests through its haste map, which lists regular files only
+  (no symlink to a file or a directory, dangling or not; `haste.enableSymlinks`
+  is off by default) and no file below a `.git`, `.hg` or `.sl` directory
+  at any depth (jest-haste-map's `VCS_DIRECTORIES`, added to every
+  `ignorePattern`), under both of its crawlers. The crawlers differ on a
+  file whose name is a `.` and its extension alone (`__tests__/.js`): the
+  node crawler reads its extension with Node's `path.extname`, which reads
+  none, so its `moduleFileExtensions` filter drops it, while native `find
+  -iname '*.js'` lists it, and the default `testMatch` then runs it.
+  Which crawler runs is the configuration's: jest-config 29.7.0's defaults
+  hold `haste: {forceNodeFilesystemAPI: true, ...}`, so a configuration
+  with no `haste` key gets the node crawler, and any `haste` object
+  replaces those defaults whole (`haste: {throwOnModuleCollision: false}`,
+  a preset's `defaultPlatform` or `platforms`), which turns `find` on. The
+  builder had taken jest's
   names to find tracked symlinks (`unreachable_test_files`, a rule from
   Node 22, #273 review run 3), so it failed a sound jest configuration on
   a commit with `link.test.js -> real/b.js`, and counted files jest
   never runs toward `MAX_COUNTED_FILES`. A runner now carries two more
   discovery rules next to `dot_names`: `links`, whether a symlink or a
   gitlink with one of its names is a test file (Node 22 and vitest 4.1.12
-  yes, jest no), and `haste`, jest's crawl (`haste_lists`). `Git::files`
+  yes, jest no), and `haste`, jest's crawl (`haste_lists`), which keeps
+  only what both crawlers do: no file below a version-control directory
+  and none whose name holds no `.` (`find -iname '*.<ext>'` and
+  `path.extname` both need one). A bare-extension name is a test file:
+  counting a file jest does not run costs one slot of `MAX_COUNTED_FILES`
+  and J7 expects no execution of it, while leaving one jest runs
+  uncounted is ADR-072 residual 3's false-green path. `Git::files`
   lists the symlinks and gitlinks apart (`TreeFiles::links`, a subset of
   `others`; the clause `files-list-the-tree` requires it ascending, among
   the other entries and unchanged by an added file, and
@@ -366,25 +380,48 @@ timeout; the whole test took 48.4 and 46.4 minutes.
   --filesOnly` (4.1.12) listed `link.test.js` and the files below a
   symlinked directory. jest measured with `jest --listTests` of jest
   29.7.0, no configuration but `rootDir`, over 41 entries (35 regular
-  files, 6 symlinks) and two directories named like tests, with both
-  crawlers (`find`, and `haste.forceNodeFilesystemAPI`), which listed the
-  same 24 files: among them `.git2/a.test.js`, `.HG/a.test.js`,
-  `.hgx/a.test.js`, `a.hg/a.test.js`, `.hg.test.js`, `__tests__/.hg.js`,
-  `__tests__/..js`, `__tests__/.x.js`, `..test.js` and `__tests__/x.d.ts`;
-  none of the six symlinks (`link.test.js`, `__tests__/linked.js`, one to
-  a test file, one named like a test to a directory, a `__tests__` to a
-  directory, a dangling one), `.hg/a.test.js`, `sub/.hg/a.test.js`,
+  files, 6 symlinks) and two directories named like tests, in two legs,
+  without a `haste` key and with `haste.forceNodeFilesystemAPI: true`.
+  Both legs ran the node crawler (the second only restates the default),
+  not `find` as this ADR first said, and listed the same 24 files: among
+  them `.git2/a.test.js`, `.HG/a.test.js`, `.hgx/a.test.js`,
+  `a.hg/a.test.js`, `.hg.test.js`, `__tests__/.hg.js`, `__tests__/..js`,
+  `__tests__/.x.js`, `..test.js` and `__tests__/x.d.ts`; none of the six
+  symlinks (`link.test.js`, `__tests__/linked.js`, one to a test file,
+  one named like a test to a directory, a `__tests__` to a directory, a
+  dangling one), `.hg/a.test.js`, `sub/.hg/a.test.js`,
   `a/.hg/b/c.test.js`, `.hg/__tests__/x.js`, `.sl/a.test.js`,
   `deep/x/.sl/__tests__/y.js`, `__tests__/.js`, `.jsx`, `.ts` and
-  `.tsx`, nor the directories. `jest_names_match_its_discovery` pins the
-  35 regular files, `unreachable_test_files_are_found` and
+  `.tsx`, nor the directories. Review run 2 measured `find` over
+  `__tests__/a.js`, `__tests__/.js`, `__tests__/.tsx`, `.test.js` and
+  `.hg/a.test.js`: with `haste: {throwOnModuleCollision: false}` and with
+  `haste: {forceNodeFilesystemAPI: false}` jest listed `__tests__/.js` and
+  `__tests__/.tsx` besides `.test.js` and `__tests__/a.js`, which the two
+  node-crawler legs alone listed; `.hg/a.test.js` was absent under all
+  four. `jest_names_match_its_discovery` pins the 35 regular files with
+  the four bare-extension names as `find` lists them,
+  `jest_runs_a_bare_extension_test_file`,
+  `unreachable_test_files_are_found` and
   `jest_test_files_follow_its_haste_map` the rules (7 hand-applied
-  mutants of them, each killed). A configuration that turns
-  `haste.enableSymlinks` on (it needs `watchman: false` too) runs a
-  symlinked test file with no counted case in it: that is ADR-072's
-  residual 3, test files no default discovery finds, as a `testMatch` of
-  its own is; the names model jest's default discovery, as they model
-  Node's and vitest's.
+  mutants of them in run 1, each killed, and in run 2 the old `extname`
+  clause, which fails the new pins, and a clause that drops the `.`
+  rule, which fails the pin of a plant name without one). The names model
+  jest's default discovery, as they model Node's and vitest's.
+- **Known limit: a routed symlink under `haste.enableSymlinks`.** A
+  configuration that turns `haste.enableSymlinks` on (jest refuses it
+  with watchman, so it needs `watchman: false` too; review run 2 saw jest
+  list `link.test.js -> real/b.js` with both) runs a symlinked test file
+  that an ordinary `.test.js` suffix routes, and the builder neither
+  counts nor refuses it, since jest's `links` is off: jest runs it with
+  no counted case in it. This is not ADR-072's residual 3, test files
+  that no default discovery finds and the configuration does not route:
+  jest's names find this file and the suffix routes it. Refusing a routed
+  link again would bring back run 1's false refusal of every jest
+  repository with a `*.test.js` symlink. Its reach is an operator's
+  configuration that sets two non-default keys, because `JEST` is not
+  offered to the agent (D7). It is closed by #349, which decides how an
+  agent's or an operator's jest configuration is proven before jest is
+  offered.
 - **Report names.** jest-junit 17.0.0 under ADR-077 D2's settings names a
   case `{classname} {title}` with one space between ancestors: the
   suites above a case and its own name joined by one space, and at the

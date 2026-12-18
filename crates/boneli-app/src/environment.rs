@@ -141,7 +141,7 @@ pub struct PlantTemplates {
     pub links: bool,
     /// Whether the runner crawls the workspace with jest's haste map
     /// ([`haste_lists`]), which lists no file below a version-control
-    /// directory and none without an extension (ADR-096, D6).
+    /// directory and none whose name holds no `.` (ADR-096, D6).
     pub haste: bool,
     /// How the runner's report names a case: the planted cases are looked
     /// up, selected and counted by that name (ADR-096, D6).
@@ -311,17 +311,19 @@ pub fn test_name_matches(pattern: &str, path: &str, dot_names: bool) -> bool {
 /// added to every `ignorePattern`; ADR-096, D6).
 pub const HASTE_VCS_DIRS: [&str; 3] = [".git", ".hg", ".sl"];
 
-/// Whether jest's haste map lists the workspace file `path` (ADR-096,
-/// D6): no directory above it is one of [`HASTE_VCS_DIRS`], and its name
-/// has an extension as Node's `path.extname` reads one, a last `.` that
-/// is not its first character (`.js` has none, `..js` and `.x.js` have
-/// `.js`), since the crawlers keep only the files whose extension is one
-/// of `moduleFileExtensions`. Measured with both crawlers (`find` and
-/// `haste.forceNodeFilesystemAPI`).
+/// Whether jest's haste map may list the workspace file `path` (ADR-096,
+/// D6), by the rules both of jest 29.7.0's crawlers keep: no directory
+/// above it is one of [`HASTE_VCS_DIRS`], and its name holds a `.` (native
+/// `find -iname '*.<ext>'` and Node's `path.extname` both need one). The
+/// node crawler also leaves out a name that is a `.` and its extension
+/// alone (`__tests__/.js`, where `path.extname` reads none), but `find`
+/// lists it, and jest takes `find` under any configuration that sets a
+/// `haste` key, so such a file is listed here: counting a file jest does
+/// not run is harmless (J7 expects no execution of it), leaving one jest
+/// runs uncounted is not.
 pub fn haste_lists(path: &str) -> bool {
     let (dirs, name) = path.rsplit_once('/').unwrap_or(("", path));
-    !dirs.split('/').any(|c| HASTE_VCS_DIRS.contains(&c))
-        && name.rfind('.').is_some_and(|at| at > 0)
+    !dirs.split('/').any(|c| HASTE_VCS_DIRS.contains(&c)) && name.contains('.')
 }
 
 /// Whether a runner finds the workspace path `path` by its default
@@ -1598,8 +1600,11 @@ mod tests {
     /// files below dot directories among them, and none of the others
     /// (`node_modules` is left out by the builder before any name is
     /// matched). Node's and vitest's names take none of the dot paths. A
-    /// second measurement, over 41 entries with both of jest's crawlers,
-    /// pins the haste map's own rules on its 35 regular files.
+    /// second measurement, over 41 entries, pins the haste map's own rules
+    /// on its 35 regular files; it ran the node crawler only (jest-config's
+    /// default `forceNodeFilesystemAPI: true` held in both of its legs), so
+    /// the four names native `find` adds are pinned as that crawler lists
+    /// them (review run 2 of #290 part 2).
     #[test]
     fn jest_names_match_its_discovery() {
         let measured = [
@@ -1652,11 +1657,14 @@ mod tests {
             assert_eq!(jest(path), listed, "{path}");
         }
         // The regular files of the second measurement (review run 1 of
-        // #290 part 2), with both of jest's crawlers: haste skips every
-        // file below a `.git`, `.hg` or `.sl` directory at any depth, case
-        // and all, and a file whose name is a `.` and its extension alone,
-        // where Node's `path.extname` reads none. The symlinks of that run
-        // are `TreeFiles::links` and judged by the runner's `links`.
+        // #290 part 2): haste skips every file below a `.git`, `.hg` or
+        // `.sl` directory at any depth, case and all, under both crawlers.
+        // A file whose name is a `.` and its extension alone, where Node's
+        // `path.extname` reads none, the node crawler leaves out and native
+        // `find` lists (jest 29.7.0 with any `haste` key; review run 2
+        // measured `__tests__/.js` and `__tests__/.tsx`), so it is listed.
+        // The symlinks of that run are `TreeFiles::links` and judged by the
+        // runner's `links`.
         let haste = [
             ("plain.test.js", true),
             (".git2/a.test.js", true),
@@ -1677,10 +1685,10 @@ mod tests {
             (".hg.test.js", true),
             (".sl.test.js", true),
             ("__tests__/.hg.js", true),
-            ("__tests__/.js", false),
-            ("__tests__/.jsx", false),
-            ("__tests__/.ts", false),
-            ("__tests__/.tsx", false),
+            ("__tests__/.js", true),
+            ("__tests__/.jsx", true),
+            ("__tests__/.ts", true),
+            ("__tests__/.tsx", true),
             ("__tests__/..js", true),
             ("__tests__/...js", true),
             ("__tests__/.x.js", true),
@@ -1695,18 +1703,13 @@ mod tests {
             ("real/b.js", false),
         ];
         assert_eq!(haste.len(), 35, "41 entries, 6 of them symlinks");
-        assert_eq!(haste.iter().filter(|(_, listed)| *listed).count(), 24);
+        assert_eq!(haste.iter().filter(|(_, listed)| *listed).count(), 28);
         for (path, listed) in haste {
             assert_eq!(jest(path), listed, "{path}");
         }
         // The rule is the haste map's: the same names without it take the
-        // files below a version-control directory and the bare extensions.
-        for path in [
-            ".hg/a.test.js",
-            "sub/.sl/__tests__/y.js",
-            "__tests__/.js",
-            "__tests__/.tsx",
-        ] {
+        // files below a version-control directory.
+        for path in [".hg/a.test.js", "sub/.sl/__tests__/y.js"] {
             assert!(
                 finds_by_default(JEST.tests, JEST.dot_names, false, path),
                 "{path}"
@@ -1762,6 +1765,30 @@ mod tests {
                 test_name_matches(JEST.tests[0], &alloc::format!("{stem}.js"), true),
                 ok,
                 "{stem:?}"
+            );
+        }
+    }
+
+    /// A test file named a `.` and its extension alone is jest's test file
+    /// (ADR-096, D6; review run 2 of #290 part 2): jest 29.7.0 crawls
+    /// with native `find` under any configuration that sets a `haste` key
+    /// (the key replaces jest-config's default `forceNodeFilesystemAPI:
+    /// true` whole), `find -iname '*.js'` lists `__tests__/.js`, and the
+    /// default names run it. Only the node crawler leaves it out, so it is
+    /// counted wherever jest may run it.
+    #[test]
+    fn jest_runs_a_bare_extension_test_file() {
+        for path in [
+            "__tests__/.js",
+            "__tests__/.ts",
+            "__tests__/.jsx",
+            "__tests__/.tsx",
+            "deep/__tests__/.js",
+        ] {
+            assert!(haste_lists(path), "{path}");
+            assert!(
+                finds_by_default(JEST.tests, JEST.dot_names, JEST.haste, path),
+                "{path}"
             );
         }
     }

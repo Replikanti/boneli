@@ -3142,8 +3142,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`dot_names`; `links`, whether a symlink or a gitlink with a test name
   is a test file, which jest's haste map never runs; `haste`, jest's
   crawl, `boneli_app::haste_lists`: no file below a `.git`, `.hg` or
-  `.sl` directory and none whose name is a `.` and its extension alone;
-  on `PlantTemplates` and `RunnerPlants`), `Git::files` listing the
+  `.sl` directory and none whose name holds no `.`, so a file named a `.`
+  and its extension alone, which native `find` lists under any `haste`
+  key, is a test file; on `PlantTemplates` and `RunnerPlants`), `Git::files` listing the
   symlinks and gitlinks apart (`TreeFiles::links`, checked by the clause
   `files-list-the-tree`), and
   `ReportNames`, the form a runner's report names a case in (jest-junit's
