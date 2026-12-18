@@ -2,6 +2,8 @@
 //! its seam, each sticky with `destroy` still Ok, and the record of refused
 //! calls (D10).
 
+use std::time::{Duration, Instant};
+
 use super::*;
 use crate::faults::Fault;
 use boneli_app::FaultOrigin;
@@ -131,10 +133,13 @@ fn oom_kill_fails_the_pod() {
 /// The kill shows as the anchor's end, as the setup failure of the exec
 /// it cuts, or as its count alone when the check comes first; each is
 /// the workload's ([`crate::outcome::failure`], CI of #317 at 1866e67f),
-/// and the test prints which it saw. A kill beside a keeper gap of a loaded host is
-/// unverified and the host's by design, so these tests run alone (beside
-/// the rest of the suite every kill read gaps of 68 to 83 ms against the
-/// 50 ms bound) and such a run is repeated, at most five pods in all.
+/// and the test prints which it saw. A check between the kernel's count of
+/// the victim and its count of the group kill reads 0 group kills, so then
+/// the test waits for the pod's group count instead ([`settle_group_kill`],
+/// #348). A kill beside a keeper gap of a loaded host is unverified and
+/// the host's by design, so these tests run alone (beside the rest of the
+/// suite every kill read gaps of 68 to 83 ms against the 50 ms bound) and
+/// such a run is repeated, at most five pods in all.
 fn group_kill_origin(host: &Host, mut fail: impl FnMut(&SandboxId) -> SandboxError) {
     for attempt in 1..=5 {
         let mut spec = spec();
@@ -144,12 +149,20 @@ fn group_kill_origin(host: &Host, mut fail: impl FnMut(&SandboxId) -> SandboxErr
             panic!("expected Failed");
         };
         assert!(detail.starts_with("an OOM kill"), "{detail}");
-        assert!(!detail.contains("(0 group kills)"), "{detail}");
         if detail.contains("unverified") {
             eprintln!("attempt {attempt}: unverified, the keeper had a gap: {detail}");
             assert_eq!(origin, FaultOrigin::Host, "{detail}");
             let _ = host.adapter.destroy(&id);
             continue;
+        }
+        // The kernel counts the victim's kill (`oom_kill`) before the group
+        // kill (`oom_group_kill`), and a check reads both in one snapshot,
+        // so one between the two reads 0 group kills (#348). The pod keeps
+        // that first detail, so the kill is judged a group kill on the
+        // pod's own count: a pod without `memory.oom.group` fails here.
+        if detail.contains("(0 group kills)") {
+            eprintln!("attempt {attempt}: read between oom_kill and oom_group_kill: {detail}");
+            settle_group_kill(host, &id);
         }
         // The kill takes the anchor: the check sees it ended, or the
         // exec's own setup failed first under the kill (CI of #317 at
@@ -181,6 +194,45 @@ fn group_kill_origin(host: &Host, mut fail: impl FnMut(&SandboxId) -> SandboxErr
         return;
     }
     panic!("no verified run in five pods: the host is too loaded to judge");
+}
+
+/// Waits until the pod's `memory.events` counts a group kill; a pod that
+/// never counts one fails the test after the hang bound.
+fn settle_group_kill(host: &Host, id: &SandboxId) {
+    settle_group_kill_within(host, id, Duration::from_millis(WALL_MS));
+}
+
+fn settle_group_kill_within(host: &Host, id: &SandboxId, bound: Duration) {
+    let deadline = Instant::now() + bound;
+    loop {
+        let events = host.cgroup_file(id, "memory.events");
+        // At least one: a later kill of another process adds to it.
+        if oom_group_kills(&events).is_some_and(|groups| groups >= 1) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the group kill is counted: not within {} ms, memory.events reads {events:?}",
+            bound.as_millis()
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The `oom_group_kill` count of a `memory.events` text; `None` unless the
+/// line is there exactly once and well formed, as `boneli-sys` reads it,
+/// so a text the settle cannot read never passes it.
+fn oom_group_kills(events: &str) -> Option<u64> {
+    const KEY: &str = "oom_group_kill";
+    let mut lines = events
+        .split('\n')
+        .filter(|l| l.split_ascii_whitespace().next() == Some(KEY));
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return None;
+    };
+    let digits = line.strip_prefix(KEY)?.strip_prefix(' ')?;
+    let plain = (1..=20).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+    plain.then(|| digits.parse().ok()).flatten()
 }
 
 #[test]
@@ -219,6 +271,50 @@ fn a_service_that_fills_the_pod_is_the_workloads() {
         });
         got.expect("a failure")
     });
+}
+
+/// The settle of [`group_kill_origin`] never passes a pod whose group kill
+/// is switched off (as [`oom_kill_of_one_process_fails_the_pod`] does): the
+/// kill counts its one process and the group count stays 0, so a settle
+/// that took the process count for the group's would let a pod without
+/// `memory.oom.group` pass that test (#348). A bound of 5 s, not the hang
+/// bound: the count never rises here, and where it does the kernel raises
+/// it right after the process count.
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+#[should_panic(expected = "the group kill is counted")]
+fn group_kill_settle_fails_without_the_group_kill() {
+    let _runs = shared();
+    let host = Host::new("oom-no-group");
+    let mut spec = spec();
+    spec.limits.memory_bytes = 96 << 20;
+    let id = host.pod(&spec);
+    fs::write(host.cgroup(&id).join("memory.oom.group"), "0").expect("switch it off");
+    let script = "perl -e 'my $m = \"x\" x (1<<20); my @x; push @x, $m . $_ for 1..256;' 2>/dev/null; \
+                  exit 0";
+    let why = detail(host.adapter.exec(&id, &sh(script), &limits()));
+    assert!(why.contains("(0 group kills)"), "{why}");
+    settle_group_kill_within(&host, &id, Duration::from_secs(5));
+}
+
+#[test]
+fn oom_group_kills_parses_the_line() {
+    let events = |group: &str| format!("low 0\nhigh 0\nmax 7\noom 1\noom_kill 4\n{group}");
+    assert_eq!(oom_group_kills(&events("oom_group_kill 1\n")), Some(1));
+    assert_eq!(oom_group_kills(&events("oom_group_kill 0\n")), Some(0));
+    assert_eq!(oom_group_kills(&events("oom_group_kill 2")), Some(2));
+    // What the settle cannot read is never a count, so it fails closed.
+    assert_eq!(oom_group_kills(&events("")), None);
+    assert_eq!(
+        oom_group_kills(&events("oom_group_kill 1\noom_group_kill 1\n")),
+        None
+    );
+    assert_eq!(oom_group_kills(&events("oom_group_kill x\n")), None);
+    assert_eq!(oom_group_kills(&events("oom_group_kill \n")), None);
+    assert_eq!(oom_group_kills(&events("oom_group_kill -1\n")), None);
+    assert_eq!(oom_group_kills(&events("oom_group_kill 1 2\n")), None);
+    // The process count is not the group's.
+    assert_eq!(oom_group_kills("oom_kill 4\n"), None);
 }
 
 /// A kill that the exec itself survives to report: the OOM killer takes a
