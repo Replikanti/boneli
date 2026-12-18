@@ -2718,8 +2718,10 @@ where
         // see it (#329, ADR-094, D1 and D2): one exec as the data role
         // ends every other client session, then checks that the role has
         // no setting of its own, owns no database and nothing in any, and
-        // that no transaction is prepared.
-        if empties && let Some((data, adapter, _)) = &server {
+        // that no transaction is prepared. Only a locked pod checks: an
+        // agent job's pod empties its scratch but keeps the superuser
+        // (ADR-098, D2; ADR-092, D3), whose server state is the job's own.
+        if locks && let Some((data, adapter, _)) = &server {
             self.psql(
                 id,
                 data,

@@ -8190,6 +8190,30 @@ fn tally_pod_checks_server_state() {
     rig.pods.close(&pod).expect("close");
 }
 
+/// An agent job's pod empties its scratch as a `Verify` pod does but keeps
+/// the superuser (ADR-098, D2; ADR-092, D3), so it checks no server
+/// state: no lock, no check after setup and no session end with its check
+/// after the data steps, though its open resets the scratch twice
+/// (ADR-094, D3).
+#[test]
+fn agent_job_pod_checks_no_server_state() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&green()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    let pod = open_agent(&rig, &prepared).expect("open the agent's pod");
+    let execs = execs_since(&rig, from);
+    assert_eq!(state_counts(&execs), (0, 0, 0));
+    assert!(
+        !execs.iter().any(|(c, _)| c
+            .args
+            .iter()
+            .any(|a| a.contains(server_lock::STATE_MESSAGE))),
+        "{execs:?}"
+    );
+    assert_eq!(execs.iter().filter(|(c, _)| is_reset(c)).count(), 2);
+    rig.pods.close(&pod).expect("close");
+}
+
 /// `probe_checks` checks the state after setup when it starts the
 /// services, that is when a check after setup follows, and runs no check
 /// after data steps, which it never runs; with no check after setup it

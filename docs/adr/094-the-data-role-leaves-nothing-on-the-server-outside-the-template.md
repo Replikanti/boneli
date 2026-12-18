@@ -193,7 +193,12 @@ Every pod ADR-092 D3 locks: each `Verify` pod and each `Agent` pod with
 the tally's broker. `probe_checks` pods run the check after setup when
 they start the services, that is when a check after setup follows, and
 never the one after the data steps, which they never run. Other `Agent`
-pods and pods of a configuration without `[data]` run neither.
+pods and pods of a configuration without `[data]` run neither. An agent
+job's pod (ADR-098) empties its scratch as a `Verify` pod does but keeps
+the superuser (ADR-098 D2, ADR-092 D3), so it runs neither too: what the
+job leaves on its server stays in that pod, and the checks follow the
+lock (`locks` in `open_pod`), not the scratch reset (`empties`); pinned
+by `agent_job_pod_checks_no_server_state`.
 
 ### D4. The outcome
 
