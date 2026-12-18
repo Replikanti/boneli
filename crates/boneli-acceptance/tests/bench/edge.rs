@@ -1017,6 +1017,38 @@ fn row_refuses_another_playbook() {
     ));
 }
 
+/// The texts and the version `boneli-cli`'s
+/// `playbooks::tests::cli_version_is_the_benchmarks` loads from a playbook
+/// file (ADR-099): the same constant on both sides, so a playbook the CLI
+/// loads and the benchmark's directory of the same two texts name one
+/// version (ADR-078).
+const SHARED_SYSTEM: &str = "Placeholder system text that the CLI and the benchmark version \
+                             tests share; it only fills the field and is longer than any marker.";
+const SHARED_TASK: &str = "Placeholder task text that the CLI and the benchmark version tests \
+                           share; it only fills the field and is longer than any marker.";
+const SHARED_VERSION: &str = "sha256-5e771dd89e8eff1f";
+
+#[test]
+fn row_takes_the_version_the_cli_loads() {
+    let scratch = Scratch::new("bench-cli-version");
+    let dir = scratch.path("playbook");
+    fs::create_dir(&dir).expect("mkdir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod");
+    for (name, text) in [("system.md", SHARED_SYSTEM), ("task.md", SHARED_TASK)] {
+        fs::write(dir.join(name), text).expect("write");
+        fs::set_permissions(dir.join(name), fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    let playbook = crate::env_builder::read_playbook_dir(&dir).expect("the playbook");
+    assert_eq!(playbook.version, SHARED_VERSION);
+    let run = parse_run_file(&run_text(SHARED_VERSION, "dev", 40_800_000)).expect("run file");
+    assert!(check_playbook(&run, &playbook.version).is_ok());
+    let other = parse_run_file(&run_text(OTHER_VERSION, "dev", 40_800_000)).expect("run file");
+    assert!(matches!(
+        check_playbook(&other, &playbook.version),
+        Err(InputError::PlaybookMismatch { .. })
+    ));
+}
+
 // ------------------------------------------------------------ the out directory
 
 fn private_dir(base: &Scratch, name: &str, mode: u32) -> PathBuf {
@@ -3239,7 +3271,7 @@ fn aggregate_inputs_in(
         fs::write(playbook.join(name), t).expect("write");
         fs::set_permissions(playbook.join(name), fs::Permissions::from_mode(0o600)).expect("chmod");
     }
-    list.version = crate::env_builder::playbook_version(&text, &text[1..]);
+    list.version = boneli_agent_claude_code::playbook_version(&text, &text[1..]);
     let list_path = files.write("list.toml", list.text().as_bytes(), 0o600);
     let token = files.write(
         "token",

@@ -138,6 +138,7 @@ initial_root = "/etc/boneli/github-3.root.json"
 pin = "98cba97be9075bc98b2322de3de85fbd1b70ec7392991dfd2f53d215bede1a8d"
 
 [agent.claude_code]
+# Private: the directory mode 0700 (or 0500), each file 0600 (or 0400).
 playbooks = "/etc/boneli/playbooks"
 ```
 
@@ -166,7 +167,7 @@ playbooks = "/etc/boneli/playbooks"
 | `trust.sigstore.pin` | 64 lower-case hex | required in `[trust.sigstore]` | Its SHA-256 |
 | `trust.github.initial_root` | path | required in `[trust.github]` | GitHub's root v3, as for Sigstore (ADR-041 D1) |
 | `trust.github.pin` | 64 lower-case hex | required in `[trust.github]` | Its SHA-256 |
-| `agent.claude_code.playbooks` | path | required in `[agent.claude_code]` | The directory of the playbooks ([`playbooks.md`](playbooks.md)): the rules of this file hold for it and for every file in it. Without `[agent.claude_code]` none are loaded |
+| `agent.claude_code.playbooks` | path | required in `[agent.claude_code]` | The directory of the playbooks ([`playbooks.md`](playbooks.md)): the owner and ancestor rules of this file hold for it and for every file in it, and the texts are private, so the directory has mode 0700 or 0500 and every file 0600 or 0400. Without `[agent.claude_code]` none are loaded |
 
 **The two programs**, `egress.binary` and `sandbox.linux.shim`, are checked
 at every start by the same rules: the path has no symlink in it, the file

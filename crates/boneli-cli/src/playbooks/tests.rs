@@ -87,30 +87,64 @@ fn says(problems: &[String], words: &[&str]) -> bool {
     problems.iter().any(|p| words.iter().all(|w| p.contains(w)))
 }
 
+/// The texts and the version `boneli-acceptance`'s
+/// `bench::edge::row_takes_the_version_the_cli_loads` gives the benchmark's
+/// playbook directory of the same two texts (ADR-078): one constant on
+/// both sides.
+const SHARED_SYSTEM: &str = "Placeholder system text that the CLI and the benchmark version \
+                             tests share; it only fills the field and is longer than any marker.";
+const SHARED_TASK: &str = "Placeholder task text that the CLI and the benchmark version tests \
+                           share; it only fills the field and is longer than any marker.";
+const SHARED_VERSION: &str = "sha256-5e771dd89e8eff1f";
+
 #[test]
-fn playbook_version_is_the_file_hash() {
-    assert_eq!(
-        version(b""),
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-    );
-    assert_eq!(
-        version(b"abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
+fn playbook_version_is_adr_078s() {
     let bytes = file("t-triage", "triage");
     let (stage, playbook) = parsed(&bytes);
     assert_eq!(stage, Stage::Triage);
-    assert_eq!(playbook.version, version(bytes.as_bytes()));
-    assert_eq!(playbook.version.len(), 64);
-    // One byte more, even a comment's, is another version.
-    let (_, again) = parsed(&format!("{bytes}#\n"));
-    assert_ne!(again.version, playbook.version);
+    assert_eq!(
+        playbook.version,
+        playbook_version(&playbook.system, &playbook.task)
+    );
+    assert!(
+        playbook.version.starts_with("sha256-"),
+        "{}",
+        playbook.version
+    );
+    assert_eq!(playbook.version.len(), 7 + 16);
+    // A comment and the order of the keys change the file, not the texts.
+    let (_, commented) = parsed(&format!("# a comment\n{bytes}# another\n"));
+    assert_eq!(commented.version, playbook.version);
+    let (_, reordered) = parsed(&bytes.replace("format = 1\n", "").replace(
+        "agent = \"claude-code\"\n",
+        "agent = \"claude-code\"\nformat = 1\n",
+    ));
+    assert_eq!(reordered.version, playbook.version);
+    // A byte more in a text is another version.
+    let (_, other) = parsed(&file_with(
+        "t-triage",
+        "triage",
+        &text("system", "t-triage"),
+        &format!("{}.", text("task", "t-triage")),
+    ));
+    assert_ne!(other.version, playbook.version);
     // Through the directory, too.
     let dir = four();
     let loaded = load(dir.path()).expect("load");
-    let on_disk = fs::read(dir.path().join("triage.toml")).expect("read");
-    let triage = loaded.agent.get(JobKind::Triage).expect("triage");
-    assert_eq!(triage.version, version(&on_disk));
+    for (_, playbook) in loaded.each() {
+        assert_eq!(
+            playbook.version,
+            playbook_version(&playbook.system, &playbook.task)
+        );
+    }
+}
+
+#[test]
+fn cli_version_is_the_benchmarks() {
+    let (_, playbook) = parsed(&file_with("t", "triage", SHARED_SYSTEM, SHARED_TASK));
+    assert_eq!(playbook.system, SHARED_SYSTEM);
+    assert_eq!(playbook.task, SHARED_TASK);
+    assert_eq!(playbook.version, SHARED_VERSION);
 }
 
 #[test]
@@ -253,6 +287,35 @@ fn unknown_playbook_keys_are_refused() {
             "{key}: {problems:?}"
         );
     }
+    // A key is echoed as a short prefix and its length: text written
+    // where a key should be stays out of the problem.
+    let secret = "SECRETTEXT".repeat(1_000);
+    for (extra, shown) in [
+        (
+            format!("{secret} = 1\n"),
+            "\"SECRETTEXTSECRET\"... (10000 bytes)",
+        ),
+        (
+            format!("\"{secret} x\" = 1\n"),
+            "\"SECRETTEXTSECRET\"... (10002 bytes)",
+        ),
+    ] {
+        let problems = parse_problems(&format!("{good}{extra}"));
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            says(&problems, &["p.toml", shown, "no key"]),
+            "{problems:?}"
+        );
+        assert!(problems[0].len() < 100, "{problems:?}");
+        assert!(!problems[0].contains("SECRETTEXTSECRETT"), "{problems:?}");
+    }
+    // At the cap the key is shown whole.
+    let problems = parse_problems(&format!("{good}{} = 1\n", "k".repeat(16)));
+    assert!(
+        says(&problems, &["p.toml", &"k".repeat(16), "no key"]),
+        "{problems:?}"
+    );
+    assert!(!says(&problems, &["bytes"]), "{problems:?}");
     let typed = good.replace("id = \"t\"", "id = 7");
     let problems = parse_problems(&typed);
     assert!(
@@ -278,8 +341,8 @@ fn playbook_id_bounds() {
 
 #[test]
 fn playbook_text_at_least_its_marker() {
-    // `[playbook a <64 hex>]`: 10 + 1 + 1 + 64 + 1 bytes.
-    let marker = 77;
+    // `[playbook a sha256-<16 hex>]`: 10 + 1 + 1 + 23 + 1 bytes.
+    let marker = 36;
     let long = "x".repeat(marker);
     let short = "x".repeat(marker - 1);
     for (system, task, ok) in [
@@ -449,22 +512,27 @@ fn playbook_dir_rules() {
     }
     assert!(!says(&problems, &["environment"]), "{problems:?}");
 
-    // The directory itself.
+    // The directory itself: named as the playbook directory, never by
+    // the store-root words of the ancestor rule.
     let dir = four();
-    chmod(dir.path(), 0o770);
-    let problems = refused(dir.path());
-    assert!(says(&problems, &["group or others"]), "{problems:?}");
-    // Sticky, so the ancestor rule lets it pass: others could still add a
-    // playbook.
-    chmod(dir.path(), 0o1777);
-    let problems = refused(dir.path());
-    assert!(
-        says(&problems, &["the directory", "group or others"]),
-        "{problems:?}"
-    );
+    for mode in [0o770, 0o1777] {
+        chmod(dir.path(), mode);
+        let problems = refused(dir.path());
+        assert_eq!(problems.len(), 1, "{mode:o}: {problems:?}");
+        assert!(
+            says(&problems, &["the playbook directory", "0700 or 0500"]),
+            "{mode:o}: {problems:?}"
+        );
+        assert!(!says(&problems, &["store root"]), "{problems:?}");
+        assert!(!says(&problems, &["the root"]), "{problems:?}");
+    }
     chmod(dir.path(), 0o700);
     let problems = refused(&dir.path().join("fix.toml"));
-    assert!(says(&problems, &["directory"]), "{problems:?}");
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        says(&problems, &["the playbook directory", "not a directory"]),
+        "{problems:?}"
+    );
     let problems = refused(&dir.path().join("absent"));
     assert_eq!(problems.len(), 1, "{problems:?}");
     // A directory above that others could change: they could rename
@@ -481,13 +549,20 @@ fn playbook_dir_rules() {
     load(&inner).expect("below a private directory");
     chmod(open.path(), 0o777);
     let problems = refused(&inner);
+    assert_eq!(problems.len(), 1, "{problems:?}");
     assert!(
         says(
             &problems,
-            &["the directory", "writable by its group or others"]
+            &[
+                "the playbook directory",
+                "above it",
+                "must not be writable by its group or others"
+            ]
         ),
         "{problems:?}"
     );
+    assert!(!says(&problems, &["store root"]), "{problems:?}");
+    assert!(!says(&problems, &["the root"]), "{problems:?}");
     chmod(open.path(), 0o700);
     // A symlink to the directory is followed: the rules hold for where it
     // leads.
@@ -495,6 +570,77 @@ fn playbook_dir_rules() {
     let link = holder.path().join("playbooks");
     symlink(dir.path(), &link).expect("symlink");
     load(&link).expect("through a symlink");
+}
+
+/// Playbook texts are private (ADR-099, D4): no one but their owner may
+/// read a file or list the directory, as the token file's rules have it.
+#[test]
+fn playbooks_are_private() {
+    for mode in [0o600, 0o400] {
+        let dir = four();
+        chmod(&dir.path().join("fix.toml"), mode);
+        load(dir.path()).unwrap_or_else(|e| panic!("{mode:o}: {e}"));
+    }
+    for mode in [0o644, 0o640, 0o604, 0o700, 0o500, 0o610, 0o601, 0o2600] {
+        let dir = four();
+        chmod(&dir.path().join("fix.toml"), mode);
+        let problems = refused(dir.path());
+        assert_eq!(problems.len(), 1, "{mode:o}: {problems:?}");
+        assert!(
+            says(
+                &problems,
+                &["fix.toml", "0600 or 0400", &format!("{mode:o}"), "private"]
+            ),
+            "{mode:o}: {problems:?}"
+        );
+    }
+    for mode in [0o700, 0o500] {
+        let dir = four();
+        chmod(dir.path(), mode);
+        let loaded = load(dir.path());
+        chmod(dir.path(), 0o700);
+        loaded.unwrap_or_else(|e| panic!("{mode:o}: {e}"));
+    }
+    for mode in [0o750, 0o705, 0o755, 0o710, 0o701, 0o740, 0o704, 0o2700] {
+        let dir = four();
+        chmod(dir.path(), mode);
+        let problems = refused(dir.path());
+        chmod(dir.path(), 0o700);
+        assert_eq!(problems.len(), 1, "{mode:o}: {problems:?}");
+        assert!(
+            says(
+                &problems,
+                &[
+                    "the playbook directory",
+                    "0700 or 0500",
+                    &format!("{mode:o}"),
+                    "private"
+                ]
+            ),
+            "{mode:o}: {problems:?}"
+        );
+    }
+}
+
+/// A file name that is not UTF-8, or that holds a control character or a
+/// backslash, is named by its escaped bytes (`log::escaped`).
+#[test]
+fn odd_file_names_are_escaped() {
+    use std::ffi::OsStr;
+    let dir = four();
+    for name in [&b"a\xff.toml"[..], b"b\x01.toml", b"c\\.toml"] {
+        let path = dir.path().join(OsStr::from_bytes(name));
+        fs::write(&path, "").expect("write");
+        chmod(&path, 0o600);
+    }
+    let problems = refused(dir.path());
+    for shown in ["a\\xff.toml", "b\u{1}.toml", "c\\\\.toml"] {
+        assert!(
+            says(&problems, &[&format!("{shown}: "), "missing"]),
+            "{shown:?}: {problems:?}"
+        );
+    }
+    assert!(!says(&problems, &["\u{fffd}"]), "{problems:?}");
 }
 
 #[test]

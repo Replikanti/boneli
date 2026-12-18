@@ -1,5 +1,6 @@
-//! The playbooks (ADR-099, #11): one directory of TOML files, one per
-//! stage, each named by its id and versioned by the SHA-256 of its bytes.
+//! The playbooks (ADR-099, #11): one private directory of TOML files, one
+//! per stage, each named by its id and versioned by ADR-078's playbook
+//! version of its two texts.
 //!
 //! The texts are the service and belong to the private repository; this
 //! module holds the format and the loader only. What it loads stays in
@@ -14,9 +15,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::Path;
 
-use boneli_agent_claude_code::{JobKind, MAX_TASK_BYTES, Playbook, Playbooks, check_playbook};
-use boneli_https::Sha256;
-use boneli_private_dir::check_ancestor_dirs;
+use boneli_agent_claude_code::{
+    JobKind, MAX_TASK_BYTES, Playbook, Playbooks, check_playbook, playbook_version,
+};
+use boneli_private_dir::{Error as RuleError, check_ancestor_dirs};
 use boneli_toml::{Limits, Value};
 
 use crate::config::{Keys, read_checked_file, runner_uid, writer_problem};
@@ -41,6 +43,19 @@ pub const AGENT: &str = "claude-code";
 
 /// The name every playbook file ends in.
 const SUFFIX: &str = ".toml";
+
+/// The most bytes of an unknown key a problem shows; a longer one is
+/// named by its first 16 bytes and its length, so text written where a
+/// key should be stays out of the log (ADR-099, D7).
+pub const MAX_ECHOED_KEY_BYTES: usize = 16;
+
+/// The modes a playbook file may have: no one but its owner reads a
+/// playbook, as the token file's rules have it (ADR-099, D4).
+const FILE_MODES: [u32; 2] = [0o600, 0o400];
+
+/// The modes the playbook directory may have: no one but its owner lists
+/// or enters it.
+const DIR_MODES: [u32; 2] = [0o700, 0o500];
 
 /// What a playbook is for: a job of the debugging line, or the
 /// environment job of the env builder (ADR-072, D11).
@@ -164,33 +179,28 @@ impl fmt::Display for PlaybookError {
 
 impl std::error::Error for PlaybookError {}
 
-/// The version of a playbook file: the lower-case hex SHA-256 of its
-/// bytes, 64 characters, the most `Playbook::version` takes.
-pub fn version(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
-}
-
 /// Loads the directory `dir`. Only root or the runner's user may be able
 /// to change what a job is told, so the rules of the configuration file
-/// hold for the directory and for each file in it (ADR-093, D4): the
-/// directory, with its symlinks resolved, is owned by one of the two and
-/// not writable by group or others, no directory above it can be changed
-/// by anyone else, and it holds nothing but regular files named
-/// `<name>.toml` under the same owner and mode rules, at most
-/// [`MAX_PLAYBOOK_FILES`] of them.
+/// hold for the directory and for each file in it (ADR-093, D4), and the
+/// texts are private (ADR-099, D4): the directory, with its symlinks
+/// resolved, is owned by one of the two with mode 0700 or 0500, no
+/// directory above it can be changed by anyone else, and it holds nothing
+/// but regular files named `<name>.toml` under the same owner rule with
+/// mode 0600 or 0400, at most [`MAX_PLAYBOOK_FILES`] of them.
 pub fn load(dir: &Path) -> Result<Loaded, PlaybookError> {
-    let at_dir = |why: String| PlaybookError::one(format!("the directory: {why}"));
+    let at_dir = |why: String| PlaybookError::one(format!("the playbook directory: {why}"));
     let resolved = dir.canonicalize().map_err(|e| at_dir(e.to_string()))?;
-    check_ancestor_dirs(&resolved).map_err(|e| at_dir(e.to_string()))?;
-    // The ancestor rule lets a sticky directory others may write in pass;
-    // anyone could add a playbook to that.
     let meta = fs::metadata(&resolved).map_err(|e| at_dir(e.to_string()))?;
+    if !meta.is_dir() {
+        return Err(at_dir(String::from("it is not a directory")));
+    }
+    if let Some(why) = private_problem(meta.mode(), DIR_MODES, "a playbook directory") {
+        return Err(at_dir(why));
+    }
     if let Some(why) = writer_problem(meta.uid(), meta.mode(), runner_uid().map_err(at_dir)?) {
         return Err(at_dir(why.to_owned()));
     }
+    check_ancestor_dirs(&resolved).map_err(|e| at_dir(ancestor_problem(&resolved, e)))?;
     let names = entries(&resolved).map_err(at_dir)?;
     let mut problems = Vec::new();
     let mut files = Vec::new();
@@ -203,9 +213,11 @@ pub fn load(dir: &Path) -> Result<Loaded, PlaybookError> {
             ));
             continue;
         }
-        let read = read_checked_file(&path, MAX_PLAYBOOK_FILE_BYTES)
-            .map_err(|e| vec![format!("{shown}: {e}")])
-            .and_then(|bytes| parse(&shown, &bytes));
+        let read = read_checked_file(&path, MAX_PLAYBOOK_FILE_BYTES, &|meta| {
+            private_problem(meta.mode(), FILE_MODES, "a playbook file")
+        })
+        .map_err(|e| vec![format!("{shown}: {e}")])
+        .and_then(|bytes| parse(&shown, &bytes));
         match read {
             Ok((stage, playbook)) => files.push((shown, stage, playbook)),
             Err(found) => problems.extend(found),
@@ -216,6 +228,40 @@ pub fn load(dir: &Path) -> Result<Loaded, PlaybookError> {
         return Err(PlaybookError { problems });
     }
     assemble(files).map_err(|problems| PlaybookError { problems })
+}
+
+/// Why `mode` is none of `modes`, the two that let only the owner read:
+/// `what` is private.
+fn private_problem(mode: u32, modes: [u32; 2], what: &str) -> Option<String> {
+    let mode = mode & 0o7777;
+    (!modes.contains(&mode)).then(|| {
+        format!(
+            "it must have mode {:04o} or {:04o}, it has {mode:04o}: {what} is private, \
+             no one but its owner may read it",
+            modes[0], modes[1]
+        )
+    })
+}
+
+/// The ancestor rule's refusal of `resolved` (ADR-021, D2) in the
+/// playbook directory's words: the directory above it that breaks the
+/// rule, and the rule.
+fn ancestor_problem(resolved: &Path, error: RuleError) -> String {
+    match error {
+        RuleError::Rule { path, reason } => {
+            let rule = reason
+                .strip_prefix("an ancestor of the root ")
+                .unwrap_or(reason);
+            if path == resolved {
+                format!("it {rule}")
+            } else {
+                format!("{} above it {rule}", escaped(path.as_os_str().as_bytes()))
+            }
+        }
+        RuleError::Io { path, source } => {
+            format!("{}: {source}", escaped(path.as_os_str().as_bytes()))
+        }
+    }
 }
 
 /// The names in `dir`, sorted by their bytes; more than
@@ -262,7 +308,8 @@ fn entry_problem(path: &Path, name: &[u8]) -> Option<String> {
 /// Reads one file's bytes, `name` being how problems name it: exactly the
 /// keys `format` (1), `id`, `stage`, `agent` (`claude-code`), `system` and
 /// `task`, and then [`check_playbook`] for the stage's job. The version is
-/// the bytes' [`version`].
+/// ADR-078's [`playbook_version`] of the two texts, so a comment, the
+/// order of the keys or how a text is quoted do not change it.
 pub fn parse(name: &str, bytes: &[u8]) -> Result<(Stage, Playbook), Vec<String>> {
     let named = |found: Vec<String>| -> Vec<String> {
         found.into_iter().map(|p| format!("{name}: {p}")).collect()
@@ -274,7 +321,8 @@ pub fn parse(name: &str, bytes: &[u8]) -> Result<(Stage, Playbook), Vec<String>>
     let table = boneli_toml::parse(bytes, &limits)
         .map_err(|e| named(vec![format!("it is no TOML this program reads: {e}")]))?;
     let problems = RefCell::new(Vec::new());
-    let mut keys = Keys::new(String::new(), Some(&table), &problems);
+    let mut keys =
+        Keys::new(String::new(), Some(&table), &problems).echo_at_most(MAX_ECHOED_KEY_BYTES);
     let format = keys.required(integer, "format");
     if format.is_some_and(|f| f != FORMAT) {
         keys.problem(
@@ -311,7 +359,7 @@ pub fn parse(name: &str, bytes: &[u8]) -> Result<(Stage, Playbook), Vec<String>>
     };
     let playbook = Playbook {
         id,
-        version: version(bytes),
+        version: playbook_version(&system, &task),
         system,
         task,
     };

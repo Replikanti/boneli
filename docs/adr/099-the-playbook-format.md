@@ -28,8 +28,15 @@ and a neutral example (`docs/playbooks.md`).
   in memory only, and parsed by our own TOML subset parser (ADR-011).
 - The env builder's environment job takes one playbook too
   (`BuilderConfig::playbook`, ADR-072 D11). Its live test reads it from a
-  directory of `system.md` and `task.md`, a test input of its own; no
-  command runs that job yet (#339).
+  directory of `system.md` and `task.md`, a test input of its own, each
+  file under the token file's rules (owned by the test's user, mode 0600
+  or 0400); no command runs that job yet (#339).
+- A playbook already has a version: `sha256-` and the first 16 hex
+  digits of the SHA-256 of its system text, a NUL and its task (ADR-072,
+  the live test's playbook; `docs/env-builder.md`). The onboarding
+  benchmark freezes that version in its run file and its list and
+  refuses a row whose playbook has another (ADR-078, D3 and the run
+  file's `playbook_version`; `PlaybookMismatch`).
 - The playbook is the agent's one instruction source (ADR-053): whoever
   can change it decides what the agent does in a pod that holds the
   subscription token.
@@ -42,9 +49,10 @@ and a neutral example (`docs/playbooks.md`).
 Each playbook is one file `<name>.toml` in it, holding its id, its stage,
 its agent and both texts; the file name is free. The loader is
 `boneli_cli::playbooks`, read through `boneli-toml` (#11's criterion). Why
-one file per playbook: the version is the hash of one byte string, the
-operator edits and reviews one playbook at a time in the private
-repository, and a change to one stage gives no other stage a new version.
+one file per playbook: the operator edits and reviews one playbook at a
+time in the private repository, the id and the stage sit next to the
+texts they name, and a change to one stage gives no other stage a new
+version.
 Why Rust and in `boneli-cli`: the CLI is the one reader today and a Rust
 crate; the rules reuse the configuration file's reader of ADR-093 D4.
 `boneli-runner` (#33) takes the playbooks from the control plane, not
@@ -72,29 +80,62 @@ naming the key and the file.
   job, so a playbook the adapter would refuse at its first job is refused
   at load.
 
-### D3. The version is the SHA-256 of the file's bytes
+### D3. The version is ADR-078's: the two texts, not the file
 
-64 lower-case hex characters, the most `Playbook::version` takes. Any
-change, a comment or white space included, is a new version: the bytes
-are what the operator versions and reviews, and no canonical form has to
-be defined or kept stable. Two files with the same texts and different
-ids or stages get different versions, which is right, since they are
-different playbooks.
+`sha256-` and the first 16 lower-case hex digits of the SHA-256 of the
+system text, a NUL and the task, 23 characters: the version ADR-072's
+live test gives its playbook and ADR-078's benchmark freezes in its run
+file and list. One function computes it,
+`boneli_agent_claude_code::playbook_version`, which the loader and the
+benchmark's playbook directory both call; a test on each side pins the
+same texts to the same version (`cli_version_is_the_benchmarks`,
+`row_takes_the_version_the_cli_loads`).
 
-### D4. Who may write them: the rules of the configuration file
+Why the texts and not the file's bytes: the texts are what a job is
+told, so two files that tell it the same thing are one version whichever
+way they quote it, and a playbook the benchmark measured from its
+directory and the same playbook loaded by the CLI carry one version, so
+a run's records and the benchmark's rows can be joined by it. A hash of
+the file would give a comment or the order of the keys a new version,
+and the benchmark would refuse the CLI's playbook as another one. The
+NUL keeps a byte moved from the end of one text to the start of the
+other from leaving the version unchanged (no text holds a NUL,
+`check_playbook`). Why 64 bits and not the whole digest: the marker
+`[playbook <id> <version>]` holds the version, every text must be at
+least as long as its marker (ADR-053 D2), and 64 bits tell an
+operator's versions apart; nothing relies on the version for integrity,
+which D4's file rules keep. With a 1-byte id the marker is 36 bytes
+(10 + 1 + 1 + 23 + 1).
+
+### D4. Who may write them, and who may read them
 
 The directory, with its symlinks resolved, is owned by root or the user
-`boneli` runs as and not writable by group or others, also when it is
-sticky; no directory above it can be changed by anyone else (ADR-024's
-ancestor rule). It holds nothing but regular files named `<name>.toml`
-(a name of at least one byte before the suffix): no symlink, no
-subdirectory, no FIFO, socket or device, no other file. Each file is
-owned by one of the two, not writable by group or others, and opened
-where it was looked at (`lstat` and `fstat` agree). Why: the playbook is
-the agent's instruction source (Context), so anyone who could change a
-file, or add one, would decide what the agent does. A symlink in the
-directory could lead to a file under other rules; an unexpected entry is
-a mistake, and refusing it names it instead of guessing what was meant.
+`boneli` runs as, has mode 0700 or 0500 exactly, and no directory above
+it can be changed by anyone else (ADR-024's ancestor rule). It holds
+nothing but regular files named `<name>.toml` (a name of at least one
+byte before the suffix): no symlink, no subdirectory, no FIFO, socket or
+device, no other file. Each file is owned by one of the two, has mode
+0600 or 0400 exactly, and is opened where it was looked at (`lstat` and
+`fstat` agree). A refusal of the directory starts with "the playbook
+directory" and names the directory above it that breaks the ancestor
+rule, if one does.
+
+Why the owner and the ancestor rule: the playbook is the agent's
+instruction source (Context), so anyone who could change a file, or add
+one, would decide what the agent does. A symlink in the directory could
+lead to a file under other rules; an unexpected entry is a mistake, and
+refusing it names it instead of guessing what was meant.
+
+Why the modes: playbook texts are private (they are the service and
+belong to the private repository), so no one but their owner may read a
+file or list the directory, the rule the token file and the env
+builder's playbook files already follow (`open_private`: 0600 or 0400).
+Exact modes, as there: an execute, set-id or sticky bit on a file has no
+use, and a set-group-id directory would hand its group to every file
+made in it. 0400 and 0500 are the read-only forms for a checkout the
+operator never edits in place. A file or directory others could read is
+refused, not read and warned about: `boneli check` is where the
+operator finds it, before any run uses it.
 
 ### D5. The bounds
 
@@ -124,7 +165,12 @@ The loaded playbooks live in the process. `Debug` of every type shows id
 and version only (as `Playbook`'s does); the log line `playbook.loaded`
 has the stage, the id and the version; every refusal names the file and
 the rule, never a text; a TOML error gives its kind and position only.
-The transcript holds the marker (ADR-053 D3).
+An unknown key is named by at most its first 16 bytes and its length
+(`"<prefix>"... (<n> bytes)`): a key is the one place where a malformed
+file can put text the loader echoes, and 16 bytes name an ordinary key
+such as `model` or `max_turns` in full. A file name is shown with its
+bytes escaped (`\xHH` for a byte that is not UTF-8, a backslash
+doubled). The transcript holds the marker (ADR-053 D3).
 
 ### D8. When they are loaded
 
@@ -142,10 +188,19 @@ rest of its keys.
 - An operator keeps the playbooks as files in a private directory and
   sees each playbook's version in `boneli check`'s log.
 - An editor's backup file in the directory, or a playbook made
-  group-writable, stops `check` and every run until it is gone; the error
-  names it.
-- A white-space change is a new version, so two runs with playbooks that
-  differ only in formatting are recorded as different playbooks.
+  group-writable or readable by others, stops `check` and every run
+  until it is gone or fixed; the error names it. A checkout of the
+  private repository under the usual umask (0644 files, 0755
+  directories) is refused until the operator runs `chmod`; the example
+  in `docs/cli.md` says so.
+- A comment, the order of the keys or the quoting of a text is no new
+  version; a change of a text, white space in it included, is. The id
+  and the stage are not part of the version, so two files with the same
+  texts under different ids have one version; the marker and the log
+  line carry the id next to it.
+- The CLI's playbooks and the benchmark's playbook directory share one
+  version, so a playbook the benchmark measured is recognised when the
+  CLI loads it.
 - The env builder's live test keeps its own `system.md` and `task.md`
   input; a command that runs the environment job (#339) reads this format.
 - Nothing about the texts is checked beyond `check_playbook`: what a
@@ -159,8 +214,16 @@ rest of its keys.
   files, which needs its own canonical form. Lost to one file.
 - **One file for all stages.** Every change would give every stage a new
   version, and the transcripts of unchanged stages would look changed.
-- **A hash of the two texts only.** Needs a defined concatenation, and
-  says nothing a hash of the file does not.
+- **The SHA-256 of the file's bytes**, 64 hex characters. Needs no
+  concatenation of its own, but gives a comment or a reordering a new
+  version, and is not the version ADR-078's benchmark freezes, so one
+  playbook would carry two versions, one per reader, and the benchmark
+  could not recognise the CLI's. Lost to the version that already
+  exists.
+- **Owner and writer rules only**, as the configuration file has. The
+  configuration file holds no secret; a playbook text is private, and a
+  0644 file under the usual umask would let every user of the host read
+  it.
 - **Following symlinks in the directory**, as a checkout of the private
   repository might use. A link leads to a file whose own owner and
   directory rules the loader would then have to check; the directory may

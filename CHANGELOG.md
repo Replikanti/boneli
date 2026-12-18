@@ -3112,13 +3112,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   TOML file per playbook with exactly `format = 1`, `id`, `stage`
   (`triage`, `reproduction`, `root_cause`, `fix`, each once, and
   `environment` at most once), `agent = "claude-code"`, `system` and
-  `task`, each checked by `check_playbook`; the version is the SHA-256 of
-  the file's bytes. The directory and its files follow the configuration
-  file's owner and mode rules (a sticky directory included), hold only
-  regular `<name>.toml` files, at most 64 of at most 266,238 bytes each.
-  `boneli check` loads them before anything else and logs
-  `playbook.loaded` with stage, id and version, never a text, or ends
-  with 2. `docs/playbooks.md` has the format and a neutral example.
+  `task`, each checked by `check_playbook`; the version is ADR-078's,
+  `sha256-` and 16 hex digits of the SHA-256 of the system text, a NUL
+  and the task, computed by `boneli_agent_claude_code::playbook_version`,
+  which the benchmark's playbook directory now calls too (a test on each
+  side pins the same texts to the same version). The texts are private:
+  the directory has mode 0700 or 0500 and every file 0600 or 0400, as
+  the token file's rules have it, under the configuration file's owner
+  and ancestor rules; it holds only regular `<name>.toml` files, at most
+  64 of at most 266,238 bytes each. `boneli check` loads them before
+  anything else and logs `playbook.loaded` with stage, id and version,
+  never a text, or ends with 2; a refusal names the file (its bytes
+  escaped) or "the playbook directory", and an unknown key by at most
+  its first 16 bytes and its length. `docs/playbooks.md` has the format
+  and a neutral example.
 
 ### Changed
 
@@ -4268,5 +4275,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `boneli-cli`'s sweep of `work` (#32 part 4): a process directory that
   another start removed after this one listed it is passed over, not
   logged as `work.stale_kept` with the cause `its mount: No such file or
-  directory`. `work::tests::two_starts_never_sweep_each_other` failed on
-  that warning in 22 of 100 runs on a loaded host, 0 of 100 after.
+  directory`, nor an error when it was gone before its type was read (a
+  file system without types in its listing). `work::tests::two_starts_never_sweep_each_other`
+  failed on that warning in 22 of 100 runs on a loaded host, 0 of 100
+  after; `a_directory_removed_while_looked_at_is_skipped` forces both
+  races through a seam.

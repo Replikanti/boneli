@@ -340,7 +340,8 @@ text as printed lines can carry it: raw, in the `escape_ascii` form of
 a pod step's output, and as `shown` and `{:?}` escape either, once or
 twice; the raw details behind the escaped ones are checked too. The playbook is named
 by the first 64 bits of the SHA-256 of its two texts
-(`playbook.version`). The build logs, with the agent's proposals, and
+(`playbook.version`, `boneli_agent_claude_code::playbook_version`, the
+version `boneli` gives the playbook files it loads, ADR-099). The build logs, with the agent's proposals, and
 the egress logs lie in a private directory outside the target directory
 (`XDG_RUNTIME_DIR`, else the temporary directory), removed when the test
 ends or panics; a killed run's is removed by the next run. The lines:

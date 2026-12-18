@@ -206,15 +206,20 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     // there and the file is opened where they were checked.
     let parent = parent.canonicalize().map_err(|e| io("its directory", e))?;
     check_ancestor_dirs(&parent).map_err(|e| format!("its directory: {e}"))?;
-    read_checked_file(&parent.join(name), MAX_CONFIG_BYTES)
+    read_checked_file(&parent.join(name), MAX_CONFIG_BYTES, &|_| None)
 }
 
 /// Reads the file at `path`, at most `cap` bytes, in a directory that is
 /// its own resolved path and whose ancestors the caller checked: a regular
 /// file, not a symlink, owned by root or the runner's user, not writable
-/// by group or others, and opened where it was looked at. An error says
-/// which rule failed and never quotes the file.
-pub(crate) fn read_checked_file(path: &Path, cap: usize) -> Result<Vec<u8>, String> {
+/// by group or others, under `rule` too (on the opened file, which
+/// returns why it is refused), and opened where it was looked at. An
+/// error says which rule failed and never quotes the file.
+pub(crate) fn read_checked_file(
+    path: &Path,
+    cap: usize,
+    rule: &dyn Fn(&fs::Metadata) -> Option<String>,
+) -> Result<Vec<u8>, String> {
     let io = |what: &str, e: std::io::Error| format!("{what}: {e}");
     let seen = fs::symlink_metadata(path).map_err(|e| io("the file", e))?;
     let kind = seen.file_type();
@@ -237,6 +242,9 @@ pub(crate) fn read_checked_file(path: &Path, cap: usize) -> Result<Vec<u8>, Stri
     }
     if let Some(why) = writer_problem(meta.uid(), meta.mode(), runner_uid()?) {
         return Err(String::from(why));
+    }
+    if let Some(why) = rule(&meta) {
+        return Err(why);
     }
     let mut bytes = Vec::new();
     file.take(cap as u64 + 1)
@@ -774,6 +782,9 @@ pub(crate) struct Keys<'a> {
     wrong: bool,
     known: Vec<&'static str>,
     problems: &'a RefCell<Vec<String>>,
+    /// The most bytes of an unknown key [`Keys::done`] shows, where the
+    /// file may hold text that must not be echoed (ADR-099, D7).
+    echo: Option<usize>,
 }
 
 impl<'a> Keys<'a> {
@@ -788,7 +799,15 @@ impl<'a> Keys<'a> {
             wrong: false,
             known: Vec::new(),
             problems,
+            echo: None,
         }
+    }
+
+    /// Unknown keys longer than `bytes` are named by their first `bytes`
+    /// (at most, on a character boundary) and their length.
+    pub(crate) fn echo_at_most(mut self, bytes: usize) -> Keys<'a> {
+        self.echo = Some(bytes);
+        self
     }
 
     fn at(&self, key: &str) -> String {
@@ -836,6 +855,7 @@ impl<'a> Keys<'a> {
         let table = value.and_then(|v| self.typed(key, v, "a table", Value::as_table));
         let mut keys = Keys::new(self.at(key), table, self.problems);
         keys.wrong = self.wrong || (value.is_some() && table.is_none());
+        keys.echo = self.echo;
         keys
     }
 
@@ -916,7 +936,17 @@ impl<'a> Keys<'a> {
                     && key
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-                let shown = if bare {
+                let shown = if let Some(cap) = self.echo.filter(|&cap| key.len() > cap) {
+                    let mut end = cap;
+                    while !key.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    format!(
+                        "{:?}... ({} bytes)",
+                        escaped(&key.as_bytes()[..end]),
+                        key.len()
+                    )
+                } else if bare {
                     key.to_owned()
                 } else {
                     format!("{:?}", escaped(key.as_bytes()))
