@@ -190,7 +190,11 @@ healthy, the pod adapter runs one fixed SQL lock as your `[data]` role:
 - autovacuum is turned off for the server's life (`ALTER SYSTEM SET
   autovacuum = off`), so no autovacuum worker runs your role's code, an
   index expression for example, after a check (ADR-094, D6); the runs'
-  copies have no autovacuum either;
+  copies have no autovacuum either. One path stays (ADR-094 known
+  limit 5): past 2^31 multixact members, about 10.75 GB of member files,
+  the server starts a vacuum worker anyway; the shipped replicas cap the
+  run pods' `/tmp`, where the data lives, at 1 GiB, and a bound for
+  every configuration is follow-up #357;
 - after setup and after the data steps the role must have left nothing on
   the server outside the seed (ADR-094): no setting of its own (`ALTER
   ROLE ... SET`, also `IN DATABASE`), no database but the seed (none

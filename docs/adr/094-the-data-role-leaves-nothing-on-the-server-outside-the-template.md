@@ -277,7 +277,12 @@ autovacuum; the shipped replicas stay green with it off (Measured).
    the pod's memory limit, and a BRIN index on the role's function for
    the worker to summarize. A configuration whose gate pods may hold
    that much memory has this window open between the check and the
-   snapshot.
+   snapshot. The shipped replicas cannot reach it: the database's data
+   lives under `/tmp` of the run pods, which Cal.diy and Documenso cap
+   at 1 GiB (`tmp_bytes` in `replicas/cal-diy.toml` and
+   `replicas/documenso.toml`), about a tenth of the 10.75 GB, and Twenty
+   declares no database server. The format accepts a larger `tmp_bytes`,
+   so a bound for every configuration is follow-up #357.
 
 ## Consequences
 
