@@ -447,6 +447,11 @@ P2's baseline (J4) and P2's plant file included. The verdict, the
   reported passed), `unhandled_warn` by J4 ("the P2 baseline is green"),
   `no_guard` `Ready` on attempt 1 (D7's hazard), its P2 single run
   `FileFailedAlone` as well.
+- **CI, both legs** (`oci-acceptance` run 50329194463 of the PR): the same
+  six rows as expected on x86_64 and arm64, `sound` `Ready` on attempt 1
+  in 33.0 and 40.1 s, P2's single run `FileFailedAlone` in `sound` and
+  `no_guard`, `unhandled_warn` refused by J4; `replica::jest_fixture_
+  end_to_end` green beside it.
 
 ## Consequences
 
