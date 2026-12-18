@@ -667,8 +667,8 @@
    "state": "pr-review",
    "owner": "711cd172",
    "pr": 361,
-   "note": "PR 4 of 7 (#361): fix round 1 after review run 1 (3) + QA (2 minor)",
-   "updated_at": "2026-12-18T16:38:18+00:00",
+   "note": "PR 4 of 7 (#361): fix round 2 (root-owned playbook layout) after review run 2; QA ship-it on 246e4171",
+   "updated_at": "2026-12-18T19:49:33+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3876,14 +3876,6 @@
  "log": [
   {
    "at": "2026-12-18T03:18:39+00:00",
-   "issue": 330,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #352 open"
-  },
-  {
-   "at": "2026-12-18T03:18:39+00:00",
    "issue": 347,
    "from": "blocked",
    "to": "ready",
@@ -4273,6 +4265,14 @@
    "to": "implementing",
    "by": "f614616c",
    "note": "PR 1 #365 merged; PR 2 in progress"
+  },
+  {
+   "at": "2026-12-18T19:49:33+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 4 of 7 (#361): fix round 2 (root-owned playbook layout) after review run 2; QA ship-it on 246e4171"
   }
  ],
  "open": [
@@ -4307,7 +4307,7 @@
   360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T19:40:53+00:00",
+ "updated_at": "2026-12-18T19:49:33+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
