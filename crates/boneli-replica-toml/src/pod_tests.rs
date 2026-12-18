@@ -7028,7 +7028,10 @@ fn verify_open_locks_before_setup() {
             String::from("sh"),
             String::from("postgres"),
             server_lock::lock_statement(DATA_WALL_MS),
+            String::from(server_lock::AUTOVACUUM_OFF),
+            server_lock::autovacuum_stopped(DATA_WALL_MS),
             server_lock::end_sessions(DATA_WALL_MS),
+            String::from(server_lock::AUTOVACUUM_READ_BACK),
             String::from(DATA_DIRECTORY),
         ]
     );
@@ -8061,8 +8064,8 @@ fn state_checks_run_once_each_in_verify_pod() {
 /// What the server's check prints when it refuses, with bytes no detail
 /// may carry raw.
 const REFUSED: &str = "ERROR:  boneli: the data role left state on the database server: \
-     2 setting(s), 0 database(s), 0 object(s) in other databases, 0 prepared transaction(s) \
-     (ADR-094)\x1b[2J";
+     2 setting(s), 0 database(s), 0 object(s) in other databases, 0 prepared transaction(s), \
+     0 database(s) near wraparound (ADR-094)\x1b[2J";
 
 /// A state check after setup that refuses ends the open as `Data` of the
 /// workload, its output escaped and cut, before any check after setup

@@ -1002,7 +1002,8 @@ impl FakeSandbox {
                         result(3, Vec::new(), "unknown SQL")
                     }
                 } else if script == LOCK_SCRIPT {
-                    let wanted = args.get(6).map(String::as_str) == Some(DATA_DIRECTORY);
+                    let wanted =
+                        args.len() == 10 && args.last().map(String::as_str) == Some(DATA_DIRECTORY);
                     match (&knobs.lock_fails, pod.serving, wanted) {
                         (_, _, false) => result(3, Vec::new(), "unknown SQL"),
                         (_, false, _) => result(2, Vec::new(), "psql: error: connection refused"),

@@ -8,7 +8,8 @@
 //!   through `COPY ... TO PROGRAM` and writes the answer into the
 //!   workspace, and one that leaves `SELECT pg_sleep(600)` running in a
 //!   session whose client is gone. After the open: one login role,
-//!   `postgres` without superuser; `boneli_superuser` refused over
+//!   `postgres` without superuser; autovacuum off (ADR-094, D6);
+//!   `boneli_superuser` refused over
 //!   `127.0.0.1` and over the `/tmp` socket; `COPY ... TO PROGRAM` refused
 //!   with 42501; nothing on port 7357; no client backend but the harness's;
 //!   the data step's answer 42501; the lock run again as the data role
@@ -403,6 +404,13 @@ fn server_lock() {
         "pod 1: login roles",
         roles.shown(),
         roles.ok() && roles.stdout() == "postgres|f",
+    );
+    // Autovacuum is off for the server's life (#329, ADR-094 D6).
+    let autovacuum = psql_as(&pods, &pod, "127.0.0.1", "postgres", "SHOW autovacuum");
+    outcomes.check(
+        "pod 1: autovacuum",
+        autovacuum.shown(),
+        autovacuum.ok() && autovacuum.stdout() == "off",
     );
     for host in ["127.0.0.1", "/tmp"] {
         let retired = psql_as(&pods, &pod, host, "boneli_superuser", "SELECT 1");

@@ -34,8 +34,8 @@
 //! refused as `Data` of the workload, S1 to S4 and S8 by the check after
 //! the data steps with its counts, S5 by the check after setup before its
 //! check runs, S7 and S9 because no login works after the data steps.
-//! S10 opens with the default the worker set (before the autovacuum fix
-//! of review run 1).
+//! S10 is refused by its own data step: with autovacuum off from the lock
+//! (ADR-094, D6) no worker ever takes the plant.
 //! Every opened pod's server state is read as the data role and printed
 //! with the time of each of its server execs; every outcome is printed
 //! before any is compared.
@@ -399,10 +399,10 @@ const PLANTS: [Plant; 11] = [
              autovacuum_analyze_scale_factor = 0)",
             S10_WAIT,
         ],
-        // Before the fix (#329, review run 1): the worker sets the
-        // default after the check and before the snapshot, and the pod
-        // opens.
-        want: Want::Opens { state: "1 0 0|0" },
+        // Before ADR-094 D6 the worker set the default after the check
+        // and the pod opened with it; with autovacuum off no worker runs
+        // the function, and the wait fails the data step.
+        want: Want::Refused(&["data.step", "sqlstate P0001"]),
     },
 ];
 

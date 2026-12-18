@@ -47,7 +47,8 @@
 //!   services are healthy, before any code of the tree runs, one exec of
 //!   [`LOCK_SCRIPT`] as the data role renames the superuser out of the
 //!   way, leaves the data role's name to a role with `LOGIN CREATEDB` and
-//!   nothing else, ends every other client session and prints the data
+//!   nothing else, turns autovacuum off for the server's life (ADR-094,
+//!   D6), ends every other client session and prints the data
 //!   directory (D1, D6); after the data steps one exec as the data role
 //!   checks that it cannot run a program and ends every other client
 //!   session again (D4). Right after the reset that follows setup, and
@@ -55,7 +56,9 @@
 //!   every other client session and checks what it left on the server
 //!   outside the template (#329, ADR-094): no setting of its own, no
 //!   database but the seed (none after setup), nothing it owns in any
-//!   other database and no prepared transaction. Any other end of any
+//!   other database, no prepared transaction and no database near
+//!   wraparound, after waiting until no other process is attached to a
+//!   database. Any other end of any
 //!   of them fails the open as `Data` and destroys the pod.
 //!   **open_checked** opens a `Verify` pod the same way and runs
 //!   every declared check at its time (ADR-075, D3): one with
@@ -2246,8 +2249,9 @@ where
 
     /// Locks the database superuser out (#324, ADR-092, D1): one exec of
     /// [`LOCK_SCRIPT`] as the data role, right after the services are
-    /// healthy and before any code of the tree runs; it ends every other
-    /// client session as the lock's role and prints the data directory,
+    /// healthy and before any code of the tree runs; it turns autovacuum
+    /// off for the server's life (ADR-094, D6), ends every other client
+    /// session as the lock's role and prints the data directory,
     /// which only a superuser may read (D6). Any other end fails the open
     /// as `Data`, with the output escaped and cut.
     fn lock_server(
@@ -2268,7 +2272,10 @@ where
                 String::from("sh"),
                 data.maintenance_database.clone(),
                 server_lock::lock_statement(wall_ms),
+                String::from(server_lock::AUTOVACUUM_OFF),
+                server_lock::autovacuum_stopped(wall_ms),
                 server_lock::end_sessions(wall_ms),
+                String::from(server_lock::AUTOVACUUM_READ_BACK),
                 String::from(DATA_DIRECTORY),
             ],
         )?;

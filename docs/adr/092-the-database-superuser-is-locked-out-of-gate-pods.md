@@ -121,7 +121,9 @@ name already taken, a server that refuses the connection), and one
 that ended at the exec's wall limit carries ADR-087 D6's clock mark too;
 an exec the sandbox refused
 keeps the sandbox error's own origin. The session end after the data
-steps (D4) is classified the same way.
+steps (D4) is classified the same way. ADR-094 D6 adds three commands
+to this exec, after the lock's transaction: autovacuum off, a reload
+with a wait until no autovacuum process is left, and a read-back.
 
 Why rename the superuser rather than log in as a new role: nothing has to
 change in a configuration, a playbook, `[data] url` or a test that names

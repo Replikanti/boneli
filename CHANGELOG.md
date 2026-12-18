@@ -2992,20 +2992,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reports the settings main's start gave; the replicas' driver prints
   each pod's start-to-healthy time.
 - The data role leaves nothing on the database server outside the
-  template (#329, ADR-094, accepted): in every pod ADR-092 locks, one new
+  template (#329, ADR-094, proposed): in every pod ADR-092 locks, one new
   exec right after the scratch reset that follows setup, and ADR-092's
   exec after the data steps, end every other client session and then run
   `server_lock::state_check`, which refuses, as `Data` of the workload, a
   setting of the data role's own (also `IN DATABASE`), a database other
   than the seed (none after setup), an object the role owns in another
   database (a large object or default privileges in `postgres` or
-  `template1`) and a prepared transaction, naming the four counts. Both
-  execs pin `search_path`. The seed database's own settings pass.
+  `template1`) and a prepared transaction, and a database at half of
+  either freeze age, naming the five counts, after waiting until no
+  other process is attached to a database. Both execs pin `search_path`.
+  The seed database's own settings pass. ADR-092's lock now also turns
+  autovacuum off for the server's life (`ALTER SYSTEM`, a reload and a
+  wait until no autovacuum process is left, then a read-back), so
+  autoanalyze never runs the data role's index expressions after a
+  check (review run 1 of PR #345); the runs' copies have no autovacuum
+  either.
   `verifier::gates_end_to_end` gains two fixes that set the data role's
   `application_name` default from setup and from a data step, which the
   suite reads as a preload; each fails the job in pod F with no run there
-  (175 `Verify` pods). The new `replica::server_state` plants ten kinds
-  of server state in real pods, the replicas' driver classifies the new
+  (175 `Verify` pods). The new `replica::server_state` plants eleven
+  kinds of server state in real pods, the replicas' driver classifies the new
   exec as `server check` and prints the main pod's three server execs
   against the 1.28 s line.
 

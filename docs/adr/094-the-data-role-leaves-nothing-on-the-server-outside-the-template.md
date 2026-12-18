@@ -1,6 +1,6 @@
 # ADR-094: The data role leaves nothing on the server outside the template
 
-- Status: accepted
+- Status: proposed
 - Date: 2026-12-18
 
 #329, ADR-092 known limit 1. ADR-092 took the superuser away from the
@@ -14,10 +14,12 @@ role, those in the runs' copies included. This ADR refuses it. In every
 pod ADR-092 locks, the data role ends every other client session and
 checks the server twice: right after setup, and after the data steps in
 ADR-092 D4's exec. Anything the role left outside the seed fails the
-open as `Data` of the workload, and the gates fail the job.
+open as `Data` of the workload, and the gates fail the job. So that no
+code of the role runs outside its sessions after a check, ADR-092's lock
+also turns autovacuum off for the server's life (D6).
 
-This ADR amends ADR-092 D4 (two statements added to its exec) and
-supersedes nothing.
+This ADR amends ADR-092 D1 (three commands added to the lock's exec)
+and D4 (two statements added to its exec) and supersedes nothing.
 
 ## Context
 
@@ -56,6 +58,41 @@ unless the row says otherwise.
 | Planner statistics | live in the seed | yes, copied with the template | in the template, ADR-092 D7 |
 | OID and XID counters | advanced by any seed | yes | known limit 2 |
 
+### Code of the data role outside its sessions
+
+Review run 1 of this pull request found that the session end and the
+check see client sessions only, while the server also runs the data
+role's code in an autovacuum worker. A seed that makes an expression
+index on a PL/pgSQL function of its own and then marks the function
+`VOLATILE` has that function run by autoanalyze as the table's owner,
+the data role, in a security-restricted operation, which does not
+refuse `ALTER ROLE CURRENT_USER SET`. `replica::server_state` plant S10
+does exactly that, with a function that waits until the exec after the
+data steps has come and gone and then sets a default of the role's own:
+before D6 the pod opened on x86_64 with the default in place and every
+run of the pod saw it (Measured).
+
+What runs the data role's code without being a session of it, read
+from the server's sources for 15 and 17:
+- **Autoanalyze** evaluates the expressions and predicates of every
+  index of a table it samples, as the table's owner. It runs only while
+  `autovacuum` is on: a worker decides to analyze a table only when
+  autovacuum is active.
+- **Anti-wraparound vacuum** runs even with `autovacuum` off: the
+  postmaster starts the launcher for a database whose oldest unfrozen
+  transaction or multixact passed its freeze age, or when multixact
+  member space passes its safety threshold. Vacuum evaluates no index
+  expression of a B-tree, hash, GiST, SP-GiST or GIN index; BRIN
+  summarization does, and so does a BRIN `autosummarize` work item that
+  such a worker takes on.
+- **Deferred triggers, `ON COMMIT` actions and parallel workers** belong
+  to a client session: they run before it commits or end with it, and
+  the session end waits until every client session is gone. A parallel
+  worker attached to a database is waited out by the check (D1).
+- **Background workers, logical replication workers, event triggers,
+  operator classes and base types** need a superuser or a subscription,
+  which the data role is refused (Context table, ADR-092).
+
 ### Why no baseline is needed
 
 The lock makes the data role a new role (ADR-092 D1 item 4: the old
@@ -90,15 +127,25 @@ in `pg_catalog.pg_roles` by `CURRENT_USER`. It counts:
 - **objects in other databases**: the role's `pg_shdepend` rows whose
   `dbid` is not 0 and not one of those databases (a large object or
   default privileges in `postgres` or `template1`);
-- **prepared transactions**: the rows of `pg_prepared_xacts`.
+- **prepared transactions**: the rows of `pg_prepared_xacts`;
+- **databases near wraparound**: the rows of `pg_database` whose
+  `age(datfrozenxid)` has reached half of `autovacuum_freeze_max_age`
+  or whose `mxid_age(datminmxid)` half of
+  `autovacuum_multixact_freeze_max_age` (D6).
 
-It raises unless settings, objects in other databases and prepared
-transactions are 0 and databases is the expected number: 0 after setup,
-1 (the seed) after the data steps. The message is fixed text with the
-four counts and no name the role chose:
+Before it counts, it waits until no other process is attached to a
+database (`datid` set in `pg_stat_activity`, which every role reads of
+every process). After the session end only an autovacuum worker, a
+parallel worker or a background worker can be, and the wait ends when
+each has committed or ended, so what it did is in the counts.
+
+It raises unless settings, objects in other databases, prepared
+transactions and databases near wraparound are 0 and databases is the
+expected number: 0 after setup, 1 (the seed) after the data steps. The
+message is fixed text with the five counts and no name the role chose:
 `boneli: the data role left state on the database server: N setting(s),
 N database(s), N object(s) in other databases, N prepared
-transaction(s) (ADR-094)`.
+transaction(s), N database(s) near wraparound (ADR-094)`.
 
 What the role owns inside the seed is the seed's and goes into the
 template (ADR-092 D7): the seed database's own settings, comment, ACL
@@ -116,7 +163,7 @@ test pins the text.
 ### D2. Where
 
 In `ReplicaPods::open_in`, in this order:
-1. services start, then ADR-092's lock;
+1. services start, then ADR-092's lock, now with autovacuum off (D6);
 2. setup, then ADR-086's scratch reset;
 3. **new**: one exec of `PSQL_SCRIPT` as the data role in the database
    container, in one query: `SET statement_timeout`, the `search_path`
@@ -130,7 +177,8 @@ In `ReplicaPods::open_in`, in this order:
 
 Each check follows its session end in the same query, so no session the
 code left can act between them; after the lock no other client can log
-in (ADR-092 D2).
+in (ADR-092 D2), and with autovacuum off no worker starts after a check
+(D6).
 
 The check after setup runs because the checks after setup run before
 D4's exec: a setting or a session that setup left would reach them in
@@ -162,8 +210,9 @@ Rejected alternatives are below; the operator chose to refuse at STOP 1.
 
 ### D5. Cost
 
-A locked pod costs one more exec (D2 step 3), and D4's exec one more
-`DO` block. The pass line is 1.28 s per pod for all three server execs
+A locked pod costs one more exec (D2 step 3), D4's exec one more `DO`
+block, and the lock's exec three more commands, whose wait lasts until
+the autovacuum launcher has exited (D6). The pass line is 1.28 s per pod for all three server execs
 together (the lock, the check after setup and the session end with its
 check): ADR-092 D8's line, 1 % of the shortest Cal.diy fix gate with
 checks (642.3 s, ADR-075 D5) over its 5 pods, kept because this ADR
@@ -171,6 +220,40 @@ adds to the same execs and not to another part of the gate. Expected
 before measuring: at most ADR-092's largest pod (0.270 s) plus one more
 session-end exec (at most 0.136 s on CI), so about 0.41 s (estimate).
 "Measured" replaces it.
+
+### D6. Autovacuum off from the lock
+
+ADR-092's lock exec gets three commands after the lock's transaction,
+still as the lock's superuser, before its session end:
+1. `ALTER SYSTEM SET autovacuum = off`, a command of its own, since
+   `ALTER SYSTEM` refuses a transaction block and the lock is one;
+2. `pg_reload_conf()`, then a wait until `pg_stat_activity` shows
+   neither the autovacuum launcher nor a worker;
+3. after the session end, a read-back that fails the lock unless the
+   session reads `autovacuum` as `off`.
+
+The postmaster reads the configuration file before it signals its
+children, so once the read-back reads `off` the postmaster no longer
+starts a launcher but for anti-wraparound, and any launcher signalled
+with it exits; the wait ends when the last one and its workers are gone.
+A worker already running at the lock runs before setup and the checks,
+and the check's wait in D1 covers any that is still attached.
+
+Why this closes the window between a check and the snapshot:
+- autoanalyze, the path S10 uses, never runs again in the pod;
+- an anti-wraparound worker needs a database past its freeze age; the
+  check refuses one past half of it, and after the check no session of
+  the data role exists to consume more transactions or multixacts;
+- a worker attached at the check is waited out before the counts (D1);
+- every other path is a client session's, which the session end ends,
+  or needs what the data role is refused (Context).
+
+The one path left is multixact member space (known limit 5).
+
+It applies to the whole server: the runs' copies have no autovacuum
+either. A run is minutes long and starts from a fresh copy whose
+statistics came with the template, so nothing in it depends on
+autovacuum; the shipped replicas stay green with it off (Measured).
 
 ## Known limits
 
@@ -186,6 +269,15 @@ session-end exec (at most 0.136 s on CI), so about 0.41 s (estimate).
 4. **What only a superuser or `CREATEROLE` could leave** is not
    counted: the table shows the data role is refused all of it on 15.20
    and 17.12. A configuration that grants more before the lock is #330's.
+5. **Multixact member space.** Past 2^31 members the server starts an
+   anti-wraparound worker even with autovacuum off, and the data role
+   cannot read how much member space is in use. Reaching it needs about
+   10.75 GB of member files (2^31 members at 1,636 per 8 KiB page,
+   derived from the sources, not measured) on the pod's tmpfs, inside
+   the pod's memory limit, and a BRIN index on the role's function for
+   the worker to summarize. A configuration whose gate pods may hold
+   that much memory has this window open between the check and the
+   snapshot.
 
 ## Consequences
 
@@ -200,6 +292,9 @@ session-end exec (at most 0.136 s on CI), so about 0.41 s (estimate).
   opens one in setup.
 - The replicas' acceptance driver classifies the new exec as `server
   check` and prints the three server execs of the main pod together.
+- A locked pod's server runs with autovacuum off (D6), the runs' copies
+  included. A replica whose tests rely on autovacuum (they would wait
+  for statistics or a vacuum it starts) fails in gate pods.
 
 ## Alternatives considered
 
@@ -289,9 +384,13 @@ All of the following hold:
 - Its `oci-acceptance` runs with the fix show both fixes failing the job
   in pod F with no run there, and every `replica::server_state` plant
   refused with its counts, S0 and S6 opening.
+- S10 opens with the default the worker set on at least one leg before
+  D6, and is refused by its own data step on both legs with D6, where
+  `replica::server_lock`'s pod 1 reads autovacuum off.
 - Its `replica-acceptance` runs show, for both shipped replicas and
-  their env-builder rows on both legs, every suite green as before, and
-  the main pod's three server execs at most 1.28 s together.
+  their env-builder rows on both legs, every suite green as before (with
+  autovacuum off since D6), and the main pod's three server execs at
+  most 1.28 s together.
 
 The numbers are then recorded in "Measured" and the status flips to
 accepted. If one fails, the change goes back to the operator with the
