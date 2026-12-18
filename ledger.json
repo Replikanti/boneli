@@ -3036,7 +3036,7 @@
    "title": "Twenty replica: services, data and an integration baseline",
    "epic": null,
    "order": 119,
-   "state": "ready",
+   "state": "blocked",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3045,11 +3045,12 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-18T00:45:27+00:00",
+   "updated_at": "2026-12-18T14:38:25+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
-    205
+    205,
+    291
    ],
    "xdeps": [],
    "areas": [
@@ -3820,14 +3821,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T00:04:27+00:00",
-   "issue": 348,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "c8f8c625",
-   "note": null
-  },
-  {
    "at": "2026-12-18T00:12:06+00:00",
    "issue": 32,
    "from": "implementing",
@@ -4218,6 +4211,14 @@
    "to": "plan-review",
    "by": "eaaa69cc",
    "note": null
+  },
+  {
+   "at": "2026-12-18T14:38:25+00:00",
+   "issue": 292,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4252,7 +4253,7 @@
   357
  ],
  "xopen": [],
- "updated_at": "2026-12-18T13:52:07+00:00",
+ "updated_at": "2026-12-18T14:38:25+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
