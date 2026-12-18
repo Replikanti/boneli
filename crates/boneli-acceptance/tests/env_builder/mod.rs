@@ -41,7 +41,8 @@ use std::time::Instant;
 
 use boneli_agent_claude_code::{
     Access, BinarySpec, BuilderConfig, ClaudeCodeBuilder, DEFAULT_PROXY_PORT, Environment, JobKind,
-    MAX_TASK_BYTES, Playbook, PlaybookProblem, VERSION, check_playbook, prepare_binary,
+    MAX_TASK_BYTES, Playbook, PlaybookProblem, VERSION, check_playbook, playbook_version,
+    prepare_binary,
 };
 use boneli_app::{ContainerSpec, Limits, PodLimits, Replica, Sandbox};
 use boneli_sandbox_linux::SHIM_PATH;
@@ -53,8 +54,8 @@ use crate::support::env_builder::{
     tree_bytes, tree_problems,
 };
 use crate::support::{
-    AGENT_USER, BINARY_VAR, SHIM_VAR, Scratch, agent_sandbox, hex, name, named_binary, node_image,
-    real_binary, sha256, this_pin,
+    AGENT_USER, BINARY_VAR, SHIM_VAR, Scratch, agent_sandbox, name, named_binary, node_image,
+    real_binary, this_pin,
 };
 use crate::{API_HOST, TOKEN_FILE_VAR, TokenFileError, open_private, read_token_file};
 
@@ -177,19 +178,6 @@ fn read_text(dir: &Path, name: &'static str) -> Result<String, PlaybookDirError>
         e.into_bytes().fill(0);
         PlaybookDirError::NotUtf8 { name }
     })
-}
-
-/// The version a playbook is named by: the first 64 bits of the SHA-256
-/// of its system text, a NUL and its task, so the block and the build log
-/// say which texts ran without holding a byte of them. Not the whole
-/// digest: the adapter's playbook marker holds the version, and every
-/// text must be at least as long as that marker (`check_playbook`).
-pub fn playbook_version(system: &str, task: &str) -> String {
-    let mut bytes = Vec::with_capacity(system.len() + 1 + task.len());
-    bytes.extend_from_slice(system.as_bytes());
-    bytes.push(0);
-    bytes.extend_from_slice(task.as_bytes());
-    format!("sha256-{}", &hex(&sha256(&bytes))[..16])
 }
 
 /// Reads the playbook from `dir`: absolute, a directory, `system.md` and
@@ -626,16 +614,6 @@ mod playbook_dir {
                 playbook_version(&playbook.system, &playbook.task)
             );
         }
-    }
-
-    #[test]
-    fn the_version_names_both_texts() {
-        let a = playbook_version("s", "t");
-        assert!(a.starts_with("sha256-") && a.len() == 7 + 16, "{a}");
-        assert_ne!(a, playbook_version("s", "u"));
-        assert_ne!(a, playbook_version("t", "s"));
-        // The NUL between them: no split of one text moves bytes unseen.
-        assert_ne!(playbook_version("ab", "c"), playbook_version("a", "bc"));
     }
 
     #[test]

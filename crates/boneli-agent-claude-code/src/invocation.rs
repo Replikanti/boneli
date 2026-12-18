@@ -25,6 +25,7 @@ use std::fmt;
 
 use boneli_app::{Command, ContainerName};
 use boneli_domain::values::is_blank;
+use boneli_https::Sha256;
 
 use crate::credential::{Access, CREDENTIAL_MARKER, Redactor, TOKEN_VARIABLE, access_environment};
 use crate::output::{ENVIRONMENT_SCHEMA, ROOT_CAUSE_SCHEMA, TRIAGE_SCHEMA};
@@ -558,6 +559,27 @@ pub(crate) const PLAYBOOK_MARKER_START: &str = "[playbook ";
 /// The marker that replaces a playbook's texts: `[playbook <id> <version>]`.
 pub(crate) fn playbook_marker(id: &str, version: &str) -> String {
     format!("{PLAYBOOK_MARKER_START}{id} {version}]")
+}
+
+/// The version a playbook is named by (ADR-078): `sha256-` and the first
+/// 16 lower-case hex digits of the SHA-256 of its system text, a NUL and
+/// its task, so a block, a build log or a log line says which texts ran
+/// without holding a byte of them. The NUL keeps a split of one text from
+/// moving bytes unseen. Not the whole digest: the marker holds the
+/// version, and every text must be at least as long as its marker
+/// ([`check_playbook`]). The playbook files of the CLI (ADR-099) and the
+/// benchmark's playbook directory are named by this one function.
+pub fn playbook_version(system: &str, task: &str) -> String {
+    let mut hash = Sha256::new();
+    hash.update(system.as_bytes());
+    hash.update(&[0]);
+    hash.update(task.as_bytes());
+    let digest = hash.finish();
+    let mut version = String::from("sha256-");
+    for byte in &digest[..8] {
+        version.push_str(&format!("{byte:02x}"));
+    }
+    version
 }
 
 /// Why the invocation's configuration was refused.
@@ -1484,6 +1506,22 @@ pub(crate) mod tests {
         let mut fix = playbook("f");
         fix.task = task.to_owned();
         Playbooks::new(playbook("t"), playbook("r"), playbook("c"), fix)
+    }
+
+    #[test]
+    fn the_version_names_both_texts() {
+        // Known answer: `printf 's\0t' | sha256sum`, the first 16 digits.
+        assert_eq!(playbook_version("s", "t"), "sha256-12dce344856d5b2d");
+        let a = playbook_version("s", "t");
+        assert!(a.starts_with("sha256-") && a.len() == 7 + 16, "{a}");
+        assert_ne!(a, playbook_version("s", "u"));
+        assert_ne!(a, playbook_version("t", "s"));
+        // The NUL between them: no split of one text moves bytes unseen.
+        assert_ne!(playbook_version("ab", "c"), playbook_version("a", "bc"));
+        // A name `check_playbook` takes.
+        let mut named = playbook("v");
+        named.version = a;
+        assert_eq!(check_playbook(JobKind::Fix, &named), Ok(()));
     }
 
     #[test]

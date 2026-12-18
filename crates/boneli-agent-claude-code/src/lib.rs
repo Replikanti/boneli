@@ -129,7 +129,7 @@ pub use invocation::{
     MIN_PROXY_PORT, OWNED_ENVIRONMENT_PREFIXES, PathProblem, Playbook, PlaybookField,
     PlaybookProblem, Playbooks, REQUEST_PATH, Tools, USER_SETTINGS_JSON, WORKLOAD_ENV_PATH,
     WORKLOAD_HEADER, WRITABLE_MOUNTS, check_path, check_playbook, owned_environment_names,
-    workload_entry_cost, workload_env_file,
+    playbook_version, workload_entry_cost, workload_env_file,
 };
 pub use layer::{
     BINARY_DIR, BINARY_PATH, BINARY_PROGRAM, BinaryLayer, BinarySpec, CLAUDE_JSON_PATH,

@@ -6,5 +6,6 @@
 
 mod cli;
 mod host;
+mod playbooks;
 mod support;
 mod trust;

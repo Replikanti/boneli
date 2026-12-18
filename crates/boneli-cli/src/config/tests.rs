@@ -75,6 +75,7 @@ fn least_config_has_the_defaults() {
                 nat64_prefixes: Vec::new(),
             },
             trust: None,
+            claude_code: None,
         }
     );
 }
@@ -652,6 +653,7 @@ fn every_key_is_documented() {
         "egress.binary",
         "egress.nat64_prefixes",
         "trust.base",
+        "agent.claude_code.playbooks",
         "trust.sigstore.initial_root",
         "trust.sigstore.pin",
         "trust.github.initial_root",
@@ -963,4 +965,29 @@ fn trust_entries_cover_every_root() {
         .map(|(key, below)| ((*key).to_owned(), (*below).to_owned()))
         .collect();
     assert_eq!(got, want);
+}
+
+#[test]
+fn playbooks_key_is_read() {
+    let config = load_text(&also("agent.claude_code", "playbooks = \"/p\""));
+    let claude_code = config.claude_code.expect("[agent.claude_code]");
+    assert_eq!(claude_code.playbooks, Path::new("/p"));
+    // An `[agent]` table without `claude_code` configures nothing.
+    assert_eq!(load_text(&also("agent", "")).claude_code, None);
+    let missing = problems(&also("agent.claude_code", ""));
+    assert_eq!(missing, ["agent.claude_code.playbooks is missing"]);
+    let relative = problems(&also("agent.claude_code", "playbooks = \"p\""));
+    assert!(relative[0].starts_with("agent.claude_code.playbooks must be an absolute"));
+    let unknown = problems(&also(
+        "agent.claude_code",
+        "playbooks = \"/p\"\nmodel = \"x\"",
+    ));
+    assert_eq!(
+        unknown,
+        ["agent.claude_code.model is no key this program knows"]
+    );
+    let other = problems(&also("agent", "codex = 1"));
+    assert_eq!(other, ["agent.codex is no key this program knows"]);
+    let typed = problems(&format!("agent = 1\n{LEAST}"));
+    assert_eq!(typed, ["agent must be a table, it is an integer"]);
 }

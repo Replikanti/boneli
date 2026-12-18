@@ -373,6 +373,13 @@ process directory's name and a mount below a dead one, ADR-095 A2), and in
 directory bound below the other's `tuf/`) and `tuf_aliases_are_refused`
 (one `tuf/` bound onto or below the other's, ADR-095 D3) and
 `a_mount_inside_tuf_is_refused` (ADR-095 A1);
+`playbooks::root_owned_playbooks_are_read_through_the_group` runs itself
+again under `unshare --map-auto --map-root-user` (it needs `newuidmap`,
+`newgidmap` and a range for the user in `/etc/subuid` and
+`/etc/subgid`), builds playbook directories owned by root there and
+loads them as uid 1 with the supplementary group 2: the root-owned
+layout read through the effective or a supplementary group loads, every
+other owner, group and mode is refused by its rule (ADR-099 D4);
 `real_egress_log_round_trip` sends one allowed and one refused `CONNECT`
 through the real `boneli-egress` and compares the stored log with what the
 proxy wrote. It connects to registry.npmjs.org and sends it nothing.
@@ -809,8 +816,10 @@ kind of an adapter error whose detail holds command output, and a count
 for the failing cases of marked files, which its own marked probe
 checks (`marked_probe_prints_a_count_only`);
 `redact::tests::driver_prints_only_through_out` keeps `driver.rs`,
-`twenty.rs`, `redact.rs` and `open_check.rs` from printing or failing
-another way. A red
+`twenty.rs`, `redact.rs`, `open_check.rs` and `code_checks.rs` from
+printing or failing another way; on a redacted replica a code check's run
+prints its figures and counts of the marked and the planted files its
+tail names, never the tail (#291). A red
 run is read again by hand on a prepared host with 16 GB or more and
 `BONELI_REPLICA_KEEP_OUTPUT=<dir>`, which keeps every exec's output on
 that host's disk. Its prepare pod takes 13 GiB, so `oci-acceptance`

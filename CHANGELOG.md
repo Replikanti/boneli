@@ -3107,6 +3107,32 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own folder (`AGENT_FILES_DIR`), which the scratch reset would make. Acceptance: `agent::replica_pod::in_replica_pod`,
   `agent::replica_pod::no_process_reaches_the_writers` and
   `agent::real::real_claude_in_a_replica_pod` (T14).
+- The playbook format (ADR-099, #32 part 4, #11): `boneli-cli` loads the
+  playbooks from the directory `agent.claude_code.playbooks` names, one
+  TOML file per playbook with exactly `format = 1`, `id`, `stage`
+  (`triage`, `reproduction`, `root_cause`, `fix`, each once, and
+  `environment` at most once), `agent = "claude-code"`, `system` and
+  `task`, each checked by `check_playbook`; the version is ADR-078's,
+  `sha256-` and 16 hex digits of the SHA-256 of the system text, a NUL
+  and the task, computed by `boneli_agent_claude_code::playbook_version`,
+  which the benchmark's playbook directory now calls too (a test on each
+  side pins the same texts to the same version). The texts are private
+  and the directory and its files follow one of two layouts, under the
+  configuration file's ancestor rule: owned by the runner's user
+  (directory 0700 or 0500, files 0600 or 0400, as the token file's
+  rules have it), or owned by root with a group the runner is a member
+  of (directory 0750 or 0550, files 0640 or 0440), so the runner reads
+  its instructions and cannot write them (root-owned ancestors and no
+  ACL are the operator's to keep until `boneli run`, part 5 of #32,
+  checks them, ADR-099 D4); any other owner, group or mode is refused
+  by its rule before an open, never with a bare `EACCES`, and a file
+  has its directory's layout. The directory holds only regular
+  `<name>.toml` files, at most 64 of at most 266,238 bytes each. `boneli check` loads them before
+  anything else and logs `playbook.loaded` with stage, id and version,
+  never a text, or ends with 2; a refusal names the file (its bytes
+  escaped) or "the playbook directory", and an unknown key by at most
+  its first 16 bytes and its length. `docs/playbooks.md` has the format
+  and a neutral example.
 - jest's plant templates for the environment builder, part 2 of #290
   (ADR-096, accepted; amends ADR-072 D7 and D13): `boneli_app::JEST`
   (CommonJS through `require("@jest/globals")`; its counted cases fail
@@ -4287,3 +4313,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   components are the measurement. Rows, timings and the summary are
   unchanged. The replica driver's summary shares the helper and prints
   as before, pinned by a test.
+- `boneli-cli`'s sweep of `work` (#32 part 4): a process directory that
+  another start removed after this one listed it is passed over, not
+  logged as `work.stale_kept` with the cause `its mount: No such file or
+  directory`, nor an error when it was gone before its type was read (a
+  file system without types in its listing). `work::tests::two_starts_never_sweep_each_other`
+  failed on that warning in 22 of 100 runs on a loaded host, 0 of 100
+  after; `a_directory_removed_while_looked_at_is_skipped` forces both
+  races through a seam.

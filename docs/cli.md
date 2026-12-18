@@ -18,7 +18,9 @@ boneli --help
 `check` reads the configuration, checks the root of the run store and the
 egress program, removes what dead processes left in `work`, opens the image
 store and builds the selected sandbox adapter, which checks the shim and
-the host. It pulls nothing and starts no pod.
+the host. It pulls nothing and starts no pod. Where the file configures
+them, it loads the playbooks first and logs each one's stage, id and
+version, never a text ([`playbooks.md`](playbooks.md), ADR-099).
 
 It does not open the run store, which one process has at a time, so it can
 run while a run is under way. It holds `store.root` to the rules a run
@@ -134,6 +136,14 @@ pin = "27aea7e372aa7864065174f0661784fcf8b0e28b1dbfebeada31a0f1fb19167f"
 [trust.github]
 initial_root = "/etc/boneli/github-3.root.json"
 pin = "98cba97be9075bc98b2322de3de85fbd1b70ec7392991dfd2f53d215bede1a8d"
+
+[agent.claude_code]
+# Owned by root, read through a group of the runner's, so it cannot
+# write them: chown -R root:boneli, the directory chmod 0750 (or 0550),
+# each file chmod 0640 (or 0440); below root-owned directories only and
+# with no ACL (playbooks.md). Owned by the runner's user instead:
+# 0700 (or 0500) and 0600 (or 0400).
+playbooks = "/etc/boneli/playbooks"
 ```
 
 | Key | Type | Default | Meaning |
@@ -161,6 +171,7 @@ pin = "98cba97be9075bc98b2322de3de85fbd1b70ec7392991dfd2f53d215bede1a8d"
 | `trust.sigstore.pin` | 64 lower-case hex | required in `[trust.sigstore]` | Its SHA-256 |
 | `trust.github.initial_root` | path | required in `[trust.github]` | GitHub's root v3, as for Sigstore (ADR-041 D1) |
 | `trust.github.pin` | 64 lower-case hex | required in `[trust.github]` | Its SHA-256 |
+| `agent.claude_code.playbooks` | path | required in `[agent.claude_code]` | The directory of the playbooks ([`playbooks.md`](playbooks.md)): the ancestor rule of this file holds for it, and the directory and every file in it are either owned by the runner's user (directory 0700 or 0500, files 0600 or 0400) or by root with a group of the runner's (directory 0750 or 0550, files 0640 or 0440), so no one else may write or read them; for the root-owned layout the directories above it must be root's and it must carry no ACL, which this version does not check yet (ADR-099 D4). Without `[agent.claude_code]` none are loaded |
 
 **The two programs**, `egress.binary` and `sandbox.linux.shim`, are checked
 at every start by the same rules: the path has no symlink in it, the file
@@ -188,6 +199,8 @@ is not, and a backslash in a path as two.
 |---|---|---|
 | `usage.error` | `error` | The command line is refused |
 | `config.error` | `file`, `error` | One per problem of the file |
+| `playbook.loaded` | `stage`, `id`, `version` | One per playbook loaded, never a text ([`playbooks.md`](playbooks.md)) |
+| `playbooks.error` | `dir`, `error` | One per problem of the playbook directory |
 | `sandbox.selected` | `adapter` | Before any work |
 | `sandbox.overridden` | `adapter`, `detail` | One per host check that did not hold and an override let through |
 | `sandbox.layer_disk` | `at` (`start`, `seal`, `end`), `bytes` (`budget`, `kept`, `sealing`, `removing`) | The disk of the sealed layers (ADR-073) |

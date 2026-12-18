@@ -2,6 +2,7 @@
 
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::PermissionsExt;
 
 use crate::support::{Scratch, boneli, config, events, run, stub_egress, text};
 
@@ -143,4 +144,64 @@ fn trust_refresh_refusals_exit_2() {
     assert!(text(&line, "error").starts_with("trust is missing"));
     let (_, line) = failed(&["trust", "refresh", "--config", file, "--root", "github"]);
     assert!(text(&line, "error").starts_with("trust is missing"));
+}
+
+/// A playbook directory `check` refuses ends it with 2 before anything is
+/// made, one line per problem, naming the stages and never a text
+/// (ADR-099).
+#[test]
+fn refused_playbooks_exit_2() {
+    let scratch = Scratch::new();
+    let playbooks = scratch.path().join("p");
+    std::fs::create_dir(&playbooks).expect("mkdir");
+    let mode = |mode| {
+        std::fs::set_permissions(&playbooks, PermissionsExt::from_mode(mode)).expect("chmod")
+    };
+    mode(0o700);
+    let triage = "format = 1\nid = \"t\"\nstage = \"triage\"\nagent = \"claude-code\"\n\
+                  system = 'Q7 a placeholder text that is no playbook and stands for one, \
+                  long enough to pass its marker'\ntask = 'blank-free placeholder task Q7 \
+                  that is no playbook either, long enough to pass its marker too'\n";
+    scratch.file("p/triage.toml", triage.as_bytes());
+    let extra = format!(
+        "[agent.claude_code]\nplaybooks = \"{}\"\n",
+        playbooks.display()
+    );
+    let file = scratch.file(
+        "boneli.toml",
+        format!("{}{extra}", config(&scratch, "")).as_bytes(),
+    );
+    let out = run(boneli().arg("check").arg("--config").arg(&file));
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    assert!(out.stdout.is_empty());
+    let lines = events(&out.stderr);
+    let missing: Vec<_> = lines
+        .iter()
+        .map(|l| {
+            assert_eq!(text(l, "event"), "playbooks.error");
+            text(l, "error")
+        })
+        .collect();
+    assert_eq!(missing.len(), 3, "{missing:?}");
+    for stage in ["reproduction", "root_cause", "fix"] {
+        assert!(
+            missing.iter().any(|m| m.contains(stage)),
+            "{stage}: {missing:?}"
+        );
+    }
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("Q7"));
+    assert!(!scratch.work().exists());
+    // A directory others may list: playbooks are private.
+    mode(0o755);
+    let out = run(boneli().arg("check").arg("--config").arg(&file));
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let lines = events(&out.stderr);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert_eq!(text(&lines[0], "event"), "playbooks.error");
+    let error = text(&lines[0], "error");
+    assert!(
+        error.starts_with("the playbook directory: ") && error.contains("0700 or 0500"),
+        "{error}"
+    );
+    assert!(!scratch.work().exists());
 }

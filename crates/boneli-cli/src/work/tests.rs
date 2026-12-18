@@ -324,6 +324,39 @@ fn two_starts_never_sweep_each_other() {
     );
 }
 
+/// The two races of `two_starts_never_sweep_each_other`, forced: another
+/// start removes a listed directory before this one tells its type, or
+/// after, before its mount is read. Neither is an error or a kept
+/// directory.
+#[test]
+fn a_directory_removed_while_looked_at_is_skipped() {
+    let rig = Rig::new();
+    let dead = rig.dead(&rig.owner(DEAD_PID));
+    // Gone before its type is read: the `lstat` fallback's `NotFound`.
+    let found = look_with(&rig.work(), &rig.log, &|_| {
+        Err(io::Error::from(io::ErrorKind::NotFound))
+    })
+    .expect("a directory gone before its type is skipped");
+    assert!(found.is_empty());
+    assert!(dead.exists());
+    // Gone after its type was read, before its mount.
+    let found = look_with(&rig.work(), &rig.log, &|entry| {
+        let kind = entry.file_type();
+        fs::remove_dir_all(entry.path()).expect("another start's removal");
+        kind
+    })
+    .expect("a directory gone before its mount is skipped");
+    assert!(found.is_empty());
+    assert!(!dead.exists());
+    assert_eq!(rig.lines.events(), Vec::<String>::new());
+    // Any other failure to tell the type is still an error.
+    rig.dead(&rig.owner(DEAD_PID));
+    let failed = look_with(&rig.work(), &rig.log, &|_| {
+        Err(io::Error::from(io::ErrorKind::PermissionDenied))
+    });
+    assert!(failed.is_err());
+}
+
 /// Two removals of one directory at the same time both succeed.
 #[test]
 fn a_directory_may_be_removed_twice_at_once() {
