@@ -409,6 +409,28 @@ impl FakeSandbox {
         self.inner().pods.len()
     }
 
+    /// What pod `pod`'s scratch storage holds (#299, ADR-098 D2): every
+    /// file and link beneath `/tmp` or `/dev/shm`, then the folders made
+    /// there; `None` for a pod that is gone.
+    pub(crate) fn scratch(&self, pod: &str) -> Option<(Vec<String>, Vec<String>)> {
+        let inner = self.inner();
+        let pod = inner.pods.get(pod)?;
+        let entries = pod
+            .files
+            .keys()
+            .chain(pod.links.iter())
+            .filter(|p| Self::in_scratch(p))
+            .cloned()
+            .collect();
+        Some((entries, pod.dirs.iter().cloned().collect()))
+    }
+
+    /// Makes `layer` known, as a layer sealed by another pod (the Claude
+    /// Code binary's, ADR-098).
+    pub(crate) fn add_layer(&self, layer: &str) {
+        self.inner().layers.insert(String::from(layer));
+    }
+
     pub(crate) fn live_layers(&self) -> usize {
         self.inner().layers.len()
     }

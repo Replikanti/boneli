@@ -30,13 +30,15 @@ use crate::credential::{Access, PlaybookHoldsToken};
 use crate::invocation::{InvocationProblem, JobKind, Playbook, PlaybookProblem, Playbooks};
 use crate::layer::BinaryLayer;
 use crate::output::{root_cause, triage_verdict};
-use crate::pod_job::{Common, Done, JobSpec, PodJobs};
+use crate::pod_job::{Common, Done, JobSpec, PodJobs, Pods};
 use crate::request::{JobRequest, request_json};
 use crate::stream::ModelUsage;
 
-/// The pod a job runs in, besides the workspace, the binary layer and the
-/// egress broker, which the adapter adds. #13 chooses the limits, #32
-/// fills it in from the environment definition.
+/// The pod a job runs in under [`Pods::Own`], besides the workspace, the
+/// binary layer and the egress broker, which the adapter adds. The
+/// environment builder's job always runs in such a pod; the debugging
+/// jobs run in a composition root's replica pods ([`Pods::Provided`],
+/// ADR-098).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Environment {
     /// The containers; the first holds the workspace, and the writers and
@@ -97,8 +99,9 @@ pub struct ClaudeCodeConfig {
     pub access: Access,
     /// One playbook per job.
     pub playbooks: Playbooks,
-    /// The pod.
-    pub environment: Environment,
+    /// Where each job's pod comes from: an environment the adapter
+    /// creates its pods from, or a composition root's pods (ADR-098, D1).
+    pub pods: Pods,
     /// The sealed Claude Code binary ([`prepare_binary`](crate::prepare_binary)).
     pub binary: BinaryLayer,
     /// The egress proxy's socket on the host, bound into the pod as the
@@ -231,7 +234,7 @@ impl<'a> ClaudeCodeAgent<'a> {
             Common {
                 repo: &config.repo,
                 access: &config.access,
-                environment: &config.environment,
+                pods: &config.pods,
                 binary: &config.binary,
                 egress_socket: &config.egress_socket,
                 proxy_port: config.proxy_port,
@@ -410,6 +413,7 @@ impl Agent for ClaudeCodeAgent<'_> {
 pub(crate) mod tests {
     use super::*;
     use crate::credential::tests::{holds_part_of, random_token};
+    use crate::invocation::WORKLOAD_ENV_PATH;
     use crate::invocation::tests::{base, playbooks};
     use crate::layer::{BINARY_DIR, BINARY_PATH, BINARY_PROGRAM};
     use crate::pod_job::{lock, status_text};
@@ -427,7 +431,7 @@ pub(crate) mod tests {
         pack_tree,
     };
     use std::collections::BTreeMap;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     pub(crate) const CAP: u64 = 1_000_000;
     pub(crate) const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -521,11 +525,17 @@ pub(crate) mod tests {
         pub(crate) specs: Mutex<Vec<SandboxSpec>>,
         pub(crate) created: Mutex<Vec<SandboxId>>,
         pub(crate) destroyed: Mutex<Vec<SandboxId>>,
+        /// `export` fails with a sandbox error.
+        pub(crate) fail_export: bool,
+        /// Every call in order: `create`, `exec <program> <last argument>`,
+        /// `export`, `destroy`, and what a test's provider adds.
+        pub(crate) log: Mutex<Vec<String>>,
     }
 
     impl Sandbox for Pods {
         fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
             lock(&self.specs).push(spec.clone());
+            lock(&self.log).push("create".to_owned());
             let id = self.inner.create(spec)?;
             lock(&self.created).push(id.clone());
             Ok(id)
@@ -536,6 +546,11 @@ pub(crate) mod tests {
             command: &Command,
             limits: &Limits,
         ) -> Result<ExecResult, SandboxError> {
+            lock(&self.log).push(format!(
+                "exec {} {}",
+                command.program,
+                command.args.last().map_or("", String::as_str)
+            ));
             if self.echo_argv && command.program == "/run/boneli/shim" {
                 return Err(SandboxError::Failed {
                     detail: format!("cannot run {:?}", command.args),
@@ -554,6 +569,13 @@ pub(crate) mod tests {
             self.inner.copy_out(id, path)
         }
         fn export(&self, id: &SandboxId) -> Result<Vec<u8>, SandboxError> {
+            lock(&self.log).push("export".to_owned());
+            if self.fail_export {
+                return Err(SandboxError::Failed {
+                    detail: "the workspace could not be read".to_owned(),
+                    origin: boneli_app::FaultOrigin::Host,
+                });
+            }
             let export = self.inner.export(id)?;
             if self.drop_on_export.is_empty() {
                 return Ok(export);
@@ -580,6 +602,7 @@ pub(crate) mod tests {
             self.inner.release(layer)
         }
         fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
+            lock(&self.log).push("destroy".to_owned());
             lock(&self.destroyed).push(id.clone());
             self.inner.destroy(id)?;
             if self.fail_destroy {
@@ -706,7 +729,7 @@ pub(crate) mod tests {
             repo: RepoUrl::new("file:///srv/repo.git".to_owned()),
             access,
             playbooks: playbooks(),
-            environment: Environment {
+            pods: crate::Pods::Own(Environment {
                 containers: vec![ContainerSpec {
                     name: container(),
                     rootfs: RootfsRef::new("rootfs-node".to_owned()),
@@ -720,7 +743,7 @@ pub(crate) mod tests {
                     env.push(("NODE_ENV".to_owned(), "test".to_owned()));
                     env
                 },
-            },
+            }),
             binary: BinaryLayer {
                 layer: LayerRef::new("layer-1".to_owned()),
                 program: BINARY_PROGRAM.to_owned(),
@@ -737,6 +760,24 @@ pub(crate) mod tests {
                 fix: limits(),
             },
             max_job_cost_micro_usd: CAP,
+        }
+    }
+
+    impl ClaudeCodeConfig {
+        /// The environment of an own-pod configuration.
+        pub(crate) fn own(&self) -> &Environment {
+            match &self.pods {
+                crate::Pods::Own(environment) => environment,
+                crate::Pods::Provided(_) => panic!("a configuration with provided pods"),
+            }
+        }
+
+        /// The environment of an own-pod configuration, to change.
+        pub(crate) fn own_mut(&mut self) -> &mut Environment {
+            match &mut self.pods {
+                crate::Pods::Own(environment) => environment,
+                crate::Pods::Provided(_) => panic!("a configuration with provided pods"),
+            }
         }
     }
 
@@ -831,7 +872,12 @@ pub(crate) mod tests {
             ends: Vec::new(),
         };
         for kind in JobKind::ALL {
-            for command in probe.jobs.invocation.setup_commands("{}") {
+            for command in probe
+                .jobs
+                .own_invocation()
+                .expect("own pods")
+                .setup_commands("{}")
+            {
                 let result = ExecResult {
                     status: writer,
                     stdout: Vec::new(),
@@ -845,7 +891,8 @@ pub(crate) mod tests {
             let fake = claude(kind);
             let command = probe
                 .jobs
-                .invocation
+                .own_invocation()
+                .expect("own pods")
                 .claude_command(kind, config.playbooks.get(kind).expect("playbook"));
             let result = ExecResult {
                 status: fake.status,
@@ -857,7 +904,7 @@ pub(crate) mod tests {
             let p = program(&command, result, fake.runs_ms, fake.writes);
             programs.insert((p.name.clone(), p.args.clone()), p);
         }
-        for service in &config.environment.services {
+        for service in &config.own().services {
             let result = ExecResult {
                 status: ExitStatus::Code(0),
                 stdout: Vec::new(),
@@ -899,6 +946,8 @@ pub(crate) mod tests {
             sandbox: Pods {
                 inner,
                 fail_destroy: false,
+                fail_export: false,
+                log: Mutex::new(Vec::new()),
                 echo_argv: false,
                 drop_on_export: Vec::new(),
                 specs: Mutex::new(Vec::new()),
@@ -1704,7 +1753,7 @@ pub(crate) mod tests {
         let started = service.clone();
         let world = world_with(
             succeeding,
-            move |c| c.environment.services = vec![started],
+            move |c| c.own_mut().services = vec![started],
             ExitStatus::Code(0),
             files(),
         );
@@ -1763,7 +1812,7 @@ pub(crate) mod tests {
         let value = token.expose().to_owned();
         let holder = |command: Command| {
             let mut config = configured(Access::Subscription(token.clone()));
-            config.environment.services = vec![command];
+            config.own_mut().services = vec![command];
             let git = MemoryGit::default();
             let sandbox = MemorySandbox::default();
             let evidence = MemoryEvidence::new();
@@ -1797,7 +1846,7 @@ pub(crate) mod tests {
         // A base environment holding it is refused through the invocation.
         let mut config = configured(Access::Subscription(token.clone()));
         config
-            .environment
+            .own_mut()
             .base_environment
             .push(("PGPASSWORD".to_owned(), value.clone()));
         let (git, sandbox, evidence) = (
@@ -1810,7 +1859,7 @@ pub(crate) mod tests {
         assert!(problem.to_string().contains("PGPASSWORD"), "{problem}");
         // And no container at all.
         let mut config = configured(Access::Subscription(token));
-        config.environment.containers.clear();
+        config.own_mut().containers.clear();
         assert_eq!(
             ClaudeCodeAgent::new(config, &git, &sandbox, &evidence).err(),
             Some(ConfigProblem::NoContainers)
@@ -1968,7 +2017,7 @@ pub(crate) mod tests {
         let started = service.clone();
         let world = world_with(
             succeeding,
-            move |c| c.environment.services = vec![started],
+            move |c| c.own_mut().services = vec![started],
             ExitStatus::Code(0),
             files(),
         );
@@ -1993,7 +2042,7 @@ pub(crate) mod tests {
         let started = service.clone();
         let world = world_with(
             succeeding,
-            move |c| c.environment.services = vec![started],
+            move |c| c.own_mut().services = vec![started],
             ExitStatus::Code(1),
             files(),
         );
@@ -2257,5 +2306,676 @@ pub(crate) mod tests {
         );
         assert!(!failure.detail().contains(&text));
         assert_eq!(failure.cost_micro_usd(), COST);
+    }
+
+    // ------------------------------------------- provided pods (ADR-098)
+
+    /// What a test's provider saw of one `open`.
+    #[derive(Clone, Debug)]
+    struct Opened {
+        job: JobKind,
+        workspace: Vec<u8>,
+        layers: Vec<LayerRef>,
+        egress: boneli_app::Broker,
+    }
+
+    /// A composition root's pods over the world's sandbox: each `open`
+    /// creates a pod of the configuration's container with the layers and
+    /// the broker it got and hands over the next base environment of
+    /// `environments` (the last one again when they run out); `close`
+    /// destroys it, and fails after that when told to.
+    struct Provider {
+        sandbox: Arc<Pods>,
+        environments: Mutex<Vec<Vec<(String, String)>>>,
+        opened: Mutex<Vec<Opened>>,
+        closed: Mutex<Vec<SandboxId>>,
+        fail_close: bool,
+        /// `open` fails with this text, `TOKEN` replaced by the token.
+        fail_open: Option<&'static str>,
+        /// A failed `close`'s text, `TOKEN` replaced by the token.
+        close_says: Option<&'static str>,
+        token: String,
+    }
+
+    impl crate::JobPods for Provider {
+        fn open(
+            &self,
+            job: JobKind,
+            workspace: WorkspaceBytes,
+            layers: &[LayerRef],
+            egress: boneli_app::Broker,
+        ) -> Result<crate::JobPod, String> {
+            lock(&self.sandbox.log).push("open".to_owned());
+            if let Some(says) = self.fail_open {
+                return Err(says.replace("TOKEN", &self.token));
+            }
+            lock(&self.opened).push(Opened {
+                job,
+                workspace: workspace.as_bytes().to_vec(),
+                layers: layers.to_vec(),
+                egress: egress.clone(),
+            });
+            let id = self
+                .sandbox
+                .create(&SandboxSpec {
+                    phase: Phase::Agent,
+                    containers: vec![ContainerSpec {
+                        name: container(),
+                        rootfs: RootfsRef::new("rootfs-node".to_owned()),
+                    }],
+                    workspace,
+                    dependencies: layers.to_vec(),
+                    brokers: vec![egress],
+                    limits: pod_limits(),
+                    user: 999,
+                })
+                .map_err(|e| e.to_string())?;
+            let base_environment = {
+                let mut all = lock(&self.environments);
+                if all.len() > 1 {
+                    all.remove(0)
+                } else {
+                    all[0].clone()
+                }
+            };
+            Ok(crate::JobPod {
+                sandbox: id,
+                container: container(),
+                base_environment,
+            })
+        }
+
+        fn close(&self, pod: &SandboxId) -> Result<(), String> {
+            lock(&self.sandbox.log).push("close".to_owned());
+            lock(&self.closed).push(pod.clone());
+            self.sandbox.destroy(pod).map_err(|e| e.to_string())?;
+            if self.fail_close {
+                return Err(self
+                    .close_says
+                    .unwrap_or("the replica pod's copy could not be removed")
+                    .replace("TOKEN", &self.token));
+            }
+            Ok(())
+        }
+    }
+
+    /// The ports of a world whose pods a [`Provider`] gives.
+    struct Provided {
+        git: TestGit,
+        sandbox: Arc<Pods>,
+        evidence: Store,
+        config: ClaudeCodeConfig,
+        provider: std::rc::Rc<Provider>,
+        token: String,
+    }
+
+    impl Provided {
+        fn agent(&self) -> ClaudeCodeAgent<'_> {
+            ClaudeCodeAgent::new(
+                self.config.clone(),
+                &self.git,
+                &*self.sandbox,
+                &self.evidence,
+            )
+            .expect("agent")
+        }
+
+        fn log(&self) -> Vec<String> {
+            lock(&self.sandbox.log).clone()
+        }
+
+        fn claude_execs(&self) -> usize {
+            self.log()
+                .iter()
+                .filter(|l| l.starts_with("exec /run/boneli/shim"))
+                .count()
+        }
+
+        fn opened(&self) -> Vec<Opened> {
+            lock(&self.provider.opened).clone()
+        }
+
+        fn closed(&self) -> usize {
+            lock(&self.provider.closed).len()
+        }
+    }
+
+    /// The world of `claude` and `writer` with its pods from a provider
+    /// that hands over `environments` in turn, `edit` applied to the
+    /// provider before it is shared.
+    fn provided_with(
+        claude: impl Fn(JobKind) -> Claude,
+        writer: ExitStatus,
+        environments: Vec<Vec<(String, String)>>,
+        edit: impl FnOnce(&mut Provider, &mut Pods),
+    ) -> Provided {
+        let World {
+            git,
+            mut sandbox,
+            evidence,
+            mut config,
+            token,
+        } = world_with(claude, |_| {}, writer, files());
+        let mut provider = Provider {
+            sandbox: Arc::new(Pods {
+                inner: MemorySandbox::default(),
+                fail_destroy: false,
+                echo_argv: false,
+                drop_on_export: Vec::new(),
+                fail_export: false,
+                specs: Mutex::new(Vec::new()),
+                created: Mutex::new(Vec::new()),
+                destroyed: Mutex::new(Vec::new()),
+                log: Mutex::new(Vec::new()),
+            }),
+            environments: Mutex::new(environments),
+            opened: Mutex::new(Vec::new()),
+            closed: Mutex::new(Vec::new()),
+            fail_close: false,
+            fail_open: None,
+            close_says: None,
+            token: token.clone(),
+        };
+        edit(&mut provider, &mut sandbox);
+        let sandbox = Arc::new(sandbox);
+        provider.sandbox = Arc::clone(&sandbox);
+        let provider = std::rc::Rc::new(provider);
+        config.pods =
+            crate::Pods::Provided(std::rc::Rc::clone(&provider) as std::rc::Rc<dyn crate::JobPods>);
+        Provided {
+            git,
+            sandbox,
+            evidence,
+            config,
+            provider,
+            token,
+        }
+    }
+
+    /// The image's `PATH` and a workload variable, as a provider hands
+    /// them over.
+    fn provided_base() -> Vec<(String, String)> {
+        let mut env = base();
+        env.push((
+            "DATABASE_URL".to_owned(),
+            "postgresql://db/copy_1".to_owned(),
+        ));
+        env
+    }
+
+    fn provided(claude: impl Fn(JobKind) -> Claude) -> Provided {
+        provided_with(
+            claude,
+            ExitStatus::Code(0),
+            vec![provided_base()],
+            |_, _| {},
+        )
+    }
+
+    /// A base environment, as a provider hands it over.
+    type Env = Vec<(String, String)>;
+
+    /// Runs `kind` on `agent`, its result reduced to its failure.
+    fn job(agent: &ClaudeCodeAgent<'_>, kind: JobKind) -> Result<(), JobFailure> {
+        match kind {
+            JobKind::Triage => triage(agent).map(|_| ()),
+            JobKind::Reproduction => reproduction(agent).map(|_| ()),
+            JobKind::RootCause => cause(agent).map(|_| ()),
+            JobKind::Fix => fix(agent).map(|_| ()),
+            JobKind::Environment => panic!("not a job of the Agent port"),
+        }
+    }
+
+    /// Under a provider each job runs open, the environment check, the
+    /// two writers, claude, the export of a code-writing job and close,
+    /// in that order, and the adapter neither creates nor destroys a pod
+    /// of its own, nor starts a service (ADR-098, D3).
+    #[test]
+    fn provided_pod_order() {
+        for kind in [JobKind::Triage, JobKind::Fix] {
+            let world = provided(succeeding);
+            job(&world.agent(), kind).unwrap_or_else(|f| panic!("{kind:?}: {}", f.detail()));
+            let mut want = vec![
+                "open",
+                "create",
+                "exec /bin/sh /tmp/boneli/request.json",
+                "exec /bin/sh /tmp/boneli/workload.env",
+                "exec /run/boneli/shim Write",
+            ];
+            if kind == JobKind::Fix {
+                want.push("export");
+            }
+            want.extend(["close", "destroy"]);
+            let mut log = world.log();
+            // The claude exec's last argument is its tool list.
+            for line in &mut log {
+                if line.starts_with("exec /run/boneli/shim ") {
+                    *line = "exec /run/boneli/shim Write".to_owned();
+                }
+            }
+            assert_eq!(log, want, "{kind:?}");
+            assert_eq!(world.closed(), 1);
+            assert!(
+                world
+                    .sandbox
+                    .inner
+                    .commands()
+                    .iter()
+                    .all(|(_, c)| { c.program == "/bin/sh" || c.program == "/run/boneli/shim" })
+            );
+        }
+    }
+
+    /// `close` runs once after a failed environment check, a failed
+    /// writer, a failed claude exec and a failed export, and the job
+    /// fails each time.
+    #[test]
+    fn provided_close_always_runs() {
+        let no_path = vec![("NODE_ENV".to_owned(), "test".to_owned())];
+        let cases: Vec<(&str, Provided, JobKind, &str)> = vec![
+            (
+                "environment",
+                provided_with(succeeding, ExitStatus::Code(0), vec![no_path], |_, _| {}),
+                JobKind::Triage,
+                "the pod's base environment: the base environment has no PATH",
+            ),
+            (
+                "writer",
+                provided_with(
+                    succeeding,
+                    ExitStatus::Code(1),
+                    vec![provided_base()],
+                    |_, _| {},
+                ),
+                JobKind::Triage,
+                "writing /tmp/boneli/request.json failed: exit status 1",
+            ),
+            (
+                "claude exec",
+                provided_with(
+                    succeeding,
+                    ExitStatus::Code(0),
+                    vec![provided_base()],
+                    |_, s| {
+                        s.echo_argv = true;
+                    },
+                ),
+                JobKind::Triage,
+                "cannot run",
+            ),
+            (
+                "export",
+                provided_with(
+                    succeeding,
+                    ExitStatus::Code(0),
+                    vec![provided_base()],
+                    |_, s| {
+                        s.fail_export = true;
+                    },
+                ),
+                JobKind::Fix,
+                "exporting the workspace failed",
+            ),
+        ];
+        for (name, world, kind, detail) in cases {
+            let failure = job(&world.agent(), kind).expect_err(name);
+            assert!(failure.detail().contains(detail), "{name}: {failure:?}");
+            assert_eq!(world.closed(), 1, "{name}");
+            assert_eq!(
+                world.log().last().map(String::as_str),
+                Some("destroy"),
+                "{name}"
+            );
+        }
+    }
+
+    /// A `close` that fails fails a job that was good otherwise, naming
+    /// the error, charged what it cost and naming its transcript, as a
+    /// failed `destroy` does (ADR-053, D10).
+    /// A provider's `open` and `close` errors reach the job's detail
+    /// redacted: one that holds the token never shows it, on the path
+    /// before any pod, after a good job and after a failed writer.
+    #[test]
+    fn provider_errors_never_show_the_token() {
+        let says = "the registry answered TOKEN";
+        let world = provided_with(
+            succeeding,
+            ExitStatus::Code(0),
+            vec![provided_base()],
+            |p, _| p.fail_open = Some(says),
+        );
+        let failure = job(&world.agent(), JobKind::Triage).expect_err("open failed");
+        assert!(
+            failure.detail().contains("opening the pod failed"),
+            "{failure:?}"
+        );
+        assert!(!failure.detail().contains(&world.token), "{failure:?}");
+        assert_eq!(world.claude_execs(), 0);
+        for (writer, why) in [
+            (ExitStatus::Code(0), "after a good job"),
+            (ExitStatus::Code(1), "after a failed writer"),
+        ] {
+            let world = provided_with(succeeding, writer, vec![provided_base()], |p, _| {
+                p.fail_close = true;
+                p.close_says = Some(says);
+            });
+            let failure = job(&world.agent(), JobKind::Triage).expect_err(why);
+            assert!(
+                failure.detail().contains("closing the pod failed"),
+                "{why}: {failure:?}"
+            );
+            assert!(
+                !failure.detail().contains(&world.token),
+                "{why}: {failure:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn provided_close_failure_fails_the_job() {
+        let world = provided_with(
+            succeeding,
+            ExitStatus::Code(0),
+            vec![provided_base()],
+            |p, _| {
+                p.fail_close = true;
+            },
+        );
+        let failure = job(&world.agent(), JobKind::Triage).expect_err("close failed");
+        assert!(
+            failure
+                .detail()
+                .contains("closing the pod failed: the replica pod's copy could not be removed"),
+            "{failure:?}"
+        );
+        assert_eq!(failure.cost_micro_usd(), COST);
+        assert!(matches!(failure.transcript(), Transcript::Stored(_)));
+        // Before claude: the writer failed and close failed too, both named.
+        let world = provided_with(
+            succeeding,
+            ExitStatus::Code(1),
+            vec![provided_base()],
+            |p, _| {
+                p.fail_close = true;
+            },
+        );
+        let failure = job(&world.agent(), JobKind::Triage).expect_err("writer");
+        assert!(
+            failure
+                .detail()
+                .contains("writing /tmp/boneli/request.json failed")
+        );
+        assert!(failure.detail().contains("closing the pod failed"));
+        assert_eq!(failure.cost_micro_usd(), 0);
+    }
+
+    /// A provided environment the adapter does not take fails the job
+    /// before claude, at cost 0 with no transcript, the pod closed: a name
+    /// of Anthropic's or Claude Code's, a proxy variable, the token in a
+    /// value, no `PATH`, a `PATH` entry beneath `/workspace` (ADR-053, D5).
+    #[test]
+    fn provided_environment_is_checked() {
+        let token = {
+            let world = provided(succeeding);
+            world.token.clone()
+        };
+        let with = |name: &str, value: &str| {
+            let mut env = base();
+            env.push((name.to_owned(), value.to_owned()));
+            env
+        };
+        let cases: Vec<(&str, Env, String)> = vec![
+            (
+                "anthropic",
+                with("ANTHROPIC_BASE_URL", "http://x"),
+                "\"ANTHROPIC_BASE_URL\" is the adapter's own".to_owned(),
+            ),
+            (
+                "claude",
+                with("claude_code_x", "1"),
+                "\"claude_code_x\" is the adapter's own".to_owned(),
+            ),
+            (
+                "proxy",
+                with("Https_Proxy", "http://x"),
+                "\"Https_Proxy\" is the adapter's own".to_owned(),
+            ),
+            (
+                "home",
+                with("HOME", "/tmp/home"),
+                "\"HOME\" is the adapter's own".to_owned(),
+            ),
+            (
+                "no path",
+                vec![("NODE_ENV".to_owned(), "test".to_owned())],
+                "has no PATH".to_owned(),
+            ),
+            (
+                "path",
+                vec![(
+                    "PATH".to_owned(),
+                    "/usr/bin:/workspace/node_modules/.bin".to_owned(),
+                )],
+                "PATH entry 1 lies at or beneath /workspace".to_owned(),
+            ),
+            (
+                "token",
+                with("PGPASSWORD", "TOKEN"),
+                "value of \"PGPASSWORD\" holds the credential".to_owned(),
+            ),
+        ];
+        for (name, env, detail) in cases {
+            // The token is the world's own, so a fresh world per case
+            // carries it in its value.
+            let world = provided(succeeding);
+            let env: Vec<(String, String)> = env
+                .into_iter()
+                .map(|(n, v)| (n, v.replace("TOKEN", &world.token)))
+                .collect();
+            *lock(&world.provider.environments) = vec![env];
+            let failure = job(&world.agent(), JobKind::Triage).expect_err(name);
+            assert!(failure.detail().contains(&detail), "{name}: {failure:?}");
+            assert!(!failure.detail().contains(&world.token), "{name}");
+            assert_eq!(failure.cost_micro_usd(), 0, "{name}");
+            assert!(matches!(failure.transcript(), Transcript::NotRun), "{name}");
+            assert_eq!(world.claude_execs(), 0, "{name}");
+            assert!(
+                !world.log().iter().any(|l| l.starts_with("exec /bin/sh")),
+                "{name}: no writer ran"
+            );
+            assert_eq!(world.closed(), 1, "{name}");
+        }
+        assert!(!token.is_empty());
+    }
+
+    /// The workload file and claude's `PATH` of a job are its own pod's:
+    /// two jobs on one adapter with different environments each get
+    /// theirs, and nothing carries over.
+    #[test]
+    fn provided_environment_is_per_job() {
+        let first = provided_base();
+        let second = vec![
+            ("PATH".to_owned(), "/opt/node/bin:/usr/bin:/bin".to_owned()),
+            ("NODE_ENV".to_owned(), "production".to_owned()),
+        ];
+        let world = provided_with(
+            succeeding,
+            ExitStatus::Code(0),
+            vec![first, second],
+            |_, _| {},
+        );
+        let agent = world.agent();
+        job(&agent, JobKind::Triage).unwrap_or_else(|f| panic!("{}", f.detail()));
+        job(&agent, JobKind::Triage).unwrap_or_else(|f| panic!("{}", f.detail()));
+        let commands: Vec<Command> = world
+            .sandbox
+            .inner
+            .commands()
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect();
+        let workload: Vec<String> = commands
+            .iter()
+            .filter(|c| c.args.last().map(String::as_str) == Some(WORKLOAD_ENV_PATH))
+            .map(|c| {
+                c.environment
+                    .iter()
+                    .find(|(n, _)| n == "C")
+                    .expect("C")
+                    .1
+                    .clone()
+            })
+            .collect();
+        assert_eq!(workload.len(), 2);
+        assert!(workload[0].contains("export DATABASE_URL='postgresql://db/copy_1'"));
+        assert!(!workload[0].contains("NODE_ENV"));
+        assert!(workload[1].contains("export NODE_ENV='production'"));
+        assert!(!workload[1].contains("DATABASE_URL"));
+        let paths: Vec<String> = commands
+            .iter()
+            .filter(|c| c.program == "/run/boneli/shim")
+            .map(|c| c.environment[0].1.clone())
+            .collect();
+        assert_eq!(
+            paths,
+            [
+                "/usr/local/bin:/usr/bin:/bin",
+                "/opt/node/bin:/usr/bin:/bin"
+            ]
+        );
+    }
+
+    /// `open` gets the job, the workspace from the `Git` port, the
+    /// binary's layer alone and the broker `egress` on the egress socket,
+    /// and nothing it gets holds the token.
+    #[test]
+    fn provided_open_gets_layer_and_broker_only() {
+        let world = provided(succeeding);
+        let agent = world.agent();
+        job(&agent, JobKind::Triage).unwrap_or_else(|f| panic!("{}", f.detail()));
+        job(&agent, JobKind::Fix).unwrap_or_else(|f| panic!("{}", f.detail()));
+        let opened = world.opened();
+        assert_eq!(
+            opened.iter().map(|o| o.job).collect::<Vec<_>>(),
+            [JobKind::Triage, JobKind::Fix]
+        );
+        for o in &opened {
+            assert_eq!(o.layers, std::slice::from_ref(&world.config.binary.layer));
+            assert_eq!(o.egress.name.as_str(), "egress");
+            assert_eq!(o.egress.socket, "/run/egress.sock");
+            assert!(!holds_part_of(
+                &String::from_utf8_lossy(&o.workspace),
+                &world.token
+            ));
+            assert!(!format!("{o:?}").contains(&world.token));
+        }
+        // The fix job's workspace is the base with the test applied.
+        let base = boneli_memory::unpack_tree(&opened[0].workspace).expect("a tree");
+        let with_test = boneli_memory::unpack_tree(&opened[1].workspace).expect("a tree");
+        assert!(!base.contains_key(&tree_path(TEST_PATH)));
+        assert!(with_test.contains_key(&tree_path(TEST_PATH)));
+        // No pod of the adapter's own: every create is the provider's.
+        assert_eq!(lock(&world.sandbox.created).len(), 2);
+    }
+
+    /// A provider that leaves anything at `/tmp/boneli` fails the job at
+    /// its first writer, whose `mkdir` refuses an existing entry, before
+    /// claude, and the pod is closed (ADR-098, D2).
+    #[test]
+    fn planted_request_dir_fails_the_job() {
+        // The first writer is the one that makes the directory.
+        let world = provided(succeeding);
+        let agent = world.agent();
+        job(&agent, JobKind::Triage).unwrap_or_else(|f| panic!("{}", f.detail()));
+        let first = world
+            .sandbox
+            .inner
+            .commands()
+            .into_iter()
+            .map(|(_, c)| c)
+            .find(|c| c.program == "/bin/sh")
+            .expect("a writer");
+        assert!(
+            first.args[1].contains("mkdir /tmp/boneli /tmp/boneli/home"),
+            "{first:?}"
+        );
+        assert!(first.args[1].starts_with("set -eC;"), "{first:?}");
+        // Its `mkdir` failing on a planted entry fails the job there.
+        let world = provided_with(
+            succeeding,
+            ExitStatus::Code(1),
+            vec![provided_base()],
+            |_, _| {},
+        );
+        let failure = job(&world.agent(), JobKind::Fix).expect_err("planted");
+        assert!(
+            failure
+                .detail()
+                .starts_with("writing /tmp/boneli/request.json failed: exit status 1"),
+            "{failure:?}"
+        );
+        assert_eq!(failure.cost_micro_usd(), 0);
+        assert_eq!(world.claude_execs(), 0);
+        assert_eq!(world.closed(), 1);
+        assert!(world.agent().records().is_empty());
+    }
+
+    /// The owned names: the adapter's own, the token's, the proxy
+    /// variables and the bash names, in upper case, `PATH` not among
+    /// them, and each refused in a base environment as it is listed
+    /// (ADR-098, D4).
+    #[test]
+    fn owned_environment_names_are_refused() {
+        let names = crate::owned_environment_names();
+        for name in [
+            "HOME",
+            "TMPDIR",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "ALL_PROXY",
+            "NO_PROXY",
+            "DISABLE_COMPACT",
+            "BASH_VERSINFO",
+            "SHLVL",
+            "_",
+            "POSIXLY_CORRECT",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name}");
+        }
+        assert!(!names.iter().any(|n| n == "PATH"));
+        let mut sorted = names.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted, names);
+        let access = Access::Subscription(random_token());
+        let redactor = crate::credential::Redactor::new(&access, &playbooks()).expect("redactor");
+        let fixed = crate::invocation::FixedInvocation::new(crate::invocation::FixedConfig {
+            shim_path: "/run/boneli/shim",
+            claude_path: BINARY_PROGRAM,
+            proxy_port: crate::invocation::DEFAULT_PROXY_PORT,
+            model: "haiku",
+            max_turns: 10,
+            budget_micro_usd: CAP,
+            access: &access,
+        })
+        .expect("fixed");
+        // Every listed name and every name with a listed prefix, in both
+        // cases: the list the format copies is the one the check enforces.
+        let prefixed = crate::OWNED_ENVIRONMENT_PREFIXES
+            .iter()
+            .flat_map(|p| [format!("{p}X"), format!("{p}x").to_ascii_lowercase()]);
+        for name in names.iter().cloned().chain(prefixed) {
+            let mut env = base();
+            env.push((name.clone(), "x".to_owned()));
+            assert!(
+                fixed.for_pod(container(), &env, &redactor).is_err(),
+                "{name} passed"
+            );
+        }
+        assert_eq!(
+            crate::OWNED_ENVIRONMENT_PREFIXES[..],
+            ["ANTHROPIC_", "CLAUDE_"]
+        );
     }
 }

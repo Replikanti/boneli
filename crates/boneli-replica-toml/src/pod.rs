@@ -60,6 +60,16 @@
 //!   true` right after the setup steps and the first reset, before the
 //!   data steps. **probe_checks** resets after setup only when a check
 //!   after setup follows, and not again: its pod ends after that check.
+//! - **open_agent** (ADR-098, D2) opens the `Agent` pod of one agent job:
+//!   the composition root's extra layers mounted read-only after the
+//!   sealed one (the Claude Code binary's), the job's own memory and
+//!   processes added to `[limits.run]`, refused before it exists when a
+//!   service runs in the first container, and its scratch storage emptied
+//!   after setup and at the end of the open as a `Verify` pod's, so no
+//!   process an exec of the open started is alive and nothing reaches the
+//!   first container's `/tmp` when it returns. Its database server keeps
+//!   the superuser (ADR-092, D3). **agent_environment** renders
+//!   `[agent] environment` with a run's copy, made on its first use.
 //! - **run_data** and **test** make the run's copy on its first use, at most
 //!   `max_live_copies` of them. Before every suite command the report path
 //!   is removed, and after it the report is read with `cat` under
@@ -115,11 +125,11 @@ use boneli_app::{
     Adoption, AgentPolicy, Broker, CODE_CHECK_TAIL_BYTES, CheckCommand, CodeCheck,
     CodeCheckOutcome, CodeCheckRun, Command, ContainerName, ContainerSpec, DataSnapshot,
     DatabaseCopy, ExcludedFiles, ExecResult, ExitStatus, FaultOrigin, ImageError, ImageExemption,
-    ImageOrigin, ImageRef, ImageStore, LayerRef, Limits, NamedFiles, Phase, PrepareReport,
-    PreparedId, ProbeFile, ProbedChecks, PulledExemption, RelativePath, Replica, ReplicaConfig,
-    ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId, SandboxSpec, Selection,
-    SnapshotId, SnapshotSource, SuiteInfo, TALLY_BROKER, TestReport, WorkspaceBytes,
-    WorkspaceExport, cap_detail, output_names, overlapping_paths, plant_problem,
+    ImageOrigin, ImageRef, ImageStore, LayerRef, Limits, NamedFiles, Phase, PodLimits,
+    PrepareReport, PreparedId, ProbeFile, ProbedChecks, PulledExemption, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RunData, Sandbox, SandboxError, SandboxId,
+    SandboxSpec, Selection, SnapshotId, SnapshotSource, SuiteInfo, TALLY_BROKER, TestReport,
+    WorkspaceBytes, WorkspaceExport, cap_detail, output_names, overlapping_paths, plant_problem,
 };
 use boneli_domain::RunId;
 use boneli_https::{Dial, Sha256};
@@ -135,7 +145,7 @@ use crate::readback;
 use crate::render;
 use crate::server_lock::{self, DATA_DIRECTORY, LOCK_SCRIPT};
 use crate::server_start;
-use crate::template::{Template, Values, escape_for_detail};
+use crate::template::{Placeholder, Template, Values, escape_for_detail};
 use crate::verdict::{self, SuiteOutput};
 
 /// The broker the shim forwards the egress port to (ADR-050, D6): the
@@ -712,8 +722,59 @@ fn empties_scratch(phase: Phase, brokers: &[Broker]) -> bool {
     phase == Phase::Verify || brokers.iter().any(|b| b.name.as_str() == TALLY_BROKER)
 }
 
-/// Refuses a pod of [`empties_scratch`] of a configuration with a service
-/// in the first container. The gates judge the workspace once, after the
+/// The base environment of an agent job's pod (ADR-098, D3): the first
+/// container's image `Env` with `agent` laid over it. A name `agent` sets
+/// replaces the image's value in the image's place, the rest of `agent`
+/// follows in its own order, and every name stays once, as the agent's
+/// adapter requires (it refuses a name given twice). Names compare
+/// exactly, as the kernel's environment does.
+pub fn overlay_environment(
+    image: &[(String, String)],
+    agent: Vec<(String, String)>,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = image.to_vec();
+    for (name, value) in agent {
+        match out.iter_mut().find(|(n, _)| *n == name) {
+            Some(entry) => entry.1 = value,
+            None => out.push((name, value)),
+        }
+    }
+    out
+}
+
+/// The limits of an agent job's pod: `[limits.run]` with `extra` added,
+/// each by `checked_add`, under `PodLimits::check` for `containers`
+/// (ADR-098, D3). An error is the composition root's: its extra does not
+/// fit.
+fn agent_limits(run: PodLimits, extra: AgentExtra, containers: usize) -> Result<PodLimits, String> {
+    let memory_bytes = run
+        .memory_bytes
+        .checked_add(extra.memory_bytes)
+        .ok_or_else(|| {
+            format!(
+                "the agent's {} bytes of memory overflow [limits.run] memory_bytes {}",
+                extra.memory_bytes, run.memory_bytes
+            )
+        })?;
+    let processes = run.processes.checked_add(extra.processes).ok_or_else(|| {
+        format!(
+            "the agent's {} processes overflow [limits.run] processes {}",
+            extra.processes, run.processes
+        )
+    })?;
+    let limits = PodLimits {
+        memory_bytes,
+        processes,
+        ..run
+    };
+    limits
+        .check(containers)
+        .map_err(|e| format!("the agent job's pod limits: {e}"))?;
+    Ok(limits)
+}
+
+/// Refuses a pod of [`empties_scratch`], and an agent job's pod (ADR-098,
+/// D2), of a configuration with a service in the first container. The gates judge the workspace once, after the
 /// open, and a service runs until the pod is destroyed: in that container
 /// it could rewrite `/workspace` after the check and before a run, or
 /// write into a FIFO the open left at a runner path (ADR-079, D1). The
@@ -733,8 +794,8 @@ fn service_beside_workspace(config: &Config) -> Result<(), ReplicaError> {
             detail: format!(
                 "service {n} runs in the container {:?}, which holds the workspace and the \
                  scratch storage the open empties, and outlives the check of what the open \
-                 wrote, so no Verify pod and no pod with the tally's broker opens with it \
-                 (ADR-079, D1; ADR-086, D1)",
+                 wrote, so no Verify pod, no pod with the tally's broker and no agent job's \
+                 pod (ADR-098, D2) opens with it (ADR-079, D1; ADR-086, D1)",
                 first.name.as_str()
             ),
         }),
@@ -1192,6 +1253,73 @@ where
     /// The image store (the composition root's checks).
     pub fn image_store(&self) -> &Arc<I> {
         &self.images
+    }
+
+    /// Opens the `Agent` pod of one agent job (ADR-098, D2 and D3): as
+    /// `Replica::open` does an `Agent` pod, with `layers` mounted read-only
+    /// after the sealed layer and `extra` added to `[limits.run]`; refused
+    /// before it exists when a service runs in the first container, and
+    /// its first container's scratch storage emptied after setup and at
+    /// the end of the open, as a `Verify` pod's (ADR-086, D1). Its database
+    /// server keeps the superuser (ADR-092, D3). `Replica::sandbox`,
+    /// `agent_environment` and `Replica::close` serve the rest.
+    ///
+    /// When it returns, no process an exec of the open started is alive,
+    /// no service runs in the first container, and that container's `/tmp`
+    /// and `/dev/shm` hold the scratch folders the configuration names,
+    /// empty, and nothing else: the agent's writers are the next to touch
+    /// them.
+    pub fn open_agent(
+        &self,
+        prepared: &PreparedId,
+        workspace: &WorkspaceBytes,
+        brokers: Vec<Broker>,
+        layers: Vec<LayerRef>,
+        extra: AgentExtra,
+    ) -> Result<ReplicaPodId, ReplicaError> {
+        let agent = AgentOpen { layers, extra };
+        match self.open_pod(
+            prepared,
+            Phase::Agent,
+            workspace,
+            brokers,
+            Opening::Plain,
+            Some(agent),
+        )? {
+            (Some(pod), _) => Ok(pod),
+            (None, _) => Err(host(String::from("opening the pod gave no handle"))),
+        }
+    }
+
+    /// `[agent] environment` of the pod's configuration (ADR-098, D4),
+    /// rendered with `run`'s copy when a value names `{database_url}`: the
+    /// copy is made on the run's first use, as `run_data` makes it, and no
+    /// copy is made for an environment that names none. A provider lays it
+    /// over the first container's image `Env` with [`overlay_environment`].
+    pub fn agent_environment(
+        &self,
+        pod: &ReplicaPodId,
+        run: &RunId,
+    ) -> Result<Vec<(String, String)>, ReplicaError> {
+        let pod = self.pod(pod)?;
+        let mut pod = pod.lock().unwrap_or_else(PoisonError::into_inner);
+        let environment = pod.config.agent.environment.clone();
+        let uses_copy = environment
+            .0
+            .iter()
+            .any(|(_, t)| t.slots().any(|p| p == Placeholder::DatabaseUrl));
+        let database_url = if uses_copy {
+            self.copy_for(&mut pod, run)?.database_url
+        } else {
+            None
+        };
+        render_environment(
+            &environment,
+            &Values {
+                database_url,
+                ..Values::default()
+            },
+        )
     }
 
     #[cfg(test)]
@@ -2306,6 +2434,7 @@ where
         workspace: &WorkspaceBytes,
         brokers: Vec<Broker>,
         opening: Opening<'_>,
+        agent: Option<AgentOpen>,
     ) -> Result<(Option<ReplicaPodId>, ProbedChecks), ReplicaError> {
         // Calls no configuration causes: the runner's, the host's (ADR-087).
         match phase {
@@ -2322,7 +2451,11 @@ where
             }
             _ => {}
         }
-        let empties = empties_scratch(phase, &brokers);
+        // A pod that locks its server empties its scratch too, and so does
+        // an agent job's pod, which keeps the superuser (ADR-092, D3;
+        // ADR-098, D2).
+        let locks = empties_scratch(phase, &brokers);
+        let empties = locks || agent.is_some();
         // The layer is counted as in use before the pod exists, so a
         // release in between cannot take it.
         let (config, at_prepare, layer) = {
@@ -2333,6 +2466,8 @@ where
                 .ok_or(ReplicaError::UnknownPrepared)?;
             if empties {
                 service_beside_workspace(&p.config)?;
+            }
+            if locks {
                 service_outside_data(&p.config)?;
                 server_not_declared(&p.config)?;
                 data_environment_keys(&p.config)?;
@@ -2407,13 +2542,25 @@ where
                 text(was)
             )));
         }
+        let mut dependencies = vec![layer];
+        let mut limits = config.run_limits;
+        if let Some(agent) = agent {
+            limits = match agent_limits(limits, agent.extra, pulled.containers.len()) {
+                Ok(limits) => limits,
+                Err(why) => {
+                    unuse();
+                    return Err(host(why));
+                }
+            };
+            dependencies.extend(agent.layers);
+        }
         let spec = SandboxSpec {
             phase,
             containers: pulled.containers,
             workspace: workspace.clone(),
-            dependencies: vec![layer],
+            dependencies,
             brokers,
-            limits: config.run_limits,
+            limits,
             user: self.user,
         };
         let id = match self.sandbox.create(&spec) {
@@ -2423,7 +2570,7 @@ where
                 return Err(sandbox_failed("creating the pod", &e));
             }
         };
-        let (data, first) = match self.open_in(&id, &config, empties, opening) {
+        let (data, first) = match self.open_in(&id, &config, empties, locks, opening) {
             Ok(opened) => opened,
             Err(e) => {
                 unuse();
@@ -2461,6 +2608,7 @@ where
         id: &SandboxId,
         config: &Config,
         empties: bool,
+        locks: bool,
         opening: Opening<'_>,
     ) -> Result<(Option<PodData<D>>, ProbedChecks), ReplicaError> {
         // Each declared check at its time (ADR-075, D3): before any
@@ -2529,7 +2677,7 @@ where
         // lock (D6).
         let server = match adapter {
             Some((data, adapter)) => {
-                let directory = if empties {
+                let directory = if locks {
                     self.lock_server(id, data, &adapter)?
                 } else {
                     self.read_data_directory(id, data, &adapter)?
@@ -2542,7 +2690,9 @@ where
         // A pod of `empties_scratch` starts its later checks and the data
         // steps with empty scratch storage in its first container, and its
         // runs too (#299, ADR-086, D1): reset after setup, and again once
-        // the open is done. Any other pod keeps what its open wrote.
+        // the open is done. So does an agent job's pod, whose writers then
+        // find no process that could reach its `/tmp` (ADR-098, D2). Any
+        // other pod keeps what its open wrote.
         if empties {
             self.reset_scratch(id, config, "after setup")?;
         }
@@ -2563,7 +2713,7 @@ where
         }
         let data = match server {
             Some((data, adapter, directory)) => {
-                Some(self.data(id, data, adapter, directory, empties)?)
+                Some(self.data(id, data, adapter, directory, locks)?)
             }
             None => None,
         };
@@ -3352,6 +3502,24 @@ pub(crate) fn made_dirs(
     ))
 }
 
+/// What an agent job adds to `[limits.run]` in its pod (ADR-098, D3):
+/// the memory and the tasks of claude and its shim, which the replica's
+/// configuration does not know of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AgentExtra {
+    /// Added to `memory_bytes`.
+    pub memory_bytes: u64,
+    /// Added to `processes`.
+    pub processes: u32,
+}
+
+/// The parts of an agent job's pod that `open_agent` adds to a plain
+/// `Agent` pod's.
+struct AgentOpen {
+    layers: Vec<LayerRef>,
+    extra: AgentExtra,
+}
+
 /// What [`ReplicaPods::open_pod`] runs in a new pod.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Opening<'a> {
@@ -3459,7 +3627,7 @@ where
         workspace: &WorkspaceBytes,
         brokers: Vec<Broker>,
     ) -> Result<ReplicaPodId, ReplicaError> {
-        match self.open_pod(prepared, phase, workspace, brokers, Opening::Plain)? {
+        match self.open_pod(prepared, phase, workspace, brokers, Opening::Plain, None)? {
             (Some(pod), _) => Ok(pod),
             (None, _) => Err(host(String::from("opening the pod gave no handle"))),
         }
@@ -3476,6 +3644,7 @@ where
             workspace,
             Vec::new(),
             Opening::Checked,
+            None,
         )? {
             (Some(pod), probed) => Ok((pod, probed.runs)),
             (None, _) => Err(host(String::from("opening the pod gave no handle"))),
@@ -3505,6 +3674,7 @@ where
             workspace,
             Vec::new(),
             Opening::Probe(files),
+            None,
         )
         .map(|(_, probed)| probed)
     }

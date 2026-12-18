@@ -270,3 +270,9 @@ wall_ms = 600000
 output_bytes = 1048576
 min_passed = 586
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", CI = "true", NEXT_PRIVATE_DATABASE_URL = "{database_url}", NEXT_PRIVATE_DIRECT_DATABASE_URL = "{database_url}" }
+
+# The variables of an agent job's pod (ADR-098, D4), added to the node
+# image's `Env`: the suite's database variables, both on the job's own
+# copy, and its `TZ` and `CI`. `HOME` is the agent adapter's own.
+[agent]
+environment = { NEXT_PRIVATE_DATABASE_URL = "{database_url}", NEXT_PRIVATE_DIRECT_DATABASE_URL = "{database_url}", TZ = "UTC", CI = "true" }

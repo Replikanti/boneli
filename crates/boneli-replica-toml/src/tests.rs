@@ -5254,3 +5254,245 @@ fn agent_steps_in_the_data_container() {
         assert!(load(&operator(&text), &policy).is_ok(), "{at}");
     }
 }
+
+// ------------------------------------------------ [agent] (ADR-098, D4)
+
+/// [`VALID`] with `[agent] environment` set to `table`.
+fn with_agent(table: &str) -> String {
+    format!("{VALID}\n\n[agent]\nenvironment = {table}\n")
+}
+
+/// No name the agent's adapter owns passes `[agent] environment`, in any
+/// ASCII case, and no name with its prefixes, nor a runner variable; a
+/// workload variable and `PATH` pass.
+#[test]
+fn agent_environment_refuses_owned_names() {
+    for name in [
+        "Https_Proxy",
+        "npm_config_proxy",
+        "anthropic_api_key",
+        "ANTHROPIC_BASE_URL",
+        "CLAUDE_X",
+        "claude_code_oauth_token",
+        "home",
+        "TMPDIR",
+        "BASH_VERSINFO",
+        "bash_versinfo",
+        "POSIXLY_CORRECT",
+        "SHLVL",
+        "_",
+        "DISABLE_COMPACT",
+    ] {
+        let detail = refused_at(
+            &with_agent(&format!("{{ {name} = \"x\" }}")),
+            "agent.environment.",
+        );
+        assert!(
+            detail.contains("ADR-098") || detail.contains("proxy variables"),
+            "{name}: {detail}"
+        );
+    }
+    for name in crate::config::AGENT_OWNED_NAMES {
+        refused_at(
+            &with_agent(&format!("{{ {name} = \"x\" }}")),
+            "agent.environment.",
+        );
+        let lower = name.to_ascii_lowercase();
+        refused_at(
+            &with_agent(&format!("{{ {lower} = \"x\" }}")),
+            "agent.environment.",
+        );
+    }
+    let c = accepted(&with_agent(
+        r#"{ NODE_ENV = "test", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", CLAUDEX = "1" }"#,
+    ));
+    let names: Vec<&str> = c
+        .agent
+        .environment
+        .0
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .collect();
+    assert_eq!(names, ["NODE_ENV", "PATH", "TZ", "CLAUDEX"]);
+}
+
+/// The list holds each name once, sorted, in upper case, without `PATH`.
+#[test]
+fn agent_owned_names_are_sorted_upper_case() {
+    let names = crate::config::AGENT_OWNED_NAMES;
+    assert!(names.windows(2).all(|w| w[0] < w[1]));
+    assert!(names.iter().all(|n| n.to_ascii_uppercase() == *n));
+    assert!(!names.contains(&"PATH"));
+    assert_eq!(
+        crate::config::AGENT_OWNED_PREFIXES,
+        ["ANTHROPIC_", "CLAUDE_"]
+    );
+}
+
+/// `[agent]` is optional and empty by default; an empty table loads to
+/// the same configuration as none, and any other key is refused.
+#[test]
+fn agent_environment_is_optional() {
+    let none = accepted(VALID);
+    assert!(none.agent.environment.0.is_empty());
+    assert_eq!(accepted(&with_agent("{}")), none);
+    // The canonical writer leaves an empty table out, as it loaded.
+    for text in [VALID.to_owned(), with_agent("{}")] {
+        let rendered = crate::render::render(&accepted(&text));
+        assert!(!rendered.contains("[agent]"), "{rendered}");
+        assert_eq!(accepted(&rendered), none);
+    }
+    let rendered = crate::render::render(&accepted(&with_agent(r#"{ TZ = "UTC" }"#)));
+    assert!(
+        rendered.contains("\n[agent]\nenvironment = { TZ = \"UTC\" }\n"),
+        "{rendered}"
+    );
+    refused_at(&format!("{VALID}\n\n[agent]\n"), "agent");
+    refused_at(
+        &format!("{VALID}\n\n[agent]\nenvironment = {{}}\nmemory_bytes = 1\n"),
+        "agent",
+    );
+}
+
+/// `{database_url}` is the one placeholder; `{{` and `}}` are literal
+/// braces; `{database_url}` needs `[data]`; the table is bounded as a
+/// suite's.
+#[test]
+fn agent_environment_placeholders() {
+    let c = accepted(&with_agent(
+        r#"{ DATABASE_URL = "{database_url}", JSON = "{{x}}" }"#,
+    ));
+    assert_eq!(
+        c.agent.environment.0[0].1.slots().collect::<Vec<_>>(),
+        [Placeholder::DatabaseUrl]
+    );
+    assert_eq!(c.agent.environment.0[1].1.slots().count(), 0);
+    for refused in [
+        "{junit}",
+        "{seed_url}",
+        "{database}",
+        "{test_file}",
+        "{nope}",
+    ] {
+        refused_at(
+            &with_agent(&format!("{{ X = \"{refused}\" }}")),
+            "agent.environment.X",
+        );
+    }
+    // Without [data] the copy has no URL.
+    let no_data = with_agent(r#"{ DATABASE_URL = "{database_url}" }"#);
+    let start = no_data.find("\n[data]\n").expect("[data]");
+    let end = no_data.find("\n[tests]\n").expect("[tests]");
+    let mut no_data = format!("{}{}", &no_data[..start], &no_data[end..]);
+    no_data = no_data.replace(r#", DATABASE_URL = "{database_url}" }"#, " }");
+    let detail = refused_at(&no_data, "agent.environment");
+    assert!(detail.contains("[data]"), "{detail}");
+    // Bounded like a suite's environment.
+    let many: Vec<String> = (0..=64).map(|n| format!("V{n} = \"x\"")).collect();
+    refused_at(
+        &with_agent(&format!("{{ {} }}", many.join(", "))),
+        "agent.environment",
+    );
+}
+
+/// The shipped replicas give their agent job the variables their suites
+/// use, `{database_url}` the run's copy, and never `HOME`.
+#[test]
+fn shipped_replicas_have_agent_environments() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let load_at = |rel: &str| {
+        let bytes = std::fs::read(dir.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+        load(
+            &ReplicaConfig {
+                bytes,
+                origin: ImageOrigin::Operator,
+            },
+            &LoadPolicy::default(),
+        )
+        .unwrap_or_else(|e| panic!("{rel}: {e:?}"))
+    };
+    for (rel, want) in [
+        (
+            "replicas/cal-diy.toml",
+            &["DATABASE_URL", "DATABASE_DIRECT_URL", "TZ", "CI"][..],
+        ),
+        (
+            "replicas/documenso.toml",
+            &[
+                "NEXT_PRIVATE_DATABASE_URL",
+                "NEXT_PRIVATE_DIRECT_DATABASE_URL",
+                "TZ",
+                "CI",
+            ][..],
+        ),
+        ("replicas/twenty.toml", &["TZ"][..]),
+        (
+            "crates/boneli-acceptance/fixtures/replica-node/replica.toml",
+            &["DATABASE_URL"][..],
+        ),
+    ] {
+        let c = load_at(rel);
+        let names: Vec<&str> = c
+            .agent
+            .environment
+            .0
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
+        assert_eq!(names, want, "{rel}");
+        for (name, value) in &c.agent.environment.0 {
+            if name.contains("DATABASE") {
+                assert_eq!(
+                    value.slots().collect::<Vec<_>>(),
+                    [Placeholder::DatabaseUrl],
+                    "{rel} {name}"
+                );
+            }
+        }
+    }
+}
+
+/// A folder the scratch reset would make at or beneath the agent
+/// adapter's own folder is refused at load, naming its key (ADR-098, D4):
+/// the reset at the end of an agent job's open would make it, and every
+/// agent job would then fail at the adapter's first writer.
+#[test]
+fn scratch_folders_beside_the_agent_files_are_refused() {
+    let junit =
+        |path: &str| valid_with(r#"junit = "/tmp/junit.xml""#, &format!("junit = {path:?}"));
+    for path in ["/tmp/boneli/junit.xml", "/tmp/boneli/r/junit.xml"] {
+        let detail = refused_at(&junit(path), "tests.junit");
+        assert!(
+            detail.contains("/tmp/boneli") && detail.contains("ADR-098, D4"),
+            "{detail}"
+        );
+    }
+    refused_at(
+        &scratch_config(Some("/tmp/boneli"), None, None),
+        "tests.suite[0].environment.HOME",
+    );
+    refused_at(
+        &scratch_config(None, Some("/tmp/boneli/t"), None),
+        "tests.suite[0].environment.TMPDIR",
+    );
+    refused_at(
+        &scratch_config(None, None, Some("/tmp/boneli/home")),
+        "checks.lint.environment.HOME",
+    );
+    // Neighbours, and a report file named like the folder, make no
+    // folder there and load.
+    assert_eq!(
+        scratch_folders_of(&junit("/tmp/bonelix/junit.xml")),
+        ["/tmp/bonelix"]
+    );
+    assert!(scratch_folders_of(&junit("/tmp/boneli")).is_empty());
+    assert_eq!(
+        scratch_folders_of(&scratch_config(
+            Some("/tmp/boneli2"),
+            Some("/dev/shm/boneli"),
+            None
+        )),
+        ["/dev/shm/boneli", "/tmp/boneli2"]
+    );
+    assert_eq!(crate::config::AGENT_FILES_DIR, "/tmp/boneli");
+}

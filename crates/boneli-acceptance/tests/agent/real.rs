@@ -54,7 +54,7 @@ use boneli_domain::{
 use boneli_sandbox_linux::{LinuxSandbox, SHIM_PATH};
 
 use super::fake_api::{FakeApi, Turn, input, text_of};
-use super::{FAKE, Kind, Rig, bound_workload, hex, next, sha256, ticket};
+use super::{FAKE, Kind, Rig, bound_workload, hex, next, own_mut, sha256, ticket};
 use crate::support::live::{self, LiveJob, LiveTexts, Observed, erofs_paths};
 use crate::support::plants::{repository_files, t2_plants, t7_fixtures};
 use crate::support::{DEBUG_LOG, LAYER, real_binary, this_pin};
@@ -376,7 +376,7 @@ fn session(
     let mut config = rig.config_on(&fake.path, extra);
     let (playbooks, system) = marked_playbooks(&marker);
     config.playbooks = playbooks;
-    config.environment.services = services;
+    own_mut(&mut config).services = services;
     config.max_turns = 40;
     let agent = ClaudeCodeAgent::new(config, &rig.git, &wired, &rig.evidence)
         .unwrap_or_else(|e| panic!("agent: {e}"));
@@ -2858,7 +2858,10 @@ fn env_session(
         repo: debug.repo,
         access: debug.access,
         playbook: playbook.clone(),
-        environment: debug.environment,
+        environment: match debug.pods {
+            boneli_agent_claude_code::Pods::Own(environment) => environment,
+            boneli_agent_claude_code::Pods::Provided(_) => panic!("own pods"),
+        },
         binary: debug.binary,
         egress_socket: debug.egress_socket,
         proxy_port: debug.proxy_port,
@@ -3308,4 +3311,94 @@ fn real_claude_in_the_pod() {
         }
     }
     assert!(failed.is_empty(), "failed: {failed:?}");
+}
+
+/// T14 (ADR-098): the pinned binary in a replica's agent pod, on the fake
+/// Messages API, as the pod's user (999, the database image's, as every
+/// shipped replica's pod runs; every check above ran as 1000). Its Bash
+/// commands see the run's `DATABASE_URL` through the workload file, the
+/// seed in that copy, what setup wrote into `/workspace` and none of what
+/// it left in `/tmp` and `/dev/shm`, and the job's diff holds its own
+/// line only.
+#[test]
+#[ignore = "network: pulls node:22 and postgres:17 from Docker Hub and one npm package through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY, BONELI_EGRESS_BINARY and BONELI_CLAUDE_CODE_BINARY"]
+fn real_claude_in_a_replica_pod() {
+    use super::replica_pod::{ReplicaRig, SETUP_WRITES, fixture_with};
+
+    let rig = ReplicaRig::new(
+        "real",
+        &fixture_with(SETUP_WRITES, ""),
+        real_binary(),
+        &this_pin(),
+    );
+    let provider = rig.provider(false, None);
+    let marker = random_marker();
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    let fake = FakeApi::new(
+        base.join(format!(
+            "bacc-fake-replica-{}-{}",
+            std::process::id(),
+            next()
+        )),
+        marker.clone(),
+        vec![
+            bash("printf '%s\\n' \"$DATABASE_URL\""),
+            bash("ls -A /tmp /dev/shm; cat /workspace/setup.out; id -u"),
+            bash("/usr/local/bin/node /workspace/probe.js \"${DATABASE_URL##*/}\" seeded"),
+            bash("printf 'checked\\n' >> notes.txt"),
+            Turn::Text("done".to_owned()),
+        ],
+        false,
+    );
+    let wired = Wired::new(&rig.linux, Edit::default(), "");
+    let (playbooks, system) = marked_playbooks(&marker);
+    let mut config = rig.config(&provider, &fake.path, playbooks);
+    config.max_turns = 40;
+    let agent = ClaudeCodeAgent::new(config, &rig.git, &wired, &rig.evidence)
+        .unwrap_or_else(|e| panic!("agent: {e}"));
+    let written = agent.write_fix(&rig.fix("real"));
+    for e in fake.exchanges() {
+        println!(
+            "real claude: T14: {} -> {} (turn {:?})",
+            e.line, e.status, e.turn
+        );
+    }
+    let results: Vec<(bool, String)> = fake
+        .tool_results()
+        .into_iter()
+        .map(|(_, e, t)| (e, t))
+        .collect();
+    for (is_error, text) in &results {
+        println!("real claude: T14: tool result is_error={is_error}: {text:?}");
+    }
+    assert!(fake.broken().is_empty(), "{:?}", fake.broken());
+    let written = written.unwrap_or_else(|e| panic!("write_fix: {}", e.detail()));
+    let given = provider
+        .given
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let url = given[0]
+        .iter()
+        .find(|(n, _)| n == "DATABASE_URL")
+        .map(|(_, v)| v.clone())
+        .expect("the run's DATABASE_URL");
+    assert_eq!(results.len(), 4, "{results:?}");
+    assert!(results.iter().all(|(e, _)| !e), "{results:?}");
+    assert_eq!(results[0].1.trim(), url);
+    let listing = &results[1].1;
+    assert!(listing.contains("set-up"), "{listing}");
+    assert!(!listing.contains("leftover"), "{listing}");
+    assert_eq!(listing.trim().lines().last(), Some("999"), "{listing}");
+    assert_eq!(results[2].1.trim(), "ok");
+    assert_eq!(
+        rig.read_after(&written.content, "notes.txt").as_deref(),
+        Some(&b"one\nchecked\n"[..])
+    );
+    assert_eq!(rig.read_after(&written.content, "setup.out"), None);
+    let transcript = rig.transcript(&agent.records()[0]);
+    assert!(!transcript.contains(&system));
+    assert!(!transcript.contains(&rig.token_text));
 }

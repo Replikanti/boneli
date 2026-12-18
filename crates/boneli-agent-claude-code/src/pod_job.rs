@@ -1,31 +1,120 @@
 //! One job in its pod, shared by the debugging agent ([`ClaudeCodeAgent`],
 //! ADR-053) and the environment builder ([`ClaudeCodeBuilder`], ADR-072
-//! D11): the workspace from the `Git` port, `create`, the writers, the
-//! services, the claude exec under the shim, the export of a code-writing
-//! job, `destroy` (always; its error joins the detail), the scans for the
+//! D11): the workspace from the `Git` port, the pod, the writers, the
+//! claude exec under the shim, the export of a code-writing job, the end
+//! of the pod (always; its error joins the detail), the scans for the
 //! token and the playbook texts, the transcript into the `Evidence` port,
 //! and the charge (ADR-053, D1 to D10). The jobs differ only in their
 //! playbook, their limits, their request file and how their result is
 //! read, which the callers give.
 //!
+//! The pod comes one of two ways ([`Pods`], ADR-098): the adapter creates
+//! it from an [`Environment`] and starts its services after the writers
+//! (`Own`, ADR-053 D10), or a composition root opens it, a replica pod
+//! with its services, setup and data, and hands it over (`Provided`).
+//!
 //! [`ClaudeCodeAgent`]: crate::ClaudeCodeAgent
 //! [`ClaudeCodeBuilder`]: crate::ClaudeCodeBuilder
 
+use std::fmt;
+use std::rc::Rc;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use boneli_app::{
-    Broker, BrokerName, CheckoutId, Evidence, ExecResult, ExitStatus, Git, JobFailure, Limits,
-    Phase, Refusals, RepoUrl, Sandbox, SandboxError, SandboxId, SandboxSpec, WorkspaceBytes,
-    Written,
+    Broker, BrokerName, CheckoutId, ContainerName, Evidence, ExecResult, ExitStatus, Git,
+    JobFailure, LayerRef, Limits, Phase, Refusals, RepoUrl, Sandbox, SandboxError, SandboxId,
+    SandboxSpec, WorkspaceBytes, Written,
 };
 use boneli_domain::{CommitSha, EvidenceRef, Transcript};
 use boneli_workspace::{DEFAULT_MAX_NODES, Workspace};
 
 use crate::agent::{ConfigProblem, Environment, JobRecord};
 use crate::credential::{Access, Redactor};
-use crate::invocation::{EGRESS_BROKER, Invocation, InvocationConfig, JobKind, Playbook, Tools};
+use crate::invocation::{
+    EGRESS_BROKER, FixedConfig, FixedInvocation, Invocation, InvocationProblem, JobKind, Playbook,
+    Tools,
+};
 use crate::layer::{BinaryLayer, TreeRule};
 use crate::stream::{ResultMessage, judge, line_limits, read_transcript};
+
+/// The pods of the jobs, opened and closed by a composition root
+/// ([`Pods::Provided`], ADR-098): a replica's pod with its services
+/// running, its setup and data steps done and its first container's
+/// scratch storage emptied.
+///
+/// **The contract** (ADR-098, D2), which replaces ADR-053 D10's "the
+/// writers before the services" for these pods: when `open` returns, no
+/// process of the pod can reach the first container's `/tmp`, so nothing
+/// runs while the writers create `/tmp/boneli` and its files. The pod has
+/// no service in its first container, no process an exec of the open
+/// started is alive, and every other container has a `/tmp` of its own;
+/// the first container's `/tmp` and `/dev/shm` are empty but for the
+/// folders the replica's suites name. A provider that leaves anything at
+/// `/tmp/boneli` fails the job at its first writer.
+///
+/// The pod is one of the `Sandbox` port the adapter was built with: the
+/// adapter runs its writers, claude and the export through that port on
+/// [`JobPod::sandbox`].
+///
+/// No `Send` or `Sync` bound, and [`Pods::Provided`] holds it in an `Rc`:
+/// the adapter calls it from the thread that runs the job, as it calls
+/// its ports, and the replica adapter a provider wraps (`ReplicaPods`) is
+/// neither (ADR-098, D1).
+pub trait JobPods {
+    /// Opens the pod of one job of `job` on `workspace`, with `layers`
+    /// mounted read-only after the provider's own (the binary's layer)
+    /// and `egress` as its one broker beside the provider's own. Nothing
+    /// it gets holds the token. The error is a detail for the job's
+    /// failure: whatever it says is redacted before it leaves the adapter.
+    fn open(
+        &self,
+        job: JobKind,
+        workspace: WorkspaceBytes,
+        layers: &[LayerRef],
+        egress: Broker,
+    ) -> Result<JobPod, String>;
+
+    /// Ends the pod `pod` of an earlier `open`. The adapter calls it once
+    /// for every pod `open` gave, whatever happened in it; an error fails
+    /// the job, as a failed `destroy` does (ADR-053, D10).
+    fn close(&self, pod: &SandboxId) -> Result<(), String>;
+}
+
+/// A pod [`JobPods::open`] gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobPod {
+    /// The pod in the adapter's `Sandbox` port.
+    pub sandbox: SandboxId,
+    /// Its first container, which holds the workspace; the writers and
+    /// claude run in it.
+    pub container: ContainerName,
+    /// Its base environment: the first container's image `Env` with the
+    /// replica's `[agent] environment` laid over it, each name once (a
+    /// name both set takes the `[agent]` value; ADR-098, D3), since a name
+    /// given twice is refused. The adapter checks it under
+    /// ADR-053 D5's rules for every job before the writers run; a refused
+    /// entry fails the job before claude, at cost 0.
+    pub base_environment: Vec<(String, String)>,
+}
+
+/// Where a job's pod comes from (ADR-098, D1).
+#[derive(Clone)]
+pub enum Pods {
+    /// The adapter creates each pod from this environment, as ADR-053
+    /// D10 has it: the writers, then the environment's services.
+    Own(Environment),
+    /// A composition root opens and closes each pod.
+    Provided(Rc<dyn JobPods>),
+}
+
+impl fmt::Debug for Pods {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Pods::Own(environment) => f.debug_tuple("Own").field(environment).finish(),
+            Pods::Provided(_) => f.write_str("Provided(..)"),
+        }
+    }
+}
 
 /// Locks a mutex, recovering a poisoned one: a record list is never left
 /// half-written.
@@ -39,8 +128,8 @@ pub(crate) struct Common<'c> {
     pub(crate) repo: &'c RepoUrl,
     /// The credential.
     pub(crate) access: &'c Access,
-    /// The pod.
-    pub(crate) environment: &'c Environment,
+    /// The pods.
+    pub(crate) pods: &'c Pods,
     /// The sealed Claude Code binary.
     pub(crate) binary: &'c BinaryLayer,
     /// The egress proxy's socket on the host.
@@ -74,14 +163,26 @@ pub(crate) struct JobSpec<'r> {
     pub(crate) request: &'r dyn Fn(&[String]) -> Result<String, String>,
 }
 
+/// Where the adapter's pods come from, checked.
+enum Source {
+    /// [`Pods::Own`]: the environment and the invocation of its pods,
+    /// checked once at construction.
+    Own {
+        environment: Environment,
+        invocation: Box<Invocation>,
+    },
+    /// [`Pods::Provided`]: each pod's invocation is checked once per job.
+    Provided(Rc<dyn JobPods>),
+}
+
 /// The jobs of one adapter over its ports.
 pub(crate) struct PodJobs<'a> {
     repo: RepoUrl,
-    environment: Environment,
+    source: Source,
     binary: BinaryLayer,
     egress_socket: String,
     cap: u64,
-    pub(crate) invocation: Invocation,
+    fixed: FixedInvocation,
     pub(crate) redactor: Redactor,
     git: &'a dyn Git,
     sandbox: &'a dyn Sandbox,
@@ -109,7 +210,8 @@ pub(crate) struct Done {
 
 /// What happened in the pod.
 enum InPod {
-    /// The writers or the services failed; claude did not run.
+    /// The pod's environment, the writers or the services failed; claude
+    /// did not run.
     Setup(String),
     /// The claude exec, and the export of a code-writing job.
     Ran {
@@ -145,15 +247,7 @@ impl<'a> PodJobs<'a> {
         evidence: &'a dyn Evidence,
     ) -> Result<PodJobs<'a>, ConfigProblem> {
         let redactor = Redactor::new(common.access, playbooks).map_err(ConfigProblem::Playbook)?;
-        let container = common
-            .environment
-            .containers
-            .first()
-            .ok_or(ConfigProblem::NoContainers)?
-            .name
-            .clone();
-        let invocation = Invocation::new(InvocationConfig {
-            container,
+        let fixed = FixedInvocation::new(FixedConfig {
             shim_path: common.shim_path,
             claude_path: &common.binary.program,
             proxy_port: common.proxy_port,
@@ -161,36 +255,63 @@ impl<'a> PodJobs<'a> {
             max_turns: common.max_turns,
             budget_micro_usd: common.max_job_cost_micro_usd,
             access: common.access,
-            base_environment: &common.environment.base_environment,
-            redactor: &redactor,
         })
         .map_err(ConfigProblem::Invocation)?;
-        for (index, service) in common.environment.services.iter().enumerate() {
-            let held = redactor.contains_token(service.program.as_bytes())
-                || service
-                    .args
-                    .iter()
-                    .any(|a| redactor.contains_token(a.as_bytes()))
-                || service.environment.iter().any(|(n, v)| {
-                    redactor.contains_token(n.as_bytes()) || redactor.contains_token(v.as_bytes())
-                });
-            if held {
-                return Err(ConfigProblem::ServiceHoldsToken { index });
+        let source = match common.pods {
+            Pods::Own(environment) => {
+                let container = environment
+                    .containers
+                    .first()
+                    .ok_or(ConfigProblem::NoContainers)?
+                    .name
+                    .clone();
+                let invocation = fixed
+                    .for_pod(container, &environment.base_environment, &redactor)
+                    .map_err(|e| ConfigProblem::Invocation(InvocationProblem::Environment(e)))?;
+                for (index, service) in environment.services.iter().enumerate() {
+                    let held = redactor.contains_token(service.program.as_bytes())
+                        || service
+                            .args
+                            .iter()
+                            .any(|a| redactor.contains_token(a.as_bytes()))
+                        || service.environment.iter().any(|(n, v)| {
+                            redactor.contains_token(n.as_bytes())
+                                || redactor.contains_token(v.as_bytes())
+                        });
+                    if held {
+                        return Err(ConfigProblem::ServiceHoldsToken { index });
+                    }
+                }
+                Source::Own {
+                    environment: environment.clone(),
+                    invocation: Box::new(invocation),
+                }
             }
-        }
+            Pods::Provided(provider) => Source::Provided(Rc::clone(provider)),
+        };
         Ok(PodJobs {
             repo: common.repo.clone(),
-            environment: common.environment.clone(),
+            source,
             binary: common.binary.clone(),
             egress_socket: common.egress_socket.to_owned(),
             cap: common.max_job_cost_micro_usd,
-            invocation,
+            fixed,
             redactor,
             git,
             sandbox,
             evidence,
             records: Mutex::new(Vec::new()),
         })
+    }
+
+    /// The invocation of an adapter's own pods; `None` under
+    /// [`Pods::Provided`], where each pod has its own.
+    #[cfg(test)]
+    pub(crate) fn own_invocation(&self) -> Option<&Invocation> {
+        match &self.source {
+            Source::Own { invocation, .. } => Some(invocation),
+            Source::Provided(_) => None,
+        }
     }
 
     /// Every job that reached the claude exec, in order.
@@ -210,13 +331,24 @@ impl<'a> PodJobs<'a> {
         JobFailure::new(&self.clean(detail), "", 0)
     }
 
-    /// The pod of a job: the environment's containers and limits, the
-    /// workspace, the environment's layers plus the binary's, the egress
-    /// broker.
-    fn spec(&self, workspace: Vec<u8>) -> Result<SandboxSpec, JobFailure> {
-        let environment = &self.environment;
+    /// The egress broker on the egress socket.
+    fn egress(&self) -> Result<Broker, JobFailure> {
         let name = BrokerName::parse(EGRESS_BROKER)
             .map_err(|e| self.before(&format!("the egress broker's name: {e}")))?;
+        Ok(Broker {
+            name,
+            socket: self.egress_socket.clone(),
+        })
+    }
+
+    /// The pod of a job under [`Pods::Own`]: the environment's containers
+    /// and limits, the workspace, the environment's layers plus the
+    /// binary's, the egress broker.
+    fn spec(
+        &self,
+        environment: &Environment,
+        workspace: Vec<u8>,
+    ) -> Result<SandboxSpec, JobFailure> {
         let mut dependencies = environment.dependencies.clone();
         dependencies.push(self.binary.layer.clone());
         Ok(SandboxSpec {
@@ -224,22 +356,28 @@ impl<'a> PodJobs<'a> {
             containers: environment.containers.clone(),
             workspace: WorkspaceBytes::new(workspace),
             dependencies,
-            brokers: vec![Broker {
-                name,
-                socket: self.egress_socket.clone(),
-            }],
+            brokers: vec![self.egress()?],
             limits: environment.limits,
             user: environment.user,
         })
     }
 
-    /// The writers, the services, the claude exec and the export, in the
-    /// pod `id`. The writers run first, so no process of the pod's uid
-    /// runs while they create the job's files: the order, not the writers'
-    /// own checks, keeps a planted path out (ADR-053, D2).
-    fn in_pod(&self, id: &SandboxId, job: &JobSpec<'_>, request: &str) -> InPod {
+    /// The writers, the services of an own pod, the claude exec and the
+    /// export, in the pod `id`. In an own pod the writers run first, so no
+    /// process of the pod's uid runs while they create the job's files:
+    /// the order, not the writers' own checks, keeps a planted path out
+    /// (ADR-053, D2). In a provided pod the provider's contract does
+    /// ([`JobPods`], ADR-098 D2), and `services` is empty.
+    fn in_pod(
+        &self,
+        id: &SandboxId,
+        invocation: &Invocation,
+        services: &[boneli_app::Command],
+        job: &JobSpec<'_>,
+        request: &str,
+    ) -> InPod {
         let limits = job.limits;
-        for writer in self.invocation.setup_commands(request) {
+        for writer in invocation.setup_commands(request) {
             let file = writer.args.last().cloned().unwrap_or_default();
             match self.sandbox.exec(id, &writer, &limits) {
                 Ok(out) if out.status == ExitStatus::Code(0) => {}
@@ -253,12 +391,12 @@ impl<'a> PodJobs<'a> {
                 Err(e) => return InPod::Setup(format!("writing {file} failed: {e}")),
             }
         }
-        for (index, service) in self.environment.services.iter().enumerate() {
+        for (index, service) in services.iter().enumerate() {
             if let Err(e) = self.sandbox.start(id, service) {
                 return InPod::Setup(format!("starting service {index} failed: {e}"));
             }
         }
-        let command = self.invocation.claude_command(job.kind, job.playbook);
+        let command = invocation.claude_command(job.kind, job.playbook);
         let exec = self.sandbox.exec(id, &command, &limits);
         let export =
             (exec.is_ok() && job.kind.tools() == Tools::Write).then(|| self.sandbox.export(id));
@@ -300,27 +438,56 @@ impl<'a> PodJobs<'a> {
             .git
             .snapshot(&start)
             .map_err(|e| self.before(&format!("the workspace snapshot failed: {e}")))?;
-        let spec = self.spec(snapshot)?;
-        let id = self
-            .sandbox
-            .create(&spec)
-            .map_err(|e| self.before(&format!("creating the pod failed: {e}")))?;
-        drop(spec);
-        let in_pod = self.in_pod(&id, job, &request);
-        let destroyed = self.sandbox.destroy(&id);
-        let destroy_problem = destroyed
-            .err()
-            .map(|e| format!("destroying the pod failed: {e}"));
+        let (in_pod, end_problem) = match &self.source {
+            Source::Own {
+                environment,
+                invocation,
+            } => {
+                let spec = self.spec(environment, snapshot)?;
+                let id = self
+                    .sandbox
+                    .create(&spec)
+                    .map_err(|e| self.before(&format!("creating the pod failed: {e}")))?;
+                drop(spec);
+                let in_pod = self.in_pod(&id, invocation, &environment.services, job, &request);
+                let destroyed = self.sandbox.destroy(&id);
+                let problem = destroyed
+                    .err()
+                    .map(|e| format!("destroying the pod failed: {e}"));
+                (in_pod, problem)
+            }
+            Source::Provided(provider) => {
+                let pod = provider
+                    .open(
+                        job.kind,
+                        WorkspaceBytes::new(snapshot),
+                        core::slice::from_ref(&self.binary.layer),
+                        self.egress()?,
+                    )
+                    .map_err(|e| self.before(&format!("opening the pod failed: {e}")))?;
+                let in_pod = match self.fixed.for_pod(
+                    pod.container.clone(),
+                    &pod.base_environment,
+                    &self.redactor,
+                ) {
+                    Ok(invocation) => self.in_pod(&pod.sandbox, &invocation, &[], job, &request),
+                    Err(problem) => InPod::Setup(format!("the pod's base environment: {problem}")),
+                };
+                let closed = provider.close(&pod.sandbox);
+                let problem = closed.err().map(|e| format!("closing the pod failed: {e}"));
+                (in_pod, problem)
+            }
+        };
         match in_pod {
             InPod::Setup(detail) => {
                 let mut detail = detail;
-                if let Some(problem) = destroy_problem {
+                if let Some(problem) = end_problem {
                     detail = format!("{detail}; {problem}");
                 }
                 Err(self.before(&detail))
             }
             InPod::Ran { exec, export } => self
-                .judged(job, base, start, exec, export, destroy_problem)
+                .judged(job, base, start, exec, export, end_problem)
                 .map(|done| Done { test_paths, ..done }),
         }
     }
@@ -334,7 +501,7 @@ impl<'a> PodJobs<'a> {
         start: CheckoutId,
         exec: Result<ExecResult, SandboxError>,
         export: Option<Result<Vec<u8>, SandboxError>>,
-        destroy_problem: Option<String>,
+        end_problem: Option<String>,
     ) -> Result<Done, JobFailure> {
         let cap = self.cap;
         let kind = job.kind;
@@ -362,7 +529,7 @@ impl<'a> PodJobs<'a> {
                     playbook_lines_withheld: 0,
                 });
                 let mut detail = e.to_string();
-                if let Some(problem) = destroy_problem {
+                if let Some(problem) = end_problem {
                     detail = format!("{detail}; {problem}");
                 }
                 return Err(JobFailure::new(&self.clean(&detail), &status, cap)
@@ -407,7 +574,7 @@ impl<'a> PodJobs<'a> {
                 Some(bytes)
             }
         };
-        if let Some(problem) = destroy_problem {
+        if let Some(problem) = end_problem {
             problems.push(problem);
         }
         let reference = match self.evidence.put(&transcript.lines) {

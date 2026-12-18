@@ -770,10 +770,6 @@ impl fmt::Display for EnvironmentProblem {
 /// The proxy variables, matched in any ASCII case.
 const PROXY_NAMES: [&str; 4] = ["http_proxy", "https_proxy", "all_proxy", "no_proxy"];
 
-/// The prefixes of Claude Code's and Anthropic's own variables, matched in
-/// any ASCII case.
-const OWNED_PREFIXES: [&str; 2] = ["anthropic_", "claude_"];
-
 /// The variables bash 5.2 makes readonly ("Bash Variables" of the bash
 /// manual; `node:22` has 5.2.15): exporting one fails and prints an error
 /// before every command of the agent's shell.
@@ -875,7 +871,9 @@ pub(crate) fn split_base_environment(
         let folded = name.to_ascii_lowercase();
         if owned.contains(&folded)
             || PROXY_NAMES.contains(&folded.as_str())
-            || OWNED_PREFIXES.iter().any(|p| folded.starts_with(p))
+            || OWNED_ENVIRONMENT_PREFIXES
+                .iter()
+                .any(|p| name.to_ascii_uppercase().starts_with(p))
         {
             return Err(EnvironmentProblem::Owned { name: name.clone() });
         }
@@ -984,6 +982,42 @@ fn workload_line(name: &str, value: &str) -> String {
     format!("export {name}='{}'\n", value.replace('\'', r"'\''"))
 }
 
+/// The prefixes of Claude Code's and Anthropic's own variables in ASCII
+/// upper case: no base environment name may begin with one, in any ASCII
+/// case. [`split_base_environment`] refuses by this list itself, so the
+/// format's copy that `boneli-replica-toml` keeps is compared with the
+/// list the adapter enforces (ADR-098, D4).
+pub const OWNED_ENVIRONMENT_PREFIXES: [&str; 2] = ["ANTHROPIC_", "CLAUDE_"];
+
+/// Every name a base environment entry of the agent's pod may not have, in
+/// ASCII upper case, sorted and each once: the names the adapter sets on
+/// the claude exec (`HOME` and `TMPDIR` among them) and the token's, the
+/// proxy variables, [`BASH_READONLY`], [`BASH_DYNAMIC`] and
+/// [`POSIX_MODE_NAME`]. Besides them, every name that begins with one of
+/// [`OWNED_ENVIRONMENT_PREFIXES`] is the adapter's. `PATH` is not in the
+/// list: it passes under the `PATH` rule ([`check_path`]).
+///
+/// [`split_base_environment`] refuses each of them in a provided pod's
+/// base environment (`Pods::Provided`), the bash names in their exact case
+/// and the rest in any ASCII case; `boneli-replica-toml` keeps its own
+/// copy for the `[agent] environment` table and refuses them there in any
+/// ASCII case, since it cannot depend on this crate (ADR-098, D4).
+pub fn owned_environment_names() -> Vec<String> {
+    let mut names: BTreeSet<String> = owned_names()
+        .into_iter()
+        .chain(PROXY_NAMES.iter().map(|n| (*n).to_owned()))
+        .map(|n| n.to_ascii_uppercase())
+        .collect();
+    names.extend(
+        BASH_READONLY
+            .iter()
+            .chain(BASH_DYNAMIC.iter())
+            .chain([POSIX_MODE_NAME].iter())
+            .map(|n| (*n).to_owned()),
+    );
+    names.into_iter().collect()
+}
+
 /// Every name the adapter sets in the claude exec, ASCII lowercase.
 fn owned_names() -> BTreeSet<String> {
     fixed_environment(DEFAULT_PROXY_PORT)
@@ -1090,11 +1124,11 @@ pub fn chunks(text: &str) -> Vec<&str> {
     out
 }
 
-/// What the commands of one job are built from: the configuration, checked
-/// once by [`Invocation::new`].
+/// The part of an invocation every job shares: the configuration, checked
+/// once by [`FixedInvocation::new`] whichever way the pods come
+/// (`crate::Pods`).
 #[derive(Clone, Debug)]
-pub(crate) struct Invocation {
-    container: ContainerName,
+pub(crate) struct FixedInvocation {
     shim_path: String,
     claude_path: String,
     proxy_port: u16,
@@ -1102,13 +1136,44 @@ pub(crate) struct Invocation {
     max_turns: u32,
     budget: String,
     access: Access,
+}
+
+/// What the commands of one job are built from: the fixed part and the
+/// environment part of its pod, the container the writers and claude run
+/// in, `PATH` and the workload file ([`FixedInvocation::for_pod`]).
+#[derive(Clone, Debug)]
+pub(crate) struct Invocation {
+    fixed: FixedInvocation,
+    container: ContainerName,
     /// `PATH` of the claude exec, under the `PATH` rule.
     path: String,
     /// [`WORKLOAD_ENV_PATH`]'s content, rendered once.
     workload_file: String,
 }
 
-/// The values [`Invocation::new`] checks.
+/// The values [`FixedInvocation::new`] checks.
+#[derive(Clone, Debug)]
+pub(crate) struct FixedConfig<'a> {
+    /// The shim in the pod, `boneli_sandbox_linux::SHIM_PATH` from #32: an
+    /// adapter cannot depend on another adapter.
+    pub(crate) shim_path: &'a str,
+    /// The claude binary in its sealed layer.
+    pub(crate) claude_path: &'a str,
+    /// The shim's loopback forwarder port.
+    pub(crate) proxy_port: u16,
+    /// The model alias or name, `--model`.
+    pub(crate) model: &'a str,
+    /// `--max-turns`.
+    pub(crate) max_turns: u32,
+    /// The per-job cap in micro-USD, `--max-budget-usd`.
+    pub(crate) budget_micro_usd: u64,
+    /// The credential.
+    pub(crate) access: &'a Access,
+}
+
+/// The values [`Invocation::new`] checks: the fixed part and one pod's
+/// environment part together.
+#[cfg(test)]
 #[derive(Clone, Debug)]
 pub(crate) struct InvocationConfig<'a> {
     /// The container the writers and claude run in.
@@ -1136,9 +1201,9 @@ pub(crate) struct InvocationConfig<'a> {
     pub(crate) redactor: &'a Redactor,
 }
 
-impl Invocation {
-    /// The invocation of `config`, or the first rule it breaks.
-    pub(crate) fn new(config: InvocationConfig<'_>) -> Result<Invocation, InvocationProblem> {
+impl FixedInvocation {
+    /// The fixed part of `config`, or the first rule it breaks.
+    pub(crate) fn new(config: FixedConfig<'_>) -> Result<FixedInvocation, InvocationProblem> {
         if config.proxy_port < MIN_PROXY_PORT {
             return Err(InvocationProblem::ProxyPort {
                 port: config.proxy_port,
@@ -1161,10 +1226,7 @@ impl Invocation {
                 return Err(InvocationProblem::Path { which });
             }
         }
-        let split = split_base_environment(config.base_environment, config.redactor)
-            .map_err(InvocationProblem::Environment)?;
-        Ok(Invocation {
-            container: config.container,
+        Ok(FixedInvocation {
             shim_path: config.shim_path.to_owned(),
             claude_path: config.claude_path.to_owned(),
             proxy_port: config.proxy_port,
@@ -1172,9 +1234,47 @@ impl Invocation {
             max_turns: config.max_turns,
             budget,
             access: config.access.clone(),
+        })
+    }
+
+    /// The invocation of one pod: its first container, which holds the
+    /// workspace, and its base environment under
+    /// [`split_base_environment`], or the first rule the environment
+    /// breaks. Under `Pods::Own` it runs once, at construction; under
+    /// `Pods::Provided` once per job, on the environment the provider
+    /// gave with the pod.
+    pub(crate) fn for_pod(
+        &self,
+        container: ContainerName,
+        base_environment: &[(String, String)],
+        redactor: &Redactor,
+    ) -> Result<Invocation, EnvironmentProblem> {
+        let split = split_base_environment(base_environment, redactor)?;
+        Ok(Invocation {
+            fixed: self.clone(),
+            container,
             workload_file: workload_env_file(&split.workload),
             path: split.path,
         })
+    }
+}
+
+impl Invocation {
+    /// The invocation of `config`, the fixed part and the environment part
+    /// together, or the first rule it breaks.
+    #[cfg(test)]
+    pub(crate) fn new(config: InvocationConfig<'_>) -> Result<Invocation, InvocationProblem> {
+        FixedInvocation::new(FixedConfig {
+            shim_path: config.shim_path,
+            claude_path: config.claude_path,
+            proxy_port: config.proxy_port,
+            model: config.model,
+            max_turns: config.max_turns,
+            budget_micro_usd: config.budget_micro_usd,
+            access: config.access,
+        })?
+        .for_pod(config.container, config.base_environment, config.redactor)
+        .map_err(InvocationProblem::Environment)
     }
 
     /// The claude exec of `job` with `playbook` under the shim:
@@ -1197,9 +1297,9 @@ impl Invocation {
             // ADR-062 D1: the stream the result comes on is the shim's.
             "--relay-output",
             "--forward",
-            &format!("{EGRESS_BROKER}={}", self.proxy_port),
+            &format!("{EGRESS_BROKER}={}", self.fixed.proxy_port),
             "--",
-            &self.claude_path,
+            &self.fixed.claude_path,
             "-p",
             &playbook.task,
             // D2: the system text in argv, memory only; never a file.
@@ -1221,11 +1321,11 @@ impl Invocation {
             // the scripted session of T5 ran the same with and without it.
             "--safe-mode",
             "--model",
-            &self.model,
+            &self.fixed.model,
             "--max-turns",
-            &self.max_turns.to_string(),
+            &self.fixed.max_turns.to_string(),
             "--max-budget-usd",
-            &self.budget,
+            &self.fixed.budget,
         ]
         .into_iter()
         .map(str::to_owned)
@@ -1239,11 +1339,11 @@ impl Invocation {
             args.push(tools.to_owned());
         }
         let mut environment = vec![(ALLOWED_NAME.to_owned(), self.path.clone())];
-        environment.extend(access_environment(&self.access));
-        environment.extend(fixed_environment(self.proxy_port));
+        environment.extend(access_environment(&self.fixed.access));
+        environment.extend(fixed_environment(self.fixed.proxy_port));
         Command {
             container: self.container.clone(),
-            program: self.shim_path.clone(),
+            program: self.fixed.shim_path.clone(),
             args,
             environment,
         }

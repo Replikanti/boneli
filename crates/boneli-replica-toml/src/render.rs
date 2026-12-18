@@ -9,7 +9,9 @@
 //! template with `{{` and `}}` for its literal braces, and no comments. An
 //! environment and an artifact's per-architecture source are inline tables
 //! on their key's line, as the shipped files write them. `[checks.lint]`
-//! and `[checks.typecheck]` come last, in that order (ADR-075, D1). An
+//! and `[checks.typecheck]` come last, in that order (ADR-075, D1), after
+//! `[agent]` (ADR-098, D4), which is written only when its environment
+//! has a variable. An
 //! optional key or table the configuration does not have is left out; a
 //! service's `environment` is always written, `{}` when it is empty,
 //! which loads to the same value. A declared server is an inline table
@@ -290,6 +292,10 @@ pub fn render(c: &Config) -> String {
         line(&mut out, "wall_ms", s.limits.wall_ms);
         line(&mut out, "output_bytes", s.limits.output_bytes);
         line(&mut out, "min_passed", s.min_passed);
+    }
+    if !c.agent.environment.0.is_empty() {
+        out.push_str("\n[agent]\n");
+        line(&mut out, "environment", environment(&c.agent.environment));
     }
     for (check, spec) in c.checks.declared() {
         let _ = writeln!(out, "\n[checks.{check}]");

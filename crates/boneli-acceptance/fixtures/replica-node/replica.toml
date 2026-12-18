@@ -103,3 +103,6 @@ wall_ms = 300000
 output_bytes = 1048576
 min_passed = 5
 environment = { DATABASE_URL = "{database_url}", PATH = "/usr/local/bin:/usr/bin:/bin" }
+
+[agent]
+environment = { DATABASE_URL = "{database_url}" }

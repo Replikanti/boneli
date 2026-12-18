@@ -383,6 +383,14 @@ min_passed = 4086
 # With `CI`, its booking tests take its CI timeout of 5 s instead of 20 s.
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = "UTC", CI = "true" }
 
+# The variables of an agent job's pod (ADR-098, D4), added to the node
+# image's `Env`: the integration suite's database variables, both on the
+# job's own copy, and the `TZ` and `CI` the unit suite runs with, so a
+# command the agent runs sees what the gates' runs see. `HOME` is the
+# agent adapter's own: its commands get `/tmp/boneli/home`, writable.
+[agent]
+environment = { DATABASE_URL = "{database_url}", DATABASE_DIRECT_URL = "{database_url}", TZ = "UTC", CI = "true" }
+
 # The code checks of the fix gate (#233, ADR-075), Cal.diy's own `yarn
 # lint` and `yarn type-check:ci` without turbo and Yarn: turbo runs up to
 # 10 tasks at once in one pod's memory and writes its cache into the

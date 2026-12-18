@@ -132,6 +132,85 @@ pub const RUNNER_VARIABLES: [&str; 9] = [
     "NPM_CONFIG_NOPROXY",
 ];
 
+/// The names the Claude Code adapter owns in the pod of an agent job, in
+/// ASCII upper case and sorted: the names it sets on the claude exec
+/// (`HOME` and `TMPDIR` among them), its token's, the proxy variables and
+/// the bash names its workload file cannot carry. A copy of
+/// `boneli_agent_claude_code::owned_environment_names()`, which this crate
+/// cannot depend on (ADR-098, D4); a test of `boneli-acceptance`, which
+/// depends on both, requires the two to be equal. `[agent] environment`
+/// refuses each in any ASCII case.
+pub const AGENT_OWNED_NAMES: [&str; 55] = [
+    "ALL_PROXY",
+    "BASHOPTS",
+    "BASHPID",
+    "BASH_ALIASES",
+    "BASH_ARGC",
+    "BASH_ARGV",
+    "BASH_CMDS",
+    "BASH_COMMAND",
+    "BASH_LINENO",
+    "BASH_MONOSECONDS",
+    "BASH_SOURCE",
+    "BASH_SUBSHELL",
+    "BASH_VERSINFO",
+    "CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR",
+    "CLAUDE_CODE_CERT_STORE",
+    "CLAUDE_CODE_DISABLE_ARTIFACT",
+    "CLAUDE_CODE_DISABLE_ATTACHMENTS",
+    "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+    "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS",
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS",
+    "CLAUDE_CODE_DISABLE_FILE_CHECKPOINTING",
+    "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+    "CLAUDE_CODE_DISABLE_WORKFLOWS",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_SHELL",
+    "CLAUDE_CODE_TMPDIR",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_ENV_FILE",
+    "DIRSTACK",
+    "DISABLE_COMPACT",
+    "DISABLE_UPDATES",
+    "ENABLE_CLAUDEAI_MCP_SERVERS",
+    "EPOCHREALTIME",
+    "EPOCHSECONDS",
+    "EUID",
+    "FUNCNAME",
+    "GROUPS",
+    "HISTCMD",
+    "HOME",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "LINENO",
+    "NO_PROXY",
+    "PIPESTATUS",
+    "POSIXLY_CORRECT",
+    "PPID",
+    "RANDOM",
+    "SECONDS",
+    "SHELLOPTS",
+    "SHLVL",
+    "SRANDOM",
+    "TMPDIR",
+    "UID",
+    "_",
+];
+
+/// The prefixes of the Claude Code adapter's names in the agent's pod, in
+/// ASCII upper case: a copy of
+/// `boneli_agent_claude_code::OWNED_ENVIRONMENT_PREFIXES` (ADR-098, D4).
+/// `[agent] environment` refuses a name that begins with one in any ASCII
+/// case.
+pub const AGENT_OWNED_PREFIXES: [&str; 2] = ["ANTHROPIC_", "CLAUDE_"];
+
+/// The folder of the Claude Code adapter's own files in the agent's pod
+/// (its request, its workload file and its commands' `HOME`), a copy of
+/// the parent of `boneli_agent_claude_code::REQUEST_PATH` (ADR-098, D4):
+/// no folder the scratch reset makes may lie at or beneath it.
+pub const AGENT_FILES_DIR: &str = "/tmp/boneli";
+
 /// The architecture a run is on, as the image platform names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Arch {
@@ -305,6 +384,16 @@ pub struct Argv {
 /// Variables as written, in file order.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Environment(pub Vec<(String, Template)>);
+
+/// `[agent]`: what an agent job's pod gets from the replica (ADR-098,
+/// D4).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentTable {
+    /// The variables the composition root adds to the first container's
+    /// image `Env` as the job's base environment, `{database_url}` the
+    /// job's own copy. Never a name the agent's adapter owns.
+    pub environment: Environment,
+}
 
 /// A step of `prepare`, `setup` or `data`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -563,25 +652,43 @@ impl Tests {
 /// part, no trailing `/`). Any other value makes nothing: the run then
 /// meets what it would meet without a folder that setup made.
 pub(crate) fn scratch_folders(config: &Config) -> Vec<String> {
+    scratch_folder_sources(config)
+        .into_iter()
+        .map(|(_, path)| path)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Each folder of [`scratch_folders`] with the key that names it
+/// (`tests.junit`, `tests.suite[N].environment.HOME`,
+/// `checks.<check>.environment.TMPDIR`), in the configuration's order.
+fn scratch_folder_sources(config: &Config) -> Vec<(String, String)> {
     let beneath_a_root = |path: &str| {
         ["/tmp/", "/dev/shm/"].iter().any(|root| {
             path.strip_prefix(root)
                 .is_some_and(|rest| RelativePath::parse(rest).is_ok())
         })
     };
-    let mut out = BTreeSet::new();
+    let mut out = Vec::new();
     if let Some((parent, _)) = config.tests.junit.rsplit_once('/')
         && beneath_a_root(parent)
     {
-        out.insert(String::from(parent));
+        out.push((String::from("tests.junit"), String::from(parent)));
     }
     let environments = config
         .tests
         .suites
         .iter()
-        .map(|s| &s.environment)
-        .chain(config.checks.declared().map(|(_, spec)| &spec.environment));
-    for environment in environments {
+        .enumerate()
+        .map(|(n, s)| (format!("tests.suite[{n}]"), &s.environment))
+        .chain(
+            config
+                .checks
+                .declared()
+                .map(|(check, spec)| (format!("checks.{check}"), &spec.environment)),
+        );
+    for (at, environment) in environments {
         for (name, value) in &environment.0 {
             if name != "HOME" && name != "TMPDIR" {
                 continue;
@@ -589,11 +696,40 @@ pub(crate) fn scratch_folders(config: &Config) -> Vec<String> {
             if let Some(path) = value.literal()
                 && beneath_a_root(&path)
             {
-                out.insert(path);
+                out.push((format!("{at}.environment.{name}"), path));
             }
         }
     }
-    out.into_iter().collect()
+    out
+}
+
+/// Refuses a folder of [`scratch_folders`] at or beneath
+/// [`AGENT_FILES_DIR`] (ADR-098, D4): the reset at the end of an agent
+/// job's open would make it, and the adapter's first writer, which
+/// creates that folder and refuses one that exists, would then fail
+/// every agent job on the replica.
+fn scratch_beside_agent_files(config: &Config) -> Res<()> {
+    let inside = |path: &str| {
+        path == AGENT_FILES_DIR
+            || path
+                .strip_prefix(AGENT_FILES_DIR)
+                .is_some_and(|rest| rest.starts_with('/'))
+    };
+    match scratch_folder_sources(config)
+        .into_iter()
+        .find(|(_, path)| inside(path))
+    {
+        Some((at, path)) => Err(refuse(
+            &at,
+            format!(
+                "makes the folder {}, at or beneath {AGENT_FILES_DIR}, which the agent's adapter \
+                 creates for its own files in an agent job's pod, so every agent job would fail \
+                 (ADR-098, D4)",
+                escape_for_detail(&path)
+            ),
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Appends each of `paths` that `seen` does not hold yet, in order.
@@ -721,6 +857,9 @@ pub struct Config {
     pub data: Option<Data>,
     /// The tests.
     pub tests: Tests,
+    /// The variables of an agent job's pod; none when `[agent]` is
+    /// absent (ADR-098, D4).
+    pub agent: AgentTable,
     /// The code checks; none when `[checks]` is absent.
     pub checks: Checks,
 }
@@ -963,6 +1102,9 @@ enum Place {
     Baseline,
     /// A suite's single-test command.
     Single,
+    /// `[agent] environment`: the variables of an agent job's pod
+    /// (ADR-098, D4).
+    Agent,
 }
 
 impl Place {
@@ -978,6 +1120,7 @@ impl Place {
                 Placeholder::TestFile,
                 Placeholder::TestNamePattern,
             ],
+            Place::Agent => &[Placeholder::DatabaseUrl],
         }
     }
 }
@@ -2287,6 +2430,31 @@ fn uses_data(tests: &Tests) -> Option<String> {
     })
 }
 
+/// `[agent]` (ADR-098, D4): one key, `environment`, a table bounded as a
+/// suite's environment, whose one placeholder is `{database_url}`. Besides
+/// the runner's proxy variables, no name the agent's adapter owns
+/// ([`AGENT_OWNED_NAMES`], or one beginning with [`AGENT_OWNED_PREFIXES`]),
+/// in any ASCII case: the adapter would refuse the pod's environment at
+/// every job, so the configuration is refused where it is written.
+fn agent_table(value: &Value) -> Res<AgentTable> {
+    let k = Keys::new(as_table("agent", value)?, "agent", &["environment"])?;
+    let at = k.path("environment");
+    let environment = environment(&at, k.required("environment")?, Place::Agent)?;
+    for (name, _) in &environment.0 {
+        let upper = name.to_ascii_uppercase();
+        let owned = AGENT_OWNED_NAMES.contains(&upper.as_str())
+            || AGENT_OWNED_PREFIXES.iter().any(|p| upper.starts_with(p));
+        if owned {
+            return Err(refuse(
+                &format!("{at}.{}", escape_for_detail(name)),
+                "the agent's adapter sets this variable, or every variable of its prefix, \
+                 itself; [agent] environment never does (ADR-098, D4)",
+            ));
+        }
+    }
+    Ok(AgentTable { environment })
+}
+
 const TOP_KEYS: &[&str] = &[
     "format",
     "name",
@@ -2298,6 +2466,7 @@ const TOP_KEYS: &[&str] = &[
     "setup",
     "data",
     "tests",
+    "agent",
     "checks",
 ];
 
@@ -2448,6 +2617,23 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
     {
         return Err(refuse(&at, "{database_url} needs a [data] table"));
     }
+    let agent = k
+        .optional("agent")
+        .map(agent_table)
+        .transpose()?
+        .unwrap_or_default();
+    if data.is_none()
+        && agent
+            .environment
+            .0
+            .iter()
+            .any(|(_, t)| t.slots().any(|p| p == Placeholder::DatabaseUrl))
+    {
+        return Err(refuse(
+            "agent.environment",
+            "{database_url} needs a [data] table",
+        ));
+    }
     let checks = k
         .optional("checks")
         .map(checks)
@@ -2466,8 +2652,10 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
         setup,
         data,
         tests,
+        agent,
         checks,
     };
+    scratch_beside_agent_files(&loaded)?;
     if loaded.origin == ImageOrigin::Agent {
         agent_rules(&loaded, policy)?;
     }
