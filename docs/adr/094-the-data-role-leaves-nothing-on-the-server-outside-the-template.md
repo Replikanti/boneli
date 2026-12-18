@@ -1,7 +1,7 @@
 # ADR-094: The data role leaves nothing on the server outside the template
 
-- Status: proposed
-- Date: 2026-12-17
+- Status: accepted
+- Date: 2026-12-18
 
 #329, ADR-092 known limit 1. ADR-092 took the superuser away from the
 code of the tree under verification in a gate pod. The data role it logs
@@ -238,7 +238,46 @@ legs (35 passed each).
   `network::signatures_elsewhere`, failed on an HTTP 500 from `cgr.dev`
   for one blob; it touches nothing of this ADR.
 
-**With the fix**: to be filled from this pull request's runs.
+**With the fix** (commit `58c77808`, after rebasing onto `5bb1c577`):
+
+`oci-acceptance` run 50183951313, both legs green:
+- `session_default_from_setup` fails the job at pod F's open by the
+  check after setup (`1 setting(s), 0 database(s), ...`), and
+  `session_default_from_seed` by the check after the data steps (`1
+  setting(s), 1 database(s), ...`), each with no run in pod F: 118
+  `Verify` pods in all.
+- `replica::server_state`: S0 and S6 open with the lock, the check after
+  setup and the session end with its check once each, and S6's copy
+  reads as S0's; S1 (`2 setting(s), 1 database(s)`), S2 (`1 setting(s)`),
+  S3 (`2 database(s)`), S4 (`1 object(s) in other databases`) and S8
+  (`1 prepared transaction(s)`) are refused after the data steps, S5
+  after setup (`1 setting(s), 0 database(s)`) with no check run, S7 and
+  S9 after the data steps because no login works.
+- `replica::server_lock`: every check as before, and pod 1 ran one check
+  after setup.
+- The three server execs per pod, in seconds: on x86_64 the lock
+  0.102-0.158, the check after setup 0.086-0.123, the session end with
+  its check 0.099-0.124, at most 0.386 together; on arm64 0.055-0.090,
+  0.055-0.080 and 0.060-0.079, at most 0.239.
+
+`replica-acceptance` run 50183951153: every suite green as before, and
+the main pod's one login role is `postgres|f`. The execs, in seconds:
+
+| | Cal.diy x86_64 | Cal.diy arm64 | Documenso x86_64 | Documenso arm64 |
+|---|---|---|---|---|
+| locked pods (with a check after setup, with a session end) | 12 (11, 4) | 12 (11, 4) | 3 (3, 3) | 3 (3, 3) |
+| one lock | 0.101-0.153 | 0.075-0.100 | 0.051-0.075 | 0.038-0.041 |
+| one check after setup | 0.099-0.143 | 0.072-0.098 | 0.048-0.072 | 0.034-0.050 |
+| one session end with its check | 0.102-0.162 | 0.075-0.103 | 0.050-0.074 | 0.038-0.051 |
+| all three, main pod | 0.322 | 0.241 | 0.174 | 0.116 |
+| all three, largest pod | 0.450 | 0.297 | 0.221 | 0.139 |
+
+The Cal.diy pod with a lock and no check after setup is pod G, whose
+guard setup step refuses it before the check (as required). The largest
+pod is 35 % of the 1.28 s pass line (0.450 / 1.28), against ADR-092's
+0.270 s for two execs. The env-builder rows of both replicas pass on
+both legs, so their counted and P1 pods, which carry the tally's broker,
+open with both checks passing.
 
 ## Accept when
 
