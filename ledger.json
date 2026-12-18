@@ -664,11 +664,11 @@
    "title": "boneli-cli: composition root for local runs and the M0 demo",
    "epic": 23,
    "order": 14,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "711cd172",
-   "pr": 346,
-   "note": "PR 2 of 7 merged (#346); PR 3 (agent jobs in replica pods) next",
-   "updated_at": "2026-12-18T04:26:12+00:00",
+   "pr": 353,
+   "note": "PR 3 of 7 (#353 agent jobs in replica pods) in QA + review",
+   "updated_at": "2026-12-18T06:22:21+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3720,14 +3720,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-17T15:34:04+00:00",
-   "issue": 337,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #343 open"
-  },
-  {
    "at": "2026-12-17T18:02:12+00:00",
    "issue": 342,
    "from": "implementing",
@@ -4118,6 +4110,14 @@
    "to": "implementing",
    "by": "cd2ea30c",
    "note": "PR 2 of 7 merged (#346); PR 3 (agent jobs in replica pods) next"
+  },
+  {
+   "at": "2026-12-18T06:22:21+00:00",
+   "issue": 32,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 3 of 7 (#353 agent jobs in replica pods) in QA + review"
   }
  ],
  "open": [
@@ -4150,7 +4150,7 @@
   349
  ],
  "xopen": [],
- "updated_at": "2026-12-18T06:17:41+00:00",
+ "updated_at": "2026-12-18T06:22:21+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
