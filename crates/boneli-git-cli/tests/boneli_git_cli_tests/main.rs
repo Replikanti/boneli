@@ -21,6 +21,7 @@ mod credentials;
 mod diff;
 mod environment;
 mod fetch;
+mod history;
 mod network;
 mod open;
 mod patch;

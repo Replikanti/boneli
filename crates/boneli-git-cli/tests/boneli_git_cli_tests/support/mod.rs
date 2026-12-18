@@ -1,9 +1,11 @@
 //! Shared helpers of the `boneli-git-cli` integration tests: temporary
 //! directories, fixture repositories built with the test's own git, the
-//! workspace hooks the `Git` suite needs, a tripwire and a recording git.
+//! workspace hooks the `Git` suite needs, a tripwire, a reader of a
+//! snapshot's `.git` and a recording git.
 
 #![allow(dead_code)]
 
+pub mod history;
 pub mod record;
 
 use std::ffi::OsStr;
@@ -16,7 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use std::sync::Arc;
 
-use boneli_app::contract::git::{Remote, Repository, Tripwire};
+use boneli_app::contract::git::{Held, History, Remote, Repository, Tripwire};
 use boneli_app::{BranchName, GitError, RelativePath, RepoUrl, TreePath};
 use boneli_domain::CommitSha;
 use boneli_git_cli::{
@@ -532,8 +534,30 @@ pub fn uncitable() -> Vec<(TreePath, Vec<u8>)> {
     ]
 }
 
-/// The contract's source repository: one commit with `src/lib.rs`,
-/// `README` and [`uncitable`].
+/// The content of the file only the contract's later commit holds
+/// (ADR-100, D1).
+pub const LATER_ONLY: &[u8] = b"later-only canary: the fix that came after the base\n";
+/// The name of that file, at the root, so the later root tree, the only
+/// tree the later commit changes, holds it, as does an index of that tree.
+pub const LATER_PATH: &str = "later-only-path-canary-the-fix-adds";
+/// The text the later commit adds to the base's `README`.
+pub const LATER_EDIT: &[u8] = b"later-only edit canary: the fix changed a base file\n";
+
+/// The texts only the contract's later commit holds: content, name, edit.
+pub fn later_only() -> Vec<Vec<u8>> {
+    vec![
+        LATER_ONLY.to_vec(),
+        LATER_PATH.as_bytes().to_vec(),
+        LATER_EDIT.to_vec(),
+    ]
+}
+
+/// The contract's source repository: a base commit with `src/lib.rs`,
+/// `README` and [`uncitable`] on `main`, and a later commit on branch
+/// `later`, tagged `v1`, that adds [`LATER_PATH`] with [`LATER_ONLY`] and
+/// appends [`LATER_EDIT`] to `README`. `main` stays at the base. A bare
+/// copy made before the later commit, [`base_only_of`], holds the base
+/// alone.
 pub fn contract_source(tmp: &TempDir) -> (Source, String) {
     let source = Source::new(tmp, "contract-source", false);
     source.write("src/lib.rs", LIB, false);
@@ -542,7 +566,40 @@ pub fn contract_source(tmp: &TempDir) -> (Source, String) {
         source.write_bytes(p.as_bytes(), &data, false);
     }
     let base = source.commit("base");
+    let copy = base_only_of(&source);
+    fgit(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--no-local",
+            &source.dir.display().to_string(),
+            &copy.dir.display().to_string(),
+        ],
+    );
+    fgit(&source.dir, &["checkout", "-q", "-b", "later"]);
+    source.write(LATER_PATH, LATER_ONLY, false);
+    source.write("README", &[b"app\n".as_slice(), LATER_EDIT].concat(), false);
+    let later = source.commit("later");
+    fgit(&source.dir, &["tag", "-a", "-m", "the fix", "v1", &later]);
+    fgit(&source.dir, &["checkout", "-q", "main"]);
     (source, base)
+}
+
+/// The contract source's later commit.
+pub fn later_of(source: &Source) -> String {
+    fgit(&source.dir, &["rev-parse", "refs/heads/later"])
+}
+
+/// The bare copy of the contract source made before its later commit: the
+/// same base and nothing after it.
+pub fn base_only_of(source: &Source) -> Source {
+    let mut name = source.dir.file_name().expect("a named source").to_owned();
+    name.push("-base-only");
+    Source {
+        dir: source.dir.with_file_name(name),
+    }
 }
 
 /// The suite's fixture over any adapter `G` on the contract source.
@@ -563,6 +620,51 @@ pub fn repository<G>(
         edited: EDITED.to_vec(),
         metadata,
         uncitable: uncitable(),
+        later: sha(&later_of(source)),
+        later_only: later_only(),
+        base_only: base_only_of(source).url(),
+        // A generated `.git` (ADR-010, D6); pinned by
+        // `history::git_cli_snapshots_hold_metadata`.
+        snapshots_hold_metadata: true,
+    }
+}
+
+/// The suite's `History` hook: the snapshot's `.git` read with the test's
+/// own git in a scratch directory of the test's own (ADR-100, D1).
+pub struct PackHistory {
+    pub scratch: PathBuf,
+}
+
+impl PackHistory {
+    pub fn new(tmp: &TempDir) -> PackHistory {
+        PackHistory {
+            scratch: tmp.path().join("history"),
+        }
+    }
+}
+
+impl<G> History<G> for PackHistory {
+    fn held(&self, _adapter: &G, snapshot: &[u8]) -> Result<Held, String> {
+        let read = history::read_snapshot_git(&self.scratch, snapshot)?;
+        let parse = |s: &String| CommitSha::parse(s).map_err(|e| format!("{s:?}: {e}"));
+        let mut commits = read
+            .commits()
+            .iter()
+            .map(parse)
+            .collect::<Result<Vec<_>, _>>()?;
+        for id in &read.named {
+            commits.push(parse(id)?);
+        }
+        Ok(Held {
+            metadata: read.entries,
+            commits,
+            contents: read.objects.into_values().map(|(_, c)| c).collect(),
+            files: read
+                .normal
+                .into_iter()
+                .map(|(p, data)| (tpath(&p), data))
+                .collect(),
+        })
     }
 }
 

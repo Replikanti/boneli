@@ -855,19 +855,62 @@ fn in_memory_sandbox_passes_contract() {
 
 const BASE: &str = "0123456789abcdef0123456789abcdef01234567";
 const OTHER: &str = "89abcdef0123456789abcdef0123456789abcdef";
+const LATER: &str = "fedcba9876543210fedcba9876543210fedcba98";
+/// The content of the file only the later commit holds (ADR-100, D1).
+const LATER_ONLY: &[u8] = b"later-only canary: the fix that came after the base\n";
+/// The name of that file.
+const LATER_PATH: &[u8] = b"later-only-path-canary-the-fix-adds";
+/// The text the later commit adds to a file of the base.
+const LATER_EDIT: &[u8] = b"later-only edit canary: the fix changed a base file\n";
 
-/// A repository with one commit holding two files and one uncitable file
-/// of each class.
+/// The texts only the later commit holds: content, name, edit.
+pub fn later_only() -> Vec<Vec<u8>> {
+    vec![
+        LATER_ONLY.to_vec(),
+        LATER_PATH.to_vec(),
+        LATER_EDIT.to_vec(),
+    ]
+}
+
+/// The base's files plus the later commit's fix: a new file and an edit
+/// of `README`.
+pub fn later_files() -> Tree {
+    let mut files = base_files();
+    files.insert(tpath(LATER_PATH), LATER_ONLY.to_vec());
+    let readme = files
+        .get_mut(&tpath(b"README"))
+        .expect("README at the base");
+    readme.extend_from_slice(b"\n");
+    readme.extend_from_slice(LATER_EDIT);
+    files
+}
+
+/// A repository with a base commit holding two files and one uncitable
+/// file of each class, and a later commit that adds the fix.
 pub fn repository() -> contract::git::Repository<MemoryGit> {
     let repo = RepoUrl::new(String::from("https://example.invalid/app.git"));
     let base = CommitSha::parse(BASE).expect("valid SHA");
+    let later = CommitSha::parse(LATER).expect("valid SHA");
+    let base_only = RepoUrl::new(String::from("https://example.invalid/app-base-only.git"));
     let files = base_files();
     contract::git::Repository {
-        adapter: MemoryGit::new(vec![GitCommit {
-            repo: repo.clone(),
-            sha: base.clone(),
-            files,
-        }]),
+        adapter: MemoryGit::new(vec![
+            GitCommit {
+                repo: repo.clone(),
+                sha: base.clone(),
+                files: files.clone(),
+            },
+            GitCommit {
+                repo: repo.clone(),
+                sha: later.clone(),
+                files: later_files(),
+            },
+            GitCommit {
+                repo: base_only.clone(),
+                sha: base.clone(),
+                files,
+            },
+        ]),
         repo,
         base,
         path: path("src/lib.rs"),
@@ -877,6 +920,11 @@ pub fn repository() -> contract::git::Repository<MemoryGit> {
         edited: b"fn total() { 1 }\n".to_vec(),
         metadata: metadata(),
         uncitable: uncitable(),
+        later,
+        later_only: later_only(),
+        base_only,
+        // The tree alone; pinned by `memory_git_snapshots_hold_no_metadata`.
+        snapshots_hold_metadata: false,
     }
 }
 
@@ -915,6 +963,22 @@ pub struct NothingRuns;
 impl contract::git::Tripwire<MemoryGit> for NothingRuns {
     fn tripped(&self, _adapter: &MemoryGit) -> Result<Vec<String>, String> {
         Ok(vec![])
+    }
+}
+
+/// A snapshot of `MemoryGit` is the tree alone, with no repository
+/// metadata, so it holds no object and names no commit; its bytes are
+/// the files, which the clause reads itself. A snapshot that did hold
+/// metadata is an error: this hook could not read it.
+pub struct NoMetadata;
+
+impl contract::git::History<MemoryGit> for NoMetadata {
+    fn held(&self, _adapter: &MemoryGit, snapshot: &[u8]) -> Result<contract::git::Held, String> {
+        let tree = unpack_tree(snapshot).map_err(|e| format!("not a snapshot: {e}"))?;
+        match tree.keys().filter(|p| p.is_repository_metadata()).count() {
+            0 => Ok(contract::git::Held::default()),
+            n => Err(format!("the snapshot holds {n} metadata entries")),
+        }
     }
 }
 
@@ -989,7 +1053,14 @@ pub fn edit(workspace: &[u8], file: &TreePath, content: Option<&[u8]>) -> Vec<u8
 #[test]
 fn in_memory_git_passes_contract() {
     assert_eq!(
-        contract::git::run(repository, edit, retarget, &NothingRuns, &MemoryRemote),
+        contract::git::run(
+            repository,
+            edit,
+            retarget,
+            &NothingRuns,
+            &MemoryRemote,
+            &NoMetadata
+        ),
         Ok(())
     );
 }
@@ -1016,6 +1087,7 @@ fn metadata_fixture_must_be_metadata() {
         retarget,
         &NothingRuns,
         &MemoryRemote,
+        &NoMetadata,
     ));
     assert_eq!(clause, "workspace-metadata-inert", "{detail}");
     assert!(detail.starts_with("fixture:"), "{detail}");
@@ -1039,6 +1111,7 @@ fn metadata_fixture_must_reach_the_workspace() {
         retarget,
         &NothingRuns,
         &MemoryRemote,
+        &NoMetadata,
     ));
     assert_eq!(clause, "workspace-metadata-inert", "{detail}");
     assert!(detail.starts_with("fixture:"), "{detail}");
@@ -1052,8 +1125,22 @@ fn retarget_must_make_a_diff_that_applies() {
     let garbage = |_: &[u8], _: &RelativePath, _: &RelativePath| b"garbage".to_vec();
     let ignores = |d: &[u8], _: &RelativePath, _: &RelativePath| d.to_vec();
     for result in [
-        contract::git::run(repository, edit, garbage, &NothingRuns, &MemoryRemote),
-        contract::git::run(repository, edit, ignores, &NothingRuns, &MemoryRemote),
+        contract::git::run(
+            repository,
+            edit,
+            garbage,
+            &NothingRuns,
+            &MemoryRemote,
+            &NoMetadata,
+        ),
+        contract::git::run(
+            repository,
+            edit,
+            ignores,
+            &NothingRuns,
+            &MemoryRemote,
+            &NoMetadata,
+        ),
     ] {
         let (clause, detail) = git_clause(result);
         assert_eq!(clause, "workspace-metadata-inert", "{detail}");
@@ -1079,6 +1166,7 @@ fn retarget_must_make_a_diff_that_applies() {
         retarget,
         &NothingRuns,
         &MemoryRemote,
+        &NoMetadata,
     ));
     assert_eq!(clause, "workspace-metadata-inert", "{detail}");
     assert!(detail.starts_with("fixture:"), "{detail}");
@@ -1116,6 +1204,7 @@ fn metadata_fixture_entries_each_reach_the_workspace() {
             retarget,
             &NothingRuns,
             &MemoryRemote,
+            &NoMetadata,
         ),
         contract::git::run(
             repository,
@@ -1123,6 +1212,7 @@ fn metadata_fixture_entries_each_reach_the_workspace() {
             retarget,
             &NothingRuns,
             &MemoryRemote,
+            &NoMetadata,
         ),
     ] {
         let (clause, detail) = git_clause(result);
@@ -1150,6 +1240,7 @@ fn retarget_must_round_trip_through_metadata_paths() {
         garbles_metadata,
         &NothingRuns,
         &MemoryRemote,
+        &NoMetadata,
     ));
     assert_eq!(clause, "workspace-metadata-inert", "{detail}");
     assert!(detail.starts_with("fixture:"), "{detail}");
@@ -1176,6 +1267,7 @@ fn metadata_fixture_must_not_be_empty() {
         retarget,
         &NothingRuns,
         &MemoryRemote,
+        &NoMetadata,
     ));
     assert_eq!(clause, "workspace-metadata-inert", "{detail}");
     assert!(detail.starts_with("fixture:"), "{detail}");
@@ -1224,7 +1316,14 @@ fn uncitable_fixture_guards() {
         }
     };
     let run = |make: &dyn Fn() -> contract::git::Repository<MemoryGit>| {
-        contract::git::run(make, edit, retarget, &NothingRuns, &MemoryRemote)
+        contract::git::run(
+            make,
+            edit,
+            retarget,
+            &NothingRuns,
+            &MemoryRemote,
+            &NoMetadata,
+        )
     };
     let cases: Vec<(&str, Result<(), contract::Violation>, &str)> = vec![
         ("empty", run(&with(vec![])), "no uncitable paths"),
@@ -1243,7 +1342,14 @@ fn uncitable_fixture_guards() {
         ),
         (
             "skipping edit",
-            contract::git::run(repository, skipping, retarget, &NothingRuns, &MemoryRemote),
+            contract::git::run(
+                repository,
+                skipping,
+                retarget,
+                &NothingRuns,
+                &MemoryRemote,
+                &NoMetadata,
+            ),
             "does not write path 0",
         ),
         ("twin at the base", run(&twin_at_base), "twin of path 1"),
@@ -1253,6 +1359,320 @@ fn uncitable_fixture_guards() {
         assert_eq!(clause, "uncitable-paths-carried", "{name}: {detail}");
         assert!(detail.starts_with("fixture:"), "{name}: {detail}");
         assert!(detail.contains(words), "{name}: {detail}");
+    }
+}
+
+/// A hook that reports one metadata entry more than the snapshot holds,
+/// so planted metadata changes its answer, with the given commits and
+/// object contents: what a hook that reads metadata, but not well, says.
+struct Claims {
+    commits: Vec<CommitSha>,
+    contents: Vec<Vec<u8>>,
+}
+
+impl contract::git::History<MemoryGit> for Claims {
+    fn held(&self, _: &MemoryGit, snapshot: &[u8]) -> Result<contract::git::Held, String> {
+        let tree = unpack_tree(snapshot).map_err(|e| format!("not a snapshot: {e}"))?;
+        Ok(contract::git::Held {
+            metadata: 1 + tree.keys().filter(|p| p.is_repository_metadata()).count(),
+            commits: self.commits.clone(),
+            contents: self.contents.clone(),
+            files: Vec::new(),
+        })
+    }
+}
+
+/// `NoMetadata` for a snapshot that holds a later text, and one metadata
+/// entry for any other: the later snapshot answered as the fixture says,
+/// the base ones against it.
+struct BaseClaims;
+
+impl contract::git::History<MemoryGit> for BaseClaims {
+    fn held(&self, g: &MemoryGit, snapshot: &[u8]) -> Result<contract::git::Held, String> {
+        if snapshot.windows(LATER_ONLY.len()).any(|w| w == LATER_ONLY) {
+            NoMetadata.held(g, snapshot)
+        } else {
+            Ok(contract::git::Held {
+                metadata: 1,
+                ..contract::git::Held::default()
+            })
+        }
+    }
+}
+
+/// A hook that gives the same answer for every snapshot.
+struct Constant(contract::git::Held);
+
+impl contract::git::History<MemoryGit> for Constant {
+    fn held(&self, _: &MemoryGit, _: &[u8]) -> Result<contract::git::Held, String> {
+        Ok(self.0.clone())
+    }
+}
+
+/// Fixtures and hooks that would make `snapshot-holds-only-the-base`
+/// vacuous are violations, not passes (ADR-100, D1): a later commit that
+/// is the base, a base-only repository that is the repository or holds the
+/// later commit, no text, a text shorter than `MIN_LATER_ONLY`, a text the
+/// later commit's snapshot does not hold, a hook that reads no metadata
+/// (a blind one, a constant one, one that contradicts itself), a hook
+/// that reads metadata but finds no text in its objects or never names the
+/// later commit, and a hook that cannot read.
+#[test]
+fn history_fixture_guards() {
+    struct Failing;
+    impl contract::git::History<MemoryGit> for Failing {
+        fn held(&self, _: &MemoryGit, _: &[u8]) -> Result<contract::git::Held, String> {
+            Err(String::from("cannot read the packs"))
+        }
+    }
+    let base = || CommitSha::parse(BASE).expect("valid SHA");
+    let later = || CommitSha::parse(LATER).expect("valid SHA");
+    let later_is_base = || {
+        let r = repository();
+        contract::git::Repository {
+            later: r.base.clone(),
+            ..r
+        }
+    };
+    let same_repository = || {
+        let r = repository();
+        contract::git::Repository {
+            base_only: r.repo.clone(),
+            ..r
+        }
+    };
+    // A base-only repository that holds the later commit too.
+    let later_in_base_only = || {
+        let r = repository();
+        let base_only = RepoUrl::new(String::from("https://example.invalid/app-both.git"));
+        let adapter = MemoryGit::new(vec![
+            GitCommit {
+                repo: r.repo.clone(),
+                sha: r.base.clone(),
+                files: base_files(),
+            },
+            GitCommit {
+                repo: r.repo.clone(),
+                sha: r.later.clone(),
+                files: later_files(),
+            },
+            GitCommit {
+                repo: base_only.clone(),
+                sha: r.base.clone(),
+                files: base_files(),
+            },
+            GitCommit {
+                repo: base_only.clone(),
+                sha: r.later.clone(),
+                files: later_files(),
+            },
+        ]);
+        contract::git::Repository {
+            adapter,
+            base_only,
+            ..r
+        }
+    };
+    let no_text = || contract::git::Repository {
+        later_only: Vec::new(),
+        ..repository()
+    };
+    let with_text = |k: usize, text: Vec<u8>| {
+        let mut r = repository();
+        r.later_only[k] = text;
+        r
+    };
+    let short = || with_text(1, LATER_PATH[..contract::git::MIN_LATER_ONLY - 1].to_vec());
+    let at_least = || {
+        let mut r = repository();
+        for text in &mut r.later_only {
+            text.truncate(contract::git::MIN_LATER_ONLY);
+        }
+        r
+    };
+    let elsewhere = || {
+        with_text(
+            2,
+            b"a text no commit of the repository holds at all".to_vec(),
+        )
+    };
+    let run = |make: &dyn Fn() -> contract::git::Repository<MemoryGit>| {
+        contract::git::run(
+            make,
+            edit,
+            retarget,
+            &NothingRuns,
+            &MemoryRemote,
+            &NoMetadata,
+        )
+    };
+    // The suite with `history`, on a fixture that says whether the
+    // snapshots hold metadata as `declared` does.
+    let hooked_as = |declared: bool, history: &dyn contract::git::History<MemoryGit>| {
+        struct By<'a>(&'a dyn contract::git::History<MemoryGit>);
+        impl contract::git::History<MemoryGit> for By<'_> {
+            fn held(&self, g: &MemoryGit, s: &[u8]) -> Result<contract::git::Held, String> {
+                self.0.held(g, s)
+            }
+        }
+        let make = || contract::git::Repository {
+            snapshots_hold_metadata: declared,
+            ..repository()
+        };
+        contract::git::run(
+            make,
+            edit,
+            retarget,
+            &NothingRuns,
+            &MemoryRemote,
+            &By(history),
+        )
+    };
+    let hooked = |history: &dyn contract::git::History<MemoryGit>| hooked_as(false, history);
+    let cases: Vec<(&str, Result<(), contract::Violation>, &str)> = vec![
+        (
+            "later is the base",
+            run(&later_is_base),
+            "fixture: the later commit is the base",
+        ),
+        (
+            "base-only is the repository",
+            run(&same_repository),
+            "fixture: the base-only repository is the repository",
+        ),
+        (
+            "no text",
+            run(&no_text),
+            "fixture: the later commit has no text",
+        ),
+        (
+            "short text",
+            run(&short),
+            "fixture: the later commit's text 1 has 31 bytes",
+        ),
+        (
+            "base-only holds the later commit",
+            run(&later_in_base_only),
+            "fixture: the base-only repository holds the later commit",
+        ),
+        (
+            "text elsewhere",
+            run(&elsewhere),
+            "fixture: the later commit's snapshot (",
+        ),
+        (
+            "blind hook",
+            hooked(&Constant(contract::git::Held::default())),
+            "fixture: the history hook reports no metadata in the later snapshot with 3 \
+             metadata entries planted",
+        ),
+        (
+            "constant hook",
+            hooked(&Constant(contract::git::Held {
+                metadata: 1,
+                commits: vec![later()],
+                contents: later_only(),
+                files: Vec::new(),
+            })),
+            "fixture: the history hook answers the same for the later snapshot",
+        ),
+        (
+            "hook that contradicts itself",
+            hooked(&Constant(contract::git::Held {
+                metadata: 0,
+                commits: vec![later()],
+                contents: Vec::new(),
+                files: Vec::new(),
+            })),
+            "fixture: the history hook reports no metadata in the later snapshot and still \
+             lists 1",
+        ),
+        (
+            "hook without the texts",
+            hooked_as(
+                true,
+                &Claims {
+                    commits: vec![later()],
+                    contents: vec![later_only()[0].clone(), later_only()[1].clone()],
+                },
+            ),
+            "fixture: the history hook reads 1 metadata entries and 2 objects in the later \
+             commit's snapshot, none of them holding its text 2",
+        ),
+        (
+            "hook names the base only",
+            hooked_as(
+                true,
+                &Claims {
+                    commits: vec![base()],
+                    contents: later_only(),
+                },
+            ),
+            "fixture: the history hook names 1 commits in the later commit's snapshot",
+        ),
+        (
+            "commit-less hook",
+            hooked_as(
+                true,
+                &Claims {
+                    commits: Vec::new(),
+                    contents: later_only(),
+                },
+            ),
+            "fixture: the history hook names 0 commits in the later commit's snapshot",
+        ),
+        (
+            "hook that reads none where the snapshots hold metadata",
+            hooked_as(true, &NoMetadata),
+            "fixture: the fixture says the adapter's snapshots hold repository metadata, and \
+             the history hook reports none in the later snapshot",
+        ),
+        (
+            "hook that reads some where the snapshots hold none",
+            hooked(&Claims {
+                commits: vec![later()],
+                contents: later_only(),
+            }),
+            "fixture: the fixture says the adapter's snapshots hold no repository metadata, \
+             and the history hook reports 1 entries in the later snapshot",
+        ),
+        (
+            "base answered against the declaration",
+            hooked(&BaseClaims),
+            "fixture: the fixture says the adapter's snapshots hold no repository metadata, \
+             and the history hook reports 1 entries in the base snapshot",
+        ),
+        (
+            "failing hook",
+            hooked(&Failing),
+            "the history hook cannot read the later snapshot: cannot read the packs",
+        ),
+    ];
+    for (name, result, words) in cases {
+        let (clause, detail) = git_clause(result);
+        assert_eq!(clause, "snapshot-holds-only-the-base", "{name}: {detail}");
+        assert!(detail.starts_with(words), "{name}: {detail}");
+    }
+    // Texts of exactly `MIN_LATER_ONLY` bytes are enough.
+    assert_eq!(run(&at_least), Ok(()));
+}
+
+/// The fixture's `snapshots_hold_metadata: false` is what `MemoryGit` does:
+/// the snapshots of the base and of the later commit hold no repository
+/// metadata entry (ADR-100, D1).
+#[test]
+fn memory_git_snapshots_hold_no_metadata() {
+    let r = repository();
+    assert!(!r.snapshots_hold_metadata);
+    for commit in [&r.base, &r.later] {
+        let checkout = boneli_app::Git::fetch_base(&r.adapter, &r.repo, commit).expect("fetch");
+        let snapshot = boneli_app::Git::snapshot(&r.adapter, &checkout).expect("snapshot");
+        let tree = unpack_tree(&snapshot).expect("MemoryGit's own format");
+        assert!(!tree.is_empty());
+        assert_eq!(
+            tree.keys().filter(|p| p.is_repository_metadata()).count(),
+            0
+        );
     }
 }
 
@@ -1286,6 +1706,7 @@ fn tripped_before_the_clause_is_a_violation() {
         retarget,
         &AlwaysTripped,
         &MemoryRemote,
+        &NoMetadata,
     ));
     assert_eq!(clause, "workspace-metadata-inert", "{detail}");
     assert!(detail.starts_with("fixture:"), "{detail}");
@@ -1302,6 +1723,7 @@ fn tripped_before_the_clause_is_a_violation() {
         retarget,
         &Blind,
         &MemoryRemote,
+        &NoMetadata,
     ));
     assert_eq!(clause, "workspace-metadata-inert", "{detail}");
     assert!(detail.contains("cannot read"), "{detail}");
@@ -1728,7 +2150,8 @@ fn vacuous_fixtures_are_violations() {
             edit,
             retarget,
             &NothingRuns,
-            &MemoryRemote
+            &MemoryRemote,
+            &NoMetadata
         )),
         "apply-then-read"
     );
@@ -1745,7 +2168,8 @@ fn vacuous_fixtures_are_violations() {
             edit,
             retarget,
             &NothingRuns,
-            &MemoryRemote
+            &MemoryRemote,
+            &NoMetadata
         )),
         "unknown-commit"
     );

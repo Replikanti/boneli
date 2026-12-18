@@ -43,7 +43,8 @@ fn every_clause_is_killed() {
 /// `probe-checks-creates-an-absent-file` and
 /// `probe-checks-names-what-its-output-names` per sub-check (ADR-091),
 /// `workspace-metadata-inert`,
-/// `uncitable-paths-carried` and `patch-uncitable-paths` per sub-check, and
+/// `uncitable-paths-carried`, `patch-uncitable-paths` and
+/// `snapshot-holds-only-the-base` (ADR-100) per sub-check, and
 /// every clause of the isolation suite per sub-check (ADR-055).
 #[test]
 fn mutant_table_covers_every_clause() {
@@ -81,6 +82,10 @@ fn mutant_table_covers_every_clause() {
                 (
                     "patch-uncitable-paths",
                     contract::git::PATCH_UNCITABLE_CHECKS,
+                ),
+                (
+                    "snapshot-holds-only-the-base",
+                    contract::git::HISTORY_CHECKS,
                 ),
             ],
         ),

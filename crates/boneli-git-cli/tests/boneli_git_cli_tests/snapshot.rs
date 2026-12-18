@@ -1,8 +1,13 @@
-//! `snapshot`: the files and the generated `.git` (ADR-010, D6).
+//! `snapshot`: the files and the generated `.git` (ADR-010, D6), which
+//! holds the base alone (ADR-100, D1).
 
-use boneli_app::{Git, GitError};
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use boneli_app::{BranchName, CommitInfo, Git, GitError};
 use boneli_git_cli::Kind;
 
+use crate::support::history::read_snapshot_git;
 use crate::support::{
     Source, TempDir, bpath, cli, decode, edit, entries, failed, fgit, listing, sha, tpath,
 };
@@ -415,4 +420,228 @@ fn snapshot_is_the_listed_tree_and_a_generated_git() {
     assert_eq!(files, listed);
     assert!(!metadata.is_empty());
     assert!(metadata.iter().all(|p| p.as_bytes().starts_with(b".git/")));
+}
+
+/// A canary only the later commit's tree holds; synthetic.
+const LATER_ONLY: &[u8] = b"later-only canary: the fix that came after the base\n";
+
+/// The objects `rev-list --objects <rev>` lists in `dir`, read without
+/// replace refs, so a replacement never stands in for the commit.
+fn objects_of(dir: &Path, rev: &str) -> BTreeSet<String> {
+    fgit(dir, &["--no-replace-objects", "rev-list", "--objects", rev])
+        .lines()
+        .map(|line| line.split(' ').next().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// Every object of the single store under `<root>/stores/`, read with
+/// the test's own git.
+fn store_objects(root: &Path) -> BTreeSet<String> {
+    let stores = listing(&root.join("stores"));
+    assert_eq!(stores.len(), 1, "{stores:?}");
+    let store = root.join("stores").join(&stores[0]);
+    fgit(
+        &store,
+        &[
+            "cat-file",
+            "--batch-all-objects",
+            "--batch-check=%(objectname)",
+        ],
+    )
+    .lines()
+    .map(str::to_owned)
+    .collect()
+}
+
+/// `snapshot_holds_only_the_base` in one object format.
+fn holds_only_the_base(sha256: bool) {
+    let tmp = TempDir::new(if sha256 {
+        "only-base-sha256"
+    } else {
+        "only-base-sha1"
+    });
+    let source = Source::new(&tmp, "src", sha256);
+    source.write("a.txt", b"base\n", false);
+    source.write("src/lib.js", b"module.exports = 1;\n", false);
+    let base = source.commit("base");
+    let base_tree = fgit(
+        &source.dir,
+        &[
+            "--no-replace-objects",
+            "rev-parse",
+            &format!("{base}^{{tree}}"),
+        ],
+    );
+    // The fix after the base, reachable from every kind of ref.
+    source.write("src/fix.js", LATER_ONLY, false);
+    source.write("a.txt", b"fixed\n", false);
+    let later = source.commit("fix");
+    fgit(&source.dir, &["tag", "v1", &later]);
+    fgit(
+        &source.dir,
+        &["tag", "-a", "-m", "release", "v1-annotated", &later],
+    );
+    fgit(&source.dir, &["branch", "fix-branch", &later]);
+    fgit(&source.dir, &["update-ref", "refs/pull/1/head", &later]);
+    fgit(
+        &source.dir,
+        &["notes", "add", "-m", "a note on the base", &base],
+    );
+    // A replacement of the base with another tree: a git that honoured it
+    // would hand out the fix's tree for the base's id.
+    let replacement = fgit(
+        &source.dir,
+        &[
+            "commit-tree",
+            &format!("{later}^{{tree}}"),
+            "-m",
+            "replaced",
+        ],
+    );
+    fgit(
+        &source.dir,
+        &["update-ref", &format!("refs/replace/{base}"), &replacement],
+    );
+    assert_eq!(fgit(&source.dir, &["rev-parse", "main"]), later);
+
+    let git = cli(&tmp);
+    let c = git.fetch_base(&source.url(), &sha(&base)).expect("fetch");
+    let snapshot = git.snapshot(&c).expect("snapshot");
+    let held = read_snapshot_git(tmp.path(), &snapshot).expect("read the snapshot's .git");
+    let expected = objects_of(&source.dir, &base);
+    // The pack holds exactly what the base reaches, and the store no more.
+    let objects: BTreeSet<String> = held.objects.keys().cloned().collect();
+    assert_eq!(objects, expected);
+    assert_eq!(store_objects(git.root()), expected);
+    assert_eq!(held.commits(), vec![base.clone()]);
+    // The metadata names the base alone: the one ref and the shallow list.
+    assert_eq!(held.named, vec![base.clone(), base.clone()]);
+    let mut files = held.files.clone();
+    files.sort();
+    assert_eq!(files, ALLOWLIST);
+    assert!(
+        held.files
+            .iter()
+            .all(|p| !p.contains("notes") && !p.contains("replace") && !p.contains("tags"))
+    );
+    // The tree is the base's own, not the replacement's.
+    let (_, commit) = &held.objects[&base];
+    let tree_line = format!("tree {base_tree}\n");
+    assert!(commit.starts_with(tree_line.as_bytes()));
+    let files: Vec<(String, Vec<u8>)> = entries(&snapshot)
+        .into_iter()
+        .filter(|(p, _, _)| !p.starts_with(".git/"))
+        .map(|(p, _, data)| (p, data))
+        .collect();
+    assert_eq!(
+        files,
+        vec![
+            ("a.txt".to_owned(), b"base\n".to_vec()),
+            ("src/lib.js".to_owned(), b"module.exports = 1;\n".to_vec()),
+        ]
+    );
+    // No byte of the fix, compressed or not.
+    let has = |data: &[u8]| data.windows(LATER_ONLY.len()).any(|w| w == LATER_ONLY);
+    assert!(!has(&snapshot));
+    assert!(held.objects.values().all(|(_, content)| !has(content)));
+    // The later commit's own snapshot does hold it, so the check can see.
+    let fix = git.fetch_base(&source.url(), &sha(&later)).expect("fetch");
+    let fixed = read_snapshot_git(tmp.path(), &git.snapshot(&fix).expect("snapshot"))
+        .expect("read the later snapshot's .git");
+    assert!(fixed.objects.values().any(|(_, content)| has(content)));
+    assert_eq!(fixed.commits(), vec![later]);
+}
+
+/// A repository whose fix after the base is reachable from a lightweight
+/// and an annotated tag, a branch, a pull ref and `main`, with a note on
+/// the base and a replace ref for it, gives a base snapshot whose `.git`
+/// holds the base alone (ADR-100, D1; ADR-010, D6).
+#[test]
+fn sha1_snapshot_holds_only_the_base() {
+    holds_only_the_base(false);
+}
+
+/// [`sha1_snapshot_holds_only_the_base`] in a SHA-256 repository.
+#[test]
+fn sha256_snapshot_holds_only_the_base() {
+    holds_only_the_base(true);
+}
+
+/// A base the runner pushed (a case's base, ADR-100 D1) has a parent; its
+/// snapshot holds the pushed commit and its tree, and names the parent
+/// only as an id inside that commit object.
+#[test]
+fn pushed_base_snapshot_names_its_parent_only() {
+    let tmp = TempDir::new("pushed-base");
+    let source = Source::new(&tmp, "src", false);
+    source.write("a.txt", b"parent\n", false);
+    source.write("src/lib.js", b"module.exports = 1;\n", false);
+    let parent = source.commit("the parent");
+    let git = cli(&tmp);
+    let c = git.fetch_base(&source.url(), &sha(&parent)).expect("fetch");
+    let info = CommitInfo::new(
+        "boneli-test[bot]",
+        "1+boneli-test[bot]@users.noreply.github.com",
+        "case base\n",
+    )
+    .expect("a valid identity");
+    let branch = BranchName::parse("boneli/case-x-base").expect("a valid branch");
+    let pushed = git
+        .push(&c, &branch, &info)
+        .expect("push")
+        .as_str()
+        .to_owned();
+    assert_eq!(
+        fgit(&source.dir, &["rev-parse", &format!("{pushed}^")]),
+        parent
+    );
+    let git = cli(&tmp);
+    let b = git.fetch_base(&source.url(), &sha(&pushed)).expect("fetch");
+    let snapshot = git.snapshot(&b).expect("snapshot");
+    let held = read_snapshot_git(tmp.path(), &snapshot).expect("read the snapshot's .git");
+    // The pushed commit, its tree and the tree's objects: no more.
+    let mut expected: BTreeSet<String> = fgit(&source.dir, &["ls-tree", "-r", "-t", &pushed])
+        .lines()
+        .map(|line| {
+            line.split([' ', '\t'])
+                .nth(2)
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    expected.insert(pushed.clone());
+    expected.insert(fgit(
+        &source.dir,
+        &["rev-parse", &format!("{pushed}^{{tree}}")],
+    ));
+    let objects: BTreeSet<String> = held.objects.keys().cloned().collect();
+    assert_eq!(objects, expected);
+    assert_eq!(store_objects(git.root()), expected);
+    assert_eq!(held.commits(), vec![pushed.clone()]);
+    assert_eq!(held.named, vec![pushed.clone(), pushed.clone()]);
+    // The parent's id occurs once: as the parent line of that commit.
+    let naming: Vec<&String> = held
+        .objects
+        .iter()
+        .filter(|(_, (_, content))| {
+            content
+                .windows(parent.len())
+                .any(|w| w == parent.as_bytes())
+        })
+        .map(|(id, _)| id)
+        .collect();
+    assert_eq!(naming, vec![&pushed]);
+    let (_, commit) = &held.objects[&pushed];
+    let text = String::from_utf8_lossy(commit);
+    assert_eq!(
+        text.lines()
+            .filter(|line| line.contains(parent.as_str()))
+            .collect::<Vec<_>>(),
+        vec![format!("parent {parent}")]
+    );
+    assert!(
+        !snapshot
+            .windows(parent.len())
+            .any(|w| w == parent.as_bytes())
+    );
 }
