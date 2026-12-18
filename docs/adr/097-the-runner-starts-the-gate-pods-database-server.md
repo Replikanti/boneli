@@ -1,6 +1,6 @@
 # ADR-097: The runner starts the gate pods' database server
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-18
 
 #330, ADR-092 known limit 2. ADR-092 locks a gate pod's PostgreSQL
@@ -263,7 +263,43 @@ every pod, from the service's start to its first health try that exits
 | start to healthy, least-most | 0.652-0.743 | 0.606-0.682 | 0.552-0.584 | 0.537-0.549 |
 | lock and session end, largest pod | 0.277 | 0.226 | 0.141 | 0.086 |
 
-**With the fix**: to be filled from this pull request's second push.
+**With the fix** (commit `7f19317b`, before rebasing onto `f39a86e1`):
+
+`oci-acceptance` run 50216114892, both legs, 34 of 34 tests of the
+target passed:
+- `replica::start_command`: each witness's `Verify` open was refused as
+  `Config` with 0 pods created, the definer and the second server at
+  `service 0 is started by a command of the configuration`, the step at
+  `data.step[1] is a setup or data step in [data] container "db"`, each
+  naming this ADR; each plain `Agent` control still showed the means
+  (`postgres|postgres|t`, `on`, 999 and 999); and the fixture's declared
+  server reported the same 20 settings lines as main's start command
+  (`server_settings_match_main`, nothing differing).
+- `replica::server_lock` passed, pod 3 on the declared `scram-sha-256`
+  server: the data role logged in with its password and not without it,
+  and `/tmp/boneli-pwfile` was absent after the start.
+- `replica::node_fixture_end_to_end` (the fixture's seed from the first
+  container) and `verifier::gates_end_to_end` (112 `Verify` pods) passed.
+
+`replica-acceptance` run 50216114863 is green on every job (the arm64
+env-builder row of Cal.diy once its runner reached github.com: its first
+attempt failed fetching the repository, `Failed to connect to github.com
+port 443`, and passed on a rerun of that job), with `postgres|f` the main
+pod's one login role on both replicas and legs, in seconds:
+
+| | Cal.diy x86_64 | Cal.diy arm64 | Documenso x86_64 | Documenso arm64 |
+|---|---|---|---|---|
+| pods (all locked) | 12 | 12 | 3 | 3 |
+| start to healthy, median | 0.620 | 0.614 | 0.579 | 0.541 |
+| start to healthy, least-most | 0.597-0.668 | 0.592-0.642 | 0.559-0.613 | 0.539-0.554 |
+| median against the first push | -0.076 | -0.024 | +0.018 | +0.004 |
+| lock and session end, largest pod | 0.188 | 0.191 | 0.178 | 0.089 |
+
+Every difference is within run-to-run spread and far below the 1.28 s
+line (the largest, +0.018 s, is 1.4 % of it), as D6 expected; the
+largest lock and session end is 15 % of the line. The `pod-order` smoke
+(run 50216114878), `check` (run 50216126503) and the kernel floor (run
+50216114797) are green.
 
 ## Accept when
 

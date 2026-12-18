@@ -2971,7 +2971,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--max-diagnostics=1889` (8 MiB / 8 over 555 B per diagnostic), so
   Biome names a red base's planted file past 18 base errors.
 - The runner starts a gate pod's database server (#330, ADR-097,
-  proposed): a `[[service]]` declares `postgresql = { bin, max_wal_size,
+  accepted): a `[[service]]` declares `postgresql = { bin, max_wal_size,
   auth }` instead of `start`, `health` and `environment`, and the pod
   adapter starts it with the data adapter's shell running the fixed
   `server_start::SERVER_SCRIPT` (`initdb`, then `postgres` on
