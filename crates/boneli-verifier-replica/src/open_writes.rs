@@ -23,9 +23,17 @@
 //!   beneath and the checkout has none. A listed node passes only as the
 //!   same node of B's listing (path and kind) or beneath such a folder;
 //!   B's listing never makes a folder generated (ADR-089, D3);
-//! - **R5** added a path that is not UTF-8, which R2 and R3 cannot read.
+//! - **R5** added a path that is not UTF-8, which R2, R3 and R6 cannot
+//!   read;
+//! - **R6** (ADR-077, D6) added a path at a name swc or svgr reads its
+//!   configuration from or a TypeScript configuration name, which decide
+//!   how the code beneath their folder is transformed or built, as the
+//!   verifier refuses them in a diff. One passes when the checkout has no
+//!   path beneath the folder a lookup finds it from (its own, or the one
+//!   above a `.config` folder), unless that folder is the root or
+//!   repository metadata: it configures generated files only.
 //!
-//! The name rules R2, R3 and R5 run over the export's additions and the
+//! The name rules R2, R3, R5 and R6 run over the export's additions and the
 //! listed nodes together: a listed node is an addition, as the opened
 //! workspace (files and symlinks only, ADR-010) holds none.
 //!
@@ -45,7 +53,7 @@ use boneli_app::{
     TreePath, WorkspaceBytes, WorkspaceChanges,
 };
 
-use crate::runner_paths::{macro_component, macro_name, related};
+use crate::runner_paths::{macro_component, macro_name, related, tool_config_name};
 use crate::{failure, git_failure, replica_failure};
 
 /// What a pod's open added to the workspace it was opened from: the
@@ -215,6 +223,23 @@ pub fn judge_open(
             ),
         );
     }
+    let configured: Vec<Added<'_>> = named
+        .iter()
+        .filter(|(p, _)| tool_config_refused(p, tree))
+        .map(|(_, a)| *a)
+        .collect();
+    if !configured.is_empty() {
+        return fail(
+            "R6",
+            &format!(
+                "the pod's setup or data steps added {} path(s){} at a name swc, svgr or \
+                 TypeScript reads its configuration from, beside files of the checkout \
+                 (ADR-077, D6)",
+                configured.len(),
+                listed_note(&configured)
+            ),
+        );
+    }
     let Some(base) = base else {
         return Ok(());
     };
@@ -276,6 +301,24 @@ fn macro_refused(path: &str, tree: &TreeFiles) -> bool {
     };
     folder.split('/').any(|c| c == ".git" || macro_component(c))
         || tracked_beneath(tree, folder.as_bytes())
+}
+
+/// Whether the added `path` is at a transform or build tool configuration
+/// name (R6) in a folder the checkout has a path beneath: the folder a
+/// lookup finds it from, the one above a `.config` folder for a name in
+/// one. The root and repository metadata never pass.
+fn tool_config_refused(path: &str, tree: &TreeFiles) -> bool {
+    if tool_config_name(path).is_none() {
+        return false;
+    }
+    let Some((folder, _)) = path.rsplit_once('/') else {
+        return true;
+    };
+    if folder == ".config" {
+        return true;
+    }
+    let folder = folder.strip_suffix("/.config").unwrap_or(folder);
+    folder.split('/').any(|c| c == ".git") || tracked_beneath(tree, folder.as_bytes())
 }
 
 /// Whether `path` lies beneath a generated folder (R4): a folder, not the
@@ -727,6 +770,49 @@ mod tests {
         }
     }
 
+    /// R6 (ADR-077, D6): a transform or build tool configuration name the
+    /// open adds beside files of the checkout is refused in every pod; in
+    /// a generated folder it passes R6, and R4 still judges it after B.
+    #[test]
+    fn added_tool_config_beside_the_checkout_is_refused() {
+        for new in [
+            "tsconfig.json",
+            "src/tsconfig.json",
+            "src/jsconfig.json",
+            "src/tsconfig.lib.json",
+            "packages/prisma/tsconfig.app.spec.json",
+            ".swcrc",
+            "src/.swcrc",
+            "src/.svgrrc.json",
+            "src/svgr.config.mjs",
+            "src/.config",
+            "packages/.config/svgrrc.yaml",
+            "src/.config/svgrrc",
+            "gen/.git/tsconfig.json",
+        ] {
+            refused(&[new], &[new], "R6");
+            assert!(judge(&[new], None).is_err(), "{new} in a pod of the base");
+        }
+    }
+
+    #[test]
+    fn added_tool_config_in_a_generated_folder_passes() {
+        for new in [
+            "gen/tsconfig.json",
+            "pkg/dist/out/tsconfig.lib.json",
+            "gen/.swcrc",
+            "gen/.config/svgrrc.json",
+        ] {
+            assert_eq!(judge(&[new], None), Ok(()), "{new}");
+            assert_eq!(judge(&[new], Some(&[new])), Ok(()), "{new}");
+            refused(&[new], &[], "R4");
+        }
+        // Near misses are no configuration name at all.
+        for new in ["src/tsconfig.tsbuildinfo", "src/my-tsconfig.json"] {
+            assert_eq!(judge(&[new], None), Ok(()), "{new}");
+        }
+    }
+
     #[test]
     fn non_utf8_addition_is_refused() {
         let bytes = |b: &[u8]| TreePath::parse(b).expect("fixed path");
@@ -846,6 +932,12 @@ mod tests {
             ("gen/x.macro/package.json", "R3"),
             ("gen/.babel-plugin-macrosrc", "R3"),
             ("babel-plugin-macros.config.js", "R3"),
+            ("src/tsconfig.json", "R6"),
+            ("tsconfig.json", "R6"),
+            ("src/.swcrc", "R6"),
+            ("src/.config", "R6"),
+            ("src/.config/svgrrc", "R6"),
+            ("gen/.git/tsconfig.json", "R6"),
         ] {
             refused(&[path], &[path], rule);
             assert!(judge(&[path], None).is_err(), "{path} in a pod of the base");
@@ -868,6 +960,9 @@ mod tests {
             ("vit\u{0435}st.config.mts", &[]),
             ("vitest.config.mts ", &[]),
             ("Vitest.config.mts", &[]),
+            ("gen/tsconfig.json", &[]),
+            ("gen/.config/svgrrc.json", &[]),
+            ("src/tsconfig.tsbuildinfo", &[]),
         ] {
             assert_eq!(judge(&[path], None), Ok(()), "{path:?}");
             refused(&[path], base, "R4");

@@ -2335,6 +2335,70 @@ fn reproduction_macro_names_table() {
     }
 }
 
+/// swc takes the `.swcrc` nearest to each file and svgr searches for its
+/// configuration from each SVG's folder up (ADR-077, D6), so those names
+/// are refused by name in every diff, on every replica, and so is a base
+/// link at one.
+#[test]
+fn reproduction_tool_config_names_table() {
+    for (path, refused) in [
+        ("packages/twenty-server/src/.swcrc", true),
+        (".swcrc", true),
+        ("packages/twenty-ui/src/icons/new/.svgrrc.js", true),
+        ("a/.svgrrc", true),
+        ("a/.svgrrc.mjs", true),
+        ("a/svgr.config.cjs", true),
+        ("a/.config/svgrrc.ts", true),
+        ("a/.config", true),
+        ("a/.swcrc.json", false),
+        ("packages/x/src/utils/tsconfig.json", true),
+        ("tsconfig.json", true),
+        ("a/jsconfig.json", true),
+        ("a/tsconfig.lib.json", true),
+        ("a/tsconfig.tsbuildinfo", false),
+        ("a/.svgrrc.toml", false),
+        ("a/.config/other.json", false),
+        ("a/svgr.config.json", false),
+    ] {
+        let (got, opens) = with_runner_paths(&[], None, &add(path, MARK.as_bytes()));
+        if refused {
+            let detail = got.expect_err(path);
+            assert!(
+                detail.contains("swc or svgr") || detail.contains("TypeScript configuration"),
+                "{path}: {detail}"
+            );
+            assert!(!detail.contains(MARK), "{path}: {detail}");
+            assert!(!detail.contains(path), "{path}: {detail}");
+            assert_eq!(opens, 0, "{path}");
+        } else {
+            assert_eq!(got, Ok(TestStatus::FailedOnAssertion), "{path}");
+        }
+    }
+    for (link, refused) in [
+        ("a/.swcrc", true),
+        ("a/.svgrrc.js", true),
+        ("a/.config", true),
+        ("a/tsconfig.json", true),
+        ("a/swc", false),
+    ] {
+        let links = vec![BaseLink {
+            path: String::from(link),
+            target: b"real.js".to_vec(),
+        }];
+        let one = change(REPRO, None, Some(file_entry(EntryKind::File, b"x")));
+        let (got, _) = with_runner_paths(&[], Some(patch(vec![one], links)), &repro_test());
+        match got {
+            Err(detail) => assert!(
+                refused
+                    && (detail.contains("swc or svgr")
+                        || detail.contains("TypeScript configuration")),
+                "{link}: {detail}"
+            ),
+            Ok(status) => assert!(!refused, "{link}: {status:?}"),
+        }
+    }
+}
+
 #[test]
 fn reproduction_replica_errors_are_job_failures() {
     let errors = || {
@@ -5562,6 +5626,53 @@ fn fix_macro_name_changed_is_job_failure() {
 }
 
 #[test]
+fn fix_tool_config_name_changed_is_job_failure() {
+    for path in [
+        "lib/.swcrc",
+        "lib/icons/.svgrrc.js",
+        "lib/.config/svgrrc.cjs",
+    ] {
+        let gate = Gate::new().fixing(path, Some(b"{}\n"));
+        let (got, v) = gate.verify(gate.replica());
+        let detail = got.expect_err(path);
+        assert!(detail.starts_with("the fix: "), "{path}: {detail}");
+        assert!(detail.contains("swc or svgr"), "{path}: {detail}");
+        assert!(
+            !detail.contains(path),
+            "{path}: the agent's path is not named"
+        );
+        assert_eq!(v.replica.opens(), 0, "{path}");
+    }
+}
+
+/// vite's library build compiles each file with the nearest
+/// `tsconfig.json`, so a fix may not add or change one at any depth, on a
+/// replica without code checks too (review run 3 of #205's part 2;
+/// ADR-077, D6).
+#[test]
+fn fix_typescript_config_changed_is_job_failure() {
+    for path in [
+        "lib/tsconfig.json",
+        "lib/deep/jsconfig.json",
+        "tsconfig.build.json",
+    ] {
+        let gate = Gate::new().fixing(
+            path,
+            Some(b"{\"compilerOptions\":{\"verbatimModuleSyntax\":true}}\n"),
+        );
+        let (got, v) = gate.verify(gate.replica());
+        let detail = got.expect_err(path);
+        assert!(detail.starts_with("the fix: "), "{path}: {detail}");
+        assert!(
+            detail.contains("TypeScript configuration"),
+            "{path}: {detail}"
+        );
+        assert!(!detail.contains(path), "{path}: {detail}");
+        assert_eq!(v.replica.opens(), 0, "{path}");
+    }
+}
+
+#[test]
 fn fix_patch_errors_are_job_failures() {
     // The fix's tree holds a path that is not UTF-8.
     let gate = Gate::new();
@@ -5683,6 +5794,11 @@ fn fix_gate_checks_every_pod() {
             .replica()
             .writing(n, &[("gen/x.macro.js", Some(b"x"))]);
         refused_open(replica, n, name, "R3");
+        // And the configuration names of ADR-077 D6 beside the checkout.
+        for config in ["lib/tsconfig.json", "lib/.swcrc", "lib/.config/svgrrc"] {
+            let replica = Gate::new().replica().writing(n, &[(config, Some(b"{}"))]);
+            refused_open(replica, n, name, "R6");
+        }
     }
     let compares = |v: &ReplicaVerifier<TestGit, TreeReplica>| {
         v.git
@@ -5991,6 +6107,10 @@ fn reproduction_open_is_judged_without_r4() {
         ((UNIT, None), "R1"),
         (("vitest.config.ts", Some(b"x")), "R2"),
         (("lib/package.json", Some(b"{}")), "R3"),
+        (("lib/tsconfig.json", Some(b"{}")), "R6"),
+        (("lib/jsconfig.json", Some(b"{}")), "R6"),
+        (("lib/tsconfig.build.json", Some(b"{}")), "R6"),
+        (("lib/.svgrrc", Some(b"{}")), "R6"),
     ] {
         let (got, runs) = judged(&[writes]);
         let detail = got.expect_err(rule);
@@ -6004,6 +6124,7 @@ fn reproduction_open_is_judged_without_r4() {
     let (got, runs) = judged(&[
         ("lib/gen.js", Some(b"x")),
         ("gen/package.json", Some(b"{}")),
+        ("gen/tsconfig.json", Some(b"{}")),
     ]);
     assert_eq!(got, Ok(TestStatus::FailedOnAssertion));
     assert_eq!(runs, 1);

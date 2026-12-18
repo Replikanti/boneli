@@ -76,7 +76,9 @@ mod documenso;
 pub(crate) mod driver;
 mod jest_fixture;
 mod open_check;
+pub(crate) mod redact;
 mod server_lock;
+mod twenty;
 mod unhandled;
 
 use super::{
@@ -183,6 +185,9 @@ impl Egress {
 /// the test did.
 pub(crate) struct Held<'a, R: Replica> {
     pub(crate) pods: &'a R,
+    /// Where the drop prints a failed close or release: `Some` for a
+    /// replica whose output is redacted (ADR-077, D7), else stdout.
+    pub(crate) out: Option<&'a redact::Out>,
     pub(crate) open: Vec<ReplicaPodId>,
     pub(crate) prepared: Vec<PreparedId>,
 }
@@ -191,12 +196,20 @@ impl<R: Replica> Drop for Held<'_, R> {
     fn drop(&mut self) {
         for pod in self.open.drain(..) {
             if let Err(e) = self.pods.close(&pod) {
-                println!("replica acceptance: close {}: {e}", pod.as_str());
+                match self.out {
+                    Some(out) => out.say(format!("close {}: {}", pod.as_str(), out.error(&e))),
+                    None => println!("replica acceptance: close {}: {e}", pod.as_str()),
+                }
             }
         }
         for prepared in self.prepared.drain(..) {
             if let Err(e) = self.pods.release(&prepared) {
-                println!("replica acceptance: release {}: {e}", prepared.as_str());
+                match self.out {
+                    Some(out) => {
+                        out.say(format!("release {}: {}", prepared.as_str(), out.error(&e)))
+                    }
+                    None => println!("replica acceptance: release {}: {e}", prepared.as_str()),
+                }
             }
         }
     }
@@ -804,6 +817,82 @@ fn unhandled_block_matches_the_script() {
     }
 }
 
+/// A generated folder is a path the open wrote: on a redacted replica its
+/// count is printed and its name is not (ADR-077, D7).
+#[test]
+fn generated_folders_are_counted_not_named_when_redacted() {
+    let folders = std::collections::BTreeMap::from([
+        ("packages/a/dist".to_owned(), 12),
+        (".cache".to_owned(), 1),
+    ]);
+    let redacted = open_check::folders_shown(&folders, true);
+    assert_eq!(redacted, "[1, 12]");
+    assert!(!redacted.contains("dist") && !redacted.contains("cache"));
+    assert_eq!(
+        open_check::folders_shown(&folders, false),
+        "{\".cache\": 1, \"packages/a/dist\": 12}"
+    );
+}
+
+/// The summary in plain mode: every failed or errored case named, at
+/// most 100 per suite (#333).
+fn summary_case(file: &str, name: &str, outcome: CaseOutcome) -> boneli_app::TestCase {
+    boneli_app::TestCase {
+        file: file.to_owned(),
+        name: name.to_owned(),
+        outcome,
+        failures: Vec::new(),
+    }
+}
+
+fn summary_report(cases: Vec<boneli_app::TestCase>) -> TestReport {
+    TestReport {
+        runs: vec![boneli_app::SuiteRun {
+            suite: "unit".to_owned(),
+            status: ExitStatus::Code(1),
+            cases,
+            refusals: boneli_app::Refusals::none(),
+        }],
+        green: false,
+    }
+}
+
+#[test]
+fn summary_output_is_unchanged_by_the_shared_helper() {
+    let got = driver::summary(
+        &redact::Out::plain(),
+        &summary_report(vec![
+            summary_case("a.test.ts", "passes", CaseOutcome::Passed),
+            summary_case("a.test.ts", "fails", CaseOutcome::Failed),
+            summary_case("b.test.ts", "skipped", CaseOutcome::Skipped),
+            summary_case("b.test.ts", "errs \"quoted\"", CaseOutcome::Errored),
+            summary_case("c.test.ts", "fails\nagain", CaseOutcome::Failed),
+        ]),
+    );
+    assert_eq!(
+        got,
+        "green false\n  suite unit Code(1): 5 cases in 3 files: passed 1, failed 2, \
+         errored 1, skipped 1; refusals 0 kind(s), complete true\
+         \n    Failed \"a.test.ts\" \"fails\"\
+         \n    Errored \"b.test.ts\" \"errs \\\"quoted\\\"\"\
+         \n    Failed \"c.test.ts\" \"fails\\nagain\""
+    );
+    // At most 100 named per suite, no trailer.
+    let many: Vec<boneli_app::TestCase> = (0..101)
+        .map(|i| summary_case("d.test.ts", &format!("case {i}"), CaseOutcome::Failed))
+        .collect();
+    let got = driver::summary(&redact::Out::plain(), &summary_report(many));
+    let named: Vec<&str> = got.lines().filter(|l| l.starts_with("    ")).collect();
+    assert_eq!(named.len(), 100);
+    assert_eq!(named[0], "    Failed \"d.test.ts\" \"case 0\"");
+    assert_eq!(named[99], "    Failed \"d.test.ts\" \"case 99\"");
+    assert_eq!(
+        got.lines().count(),
+        102,
+        "header, suite line, 100 names: {got}"
+    );
+}
+
 /// Only a failed suite command prints its block in quiet mode: a
 /// baseline or single test that did not exit 0 and holds a block.
 #[test]
@@ -1029,6 +1118,7 @@ fn node_fixture_end_to_end() {
         ReplicaPods::new(parts(Arc::clone(&sandbox), &sandbox, &store)).expect("the parts");
     let mut held = Held {
         pods: &pods,
+        out: None,
         open: Vec::new(),
         prepared: Vec::new(),
     };
@@ -1537,6 +1627,19 @@ fn jest_fixture_end_to_end() {
     jest_fixture::end_to_end();
 }
 
+/// Twenty at its pinned commit through the shipped configuration
+/// `replicas/twenty.toml` (#205, ADR-077): the server's jest unit suite
+/// on the shared driver, with no `[data]`, and its output redacted
+/// (ADR-077, D7): no failure text, no command output of a `Verify` pod
+/// and only a count for a file marked `@license Enterprise`
+/// (`twenty.rs`). Only the `replica-acceptance` workflow runs it: its
+/// prepare pod takes 13 GiB, and `oci-acceptance` skips it by name.
+#[test]
+#[ignore = "network: GitHub, Docker Hub and registry.yarnpkg.com; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn twenty() {
+    twenty::twenty();
+}
+
 // ------------------------------------------------- artifacts (ADR-070, D4)
 
 /// The artifact of `artifact_placement`: 3 chunks of the placement
@@ -1792,6 +1895,7 @@ fn artifact_placement() {
     let pods = ReplicaPods::new(parts).expect("the parts");
     let mut held = Held {
         pods: &pods,
+        out: None,
         open: Vec::new(),
         prepared: Vec::new(),
     };

@@ -3820,6 +3820,444 @@ fn cal_diy_runner_paths_cover_setup_inputs() {
     );
 }
 
+fn twenty() -> Config {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../replicas/twenty.toml");
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    load(
+        &ReplicaConfig {
+            bytes,
+            origin: ImageOrigin::Operator,
+        },
+        &LoadPolicy::default(),
+    )
+    .expect("the shipped twenty.toml loads")
+}
+
+/// The modules setup's vite builds import without an extension (ADR-077,
+/// D6, from the trace of replica-acceptance runs 49349497071 and
+/// 49377800816 and the files at the pin).
+const TWENTY_EXTENSIONLESS: [&str; 9] = [
+    "packages/twenty-client-sdk/vite.shared",
+    "packages/twenty-shared/vite.bundled-source-plugin",
+    "packages/twenty-ui/build-tools/twentyUiCascadeLayerName",
+    "packages/twenty-ui/build-tools/wrapInTwentyUiCascadeLayer",
+    "packages/twenty-ui/design-tokens/themeCssFileNameByScheme",
+    "packages/twenty-ui/src/utilities/utils/isDefined",
+    "packages/twenty-shared/src/translations/constants/AppLocales",
+    "packages/twenty-shared/src/translations/constants/SourceLocale",
+    "packages/twenty-shared/src/translations/utils/getLocaleTextDirection",
+];
+
+/// The extensions a resolver tries for an import without one, in its
+/// order, each after the bare name (ADR-077, D6): rolldown's default,
+/// which bundles a vite configuration; vite's `DEFAULT_EXTENSIONS`, for a
+/// library build's modules; Node's CommonJS `require`. The same table as
+/// the setup trace's in `boneli-acceptance` (`tests/replica/twenty.rs`).
+const RESOLVER_ORDERS: [&[&str]; 3] = [
+    &[".tsx", ".ts", ".jsx", ".js", ".json"],
+    &[".mjs", ".js", ".mts", ".ts", ".jsx", ".tsx", ".json"],
+    &[".js", ".json", ".node"],
+];
+
+/// The names a resolver finds before `path` when an import names it
+/// without an extension: the bare name first, then each name whose
+/// extension comes before `path`'s in an order that holds it.
+fn resolver_shadows(path: &str) -> Vec<String> {
+    let last = path.rsplit('/').next().unwrap_or(path);
+    let Some(dot) = last.rfind('.').filter(|&at| at > 0) else {
+        return Vec::new();
+    };
+    let extension = &last[dot..];
+    let stem = &path[..path.len() - extension.len()];
+    let mut found = Vec::new();
+    for order in RESOLVER_ORDERS {
+        if let Some(at) = order.iter().position(|e| *e == extension) {
+            let names = core::iter::once(String::new())
+                .chain(order[..at].iter().map(|e| String::from(*e)))
+                .map(|e| format!("{stem}{e}"));
+            for name in names {
+                if !found.contains(&name) {
+                    found.push(name);
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The names setup's tools looked up in each folder and found missing in
+/// the trace of replica-acceptance run 49457503766, the same on both legs
+/// (ADR-077, D6): postcss, prettier, browserslist and svgr
+/// configurations, `.env` files, `.config.*`, `lerna.json` and
+/// `deno.json`. A fix that adds one would change what setup loads.
+const TWENTY_SETUP_LOOKUPS: [(&str, &[&str]); 8] = [
+    (
+        "",
+        &[
+            ".browserslistrc",
+            ".postcssrc",
+            ".postcssrc.cjs",
+            ".postcssrc.cts",
+            ".postcssrc.js",
+            ".postcssrc.json",
+            ".postcssrc.mjs",
+            ".postcssrc.mts",
+            ".postcssrc.ts",
+            ".postcssrc.yaml",
+            ".postcssrc.yml",
+            "lerna.json",
+            "postcss.config.cjs",
+            "postcss.config.cts",
+            "postcss.config.js",
+            "postcss.config.mjs",
+            "postcss.config.mts",
+            "postcss.config.ts",
+        ],
+    ),
+    (
+        "packages",
+        &[
+            ".browserslistrc",
+            ".postcssrc",
+            ".postcssrc.cjs",
+            ".postcssrc.cts",
+            ".postcssrc.js",
+            ".postcssrc.json",
+            ".postcssrc.mjs",
+            ".postcssrc.mts",
+            ".postcssrc.ts",
+            ".postcssrc.yaml",
+            ".postcssrc.yml",
+            ".prettierrc",
+            ".prettierrc.cjs",
+            ".prettierrc.cts",
+            ".prettierrc.js",
+            ".prettierrc.json",
+            ".prettierrc.json5",
+            ".prettierrc.mjs",
+            ".prettierrc.mts",
+            ".prettierrc.toml",
+            ".prettierrc.ts",
+            ".prettierrc.yaml",
+            ".prettierrc.yml",
+            "deno.json",
+            "lerna.json",
+            "postcss.config.cjs",
+            "postcss.config.cts",
+            "postcss.config.js",
+            "postcss.config.mjs",
+            "postcss.config.mts",
+            "postcss.config.ts",
+            "prettier.config.cjs",
+            "prettier.config.cts",
+            "prettier.config.js",
+            "prettier.config.mjs",
+            "prettier.config.mts",
+            "prettier.config.ts",
+        ],
+    ),
+    (
+        "packages/twenty-client-sdk",
+        &[
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.production.local",
+            ".postcssrc",
+            ".postcssrc.cjs",
+            ".postcssrc.cts",
+            ".postcssrc.js",
+            ".postcssrc.json",
+            ".postcssrc.mjs",
+            ".postcssrc.mts",
+            ".postcssrc.ts",
+            ".postcssrc.yaml",
+            ".postcssrc.yml",
+            "deno.json",
+            "lerna.json",
+            "postcss.config.cjs",
+            "postcss.config.cts",
+            "postcss.config.js",
+            "postcss.config.mjs",
+            "postcss.config.mts",
+            "postcss.config.ts",
+        ],
+    ),
+    (
+        "packages/twenty-emails",
+        &[
+            ".config.cjs",
+            ".config.js",
+            ".config.json",
+            ".config.mjs",
+            ".config.ts",
+            ".config.yaml",
+            ".config.yml",
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.production.local",
+            ".postcssrc",
+            ".postcssrc.cjs",
+            ".postcssrc.cts",
+            ".postcssrc.js",
+            ".postcssrc.json",
+            ".postcssrc.mjs",
+            ".postcssrc.mts",
+            ".postcssrc.ts",
+            ".postcssrc.yaml",
+            ".postcssrc.yml",
+            "deno.json",
+            "lerna.json",
+            "postcss.config.cjs",
+            "postcss.config.cts",
+            "postcss.config.js",
+            "postcss.config.mjs",
+            "postcss.config.mts",
+            "postcss.config.ts",
+        ],
+    ),
+    (
+        "packages/twenty-sdk",
+        &[
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.production.local",
+            ".postcssrc",
+            ".postcssrc.cjs",
+            ".postcssrc.cts",
+            ".postcssrc.js",
+            ".postcssrc.json",
+            ".postcssrc.mjs",
+            ".postcssrc.mts",
+            ".postcssrc.ts",
+            ".postcssrc.yaml",
+            ".postcssrc.yml",
+            "deno.json",
+            "lerna.json",
+            "postcss.config.cjs",
+            "postcss.config.cts",
+            "postcss.config.js",
+            "postcss.config.mjs",
+            "postcss.config.mts",
+            "postcss.config.ts",
+        ],
+    ),
+    (
+        "packages/twenty-shared",
+        &[
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.production.local",
+            ".postcssrc",
+            ".postcssrc.cjs",
+            ".postcssrc.cts",
+            ".postcssrc.js",
+            ".postcssrc.json",
+            ".postcssrc.mjs",
+            ".postcssrc.mts",
+            ".postcssrc.ts",
+            ".postcssrc.yaml",
+            ".postcssrc.yml",
+            "deno.json",
+            "lerna.json",
+            "postcss.config.cjs",
+            "postcss.config.cts",
+            "postcss.config.js",
+            "postcss.config.mjs",
+            "postcss.config.mts",
+            "postcss.config.ts",
+        ],
+    ),
+    (
+        "packages/twenty-ui",
+        &[
+            ".browserslistrc",
+            ".config.cjs",
+            ".config.js",
+            ".config.json",
+            ".config.mjs",
+            ".config.ts",
+            ".config.yaml",
+            ".config.yml",
+            ".env",
+            ".env.local",
+            ".env.production",
+            ".env.production.local",
+            "deno.json",
+            "lerna.json",
+        ],
+    ),
+    ("packages/twenty-ui/src/assets/icons", &[".svgrrc"]),
+];
+
+#[test]
+fn twenty_runner_paths_cover_setup_inputs() {
+    let config = twenty();
+    let runner: Vec<String> = config
+        .runner_paths()
+        .iter()
+        .map(|p| String::from(p.as_str()))
+        .collect();
+    let covered = |path: &str| {
+        runner.iter().any(|r| {
+            path == r
+                || path
+                    .strip_prefix(r.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    };
+    // Every vite build of setup: its configuration, named by `-c` or
+    // vite's default name, and the default names vite tries before
+    // `vite.config.ts`; then every name a resolver finds before the
+    // configuration were it imported without an extension (the trace
+    // derives the same from everything setup executed, the `package.json`
+    // files a configuration loads included).
+    let mut builds = 0;
+    let mut derived = 0;
+    for step in &config.setup {
+        let Some(script) = step.run.args.get(1).and_then(|a| a.literal()) else {
+            continue;
+        };
+        if !script.contains("vite/bin/vite.js build") {
+            continue;
+        }
+        builds += 1;
+        let package = script
+            .strip_prefix("cd ")
+            .and_then(|s| s.split_once(" && "))
+            .map(|(dir, _)| dir.to_owned())
+            .expect("a vite step starts in its package");
+        let named = script
+            .split_once(" build -c ")
+            .map(|(_, file)| file.trim().to_owned());
+        let configuration = match named {
+            Some(file) => {
+                assert!(covered(&format!("{package}/{file}")), "{script}");
+                format!("{package}/{file}")
+            }
+            None => {
+                for name in ["vite.config.js", "vite.config.mjs", "vite.config.ts"] {
+                    assert!(covered(&format!("{package}/{name}")), "{package}/{name}");
+                }
+                format!("{package}/vite.config.ts")
+            }
+        };
+        for shadow in resolver_shadows(&configuration) {
+            assert!(covered(&shadow), "{shadow}, before {configuration}");
+            derived += 1;
+        }
+    }
+    assert_eq!(builds, 13);
+    assert_eq!(derived, 13 * 5);
+    // What those configurations import, the sources setup executes and the
+    // names that resolve before `.ts`: rolldown's order for a bundled
+    // configuration (`.tsx` first) and vite's for a library build (`.mjs`,
+    // `.js`, `.mts` first).
+    for module in TWENTY_EXTENSIONLESS {
+        let file = format!("{module}.ts");
+        assert!(covered(&file), "{file}");
+        let shadows = resolver_shadows(&file);
+        // The bare name, which every resolver tries before an extension
+        // (review run 2 of #205's part 2), then `.tsx`, `.mjs`, `.js`,
+        // `.mts`.
+        assert_eq!(shadows.first(), Some(&String::from(module)));
+        for name in ["", ".tsx", ".mjs", ".js", ".mts"] {
+            assert!(
+                shadows.contains(&format!("{module}{name}")),
+                "{module}{name}"
+            );
+        }
+        for shadow in shadows {
+            assert!(covered(&shadow), "{shadow}");
+        }
+    }
+    // Every source file the list names, which setup compiles and then
+    // executes (twenty-ui's `isDefined.ts` and twenty-shared's 4
+    // translations sources, built into the `dist` files lingui loads):
+    // the names a resolver finds before it, whatever its importer writes.
+    // The trace cannot see these, since the library build's lookups are
+    // native; a source a pin bump adds to the build is found by reading
+    // its imports again (ADR-077, D6).
+    let sources: Vec<&String> = runner
+        .iter()
+        .filter(|r| r.contains("/src/") && r.ends_with(".ts"))
+        .collect();
+    assert_eq!(sources.len(), 5, "{sources:?}");
+    for source in sources {
+        for shadow in resolver_shadows(source) {
+            assert!(covered(&shadow), "{shadow}, before {source}");
+        }
+    }
+    for path in [
+        "packages/twenty-shared/src/translations/index.ts",
+        "packages/twenty-emails/lingui.config.ts",
+        "packages/twenty-shared/tsconfig.json",
+        "packages/twenty-shared/tsconfig.lib.json",
+        "packages/twenty-ui/tsconfig.json",
+        "packages/twenty-ui/tsconfig.lib.json",
+        "packages/twenty-ui/src/assets/icons/.svgrrc.json",
+        "tsconfig.base.json",
+        "packages/twenty-server/jest.config.mjs",
+    ] {
+        assert!(covered(path), "{path} in {runner:?}");
+    }
+    // What the setup builds write is no runner path: the gates refuse an
+    // open that adds one (ADR-079, R2) and judge that output by what the
+    // open changed or added instead (ADR-077, D6).
+    for r in &runner {
+        assert!(!r.split('/').any(|c| c == "dist"), "{r}: setup's output");
+    }
+    let mut lookups = 0;
+    for (folder, names) in TWENTY_SETUP_LOOKUPS {
+        for name in names {
+            let path = if folder.is_empty() {
+                (*name).to_owned()
+            } else {
+                format!("{folder}/{name}")
+            };
+            assert!(covered(&path), "{path} in {runner:?}");
+            lookups += 1;
+        }
+    }
+    assert_eq!(lookups, 165);
+    // Named files, never a source tree: the rest of each package stays
+    // open to a fix.
+    for path in [
+        "packages/twenty-ui/src/index.ts",
+        "packages/twenty-ui/src/utilities/utils/isNull.ts",
+        "packages/twenty-shared/src/index.ts",
+        "packages/twenty-shared/src/translations/types/TextDirection.ts",
+        "packages/twenty-shared/src/utils/index.ts",
+        "packages/twenty-server/src/main.ts",
+    ] {
+        assert!(!covered(path), "{path} in {runner:?}");
+    }
+    // A listed name without an extension is the bare name of a listed
+    // file, never a folder of sources.
+    let listed: Vec<&str> = config
+        .tests
+        .listed_runner_paths
+        .iter()
+        .map(|p| p.as_str())
+        .collect();
+    for r in &listed {
+        let last = r.rsplit('/').next().unwrap_or(r);
+        assert!(
+            *r == "boneli-tools"
+                || last.contains('.')
+                || listed.iter().any(|other| {
+                    other
+                        .strip_prefix(*r)
+                        .is_some_and(|rest| rest.starts_with('.') && !rest.contains('/'))
+                }),
+            "{r} names a folder"
+        );
+    }
+}
+
 // ------------------------------------- excluded files (#17, ADR-065 D7, D8)
 
 /// One architecture's exclusion arguments, whatever files they name: the

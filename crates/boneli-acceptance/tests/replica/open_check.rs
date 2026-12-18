@@ -25,6 +25,11 @@
 //! configuration lists a FIFO and an empty folder in turn, in the main pod
 //! before any run, and requires the gates' judgement to refuse each by R2
 //! (M3, ADR-089), with no run of the replica's runner.
+//!
+//! Everything prints and fails through [`Out`]. On a redacted replica
+//! (ADR-077, D7) no path the open wrote or listed is named, only counted:
+//! a build's output can be named after a marked source. The runner paths
+//! M3 plants at are the configuration's own.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -40,6 +45,7 @@ use boneli_verifier_replica::open_writes::{OpenAdded, judge_open};
 use boneli_verifier_replica::runner_paths;
 
 use super::driver::Pods;
+use super::redact::Out;
 
 /// The most one check may take in a pod of Cal.diy (ADR-079, M1; ADR-089
 /// M1, with the listing): 5 % of the shortest measured fix gate, 642.3 s,
@@ -58,6 +64,7 @@ pub(super) struct Judge<'a> {
     pub checkout: &'a CheckoutId,
     pub runner: Vec<RelativePath>,
     pub seal: &'a Seal,
+    pub out: &'a Out,
 }
 
 /// The runner's `VmHWM` and `VmRSS`, as `/proc/self/status` prints them.
@@ -143,11 +150,23 @@ fn sorted_out(
     (folders, single, metadata)
 }
 
+/// The generated folders as printed: each with its count, or on a
+/// redacted replica the counts alone, since a folder the open made is a
+/// path it wrote and may be named after a marked source (ADR-077, D7).
+pub(super) fn folders_shown(folders: &BTreeMap<String, usize>, redacted: bool) -> String {
+    if redacted {
+        format!("{:?}", folders.values().collect::<Vec<_>>())
+    } else {
+        format!("{folders:?}")
+    }
+}
+
 /// The mount points beneath `/workspace` in the app container, relative to
 /// it: the dependency binds the adapter makes (ADR-042 D5), read from the
 /// kernel's `/proc/self/mountinfo` with its octal escapes undone.
-fn workspace_mounts(pods: &Pods, pod: &ReplicaPodId) -> Vec<String> {
+fn workspace_mounts(out: &Out, pods: &Pods, pod: &ReplicaPodId) -> Vec<String> {
     let (status, text) = sh(
+        out,
         pods,
         pod,
         &[],
@@ -155,7 +174,9 @@ fn workspace_mounts(pods: &Pods, pod: &ReplicaPodId) -> Vec<String> {
         &[],
         Duration::from_secs(60),
     );
-    assert_eq!(status, ExitStatus::Code(0), "mountinfo: {text}");
+    out.check(status == ExitStatus::Code(0), || {
+        format!("mountinfo: {status:?}")
+    });
     let unescape = |field: &str| -> String {
         let bytes = field.as_bytes();
         let mut out = Vec::new();
@@ -193,20 +214,24 @@ impl Judge<'_> {
     /// above or beneath a runner path, fails here with the gate's own
     /// detail, as it would fail every gate on the replica (ADR-088, D4).
     pub(super) fn base_links(&self) {
-        let patch = self
-            .git
-            .patch_between(self.checkout, self.checkout)
-            .expect("patch_between")
-            .unwrap_or_else(|p| panic!("the base's paths: {p:?}"));
-        assert!(patch.changes.is_empty(), "the base against itself");
-        if let Err(f) = runner_paths::check("the base", &patch, &self.runner) {
-            panic!("the base-link rule: {}", f.detail());
-        }
-        println!(
-            "replica acceptance: base links {}, the base-link rule (ADR-079 D4, ADR-088) \
-             with no change: ok",
-            patch.base_links.len()
+        let out = self.out;
+        let patch = out.must(
+            self.git.patch_between(self.checkout, self.checkout),
+            "patch_between",
         );
+        let Ok(patch) = patch else {
+            out.fail("the base's paths: one is not UTF-8")
+        };
+        out.check(patch.changes.is_empty(), || {
+            "the base against itself".to_owned()
+        });
+        if let Err(f) = runner_paths::check("the base", &patch, &self.runner) {
+            out.fail(format!("the base-link rule: {}", f.detail()));
+        }
+        out.say(format!(
+            "base links {}, the base-link rule (ADR-079 D4, ADR-088) with no change: ok",
+            patch.base_links.len()
+        ));
     }
 
     /// Reads the workspace of `pod` back with the nodes its export skips,
@@ -223,24 +248,23 @@ impl Judge<'_> {
         extra: &[&str],
         base: Option<&OpenAdded>,
     ) -> OpenAdded {
+        let out = self.out;
         let before = memory();
         let started = Instant::now();
-        let exported = self
-            .pods
-            .export_with_skipped(pod)
-            .expect("export_with_skipped");
+        let exported = out.must_replica(self.pods.export_with_skipped(pod), "export_with_skipped");
         let export = started.elapsed();
-        let changes = self
-            .git
-            .changes_between(opened.as_bytes(), &exported.workspace)
-            .expect("changes_between");
+        let changes = out.must(
+            self.git
+                .changes_between(opened.as_bytes(), &exported.workspace),
+            "changes_between",
+        );
         let compared = started.elapsed();
-        let mut tree = self.git.files(self.checkout).expect("files");
+        let mut tree = out.must(self.git.files(self.checkout), "files");
         let listed_files = started.elapsed();
         tree.files.extend(
             extra
                 .iter()
-                .map(|p| RelativePath::parse(p).expect("a path")),
+                .map(|p| out.some(RelativePath::parse(p).ok(), "a path")),
         );
         tree.files.sort();
         let judging = Instant::now();
@@ -254,11 +278,11 @@ impl Judge<'_> {
         );
         let judged = judging.elapsed();
         let seconds = |d: Duration| d.as_secs_f64();
-        println!(
-            "replica acceptance: open check ({which}): {:.2} s in all (M1: at most {M1_SECONDS} s \
-             on Cal.diy, ADR-079, ADR-089): export_with_skipped {:.2} s of {} B and {} listed \
-             node(s), changes_between {:.2} s, files {:.2} s of {} path(s), judgement {:.3} s; \
-             the runner before: {before}; after: {}",
+        out.say(format!(
+            "open check ({which}): {:.2} s in all (M1: at most {M1_SECONDS} s on Cal.diy, \
+             ADR-079, ADR-089): export_with_skipped {:.2} s of {} B and {} listed node(s), \
+             changes_between {:.2} s, files {:.2} s of {} path(s), judgement {:.3} s; the \
+             runner before: {before}; after: {}",
             seconds(listed_files + judged),
             seconds(export),
             exported.workspace.len(),
@@ -268,54 +292,59 @@ impl Judge<'_> {
             tree.files.len() + tree.others.len(),
             seconds(judged),
             memory()
-        );
+        ));
         let WorkspaceChanges {
             changed,
             removed,
             added,
         } = &changes;
-        println!(
-            "replica acceptance: open check ({which}): changed {} {:?}, removed {} {:?}, added {}",
+        // On a redacted replica no path the open touched or listed is
+        // named: a build's output can be named after a marked source
+        // (ADR-077, D7).
+        let named = if out.is_redacted() { 0 } else { LISTED };
+        out.say(format!(
+            "open check ({which}): changed {} {:?}, removed {} {:?}, added {}",
             changed.len(),
-            changed.iter().take(LISTED).map(shown).collect::<Vec<_>>(),
+            changed.iter().take(named).map(shown).collect::<Vec<_>>(),
             removed.len(),
-            removed.iter().take(LISTED).map(shown).collect::<Vec<_>>(),
+            removed.iter().take(named).map(shown).collect::<Vec<_>>(),
             added.len()
-        );
+        ));
         let (folders, single, metadata) = sorted_out(added, &tree);
-        println!(
-            "replica acceptance: open check ({which}): {} generated folder(s) {folders:?}; {} \
-             path(s) added in folders of the checkout {:?}; {} path(s) beneath .git {:?}",
+        out.say(format!(
+            "open check ({which}): {} generated folder(s) {}; {} path(s) added in folders of \
+             the checkout {:?}; {} path(s) beneath .git {:?}",
             folders.len(),
+            folders_shown(&folders, out.is_redacted()),
             single.len(),
-            &single[..single.len().min(LISTED)],
+            &single[..single.len().min(named)],
             metadata.len(),
-            &metadata[..metadata.len().min(LISTED)]
-        );
+            &metadata[..metadata.len().min(named)]
+        ));
         // The names R3 exempts in a generated folder.
         let packages: Vec<String> = added
             .iter()
             .map(shown)
             .filter(|p| p.ends_with("/package.json"))
             .collect();
-        println!(
-            "replica acceptance: open check ({which}): {} package.json added {:?}",
+        out.say(format!(
+            "open check ({which}): {} package.json added {:?}",
             packages.len(),
-            &packages[..packages.len().min(LISTED)]
-        );
+            &packages[..packages.len().min(named)]
+        ));
         // The nodes the export skips (ADR-089): counts by kind, then each.
         let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
         for node in &exported.skipped {
             *kinds.entry(kind_name(node.kind)).or_insert(0) += 1;
         }
         let shown_nodes = listed(&exported.skipped);
-        println!(
-            "replica acceptance: open check ({which}): {} node(s) the export skips {kinds:?}: {:?}",
+        out.say(format!(
+            "open check ({which}): {} node(s) the export skips {kinds:?}: {:?}",
             exported.skipped.len(),
-            &shown_nodes[..shown_nodes.len().min(LISTED)]
-        );
+            &shown_nodes[..shown_nodes.len().min(named)]
+        ));
         // M2 (ADR-089): nothing listed at or beneath a dependency mount.
-        let mounts = workspace_mounts(self.pods, pod);
+        let mounts = workspace_mounts(out, self.pods, pod);
         let in_mounts: Vec<&String> = shown_nodes
             .iter()
             .zip(&exported.skipped)
@@ -330,23 +359,29 @@ impl Judge<'_> {
             })
             .map(|(s, _)| s)
             .collect();
-        println!(
-            "replica acceptance: open check ({which}): {} mount(s) beneath /workspace, {} listed \
-             node(s) at or beneath one or a sealed path {in_mounts:?}",
+        let in_mounts_named = &in_mounts[..in_mounts.len().min(named)];
+        out.say(format!(
+            "open check ({which}): {} mount(s) beneath /workspace, {} listed node(s) at or \
+             beneath one or a sealed path {in_mounts_named:?}",
             mounts.len(),
             in_mounts.len()
-        );
+        ));
         if let Err(refusal) = verdict {
-            panic!("the gates refuse this open ({which}): {}", refusal.detail());
+            out.fail(format!(
+                "the gates refuse this open ({which}): {}",
+                refusal.detail()
+            ));
         }
-        assert!(
-            changed.is_empty() && removed.is_empty(),
-            "the open changed or removed a path ({which})"
-        );
-        assert!(
-            in_mounts.is_empty(),
-            "listed nodes at or beneath a dependency mount ({which}): {in_mounts:?}"
-        );
+        out.check(changed.is_empty() && removed.is_empty(), || {
+            format!("the open changed or removed a path ({which})")
+        });
+        out.check(in_mounts.is_empty(), || {
+            format!(
+                "{} listed node(s) at or beneath a dependency mount ({which}): \
+                 {in_mounts_named:?}",
+                in_mounts.len()
+            )
+        });
         OpenAdded {
             exported: changes.added,
             skipped: exported.skipped,
@@ -361,34 +396,41 @@ impl Judge<'_> {
             first.exported.iter().collect(),
             second.exported.iter().collect(),
         );
+        let out = self.out;
+        let named = if out.is_redacted() { 0 } else { LISTED };
         let only = |x: &BTreeSet<&TreePath>, y: &BTreeSet<&TreePath>| -> Vec<String> {
-            x.difference(y).take(LISTED).map(|p| shown(p)).collect()
+            x.difference(y).take(named).map(|p| shown(p)).collect()
         };
-        println!(
-            "replica acceptance: two base opens (M2, ADR-079): {} and {} path(s) added, only in \
-             the first {:?}, only in the second {:?}",
+        out.say(format!(
+            "two base opens (M2, ADR-079): {} and {} path(s) added, only in the first {} {:?}, \
+             only in the second {} {:?}",
             first.exported.len(),
             second.exported.len(),
+            a.difference(&b).count(),
             only(&a, &b),
+            b.difference(&a).count(),
             only(&b, &a)
-        );
+        ));
         let (x, y): (BTreeSet<String>, BTreeSet<String>) = (
             listed(&first.skipped).into_iter().collect(),
             listed(&second.skipped).into_iter().collect(),
         );
-        println!(
-            "replica acceptance: two base opens (M2, ADR-089): {} and {} node(s) listed, only in \
-             the first {:?}, only in the second {:?}",
+        out.say(format!(
+            "two base opens (M2, ADR-089): {} and {} node(s) listed, only in the first {} {:?}, \
+             only in the second {} {:?}",
             first.skipped.len(),
             second.skipped.len(),
-            x.difference(&y).take(LISTED).collect::<Vec<_>>(),
-            y.difference(&x).take(LISTED).collect::<Vec<_>>()
-        );
-        assert!(a == b, "two opens of the base add different paths");
-        assert!(
-            first.skipped == second.skipped,
-            "two opens of the base list different nodes the export skips"
-        );
+            x.difference(&y).count(),
+            x.difference(&y).take(named).collect::<Vec<_>>(),
+            y.difference(&x).count(),
+            y.difference(&x).take(named).collect::<Vec<_>>()
+        ));
+        out.check(a == b, || {
+            "two opens of the base add different paths".to_owned()
+        });
+        out.check(first.skipped == second.skipped, || {
+            "two opens of the base list different nodes the export skips".to_owned()
+        });
     }
 
     /// M3 (ADR-089) on the replica's own open: every runner path of
@@ -405,17 +447,17 @@ impl Judge<'_> {
         listed_runner: &[RelativePath],
         main: &OpenAdded,
     ) {
+        let out = self.out;
         let short = Duration::from_secs(60);
-        let tree = self.git.files(self.checkout).expect("files");
+        let tree = out.must(self.git.files(self.checkout), "files");
         let read_back = || {
-            let exported = self
-                .pods
-                .export_with_skipped(pod)
-                .expect("export_with_skipped");
-            let changes = self
-                .git
-                .changes_between(opened.as_bytes(), &exported.workspace)
-                .expect("changes_between");
+            let exported =
+                out.must_replica(self.pods.export_with_skipped(pod), "export_with_skipped");
+            let changes = out.must(
+                self.git
+                    .changes_between(opened.as_bytes(), &exported.workspace),
+                "changes_between",
+            );
             (changes, exported.skipped)
         };
         let (mut cells, mut missed) = (0usize, Vec::new());
@@ -423,7 +465,7 @@ impl Judge<'_> {
             let path = path.as_str();
             let at = [format!("/workspace/{path}")];
             let absent = "[ ! -e \"$1\" ] && [ ! -L \"$1\" ]";
-            if sh(self.pods, pod, &[], absent, &at, short).0 != ExitStatus::Code(0) {
+            if sh(out, self.pods, pod, &[], absent, &at, short).0 != ExitStatus::Code(0) {
                 continue;
             }
             for (kind, make, remove) in [
@@ -439,8 +481,10 @@ impl Judge<'_> {
                 ),
             ] {
                 cells += 1;
-                let (status, text) = sh(self.pods, pod, &[], make, &at, short);
-                assert_eq!(status, ExitStatus::Code(0), "{path} as {kind:?}: {text}");
+                let (status, _) = sh(out, self.pods, pod, &[], make, &at, short);
+                out.check(status == ExitStatus::Code(0), || {
+                    format!("{path} as {kind:?}: {status:?}")
+                });
                 let started = Instant::now();
                 let (changes, skipped) = read_back();
                 let verdict = judge_open("M3", &changes, &skipped, None, &tree, &self.runner);
@@ -461,31 +505,48 @@ impl Judge<'_> {
                                     && d.contains(&format!("{:?}", r.as_str()))
                             })
                     });
-                println!(
-                    "replica acceptance: planted (M3, ADR-089): {path} as {kind:?}: listed \
-                     {listed_here}, refused by R2 {refused} in {took:.2} s: {detail:?}"
-                );
+                out.say(format!(
+                    "planted (M3, ADR-089): {path} as {kind:?}: listed {listed_here}, refused by \
+                     R2 {refused} in {took:.2} s: {detail:?}"
+                ));
                 if !refused {
                     missed.push(format!("{path} as {kind:?}"));
                 }
-                let (status, text) = sh(self.pods, pod, &[], remove, &at, short);
-                assert_eq!(status, ExitStatus::Code(0), "remove {path}: {text}");
+                let (status, _) = sh(out, self.pods, pod, &[], remove, &at, short);
+                out.check(status == ExitStatus::Code(0), || {
+                    format!("remove {path}: {status:?}")
+                });
             }
         }
-        println!(
-            "replica acceptance: planted (M3, ADR-089): {} of {cells} cell(s) refused by R2, not \
-             refused: {missed:?}",
+        out.say(format!(
+            "planted (M3, ADR-089): {} of {cells} cell(s) refused by R2, not refused: \
+             {missed:?}",
             cells - missed.len()
-        );
+        ));
         let (changes, skipped) = read_back();
-        assert!(
+        out.check(
             changes.changed.is_empty() && changes.removed.is_empty(),
-            "the planted cells left a change"
+            || "the planted cells left a change".to_owned(),
         );
-        assert_eq!(changes.added, main.exported, "the pod's additions after M3");
-        assert_eq!(skipped, main.skipped, "the pod's listing after M3");
-        assert!(cells > 0, "no absent runner path to plant at");
-        assert!(missed.is_empty(), "planted nodes not refused: {missed:?}");
+        // Counts only: the additions are what the open wrote.
+        out.check(changes.added == main.exported, || {
+            format!(
+                "the pod's additions after M3: {} against the open's {}",
+                changes.added.len(),
+                main.exported.len()
+            )
+        });
+        out.check(skipped == main.skipped, || {
+            format!(
+                "the pod's listing after M3: {} node(s) against the open's {}",
+                skipped.len(),
+                main.skipped.len()
+            )
+        });
+        out.check(cells > 0, || "no absent runner path to plant at".to_owned());
+        out.check(missed.is_empty(), || {
+            format!("planted nodes not refused: {missed:?}")
+        });
     }
 }
 
@@ -494,8 +555,14 @@ impl Judge<'_> {
 /// with its type and size, the first [`LISTED`] printed, which must be
 /// none, and the folders, which must be those the open's last reset made
 /// (and their parents beneath the roots). The names.
-pub(super) fn outside_workspace(pods: &Pods, pod: &ReplicaPodId, which: &str) -> BTreeSet<String> {
+pub(super) fn outside_workspace(
+    out: &Out,
+    pods: &Pods,
+    pod: &ReplicaPodId,
+    which: &str,
+) -> BTreeSet<String> {
     let (status, text) = sh(
+        out,
         pods,
         pod,
         &[],
@@ -503,7 +570,9 @@ pub(super) fn outside_workspace(pods: &Pods, pod: &ReplicaPodId, which: &str) ->
         &[],
         Duration::from_secs(60),
     );
-    assert_eq!(status, ExitStatus::Code(0), "find: {text}");
+    out.check(status == ExitStatus::Code(0), || {
+        format!("find: {status:?}")
+    });
     let mut entries: Vec<(&str, &str, u64)> = text
         .lines()
         .filter_map(|l| {
@@ -514,20 +583,23 @@ pub(super) fn outside_workspace(pods: &Pods, pod: &ReplicaPodId, which: &str) ->
         .collect();
     entries.sort();
     let (folders, files): (Vec<_>, Vec<_>) = entries.iter().partition(|(_, kind, _)| *kind == "d");
-    println!(
-        "replica acceptance: outside the workspace after the open ({which}): {} folder(s), {} \
-         other entries of {} B in /tmp and /dev/shm of the app container (ADR-086)",
+    out.say(format!(
+        "outside the workspace after the open ({which}): {} folder(s), {} other entries of {} B \
+         in /tmp and /dev/shm of the app container (ADR-086)",
         folders.len(),
         files.len(),
         files.iter().map(|(_, _, size)| size).sum::<u64>()
-    );
-    for (path, kind, size) in files.iter().take(LISTED) {
-        println!("replica acceptance:   {kind} {size} B {path}");
+    ));
+    // On a redacted replica the names are output of a command in the pod
+    // and stay unprinted (ADR-077, D7, R1).
+    let named = if out.is_redacted() { 0 } else { LISTED };
+    for (path, kind, size) in files.iter().take(named) {
+        out.say(format!("  {kind} {size} B {path}"));
     }
-    if files.len() > LISTED {
-        println!("replica acceptance:   and {} more", files.len() - LISTED);
+    if files.len() > named {
+        out.say(format!("  and {} more", files.len() - named));
     }
-    let id = pods.sandbox(pod).expect("the pod's sandbox");
+    let id = out.must_replica(pods.sandbox(pod), "the pod's sandbox");
     let made: Vec<String> = pods
         .sandbox_port()
         .scratch_of(&id)
@@ -543,18 +615,25 @@ pub(super) fn outside_workspace(pods: &Pods, pod: &ReplicaPodId, which: &str) ->
                 .any(|m| m == p || m.starts_with(&format!("{p}/")))
         })
         .collect();
-    println!("replica acceptance:   folders the reset made: {made:?}, others: {unmade:?}");
-    assert!(
-        files.is_empty() && unmade.is_empty(),
-        "the open left entries outside the workspace ({which}, #299): {} not a folder, folders \
-         the reset did not make: {unmade:?}",
-        files.len()
-    );
+    let unmade_named = &unmade[..unmade.len().min(named)];
+    out.say(format!(
+        "  folders the reset made: {made:?}, {} other(s): {unmade_named:?}",
+        unmade.len()
+    ));
+    out.check(files.is_empty() && unmade.is_empty(), || {
+        format!(
+            "the open left entries outside the workspace ({which}, #299): {} not a folder, {} \
+             folder(s) the reset did not make: {unmade_named:?}",
+            files.len(),
+            unmade.len()
+        )
+    });
     entries.iter().map(|(p, _, _)| (*p).to_owned()).collect()
 }
 
 /// One `/bin/sh -c` script in the app container, its status and output.
 fn sh(
+    out: &Out,
     pods: &Pods,
     pod: &ReplicaPodId,
     environment: &[(String, String)],
@@ -562,29 +641,27 @@ fn sh(
     args: &[String],
     wall: Duration,
 ) -> (ExitStatus, String) {
-    let id = pods.sandbox(pod).expect("the pod's sandbox");
+    let id = out.must_replica(pods.sandbox(pod), "the pod's sandbox");
     let mut argv = vec!["-c".to_owned(), script.to_owned(), "sh".to_owned()];
     argv.extend(args.iter().cloned());
-    let out = pods
-        .sandbox_port()
-        .exec(
-            &id,
-            &Command {
-                container: crate::name("app"),
-                program: "/bin/sh".to_owned(),
-                args: argv,
-                environment: environment.to_vec(),
-            },
-            &Limits {
-                wall_ms: u64::try_from(wall.as_millis()).expect("a limit"),
-                output_bytes: 8 << 20,
-            },
-        )
-        .unwrap_or_else(|e| panic!("sh -c {script}: {e}"));
+    let done = pods.sandbox_port().exec(
+        &id,
+        &Command {
+            container: crate::name("app"),
+            program: "/bin/sh".to_owned(),
+            args: argv,
+            environment: environment.to_vec(),
+        },
+        &Limits {
+            wall_ms: u64::try_from(wall.as_millis()).unwrap_or(u64::MAX),
+            output_bytes: 8 << 20,
+        },
+    );
+    let done = out.must(done, &format!("sh -c {script}"));
     let text = format!(
         "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+        String::from_utf8_lossy(&done.stdout),
+        String::from_utf8_lossy(&done.stderr)
     );
-    (out.status, text)
+    (done.status, text)
 }

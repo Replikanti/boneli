@@ -6,6 +6,7 @@
 use boneli_app::{ExecResult, ExitStatus, ReplicaPodId};
 
 use super::driver::{Pods, sh_in_pod};
+use super::redact::Out;
 use crate::platform;
 
 /// Where [`frame_probe`] finds the patched jsdom (ADR-090, D3): its
@@ -181,8 +182,11 @@ const FRAME_PROBE_SH: &str = "js=$1 p=/workspace/$2 g=$3 node=/usr/local/bin/nod
 /// were, vitest resolves that copy, and the same package without the
 /// guard throws the `_location` error the guard removes, so the probe is
 /// not vacuous. Every line is printed; an assertion names its case.
-pub(super) fn frame_probe(pods: &Pods, pod: &ReplicaPodId, probe: FrameProbe) {
+/// A Cal.diy probe: its output is the patched jsdom's, never a redacted
+/// replica's.
+pub(super) fn frame_probe(printer: &Out, pods: &Pods, pod: &ReplicaPodId, probe: FrameProbe) {
     let out = sh_in_pod(
+        printer,
         pods,
         pod,
         &[("PATH".to_owned(), "/usr/bin:/bin".to_owned())],

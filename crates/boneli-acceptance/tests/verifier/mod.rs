@@ -1299,6 +1299,7 @@ fn gates_end_to_end() {
     let pods = &replica.inner;
     let mut held = Held {
         pods,
+        out: None,
         open: Vec::new(),
         prepared: Vec::new(),
     };

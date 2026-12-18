@@ -2495,6 +2495,63 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `jest_todo_in_place_of_a_green_test_fails_previously_green` and the
   reader's `jest_junit_todo_reads_as_written` pin the todo rule on the
   measured cases and reports.
+- Twenty as the third shipped replica, part 2 of #205 (ADR-077, now
+  accepted): `replicas/twenty.toml` at a pinned commit, node:26.13.1
+  alone, a `yarn workspaces focus` on the eight workspaces the server's
+  tests import through registry.yarnpkg.com (2,471 connections, none
+  refused), the setup builds of those workspaces in every pod, never
+  sealed, and the server's jest unit suite, all 2,257 spec files: 15,942
+  cases, 15,927 passed and 15 skipped in every run on both legs, so
+  `min_passed` 15,927 exact, no exclusion; the Prepare pod peaked at
+  11.02-11.40 GB of 13 GiB and the run pod at 7.25-8.51 GB of 10 GiB
+  (7 runs per leg after review fix round 1); a fix gate on Twenty is
+  estimated at 10.5 to 23.4 minutes.
+  The guard reporter now fails a run in which jest-worker force-exits a
+  worker that was sent a test file (0 in 406 runs on Twenty, so ADR-077 D4's
+  known limit is closed; the fixture's `scratch/late.test.js` pins it),
+  ends a worker jest-worker restarts for memory after a file as at the
+  end of a run and fails the run if it exits with a code or is still there
+  after 10 s (49 to 57 such restarts per Twenty baseline; the fixture's
+  `memory_restarts`), and writes U+FFFD for
+  every character XML 1.0 cannot hold before jest-junit writes the
+  report (Twenty's case names hold NUL; the fixture's
+  `scratch/control.test.js` pins it). The acceptance driver takes jest
+  and a replica without `[data]`. `replica::twenty` prints only through
+  the redacted output of `tests/replica/redact.rs` (ADR-077, D7): no
+  command output of a `Verify` pod, no failure text, only the kind of an
+  adapter error whose detail holds command output, a count for the
+  failing cases of files marked `@license Enterprise`, and every text that
+  names such a file or one of its case names withheld; its marked probe
+  checks that, and `redact::tests::driver_prints_only_through_out` keeps
+  the driver from printing another way. What setup executes, reads or
+  looks up by name is a runner path (ADR-077, D6): the vite
+  configurations and their helpers, the 5 source files they load
+  (named, never a tree), the configurations read, the 165 names
+  setup's tools look for and the names a resolver finds before a file
+  setup executes (the bare name first, then the extensions before its
+  own), 344 entries in all; setup's own output, such as the `dist` files
+  lingui loads, is judged by the gates' open check (ADR-079) instead;
+  `replica::twenty` traces every setup step and
+  fails on a path no runner path covers or the open did not write, or a
+  name found before an executed file, and `twenty_runner_paths_cover_setup_inputs` pins the
+  list without a host. `boneli-verifier-replica` refuses, on every
+  replica, a change or a base link at a name swc or svgr reads its
+  configuration from (`.swcrc`, svgr's cosmiconfig search places, a
+  `.config` name) or a TypeScript configuration name (`tsconfig.json`,
+  `tsconfig.<name>.json`, `jsconfig.json`), which vite's library build
+  takes from the nearest folder, at any depth, in the reproduction test and the fix
+  before any pod, and a pod whose open adds one beside files of the
+  checkout, a node the export skips included (rule R6 next to ADR-079's
+  open check, read as R2, R3 and R5 read the listing of ADR-089)
+  (ADR-077, D6). The driver judges every replica's opens as the gates do
+  on Twenty too, printing through the redacted output, which counts what
+  an open wrote, listed or left outside the workspace and names none of
+  it.
+  `replica-acceptance` runs the three replicas on both architectures
+  (its timeout 150 minutes, about 2.8 times the slowest job, Twenty on
+  x86_64 at 54 min 24 s, 2,148.0 s of it ADR-089's M3 over 618 cells;
+  Cal.diy on arm64 at 35 min 52 s); `oci-acceptance` skips
+  `replica::twenty`, whose Prepare pod takes 13 GiB.
 - `Git::changes_between` (#288 part 1, ADR-079, proposed): what differs
   between two workspaces in the snapshot format, as `WorkspaceChanges`
   (changed, removed and added paths, each ascending), with nothing

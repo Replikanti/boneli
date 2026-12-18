@@ -1,6 +1,6 @@
 # ADR-077: Twenty as the third replica, and jest's reports through the replica format
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-12
 
 #205. Twenty becomes the third shipped replica, `replicas/twenty.toml`.
@@ -11,7 +11,7 @@ how it is configured so the checkout cannot change the report, what jest's
 reports hold and how the existing rules (ADR-058 D6 and D7, ADR-065 D1 and
 D6) read them, and the numbers of Twenty's configuration.
 
-The work lands in two PRs. Part 1 (this ADR, proposed) adds a fixture
+The work lands in two PRs. Part 1 (this ADR, proposed there) adds a fixture
 project of our own under `crates/boneli-acceptance/fixtures/replica-jest/`
 (jest 29.7.0, Twenty's version), its pod test
 `replica::jest_fixture_end_to_end` and test vectors captured from it; no
@@ -80,8 +80,10 @@ commands put the two last or before an option, never before a path;
 
 The fixture's lockfile is 1,996 B in compact JSON, 2,032 B with the braces
 doubled, under the format's 4,096 B per string (ADR-058); the
-guard is 3,468 B as written, 3,524 B with its braces doubled; the tools
-tree is 134 nodes.
+guard is 5,607 B as written and needs two strings, 3,380 B and 2,351 B
+with the braces doubled, which the step writes one after the other (3,468
+B in part 1, one string, before it failed forced exits, judged memory
+restarts and cleaned the results, D4); the tools tree is 134 nodes.
 
 **Why not our own reporter written into the configuration** for the whole
 report: code to own and review per runner, while jest-junit's report
@@ -272,9 +274,11 @@ file and as a single test (measured in the pod before the guard: green,
 the file ran twice). The guard installs itself on the `ChildProcessWorker`
 of the `jest-worker` that `jest-runner` resolves from the configuration's
 `rootDir`: it requires that copy's `package.json` version to be exactly
-29.7.0, its worker class to carry `initialize` and `_onExit`, its
-`WorkerStates.SHUTTING_DOWN` to be `shutting-down` and its
-`CHILD_MESSAGE_CALL` to be 1, and refuses `workerThreads` (a worker class
+29.7.0, its worker class to carry `initialize`, `send`, `_onExit`,
+`_performRestartIfRequired`, `forceExit`, `killChild` and
+`checkMemoryUsage`, its `WorkerStates` `SHUTTING_DOWN` and `RESTARTING`
+to be `shutting-down` and `restarting`, its `CHILD_MESSAGE_CALL` to be 1
+and its `CHILD_MESSAGE_END` to be 2, and refuses `workerThreads` (a worker class
 it does not watch); anything else throws while jest builds its reporters,
 so the run ends with exit 1 and no report, `NoReport` (measured with stub
 packages under `/tmp` in a pod). Its `_onExit` takes the exit the way
@@ -291,24 +295,92 @@ file's result failing the run, and one due later passing it: once the
 delay has run out, `end()` calls `forceExit`, which sets the state
 `shutting-down` and sends `SIGTERM`, so a rejection that has not fired
 by then never runs, and jest prints that a worker failed to exit
-gracefully, exit 0, green. **Known limit of D4**, pinned as a hazard in
-`file_shapes` (`scratch/late.test.js`, a rejection 5 s after its passing
-case: passed, exit 0). Flagging the forced exit would close it and would
-also turn every run that leaves a handle open red, which a suite may do
-in every run. Part 2 counts on the Twenty baseline whether its workers
-are force-exited and decides from that count whether the guard can flag
-the forced exit; until then the limit stands. jest-worker's own
-restarts are left alone: those
-after a file above `workerIdleMemoryLimit` kill the worker with `SIGTERM`
-(state `restarting`, no exit code), also while it holds the next file,
-which jest-worker sends again. Measured with the limit at 1,000 B in the
-pod: four files in four worker processes under at most two workers, the
-baseline, a file and a single test green with exit 0. With the guard the
+gracefully, exit 0, green. **A forced exit fails the run.** The guard
+wraps `forceExit` of the same worker class and counts the workers it ends
+whose child was sent a test file since it started; when that count is not
+0, the run fails through `getLastError`
+(`boneli jest guard: N jest worker(s) force-exited at the end of the
+run`, exit 1). A worker whose child was sent no file ran no test code, so
+its end can hide nothing: it is reported (`N jest worker(s) that ran no
+test file stopped by force, not counted`) and not counted. jest starts as
+many workers as `--maxWorkers` allows and a run of fewer files leaves one
+of them without a file; review run 1 of #295 found that the first version
+of the rule counted such a worker, so a slow idle one failed a healthy
+run. On the fixture `scratch/late.test.js`, a rejection 5 s after its
+passing case, reads passed in a report beside exit 1, which the verdict
+refuses as a disagreement (`NoReport`), and the shapes whose workers end
+in time stay green with exit 0 (`file_shapes`). `fresh_workers` preloads
+a hold into every jest process of a pod, so a worker that was sent no file
+outlives the delay when it is told to end: the single test in that run is
+green, and in the same pod a file force-exited after it ran is not. Part 1
+left this a known limit: flagging the forced exit turns every run that
+leaves a handle open red, which a suite may do in every run. Part 2
+counted the forced exits on Twenty: 0 in 116 suite runs, 4 baselines among
+them (replica-acceptance runs 49345748736 and 49349497071, first attempts,
+one job per leg), so the guard flags it and the limit is closed. A suite that leaves a handle open past the delay is
+red under this guard; its configuration needs the handle closed, not the
+rule lifted.
+
+**A worker restarted for memory is judged.** jest-worker restarts a worker
+whose heap is over `workerIdleMemoryLimit` after a file: it kills the
+child with `SIGTERM` (state `restarting`, no exit code), also while the
+child holds the next file, which it sends again to the new one. A
+rejection the last file left unhandled was then never seen (review run 1
+of #295), and the restart is frequent on Twenty: 50 to 52 workers per
+baseline at the suite's `--workerIdleMemoryLimit=1GB` (runs 49345748736
+and 49349497071). Never restarting a worker that ran a file does not
+fit: with an idle limit no heap reaches (16 GB) the baseline was
+OOM-killed at the run pod's 10 GiB on both legs (run 48959668739), and at
+13 GiB, the prepare pod's limit, it was OOM-killed on arm64 and peaked at 13,764,411,392 B
+on x86_64 with a worker force-exited at the end (run 49337866106). So the
+guard judges the restart. While jest-worker checks a worker's memory, the
+guard holds back the next file for it. When jest-worker decides to
+restart the worker, the guard sends its child the end message jest sends
+at the end of a run in place of the kill, and the held file goes to the
+new child. A child that exits with a code in that time (the rejection)
+fails the run, and so does one that is still there after 10 s. The grace
+comes from run 49337866106, which waited up to 10 s and counted: 2 of 105
+restarted workers took longer than 500 ms (546 and 607 ms), none longer
+than 10 s; with a grace of 500 ms the baseline failed on both legs (run
+48963422028). Longer grace weakens nothing: a rejection due within it ends
+the child with a code, and a child kept alive past it fails the run. An
+end message that arrives while a memory check is open is passed on at
+once, and a worker that jest would force-exit while its restart is being
+judged is left to that judgement. In runs 49345748736 and
+49349497071 all 205 restarts over 4 baselines ended in time and without a
+code, the slowest after 727 ms, and the slowest exit at the end of a run
+took 224 ms. The guard prints the slowest exit in a restart and at the end of the run with the
+restart count, and the driver prints both per suite command, so the margin
+to the 10 s and to the 500 ms of the end of the run is in every run's log.
+On the fixture, with the limit at 1,000 B in the pod: four files in four
+worker processes under at most two workers, the baseline, a file and a
+single test green with exit 0, and a file that passes and rejects 300 ms
+later, which the kill hid, not green (`memory_restarts`).
+
+With the guard the
 flaky file is not green in the baseline (`Errored`, exit 1), as a file
 (`Errored`, exit 1) and as a single test (`Selection`: the report holds
 only the runner's failure of the file), and ran once each time, so no
 second attempt runs on what a first one left in `/tmp`. A jest-worker of
 another version needs this check redone and the pinned version moved.
+
+**What XML 1.0 cannot hold becomes U+FFFD.** jest-junit 17.0.0 writes a
+case name, a class name and a failure text as jest gives them, and the
+`xml` package escapes markup but not characters XML 1.0 has no place for.
+Twenty's first baseline on arm64 (run 48939309582) was green with exit 0
+and its report was refused: `a character outside XML 1.0's characters at
+byte 3017440`, from case names that hold NUL (an `it.each` title built
+from a table, in unmarked files). The reader refusing such a report is
+right (ADR-058, D6), so the guard's `onRunComplete` replaces, in every
+string of each file's results down to depth 7, every C0 control but tab,
+line feed and carriage return, U+FFFE, U+FFFF and every lone surrogate by
+U+FFFD before jest-junit writes, and writes only the strings it changed
+(a frozen or getter-only property keeps its value). A selection on such a
+name cannot match the report's name, so it is not green, never a false
+pass: on the fixture `scratch/control.test.js` reads `shape nul \uFFFD
+here` passed and `shape fails on a control character` failed, and single
+tests on the name with U+FFFD or with NUL are both not green. Twenty's
+reports are read whole on both legs since.
 
 Twenty's server specs hold no `test.todo` (read); the rules hold for its
 configuration all the same.
@@ -325,47 +397,249 @@ shapes as ADR-065 did for vitest and Node and flips that test.
 
 ### D6. Twenty
 
-Measured by #205's plan, to be confirmed on both legs by part 2:
+Derived from #205's plan, measured in `replica-acceptance` on both legs
+(the first measurement: runs 48939309582, 48941067378, 48942246269,
+48943145330 and 48944299919 of PR #295; the ranges below are over the
+runs after review fix round 1, 7 per leg: run 49472464059, attempts 1
+and 2, at `4ab6d027`; run 49493751597, attempts 1 and 2, at its merge
+of main `630cfd4c`; and run 49526497129, attempts 1, 2 and 4 on x86_64
+and 1, 3 and 5 on arm64, at the merge of main `55e408e3`. The runs at
+`55e408e3` went past the ranges first given over the other 4 on x86_64
+(the baseline up to 535.6 s, the prepare up to 70.6 s, an open up to
+62.6 s), so every range is restated over all 7; arm64 and x86_64 apart
+where they differ). The hosted runners vary, so a range is what the
+named runs measured, not a bound: the first runs at `ca3e9c24` (run
+49579253414, attempt 1) went past them on both legs (a baseline of
+457.5 s on arm64, an `open` up to 64.8 s, the yarn step up to 47.1 s,
+58 memory restarts, the slowest single test 13.3 s, the workspace after
+setup 668,698,114 B, 62.3 % of the run pod's 1 GiB) and held every
+limit; PR #295 names the runs at its final head:
 
 - **Scope**: the server's unit suite only; no service, no `[data]`, no
-  integration suite (its planned closure is #292). One container.
+  integration suite (its planned closure is follow-up #292). One container.
 - **Install**: `yarn workspaces focus` on `twenty-monorepo twenty-server
   twenty-shared twenty-emails twenty-client-sdk twenty-sdk twenty-ui
-  twenty-oxlint-rules`: 2,471 packages, 218,235 nodes in 4 `node_modules`
-  roots, 2,071,793,668 file bytes (2,735,706,112 B in 4 KiB pages), 74 s.
-  The full install measured above 16 GB in pod terms, more than a hosted
-  runner of 16 GB gives one pod. If a leg runs short of memory: first
-  `YARN_NM_MODE=hardlinks-local` (cut the full install's `node_modules` from
-  3,715,058,667 to 2,865,698,657 file bytes, measured), then the install in
-  two processes, the fetch under `YARN_NODE_LINKER=pnp` and the link from
-  the cache in a second (estimated at about 9.9 GB at its peak).
+  twenty-oxlint-rules`. Measured: 2,471 connections to
+  registry.yarnpkg.com:443 and none refused, 431.6 MB down on arm64 and
+  437.1 MB on x86_64; the step 23.4-38.1 s on arm64 and 27.8-46.1 s on
+  x86_64; the whole prepare (install, tools, seal) 40.9-60.5 s on arm64
+  and 46.8-70.6 s on x86_64. The full
+  install measured above 16 GB in pod terms on the dev host, more than a
+  hosted runner of 16 GB gives one pod; the focused one held on both legs,
+  so neither fallback of the plan (`YARN_NM_MODE=hardlinks-local`, a
+  two-process install) was needed.
 - **Setup builds** in every pod, never sealed: they compile checkout
   sources a fix can change, so a sealed build would run the fix gate's
-  server tests against the base's `twenty-shared`. 94.1 s, measured.
-- **Prepare pod**: workspace = checkout 576,311,296 + `node_modules`
-  2,735,706,112 + tools 544,768 (133 nodes in 4 KiB pages) + setup output
-  17,971,237 = 3,330,533,413 B, so 4 GiB leaves 964,433,883 B; `/tmp` peak
-  6,068,161,511 B, so 7 GiB leaves 1,448,031,257 B; inodes 61,325 checkout
-  + 218,368 sealed = 279,693, so 400,000; memory: the storage check needs
-  4 GiB + 7 GiB + 64 MiB = 11,878,268,928 B and the worst sum of the
-  sampled peaks is 2,970,324,992 + 6,068,161,511 + 3,330,533,413 =
-  12,369,019,916 B, so 13 GiB (13,958,643,712 B) leaves 1,589,623,796 B.
-- **Seal**: 218,368 nodes of ADR-057's 1,000,000 (21.8 %), 2,071,956,107 B
-  of 4,553,967,296 (45.5 %); disk charge (ADR-064) about 3,624,989,440 B
-  (estimated from the dev host's `st_blocks`; extents not counted), 28.1 %
-  of 12 GiB per layer.
-- **Run pod**: workspace = checkout 576,311,296 + `dist` 20,167,210 +
-  8,080 `dist` nodes at up to 4 KiB of slack + the swc plugin cache
-  9,831,640 = 639,405,826 B at most, so 1 GiB leaves 434,335,998 B; `/tmp`
-  = jest's cache 301,427,645 + the report 6,773,818 = 308,201,463 B, so
-  1 GiB leaves 765,540,361 B; inodes 61,325 + 8,080 + a few, so 100,000;
-  memory 6,563,074,048 (anonymous peak) + 308,201,463 + 639,405,826 =
-  7,510,681,337 B, so 10 GiB leaves 3,226,736,903 B.
-- **`min_passed`**: the passed count, exact, if it is equal in every run
-  of part 2 on both legs (at least 3 runs per leg, Documenso's rule);
-  else 99 % of the lowest count rounded down (Cal.diy's rule). With N
-  passed cases that is at most N - ceil(N / 100). Part 2 writes the counts
-  here.
+  server tests against the base's `twenty-shared`. Measured: an `open`
+  36.5-59.4 s on arm64, 39.2-62.6 s on x86_64 (twenty-ui's vite build
+  the longest, 25.7-46.0 s); the workspace after setup 661,354,588 to
+  668,296,699 B. Two links the prepare puts into the root `node_modules`,
+  `.vite-temp` and `.vite`, point at `../.cache/vite-temp` and
+  `../.cache/vite`, not at the plan's `../.vite-temp` and `../.vite`: the
+  checkout's `.gitignore` ignores `.cache`, so what vite writes there is
+  no change to the tree.
+- **What setup executes is a runner path** (review run 1 of #295).
+  Setup runs in every pod after the fix is applied, so a file it
+  executes or a configuration it loads, if a fix could change or add it,
+  would let the fix change what builds the code the tests run.
+  `replica::twenty` runs every setup step again with a trace hook on
+  `NODE_OPTIONS`: every module a Node process loads (Node's
+  `module.registerHooks`, and `Module.prototype._compile` for a
+  configuration vite compiles in memory), the inputs of every bundled
+  vite configuration (the `sources` of the source map vite 8 writes
+  into it), and every workspace file read, found or looked up and
+  missing through `fs`. Measured, the same on both legs (17 steps, 18
+  Node processes; runs 49349497071 and 49377800816, the lookups in run
+  49457503766): 27 executed paths outside `node_modules`: the 18 vite
+  configurations and build helpers of the five built workspaces; 4
+  `package.json`; 1 source file, twenty-ui's
+  `src/utilities/utils/isDefined.ts`, which its vite configuration and a
+  build helper import; and the 4 files of twenty-shared's
+  `dist/translations` that lingui's configuration loads in step 2 and
+  step 1 builds from the 4 sources of `src/translations` that hold code
+  (`index.ts`, `constants/AppLocales.ts`, `constants/SourceLocale.ts`,
+  `utils/getLocaleTextDirection.ts`; its other two files are a type,
+  which the build erases, and a test). 7 configurations read: lingui's
+  (run through jiti), 5 tsconfig files and svgr's `.svgrrc.json`. 165
+  configuration names looked up and missing in 8 folders: postcss,
+  prettier, browserslist and svgr configurations, `.env` files,
+  `.config.*`, `lerna.json` and `deno.json`, 92 of them scripts.
+  `runner_paths` lists all of them by name but the 4 built files: the
+  18, the 5 sources, the 7, the 165, the names an extensionless import
+  resolves to before `.ts` (`.tsx` in rolldown's default order, which
+  bundles a vite configuration; `.mjs`, `.js` and `.mts` in vite's,
+  which builds a library; 36 for the 9 modules imported so), vite's
+  default configuration names before `vite.config.ts` in the 4 packages
+  that use the default (8), and 99 names a resolver finds first (review
+  run 2 of #295): rolldown 1.1.5 (native, so no `fs` hook sees it),
+  vite's `tryCleanFsResolve` and Node's `require` all try the bare name
+  of an import without an extension before any extension, so a fix that
+  adds an extensionless file beside one of the 9 replaces it. The 99 are
+  the bare names of the 9, and for every other file setup executes or
+  compiles and executes (the 5 sources), were it imported without an
+  extension, its bare name and the names with an
+  extension before its own in rolldown's order (`.tsx`, `.ts`, `.jsx`,
+  `.js`, `.json`), vite's `DEFAULT_EXTENSIONS` (`.mjs`, `.js`, `.mts`,
+  `.ts`, `.jsx`, `.tsx`, `.json`) or Node's (`.js`, `.json`, `.node`):
+  more than an import needs, since which imports name no extension is
+  not traced, and none of them a name a fix needs. 338 entries, 344
+  with the 6 of the test runner. The 4 built files are setup's own
+  output in every pod, so they are no runner path: the gates refuse an
+  open that adds a path at one (ADR-079, R2), and judge what the open
+  wrote instead: a fix that plants a file at such a path fails before
+  any run, as the build rewrites or removes it (R1), and so does one
+  whose open adds a path the base's open does not (R4). The trace
+  counts a path the pod's open wrote as judged by that check, not as
+  uncovered, and the pin test refuses a runner path beneath a `dist`
+  folder. A `package.json` needs none: the patch
+  policy refuses it in every fix (ADR-013). No source tree is listed:
+  every other file of the five packages stays open to a fix, and the
+  format's `twenty_runner_paths_cover_setup_inputs` checks the list by
+  name, each vite step against its configuration and the names found
+  before it, the bare names and the other names found before each of the
+  9 and of each listed source, and that no listed entry is a folder (a
+  name without an extension is the bare name of a listed file). The
+  library build's lookups are native, so neither the trace nor the pin
+  test sees a source an upstream import adds to what setup compiles and
+  executes: a pin bump reads the imports of the 5 sources again
+  (`isDefined.ts`'s importers in twenty-ui's build and the 4
+  `src/translations` files built into the `dist` lingui loads), adds
+  each new extensionless import to `TWENTY_EXTENSIONLESS` and each new
+  source with its names to `runner_paths`, where the pin test derives
+  the rest. Cost: a fix that touches one of the 5 sources is refused
+  before any pod, as one touching any runner path is (ADR-065, D2). At
+  the pin, `isDefined.ts` has 1 commit in its history and
+  `src/translations` 8 since 2025-03 (GitHub's commit list for the path
+  at the pinned commit). The trace makes the test fail when setup
+  executes, reads, finds or looks up and misses a configuration-like
+  path, or a name a resolver finds before a file setup executed (the
+  same derivation as above, also for a lookup vite makes through `fs`),
+  or jest's own process executes or looks up and misses a
+  configuration-like path, that no runner path covers, naming each
+  (screened, D7), so an import that an upstream bump adds fails the
+  replica's acceptance before it ships. What jest's process finds is not
+  judged: its crawl stats every file of the project and loads only its
+  configuration, which the reads show. Its workers' lines are not judged
+  either: a worker runs the test files and the code under test, which a
+  fix may change by design, and what it reads as configuration by name
+  is the transform's, `@swc/jest`'s `.swcrc` at the working directory
+  (the root, listed) and swc's own lookup of the `.swcrc` nearest to
+  each file it transforms, which is native, so the trace cannot see it;
+  jest's configuration reaches a worker from jest's process. A fix that
+  adds a `.swcrc` at any depth (in `packages/twenty-server/src/`, it
+  would override the server's for every spec beneath) is refused by name
+  instead, below. Code that runs at open can still write the tree; the
+  gates' check of what opening a pod wrote comes on top of this list,
+  see #288 (ADR-079). In the 14 runs above, every one of the 17 steps
+  traced on both legs, 0 paths uncovered.
+- **Configuration names swc and svgr look up are refused by name**, on
+  every replica (review run 2 of #295). swc (`@swc/core` under
+  `@swc/jest` 0.2.39, which calls `transformSync` without `swcrc:
+  false`) merges the `.swcrc` nearest to each file it transforms, so a
+  new one in a folder of specs changes how they are compiled, and svgr
+  (`@svgr/core` 8.1.0) calls cosmiconfig 8.3.6's `search` from the folder
+  of every SVG it builds, so a new folder holding an SVG and a
+  `.svgrrc.js` that twenty-ui's sources import runs code in setup's
+  build. Neither name can be listed: a runner path names a file, and
+  these may be added in any folder. So the verifier refuses, in the
+  reproduction test and in the fix before any pod, a change at
+  `.swcrc`, at svgr's search places (`.svgrrc` without and with `.json`,
+  `.yaml`, `.yml`, `.js`, `.ts`, `.cjs`, `.mjs`; `svgr.config.js`,
+  `.ts`, `.cjs`, `.mjs`; and beneath a `.config` folder `svgrrc` with the
+  same eight forms) or at a `.config` name itself, at any depth, and a
+  base symlink there (`runner_paths.rs`, `TOOL_CONFIG_NAMES`), as it
+  refuses babel-plugin-macros's names (ADR-065, D5). svgr's
+  `package.json` key needs nothing: a `package.json` is refused already.
+  On every replica, not only those whose setup runs swc or svgr: these
+  are names only those tools read, so a fix that needs one adds tool
+  configuration rather than fixing a bug, and a condition on the
+  replica would leave open a repository whose tests a jest transform
+  runs through swc without any `.swcrc` the configuration names. The
+  base's own `.swcrc` files (the server's, and twenty-emails', which swc
+  takes for that workspace's built files the specs import) stay read;
+  a fix cannot change them. TypeScript's configuration names are
+  refused the same way (review run 3 of #295): vite 8.1.6's library
+  build compiles each file with the `tsconfig.json` nearest to it
+  (rolldown 1.1.5, natively, so the trace cannot see the lookup), and
+  one added beside a source that setup builds and lingui's configuration
+  loads, with `verbatimModuleSyntax` on, keeps a type-only import, so a
+  file no runner path names (twenty-shared's
+  `src/translations/types/TextDirection.ts`) is built into `dist` and
+  executed in setup, code a fix chose. `tsconfig.json`, `jsconfig.json`
+  and `tsconfig.<name>.json` (another name can be the nearest file's
+  `extends`) are refused at any depth on every replica, as the code
+  checks already refused them on a replica that declares checks
+  (ADR-075). Cost: an honest fix that adds or changes a TypeScript
+  configuration at any depth is refused, on any replica; one that needs
+  it is a build change rather than a bug fix. The other configurations setup's
+  tools find near a file were checked on the pinned versions in review
+  run 3: svgr's JSX step runs babel with `babelrc: false` and
+  `configFile: false`, no `.swcrc` or inline swc options set `env`, so
+  swc reads no browserslist configuration, and postcss's and
+  browserslist's lookups go through `fs`, where the trace saw them only
+  in the 8 folders the 165 names cover. The same names bind what a
+  pod's open writes (ADR-079, rule R6 in `open_writes.rs`, next to its
+  R1 to R5, over the export's additions and the nodes it skips
+  together, as R2, R3 and R5 read them, ADR-089): the gates refuse an
+  open that adds one beside files of the checkout, in every pod, B
+  included, since setup's own write there
+  configures the code beneath as a fix's would; one in a folder the
+  checkout has no path beneath (for a name in `.config/`, the folder
+  above it) passes, as R3 lets a generated `package.json` pass, since
+  it configures generated files only, and after pod B R4 still requires
+  the path of B's open.
+- **Prepare pod**: the plan's derivation, which the limits keep:
+  workspace = checkout 576,311,296 + `node_modules` 2,735,706,112 + tools
+  544,768 + setup output 17,971,237 = 3,330,533,413 B, so 4 GiB; `/tmp`
+  peak 6,068,161,511 B (dev host), so 7 GiB; inodes 61,325 checkout +
+  218,368 sealed = 279,693, so 400,000; memory: 4 GiB + 7 GiB + 64 MiB =
+  11,878,268,928 B for the storage check and the worst sum of the sampled
+  peaks 12,369,019,916 B, so 13 GiB (13,958,643,712 B). Measured:
+  memory.peak 11,043,475,456-11,234,394,112 B on arm64 and
+  11,016,282,112-11,395,637,248 B on x86_64, at most 81.6 % of the 13 GiB;
+  the checkout's workspace 631,049,213-637,991,324 B.
+- **Seal**: measured 218,374 nodes on arm64 and 218,376 on x86_64 (21.8 %
+  of ADR-057's 1,000,000 and 54.6 % of the 400,000 inodes);
+  2,066,806,848 B and 2,088,734,304 B (45.4 % and 45.9 % of
+  4,553,967,296), 2,625,519,616 B and 2,647,461,888 B in 4 KiB pages
+  (61.1 % and 61.6 % of the 4 GiB workspace); disk charge (ADR-064)
+  3,777,811,584-3,777,814,784 B and 3,800,450,816-3,800,473,984 B, 29.3 %
+  and 29.5 % of 12 GiB per layer, against the plan's estimate of about
+  3,624,989,440 B.
+- **Run pod**: the plan's derivation, which the limits keep: workspace
+  639,405,826 B, so 1 GiB; `/tmp` = jest's cache 301,427,645 + the
+  report 6,773,818 = 308,201,463 B, so 1 GiB; inodes 61,325 + 8,080 + a
+  few, so 100,000; memory 7,510,681,337 B, so 10 GiB. Measured: the
+  workspace after setup 661,354,588-668,296,699 B, above the derivation
+  (the setup builds' output) and at most 62.2 % of the 1 GiB, so the
+  limit holds; the pod running the baseline peaked at
+  7,252,627,456-8,508,514,304 B on arm64 and
+  7,537,827,840-8,330,571,776 B on x86_64, at most 79.2 % of the 10 GiB;
+  the scratch files' pod at 2,579,709,952-2,714,828,800 B; the report
+  6,751,351-6,766,931 B of 16 MiB; the baseline's output at most 68,814 B
+  of 4 MiB.
+- **Baseline**: 15,942 cases in 2,257 files, 15,927 passed, 0 failed,
+  0 errored, 15 skipped, exit 0, in every run, read whole: 218.5-423.0 s
+  on arm64 and 304.9-535.6 s on x86_64, with 49-57 memory restarts (D4)
+  each, the slowest restart's exit 1,207 ms and the slowest at the end
+  of a run 184 ms. In the first measurement the same counts held in every run read
+  whole, and run 1 on arm64 was green and its report refused (D4). 559
+  cases in 85 marked files, none failed. The plan's 4 failures on the dev
+  host did not recur in a pod; no exclusion on either leg. Forced exits
+  (D4): 0 in all 406 suite runs (29 per run). The other steps: a
+  `File` run 1.3-2.6 s, the slowest single test 6.8-12.2 s, a `close`
+  0.1-0.4 s.
+- **The fix gate's time**, an estimate from those step times (no gate
+  ran on Twenty): pods B, T, F, T2 and F2 (ADR-074) are 5 opens, 2
+  baselines (B and F), 6 `File` runs (R and C on T, A and A' on F, T2,
+  F2) and 5 closes, with no data copy and no excluded file: 5 × 36.5 +
+  2 × 218.5 + 6 × 1.3 + 5 × 0.1 = 627.8 s to 5 × 62.6 + 2 × 535.6 + 6 ×
+  2.6 + 5 × 0.4 = 1,401.8 s, 10.5 to 23.4 minutes on a fix that passes,
+  against 7.6-15.1 for Cal.diy (ADR-074, D4). The baselines are 70-76 %
+  of it, the opens' setup builds 22-29 %.
+- **`min_passed`**: 15,927, exact: equal in 3 runs per leg on both legs
+  (Documenso's rule), not 99 % of the lowest count (Cal.diy's rule, which
+  only applies when the counts differ).
 
 ### D7. Licence
 
@@ -382,6 +656,13 @@ carries no failure text and nothing of a marked file but counts: part 2's
 redacted output prints no command output of a `Verify` pod, only the
 variant of an adapter error whose detail holds such output, no failure
 text of any report, and a count line for failed cases in marked files.
+A path a pod's open wrote is counted, never named, in the setup and test
+traces and in ADR-079's open check: a build's output carries the name of
+its source, which can be a marked file (twenty-shared's build writes one
+output per source).
+The list of marked files is made on the runner from the fetched checkout
+before anything runs, not in a pod as the plan had it: the screen needs it
+before the first line a pod's work could print.
 Residual: case names of unmarked files are printed, and an `it.each` row
 named from a constant of marked code can carry that value.
 
@@ -399,9 +680,13 @@ named from a constant of marked code can carry that value.
 - The guard rests on jest-worker 29.7.0's internals: another version
   fails every run until the guard is checked against it (D4).
 - A test file can still forge its own result in its worker (ADR-065's
-  known limit (2)), a destructured `test.failing` reads passed
-  (known limit (1) in effect), and a rejection due after jest-worker's
-  force-exit delay never runs (D4's known limit, until part 2's count).
+  known limit (2)), and a destructured `test.failing` reads passed
+  (known limit (1) in effect).
+- A run in which jest-worker force-exits a worker is red (D4): a jest
+  replica whose suite leaves a handle open past the delay needs that
+  handle closed. Twenty's runs force-exited none.
+- A case name with a character XML 1.0 cannot hold reads with U+FFFD in
+  its place, so a single test on it is not green (D4).
 - The configuration carries a lockfile in a step's environment; a reporter
   update means a new lockfile there.
 
@@ -410,8 +695,8 @@ named from a constant of marked code can carry that value.
 - **A reporter of our own written into the configuration** for the whole
   report (D1): more code to own and review than pinning a published
   reporter whose report the reader already takes; the guard of D4
-  changes one status, ends a file whose worker exited and writes
-  nothing.
+  changes one status, replaces characters XML 1.0 cannot hold, ends a
+  file whose worker exited, fails a forced exit and writes no file.
 - **jest's `--json` output instead of JUnit**: a second reader and a
   second layout rule in a crate on the always-review list, for no case the
   JUnit report misses (D4).
