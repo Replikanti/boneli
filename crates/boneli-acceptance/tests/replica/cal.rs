@@ -9,7 +9,7 @@
 
 use boneli_app::{CodeCheck, TestCase};
 
-use super::code_checks::CodeCheckProbes;
+use super::code_checks::{CodeCheckProbes, FixProbeCases, GapCases, Guard, LintTool};
 use super::driver::{Checks, DataChecks, Probe, Runner, end_to_end};
 use super::unhandled::FrameProbe;
 
@@ -96,9 +96,14 @@ pub(super) fn cal_diy() {
                 plants: &PLANTS,
                 // The guard step of `cal-diy.toml` (ADR-075, known limit
                 // 4), right before `prisma generate`.
-                guarded_link: ("packages/prisma/.env", "../../.env"),
-                guard_step: 1,
-                traced_step: "generate",
+                guard: Some(Guard {
+                    link: "packages/prisma/.env",
+                    target: "../../.env",
+                    step: 1,
+                }),
+                trace: Some("generate"),
+                // Setup's first step makes it.
+                setup_marker: ".vite-temp",
                 // ADR-058 D10, ADR-071: before the checks.
                 passed_before: &[("timezone", 62), ("integration", 114), ("unit", 4_128)],
                 // The projects of the typecheck's loop in `cal-diy.toml`.
@@ -112,6 +117,45 @@ pub(super) fn cal_diy() {
                     "packages/embeds/embed-react",
                     "packages/embeds/embed-snippet",
                 ],
+                // The paths of Biome's lint command in `cal-diy.toml`,
+                // in its order: the print limit's file goes to the first.
+                lint_scope: &[
+                    "apps/web",
+                    "packages/app-store",
+                    "packages/coss-ui/src",
+                    "packages/embeds/embed-core/src",
+                    "packages/embeds/embed-react/src",
+                    "packages/embeds/embed-snippet/src",
+                    "packages/features",
+                    "packages/lib",
+                    "packages/testing",
+                    "packages/trpc",
+                    "packages/ui",
+                ],
+                lint_tool: LintTool::Biome,
+                // `tsc --build --force` in setup (ADR-080, D3).
+                setup_compiled: Some("packages/platform/types/"),
+                fix_probe: Some(FixProbeCases {
+                    // The first place-rule TypeScript file under each: one
+                    // under no lint path and in no typecheck project, one
+                    // under both (ADR-084, D7).
+                    places: &[
+                        ("apps/api/v2/", &[]),
+                        (
+                            "packages/app-store/",
+                            &[CodeCheck::Lint, CodeCheck::Typecheck],
+                        ),
+                    ],
+                    test_file: "packages/boneli-probe/repro.test.ts",
+                    gaps: Some(GapCases {
+                        unread: "apps/api/v2/",
+                        read: "packages/app-store/",
+                        added_unread: "apps/api/v2/boneli-added.ts",
+                        // More than 20, Biome's default print limit
+                        // (ADR-091, A2).
+                        many_lint_errors: 25,
+                    }),
+                }),
             }),
             gates: None,
             // Every run loads the configuration.
