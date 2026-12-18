@@ -3895,25 +3895,33 @@
     "core"
    ],
    "manual": false
+  },
+  {
+   "issue": 370,
+   "title": "Flaky host test a_service_without_the_group_kill_fails_the_check: a keeper gap panics before the group-kill settle",
+   "epic": null,
+   "order": 153,
+   "state": "claimed",
+   "owner": "80bf9b4c",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
+   "parked": null,
+   "pr": null,
+   "note": "",
+   "updated_at": "2026-12-18T23:41:43+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T08:36:07+00:00",
-   "issue": 354,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-18T09:56:02+00:00",
-   "issue": 15,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "e187ff77",
-   "note": "PR A #297, port #317, PR B #311 merged. Dev-host qualification 12-18 09:05 on a quiet host: misses the bar (counted 415-550 s vs 365; spam-booking 5 s CI timeout red in 4 of 5 runs; CI 223-228 s). Waiting on operator: VM decision. Then PR C."
-  },
   {
    "at": "2026-12-18T09:56:11+00:00",
    "issue": 354,
@@ -4297,6 +4305,22 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #367 open"
+  },
+  {
+   "at": "2026-12-18T23:41:43+00:00",
+   "issue": 370,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-18T23:41:43+00:00",
+   "issue": 370,
+   "from": "ready",
+   "to": "claimed",
+   "by": "80bf9b4c",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4328,10 +4352,11 @@
   357,
   359,
   360,
-  368
+  368,
+  370
  ],
  "xopen": [],
- "updated_at": "2026-12-18T22:56:19+00:00",
+ "updated_at": "2026-12-18T23:41:43+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
