@@ -1,7 +1,7 @@
 # ADR-101: The per-fix probe reads the module configuration
 
-- Status: proposed
-- Date: 2026-12-18
+- Status: accepted
+- Date: 2026-12-19
 
 #347. ADR-091 D4 gives every unchanged file a fix stopped importing a
 pod of its own, a U pod, so a check that no longer reads that file is
@@ -63,7 +63,11 @@ file; (2) what the probe does not model fails closed; (3) a dropped
 target setup changed is `Unknown`, not `SetupChangedPlace`; (4) the
 `allowJs` walk to the TypeScript files behind a `.js` target, each with
 a pod of its own; (5) a repaired import stays `Unknown`, and this ADR
-states why.
+states why. At STOP 2 (2026-12-18), on the measured cost of decision 2
+(129 of 300 Cal.diy fixes, Consequences), the operator scoped the gap of
+an external base to what its configuration compiles, where that
+configuration's own closure sets `include` or `files`, and left how the
+other gaps are scoped to this ADR (D1, "Gaps").
 
 ## Decision
 
@@ -126,16 +130,54 @@ for every fix.
   entry, not its path: `Unknown(DroppedUnplantable)`.
 - **Gaps.** What the probe does not model makes every probed check
   `Unknown(DroppedUnplantable)` on a fix that drops a specifier or adds
-  a script (decision 2): `rootDirs` with two or more folders,
-  `moduleSuffixes` with an entry other than `""`, a closure file the fix
-  changes or removes (a fix cannot change a discovered configuration,
-  the code-check name rule refuses it, but an `extends` target may have
-  any name), and an unreadable configuration: a file missing, over the
-  size bound, not parsable, not an object, reached again by a cycle, an
-  option of the wrong type, a `paths` key or target with two `*`, an
-  `extends` that resolves to no tracked file (an external base), or a
+  a script (decision 2), wherever in the tree it does so: `rootDirs`
+  with two or more folders, `moduleSuffixes` with an entry other than
+  `""`, a closure file the fix changes or removes (a fix cannot change a
+  discovered configuration, the code-check name rule refuses it, but an
+  `extends` target may have any name), and an unreadable configuration:
+  a file missing, over the size bound, not parsable, not an object,
+  reached again by a cycle, an option (`include` and `files` among
+  them) of the wrong type, a `paths` key or target with two `*`, or a
   configuration name the base holds as a link, a gitlink or an
-  uncitable path.
+  uncitable path. The first such gap ends the reading.
+- **An external base** (an `extends` that resolves to no tracked file:
+  a package no tracked manifest holds, a missing path, an absolute
+  path; STOP 2). `tsc` takes `include` and `files` from the child when
+  the child sets them, each apart, and every other option from the
+  base when the child does not set it; a child's `paths` replaces the
+  base's whole, and so does its `baseUrl`. So the base can still give
+  `rootDirs`, `moduleSuffixes`, `baseUrl`, `paths` where the child sets
+  none, and the module rules of every file the configuration compiles,
+  and it can name what it compiles only where the child's closure (the
+  configuration and the tracked files of its `extends` chain) sets
+  neither `include` nor `files`. The gap is therefore:
+  - **tree-wide** where that closure sets neither, or where one of its
+    `include` or `files` values cannot be bounded (absolute, a scheme
+    or a drive, a `\`, which `tsc` reads as `/`, a climb above the
+    root, or a `..` after a wildcard, which can lead anywhere);
+  - else **scoped**: its scope is the configuration's folder and, for
+    every `include` and `files` value of the closure, taken from the
+    folder of the file that sets it (`${configDir}` the
+    configuration's folder), the components before the first that holds
+    `*` or `?`. A file at or beneath a scope may be compiled under
+    options the probe did not read. A fix is
+    `Unknown(DroppedUnplantable)` when it drops a specifier in a file
+    there (the import that configuration resolves), adds a script or a
+    link there (a file its options may let take an import's
+    resolution), or has a dropped target there, also one the `allowJs`
+    walk (D3) reaches (an edge into what it compiles, whose other edges
+    the probe cannot resolve). An edit there that drops no specifier and
+    adds nothing changes no import of that configuration, so it counts
+    for nothing: every import it keeps resolves as on the base under any
+    options. A scoped gap does not end the reading, and the
+    configuration's own `baseUrl` and `paths` join the union as any
+    other's.
+  The other gaps stay tree-wide: `rootDirs` reaches folders the
+  configuration's scope does not hold (an added file in one may take an
+  import in another), `moduleSuffixes` sits in a configuration the
+  probe read whole and costs nothing on any measured base, a changed
+  closure file is the fix's own choice, and an unreadable file shows no
+  `include` to bound it.
 
 ### D2. A dropped target setup changed (case 2)
 
@@ -212,40 +254,60 @@ folders, where even a `TS2307` line would say nothing.
   U pods and more `TooManyDropped`; the configuration is read on every
   gated fix.
 - **The cost depends on the base's configuration** (Record). On the 300
-  recent Cal.diy fix commits of ADR-091's Record: 129 inconclusive
-  (43.0 %, from 14 on `main`). 122 of the 300 parents hold
+  recent Cal.diy fix commits of ADR-091's Record: 15 inconclusive
+  (5.0 %, from 14 on `main`). 122 of the 300 parents hold
   `companion/tsconfig.json` (an Expo app Cal.diy carried from
   2025-12-03 to 2026-02-16), which extends `expo/tsconfig.base`, a file
-  of an npm package that no tracked file holds: an external base, so
-  every fix on those parents is `Unknown`. With that one file out of the
-  trees, as at the pinned commit, which holds none: 15 (5.0 %). The
-  one new commit there, `397bf3cc`, drops `@calcom/lib/server/i18n`,
-  which `packages/platform/libraries/tsconfig.json` maps to that
-  package's `i18n.ts`; that file holds an `eslint-disable` range, which
-  the place rules refuse, so the fix is `Unplantable` where `main` let
-  it pass with that file unseen. Any repository whose configuration
-  extends a package (`@tsconfig/node20`, `expo/tsconfig.base`) or holds
-  a broken fixture `tsconfig.json` makes every gated fix inconclusive.
+  of an npm package that no tracked file holds, and sets its own
+  `include`: a gap scoped to `companion/` and its `include` roots. 5 of
+  those 122 fixes change files there; 2 add a script there and are
+  `Unknown` (both already inconclusive without the gap), 3 edit files
+  there and drop no import there and are judged on their evidence. With
+  every gap tree-wide, as first built, the count was 129 (43.0 %); with
+  any change in the scope counted, 18. The one new inconclusive commit,
+  `397bf3cc`, drops `@calcom/lib/server/i18n`, which
+  `packages/platform/libraries/tsconfig.json` maps to that package's
+  `i18n.ts`; that file holds an `eslint-disable` range, which the place
+  rules refuse, so the fix is `Unplantable` where `main` let it pass
+  with that file unseen. A repository whose configuration extends a
+  package and sets no `include` or `files` of its own (the base may
+  supply them), or that holds a broken fixture `tsconfig.json`, still
+  makes every gated fix inconclusive.
 - A configuration the probe models over-approximates what one program
   resolves (the union, decision 1): an honest fix can get a pod for a
   file no program reads through that import, which costs a slot and
   can make it `TooManyDropped`, never a pass.
 - **Known limits.**
-  1. Every fix on a base with an external `extends`, `rootDirs`, a
-     `moduleSuffixes` entry or an unreadable configuration is
-     inconclusive (decision 2), wherever in the tree that configuration
-     sits. On Cal.diy's history that is 122 of 300 parents (above).
-  2. What ADR-091 known limit 6 names beyond the configuration stays:
+  1. Every fix on a base with `rootDirs`, a `moduleSuffixes` entry, an
+     unreadable configuration or an external `extends` under a closure
+     without its own `include` or `files` is inconclusive (decision 2),
+     wherever in the tree that configuration sits. On Cal.diy's history
+     that is none of the 300 parents.
+  2. A scoped gap trusts that the configuration compiles nothing outside
+     its scope under the base's options, and that the base adds no
+     folder to its module rules. It can: a file outside that a file
+     inside imports joins the program and resolves its imports under
+     those options, and a base's `rootDirs`, its `paths` where the child
+     sets none, its own `files` or `include` written with
+     `${configDir}` or climbing out of its package can reach the tree
+     beside the scope, so an added file there could take an import of a
+     file inside. The probe cannot see either: the base is what it
+     cannot read. On Cal.diy (Record) no file of `companion/` imports a
+     file outside it or a workspace package at any of the 122 parents,
+     and `companion/tsconfig.json` sets its own `baseUrl` and `paths`,
+     which replace the base's; whether `expo/tsconfig.base` sets
+     `rootDirs` or `files` is not read (an npm file, never fetched).
+  3. What ADR-091 known limit 6 names beyond the configuration stays:
      a specifier written with an escape, a file loaded by `///
      <reference path>` (4 at Cal.diy's pinned commit, 2 of them to one
      tracked declaration file) or through a link the fix replaces, and
      a tracked file only a generated file imports. Imports of files
      setup generates (`@calcom/prisma/enums`, 430 importers at the pin)
      stay `Unknown` (ADR-091 known limit 4).
-  3. The importer scan (`resolve_specifier`) reads no configuration: it
+  4. The importer scan (`resolve_specifier`) reads no configuration: it
      finds an importer by the specifier's text, as before.
-  4. A repaired import stays `Unknown` (D5): 3 of 300.
-  5. The `allowJs` walk sees what `import_specifiers` sees: a `require`
+  5. A repaired import stays `Unknown` (D5): 3 of 300.
+  6. The `allowJs` walk sees what `import_specifiers` sees: a `require`
      of a computed string names nothing, and the walk reaches through it
      no more than the scan does.
 
@@ -261,19 +323,23 @@ folders, where even a `TS2307` line would say nothing.
 - **`Unknown` for every dropped `.js` target in a TypeScript-only tree**
   (decision 4): one predicate, but no verdict where a walk gives one.
 - **Evidence for a repaired import** (decision 5): D5.
-- **Scoping a gap to the folder of its configuration** (not offered at
-  STOP 1; for STOP 2): a configuration's `include` and an external
-  base's options decide which files it compiles, and the external base
-  is exactly what the probe cannot read, so the scope is an estimate:
-  of the 122 fixes on parents with the Expo app, 5 change files under
-  `companion/`, 2 of them already inconclusive on `main`, so about 18
-  of 300 (derived, not measured with a harness).
+- **Every gap tree-wide** (decision 2 as first built): 129 of 300 on
+  Cal.diy's history, every fix on a base whose configuration extends a
+  package; the operator scoped the external base at STOP 2.
+- **Any change in the scope counted**: 18 of 300, the 3 more being
+  fixes that edit files in `companion/` and drop no import there; such
+  an edit changes no resolution of that configuration, so it adds no
+  claim the probe cannot back.
+- **Scoping `rootDirs`, `moduleSuffixes` and unreadable files too**:
+  `rootDirs` joins folders outside any scope, an unreadable file shows
+  no scope, and none of the 300 parents has either, so scoping them buys
+  nothing measured for an unsound rule.
 
 ## Accept when
 
-The operator decides at STOP 2 of #347 on the measured cost of decision
-2 on Cal.diy's history (Consequences): kept as it is, the ADR is
-accepted as written.
+Accepted at STOP 2 of #347 (2026-12-18): the operator scoped the gap of
+an external base, on condition that the 300-commit measurement stays at
+or under 17; it gave 15 (Record).
 
 ## Record
 
@@ -296,12 +362,17 @@ first implementation took as `src/x.ts` and now takes both.
 **Honest cost** (AC 4; the 300 most recent non-merge Cal.diy commits
 titled as fixes before the pinned commit, at most 25 files each, first
 added or changed test file as the reproduction test; harness outside the
-tree, as for ADR-091): `main` reproduces 14. This change: 129; 122
-parents carry the Expo app's external base and are `Unreadable`, 178
-read their configuration whole (37 to 40 files, 62 `paths` entries and
-15 `baseUrl`s at the newest parent). With the Expo app's configuration
-left out of the trees: 15, every parent read whole, the one change
-`397bf3cc` (Consequences). None of the 300 drops a `.js` target, so no
+tree, as for ADR-091): `main` reproduces 14. This change: 15, the same
+15 commits as with the Expo app's configuration left out of the trees;
+122 parents carry its external base with its own `include`, a gap
+scoped to `companion/`, `companion/.expo/types`,
+`companion/expo-env.d.ts` and `companion/nativewind-env.d.ts`; 178 read
+their configuration whole (37 to 40 files, 62 `paths` entries and 15
+`baseUrl`s at the newest parent). The first build, every gap
+tree-wide: 129. No `companion/` file at any of the 122 parents imports
+a file outside `companion/` by a relative specifier or names a
+workspace package (a scan of every import line of its scripts against
+the names of the tracked manifests outside it). None of the 300 drops a `.js` target, so no
 fix walks a conduit. The most reads one fix makes before the scan: 186.
 Case 2 costs nothing on Cal.diy (derived): its replica acceptance
 requires setup to write runner paths only, and a dropped target at a
@@ -310,7 +381,13 @@ runner path is refused by the place rules already.
 **Tests.** Every case of the plan's edge-case list was written before
 the code; 17 of 21 gate-level tests failed on `main`'s code as expected
 (a file left unseen, `Passed`, where a pod or `Unknown` was due), 4
-passed there and pin behaviour that stays.
+passed there and pin behaviour that stays. The scoped gap of STOP 2
+added 7 gate-level tests before its code: 4 failed on the first build
+(a fix outside the scope `Unknown`, an edit in the scope that drops
+nothing `Unknown`, the reading ended at a scoped gap, the walk's control
+outside the scope `Unknown`), 3 passed there and pin what stays
+(`Unknown` inside a scope, tree-wide without a bounded `include`, the
+other gaps tree-wide).
 
 **Mutants** (hand-applied, 22 of 22 killed, each by the named test):
 no `paths` targets in `resolve_import` (`resolve_import_reads_paths_table`,
@@ -337,4 +414,17 @@ conduit reads not counted, and conduits read twice (`conduit_walk_table`,
 `allow_js_conduit_reads_share_the_bound`); a `#` specifier with no
 match named (`resolve_subpath_imports_table`); an empty capture's
 literal `*` dropped (`resolve_import_reads_paths_table`); `${configDir}`
-not replaced (`config_closure_table`).
+not replaced (`config_closure_table`). For the scoped gap, 16 of 16
+killed: made tree-wide (`external_base_with_include_scopes_the_gap`);
+no scope kept, `include` roots dropped, the configuration's folder
+dropped (`external_base_gap_covers_its_scope`,
+`external_base_scopes_table`); no check that the closure bounds what it
+compiles, no `..`-after-wildcard check
+(`external_base_without_a_bounded_include_is_tree_wide`); no backslash
+check, roots of the leaf file only, the external base seen on the leaf
+only (`external_base_scopes_table`); a wrong-typed `include` passed over
+(`config_gaps_table`); scope by plain prefix, the drop in a scope not
+counted, the addition there not counted, any change there counted, a
+dropped target there not counted (`scoped_gap_table`,
+`external_base_gap_ignores_an_edit_that_drops_nothing_there`); the
+walk's check removed (`allow_js_walk_into_a_scoped_gap_is_unknown`).

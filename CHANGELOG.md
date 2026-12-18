@@ -3257,7 +3257,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   classes by exact text, and an allowance that acknowledges nothing is
   refused.
 - The per-fix probe reads the module configuration (#347, ADR-101,
-  proposed): when a fix drops an import or adds a script or a link, the
+  accepted): when a fix drops an import or adds a script or a link, the
   probe reads the base's `tsconfig.json`, `jsconfig.json` and
   `tsconfig.<name>.json` files with their `extends` and `references`
   (`tsconfig::module_config`, comments and trailing commas allowed) and
@@ -3270,17 +3270,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   script at an unscoped package's name under a `baseUrl` is
   `Unknown(DroppedUnplantable)` (`takes_a_bare_package_name`); so is
   every fix that drops an import or adds a script on a base whose
-  configuration the probe cannot rely on (`ConfigGap`: unreadable, an
-  external `extends`, `rootDirs` with two or more folders,
-  `moduleSuffixes` other than `""`, a closure file the fix changes). A
+  configuration the probe cannot rely on (`ConfigGap`: unreadable,
+  `rootDirs` with two or more folders, `moduleSuffixes` other than `""`,
+  a closure file the fix changes, an external `extends` under a
+  configuration that sets no `include` or `files` of its own). An
+  external `extends` under one that does is scoped to its folder and
+  those values' roots (`ModuleConfig::gap_scopes`): only a fix that
+  drops an import in a file there, adds a script or a link there or
+  stops importing a file there is `Unknown`. A
   dropped target setup changed is `Unknown(DroppedUnplantable)` for a
   check after setup (judge row 2b), and in a TypeScript-only tree with
   the typecheck probed a dropped `.js` target is walked to the
   TypeScript files behind it, each a dropped target of its own
   (`Conduits`). A repaired import stays `Unknown`. Measured on 300 recent
-  Cal.diy fix commits: 129 inconclusive, from 14, as 122 parents carry an
-  Expo app whose configuration extends `expo/tsconfig.base`; 15 with that
-  file left out, as at the pinned commit.
+  Cal.diy fix commits: 15 inconclusive, from 14 (122 parents carry an
+  Expo app whose configuration extends `expo/tsconfig.base` with its own
+  `include`; with every gap tree-wide it was 129).
 
 ### Changed
 

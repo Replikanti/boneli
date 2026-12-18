@@ -10292,6 +10292,12 @@ type Held = [(&'static str, &'static [u8])];
 /// A named shape of a #347 test's base files.
 type Shape<'a> = (&'a str, Vec<(&'static str, &'a [u8])>);
 
+/// A #347 test's base files beyond [`gate_347`]'s.
+type Holding<'a> = Vec<(&'static str, &'a [u8])>;
+
+/// A #347 test's fix: each path's new bytes, `None` removed.
+type Fixing<'a> = Vec<(&'static str, Option<&'a [u8]>)>;
+
 /// A gate on [`Gate::excluding`]'s base plus `holding`, whose fix makes
 /// each change of `fix`, leaves `lib/sum.js` and adds `conf/skip.txt`,
 /// the switch [`probe_dropping`] hides a file by (#347).
@@ -10756,6 +10762,325 @@ fn fix_changing_an_extends_target_is_unknown() {
         );
         assert_ne!(outcome, GateOutcome::Pass);
         assert!(probe_paths(&calls).is_empty());
+    }
+}
+
+/// An app configuration that extends an external base and sets its own
+/// `include` (Cal.diy's `companion/tsconfig.json` shape, #347 STOP 2).
+const EXPO_APP: &[u8] = br#"{
+  "extends": "expo/tsconfig.base",
+  "compilerOptions": {"baseUrl": ".", "paths": {"@/*": ["./*"]}},
+  "include": ["**/*.ts", "**/*.tsx"]
+}"#;
+
+/// The base files of a fix that drops `./a` from `companion/x.ts`.
+const HOLD_APP_A: [(&str, &[u8]); 2] = [
+    ("companion/a.ts", TS_X),
+    (
+        "companion/x.ts",
+        b"import { n } from './a';\nexport const m = n;\n",
+    ),
+];
+
+/// Asserts that both checks are `Unknown(DroppedUnplantable)` with no
+/// probe pod and the gate does not pass.
+fn assert_unknown(gate: &Gate, name: &str) {
+    let (checks, outcome, calls) = probed(gate, |r| r);
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (DROPPED_UNPLANTABLE, DROPPED_UNPLANTABLE),
+        "{name}"
+    );
+    assert_ne!(outcome, GateOutcome::Pass, "{name}");
+    assert!(probe_paths(&calls).is_empty(), "{name}");
+}
+
+/// STOP 2 of #347: an external base under a configuration whose own
+/// closure sets `include` or `files` leaves a gap scoped to what that
+/// configuration compiles (its folder and what its `include` and `files`
+/// reach). A fix outside passes on its evidence; on the PR's first build
+/// every fix on such a base was `Unknown`, 122 of 300 Cal.diy fixes.
+#[test]
+fn external_base_with_include_scopes_the_gap() {
+    let files_only: &[u8] = br#"{"extends": "expo/tsconfig.base", "files": ["index.ts"]}"#;
+    let in_local_base: &[(&'static str, &[u8])] = &[
+        ("companion/tsconfig.json", br#"{"extends": "./base.json"}"#),
+        (
+            "companion/base.json",
+            br#"{"extends": "expo/tsconfig.base", "include": ["src"]}"#,
+        ),
+    ];
+    let shapes: [Shape<'_>; 3] = [
+        ("include", vec![("companion/tsconfig.json", EXPO_APP)]),
+        ("files", vec![("companion/tsconfig.json", files_only)]),
+        ("include from a local base", in_local_base.to_vec()),
+    ];
+    for (shape, config) in &shapes {
+        let mut holding = config.clone();
+        holding.extend(HOLD_A);
+        let gate = gate_347(&holding, &DROP_A);
+        let (checks, outcome, calls) = probed(&gate, |r| r);
+        assert_eq!(
+            (checks.lint, checks.typecheck),
+            (passed(1), passed(1)),
+            "{shape}"
+        );
+        assert_eq!(outcome, GateOutcome::Pass, "{shape}");
+        assert_eq!(
+            probe_paths(&calls),
+            pods_of(&["lib/x.js", "lib/a.js"]),
+            "{shape}"
+        );
+    }
+}
+
+/// STOP 2 of #347: inside the scope of an external base's gap, a fix that
+/// drops an import (its importer there), adds a script, or drops an
+/// import of a file there from outside is `Unknown`; so is one in a
+/// folder the configuration's `include` reaches outside its own.
+#[test]
+fn external_base_gap_covers_its_scope() {
+    let reaching: &[u8] = br#"{
+      "extends": "expo/tsconfig.base",
+      "include": ["**/*.ts", "../shared/**/*.ts"]
+    }"#;
+    let drop_in_app: Vec<(&'static str, Option<&[u8]>)> =
+        vec![("companion/x.ts", Some(b"export const m = 1;\n"))];
+    let add_in_app: Vec<(&'static str, Option<&[u8]>)> =
+        vec![("companion/new.ts", Some(b"export const k = 2;\n"))];
+    let drop_out_of_app: Vec<(&'static str, Option<&[u8]>)> =
+        vec![("companion/z.ts", Some(b"export const m = 1;\n"))];
+    let drop_into_app: Vec<(&'static str, Option<&[u8]>)> =
+        vec![("lib/y.ts", Some(b"export const m = 1;\n"))];
+    let drop_in_shared: Vec<(&'static str, Option<&[u8]>)> =
+        vec![("shared/x.ts", Some(b"export const m = 1;\n"))];
+    let cases: [(&str, &[u8], Holding<'_>, Fixing<'_>); 5] = [
+        (
+            "importer in the folder",
+            EXPO_APP,
+            HOLD_APP_A.to_vec(),
+            drop_in_app,
+        ),
+        (
+            "importer in the folder, target outside",
+            EXPO_APP,
+            vec![
+                ("lib/b.ts", TS_X),
+                (
+                    "companion/z.ts",
+                    b"import { n } from '../lib/b';\nexport const m = n;\n",
+                ),
+            ],
+            drop_out_of_app,
+        ),
+        (
+            "script added in the folder",
+            EXPO_APP,
+            HOLD_APP_A.to_vec(),
+            add_in_app,
+        ),
+        (
+            "target in the folder",
+            EXPO_APP,
+            vec![
+                ("companion/a.ts", TS_X),
+                (
+                    "lib/y.ts",
+                    b"import { n } from '../companion/a';\nexport const m = n;\n",
+                ),
+            ],
+            drop_into_app,
+        ),
+        (
+            "importer where include reaches",
+            reaching,
+            vec![
+                ("shared/a.ts", TS_X),
+                (
+                    "shared/x.ts",
+                    b"import { n } from './a';\nexport const m = n;\n",
+                ),
+            ],
+            drop_in_shared,
+        ),
+    ];
+    for (name, config, mut holding, fix) in cases {
+        holding.push(("companion/tsconfig.json", config));
+        let gate = gate_347(&holding, &fix);
+        assert_unknown(&gate, name);
+    }
+}
+
+/// STOP 2 of #347, the precise rule: a fix that only edits a file in the
+/// scope (no import dropped there, nothing added there) and drops an
+/// import outside passes on its evidence.
+#[test]
+fn external_base_gap_ignores_an_edit_that_drops_nothing_there() {
+    let mut holding: Vec<(&'static str, &[u8])> = vec![
+        ("companion/tsconfig.json", EXPO_APP),
+        ("lib/b.ts", TS_X),
+        (
+            "lib/w.ts",
+            b"import { n } from './b';\nexport const m = n;\n",
+        ),
+    ];
+    holding.extend(HOLD_APP_A);
+    let fix: [(&'static str, Option<&[u8]>); 2] = [
+        ("lib/w.ts", Some(b"export const m = 1;\n")),
+        (
+            "companion/x.ts",
+            Some(b"import { n } from './a';\nexport const m = n + 1;\n"),
+        ),
+    ];
+    let gate = gate_347(&holding, &fix);
+    let (checks, outcome, calls) = probed(&gate, |r| r);
+    assert_eq!((checks.lint, checks.typecheck), (passed(2), passed(2)));
+    assert_eq!(outcome, GateOutcome::Pass);
+    assert!(probe_paths(&calls).contains(&vec![String::from("lib/b.ts")]));
+}
+
+/// STOP 2 of #347: where the configuration's own closure sets neither
+/// `include` nor `files`, the external base may supply them, so the gap
+/// stays tree-wide; so it does when an `include` or `files` value names
+/// something the probe cannot bound (above the root, absolute, a `..`
+/// after a wildcard) or is not a list of strings.
+#[test]
+fn external_base_without_a_bounded_include_is_tree_wide() {
+    let shapes: [(&str, &[u8]); 6] = [
+        (
+            "no include",
+            br#"{"extends": "expo/tsconfig.base", "compilerOptions": {"baseUrl": "."}}"#,
+        ),
+        (
+            "include above the root",
+            br#"{"extends": "expo/tsconfig.base", "include": ["../../**/*.ts"]}"#,
+        ),
+        (
+            "absolute include",
+            br#"{"extends": "expo/tsconfig.base", "include": ["/workspace/**/*.ts"]}"#,
+        ),
+        (
+            "a climb after a wildcard",
+            br#"{"extends": "expo/tsconfig.base", "include": ["src/*/../../../lib"]}"#,
+        ),
+        (
+            "include not a list",
+            br#"{"extends": "expo/tsconfig.base", "include": "**/*.ts"}"#,
+        ),
+        (
+            "files not strings",
+            br#"{"extends": "expo/tsconfig.base", "files": [1]}"#,
+        ),
+    ];
+    for (shape, config) in shapes {
+        let mut holding: Vec<(&'static str, &[u8])> = vec![("companion/tsconfig.json", config)];
+        holding.extend(HOLD_A);
+        let gate = gate_347(&holding, &DROP_A);
+        assert_unknown(&gate, shape);
+    }
+}
+
+/// STOP 2 of #347: a scoped gap does not end the reading, so another
+/// configuration's `paths` still gives its target a pod (on the PR's
+/// first build the gap ended it and the fix was `Unknown`).
+#[test]
+fn scoped_gap_keeps_reading_the_other_configurations() {
+    let gate = gate_347(
+        &[
+            ("companion/tsconfig.json", EXPO_APP),
+            (
+                "tsconfig.json",
+                br#"{"compilerOptions": {"baseUrl": ".", "paths": {"~/*": ["src/*"]}}}"#,
+            ),
+            ("src/a.ts", TS_X),
+            (
+                "app/x.ts",
+                b"import { n } from '~/a';\nexport const m = n;\n",
+            ),
+        ],
+        &[("app/x.ts", Some(b"export const m = 1;\n"))],
+    );
+    let (checks, outcome, calls) = probe_dropping(&gate, "src/a.ts");
+    assert_eq!(checks.typecheck, switched_off(1));
+    assert_ne!(outcome, GateOutcome::Pass);
+    assert_eq!(
+        probe_paths(&calls),
+        pods_of(&["app/x.ts", "src/a.ts", "src/a.ts"])
+    );
+}
+
+/// STOP 2 of #347: the other gaps stay tree-wide even where the
+/// configuration sets `include` (pins: the PR's first build gave the
+/// same). `rootDirs` and `moduleSuffixes` reach folders outside any
+/// scope, and a closure file the fix changes is the fix's own choice.
+#[test]
+fn other_gaps_stay_tree_wide_with_include() {
+    let cases: [(&str, Holding<'_>, bool); 3] = [
+        (
+            "two root dirs",
+            vec![(
+                "companion/tsconfig.json",
+                br#"{"include": ["**/*.ts"], "compilerOptions": {"rootDirs": ["src", "../gen"]}}"#,
+            )],
+            false,
+        ),
+        (
+            "a suffix",
+            vec![(
+                "companion/tsconfig.json",
+                br#"{"include": ["**/*.ts"], "compilerOptions": {"moduleSuffixes": [".ios", ""]}}"#,
+            )],
+            false,
+        ),
+        (
+            "a changed closure file",
+            vec![
+                (
+                    "companion/tsconfig.json",
+                    br#"{"extends": "../shared/ts.json", "include": ["**/*.ts"]}"#,
+                ),
+                ("shared/ts.json", br#"{"compilerOptions": {}}"#),
+            ],
+            true,
+        ),
+    ];
+    for (name, mut holding, change_base) in cases {
+        holding.extend(HOLD_A);
+        let mut fix = DROP_A.to_vec();
+        if change_base {
+            fix.push((
+                "shared/ts.json",
+                Some(br#"{"compilerOptions": {"strict": true}}"#),
+            ));
+        }
+        let gate = gate_347(&holding, &fix);
+        assert_unknown(&gate, name);
+    }
+}
+
+/// STOP 2 of #347: a TypeScript file the `allowJs` walk reaches inside a
+/// scoped gap counts as a dropped target there: `Unknown`. The same walk
+/// to a file outside the scope gives its pod.
+#[test]
+fn allow_js_walk_into_a_scoped_gap_is_unknown() {
+    for (inside, y) in [(true, "companion/y.ts"), (false, "shared/y.ts")] {
+        let x_js: &'static [u8] = if inside {
+            b"import { f } from '../companion/y';\nexport const n = f();\n"
+        } else {
+            b"import { f } from '../shared/y';\nexport const n = f();\n"
+        };
+        let gate = conduit_gate(x_js, &[(y, Y), ("companion/tsconfig.json", EXPO_APP)]);
+        if inside {
+            assert_unknown(&gate, "inside");
+        } else {
+            let (checks, outcome, calls) = probe_dropping(&gate, y);
+            assert_eq!(checks.typecheck, switched_off(1));
+            assert_ne!(outcome, GateOutcome::Pass);
+            assert_eq!(
+                probe_paths(&calls),
+                pods_of(&["lib/m.ts", "lib/x.js", y, y])
+            );
+        }
     }
 }
 

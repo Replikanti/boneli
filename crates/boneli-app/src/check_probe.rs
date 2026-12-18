@@ -1501,9 +1501,14 @@ pub enum ConfigGap {
     /// A configuration file or a file of its `extends` or `references`
     /// closure is a link, a gitlink or an uncitable path, missing, over
     /// [`MAX_PLACE_BYTES`], no JSON object after its comments and trailing
-    /// commas are removed, reached by a cycle, or an `extends` that names
-    /// no tracked file (an external base); or a `paths` key holds two `*`.
+    /// commas are removed, reached by a cycle, an option or an `include` or
+    /// `files` of the wrong type; or a `paths` key holds two `*`.
     Unreadable,
+    /// An `extends` that names no tracked file (an external base, #347
+    /// STOP 2): its options are not what the probe read. Tree-wide unless
+    /// the configuration's own closure bounds what it compiles
+    /// ([`ModuleConfig::gap_scopes`]).
+    ExternalBase,
     /// `rootDirs` with two or more folders: an import may load a file of
     /// another folder at the same relative path, which the probe does not
     /// model.
@@ -1531,8 +1536,17 @@ pub struct ModuleConfig {
     pub paths: Vec<(String, Vec<String>)>,
     /// Every `baseUrl`, a folder from the root, empty at the root.
     pub base_urls: Vec<String>,
-    /// Why what was read cannot be relied on, if it cannot.
+    /// Why what was read cannot be relied on anywhere in the tree, if it
+    /// cannot.
     pub gap: Option<ConfigGap>,
+    /// The scopes of the [`ConfigGap::ExternalBase`] gaps whose
+    /// configuration's own closure sets `include` or `files` (#347 STOP 2,
+    /// ADR-101 D1): paths from the root, empty for the root, each a folder
+    /// or a file at or beneath which that configuration may compile a file
+    /// under options the probe did not read. A fix is inconclusive when it
+    /// drops an import in a file there, adds a script or a link there, or
+    /// stops importing a file there ([`dropped_targets`], [`dropped_pods`]).
+    pub gap_scopes: Vec<String>,
 }
 
 impl ModuleConfig {
@@ -1562,6 +1576,17 @@ impl ModuleConfig {
             }
         }
         out
+    }
+
+    /// Whether `path`, from the root, lies at or beneath one of the
+    /// [`ModuleConfig::gap_scopes`] (#347 STOP 2).
+    pub fn in_gap_scope(&self, path: &str) -> bool {
+        self.gap_scopes.iter().any(|scope| {
+            scope.is_empty()
+                || path
+                    .strip_prefix(scope.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
     }
 }
 
@@ -1818,7 +1843,11 @@ pub struct Dropped {
 /// Every resolution goes through `config` too (#347, ADR-101 D1), which
 /// only adds targets; a configuration with a [`ConfigGap`] makes a fix
 /// that drops a specifier or adds a script or a link
-/// [`Dropped::unnamed`].
+/// [`Dropped::unnamed`]. A gap scoped to what one configuration compiles
+/// ([`ModuleConfig::gap_scopes`], #347 STOP 2) does so only for a fix that
+/// drops a specifier in a file in a scope, adds a script or a link there,
+/// or has a dropped target there: those are the imports that
+/// configuration may resolve under options the probe did not read.
 pub fn dropped_targets(
     changes: &[Change],
     base_files: &[RelativePath],
@@ -1830,6 +1859,11 @@ pub fn dropped_targets(
     let mut out: Vec<RelativePath> = Vec::new();
     let mut unnamed =
         config.gap.is_some() && (drops_a_specifier(changes) || adds_a_script(changes));
+    // A scoped gap: a drop or an addition in a scope (#347 STOP 2).
+    unnamed |= changes.iter().any(|change| {
+        let one = core::slice::from_ref(change);
+        config.in_gap_scope(&change.path) && (drops_a_specifier(one) || adds_a_script(one))
+    });
     let mut add = |target: &RelativePath, kept: &[&RelativePath]| {
         let still = fix_files.iter().any(|f| f == target);
         if still && !changed(target.as_str()) && !kept.contains(&target) && !out.contains(target) {
@@ -1863,6 +1897,7 @@ pub fn dropped_targets(
         }
     }
     out.sort_by(|a, b| a.as_str().as_bytes().cmp(b.as_str().as_bytes()));
+    unnamed |= out.iter().any(|t| config.in_gap_scope(t.as_str()));
     Dropped {
         targets: out,
         unnamed,
@@ -2043,8 +2078,10 @@ pub struct Conduits<'a> {
 /// by the bytes of that one read, and the targets are then taken in
 /// ascending byte order of their paths. A conduit `read` finds no UTF-8
 /// content for, or one with an own-looking specifier that names no file,
-/// is [`DroppedPods::Unplantable`]: what it reaches is unknown. Every read
-/// of the walk counts against `bound`.
+/// is [`DroppedPods::Unplantable`]: what it reaches is unknown; so is a
+/// file it reaches in a scope of [`ModuleConfig::gap_scopes`], as a
+/// dropped target there is in [`dropped_targets`]. Every read of the walk
+/// counts against `bound`.
 #[allow(clippy::too_many_arguments)]
 pub fn dropped_pods<E>(
     dropped: &[RelativePath],
@@ -2095,6 +2132,11 @@ pub fn dropped_pods<E>(
                         && walk.fix_files.contains(file);
                     if !unchanged {
                         continue;
+                    }
+                    // A file the walk reaches in a scoped gap, as a
+                    // dropped target there (#347 STOP 2).
+                    if walk.config.in_gap_scope(file.as_str()) {
+                        return Ok((DroppedPods::Unplantable, reads));
                     }
                     if has_extension(file.as_str(), &TYPESCRIPT_EXTENSIONS) {
                         if !targets.contains(file) {
@@ -4707,6 +4749,7 @@ mod tests {
                 .collect(),
             base_urls: base_urls.iter().map(|b| String::from(*b)).collect(),
             gap: None,
+            gap_scopes: Vec::new(),
         }
     }
 
@@ -5006,6 +5049,71 @@ mod tests {
         assert!(!super::dropped_targets(&quiet, &files, &files, &[], &gap).unnamed);
         let add = [file("lib/b.ts")];
         assert!(super::dropped_targets(&add, &files, &files, &[], &gap).unnamed);
+    }
+
+    /// A scoped gap (#347 STOP 2): `in_gap_scope` is "at or beneath", by
+    /// whole components, the empty scope the whole tree; a fix is
+    /// `unnamed` for a drop in a file there, an added script or link
+    /// there or a dropped target there, never for an edit there that
+    /// drops nothing, an added non-script there, or a drop elsewhere.
+    #[test]
+    fn scoped_gap_table() {
+        let scoped = |scopes: &[&str]| ModuleConfig {
+            gap_scopes: scopes.iter().map(|s| String::from(*s)).collect(),
+            ..ModuleConfig::default()
+        };
+        let app = scoped(&["app", "shared/x.ts"]);
+        for (p, want) in [
+            ("app", true),
+            ("app/a.ts", true),
+            ("app/deep/a.ts", true),
+            ("apps/a.ts", false),
+            ("ap", false),
+            ("shared/x.ts", true),
+            ("shared/x.tsx", false),
+            ("shared/y.ts", false),
+            ("lib/app/a.ts", false),
+        ] {
+            assert_eq!(app.in_gap_scope(p), want, "{p}");
+        }
+        assert!(scoped(&[""]).in_gap_scope("any/where.ts"));
+        assert!(!ModuleConfig::default().in_gap_scope("a.ts"));
+
+        let file = |p: &str| changed(p, None, entry(EntryKind::File, b"x;\n"));
+        let drop = |p: &str, spec: &str| {
+            changed(
+                p,
+                entry(EntryKind::File, format!("import '{spec}';\n").as_bytes()),
+                entry(EntryKind::File, b"x;\n"),
+            )
+        };
+        let files = vec![
+            path("app/a.ts"),
+            path("app/x.ts"),
+            path("lib/a.ts"),
+            path("lib/x.ts"),
+            path("lib/y.ts"),
+        ];
+        let link = changed("app/l", None, entry(EntryKind::Symlink, b"x"));
+        for (changes, want) in [
+            (vec![drop("app/x.ts", "./a")], true),
+            (vec![drop("app/x.ts", "../lib/a")], true),
+            (vec![file("app/new.ts")], true),
+            (vec![link], true),
+            (vec![drop("lib/y.ts", "../app/a")], true),
+            (vec![drop("lib/x.ts", "./a")], false),
+            (vec![drop("lib/x.ts", "./a"), file("app/data.json")], false),
+            (
+                vec![
+                    drop("lib/x.ts", "./a"),
+                    modified("app/x.ts", b"import './a';\nx;\n"),
+                ],
+                false,
+            ),
+        ] {
+            let got = super::dropped_targets(&changes, &files, &files, &[], &app);
+            assert_eq!(got.unnamed, want, "{:?}", changes[0].path);
+        }
     }
 
     /// The `allowJs` walk (ADR-101 D3): a conduit's TypeScript imports join
