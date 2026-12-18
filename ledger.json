@@ -3747,16 +3747,16 @@
    "title": "Flaky host test group_kill_origin: 'no verified run in five pods' under host load",
    "epic": null,
    "order": 147,
-   "state": "pr-review",
-   "owner": "2442ceef",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 362,
    "note": "PR #362 open",
-   "updated_at": "2026-12-18T15:02:06+00:00",
+   "updated_at": "2026-12-18T18:16:27+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3874,14 +3874,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T02:39:08+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 2 of 7 (#346): fix round 2 after review run 2 (2 findings); QA ship-it on 836f97a"
-  },
   {
    "at": "2026-12-18T03:16:27+00:00",
    "issue": 290,
@@ -4273,6 +4265,14 @@
    "to": "pr-review",
    "by": "cd2ea30c",
    "note": "PR 4 of 7 (#361): fix round 1 after review run 1 (3) + QA (2 minor)"
+  },
+  {
+   "at": "2026-12-18T18:16:27+00:00",
+   "issue": 355,
+   "from": "pr-review",
+   "to": "done",
+   "by": "2442ceef",
+   "note": null
   }
  ],
  "open": [
@@ -4302,13 +4302,12 @@
   347,
   349,
   354,
-  355,
   357,
   359,
   360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T17:23:27+00:00",
+ "updated_at": "2026-12-18T18:16:31+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
