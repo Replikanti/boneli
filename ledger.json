@@ -3647,7 +3647,7 @@
    "title": "Per-fix probe: read the module configuration, setup-rewritten and allowJs targets, repaired imports",
    "epic": null,
    "order": 143,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "eaaa69cc",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3655,8 +3655,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 367,
-   "note": "STOP 2 fix: scope external-base gap to config folder",
-   "updated_at": "2026-12-18T22:53:07+00:00",
+   "note": "PR #367 open",
+   "updated_at": "2026-12-18T22:56:19+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3871,25 +3871,33 @@
     "runner"
    ],
    "manual": false
+  },
+  {
+   "issue": 368,
+   "title": "Git contract: the snapshot clause compares base metadata itself instead of trusting the hook's file list",
+   "epic": 25,
+   "order": 152,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-18T22:56:19+00:00",
+   "priority": "P3",
+   "size": "medium",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "core"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T08:36:07+00:00",
-   "issue": 356,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-18T08:36:07+00:00",
-   "issue": 355,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-18T08:36:07+00:00",
    "issue": 354,
@@ -4273,6 +4281,22 @@
    "to": "implementing",
    "by": "aaca5fc2",
    "note": "PR 1 of 6 merged (#366, ADR-100); PR 2 next"
+  },
+  {
+   "at": "2026-12-18T22:56:19+00:00",
+   "issue": 368,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-18T22:56:19+00:00",
+   "issue": 347,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #367 open"
   }
  ],
  "open": [
@@ -4303,10 +4327,11 @@
   354,
   357,
   359,
-  360
+  360,
+  368
  ],
  "xopen": [],
- "updated_at": "2026-12-18T22:53:53+00:00",
+ "updated_at": "2026-12-18T22:56:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
