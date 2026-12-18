@@ -206,8 +206,8 @@
    "state": "implementing",
    "owner": "e7bfafcd",
    "pr": 311,
-   "note": "PR A #297, port #317, PR B #311 merged. Dev-host qualification 12-18 night void (other tabs' load, starve scripts; counted 461-522 s vs CI 223-228 s). Quiet re-run approved; dispatcher stopped, boneli tabs asked to hold heavy runs. Then PR C.",
-   "updated_at": "2026-12-18T02:00:17+00:00",
+   "note": "PR A #297, port #317, PR B #311 merged. Dev-host qualification 12-18 09:05 on a quiet host: misses the bar (counted 415-550 s vs 365; spam-booking 5 s CI timeout red in 4 of 5 runs; CI 223-228 s). Waiting on operator: VM decision. Then PR C.",
+   "updated_at": "2026-12-18T09:56:02+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3792,14 +3792,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-17T20:55:18+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 1 of 7; QA ship-it on 11bc16ff, fix round 2 being pushed, review run 3 of 3 running"
-  },
-  {
    "at": "2026-12-17T21:15:26+00:00",
    "issue": 324,
    "from": "pr-review",
@@ -4190,6 +4182,14 @@
    "to": "ready",
    "by": "sync",
    "note": "added"
+  },
+  {
+   "at": "2026-12-18T09:56:02+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "e187ff77",
+   "note": "PR A #297, port #317, PR B #311 merged. Dev-host qualification 12-18 09:05 on a quiet host: misses the bar (counted 415-550 s vs 365; spam-booking 5 s CI timeout red in 4 of 5 runs; CI 223-228 s). Waiting on operator: VM decision. Then PR C."
   }
  ],
  "open": [
@@ -4223,7 +4223,7 @@
   356
  ],
  "xopen": [],
- "updated_at": "2026-12-18T08:36:07+00:00",
+ "updated_at": "2026-12-18T09:56:02+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
