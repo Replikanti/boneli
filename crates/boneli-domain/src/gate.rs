@@ -115,7 +115,13 @@ pub enum UnknownCause {
     /// from, an unchanged file of a probed check's family that the place
     /// rules refuse, or dropped an import of the repository's own or added
     /// a script at a package's name, whose file the probe cannot tell: it
-    /// cannot plant that file, so it opened no pod (ADR-091, D4).
+    /// cannot plant that file, so it opened no pod (ADR-091, D4). Also
+    /// when the base's module configuration cannot be relied on (a file
+    /// not read, an external base, `rootDirs` with two or more folders,
+    /// `moduleSuffixes` other than `""`, a configuration the fix changes),
+    /// when the fix adds a script at an unscoped package's name under a
+    /// `baseUrl`, and when setup changed a dropped target for a check that
+    /// runs after setup, so its plant was not seen (ADR-101, D1 and D2).
     DroppedUnplantable,
 }
 

@@ -124,7 +124,7 @@ pub(crate) const TOOL_CONFIG_DIR_NAMES: [&str; 8] = [
 /// beside a source turns `verbatimModuleSyntax` on there and a type-only
 /// import into a real one; another name can be that file's `extends`.
 /// The code checks refuse the same names (`check_config_name`).
-fn typescript_config_name(last: &str) -> bool {
+pub(crate) fn typescript_config_name(last: &str) -> bool {
     last == "tsconfig.json"
         || last == "jsconfig.json"
         || last

@@ -3256,6 +3256,31 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   their words. Allowances acknowledge findings of the five allowable
   classes by exact text, and an allowance that acknowledges nothing is
   refused.
+- The per-fix probe reads the module configuration (#347, ADR-101,
+  proposed): when a fix drops an import or adds a script or a link, the
+  probe reads the base's `tsconfig.json`, `jsconfig.json` and
+  `tsconfig.<name>.json` files with their `extends` and `references`
+  (`tsconfig::module_config`, comments and trailing commas allowed) and
+  the manifests' `imports`, inside the one read budget after the
+  `package.json` files; `resolve_import` adds what every `paths` entry,
+  `baseUrl` and `imports` target of the whole tree gives (a union, never
+  a subtraction; an empty capture keeps the target's `*` as `tsc` 5.9.3
+  does), an added file at one `paths` target shadows the others, the
+  key under every `baseUrl` and the package it names, and an added
+  script at an unscoped package's name under a `baseUrl` is
+  `Unknown(DroppedUnplantable)` (`takes_a_bare_package_name`); so is
+  every fix that drops an import or adds a script on a base whose
+  configuration the probe cannot rely on (`ConfigGap`: unreadable, an
+  external `extends`, `rootDirs` with two or more folders,
+  `moduleSuffixes` other than `""`, a closure file the fix changes). A
+  dropped target setup changed is `Unknown(DroppedUnplantable)` for a
+  check after setup (judge row 2b), and in a TypeScript-only tree with
+  the typecheck probed a dropped `.js` target is walked to the
+  TypeScript files behind it, each a dropped target of its own
+  (`Conduits`). A repaired import stays `Unknown`. Measured on 300 recent
+  Cal.diy fix commits: 129 inconclusive, from 14, as 122 parents carry an
+  Expo app whose configuration extends `expo/tsconfig.base`; 15 with that
+  file left out, as at the pinned commit.
 
 ### Changed
 

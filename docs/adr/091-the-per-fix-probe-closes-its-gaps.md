@@ -518,7 +518,8 @@ bytes that pushes the names out of its tail.
      file, 407 (8.1 %) have that many: `api/callback.ts`,
      `lib/constants.ts` and `lib/types.ts` are examples. A repository
      with folders whose names start with `@` (Next.js slots, an `@types`
-     folder) fails every fix that adds a script beneath one.
+     folder) fails every fix that adds a script beneath one. ADR-101 D5
+     states why a repaired import stays inconclusive.
   5. ADR-084's known limits 1, 4 and 5 stay as they are.
   6. The resolution rules see module paths, aliases by a suffix of two
      components and scoped package names, not every option of a
@@ -540,18 +541,23 @@ bytes that pushes the names out of its tail.
      loaded by `/// <reference path>` (4 at Cal.diy's pinned commit, 2 of
      them to one tracked declaration file) or through a link the fix
      replaces, and a tracked file that only a generated file imports.
+     ADR-101 D1 closes the configuration part: the probe reads `paths`,
+     `baseUrl` and `imports` and fails closed on `rootDirs` and
+     `moduleSuffixes`.
   7. A dropped target that setup rewrites gets a pod whose run after
      setup sees no plant, which is no evidence (D6), so the check reads
      `Passed` where a changed place would read `SetupChangedPlace`
      (`fix_probe::judge` counts changed places only). It needs a replica
      whose setup rewrites a tracked source file; review run 3 found none
-     among the shipped ones.
+     among the shipped ones. ADR-101 D2 closes it: such a target is
+     `Unknown(DroppedUnplantable)`.
   8. In a TypeScript-only tree under `allowJs`, a dropped `.js` target
      gets the lint's plant only, so a `.ts` file reached only through it
      can leave the typecheck unseen and the check reads `Passed`
      (`unchanged_place`'s family rule, where a changed `.js` file counts
      as `Unprobeable`). Cal.diy's programs hold one JavaScript file and
-     no TypeScript file behind it.
+     no TypeScript file behind it. ADR-101 D3 closes it with a walk to the
+     TypeScript files behind the `.js` target.
 
 ## Alternatives considered
 

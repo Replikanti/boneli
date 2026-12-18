@@ -653,9 +653,12 @@ fn pad_to(out: &mut String, size: usize) {
 /// each in a pod of its own (ADR-091, D4; decision C1 of #314).
 pub const IMPORTER_PODS: usize = 1;
 
-/// The most unchanged files the probe reads, the base's `package.json`
-/// files ([`Manifest`]), the dropped targets ([`dropped_pods`]) and the
-/// importer scan ([`first_importer`]) together (ADR-091, D5): `floor((T - (cap + 2) × t_max) / r_max)`, the
+/// The most files the probe reads before and in its unchanged pods, one
+/// budget in this order: the base's `package.json` files ([`Manifest`]),
+/// its TypeScript configuration files and their closure ([`ModuleConfig`],
+/// #347, ADR-101 D4), the dropped targets and the `allowJs` conduits
+/// ([`dropped_pods`]), then the importer scan ([`first_importer`])
+/// (ADR-091, D5): `floor((T - (cap + 2) × t_max) / r_max)`, the
 /// time the doubling of the slowest Cal.diy gate leaves after the probe's
 /// pods, over the slowest measured read: `floor((1,248.9 - 6 × 196.1) /
 /// 0.0197)`, 72.3 s over 19.7 ms (x86_64, `replica::cal_diy`).
@@ -1192,13 +1195,27 @@ fn stems_of(path: &str) -> Vec<String> {
 /// share with it a module path ([`stems_of`]), or the last two components
 /// of one, as [`resolve_specifier`] resolves an alias by a suffix of at
 /// least two. Never `added` itself.
-fn shadowed<'f>(added: &str, base_files: &'f [RelativePath]) -> Vec<&'f RelativePath> {
+///
+/// Then, through the configuration (#347, ADR-101 D1): for each `paths`
+/// entry one of whose targets has `added` among the [`candidate_names`] of
+/// its module path with a capture `w`, the files the key with `w` put in
+/// may load otherwise, as `tsc` tries the next target, then the
+/// `baseUrl`, then the packages when the first target is absent: the
+/// candidate names of every other target with `w`, of the key under every
+/// `baseUrl`, and what a workspace package of the key's name gives there.
+/// In either order of precedence, as with the folder siblings.
+fn shadowed<'f>(
+    added: &str,
+    base_files: &'f [RelativePath],
+    manifests: &[Manifest],
+    config: &ModuleConfig,
+) -> Vec<&'f RelativePath> {
     fn tail(stem: &str) -> Option<(&str, &str)> {
         let (head, last) = stem.rsplit_once('/')?;
         Some((head.rsplit('/').next().unwrap_or(head), last))
     }
     let mine = stems_of(added);
-    base_files
+    let mut out: Vec<&'f RelativePath> = base_files
         .iter()
         .filter(|f| {
             f.as_str() != added
@@ -1207,7 +1224,54 @@ fn shadowed<'f>(added: &str, base_files: &'f [RelativePath]) -> Vec<&'f Relative
                         .any(|m| m == theirs || (tail(m).is_some() && tail(m) == tail(theirs)))
                 })
         })
-        .collect()
+        .collect();
+    let mut paths: Vec<String> = Vec::new();
+    for (key, targets) in &config.paths {
+        for (i, target) in targets.iter().enumerate() {
+            let Some(pattern) = joined("", target) else {
+                continue;
+            };
+            for star in mine.iter().filter_map(|m| capture(&pattern, m)) {
+                // An empty capture leaves the `*` in every target as `tsc`
+                // writes it (see `ModuleConfig::mapped`), so a file at a
+                // target's literal `*` stands for the empty capture too.
+                let empty = star.is_empty() || star == "*";
+                let fill = if star == "*" { "" } else { star };
+                for (j, other) in targets.iter().enumerate() {
+                    if j != i {
+                        paths.extend(joined("", &other.replacen('*', fill, 1)));
+                        if empty {
+                            paths.extend(joined("", other));
+                        }
+                    }
+                }
+                let spec = key.replacen('*', fill, 1);
+                for base in &config.base_urls {
+                    paths.extend(joined(base, &spec));
+                }
+                paths.extend(package_paths(&spec, manifests));
+            }
+        }
+    }
+    for path in paths.iter().filter(|p| !p.is_empty()) {
+        for file in at_path(path, base_files, manifests) {
+            if file.as_str() != added && !out.contains(&file) {
+                out.push(file);
+            }
+        }
+    }
+    out
+}
+
+/// What `pattern`, a key or a target with at most one `*`, captures of
+/// `text`: the empty string when it has no `*` and is `text`, else the
+/// part of `text` between its head and its tail, which may be empty, as
+/// `tsc` matches a `paths` key (#347).
+fn capture<'t>(pattern: &str, text: &'t str) -> Option<&'t str> {
+    match pattern.split_once('*') {
+        None => (pattern == text).then_some(""),
+        Some((head, tail)) => text.strip_prefix(head)?.strip_suffix(tail),
+    }
 }
 
 /// Whether a change may put something at a path the base held no regular
@@ -1234,6 +1298,50 @@ pub fn takes_a_package_name(changes: &[Change]) -> bool {
         (link || has_extension(&c.path, &MODULE_EXTENSIONS))
             && beneath.split('/').any(|part| part.starts_with('@'))
     })
+}
+
+/// Whether the fix adds a script or a link at a path that takes the
+/// import of a workspace package without a scope (#347, ADR-101 D1):
+/// `<baseUrl>/<name>`, a [`candidate_names`] of it or a path beneath it,
+/// for a `baseUrl` of `config` and the `name` of a manifest that has no
+/// scope, or a link at or above such a path. `tsc` tries the `baseUrl`
+/// before the packages, so such a file takes the import `name` from the
+/// package, whose file stands in its `package.json`; the unscoped twin of
+/// [`takes_a_package_name`].
+pub fn takes_a_bare_package_name(
+    changes: &[Change],
+    config: &ModuleConfig,
+    manifests: &[Manifest],
+) -> bool {
+    let names: Vec<&str> = manifests
+        .iter()
+        .filter_map(|m| m.name.as_deref())
+        .filter(|n| !n.is_empty() && !n.starts_with('@'))
+        .collect();
+    changes.iter().filter(|c| adds(c)).any(|c| {
+        let link = regular(c.after.as_ref()).is_none();
+        if !link && !has_extension(&c.path, &MODULE_EXTENSIONS) {
+            return false;
+        }
+        config.base_urls.iter().any(|base| {
+            names.iter().filter_map(|n| joined(base, n)).any(|at| {
+                at_or_beneath(&c.path, &at)
+                    || candidate_names(&at).contains(&c.path)
+                    || (link && (c.path.is_empty() || at_or_beneath(&at, &c.path)))
+            })
+        })
+    })
+}
+
+/// Whether the fix adds a script or a link where the base held no regular
+/// file, as [`takes_a_package_name`] counts them: such a fix may take an
+/// import's resolution, so the verifier reads the configuration for it
+/// (#347, ADR-101 D1).
+pub fn adds_a_script(changes: &[Change]) -> bool {
+    changes
+        .iter()
+        .filter(|c| adds(c))
+        .any(|c| regular(c.after.as_ref()).is_none() || has_extension(&c.path, &MODULE_EXTENSIONS))
 }
 
 /// `path` from the folder `dir`, normalised; `None` when it climbs above
@@ -1341,6 +1449,10 @@ pub struct Manifest {
     pub maps: Vec<(String, String)>,
     /// The package names its dependency tables hold.
     pub declares: Vec<String>,
+    /// Its `imports` field (#347, ADR-101 D1): each key, starting with `#`
+    /// and with at most one `*`, with every string of its value, a target
+    /// in its folder that may hold the key's `*`.
+    pub imports: Vec<(String, String)>,
     /// It was read whole. One that was not may name any package, so no
     /// package counts as external then.
     pub readable: bool,
@@ -1364,6 +1476,112 @@ impl Manifest {
             })
             .collect()
     }
+
+    /// The module paths, from the root, its `imports` field maps the
+    /// subpath import `spec` to (#347): a key that is `spec`, or whose `*`
+    /// captures a part of it, empty included, with that part put in.
+    fn imported(&self, spec: &str) -> Vec<String> {
+        self.imports
+            .iter()
+            .filter_map(|(key, target)| {
+                let star = capture(key, spec)?;
+                joined(&self.folder, &target.replacen('*', star, 1))
+            })
+            .collect()
+    }
+}
+
+/// Why the per-fix probe cannot rely on the module configuration it read
+/// (#347, ADR-101 D1). Each one makes a fix that drops an import or adds a
+/// script or a link `Unknown(DroppedUnplantable)`: what the configuration
+/// maps a specifier to is then not what the probe read. The reason is for
+/// the documentation and the tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigGap {
+    /// A configuration file or a file of its `extends` or `references`
+    /// closure is a link, a gitlink or an uncitable path, missing, over
+    /// [`MAX_PLACE_BYTES`], no JSON object after its comments and trailing
+    /// commas are removed, reached by a cycle, or an `extends` that names
+    /// no tracked file (an external base); or a `paths` key holds two `*`.
+    Unreadable,
+    /// `rootDirs` with two or more folders: an import may load a file of
+    /// another folder at the same relative path, which the probe does not
+    /// model.
+    RootDirs,
+    /// `moduleSuffixes` with an entry other than `""`: an import may load
+    /// `a.ios.ts` for `./a`, which the probe does not model.
+    ModuleSuffixes,
+    /// The fix changes or removes a file of a closure, so the
+    /// configuration it is checked under is not the one the probe read.
+    ChangedByFix,
+}
+
+/// The base's module configuration as the per-fix probe reads it (#347,
+/// ADR-101 D1): the union over every TypeScript configuration file of the
+/// tree and its `extends` closure. A specifier's targets are what today's
+/// rules give **and** what this maps it to; nothing is ever taken away,
+/// so no target the rules without it find is lost. The default is no
+/// configuration and no gap, which resolves as `main` did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModuleConfig {
+    /// Every `paths` entry: its key, with at most one `*`, and its targets,
+    /// each a path from the root of the tree that may hold one `*`, not yet
+    /// normalised (a `..` after the `*` is resolved once the capture is put
+    /// in); one entry per key and configuration chain.
+    pub paths: Vec<(String, Vec<String>)>,
+    /// Every `baseUrl`, a folder from the root, empty at the root.
+    pub base_urls: Vec<String>,
+    /// Why what was read cannot be relied on, if it cannot.
+    pub gap: Option<ConfigGap>,
+}
+
+impl ModuleConfig {
+    /// The module paths, normalised, that the `paths` entries map `spec`
+    /// to: for each key that is `spec` or whose `*` captures a part of it,
+    /// empty included, each target with that part put in. `tsc` 5.9.3
+    /// puts in no empty capture: the target keeps its `*` as written
+    /// (`"@x*": ["./src/x*"]` resolves `@x` at `src/x*`), so an empty
+    /// capture gives both spellings, the union.
+    fn mapped(&self, spec: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for (key, targets) in &self.paths {
+            let Some(star) = capture(key, spec) else {
+                continue;
+            };
+            for target in targets {
+                let literal = (star.is_empty() && key.contains('*')).then(|| target.clone());
+                let spellings = core::iter::once(target.replacen('*', star, 1)).chain(literal);
+                for spelling in spellings {
+                    if let Some(path) = joined("", &spelling)
+                        && !path.is_empty()
+                        && !out.contains(&path)
+                    {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The module paths, from the root, that the package name at the start of
+/// `spec` gives through `manifests`: for each manifest of that name, the
+/// path in its folder and what its maps give it (ADR-091, D4).
+fn package_paths(spec: &str, manifests: &[Manifest]) -> Vec<String> {
+    let mut out = Vec::new();
+    for m in manifests {
+        let Some(rest) = m.name.as_deref().and_then(|n| spec.strip_prefix(n)) else {
+            continue;
+        };
+        if !(rest.is_empty() || rest.starts_with('/')) {
+            continue;
+        }
+        let rest = rest.trim_start_matches('/');
+        out.extend(joined(&m.folder, rest));
+        out.extend(m.targets(rest));
+    }
+    out
 }
 
 /// The files of `files` an import of exactly the path `at`, or of the
@@ -1398,9 +1616,10 @@ fn at_path<'f>(
 /// - the name of a package of `manifests`, alone or with a path in it: the
 ///   files at that path in each folder of that name and at what its
 ///   manifest maps it to, never a file elsewhere that ends alike;
-/// - a Node subpath import (`#lib/a`): nothing the probe can tell, as only
-///   a manifest's `imports` field maps it, which the probe does not read,
-///   and Node takes such a key only from the repository's own manifests;
+/// - a Node subpath import (`#lib/a`): nothing by its text, as only a
+///   manifest's `imports` field maps it, and Node takes such a key only
+///   from the repository's own manifests (the configuration below may
+///   still name it);
 /// - a specifier whose first component is no package name (`~/a`, `@/a`)
 ///   or is a scope (`@lib/a`) where no manifest declares the package:
 ///   every file that ends in what follows that component, as the
@@ -1412,7 +1631,57 @@ fn at_path<'f>(
 /// gives the files that end in its name without the scope and a path in
 /// it, and a bare path (`src/a` under a `baseUrl`) the files that end in
 /// it, each of at least two components.
+///
+/// Then the configuration (#347, ADR-101 D1) adds, for a specifier that is
+/// neither relative nor absolute (`tsc` maps neither): the files at what a
+/// `paths` entry maps it to, at it under each `baseUrl`, and, for a
+/// subpath import, at what the `imports` field of each manifest at or
+/// above the importer's folder maps it to (Node takes the nearest; the
+/// union holds it). A specifier one of these names is named. A subpath
+/// import under a manifest that could not be read is never named, as that
+/// manifest may map it anywhere.
 fn resolve_import<'f>(
+    importer: &str,
+    spec: &str,
+    files: &'f [RelativePath],
+    manifests: &[Manifest],
+    config: &ModuleConfig,
+) -> (Vec<&'f RelativePath>, bool) {
+    let (mut found, mut named) = resolve_by_rules(importer, spec, files, manifests);
+    if relative(spec) || spec.starts_with('/') {
+        return (found, named);
+    }
+    let mut paths = config.mapped(spec);
+    for base in &config.base_urls {
+        paths.extend(joined(base, spec));
+    }
+    let subpath = spec.starts_with('#');
+    let folder = folder_of(importer);
+    let scope = manifests
+        .iter()
+        .filter(|m| m.folder.is_empty() || at_or_beneath(folder, &m.folder));
+    if subpath {
+        for m in scope.clone() {
+            paths.extend(m.imported(spec));
+        }
+    }
+    for path in paths.iter().filter(|p| !p.is_empty()) {
+        for file in at_path(path, files, manifests) {
+            named = true;
+            if !found.contains(&file) {
+                found.push(file);
+            }
+        }
+    }
+    if subpath && scope.clone().any(|m| !m.readable) {
+        named = false;
+    }
+    (found, named)
+}
+
+/// [`resolve_import`] by the specifier's text and the manifests alone,
+/// the rules of ADR-091 D4.
+fn resolve_by_rules<'f>(
     importer: &str,
     spec: &str,
     files: &'f [RelativePath],
@@ -1429,18 +1698,16 @@ fn resolve_import<'f>(
     if spec.starts_with('#') {
         return (Vec::new(), false);
     }
-    let mut packages = manifests
-        .iter()
-        .filter_map(|m| {
-            let rest = spec.strip_prefix(m.name.as_deref()?)?;
-            (rest.is_empty() || rest.starts_with('/')).then(|| (m, rest.trim_start_matches('/')))
-        })
-        .peekable();
-    if packages.peek().is_some() {
+    let packages = manifests.iter().any(|m| {
+        m.name
+            .as_deref()
+            .and_then(|n| spec.strip_prefix(n))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
+    if packages {
         let mut found: Vec<&RelativePath> = Vec::new();
-        for (m, rest) in packages {
-            let paths = joined(&m.folder, rest).into_iter().chain(m.targets(rest));
-            for file in paths.flat_map(|p| at_path(&p, files, manifests)) {
+        for path in package_paths(spec, manifests) {
+            for file in at_path(&path, files, manifests) {
                 if !found.contains(&file) {
                     found.push(file);
                 }
@@ -1497,7 +1764,7 @@ fn specifiers(change: &Change) -> (Vec<String>, Vec<String>) {
 }
 
 /// Whether a changed file lost a specifier its base version has, so that
-/// [`dropped_targets`] needs the base's manifests.
+/// [`dropped_targets`] needs the base's manifests and module configuration.
 pub fn drops_a_specifier(changes: &[Change]) -> bool {
     changes.iter().any(|change| {
         let (before, after) = specifiers(change);
@@ -1547,15 +1814,22 @@ pub struct Dropped {
 ///
 /// A target counts only where it is not a changed path and is still in
 /// `fix_files`.
+///
+/// Every resolution goes through `config` too (#347, ADR-101 D1), which
+/// only adds targets; a configuration with a [`ConfigGap`] makes a fix
+/// that drops a specifier or adds a script or a link
+/// [`Dropped::unnamed`].
 pub fn dropped_targets(
     changes: &[Change],
     base_files: &[RelativePath],
     fix_files: &[RelativePath],
     manifests: &[Manifest],
+    config: &ModuleConfig,
 ) -> Dropped {
     let changed = |p: &str| changes.iter().any(|c| c.path == p);
     let mut out: Vec<RelativePath> = Vec::new();
-    let mut unnamed = false;
+    let mut unnamed =
+        config.gap.is_some() && (drops_a_specifier(changes) || adds_a_script(changes));
     let mut add = |target: &RelativePath, kept: &[&RelativePath]| {
         let still = fix_files.iter().any(|f| f == target);
         if still && !changed(target.as_str()) && !kept.contains(&target) && !out.contains(target) {
@@ -1564,7 +1838,7 @@ pub fn dropped_targets(
     };
     for change in changes {
         if adds(change) {
-            for sibling in shadowed(&change.path, base_files) {
+            for sibling in shadowed(&change.path, base_files, manifests, config) {
                 add(sibling, &[]);
             }
             continue;
@@ -1575,13 +1849,13 @@ pub fn dropped_targets(
             if !relative(spec) && !before.contains(spec) {
                 continue;
             }
-            let (found, _) = resolve_import(&change.path, spec, fix_files, manifests);
+            let (found, _) = resolve_import(&change.path, spec, fix_files, manifests, config);
             if let [one] = found[..] {
                 kept.push(one);
             }
         }
         for spec in before.iter().filter(|spec| !after.contains(spec)) {
-            let (found, named) = resolve_import(&change.path, spec, base_files, manifests);
+            let (found, named) = resolve_import(&change.path, spec, base_files, manifests, config);
             unnamed |= !named;
             for target in found {
                 add(target, &kept);
@@ -1730,6 +2004,23 @@ pub enum DroppedPods {
     Unplantable,
 }
 
+/// What the walk through `allowJs` conduits resolves over (#347, ADR-101
+/// D3): the fix's changes and the two trees' files, the base's manifests
+/// and its module configuration.
+#[derive(Clone, Copy, Debug)]
+pub struct Conduits<'a> {
+    /// The fix's changes.
+    pub changes: &'a [Change],
+    /// The base's files, which a conduit's specifiers resolve over.
+    pub base_files: &'a [RelativePath],
+    /// The files of the tree with the fix.
+    pub fix_files: &'a [RelativePath],
+    /// The base's manifests.
+    pub manifests: &'a [Manifest],
+    /// The base's module configuration.
+    pub config: &'a ModuleConfig,
+}
+
 /// The dropped targets' pods (ADR-091, D4 and D5): `dropped` in the order
 /// given, each that `covers` (a file of a probed check's family) read
 /// through `read`, at most `bound` reads, and kept as [`unchanged_place`]
@@ -1739,6 +2030,22 @@ pub enum DroppedPods {
 /// [`DroppedPods::Over`] as soon as one more is taken than `free`, or when
 /// a target is left once `bound` reads are made. Gives the pods and the
 /// reads made; the first error of `read` ends it.
+///
+/// With `conduits` (#347, ADR-101 D3: the typecheck is probed over
+/// TypeScript alone, which `allowJs` lets follow imports through
+/// JavaScript files), every dropped target of a [`JAVASCRIPT_EXTENSIONS`]
+/// name is first read as a conduit, also where no probed check covers it:
+/// each of its [`import_specifiers`] resolves over the base's files, and
+/// each result the fix leaves unchanged in its tree joins the targets when
+/// it has a [`TYPESCRIPT_EXTENSIONS`] name (declarations included, which
+/// the place rules then refuse) and is walked the same way when it has a
+/// JavaScript one. Each file is read once, a conduit that is a target too
+/// by the bytes of that one read, and the targets are then taken in
+/// ascending byte order of their paths. A conduit `read` finds no UTF-8
+/// content for, or one with an own-looking specifier that names no file,
+/// is [`DroppedPods::Unplantable`]: what it reaches is unknown. Every read
+/// of the walk counts against `bound`.
+#[allow(clippy::too_many_arguments)]
 pub fn dropped_pods<E>(
     dropped: &[RelativePath],
     free: usize,
@@ -1746,18 +2053,77 @@ pub fn dropped_pods<E>(
     mut read: impl FnMut(&RelativePath) -> Result<Option<Vec<u8>>, E>,
     take: impl Fn(&RelativePath, &[u8]) -> Option<FixPlace>,
     covers: impl Fn(&RelativePath) -> bool,
+    conduits: Option<Conduits<'_>>,
 ) -> Result<(DroppedPods, usize), E> {
-    let mut out = Vec::new();
     let mut reads = 0;
-    for path in dropped {
+    // The bytes each conduit read gave, so no file is read twice.
+    let mut read_once: Vec<(RelativePath, Option<Vec<u8>>)> = Vec::new();
+    let mut targets: Vec<RelativePath> = dropped.to_vec();
+    if let Some(walk) = conduits {
+        let javascript = |p: &RelativePath| has_extension(p.as_str(), &JAVASCRIPT_EXTENSIONS);
+        let mut queue: Vec<RelativePath> =
+            dropped.iter().filter(|p| javascript(p)).cloned().collect();
+        let mut next = 0;
+        while let Some(conduit) = queue.get(next).cloned() {
+            next += 1;
+            if reads == bound {
+                return Ok((DroppedPods::Over, reads));
+            }
+            reads += 1;
+            let content = read(&conduit)?;
+            let text = content
+                .as_deref()
+                .and_then(|c| core::str::from_utf8(c).ok())
+                .map(String::from);
+            read_once.push((conduit.clone(), content));
+            let Some(text) = text else {
+                return Ok((DroppedPods::Unplantable, reads));
+            };
+            for spec in import_specifiers(&text) {
+                let (found, named) = resolve_import(
+                    conduit.as_str(),
+                    &spec,
+                    walk.base_files,
+                    walk.manifests,
+                    walk.config,
+                );
+                if !named {
+                    return Ok((DroppedPods::Unplantable, reads));
+                }
+                for file in found {
+                    let unchanged = !walk.changes.iter().any(|c| c.path == file.as_str())
+                        && walk.fix_files.contains(file);
+                    if !unchanged {
+                        continue;
+                    }
+                    if has_extension(file.as_str(), &TYPESCRIPT_EXTENSIONS) {
+                        if !targets.contains(file) {
+                            targets.push(file.clone());
+                        }
+                    } else if javascript(file) && !queue.contains(file) {
+                        queue.push(file.clone());
+                    }
+                }
+            }
+        }
+        targets.sort_by(|a, b| a.as_str().as_bytes().cmp(b.as_str().as_bytes()));
+    }
+    let mut out = Vec::new();
+    for path in &targets {
         if !covers(path) {
             continue;
         }
-        if reads == bound {
-            return Ok((DroppedPods::Over, reads));
-        }
-        reads += 1;
-        let Some(place) = read(path)?.and_then(|content| take(path, &content)) else {
+        let content = match read_once.iter().position(|(p, _)| p == path) {
+            Some(k) => read_once.swap_remove(k).1,
+            None => {
+                if reads == bound {
+                    return Ok((DroppedPods::Over, reads));
+                }
+                reads += 1;
+                read(path)?
+            }
+        };
+        let Some(place) = content.and_then(|content| take(path, &content)) else {
             return Ok((DroppedPods::Unplantable, reads));
         };
         if out.len() == free {
@@ -3128,7 +3494,14 @@ mod tests {
         base_files: &[RelativePath],
         fix_files: &[RelativePath],
     ) -> Vec<RelativePath> {
-        super::dropped_targets(changes, base_files, fix_files, &[]).targets
+        super::dropped_targets(
+            changes,
+            base_files,
+            fix_files,
+            &[],
+            &ModuleConfig::default(),
+        )
+        .targets
     }
 
     fn modified_from(path: &str, before: &str, after: Option<&str>) -> Change {
@@ -3388,6 +3761,7 @@ mod tests {
                 .collect(),
             declares: declares.iter().map(|d| String::from(*d)).collect(),
             readable: true,
+            ..Manifest::default()
         }
     }
 
@@ -3446,7 +3820,13 @@ mod tests {
         let external = (none, true);
         let rows = |manifests: &[Manifest], rows: &[(&str, (Vec<&str>, bool))]| {
             for (spec, want) in rows {
-                let (found, named) = resolve_import("apps/web/x.ts", spec, &files, manifests);
+                let (found, named) = resolve_import(
+                    "apps/web/x.ts",
+                    spec,
+                    &files,
+                    manifests,
+                    &ModuleConfig::default(),
+                );
                 let found: Vec<&str> = found.into_iter().map(RelativePath::as_str).collect();
                 assert_eq!((found, named), *want, "{spec}");
             }
@@ -3583,7 +3963,13 @@ mod tests {
         let dropped = |at: &str, before: &str, after: &str, manifests: &[Manifest]| {
             let change = modified_from(at, before, Some(after));
             let changes = core::slice::from_ref(&change);
-            let got = super::dropped_targets(changes, &files, &files, manifests);
+            let got = super::dropped_targets(
+                changes,
+                &files,
+                &files,
+                manifests,
+                &ModuleConfig::default(),
+            );
             let targets: Vec<String> = got
                 .targets
                 .iter()
@@ -3646,7 +4032,7 @@ mod tests {
             modified_from(auth, enums, Some("")),
             modified_from(types, zones, Some("")),
         ];
-        let got = super::dropped_targets(&changes, &files, &files, &cal);
+        let got = super::dropped_targets(&changes, &files, &files, &cal, &ModuleConfig::default());
         assert_eq!((got.targets.len(), got.unnamed), (1, true));
         assert_eq!(dropped("README.md", prisma, "", &cal), some(&[]));
         // The manifests are needed only for a dropped string.
@@ -3709,7 +4095,8 @@ mod tests {
         let covered = |p: &RelativePath| covers(p, &BOTH, Family::TypeScript);
         let read = |_: &RelativePath| -> Result<Option<Vec<u8>>, ()> { Ok(Some(b"x;\n".to_vec())) };
         // a and d take the rules; c is no family file and is not read.
-        let (pods, reads) = dropped_pods(&dropped, 2, 10, read, take, covered).expect("no error");
+        let (pods, reads) =
+            dropped_pods(&dropped, 2, 10, read, take, covered, None).expect("no error");
         let DroppedPods::Fit(got) = pods else {
             panic!("fits")
         };
@@ -3720,31 +4107,31 @@ mod tests {
         assert_eq!(reads, 2);
         // One free slot: over at the second taken target.
         assert_eq!(
-            dropped_pods(&dropped, 1, 10, read, take, covered).expect("no error"),
+            dropped_pods(&dropped, 1, 10, read, take, covered, None).expect("no error"),
             (DroppedPods::Over, 2)
         );
         assert_eq!(
-            dropped_pods(&dropped, 0, 10, read, take, covered).expect("no error"),
+            dropped_pods(&dropped, 0, 10, read, take, covered, None).expect("no error"),
             (DroppedPods::Over, 1)
         );
         // The bound ends with d unread: over, though it would fit.
         assert_eq!(
-            dropped_pods(&dropped, 4, 1, read, take, covered).expect("no error"),
+            dropped_pods(&dropped, 4, 1, read, take, covered, None).expect("no error"),
             (DroppedPods::Over, 1)
         );
         // Exactly the bound: fits.
         assert!(matches!(
-            dropped_pods(&dropped, 4, 2, read, take, covered).expect("no error"),
+            dropped_pods(&dropped, 4, 2, read, take, covered, None).expect("no error"),
             (DroppedPods::Fit(_), 2)
         ));
         // Nothing dropped: no read, whatever is free.
         assert_eq!(
-            dropped_pods(&[], 0, 0, read, take, covered).expect("no error"),
+            dropped_pods(&[], 0, 0, read, take, covered, None).expect("no error"),
             (DroppedPods::Fit(Vec::new()), 0)
         );
         // A read error ends it.
         let fail = |_: &RelativePath| -> Result<Option<Vec<u8>>, ()> { Err(()) };
-        assert!(dropped_pods(&dropped, 4, 10, fail, take, covered).is_err());
+        assert!(dropped_pods(&dropped, 4, 10, fail, take, covered, None).is_err());
     }
 
     /// Declaration files are resolution candidates (review run 2 of PR
@@ -3972,7 +4359,7 @@ mod tests {
             let dropped: Vec<RelativePath> =
                 ["a.ts", refused, "z.ts"].iter().map(|p| path(p)).collect();
             assert_eq!(
-                dropped_pods(&dropped, 4, 10, read, take, covered).expect("no error"),
+                dropped_pods(&dropped, 4, 10, read, take, covered, None).expect("no error"),
                 (DroppedPods::Unplantable, 2),
                 "{refused}"
             );
@@ -3985,10 +4372,11 @@ mod tests {
             .collect();
         let typecheck = |p: &RelativePath| covers(p, &[CodeCheck::Typecheck], Family::TypeScript);
         assert_eq!(
-            dropped_pods(&dropped, 4, 10, read, take, typecheck).expect("no error"),
+            dropped_pods(&dropped, 4, 10, read, take, typecheck, None).expect("no error"),
             (DroppedPods::Fit(Vec::new()), 0)
         );
-        let (pods, reads) = dropped_pods(&dropped, 4, 10, read, take, covered).expect("no error");
+        let (pods, reads) =
+            dropped_pods(&dropped, 4, 10, read, take, covered, None).expect("no error");
         assert_eq!(reads, 1);
         assert!(matches!(pods, DroppedPods::Fit(ref got) if got.len() == 1));
     }
@@ -4300,5 +4688,463 @@ mod tests {
         // A read error ends the scan.
         let err = first_importer(&candidates, "id", &changed, 10, |_| Err("e"), take);
         assert_eq!(err.map(|_| ()), Err("e"));
+    }
+
+    // ------------------------------------- #347: the module configuration ---
+
+    /// A configuration of `paths` entries (targets from the root) and
+    /// `baseUrl`s.
+    fn module_config(paths: &[(&str, &[&str])], base_urls: &[&str]) -> ModuleConfig {
+        ModuleConfig {
+            paths: paths
+                .iter()
+                .map(|(k, t)| {
+                    (
+                        String::from(*k),
+                        t.iter().map(|x| String::from(*x)).collect(),
+                    )
+                })
+                .collect(),
+            base_urls: base_urls.iter().map(|b| String::from(*b)).collect(),
+            gap: None,
+        }
+    }
+
+    /// What a specifier names through the configuration (ADR-101 D1): a
+    /// `paths` key exact or with one `*` (an empty capture included), every
+    /// target, the same key in two configurations as a union; a bare name
+    /// under a `baseUrl`; never a relative or absolute specifier; a target
+    /// above the root or a look-alike key names nothing; a key `*` costs
+    /// nothing for an external name with no file.
+    #[test]
+    fn resolve_import_reads_paths_table() {
+        let files: Vec<RelativePath> = [
+            "apps/web/config.ts",
+            "apps/web/modules/a.ts",
+            "packages/constants/index.ts",
+            "packages/features/a.ts",
+            "packages/utils/index.ts",
+            "src/x/index.ts",
+            "src/s.ts",
+            "src/s*.ts",
+            "src/ui/b.ts",
+            "gen/ui/b.ts",
+            "lib/r.ts",
+        ]
+        .iter()
+        .map(|p| path(p))
+        .collect();
+        let manifests = [manifest(
+            "packages/utils",
+            "@p/utils",
+            &[("", "./index.ts")],
+            &[],
+        )];
+        let config = module_config(
+            &[
+                ("@p/utils", &["packages/atoms/../constants/index.ts"]),
+                ("~/*", &["apps/web/modules/*"]),
+                ("~/*", &["packages/features/./*"]),
+                ("parts/*", &["src/ui/*", "gen/ui/*"]),
+                ("@x/*", &["src/x/*"]),
+                ("@s*", &["src/s*"]),
+                ("up/*", &["../../../*"]),
+                ("～/*", &["lib/*"]),
+                ("~\u{200b}/*", &["lib/*"]),
+                ("*", &["vendor/*"]),
+            ],
+            &["apps/web"],
+        );
+        let none: Vec<&str> = Vec::new();
+        for (importer, spec, want) in [
+            // A declared package mapped elsewhere: both.
+            (
+                "packages/atoms/x.ts",
+                "@p/utils",
+                (
+                    vec!["packages/utils/index.ts", "packages/constants/index.ts"],
+                    true,
+                ),
+            ),
+            // The same key in two configurations: the union.
+            (
+                "apps/web/x.ts",
+                "~/a",
+                (
+                    vec!["apps/web/modules/a.ts", "packages/features/a.ts"],
+                    true,
+                ),
+            ),
+            // Two targets.
+            (
+                "app/x.ts",
+                "parts/b",
+                (vec!["src/ui/b.ts", "gen/ui/b.ts"], true),
+            ),
+            // An empty capture: the target with nothing put in, and with
+            // its `*` as written, as `tsc` reads it.
+            ("app/x.ts", "@x/", (vec!["src/x/index.ts"], true)),
+            ("app/x.ts", "@s", (vec!["src/s.ts", "src/s*.ts"], true)),
+            // A bare name under a baseUrl, and one with no file there.
+            (
+                "apps/web/x.ts",
+                "config",
+                (vec!["apps/web/config.ts"], true),
+            ),
+            ("apps/web/x.ts", "react", (none.clone(), true)),
+            // Above the root: nothing.
+            ("app/x.ts", "up/r", (none.clone(), true)),
+            // Look-alike keys do not match `~/r`, which falls to the end
+            // rule (one component, nothing ends in `r`).
+            ("app/x.ts", "~/r", (vec!["lib/r.ts"], true)),
+            // Relative and absolute specifiers never go through `paths`.
+            ("app/x.ts", "./config", (none.clone(), false)),
+            ("app/x.ts", "/config", (none.clone(), true)),
+        ] {
+            let (found, named) = resolve_import(importer, spec, &files, &manifests, &config);
+            let found: Vec<&str> = found.into_iter().map(RelativePath::as_str).collect();
+            assert_eq!((found, named), want, "{importer} {spec}");
+        }
+    }
+
+    /// Node subpath imports through the manifests at or above the importer
+    /// (ADR-101 D1): mapped, unmapped, and under an unreadable manifest.
+    #[test]
+    fn resolve_subpath_imports_table() {
+        let files: Vec<RelativePath> = ["src/real.ts", "other/a.ts", "lib/b/c.ts"]
+            .iter()
+            .map(|p| path(p))
+            .collect();
+        let mut root = manifest("", "r", &[], &[]);
+        root.imports = vec![
+            (String::from("#int/a"), String::from("./src/real.ts")),
+            (String::from("#lib/*"), String::from("./lib/*.ts")),
+        ];
+        let mut elsewhere = manifest("other", "o", &[], &[]);
+        elsewhere.imports = vec![(String::from("#int/b"), String::from("./a.ts"))];
+        let unreadable = Manifest {
+            folder: String::from("deep"),
+            ..Manifest::default()
+        };
+        let none: Vec<&str> = Vec::new();
+        for (importer, spec, manifests, want) in [
+            (
+                "x.ts",
+                "#int/a",
+                vec![root.clone()],
+                (vec!["src/real.ts"], true),
+            ),
+            (
+                "x.ts",
+                "#lib/b/c",
+                vec![root.clone()],
+                (vec!["lib/b/c.ts"], true),
+            ),
+            (
+                "x.ts",
+                "#int/b",
+                vec![root.clone(), elsewhere.clone()],
+                (none.clone(), false),
+            ),
+            (
+                "other/x.ts",
+                "#int/b",
+                vec![root.clone(), elsewhere.clone()],
+                (vec!["other/a.ts"], true),
+            ),
+            (
+                "deep/x.ts",
+                "#int/a",
+                vec![root.clone(), unreadable.clone()],
+                (vec!["src/real.ts"], false),
+            ),
+            (
+                "x.ts",
+                "#int/a",
+                vec![root.clone(), unreadable.clone()],
+                (vec!["src/real.ts"], true),
+            ),
+        ] {
+            let (found, named) =
+                resolve_import(importer, spec, &files, &manifests, &ModuleConfig::default());
+            let found: Vec<&str> = found.into_iter().map(RelativePath::as_str).collect();
+            assert_eq!((found, named), want, "{importer} {spec}");
+        }
+    }
+
+    /// An added file at one target of a `paths` entry shadows the base
+    /// files at the others with the same capture, in either order, and
+    /// what the key otherwise loads: a `baseUrl` and a workspace package
+    /// (ADR-101 D1).
+    #[test]
+    fn shadowed_through_paths_table() {
+        let base: Vec<RelativePath> = [
+            "gen/x.ts",
+            "src/y.ts",
+            "packages/utils/index.ts",
+            "apps/web/@p/utils.ts",
+            "lib/q.ts",
+            "one/e.ts",
+            "two/e*.ts",
+        ]
+        .iter()
+        .map(|p| path(p))
+        .collect();
+        let manifests = [manifest(
+            "packages/utils",
+            "@p/utils",
+            &[("", "./index.ts")],
+            &[],
+        )];
+        let config = module_config(
+            &[
+                ("~/*", &["src/*", "gen/*"]),
+                ("@p/utils", &["packages/constants/index.ts"]),
+                ("@e*", &["one/e*", "two/e*"]),
+            ],
+            &["apps/web"],
+        );
+        for (added, want) in [
+            ("src/x.ts", vec!["gen/x.ts"]),
+            ("gen/y.ts", vec!["src/y.ts"]),
+            ("src/z.ts", vec![]),
+            // The empty capture of `@e*`, both spellings each way.
+            ("one/e.ts", vec!["two/e*.ts"]),
+            ("two/e*.ts", vec!["one/e.ts"]),
+            (
+                "packages/constants/index.ts",
+                vec!["apps/web/@p/utils.ts", "packages/utils/index.ts"],
+            ),
+            ("lib/w.ts", vec![]),
+        ] {
+            let got: Vec<&str> = shadowed(added, &base, &manifests, &config)
+                .into_iter()
+                .map(RelativePath::as_str)
+                .collect();
+            assert_eq!(got, want, "{added}");
+        }
+    }
+
+    /// The unscoped twin of `takes_a_package_name`: an added script or link
+    /// at, at a candidate name of or beneath `<baseUrl>/<name>`, and a link
+    /// above it; not without a `baseUrl`, not for a scoped name, not for a
+    /// removal or a modification.
+    #[test]
+    fn takes_a_bare_package_name_table() {
+        let manifests = [
+            manifest("packages/kit", "kit", &[], &[]),
+            manifest("packages/s", "@s/kit", &[], &[]),
+        ];
+        let under = module_config(&[], &["apps/web"]);
+        let file = |p: &str| changed(p, None, entry(EntryKind::File, b"x;\n"));
+        let link = |p: &str| changed(p, None, entry(EntryKind::Symlink, b"../x"));
+        for (change, config, want) in [
+            (file("apps/web/kit.ts"), &under, true),
+            (file("apps/web/kit/index.tsx"), &under, true),
+            (file("apps/web/kit.d.ts"), &under, true),
+            (link("apps/web/kit"), &under, true),
+            (link("apps/web"), &under, true),
+            (file("apps/web/kit.json"), &under, false),
+            (file("apps/web/kits.ts"), &under, false),
+            (file("apps/web/@s/kit.ts"), &under, false),
+            (file("apps/web/kit.ts"), &ModuleConfig::default(), false),
+            (modified("apps/web/kit.ts", b"x;\n"), &under, false),
+            (
+                changed("apps/web/kit.ts", entry(EntryKind::File, b"x;\n"), None),
+                &under,
+                false,
+            ),
+        ] {
+            let p = change.path.clone();
+            assert_eq!(
+                takes_a_bare_package_name(&[change], config, &manifests),
+                want,
+                "{p}"
+            );
+        }
+    }
+
+    /// The configuration is read only for a fix that drops a specifier or
+    /// adds a script or a link (ADR-101 D1); in the gates every fix adds
+    /// its reproduction test, so every gated fix reads it.
+    #[test]
+    fn config_read_only_for_a_drop_or_an_add() {
+        let file = |p: &str| changed(p, None, entry(EntryKind::File, b"x;\n"));
+        for (changes, drops, adds) in [
+            (vec![modified("lib/a.ts", b"x;\n")], false, false),
+            (vec![file("data/a.json")], false, false),
+            (vec![file("lib/a.ts")], false, true),
+            (
+                vec![changed("lib/l", None, entry(EntryKind::Symlink, b"x"))],
+                false,
+                true,
+            ),
+            (
+                vec![changed(
+                    "lib/a.ts",
+                    entry(EntryKind::File, b"import './b';\n"),
+                    entry(EntryKind::File, b"x;\n"),
+                )],
+                true,
+                false,
+            ),
+        ] {
+            assert_eq!(
+                (drops_a_specifier(&changes), adds_a_script(&changes)),
+                (drops, adds),
+                "{:?}",
+                changes[0].path
+            );
+        }
+        // A gap counts only then: as `Dropped::unnamed`.
+        let gap = ModuleConfig {
+            gap: Some(ConfigGap::RootDirs),
+            ..ModuleConfig::default()
+        };
+        let files = vec![path("lib/a.ts")];
+        let quiet = [modified("lib/a.ts", b"x;\n")];
+        assert!(!super::dropped_targets(&quiet, &files, &files, &[], &gap).unnamed);
+        let add = [file("lib/b.ts")];
+        assert!(super::dropped_targets(&add, &files, &files, &[], &gap).unnamed);
+    }
+
+    /// The `allowJs` walk (ADR-101 D3): a conduit's TypeScript imports join
+    /// the targets, JavaScript ones are walked, each file read once, a
+    /// changed or removed result is no target, an unnamed specifier or an
+    /// unreadable conduit is `Unplantable`, and every read counts.
+    #[test]
+    fn conduit_walk_table() {
+        let tree: Vec<RelativePath> = [
+            "lib/x.js", "lib/w.js", "lib/y.ts", "lib/z.ts", "lib/c.ts", "lib/v.js",
+        ]
+        .iter()
+        .map(|p| path(p))
+        .collect();
+        let bytes = |p: &str| -> Option<Vec<u8>> {
+            Some(match p {
+                "lib/x.js" => {
+                    b"import './w';\nimport './y';\nimport './c';\nimport 'react';\n".to_vec()
+                }
+                "lib/w.js" => b"import './x';\nimport './z';\n".to_vec(),
+                "lib/v.js" => vec![0xff, 0xfe],
+                _ => b"export const n = 1;\n".to_vec(),
+            })
+        };
+        let take = |p: &RelativePath, content: &[u8]| {
+            unchanged_place(
+                p,
+                content,
+                &BOTH,
+                Family::TypeScript,
+                &path("t.test.ts"),
+                &[],
+            )
+        };
+        let covered = |p: &RelativePath| covers(p, &BOTH, Family::TypeScript);
+        // `lib/c.ts` is changed by the fix: a place already.
+        let changes = [modified("lib/c.ts", b"x;\n")];
+        let config = ModuleConfig::default();
+        let walk = Conduits {
+            changes: &changes,
+            base_files: &tree,
+            fix_files: &tree,
+            manifests: &[],
+            config: &config,
+        };
+        let mut log: Vec<String> = Vec::new();
+        let read = |p: &RelativePath| -> Result<Option<Vec<u8>>, ()> {
+            log.push(String::from(p.as_str()));
+            Ok(bytes(p.as_str()))
+        };
+        let (pods, reads) =
+            dropped_pods(&[path("lib/x.js")], 4, 10, read, take, covered, Some(walk))
+                .expect("no error");
+        let DroppedPods::Fit(got) = pods else {
+            panic!("fits: {pods:?}")
+        };
+        assert_eq!(
+            got.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(),
+            ["lib/x.js", "lib/y.ts", "lib/z.ts"]
+        );
+        assert_eq!(log, ["lib/x.js", "lib/w.js", "lib/y.ts", "lib/z.ts"]);
+        assert_eq!(reads, 4);
+        // Every read counts: three leave `lib/z.ts` none.
+        let read = |p: &RelativePath| -> Result<Option<Vec<u8>>, ()> { Ok(bytes(p.as_str())) };
+        assert_eq!(
+            dropped_pods(&[path("lib/x.js")], 4, 3, read, take, covered, Some(walk))
+                .expect("no error"),
+            (DroppedPods::Over, 3)
+        );
+        assert_eq!(
+            dropped_pods(&[path("lib/x.js")], 4, 1, read, take, covered, Some(walk))
+                .expect("no error"),
+            (DroppedPods::Over, 1)
+        );
+        // Over the free slots.
+        assert_eq!(
+            dropped_pods(&[path("lib/x.js")], 2, 10, read, take, covered, Some(walk))
+                .expect("no error")
+                .0,
+            DroppedPods::Over
+        );
+        // A removed result is no target either: not in the fix's tree.
+        let fewer: Vec<RelativePath> = tree
+            .iter()
+            .filter(|p| p.as_str() != "lib/z.ts")
+            .cloned()
+            .collect();
+        let gone = Conduits {
+            fix_files: &fewer,
+            ..walk
+        };
+        let DroppedPods::Fit(got) =
+            dropped_pods(&[path("lib/x.js")], 4, 10, read, take, covered, Some(gone))
+                .expect("no error")
+                .0
+        else {
+            panic!("fits")
+        };
+        assert_eq!(
+            got.iter().map(|p| p.path.as_str()).collect::<Vec<_>>(),
+            ["lib/x.js", "lib/y.ts"]
+        );
+        // Not UTF-8, and no content: unplantable.
+        for conduit in ["lib/v.js", "lib/none.js"] {
+            let read = |p: &RelativePath| -> Result<Option<Vec<u8>>, ()> {
+                Ok((p.as_str() != "lib/none.js")
+                    .then(|| bytes(p.as_str()))
+                    .flatten())
+            };
+            assert_eq!(
+                dropped_pods(&[path(conduit)], 4, 10, read, take, covered, Some(walk))
+                    .expect("no error")
+                    .0,
+                DroppedPods::Unplantable,
+                "{conduit}"
+            );
+        }
+        // An own-looking specifier that names no file.
+        let read = |p: &RelativePath| -> Result<Option<Vec<u8>>, ()> {
+            Ok(Some(if p.as_str() == "lib/x.js" {
+                b"import './gone';\n".to_vec()
+            } else {
+                b"x;\n".to_vec()
+            }))
+        };
+        assert_eq!(
+            dropped_pods(&[path("lib/x.js")], 4, 10, read, take, covered, Some(walk))
+                .expect("no error")
+                .0,
+            DroppedPods::Unplantable
+        );
+        // Without the walk: `lib/x.js` alone.
+        let DroppedPods::Fit(got) =
+            dropped_pods(&[path("lib/x.js")], 4, 10, read, take, covered, None)
+                .expect("no error")
+                .0
+        else {
+            panic!("fits")
+        };
+        assert_eq!(got.len(), 1);
     }
 }

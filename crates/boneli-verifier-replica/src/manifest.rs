@@ -1,5 +1,6 @@
 //! The base's tracked `package.json` files as the per-fix probe resolves
-//! package names through them (ADR-091, D4; review run 3 of PR #336).
+//! package names through them (ADR-091, D4; review run 3 of PR #336) and
+//! Node subpath imports through their `imports` field (#347, ADR-101 D1).
 
 use boneli_app::check_probe::{MAX_PLACE_BYTES, Manifest};
 use boneli_json::{Limits, MAX_DEPTH, Value, parse};
@@ -49,6 +50,13 @@ pub(crate) fn manifest(folder: &str, bytes: Option<&[u8]>) -> Manifest {
             strings(target, path.trim_start_matches("./"), &mut maps);
         }
     }
+    let mut imports = Vec::new();
+    let table = root.get("imports").and_then(Value::as_object);
+    for (key, target) in table.into_iter().flat_map(|t| t.iter()) {
+        if key.starts_with('#') {
+            strings(target, key, &mut imports);
+        }
+    }
     let declares = [
         "dependencies",
         "devDependencies",
@@ -63,6 +71,7 @@ pub(crate) fn manifest(folder: &str, bytes: Option<&[u8]>) -> Manifest {
         name: root.get("name").and_then(Value::as_str).map(String::from),
         maps,
         declares,
+        imports,
         readable: true,
         ..unreadable
     }
@@ -125,6 +134,29 @@ mod tests {
             ),
         ] {
             assert_eq!(maps(text), pairs(want), "{text}");
+        }
+    }
+
+    /// Node subpath imports (#347, ADR-101 D1): `#` keys only, every
+    /// string of a value, conditions and arrays included, `null` none.
+    #[test]
+    fn manifest_imports_table() {
+        let imports = |text: &str| manifest("p", Some(text.as_bytes())).imports;
+        for (text, want) in [
+            ("{}", &[][..]),
+            (r##"{"imports":{"#a":"./a.ts"}}"##, &[("#a", "./a.ts")]),
+            (
+                r##"{"imports":{"#x/*":{"types":"./t/*.d.ts","default":["./s/*.ts",{"node":"./n/*.js"}]}}}"##,
+                &[
+                    ("#x/*", "./t/*.d.ts"),
+                    ("#x/*", "./s/*.ts"),
+                    ("#x/*", "./n/*.js"),
+                ],
+            ),
+            (r##"{"imports":{"a":"./a.ts","#n":null}}"##, &[]),
+            (r##"{"imports":"./a.ts"}"##, &[]),
+        ] {
+            assert_eq!(imports(text), pairs(want), "{text}");
         }
     }
 
