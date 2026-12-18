@@ -138,7 +138,10 @@ initial_root = "/etc/boneli/github-3.root.json"
 pin = "98cba97be9075bc98b2322de3de85fbd1b70ec7392991dfd2f53d215bede1a8d"
 
 [agent.claude_code]
-# Private: the directory mode 0700 (or 0500), each file 0600 (or 0400).
+# Owned by root, read through a group of the runner's, so it cannot
+# change them: chown -R root:boneli, the directory chmod 0750 (or 0550),
+# each file chmod 0640 (or 0440). Owned by the runner's user instead:
+# 0700 (or 0500) and 0600 (or 0400).
 playbooks = "/etc/boneli/playbooks"
 ```
 
@@ -167,7 +170,7 @@ playbooks = "/etc/boneli/playbooks"
 | `trust.sigstore.pin` | 64 lower-case hex | required in `[trust.sigstore]` | Its SHA-256 |
 | `trust.github.initial_root` | path | required in `[trust.github]` | GitHub's root v3, as for Sigstore (ADR-041 D1) |
 | `trust.github.pin` | 64 lower-case hex | required in `[trust.github]` | Its SHA-256 |
-| `agent.claude_code.playbooks` | path | required in `[agent.claude_code]` | The directory of the playbooks ([`playbooks.md`](playbooks.md)): the owner and ancestor rules of this file hold for it and for every file in it, and the texts are private, so the directory has mode 0700 or 0500 and every file 0600 or 0400. Without `[agent.claude_code]` none are loaded |
+| `agent.claude_code.playbooks` | path | required in `[agent.claude_code]` | The directory of the playbooks ([`playbooks.md`](playbooks.md)): the ancestor rule of this file holds for it, and the directory and every file in it are either owned by the runner's user (directory 0700 or 0500, files 0600 or 0400) or by root with a group of the runner's (directory 0750 or 0550, files 0640 or 0440), so no one else may write or read them. Without `[agent.claude_code]` none are loaded |
 
 **The two programs**, `egress.binary` and `sandbox.linux.shim`, are checked
 at every start by the same rules: the path has no symlink in it, the file

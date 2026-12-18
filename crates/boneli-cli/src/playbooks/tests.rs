@@ -478,12 +478,13 @@ fn playbook_dir_rules() {
         ".toml",
         ".toml",
     );
-    // A file others could change.
+    // A file others could change: refused by the layout before it is
+    // opened.
     let dir = four();
     chmod(&dir.path().join("fix.toml"), 0o620);
     let problems = refused(dir.path());
     assert!(
-        says(&problems, &["fix.toml", "group or others"]),
+        says(&problems, &["fix.toml", "0600 or 0400", "0620"]),
         "{problems:?}"
     );
 
@@ -572,8 +573,10 @@ fn playbook_dir_rules() {
     load(&link).expect("through a symlink");
 }
 
-/// Playbook texts are private (ADR-099, D4): no one but their owner may
-/// read a file or list the directory, as the token file's rules have it.
+/// Layout (a) on real files (ADR-099, D4): a runner-owned directory and
+/// its files are read by the runner alone. Layout (b) needs root; its
+/// rules are `root_owned_layout` and its siblings, and the real tree is
+/// the host test `root_owned_playbooks_are_read_through_the_group`.
 #[test]
 fn playbooks_are_private() {
     for mode in [0o600, 0o400] {
@@ -589,7 +592,12 @@ fn playbooks_are_private() {
         assert!(
             says(
                 &problems,
-                &["fix.toml", "0600 or 0400", &format!("{mode:o}"), "private"]
+                &[
+                    "fix.toml",
+                    "0600 or 0400",
+                    &format!("{mode:o}"),
+                    "no one else"
+                ]
             ),
             "{mode:o}: {problems:?}"
         );
@@ -614,12 +622,240 @@ fn playbooks_are_private() {
                     "the playbook directory",
                     "0700 or 0500",
                     &format!("{mode:o}"),
-                    "private"
+                    "no one else"
                 ]
             ),
             "{mode:o}: {problems:?}"
         );
     }
+}
+
+/// A runner of uid 1000, group 1000, in the supplementary groups 10 and
+/// 2000 (and its own).
+fn runner() -> Runner {
+    Runner {
+        uid: 1000,
+        gid: 1000,
+        groups: vec![10, 1000, 2000],
+    }
+}
+
+const DIR_TYPE: u32 = 0o040_000;
+const FILE_TYPE: u32 = 0o100_000;
+
+fn layout(entry: Entry, owner: u32, group: u32, mode: u32) -> Result<Layout, String> {
+    let kind = match entry {
+        Entry::Directory => DIR_TYPE,
+        Entry::File => FILE_TYPE,
+    };
+    layout_problem(entry, owner, group, kind | mode, &runner())
+}
+
+fn refused_layout(entry: Entry, owner: u32, group: u32, mode: u32, words: &[&str]) {
+    let why = layout(entry, owner, group, mode)
+        .err()
+        .unwrap_or_else(|| panic!("{entry:?} {owner}:{group} {mode:04o} passed"));
+    let shown = format!("{mode:04o}");
+    for word in words.iter().copied().chain([shown.as_str()]) {
+        assert!(
+            why.contains(word),
+            "{entry:?} {owner}:{group} {mode:04o}: {why}"
+        );
+    }
+}
+
+/// Layout (a): owned by the runner's user, which alone reads it; the
+/// group does not matter.
+#[test]
+fn runner_owned_layout() {
+    for group in [1000, 4242, 0] {
+        for mode in [0o700, 0o500] {
+            assert_eq!(
+                layout(Entry::Directory, 1000, group, mode),
+                Ok(Layout::RunnerOwned),
+                "{mode:o}"
+            );
+        }
+        for mode in [0o600, 0o400] {
+            assert_eq!(
+                layout(Entry::File, 1000, group, mode),
+                Ok(Layout::RunnerOwned),
+                "{mode:o}"
+            );
+        }
+    }
+    let words = [
+        "the user this program runs as",
+        "0700 or 0500",
+        "no one else",
+    ];
+    for mode in [
+        0o750, 0o550, 0o770, 0o755, 0o705, 0o701, 0o710, 0o740, 0o704, 0o600, 0o2700, 0o1700,
+    ] {
+        refused_layout(Entry::Directory, 1000, 1000, mode, &words);
+    }
+    let words = [
+        "the user this program runs as",
+        "0600 or 0400",
+        "no one else",
+    ];
+    for mode in [
+        0o640, 0o440, 0o644, 0o604, 0o660, 0o610, 0o601, 0o700, 0o500, 0o2600, 0o4600,
+    ] {
+        refused_layout(Entry::File, 1000, 1000, mode, &words);
+    }
+}
+
+/// Layout (b): owned by root, read through one of the runner's groups,
+/// written by root alone.
+#[test]
+fn root_owned_layout() {
+    // The effective group and both supplementary groups.
+    for group in [1000, 10, 2000] {
+        for mode in [0o750, 0o550] {
+            assert_eq!(
+                layout(Entry::Directory, 0, group, mode),
+                Ok(Layout::RootOwned),
+                "{group} {mode:o}"
+            );
+        }
+        for mode in [0o640, 0o440] {
+            assert_eq!(
+                layout(Entry::File, 0, group, mode),
+                Ok(Layout::RootOwned),
+                "{group} {mode:o}"
+            );
+        }
+    }
+    let words = ["owned by root", "0750 or 0550"];
+    for mode in [
+        0o700, 0o500, 0o770, 0o755, 0o751, 0o754, 0o740, 0o710, 0o570, 0o2750, 0o1750, 0o650,
+    ] {
+        refused_layout(Entry::Directory, 0, 1000, mode, &words);
+    }
+    let words = ["owned by root", "0640 or 0440"];
+    for mode in [
+        0o600, 0o400, 0o660, 0o644, 0o641, 0o642, 0o460, 0o740, 0o2640, 0o4640, 0o650,
+    ] {
+        refused_layout(Entry::File, 0, 1000, mode, &words);
+    }
+    // The effective group counts where the supplementary list lacks it.
+    let alone = Runner {
+        uid: 1000,
+        gid: 7,
+        groups: Vec::new(),
+    };
+    assert_eq!(
+        layout_problem(Entry::Directory, 0, 7, DIR_TYPE | 0o750, &alone),
+        Ok(Layout::RootOwned)
+    );
+}
+
+/// Layout (b) needs a group the runner is in: else it could not read the
+/// entry, and the refusal says so before an open would fail.
+#[test]
+fn root_owned_needs_a_group_of_the_runner() {
+    for (entry, mode) in [
+        (Entry::Directory, 0o750),
+        (Entry::Directory, 0o700),
+        (Entry::File, 0o640),
+        (Entry::File, 0o600),
+    ] {
+        for group in [0, 3, 1001] {
+            let why = layout(entry, 0, group, mode).expect_err("another group");
+            let shown = format!("group {group} ");
+            for word in ["owned by root", &shown, "not one of", "1000, 10, 2000"] {
+                assert!(why.contains(word), "{entry:?} {group} {mode:o}: {why}");
+            }
+        }
+    }
+}
+
+/// Any other owner fits neither layout, whatever its group and mode.
+#[test]
+fn other_owners_are_refused() {
+    for entry in [Entry::Directory, Entry::File] {
+        for owner in [1, 1001, 65_534] {
+            for (group, mode) in [(1000, 0o700), (1000, 0o750), (owner, 0o600), (10, 0o640)] {
+                let why = layout(entry, owner, group, mode).expect_err("another owner");
+                let shown = format!("uid {owner}");
+                for word in [&shown[..], "the user this program runs as", "root"] {
+                    assert!(why.contains(word), "{entry:?} {owner}: {why}");
+                }
+            }
+        }
+    }
+    // A runner that is root reads its own entries by layout (a).
+    let root = Runner {
+        uid: 0,
+        gid: 0,
+        groups: vec![0],
+    };
+    let dir = DIR_TYPE | 0o700;
+    assert_eq!(
+        layout_problem(Entry::Directory, 0, 0, dir, &root),
+        Ok(Layout::RunnerOwned)
+    );
+    let open = DIR_TYPE | 0o750;
+    assert!(layout_problem(Entry::Directory, 0, 0, open, &root).is_err());
+}
+
+/// Every file is owned as its directory is: a runner-owned directory
+/// could have its root-owned files renamed away by the runner, and a
+/// root-owned one would hand the runner files it may rewrite.
+#[test]
+fn files_take_their_directory_layout() {
+    for layout in [Layout::RunnerOwned, Layout::RootOwned] {
+        assert_eq!(layout_mismatch(layout, layout), None);
+    }
+    let why = layout_mismatch(Layout::RunnerOwned, Layout::RootOwned).expect("mixed");
+    for word in [
+        "owned by root",
+        "the directory",
+        "the user this program runs as",
+    ] {
+        assert!(why.contains(word), "{why}");
+    }
+    let why = layout_mismatch(Layout::RootOwned, Layout::RunnerOwned).expect("mixed");
+    for word in [
+        "the user this program runs as",
+        "the directory",
+        "owned by root",
+    ] {
+        assert!(why.contains(word), "{why}");
+    }
+}
+
+#[test]
+fn runner_ids_from_proc_status() {
+    let text = "Name:\tboneli\nUmask:\t0022\nState:\tR (running)\n\
+                Uid:\t1000\t1001\t1002\t1003\nGid:\t2000\t2001\t2002\t2003\n\
+                FDSize:\t64\nGroups:\t10 2001 3000 \nNStgid:\t1\n";
+    assert_eq!(
+        Runner::from_status(text),
+        Some(Runner {
+            uid: 1001,
+            gid: 2001,
+            groups: vec![10, 2001, 3000],
+        })
+    );
+    let none = text.replace("Groups:\t10 2001 3000 ", "Groups:\t");
+    let runner = Runner::from_status(&none).expect("no supplementary groups");
+    assert_eq!(runner.groups, Vec::<u32>::new());
+    for broken in [
+        text.replace("Uid:", "Xid:"),
+        text.replace("Gid:", "Xid:"),
+        text.replace("Groups:", "Xroups:"),
+        text.replace("\t1001\t", "\tx\t"),
+        text.replace("3000", "-1"),
+        text.replace("Uid:\t1000\t1001\t1002\t1003", "Uid:\t1000"),
+    ] {
+        assert_eq!(Runner::from_status(&broken), None, "{broken}");
+    }
+    // This process: its user owns /proc/self.
+    let me = Runner::current().expect("this process");
+    let owner = fs::metadata("/proc/self").expect("/proc/self").uid();
+    assert_eq!(me.uid, owner);
 }
 
 /// A file name that is not UTF-8, or that holds a control character or a

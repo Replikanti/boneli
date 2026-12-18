@@ -21,7 +21,7 @@ use boneli_agent_claude_code::{
 use boneli_private_dir::{Error as RuleError, check_ancestor_dirs};
 use boneli_toml::{Limits, Value};
 
-use crate::config::{Keys, read_checked_file, runner_uid, writer_problem};
+use crate::config::{Keys, read_checked_file};
 use crate::log::{Level, Log, escaped};
 
 /// The most files the directory may hold: five stages are needed at most,
@@ -48,14 +48,6 @@ const SUFFIX: &str = ".toml";
 /// named by its first 16 bytes and its length, so text written where a
 /// key should be stays out of the log (ADR-099, D7).
 pub const MAX_ECHOED_KEY_BYTES: usize = 16;
-
-/// The modes a playbook file may have: no one but its owner reads a
-/// playbook, as the token file's rules have it (ADR-099, D4).
-const FILE_MODES: [u32; 2] = [0o600, 0o400];
-
-/// The modes the playbook directory may have: no one but its owner lists
-/// or enters it.
-const DIR_MODES: [u32; 2] = [0o700, 0o500];
 
 /// What a playbook is for: a job of the debugging line, or the
 /// environment job of the env builder (ADR-072, D11).
@@ -180,26 +172,33 @@ impl fmt::Display for PlaybookError {
 impl std::error::Error for PlaybookError {}
 
 /// Loads the directory `dir`. Only root or the runner's user may be able
-/// to change what a job is told, so the rules of the configuration file
-/// hold for the directory and for each file in it (ADR-093, D4), and the
-/// texts are private (ADR-099, D4): the directory, with its symlinks
-/// resolved, is owned by one of the two with mode 0700 or 0500, no
+/// to change what a job is told, and the texts are private, so the
+/// directory, with its symlinks resolved, and every file in it fit one of
+/// the two layouts of ADR-099 D4, the same one, checked before each is
+/// opened: owned by the runner's user and read by it alone (directory
+/// 0700 or 0500, files 0600 or 0400), or owned by root and read by the
+/// runner through one of its groups (0750 or 0550, 0640 or 0440). No
 /// directory above it can be changed by anyone else, and it holds nothing
-/// but regular files named `<name>.toml` under the same owner rule with
-/// mode 0600 or 0400, at most [`MAX_PLAYBOOK_FILES`] of them.
+/// but regular files named `<name>.toml`, at most [`MAX_PLAYBOOK_FILES`]
+/// of them.
 pub fn load(dir: &Path) -> Result<Loaded, PlaybookError> {
     let at_dir = |why: String| PlaybookError::one(format!("the playbook directory: {why}"));
+    let runner = Runner::current().map_err(at_dir)?;
     let resolved = dir.canonicalize().map_err(|e| at_dir(e.to_string()))?;
-    let meta = fs::metadata(&resolved).map_err(|e| at_dir(e.to_string()))?;
+    // Before it is opened: a layout this program cannot read is named,
+    // not left to the listing's `EACCES`.
+    let meta = fs::symlink_metadata(&resolved).map_err(|e| at_dir(e.to_string()))?;
     if !meta.is_dir() {
         return Err(at_dir(String::from("it is not a directory")));
     }
-    if let Some(why) = private_problem(meta.mode(), DIR_MODES, "a playbook directory") {
-        return Err(at_dir(why));
-    }
-    if let Some(why) = writer_problem(meta.uid(), meta.mode(), runner_uid().map_err(at_dir)?) {
-        return Err(at_dir(why.to_owned()));
-    }
+    let layout = layout_problem(
+        Entry::Directory,
+        meta.uid(),
+        meta.gid(),
+        meta.mode(),
+        &runner,
+    )
+    .map_err(at_dir)?;
     check_ancestor_dirs(&resolved).map_err(|e| at_dir(ancestor_problem(&resolved, e)))?;
     let names = entries(&resolved).map_err(at_dir)?;
     let mut problems = Vec::new();
@@ -213,9 +212,15 @@ pub fn load(dir: &Path) -> Result<Loaded, PlaybookError> {
             ));
             continue;
         }
-        let read = read_checked_file(&path, MAX_PLAYBOOK_FILE_BYTES, &|meta| {
-            private_problem(meta.mode(), FILE_MODES, "a playbook file")
-        })
+        let read = read_checked_file(
+            &path,
+            MAX_PLAYBOOK_FILE_BYTES,
+            &|meta| match layout_problem(Entry::File, meta.uid(), meta.gid(), meta.mode(), &runner)
+            {
+                Ok(file) => layout_mismatch(layout, file),
+                Err(why) => Some(why),
+            },
+        )
         .map_err(|e| vec![format!("{shown}: {e}")])
         .and_then(|bytes| parse(&shown, &bytes));
         match read {
@@ -230,15 +235,151 @@ pub fn load(dir: &Path) -> Result<Loaded, PlaybookError> {
     assemble(files).map_err(|problems| PlaybookError { problems })
 }
 
-/// Why `mode` is none of `modes`, the two that let only the owner read:
-/// `what` is private.
-fn private_problem(mode: u32, modes: [u32; 2], what: &str) -> Option<String> {
+/// Who this program runs as, as file permissions see it: its effective
+/// user and group and its supplementary groups (`/proc/self/status`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Runner {
+    /// The effective user id.
+    pub uid: u32,
+    /// The effective group id.
+    pub gid: u32,
+    /// The supplementary groups.
+    pub groups: Vec<u32>,
+}
+
+impl Runner {
+    /// This process's ids.
+    pub fn current() -> Result<Runner, String> {
+        let text = fs::read_to_string("/proc/self/status")
+            .map_err(|e| format!("/proc/self/status: {e}"))?;
+        Runner::from_status(&text)
+            .ok_or_else(|| String::from("/proc/self/status: no Uid, Gid and Groups lines"))
+    }
+
+    /// The ids of a `/proc/<pid>/status` text: the second of the four ids
+    /// on `Uid:` and `Gid:` (real, effective, saved, file system) and the
+    /// list on `Groups:`.
+    fn from_status(text: &str) -> Option<Runner> {
+        let line = |name: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(name)?.strip_prefix(':'))
+        };
+        let ids = |name: &str| -> Option<Vec<u32>> {
+            line(name)?
+                .split_ascii_whitespace()
+                .map(|id| id.parse().ok())
+                .collect()
+        };
+        let effective = |name: &str| -> Option<u32> {
+            let ids = ids(name)?;
+            (ids.len() == 4).then(|| ids[1])
+        };
+        Some(Runner {
+            uid: effective("Uid")?,
+            gid: effective("Gid")?,
+            groups: ids("Groups")?,
+        })
+    }
+
+    /// Whether `group` is its effective group or a supplementary one.
+    fn in_group(&self, group: u32) -> bool {
+        self.gid == group || self.groups.contains(&group)
+    }
+
+    /// Its groups as a problem lists them.
+    fn shown_groups(&self) -> String {
+        let mut all = vec![self.gid];
+        all.extend(self.groups.iter().filter(|&&g| g != self.gid));
+        all.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+/// What a layout rule is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Entry {
+    /// The playbook directory.
+    Directory,
+    /// A playbook file.
+    File,
+}
+
+/// The two layouts of ADR-099 D4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Layout {
+    /// (a): owned by the runner's user, which alone may read it.
+    RunnerOwned,
+    /// (b): owned by root, read by the runner through one of its groups.
+    RootOwned,
+}
+
+/// The layout an entry of `owner`, `group` and `mode` fits for `runner`,
+/// or why it fits neither (ADR-099 D4).
+pub fn layout_problem(
+    entry: Entry,
+    owner: u32,
+    group: u32,
+    mode: u32,
+    runner: &Runner,
+) -> Result<Layout, String> {
+    let (what, own, shared) = match entry {
+        Entry::Directory => ("a playbook directory", [0o700, 0o500], [0o750, 0o550]),
+        Entry::File => ("a playbook file", [0o600, 0o400], [0o640, 0o440]),
+    };
     let mode = mode & 0o7777;
-    (!modes.contains(&mode)).then(|| {
+    let modes = |two: [u32; 2]| format!("{:04o} or {:04o}", two[0], two[1]);
+    if owner == runner.uid {
+        return if own.contains(&mode) {
+            Ok(Layout::RunnerOwned)
+        } else {
+            Err(format!(
+                "it is owned by the user this program runs as, so its mode must be {}, \
+                 not {mode:04o}: no one else may read a playbook",
+                modes(own)
+            ))
+        };
+    }
+    if owner != 0 {
+        return Err(format!(
+            "it is owned by uid {owner}; {what} is owned by the user this program runs as \
+             (mode {}) or by root with a group of this program's (mode {})",
+            modes(own),
+            modes(shared)
+        ));
+    }
+    if !runner.in_group(group) {
+        return Err(format!(
+            "it is owned by root and its group {group} is not one of this program's \
+             groups ({}), so this program could not read it",
+            runner.shown_groups()
+        ));
+    }
+    if shared.contains(&mode) {
+        Ok(Layout::RootOwned)
+    } else {
+        Err(format!(
+            "it is owned by root, so its mode must be {}, not {mode:04o}: only root writes \
+             a playbook, this program reads it through the group and no one else may",
+            modes(shared)
+        ))
+    }
+}
+
+/// Why a file of layout `file` may not lie in a directory of layout
+/// `dir`.
+pub fn layout_mismatch(dir: Layout, file: Layout) -> Option<String> {
+    let owned = |layout| match layout {
+        Layout::RunnerOwned => "the user this program runs as",
+        Layout::RootOwned => "root",
+    };
+    (dir != file).then(|| {
         format!(
-            "it must have mode {:04o} or {:04o}, it has {mode:04o}: {what} is private, \
-             no one but its owner may read it",
-            modes[0], modes[1]
+            "it is owned by {}, but the directory is owned by {}; every playbook file is \
+             owned as its directory is",
+            owned(file),
+            owned(dir)
         )
     })
 }

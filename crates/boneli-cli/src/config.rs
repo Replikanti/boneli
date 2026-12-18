@@ -235,6 +235,11 @@ pub(crate) fn read_checked_file(
         };
         return Err(format!("it must be a regular file, it is {what}"));
     }
+    // Before the open too: a file the rule refuses may be one this
+    // program cannot open, and the rule says why.
+    if let Some(why) = rule(&seen) {
+        return Err(why);
+    }
     let file = File::open(path).map_err(|e| io("the file", e))?;
     let meta = file.metadata().map_err(|e| io("the file", e))?;
     if (meta.dev(), meta.ino()) != (seen.dev(), seen.ino()) {

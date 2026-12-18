@@ -3116,10 +3116,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `sha256-` and 16 hex digits of the SHA-256 of the system text, a NUL
   and the task, computed by `boneli_agent_claude_code::playbook_version`,
   which the benchmark's playbook directory now calls too (a test on each
-  side pins the same texts to the same version). The texts are private:
-  the directory has mode 0700 or 0500 and every file 0600 or 0400, as
-  the token file's rules have it, under the configuration file's owner
-  and ancestor rules; it holds only regular `<name>.toml` files, at most
+  side pins the same texts to the same version). The texts are private
+  and the directory and its files follow one of two layouts, under the
+  configuration file's ancestor rule: owned by the runner's user
+  (directory 0700 or 0500, files 0600 or 0400, as the token file's
+  rules have it), or owned by root with a group the runner is a member
+  of (directory 0750 or 0550, files 0640 or 0440), so the runner reads
+  its instructions and cannot change them; any other owner, group or
+  mode is refused by its rule before an open, never with a bare
+  `EACCES`, and a file has its directory's layout. The directory
+  holds only regular `<name>.toml` files, at most
   64 of at most 266,238 bytes each. `boneli check` loads them before
   anything else and logs `playbook.loaded` with stage, id and version,
   never a text, or ends with 2; a refusal names the file (its bytes

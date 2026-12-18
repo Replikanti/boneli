@@ -109,16 +109,32 @@ which D4's file rules keep. With a 1-byte id the marker is 36 bytes
 
 ### D4. Who may write them, and who may read them
 
-The directory, with its symlinks resolved, is owned by root or the user
-`boneli` runs as, has mode 0700 or 0500 exactly, and no directory above
-it can be changed by anyone else (ADR-024's ancestor rule). It holds
-nothing but regular files named `<name>.toml` (a name of at least one
-byte before the suffix): no symlink, no subdirectory, no FIFO, socket or
-device, no other file. Each file is owned by one of the two, has mode
-0600 or 0400 exactly, and is opened where it was looked at (`lstat` and
-`fstat` agree). A refusal of the directory starts with "the playbook
-directory" and names the directory above it that breaks the ancestor
-rule, if one does.
+The directory, with its symlinks resolved, and every file in it follow
+one of exactly two layouts, both by owner and mode, and no directory
+above it can be changed by anyone else (ADR-024's ancestor rule):
+
+- **(a) Owned by the runner:** owned by the user `boneli` runs as
+  (its effective uid), the directory mode 0700 or 0500, each file 0600
+  or 0400.
+- **(b) Owned by root, read through a group:** owned by uid 0, with a
+  group the process is a member of (its effective gid or a
+  supplementary group), the directory mode 0750 or 0550, each file 0640
+  or 0440.
+
+Modes are exact, and a file takes its directory's layout. Any other
+owner, a root-owned entry whose group is not one of the process's, any
+other mode and a file of the other layout are refused by name with the
+rule they break. The directory is looked at with `lstat` before it is
+opened and each file before it is opened, so a layout the process could
+not read is refused by the rule and never reaches an open that would
+answer a bare `EACCES`. A runner that is root itself has layout (a),
+since its uid is 0. The directory holds nothing but regular files named
+`<name>.toml` (a name of at least one byte before the suffix): no
+symlink, no subdirectory, no FIFO, socket or device, no other file.
+Each file is opened where it was looked at (`lstat` and `fstat` agree).
+A refusal of the directory starts with "the playbook directory" and
+names the directory above it that breaks the ancestor rule, if one
+does.
 
 Why the owner and the ancestor rule: the playbook is the agent's
 instruction source (Context), so anyone who could change a file, or add
@@ -126,16 +142,29 @@ one, would decide what the agent does. A symlink in the directory could
 lead to a file under other rules; an unexpected entry is a mistake, and
 refusing it names it instead of guessing what was meant.
 
+Why two layouts: in (a) the runner may rewrite its own instructions,
+which suits a runner that is its operator. In (b) only root writes
+them: the runner reads them through the group and can change none, so
+a process running as the runner's user (the runner itself, if it were
+taken over) cannot rewrite what the agent is told. Without (b) a runner
+under a user of its own could read no root-owned directory at all, and
+the only layout left would give it the pen. Every other layout either
+lets someone other than root or the runner write, or lets the process
+not read what it is meant to, which would fail later and less clearly.
+
 Why the modes: playbook texts are private (they are the service and
-belong to the private repository), so no one but their owner may read a
-file or list the directory, the rule the token file and the env
-builder's playbook files already follow (`open_private`: 0600 or 0400).
-Exact modes, as there: an execute, set-id or sticky bit on a file has no
-use, and a set-group-id directory would hand its group to every file
-made in it. 0400 and 0500 are the read-only forms for a checkout the
-operator never edits in place. A file or directory others could read is
-refused, not read and warned about: `boneli check` is where the
-operator finds it, before any run uses it.
+belong to the private repository), so no one outside the owner and, in
+(b), the group may read a file or list the directory; others always get
+nothing. This is the rule the token file and the env builder's playbook
+files already follow (`open_private`: 0600 or 0400), widened by the
+group's read in (b) and nothing more: no write bit for anyone but the
+owner, no group write on a file. Exact modes, as there: an execute,
+set-id or sticky bit on a file has no use, and a set-group-id directory
+would hand its group to every file made in it. 0400, 0440, 0500 and
+0550 are the read-only forms for a checkout no one edits in place. A
+file or directory others could read is refused, not read and warned
+about: `boneli check` is where the operator finds it, before any run
+uses it.
 
 ### D5. The bounds
 
@@ -191,8 +220,12 @@ rest of its keys.
   group-writable or readable by others, stops `check` and every run
   until it is gone or fixed; the error names it. A checkout of the
   private repository under the usual umask (0644 files, 0755
-  directories) is refused until the operator runs `chmod`; the example
-  in `docs/cli.md` says so.
+  directories) is refused until the operator runs `chmod` (and, for
+  layout (b), `chown`); the examples in `docs/cli.md` and
+  `docs/playbooks.md` say so.
+- An operator who wants the runner unable to change its own
+  instructions installs the playbooks as root with a group of the
+  runner's (layout (b)); the runner's user then needs that group.
 - A comment, the order of the keys or the quoting of a text is no new
   version; a change of a text, white space in it included, is. The id
   and the stage are not part of the version, so two files with the same
@@ -209,9 +242,14 @@ rest of its keys.
 ## Alternatives considered
 
 - **A directory per stage with `system.md` and `task.md`**, as the env
-  builder's live test reads. The id and the stage would need a third file
-  or the directory name, and the version would be a hash over several
-  files, which needs its own canonical form. Lost to one file.
+  builder's live test reads. The version would be the same (D3 hashes
+  the two texts either way), but the id and the stage would need a third
+  file or the directory name, and a stage's playbook would be three
+  entries to check and keep in step instead of one. Lost to one file.
+- **Runner-owned layouts only.** A runner under a user of its own could
+  then read no root-owned directory and would get a bare `EACCES`, and
+  the only layout left lets it rewrite the agent's instructions. Lost to
+  the two layouts of D4.
 - **One file for all stages.** Every change would give every stage a new
   version, and the transcripts of unchanged stages would look changed.
 - **The SHA-256 of the file's bytes**, 64 hex characters. Needs no
