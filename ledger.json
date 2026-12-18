@@ -3746,7 +3746,7 @@
    "title": "Flaky host test group_kill_origin: 'no verified run in five pods' under host load",
    "epic": null,
    "order": 147,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "2442ceef",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3755,7 +3755,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-18T10:02:14+00:00",
+   "updated_at": "2026-12-18T13:28:49+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3791,14 +3791,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-17T22:49:36+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "cd2ea30c",
-   "note": "PR 1 of 7 merged (#341); PR 2 (trust refresh) next"
-  },
   {
    "at": "2026-12-17T23:59:25+00:00",
    "issue": 330,
@@ -4190,6 +4182,14 @@
    "to": "implementing",
    "by": "cd2ea30c",
    "note": "PR 3 of 7 merged (#353); PR 4 (playbooks, closes #11) next"
+  },
+  {
+   "at": "2026-12-18T13:28:49+00:00",
+   "issue": 355,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "2442ceef",
+   "note": null
   }
  ],
  "open": [
@@ -4223,7 +4223,7 @@
   356
  ],
  "xopen": [],
- "updated_at": "2026-12-18T13:08:25+00:00",
+ "updated_at": "2026-12-18T13:28:49+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
