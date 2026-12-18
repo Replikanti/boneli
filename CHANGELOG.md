@@ -3107,6 +3107,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own folder (`AGENT_FILES_DIR`), which the scratch reset would make. Acceptance: `agent::replica_pod::in_replica_pod`,
   `agent::replica_pod::no_process_reaches_the_writers` and
   `agent::real::real_claude_in_a_replica_pod` (T14).
+- The playbook format (ADR-099, #32 part 4, #11): `boneli-cli` loads the
+  playbooks from the directory `agent.claude_code.playbooks` names, one
+  TOML file per playbook with exactly `format = 1`, `id`, `stage`
+  (`triage`, `reproduction`, `root_cause`, `fix`, each once, and
+  `environment` at most once), `agent = "claude-code"`, `system` and
+  `task`, each checked by `check_playbook`; the version is the SHA-256 of
+  the file's bytes. The directory and its files follow the configuration
+  file's owner and mode rules (a sticky directory included), hold only
+  regular `<name>.toml` files, at most 64 of at most 266,238 bytes each.
+  `boneli check` loads them before anything else and logs
+  `playbook.loaded` with stage, id and version, never a text, or ends
+  with 2. `docs/playbooks.md` has the format and a neutral example.
 
 ### Changed
 
@@ -4253,3 +4265,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   components are the measurement. Rows, timings and the summary are
   unchanged. The replica driver's summary shares the helper and prints
   as before, pinned by a test.
+- `boneli-cli`'s sweep of `work` (#32 part 4): a process directory that
+  another start removed after this one listed it is passed over, not
+  logged as `work.stale_kept` with the cause `its mount: No such file or
+  directory`. `work::tests::two_starts_never_sweep_each_other` failed on
+  that warning in 22 of 100 runs on a loaded host, 0 of 100 after.

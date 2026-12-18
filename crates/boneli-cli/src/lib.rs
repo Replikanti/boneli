@@ -19,6 +19,8 @@
 //! - [`check`]: `boneli check`.
 //! - [`trust`]: `boneli trust refresh`, and the identity check of the
 //!   trust directories (ADR-095).
+//! - [`playbooks`]: the playbook format and the directory they are loaded
+//!   from (ADR-099).
 //!
 //! `docs/cli.md` is the operator's side of it.
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -31,6 +33,7 @@ pub mod egress;
 pub mod images;
 pub mod log;
 mod places;
+pub mod playbooks;
 pub mod sandbox;
 pub mod startup;
 pub mod tls;

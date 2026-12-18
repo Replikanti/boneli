@@ -306,6 +306,9 @@ fn look(work: &Path, log: &Log) -> io::Result<Vec<Dead>> {
                 kept(log, &dir, ANOTHER_MOUNT);
                 continue;
             }
+            // Another start removed it since it was listed: that start's
+            // lock of `work` ended before its removal did.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 kept(log, &dir, &format!("its mount: {e}"));
                 continue;

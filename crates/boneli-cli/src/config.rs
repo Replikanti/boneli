@@ -64,6 +64,15 @@ pub struct Config {
     pub egress: EgressBinary,
     /// `[trust]`, absent when the file has no such table.
     pub trust: Option<Trust>,
+    /// `[agent.claude_code]`, absent when the file has no such table.
+    pub claude_code: Option<ClaudeCode>,
+}
+
+/// `[agent.claude_code]`: what the Claude Code agent runs with.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaudeCode {
+    /// `playbooks`: the directory of the playbook files (ADR-099).
+    pub playbooks: PathBuf,
 }
 
 /// `[trust]`: the trust directories of the TUF roots (ADR-041, D2) and the
@@ -197,8 +206,17 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     // there and the file is opened where they were checked.
     let parent = parent.canonicalize().map_err(|e| io("its directory", e))?;
     check_ancestor_dirs(&parent).map_err(|e| format!("its directory: {e}"))?;
-    let path = parent.join(name);
-    let seen = fs::symlink_metadata(&path).map_err(|e| io("the file", e))?;
+    read_checked_file(&parent.join(name), MAX_CONFIG_BYTES)
+}
+
+/// Reads the file at `path`, at most `cap` bytes, in a directory that is
+/// its own resolved path and whose ancestors the caller checked: a regular
+/// file, not a symlink, owned by root or the runner's user, not writable
+/// by group or others, and opened where it was looked at. An error says
+/// which rule failed and never quotes the file.
+pub(crate) fn read_checked_file(path: &Path, cap: usize) -> Result<Vec<u8>, String> {
+    let io = |what: &str, e: std::io::Error| format!("{what}: {e}");
+    let seen = fs::symlink_metadata(path).map_err(|e| io("the file", e))?;
     let kind = seen.file_type();
     if !kind.is_file() {
         let what = if kind.is_symlink() {
@@ -212,30 +230,34 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
         };
         return Err(format!("it must be a regular file, it is {what}"));
     }
-    let file = File::open(&path).map_err(|e| io("the file", e))?;
+    let file = File::open(path).map_err(|e| io("the file", e))?;
     let meta = file.metadata().map_err(|e| io("the file", e))?;
     if (meta.dev(), meta.ino()) != (seen.dev(), seen.ino()) {
         return Err(String::from("the file was replaced while it was read"));
     }
-    let uid = fs::metadata("/proc/self")
-        .map_err(|e| io("/proc/self", e))?
-        .uid();
-    if let Some(why) = writer_problem(meta.uid(), meta.mode(), uid) {
+    if let Some(why) = writer_problem(meta.uid(), meta.mode(), runner_uid()?) {
         return Err(String::from(why));
     }
     let mut bytes = Vec::new();
-    file.take(MAX_CONFIG_BYTES as u64 + 1)
+    file.take(cap as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| io("the file", e))?;
-    if bytes.len() > MAX_CONFIG_BYTES {
-        return Err(format!("the file is larger than {MAX_CONFIG_BYTES} bytes"));
+    if bytes.len() > cap {
+        return Err(format!("the file is larger than {cap} bytes"));
     }
     Ok(bytes)
 }
 
+/// The user this program runs as: the owner of `/proc/self`.
+pub(crate) fn runner_uid() -> Result<u32, String> {
+    fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .map_err(|e| format!("/proc/self: {e}"))
+}
+
 /// Who else could write a file of `owner` and `mode`, when the runner is
 /// `uid`.
-fn writer_problem(owner: u32, mode: u32, uid: u32) -> Option<&'static str> {
+pub(crate) fn writer_problem(owner: u32, mode: u32, uid: u32) -> Option<&'static str> {
     if owner != 0 && owner != uid {
         Some("it must be owned by root or the user this program runs as")
     } else if mode & 0o022 != 0 {
@@ -318,6 +340,7 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
     let nat64_prefixes = nat64_prefixes(&mut egress);
     egress.done();
 
+    let claude_code = claude_code(&mut top);
     let (trust, trust_base) = trust(&mut top);
     let dirs = directories(
         work.as_deref(),
@@ -356,7 +379,24 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
             nat64_prefixes,
         },
         trust: trust?,
+        claude_code: claude_code?,
     })
+}
+
+/// `[agent]`: `None` when a key of it has a problem, and `Some(None)` when
+/// the file has no `[agent.claude_code]` table.
+fn claude_code(top: &mut Keys<'_>) -> Option<Option<ClaudeCode>> {
+    let mut agent = top.section("agent");
+    let present = agent.table.is_some_and(|t| t.get("claude_code").is_some());
+    let mut keys = agent.section("claude_code");
+    let playbooks = if present {
+        keys.required(Keys::path, "playbooks").map(Some)
+    } else {
+        Some(None)
+    };
+    keys.done();
+    agent.done();
+    Some(playbooks?.map(|playbooks| ClaudeCode { playbooks }))
 }
 
 /// `[trust]`: `None` inside when a key of it has a problem, and `Some(None)`
@@ -726,7 +766,7 @@ fn resolved_form(path: &Path) -> Option<PathBuf> {
 
 /// The keys of one table: each is read through it once, and [`Keys::done`]
 /// names those nobody read.
-struct Keys<'a> {
+pub(crate) struct Keys<'a> {
     /// The table's path, `""` for the top.
     at: String,
     table: Option<&'a Table>,
@@ -737,7 +777,11 @@ struct Keys<'a> {
 }
 
 impl<'a> Keys<'a> {
-    fn new(at: String, table: Option<&'a Table>, problems: &'a RefCell<Vec<String>>) -> Keys<'a> {
+    pub(crate) fn new(
+        at: String,
+        table: Option<&'a Table>,
+        problems: &'a RefCell<Vec<String>>,
+    ) -> Keys<'a> {
         Keys {
             at,
             table,
@@ -755,18 +799,18 @@ impl<'a> Keys<'a> {
         }
     }
 
-    fn problem(&self, key: &str, why: &str) {
+    pub(crate) fn problem(&self, key: &str, why: &str) {
         let text = format!("{} {why}", self.at(key));
         self.problems.borrow_mut().push(text);
     }
 
-    fn get(&mut self, key: &'static str) -> Option<&'a Value> {
+    pub(crate) fn get(&mut self, key: &'static str) -> Option<&'a Value> {
         self.known.push(key);
         self.table?.get(key)
     }
 
     /// `value` as `pick` takes it, or a problem that names both types.
-    fn typed<T>(
+    pub(crate) fn typed<T>(
         &self,
         key: &str,
         value: &'a Value,
@@ -787,7 +831,7 @@ impl<'a> Keys<'a> {
         picked
     }
 
-    fn section(&mut self, key: &'static str) -> Keys<'a> {
+    pub(crate) fn section(&mut self, key: &'static str) -> Keys<'a> {
         let value = self.get(key);
         let table = value.and_then(|v| self.typed(key, v, "a table", Value::as_table));
         let mut keys = Keys::new(self.at(key), table, self.problems);
@@ -795,7 +839,7 @@ impl<'a> Keys<'a> {
         keys
     }
 
-    fn required<T>(
+    pub(crate) fn required<T>(
         &mut self,
         read: impl FnOnce(&mut Keys<'a>, &'static str) -> Option<T>,
         key: &'static str,
@@ -806,7 +850,7 @@ impl<'a> Keys<'a> {
         read(self, key)
     }
 
-    fn text(&mut self, key: &'static str) -> Option<&'a str> {
+    pub(crate) fn text(&mut self, key: &'static str) -> Option<&'a str> {
         let value = self.get(key)?;
         self.typed(key, value, "a string", Value::as_str)
     }
@@ -847,7 +891,7 @@ impl<'a> Keys<'a> {
     }
 
     /// An absolute path in plain form. Nothing is expanded.
-    fn path(&mut self, key: &'static str) -> Option<PathBuf> {
+    pub(crate) fn path(&mut self, key: &'static str) -> Option<PathBuf> {
         let text = self.text(key)?;
         let why = if text.contains('\0') {
             "must not contain a NUL byte"
@@ -865,7 +909,7 @@ impl<'a> Keys<'a> {
     }
 
     /// Names every key nobody read.
-    fn done(self) {
+    pub(crate) fn done(self) {
         for (key, _) in self.table.into_iter().flat_map(Table::iter) {
             if !self.known.contains(&key) {
                 let bare = !key.is_empty()

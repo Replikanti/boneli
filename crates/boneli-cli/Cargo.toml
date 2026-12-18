@@ -37,6 +37,9 @@ boneli-oci.workspace = true
 boneli-sandbox-linux.workspace = true
 # The TUF refresh of the trusted roots (ADR-033, ADR-041, ADR-095).
 boneli-tuf.workspace = true
+# The playbooks: their type and the rules every job holds them to
+# (ADR-053, D2; ADR-099).
+boneli-agent-claude-code.workspace = true
 
 [dev-dependencies]
 # The evidence store that keeps an egress log byte for byte, the replica
