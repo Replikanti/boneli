@@ -3646,7 +3646,7 @@
    "title": "Per-fix probe: read the module configuration, setup-rewritten and allowJs targets, repaired imports",
    "epic": null,
    "order": 143,
-   "state": "ready",
+   "state": "blocked",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3655,10 +3655,12 @@
    "parked": null,
    "pr": null,
    "note": "waits on #314 (PR #336, same probe code)",
-   "updated_at": "2026-12-18T00:02:03+00:00",
+   "updated_at": "2026-12-18T00:02:11+00:00",
    "priority": "P3",
    "size": "medium",
-   "deps": [],
+   "deps": [
+    314
+   ],
    "xdeps": [],
    "areas": [
     "debugger"
@@ -3691,14 +3693,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-17T09:56:01+00:00",
-   "issue": 15,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "e7bfafcd",
-   "note": "#317 (fault origin, ADR-087) merged 74f209b2; #311 harness next: rebase, drop old ADR-084 copy, QA recheck"
-  },
   {
    "at": "2026-12-17T10:28:30+00:00",
    "issue": 15,
@@ -4090,6 +4084,14 @@
    "to": "ready",
    "by": "d16f9a29",
    "note": "waits on #314 (PR #336, same probe code)"
+  },
+  {
+   "at": "2026-12-18T00:02:11+00:00",
+   "issue": 347,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4123,7 +4125,7 @@
   348
  ],
  "xopen": [],
- "updated_at": "2026-12-18T00:02:03+00:00",
+ "updated_at": "2026-12-18T00:02:11+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
