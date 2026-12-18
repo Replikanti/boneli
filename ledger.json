@@ -3646,7 +3646,7 @@
    "title": "Per-fix probe: read the module configuration, setup-rewritten and allowJs targets, repaired imports",
    "epic": null,
    "order": 143,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "eaaa69cc",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3655,7 +3655,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-18T13:30:22+00:00",
+   "updated_at": "2026-12-18T13:52:07+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3819,14 +3819,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T00:04:15+00:00",
-   "issue": 15,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "a2eaee9b",
-   "note": "PR A #297, port #317 (ADR-087), PR B #311 merged (a2e5edaa). Next: dev-host qualification (vitest_cal_diy, no model), then PR C screen tool; #303 is done (2026-12-16), so the live run no longer waits on it"
-  },
   {
    "at": "2026-12-18T00:04:27+00:00",
    "issue": 348,
@@ -4218,6 +4210,14 @@
    "to": "implementing",
    "by": "0bad74a3",
    "note": null
+  },
+  {
+   "at": "2026-12-18T13:52:07+00:00",
+   "issue": 347,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "eaaa69cc",
+   "note": null
   }
  ],
  "open": [
@@ -4252,7 +4252,7 @@
   357
  ],
  "xopen": [],
- "updated_at": "2026-12-18T13:34:34+00:00",
+ "updated_at": "2026-12-18T13:52:07+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
