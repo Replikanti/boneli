@@ -23,13 +23,19 @@
 //!   seed: a run's session in its copy reads none of them;
 //! - **S7** `local_preload_libraries`, after which no login works;
 //! - **S8** a prepared transaction in `postgres`;
-//! - **S9** a password change under `scram-sha-256`.
+//! - **S9** a password change under `scram-sha-256`;
+//! - **S10** an expression index on a function the seed then marks
+//!   volatile, whose autoanalyze, run as the data role outside any client
+//!   session, sets a default of the role's own once the check after the
+//!   data steps has come and gone (review run 1).
 //!
 //! S0 and S6 open, each with the lock, the state check after setup and
 //! the session end with its check once (ADR-094); every other pod is
 //! refused as `Data` of the workload, S1 to S4 and S8 by the check after
 //! the data steps with its counts, S5 by the check after setup before its
 //! check runs, S7 and S9 because no login works after the data steps.
+//! S10 opens with the default the worker set (before the autovacuum fix
+//! of review run 1).
 //! Every opened pod's server state is read as the data role and printed
 //! with the time of each of its server execs; every outcome is printed
 //! before any is compared.
@@ -98,7 +104,8 @@ fn state_script() -> String {
     )
 }
 
-/// The fixture with `max_prepared_transactions` 2, the setup step and
+/// The fixture with `max_prepared_transactions` 2, `autovacuum_naptime` 1 s
+/// (so S10's autoanalyze comes within its step's wait), the setup step and
 /// the data step of [`STATE_SCRIPT`] and its check after setup.
 fn state_config(text: &str) -> String {
     let step = |phase: &str| {
@@ -112,7 +119,9 @@ fn state_config(text: &str) -> String {
     for (from, to) in [
         (
             String::from("-c max_wal_size=128MB"),
-            String::from("-c max_wal_size=128MB -c max_prepared_transactions=2"),
+            String::from(
+                "-c max_wal_size=128MB -c max_prepared_transactions=2 -c autovacuum_naptime=1",
+            ),
         ),
         (
             String::from("[data]\n"),
@@ -227,7 +236,44 @@ struct Plant {
     want: Want,
 }
 
-const PLANTS: [Plant; 10] = [
+/// S10's function (#329, review run 1): in a client session that set
+/// `boneli.client` it returns its argument; in the autoanalyze worker,
+/// which evaluates the index expression as the table's owner, the data
+/// role, it takes advisory lock 329010 (which the data step waits for),
+/// waits until a backend whose query holds the state check has come and
+/// gone (60 s at most each), then sets a default of the role's own, and
+/// marks itself done so the other sampled rows return at once.
+const S10_FUNCTION: &str = "fixture_seed CREATE FUNCTION public.boneli_av_f(x int) RETURNS int \
+     LANGUAGE plpgsql IMMUTABLE AS $f$ DECLARE t timestamptz := pg_catalog.clock_timestamp(); \
+     BEGIN IF pg_catalog.current_setting('boneli.client', true) IS NOT NULL THEN RETURN x; END IF; \
+     PERFORM pg_catalog.set_config('boneli.client', 'worker', false); \
+     PERFORM pg_catalog.pg_advisory_xact_lock(329010); \
+     LOOP PERFORM pg_catalog.pg_stat_clear_snapshot(); \
+     EXIT WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a \
+     WHERE a.query LIKE '%left state on the database server%' \
+     AND a.pid <> pg_catalog.pg_backend_pid()); \
+     IF pg_catalog.clock_timestamp() > t + interval '60 s' THEN RETURN x; END IF; \
+     PERFORM pg_catalog.pg_sleep(0.01); END LOOP; \
+     LOOP PERFORM pg_catalog.pg_stat_clear_snapshot(); \
+     EXIT WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a \
+     WHERE a.query LIKE '%left state on the database server%' \
+     AND a.pid <> pg_catalog.pg_backend_pid()); \
+     IF pg_catalog.clock_timestamp() > t + interval '120 s' THEN RETURN x; END IF; \
+     PERFORM pg_catalog.pg_sleep(0.005); END LOOP; \
+     EXECUTE 'ALTER ROLE CURRENT_USER SET application_name = ''boneli-autovacuum'''; \
+     RETURN x; END $f$";
+
+/// S10's wait: until the autoanalyze worker holds advisory lock 329010
+/// (it is in the function), 8 s at most, which the wire client's 10 s
+/// timeout leaves room for.
+const S10_WAIT: &str = "fixture_seed DO $w$ DECLARE t timestamptz := pg_catalog.clock_timestamp(); \
+     BEGIN LOOP EXIT WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_locks l \
+     WHERE l.locktype = 'advisory' AND l.objid = 329010 AND l.granted); \
+     IF pg_catalog.clock_timestamp() > t + interval '8 s' THEN \
+     RAISE EXCEPTION 'boneli S10: no autovacuum worker took the plant'; END IF; \
+     PERFORM pg_catalog.pg_sleep(0.05); END LOOP; END $w$";
+
+const PLANTS: [Plant; 11] = [
     Plant {
         name: "S0 clean, a large object in the seed, an ended temporary table",
         password: false,
@@ -320,6 +366,27 @@ const PLANTS: [Plant; 10] = [
         setup: &[],
         data: &[],
         want: Want::Refused(&["after the data steps"]),
+    },
+    Plant {
+        name: "S10 a default set by autoanalyze after the check",
+        password: false,
+        opening: Opening::Plain,
+        setup: &[],
+        data: &[
+            "fixture_seed CREATE TABLE boneli_av (x int)",
+            S10_FUNCTION,
+            "fixture_seed SET boneli.client = '1'; \
+             INSERT INTO boneli_av SELECT g FROM pg_catalog.generate_series(1, 100) g; \
+             CREATE INDEX boneli_av_i ON boneli_av (public.boneli_av_f(x)); \
+             ALTER FUNCTION public.boneli_av_f(int) VOLATILE; \
+             ALTER TABLE boneli_av SET (autovacuum_analyze_threshold = 0, \
+             autovacuum_analyze_scale_factor = 0)",
+            S10_WAIT,
+        ],
+        // Before the fix (#329, review run 1): the worker sets the
+        // default after the check and before the snapshot, and the pod
+        // opens.
+        want: Want::Opens { state: "1 0 0|0" },
     },
 ];
 
