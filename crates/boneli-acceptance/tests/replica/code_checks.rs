@@ -110,7 +110,17 @@ pub(crate) struct CodeCheckProbes {
     pub setup_compiled: Option<&'static str>,
     /// The per-fix probe's cases (#296, #314); `None` runs none.
     pub fix_probe: Option<FixProbeCases>,
+    /// Files pod P replaces besides the plants, which no check may name
+    /// and after which every check must still give `Findings` (#291:
+    /// Twenty's plugin source, whose bundle the prepare sealed).
+    pub replaced: &'static [(&'static str, &'static str)],
+    /// The replica's own evidence of its checks, last in the main pod,
+    /// with the probe's drawn places (#291); `None` runs none.
+    pub evidence: Option<Evidence>,
 }
+
+/// A replica's own evidence of its checks in the main pod (#291).
+pub(crate) type Evidence = fn(&super::driver::PodCheck<'_>, &[boneli_app::check_probe::Place]);
 
 /// The base link a guard step keeps (ADR-075, known limit 4).
 pub(crate) struct Guard {
@@ -128,7 +138,6 @@ pub(crate) enum LintTool {
     /// Biome (Cal.diy).
     Biome,
     /// oxlint with oxfmt (Twenty).
-    #[expect(dead_code, reason = "Twenty's lint arrives with #291's second PR")]
     Oxlint,
 }
 
@@ -239,41 +248,12 @@ pub(super) fn check_run(out: &Out, which: &str, run: &CodeCheckRun, exec: &Exec,
     }
 }
 
-/// The name rule of ADR-075 D1 as `boneli-verifier-replica` applies it
-/// (`runner_paths.rs`, `CHECK_CONFIG_NAMES` and `check_config_name`):
-/// whether a path is one the fix gate refuses at any depth on a replica
-/// with checks.
+/// The name rule of ADR-075 D1 (and ADR-102 D4): whether a path is one
+/// the fix gate refuses at any depth on a replica with checks, by
+/// `boneli-verifier-replica`'s own function, so the two cannot drift
+/// (#291).
 fn check_config_name(path: &str) -> bool {
-    const NAMES: [&str; 22] = [
-        "biome.json",
-        "biome.jsonc",
-        ".biome.json",
-        ".biome.jsonc",
-        ".gitignore",
-        ".ignore",
-        "tsconfig.json",
-        "jsconfig.json",
-        "eslint.config.js",
-        "eslint.config.mjs",
-        "eslint.config.cjs",
-        "eslint.config.ts",
-        "eslint.config.mts",
-        "eslint.config.cts",
-        ".eslintrc",
-        ".eslintrc.js",
-        ".eslintrc.cjs",
-        ".eslintrc.yaml",
-        ".eslintrc.yml",
-        ".eslintrc.json",
-        ".eslintignore",
-        ".eslintcache",
-    ];
-    let last = path.rsplit('/').next().unwrap_or(path);
-    let tsconfig = last
-        .strip_prefix("tsconfig.")
-        .and_then(|rest| rest.strip_suffix(".json"))
-        .is_some_and(|middle| !middle.is_empty());
-    NAMES.contains(&last) || tsconfig || last.ends_with(".tsbuildinfo") || node_modules(path)
+    boneli_verifier_replica::runner_paths::check_config_name(path).is_some()
 }
 
 /// Whether a path runs through a `node_modules` folder.
@@ -940,8 +920,20 @@ pub(super) fn pod_p(
     probes: &CodeCheckProbes,
 ) {
     out.check(held.open.is_empty(), || "pod P opens alone".to_owned());
+    // The replaced files are base files: each is rewritten in place,
+    // then the plants, files of ours, are added.
+    let mut replaced: Option<WorkspaceBytes> = None;
+    for (path, text) in probes.replaced {
+        let next = replacing(
+            out,
+            replaced.as_ref().unwrap_or(workspace),
+            path,
+            text.as_bytes(),
+        );
+        replaced = Some(next);
+    }
     let planted = crate::workspace_plus(
-        workspace,
+        replaced.as_ref().unwrap_or(workspace),
         probes
             .plants
             .iter()
@@ -973,6 +965,11 @@ pub(super) fn pod_p(
                 )
             },
         );
+        for (path, _) in probes.replaced {
+            out.check(!run.tail.contains(path), || {
+                format!("check {} (pod P) names the replaced {path}", run.check)
+            });
+        }
         for (_, path, _) in probes.plants.iter().filter(|(c, _, _)| *c == run.check) {
             out.check(run.tail.contains(path), || {
                 format!(
