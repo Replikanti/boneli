@@ -667,8 +667,8 @@
    "state": "pr-review",
    "owner": "711cd172",
    "pr": 353,
-   "note": "PR 3 of 7 (#353 agent jobs in replica pods) in QA + review",
-   "updated_at": "2026-12-18T06:22:21+00:00",
+   "note": "PR 3 of 7 (#353): fix round 1 after review run 1 (3) + QA (3, incl. rebase over #352)",
+   "updated_at": "2026-12-18T07:00:10+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3720,14 +3720,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-17T18:04:19+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 1 of 7; review run 1 of 3 and QA done, fix round 1 running"
-  },
-  {
    "at": "2026-12-17T18:13:30+00:00",
    "issue": 337,
    "from": "pr-review",
@@ -4118,6 +4110,14 @@
    "to": "done",
    "by": "094d75de",
    "note": null
+  },
+  {
+   "at": "2026-12-18T07:00:10+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 3 of 7 (#353): fix round 1 after review run 1 (3) + QA (3, incl. rebase over #352)"
   }
  ],
  "open": [
@@ -4149,7 +4149,7 @@
   349
  ],
  "xopen": [],
- "updated_at": "2026-12-18T06:24:59+00:00",
+ "updated_at": "2026-12-18T07:00:10+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
