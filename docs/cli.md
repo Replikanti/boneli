@@ -1,16 +1,19 @@
 # The command line: operator guide
 
 `boneli` runs Boneli by hand on one host (`boneli-cli`, ADR-093). This
-version has two commands: `check`, which shows whether a configuration and
-a host can carry a run, and `trust refresh`, which keeps the trusted roots
-of image signatures current (ADR-095). The reasons behind the rules are in
-`docs/adr/093-boneli-cli-and-its-configuration.md` and
+version has three commands: `check`, which shows whether a configuration
+and a host can carry a run, `run`, the M0 run of the agent's triage job on
+a replica (ADR-102), and `trust refresh`, which keeps the trusted roots of
+image signatures current (ADR-095). The reasons behind the rules are in
+`docs/adr/093-boneli-cli-and-its-configuration.md`,
+`docs/adr/102-the-m0-run.md` and
 `docs/adr/095-the-trust-refresh-command.md`.
 
 ## Commands
 
 ```
 boneli check --config <file>
+boneli run --config <file> --replica <file> --ticket <file>
 boneli trust refresh --config <file> [--root sigstore|github]
 boneli --help
 ```
@@ -40,6 +43,8 @@ this user cannot write in and ends with 2. That is the safe side: `check`
 may refuse a root a run opens, never pass one a run refuses. Give the
 root back its mode 0700.
 
+`run` is described in [The run](#the-run) below.
+
 `trust refresh` refreshes `trusted_root.json` of each root `[trust]`
 configures, below; it needs no cgroup of its own and builds no sandbox.
 
@@ -49,8 +54,8 @@ is refused, and so is a flag given twice.
 | Exit code | Meaning |
 |---|---|
 | 0 | done |
-| 1 | a check or a run did not hold: a root that `trust refresh` did not refresh |
-| 2 | the command line, the configuration or the host was refused |
+| 1 | a check or a run did not hold: a root that `trust refresh` did not refresh, a stage of `run` that failed or a cleanup after it |
+| 2 | the command line, the configuration, a file of `run` or the host was refused: nothing was run |
 
 ## Starting it
 
@@ -144,6 +149,32 @@ pin = "98cba97be9075bc98b2322de3de85fbd1b70ec7392991dfd2f53d215bede1a8d"
 # with no ACL (playbooks.md). Owned by the runner's user instead:
 # 0700 (or 0500) and 0600 (or 0400).
 playbooks = "/etc/boneli/playbooks"
+# The pinned build of docs/agent-claude-code.md; the token file of its
+# "The token file", mode 0600 or 0400, owned by the runner's user.
+binary = "/usr/lib/boneli/claude"
+token_file = "/run/user/1000/boneli/token"
+model = "haiku"
+max_turns = 10
+max_job_cost_micro_usd = 250000
+
+[agent.claude_code.limits.triage]
+wall_ms = 600000
+output_bytes = 16777216
+
+[agent.claude_code.limits.reproduction]
+wall_ms = 1800000
+output_bytes = 16777216
+
+[agent.claude_code.limits.root_cause]
+wall_ms = 1800000
+output_bytes = 16777216
+
+[agent.claude_code.limits.fix]
+wall_ms = 1800000
+output_bytes = 16777216
+
+[replica]
+user = 999
 ```
 
 | Key | Type | Default | Meaning |
@@ -171,7 +202,16 @@ playbooks = "/etc/boneli/playbooks"
 | `trust.sigstore.pin` | 64 lower-case hex | required in `[trust.sigstore]` | Its SHA-256 |
 | `trust.github.initial_root` | path | required in `[trust.github]` | GitHub's root v3, as for Sigstore (ADR-041 D1) |
 | `trust.github.pin` | 64 lower-case hex | required in `[trust.github]` | Its SHA-256 |
-| `agent.claude_code.playbooks` | path | required in `[agent.claude_code]` | The directory of the playbooks ([`playbooks.md`](playbooks.md)): the ancestor rule of this file holds for it, and the directory and every file in it are either owned by the runner's user (directory 0700 or 0500, files 0600 or 0400) or by root with a group of the runner's (directory 0750 or 0550, files 0640 or 0440), so no one else may write or read them; for the root-owned layout the directories above it must be root's and it must carry no ACL, which this version does not check yet (ADR-099 D4). Without `[agent.claude_code]` none are loaded |
+| `agent.claude_code.playbooks` | path | required in `[agent.claude_code]` | The directory of the playbooks ([`playbooks.md`](playbooks.md)): the ancestor rule of this file holds for it, and the directory and every file in it are either owned by the runner's user (directory 0700 or 0500, files 0600 or 0400) or by root with a group of the runner's (directory 0750 or 0550, files 0640 or 0440), so no one else may write or read them. For the root-owned layout every directory from `/` down to it, through each symlink on the way, must be root's and not writable by its group or others, and neither it nor a playbook may carry an ACL (ADR-102 D9). Without `[agent.claude_code]` none are loaded, and `run` refuses to start |
+| `agent.claude_code.binary` | path | required in `[agent.claude_code]` | The pinned Claude Code build of this platform ([`agent-claude-code.md`](agent-claude-code.md)), under this file's owner rule. `run` checks its size and SHA-256 before anything else and refuses any other file |
+| `agent.claude_code.token_file` | path | required in `[agent.claude_code]` | The subscription token (ADR-053): absolute, a regular file and no symlink, owned by the runner's user, mode exactly 0600 or 0400, 27 to 8,192 bytes after one trailing newline (ADR-102 D4) |
+| `agent.claude_code.model` | text | required in `[agent.claude_code]` | The model claude runs, 1 to 128 bytes of printable ASCII without a space, not starting with `-` |
+| `agent.claude_code.max_turns` | integer | required in `[agent.claude_code]` | claude's `--max-turns` for every job, 1 or more |
+| `agent.claude_code.max_job_cost_micro_usd` | integer | required in `[agent.claude_code]` | The most one job may cost, in micro-USD, above 0. A job past it fails as the agent's |
+| `agent.claude_code.proxy_port` | port | 61000 | The loopback port of the shim's forward to the egress in the agent's pod, 61,000 to 65,535: above the kernel's ephemeral range |
+| `agent.claude_code.limits.<job>.wall_ms` | integer | required for each job | The wall time of the claude exec of `<job>` (`triage`, `reproduction`, `root_cause`, `fix`), above 0 |
+| `agent.claude_code.limits.<job>.output_bytes` | integer | required for each job | The most bytes of each of its two output streams, above 0 |
+| `replica.user` | uid | 999 | The user every process of every replica pod runs as (ADR-058 D9). 0 is refused: PostgreSQL's `initdb` refuses root. 999 is the `postgres` images' user |
 
 **The two programs**, `egress.binary` and `sandbox.linux.shim`, are checked
 at every start by the same rules: the path has no symlink in it, the file
@@ -213,6 +253,94 @@ is not, and a backslash in a path as two.
 | `trust.refreshed` | `root`, `outcome` (`updated`, `unchanged`), `root_version`, `timestamp_version`, `snapshot_version`, `targets_version`, `sha256` | A root's `trusted_root.json` is current |
 | `trust.failed` | `root`, `step`, `error` | A root did not refresh; `step` is where (the table in [`sigstore-trust.md`](sigstore-trust.md), "Failures", plus `directories apart`, `identity` and `initial root` below) |
 | `start.failed` | `error` | The host or a store was refused |
+
+## The run
+
+`boneli run` takes three files, each under the rules of the configuration
+file (only root or the runner's user may be able to change it): the
+configuration, the replica's configuration (the format of ADR-058, at most
+262,144 bytes, with a `[repository]` table, which the format leaves
+optional and a run needs), and the ticket:
+
+```toml
+source = "github"            # github, gitlab, jira or sentry
+key = "acme/app#12"          # not blank
+title = "The total is off by one"
+body = """
+Steps to reproduce, as the reporter wrote them.
+"""
+```
+
+The ticket has these four keys and no other, at most 1 MiB; a key or title
+that is blank, invisible characters included, is refused. The body may be
+empty. Every file, the playbooks and the token are read and checked before
+anything is made; a problem ends the run with 2.
+
+Then, in this order (ADR-102, D1):
+
+1. **seal**: the Claude Code binary is checked against its pin, then
+   sealed as a layer on the replica's first image, once per process.
+2. **fetch**: the replica's repository at its commit, through `git`
+   (`/usr/bin/git`) in a directory `git-<run>` of the process's own,
+   removed at the end.
+3. **prepare**: the replica is prepared through an egress session that
+   allows its `[prepare] egress` list and no GitHub host; an operator
+   artifact is fetched by `boneli` itself, pinned by size and SHA-256.
+4. **open**, **baseline**: an agent pod of the prepared replica, with the
+   agent's egress, runs the baseline, which must be green.
+5. **probe**: three `curl` commands in that pod's first container, under
+   the shim's forward to the egress, as claude's own commands run: one
+   with no proxy and one through the egress to `example.com` must both fail
+   as refused transfers, and the egress log must hold its `refused` record;
+   one through the egress to `api.anthropic.com` must open a tunnel (the
+   control). The first container needs `/usr/bin/curl`; without it the
+   probe fails as the replica's.
+6. **job**: the triage job in a pod of its own, through its own egress
+   session.
+7. Every pod is closed, the prepared layer and the binary's are released,
+   the git directory is removed, and a summary is stored in the run store
+   beside the three egress logs and the job's transcript.
+
+Standard output gets one line: `ok` or `failed`, the run's id, the
+summary's reference and the references of the egress logs and the
+transcript (`boneli-store-fs` keeps them below `store.root`, ADR-012). The
+log names every stage as it starts (`run.stage`), the baseline's counts
+(`run.baseline`), the probe's results (`run.probe`), a failure with its
+stage and whose it is (`run.failed`: `host`, `workload` or `agent`) and a
+cleanup that failed (`run.cleanup_failed`). The summary is JSON: the
+failure, the cleanup problems, the egress logs, the baseline, the probe,
+the prepare's image exemptions, the layers' disk before and after the
+release, the verdict and per job the transcript, the playbook's id and
+version, its status and its charge. It holds no token and no transcript
+text.
+
+### The M0 demo by hand
+
+The demo runs triage on the shipped Documenso replica and costs at most
+1 USD.
+
+1. A host prepared as [`sandbox-linux.md`](sandbox-linux.md) says, with
+   at least 12 GiB of memory available and 50 GB of disk, and
+   `kernel.yama.ptrace_scope` 1 (a development host at 0 sets it to 1
+   rather than taking the override).
+2. `cargo build --release --locked -p boneli-cli -p boneli-egress` and
+   `cargo build --release --locked -p boneli-shim --target
+   x86_64-unknown-linux-musl`; the shim where nobody else can replace it.
+3. The pinned Claude Code 2.1.332 of the platform, from the address of
+   [`agent-claude-code.md`](agent-claude-code.md).
+4. The token file of [`agent-claude-code.md`](agent-claude-code.md), "The
+   token file", below `$XDG_RUNTIME_DIR`; deleted after the demo.
+5. The neutral example playbooks of [`playbooks.md`](playbooks.md) in a
+   directory of mode 0700.
+6. The configuration above, with triage's limits as shown: at most three
+   attempts of 250,000 µUSD each leave a quarter of the dollar for the
+   turn in which claude passes its cap.
+7. `systemd-run --user --scope -q -p Delegate=yes -p MemorySwapMax=0
+   boneli check --config demo.toml` ends with 0.
+8. In the same kind of scope: `boneli run --config demo.toml --replica
+   replicas/documenso.toml --ticket ticket.toml`. Expected: 0, 586
+   baseline cases passed, both refusals and the control held, one
+   transcript, three egress logs.
 
 ## Refreshing the trusted roots
 
@@ -265,7 +393,8 @@ writer.
 
 Each process has a directory `p-<pid>-<start in Unix ms>` there, with a
 lock it holds for its whole life, an `owner` file, the sandbox adapter's
-root and the sockets of its egress proxies. It is removed at the end.
+root, the sockets of its egress proxies and, during a `run`, the git
+adapter's directory `git-<run>`. It is removed at the end.
 
 A process that was killed leaves it behind, and its pods running. The next
 start of any command finds the directory by its free lock, ends the pods

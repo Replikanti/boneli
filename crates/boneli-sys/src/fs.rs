@@ -463,6 +463,45 @@ pub fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs:
         .open(path)
 }
 
+/// The two attributes in which Linux keeps a POSIX ACL beyond the mode
+/// bits: the access ACL of a file or directory and the default ACL a
+/// directory hands to what is made in it.
+pub const POSIX_ACL_NAMES: [&str; 2] = ["system.posix_acl_access", "system.posix_acl_default"];
+
+/// The names of [`POSIX_ACL_NAMES`] that `file` carries, in that order,
+/// read from the descriptor (`fgetxattr` with an empty buffer, which
+/// gives the size of a value and copies nothing). A file system without
+/// extended attributes or without ACLs (`ENOTSUP`) carries none, and so
+/// does an attribute that is absent (`ENODATA`). Linux stores no access
+/// ACL for a file whose ACL is its mode alone, so a name here means an
+/// entry the mode bits do not show (ADR-102, D9).
+pub fn posix_acl_names(file: BorrowedFd<'_>) -> Result<Vec<&'static str>> {
+    let mut found = Vec::new();
+    for name in POSIX_ACL_NAMES {
+        let c_name = CString::new(name).map_err(|_| Error::Nul("xattr name"))?;
+        // SAFETY: file is an open descriptor and c_name is NUL-terminated,
+        // both alive for the call; with a null buffer of size 0
+        // fgetxattr writes nothing and returns the value's size.
+        let n =
+            unsafe { libc::fgetxattr(file.as_raw_fd(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+        if n >= 0 {
+            found.push(name);
+            continue;
+        }
+        match Error::last("fgetxattr") {
+            Error::Sys { errno, .. }
+                if errno == libc::ENODATA
+                    || errno == libc::ENOTSUP
+                    || errno == libc::EOPNOTSUPP =>
+            {
+                continue;
+            }
+            e => return Err(e),
+        }
+    }
+    Ok(found)
+}
+
 /// The id of the mount `path` is on: `statx`'s `stx_mnt_id`, the number
 /// the first field of `/proc/self/mountinfo` gives the same mount (Linux
 /// 5.8; the floor is 6.1). With its line the caller knows the file

@@ -29,7 +29,9 @@ every rule are in `docs/adr/053-claude-code-as-the-agent-adapter.md`.
   every connection.
 - **The pinned Claude Code binary** for the runner's platform, sealed
   once as a layer by `prepare_binary` (below).
-- **A subscription token** from `claude setup-token` (below).
+- **A subscription token** from `claude setup-token` (below), in a
+  file `boneli` reads under the rules of the live test's token file
+  (`agent.claude_code.token_file`, [`cli.md`](cli.md)).
 - **The playbooks**, from the private repository: no playbook text lives
   in this repository, and the runner keeps them in memory only. Their
   format and how `boneli` loads them: [`playbooks.md`](playbooks.md)
@@ -272,7 +274,9 @@ the test never skips.
 | `BONELI_SHIM_BINARY` | the static shim, `cargo build --release --locked -p boneli-shim --target <arch>-unknown-linux-musl` |
 
 **The token file.** The test reads the token from a file, never from its
-environment. The path must be absolute, and the file a regular file (not
+environment, under the rules `boneli` applies to its `token_file`
+(`boneli_private_dir::read_secret_file`, ADR-102 D4). The path must be
+absolute, and the file a regular file (not
 a symlink, directory, FIFO, socket or device) owned by the user who runs
 the test, of mode `0600` or `0400`; the file is opened and must be the
 file inspected. It holds the token and at most one trailing newline,
@@ -366,8 +370,11 @@ result and `modelUsage`, the peak input tokens against the context
 window), the debug log (the `EROFS` paths, the role fallback, the
 workload channel's loads) and the probes (the working directory, the
 planted variables by digest, the token in a command, the plants, claude's
-own environment names). Then it fails naming every assertion that did
-not hold.
+own environment names), and the job pod's `memory.peak` and `pids.peak`
+(`<job>.pod.memory_peak`, `<job>.pod.pids_peak`), read before its
+destroy, which size an agent pod's share beyond the replica's
+`[limits.run]` (ADR-102, D6). Then it fails naming every assertion that
+did not hold.
 
 The same jobs, texts, repository, probes and assertions run on a fake
 Messages API with a synthetic token in the sandbox target's check T11

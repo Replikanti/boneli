@@ -934,3 +934,172 @@ fn documented_example_loads() {
     let loaded = load(dir.path()).expect("the documented example");
     assert_eq!(loaded.environment, None);
 }
+
+/// Runs `setfacl` with `args`; the test fails, naming the program, where
+/// it is missing or the file system takes no ACL.
+fn setfacl(args: &[&str], path: &Path) {
+    let done = Command::new("setfacl")
+        .args(args)
+        .arg(path)
+        .status()
+        .expect("setfacl (the acl package) runs");
+    assert!(done.success(), "setfacl {args:?} {}", path.display());
+}
+
+/// A POSIX ACL with a named entry is refused on every playbook file and
+/// on the directory, also one that grants nothing and so leaves the
+/// mode bits as they were, and a default ACL on the directory too
+/// (ADR-099 D4, gap 2; ADR-102 D9). Without it the same tree loads.
+#[test]
+fn extended_acls_are_refused() {
+    // The file's access ACL: `---` keeps the mask, so the mode stays 0600
+    // and only the attribute tells.
+    let dir = four();
+    let fix = dir.path().join("fix.toml");
+    setfacl(&["-m", "u:65534:---"], &fix);
+    let mode = fs::metadata(&fix).expect("stat").permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600);
+    let problems = refused(dir.path());
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        says(&problems, &["fix.toml", "system.posix_acl_access", "ACL"]),
+        "{problems:?}"
+    );
+    setfacl(&["-b"], &fix);
+    load(dir.path()).expect("the ACL removed");
+
+    // The directory's access and default ACLs.
+    for (args, name) in [
+        (&["-m", "u:65534:---"][..], "system.posix_acl_access"),
+        (&["-d", "-m", "u:65534:---"], "system.posix_acl_default"),
+    ] {
+        let dir = four();
+        setfacl(args, dir.path());
+        let problems = refused(dir.path());
+        assert_eq!(problems.len(), 1, "{args:?}: {problems:?}");
+        assert!(
+            says(&problems, &["the playbook directory", name, "ACL"]),
+            "{args:?}: {problems:?}"
+        );
+        setfacl(&["-b"], dir.path());
+        load(dir.path()).expect("the ACL removed");
+    }
+}
+
+/// One entry of the fake file system of the path rule's tests.
+fn entry(owner: u32, mode: u32, link: Option<&str>) -> PathEntry {
+    PathEntry {
+        owner,
+        mode,
+        link: link.map(PathBuf::from),
+    }
+}
+
+const DIR: u32 = 0o040_000;
+const LINK: u32 = 0o120_000;
+
+/// The path rule of layout (b) on a fake file system of `entries`:
+/// every entry its resolution looks at, symlinks and their targets'
+/// paths included, owned by root and, if not a symlink, writable by
+/// neither group nor others (ADR-102, D9).
+fn path_rule(entries: &[(&str, PathEntry)], path: &str) -> Result<(), String> {
+    let look = |p: &Path| -> std::io::Result<PathEntry> {
+        entries
+            .iter()
+            .find(|(at, _)| Path::new(at) == p)
+            .map(|(_, e)| e.clone())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+    };
+    root_path_problem(Path::new(path), &look)
+}
+
+#[test]
+fn root_owned_layout_needs_a_root_owned_path() {
+    let good = || {
+        vec![
+            ("/", entry(0, DIR | 0o755, None)),
+            ("/etc", entry(0, DIR | 0o755, None)),
+            ("/etc/boneli", entry(0, DIR | 0o755, None)),
+            ("/etc/boneli/playbooks", entry(0, DIR | 0o750, None)),
+            ("/opt", entry(0, DIR | 0o755, None)),
+            ("/opt/pb", entry(0, DIR | 0o750, None)),
+            ("/etc/link", entry(0, LINK | 0o777, Some("/opt/pb"))),
+            ("/etc/rel", entry(0, LINK | 0o777, Some("../opt/pb"))),
+            ("/etc/hop", entry(0, LINK | 0o777, Some("link"))),
+        ]
+    };
+    for path in ["/etc/boneli/playbooks", "/etc/link", "/etc/rel", "/etc/hop"] {
+        path_rule(&good(), path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+    // Each break, with the entry the problem must name.
+    type Break = (&'static str, PathEntry, &'static str, &'static str);
+    let breaks: [Break; 8] = [
+        // The review's case: a parent of the runner's.
+        (
+            "/etc/boneli",
+            entry(1000, DIR | 0o755, None),
+            "/etc/boneli/playbooks",
+            "uid 1000",
+        ),
+        (
+            "/etc",
+            entry(0, DIR | 0o775, None),
+            "/etc/boneli/playbooks",
+            "writable",
+        ),
+        (
+            "/",
+            entry(0, DIR | 0o757, None),
+            "/etc/boneli/playbooks",
+            "writable",
+        ),
+        // Sticky, as /tmp: others can still make entries in it.
+        (
+            "/etc/boneli",
+            entry(0, DIR | 0o1777, None),
+            "/etc/boneli/playbooks",
+            "writable",
+        ),
+        // A symlink of the runner's on the configured path.
+        (
+            "/etc/link",
+            entry(1000, LINK | 0o777, Some("/opt/pb")),
+            "/etc/link",
+            "uid 1000",
+        ),
+        // A directory only the symlink's target passes through.
+        (
+            "/opt",
+            entry(1000, DIR | 0o755, None),
+            "/etc/link",
+            "uid 1000",
+        ),
+        ("/opt", entry(0, DIR | 0o775, None), "/etc/rel", "writable"),
+        // A symlink a symlink leads to.
+        (
+            "/etc/link",
+            entry(1000, LINK | 0o777, Some("/opt/pb")),
+            "/etc/hop",
+            "uid 1000",
+        ),
+    ];
+    for (at, broken, path, word) in breaks {
+        let mut entries = good();
+        let slot = entries
+            .iter_mut()
+            .find(|(p, _)| *p == at)
+            .expect("an entry");
+        slot.1 = broken;
+        let why = path_rule(&entries, path).expect_err(path);
+        assert!(
+            why.contains(at) && why.contains(word),
+            "{path} by {at}: {why}"
+        );
+    }
+    // A loop of symlinks ends, refused.
+    let mut entries = good();
+    entries.push(("/etc/a", entry(0, LINK | 0o777, Some("/etc/b"))));
+    entries.push(("/etc/b", entry(0, LINK | 0o777, Some("/etc/a"))));
+    let why = path_rule(&entries, "/etc/a").expect_err("a loop");
+    assert!(why.contains("symlinks"), "{why}");
+}

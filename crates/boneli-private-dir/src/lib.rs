@@ -24,6 +24,9 @@
 //! (ADR-042, D6); [`remove_tree_where`] asks a check of the caller's
 //! before each directory it enters.
 //!
+//! [`secret`] reads secret files, a key or a token, under one set of rules
+//! (ADR-102, D4).
+//!
 //! [`lock`] holds the one file-lock type of the workspace (ADR-030): a
 //! `flock` lock wrapped from the moment it is taken and released by an
 //! explicit unlock, in the process that took it only.
@@ -37,6 +40,7 @@ use std::path::{Path, PathBuf};
 
 pub mod lock;
 mod remove;
+pub mod secret;
 
 pub use remove::{remove_tree, remove_tree_where};
 

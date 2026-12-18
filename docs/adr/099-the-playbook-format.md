@@ -174,7 +174,8 @@ playbooks), not here:
 
 Until then an operator keeps a (b) directory below root-owned
 ancestors only (for example `/etc/boneli/playbooks`) and sets no ACL on
-it or its files (`docs/playbooks.md`).
+it or its files (`docs/playbooks.md`). Both gaps are closed by ADR-102,
+D9.
 
 Why the modes: playbook texts are private (they are the service and
 belong to the private repository), so no one outside the owner and, in

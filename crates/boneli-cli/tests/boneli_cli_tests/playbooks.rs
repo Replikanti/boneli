@@ -129,7 +129,13 @@ fn root_owned_playbooks_are_read_through_the_group() {
         chmod 0640 mixed-runner/fix.toml
         tree mixed-root 0 2 0750 0 2 0640; chown 1:1 mixed-root/fix.toml
         chmod 0600 mixed-root/fix.toml
-        tree other-owner 5 1 0750 5 1 0640";
+        tree other-owner 5 1 0750 5 1 0640
+        mkdir runner-parent; chown 1:1 runner-parent; chmod 0755 runner-parent
+        tree runner-parent/pb 0 2 0750 0 2 0640
+        tree linked 0 2 0750 0 2 0640
+        ln -s /linked root-link; ln -s /linked runner-link; chown -h 1:1 runner-link
+        mkdir sticky; chmod 1777 sticky; tree sticky/pb 0 2 0750 0 2 0640
+        tree acl 0 2 0750 0 2 0640; setfacl -m u:5:r acl/fix.toml";
     if !in_mapped_root(
         "playbooks::root_owned_playbooks_are_read_through_the_group",
         setup,
@@ -171,4 +177,38 @@ fn root_owned_playbooks_are_read_through_the_group() {
         ],
     );
     named("/other-owner", &["the playbook directory", "uid 5"]);
+
+    // ADR-099 D4's first gap (ADR-102, D9): a root-owned tree whose path
+    // the runner can change. Reached through a symlink of root's it loads.
+    load(Path::new("/root-link")).unwrap_or_else(|e| panic!("/root-link: {e}"));
+    named(
+        "/runner-link",
+        &["the playbook directory", "/runner-link", "uid 1"],
+    );
+    named(
+        "/runner-parent/pb",
+        &["the playbook directory", "/runner-parent ", "uid 1"],
+    );
+    named("/sticky/pb", &["the playbook directory", "/sticky"]);
+    // What the rule keeps from loading: below its own directory the
+    // runner swaps the root-owned tree for one of its own, which is its
+    // own layout, (a), and loads as such.
+    fs::rename("/runner-parent/pb", "/runner-parent/old").expect("the runner renames it");
+    fs::create_dir("/runner-parent/pb").expect("mkdir");
+    fs::set_permissions("/runner-parent/pb", fs::Permissions::from_mode(0o700)).expect("chmod");
+    for stage in STAGES {
+        let to = format!("/runner-parent/pb/{stage}.toml");
+        fs::write(&to, playbook_file(stage)).expect("write");
+        fs::set_permissions(&to, fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    load(Path::new("/runner-parent/pb")).expect("the swapped tree is the runner's own layout");
+
+    // ADR-099 D4's second gap: a named ACL entry behind mode 0640.
+    let mode = fs::metadata("/acl/fix.toml")
+        .expect("stat")
+        .permissions()
+        .mode()
+        & 0o7777;
+    assert_eq!(mode, 0o640);
+    named("/acl", &["fix.toml", "system.posix_acl_access", "ACL"]);
 }

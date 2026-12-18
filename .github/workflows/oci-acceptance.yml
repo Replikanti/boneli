@@ -159,7 +159,7 @@ name: oci-acceptance
 # And for `crates/boneli-cli/**` and `crates/boneli-egress-process/**`
 # (ADR-093): the program's adapter, its sweep of a killed process's pod and
 # the egress adapter on the real proxy run only here, in a step of their
-# own that pulls nothing. `boneli trust refresh` against both TUF
+# own, and `boneli run` end to end on the fixture replica (ADR-102). `boneli trust refresh` against both TUF
 # repositories (ADR-095, `trust::trust_refresh_live`) runs in the TUF step
 # instead, next to boneli-tuf's own refreshes, with the same requests per
 # architecture per run as those: 9 to tuf-repo-cdn.sigstore.dev and 15 to
@@ -330,13 +330,18 @@ jobs:
       # killed process's pod, and the egress adapter on the real proxy: its
       # contract suite and one log compared byte for byte, with one
       # connection to registry.npmjs.org. The log lines of `boneli` and the
-      # proxy's are printed. Also when a step above failed.
+      # proxy's are printed. Also when a step above failed. ADR-102: `boneli
+      # run` end to end on the fixture replica, with the pinned claude on a
+      # fake Messages API (`run::run_end_to_end_on_the_fake_api`): it pulls
+      # the fixture's two images into a store of its own and installs one
+      # package through the real egress, about 90 s on the dev host.
       - name: Run the CLI and its egress adapter
         if: ${{ !cancelled() }}
         run: |
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
             BONELI_EGRESS_BINARY=target/release/boneli-egress \
+            BONELI_CLAUDE_CODE_BINARY="$BONELI_CLAUDE_CODE_BINARY" \
             cargo test -p boneli-cli -p boneli-egress-process -- --ignored --nocapture \
               --skip trust::trust_refresh_live
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
