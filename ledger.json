@@ -667,8 +667,8 @@
    "state": "pr-review",
    "owner": "711cd172",
    "pr": 353,
-   "note": "PR 3 of 7 (#353): fix round 1 after review run 1 (3) + QA (3, incl. rebase over #352)",
-   "updated_at": "2026-12-18T07:00:10+00:00",
+   "note": "PR 3 of 7 (#353): approved (review run 2) + QA ship-it; rebased over #351, CI running",
+   "updated_at": "2026-12-18T11:36:46+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3792,14 +3792,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-17T22:05:41+00:00",
-   "issue": 329,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "167df155",
-   "note": null
-  },
-  {
    "at": "2026-12-17T22:47:39+00:00",
    "issue": 329,
    "from": "implementing",
@@ -4190,6 +4182,14 @@
    "to": "implementing",
    "by": "f003d1ad",
    "note": "PR 1 #351 merged; PR 2 (jest plant templates) next"
+  },
+  {
+   "at": "2026-12-18T11:36:46+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 3 of 7 (#353): approved (review run 2) + QA ship-it; rebased over #351, CI running"
   }
  ],
  "open": [
@@ -4223,7 +4223,7 @@
   356
  ],
  "xopen": [],
- "updated_at": "2026-12-18T11:22:17+00:00",
+ "updated_at": "2026-12-18T11:36:46+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
