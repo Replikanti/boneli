@@ -3646,16 +3646,16 @@
    "title": "Per-fix probe: read the module configuration, setup-rewritten and allowJs targets, repaired imports",
    "epic": null,
    "order": 143,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "eaaa69cc",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "waits on #314 (PR #336, same probe code)",
-   "updated_at": "2026-12-18T03:18:39+00:00",
+   "note": "",
+   "updated_at": "2026-12-18T13:30:22+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3819,14 +3819,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T00:02:03+00:00",
-   "issue": 347,
-   "from": "claimed",
-   "to": "ready",
-   "by": "d16f9a29",
-   "note": "waits on #314 (PR #336, same probe code)"
-  },
   {
    "at": "2026-12-18T00:02:11+00:00",
    "issue": 347,
@@ -4218,6 +4210,14 @@
    "to": "implementing",
    "by": "e187ff77",
    "note": "PR A #297, port #317, PR B #311 merged. Benchmark runs on the dev laptop only (operator 12-18, no rented machine). 4-CPU qualification missed (counted 415-550 s, spam-booking 5 s timeout); re-qualifying with an 8-CPU scope when the host is quiet. Then PR C."
+  },
+  {
+   "at": "2026-12-18T13:30:22+00:00",
+   "issue": 347,
+   "from": "ready",
+   "to": "claimed",
+   "by": "eaaa69cc",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4252,7 +4252,7 @@
   357
  ],
  "xopen": [],
- "updated_at": "2026-12-18T13:30:13+00:00",
+ "updated_at": "2026-12-18T13:30:22+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
