@@ -26,7 +26,8 @@ rules of ADR-024):
 - **owned by root, read through a group**: owned by root, with a group
   `boneli`'s process is a member of (its primary group or a
   supplementary one), the directory with mode 0750 or 0550, each file
-  0640 or 0440; only root can change them and `boneli` only reads them.
+  0640 or 0440; `boneli` only reads them, and only root changes them as
+  long as the conditions below hold.
 
 Others never get a bit, and a file has its directory's layout. Any
 other owner, group or mode is refused before `boneli` tries to open the
@@ -47,13 +48,25 @@ files give, is refused. The file names are free; the stage is a key.
 A checkout made under the usual umask has 0755 directories and 0644
 files, which every user of the host can read; set the owner and the
 modes first. Owned by root and read through the group `boneli` (the
-runner's user a member of it), so the runner cannot change them:
+runner's user a member of it), so the runner cannot write them:
 
 ```sh
 chown -R root:boneli /etc/boneli/playbooks
 chmod 0750 /etc/boneli/playbooks
 chmod 0640 /etc/boneli/playbooks/*.toml
 ```
+
+Keep such a directory below root-owned ancestors only, as
+`/etc/boneli` is, and set no ACL on it or its files (`getfacl` shows
+none beyond the owner, group and other lines). This version does not
+check either: a directory below one the runner's user owns, or reached
+through a symlink that user owns, can be renamed away and replaced by
+the runner with a tree of its own, which then loads as runner-owned,
+and an ACL can let another user read the texts behind modes 0750 and
+0640. `boneli run` (part 5 of #32) will refuse both: for a root-owned
+directory every directory above it and every link on its path must be
+root's and writable by neither group nor others, and a playbook
+directory or file with an ACL is refused.
 
 Or owned by the runner's user, here `boneli`, which may then edit them:
 

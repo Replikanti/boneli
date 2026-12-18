@@ -3122,11 +3122,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (directory 0700 or 0500, files 0600 or 0400, as the token file's
   rules have it), or owned by root with a group the runner is a member
   of (directory 0750 or 0550, files 0640 or 0440), so the runner reads
-  its instructions and cannot change them; any other owner, group or
-  mode is refused by its rule before an open, never with a bare
-  `EACCES`, and a file has its directory's layout. The directory
-  holds only regular `<name>.toml` files, at most
-  64 of at most 266,238 bytes each. `boneli check` loads them before
+  its instructions and cannot write them (root-owned ancestors and no
+  ACL are the operator's to keep until `boneli run`, part 5 of #32,
+  checks them, ADR-099 D4); any other owner, group or mode is refused
+  by its rule before an open, never with a bare `EACCES`, and a file
+  has its directory's layout. The directory holds only regular
+  `<name>.toml` files, at most 64 of at most 266,238 bytes each. `boneli check` loads them before
   anything else and logs `playbook.loaded` with stage, id and version,
   never a text, or ends with 2; a refusal names the file (its bytes
   escaped) or "the playbook directory", and an unknown key by at most

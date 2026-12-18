@@ -139,8 +139,9 @@ pin = "98cba97be9075bc98b2322de3de85fbd1b70ec7392991dfd2f53d215bede1a8d"
 
 [agent.claude_code]
 # Owned by root, read through a group of the runner's, so it cannot
-# change them: chown -R root:boneli, the directory chmod 0750 (or 0550),
-# each file chmod 0640 (or 0440). Owned by the runner's user instead:
+# write them: chown -R root:boneli, the directory chmod 0750 (or 0550),
+# each file chmod 0640 (or 0440); below root-owned directories only and
+# with no ACL (playbooks.md). Owned by the runner's user instead:
 # 0700 (or 0500) and 0600 (or 0400).
 playbooks = "/etc/boneli/playbooks"
 ```
@@ -170,7 +171,7 @@ playbooks = "/etc/boneli/playbooks"
 | `trust.sigstore.pin` | 64 lower-case hex | required in `[trust.sigstore]` | Its SHA-256 |
 | `trust.github.initial_root` | path | required in `[trust.github]` | GitHub's root v3, as for Sigstore (ADR-041 D1) |
 | `trust.github.pin` | 64 lower-case hex | required in `[trust.github]` | Its SHA-256 |
-| `agent.claude_code.playbooks` | path | required in `[agent.claude_code]` | The directory of the playbooks ([`playbooks.md`](playbooks.md)): the ancestor rule of this file holds for it, and the directory and every file in it are either owned by the runner's user (directory 0700 or 0500, files 0600 or 0400) or by root with a group of the runner's (directory 0750 or 0550, files 0640 or 0440), so no one else may write or read them. Without `[agent.claude_code]` none are loaded |
+| `agent.claude_code.playbooks` | path | required in `[agent.claude_code]` | The directory of the playbooks ([`playbooks.md`](playbooks.md)): the ancestor rule of this file holds for it, and the directory and every file in it are either owned by the runner's user (directory 0700 or 0500, files 0600 or 0400) or by root with a group of the runner's (directory 0750 or 0550, files 0640 or 0440), so no one else may write or read them; for the root-owned layout the directories above it must be root's and it must carry no ACL, which this version does not check yet (ADR-099 D4). Without `[agent.claude_code]` none are loaded |
 
 **The two programs**, `egress.binary` and `sandbox.linux.shim`, are checked
 at every start by the same rules: the path has no symlink in it, the file

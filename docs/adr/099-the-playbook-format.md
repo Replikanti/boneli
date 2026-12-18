@@ -143,14 +143,38 @@ lead to a file under other rules; an unexpected entry is a mistake, and
 refusing it names it instead of guessing what was meant.
 
 Why two layouts: in (a) the runner may rewrite its own instructions,
-which suits a runner that is its operator. In (b) only root writes
-them: the runner reads them through the group and can change none, so
-a process running as the runner's user (the runner itself, if it were
-taken over) cannot rewrite what the agent is told. Without (b) a runner
-under a user of its own could read no root-owned directory at all, and
-the only layout left would give it the pen. Every other layout either
-lets someone other than root or the runner write, or lets the process
-not read what it is meant to, which would fail later and less clearly.
+which suits a runner that is its operator. In (b) the files and the
+directory are root's: the runner reads them through the group and
+cannot write them, so the aim is that a process running as the
+runner's user (the runner itself, if it were taken over) cannot
+rewrite what the agent is told. Without (b) a runner under a user of
+its own could read no root-owned directory at all, and the only layout
+left would give it the pen. Every other layout either lets someone
+other than root or the runner write, or lets the process not read what
+it is meant to, which would fail later and less clearly.
+
+Two gaps keep (b) from that aim in this PR; both are open and closed in
+part 5 of #32 (`boneli run`, the first command that uses the
+playbooks), not here:
+
+1. **A path the runner can change.** The ancestor rule refuses an
+   ancestor others can change, but the runner's own user may own one.
+   A (b) directory below an ancestor the runner owns, or reached
+   through a symlink the runner owns, can be renamed away by the runner
+   and replaced with a tree of its own at 0700/0600, which then loads
+   as (a). Part 5 requires, for (b), every ancestor and every component
+   of the configured path, symlinks included, to be owned by root and
+   writable by neither group nor others.
+2. **An access control list.** A POSIX ACL with named entries keeps
+   the mode bits at 0750/0640 (the group bits then show the ACL mask)
+   while another uid or group reads, or even writes, the texts; the
+   modes alone do not see it. Part 5 refuses any playbook directory or
+   file that carries an extended ACL (the `system.posix_acl_access` or
+   `system.posix_acl_default` attribute).
+
+Until then an operator keeps a (b) directory below root-owned
+ancestors only (for example `/etc/boneli/playbooks`) and sets no ACL on
+it or its files (`docs/playbooks.md`).
 
 Why the modes: playbook texts are private (they are the service and
 belong to the private repository), so no one outside the owner and, in
@@ -225,7 +249,9 @@ rest of its keys.
   `docs/playbooks.md` say so.
 - An operator who wants the runner unable to change its own
   instructions installs the playbooks as root with a group of the
-  runner's (layout (b)); the runner's user then needs that group.
+  runner's (layout (b)), below root-owned ancestors and without ACLs;
+  the runner's user then needs that group. Until part 5 of #32 the
+  loader does not enforce those two conditions (D4, the two gaps).
 - A comment, the order of the keys or the quoting of a text is no new
   version; a change of a text, white space in it included, is. The id
   and the stage are not part of the version, so two files with the same
@@ -274,3 +300,13 @@ rest of its keys.
 Accepted with the PR: the format, the loader and the example are tested
 in every `cargo test`, and no part of the decision rests on a
 measurement.
+
+## Record
+
+- Review run 3 of the PR (2026-12-18): layout (b) is not yet out of the
+  runner's reach when the runner owns an ancestor or a symlink on the
+  path (rename and replace with an (a) tree), or when a POSIX ACL with
+  named entries grants access behind 0750/0640. Neither breaks normal
+  operation; both are stated as open in D4 and closed in part 5 of #32
+  (root-owned path components for (b), extended ACLs refused). This PR
+  changes the documents only.
