@@ -31,8 +31,8 @@ use boneli_domain::{
 use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, unpack_tree};
 
 use crate::outcome::{
-    Ended, FixRuns, Later, agree, failure_ended, file_status, file_status_against, fix_status,
-    later_status, passes_alike, reproduces_alike,
+    Ended, FixRuns, JEST_SNAPSHOT_NOT_WRITTEN, Later, agree, failure_ended, file_status,
+    file_status_against, fix_status, later_status, passes_alike, reproduces_alike,
 };
 use crate::previously_green::{Side, clean, previously_green};
 use crate::{ReplicaVerifier, VerifierConfig};
@@ -3237,9 +3237,15 @@ fn jest_type_error() -> CaseFailure {
     )
 }
 
+// The four below are the shapes of review run 1 of #290 part 1 (ADR-096,
+// D1), cut the same way from the reports `oci-acceptance` printed for
+// them on x86_64 and arm64 (run 50223800103, the same text on both legs).
+// jest prints a received string with each line's trailing white space
+// as `·`, so the message's blank lines read `·` at the end of the line
+// before them.
+
 /// `scratch/snapshot-new.test.js`: `toMatchSnapshot` with no snapshot
-/// file under `--ci`, which jest refuses to write (review run 1 of #290
-/// part 1, ADR-096 D1).
+/// file under `--ci`, which jest refuses to write.
 fn jest_snapshot_not_written() -> CaseFailure {
     jest_failure(
         r#"Error: expect(received).toMatchSnapshot()
@@ -3251,7 +3257,7 @@ New snapshot was not written. The update flag must be explicitly passed to write
 This is likely because this test is run in a continuous integration (CI) environment in which snapshots are not written by default.
 
 Received: "the output"
-    at Object.<anonymous> (/workspace/scratch/snapshot-new.test.js:3:28)"#,
+    at Object.<anonymous> (/workspace/scratch/snapshot-new.test.js:3:26)"#,
     )
 }
 
@@ -3268,23 +3274,21 @@ New snapshot was not written. The update flag must be explicitly passed to write
 This is likely because this test is run in a continuous integration (CI) environment in which snapshots are not written by default.
 
 Received: "the output"
-    at Object.<anonymous> (/workspace/scratch/inline-new.test.js:3:28)"#,
+    at Object.<anonymous> (/workspace/scratch/inline-new.test.js:3:26)"#,
     )
 }
 
 /// `scratch/mapped-throw.test.js`: `.not.toThrow()` around a `require` of
 /// a module the configuration's `moduleNameMapper` maps to a file that is
-/// not there (review run 1 of #290 part 1, ADR-096 D1).
+/// not there; jest 29.7.0 prints the mapped path with `$1` unreplaced.
 fn jest_mapped_not_to_throw() -> CaseFailure {
     jest_failure(
         r#"Error: expect(received).not.toThrow()
 
 Error name:    ""
-Error message: "Configuration error:
-
+Error message: "Configuration error:·
 Could not locate module mapped/no-such-module mapped as:
-/workspace/scratch/no-such-module.
-
+/workspace/scratch/$1.·
 Please check your configuration for these entries:
 {
   \"moduleNameMapper\": {
@@ -3292,7 +3296,21 @@ Please check your configuration for these entries:
   },
   \"resolver\": undefined
 }"
-    at Object.<anonymous> (/workspace/scratch/mapped-throw.test.js:3:57)"#,
+
+      1 | describe("shape", () => {
+      2 |   test("loads a mapped module the base lacks", () => {
+    > 3 |     expect(() => require("mapped/no-such-module")).not.toThrow();
+        |                  ^
+      4 |   });
+      5 | });
+      6 |
+
+      at createNoMappedModuleFoundError (node_modules/jest-resolve/build/resolver.js:759:17)
+      at scratch/mapped-throw.test.js:3:18
+      at Object.<anonymous> (node_modules/expect/build/toThrowMatchers.js:74:11)
+      at Object.throwingMatcher [as toThrow] (node_modules/expect/build/index.js:320:21)
+      at Object.<anonymous> (scratch/mapped-throw.test.js:3:56)
+    at Object.<anonymous> (/workspace/scratch/mapped-throw.test.js:3:56)"#,
     )
 }
 
@@ -3303,11 +3321,9 @@ fn jest_mapped_resolves() -> CaseFailure {
         r#"Error: expect(received).resolves.toBeDefined()
 
 Received promise rejected instead of resolved
-Rejected to value: [Configuration error:
-
+Rejected to value: [Configuration error:·
 Could not locate module mapped/no-such-module mapped as:
-/workspace/scratch/no-such-module.
-
+/workspace/scratch/$1.·
 Please check your configuration for these entries:
 {
   "moduleNameMapper": {
@@ -3315,7 +3331,8 @@ Please check your configuration for these entries:
   },
   "resolver": undefined
 }]
-    at Object.<anonymous> (/workspace/scratch/mapped-resolves.test.js:3:84)"#,
+    at expect (/workspace/node_modules/expect/build/index.js:113:15)
+    at Object.<anonymous> (/workspace/scratch/mapped-resolves.test.js:3:11)"#,
     )
 }
 
@@ -3751,18 +3768,18 @@ fn jest_unwritten_snapshot_is_no_reproduction() {
             fix_status(&r, &r, FixRuns::Ran(&passed, &passed), &p),
             TestStatus::Unknown
         );
-        let without = jest_failure(&failure.text.replace("New snapshot was not written.", ""));
+        let without = jest_failure(&failure.text.replace(JEST_SNAPSHOT_NOT_WRITTEN, ""));
         assert_eq!(failure_ended(&without), Ended::Assertion);
     }
 }
 
 /// What stays open of the same hole under vitest (ADR-096, D4): vitest
-/// 4.1.12 under `CI` writes a snapshot it does not have as the same
+/// 4.1.12 under `CI` reports a snapshot it does not have as the same
 /// `Error` with the same message as a snapshot that differs, so the map
 /// reads it as an assertion, as ADR-065 D6's row 10 does for every plain
 /// `Error`. Built from `@vitest/snapshot` 4.1.12's source
-/// (`Snapshot \`<name>\` mismatched`, no diff since the expected value is
-/// undefined), not captured from a pod.
+/// (``Snapshot `<name> 1` mismatched``, no diff since the expected value
+/// is undefined), not captured from a pod.
 #[test]
 fn vitest_unwritten_snapshot_stays_an_assertion() {
     let missing = vitest_failure("Error", "Snapshot `shape fails 1` mismatched", "");

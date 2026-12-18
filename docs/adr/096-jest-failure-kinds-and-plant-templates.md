@@ -51,9 +51,10 @@ attribute.
 
 | First line of the failure text | Measured shapes | Ended |
 |---|---|---|
-| `Error: expect(received).toBe(expected) // Object.is equality` and the other matcher hints | `toBe`, `.not.toBe`, `toEqual`, `.resolves.toBe`, `.rejects.toThrow` (message mismatch), `toThrow()` with no throw, `toThrow("Other message")`, `toThrow(RangeError)` that got a null-read `TypeError`, `toMatchSnapshot` missing under `--ci`, `toMatchSnapshot` mismatch, `toMatchInlineSnapshot` mismatch, `expect(jest.fn()).toHaveBeenCalledWith(...)`, an `expect.extend` matcher whose message uses `this.utils.matcherHint`, a `test.each` row, two cases with one failing, a `beforeEach` whose `expect` fails, an `expect` failing in a timer callback (first of two failures) | assertion |
+| `Error: expect(received).toBe(expected) // Object.is equality` and the other matcher hints | `toBe`, `.not.toBe`, `toEqual`, `.resolves.toBe`, `.rejects.toThrow` (message mismatch), `toThrow()` with no throw, `toThrow("Other message")`, `toThrow(RangeError)` that got a null-read `TypeError`, `toMatchSnapshot` mismatch, `toMatchInlineSnapshot` mismatch, `expect(jest.fn()).toHaveBeenCalledWith(...)`, an `expect.extend` matcher whose message uses `this.utils.matcherHint`, a `test.each` row, two cases with one failing, a `beforeEach` whose `expect` fails, an `expect` failing in a timer callback (first of two failures) | assertion |
 | `Error: expect.assertions(1)`, `Error: expect.hasAssertions()` | an unmet `expect.assertions(1)` and `expect.hasAssertions()` | assertion |
-| any line holding a missing-symbol phrase of ADR-065 D6 | `toThrow("Invalid date")` around a missing export (`Received message:   "m.parseDate2 is not a function"`), `toThrow` around `m.schema.parse` (`Cannot read properties of undefined (reading 'parse')`), the missing export called, a `jest.mock` factory without the export, an undefined global, `require` of a missing module inside a case (`Cannot find module './no-such-module' from '...'`), `assert.throws` around a missing export | other (ADR-065's row, read first) |
+| `Error: expect(received).toMatchSnapshot()` whose text holds `New snapshot was not written. The update flag must be explicitly passed to write a new snapshot.` | `toMatchSnapshot` missing under `--ci`; in the pods also `toMatchInlineSnapshot()` with no snapshot (review run 1) | other (D2, rule 1; review run 1 of part 1) |
+| any line holding a missing-symbol phrase of ADR-065 D6 | `toThrow("Invalid date")` around a missing export (`Received message:   "m.parseDate2 is not a function"`), `toThrow` around `m.schema.parse` (`Cannot read properties of undefined (reading 'parse')`), the missing export called, a `jest.mock` factory without the export, an undefined global, `require` of a missing module inside a case (`Cannot find module './no-such-module' from '...'`), `assert.throws` around a missing export; in the pods (review run 1) a `require` of a module a `moduleNameMapper` entry maps to a file that is not there, inside `.not.toThrow()` and inside `.resolves` (jest-resolve's `Configuration error:` text, `Could not locate module mapped/no-such-module mapped as:`, no `Cannot find module`) | other (ADR-065's row, read first; jest-resolve's phrase added by D2) |
 | `Error: thrown: "Exceeded timeout of 300 ms for a test.` and `... ms for a test while waiting for `` `done()` `` to be called.` | a test past its timeout, a `done` test that never calls `done` (300 ms; and 5000 ms, the default, as the second failure after the callback's `expect`) | per-test timeout |
 | `Error: thrown: "Exceeded timeout of 200 ms for a hook.` and `... for a hook while waiting for `` `done()` `` ...` | `beforeEach` past its timeout, in both forms | other |
 | `Error: <message>` | `throw new Error`, an `async` throw, `beforeEach` / `afterEach` / `beforeAll` throwing (`beforeAll` on every case), a rejection while the test awaits, `done(new Error(...))`, an `Error` with a failed `node:assert` as its `cause`, an `expect.extend` matcher whose message has no hint (`Error: expected an odd number`) | other |
@@ -68,7 +69,9 @@ attribute.
 63 elements, 5 `<error>` and 58 `<failure>`: 20 assertion, 3 timeout, 35
 other (8 by a missing-symbol phrase, 2 hook timeouts, 25 by no row).
 Through the map: 18 files `FailedOnAssertion`, 3 `TimedOut`, 34
-`Errored`. The issue's seven shapes are all there: a failed `expect` (the
+`Errored`. Those counts are the rows as first proposed; under D2's rule
+1, added after review run 1, the one missing-snapshot shape of the
+table is "other" instead (counted again from the table, not run again). The issue's seven shapes are all there: a failed `expect` (the
 first two rows), a thrown error (`Error: <message>`, `TypeError`), a
 timeout (the per-test row), a hook failure (the hook-timeout row, and
 `Error: <message>` for a throwing hook), a missing symbol (its row), a
@@ -102,21 +105,43 @@ late rejection, the 25th, fails its run before any map, ADR-077 D4). Every
 `<failure>` carried no attribute, and the `afterAll` case was the
 top-level ` Test execution failure: ...` beside the passed case.
 
+**Review run 1.** Four more scratch files, and one `moduleNameMapper`
+entry in the fixture's `jest.config.js`, `^mapped/(.*)` to
+`<rootDir>/scratch/$1`, the form of Twenty's server's `^src/(.*)`:
+`toMatchSnapshot` and `toMatchInlineSnapshot()` with no snapshot, and a
+`require` of `mapped/no-such-module` inside `.not.toThrow()` and inside
+`.resolves`. On both `oci-acceptance` legs (run 50223800103, with the
+rows before D2's rule 1 and jest-resolve's phrase) the four failed one
+case each, every text started `Error: expect(` and the map read all four
+as `FailedOnAssertion`; the text was the same on both legs. jest-snapshot
+writes `New snapshot was not written. The update flag must be
+explicitly passed to write a new snapshot.` after the snapshot's name for
+both snapshot forms. jest-resolve's error has an empty name and the
+message `Configuration error:`, then `Could not locate module
+mapped/no-such-module mapped as:` and the mapped path with `$1` left in
+it; `.not.toThrow()` prints it under `Error message:` with jest's code
+frame and `.resolves` under `Rejected to value: [`, and neither holds
+`Cannot find module`. With D2 all four must read `Errored`, and the test
+requires each raw report to hold its phrase after a failed `expect`, so
+a change of jest's words fails the test instead of passing quietly.
+
 ### D2. The rows
 
 `outcome::failure_ended` reads a `<failure>` whose `type` and `message`
 are both absent by these rules, after ADR-065 D6's `<error>` row and its
 missing-symbol row, which keep their place:
 
-1. the text starts with `Error: expect(` or `Error: expect.`
+1. the text holds `New snapshot was not written.`
+   (`JEST_SNAPSHOT_NOT_WRITTEN`) anywhere: other;
+2. the text starts with `Error: expect(` or `Error: expect.`
    (`JEST_ASSERTION`): assertion;
-2. the text's first line (up to the first `\n`) is exactly
+3. the text's first line (up to the first `\n`) is exactly
    `Error: thrown: "Exceeded timeout of ` (`JEST_TIMEOUT`), then a number
    (one or more ASCII digits, optionally `.` and one or more digits; jest
    prints the configured timeout with `String(timeout)`), then
    ` ms for a test.` or ` ms for a test while waiting for `` `done()` ``
    to be called.` (`JEST_TEST_TIMEOUT`): per-test timeout;
-3. anything else: other.
+4. anything else: other.
 
 No trimming: jest-junit writes the text from its first byte, so a text
 that starts with anything else (a space, a line break, another error
@@ -131,6 +156,37 @@ string (`type` absent, message `str`) stays "other", and a `type` this
 map does not know stays "other" as before. The rest of the map
 (`file_status`, `agree`, `fix_status`, `later_status`) reads the new
 values as it reads vitest's.
+
+**A snapshot jest did not write is no assertion (rule 1, review run 1
+of part 1).** Under `--ci` jest fails `toMatchSnapshot`,
+`toMatchInlineSnapshot` and `toThrowErrorMatchingSnapshot` when the
+snapshot does not exist, with a matcher hint, so rule 2 alone read it as
+an assertion. Such a test fails on the base whatever the bug, and a fix
+that adds the `__snapshots__/<test>.snap` file with the base's output,
+the file `jest -u` writes in the agent's own pod, then passes on A, A',
+F2 and fails again on T2: the fix gate passes a fix that changes no
+product code. Nothing else refuses it: the fix touches a path other than
+the test, and the patch policy has no rule for a snapshot file. ADR-065
+says such a snapshot "fails on base plus the fix just the same, so the
+fix gate refuses it"; that holds only when the fix does not ship the
+snapshot, so this ADR corrects it, and ADR-065 carries one pointer
+sentence to here. The phrase is read anywhere in the text, as ADR-065
+D6's missing-symbol phrases are: a test whose received value or code
+frame shows it reads "other", a false refusal (D4, item 1). A snapshot
+that exists and differs is still an assertion (rule 2): its file is the
+test's own expectation, and the reproduction run reads the base's.
+
+**jest-resolve's words for a missing mapped module are a missing symbol
+(review run 1 of part 1).** ADR-065 D6's missing-symbol phrases gain
+`Could not locate module ` (`MISSING_SYMBOL`). A configuration with a
+`moduleNameMapper` (Twenty's server maps `^src/(.*)` and `^test/(.*)` at
+the pin) answers a `require` of a mapped module that is not there with
+jest-resolve's `Configuration error:` and that phrase, not with `Cannot
+find module`; inside a matcher (`.not.toThrow()`, `.resolves`) the text
+starts with a matcher hint, so without the phrase a test written against
+a module the fix will add read as an assertion, the class ADR-065 D6's
+row exists to refuse. The phrase is read for every runner, as the other
+phrases are; vitest and Node do not print it.
 
 ### D3. A plain `Error` and `node:assert` are not assertions (operator, STOP 1)
 
@@ -168,7 +224,8 @@ closed); 3 of the 55 measured files.
    frame and the received value: an honest failed `expect` whose code
    frame or received value shows `is not a function` (or another phrase
    of that row) is "other", a false refusal, never a false pass
-   (`jest_missing_symbol_wins`).
+   (`jest_missing_symbol_wins`). The same holds for rule 1's phrase
+   in an honest failure's text.
 2. **A custom matcher without a hint** is "other" (D3).
 3. **Colored output.** jest under `FORCE_COLOR=1` writes ANSI codes, the
    guard writes U+FFFD for ESC (ADR-077, D4), and the text starts
@@ -181,8 +238,31 @@ closed); 3 of the 55 measured files.
    the test to fail on the base and pass with the fix in four pods
    (ADR-074).
 5. **Another jest version** can word its failures differently; the
-   guard pins jest 29.7.0 already (ADR-077, D4), and a changed wording
-   misses the rows, which reads "other", never a false pass.
+   guard pins jest 29.7.0 already (ADR-077, D4). A changed wording of
+   the assertion and timeout rows misses them, which reads "other",
+   never a false pass; a changed wording of rule 1's phrase or of
+   jest-resolve's would read as an assertion, and the pod shapes of D1
+   (each raw report must hold its phrase) fail on it.
+6. **vitest's missing snapshot is still an assertion.** The same hole
+   exists for vitest under `CI`, which both vitest replicas set (Cal.diy
+   and Documenso, `CI = "true"`), and predates this ADR. Read in
+   `@vitest/snapshot` 4.1.12's source, not measured in a pod: with `CI`
+   set and no update flag, vitest's `updateSnapshot` is `none`;
+   `SnapshotState.match` then writes nothing for a snapshot it does not
+   have and returns a failed match with no expected value, and
+   `SnapshotClient.assert` throws a plain `Error` with the message
+   `` Snapshot `<name> 1` mismatched ``, the very message of a snapshot
+   that exists and differs. ADR-065 D6's row 10 reads a plain `Error` as
+   an assertion, so a vitest reproduction that only asks for a missing
+   snapshot reproduces, and a fix that ships the `.snap` file passes the
+   fix gate, as under jest before rule 1. Rule 1 cannot close it: vitest
+   prints no words of its own for the missing case. Two ways could, and
+   neither is done here: telling the two apart by the diff vitest prints
+   only when an expected value exists (its text in a JUnit report is not
+   measured), or a patch-policy rule that refuses a fix adding a snapshot
+   file for the test, which would close it for every runner. Pinned by
+   `vitest_unwritten_snapshot_stays_an_assertion`, whose text is built
+   from that source, so the change that closes it flips that test.
 
 ### D5. The gates on Twenty
 
@@ -216,8 +296,11 @@ timeout; the whole test took 48.4 and 46.4 minutes.
 ## Consequences
 
 - A jest reproduction that fails on `expect` passes the reproduction
-  gate; one that fails on a thrown error, a hook, a missing symbol,
-  `node:assert` or a matcher without a hint does not.
+  gate; one that fails on a thrown error, a hook, a missing symbol (a
+  missing mapped module included), `node:assert`, a matcher without a
+  hint or a snapshot jest did not write does not.
+- A vitest reproduction that asks only for a missing snapshot still
+  passes (D4, item 6).
 - The fix gate's agreement of R and C, and of A and A', reads jest's
   failures by how they ended, as it does vitest's.
 - The rows read jest 29.7.0's wording; another version needs its shapes

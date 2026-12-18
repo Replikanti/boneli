@@ -120,6 +120,14 @@ pub const NODE_CAUGHT_ERRORS: [&str; 2] = ["    actual: TypeError", "    actual:
 /// (jest 29.7.0 under jest-junit 17.0.0, ADR-096 D1 and D2).
 pub const JEST_ASSERTION: [&str; 2] = ["Error: expect(", "Error: expect."];
 
+/// jest-snapshot's words for a snapshot the test asked for that does not
+/// exist and that `--ci` kept it from writing, in the text of a
+/// `toMatchSnapshot`, `toMatchInlineSnapshot` or
+/// `toThrowErrorMatchingSnapshot` failure (jest 29.7.0, ADR-096 D1 and
+/// D2): no assertion, since a fix that ships the snapshot file with the
+/// base's output would pass.
+pub const JEST_SNAPSHOT_NOT_WRITTEN: &str = "New snapshot was not written.";
+
 /// The start of jest's first line for a test or a hook past its timeout;
 /// the number of milliseconds follows.
 pub const JEST_TIMEOUT: &str = "Error: thrown: \"Exceeded timeout of ";
@@ -139,14 +147,17 @@ pub const JEST_TEST_TIMEOUT: [&str; 2] = [
 /// as an object, the loader's for a module that is not there (vitest's
 /// dynamic `import()` and `require`, Node's ESM loader) and vitest's for a
 /// missing export of a mocked module (measured under vitest 4.1.12 on Node
-/// 22.22.2, review run 3 of part 2; ADR-065 D6).
-pub const MISSING_SYMBOL: [&str; 6] = [
+/// 22.22.2, review run 3 of part 2; ADR-065 D6), then jest-resolve's for a
+/// module a `moduleNameMapper` entry maps to a path that is not there
+/// (jest 29.7.0, review run 1 of #290 part 1; ADR-096 D1).
+pub const MISSING_SYMBOL: [&str; 7] = [
     "is not a function",
     "is not defined",
     "is not a constructor",
     "Cannot read properties of undefined (reading ",
     "Cannot find module ",
     "[vitest] No \"",
+    "Could not locate module ",
 ];
 
 /// How the runner says a failure inside a case ended.
@@ -193,11 +204,15 @@ pub fn failure_ended(failure: &CaseFailure) -> Ended {
 }
 
 /// How a jest failure ended, by its text from the first byte (ADR-096,
-/// D2): an assertion when the text starts with one of [`JEST_ASSERTION`];
+/// D2): `Other` when the text holds [`JEST_SNAPSHOT_NOT_WRITTEN`]
+/// anywhere; an assertion when it starts with one of [`JEST_ASSERTION`];
 /// a per-test timeout when its first line is exactly [`JEST_TIMEOUT`], a
 /// number as jest prints the timeout and one of [`JEST_TEST_TIMEOUT`];
 /// else `Other`, a hook's timeout and a thrown `Error` included.
 fn jest_ended(text: &str) -> Ended {
+    if text.contains(JEST_SNAPSHOT_NOT_WRITTEN) {
+        return Ended::Other;
+    }
     if JEST_ASSERTION.iter().any(|start| text.starts_with(start)) {
         return Ended::Assertion;
     }

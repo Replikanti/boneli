@@ -1427,14 +1427,10 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
         // `expect` does, so only the phrase each holds keeps it from
         // reading as an assertion: jest-snapshot's refusal to write under
         // `--ci`, jest-resolve's missing mapped module.
-        if let Some(phrase) = REVIEW_SHAPES
-            .iter()
-            .find(|(p, _)| *p == path)
-            .map(|(_, phrase)| *phrase)
+        if let Some((_, phrase)) = REVIEW_SHAPES.iter().find(|(p, _)| *p == path)
+            && (!xml.contains("<failure>Error: expect(") || !xml.contains(phrase))
         {
-            if !xml.contains("<failure>Error: expect(") || !xml.contains(phrase) {
-                wrong.push(format!("{path}: no failed expect holding {phrase:?}"));
-            }
+            wrong.push(format!("{path}: no failed expect holding {phrase:?}"));
         }
         if path == "scratch/rejection.test.js" {
             assert!(

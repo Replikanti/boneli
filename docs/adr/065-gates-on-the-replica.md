@@ -759,6 +759,8 @@ What follows from the table:
   assertion. A snapshot the base run cannot find under `CI` fails on
   base plus the fix just the same, so the fix gate refuses it; Node's
   unmet `t.plan` is a string cause, row 9.
+  ADR-096 (D2 and D4, item 6) corrects the snapshot sentence: a fix
+  can ship the snapshot file.
 - **The test is the agent's own code**, and what it throws is its
   choice: an error renamed `AssertionError` reads as one under vitest,
   a message can carry Node's two lines, and a caught error can be
