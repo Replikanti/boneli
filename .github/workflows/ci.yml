@@ -40,19 +40,48 @@ jobs:
           test -s "$RUNNER_TEMP/host-setup.sh"
           TARGET_DIR="$GITHUB_WORKSPACE/target" RUN_USER="$USER" ENABLE_LINGER=1 MODPROBE_INSTALL=1 \
             sh -eu "$RUNNER_TEMP/host-setup.sh"
-      - name: Probe without extra load
+      - name: Evidence without extra load
         run: |
-          nproc; uname -r
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self PROBE356_LOAD=0 \
-            cargo test -p boneli-sandbox-linux -- --ignored --exact host::outcomes::throttle_window_probe --nocapture
-      - name: Probe with nproc yes processes
+            cargo test -p boneli-sandbox-linux -- --ignored --exact host::outcomes::evidence_356 --nocapture
+      - name: Evidence with nproc yes processes
         run: |
           pids=
           for _ in $(seq "$(nproc)"); do yes > /dev/null & pids="$pids $!"; done
           code=0
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self PROBE356_LOAD=nproc \
-            cargo test -p boneli-sandbox-linux -- --ignored --exact host::outcomes::throttle_window_probe --nocapture || code=$?
+            cargo test -p boneli-sandbox-linux -- --ignored --exact host::outcomes::evidence_356 --nocapture || code=$?
           kill $pids
           exit "$code"
+      - name: Mutants
+        run: |
+          t=host::outcomes::an_exec_reports_the_pods_cpu_limit
+          run() {
+            XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
+              env BONELI_SYS_TEST_CGROUP=self \
+              cargo test -p boneli-sandbox-linux -- --ignored --exact "$t" --nocapture > "$RUNNER_TEMP/m.out" 2>&1
+          }
+          expect() {
+            name=$1; shift
+            git diff --stat
+            start=$(date +%s)
+            if run; then echo "$name: SURVIVED"; cat "$RUNNER_TEMP/m.out"; exit 1; fi
+            for want in "$@"; do
+              grep -qF "$want" "$RUNNER_TEMP/m.out" || { echo "$name: failed without '$want'"; cat "$RUNNER_TEMP/m.out"; exit 1; }
+            done
+            echo "$name: killed after $(( $(date +%s) - start )) s"
+            grep -F 'panicked at' -A3 "$RUNNER_TEMP/m.out" | head -8
+            git checkout -- crates
+          }
+          pod=crates/boneli-sandbox-linux/src/pod.rs
+          sed -i 's/let throttled = outcome::rose(throttled_before, self.throttled_count());/let throttled = { let _ = (throttled_before, self.throttled_count()); false };/' "$pod"
+          expect M1 "the spinners hold the pod at its limit in no round"
+          sed -i 's/is_some_and(|(b, a)| a > b)/is_some_and(|(b, a)| a >= b)/' crates/boneli-sandbox-linux/src/outcome.rs
+          expect M2 "nothing else ran in the pod"
+          sed -i '/let throttled_before = self.throttled_count();/d' "$pod"
+          sed -i 's/let throttled = outcome::rose(throttled_before, self.throttled_count());/let throttled_before = self.throttled_count(); let throttled = outcome::rose(throttled_before, self.throttled_count());/' "$pod"
+          expect M3 "the spinners hold the pod at its limit in no round"
+          perl -0pi -e 's/(fn an_exec_reports_the_pods_cpu_limit\(\) \{.*?)    for _ in 0\.\.4 \{\n.*?\.expect\("start a spinner"\);\n    \}\n/$1/s' crates/boneli-sandbox-linux/src/host/outcomes.rs
+          expect M4-no-spinners "a rise of nr_throttled from cpu.stat" "did not happen within 120000 ms"

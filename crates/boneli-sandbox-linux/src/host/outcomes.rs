@@ -1334,6 +1334,15 @@ fn cpu_stat_value_reads_the_exact_key() {
     }
 }
 
+/// The rounds `an_exec_reports_the_pods_cpu_limit` may take to see its
+/// loaded exec marked. A round right after a rise of `nr_throttled` was
+/// unmarked in at most 51 of 150 (#356: x86_64 leg with one extra `yes`
+/// per CPU; 1 of 150 without it; 20 of 150 on arm64), a one-sided 95 %
+/// bound of 0.41, so 20 rounds all fail with odds of about 1.7e-8; even at
+/// 1/2 a round they stay under 1e-6 (2^-20). Each round takes about one
+/// period of 100 ms.
+const ATTEMPTS: usize = 20;
+
 /// Whether the pod's own CPU limit held an exec back is reported with it
 /// (ADR-087, D6; review run 3 of #317, finding 1): in an idle pod of
 /// `cpu_millis` 200 a command is not held back; beside services that spin
@@ -1341,6 +1350,16 @@ fn cpu_stat_value_reads_the_exact_key() {
 /// runner's own tools run under that limit too. At the floor of 10 an
 /// `rm` alone is held back by its own start (measured), so the idle case
 /// takes more.
+///
+/// `nr_throttled` rises when a period of 100 ms ends with the pod
+/// throttled (`do_sched_cfs_period_timer`), so an exec is marked only when
+/// such an end falls inside it. Beside the spinners an `rm` that runs
+/// whole in the part of a period before the quota of 20 ms is used up is
+/// not held back and rightly unmarked (#356: 20 of 400 old-sequence pods
+/// on the two CI legs, every one with no period end inside the exec). So
+/// the loaded exec is judged in rounds: each waits for a rise of the pod's
+/// own `nr_throttled`, which shows the limit in force, then runs the `rm`;
+/// one marked round passes. [`ATTEMPTS`] bounds the rounds.
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn an_exec_reports_the_pods_cpu_limit() {
@@ -1358,9 +1377,33 @@ fn an_exec_reports_the_pods_cpu_limit() {
             .start(&id, &perl("1 while 1"))
             .expect("start a spinner");
     }
-    let loaded = host.adapter.exec(&id, &rm, &limits()).expect("exec");
-    eprintln!("throttled: idle {idle:?}, loaded {loaded:?}");
-    assert!(loaded.throttled, "the spinners hold the pod at its limit");
+    let stat = || host.cgroup_file(&id, "cpu.stat");
+    let throttled = |text: &str| {
+        cpu_stat_value(text, "nr_throttled")
+            .unwrap_or_else(|| panic!("no nr_throttled in cpu.stat:\n{text}"))
+    };
+    let mut rounds = Vec::new();
+    for _ in 0..ATTEMPTS {
+        let start = stat();
+        let seen = throttled(&start);
+        until(
+            &format!("a rise of nr_throttled from cpu.stat\n{start}"),
+            || throttled(&stat()) > seen,
+        );
+        let before = stat();
+        let loaded = host.adapter.exec(&id, &rm, &limits()).expect("exec");
+        assert_eq!(loaded.status, ExitStatus::Code(0));
+        let marked = loaded.throttled;
+        rounds.push((before, loaded, stat()));
+        if marked {
+            break;
+        }
+    }
+    eprintln!("throttled: idle {idle:?}, loaded rounds {rounds:?}");
+    assert!(
+        rounds.last().is_some_and(|(_, loaded, _)| loaded.throttled),
+        "the spinners hold the pod at its limit in no round: {rounds:#?}"
+    );
     let cut = Limits {
         wall_ms: 300,
         ..limits()
@@ -1374,133 +1417,55 @@ fn an_exec_reports_the_pods_cpu_limit() {
     assert_eq!(host.adapter.destroy(&id), Ok(()));
 }
 
-/// Throwaway probe for #356, never merged: when the throttle mark of an
-/// exec beside spinning services stays false. Old sequence: the test on
-/// main, one pod each. Forced windows: in one pod, an `rm` started right
-/// after a rise of `nr_periods` (P), of `nr_throttled` (T, tight poll) or
-/// of `nr_throttled` seen by a 5 ms poll as `until` does (U).
+/// Throwaway evidence for #356, never merged: main's sequence (one pod,
+/// four spinners, one `rm` judged at once) against the fixed test, run
+/// whole, interleaved in one process.
 #[test]
-#[ignore = "host: probe for #356"]
-fn throttle_window_probe() {
-    let _runs = exclusive();
+#[ignore = "host: evidence for #356"]
+fn evidence_356() {
     let load = std::env::var("PROBE356_LOAD").unwrap_or_default();
-    let count = |var: &str, default: usize| {
-        std::env::var(var)
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(default)
-    };
-    let pods = count("PROBE356_PODS", 100);
-    let rounds = count("PROBE356_ROUNDS", 150);
-    let kernel = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
-    report(&format!(
-        "probe356 start load={load} kernel={} cpus={}",
-        kernel.trim(),
-        std::thread::available_parallelism().map_or(0, usize::from)
-    ));
-    let host = Host::new("probe356");
-    let mut spec = spec();
-    spec.limits.cpu_millis = 200;
-    let rm = command("/usr/bin/rm", &["-f", "--", "/tmp/junit.xml"]);
-    let stat = |id: &SandboxId| -> [u64; 3] {
-        let text = host.cgroup_file(id, "cpu.stat");
-        ["nr_periods", "nr_throttled", "throttled_usec"]
-            .map(|k| cpu_stat_value(&text, k).unwrap_or_else(|| panic!("{k} in {text}")))
-    };
-    let fmt = |s: [u64; 3]| format!("{},{},{}", s[0], s[1], s[2]);
-    // Old sequence.
-    let mut tally: BTreeMap<String, usize> = BTreeMap::new();
-    for i in 0..pods {
+    let n: usize = std::env::var("PROBE356_PODS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(100);
+    let old = || -> bool {
+        let _runs = shared();
+        let host = Host::new("ev-old");
+        let mut spec = spec();
+        spec.limits.cpu_millis = 200;
         let id = host.pod(&spec);
-        let t = Instant::now();
+        let rm = command("/usr/bin/rm", &["-f", "--", "/tmp/junit.xml"]);
         let idle = host.adapter.exec(&id, &rm, &limits()).expect("exec");
-        let idle_us = t.elapsed().as_micros();
-        let t = Instant::now();
+        assert!(!idle.throttled);
         for _ in 0..4 {
             host.adapter
                 .start(&id, &perl("1 while 1"))
                 .expect("start a spinner");
         }
-        let starts_us = t.elapsed().as_micros();
-        let before = stat(&id);
-        let t = Instant::now();
         let loaded = host.adapter.exec(&id, &rm, &limits()).expect("exec");
-        let wall_us = t.elapsed().as_micros();
-        let after = stat(&id);
-        let class = if loaded.throttled {
-            "marked"
-        } else if after[1] == 0 {
-            "A-no-throttled-period-yet"
-        } else if after[2] > before[2] {
-            "B-throttled-during-exec-no-rise"
-        } else {
-            "F-free-window-no-throttle"
-        };
-        *tally.entry(class.to_string()).or_default() += 1;
-        report(&format!(
-            "probe356 old load={load} i={i} idle_marked={} idle_us={idle_us} starts_us={starts_us} \
-             marked={} wall_us={wall_us} before={} after={} class={class}",
-            idle.throttled,
-            loaded.throttled,
-            fmt(before),
-            fmt(after)
-        ));
         assert_eq!(host.adapter.destroy(&id), Ok(()));
-    }
-    report(&format!(
-        "probe356 old-summary load={load} n={pods} {tally:?}"
-    ));
-    // Forced windows.
-    let id = host.pod(&spec);
-    for _ in 0..4 {
-        host.adapter
-            .start(&id, &perl("1 while 1"))
-            .expect("start a spinner");
-    }
-    until("three throttled periods", || stat(&id)[1] >= 3);
-    let mut tallies: BTreeMap<String, usize> = BTreeMap::new();
-    for round in 0..rounds * 3 {
-        let (arm, key, step) = match round % 3 {
-            0 => ("P", 0, Duration::from_micros(50)),
-            1 => ("T", 1, Duration::from_micros(50)),
-            _ => ("U", 1, Duration::from_millis(5)),
-        };
-        let start = stat(&id)[key];
+        loaded.throttled
+    };
+    let new = || -> bool { std::panic::catch_unwind(an_exec_reports_the_pods_cpu_limit).is_ok() };
+    let (mut old_fail, mut new_fail) = (0, 0);
+    for i in 0..n {
+        let (o, nw, ms);
         let t = Instant::now();
-        let mut timed_out = false;
-        while stat(&id)[key] <= start {
-            if t.elapsed() > Duration::from_secs(5) {
-                timed_out = true;
-                break;
-            }
-            std::thread::sleep(step);
-        }
-        let waited_us = t.elapsed().as_micros();
-        let before = stat(&id);
-        let t = Instant::now();
-        let loaded = host.adapter.exec(&id, &rm, &limits()).expect("exec");
-        let wall_us = t.elapsed().as_micros();
-        let after = stat(&id);
-        let class = if timed_out {
-            "no-rise-in-5s"
-        } else if loaded.throttled {
-            "marked"
-        } else if after[2] > before[2] {
-            "B-throttled-during-exec-no-rise"
+        if i % 2 == 0 {
+            o = old();
+            nw = new();
         } else {
-            "F-free-window-no-throttle"
-        };
-        *tallies.entry(format!("{arm} {class}")).or_default() += 1;
+            nw = new();
+            o = old();
+        }
+        ms = t.elapsed().as_millis();
+        old_fail += usize::from(!o);
+        new_fail += usize::from(!nw);
         report(&format!(
-            "probe356 forced load={load} arm={arm} round={round} waited_us={waited_us} marked={} \
-             wall_us={wall_us} before={} after={} class={class}",
-            loaded.throttled,
-            fmt(before),
-            fmt(after)
+            "evidence356 load={load} i={i} old_marked={o} new_passed={nw} pair_ms={ms}"
         ));
     }
     report(&format!(
-        "probe356 forced-summary load={load} rounds_per_arm={rounds} {tallies:?}"
+        "evidence356 summary load={load} n={n} old_failures={old_fail} new_failures={new_fail}"
     ));
-    assert_eq!(host.adapter.destroy(&id), Ok(()));
 }
