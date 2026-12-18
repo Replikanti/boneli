@@ -11,8 +11,9 @@
 //! command output of a `Verify` pod (R1), only the kind of an adapter error
 //! whose detail holds such output (R2), no failure text of a report and a
 //! count line for marked files (R3), and picks only unmarked cases (R4).
-//! `tests::driver_prints_only_through_out` scans those files and
-//! `open_check.rs` for every other way to print or fail (R5).
+//! `tests::driver_prints_only_through_out` scans those files,
+//! `open_check.rs` and `code_checks.rs` for every other way to print or
+//! fail (R5).
 //!
 //! The marked files come from the checkout itself, before anything runs:
 //! every file whose bytes hold [`LICENCE_MARK`].
@@ -117,10 +118,23 @@ impl Marked {
     /// directory, as a stack frame relative to jest's `rootDir` gives it;
     /// or holds a kept case name.
     fn named_in(&self, text: &str) -> bool {
-        self.files.iter().any(|f| {
-            text.contains(f.as_str()) || package_relative(f).is_some_and(|rest| text.contains(rest))
-        }) || self.names.iter().any(|n| text.contains(n.as_str()))
+        self.files.iter().any(|f| names_file(text, f))
+            || self.names.iter().any(|n| text.contains(n.as_str()))
     }
+
+    /// How many distinct marked files `text` names, in every form
+    /// [`Marked::named_in`] matches a file: the count a check's tail
+    /// prints in place of its text (#291).
+    pub(crate) fn count_named(&self, text: &str) -> usize {
+        self.files.iter().filter(|f| names_file(text, f)).count()
+    }
+}
+
+/// Whether `text` names `file` (from the workspace root) as itself, which
+/// its absolute form under `/workspace/` holds, or from its package's
+/// directory.
+fn names_file(text: &str, file: &str) -> bool {
+    text.contains(file) || package_relative(file).is_some_and(|rest| text.contains(rest))
 }
 
 /// `packages/<package>/<rest>` as `<rest>`.

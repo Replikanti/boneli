@@ -4,9 +4,11 @@
 use std::path::Path;
 
 use boneli_app::{
-    CaseOutcome, ExitStatus, FaultOrigin, Refusals, ReplicaError, SuiteRun, TestCase, TestReport,
+    CaseOutcome, CodeCheck, CodeCheckOutcome, CodeCheckRun, ExitStatus, FaultOrigin, Refusals,
+    ReplicaError, SuiteRun, TestCase, TestReport,
 };
 
+use super::super::code_checks::{Exec, check_run};
 use super::{Marked, Out, is_marked};
 
 const MARKED: &str = "packages/app-server/src/billing/plan.service.spec.ts";
@@ -168,6 +170,88 @@ fn capture_keeps_screened_lines() {
     assert!(!lines[1].contains("plan.service"), "{lines:?}");
 }
 
+/// `count_named` counts the distinct marked files a text names, in every
+/// form the screen matches: none in an empty text, one for a file named
+/// twice, one for its form from the package's directory, none for a
+/// shorter path the marked one only extends.
+#[test]
+fn count_named_counts_distinct_marked_files() {
+    let mut marked = Marked::default();
+    marked.add_file(MARKED);
+    marked.add_file("packages/app-server/src/a/b.tsx");
+    assert_eq!(marked.count_named(""), 0);
+    assert_eq!(marked.count_named(PLAIN), 0);
+    assert_eq!(
+        marked.count_named(&format!("{MARKED}:1:1 x\n/workspace/{MARKED}:2:1 y")),
+        1
+    );
+    assert_eq!(
+        marked.count_named("src/billing/plan.service.spec.ts:3:1 no-debugger"),
+        1
+    );
+    assert_eq!(marked.count_named("packages/app-server/src/a/b.ts:1:1"), 0);
+    assert_eq!(marked.count_named(&format!("{MARKED} and src/a/b.tsx")), 2);
+}
+
+/// A check run on a redacted replica prints its figures and two counts,
+/// the marked files and the planted files its tail names, and no byte of
+/// the tail (ADR-077 D7, R1); in plain mode it prints the line as before
+/// and the tail after it.
+#[test]
+fn redacted_check_run_prints_counts_only() {
+    let planted = "packages/app-server/src/boneli-probe-lint.ts";
+    let tail = format!(
+        "{MARKED}:3:1 no-debugger\n  debugger; // the marked file's own line\n\
+         {planted}:1:1 no-debugger\n{PLAIN}:9:9 no-debugger\n"
+    );
+    let run = CodeCheckRun {
+        check: CodeCheck::Lint,
+        status: ExitStatus::Code(1),
+        outcome: CodeCheckOutcome::Findings,
+        tail: tail.clone(),
+        refusals: Refusals::none(),
+    };
+    let exec = Exec {
+        millis: 1_500,
+        stdout: 120,
+        stderr: 7,
+        pod_peak: 4_096,
+    };
+    let out = out_with_mark();
+    let ((), lines) = out.capture(|| check_run(&out, "pod P", &run, &exec, &[planted]));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    for figure in [
+        "check lint (pod P)",
+        "Code(1)",
+        "Findings",
+        &format!("tail {} B", tail.len()),
+        "1.5 s",
+        "stdout 120 B",
+        "stderr 7 B",
+        "pod memory.peak 4096 B",
+        "1 marked file named",
+        "1 planted file named",
+    ] {
+        assert!(line.contains(figure), "{figure:?} in {line:?}");
+    }
+    for byte_of_the_tail in [
+        "no-debugger",
+        "debugger;",
+        "plan.service",
+        "sum.spec",
+        planted,
+    ] {
+        assert!(!line.contains(byte_of_the_tail), "{line:?}");
+    }
+
+    let plain = Out::plain();
+    let ((), lines) = plain.capture(|| check_run(&plain, "pod P", &run, &exec, &[planted]));
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(!lines[0].contains("named"), "{lines:?}");
+    assert!(lines[1].ends_with(&tail), "{lines:?}");
+}
+
 #[test]
 fn the_mark_is_found_in_a_file() {
     assert!(is_marked(b"/* @license Enterprise */\nexport {};\n"));
@@ -233,14 +317,21 @@ fn hits(line: &str, word: &str) -> usize {
         .count()
 }
 
-/// R5: `driver.rs`, `twenty.rs`, `redact.rs` and `open_check.rs` (ADR-079's
-/// open check, which the driver runs on every replica) print and fail only
-/// through `Out`, and only `redact.rs` writes to stdout. A word in a
+/// R5: `driver.rs`, `twenty.rs`, `redact.rs`, `open_check.rs` (ADR-079's
+/// open check, which the driver runs on every replica) and `code_checks.rs`
+/// (the code checks' pods, #291) print and fail only through `Out`, and
+/// only `redact.rs` writes to stdout. A word in a
 /// comment counts too, so the files spell none of them.
 #[test]
 fn driver_prints_only_through_out() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/replica");
-    for file in ["driver.rs", "twenty.rs", "redact.rs", "open_check.rs"] {
+    for file in [
+        "driver.rs",
+        "twenty.rs",
+        "redact.rs",
+        "open_check.rs",
+        "code_checks.rs",
+    ] {
         let text = std::fs::read_to_string(dir.join(file)).expect("read a replica test file");
         for word in forbidden() {
             let found: Vec<usize> = text

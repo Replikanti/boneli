@@ -70,7 +70,7 @@ use boneli_sandbox_linux::{
 };
 use boneli_verifier_replica::open_writes::OpenAdded;
 
-use super::code_checks::{self, CodeCheckProbes};
+use super::code_checks::{self, CodeCheckProbes, LintTool};
 use super::open_check::{self, Judge};
 use super::redact::{Marked, Out};
 use super::unhandled::{FrameProbe, frame_probe, quiet_block};
@@ -2603,9 +2603,9 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         }
         Some(_) => {
             out.say(format!("code checks {declared:?}"));
-            code_checks::base_links(workspace, runner_paths);
+            code_checks::base_links(out, workspace, runner_paths);
             Some(code_checks::pod_k(
-                pods, recorder, &mut held, prepared, workspace, &declared, first_open,
+                out, pods, recorder, &mut held, prepared, workspace, &declared, first_open,
             ))
         }
     };
@@ -2613,7 +2613,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     let probe_places = checks
         .code_checks
         .as_ref()
-        .map(|probes| code_checks::probe_places(git, checkout, loaded, runner_paths, probes));
+        .map(|probes| code_checks::probe_places(out, git, checkout, loaded, runner_paths, probes));
 
     // An offline Verify pod: the services, the setup, the data steps and
     // the template when there is data; with code checks through
@@ -2638,11 +2638,18 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         Some(k) => {
             let (pod, runs) = out.must_replica(
                 code_checks::open_checked(
-                    pods, recorder, &mut held, prepared, workspace, "main pod",
+                    out,
+                    pods,
+                    recorder,
+                    &mut held,
+                    prepared,
+                    workspace,
+                    "main pod",
+                    &[],
                 ),
                 "open_checked (main pod)",
             );
-            code_checks::assert_clean(&runs, &declared, "main pod");
+            code_checks::assert_clean(out, &runs, &declared, "main pod");
             let statuses = |r: &[CodeCheckRun]| -> Vec<(CodeCheck, ExitStatus)> {
                 r.iter().map(|r| (r.check, r.status)).collect()
             };
@@ -2714,8 +2721,8 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         differ.len(),
         &differ[..differ.len().min(shown_max)]
     ));
-    if checks.code_checks.is_some() {
-        code_checks::after_open(pods, &pod, loaded, workspace, runner_paths);
+    if let Some(probes) = &checks.code_checks {
+        code_checks::after_open(out, pods, &pod, loaded, workspace, runner_paths, probes);
     }
     let setup_ms: u64 = recorder.seen()[mark..].iter().map(|s| s.millis).sum();
     out.say(format!(
@@ -3486,31 +3493,51 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     // Last in the main pod: the trace of setup's inputs, the exposure
     // probe and the tools' exit codes (#233).
     if let Some(probes) = &checks.code_checks {
-        code_checks::trace_and_probe(pods, &pod, loaded, runner_paths, probes);
+        code_checks::trace_and_probe(out, pods, &pod, loaded, runner_paths, probes);
     }
-    // Then Biome per rule of the lint plant on the probe's places (#281).
-    if let Some(places) = &probe_places {
-        code_checks::biome_per_rule(pods, &pod, loaded, &places.drawn);
+    // Then Biome per rule of the lint plant on the probe's places (#281),
+    // on a Biome lint.
+    if let (Some(probes), Some(places)) = (&checks.code_checks, &probe_places)
+        && probes.lint_tool == LintTool::Biome
+    {
+        code_checks::biome_per_rule(out, pods, &pod, loaded, probes, &places.drawn);
     }
 
     out.must_replica(out.timed("close", || pods.close(&pod)), "close");
     held.open.clear();
 
-    // Pods P (planted findings) and G (the guarded link changed), each
-    // alone.
+    // Pods P (planted findings) and G (the guarded link changed, on a
+    // replica with a guard), each alone.
     if let Some(probes) = &checks.code_checks {
         code_checks::pod_p(
-            pods, recorder, &mut held, prepared, workspace, loaded, probes,
+            out, pods, recorder, &mut held, prepared, workspace, loaded, probes,
         );
-        code_checks::pod_g(pods, recorder, &mut held, prepared, workspace, probes);
+        if let Some(guard) = &probes.guard {
+            code_checks::pod_g(out, pods, recorder, &mut held, prepared, workspace, guard);
+        }
     }
     // Pods L and T of the code-check probe (#281, ADR-080), each alone.
     if let Some(places) = &probe_places {
-        code_checks::probe_pods(pods, recorder, &held, prepared, workspace, loaded, places);
+        code_checks::probe_pods(
+            out, pods, recorder, &held, prepared, workspace, loaded, places,
+        );
     }
     // The per-fix probe's pods (#296, ADR-084 D7), alone.
-    if checks.code_checks.is_some() {
-        code_checks::fix_probe_pods(pods, &held, git, checkout, prepared, loaded, runner_paths);
+    if let Some(probes) = &checks.code_checks
+        && let Some(cases) = &probes.fix_probe
+    {
+        code_checks::fix_probe_pods(
+            out,
+            pods,
+            &held,
+            git,
+            checkout,
+            prepared,
+            loaded,
+            runner_paths,
+            probes.lint_tool,
+            cases,
+        );
     }
 
     // The shapes a failing reproduction test can take, in a pod of their
