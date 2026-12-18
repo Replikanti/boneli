@@ -51,7 +51,7 @@ unless the row says otherwise.
 | `COMMENT ON ROLE`, `SECURITY LABEL` | refused (needs `CREATEROLE`; no label provider is loaded) | no | none needed |
 | Tablespaces, replication slots and origins, subscriptions, event triggers | refused | no | none needed |
 | `GRANT SET ON PARAMETER`, `ALTER SYSTEM`, `pg_stat_reset*` | refused | no | none needed |
-| Prepared transactions | refused at `max_prepared_transactions = 0` (every shipped configuration and the fixture); allowed when a configuration raises it (measured at 2) | they outlive the session end; one in the seed made the snapshot's `CREATE DATABASE` fail ("being accessed by other users") | refused |
+| Prepared transactions | refused at `max_prepared_transactions = 0` (every shipped configuration and the fixture, and since ADR-097 every gate pod's server); allowed when a configuration raises it (measured at 2, before ADR-097) | they outlive the session end; one in the seed made the snapshot's `CREATE DATABASE` fail ("being accessed by other users") | refused (kept as a count should a later server option allow them) |
 | Sessions, session-level advisory locks | allowed | ended by ADR-092 D4; advisory lock tags are per database | a session end also runs after setup (D2) |
 | `NOTIFY` | allowed | no: a session that starts `LISTEN` later got nothing | none needed |
 | Cumulative statistics | changed by any activity | no: the copy showed `n_tup_ins` 0 where the seed showed 1,000 | none needed |

@@ -56,7 +56,7 @@ const PLANT_OUT: &str = "/workspace/plant.out";
 const LINGER_SCRIPT: &str = "scripts/linger.js";
 
 /// The password of pod 3's data role.
-const PASSWORD: &str = "lock-test-password";
+pub(super) const PASSWORD: &str = "lock-test-password";
 
 /// The two data steps of pods 1 and 2, in the first container, before
 /// `[tests]`.

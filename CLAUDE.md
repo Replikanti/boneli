@@ -691,14 +691,17 @@ server outside the template in real pods (#329, ADR-094) and expects
 each refused with its counts: two role defaults, one in a database, a
 second database, a large object in `template1`, a default from setup
 that a check after setup would read (refused before it runs), a
-prepared transaction under `max_prepared_transactions = 2`, a default
-that breaks every login, a changed password under `scram-sha-256` and
-an expression index whose function autoanalyze would run as the data
-role after the check (S10, refused by its own data step since no worker
-runs with autovacuum off, ADR-094 D6; it prints the server's log lines
-for S10 when it opens); a clean open and one that sets the seed database's own settings, which
-its copies do not carry, open; it prints the time of each server exec
-per pod against the 1.28 s line. Its
+default that breaks every login, a changed password under
+`scram-sha-256` (its wire client answers SCRAM, since no step runs in
+the database container, ADR-097) and an expression index whose function
+autoanalyze would run as the data role after the check (S10, refused by
+its own data step after up to 72 s, since no worker runs with
+autovacuum off, ADR-094 D6; it prints the server's log lines for S10
+when it opens); a prepared transaction is refused by PostgreSQL itself
+(`max_prepared_transactions` 0 on ADR-097's server); a clean open and
+one that sets the seed database's own settings, which its copies do not
+carry, open; it prints the time of each server exec per pod against the
+1.28 s line. Its
 `replica::check_probe_shapes` probes six shapes of a code check on
 `node:22` alone through `probe_checks` (#281, ADR-080): a vacuous pair,
 a lint that exits 0 on what it finds, honest `grep` stand-ins, the

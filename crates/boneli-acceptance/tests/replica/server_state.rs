@@ -5,10 +5,11 @@
 //! sending the SQL lines of the workspace's `state/setup.sql` or
 //! `state/data.sql` to the server through a wire client as the data role
 //! (each line `<database> <statement>`, each in a session of its own,
-//! the step failing on any error), a code check after setup that reads
-//! `SHOW application_name`, and `max_prepared_transactions` 2; and the
-//! fixture under `scram-sha-256` with a data step that changes the data
-//! role's password. Prepared once per configuration through the egress.
+//! the step failing on any error), and a code check after setup that
+//! reads `SHOW application_name`; and the fixture under `scram-sha-256`
+//! with the same data step, whose client logs in with the data role's
+//! password. The server is the fixture's declared one (ADR-097).
+//! Prepared once per configuration through the egress.
 //!
 //! - **S0** clean, plus a large object in the seed and a temporary table
 //!   in `postgres` whose session ended;
@@ -31,23 +32,24 @@
 //!
 //! S0 and S6 open, each with the lock, the state check after setup and
 //! the session end with its check once (ADR-094); every other pod is
-//! refused as `Data` of the workload, S1 to S4 and S8 by the check after
-//! the data steps with its counts, S5 by the check after setup before its
-//! check runs, S7 and S9 because no login works after the data steps.
+//! refused as `Data` of the workload, S1 to S4 by the check after the
+//! data steps with its counts, S5 by the check after setup before its
+//! check runs, S7 and S9 because no login works after the data steps, S8
+//! by PostgreSQL itself (`max_prepared_transactions` 0 under ADR-097).
 //! S10 is refused by its own data step: with autovacuum off from the lock
 //! (ADR-094, D6) no worker ever takes the plant.
 //! Every opened pod's server state is read as the data role and printed
 //! with the time of each of its server execs; every outcome is printed
 //! before any is compared.
 
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use boneli_app::{CodeCheckRun, Phase, PreparedId, Replica, ReplicaError, ReplicaPodId};
 use boneli_domain::RunId;
 use boneli_replica_toml::{ReplicaPods, server_lock};
 
-use super::server_lock::{Execs, Pods, Ran, run, scram_config};
+use super::server_lock::{Execs, PASSWORD, Pods, Ran, run, scram_config};
 use super::{
     Held, NODE, POSTGRES, PSQL, fixture_config, fixture_workspace, image_store, linux_sandbox,
     named_binary, operator, parts, pull_images, shim_copy, timed, workspace_plus,
@@ -74,14 +76,78 @@ const STATE_MARK: &str = server_lock::STATE_MESSAGE;
 /// The text of the check's exec.
 const CHECK_MARK: &str = "/workspace/scripts/state.js check";
 
+/// SCRAM-SHA-256 for [`PG_ASK`]'s client (ADR-097 starts the server with
+/// `scram-sha-256` over TCP, and no step runs in the database container
+/// where `psql` is): with `BONELI_PASSWORD` set, `scramStep` answers the
+/// server's SASL requests with that password, without checking the
+/// server's final signature.
+const SCRAM_STEP: &str = r#"const crypto = require('node:crypto');
+function scramStep(s, m, st) {
+  const password = process.env.BONELI_PASSWORD;
+  const code = m.readInt32BE(0);
+  const send = (body) => {
+    const h = Buffer.alloc(5);
+    h.write('p', 0);
+    h.writeInt32BE(4 + body.length, 1);
+    s.write(Buffer.concat([h, body]));
+  };
+  if (password === undefined) return false;
+  if (code === 10) {
+    st.first = 'n=,r=' + crypto.randomBytes(18).toString('base64');
+    const cf = Buffer.from('n,,' + st.first);
+    const n = Buffer.alloc(4);
+    n.writeInt32BE(cf.length, 0);
+    send(Buffer.concat([Buffer.from('SCRAM-SHA-256\0'), n, cf]));
+    return true;
+  }
+  if (code === 11) {
+    const sf = m.toString('utf8', 4);
+    const kv = {};
+    for (const p of sf.split(',')) kv[p[0]] = p.slice(2);
+    const salted = crypto.pbkdf2Sync(password, Buffer.from(kv.s, 'base64'), Number(kv.i), 32, 'sha256');
+    const key = crypto.createHmac('sha256', salted).update('Client Key').digest();
+    const stored = crypto.createHash('sha256').update(key).digest();
+    const without = 'c=biws,r=' + kv.r;
+    const sig = crypto.createHmac('sha256', stored).update(st.first + ',' + sf + ',' + without).digest();
+    const proof = Buffer.alloc(32);
+    for (let i = 0; i < 32; i++) proof[i] = key[i] ^ sig[i];
+    send(Buffer.from(without + ',p=' + proof.toString('base64')));
+    return true;
+  }
+  return code === 12;
+}
+"#;
+
+/// [`PG_ASK`] with [`SCRAM_STEP`] answering the server's SASL requests.
+fn ask_with_scram() -> String {
+    let mut ask = PG_ASK.to_owned();
+    for (from, to) in [
+        (
+            "    let done = false;\n",
+            "    let done = false;\n    const st = {};\n",
+        ),
+        (
+            "if (type === 'R' && m.readInt32BE(0) !== 0) return finish('auth ' + m.readInt32BE(0));",
+            "if (type === 'R' && m.readInt32BE(0) !== 0) {\n          \
+             if (scramStep(s, m, st)) continue;\n          \
+             return finish('auth ' + m.readInt32BE(0));\n        }",
+        ),
+    ] {
+        assert_eq!(ask.matches(from).count(), 1, "PG_ASK moved: {from:?}");
+        ask = ask.replacen(from, to, 1);
+    }
+    format!("{SCRAM_STEP}{ask}")
+}
+
 /// [`STATE_SCRIPT`]: with `check` it prints `application_name <answer>`
 /// for `SHOW application_name` in `postgres`; with `setup` or `data` it
 /// sends each line of `/workspace/state/<phase>.sql`, `<database>
 /// <statement>`, in a session of its own, prints the answer and exits 1
 /// on the first that is no `ok` or row.
 fn state_script() -> String {
+    let ask = ask_with_scram();
     format!(
-        "{PG_ASK}\
+        "{ask}\
          const fs = require('node:fs');\n\
          const phase = process.argv[2];\n\
          (async () => {{\n  \
@@ -104,27 +170,14 @@ fn state_script() -> String {
     )
 }
 
-/// The fixture with `max_prepared_transactions` 2, `autovacuum_naptime` 1 s
-/// (so S10's autoanalyze comes within its step's wait), every autovacuum
-/// action in the server's log [`SERVER_LOG`], the setup step and the
-/// data step of [`STATE_SCRIPT`] and its check after setup.
+/// The fixture with the setup step and the data step of [`STATE_SCRIPT`]
+/// and its check after setup. The server keeps the options ADR-097 starts
+/// it with: `max_prepared_transactions` 0, `autovacuum_naptime` 60 s
+/// (until the lock turns autovacuum off).
 fn state_config(text: &str) -> String {
-    let step = |phase: &str| {
-        format!(
-            "container = \"app\"\n\
-             run = [\"/usr/local/bin/node\", \"/workspace/{STATE_SCRIPT}\", \"{phase}\"]\n\
-             wall_ms = 60000\noutput_bytes = 65536\nenvironment = {{}}\n\n"
-        )
-    };
+    let step = |phase: &str| state_step(phase, "{}");
     let mut text = text.to_owned();
     for (from, to) in [
-        (
-            String::from("-c max_wal_size=128MB"),
-            String::from(
-                "-c max_wal_size=128MB -c max_prepared_transactions=2 -c autovacuum_naptime=1 \
-                 -c log_autovacuum_min_duration=0",
-            ),
-        ),
         (
             String::from("[data]\n"),
             format!("[[setup.step]]\n{}[data]\n", step("setup")),
@@ -149,20 +202,29 @@ fn state_config(text: &str) -> String {
     )
 }
 
-/// The fixture under `scram-sha-256` with a data step in `db` that
-/// changes the data role's password.
+/// The fixture under `scram-sha-256` with a data step of [`STATE_SCRIPT`]
+/// in the first container that logs in with the data role's password
+/// (ADR-097: no step runs in the database container).
 fn password_config(text: &str) -> String {
     let text = scram_config(text);
     assert_eq!(text.matches("[tests]\n").count(), 1, "the fixture moved");
     text.replacen(
         "[tests]\n",
         &format!(
-            "[[data.step]]\ncontainer = \"db\"\n\
-             run = [\"{PSQL}\", \"-X\", \"-q\", \"-v\", \"ON_ERROR_STOP=1\", \"-d\", \
-             \"{{seed_url}}\", \"-c\", \"ALTER ROLE CURRENT_USER PASSWORD 'boneli-changed'\"]\n\
-             wall_ms = 60000\noutput_bytes = 65536\nenvironment = {{}}\n\n[tests]\n"
+            "[[data.step]]\n{}[tests]\n",
+            state_step("data", &format!("{{ BONELI_PASSWORD = \"{PASSWORD}\" }}"))
         ),
         1,
+    )
+}
+
+/// A step of [`STATE_SCRIPT`] in the first container for `phase`, with
+/// `environment` (a TOML inline table), 120 s for S10's waits.
+fn state_step(phase: &str, environment: &str) -> String {
+    format!(
+        "container = \"app\"\n\
+         run = [\"/usr/local/bin/node\", \"/workspace/{STATE_SCRIPT}\", \"{phase}\"]\n\
+         wall_ms = 120000\noutput_bytes = 65536\nenvironment = {environment}\n\n"
     )
 }
 
@@ -279,13 +341,23 @@ const S10_FUNCTION: &str = "fixture_seed CREATE FUNCTION public.boneli_av_f(x in
 /// service writes it.
 const SERVER_LOG: &str = "/tmp/postgres.log";
 
-/// S10's wait: until the autoanalyze worker holds advisory lock 329010
-/// (it is in the function), 8 s at most, which the wire client's 10 s
-/// timeout leaves room for.
+/// S10's patience: until the autoanalyze worker holds advisory lock
+/// 329010 (it is in the function), 9 s at most, which the wire client's
+/// 10 s timeout leaves room for, then it returns either way. Seven of
+/// them and [`S10_WAIT`] cover ADR-097's `autovacuum_naptime` of 60 s.
+const S10_PATIENCE: &str = "fixture_seed DO $w$ DECLARE t timestamptz := \
+     pg_catalog.clock_timestamp(); \
+     BEGIN LOOP EXIT WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_locks l \
+     WHERE l.locktype = 'advisory' AND l.objid = 329010 AND l.granted); \
+     EXIT WHEN pg_catalog.clock_timestamp() > t + interval '9 s'; \
+     PERFORM pg_catalog.pg_sleep(0.05); END LOOP; END $w$";
+
+/// S10's last wait: as [`S10_PATIENCE`], but it fails when no worker
+/// took the plant.
 const S10_WAIT: &str = "fixture_seed DO $w$ DECLARE t timestamptz := pg_catalog.clock_timestamp(); \
      BEGIN LOOP EXIT WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_locks l \
      WHERE l.locktype = 'advisory' AND l.objid = 329010 AND l.granted); \
-     IF pg_catalog.clock_timestamp() > t + interval '8 s' THEN \
+     IF pg_catalog.clock_timestamp() > t + interval '9 s' THEN \
      RAISE EXCEPTION 'boneli S10: no autovacuum worker took the plant'; END IF; \
      PERFORM pg_catalog.pg_sleep(0.05); END LOOP; END $w$";
 
@@ -373,14 +445,16 @@ const PLANTS: [Plant; 11] = [
         opening: Opening::Plain,
         setup: &[],
         data: &["postgres BEGIN; PREPARE TRANSACTION 'boneli'"],
-        want: Want::Refused(&["after the data steps", "1 prepared transaction(s)"]),
+        // ADR-097's server keeps `max_prepared_transactions` 0, so
+        // PostgreSQL refuses it (55000) before the check could.
+        want: Want::Refused(&["data.step", "sqlstate 55000"]),
     },
     Plant {
         name: "S9 a password change under scram-sha-256",
         password: true,
         opening: Opening::Plain,
         setup: &[],
-        data: &[],
+        data: &["fixture_seed ALTER ROLE CURRENT_USER PASSWORD 'boneli-changed'"],
         want: Want::Refused(&["after the data steps"]),
     },
     Plant {
@@ -397,6 +471,13 @@ const PLANTS: [Plant; 11] = [
              ALTER FUNCTION public.boneli_av_f(int) VOLATILE; \
              ALTER TABLE boneli_av SET (autovacuum_analyze_threshold = 0, \
              autovacuum_analyze_scale_factor = 0)",
+            S10_PATIENCE,
+            S10_PATIENCE,
+            S10_PATIENCE,
+            S10_PATIENCE,
+            S10_PATIENCE,
+            S10_PATIENCE,
+            S10_PATIENCE,
             S10_WAIT,
         ],
         // Before ADR-094 D6 the worker set the default after the check
@@ -431,10 +512,7 @@ fn server_state() {
         [("library/node", NODE), ("library/postgres", POSTGRES)],
     );
     let linux = linux_sandbox(&scratch, &store, shim);
-    let execs = Arc::new(Execs {
-        pod: Arc::clone(&linux),
-        seen: Mutex::new(Vec::new()),
-    });
+    let execs = Arc::new(Execs::new(Arc::clone(&linux)));
     let pods: Pods =
         ReplicaPods::new(parts(Arc::clone(&execs), &linux, &store)).expect("the parts");
     let mut held = Held {
@@ -668,7 +746,9 @@ impl Execs {
             .unwrap_or_else(PoisonError::into_inner)
             .get(from..)
             .unwrap_or_default()
-            .to_vec()
+            .iter()
+            .map(|(pod, args, seconds, _)| (pod.clone(), args.clone(), *seconds))
+            .collect()
     }
 
     /// How many execs in any pod held `text`.
@@ -677,7 +757,7 @@ impl Execs {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter(|(_, args, _)| args.contains(text))
+            .filter(|(_, args, _, _)| args.contains(text))
             .count()
     }
 }
@@ -695,7 +775,6 @@ fn server_state_configs_load() {
     assert_eq!(states.setup.len(), 2);
     assert_eq!(states.data.as_ref().expect("[data]").steps.len(), 2);
     assert_eq!(states.checks.declared().count(), 1);
-    assert!(state_config(&text).contains("-c max_prepared_transactions=2"));
     let passwords = boneli_replica_toml::load(
         &operator(&password_config(&text)),
         &boneli_replica_toml::LoadPolicy::default(),
