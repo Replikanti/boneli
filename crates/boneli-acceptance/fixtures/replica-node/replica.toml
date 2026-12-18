@@ -35,13 +35,14 @@ workspace_inodes = 10000
 tmp_bytes = 805306368
 shm_bytes = 67108864
 
+# The runner starts the server from the image's programs (ADR-097):
+# initdb -U postgres --auth=trust, then postgres on 127.0.0.1:5432 with
+# its socket and data under /tmp.
 [[service]]
 name = "postgres"
 container = "db"
-start = ["/bin/sh", "-c", "/usr/lib/postgresql/17/bin/initdb --no-sync -U postgres --auth=trust >/tmp/initdb.log 2>&1 && exec /usr/lib/postgresql/17/bin/postgres -k /tmp -c listen_addresses=127.0.0.1 -c max_wal_size=128MB >/tmp/postgres.log 2>&1"]
-health = ["/usr/lib/postgresql/17/bin/pg_isready", "-h", "127.0.0.1", "-p", "5432"]
+postgresql = { bin = "/usr/lib/postgresql/17/bin", max_wal_size = "128MB" }
 health_ms = 120000
-environment = { PGDATA = "/tmp/pgdata" }
 
 [prepare]
 egress = ["registry.npmjs.org:443"]
@@ -74,9 +75,13 @@ seed_database = "fixture_seed"
 url = "postgresql://postgres@127.0.0.1:5432/{database}"
 max_live_copies = 3
 
+# The seed: one table and row, written by a simple-query client in the
+# first container (no step runs in [data] container of a gate pod,
+# ADR-097; node has no PostgreSQL client of its own, and the server
+# trusts the connection). Braces are doubled in a template.
 [[data.step]]
-container = "db"
-run = ["/usr/lib/postgresql/17/bin/psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", "{seed_url}", "-c", "CREATE TABLE fixture_rows (v text); INSERT INTO fixture_rows VALUES ('seeded')"]
+container = "app"
+run = ["/usr/local/bin/node", "-e", "const u = new URL(process.argv[1]); const q = Buffer.from(\"CREATE TABLE fixture_rows (v text); INSERT INTO fixture_rows VALUES ('seeded')\\0\"); const p = Buffer.from('user\\0' + u.username + '\\0database\\0' + u.pathname.slice(1) + '\\0\\0'); const h = Buffer.alloc(8); h.writeInt32BE(8 + p.length, 0); h.writeInt32BE(196608, 4); const m = Buffer.alloc(5); m.write('Q'); m.writeInt32BE(4 + q.length, 1); const s = require('node:net').connect(+u.port, u.hostname, () => s.write(Buffer.concat([h, p]))); let b = Buffer.alloc(0); let sent = false; let failed = false; s.on('error', () => process.exit(1)); s.on('data', (d) => {{ b = Buffer.concat([b, d]); while (b.length >= 5 && b.length >= 1 + b.readInt32BE(1)) {{ const t = String.fromCharCode(b[0]); const auth = t === 'R' ? b.readInt32BE(5) : 0; b = b.subarray(1 + b.readInt32BE(1)); if (auth !== 0 || (t === 'E' && !sent)) process.exit(1); if (t === 'E') failed = true; if (t === 'Z' && sent) process.exit(failed ? 1 : 0); if (t === 'Z') {{ sent = true; s.write(Buffer.concat([m, q])); }} }} }});", "{seed_url}"]
 wall_ms = 60000
 output_bytes = 65536
 environment = {}

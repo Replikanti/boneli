@@ -33,10 +33,12 @@
 //! directory's owner after it: the state this test recorded before the
 //! runner started the server itself.
 //!
-//! Then the fixture itself opens as `Verify` and its server's settings are
-//! printed: the non-default `pg_settings` rows the locked data role reads,
-//! the data directory from the lock's own output and the `postgres`
-//! database's locale.
+//! Then the fixture itself, its server declared, opens as `Verify` and its
+//! server's settings are printed and compared with the ones the
+//! configuration's own start command gave (`server_settings_match_main`):
+//! the non-default `pg_settings` rows the locked data role reads, the data
+//! directory from the lock's own output and the `postgres` database's
+//! locale.
 //!
 //! Every outcome is printed before any is compared.
 
@@ -55,7 +57,7 @@ use crate::support::Scratch;
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
 
 /// The ADR that refuses these configurations in a locked pod.
-const ADR: &str = "ADR-096";
+const ADR: &str = "ADR-097";
 
 /// The witness client's script in the workspace.
 const WITNESS_SCRIPT: &str = "scripts/witness.js";
@@ -158,7 +160,35 @@ ORDER BY name";
 const LOCALE: &str = "SELECT 'datcollate=' || datcollate || ' datctype=' || datctype || \
 ' datlocprovider=' || datlocprovider::text FROM pg_catalog.pg_database WHERE datname = 'postgres'";
 
-/// The shipped server start the rigged ones end in, as in the fixture.
+/// What the fixture's server showed with the configuration's own start
+/// command, before the runner started it (this test on main, the first
+/// push of #330; the same on x86_64 and arm64): the runner's start must
+/// give the same server (ADR-097, D2).
+const MAIN_SETTINGS: &[&str] = &[
+    "data_directory=/tmp/pgdata (lock)",
+    "DateStyle=ISO, MDY (configuration file)",
+    "TimeZone=Etc/UTC (configuration file)",
+    "default_text_search_config=pg_catalog.english (configuration file)",
+    "dynamic_shared_memory_type=posix (configuration file)",
+    "lc_messages=C (configuration file)",
+    "lc_monetary=C (configuration file)",
+    "lc_numeric=C (configuration file)",
+    "lc_time=C (configuration file)",
+    "listen_addresses=127.0.0.1 (command line)",
+    "log_timezone=Etc/UTC (configuration file)",
+    "max_connections=100 (configuration file)",
+    "max_wal_size=128 (command line)",
+    "min_wal_size=80 (configuration file)",
+    "server_encoding=SQL_ASCII (default)",
+    "shared_buffers=16384 (configuration file)",
+    "transaction_deferrable=off (override)",
+    "transaction_isolation=read committed (override)",
+    "transaction_read_only=off (override)",
+    "datcollate=C datctype=C datlocprovider=c",
+];
+
+/// The shipped server start the rigged ones end in, as in the fixture
+/// before ADR-097.
 fn shipped_exec() -> String {
     format!(
         "exec {BIN}/postgres -k /tmp -c listen_addresses=127.0.0.1 -c max_wal_size=128MB \
@@ -451,6 +481,22 @@ fn start_command_lock() {
             locale.shown()
         ),
         settings.ok() && locale.ok() && !directory.is_empty(),
+    );
+    let differ: Vec<String> = list
+        .iter()
+        .filter(|l| !MAIN_SETTINGS.contains(&l.as_str()))
+        .cloned()
+        .chain(
+            MAIN_SETTINGS
+                .iter()
+                .filter(|l| !list.iter().any(|m| m == *l))
+                .map(|l| format!("missing: {l}")),
+        )
+        .collect();
+    outcomes.check(
+        "server_settings_match_main",
+        format!("{} line(s), differing {differ:?}", list.len()),
+        differ.is_empty() && list.len() == MAIN_SETTINGS.len(),
     );
 
     drop(held);

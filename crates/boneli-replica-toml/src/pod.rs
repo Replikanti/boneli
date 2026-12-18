@@ -22,7 +22,9 @@
 //!   and, per container, the exemptions of `prepare`, creates an `Agent`
 //!   or `Verify` pod of every container with the sealed layer, starts the
 //!   services and polls each health
-//!   command, locks the database server (below) or, in any other pod,
+//!   command (a declared server through the data adapter's shell with
+//!   [`crate::server_start`], so its container needs `initdb`, `postgres`
+//!   and `pg_isready` in `bin`, ADR-097), locks the database server (below) or, in any other pod,
 //!   reads its data directory, runs the setup steps, builds the seed
 //!   database with the data steps, loads it as the snapshot through
 //!   `DataSnapshot`, drops the
@@ -124,14 +126,15 @@ use boneli_https::{Dial, Sha256};
 
 use crate::artifact::{self, ArtifactTimeouts, Fetch};
 use crate::config::{
-    Arch, Argv, Artifact, CodeCheckSpec, Config, Container, Data, Environment, LoadPolicy, Source,
-    Step, Suite, load,
+    Arch, Argv, Artifact, CodeCheckSpec, Config, Container, Data, Environment,
+    LOCKED_DATA_ENVIRONMENT, LoadPolicy, ServiceRun, Source, Step, Suite, load, steps_in,
 };
 use crate::junit::WORKSPACE_PREFIX;
 use crate::placement::{self, NAME, PLACE_APPEND, PLACE_START};
 use crate::readback;
 use crate::render;
 use crate::server_lock::{self, DATA_DIRECTORY, LOCK_SCRIPT};
+use crate::server_start;
 use crate::template::{Template, Values, escape_for_detail};
 use crate::verdict::{self, SuiteOutput};
 
@@ -782,6 +785,80 @@ fn service_outside_data(config: &Config) -> Result<(), ReplicaError> {
         }
     }
     Ok(())
+}
+
+/// Refuses a pod of [`empties_scratch`] of a configuration whose service
+/// runs commands of its own (#330, ADR-097, D3): its start command and its
+/// health tries run in the database's container as the data directory's
+/// owner before the lock, so they could arm the server (a function that
+/// runs with the superuser's privileges, a second trusting server) for
+/// the tree's code after it. Only a declared server
+/// (`postgresql = { ... }`), which the runner starts, opens such a pod.
+fn server_not_declared(config: &Config) -> Result<(), ReplicaError> {
+    match config
+        .services
+        .iter()
+        .position(|s| matches!(s.run, ServiceRun::Command { .. }))
+    {
+        Some(n) => Err(ReplicaError::Config {
+            detail: format!(
+                "service {n} is started by a command of the configuration, which runs in the \
+                 database's container before the lock and can arm the server for the tree's \
+                 code, so no Verify pod and no pod with the tally's broker opens with it; \
+                 declare it as postgresql = {{ bin, max_wal_size, auth }} (ADR-097, D3)"
+            ),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a pod of [`empties_scratch`] whose `[data] environment` sets a
+/// key other than [`LOCKED_DATA_ENVIRONMENT`] (ADR-097, D3): the runner's
+/// own commands in the database container (the lock, the data adapter's)
+/// run with it, and `PGOPTIONS` or `LD_PRELOAD` would steer them.
+fn data_environment_keys(config: &Config) -> Result<(), ReplicaError> {
+    let Some(data) = &config.data else {
+        return Ok(());
+    };
+    match data
+        .environment
+        .0
+        .iter()
+        .find(|(k, _)| !LOCKED_DATA_ENVIRONMENT.contains(&k.as_str()))
+    {
+        Some((key, _)) => Err(ReplicaError::Config {
+            detail: format!(
+                "[data] environment sets {}, and a pod that locks its database server allows \
+                 only {} there, so no Verify pod and no pod with the tally's broker opens with \
+                 it (ADR-097, D3)",
+                escape_for_detail(key),
+                LOCKED_DATA_ENVIRONMENT.join(", ")
+            ),
+        }),
+        None => Ok(()),
+    }
+}
+
+/// Refuses a pod of [`empties_scratch`] with a setup or data step in
+/// `[data] container` (ADR-097, D3): such a step runs as the data
+/// directory's owner, after the lock too, and could rewrite the server's
+/// files under it. The database container never holds the workspace, so
+/// such a step can only run the configuration's text.
+fn steps_in_data_container(config: &Config) -> Result<(), ReplicaError> {
+    let Some(data) = &config.data else {
+        return Ok(());
+    };
+    match steps_in(config, &data.container) {
+        Some(at) => Err(ReplicaError::Config {
+            detail: format!(
+                "{at} is a setup or data step in [data] container {:?}, which runs as the owner \
+                 of the database server's files, so no Verify pod and no pod with the tally's \
+                 broker opens with it (ADR-097, D3)",
+                data.container.as_str()
+            ),
+        }),
+        None => Ok(()),
+    }
 }
 
 fn failed(detail: String, origin: FaultOrigin) -> ReplicaError {
@@ -1679,15 +1756,49 @@ where
 
     // ------------------------------------------------------------------- open
 
-    /// Starts the services and waits until each is healthy.
-    fn services(&self, id: &SandboxId, config: &Config) -> Result<(), ReplicaError> {
+    /// Starts the services and waits until each is healthy. A declared
+    /// server is started through `shell`, the data adapter's (ADR-097,
+    /// D2).
+    fn services(
+        &self,
+        id: &SandboxId,
+        config: &Config,
+        shell: Option<&str>,
+    ) -> Result<(), ReplicaError> {
         let none = Values::default();
         for service in &config.services {
-            let command = Command {
-                container: service.container.clone(),
-                program: service.start.program.clone(),
-                args: render_all(&service.start.args, &none)?,
-                environment: render_environment(&service.environment, &none)?,
+            let command = match &service.run {
+                ServiceRun::Command {
+                    start, environment, ..
+                } => Command {
+                    container: service.container.clone(),
+                    program: start.program.clone(),
+                    args: render_all(&start.args, &none)?,
+                    environment: render_environment(environment, &none)?,
+                },
+                ServiceRun::Postgresql(server) => {
+                    // The loader requires `[data]` with a literal role (and
+                    // password) for a declared server, and the data
+                    // adapter's shell is built before the services.
+                    let data = config
+                        .data
+                        .as_ref()
+                        .ok_or_else(|| host(String::from("a declared server without [data]")))?;
+                    let literal = |key: &str| {
+                        data.environment
+                            .0
+                            .iter()
+                            .find(|(k, _)| k == key)
+                            .and_then(|(_, v)| v.literal())
+                    };
+                    let role = literal("PGUSER")
+                        .ok_or_else(|| host(String::from("a declared server without PGUSER")))?;
+                    let password = literal("PGPASSWORD").unwrap_or_default();
+                    let shell = shell.ok_or_else(|| {
+                        host(String::from("a declared server without the data adapter"))
+                    })?;
+                    server_start::server_start(server, &service.container, &role, &password, shell)
+                }
             };
             self.sandbox.start(id, &command).map_err(|e| {
                 sandbox_failed(
@@ -1718,8 +1829,21 @@ where
         service: &crate::config::Service,
         none: &Values,
     ) -> Result<(), ReplicaError> {
-        let args = render_all(&service.health.args, none)?;
-        let environment = render_environment(&service.environment, none)?;
+        let (program, args, environment) = match &service.run {
+            ServiceRun::Command {
+                health,
+                environment,
+                ..
+            } => (
+                health.program.clone(),
+                render_all(&health.args, none)?,
+                render_environment(environment, none)?,
+            ),
+            ServiceRun::Postgresql(server) => {
+                let c = server_start::health_command(server, &service.container);
+                (c.program, c.args, c.environment)
+            }
+        };
         let start = self.timer.now_ms();
         let mut tries: u64 = 0;
         loop {
@@ -1740,7 +1864,7 @@ where
                 .exec(
                     id,
                     &service.container,
-                    &service.health.program,
+                    &program,
                     args.clone(),
                     environment.clone(),
                     limits,
@@ -2210,6 +2334,9 @@ where
             if empties {
                 service_beside_workspace(&p.config)?;
                 service_outside_data(&p.config)?;
+                server_not_declared(&p.config)?;
+                data_environment_keys(&p.config)?;
+                steps_in_data_container(&p.config)?;
             }
             p.open += 1;
             let at_prepare = Pulls {
@@ -2388,15 +2515,20 @@ where
                 self.write_probe_files(id, config, files, Written::Base, &mut made)?;
             }
         }
-        self.services(id, config)?;
+        // The data adapter comes first: a declared server is started through
+        // its shell (#330, ADR-097, D2).
+        let adapter = match &config.data {
+            Some(data) => Some((data, self.data_adapter(config, data)?)),
+            None => None,
+        };
+        self.services(id, config, adapter.as_ref().map(|(_, a)| a.shell.as_str()))?;
         // The database server is locked before any code of the tree runs:
         // setup, the checks after setup, the data steps and the runs see a
         // data role without superuser (#324, ADR-092, D1 and D3). Any other
         // pod reads the data directory now, as the locked one does in the
         // lock (D6).
-        let server = match &config.data {
-            Some(data) => {
-                let adapter = self.data_adapter(config, data)?;
+        let server = match adapter {
+            Some((data, adapter)) => {
                 let directory = if empties {
                     self.lock_server(id, data, &adapter)?
                 } else {

@@ -2970,6 +2970,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and `replicas/cal-diy.toml`'s lint runs with
   `--max-diagnostics=1889` (8 MiB / 8 over 555 B per diagnostic), so
   Biome names a red base's planted file past 18 base errors.
+- The runner starts a gate pod's database server (#330, ADR-097,
+  proposed): a `[[service]]` declares `postgresql = { bin, max_wal_size,
+  auth }` instead of `start`, `health` and `environment`, and the pod
+  adapter starts it with the data adapter's shell running the fixed
+  `server_start::SERVER_SCRIPT` (`initdb`, then `postgres` on
+  127.0.0.1:5432 with its data in `/tmp/pgdata`, every value a positional
+  argument, environment `PGDATA` alone) and checks it with the image's
+  `pg_isready`. Every `Verify` pod and every pod with the tally's broker
+  refuses, as `Config` before any pod exists, a service with a start
+  command of its own, `[data] environment` keys other than `PGHOST`,
+  `PGPORT`, `PGUSER` and `PGPASSWORD`, and setup or data steps in `[data]
+  container`; an agent's configuration with any of them is refused when
+  it loads. `replicas/cal-diy.toml`, `replicas/documenso.toml` and the
+  node fixture declare their server, and the fixture's seed is a Node
+  client in the first container. `replica::start_command` shows the three
+  ways a start command or a step left the server armed behind the lock
+  (a `SECURITY DEFINER` function that returns a superuser, a second
+  trusting server, a step that owns the data directory) refused in locked
+  pods and kept in a plain `Agent` pod, and that the runner's server
+  reports the settings main's start gave; the replicas' driver prints
+  each pod's start-to-healthy time.
 
 - `boneli-cli` with the binary `boneli` (ADR-093, #32 part 1) and its
   first command, `boneli check --config <file>`: it reads the

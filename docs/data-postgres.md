@@ -178,8 +178,8 @@ broker, the replica's database server is locked before any code of the
 tree under verification runs (ADR-092). Right after the services are
 healthy, the pod adapter runs one fixed SQL lock as your `[data]` role:
 
-- the role must be the server's superuser at that moment (the shipped
-  replicas start PostgreSQL with `initdb -U postgres --auth=trust`);
+- the role must be the server's superuser at that moment (the runner
+  starts PostgreSQL with `initdb -U <PGUSER>`, see below);
 - it is renamed to `boneli_superuser` and can no longer log in, and every
   other role is made `NOLOGIN` too;
 - a new role with the old name gets `LOGIN CREATEDB` and nothing else,
@@ -196,3 +196,27 @@ privileges, as the adapter does (`pg_restore --no-owner
 --no-privileges`). The names `boneli_lock` and `boneli_superuser` are
 reserved, and a configuration of such pods may run one service only,
 the database server in the `[data]` container. The debugging agent's own pod keeps the superuser.
+
+The runner starts that server itself (ADR-097): such pods refuse a
+service with a `start` command of its own, and the configuration
+declares the server instead, in the `[data]` container:
+
+```toml
+[[service]]
+name = "postgres"
+container = "db"
+postgresql = { bin = "/usr/lib/postgresql/17/bin", max_wal_size = "128MB" }
+health_ms = 120000
+```
+
+The runner runs the image's `<bin>/initdb --no-sync -U <PGUSER>
+--auth=trust`, then `<bin>/postgres -k /tmp -c listen_addresses=127.0.0.1
+-c max_wal_size=<value>` with the data in `/tmp/pgdata` and the port
+5432, and waits for `<bin>/pg_isready -h 127.0.0.1 -p 5432`. With `auth =
+"scram-sha-256"` TCP logins need the role's password, which `[data]
+environment` gives as a literal `PGPASSWORD`. `bin` is a directory
+beneath `/usr/` or `/opt/`, `max_wal_size` is optional (`<n>MB` or
+`<n>GB`), and `PGUSER` is a literal role name. In these pods `[data]
+environment` holds only `PGHOST`, `PGPORT`, `PGUSER` and `PGPASSWORD`,
+and no setup or data step runs in the `[data]` container; a seed client
+runs in the first container.

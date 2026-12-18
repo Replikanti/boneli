@@ -18,9 +18,10 @@
 //!   so the channel works in a locked pod and the lock is what stops it.
 //! - **Pod 2** (`Agent`, no broker): the same configuration keeps its
 //!   superuser, and neither the lock nor the session end ran.
-//! - **Pod 3** (`Verify`): the server with `scram-sha-256` over TCP, the
-//!   password in `PGPASSWORD` and in the URL. It opens, the data role logs
-//!   in with its password after the lock, and not without it.
+//! - **Pod 3** (`Verify`): the declared server with `scram-sha-256` over
+//!   TCP, the password in `PGPASSWORD` and in the URL. It opens, the data
+//!   role logs in with its password after the lock, and not without it,
+//!   and the file `initdb` read the password from is gone (ADR-097).
 //!
 //! Every outcome is printed before any is compared.
 
@@ -544,6 +545,23 @@ fn server_lock() {
         without.shown(),
         !without.ok(),
     );
+    // The runner's start removed the file initdb read the password from
+    // (ADR-097, D2).
+    let pwfile = run(
+        &pods,
+        &pod,
+        "db",
+        "/bin/sh",
+        &[
+            "-c",
+            "test -e /tmp/boneli-pwfile && echo present || echo absent",
+        ],
+    );
+    outcomes.check(
+        "pod 3: the password file after the start",
+        pwfile.shown(),
+        pwfile.stdout() == "absent",
+    );
 
     drop(held);
     println!(
@@ -558,30 +576,43 @@ fn server_lock() {
     );
 }
 
-/// The fixture's configuration with the server's TCP connections under
-/// `scram-sha-256` and the data role's password in `PGPASSWORD` and in
-/// the URL.
+/// The fixture's configuration with the declared server's TCP connections
+/// under `scram-sha-256` (ADR-097, D1) and the data role's password in
+/// `PGPASSWORD` and in the URL. The fixture's seed client trusts the
+/// server, so its step runs nothing here.
 fn scram_config(text: &str) -> String {
     let mut text = text.to_owned();
+    let seed_from = text
+        .lines()
+        .find(|l| {
+            l.starts_with("run = [\"/usr/local/bin/node\", \"-e\", ") && l.contains("fixture_rows")
+        })
+        .expect("the fixture's seed step")
+        .to_owned();
     for (from, to) in [
         (
-            "\"/usr/lib/postgresql/17/bin/initdb --no-sync -U postgres --auth=trust ",
-            format!(
-                "\"printf {PASSWORD} > /tmp/pw && /usr/lib/postgresql/17/bin/initdb --no-sync \
-                 -U postgres --auth-local=trust --auth-host=scram-sha-256 --pwfile=/tmp/pw "
-            ),
+            String::from("max_wal_size = \"128MB\" }"),
+            String::from("max_wal_size = \"128MB\", auth = \"scram-sha-256\" }"),
         ),
         (
-            "PGUSER = \"postgres\" }",
+            String::from("PGUSER = \"postgres\" }"),
             format!("PGUSER = \"postgres\", PGPASSWORD = \"{PASSWORD}\" }}"),
         ),
         (
-            "url = \"postgresql://postgres@127.0.0.1:5432/{database}\"",
+            String::from("url = \"postgresql://postgres@127.0.0.1:5432/{database}\""),
             format!("url = \"postgresql://postgres:{PASSWORD}@127.0.0.1:5432/{{database}}\""),
         ),
+        (
+            seed_from,
+            String::from("run = [\"/usr/local/bin/node\", \"-e\", \"0\"]"),
+        ),
     ] {
-        assert_eq!(text.matches(from).count(), 1, "the fixture moved: {from:?}");
-        text = text.replacen(from, &to, 1);
+        assert_eq!(
+            text.matches(&from).count(),
+            1,
+            "the fixture moved: {from:?}"
+        );
+        text = text.replacen(&from, &to, 1);
     }
     text
 }
