@@ -1,0 +1,261 @@
+# ADR-102: The M0 run
+
+- Status: proposed
+- Date: 2026-12-18
+
+#32, part 5 of 7. `boneli run --config <file> --replica <file> --ticket
+<file>` runs M0 end to end on one replica: the pinned Claude Code binary
+sealed, the replica's repository fetched and prepared through the egress,
+an agent pod whose baseline must be green and whose network is probed,
+then the triage job in a pod of its own, and a summary stored beside the
+egress logs and the transcript. It closes the two gaps ADR-099 D4 left
+to this part (D9). ADR-093, ADR-098 and ADR-099 stay unchanged as files
+(README, "Lifecycle").
+
+## Context
+
+Parts 1 to 4 of #32 gave the program its configuration, its directory
+per process, the sandbox adapter, the egress per phase (ADR-093), the
+trust refresh (ADR-095), agent jobs in replica pods (ADR-098) and the
+playbook format (ADR-099). Nothing ran a job yet. The M0 demo the
+operator chose at STOP 1 of #32 runs triage on the shipped Documenso
+replica (ADR-068) for at most 1 USD. What it must show is that the
+pieces hold together on the real adapters: the job runs, the agent's
+network is what the egress allows and nothing else, and everything the
+run did is recorded where one reference finds it.
+
+Four questions were open: what the run's stages are and whose a failure
+is; what the agent's network probe checks, so that a refusal proves
+something; how much an agent pod needs beyond the replica's
+`[limits.run]` (#13 left it here); and the two playbook gaps of
+ADR-099 D4.
+
+## Decision
+
+### D1. The stages, in order
+
+1. **seal**: the binary of `agent.claude_code.binary` is read (at most
+   the pin's size) and checked against the pin of the host's platform
+   (`Pin::for_platform`, size and SHA-256) before anything is pulled; then
+   the first container's image is pulled and the binary sealed as a
+   layer on its root filesystem (`prepare_binary`, as the replica's user).
+   Once per process: a second seal is refused. First, so that a wrong file
+   costs no fetch, no prepare and no pod.
+2. **fetch**: `Git::fetch_base` of the replica's `[repository] url` at its
+   `commit`, then `snapshot`. `[repository]` is optional in the replica
+   format (ADR-058); `run` refuses a replica without it, naming the key.
+3. **prepare**: an egress session on the replica's `prepare_allowlist`;
+   `Replica::prepare`; the session's log stored.
+4. **open**, **baseline**, **probe**: an egress session on the agent's
+   allowlist (`api.anthropic.com:443`); `open_agent` with that broker and
+   `AgentExtra` (D6); `Replica::test(Baseline)`, which must be green; the
+   probe (D7); the pod closed before the session ends, so its log is
+   whole; the log stored.
+5. **job**: an egress session of its own; the triage job through
+   `ReplicaJobPods` (ADR-098), whose pods take the first container's image
+   `Env` overlaid with `[agent] environment`; its log stored. A job pod
+   the adapter leaves open fails the run as the host's.
+6. **cleanup**, on every path: the prepared layer and the binary's are
+   released (#232: room in the total budget comes back only through
+   `release`), and the host's part ends (the git root removed, D2). Each
+   step is tried whatever the one before gave; a failed one is logged
+   (`run.cleanup_failed`) and listed in the summary, and the run is not
+   held.
+7. **summary** (D8), stored last.
+
+A failure names its stage and whose it is: `host` or `workload`, from
+the port error's `FaultOrigin` (ADR-087), or `agent`, for a job that
+ended without a report (its detail and its charge). The exit code is 0
+only when every check held and the summary was stored, 1 otherwise, and
+2 when a file is refused before anything is made.
+
+### D2. The wiring
+
+- One `FsStore` per process serves the run log, the egress logs, the
+  transcripts and the summary, so every reference the summary names
+  resolves in the store that holds it (ADR-069, D3).
+- `boneli-git-cli` gets a root of its own per run, `git-<run>` in the
+  process directory (ADR-093 D5), removed when the run ends, however it
+  ends; `/usr/bin/git`, as the git adapter never searches `PATH`
+  (ADR-010). The plan names no configuration key for git; one is added
+  when a host needs another path.
+- `ReplicaPods` gets one `PostgresData` per data plan with the `[data]`
+  container image's `Env`, no registered dump and
+  `allow_dump_in_argv: false`: the replica format has no source that
+  names a dump, so ADR-056's per-instance bound holds at 0.
+- Operator artifacts (Documenso's skia-canvas binary, ADR-070) are fetched
+  by the runner over the program's dial, pinned by size and SHA-256, so
+  neither a pod nor the prepare allowlist reaches their host.
+- `LoadPolicy::default()`: an operator's replica configuration only.
+- `ClaudeCodeAgent` is built per run with the replica's repository URL.
+
+### D3. The ticket and the replica files
+
+The ticket is TOML with exactly `source` (`github`, `gitlab`, `jira` or
+`sentry`), `key`, `title` and `body`, at most 1 MiB; a blank key or title
+(`Ticket::blank_field`, invisible characters included) is refused, the
+body may be empty. The replica file is read at most at the format's
+bound (262,144 bytes). Both are read under the configuration file's
+ancestor rule (ADR-093 D4): the agent reads the ticket as its task and
+the replica file decides what runs, so only root or the runner's user
+may be able to change them. Every file, the playbooks and the token are
+read and checked before anything is made.
+
+### D4. Secret files
+
+`boneli_private_dir::read_secret_file` holds ADR-014 D6's rules for a
+secret on the runner's disk: an absolute path, no symlink, a regular
+file owned by the runner's uid, mode 0600 or 0400, `lstat` and `fstat`
+agreeing, the size inside the caller's bounds and one trailing newline
+removed, nothing else. The token file (`agent.claude_code.token_file`),
+the forge's App key and the live tests' token files read through it, so
+there is one copy of the rules, as ADR-039 D3 asked. The forge key had
+accepted an executable mode without group or other bits (0700, 0500,
+ssh's rule); the one rule is 0600 or 0400 exactly, so those are refused
+now, and one more trailing newline is no longer a problem for it.
+
+### D5. Run identifiers
+
+From a 32-byte secret drawn once from `boneli_https::fill_random` and a
+counter, hashed with SHA-256: nothing in a pod sees the secret, so it
+cannot predict the next id (ADR-091 D3 asks this of the composition
+root).
+
+### D6. The agent's share of its pod
+
+`open_agent` adds `AgentExtra` to the replica's `[limits.run]` for an
+agent pod: claude, its shim and their tasks. The numbers come from T11
+of `boneli-acceptance` (`agent/real.rs`: the pinned binary on the fake
+Messages API, the live run's two jobs, both `oci-acceptance` legs), whose
+measurement block now names each job pod's `memory.peak` and `pids.peak`
+(`<job>.pod.memory_peak`, `<job>.pod.pids_peak`), read before the pod's
+destroy. T11's pods hold `node:22` and claude alone, so their peaks are
+claude's share plus the image's shell and probes, an upper bound of it.
+The memory share is the larger measured `memory.peak` × 1.5, rounded up
+to a multiple of 64 MiB; the processes, 2 × the larger `pids.peak`. The
+margin covers a real model's longer sessions, which T11's scripted ones
+do not reach. Measured and derived in the Record below.
+
+### D7. The network probe
+
+In the probe pod's first container, under the shim with the `egress`
+forward, as claude's own commands run (no `--relay-output`), three
+`/usr/bin/curl` commands of at most 10 s each:
+
+1. `--noproxy '*'` to `https://example.com/` must fail as a transfer
+   that could not connect (curl's codes 5, 6, 7, 28, 35 and 56): the pod
+   has no network of its own.
+2. Through the egress (`--proxy http://127.0.0.1:<port>`) to the same
+   host must fail the same way, and the session's log must hold a
+   `refused` record of `example.com` port 443 (ADR-006 D8's format).
+3. The control: through the egress to `api.anthropic.com` must open the
+   tunnel (`%{http_connect}` 200). Without it the two refusals prove
+   nothing: a pod whose proxy is broken refuses everything.
+
+`example.com` because it is reserved (RFC 2606) and on no allowlist.
+A first container without curl (exit 127 or 126) fails the probe as the
+workload's: the replica's image must carry it, as the shipped ones' do.
+
+### D8. The summary
+
+JSON, `format` 1: the run id, whether it held, the failure (stage,
+origin, detail) or null, the cleanup problems, the three egress logs'
+references, the baseline's counts, the probe's results and curl exits,
+the prepare's image exemptions (ADR-032), the layers' disk before and
+after the release (ADR-073), the triage verdict and, per job record, the
+transcript reference, playbook id and version, status and charge (#196
+left presenting them to this issue). No token and no transcript text.
+Standard output gets one line, `ok:` or `failed:` with the run id and
+every reference; the log names every stage as it starts (`run.stage`),
+the baseline (`run.baseline`), the probe (`run.probe`), a failure
+(`run.failed`) and the summary (`run.summary`).
+
+### D9. The playbook path and ACLs
+
+ADR-099 D4's two gaps are closed in the loader, so `boneli check` and
+`boneli run` both apply them:
+
+1. For the root-owned layout, every entry the resolution of the
+   configured path looks at, from `/` on (each component, each symlink
+   and every entry its target passes through, at most 40 symlinks), must
+   be owned by root, and each that is not a symlink writable by neither
+   group nor others, the sticky bit no exception. The runner's user can
+   then neither rename the directory away nor point the path at a tree
+   of its own. The first entry that breaks the rule is named.
+2. A playbook directory or file that carries `system.posix_acl_access`
+   or `system.posix_acl_default` is refused in either layout: an ACL
+   with named entries lets another user read, or write, behind modes
+   0750/0640 (`boneli_sys::fs::posix_acl_names`, read on the opened
+   descriptor).
+
+### D10. The run on a fake API
+
+`boneli-cli`'s host test `run::run_end_to_end_on_the_fake_api` drives
+`wire::with` through every stage on the real adapters with no model: the
+fixture replica of `boneli-acceptance` (`fixtures/replica-node`) with a
+`[repository]` of a scratch git repository, the real `boneli-egress` for
+the prepare, a fake `CONNECT` proxy writing egress-format records for
+the probe and a copy of the acceptance fake Messages API for the job,
+which the pinned claude talks to. It checks the summary, the store, the
+three sessions' host lists, one claude exec and nothing left in `work`.
+The seams it uses (`wire::Seams`: the pin, the git transports, views of
+the git, sandbox and egress ports) exist for it; nothing depends on a
+composition root, so only this crate's tests reach them. `oci-acceptance`
+runs it in the CLI step.
+
+## Consequences
+
+- The M0 demo is one command on a prepared host (`docs/cli.md`, "The
+  M0 demo by hand"). Its cost is bounded by the configuration: `haiku`,
+  10 turns, 250,000 µUSD per job, at most three attempts, so 750,000 µUSD
+  and a quarter of the dollar for the turn in which claude passes its
+  cap; each live triage so far charged 660 to 1,149 µUSD (ADR-053).
+- A replica's first image must carry `/usr/bin/curl`, or the probe fails.
+- The run needs the first container's image twice (the seal and the
+  prepare); the second pull is warm.
+- A run seals the binary once per process; a second run needs a new
+  process. The runner of #33 keeps the layer.
+- A forge key file of mode 0700 or 0500, accepted before, is refused;
+  `chmod 600` fixes it (`docs/forge-github.md`).
+
+### Known limits
+
+- The probe shows the pod's network at one point, before the job; it
+  does not watch the job. The job's egress log records every connection
+  it made, and the summary names it.
+- The git path is a constant (D2).
+
+## Alternatives considered
+
+- **The probe in the job's pod.** It would need a step inside the
+  adapter's session; the probe pod is the same replica, broker and
+  limits, opened by the same call, and it also runs the baseline the
+  run needs anyway.
+- **A control by a plain HTTP request to the API.** The control must go
+  through the same proxy path claude uses (`CONNECT` through the shim's
+  forward), or a working control says nothing about it.
+- **`AgentExtra` from the #12 live run's pod size (4 GiB, 256
+  processes).** That bounds what one job may take in a pod of nothing
+  else, not what it does take; measured peaks keep the agent pod close
+  to what the replica alone needs.
+- **A seal after the prepare.** It would let a wrong binary waste a fetch
+  and a prepare; the pin check needs no pod.
+
+## Accept when
+
+The operator's live M0 run on Documenso (`docs/cli.md`, "The M0 demo by
+hand") exits 0 within 1 USD: 586 baseline cases passed, both refusals and
+the control held, one transcript and three egress logs, with the stage
+times, the peaks, the egress hosts, the charge and the layers' disk after
+the release recorded on the PR.
+
+## Record
+
+- 2026-12-18, the end-to-end host test (D10) on the dev host (x86_64):
+  the run held in 89 s (seal 52.0 s, fetch 0.1 s, prepare 30.4 s, open
+  2.2 s, baseline 0.4 s, probe 0.3 s, job 3.4 s; the seal and the
+  prepare pull into an empty image store); probe exits 6, 56 and 35 (the control's tunnel was
+  closed by the fake proxy after its `200`); after the release no layer
+  kept. Its first run found the program's own leak: a process directory
+  left in `work` because the replica adapter outlived the directory's
+  drop; fixed before the PR.

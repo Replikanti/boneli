@@ -109,7 +109,12 @@ impl Drop for Scratch {
 /// and the overrides every host test of the Linux adapter but the
 /// preflight's sets: they are about the test host, not about this program.
 pub fn config(scratch: &Scratch, adapter: &str) -> String {
-    let dir = scratch.path().display();
+    config_in(scratch.path(), adapter)
+}
+
+/// [`config`] below `dir`.
+pub fn config_in(dir: &Path, adapter: &str) -> String {
+    let dir = dir.display();
     format!(
         "work = \"{dir}/w\"\n\
          [store]\nroot = \"{dir}/s\"\n\

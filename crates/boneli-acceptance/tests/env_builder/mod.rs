@@ -58,6 +58,7 @@ use crate::support::{
     real_binary, this_pin,
 };
 use crate::{API_HOST, TOKEN_FILE_VAR, TokenFileError, open_private, read_token_file};
+use boneli_private_dir::secret::SecretFileError;
 
 /// The variable that names the playbook's directory.
 pub const PLAYBOOK_DIR_VAR: &str = "BONELI_LIVE_ENV_PLAYBOOK_DIR";
@@ -167,7 +168,7 @@ fn read_text(dir: &Path, name: &'static str) -> Result<String, PlaybookDirError>
         bytes.fill(0);
         return Err(PlaybookDirError::File {
             name,
-            problem: TokenFileError::Io(e.kind()),
+            problem: TokenFileError::File(SecretFileError::Io(e.kind())),
         });
     }
     if bytes.len() > MAX_TASK_BYTES {
@@ -555,7 +556,7 @@ mod playbook_dir {
     use std::path::PathBuf;
 
     use super::*;
-    use boneli_forge_github::KeyFileProblem;
+    use boneli_private_dir::secret::SecretFileError;
 
     /// A fresh directory under the target directory, removed on drop.
     struct Dir(PathBuf);
@@ -643,10 +644,10 @@ mod playbook_dir {
                 "task.md"
             };
             for (mode, problem) in [
-                (0o644, TokenFileError::Problem(KeyFileProblem::Mode(0o644))),
-                (0o640, TokenFileError::Problem(KeyFileProblem::Mode(0o640))),
-                (0o700, TokenFileError::Mode(0o700)),
-                (0o200, TokenFileError::Mode(0o200)),
+                (0o644, TokenFileError::File(SecretFileError::Mode(0o644))),
+                (0o640, TokenFileError::File(SecretFileError::Mode(0o640))),
+                (0o700, TokenFileError::File(SecretFileError::Mode(0o700))),
+                (0o200, TokenFileError::File(SecretFileError::Mode(0o200))),
             ] {
                 let dir = Dir::new(&format!("r{mode:o}"));
                 dir.file(other, TEXT, 0o600);
@@ -663,7 +664,7 @@ mod playbook_dir {
                 refused(&dir.0),
                 PlaybookDirError::File {
                     name,
-                    problem: TokenFileError::Io(io::ErrorKind::NotFound)
+                    problem: TokenFileError::File(SecretFileError::Io(io::ErrorKind::NotFound))
                 }
             );
             let dir = Dir::new("link");
@@ -674,7 +675,7 @@ mod playbook_dir {
                 refused(&dir.0),
                 PlaybookDirError::File {
                     name,
-                    problem: TokenFileError::Problem(KeyFileProblem::Symlink)
+                    problem: TokenFileError::File(SecretFileError::Symlink)
                 }
             );
             let dir = Dir::new("sub");
@@ -686,7 +687,7 @@ mod playbook_dir {
                 refused(&dir.0),
                 PlaybookDirError::File {
                     name,
-                    problem: TokenFileError::Problem(KeyFileProblem::NotRegular)
+                    problem: TokenFileError::File(SecretFileError::NotRegular)
                 }
             );
         }

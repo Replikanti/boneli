@@ -1,11 +1,14 @@
 //! The binary `boneli` itself: its exit codes, what it writes where, and,
 //! on a prepared host (CLAUDE.md, "Host tests (boneli-cli)"), the Linux
-//! adapter, the sweep of a killed process's pod and the real egress proxy.
+//! adapter, the sweep of a killed process's pod, the real egress proxy and
+//! `boneli run` end to end on a fake Messages API.
 //! `trust refresh` against the real TUF repositories runs by hand and in
 //! `oci-acceptance`.
 
 mod cli;
+mod fake_api;
 mod host;
 mod playbooks;
+mod run;
 mod support;
 mod trust;

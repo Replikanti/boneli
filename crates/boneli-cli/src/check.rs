@@ -311,8 +311,11 @@ mod tests {
         let store = scratch.path().join("s");
         let playbooks = crate::playbooks::tests::four();
         let extra = format!(
-            "[agent.claude_code]\nplaybooks = \"{}\"\n",
-            playbooks.path().display()
+            "[agent.claude_code]\n{}",
+            crate::config::tests::AGENT_KEYS.replace(
+                "playbooks = \"/p\"",
+                &format!("playbooks = \"{}\"", playbooks.path().display())
+            )
         );
         let (code, lines) = check_with(&scratch, &store, &extra);
         assert_eq!(code, EXIT_OK);

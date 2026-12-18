@@ -12,7 +12,7 @@ use crate::cgroup;
 use crate::config::Config;
 use crate::images::{self, OciRootfs};
 use crate::log::{Level, Log};
-use crate::sandbox::{self, Adapter, Inputs};
+use crate::sandbox::{self, Adapter, DiskCell, Inputs};
 use crate::tls::KexRouter;
 use crate::work::WorkDir;
 
@@ -30,6 +30,8 @@ pub struct Runtime {
     pub work: WorkDir,
     /// The selected adapter's name.
     pub adapter: &'static str,
+    /// The sealed layers' disk, as the adapter last told it.
+    pub disk: DiskCell,
 }
 
 /// Starts with the adapter `config` selects from `adapters`. Any failure is
@@ -50,12 +52,14 @@ pub fn start(config: &Config, adapters: &[Adapter], log: &Log) -> Result<Runtime
         WorkDir::open(&config.work, cgroup.as_deref().ok(), log).map_err(|e| e.to_string())?;
     let dial = KexRouter::new(&config.tls, log)?;
     let images = images::open(config, dial.clone())?;
+    let disk = DiskCell::default();
     let sandbox = construct(Inputs {
         keys: &config.sandbox,
         root: work.sandbox_root(),
         cgroup,
         rootfs: Box::new(OciRootfs(Arc::clone(&images))),
         log,
+        disk: Arc::clone(&disk),
     })
     .map_err(|e| format!("the sandbox adapter {adapter}: {e}"))?;
     Ok(Runtime {
@@ -64,6 +68,7 @@ pub fn start(config: &Config, adapters: &[Adapter], log: &Log) -> Result<Runtime
         dial,
         work,
         adapter,
+        disk,
     })
 }
 

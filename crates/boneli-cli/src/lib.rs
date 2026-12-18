@@ -21,6 +21,10 @@
 //!   trust directories (ADR-095).
 //! - [`playbooks`]: the playbook format and the directory they are loaded
 //!   from (ADR-099).
+//! - [`run`]: the stages of `boneli run` over the ports (ADR-102), and
+//!   [`wire`]: the adapters it runs on. [`pods`] gives the agent's jobs
+//!   their replica pods, [`ticket`] reads the ticket file, [`ids`] makes
+//!   ids nobody in a pod can predict.
 //!
 //! `docs/cli.md` is the operator's side of it.
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -30,14 +34,19 @@ pub mod cgroup;
 pub mod check;
 pub mod config;
 pub mod egress;
+pub mod ids;
 pub mod images;
 pub mod log;
 mod places;
 pub mod playbooks;
+pub mod pods;
+pub mod run;
 pub mod sandbox;
 pub mod startup;
+pub mod ticket;
 pub mod tls;
 pub mod trust;
+pub mod wire;
 pub mod work;
 
 use std::ffi::OsString;
@@ -76,6 +85,18 @@ pub fn run(args: impl IntoIterator<Item = OsString>, out: &mut dyn Write, log: &
             EXIT_OK
         }
         Invocation::Check { config } => check::command(&config, out, log),
+        Invocation::Run {
+            config,
+            replica,
+            ticket,
+        } => {
+            let files = wire::Files {
+                config: &config,
+                replica: &replica,
+                ticket: &ticket,
+            };
+            wire::command(&files, out, log)
+        }
         Invocation::TrustRefresh { config, root } => trust::command(&config, root, out, log),
     }
 }

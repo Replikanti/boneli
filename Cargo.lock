@@ -72,8 +72,10 @@ version = "0.0.0"
 dependencies = [
  "boneli-agent-claude-code",
  "boneli-app",
+ "boneli-data-postgres",
  "boneli-domain",
  "boneli-egress-process",
+ "boneli-git-cli",
  "boneli-http",
  "boneli-https",
  "boneli-json",
@@ -130,6 +132,7 @@ dependencies = [
  "boneli-http",
  "boneli-https",
  "boneli-json",
+ "boneli-private-dir",
 ]
 
 [[package]]

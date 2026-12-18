@@ -3306,6 +3306,44 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Cal.diy fix commits: 15 inconclusive, from 14 (122 parents carry an
   Expo app whose configuration extends `expo/tsconfig.base` with its own
   `include`; with every gap tree-wide it was 129).
+- `boneli run` (ADR-102, #32 part 5): `boneli run --config <file>
+  --replica <file> --ticket <file>` runs M0 on one replica, in stages:
+  the pinned Claude Code binary checked against its pin first and sealed
+  once per process, the replica's `[repository]` fetched at its commit
+  (a replica without it is refused, naming the key), the prepare through
+  an egress session on the replica's allowlist, an agent pod whose
+  baseline must be green and whose network is probed with three `curl`
+  commands (direct and through the egress to `example.com` must be
+  refused, the egress log must record the refusal, a tunnel to
+  `api.anthropic.com` must open), then the triage job through
+  `ReplicaJobPods` in a pod and session of its own. The prepared layer
+  and the binary's are released and the git root removed on every path;
+  a summary JSON (failure with stage and origin, cleanup problems, egress
+  logs, baseline, probe, exemptions, layer disk before and after the
+  release, verdict, per job transcript, playbook id and version, status,
+  charge) is stored in the one store of the process, and stdout gets one
+  `ok:`/`failed:` line with every reference. New configuration keys:
+  `agent.claude_code.binary`, `token_file`, `model`, `max_turns`,
+  `max_job_cost_micro_usd`, `proxy_port`, the four
+  `[agent.claude_code.limits.<job>]` tables and `replica.user` (default
+  999). The ticket file takes `source`, `key`, `title` and `body`. Run
+  ids come from a secret no pod sees. `docs/cli.md` has the stages and
+  the M0 demo's operator steps, bounded at 1 USD.
+- `boneli_private_dir::read_secret_file` (ADR-102 D4): the one copy of
+  the secret file rules (absolute, no symlink, regular, the runner's
+  uid, 0600 or 0400, `lstat`/`fstat` agreeing, size bounds, one trailing
+  newline). The token file, the forge's App key and the live tests'
+  token files read through it.
+- Playbooks (ADR-102 D9, closing ADR-099 D4's gaps): a root-owned
+  playbook directory must be reached through entries that are all
+  root's and writable by neither group nor others, symlinks and their
+  targets included; a playbook directory or file with a POSIX ACL is
+  refused (`boneli_sys::fs::posix_acl_names`).
+- `boneli-cli` host test `run::run_end_to_end_on_the_fake_api` (ADR-102
+  D10): `boneli run` through every stage on the fixture replica, the real
+  egress, a fake proxy for the probe and the pinned claude on a fake
+  Messages API; run in `oci-acceptance`. The Claude Code measurement
+  block prints each job pod's `memory.peak` and `pids.peak`.
 
 ### Changed
 
@@ -3332,6 +3370,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `SnapshotIndexNamesLater` (an index no hook reports) dies at
   `same-as-base-only`; the table stays at 184 clauses and 255 mutant
   cases.
+- `boneli-forge-github`'s App key file (ADR-102 D4) follows the one
+  secret file rule: mode 0600 or 0400 exactly, so a key of mode 0700 or
+  0500, accepted before, is refused; one trailing newline more is
+  accepted.
 - `ClaudeCodeConfig.environment` is `pods: Pods` (ADR-098 D1):
   `Pods::Own(Environment)` keeps the adapter's own pods as before;
   `BuilderConfig` is unchanged.
