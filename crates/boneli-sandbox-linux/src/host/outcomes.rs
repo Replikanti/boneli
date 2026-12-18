@@ -261,15 +261,16 @@ enum Attempt {
 }
 
 /// The witness gap from which an unverified kill counts as the host's
-/// load: 25 ms, 5 keeper periods, half of the product's bound of 10
-/// periods. Half, because the witness and the keeper are two threads that
-/// a starved host does not hold up alike; a floor at the full 50 ms would
-/// call a keeper gap of 51 ms beside a witness gap of 45 ms the keeper's
-/// own, which on a loaded host it is not. Below it the witness ran
-/// almost on time (a gap of 25 ms is 20 ms late), so a keeper gap past
-/// 50 ms there is the keeper's alone. The loaded evidence of #355 checks
-/// that no witness gap beside an unverified kill fell below it.
-const LOAD_FLOOR: Duration = Duration::from_millis(25);
+/// load: 15 ms, 3 keeper periods, under a third of the product's bound of
+/// 10 periods. Well under it, because the witness and the keeper are two
+/// threads that a starved host does not hold up alike: on the loaded CI
+/// legs of #355 the smallest witness gap beside an unverified kill was
+/// 28 ms (x86_64) and 31 ms (arm64), while a floor just under those (25 ms)
+/// left the tail of that distribution to fail as the keeper's own (QA of
+/// #362). On an idle runner the witness read 5 to 9 ms, so below 15 ms it
+/// ran almost on time (a gap of 15 ms is 10 ms late), and a keeper gap
+/// past 50 ms there is the keeper's alone.
+const LOAD_FLOOR: Duration = Duration::from_millis(15);
 
 /// How an attempt is judged: by the product's own words in `detail` (no
 /// copy of its bound), and for an unverified kill by the witness's gap.
@@ -551,23 +552,23 @@ fn classify_table() {
     const VERIFIED_NO_GROUP: &str =
         "an OOM kill: the pod's memory limit killed 1 processes (0 group kills)";
     let ms = Duration::from_millis;
-    let floor = ms(25);
+    let floor = ms(15);
     for (detail, witness, want) in [
         (VERIFIED, ms(0), Attempt::Verified { settle: false }),
         (VERIFIED, ms(200), Attempt::Verified { settle: false }),
         (VERIFIED_NO_GROUP, ms(0), Attempt::Verified { settle: true }),
-        (UNVERIFIED, ms(26), Attempt::Inconclusive { settle: false }),
-        (UNVERIFIED, ms(25), Attempt::Inconclusive { settle: false }),
-        (UNVERIFIED, ms(24), Attempt::KeeperAlone),
+        (UNVERIFIED, ms(16), Attempt::Inconclusive { settle: false }),
+        (UNVERIFIED, ms(15), Attempt::Inconclusive { settle: false }),
+        (UNVERIFIED, ms(14), Attempt::KeeperAlone),
         (UNVERIFIED, ms(5), Attempt::KeeperAlone),
         // No tick or one tick: no gap measured, never inconclusive.
         (UNVERIFIED, ms(0), Attempt::KeeperAlone),
         (
             UNVERIFIED_NO_GROUP,
-            ms(25),
+            ms(15),
             Attempt::Inconclusive { settle: true },
         ),
-        (UNVERIFIED_NO_GROUP, ms(24), Attempt::KeeperAlone),
+        (UNVERIFIED_NO_GROUP, ms(14), Attempt::KeeperAlone),
     ] {
         assert_eq!(
             classify(detail, witness, floor),
@@ -575,7 +576,7 @@ fn classify_table() {
             "{witness:?}: {detail}"
         );
     }
-    assert_eq!(LOAD_FLOOR, ms(25));
+    assert_eq!(LOAD_FLOOR, ms(15));
 }
 
 /// The details `classify` reads come from the product's own formatter, so
