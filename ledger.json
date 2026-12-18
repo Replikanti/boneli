@@ -206,8 +206,8 @@
    "state": "implementing",
    "owner": "e7bfafcd",
    "pr": 311,
-   "note": "PR A #297, port #317, PR B #311 merged. Dev-host qualification 12-18 09:05 on a quiet host: misses the bar (counted 415-550 s vs 365; spam-booking 5 s CI timeout red in 4 of 5 runs; CI 223-228 s). Waiting on operator: VM decision. Then PR C.",
-   "updated_at": "2026-12-18T09:56:02+00:00",
+   "note": "PR A #297, port #317, PR B #311 merged. Benchmark runs on the dev laptop only (operator 12-18, no rented machine). 4-CPU qualification missed (counted 415-550 s, spam-booking 5 s timeout); re-qualifying with an 8-CPU scope when the host is quiet. Then PR C.",
+   "updated_at": "2026-12-18T13:30:13+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3820,14 +3820,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T00:00:58+00:00",
-   "issue": 348,
-   "from": "ready",
-   "to": "claimed",
-   "by": "c8f8c625",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-18T00:02:03+00:00",
    "issue": 347,
    "from": "claimed",
@@ -4218,6 +4210,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-18T13:30:13+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "e187ff77",
+   "note": "PR A #297, port #317, PR B #311 merged. Benchmark runs on the dev laptop only (operator 12-18, no rented machine). 4-CPU qualification missed (counted 415-550 s, spam-booking 5 s timeout); re-qualifying with an 8-CPU scope when the host is quiet. Then PR C."
   }
  ],
  "open": [
@@ -4252,7 +4252,7 @@
   357
  ],
  "xopen": [],
- "updated_at": "2026-12-18T13:30:10+00:00",
+ "updated_at": "2026-12-18T13:30:13+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
