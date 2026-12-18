@@ -13,9 +13,9 @@ The design and the reasons for every rule are in
 `docs/adr/033-sigstore-trust-root-by-tuf.md` and
 `docs/adr/041-github-trusted-root-by-tuf.md`.
 
-Until the `trust refresh` command of `boneli-cli` exists (#32), the
-refresh is the library call `boneli_tuf::refresh_trusted_root`, and the
-live test below runs it.
+The refresh is `boneli trust refresh` (`docs/cli.md`, "Refreshing the
+trusted roots"; ADR-095), which runs the library call
+`boneli_tuf::refresh_trusted_root` for each configured root.
 
 ## The initial root and its pin
 
@@ -241,18 +241,23 @@ other's directory:
   fails at `Lock` with "holds the TUF state of a trust directory", and
   one whose `tuf/` holds `lock`, `trusted_root.json` or `tuf` fails with
   "holds a trust directory", before anything is written. Mount each
-  root's own directory, never a part of the other's. Two aliases stay
-  out of reach (ADR-041, known limits): a mount of a directory below the
-  other's `tuf/`, and one set up while the other root runs its very
-  first refresh.
+  root's own directory, never a part of the other's. The two aliases
+  these rules cannot see (ADR-041, known limits), a mount of a directory
+  below the other's `tuf/` and one set up while the other root runs its
+  very first refresh, `boneli trust refresh` refuses: before each root
+  it compares the two trust directories by identity, so neither may be
+  the other, the other's `tuf/` or a directory in it, the two `tuf/` share
+  no entry and the two `lock` files are apart (ADR-095 D3), and no `tuf/`
+  holds a mount; and it compares each root's directory, `tuf/` and `lock`
+  with `work` and the stores again (ADR-095 A1). A mount made while a
+  refresh runs is not seen.
 
-**Refresh** with `boneli trust refresh` (#32): it refreshes every
-configured root, one after another, each under its own lock, and
+**Refresh** with `boneli trust refresh` (`docs/cli.md`): it refreshes
+every configured root, one after another, each under its own lock, and
 `--root sigstore` or `--root github` refreshes one. A failure of one root
-does not skip the other, and the exit status is non-zero when any root
-failed. Until the command exists, the refresh is the library call with
-`Repository::parse("https://tuf-repo.github.com")`, the pin above and
-`<trust base>/github` as `dir`.
+does not skip the other, and the exit status is 1 when any root failed.
+The configuration names `<trust base>` (`trust.base`) and, in
+`[trust.github]`, the v3 root file and the pin above.
 
 **When.** Weekly, as for Sigstore: GitHub's timestamp expires 7 days
 after it is signed, so a weekly run refuses a frozen repository at most

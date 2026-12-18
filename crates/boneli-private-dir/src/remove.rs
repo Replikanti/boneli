@@ -56,6 +56,17 @@ impl Level {
 /// removed: the kernel resolves such a path to what a symlink there leads
 /// to, so the tree behind the link would go and not the link.
 pub fn remove_tree(top: &Path) -> io::Result<u64> {
+    remove_tree_where(top, &|_| Ok(()))
+}
+
+/// [`remove_tree`], asking `enter` before it lists each directory, `top`
+/// included: an error from it ends the removal with that error, and the
+/// directory is neither listed nor removed. What was removed before stays
+/// removed. The sweep of `work` passes a check that the directory is on
+/// the mount it started on, so a mount below is never crossed (ADR-095,
+/// amendment of 2026-12-18): the paths are those `enter` sees, and nothing
+/// else can change the tree meanwhile, as for [`remove_tree`].
+pub fn remove_tree_where(top: &Path, enter: &dyn Fn(&Path) -> io::Result<()>) -> io::Result<u64> {
     if !names_itself(top) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -65,12 +76,14 @@ pub fn remove_tree(top: &Path) -> io::Result<u64> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
     }
+    enter(top)?;
     let mut listings = 1;
     let mut chain = vec![Level::open(top.to_path_buf())?];
     while let Some(level) = chain.last_mut() {
         match level.subdirs.pop() {
             Some(name) => {
                 let next = level.path.join(name);
+                enter(&next)?;
                 chain.push(Level::open(next)?);
                 listings += 1;
             }
@@ -92,7 +105,7 @@ fn names_itself(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{names_itself, remove_tree};
+    use super::{names_itself, remove_tree, remove_tree_where};
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::{Path, PathBuf};
@@ -166,6 +179,47 @@ mod tests {
         );
         assert_eq!(remove_tree(&kept.join("f")).expect("a file"), 0);
         assert!(!kept.join("f").exists());
+    }
+
+    /// `enter` is asked before each directory is listed, the top included,
+    /// and a refusal leaves that directory and what is in it: the walk ends
+    /// with the refusal's error.
+    #[test]
+    fn removal_asks_before_each_directory() {
+        let scratch = Scratch::new("enter");
+        let root = scratch.0.join("tree");
+        fs::create_dir_all(root.join("a/kept/inner")).expect("dirs");
+        fs::create_dir_all(root.join("b")).expect("dirs");
+        fs::write(root.join("a/kept/inner/f"), b"x").expect("file");
+        let asked = std::cell::RefCell::new(Vec::new());
+        let refuse_kept = |dir: &Path| {
+            asked
+                .borrow_mut()
+                .push(dir.strip_prefix(&root).expect("below").to_path_buf());
+            if dir.ends_with("kept") {
+                Err(std::io::Error::other("refused"))
+            } else {
+                Ok(())
+            }
+        };
+        let got = remove_tree_where(&root, &refuse_kept).expect_err("refused");
+        assert_eq!(got.to_string(), "refused");
+        assert!(root.join("a/kept/inner/f").exists());
+        let asked = asked.into_inner();
+        assert_eq!(asked.first().map(PathBuf::as_path), Some(Path::new("")));
+        assert!(asked.contains(&PathBuf::from("a/kept")), "{asked:?}");
+        assert!(!asked.contains(&PathBuf::from("a/kept/inner")), "{asked:?}");
+        let refuse_top = |_: &Path| Err(std::io::Error::other("top"));
+        remove_tree_where(&root, &refuse_top).expect_err("refused");
+        assert!(root.join("a").exists());
+        let every = std::cell::Cell::new(0);
+        let count = |_: &Path| {
+            every.set(every.get() + 1);
+            Ok(())
+        };
+        assert_eq!(remove_tree_where(&root, &count).expect("removed"), 5);
+        assert_eq!(every.get(), 5);
+        assert!(!root.exists());
     }
 
     /// A top that ends in a slash, `.` or `..` names what a symlink there

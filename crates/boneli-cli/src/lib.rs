@@ -17,6 +17,8 @@
 //! - [`egress`]: the allowlists of a run's phases and the log each leaves.
 //! - [`startup`]: what every command that uses a sandbox starts with.
 //! - [`check`]: `boneli check`.
+//! - [`trust`]: `boneli trust refresh`, and the identity check of the
+//!   trust directories (ADR-095).
 //!
 //! `docs/cli.md` is the operator's side of it.
 #![doc(test(attr(forbid(unsafe_code))))]
@@ -28,9 +30,11 @@ pub mod config;
 pub mod egress;
 pub mod images;
 pub mod log;
+mod places;
 pub mod sandbox;
 pub mod startup;
 pub mod tls;
+pub mod trust;
 pub mod work;
 
 use std::ffi::OsString;
@@ -41,8 +45,8 @@ use crate::log::{Level, Log};
 
 /// The exit code of a command that did what it was asked.
 pub const EXIT_OK: u8 = 0;
-/// The exit code of a check or a run that did not hold. No command of this
-/// version ends with it yet.
+/// The exit code of a check or a run that did not hold: a TUF root that
+/// did not refresh.
 pub const EXIT_FAILED: u8 = 1;
 /// The exit code of a usage or configuration error, a host the selected
 /// sandbox adapter refuses included: nothing was run.
@@ -69,5 +73,6 @@ pub fn run(args: impl IntoIterator<Item = OsString>, out: &mut dyn Write, log: &
             EXIT_OK
         }
         Invocation::Check { config } => check::command(&config, out, log),
+        Invocation::TrustRefresh { config, root } => trust::command(&config, root, out, log),
     }
 }

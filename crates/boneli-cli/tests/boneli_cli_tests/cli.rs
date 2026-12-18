@@ -116,3 +116,31 @@ fn a_shared_cgroup_is_refused() {
     assert_eq!(before, after);
     assert_eq!(scratch.process_dirs(), 0);
 }
+
+/// `trust refresh`'s command line and a file without the root: exit 2,
+/// one line, nothing on standard output.
+#[test]
+fn trust_refresh_refusals_exit_2() {
+    for args in [
+        &["trust", "refresh", "--config", "/x", "--root", "both"][..],
+        &["trust", "refresh", "--config", "/x", "--root", "Sigstore"],
+        &["trust", "refresh", "--config", "/x", "--root", ""],
+        &[
+            "trust", "refresh", "--config", "/x", "--root", "github", "--root", "github",
+        ],
+        &["trust", "--config", "/x"],
+        &["check", "--config", "/x", "--root", "github"],
+    ] {
+        let (stdout, line) = failed(args);
+        assert!(stdout.is_empty());
+        assert_eq!(text(&line, "event"), "usage.error", "{args:?}");
+    }
+    let scratch = Scratch::new();
+    let file = scratch.file("boneli.toml", config(&scratch, "").as_bytes());
+    let file = file.to_str().expect("UTF-8");
+    let (_, line) = failed(&["trust", "refresh", "--config", file]);
+    assert_eq!(text(&line, "event"), "config.error");
+    assert!(text(&line, "error").starts_with("trust is missing"));
+    let (_, line) = failed(&["trust", "refresh", "--config", file, "--root", "github"]);
+    assert!(text(&line, "error").starts_with("trust is missing"));
+}
