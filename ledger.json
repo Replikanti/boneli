@@ -175,11 +175,11 @@
    "title": "Case format and case builder: rebuild from the base SHA, sanitized issue, hidden oracle",
    "epic": 25,
    "order": 23,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "aaca5fc2",
    "pr": 366,
-   "note": "taken over from 2ff591ff",
-   "updated_at": "2026-12-18T16:26:23+00:00",
+   "note": "PR 1 of 6 merged (#366, ADR-100); PR 2 next",
+   "updated_at": "2026-12-18T22:53:53+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -3875,14 +3875,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T08:35:59+00:00",
-   "issue": 348,
-   "from": "pr-review",
-   "to": "done",
-   "by": "c8f8c625",
-   "note": null
-  },
-  {
    "at": "2026-12-18T08:36:07+00:00",
    "issue": 356,
    "from": null,
@@ -4273,6 +4265,14 @@
    "to": "implementing",
    "by": "eaaa69cc",
    "note": "STOP 2 fix: scope external-base gap to config folder"
+  },
+  {
+   "at": "2026-12-18T22:53:53+00:00",
+   "issue": 16,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "aaca5fc2",
+   "note": "PR 1 of 6 merged (#366, ADR-100); PR 2 next"
   }
  ],
  "open": [
@@ -4306,7 +4306,7 @@
   360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T22:53:07+00:00",
+ "updated_at": "2026-12-18T22:53:53+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
