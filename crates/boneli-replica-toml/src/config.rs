@@ -326,14 +326,53 @@ pub struct Service {
     pub name: String,
     /// The container it runs in.
     pub container: ContainerName,
-    /// What starts it.
-    pub start: Argv,
-    /// What says it is ready, by exiting 0.
-    pub health: Argv,
+    /// What runs it: the configuration's own commands, or a database
+    /// server the runner starts (ADR-097).
+    pub run: ServiceRun,
     /// How long to wait for it to be ready, in milliseconds.
     pub health_ms: u64,
-    /// Its variables.
-    pub environment: Environment,
+}
+
+/// How a service is started and checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ServiceRun {
+    /// The configuration's own commands. A pod that locks its database
+    /// server refuses it (ADR-097, D3).
+    Command {
+        /// What starts it.
+        start: Argv,
+        /// What says it is ready, by exiting 0.
+        health: Argv,
+        /// Its variables.
+        environment: Environment,
+    },
+    /// `postgresql = { ... }`: a PostgreSQL server the runner starts from
+    /// the image's programs with its own arguments
+    /// ([`crate::server_start`], ADR-097 D1 and D2).
+    Postgresql(PostgresServer),
+}
+
+/// A declared PostgreSQL server (ADR-097, D1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostgresServer {
+    /// The directory of the image's `initdb`, `postgres` and `pg_isready`:
+    /// absolute, canonical, strictly beneath `/usr/` or `/opt/`.
+    pub bin: String,
+    /// The server's `max_wal_size`, `<digits>MB` or `<digits>GB`; the
+    /// server's default when absent.
+    pub max_wal_size: Option<String>,
+    /// How TCP connections authenticate.
+    pub auth: ServerAuth,
+}
+
+/// How a declared server's TCP connections authenticate; local socket
+/// connections are trusted either way.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ServerAuth {
+    /// `trust`, the default: no password.
+    Trust,
+    /// `scram-sha-256`: the data role's `PGPASSWORD`.
+    ScramSha256,
 }
 
 /// `[prepare.seal]`.
@@ -1187,23 +1226,227 @@ fn service(at: &str, value: &Value, containers: &[Container]) -> Res<Service> {
         &[
             "name",
             "container",
+            "postgresql",
             "start",
             "health",
             "health_ms",
             "environment",
         ],
     )?;
-    Ok(Service {
-        name: plain_name(&k.path("name"), k.string("name")?)?,
-        container: known_container(&k.path("container"), k.required("container")?, containers)?,
-        start: argv(&k.path("start"), k.required("start")?, Place::None)?,
-        health: argv(&k.path("health"), k.required("health")?, Place::None)?,
-        health_ms: k.integer("health_ms", 1, MAX_WALL_MS)?,
-        environment: match k.optional("environment") {
-            Some(v) => environment(&k.path("environment"), v, Place::None)?,
-            None => Environment::default(),
+    let name = plain_name(&k.path("name"), k.string("name")?)?;
+    let container = known_container(&k.path("container"), k.required("container")?, containers)?;
+    let run = match k.optional("postgresql") {
+        Some(v) => {
+            if let Some(key) = ["start", "health", "environment"]
+                .into_iter()
+                .find(|key| k.optional(key).is_some())
+            {
+                return Err(refuse(
+                    at,
+                    format!(
+                        "a declared server takes no {key}: the runner starts and checks it \
+                         (ADR-097, D1)"
+                    ),
+                ));
+            }
+            ServiceRun::Postgresql(postgres_server(&k.path("postgresql"), v)?)
+        }
+        None => ServiceRun::Command {
+            start: argv(&k.path("start"), k.required("start")?, Place::None)?,
+            health: argv(&k.path("health"), k.required("health")?, Place::None)?,
+            environment: match k.optional("environment") {
+                Some(v) => environment(&k.path("environment"), v, Place::None)?,
+                None => Environment::default(),
+            },
         },
+    };
+    Ok(Service {
+        name,
+        container,
+        run,
+        health_ms: k.integer("health_ms", 1, MAX_WALL_MS)?,
     })
+}
+
+/// The longest `bin` (ADR-097, D1): `PATH_MAX` (4,096) less the NUL and
+/// `/pg_isready` (11 bytes), the longest program path the runner builds
+/// from it.
+pub const MAX_SERVER_BIN_BYTES: usize = 4_096 - 1 - 11;
+
+/// The most digits of `max_wal_size`: the width of 2,147,483,647, the
+/// largest value of the server's `int` setting, so the grammar refuses
+/// nothing the server takes and the server checks the range.
+pub const MAX_WAL_SIZE_DIGITS: usize = 10;
+
+/// `postgresql = { bin, max_wal_size, auth }` (ADR-097, D1).
+fn postgres_server(at: &str, value: &Value) -> Res<PostgresServer> {
+    let k = Keys::new(as_table(at, value)?, at, &["bin", "max_wal_size", "auth"])?;
+    let bin = k.string("bin")?;
+    if !server_bin(bin) {
+        return Err(refuse(
+            &k.path("bin"),
+            format!(
+                "an absolute, canonical directory strictly beneath /usr/ or /opt/, the image's \
+                 read-only layers, of components [A-Za-z0-9._+-] none . or .., at most \
+                 {MAX_SERVER_BIN_BYTES} bytes (ADR-097, D1)"
+            ),
+        ));
+    }
+    let max_wal_size = match k.optional("max_wal_size") {
+        None => None,
+        Some(v) => {
+            let size = as_string(&k.path("max_wal_size"), v)?;
+            if !wal_size(size) {
+                return Err(refuse(
+                    &k.path("max_wal_size"),
+                    format!(
+                        "[1-9][0-9]{{0,{}}} then MB or GB (ADR-097, D1)",
+                        MAX_WAL_SIZE_DIGITS - 1
+                    ),
+                ));
+            }
+            Some(String::from(size))
+        }
+    };
+    let auth = match k.optional("auth") {
+        None => ServerAuth::Trust,
+        Some(v) => match as_string(&k.path("auth"), v)? {
+            "trust" => ServerAuth::Trust,
+            "scram-sha-256" => ServerAuth::ScramSha256,
+            _ => {
+                return Err(refuse(
+                    &k.path("auth"),
+                    "trust or scram-sha-256 (ADR-097, D1)",
+                ));
+            }
+        },
+    };
+    Ok(PostgresServer {
+        bin: String::from(bin),
+        max_wal_size,
+        auth,
+    })
+}
+
+/// `bin`'s grammar: `/usr/` or `/opt/` and at least one more component,
+/// each of `[A-Za-z0-9._+-]`, none empty, `.` or `..`.
+fn server_bin(bin: &str) -> bool {
+    let Some(rest) = bin.strip_prefix('/') else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    bin.len() <= MAX_SERVER_BIN_BYTES
+        && parts.len() >= 2
+        && matches!(parts[0], "usr" | "opt")
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && *p != "."
+                && *p != ".."
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'))
+        })
+}
+
+/// `max_wal_size`'s grammar: `[1-9][0-9]{0,9}(MB|GB)`.
+fn wal_size(size: &str) -> bool {
+    let Some(digits) = size.strip_suffix("MB").or_else(|| size.strip_suffix("GB")) else {
+        return false;
+    };
+    (1..=MAX_WAL_SIZE_DIGITS).contains(&digits.len())
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && !digits.starts_with('0')
+}
+
+/// The longest role name the server keeps: `NAMEDATALEN` (64) less its
+/// NUL. A longer one is cut by the server, and the lock, which reads the
+/// name as `CURRENT_USER`, would then name another role.
+pub const MAX_ROLE_BYTES: usize = 63;
+
+/// The `[data] environment` keys a locked pod allows (ADR-097, D3): what
+/// `boneli-data-postgres` documents for libpq.
+pub const LOCKED_DATA_ENVIRONMENT: [&str; 4] = ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD"];
+
+/// The literal value of `key` in `[data] environment`, if it has one.
+fn data_literal(data: &Data, key: &str) -> Option<Option<String>> {
+    data.environment
+        .0
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.literal())
+}
+
+/// The rules of a declared server across sections, for every origin
+/// (ADR-097, D1): at most one, in `[data] container`; `[data]
+/// environment` names the data role in `PGUSER` as a literal the server
+/// keeps whole and the lock does not reserve, and with `scram-sha-256` a
+/// literal, non-empty `PGPASSWORD` of visible ASCII, which `initdb` reads
+/// as one line.
+fn declared_servers(services: &[Service], data: Option<&Data>) -> Res<()> {
+    let mut seen = false;
+    for (n, service) in services.iter().enumerate() {
+        let ServiceRun::Postgresql(server) = &service.run else {
+            continue;
+        };
+        let at = format!("service[{n}].postgresql");
+        if seen {
+            return Err(refuse(
+                &at,
+                "a second declared server; the lock closes one (ADR-097, D1)",
+            ));
+        }
+        seen = true;
+        let Some(data) = data else {
+            return Err(refuse(
+                &at,
+                "a declared server is the database of [data], which is missing (ADR-097, D1)",
+            ));
+        };
+        if service.container != data.container {
+            return Err(refuse(
+                &at,
+                format!(
+                    "a declared server runs in [data] container {:?} (ADR-097, D1)",
+                    data.container.as_str()
+                ),
+            ));
+        }
+        let role_ok = |r: &str| {
+            (1..=MAX_ROLE_BYTES).contains(&r.len())
+                && r.bytes().enumerate().all(|(k, b)| {
+                    b.is_ascii_lowercase() || b == b'_' || (k > 0 && b.is_ascii_digit())
+                })
+                && r != crate::server_lock::LOCK_ROLE
+                && r != crate::server_lock::RETIRED_SUPERUSER
+        };
+        match data_literal(data, "PGUSER") {
+            Some(Some(role)) if role_ok(&role) => {}
+            _ => {
+                return Err(refuse(
+                    "data.environment.PGUSER",
+                    format!(
+                        "a declared server needs the data role here as a literal \
+                         [a-z_][a-z0-9_]{{0,{}}}, not {} or {} (ADR-097, D1)",
+                        MAX_ROLE_BYTES - 1,
+                        crate::server_lock::LOCK_ROLE,
+                        crate::server_lock::RETIRED_SUPERUSER
+                    ),
+                ));
+            }
+        }
+        if server.auth == ServerAuth::ScramSha256 {
+            match data_literal(data, "PGPASSWORD") {
+                Some(Some(p)) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_graphic()) => {}
+                _ => {
+                    return Err(refuse(
+                        "data.environment.PGPASSWORD",
+                        "scram-sha-256 needs the data role's password here as a literal, \
+                         non-empty, of visible ASCII (ADR-097, D1)",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn prepare(
@@ -2210,6 +2453,7 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
         .map(checks)
         .transpose()?
         .unwrap_or_default();
+    declared_servers(&services, data.as_ref())?;
     let loaded = Config {
         origin: config.origin,
         name,
@@ -2350,11 +2594,41 @@ fn agent_rules(config: &Config, policy: &LoadPolicy) -> Res<()> {
         )?;
     }
     for (n, service) in config.services.iter().enumerate() {
+        if matches!(service.run, ServiceRun::Command { .. }) {
+            return Err(refuse(
+                &format!("service[{n}].start"),
+                "a configuration an agent wrote declares its server as postgresql = { bin, \
+                 max_wal_size, auth } and starts no service of its own (ADR-097, D4)",
+            ));
+        }
         above(
             &format!("service[{n}].health_ms"),
             service.health_ms,
             command.wall_ms,
         )?;
+    }
+    if let Some(data) = &config.data {
+        if let Some((key, _)) = data
+            .environment
+            .0
+            .iter()
+            .find(|(k, _)| !LOCKED_DATA_ENVIRONMENT.contains(&k.as_str()))
+        {
+            return Err(refuse(
+                &format!("data.environment.{}", escape_for_detail(key)),
+                format!(
+                    "a configuration an agent wrote sets only {} here (ADR-097, D4)",
+                    LOCKED_DATA_ENVIRONMENT.join(", ")
+                ),
+            ));
+        }
+        if let Some(at) = steps_in(config, &data.container) {
+            return Err(refuse(
+                &at,
+                "a configuration an agent wrote runs no step in [data] container, which holds \
+                 the database server's files (ADR-097, D4)",
+            ));
+        }
     }
     // An agent's code checks load within the command bounds: the
     // build's probe decides which the adoption keeps (ADR-080, D7).
@@ -2387,6 +2661,25 @@ fn agent_rules(config: &Config, policy: &LoadPolicy) -> Res<()> {
         config.tests.report_bytes,
         command.output_bytes,
     )
+}
+
+/// The first setup or data step that runs in `container`, by its path.
+pub(crate) fn steps_in(config: &Config, container: &ContainerName) -> Option<String> {
+    let setup = config
+        .setup
+        .iter()
+        .enumerate()
+        .map(|(k, s)| (format!("setup.step[{k}]"), s));
+    let data = config.data.iter().flat_map(|d| {
+        d.steps
+            .iter()
+            .enumerate()
+            .map(|(k, s)| (format!("data.step[{k}]"), s))
+    });
+    setup
+        .chain(data)
+        .find(|(_, s)| &s.container == container)
+        .map(|(at, _)| at)
 }
 
 #[cfg(test)]

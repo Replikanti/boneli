@@ -52,6 +52,17 @@ folder setup made beneath `/tmp`) is red in the build, not only later in
 the gates: what the suites need must be in the workspace, in an image,
 or made by the suite's own command.
 
+The same pods lock their database server (ADR-092), which the runner
+starts itself (ADR-097): a configuration declares its PostgreSQL as
+`postgresql = { bin, max_wal_size, auth }` in a `[[service]]` in the
+`[data]` container, `[data] environment` holds only `PGHOST`, `PGPORT`,
+`PGUSER` and `PGPASSWORD`, and no setup or data step runs in the `[data]`
+container (a seed client runs in the first container). An agent's
+configuration that breaks one of these is refused when it loads, so its
+trial ends at `Check` with the rule's detail; the operator's opens only
+as an `Agent` pod without the tally's broker. `docs/data-postgres.md`,
+"The role in gate pods", shows the form.
+
 ## The policy
 
 `LoadPolicy::new(egress, images, max_pod, max_command)` is what the

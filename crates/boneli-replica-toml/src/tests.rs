@@ -167,10 +167,25 @@ fn refused_at(text: &str, at: &str) -> String {
     }
 }
 
-/// [`VALID`] without its `exclude_arm64` line: an agent's configuration
-/// declares no exclusion (ADR-072, D2).
+/// [`VALID`]'s service commands, which an agent's configuration does not
+/// have (ADR-097, D4).
+const VALID_COMMANDS: &str = "start = [\"/bin/sh\", \"-c\", \"initdb -D /tmp/pg && exec postgres -D /tmp/pg -k /tmp\"]\n\
+health = [\"/usr/bin/pg_isready\", \"-h\", \"127.0.0.1\"]\n";
+
+/// The declared server that replaces them (ADR-097, D1).
+const VALID_DECLARED: &str =
+    "postgresql = { bin = \"/usr/lib/postgresql/17/bin\", max_wal_size = \"128MB\" }\n";
+
+/// `text` with [`VALID`]'s service declared.
+fn declared(text: &str) -> String {
+    edit(text, VALID_COMMANDS, VALID_DECLARED)
+}
+
+/// [`VALID`] without its `exclude_arm64` line and with its server
+/// declared: an agent's configuration declares no exclusion (ADR-072,
+/// D2) and starts no service of its own (ADR-097, D4).
 pub(crate) fn agent_valid() -> String {
-    valid_with(EXCLUSION, "")
+    declared(&valid_with(EXCLUSION, ""))
 }
 
 fn agent(text: &str) -> ReplicaConfig {
@@ -4308,11 +4323,16 @@ fn with_excluded(unit: &str, timezone: Option<&str>, copies: u64) -> String {
 /// `text` without `[data]` and the variable that names its copy.
 fn without_data(text: &str) -> String {
     let data = &text[text.find("[data]").expect("data")..text.find("[tests]").expect("tests")];
-    edit(
+    let text = edit(
         &edit(text, data, ""),
         ", DATABASE_URL = \"{database_url}\"",
         "",
-    )
+    );
+    // A declared server is the database of `[data]` (ADR-097, D1): the
+    // service goes with it.
+    let service =
+        &text[text.find("[[service]]").expect("service")..text.find("[prepare]").expect("prepare")];
+    edit(&text, service, "")
 }
 
 /// The files of `arch` as [`crate::config::Tests::excluded_files`] gives
@@ -4745,4 +4765,492 @@ fn scratch_folders_are_sorted_and_unique() {
         ),
     );
     assert_eq!(scratch_folders_of(&text), ["/tmp/a", "/tmp/home"]);
+}
+
+// ------------------------------------- the declared server (#330, ADR-097)
+
+/// [`VALID`] with its server declared as `server` (the inline table's
+/// body) and `[data] environment` as `data_env` (the inline table's
+/// body).
+fn with_server(server: &str, data_env: &str) -> String {
+    let text = declared(VALID);
+    let text = edit(
+        &text,
+        VALID_DECLARED,
+        &format!("postgresql = {{ {server} }}\n"),
+    );
+    edit(
+        &text,
+        "environment = { PGUSER = \"postgres\" }",
+        &format!("environment = {{ {data_env} }}"),
+    )
+}
+
+/// The server's form of [`VALID_DECLARED`].
+const BIN: &str = "bin = \"/usr/lib/postgresql/17/bin\"";
+
+#[test]
+fn declared_server_loads() {
+    use crate::config::{PostgresServer, ServerAuth, ServiceRun};
+    let c = accepted(&declared(VALID));
+    assert_eq!(
+        c.services[0].run,
+        ServiceRun::Postgresql(PostgresServer {
+            bin: String::from("/usr/lib/postgresql/17/bin"),
+            max_wal_size: Some(String::from("128MB")),
+            auth: ServerAuth::Trust,
+        })
+    );
+    assert_eq!(c.services[0].health_ms, 60_000);
+    assert!(matches!(c.services[0].run, ServiceRun::Postgresql(_)));
+    // VALID's own service keeps its commands.
+    assert!(matches!(
+        accepted(VALID).services[0].run,
+        ServiceRun::Command { .. }
+    ));
+}
+
+/// A declared server takes no `start`, `health` or `environment`: the
+/// runner starts and checks it (ADR-097, D1).
+#[test]
+fn declared_server_takes_no_command_keys() {
+    for key in [
+        "start = [\"/bin/true\"]\n",
+        "health = [\"/bin/true\"]\n",
+        "environment = { PGDATA = \"/tmp/x\" }\n",
+        "environment = {}\n",
+    ] {
+        let text = edit(
+            &declared(VALID),
+            VALID_DECLARED,
+            &format!("{VALID_DECLARED}{key}"),
+        );
+        let detail = refused_at(&text, "service[0]: a declared server takes no ");
+        assert!(detail.contains("ADR-097, D1"), "{detail}");
+    }
+}
+
+/// Without `postgresql`, `start` and `health` are required as before.
+#[test]
+fn service_needs_command_or_server() {
+    let start = "start = [\"/bin/sh\", \"-c\", \"initdb -D /tmp/pg && exec postgres -D /tmp/pg -k /tmp\"]\n";
+    let health = "health = [\"/usr/bin/pg_isready\", \"-h\", \"127.0.0.1\"]\n";
+    refused_at(&valid_with(start, ""), "service[0].start: missing");
+    refused_at(&valid_with(health, ""), "service[0].health: missing");
+    refused_at(&valid_with(VALID_COMMANDS, ""), "service[0].start: missing");
+}
+
+/// Keys outside `bin`, `max_wal_size` and `auth`, a missing `bin` and a
+/// `postgresql` that is no table are refused at the server.
+#[test]
+fn declared_server_unknown_keys_are_refused() {
+    for (server, at) in [
+        (format!("{BIN}, port = 5433"), "service[0].postgresql.port"),
+        (
+            format!("{BIN}, options = \"-c x=y\""),
+            "service[0].postgresql.options",
+        ),
+        (
+            format!("{BIN}, BIN = \"/usr/x\""),
+            "service[0].postgresql.BIN",
+        ),
+        (
+            String::from("max_wal_size = \"1GB\""),
+            "service[0].postgresql.bin: missing",
+        ),
+    ] {
+        refused_at(&with_server(&server, "PGUSER = \"postgres\""), at);
+    }
+    let text = edit(
+        &declared(VALID),
+        VALID_DECLARED,
+        "postgresql = \"/usr/lib/postgresql/17/bin\"\n",
+    );
+    refused_at(&text, "service[0].postgresql");
+}
+
+/// The inline table and the sub-table `[service.postgresql]` load to the
+/// same service.
+#[test]
+fn declared_server_table_forms_agree() {
+    let inline = accepted(&declared(VALID));
+    let table = edit(
+        &declared(VALID),
+        &format!("{VALID_DECLARED}health_ms = 60000\n"),
+        "health_ms = 60000\n\n[service.postgresql]\nbin = \"/usr/lib/postgresql/17/bin\"\n\
+         max_wal_size = \"128MB\"\n",
+    );
+    assert_eq!(accepted(&table).services, inline.services);
+}
+
+/// `bin` is an absolute, canonical directory strictly beneath `/usr/` or
+/// `/opt/` of the components' grammar, at most 4,084 bytes.
+#[test]
+fn declared_server_bin_forms() {
+    use crate::config::{MAX_SERVER_BIN_BYTES, ServiceRun};
+    let longest = format!("/usr/{}", "a".repeat(MAX_SERVER_BIN_BYTES - 5));
+    assert_eq!(longest.len(), MAX_SERVER_BIN_BYTES);
+    for good in [
+        "/usr/lib/postgresql/17/bin",
+        "/usr/lib/postgresql/15/bin",
+        "/usr/local/bin",
+        "/opt/pg/bin",
+        "/opt/pg",
+        "/usr/x",
+        "/usr/a+b/c-d_e.f/..x/x..",
+        longest.as_str(),
+    ] {
+        let c = accepted(&with_server(
+            &format!("bin = \"{good}\""),
+            "PGUSER = \"postgres\"",
+        ));
+        assert!(
+            matches!(&c.services[0].run, ServiceRun::Postgresql(s) if s.bin == good),
+            "{good}"
+        );
+    }
+    let over = format!("{longest}a");
+    for bad in [
+        "",
+        "/",
+        "/usr",
+        "/usr/",
+        "/opt/",
+        "usr/lib",
+        "/bin",
+        "/etc/postgresql",
+        "/tmp/pg",
+        "/tmp/x",
+        "/dev/shm/x",
+        "/proc/self/cwd",
+        "~/pg",
+        "/workspace/bin",
+        "/usr//lib",
+        "/usr/./lib",
+        "/usr/../etc",
+        "/usr/lib/.",
+        "/usr/lib/..",
+        "/usr/lib/",
+        "/usr/lib pg",
+        "/usr/lib/$x",
+        "/usr/lib/`x`",
+        "/usr/lib;x",
+        "/usr/lib\\nx",
+        "/usr/l\u{131}b",
+        "/usr/lib/p\u{43e}stgresql",
+        "/usr/lib/\u{200b}pg",
+        "/USR/lib",
+        "/usr/{seed_url}",
+        over.as_str(),
+    ] {
+        let detail = refused_at(
+            &with_server(&format!("bin = \"{bad}\""), "PGUSER = \"postgres\""),
+            "service[0].postgresql.bin",
+        );
+        assert!(
+            detail.contains("ADR-097, D1") || bad.contains('{'),
+            "{bad}: {detail}"
+        );
+    }
+    refused_at(
+        &with_server("bin = 17", "PGUSER = \"postgres\""),
+        "service[0].postgresql.bin",
+    );
+}
+
+/// `max_wal_size` is `[1-9][0-9]{0,9}` then `MB` or `GB`, or absent.
+#[test]
+fn declared_server_max_wal_size_forms() {
+    use crate::config::ServiceRun;
+    for (good, want) in [
+        (Some("1MB"), Some("1MB")),
+        (Some("128MB"), Some("128MB")),
+        (Some("1GB"), Some("1GB")),
+        (Some("2147483647MB"), Some("2147483647MB")),
+        (Some("9999999999GB"), Some("9999999999GB")),
+        (None, None),
+    ] {
+        let server = match good {
+            Some(v) => format!("{BIN}, max_wal_size = \"{v}\""),
+            None => String::from(BIN),
+        };
+        let c = accepted(&with_server(&server, "PGUSER = \"postgres\""));
+        assert!(
+            matches!(&c.services[0].run, ServiceRun::Postgresql(s) if s.max_wal_size.as_deref() == want),
+            "{good:?}"
+        );
+    }
+    for bad in [
+        "\"0MB\"",
+        "\"01MB\"",
+        "\"128mb\"",
+        "\"128 MB\"",
+        "\"128\"",
+        "\"MB\"",
+        "\"128kB\"",
+        "\"128TB\"",
+        "\"12345678901MB\"",
+        "\"-1MB\"",
+        "\"+1MB\"",
+        "\"1.5GB\"",
+        "\"1e3MB\"",
+        "\"1TB\"",
+        "\"128MB -c x=y\"",
+        "\"\"",
+        "128",
+    ] {
+        refused_at(
+            &with_server(
+                &format!("{BIN}, max_wal_size = {bad}"),
+                "PGUSER = \"postgres\"",
+            ),
+            "service[0].postgresql.max_wal_size",
+        );
+    }
+}
+
+/// `auth` is `trust`, the default, or `scram-sha-256`; with the latter
+/// `[data] environment` holds a literal, non-empty `PGPASSWORD` of visible
+/// ASCII.
+#[test]
+fn declared_server_auth_forms() {
+    use crate::config::{ServerAuth, ServiceRun};
+    let auth_of = |c: &Config| match &c.services[0].run {
+        ServiceRun::Postgresql(s) => s.auth,
+        ServiceRun::Command { .. } => panic!("not declared"),
+    };
+    let user = "PGUSER = \"postgres\"";
+    assert_eq!(
+        auth_of(&accepted(&with_server(BIN, user))),
+        ServerAuth::Trust
+    );
+    assert_eq!(
+        auth_of(&accepted(&with_server(
+            &format!("{BIN}, auth = \"trust\""),
+            user
+        ))),
+        ServerAuth::Trust
+    );
+    let scram = format!("{BIN}, auth = \"scram-sha-256\"");
+    let long = "x".repeat(1000);
+    for password in ["pw", "p@ss-W0rd!~", long.as_str()] {
+        let c = accepted(&with_server(
+            &scram,
+            &format!("{user}, PGPASSWORD = \"{password}\""),
+        ));
+        assert_eq!(auth_of(&c), ServerAuth::ScramSha256);
+    }
+    for bad in [
+        "md5",
+        "Trust",
+        "SCRAM-SHA-256",
+        "password",
+        "",
+        "peer",
+        "scram-sha-256 ",
+    ] {
+        refused_at(
+            &with_server(&format!("{BIN}, auth = \"{bad}\""), user),
+            "service[0].postgresql.auth",
+        );
+    }
+    for env in [
+        String::from(user),
+        format!("{user}, PGPASSWORD = \"\""),
+        format!("{user}, PGPASSWORD = \"a b\""),
+        format!("{user}, PGPASSWORD = \"a\\tb\""),
+        format!("{user}, PGPASSWORD = \"a\\nb\""),
+        format!("{user}, PGPASSWORD = \"p\u{e9}\""),
+        format!("{user}, PGPASSWORD = \"{{seed_url}}\""),
+    ] {
+        match load_str(&with_server(&scram, &env)) {
+            Err(ReplicaError::Config { detail }) => assert!(
+                detail.starts_with("data.environment.PGPASSWORD"),
+                "{env}: {detail}"
+            ),
+            other => panic!("{env}: {other:?}"),
+        }
+    }
+    // With trust the password is not read.
+    accepted(&with_server(BIN, &format!("{user}, PGPASSWORD = \"\"")));
+}
+
+/// The data role is a literal `PGUSER` the server keeps whole and the lock
+/// does not reserve (ADR-097, D1).
+#[test]
+fn declared_server_role_forms() {
+    let longest = "r".repeat(63);
+    for good in ["postgres", "_a", "a1", "app_user", longest.as_str()] {
+        accepted(&with_server(BIN, &format!("PGUSER = \"{good}\"")));
+    }
+    for bad in [
+        String::new(),
+        String::from("1a"),
+        String::from("Postgres"),
+        String::from("a-b"),
+        String::from("a b"),
+        String::from("p\u{43e}stgres"),
+        "r".repeat(64),
+        String::from(crate::server_lock::LOCK_ROLE),
+        String::from(crate::server_lock::RETIRED_SUPERUSER),
+        String::from("{seed_url}"),
+    ] {
+        match load_str(&with_server(BIN, &format!("PGUSER = \"{bad}\""))) {
+            Err(ReplicaError::Config { detail }) => assert!(
+                detail.starts_with("data.environment.PGUSER"),
+                "{bad}: {detail}"
+            ),
+            other => panic!("{bad}: {other:?}"),
+        }
+    }
+    refused_at(&with_server(BIN, ""), "data.environment.PGUSER");
+    refused_at(
+        &with_server(BIN, "PGHOST = \"127.0.0.1\""),
+        "data.environment.PGUSER",
+    );
+}
+
+/// A declared server is the database of `[data]`: in its container, at
+/// most one, and never without `[data]` (ADR-097, D1).
+#[test]
+fn declared_server_belongs_to_data() {
+    let text = declared(VALID);
+    let no_data = edit(
+        &text,
+        &text[text.find("[data]").expect("data")..text.find("[tests]").expect("tests")],
+        "",
+    )
+    .replacen(", DATABASE_URL = \"{database_url}\"", "", 1);
+    refused_at(
+        &no_data,
+        "service[0].postgresql: a declared server is the database of [data]",
+    );
+    let elsewhere = edit(
+        &text,
+        "[data]\ncontainer = \"db\"",
+        "[data]\ncontainer = \"app\"",
+    );
+    refused_at(
+        &elsewhere,
+        "service[0].postgresql: a declared server runs in [data] container \"app\"",
+    );
+    let second = edit(
+        &text,
+        "\n[prepare]\n",
+        &format!(
+            "\n[[service]]\nname = \"second\"\ncontainer = \"db\"\n{VALID_DECLARED}health_ms = 1000\n\n[prepare]\n"
+        ),
+    );
+    refused_at(&second, "service[1].postgresql: a second declared server");
+    // A free-form service next to the declared one loads.
+    let beside = edit(
+        &text,
+        "\n[prepare]\n",
+        "\n[[service]]\nname = \"cache\"\ncontainer = \"app\"\nstart = [\"/bin/sleep\", \"1000\"]\n\
+         health = [\"/bin/true\"]\nhealth_ms = 1000\n\n[prepare]\n",
+    );
+    assert_eq!(accepted(&beside).services.len(), 2);
+}
+
+/// An agent's configuration declares its server: a service with its own
+/// commands is refused at its `start`, the same bytes load as the
+/// operator's (ADR-097, D4).
+#[test]
+fn agent_declares_its_server() {
+    let policy = valid_policy();
+    assert!(load(&agent(&agent_valid()), &policy).is_ok());
+    let free = valid_with(EXCLUSION, "");
+    let detail = agent_refused_at(&free, &policy, "service[0].start");
+    assert!(detail.contains("ADR-097, D4"), "{detail}");
+    assert!(load(&operator(&free), &policy).is_ok());
+    // Also next to a declared server.
+    let beside = edit(
+        &agent_valid(),
+        "\n[prepare]\n",
+        "\n[[service]]\nname = \"cache\"\ncontainer = \"app\"\nstart = [\"/bin/sleep\", \"1000\"]\n\
+         health = [\"/bin/true\"]\nhealth_ms = 1000\n\n[prepare]\n",
+    );
+    agent_refused_at(&beside, &policy, "service[1].start");
+    assert!(load(&operator(&beside), &policy).is_ok());
+}
+
+/// An agent's `[data] environment` sets only `PGHOST`, `PGPORT`,
+/// `PGUSER` and `PGPASSWORD` (ADR-097, D4).
+#[test]
+fn agent_data_environment_keys() {
+    let policy = valid_policy();
+    let from = "environment = { PGUSER = \"postgres\" }";
+    let all = edit(
+        &agent_valid(),
+        from,
+        "environment = { PGHOST = \"127.0.0.1\", PGPORT = \"5432\", PGUSER = \"postgres\", \
+         PGPASSWORD = \"pw\" }",
+    );
+    assert!(load(&agent(&all), &policy).is_ok());
+    for key in [
+        "PGOPTIONS",
+        "PGDATA",
+        "LD_PRELOAD",
+        "PATH",
+        "PGSSLMODE",
+        "pghost",
+        "pguser",
+    ] {
+        let text = edit(
+            &agent_valid(),
+            from,
+            &format!("environment = {{ PGUSER = \"postgres\", {key} = \"x\" }}"),
+        );
+        let detail = agent_refused_at(&text, &policy, &format!("data.environment.{key}"));
+        assert!(detail.contains("ADR-097, D4"), "{detail}");
+        assert!(load(&operator(&text), &policy).is_ok(), "{key}");
+    }
+    // A key with a blank is no variable name for either origin.
+    let blank = edit(
+        &agent_valid(),
+        from,
+        "environment = { PGUSER = \"postgres\", \"PGUSER \" = \"x\" }",
+    );
+    agent_refused_at(&blank, &policy, "data.environment.");
+    assert!(load(&operator(&blank), &policy).is_err());
+}
+
+/// An agent's declared server waits at most the command bound:
+/// `health_ms` equal to `max_command.wall_ms` loads, one more is refused
+/// (ADR-072 D2, inclusive).
+#[test]
+fn agent_declared_server_health_ms_bound() {
+    let policy = valid_policy();
+    let wall = valid_max_command().wall_ms;
+    let at = edit(
+        &agent_valid(),
+        "health_ms = 60000",
+        &format!("health_ms = {wall}"),
+    );
+    assert!(load(&agent(&at), &policy).is_ok());
+    let over = edit(
+        &agent_valid(),
+        "health_ms = 60000",
+        &format!("health_ms = {}", wall + 1),
+    );
+    agent_refused_at(&over, &policy, "service[0].health_ms");
+}
+
+/// An agent's configuration runs no setup or data step in `[data]
+/// container` (ADR-097, D4).
+#[test]
+fn agent_steps_in_the_data_container() {
+    let policy = valid_policy();
+    for (from, at) in [
+        ("container = \"app\"\nrun = [\"/bin/cp\"", "setup.step[0]"),
+        (
+            "container = \"app\"\nrun = [\"/workspace/node_modules/.bin/migrate\"",
+            "data.step[0]",
+        ),
+    ] {
+        let text = edit(&agent_valid(), from, &from.replacen("\"app\"", "\"db\"", 1));
+        let detail = agent_refused_at(&text, &policy, at);
+        assert!(detail.contains("ADR-097, D4"), "{detail}");
+        assert!(load(&operator(&text), &policy).is_ok(), "{at}");
+    }
 }

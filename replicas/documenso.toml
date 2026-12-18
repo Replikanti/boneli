@@ -56,13 +56,14 @@ workspace_inodes = 100000
 tmp_bytes = 1073741824
 shm_bytes = 67108864
 
+# The runner starts the server from the image's programs (ADR-097):
+# initdb -U postgres --auth=trust, then postgres on 127.0.0.1:5432 with
+# its socket and data under /tmp, as the start command before it did.
 [[service]]
 name = "postgres"
 container = "db"
-start = ["/bin/sh", "-c", "/usr/lib/postgresql/15/bin/initdb --no-sync -U postgres --auth=trust >/tmp/initdb.log 2>&1 && exec /usr/lib/postgresql/15/bin/postgres -k /tmp -c listen_addresses=127.0.0.1 -c max_wal_size=128MB >/tmp/postgres.log 2>&1"]
-health = ["/usr/lib/postgresql/15/bin/pg_isready", "-h", "127.0.0.1", "-p", "5432"]
+postgresql = { bin = "/usr/lib/postgresql/15/bin", max_wal_size = "128MB" }
 health_ms = 120000
-environment = { PGDATA = "/tmp/pgdata" }
 
 # Every package the lockfile resolves is on registry.npmjs.org; Prisma
 # fetches its engines from binaries.prisma.sh. Nothing else: GitHub stays

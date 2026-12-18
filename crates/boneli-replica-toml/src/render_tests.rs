@@ -9,7 +9,7 @@ use boneli_app::{
     ReplicaConfig, ReplicaError,
 };
 
-use crate::config::{Config, LoadPolicy, MAX_CONFIG_BYTES, load};
+use crate::config::{Config, LoadPolicy, MAX_CONFIG_BYTES, ServerAuth, ServiceRun, load};
 use crate::render::{adopt, render, suite_infos};
 use crate::template::Piece;
 
@@ -210,7 +210,10 @@ fn render_round_trips_edge_values() {
     ));
     assert_eq!(suite.exclude[0][1].literal().as_deref(), Some("{x}"));
     assert!(config.prepare.egress.is_empty());
-    assert!(config.services[0].environment.0.is_empty());
+    assert!(matches!(
+        &config.services[0].run,
+        ServiceRun::Command { environment, .. } if environment.0.is_empty()
+    ));
     let text = round_trips(&config, &LoadPolicy::default(), "edge");
     // Controls are escaped, the rest kept.
     assert!(!text.chars().any(|c| c.is_control() && c != '\n'), "{text}");
@@ -219,6 +222,71 @@ fn render_round_trips_edge_values() {
     }
     assert!(text.contains(r#"environment = {}"#));
     assert!(text.contains("egress = []"));
+}
+
+/// A declared server round-trips with `trust` and `scram-sha-256`, with
+/// and without `max_wal_size`, next to a free-form service, written inline
+/// after `container` and with `auth` only when it is not `trust` (ADR-097,
+/// D1).
+#[test]
+fn render_round_trips_declared_server() {
+    let fixture = read("crates/boneli-acceptance/fixtures/replica-node/replica.toml");
+    let declared =
+        "postgresql = { bin = \"/usr/lib/postgresql/17/bin\", max_wal_size = \"128MB\" }";
+    assert!(fixture.contains(declared), "the fixture's declared server");
+    let free = "\n[[service]]\nname = \"cache\"\ncontainer = \"app\"\nstart = [\"/bin/sleep\", \"1000\"]\n\
+                health = [\"/bin/true\"]\nhealth_ms = 1000\n\n[prepare]\n";
+    for (server, password, auth, size) in [
+        (declared, "", ServerAuth::Trust, Some("128MB")),
+        (
+            "postgresql = { bin = \"/opt/pg/bin\" }",
+            "",
+            ServerAuth::Trust,
+            None,
+        ),
+        (
+            "postgresql = { bin = \"/usr/lib/postgresql/17/bin\", auth = \"scram-sha-256\", max_wal_size = \"1GB\" }",
+            ", PGPASSWORD = \"pw\"",
+            ServerAuth::ScramSha256,
+            Some("1GB"),
+        ),
+        (
+            "postgresql = { bin = \"/usr/lib/postgresql/17/bin\", auth = \"trust\" }",
+            "",
+            ServerAuth::Trust,
+            None,
+        ),
+    ] {
+        let text = fixture
+            .replacen(declared, server, 1)
+            .replacen(
+                "PGUSER = \"postgres\" }",
+                &format!("PGUSER = \"postgres\"{password} }}"),
+                1,
+            )
+            .replacen("\n[prepare]\n", free, 1);
+        let config = load(&operator(&text), &LoadPolicy::default())
+            .unwrap_or_else(|e| panic!("{server}: {e}"));
+        let ServiceRun::Postgresql(got) = &config.services[0].run else {
+            panic!("{server}: not declared");
+        };
+        assert_eq!(got.auth, auth, "{server}");
+        assert_eq!(got.max_wal_size.as_deref(), size, "{server}");
+        assert!(matches!(config.services[1].run, ServiceRun::Command { .. }));
+        let rendered = round_trips(&config, &LoadPolicy::default(), server);
+        let line = rendered
+            .lines()
+            .find(|l| l.starts_with("postgresql = "))
+            .expect("the declared server's line");
+        assert_eq!(
+            line.contains("auth"),
+            auth == ServerAuth::ScramSha256,
+            "{line}"
+        );
+        let at = |key: &str| rendered.find(key).expect(key);
+        assert!(at("container = \"db\"") < at("postgresql = "), "{rendered}");
+        assert!(at("postgresql = ") < at("health_ms = 120000"), "{rendered}");
+    }
 }
 
 /// The node fixture as an agent's configuration under the acceptance

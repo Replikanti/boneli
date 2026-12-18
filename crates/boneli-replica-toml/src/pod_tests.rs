@@ -69,8 +69,7 @@ shm_bytes = 67108864
 [[service]]
 name = "postgres"
 container = "db"
-start = ["/fake/postgres", "-c", "max_wal_size=128MB"]
-health = ["/fake/health"]
+postgresql = { bin = "/usr/lib/postgresql/17/bin", max_wal_size = "128MB" }
 health_ms = 1500
 
 [prepare]
@@ -118,7 +117,7 @@ url = "postgresql://postgres@127.0.0.1:5432/{database}"
 max_live_copies = 3
 
 [[data.step]]
-container = "db"
+container = "app"
 run = ["/fake/step", "--exit=0", "seed", "{seed_url}"]
 wall_ms = 60000
 output_bytes = 65536
@@ -229,6 +228,34 @@ fn edited(from: &str, to: &str) -> ReplicaConfig {
     let text = format!("{HEAD}{}", green_suites());
     assert!(text.contains(from), "{from}");
     operator(&text.replacen(from, to, 1))
+}
+
+/// [`HEAD`]'s declared server (ADR-097, D1).
+const DECLARED: &str =
+    "postgresql = { bin = \"/usr/lib/postgresql/17/bin\", max_wal_size = \"128MB\" }\n";
+
+/// The same service as the configuration's own commands, which only a
+/// plain `Agent` pod opens with (ADR-097, D3).
+const FREE_FORM: &str = "start = [\"/fake/postgres\", \"-c\", \"max_wal_size=128MB\"]\n\
+health = [\"/fake/health\"]\n";
+
+/// `text` with its declared server as a free-form service.
+fn free_form(text: &str) -> String {
+    assert!(text.contains(DECLARED), "the fixture's declared server");
+    text.replacen(DECLARED, FREE_FORM, 1)
+}
+
+/// [`edited`] on [`free_form`]'s text: the service, the data or both
+/// moved where a declared server cannot be.
+fn edited_free(from: &str, to: &str) -> ReplicaConfig {
+    let text = free_form(&format!("{HEAD}{}", green_suites()));
+    assert!(text.contains(from), "{from}");
+    operator(&text.replacen(from, to, 1))
+}
+
+/// A health try: the fake's own, or a declared server's `pg_isready`.
+fn is_health(program: &str) -> bool {
+    program == "/fake/health" || program.ends_with("/pg_isready")
 }
 
 fn knobs() -> Knobs {
@@ -668,7 +695,7 @@ const SCRATCH_DATA: [&str; 3] = ["/tmp/data", "/tmp/home/data", "/dev/shm/data"]
 /// on what it names.
 fn open_scratch() -> ReplicaConfig {
     let setup = r#""--exit=0", "setup-1""#;
-    let seed = "container = \"db\"\nrun = [\"/fake/step\", \"--exit=0\", \"seed\"";
+    let seed = "container = \"app\"\nrun = [\"/fake/step\", \"--exit=0\", \"seed\"";
     assert!(
         HEAD.contains(setup) && HEAD.contains(seed),
         "the fixture's steps"
@@ -1334,7 +1361,7 @@ fn data_plan_names_the_data_containers_image() {
             // service then runs outside `[data] container`, which only an
             // `Agent` pod without the tally's broker opens with (ADR-092,
             // D5).
-            edited("[data]\ncontainer = \"db\"", "[data]\ncontainer = \"app\""),
+            edited_free("[data]\ncontainer = \"db\"", "[data]\ncontainer = \"app\""),
             "linux/amd64",
             "library/node",
             image("node", '1').digest,
@@ -1752,7 +1779,7 @@ fn health_wait_ends_at_health_ms() {
         .filter_map(|c| match c {
             Call::Exec {
                 command, limits, ..
-            } if command.program == "/fake/health" => Some(limits.wall_ms),
+            } if is_health(&command.program) => Some(limits.wall_ms),
             _ => None,
         })
         .collect();
@@ -1790,7 +1817,7 @@ fn health_timeout_is_a_failed_try() {
         .filter_map(|c| match c {
             Call::Exec {
                 command, limits, ..
-            } if command.program == "/fake/health" => Some(limits),
+            } if is_health(&command.program) => Some(limits),
             _ => None,
         })
         .collect();
@@ -2433,7 +2460,7 @@ fn health_try_capped_at_ten_seconds() {
         .filter_map(|c| match c {
             Call::Exec {
                 command, limits, ..
-            } if command.program == "/fake/health" => Some(limits.wall_ms),
+            } if is_health(&command.program) => Some(limits.wall_ms),
             _ => None,
         })
         .collect();
@@ -4795,7 +4822,7 @@ fn code_checks_run_at_their_time() {
 #[test]
 fn verify_pod_refuses_a_service_beside_the_workspace() {
     let rig = Rig::new();
-    let config = edited(
+    let config = edited_free(
         "name = \"postgres\"\ncontainer = \"db\"",
         "name = \"postgres\"\ncontainer = \"app\"",
     );
@@ -5607,7 +5634,7 @@ fn tally_pods_reset_as_verify_pods() {
     assert!(report.green, "{report:?}");
     rig.pods.close(&pod).expect("close");
     // With a service in the first container: refused, no pod created.
-    let config = edited(
+    let config = edited_free(
         "name = \"postgres\"\ncontainer = \"db\"",
         "name = \"postgres\"\ncontainer = \"app\"",
     );
@@ -6908,14 +6935,14 @@ fn without_services() -> ReplicaConfig {
 /// step, and without the suites' database URL: the service has no
 /// `[data]`.
 fn without_data(checks: bool) -> ReplicaConfig {
-    let text = cut(&green_text(checks), "[data]", "[tests]");
+    let text = cut(&free_form(&green_text(checks)), "[data]", "[tests]");
     operator(&text.replace("{ DATABASE_URL = \"{database_url}\" }", "{}"))
 }
 
 /// [`green`] (with code checks when `checks`) with its data on the first
 /// container: the service runs outside `[data] container`.
 fn data_beside_the_service(checks: bool) -> ReplicaConfig {
-    let text = green_text(checks);
+    let text = free_form(&green_text(checks));
     let from = "[data]\ncontainer = \"db\"";
     assert!(text.contains(from));
     operator(&text.replacen(from, "[data]\ncontainer = \"app\"", 1))
@@ -6962,8 +6989,7 @@ fn verify_open_locks_before_setup() {
         }
     };
     let start = at(&|c| matches!(c, Call::Start { .. }));
-    let health =
-        last(&|c| matches!(c, Call::Exec { command, .. } if command.program == "/fake/health"));
+    let health = last(&|c| matches!(c, Call::Exec { command, .. } if is_health(&command.program)));
     let locked = at(&exec(is_lock));
     let setup = at(&word("setup-1"));
     let create = at(&word("CREATE DATABASE \"fake_seed\""));
@@ -7316,7 +7342,7 @@ fn sizing_reads_the_directory_after_health() {
     let read = execs.iter().position(is_directory_read).expect("the read");
     let health = execs
         .iter()
-        .rposition(|c| c.program == "/fake/health")
+        .rposition(|c| is_health(&c.program))
         .expect("health");
     let setup = execs
         .iter()
@@ -7355,4 +7381,280 @@ fn sizing_reads_the_directory_after_health() {
             .any(|c| c.program == "/fake/step")
     );
     assert_eq!(rig.sandbox.live_pods(), 0);
+}
+
+// ------------------------------------- the declared server (#330, ADR-097)
+
+/// Every way a pod of [`crate::pod`]'s `empties_scratch` opens, each of
+/// which must refuse `config` with a detail that starts with `why`, before
+/// any pod exists.
+fn refused_by_every_locked_pod(config: &ReplicaConfig, why: &str) {
+    let rig = Rig::new();
+    let prepared = rig.prepare(config).expect("prepare");
+    let creates = rig.sandbox.creates();
+    let refused = |got: Result<ReplicaPodId, ReplicaError>| {
+        assert!(
+            matches!(&got, Err(ReplicaError::Config { detail })
+                if detail.starts_with(why) && detail.ends_with("(ADR-097, D3)")),
+            "{why}: {got:?}"
+        );
+    };
+    refused(
+        rig.pods
+            .open(&prepared, Phase::Verify, &workspace(), Vec::new()),
+    );
+    refused(
+        rig.pods
+            .open_checked(&prepared, &workspace())
+            .map(|(pod, _)| pod),
+    );
+    refused(
+        rig.pods
+            .probe_checks(&prepared, &workspace(), &[])
+            .map(|_| ReplicaPodId::new(String::from("none"))),
+    );
+    refused(rig.pods.open(
+        &prepared,
+        Phase::Agent,
+        &workspace(),
+        vec![broker(TALLY_BROKER)],
+    ));
+    assert_eq!(rig.sandbox.creates(), creates, "no pod was created");
+}
+
+/// [`green_text`] with code checks, `from` replaced by `to`: a
+/// configuration `probe_checks` opens a pod of.
+fn edited_checked(from: &str, to: &str) -> ReplicaConfig {
+    let text = green_text(true);
+    assert!(text.contains(from), "{from}");
+    operator(&text.replacen(from, to, 1))
+}
+
+/// `config` opens as an `Agent` pod without the tally's broker, which is
+/// not locked, and runs no lock.
+fn opens_as_a_plain_agent_pod(config: &ReplicaConfig) -> Rig {
+    let rig = Rig::new();
+    let prepared = rig.prepare(config).expect("prepare");
+    let pod = rig
+        .pods
+        .open(
+            &prepared,
+            Phase::Agent,
+            &workspace(),
+            vec![broker("gateway")],
+        )
+        .expect("an Agent pod opens");
+    assert_eq!(lock_counts(&execs_since(&rig, 0)).0, 0);
+    rig.pods.close(&pod).expect("close");
+    rig.pods.release(&prepared).expect("release");
+    rig
+}
+
+/// A service the configuration starts with its own command, in `[data]
+/// container` and alone, as every shipped configuration had it before
+/// ADR-097: refused by a `Verify` pod through `open`, `open_checked` and
+/// `probe_checks`, and by a tally pod, with no pod created (ADR-097, D3).
+#[test]
+fn locked_pods_refuse_a_free_form_service() {
+    let config = operator(&free_form(&green_text(true)));
+    refused_by_every_locked_pod(
+        &config,
+        "service 0 is started by a command of the configuration",
+    );
+}
+
+/// The same configuration still opens as a plain `Agent` pod, which runs
+/// the configuration's own start command (ADR-097, D3).
+#[test]
+fn agent_pod_keeps_a_free_form_service() {
+    let rig = opens_as_a_plain_agent_pod(&operator(&free_form(&green_text(false))));
+    let starts: Vec<boneli_app::Command> = rig
+        .sandbox
+        .calls()
+        .into_iter()
+        .filter_map(|c| match c {
+            Call::Start { command, .. } => Some(command),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    assert_eq!(starts[0].program, "/fake/postgres");
+}
+
+/// A declared server is started by the runner: the data adapter's shell
+/// runs the fixed script in `[data] container` with the image's
+/// directory, the data role, `trust` and the server's options as
+/// arguments and `PGDATA` alone as its environment; its health tries are
+/// the image's `pg_isready` on 127.0.0.1:5432; the lock follows the last
+/// one (ADR-097, D2).
+#[test]
+fn declared_server_start_is_the_runners() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&green()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    let pod = rig
+        .pods
+        .open(&prepared, Phase::Verify, &workspace(), Vec::new())
+        .expect("open");
+    let calls = rig.sandbox.calls()[from..].to_vec();
+    let starts: Vec<(usize, &boneli_app::Command)> = calls
+        .iter()
+        .enumerate()
+        .filter_map(|(k, c)| match c {
+            Call::Start { command, .. } => Some((k, command)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(starts.len(), 1, "{calls:?}");
+    let (at, start) = starts[0];
+    assert_eq!(start.container.as_str(), "db");
+    assert_eq!(start.program, SHELL);
+    assert_eq!(
+        start.args,
+        [
+            "-c",
+            crate::server_start::SERVER_SCRIPT,
+            "boneli-server",
+            "/usr/lib/postgresql/17/bin",
+            "postgres",
+            "trust",
+            "",
+            "-c",
+            "max_wal_size=128MB",
+        ]
+    );
+    assert_eq!(
+        start.environment,
+        [(String::from("PGDATA"), String::from("/tmp/pgdata"))]
+    );
+    let health: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter_map(|(k, c)| match c {
+            Call::Exec { command, .. } if is_health(&command.program) => {
+                assert_eq!(command.container.as_str(), "db");
+                assert_eq!(command.program, "/usr/lib/postgresql/17/bin/pg_isready");
+                assert_eq!(command.args, ["-h", "127.0.0.1", "-p", "5432"]);
+                assert_eq!(command.environment, start.environment);
+                Some(k)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(!health.is_empty() && health[0] > at, "{calls:?}");
+    let locked = calls
+        .iter()
+        .position(|c| matches!(c, Call::Exec { command, .. } if is_lock(command)))
+        .expect("the lock");
+    assert_eq!(locked, health[health.len() - 1] + 1, "{calls:?}");
+    rig.pods.close(&pod).expect("close");
+}
+
+/// With `scram-sha-256` the start carries the data role's password from
+/// `[data] environment` as its fourth argument, and nothing else differs
+/// (ADR-097, D2).
+#[test]
+fn declared_server_start_with_a_password() {
+    let text = green_text(false)
+        .replacen(
+            "max_wal_size = \"128MB\" }",
+            "max_wal_size = \"128MB\", auth = \"scram-sha-256\" }",
+            1,
+        )
+        .replacen(
+            "environment = { PGUSER = \"postgres\" }",
+            "environment = { PGUSER = \"postgres\", PGPASSWORD = \"pw-1\" }",
+            1,
+        );
+    let rig = Rig::new();
+    rig.open(&operator(&text)).expect("open");
+    let start = rig
+        .sandbox
+        .calls()
+        .into_iter()
+        .find_map(|c| match c {
+            Call::Start { command, .. } => Some(command),
+            _ => None,
+        })
+        .expect("the start");
+    assert_eq!(
+        &start.args[3..7],
+        [
+            "/usr/lib/postgresql/17/bin",
+            "postgres",
+            "scram-sha-256",
+            "pw-1"
+        ]
+    );
+}
+
+/// A locked pod allows only `PGHOST`, `PGPORT`, `PGUSER` and `PGPASSWORD`
+/// in `[data] environment`, the variables the runner's own commands in
+/// the database container run with (ADR-097, D3); a plain `Agent` pod
+/// keeps any.
+#[test]
+fn locked_pod_data_environment_keys() {
+    let from = "environment = { PGUSER = \"postgres\" }";
+    for key in [
+        "PGOPTIONS",
+        "LD_PRELOAD",
+        "PGDATA",
+        "PGSERVICEFILE",
+        "pguser",
+    ] {
+        let config = edited_checked(
+            from,
+            &format!("environment = {{ PGUSER = \"postgres\", {key} = \"x\" }}"),
+        );
+        refused_by_every_locked_pod(
+            &config,
+            &format!("[data] environment sets {key}, and a pod that locks"),
+        );
+        opens_as_a_plain_agent_pod(&config);
+    }
+    let allowed = edited(
+        from,
+        "environment = { PGHOST = \"127.0.0.1\", PGPORT = \"5432\", PGUSER = \"postgres\", \
+         PGPASSWORD = \"pw\" }",
+    );
+    let rig = Rig::new();
+    rig.open(&allowed).expect("the four keys open a Verify pod");
+}
+
+/// A setup or data step in `[data] container` refuses a locked pod, by
+/// its path, with no pod created (ADR-097, D3); a plain `Agent` pod keeps
+/// it.
+#[test]
+fn locked_pod_refuses_steps_in_the_data_container() {
+    let data_step = "container = \"app\"\nrun = [\"/fake/step\", \"--exit=0\", \"seed\"";
+    let setup_step = "container = \"app\"\nrun = [\"/fake/step\", \"--exit=0\", \"setup-2\"";
+    for (from, at) in [(data_step, "data.step[0]"), (setup_step, "setup.step[1]")] {
+        let config = edited_checked(from, &from.replacen("\"app\"", "\"db\"", 1));
+        refused_by_every_locked_pod(
+            &config,
+            &format!("{at} is a setup or data step in [data] container \"db\""),
+        );
+        opens_as_a_plain_agent_pod(&config);
+    }
+}
+
+/// A configuration with no service and no `[data]`, Twenty's shape,
+/// opens a locked pod: nothing is started and nothing is locked.
+#[test]
+fn locked_pod_without_services_opens() {
+    let text = cut(
+        &cut(&green_text(false), "[[service]]", "[prepare]"),
+        "[data]",
+        "[tests]",
+    )
+    .replace("{ DATABASE_URL = \"{database_url}\" }", "{}");
+    let rig = Rig::new();
+    rig.open(&operator(&text)).expect("open");
+    assert!(
+        !rig.sandbox
+            .calls()
+            .iter()
+            .any(|c| matches!(c, Call::Start { .. }))
+    );
+    assert_eq!(lock_counts(&execs_since(&rig, 0)), (0, 0, 0));
 }

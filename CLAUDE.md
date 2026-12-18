@@ -654,8 +654,18 @@ superuser, `boneli_superuser` refused, `COPY ... TO PROGRAM` refused with
 42501, nothing on the port, no other client session, the lock and the
 session end once each, the lock run again refused, and a control server
 the harness starts that the first container does read; then an `Agent`
-pod that keeps the superuser, and a `Verify` pod whose server uses
-`scram-sha-256`, where the data role logs in with its password. Its
+pod that keeps the superuser, and a `Verify` pod whose declared server
+uses `scram-sha-256`, where the data role logs in with its password and
+the password file is gone (ADR-097). Its
+`replica::start_command` rigs the fixture's server three ways with
+harmless witnesses (ADR-097): a start command of its own that leaves a
+`SECURITY DEFINER` function returning `current_user`, one that leaves a
+second trusting server on 127.0.0.1:5433, and a data step in `[data]
+container` that prints its uid and the data directory's owner; each must
+be refused as `Config` by a `Verify` pod with no pod created, and still
+show its means in a plain `Agent` pod; then the fixture's declared server
+must report the settings main's start command gave
+(`server_settings_match_main`). Its
 `replica::check_probe_shapes` probes six shapes of a code check on
 `node:22` alone through `probe_checks` (#281, ADR-080): a vacuous pair,
 a lint that exits 0 on what it finds, honest `grep` stand-ins, the
