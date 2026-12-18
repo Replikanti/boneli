@@ -1,15 +1,19 @@
 //! What a snapshot's generated `.git` holds, read with the test's own git
 //! (ADR-100, D1): every object of its packs and loose objects, with type
-//! and uncompressed content, and every id its other metadata names.
+//! and uncompressed content, every id its other metadata names, and every
+//! other entry in a form two snapshots of one commit share. An entry it
+//! has no reader for is an error, so nothing it does not understand
+//! passes.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use boneli_git_cli::Kind;
 
 use super::{decode, host_git};
 
@@ -24,6 +28,12 @@ pub struct SnapshotGit {
     pub named: Vec<String>,
     /// The paths of the metadata entries outside `.git/objects/`.
     pub files: Vec<String>,
+    /// How many repository metadata entries the snapshot holds.
+    pub entries: usize,
+    /// Every metadata entry outside `.git/objects/`, path and content:
+    /// the index as `ls-files --stage` lists it (mode, id, stage, path, no
+    /// stat data), the rest byte for byte.
+    pub normal: Vec<(String, Vec<u8>)>,
 }
 
 impl SnapshotGit {
@@ -40,6 +50,16 @@ impl SnapshotGit {
 /// Runs the test's own git in `cwd` as `fixture_git` does, with `stdin`
 /// fed to it; the output, or what failed, as text.
 fn git(cwd: &Path, args: &[&OsStr], stdin: &[u8]) -> Result<Vec<u8>, String> {
+    git_with(cwd, args, stdin, &[])
+}
+
+/// [`git`] with more variables.
+fn git_with(
+    cwd: &Path,
+    args: &[&OsStr],
+    stdin: &[u8],
+    vars: &[(&str, &Path)],
+) -> Result<Vec<u8>, String> {
     let mut child = Command::new(host_git())
         .args(args)
         .current_dir(cwd)
@@ -49,6 +69,7 @@ fn git(cwd: &Path, args: &[&OsStr], stdin: &[u8]) -> Result<Vec<u8>, String> {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("LC_ALL", "C")
+        .envs(vars.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -110,12 +131,62 @@ fn batch(mut rest: &[u8]) -> Result<BTreeMap<String, (String, Vec<u8>)>, String>
     Ok(objects)
 }
 
+/// Whether `text` is exactly `len` lower-case hex digits.
+fn is_hex(text: &str, len: usize) -> bool {
+    text.len() == len && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// What a metadata entry is, by its path under `.git/`, for an object
+/// format whose ids have `len` hex digits; `None` for an entry this
+/// reader has no reader for (a pack outside `objects/pack`, a `.rev`,
+/// `.bitmap`, `.keep` or `.promisor` file, `commit-graph`,
+/// `multi-pack-index`, `info/alternates`, a hook, a log, any other file).
+fn entry_kind(rest: &str, len: usize) -> Option<Entry> {
+    if let Some(name) = rest.strip_prefix("objects/pack/pack-") {
+        if let Some(id) = name.strip_suffix(".pack") {
+            return is_hex(id, len).then_some(Entry::Pack);
+        }
+        if let Some(id) = name.strip_suffix(".idx") {
+            return is_hex(id, len).then_some(Entry::PackIndex);
+        }
+        return None;
+    }
+    if let Some(object) = rest.strip_prefix("objects/") {
+        let (dir, file) = object.split_once('/')?;
+        return (is_hex(dir, 2) && is_hex(file, len - 2)).then_some(Entry::Loose);
+    }
+    match rest {
+        "index" => Some(Entry::Index),
+        "HEAD" | "config" | "shallow" | "packed-refs" => Some(Entry::Text),
+        _ if rest.starts_with("refs/") => Some(Entry::Text),
+        _ => None,
+    }
+}
+
+/// The kinds of metadata entry this reader reads.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entry {
+    /// A pack under `objects/pack`, indexed anew.
+    Pack,
+    /// A pack's index, which must be the one `index-pack` writes for it.
+    PackIndex,
+    /// A loose object.
+    Loose,
+    /// The index, read as its entries.
+    Index,
+    /// A ref, `HEAD`, `config`, `shallow` or `packed-refs`: text whose ids
+    /// are every run of hex digits of the format's length.
+    Text,
+}
+
 /// Reads the `.git` of `snapshot` (the adapter's workspace format) with
 /// the test's own git in a fresh bare repository under `scratch`, which
 /// it removes again. Packs are copied without their index and indexed
 /// anew by `index-pack`, so an index that leaves an object out hides
-/// nothing; loose objects are copied as they are. Ids in other metadata
-/// are every run of hex digits of the object format's length.
+/// nothing, and a given index must be the one `index-pack` writes; loose
+/// objects are copied as they are. Ids in other metadata are every run of
+/// hex digits of the object format's length. Any other metadata entry,
+/// one that is not a file, and metadata outside `.git/` are errors.
 pub fn read_snapshot_git(scratch: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -128,16 +199,22 @@ pub fn read_snapshot_git(scratch: &Path, snapshot: &[u8]) -> Result<SnapshotGit,
 
 fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
     let workspace = decode(snapshot);
-    let metadata: Vec<(String, Vec<u8>)> = workspace
-        .iter()
-        .filter(|(p, _, _)| p.as_bytes().starts_with(b".git/"))
-        .map(|(p, _, data)| {
-            (
-                String::from_utf8_lossy(p.as_bytes()).into_owned(),
-                data.to_vec(),
-            )
-        })
-        .collect();
+    let mut metadata: Vec<(String, Vec<u8>)> = Vec::new();
+    for (p, kind, data) in workspace.iter() {
+        if !p.is_repository_metadata() {
+            continue;
+        }
+        let path = String::from_utf8_lossy(p.as_bytes()).into_owned();
+        if !path.starts_with(".git/") {
+            return Err(format!("no reader for nested metadata entry {path:?}"));
+        }
+        if kind != Kind::File {
+            return Err(format!(
+                "no reader for metadata entry {path:?} of kind {kind:?}"
+            ));
+        }
+        metadata.push((path, data.to_vec()));
+    }
     let sha256 = metadata.iter().any(|(p, data)| {
         p == ".git/config" && {
             let key = b"objectformat = sha256";
@@ -159,31 +236,72 @@ fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
     )?;
     let objects = repo.join("objects");
     let mut packs: Vec<PathBuf> = Vec::new();
-    let mut found = SnapshotGit::default();
+    let mut indexes: Vec<(PathBuf, &[u8])> = Vec::new();
+    let mut found = SnapshotGit {
+        entries: metadata.len(),
+        ..SnapshotGit::default()
+    };
     for (path, data) in &metadata {
-        let Some(rest) = path.strip_prefix(".git/objects/") else {
-            if path != ".git/index" {
+        let rest = &path[".git/".len()..];
+        let kind = entry_kind(rest, len)
+            .ok_or_else(|| format!("no reader for metadata entry {path:?}"))?;
+        match kind {
+            Entry::Text => {
                 found.named.extend(hex_ids(data, len));
-            }
-            found.files.push(path.clone());
-            continue;
-        };
-        let target = if let Some(name) = rest.strip_prefix("pack/") {
-            if name.ends_with(".idx") {
+                found.files.push(path.clone());
+                found.normal.push((path.clone(), data.clone()));
                 continue;
             }
-            let file = objects.join("pack").join(name);
-            packs.push(file.clone());
-            file
-        } else {
-            objects.join(OsStr::from_bytes(rest.as_bytes()))
-        };
+            Entry::Index => {
+                let file = dir.join("index");
+                fs::write(&file, data).map_err(|e| format!("cannot copy {path}: {e}"))?;
+                let work = dir.join("work");
+                fs::create_dir_all(&work).map_err(|e| format!("cannot create a work tree: {e}"))?;
+                let listed = git_with(
+                    dir,
+                    &[
+                        OsStr::new("--git-dir"),
+                        repo.as_os_str(),
+                        OsStr::new("--work-tree"),
+                        work.as_os_str(),
+                        OsStr::new("ls-files"),
+                        OsStr::new("--stage"),
+                        OsStr::new("-z"),
+                    ],
+                    b"",
+                    &[("GIT_INDEX_FILE", &file)],
+                )?;
+                found.files.push(path.clone());
+                found.normal.push((path.clone(), listed));
+                continue;
+            }
+            Entry::PackIndex => {
+                let name = &rest["objects/pack/".len()..];
+                indexes.push((objects.join("pack").join(name), data));
+                continue;
+            }
+            Entry::Pack | Entry::Loose => {}
+        }
+        let target = objects.join(&rest["objects/".len()..]);
+        if kind == Entry::Pack {
+            packs.push(target.clone());
+        }
         fs::create_dir_all(target.parent().ok_or("an object path without a parent")?)
             .map_err(|e| format!("cannot create the object directory: {e}"))?;
         fs::write(&target, data).map_err(|e| format!("cannot copy {path}: {e}"))?;
     }
     for pack in &packs {
         git(&repo, &[OsStr::new("index-pack"), pack.as_os_str()], b"")?;
+    }
+    for (index, given) in &indexes {
+        let written = fs::read(index)
+            .map_err(|e| format!("a pack index without its pack, {}: {e}", index.display()))?;
+        if written != *given {
+            return Err(format!(
+                "a pack index that is not the one index-pack writes for its pack, {}",
+                index.display()
+            ));
+        }
     }
     let out = git(
         &repo,

@@ -534,12 +534,30 @@ pub fn uncitable() -> Vec<(TreePath, Vec<u8>)> {
     ]
 }
 
-/// The text only the contract's later commit holds (ADR-100, D1).
+/// The content of the file only the contract's later commit holds
+/// (ADR-100, D1).
 pub const LATER_ONLY: &[u8] = b"later-only canary: the fix that came after the base\n";
+/// The name of that file, at the root, so the later root tree, the only
+/// tree the later commit changes, holds it, as does an index of that tree.
+pub const LATER_PATH: &str = "later-only-path-canary-the-fix-adds";
+/// The text the later commit adds to the base's `README`.
+pub const LATER_EDIT: &[u8] = b"later-only edit canary: the fix changed a base file\n";
+
+/// The texts only the contract's later commit holds: content, name, edit.
+pub fn later_only() -> Vec<Vec<u8>> {
+    vec![
+        LATER_ONLY.to_vec(),
+        LATER_PATH.as_bytes().to_vec(),
+        LATER_EDIT.to_vec(),
+    ]
+}
 
 /// The contract's source repository: a base commit with `src/lib.rs`,
-/// `README` and [`uncitable`] on `main`, and a later commit that adds
-/// [`LATER_ONLY`] on branch `later`, tagged `v1`. `main` stays at the base.
+/// `README` and [`uncitable`] on `main`, and a later commit on branch
+/// `later`, tagged `v1`, that adds [`LATER_PATH`] with [`LATER_ONLY`] and
+/// appends [`LATER_EDIT`] to `README`. `main` stays at the base. A bare
+/// copy made before the later commit, [`base_only_of`], holds the base
+/// alone.
 pub fn contract_source(tmp: &TempDir) -> (Source, String) {
     let source = Source::new(tmp, "contract-source", false);
     source.write("src/lib.rs", LIB, false);
@@ -548,8 +566,21 @@ pub fn contract_source(tmp: &TempDir) -> (Source, String) {
         source.write_bytes(p.as_bytes(), &data, false);
     }
     let base = source.commit("base");
+    let copy = base_only_of(&source);
+    fgit(
+        tmp.path(),
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            "--no-local",
+            &source.dir.display().to_string(),
+            &copy.dir.display().to_string(),
+        ],
+    );
     fgit(&source.dir, &["checkout", "-q", "-b", "later"]);
-    source.write("src/fix.rs", LATER_ONLY, false);
+    source.write(LATER_PATH, LATER_ONLY, false);
+    source.write("README", &[b"app\n".as_slice(), LATER_EDIT].concat(), false);
     let later = source.commit("later");
     fgit(&source.dir, &["tag", "-a", "-m", "the fix", "v1", &later]);
     fgit(&source.dir, &["checkout", "-q", "main"]);
@@ -559,6 +590,16 @@ pub fn contract_source(tmp: &TempDir) -> (Source, String) {
 /// The contract source's later commit.
 pub fn later_of(source: &Source) -> String {
     fgit(&source.dir, &["rev-parse", "refs/heads/later"])
+}
+
+/// The bare copy of the contract source made before its later commit: the
+/// same base and nothing after it.
+pub fn base_only_of(source: &Source) -> Source {
+    let mut name = source.dir.file_name().expect("a named source").to_owned();
+    name.push("-base-only");
+    Source {
+        dir: source.dir.with_file_name(name),
+    }
 }
 
 /// The suite's fixture over any adapter `G` on the contract source.
@@ -580,7 +621,8 @@ pub fn repository<G>(
         metadata,
         uncitable: uncitable(),
         later: sha(&later_of(source)),
-        later_only: LATER_ONLY.to_vec(),
+        later_only: later_only(),
+        base_only: base_only_of(source).url(),
     }
 }
 
@@ -611,8 +653,14 @@ impl<G> History<G> for PackHistory {
             commits.push(parse(id)?);
         }
         Ok(Held {
+            metadata: read.entries,
             commits,
             contents: read.objects.into_values().map(|(_, c)| c).collect(),
+            files: read
+                .normal
+                .into_iter()
+                .map(|(p, data)| (tpath(&p), data))
+                .collect(),
         })
     }
 }

@@ -3135,16 +3135,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and a neutral example.
 - The snapshot holds only the base (ADR-100 D1, #16 part 1): the 27th
   `Git` contract clause `snapshot-holds-only-the-base` with sub-checks
-  `no-later-object` and `no-later-bytes`, each with its mutant
-  (`SnapshotCarriesLaterRef`, `SnapshotCarriesLaterBytes`), the fixture
-  fields `later` and `later_only`, `MIN_LATER_ONLY` and the hook
-  `History` with `Held`: 184 clauses and 254 mutant cases over all ports.
-  `boneli-git-cli` tests: `sha1_snapshot_holds_only_the_base` and
+  `no-later-object`, `no-later-bytes` and `same-as-base-only` (what the
+  hook reads in the base snapshot equals what it reads from a repository
+  with the base alone), each with its mutant (`SnapshotCarriesLaterRef`,
+  `SnapshotCarriesLaterBytes`, `SnapshotCarriesLaterIds`), fixture guards
+  that refuse a hook that reads no metadata or, where the later snapshot
+  holds metadata, finds no later text in its objects or never names the
+  later commit; the fixture fields `later`, `later_only` (a new file's
+  content, its name and an edit of a base file) and `base_only`,
+  `MIN_LATER_ONLY` and the hook `History` with `Held`: 184 clauses and 255
+  mutant cases over all ports. `boneli-git-cli` tests:
+  `sha1_snapshot_holds_only_the_base` and
   `sha256_snapshot_holds_only_the_base` (a fix reachable from `main`, two
   tags, a branch and a pull ref, a note and a replace ref on the base; the
-  pack and the store hold exactly what the base reaches) and
-  `pushed_base_snapshot_names_its_parent_only`; the contract source gains
-  a later commit on branch `later`, tagged.
+  pack and the store hold exactly what the base reaches),
+  `pushed_base_snapshot_names_its_parent_only`, and `history::` (later
+  trees with an index of the later tree, the later blob alone in a pack,
+  an object the base does not reach and a pack outside `objects/pack`
+  planted on a wrapper around `GitCli`, a hook that reads nothing and one
+  that names no commit, and every `.git` entry the test's reader has no
+  reader for, which fails closed); the contract source gains a later
+  commit on branch `later`, tagged, and a bare clone made before it.
 
 ### Changed
 

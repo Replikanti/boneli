@@ -57,38 +57,70 @@ what the base reaches inside the shallow boundary. New is that every `Git`
 adapter is bound to it:
 
 - **Contract clause** `snapshot-holds-only-the-base`, the 27th of the
-  `Git` suite (ADR-004), with two sub-checks, each with its own mutant in
-  `boneli-replay-check`:
-  - `no-later-object`: every commit id the base snapshot's repository
-    metadata names (the commit objects it holds, the ids its refs and its
-    shallow list name, and the target of every tag object it holds) is
-    the base;
-  - `no-later-bytes`: the fixture's `later_only`, a text only the later
-    commit's tree holds, occurs neither in the snapshot's bytes nor in the
-    uncompressed content of any object the snapshot holds.
+  `Git` suite (ADR-004), with three sub-checks, in this order, each with
+  its own mutant in `boneli-replay-check`:
+  - `no-later-object`: every commit id the hook reads in the base
+    snapshot's repository metadata (the commit objects it holds, the ids
+    its refs and its shallow list name, and the target of every tag
+    object it holds) is the base;
+  - `no-later-bytes`: no text of the fixture's `later_only` occurs in the
+    base snapshot's bytes or in the uncompressed content of any object
+    the hook reads in it;
+  - `same-as-base-only`: what the hook reads in the base snapshot (the
+    number of metadata entries, the commits named, the object contents
+    and every other metadata entry, compared as sorted lists) equals what
+    it reads in the base snapshot fetched from the fixture's `base_only`,
+    a second repository that holds the same base commit and nothing after
+    it. A tree or an index of the later commit, or an object that names
+    its blobs by id, carries no commit id and need not carry a text of
+    the fix; this sub-check is what refuses it, and it states D1 as a
+    difference: the base snapshot holds what a repository without the
+    later commit would give, no more.
 
   The fixture `Repository` gains `later` (a commit the repository holds
-  after the base) and `later_only` (at least `MIN_LATER_ONLY` = 32 bytes).
-  A shorter text, a word or a number, can occur in a snapshot that holds
-  nothing of the later commit (inside a base file, or in a pack's
-  compressed bytes) and fail an adapter that is right; a 32-byte text
-  written for the fixture does not occur there by chance (a given 32-byte
-  string shows up in n random bytes with probability below n / 2^256), and
-  it still fits on one line of a fixture file. Fixture guards come first,
-  each a `fixture:` violation: `later` is not the base, `later_only` is
-  long enough, the later commit's own snapshot holds `later_only` where the
-  clause looks, and a hook that names commits in it names the later one;
-  otherwise the clause could not see what it checks.
-- **Hook** `History<G>`: `held(adapter, snapshot) -> Held { commits,
-  contents }`. Only an adapter's own test can read its snapshot's
-  metadata, as with `Tripwire` and `Remote`. `GitCli`'s test copies the
-  snapshot's packs (without their index) and loose objects into a scratch
-  bare repository of the test's own git, indexes each pack anew with
-  `index-pack` (so an index that leaves an object out hides nothing),
-  lists and reads every object with `cat-file --batch-all-objects
-  --batch`, and adds every id that the other metadata (refs, `shallow`,
-  any other file but the index) names. `MemoryGit`'s hook reports nothing
-  and fails on a snapshot that holds metadata, which it could not read.
+  after the base), `later_only` (texts only the later commit holds, each
+  at least `MIN_LATER_ONLY` = 32 bytes: the content of a file it adds,
+  that file's name, and a text it writes into a base file, so that its
+  new blobs, the trees it changes and an index read from its tree each
+  hold one) and `base_only`. A shorter text, a word or a number, can
+  occur in a snapshot that holds nothing of the later commit (inside a
+  base file, or in a pack's compressed bytes) and fail an adapter that is
+  right; a 32-byte text written for the fixture does not occur there by
+  chance (a given 32-byte string shows up in n random bytes with
+  probability below n / 2^256), and it still fits on one line of a
+  fixture file. Fixture guards come first, each a `fixture:` violation,
+  because without them the clause could not see what it checks: `later`
+  is not the base; `base_only` is not the repository and a fetch of
+  `later` from it fails; `later_only` is not empty and every text is long
+  enough; a hook answer that reports no metadata lists no commit, object
+  or entry; the later commit's snapshot with the fixture's `metadata`
+  entries planted (through `edit`) is either an error of the hook or an
+  answer that reports metadata and differs from the answer without them;
+  and if the hook reports metadata in the later commit's own snapshot,
+  every text of `later_only` is in an object it reads there and it names
+  the later commit, else every text is in that snapshot's bytes. So a
+  hook that reads nothing is refused on any adapter, and an empty answer
+  passes only for a snapshot that holds no metadata.
+- **Hook** `History<G>`: `held(adapter, snapshot) -> Held { metadata,
+  commits, contents, files }`. Only an adapter's own test can read its
+  snapshot's metadata, as with `Tripwire` and `Remote`, and a hook fails
+  on any metadata entry it has no reader for. `GitCli`'s test reads the
+  snapshot's `.git` in a scratch bare repository of the test's own git: a
+  pack under `objects/pack` is copied without its index and indexed anew
+  with `index-pack` (so an index that leaves an object out hides
+  nothing), and a given index must be byte for byte the one `index-pack`
+  writes; loose objects are copied; every object is read with `cat-file
+  --batch-all-objects --batch`; `HEAD`, `config`, `shallow`,
+  `packed-refs` and refs are kept byte for byte and every run of hex
+  digits of the format's length in them counts as a named id; the index
+  is kept as `ls-files --stage` lists it (mode, id, stage, path, no stat
+  data). Any other entry under `.git/` (a pack elsewhere, `.rev`,
+  `.bitmap`, `.keep`, `.promisor`, `commit-graph`, `multi-pack-index`,
+  `info/alternates`, a hook, a log), an entry that is not a file and
+  metadata outside `.git/` are errors. `MemoryGit`'s hook reports nothing
+  and fails on a snapshot that holds metadata, which it could not read;
+  its snapshot never does. `GitCli`'s base-only source is a bare clone of
+  the contract source made before the later commit.
 - **Adapter tests on real git**, in both object formats: a source whose
   fix after the base is reachable from `main`, a lightweight and an
   annotated tag, a branch and a pull ref, with a note on the base and a
@@ -115,18 +147,33 @@ operator writes, never for a ticket's repository: ADR-010 D5 keeps
 
 ## Consequences
 
-- Every `Git` adapter now proves on its own fixture that a later commit
-  stays out of the base's snapshot; a change to `GitCli`'s fetch or pack
-  that lets one in fails `cargo test` (shown on this part's pull request
-  with a fetch without `--depth=1`, a fetch with `--tags`, a pack of every
-  ref, and a pack of a tag's tree alone, whose text only the decompressed
-  object shows).
+- Every `Git` adapter now proves on its own fixture that the base's
+  snapshot holds what a repository without the later commit would give
+  and nothing of the later commit's commits or texts; a change to
+  `GitCli`'s fetch or pack that lets the later commit in fails `cargo
+  test` (shown on this part's pull request with a fetch without
+  `--depth=1`, a fetch with `--tags`, a pack of every ref, and a pack of
+  a tag's tree alone, whose text only the decompressed object shows).
+  `GitCli`'s tests plant each leak the clause names on a wrapper around
+  the adapter and require the sub-check that refuses it: the later
+  commit's trees in a pack with an index of its tree (`no-later-bytes`),
+  its trees alone and its new blob alone, compressed
+  (`no-later-bytes` in a held object), an object the base does not reach
+  (`same-as-base-only`) and a full pack stored as `.git/later.pack` (the
+  hook's error); and they run the suite with a hook that reads nothing
+  and with one that names no commit, both `fixture:` violations.
+- The clause cannot tell a hook that fails on the planted entries and
+  still reports no metadata in the adapter's own snapshots from a hook
+  that reads an adapter without metadata; the planted check refuses a
+  hook that reads nothing, not one written to deceive it. The hook is the
+  adapter's own test code, as `Tripwire` and `Remote` are.
 - The `Git` suite takes a sixth argument, the `History` hook; every caller
   of `contract::git::run` passes one. The suite has 27 clauses; over all
-  ports, 184 clauses and 254 mutant cases.
+  ports, 184 clauses and 255 mutant cases.
 - `GitCli`'s contract source gains a later commit on a branch `later`
-  with an annotated tag; `main` stays at the base, so the tests that read
-  `main` are unchanged.
+  with an annotated tag, which adds a file at the root and appends a line
+  to `README`, and a bare clone made before it; `main` stays at the base,
+  so the tests that read `main` are unchanged.
 - The clause pins the snapshot, which is what the agent gets. The store
   is runner-side and is pinned by the adapter's own tests, not by the
   clause: a store that kept more than the base would be harmless to the
@@ -138,7 +185,14 @@ operator writes, never for a ticket's repository: ADR-010 D5 keeps
 - **Search the snapshot's bytes only.** Works for `MemoryGit`, whose
   snapshot is the tree, but proves nothing for a compressed pack: the
   pack-of-a-tree break above passes a byte search and fails only the
-  decompressed check. Rejected.
+  decompressed check, as `later_blob_in_a_pack_is_found_decompressed`
+  pins. Rejected.
+- **Canaries only, no comparison with a base-only repository.** A canary
+  name in every tree the later commit changes would catch its trees, but
+  not an object that names its content by id alone, and it binds the
+  fixture's shape rather than D1. The comparison needs one more fixture
+  repository, which both fixtures make cheaply. Rejected; the canaries
+  stay as a second line.
 - **Pin the mechanism in `GitCli`'s tests only, no clause.** Would leave
   every other adapter (a future library-based one) free of the guarantee
   the benchmark rests on. Rejected: ports carry their guarantees in their
