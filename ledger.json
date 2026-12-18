@@ -319,11 +319,11 @@
    "title": "Playbook format: id, content-hash version, stage, loaded by the CLI from a local directory",
    "epic": 25,
    "order": 18,
-   "state": "pr-review",
+   "state": "done",
    "owner": null,
    "pr": 361,
    "note": "PR #361 open",
-   "updated_at": "2026-12-18T15:02:06+00:00",
+   "updated_at": "2026-12-18T21:43:31+00:00",
    "priority": "P1",
    "size": "small",
    "deps": [
@@ -3875,14 +3875,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T04:26:12+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "cd2ea30c",
-   "note": "PR 2 of 7 merged (#346); PR 3 (agent jobs in replica pods) next"
-  },
-  {
    "at": "2026-12-18T06:22:21+00:00",
    "issue": 32,
    "from": "implementing",
@@ -4273,10 +4265,17 @@
    "to": "pr-review",
    "by": "cd2ea30c",
    "note": "PR 4 of 7 (#361): review capped (3), QA ship-it; doc-only ADR fix pushing, 2 hardening items carried to PR 5"
+  },
+  {
+   "at": "2026-12-18T21:43:31+00:00",
+   "issue": 11,
+   "from": "pr-review",
+   "to": "done",
+   "by": "cd2ea30c",
+   "note": null
   }
  ],
  "open": [
-  11,
   15,
   16,
   20,
@@ -4307,7 +4306,7 @@
   360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T21:23:55+00:00",
+ "updated_at": "2026-12-18T21:43:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
