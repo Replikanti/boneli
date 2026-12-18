@@ -1280,6 +1280,72 @@ fn a_failed_cleanup_keeps_the_first_origin() {
     assert_eq!(host.pod_dirs(), 0, "no pod is left");
 }
 
+/// The value of `key` in a flat keyed file such as `cpu.stat`: the one
+/// line whose first word is exactly `key`, then one space and plain
+/// digits. A missing, repeated or malformed line is `None`, never 0, so a
+/// wait on it fails closed.
+fn cpu_stat_value(text: &str, key: &str) -> Option<u64> {
+    let mut lines = text
+        .split('\n')
+        .filter(|l| l.split_ascii_whitespace().next() == Some(key));
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return None;
+    };
+    let digits = line.strip_prefix(key)?.strip_prefix(' ')?;
+    let plain = (1..=20).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+    plain.then(|| digits.parse().ok()).flatten()
+}
+
+#[test]
+fn cpu_stat_value_reads_the_exact_key() {
+    let stat = "usage_usec 112495\nuser_usec 109594\nsystem_usec 2901\n\
+                nr_periods 21\nnr_throttled 20\nthrottled_usec 1824721\n\
+                nr_bursts 0\nburst_usec 0\n";
+    assert_eq!(cpu_stat_value(stat, "nr_throttled"), Some(20));
+    assert_eq!(cpu_stat_value(stat, "nr_periods"), Some(21));
+    assert_eq!(cpu_stat_value(stat, "throttled_usec"), Some(1_824_721));
+    // A look-alike line is not the key's, before or after it, and a key
+    // is not a prefix of a longer one.
+    let x = "nr_throttled_x 7\nthrottled_usec 9\n";
+    assert_eq!(cpu_stat_value(x, "nr_throttled"), None);
+    assert_eq!(
+        cpu_stat_value(&format!("{x}nr_throttled 3"), "nr_throttled"),
+        Some(3)
+    );
+    assert_eq!(
+        cpu_stat_value(&format!("nr_throttled 3\n{x}"), "nr_throttled"),
+        Some(3)
+    );
+    assert_eq!(cpu_stat_value("nr_throttled 3\n", "nr_throttle"), None);
+    // What cannot be read is never a count, so the wait fails closed.
+    assert_eq!(cpu_stat_value("nr_periods 4\n", "nr_throttled"), None);
+    for bad in [
+        "nr_throttled x\n",
+        "nr_throttled \n",
+        "nr_throttled\n",
+        "nr_throttled -1\n",
+        "nr_throttled 1 2\n",
+        "nr_throttled  1\n",
+        " nr_throttled 1\n",
+        "nr_throttled 3\nnr_throttled 3\n",
+        "nr_throttled 123456789012345678901\n",
+    ] {
+        assert_eq!(cpu_stat_value(bad, "nr_throttled"), None, "{bad:?}");
+    }
+}
+
+/// The rounds `an_exec_reports_the_pods_cpu_limit` may take to see its
+/// loaded exec marked. A round right after a rise of `nr_throttled` was
+/// unmarked in at most 62 of 162 (#356: 100 runs of the test on the arm64
+/// CI leg with one extra `yes` per CPU; at most 1 of 101 rounds without
+/// it), and 0 of 400 runs needed more than 11 rounds. Rounds of one pod
+/// are not independent: 7 of those 100 runs needed 5 or more rounds where
+/// independent rounds at 62/162 give about 2, so no failure odds are
+/// derived from the per-round rate. The bound is set at about four times
+/// the longest measured run; extra rounds cost only a run that would fail
+/// anyway, each about one period of 100 ms plus the exec.
+const ATTEMPTS: usize = 40;
+
 /// Whether the pod's own CPU limit held an exec back is reported with it
 /// (ADR-087, D6; review run 3 of #317, finding 1): in an idle pod of
 /// `cpu_millis` 200 a command is not held back; beside services that spin
@@ -1287,6 +1353,16 @@ fn a_failed_cleanup_keeps_the_first_origin() {
 /// runner's own tools run under that limit too. At the floor of 10 an
 /// `rm` alone is held back by its own start (measured), so the idle case
 /// takes more.
+///
+/// `nr_throttled` rises when a period of 100 ms ends with the pod
+/// throttled (`do_sched_cfs_period_timer`), so an exec is marked only when
+/// such an end falls inside it. Beside the spinners an `rm` that runs
+/// whole in the part of a period before the quota of 20 ms is used up is
+/// not held back and rightly unmarked (#356: 20 of 400 old-sequence pods
+/// on the two CI legs, every one with no period end inside the exec). So
+/// the loaded exec is judged in rounds: each waits for a rise of the pod's
+/// own `nr_throttled`, which shows the limit in force, then runs the `rm`;
+/// one marked round passes. [`ATTEMPTS`] bounds the rounds.
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn an_exec_reports_the_pods_cpu_limit() {
@@ -1304,9 +1380,33 @@ fn an_exec_reports_the_pods_cpu_limit() {
             .start(&id, &perl("1 while 1"))
             .expect("start a spinner");
     }
-    let loaded = host.adapter.exec(&id, &rm, &limits()).expect("exec");
-    eprintln!("throttled: idle {idle:?}, loaded {loaded:?}");
-    assert!(loaded.throttled, "the spinners hold the pod at its limit");
+    let stat = || host.cgroup_file(&id, "cpu.stat");
+    let throttled = |text: &str| {
+        cpu_stat_value(text, "nr_throttled")
+            .unwrap_or_else(|| panic!("no nr_throttled in cpu.stat:\n{text}"))
+    };
+    let mut rounds = Vec::new();
+    for _ in 0..ATTEMPTS {
+        let start = stat();
+        let seen = throttled(&start);
+        until(
+            &format!("a rise of nr_throttled from cpu.stat\n{start}"),
+            || throttled(&stat()) > seen,
+        );
+        let before = stat();
+        let loaded = host.adapter.exec(&id, &rm, &limits()).expect("exec");
+        assert_eq!(loaded.status, ExitStatus::Code(0));
+        let marked = loaded.throttled;
+        rounds.push((before, loaded, stat()));
+        if marked {
+            break;
+        }
+    }
+    eprintln!("throttled: idle {idle:?}, loaded rounds {rounds:?}");
+    assert!(
+        rounds.last().is_some_and(|(_, loaded, _)| loaded.throttled),
+        "the spinners hold the pod at its limit in no round: {rounds:#?}"
+    );
     let cut = Limits {
         wall_ms: 300,
         ..limits()
