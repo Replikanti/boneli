@@ -2988,7 +2988,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sweep comes before the start's own directory, so a start succeeds on a
   disk the dead process filled; a killed owner whose parent has not waited
   for it yet counts as dead; and a left pod's CPU limit is lifted after the
-  kill.
+  kill. The sweep neither enters nor removes a directory on another mount
+  than `work`, a process directory's name included, so a store mounted
+  there is kept and logged (`work.stale_kept`; ADR-095 A2,
+  `boneli_private_dir::remove_tree_where`).
 - `boneli check` holds `store.root` to the rules a run opens it under
   (ADR-021 D2) and ends with 2 when it breaks one, or when the user cannot
   write there, also on a read-only mount
@@ -3004,8 +3007,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bytes is refused too (ADR-095 D6). The identity of what exists of each
   directory is compared as well, so two spellings of one directory on a
   case-folding file system count as one, and so are the trust directories
-  `<trust.base>/sigstore` and `<trust.base>/github` against `work` and the
-  stores. A mountinfo line that cannot be read, such as an nsfs bind's,
+  `<trust.base>/sigstore` and `<trust.base>/github`, each one's `tuf/` and
+  its `lock` against `work` and the stores (ADR-095 A1). A mountinfo line that cannot be read, such as an nsfs bind's,
   fails only the directories on its mount.
 - `boneli` checks `egress.binary` at every start, by the rules of the shim
   (ADR-050 D4), and ends with 2 when it breaks one.
@@ -3024,8 +3027,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sigstore first, through the configuration's TLS dial and proxy. One
   line per root on standard output, `trust.refreshed` or `trust.failed`
   in the log; one root's failure does not skip the other, and the exit
-  code is 1 when any failed. Before each root the two trust directories
-  are checked against each other by identity, so neither can be the
+  code is 1 when any failed. Before each root the configured directories
+  are compared again as at the load (step `directories apart`), and the
+  two trust directories are checked against each other by identity, no
+  `tuf/` may hold a mount, so neither can be the
   other, the other's `tuf/` or a directory in it, the two `tuf/` share no
   entry and the locks are apart (ADR-041's alias limit), and the initial
   root is read at most 65,536 bytes, never waiting on a FIFO

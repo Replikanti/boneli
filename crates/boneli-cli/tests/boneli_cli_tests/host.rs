@@ -492,6 +492,122 @@ fn a_bind_mount_inside_another_directory_is_refused() {
     assert_eq!(apart("/data/work/q2", "/mnt/u2", "/i", "/data/workx"), None);
 }
 
+/// A root's `tuf/` or `lock` bound onto a store, a part of one or `work`,
+/// none of which has a lock there yet (review of #346): the trust
+/// directory itself is apart, so only the places of `tuf/` and `lock`
+/// show it. The refresh's `.tmp-` sweep and the remedy would remove the
+/// store's files. A `tuf/` of its own file system is apart.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn trust_state_bound_onto_another_directory_is_refused() {
+    let mounts = "mkdir -p w s/evidence i
+        for t in t1 t2 t3 t4 t5 t6; do mkdir -p $t/sigstore/tuf $t/github; done
+        mount --bind s/evidence t1/sigstore/tuf; mount --bind s t2/sigstore/tuf
+        mount --bind w t3/sigstore/tuf; mount --bind i t4/sigstore/tuf
+        : > s/lock; : > t5/github/lock; mount --bind s/lock t5/github/lock
+        mount -t tmpfs none t6/sigstore/tuf";
+    if !in_own_root(
+        "host::trust_state_bound_onto_another_directory_is_refused",
+        mounts,
+    ) {
+        return;
+    }
+    let also = ", also with symlinks resolved and through bind mounts";
+    for (trust, want) in [
+        (
+            "/t1",
+            "trust.base/sigstore/tuf must not lie inside store.root",
+        ),
+        (
+            "/t2",
+            "trust.base/sigstore/tuf must not be the directory of store.root",
+        ),
+        (
+            "/t3",
+            "trust.base/sigstore/tuf must not be the directory of work",
+        ),
+        (
+            "/t4",
+            "trust.base/sigstore/tuf must not be the directory of images.root",
+        ),
+        (
+            "/t5",
+            "trust.base/github/lock must not lie inside store.root",
+        ),
+    ] {
+        let got = apart("/w", "/s", "/i", trust);
+        assert_eq!(got, Some(vec![format!("{want}{also}")]), "{trust}");
+    }
+    assert_eq!(apart("/w", "/s", "/i", "/t6"), None);
+}
+
+/// A mount inside `work` named like a process directory (review of #346):
+/// the sweep must neither take it for a dead process's directory nor
+/// remove what it shows, here the run store, and a mount below a dead
+/// directory is not crossed either. Both are kept and logged as
+/// `work.stale_kept`; a plain dead directory beside them is removed.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_mount_in_work_is_not_swept() {
+    let mounts = "mkdir -p s/evidence/sha256 o w/p-999999-1 w/p-999999-2/sandbox/x w/p-999999-3/d
+        echo precious > s/evidence/sha256/blob; : > s/lock; echo other > o/file
+        chmod 700 w; mount --bind s w/p-999999-1; mount --bind o w/p-999999-2/sandbox/x";
+    if !in_own_root("host::a_mount_in_work_is_not_swept", mounts) {
+        return;
+    }
+    let lines = Lines::default();
+    let work = WorkDir::open(Path::new("/w"), None, &Log::to(lines.clone())).expect("work");
+    assert_eq!(
+        fs::read("/s/evidence/sha256/blob").expect("the store's blob"),
+        b"precious\n"
+    );
+    assert_eq!(fs::read("/o/file").expect("the other file"), b"other\n");
+    assert!(!Path::new("/w/p-999999-3").exists());
+    let kept: Vec<String> = events(&lines.bytes())
+        .iter()
+        .filter(|e| text(e, "event") == "work.stale_kept")
+        .map(|e| format!("{} {}", text(e, "path"), text(e, "cause")))
+        .collect();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(
+        kept[0].starts_with("/w/p-999999-1 another mount is there"),
+        "{kept:?}"
+    );
+    assert!(
+        kept[1].starts_with("/w/p-999999-2 remove it: ")
+            && kept[1].contains("/w/p-999999-2/sandbox/x")
+            && kept[1].contains("another mount is there"),
+        "{kept:?}"
+    );
+    drop(work);
+}
+
+/// What a [`Log`] wrote, kept for the test.
+#[derive(Clone, Default)]
+struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Lines {
+    fn bytes(&self) -> Vec<u8> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Write for Lines {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// `work` on a file system a dead process filled: the start removes that
 /// one's directory first and then has room for its own. On one that others
 /// filled it fails, and leaves no directory of its own.

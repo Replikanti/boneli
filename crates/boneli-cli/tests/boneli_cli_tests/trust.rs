@@ -135,14 +135,16 @@ fn bind_mount_alias_is_refused() {
 }
 
 /// The two `tuf/` directories through bind mounts: one shared by both
-/// roots, and GitHub's below Sigstore's. Neither trust directory is the
-/// other or in the other's `tuf/`, but either root's remedy would remove
-/// the other's state (review of #346): refused.
+/// roots, and GitHub's below Sigstore's, through a bind of GitHub's trust
+/// directory as Sigstore's `tuf/` (a bind *inside* a `tuf/` is refused as
+/// a mount there, `a_mount_inside_tuf_is_refused`). Neither trust
+/// directory is the other, but either root's remedy would remove the
+/// other's state (review of #346): refused.
 #[test]
 #[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
 fn tuf_aliases_are_refused() {
-    let mounts = "mkdir -p a/sigstore/tuf/x a/github/tuf b/sigstore/tuf b/github/tuf
-        mount --bind a/github/tuf a/sigstore/tuf/x
+    let mounts = "mkdir -p a/sigstore/tuf a/github/tuf b/sigstore/tuf b/github/tuf
+        mount --bind a/github a/sigstore/tuf
         mount --bind b/github/tuf b/sigstore/tuf";
     if !in_own_root("trust::tuf_aliases_are_refused", mounts) {
         return;
@@ -160,4 +162,37 @@ fn tuf_aliases_are_refused() {
             "{base}"
         );
     }
+}
+
+/// A mount inside a root's `tuf/`, here the run store bound below it
+/// (review of #346): the refresh writes no mount there, and the remedy,
+/// removing `tuf/`, would cross it and remove what the store holds. The
+/// check refuses it before the refresh. A `tuf/` that is a file system of
+/// its own, with directories in it, passes.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_mount_inside_tuf_is_refused() {
+    let mounts = "mkdir -p s/evidence a/sigstore/tuf/x a/github b/sigstore/tuf b/github/tuf
+        : > a/sigstore/tuf/root.json; mount --bind s a/sigstore/tuf/x
+        : > s/file; : > b/github/tuf/pin; mount --bind s/file b/github/tuf/pin
+        mkdir -p c/sigstore/tuf c/github; mount -t tmpfs none c/sigstore/tuf; mkdir c/sigstore/tuf/d";
+    if !in_own_root("trust::a_mount_inside_tuf_is_refused", mounts) {
+        return;
+    }
+    let dirs = |base: &str| -> Vec<_> {
+        ROOTS
+            .into_iter()
+            .map(|r| (r, Path::new(base).join(r.name())))
+            .collect()
+    };
+    for (base, at) in [("/a", "/a/sigstore/tuf/x"), ("/b", "/b/github/tuf/pin")] {
+        assert_eq!(
+            check_apart(&dirs(base)),
+            Err(format!(
+                "{at}: a mount inside tuf/, which removing tuf/ would cross"
+            )),
+            "{base}"
+        );
+    }
+    check_apart(&dirs("/c")).expect("a tuf/ of its own file system");
 }

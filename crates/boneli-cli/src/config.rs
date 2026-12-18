@@ -319,19 +319,15 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
     egress.done();
 
     let (trust, trust_base) = trust(&mut top);
-    let trust_dir = |root: RootName| trust_base.as_ref().map(|base| base.join(root.name()));
-    let (sigstore_dir, github_dir) = (trust_dir(RootName::Sigstore), trust_dir(RootName::Github));
-    apart(
-        &top,
-        &[
-            ("work", work.as_deref(), Group::Own),
-            ("store.root", store_root.as_deref(), Group::Own),
-            ("images.root", images_root.as_deref(), Group::Own),
-            (TRUST_BASE, trust_base.as_deref(), Group::Trust),
-            ("trust.base/sigstore", sigstore_dir.as_deref(), Group::Trust),
-            ("trust.base/github", github_dir.as_deref(), Group::Trust),
-        ],
+    let dirs = directories(
+        work.as_deref(),
+        store_root.as_deref(),
+        images_root.as_deref(),
+        trust_base.as_deref(),
     );
+    for (key, why) in apart(&dirs) {
+        top.problem(key, &why);
+    }
     top.done();
 
     Some(Config {
@@ -531,34 +527,101 @@ pub(crate) fn work_rule(path: &Path) -> Result<(), &'static str> {
 /// The key of the trust directories' base.
 const TRUST_BASE: &str = "trust.base";
 
+/// What lies in `trust.base`, by key and by its path below the base: each
+/// root's trust directory (ADR-095, D5), and its `tuf/` and `lock`, the
+/// names `boneli-tuf` gives them (ADR-033), which a bind mount may lead
+/// elsewhere while the trust directory itself stays apart (ADR-095,
+/// amendment of 2026-12-18). Enclosing entries come first.
+const TRUST_ENTRIES: [(&str, &str); 6] = [
+    ("trust.base/sigstore", "sigstore"),
+    ("trust.base/sigstore/tuf", "sigstore/tuf"),
+    ("trust.base/sigstore/lock", "sigstore/lock"),
+    ("trust.base/github", "github"),
+    ("trust.base/github/tuf", "github/tuf"),
+    ("trust.base/github/lock", "github/lock"),
+];
+
 /// Which directories [`apart`] compares with each other: every pair but
-/// two of the trust directories, which lie in `trust.base` by design and
-/// which the refresh checks against each other itself (ADR-095, D3).
+/// two of what lies in `trust.base`, which is there by design and which
+/// the refresh checks against each other itself (ADR-095, D3).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Group {
     Own,
     Trust,
 }
 
-/// Refuses two of `dirs` that are one directory, or of which one lies in
-/// another. `work`, both stores and the trust directories lock, sweep or
-/// evict in their directory by name: the run store takes the lock `work`
-/// has at the same path, the sweep removes what is named like a dead
-/// process's directory, the image store evicts what is named like a layer,
-/// and a trust directory's remedy removes its `tuf/`. Which names meet
-/// depends on layouts that may change, so no pair is let through.
+/// `work`, both stores, `trust.base` and [`TRUST_ENTRIES`], each `None`
+/// where its key is missing or has a problem.
+fn directories(
+    work: Option<&Path>,
+    store_root: Option<&Path>,
+    images_root: Option<&Path>,
+    trust_base: Option<&Path>,
+) -> Vec<(&'static str, Option<PathBuf>, Group)> {
+    let mut dirs = vec![
+        ("work", work.map(Path::to_path_buf), Group::Own),
+        ("store.root", store_root.map(Path::to_path_buf), Group::Own),
+        (
+            "images.root",
+            images_root.map(Path::to_path_buf),
+            Group::Own,
+        ),
+        (TRUST_BASE, trust_base.map(Path::to_path_buf), Group::Trust),
+    ];
+    for (key, below) in TRUST_ENTRIES {
+        dirs.push((key, trust_base.map(|base| base.join(below)), Group::Trust));
+    }
+    dirs
+}
+
+impl Config {
+    /// The check of [`apart`] again, on the directories as they are now,
+    /// each problem as loading the file gives it, joined by `"; "`: the
+    /// refresh runs it before each root, since a bind mount made after the
+    /// load is not seen there (ADR-095, amendment of 2026-12-18).
+    pub fn directories_apart(&self) -> Result<(), String> {
+        let base = self.trust.as_ref().map(|t| t.base.as_path());
+        let dirs = directories(
+            Some(&self.work),
+            Some(&self.store_root),
+            Some(&self.images.root),
+            base,
+        );
+        let problems: Vec<String> = apart(&dirs)
+            .into_iter()
+            .map(|(key, why)| format!("{key} {why}"))
+            .collect();
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(problems.join("; "))
+        }
+    }
+}
+
+/// The problems of two of `dirs` that are one directory, or of which one
+/// lies in another, by the key each problem is said of. `work`, both
+/// stores and what lies in `trust.base` lock, sweep or evict in their
+/// directory by name: the run store takes the lock `work` has at the same
+/// path, the sweep removes what is named like a dead process's directory,
+/// the image store evicts what is named like a layer, a refresh removes
+/// `.tmp-` files from its `tuf/`, as the run store names its own, and a
+/// trust directory's remedy removes its `tuf/`. Which names meet depends on
+/// layouts that may change, so no pair is let through.
 ///
 /// Two are compared by their resolved paths and the identity of what
 /// exists of them ([`by_identity`]), which a case-folding file system
 /// does not fool, and by their places in their file systems
 /// ([`places`]), which a bind mount does not hide, also of a directory
 /// inside another (ADR-095, D5). One whose place cannot be told is
-/// refused.
-fn apart(top: &Keys<'_>, dirs: &[(&str, Option<&Path>, Group)]) {
+/// refused. A problem an enclosing entry of `trust.base` already has with
+/// a directory is not said again of what lies in it.
+fn apart(dirs: &[(&'static str, Option<PathBuf>, Group)]) -> Vec<(&'static str, String)> {
+    let mut problems = Vec::new();
     let resolved: Vec<_> = dirs
         .iter()
         .filter_map(|(key, dir, group)| {
-            let dir = (*dir)?;
+            let dir = dir.as_deref()?;
             Some((
                 *key,
                 resolved_form(dir).unwrap_or(dir.to_path_buf()),
@@ -567,7 +630,7 @@ fn apart(top: &Keys<'_>, dirs: &[(&str, Option<&Path>, Group)]) {
         })
         .collect();
     if resolved.len() < 2 {
-        return;
+        return problems;
     }
     let mounts = Mounts::read();
     let mut seen = Vec::new();
@@ -578,43 +641,52 @@ fn apart(top: &Keys<'_>, dirs: &[(&str, Option<&Path>, Group)]) {
             .and_then(|m| m.locate(&dir));
         match place {
             Ok(place) => seen.push((key, dir, group, place)),
-            Err(why) => top.problem(
+            Err(why) => problems.push((
                 key,
-                &format!("cannot be compared with the other directories: {why}"),
-            ),
+                format!("cannot be compared with the other directories: {why}"),
+            )),
         }
     }
     let holds = |(_, outer, _, outer_place): &(&str, PathBuf, Group, Place),
                  (_, inner, _, inner_place): &(&str, PathBuf, Group, Place)| {
         by_identity(outer, inner) || outer_place.holds(inner_place)
     };
-    // The directories `trust.base` already met: a trust directory in it
-    // says nothing new about them.
-    let mut base_met = Vec::new();
+    // The directories each entry of `trust.base` already met: what lies in
+    // that entry says nothing new about them.
+    let mut met: Vec<(&str, &str)> = Vec::new();
+    let encloses = |entry: &str, key: &str| {
+        key.strip_prefix(entry)
+            .is_some_and(|rest| rest.starts_with('/'))
+    };
     for (at, inner) in seen.iter().enumerate() {
         for outer in &seen[..at] {
             if inner.2 == Group::Trust && outer.2 == Group::Trust {
                 continue;
             }
             let (key, other) = (inner.0, outer.0);
-            if inner.2 == Group::Trust && inner.0 != TRUST_BASE && base_met.contains(&other) {
+            if inner.2 == Group::Trust
+                && met
+                    .iter()
+                    .any(|(entry, with)| *with == other && encloses(entry, key))
+            {
                 continue;
             }
-            let (key, why) = match (holds(outer, inner), holds(inner, outer)) {
+            let (said_of, why) = match (holds(outer, inner), holds(inner, outer)) {
                 (false, false) => continue,
                 (true, true) => (key, format!("must not be the directory of {other}")),
                 (true, false) => (key, format!("must not lie inside {other}")),
                 (false, true) => (other, format!("must not lie inside {key}")),
             };
-            if inner.0 == TRUST_BASE {
-                base_met.push(other);
+            if inner.2 == Group::Trust {
+                met.push((key, other));
             }
-            top.problem(
-                key,
-                &format!("{why}, also with symlinks resolved and through bind mounts"),
-            );
+            problems.push((
+                said_of,
+                format!("{why}, also with symlinks resolved and through bind mounts"),
+            ));
         }
     }
+    problems
 }
 
 /// Whether `inner` is `outer` or lies in it, both resolved, told by the

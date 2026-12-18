@@ -471,6 +471,43 @@ fn check_reruns_before_each_refresh() {
     );
 }
 
+/// `work`, the stores and each root's `tuf/` and `lock` are compared again
+/// before each refresh, as when the file was loaded (review of #346):
+/// here sigstore's refresh leaves github's `tuf/` leading into the store,
+/// and github's refresh is refused, not run, so its `.tmp-` sweep never
+/// reaches the store's files.
+#[test]
+fn directories_apart_are_checked_before_each_refresh() {
+    let scratch = Scratch::new();
+    let config = configured(&scratch, &ROOTS, &sigstore_root());
+    let base = scratch.path().join("trust");
+    fs::create_dir_all(base.join("github")).expect("mkdir");
+    fs::create_dir_all(scratch.path().join("s")).expect("mkdir");
+    let store_file = scratch.path().join("s/.tmp-blob");
+    fs::write(&store_file, b"kept").expect("write");
+    let ran = run(&config, None, &|name, refresh| {
+        if name == RootName::Sigstore {
+            symlink(scratch.path().join("s"), base.join("github/tuf")).expect("ln");
+        }
+        ok(name, refresh)
+    });
+    assert_eq!(ran.called, [RootName::Sigstore]);
+    assert_eq!(ran.code, EXIT_FAILED);
+    assert!(
+        ran.out.ends_with("github: failed at directories apart\n"),
+        "{}",
+        ran.out
+    );
+    let failed = ran.lines.objects();
+    let failed = failed.last().expect("an event");
+    assert_eq!(
+        text(failed, "error"),
+        "trust.base/github/tuf must not be the directory of store.root, \
+         also with symlinks resolved and through bind mounts"
+    );
+    assert!(store_file.is_file());
+}
+
 /// Files of one `tuf/` that are files of the other (a hard link here, a
 /// bind mount of the whole `tuf/` on a host) make the two one state, and
 /// either root's remedy removes the other's: refused.

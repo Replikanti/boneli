@@ -2,7 +2,7 @@
 
 - Status: accepted (2026-12-18: `oci-acceptance` run 50187684735 met
   Accept when on x86_64 and arm64; the fixes of the first review keep it,
-  see Record)
+  and so do those of the second, the amendment below; see Record)
 - Date: 2026-12-18
 
 #32, part 2 of 7. `boneli trust refresh` refreshes the trusted roots of
@@ -82,7 +82,8 @@ configured root runs, sigstore first. A root the file does not configure,
 a file without `[trust]` or with no root in it is exit 2 (a configuration
 error, ADR-093 D3), before any request. Each root then:
 
-1. runs D3's identity check;
+1. compares the configured directories again as loading the file does
+   (D1, D5 and the amendment's A1), then runs D3's identity check;
 2. reads the initial root fresh, at most 65,536 bytes (`MAX_ROOT_BYTES`
    of `boneli-tuf`; the file is read with a limit of one byte more, so a
    larger one fails before `InitialRoot::new` without reading it whole).
@@ -100,8 +101,8 @@ root, `<root>: updated|unchanged: root vN, timestamp vN, snapshot vN,
 targets vN, trusted_root.json sha256 <hex>` or `<root>: failed at
 <step>`, so a cron mail is readable without the log. The exit code is 0
 when every root that ran refreshed, 1 (ADR-093's "did not hold") when any
-failed. Steps of its own are `identity` (D3) and `initial root` (the file
-or its pin); the rest are `boneli-tuf`'s (`docs/sigstore-trust.md`,
+failed. Steps of its own are `directories apart` (A1), `identity` (D3)
+and `initial root` (the file or its pin); the rest are `boneli-tuf`'s (`docs/sigstore-trust.md`,
 "Failures").
 
 **Deadlines.** Without a proxy the refresh takes `boneli-tuf`'s defaults
@@ -218,6 +219,64 @@ still opens because the store's files exist already (Context, 3). That
 stays: `check` may refuse what a run opens, never pass what a run refuses.
 `docs/cli.md` says so and names the remedy (mode 0700 back).
 
+## Amendment of 2026-12-18 (second review, before merge)
+
+The second review of the PR found two ways a bind mount still let a
+store's files be removed. Both are closed here; D1 to D7 stay as they
+are, with the additions below.
+
+### A1. Each root's `tuf/` and `lock` are apart too (adds to D1 and D3)
+
+D1 keeps the trust directories apart from `work` and the stores, but not
+what lies in them. A bind of a store, a part of one (`<store>/evidence`)
+or `work` onto `<base>/sigstore/tuf`, or of a store's file onto
+`<base>/<root>/lock`, passed: the trust directory itself was apart. The
+refresh then removed `.tmp-` files from that directory, the prefix the run
+store names its own temporary files with, and the remedy (remove `tuf/`)
+removed the store. A store or `work` that has no lock yet passed the same
+way.
+
+- `trust.base/<root>/tuf` and `trust.base/<root>/lock` of both roots are
+  keys of the rule of D5, with the trust directories: compared with
+  `work`, `store.root` and `images.root` by identity and by place, never
+  with each other (D3 does that). A problem the trust directory or
+  `trust.base` already has with a directory is not said again of what
+  lies in it.
+- The refresh runs that rule again before each root (step `directories
+  apart`), on the configuration it loaded, so a mount made after the load
+  and before the root is seen; D3 follows.
+- D3's walk of a `tuf/` refuses an entry on another mount than `tuf/`
+  itself ("a mount inside tuf/, which removing tuf/ would cross"): the
+  refresh makes no mount there, and the remedy would cross it. A `tuf/`
+  that is a file system of its own passes.
+
+### A2. The sweep of `work` does not cross mounts (adds to ADR-093 D5)
+
+D5 refuses a store configured inside `work`, but a store mounted at a name
+the sweep takes for a process directory (`mount --bind <store>
+<work>/p-999999-1`) is no configured directory: the sweep took the
+store's free `lock` for a dead process's, and removed the store. The
+Alternatives section below cited exactly this as the reason for D5.
+
+- The sweep compares each process directory's mount (`statx`
+  `STATX_MNT_ID`, `AT_SYMLINK_NOFOLLOW`) with the mount of `work` before
+  it opens anything in it; one on another mount is kept and logged as
+  `work.stale_kept` with the cause "another mount is there, and the sweep
+  does not cross mounts".
+- The removal asks the same of every directory it enters, the top
+  included, through `boneli_private_dir::remove_tree_where`, which calls a
+  check of the caller's before it lists a directory; a directory on
+  another mount than `work` ends the removal, which is kept and logged as
+  before (`work.stale_kept`, cause `remove it: <path>: another mount is
+  there, ...`). What was removed before it stays removed: the directory
+  is a dead process's own. The same holds when a process removes its own
+  directory at its end.
+- A mount id, not `st_dev`: a bind mount of a directory of the same file
+  system has the same `st_dev`, which is the case the review showed.
+
+`remove_tree` is unchanged for its other callers (the stores, the sealed
+layers), which remove trees only they make.
+
 ## Consequences
 
 - An operator refreshes both roots with one cron line and reads the
@@ -251,7 +310,12 @@ stays: `check` may refuse what a run opens, never pass what a run refuses.
 
 - **State the bind-mount gap as a known limit of ADR-093 instead of
   closing it.** The sweep would then remove a store someone mounted into
-  `work`; the mountinfo compare costs one read per load.
+  `work`; the mountinfo compare costs one read per load. It covers a store
+  *configured* inside `work`; one only *mounted* there is A2's.
+- **Make every `remove_tree` stop at a mount.** Its other callers remove
+  trees only they make, below private roots; a check for them changes
+  what they do on a host where nothing differs. A2 asks it of the sweep
+  alone, the one caller that removes what a dead process left.
 - **Compare by `st_dev` and the path below the mount point.** `st_dev`
   differs per btrfs subvolume and a bind mount's source path is not in
   the stat at all; field 3 and field 4 of mountinfo carry both.
@@ -286,3 +350,12 @@ Met on 2026-12-18 (`oci-acceptance` run 50187684735, both architectures):
   themselves were outside the rule (D1). QA added a FIFO initial root (D2).
   The host tests named above gained a row or a test for each, which ran in
   `oci-acceptance` again before merge.
+- 2026-12-18, the second review (run 2 of 3) found two more, closed by the
+  amendment (A1, A2): a root's `tuf/` bound onto a store, a part of one or
+  `work` passed and its `.tmp-` sweep and remedy reached the store, and a
+  store bound at a process directory's name inside `work` was emptied by
+  the start's sweep. New host tests
+  `trust_state_bound_onto_another_directory_is_refused`,
+  `a_mount_in_work_is_not_swept` and `a_mount_inside_tuf_is_refused` fail
+  on the head before the fix and pass after it; they run in
+  `oci-acceptance` with the others.

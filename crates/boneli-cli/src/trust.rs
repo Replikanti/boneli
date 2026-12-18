@@ -7,7 +7,10 @@
 //! Before each refresh the trust directories are checked against each
 //! other by identity, `(st_dev, st_ino)`: no two may be one directory, and
 //! none may be one of the directories in another's `tuf/` (ADR-041, known
-//! limit on aliases). The check runs again before the second refresh, so a
+//! limit on aliases). Before it, `work`, the stores and each root's
+//! trust directory, `tuf/` and `lock` are compared again as loading the
+//! file compares them (ADR-095, amendment of 2026-12-18), and no `tuf/`
+//! may hold a mount. Both checks run again before the second refresh, so a
 //! directory the first one made is seen.
 
 use std::collections::BTreeSet;
@@ -23,7 +26,7 @@ use boneli_tuf::{
     refresh_trusted_root,
 };
 
-use crate::config::{self, Trust};
+use crate::config::{self, Config, Trust};
 use crate::log::{self, Level, Log};
 use crate::tls::KexRouter;
 use crate::{EXIT_CONFIG, EXIT_FAILED, EXIT_OK};
@@ -143,7 +146,7 @@ fn with(
         let name = root.name();
         // A closed standard output is the reader's choice; the exit code
         // says the same.
-        match refresh(trust, root, &dial, timeouts, refresher) {
+        match refresh(&config, trust, root, &dial, timeouts, refresher) {
             Ok(outcome) => {
                 let (said, report) = match &outcome {
                     Outcome::Updated(r) => ("updated", r),
@@ -215,16 +218,21 @@ impl From<RefreshError> for Failure {
     }
 }
 
-/// One root: the identity check over both trust directories, the initial
+/// One root: the configured directories apart again, the identity check
+/// over both trust directories, the initial
 /// root and its pin, then the refresh with the start time read now
 /// (ADR-095, D2).
 fn refresh(
+    config: &Config,
     trust: &Trust,
     root: RootName,
     dial: &KexRouter,
     timeouts: Timeouts,
     refresher: Refresher<'_>,
 ) -> Result<Outcome, Failure> {
+    config
+        .directories_apart()
+        .map_err(|why| Failure::new("directories apart", why))?;
     let dirs: Vec<_> = ROOTS.into_iter().map(|r| (r, trust.dir(r))).collect();
     check_apart(&dirs).map_err(|why| Failure::new("identity", why))?;
     let keys = trust
@@ -300,7 +308,10 @@ type Identity = (u64, u64);
 /// That holds however each is reached (a symlink above it, a bind mount, a
 /// volume, a hard link). A directory that does not exist yet is not
 /// compared; one that cannot be read refuses. Symlinks inside a `tuf/` are
-/// not followed: the refresh writes no file through one.
+/// not followed: the refresh writes no file through one. An entry of a
+/// `tuf/` on another mount than `tuf/` itself refuses: the refresh makes
+/// no mount, and the remedy, removing `tuf/`, would cross it into what it
+/// shows (ADR-095, amendment of 2026-12-18).
 pub fn check_apart(dirs: &[(RootName, PathBuf)]) -> Result<(), String> {
     let mut found: Vec<Found> = Vec::new();
     for (root, dir) in dirs {
@@ -392,9 +403,9 @@ fn lock_identity(path: &Path) -> Result<Option<Identity>, String> {
 }
 
 /// The identities of `tuf` and of every entry beneath it, by `lstat`,
-/// walking at most [`MAX_TUF_ENTRIES`] entries. Empty when there is no
-/// `tuf` directory (a symlink or a file there fails the refresh at its
-/// lock).
+/// walking at most [`MAX_TUF_ENTRIES`] entries, each of which must be on
+/// the mount of `tuf`. Empty when there is no `tuf` directory (a symlink
+/// or a file there fails the refresh at its lock).
 fn tuf_identities(tuf: &Path) -> Result<BTreeSet<Identity>, String> {
     let said = |at: &Path, e: std::io::Error| format!("{}: {e}", at.display());
     let meta = match fs::symlink_metadata(tuf) {
@@ -403,6 +414,9 @@ fn tuf_identities(tuf: &Path) -> Result<BTreeSet<Identity>, String> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(BTreeSet::new()),
         Err(e) => return Err(said(tuf, e)),
     };
+    let mount =
+        |at: &Path| boneli_sys::fs::mount_id(at).map_err(|e| format!("{}: {e}", at.display()));
+    let on = mount(tuf)?;
     let mut ids = BTreeSet::from([(meta.dev(), meta.ino())]);
     let mut entries = 0;
     let mut to_walk = vec![tuf.to_path_buf()];
@@ -418,6 +432,12 @@ fn tuf_identities(tuf: &Path) -> Result<BTreeSet<Identity>, String> {
             }
             // Not followed: `DirEntry::metadata` is an `lstat`.
             let meta = entry.metadata().map_err(|e| said(&entry.path(), e))?;
+            if mount(&entry.path())? != on {
+                return Err(format!(
+                    "{}: a mount inside tuf/, which removing tuf/ would cross",
+                    entry.path().display()
+                ));
+            }
             ids.insert((meta.dev(), meta.ino()));
             if meta.is_dir() {
                 to_walk.push(entry.path());

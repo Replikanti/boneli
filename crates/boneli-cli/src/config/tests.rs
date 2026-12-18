@@ -878,3 +878,89 @@ fn trust_directories_are_apart_from_the_others() {
     .expect("symlink");
     load_text(&text());
 }
+
+/// Each root's `tuf/` and `lock` are kept apart from `work` and the stores
+/// as well (review of #346): the trust directory is, but what is inside it
+/// may still lead into a store, where the refresh's `.tmp-` sweep and the
+/// remedy would then remove what the store holds. A problem the trust
+/// directory already reports is not said again of its `tuf/` or `lock`.
+#[test]
+fn trust_state_is_apart_from_the_others() {
+    let scratch = Scratch::new();
+    let path = |p: &str| scratch.path().join(p);
+    let at = |p: &str| path(p).to_str().expect("UTF-8").to_owned();
+    for dir in ["w/p-999999-1", "s/evidence", "t/sigstore", "t/github", "x"] {
+        fs::create_dir_all(path(dir)).expect("mkdir");
+    }
+    fs::write(path("s/lock"), b"").expect("write");
+    let text = |images: &str| {
+        format!(
+            "{}[trust]\nbase = \"{}\"\n",
+            dirs(&at("w"), &at("s"), &at(images)),
+            at("t")
+        )
+    };
+    let also = ", also with symlinks resolved and through bind mounts";
+    load_text(&text("i"));
+    for (link, to, images, want) in [
+        (
+            "t/sigstore/tuf",
+            "s/evidence",
+            "i",
+            "trust.base/sigstore/tuf must not lie inside store.root",
+        ),
+        (
+            "t/github/tuf",
+            "w",
+            "i",
+            "trust.base/github/tuf must not be the directory of work",
+        ),
+        (
+            "t/github/lock",
+            "s/lock",
+            "i",
+            "trust.base/github/lock must not lie inside store.root",
+        ),
+        (
+            "t/sigstore/tuf",
+            "x",
+            "x/i",
+            "images.root must not lie inside trust.base/sigstore/tuf",
+        ),
+    ] {
+        symlink(path(to), path(link)).expect("symlink");
+        assert_eq!(problems(&text(images)), [format!("{want}{also}")], "{link}");
+        fs::remove_file(path(link)).expect("rm");
+    }
+    // Said once, of the trust directory.
+    fs::remove_dir(path("t/sigstore")).expect("rmdir");
+    symlink(path("w/p-999999-1"), path("t/sigstore")).expect("symlink");
+    assert_eq!(
+        problems(&text("i")),
+        [format!(
+            "trust.base/sigstore must not lie inside work{also}"
+        )]
+    );
+}
+
+/// What lies in `trust.base` is each root's trust directory with its
+/// `tuf/` and `lock`, every root's, each enclosing entry first.
+#[test]
+fn trust_entries_cover_every_root() {
+    let mut want = Vec::new();
+    for root in ROOTS {
+        let name = root.name();
+        for below in [
+            name.to_owned(),
+            format!("{name}/tuf"),
+            format!("{name}/lock"),
+        ] {
+            want.push((format!("{TRUST_BASE}/{below}"), below));
+        }
+    }
+    let got: Vec<_> = TRUST_ENTRIES
+        .iter()
+        .map(|(key, below)| ((*key).to_owned(), (*below).to_owned()))
+        .collect();
+    assert_eq!(got, want);
+}

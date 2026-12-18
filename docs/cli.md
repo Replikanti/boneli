@@ -85,8 +85,10 @@ apart: no two are the same, and none lies inside another, also through a
 symlink or a bind mount, a bind of a directory inside another included,
 and also as two spellings of one directory on a case-folding file system.
 The two trust directories, `<trust.base>/sigstore` and
-`<trust.base>/github`, are held apart from `work` and the stores the same
-way, so a symlink or a bind mount there cannot lead into them.
+`<trust.base>/github`, each one's `tuf/` and its `lock` are held apart
+from `work` and the stores the same way, so a symlink or a bind mount
+there cannot lead into them: a refresh removes `.tmp-` files from its
+`tuf/`, as a store names its own.
 Each is locked and cleaned up by name on its own: a store in `work` could
 be removed as a dead process's directory, one at `work` would hold the
 lock every start needs, and a trust directory's remedy removes its `tuf/`.
@@ -196,7 +198,7 @@ is not, and a backslash in a path as two.
 | `egress.opened` | `phase`, `allow` | A pod's egress proxy runs |
 | `egress.closed` | `phase`, `bytes`, `log`, and `error` when the log is not whole | It ended; `log` is the reference of its connection log in the evidence store |
 | `trust.refreshed` | `root`, `outcome` (`updated`, `unchanged`), `root_version`, `timestamp_version`, `snapshot_version`, `targets_version`, `sha256` | A root's `trusted_root.json` is current |
-| `trust.failed` | `root`, `step`, `error` | A root did not refresh; `step` is where (the table in [`sigstore-trust.md`](sigstore-trust.md), "Failures", plus `identity` and `initial root` below) |
+| `trust.failed` | `root`, `step`, `error` | A root did not refresh; `step` is where (the table in [`sigstore-trust.md`](sigstore-trust.md), "Failures", plus `directories apart`, `identity` and `initial root` below) |
 | `start.failed` | `error` | The host or a store was refused |
 
 ## Refreshing the trusted roots
@@ -225,7 +227,10 @@ makes and what each failure means). It dials through `tls.proxy` when
 there is one, and with the classical key exchange only for a host in
 `tls.classical_hosts`.
 
-Before each root it checks the two trust directories against each other
+Before each root it compares the configured directories again as loading
+the file does, so a bind mount made since is seen; a root that fails it
+fails at the step `directories apart` and is not refreshed. Then it
+checks the two trust directories against each other
 by what they are, not by their paths: neither may be the other, nor `tuf/`
 of the other or a directory in it, the two `tuf/` may share no entry (one
 `tuf/` for both, or one below the other), and the two may not share their
@@ -233,7 +238,8 @@ of the other or a directory in it, the two `tuf/` may share no entry (one
 link can make one so, and the other root's remedy, removing `tuf/`, would
 then remove this root's state). A `lock` that is a symlink is refused. Such a root fails at the step `identity` and is not
 refreshed. A `tuf/` of more than 1,024 entries is no TUF state and fails
-the check. The check runs again before the second root, so a directory the
+the check, and so does a mount inside a `tuf/`, which the remedy would
+cross. The check runs again before the second root, so a directory the
 first refresh made counts. A mount set up while a refresh runs is not
 seen.
 
@@ -254,7 +260,11 @@ the owner left (those below the cgroup it recorded, and only within the
 same boot), then removes it. It does so before it makes a directory of its
 own, so a start also works when the dead one filled the disk. A pod that
 does not end within 10 s keeps its directory, with a `work.stale_kept`
-line; the start goes on.
+line; the start goes on. The sweep never crosses a mount: a directory
+there that is on another mount than `work` (a bind mount of a store at a
+process directory's name, say) is kept with a `work.stale_kept` line and
+nothing in it is opened, and a removal that meets a mount below stops
+there, with the same line.
 
 Do not put anything else there, and do not remove the directory of a
 running process.
