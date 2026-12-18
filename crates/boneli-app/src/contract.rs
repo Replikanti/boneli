@@ -3631,8 +3631,12 @@ pub mod git {
         /// Whether the adapter's snapshots hold repository metadata (a
         /// generated `.git` for the git binary; none for an adapter whose
         /// snapshot is the tree alone). The adapter's own test pins it on
-        /// a real snapshot; the clause holds the hook to it, so a hook
-        /// that reads nothing gets through only by misreporting its count.
+        /// a real snapshot; the clause holds the hook's metadata count to
+        /// it, so a hook that reads nothing gets through only by
+        /// misreporting its count. The clause holds the hook's `metadata`,
+        /// `commits` and `contents` to the snapshot, not its `files`: that
+        /// `files` carries every other entry in full is taken on trust
+        /// (ADR-100, Consequences).
         pub snapshots_hold_metadata: bool,
     }
 
@@ -4351,9 +4355,9 @@ pub mod git {
             )
         })?;
         // Last, so a mutant that leaks metadata into a snapshot the fixture
-        // says holds none dies at its own sub-check first.
-        declared(r, &base_held, "base")?;
-        declared(r, &only_held, "base-only")
+        // says holds none dies at its own sub-check first. The base-only
+        // answer equals the base one by now, so one check holds both.
+        declared(r, &base_held, "base")
     }
 
     /// Applying a patch fails closed. A diff that removes the file is taken

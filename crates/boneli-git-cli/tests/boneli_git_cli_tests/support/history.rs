@@ -170,8 +170,9 @@ enum Entry {
 /// the test's own git in a fresh bare repository under `scratch`, which
 /// it removes again. Packs are copied without their index and indexed
 /// anew by `index-pack`, so an index that leaves an object out hides
-/// nothing, and a given index must be the one `index-pack` writes; loose
-/// objects are copied as they are. Ids in other metadata are every run of
+/// nothing, a pack must be named after the hash in its own trailer and a
+/// given index must be the one `index-pack` writes; a loose object must
+/// lie at the path of its own id. Ids in other metadata are every run of
 /// hex digits of the object format's length; the index is kept byte for
 /// byte, its extensions included. Any other metadata entry, one that is
 /// not a file, and metadata outside `.git/` are errors.
@@ -225,6 +226,7 @@ fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
     let objects = repo.join("objects");
     let mut packs: Vec<PathBuf> = Vec::new();
     let mut indexes: Vec<(PathBuf, &[u8])> = Vec::new();
+    let mut loose: Vec<String> = Vec::new();
     let mut found = SnapshotGit {
         entries: metadata.len(),
         ..SnapshotGit::default()
@@ -254,7 +256,19 @@ fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
         }
         let target = objects.join(&rest["objects/".len()..]);
         if kind == Entry::Pack {
+            // `pack-objects` names a pack after the hash in its own trailer,
+            // so a pack under another name, a commit id say, is refused.
+            let id = &rest["objects/pack/pack-".len()..rest.len() - ".pack".len()];
+            let trailer = data.len().checked_sub(len / 2).map(|at| &data[at..]);
+            let hex: Option<String> =
+                trailer.map(|t| t.iter().map(|b| format!("{b:02x}")).collect());
+            if hex.as_deref() != Some(id) {
+                return Err(format!("a pack not named after its trailer, {path:?}"));
+            }
             packs.push(target.clone());
+        } else {
+            let id = rest["objects/".len()..].replace('/', "");
+            loose.push(id);
         }
         fs::create_dir_all(target.parent().ok_or("an object path without a parent")?)
             .map_err(|e| format!("cannot create the object directory: {e}"))?;
@@ -283,6 +297,27 @@ fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
         b"",
     )?;
     found.objects = batch(&out)?;
+    // A loose object's path is the hash of its content: one stored under
+    // another id is refused.
+    for id in &loose {
+        let (kind, content) = found
+            .objects
+            .get(id)
+            .ok_or_else(|| format!("a loose object git does not list, {id}"))?;
+        let hashed = git(
+            &repo,
+            &[
+                OsStr::new("hash-object"),
+                OsStr::new("-t"),
+                OsStr::new(kind),
+                OsStr::new("--stdin"),
+            ],
+            content,
+        )?;
+        if String::from_utf8_lossy(&hashed).trim_end() != id {
+            return Err(format!("a loose object not stored under its own id, {id}"));
+        }
+    }
     for (kind, content) in found.objects.values() {
         if kind == "tag" {
             let first = content.split(|b| *b == b'\n').next().unwrap_or_default();

@@ -1382,6 +1382,24 @@ impl contract::git::History<MemoryGit> for Claims {
     }
 }
 
+/// `NoMetadata` for a snapshot that holds a later text, and one metadata
+/// entry for any other: the later snapshot answered as the fixture says,
+/// the base ones against it.
+struct BaseClaims;
+
+impl contract::git::History<MemoryGit> for BaseClaims {
+    fn held(&self, g: &MemoryGit, snapshot: &[u8]) -> Result<contract::git::Held, String> {
+        if snapshot.windows(LATER_ONLY.len()).any(|w| w == LATER_ONLY) {
+            NoMetadata.held(g, snapshot)
+        } else {
+            Ok(contract::git::Held {
+                metadata: 1,
+                ..contract::git::Held::default()
+            })
+        }
+    }
+}
+
 /// A hook that gives the same answer for every snapshot.
 struct Constant(contract::git::Held);
 
@@ -1617,6 +1635,12 @@ fn history_fixture_guards() {
             }),
             "fixture: the fixture says the adapter's snapshots hold no repository metadata, \
              and the history hook reports 1 entries in the later snapshot",
+        ),
+        (
+            "base answered against the declaration",
+            hooked(&BaseClaims),
+            "fixture: the fixture says the adapter's snapshots hold no repository metadata, \
+             and the history hook reports 1 entries in the base snapshot",
         ),
         (
             "failing hook",

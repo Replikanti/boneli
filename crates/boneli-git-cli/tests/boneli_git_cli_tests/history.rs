@@ -38,6 +38,9 @@ struct Leaky {
     base_only: RepoUrl,
     extra: Vec<(String, Vec<u8>)>,
     index: Option<Vec<u8>>,
+    /// A name to give the snapshot's own pack and its index, in place of
+    /// the hash `pack-objects` named it after.
+    rename_pack: Option<String>,
     clean: Mutex<Vec<CheckoutId>>,
 }
 
@@ -70,7 +73,20 @@ impl Git for Leaky {
         let mut list: Vec<(boneli_app::TreePath, Kind, Vec<u8>)> = decode(&own)
             .iter()
             .filter(|(p, _, _)| self.index.is_none() || p.as_bytes() != b".git/index")
-            .map(|(p, k, d)| (p.clone(), k, d.to_vec()))
+            .map(|(p, k, d)| {
+                let path = String::from_utf8_lossy(p.as_bytes()).into_owned();
+                match (
+                    &self.rename_pack,
+                    path.strip_prefix(".git/objects/pack/pack-"),
+                ) {
+                    (Some(name), Some(rest)) => {
+                        let ext = rest.rsplit_once('.').map_or("", |(_, e)| e);
+                        let renamed = format!(".git/objects/pack/pack-{name}.{ext}");
+                        (tpath(&renamed), k, d.to_vec())
+                    }
+                    _ => (p.clone(), k, d.to_vec()),
+                }
+            })
             .collect();
         if let Some(index) = &self.index {
             list.push((tpath(".git/index"), Kind::File, index.clone()));
@@ -168,6 +184,17 @@ fn suite(
     index: Option<Vec<u8>>,
     history: &impl History<Leaky>,
 ) -> Result<(), contract::Violation> {
+    suite_renaming(tmp, extra, index, None, history)
+}
+
+/// [`suite`] with the snapshots' own pack renamed to `rename_pack`.
+fn suite_renaming(
+    tmp: &TempDir,
+    extra: Vec<(String, Vec<u8>)>,
+    index: Option<Vec<u8>>,
+    rename_pack: Option<String>,
+    history: &impl History<Leaky>,
+) -> Result<(), contract::Violation> {
     let (source, base) = contract_source(tmp);
     let trip = Trip::new(tmp);
     let make = || {
@@ -176,6 +203,7 @@ fn suite(
             base_only: base_only_of(&source).url(),
             extra: extra.clone(),
             index: index.clone(),
+            rename_pack: rename_pack.clone(),
             clean: Mutex::new(Vec::new()),
         };
         repository(leaky, &source, &base, trip.metadata())
@@ -300,6 +328,7 @@ fn later_trees_and_index_are_a_violation() {
         base_only: base_only_of(&source).url(),
         extra: extra.clone(),
         index: Some(index.clone()),
+        rename_pack: None,
         clean: Mutex::new(Vec::new()),
     };
     let c = leaky.fetch_base(&source.url(), &sha(&base)).expect("fetch");
@@ -709,4 +738,102 @@ fn extra_ref_to_the_base_differs_from_base_only() {
         &PackHistory::new(&tmp),
     ));
     assert!(detail.starts_with("same-as-base-only: "), "{detail}");
+}
+
+/// The snapshot's own pack and index renamed after the later commit's id
+/// hold nothing of it but its id; `PackHistory` refuses a pack not named
+/// after the hash in its own trailer (review of PR #366, run 3, finding 2).
+#[test]
+fn renamed_pack_is_a_violation() {
+    let tmp = TempDir::new("history-renamed");
+    let (source, _) = contract_source(&tmp);
+    let later = later_of(&source);
+    let detail = history_detail(suite_renaming(
+        &TempDir::new("history-renamed-run"),
+        Vec::new(),
+        None,
+        Some(later),
+        &PackHistory::new(&tmp),
+    ));
+    assert!(
+        detail.contains("a pack not named after its trailer"),
+        "{detail}"
+    );
+}
+
+/// A loose object reads at the path of its own id and is refused at any
+/// other: the same file under the later commit's id names that commit
+/// without holding it.
+#[test]
+fn loose_object_lies_at_its_own_id() {
+    let tmp = TempDir::new("history-loose");
+    let (source, base) = contract_source(&tmp);
+    let later = later_of(&source);
+    let git = cli(&tmp);
+    let c = git.fetch_base(&source.url(), &sha(&base)).expect("fetch");
+    let snapshot = git.snapshot(&c).expect("snapshot");
+    let id = String::from_utf8(piped(
+        &source.dir,
+        &["hash-object", "-w", "--stdin"],
+        b"a loose object\n",
+        &[],
+    ))
+    .expect("an id");
+    let id = id.trim();
+    let file = std::fs::read(
+        source
+            .dir
+            .join(".git/objects")
+            .join(&id[..2])
+            .join(&id[2..]),
+    )
+    .expect("the loose object");
+    let at = |id: &str| format!(".git/objects/{}/{}", &id[..2], &id[2..]);
+    let right = edit(&snapshot, &tpath(&at(id)), Some(&file));
+    let read = read_snapshot_git(tmp.path(), &right).expect("a loose object at its id");
+    assert!(read.objects.contains_key(id));
+    let wrong = edit(&snapshot, &tpath(&at(&later)), Some(&file));
+    let got = read_snapshot_git(tmp.path(), &wrong).map(|g| g.files);
+    assert!(
+        got.as_ref()
+            .is_err_and(|e| e.contains("not stored under its own id")),
+        "{got:?}"
+    );
+}
+
+/// `PackHistory` for a snapshot that holds a later text, and no answer at
+/// all for any other: it reads the later snapshot as the fixture says,
+/// and the base snapshots against it.
+struct LaterOnly(PackHistory);
+
+impl<G> History<G> for LaterOnly {
+    fn held(&self, adapter: &G, snapshot: &[u8]) -> Result<Held, String> {
+        if snapshot.windows(LATER_ONLY.len()).any(|w| w == LATER_ONLY) {
+            self.0.held(adapter, snapshot)
+        } else {
+            Ok(Held::default())
+        }
+    }
+}
+
+/// The base snapshots are held to the declaration too, after the
+/// sub-checks: a hook that reads the later snapshot and reports no
+/// metadata for the base ones is refused (review of PR #366, run 3,
+/// finding 3).
+#[test]
+fn base_answer_against_the_declaration_is_a_fixture_violation() {
+    let tmp = TempDir::new("history-base-declared");
+    let detail = history_detail(suite(
+        &tmp,
+        Vec::new(),
+        None,
+        &LaterOnly(PackHistory::new(&tmp)),
+    ));
+    assert!(
+        detail.starts_with(
+            "fixture: the fixture says the adapter's snapshots hold repository metadata, and \
+             the history hook reports none in the base snapshot"
+        ),
+        "{detail}"
+    );
 }

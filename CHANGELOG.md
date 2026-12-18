@@ -3157,10 +3157,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   an object the base does not reach, an index entry and a resolve-undo
   record naming the later blob, one more ref to the base and a pack
   outside `objects/pack` planted on a wrapper around `GitCli`; a hook
-  that reads nothing, one that checks names only and one that names no
-  commit; every `.git` entry the test's reader has no reader for, which
-  fails closed; the index compared byte for byte, extensions included); the contract source gains a later
-  commit on branch `later`, tagged, and a bare clone made before it.
+  that reads nothing, one that checks names only, one that names no
+  commit and one that reports no metadata for the base snapshots only;
+  every `.git` entry the test's reader has no reader for, a pack not
+  named after its trailer hash and a loose object not under its own id,
+  which fail closed; the index compared byte for byte, extensions
+  included); the contract source gains a later commit on branch `later`,
+  tagged, and a bare clone made before it.
 
 ### Changed
 
