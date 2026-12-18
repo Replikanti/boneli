@@ -664,11 +664,11 @@
    "title": "boneli-cli: composition root for local runs and the M0 demo",
    "epic": 23,
    "order": 14,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "711cd172",
    "pr": 361,
-   "note": "PR 4 of 7 (#361): review capped (3), QA ship-it; doc-only ADR fix pushing, 2 hardening items carried to PR 5",
-   "updated_at": "2026-12-18T21:23:55+00:00",
+   "note": "PR 4 of 7 merged (#361, closed #11); PR 5 (boneli run, M0 on Documenso) next",
+   "updated_at": "2026-12-18T21:43:39+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3875,14 +3875,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T06:22:21+00:00",
-   "issue": 32,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 3 of 7 (#353 agent jobs in replica pods) in QA + review"
-  },
-  {
    "at": "2026-12-18T06:24:55+00:00",
    "issue": 330,
    "from": "pr-review",
@@ -4273,6 +4265,14 @@
    "to": "done",
    "by": "cd2ea30c",
    "note": null
+  },
+  {
+   "at": "2026-12-18T21:43:39+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "cd2ea30c",
+   "note": "PR 4 of 7 merged (#361, closed #11); PR 5 (boneli run, M0 on Documenso) next"
   }
  ],
  "open": [
@@ -4306,7 +4306,7 @@
   360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T21:43:35+00:00",
+ "updated_at": "2026-12-18T21:43:39+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
