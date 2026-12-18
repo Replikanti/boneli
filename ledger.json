@@ -3901,7 +3901,7 @@
    "title": "Flaky host test a_service_without_the_group_kill_fails_the_check: a keeper gap panics before the group-kill settle",
    "epic": null,
    "order": 153,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "80bf9b4c",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3910,7 +3910,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-18T23:44:57+00:00",
+   "updated_at": "2026-12-18T23:46:18+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3922,14 +3922,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T09:56:11+00:00",
-   "issue": 291,
-   "from": "ready",
-   "to": "claimed",
-   "by": "f614616c",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-18T09:56:11+00:00",
    "issue": 356,
@@ -4321,6 +4313,14 @@
    "to": "plan-review",
    "by": "80bf9b4c",
    "note": null
+  },
+  {
+   "at": "2026-12-18T23:46:18+00:00",
+   "issue": 370,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "80bf9b4c",
+   "note": null
   }
  ],
  "open": [
@@ -4356,7 +4356,7 @@
   370
  ],
  "xopen": [],
- "updated_at": "2026-12-18T23:44:57+00:00",
+ "updated_at": "2026-12-18T23:46:18+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
