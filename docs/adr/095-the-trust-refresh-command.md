@@ -312,10 +312,16 @@ layers), which remove trees only they make.
   closing it.** The sweep would then remove a store someone mounted into
   `work`; the mountinfo compare costs one read per load. It covers a store
   *configured* inside `work`; one only *mounted* there is A2's.
-- **Make every `remove_tree` stop at a mount.** Its other callers remove
-  trees only they make, below private roots; a check for them changes
-  what they do on a host where nothing differs. A2 asks it of the sweep
-  alone, the one caller that removes what a dead process left.
+- **Make every `remove_tree` stop at a mount in this PR.** Not done here,
+  and the gap is open: the image store's sweep of a dead owner's `.tmp-`
+  trees (`boneli-oci`, `remove_all`, which renames such a tree and removes
+  it through `remove_tree`) also removes what a dead process left, and a
+  mount below such a tree is crossed. It is on main before this PR and
+  needs a mount made by root inside the image store's private root. The same mount check is carried
+  to part 6 of #32 (the image policy), where `remove_all` takes
+  `remove_tree_where`; the third review of this PR found it. The other
+  callers (the run store, the sealed layers) remove trees they make
+  themselves.
 - **Compare by `st_dev` and the path below the mount point.** `st_dev`
   differs per btrfs subvolume and a bind mount's source path is not in
   the stat at all; field 3 and field 4 of mountinfo carry both.
@@ -359,3 +365,9 @@ Met on 2026-12-18 (`oci-acceptance` run 50187684735, both architectures):
   `a_mount_in_work_is_not_swept` and `a_mount_inside_tuf_is_refused` fail
   on the head before the fix and pass after it; they run in
   `oci-acceptance` with the others.
+- 2026-12-18, the third review (run 3 of 3) found no code defect. It
+  showed that the Alternatives line on the other `remove_tree` callers
+  was false for the image store's `.tmp-` sweep; the line now says the
+  gap is open and carried to part 6 of #32. A host test row pins the
+  check of a removal's top against `work`'s mount (a mount onto a live
+  process's own directory survives its end).

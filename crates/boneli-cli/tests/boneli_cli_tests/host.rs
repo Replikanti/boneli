@@ -545,13 +545,16 @@ fn trust_state_bound_onto_another_directory_is_refused() {
 /// the sweep must neither take it for a dead process's directory nor
 /// remove what it shows, here the run store, and a mount below a dead
 /// directory is not crossed either. Both are kept and logged as
-/// `work.stale_kept`; a plain dead directory beside them is removed.
+/// `work.stale_kept`; a plain dead directory beside them is removed. A
+/// live process's own directory with something mounted onto it is not
+/// removed through that mount at the process's end either: the top of a
+/// removal is compared with `work`'s mount, not with itself.
 #[test]
 #[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
 fn a_mount_in_work_is_not_swept() {
     let mounts = "mkdir -p s/evidence/sha256 o w/p-999999-1 w/p-999999-2/sandbox/x w/p-999999-3/d
         echo precious > s/evidence/sha256/blob; : > s/lock; echo other > o/file
-        chmod 700 w; mount --bind s w/p-999999-1; mount --bind o w/p-999999-2/sandbox/x";
+        mkdir o2; echo mounted > o2/file; chmod 700 w; mount --bind s w/p-999999-1; mount --bind o w/p-999999-2/sandbox/x";
     if !in_own_root("host::a_mount_in_work_is_not_swept", mounts) {
         return;
     }
@@ -579,7 +582,18 @@ fn a_mount_in_work_is_not_swept() {
             && kept[1].contains("another mount is there"),
         "{kept:?}"
     );
+    let status = std::process::Command::new("mount")
+        .arg("--bind")
+        .arg("/o2")
+        .arg(work.path())
+        .status()
+        .expect("run mount");
+    assert!(status.success());
     drop(work);
+    assert_eq!(
+        fs::read("/o2/file").expect("the file mounted onto the own directory"),
+        b"mounted\n"
+    );
 }
 
 /// What a [`Log`] wrote, kept for the test.
