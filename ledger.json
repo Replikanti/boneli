@@ -667,8 +667,8 @@
    "state": "pr-review",
    "owner": "711cd172",
    "pr": 346,
-   "note": "PR 2 of 7 (#346 trust refresh) in QA + review",
-   "updated_at": "2026-12-18T00:12:06+00:00",
+   "note": "PR 2 of 7 (#346): fix round 1 after review run 1 (4 findings) + QA",
+   "updated_at": "2026-12-18T00:49:27+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3694,14 +3694,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-17T11:41:01+00:00",
-   "issue": 11,
-   "from": "claimed",
-   "to": "ready",
-   "by": "068be389",
-   "note": "delivered by PR 4 of #32 (operator decision at #32 STOP 1); no own flow or PR"
-  },
-  {
    "at": "2026-12-17T11:44:14+00:00",
    "issue": 15,
    "from": "pr-review",
@@ -4092,6 +4084,14 @@
    "to": "claimed",
    "by": "f003d1ad",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-18T00:49:27+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 2 of 7 (#346): fix round 1 after review run 1 (4 findings) + QA"
   }
  ],
  "open": [
@@ -4124,7 +4124,7 @@
   348
  ],
  "xopen": [],
- "updated_at": "2026-12-18T00:46:08+00:00",
+ "updated_at": "2026-12-18T00:49:27+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
