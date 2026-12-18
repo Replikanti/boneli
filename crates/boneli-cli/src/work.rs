@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use boneli_json::{Limits, Object, Value};
 use boneli_private_dir::lock::{FileLock, Kind, TakeError};
-use boneli_private_dir::{create_new_root, prepare_root, remove_tree};
+use boneli_private_dir::{create_new_root, prepare_root, remove_tree_where};
 
 use crate::cgroup::{self, Ender};
 use crate::config::work_rule;
@@ -278,8 +278,12 @@ fn is_process_dir(name: &OsStr) -> bool {
 
 /// Every process directory whose owner is dead, with its lock taken.
 /// Anything else in `work` is logged and left: this program did not make
-/// it. Under the lock of `work`.
+/// it, and so is a process directory on another mount than `work`, which
+/// shows a directory from elsewhere (ADR-095, amendment of 2026-12-18): a
+/// store bound there has a lock file nobody holds, and would be removed.
+/// Under the lock of `work`.
 fn look(work: &Path, log: &Log) -> io::Result<Vec<Dead>> {
+    let on = mount_of(work)?;
     let mut dead = Vec::new();
     for entry in fs::read_dir(work)? {
         let entry = entry?;
@@ -294,6 +298,18 @@ fn look(work: &Path, log: &Log) -> io::Result<Vec<Dead>> {
                 [("path", log::path(&dir))],
             );
             continue;
+        }
+        // Before anything in it is opened: its lock file may be another's.
+        match mount_of(&dir) {
+            Ok(id) if id == on => {}
+            Ok(_) => {
+                kept(log, &dir, ANOTHER_MOUNT);
+                continue;
+            }
+            Err(e) => {
+                kept(log, &dir, &format!("its mount: {e}"));
+                continue;
+            }
         }
         let file = OpenOptions::new()
             .read(true)
@@ -354,15 +370,40 @@ fn remove(dir: &Path, own: &Owner, ender: Ender) -> Result<(), String> {
 
 /// Removes `dir`, which another start may be removing as well once its lock
 /// file is gone, its own process included. An entry that vanished is that
-/// one's progress, so this ends.
+/// one's progress, so this ends. Every directory it enters, `dir` included,
+/// must be on the mount of `work`, its parent: a mount below is never
+/// crossed, and what was removed before it stays removed (ADR-095,
+/// amendment of 2026-12-18).
 fn remove_shared(dir: &Path) -> io::Result<()> {
+    let work = dir.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let on = mount_of(work)?;
+    let enter = |at: &Path| match mount_of(at)? {
+        id if id == on => Ok(()),
+        _ => Err(io::Error::other(format!(
+            "{}: {ANOTHER_MOUNT}",
+            at.display()
+        ))),
+    };
     loop {
-        match remove_tree(dir) {
+        match remove_tree_where(dir, &enter) {
             Ok(_) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Why a directory on another mount than `work` is kept.
+const ANOTHER_MOUNT: &str = "another mount is there, and the sweep does not cross mounts";
+
+/// The mount `path` is on, not following a symlink at its end, with its
+/// `errno` kept, so a directory another start removed meanwhile is
+/// `NotFound`.
+fn mount_of(path: &Path) -> io::Result<u64> {
+    boneli_sys::fs::mount_id(path).map_err(|e| match e {
+        boneli_sys::Error::Sys { errno, .. } => io::Error::from_raw_os_error(errno),
+        other => io::Error::other(other.to_string()),
+    })
 }
 
 #[cfg(test)]

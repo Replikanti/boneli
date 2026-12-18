@@ -247,7 +247,7 @@ const OWN_ROOT_VAR: &str = "BONELI_CLI_TEST_OWN_ROOT";
 /// root, in a user and mount namespace, so that this user owns every
 /// directory there, after the shell commands `mounts` in it. Says whether
 /// this is that run; the outer one has checked its result.
-fn in_own_root(name: &str, mounts: &str) -> bool {
+pub fn in_own_root(name: &str, mounts: &str) -> bool {
     if std::env::var_os(OWN_ROOT_VAR).is_some() {
         return true;
     }
@@ -345,6 +345,280 @@ fn mounts_at_the_store_root_are_seen() {
     ] {
         let why = check_store(work, store);
         assert!(why.contains(want), "{work} {store}: {why}");
+    }
+}
+
+/// The problems of a configuration with these four directories, `None`
+/// when it loads.
+fn apart(work: &str, store: &str, images: &str, trust: &str) -> Option<Vec<String>> {
+    let text = format!(
+        "work = \"{work}\"\n[store]\nroot = \"{store}\"\n[images]\nroot = \"{images}\"\n\
+         [sandbox.linux]\nshim = \"/shim\"\n[egress]\nbinary = \"/egress\"\n\
+         [trust]\nbase = \"{trust}\"\n"
+    );
+    boneli_cli::config::parse(text.as_bytes())
+        .err()
+        .map(|e| e.problems)
+}
+
+/// A bind mount of a directory *inside* another configured directory gives
+/// it a path no resolving and no ancestor's identity shows (review of
+/// #341): the configuration names a directory below `work` that the sweep
+/// would take for a dead process's. The mount's line in mountinfo does
+/// show it, and so it is refused; a bind of a directory elsewhere is not.
+/// The table holds an nsfs bind, whose root `net:[N]` is no path, as
+/// `ip netns add` and container runtimes leave: it fails no other mount.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_bind_mount_inside_another_directory_is_refused() {
+    let mounts = "mkdir -p data/work/p-1-1/x data/work/q data/other mnt/s mnt/t mnt/u mnt/v mnt/w
+        mount --bind data/work/p-1-1 mnt/s; mount --bind data/work mnt/t
+        mount --bind data/work/q mnt/u; mount --bind data/other mnt/v
+        mkdir -p sub/d; mount -t tmpfs none sub/d; mkdir sub/d/w; mount --bind sub/d/w mnt/w
+        mkdir -p nest/work/s; mount -t tmpfs none nest/work/s
+        mkdir cf; mount -t tmpfs -o casefold none cf; mkdir cf/k; chattr +F cf/k
+        mkdir -p cf/k/work/p-1-1
+        mkdir -p tb/sigstore tb2; mount --bind data/work/p-1-1 tb/sigstore
+        ln -s /data/work/q tb2/github
+        : > nsfile; mount --bind /proc/self/ns/net nsfile";
+    if !in_own_root(
+        "host::a_bind_mount_inside_another_directory_is_refused",
+        mounts,
+    ) {
+        return;
+    }
+    let also = ", also with symlinks resolved and through bind mounts";
+    for (work, store, images, trust, want) in [
+        (
+            "/data/work",
+            "/mnt/s",
+            "/i",
+            "/t",
+            "store.root must not lie inside work",
+        ),
+        (
+            "/data/work",
+            "/mnt/s/new/er",
+            "/i",
+            "/t",
+            "store.root must not lie inside work",
+        ),
+        (
+            "/data/work",
+            "/s",
+            "/mnt/t",
+            "/t",
+            "images.root must not be the directory of work",
+        ),
+        (
+            "/mnt/s/x",
+            "/data/work",
+            "/i",
+            "/t",
+            "work must not lie inside store.root",
+        ),
+        (
+            "/data/work",
+            "/s",
+            "/i",
+            "/mnt/u",
+            "trust.base must not lie inside work",
+        ),
+        (
+            "/mnt/u/w",
+            "/s",
+            "/i",
+            "/data/work",
+            "work must not lie inside trust.base",
+        ),
+        // Another file system: its own tmpfs, seen through a bind.
+        (
+            "/sub/d",
+            "/mnt/w",
+            "/i",
+            "/t",
+            "store.root must not lie inside work",
+        ),
+        // A file system of its own mounted inside `work`: its place is its
+        // own root, so only the path and the ancestors' identity show it.
+        (
+            "/nest/work",
+            "/nest/work/s",
+            "/i",
+            "/t",
+            "store.root must not lie inside work",
+        ),
+        // Two spellings of one directory on a case-folding file system:
+        // the identity of what exists tells them, the paths do not.
+        (
+            "/cf/k/work",
+            "/cf/k/WORK/p-1-1",
+            "/i",
+            "/t",
+            "store.root must not lie inside work",
+        ),
+        (
+            "/cf/k/work",
+            "/cf/k/WORK",
+            "/i",
+            "/t",
+            "store.root must not be the directory of work",
+        ),
+        // A trust directory bound or linked into `work` (ADR-095, D5).
+        (
+            "/data/work",
+            "/s",
+            "/i",
+            "/tb",
+            "trust.base/sigstore must not lie inside work",
+        ),
+        (
+            "/data/work",
+            "/s",
+            "/i",
+            "/tb2",
+            "trust.base/github must not lie inside work",
+        ),
+    ] {
+        let got = apart(work, store, images, trust);
+        assert_eq!(
+            got,
+            Some(vec![format!("{want}{also}")]),
+            "{work} {store} {images} {trust}"
+        );
+    }
+    // A bind of a directory beside them is apart, and so are neighbours.
+    assert_eq!(apart("/data/work", "/mnt/v", "/mnt/v2", "/t"), None);
+    assert_eq!(apart("/data/work/q2", "/mnt/u2", "/i", "/data/workx"), None);
+}
+
+/// A root's `tuf/` or `lock` bound onto a store, a part of one or `work`,
+/// none of which has a lock there yet (review of #346): the trust
+/// directory itself is apart, so only the places of `tuf/` and `lock`
+/// show it. The refresh's `.tmp-` sweep and the remedy would remove the
+/// store's files. A `tuf/` of its own file system is apart.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn trust_state_bound_onto_another_directory_is_refused() {
+    let mounts = "mkdir -p w s/evidence i
+        for t in t1 t2 t3 t4 t5 t6; do mkdir -p $t/sigstore/tuf $t/github; done
+        mount --bind s/evidence t1/sigstore/tuf; mount --bind s t2/sigstore/tuf
+        mount --bind w t3/sigstore/tuf; mount --bind i t4/sigstore/tuf
+        : > s/lock; : > t5/github/lock; mount --bind s/lock t5/github/lock
+        mount -t tmpfs none t6/sigstore/tuf";
+    if !in_own_root(
+        "host::trust_state_bound_onto_another_directory_is_refused",
+        mounts,
+    ) {
+        return;
+    }
+    let also = ", also with symlinks resolved and through bind mounts";
+    for (trust, want) in [
+        (
+            "/t1",
+            "trust.base/sigstore/tuf must not lie inside store.root",
+        ),
+        (
+            "/t2",
+            "trust.base/sigstore/tuf must not be the directory of store.root",
+        ),
+        (
+            "/t3",
+            "trust.base/sigstore/tuf must not be the directory of work",
+        ),
+        (
+            "/t4",
+            "trust.base/sigstore/tuf must not be the directory of images.root",
+        ),
+        (
+            "/t5",
+            "trust.base/github/lock must not lie inside store.root",
+        ),
+    ] {
+        let got = apart("/w", "/s", "/i", trust);
+        assert_eq!(got, Some(vec![format!("{want}{also}")]), "{trust}");
+    }
+    assert_eq!(apart("/w", "/s", "/i", "/t6"), None);
+}
+
+/// A mount inside `work` named like a process directory (review of #346):
+/// the sweep must neither take it for a dead process's directory nor
+/// remove what it shows, here the run store, and a mount below a dead
+/// directory is not crossed either. Both are kept and logged as
+/// `work.stale_kept`; a plain dead directory beside them is removed. A
+/// live process's own directory with something mounted onto it is not
+/// removed through that mount at the process's end either: the top of a
+/// removal is compared with `work`'s mount, not with itself.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn a_mount_in_work_is_not_swept() {
+    let mounts = "mkdir -p s/evidence/sha256 o w/p-999999-1 w/p-999999-2/sandbox/x w/p-999999-3/d
+        echo precious > s/evidence/sha256/blob; : > s/lock; echo other > o/file
+        mkdir o2; echo mounted > o2/file; chmod 700 w; mount --bind s w/p-999999-1; mount --bind o w/p-999999-2/sandbox/x";
+    if !in_own_root("host::a_mount_in_work_is_not_swept", mounts) {
+        return;
+    }
+    let lines = Lines::default();
+    let work = WorkDir::open(Path::new("/w"), None, &Log::to(lines.clone())).expect("work");
+    assert_eq!(
+        fs::read("/s/evidence/sha256/blob").expect("the store's blob"),
+        b"precious\n"
+    );
+    assert_eq!(fs::read("/o/file").expect("the other file"), b"other\n");
+    assert!(!Path::new("/w/p-999999-3").exists());
+    let kept: Vec<String> = events(&lines.bytes())
+        .iter()
+        .filter(|e| text(e, "event") == "work.stale_kept")
+        .map(|e| format!("{} {}", text(e, "path"), text(e, "cause")))
+        .collect();
+    assert_eq!(kept.len(), 2, "{kept:?}");
+    assert!(
+        kept[0].starts_with("/w/p-999999-1 another mount is there"),
+        "{kept:?}"
+    );
+    assert!(
+        kept[1].starts_with("/w/p-999999-2 remove it: ")
+            && kept[1].contains("/w/p-999999-2/sandbox/x")
+            && kept[1].contains("another mount is there"),
+        "{kept:?}"
+    );
+    let status = std::process::Command::new("mount")
+        .arg("--bind")
+        .arg("/o2")
+        .arg(work.path())
+        .status()
+        .expect("run mount");
+    assert!(status.success());
+    drop(work);
+    assert_eq!(
+        fs::read("/o2/file").expect("the file mounted onto the own directory"),
+        b"mounted\n"
+    );
+}
+
+/// What a [`Log`] wrote, kept for the test.
+#[derive(Clone, Default)]
+struct Lines(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Lines {
+    fn bytes(&self) -> Vec<u8> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Write for Lines {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
 }
 

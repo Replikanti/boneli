@@ -159,7 +159,12 @@ name: oci-acceptance
 # And for `crates/boneli-cli/**` and `crates/boneli-egress-process/**`
 # (ADR-093): the program's adapter, its sweep of a killed process's pod and
 # the egress adapter on the real proxy run only here, in a step of their
-# own that pulls nothing.
+# own that pulls nothing. `boneli trust refresh` against both TUF
+# repositories (ADR-095, `trust::trust_refresh_live`) runs in the TUF step
+# instead, next to boneli-tuf's own refreshes, with the same requests per
+# architecture per run as those: 9 to tuf-repo-cdn.sigstore.dev and 15 to
+# tuf-repo.github.com with GitHub's root v9 current, one more per later
+# root (16 with v10, measured 2026-12-18 by its dial lines).
 # And for `crates/boneli-acceptance/**`: its pod targets, and the code they
 # share with the Claude Code live run (`tests/support/`, ADR-053 part 3b),
 # run only here; the live run itself runs by hand, in no workflow.
@@ -332,13 +337,18 @@ jobs:
           XDG_RUNTIME_DIR="/run/user/$(id -u)" systemd-run --user --scope -q -p Delegate=yes \
             env BONELI_SYS_TEST_CGROUP=self BONELI_SHIM_BINARY="target/$SHIM_TARGET/release/boneli-shim" \
             BONELI_EGRESS_BINARY=target/release/boneli-egress \
-            cargo test -p boneli-cli -p boneli-egress-process -- --ignored --nocapture
+            cargo test -p boneli-cli -p boneli-egress-process -- --ignored --nocapture \
+              --skip trust::trust_refresh_live
       # ADR-033 and ADR-041: the TUF refreshes of Sigstore's and GitHub's
       # trusted roots, also when a pull above failed; versions, run times
       # and the targets' SHA-256 are printed. They need no host preparation.
+      # Then the same through `boneli trust refresh` (ADR-095), which
+      # prints its report lines and the hosts it dialed.
       - name: Refresh Sigstore's and GitHub's trusted roots through TUF
         if: ${{ !cancelled() }}
-        run: cargo test -p boneli-tuf --test network -- --ignored --nocapture
+        run: |
+          cargo test -p boneli-tuf --test network -- --ignored --nocapture
+          cargo test -p boneli-cli --test boneli_cli_tests -- --ignored --nocapture --exact trust::trust_refresh_live
       # ADR-039 (#55): node:22 through Squid, with direct outbound 80 and
       # 443 rejected for this user (Squid runs as `proxy`), so every
       # registry connection and every CRL or OCSP fetch of the pull has to

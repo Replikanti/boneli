@@ -257,7 +257,8 @@ how two roots stay apart.
     Closure: `boneli trust refresh` (#32) knows every configured trust
     directory, and checks them against each other by identity before it
     refreshes: no directory's `(st_dev, st_ino)` may equal another's or
-    another's `tuf/`, or occur in another's `tuf/` subtree.
+    another's `tuf/`, or occur in another's `tuf/` subtree. ADR-095 D3
+    closes it: `boneli trust refresh` runs that check before each root.
 
 ## Alternatives considered
 

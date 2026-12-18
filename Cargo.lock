@@ -84,6 +84,7 @@ dependencies = [
  "boneli-store-fs",
  "boneli-sys",
  "boneli-toml",
+ "boneli-tuf",
  "boneli-workspace",
 ]
 
