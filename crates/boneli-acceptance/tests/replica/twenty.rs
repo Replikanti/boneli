@@ -32,7 +32,7 @@ use super::jest_fixture::in_band_flags;
 use super::redact::Out;
 use super::{file as whole, operator, run, single};
 use crate::TreeRule;
-use crate::verifier::diff_of;
+use crate::verifier::{GateIds, diff_of};
 
 /// The unmarked file the single tests pick from: describes three deep,
 /// two top-level tests and two `it.each` tables.
@@ -1120,6 +1120,7 @@ fn reproduction_gates(check: &GateCheck<'_>) {
     let verifier = ReplicaVerifier::new(
         Arc::clone(check.git),
         Arc::clone(check.pods),
+        Arc::new(GateIds::new()),
         VerifierConfig {
             repo: check.repo.clone(),
             prepared: check.prepared.clone(),

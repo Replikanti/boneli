@@ -1132,11 +1132,19 @@ fn snapshots(
 /// The verifier's ids: `run-1`, `run-2`, ... as `SequentialIds` gives
 /// them, with the next one readable, so a case can pick the file the
 /// probe's sample under it holds or leaves out (ADR-091, D3).
-struct GateIds {
+/// `replica::twenty` gives its verifier these too.
+pub(crate) struct GateIds {
     next: Mutex<u64>,
 }
 
 impl GateIds {
+    /// Ids starting at `run-1`.
+    pub(crate) fn new() -> GateIds {
+        GateIds {
+            next: Mutex::new(1),
+        }
+    }
+
     /// The id the next probed gate draws.
     fn peek(&self) -> String {
         format!("run-{}", *lock(&self.next))
@@ -1376,9 +1384,7 @@ fn gates_end_to_end() {
     );
     let before = recording.created().len();
 
-    let ids = Arc::new(GateIds {
-        next: Mutex::new(1),
-    });
+    let ids = Arc::new(GateIds::new());
     let mut gates = Gates {
         ids: Arc::clone(&ids),
         verifier: ReplicaVerifier::new(
