@@ -3133,9 +3133,42 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   escaped) or "the playbook directory", and an unknown key by at most
   its first 16 bytes and its length. `docs/playbooks.md` has the format
   and a neutral example.
+- The snapshot holds only the base (ADR-100 D1, #16 part 1): the 27th
+  `Git` contract clause `snapshot-holds-only-the-base` with sub-checks
+  `no-later-object`, `no-later-bytes` and `same-as-base-only` (what the
+  hook reads in the base snapshot equals what it reads from a repository
+  with the base alone), each with its mutant (`SnapshotCarriesLaterRef`,
+  `SnapshotCarriesLaterBytes`, `SnapshotCarriesLaterIds`), fixture guards
+  that refuse a hook that reads no metadata or, where the later snapshot
+  holds metadata, finds no later text in its objects or never names the
+  later commit, or whose answers disagree with the fixture's
+  `snapshots_hold_metadata`; the fixture fields `later`, `later_only` (a
+  new file's content, its name and an edit of a base file), `base_only`
+  and `snapshots_hold_metadata` (pinned on a real snapshot by each
+  adapter's test),
+  `MIN_LATER_ONLY` and the hook `History` with `Held`: 184 clauses and 255
+  mutant cases over all ports. `boneli-git-cli` tests:
+  `sha1_snapshot_holds_only_the_base` and
+  `sha256_snapshot_holds_only_the_base` (a fix reachable from `main`, two
+  tags, a branch and a pull ref, a note and a replace ref on the base; the
+  pack and the store hold exactly what the base reaches),
+  `pushed_base_snapshot_names_its_parent_only`, and `history::` (later
+  trees with an index of the later tree, the later blob alone in a pack,
+  an object the base does not reach, an index entry and a resolve-undo
+  record naming the later blob, one more ref to the base and a pack
+  outside `objects/pack` planted on a wrapper around `GitCli`; a hook
+  that reads nothing, one that checks names only, one that names no
+  commit and one that reports no metadata for the base snapshots only;
+  every `.git` entry the test's reader has no reader for, a pack not
+  named after its trailer hash and a loose object not under its own id,
+  which fail closed; the index compared byte for byte, extensions
+  included); the contract source gains a later commit on branch `later`,
+  tagged, and a bare clone made before it.
 
 ### Changed
 
+- `contract::git::run` takes a sixth argument, the `History` hook
+  (ADR-100 D1).
 - `ClaudeCodeConfig.environment` is `pods: Pods` (ADR-098 D1):
   `Pods::Own(Environment)` keeps the adapter's own pods as before;
   `BuilderConfig` is unchanged.
