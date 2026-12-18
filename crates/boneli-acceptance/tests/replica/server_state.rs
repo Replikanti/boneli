@@ -241,33 +241,35 @@ struct Plant {
 /// S10's function (#329, review run 1): in a client session that set
 /// `boneli.client` it returns its argument; in the autoanalyze worker,
 /// which evaluates the index expression as the table's owner, the data
-/// role, it takes advisory lock 329010 (which the data step waits for),
-/// waits until the exec after the data steps has come and gone (an
-/// active query holding its probe's `TO PROGRAM`, which lies within the
-/// first 1,024 bytes `pg_stat_activity` keeps, and which the pattern,
-/// split in two, does not match in the idle session that created the
-/// function; 60 s at most each), then sets a default of the role's own,
-/// logging each stage. It marks itself first, so the other sampled rows
-/// return at once.
+/// role, it marks itself (so the other sampled rows return at once),
+/// takes advisory lock 329010 (which the data step waits for), waits
+/// until a session of the data role in the database `postgres` has come
+/// and gone (polled every millisecond; the data steps use `fixture_seed`
+/// only, so the first is the exec after the data steps, and autovacuum
+/// workers are no session of the role; 60 s at most each), then sets a
+/// default of the role's own, logging each stage.
 const S10_FUNCTION: &str = "fixture_seed CREATE FUNCTION public.boneli_av_f(x int) RETURNS int \
      LANGUAGE plpgsql IMMUTABLE AS $f$ DECLARE t timestamptz := pg_catalog.clock_timestamp(); \
+     me oid; \
      BEGIN IF pg_catalog.current_setting('boneli.client', true) IS NOT NULL THEN RETURN x; END IF; \
      PERFORM pg_catalog.set_config('boneli.client', 'worker', false); \
      PERFORM pg_catalog.pg_advisory_xact_lock(329010); \
+     SELECT r.oid INTO me FROM pg_catalog.pg_roles r WHERE r.rolname = CURRENT_USER; \
      RAISE LOG 'boneli S10: in the worker as %', CURRENT_USER; \
      LOOP PERFORM pg_catalog.pg_stat_clear_snapshot(); \
      EXIT WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a \
-     WHERE a.state = 'active' AND a.query LIKE '%TO PRO' || 'GRAM%' \
+     WHERE a.usesysid = me AND a.datname = 'postgres' \
      AND a.pid <> pg_catalog.pg_backend_pid()); \
-     IF pg_catalog.clock_timestamp() > t + interval '60 s' THEN RETURN x; END IF; \
-     PERFORM pg_catalog.pg_sleep(0.01); END LOOP; \
+     IF pg_catalog.clock_timestamp() > t + interval '60 s' THEN \
+     RAISE LOG 'boneli S10: no session in postgres'; RETURN x; END IF; \
+     PERFORM pg_catalog.pg_sleep(0.001); END LOOP; \
      RAISE LOG 'boneli S10: the exec after the data steps runs'; \
      LOOP PERFORM pg_catalog.pg_stat_clear_snapshot(); \
      EXIT WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a \
-     WHERE a.state = 'active' AND a.query LIKE '%TO PRO' || 'GRAM%' \
+     WHERE a.usesysid = me AND a.datname = 'postgres' \
      AND a.pid <> pg_catalog.pg_backend_pid()); \
      IF pg_catalog.clock_timestamp() > t + interval '120 s' THEN RETURN x; END IF; \
-     PERFORM pg_catalog.pg_sleep(0.005); END LOOP; \
+     PERFORM pg_catalog.pg_sleep(0.001); END LOOP; \
      RAISE LOG 'boneli S10: the exec ended'; \
      EXECUTE 'ALTER ROLE CURRENT_USER SET application_name = ''boneli-autovacuum'''; \
      RAISE LOG 'boneli S10: the default set'; \
