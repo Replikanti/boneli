@@ -684,8 +684,8 @@ second trusting server on 127.0.0.1:5433, and a data step in `[data]
 container` that prints its uid and the data directory's owner; each must
 be refused as `Config` by a `Verify` pod with no pod created, and still
 show its means in a plain `Agent` pod; then the fixture's declared server
-must report the settings main's start command gave
-(`server_settings_match_main`). Its
+must report the settings main's start command gave, plus the
+`autovacuum=off` the lock sets (`server_settings_match_main`). Its
 `replica::server_state` plants state the data role can leave on the
 server outside the template in real pods (#329, ADR-094) and expects
 each refused with its counts: two role defaults, one in a database, a
