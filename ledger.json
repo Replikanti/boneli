@@ -206,8 +206,8 @@
    "state": "implementing",
    "owner": "e7bfafcd",
    "pr": 311,
-   "note": "PR A #297, port #317 (ADR-087), PR B #311 merged (a2e5edaa). Next: dev-host qualification (vitest_cal_diy, no model), then PR C screen tool; live run waits on #303",
-   "updated_at": "2026-12-17T11:44:14+00:00",
+   "note": "PR A #297, port #317 (ADR-087), PR B #311 merged (a2e5edaa). Next: dev-host qualification (vitest_cal_diy, no model), then PR C screen tool; #303 is done (2026-12-16), so the live run no longer waits on it",
+   "updated_at": "2026-12-18T00:04:15+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3694,14 +3694,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-17T10:28:30+00:00",
-   "issue": 15,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "e7bfafcd",
-   "note": null
-  },
-  {
    "at": "2026-12-17T11:07:42+00:00",
    "issue": 334,
    "from": "plan-review",
@@ -4092,6 +4084,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-18T00:04:15+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "a2eaee9b",
+   "note": "PR A #297, port #317 (ADR-087), PR B #311 merged (a2e5edaa). Next: dev-host qualification (vitest_cal_diy, no model), then PR C screen tool; #303 is done (2026-12-16), so the live run no longer waits on it"
   }
  ],
  "open": [
@@ -4125,7 +4125,7 @@
   348
  ],
  "xopen": [],
- "updated_at": "2026-12-18T00:04:02+00:00",
+ "updated_at": "2026-12-18T00:04:15+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
