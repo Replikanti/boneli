@@ -2992,7 +2992,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reports the settings main's start gave; the replicas' driver prints
   each pod's start-to-healthy time.
 - The data role leaves nothing on the database server outside the
-  template (#329, ADR-094, proposed): in every pod ADR-092 locks, one new
+  template (#329, ADR-094, accepted): in every pod ADR-092 locks, one new
   exec right after the scratch reset that follows setup, and ADR-092's
   exec after the data steps, end every other client session and then run
   `server_lock::state_check`, which refuses, as `Data` of the workload, a

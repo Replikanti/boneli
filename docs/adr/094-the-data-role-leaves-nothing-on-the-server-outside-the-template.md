@@ -1,6 +1,6 @@
 # ADR-094: The data role leaves nothing on the server outside the template
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-18
 
 #329, ADR-092 known limit 1. ADR-092 took the superuser away from the
@@ -69,8 +69,8 @@ the data role, in a security-restricted operation, which does not
 refuse `ALTER ROLE CURRENT_USER SET`. `replica::server_state` plant S10
 does exactly that, with a function that waits until the exec after the
 data steps has come and gone and then sets a default of the role's own:
-before D6 the pod opened on x86_64 with the default in place and every
-run of the pod saw it (Measured).
+before D6 the pod opened on both legs with the default in place, so
+every run of the pod would see it (Measured).
 
 What runs the data role's code without being a session of it, read
 from the server's sources for 15 and 17:
@@ -315,6 +315,11 @@ autovacuum; the shipped replicas stay green with it off (Measured).
 
 ## Measured
 
+Commits are named as pushed to this pull request; the runs are on it.
+The branch was rebased onto main twice afterwards (onto `772294e1` and
+`4fe03101`), so the same changes now carry other ids: the tests-only
+commit `3e6a087a` is `3fa954b0`, the fix `58c77808` is `0d12efd0`.
+
 **Tests without the fix**: commit `3e6a087a` (on `625a8b41`),
 `oci-acceptance` run 50176053147, the acceptance target green on both
 legs (35 passed each).
@@ -333,7 +338,7 @@ legs (35 passed each).
   `network::signatures_elsewhere`, failed on an HTTP 500 from `cgr.dev`
   for one blob; it touches nothing of this ADR.
 
-**With the fix** (commit `58c77808`, after rebasing onto `5bb1c577`):
+**With the fix** (commit `58c77808`, on `5bb1c577`):
 
 `oci-acceptance` run 50183951313, both legs green:
 - `session_default_from_setup` fails the job at pod F's open by the
@@ -373,6 +378,70 @@ pod is 35 % of the 1.28 s pass line (0.450 / 1.28), against ADR-092's
 0.270 s for two execs. The env-builder rows of both replicas pass on
 both legs, so their counted and P1 pods, which carry the tally's broker,
 open with both checks passing.
+
+**Review run 1, S10 without D6.** The plant runs in the fixture's
+server with `autovacuum_naptime = 1` and every autovacuum action logged,
+and prints the server's log lines for S10 after the open.
+- Commit `a1144ea9`, `oci-acceptance` run 50218587869: on x86_64 S10
+  opened and the state read `1 0 0|0`, the role's default set after the
+  check; on arm64 it opened with `0 0 0|0`. That version of the function
+  could match the idle session that created it, so its timing hung on
+  the data step's end (that run logged nothing).
+- Commit `dd8e3c5c`, run 50220876344, with the log: on arm64 the worker
+  ran the function `as postgres` (the data role), saw the exec after the
+  data steps 71 ms later, set the default 6 ms after that exec ended,
+  and committed the analyze 7 ms later (`automatic analyze of table
+  "fixture_seed.public.boneli_av"`); the pod opened with `1 0 0|0`. On
+  x86_64 the worker polled every 10 ms, missed the exec's few
+  milliseconds and was ended by the snapshot (`terminating autovacuum
+  process due to administrator command`).
+- Commit `f07b00f7`, run 50222862366, the function as committed (it
+  waits for the data role's session in `postgres` to come and go,
+  polled every millisecond): S10 opened with `1 0 0|0` on both legs. Log
+  on x86_64: worker at 04:18:55.243, exec seen at .301, ended and the
+  default set at .304, analyze committed at .311; on arm64 .822, .880,
+  .888/.889 and .896. The acceptance target was green on both legs (34
+  passed each).
+
+So the security-restricted operation lets the `ALTER ROLE` through, and
+the window between the check and the snapshot opens on the fixture's
+server (17.12) on both legs. S10 was not run on 15.20; the code paths
+named in Context are the same there.
+
+**With D6** (commit `e91ee11c`, on `4fe03101`): `oci-acceptance` run
+50224918452, the acceptance target green on both legs (34 passed each).
+- S10 is refused by its own data step on both legs (`data.step[1]`, the
+  wait's `sqlstate P0001`: no worker took the plant), and pod 1 of
+  `replica::server_lock` reads `autovacuum` as `off`.
+- Every other plant and both fixes as with the first fix; S1 to S4 and
+  S8 name the fifth count (`0 database(s) near wraparound`); 175
+  `Verify` pods in all after the rebase onto `4fe03101`.
+- The three server execs per pod, in seconds: on x86_64 the lock (now
+  with D6's three commands) 0.055-0.098, the check after setup
+  0.043-0.096, the session end with its check 0.032-0.080, at most 0.241
+  together; on arm64 0.072-0.115, 0.061-0.084 and 0.060-0.098, at most
+  0.296. The lock stays within the range the first fix measured without
+  D6 (0.055-0.158).
+
+`replica-acceptance` run 50224918491 on the same commit: every row
+green, the Cal.diy, Documenso and Twenty suites and both replicas'
+env-builder rows on both legs, with autovacuum off in every locked pod;
+the main pod's one login role is `postgres|f`. The execs, in seconds
+(Cal.diy opens 23 locked pods here, 12 before the rebase onto
+`4fe03101`):
+
+| | Cal.diy x86_64 | Cal.diy arm64 | Documenso x86_64 | Documenso arm64 |
+|---|---|---|---|---|
+| locked pods (with a check after setup, with a session end) | 23 (22, 4) | 23 (22, 4) | 3 (3, 3) | 3 (3, 3) |
+| one lock, with D6 | 0.053-0.080 | 0.060-0.100 | 0.081-0.103 | 0.063-0.077 |
+| one check after setup | 0.044-0.058 | 0.049-0.083 | 0.067-0.090 | 0.049-0.065 |
+| one session end with its check | 0.057-0.076 | 0.056-0.085 | 0.067-0.087 | 0.052-0.067 |
+| all three, main pod | 0.174 | 0.178 | 0.248 | 0.177 |
+| all three, largest pod | 0.203 | 0.268 | 0.280 | 0.209 |
+
+The largest pod is 22 % of the 1.28 s pass line (0.280 / 1.28). D6's
+cost lies within the spread between runs: the locks with D6 are no
+slower than those of the first fix (0.038-0.153).
 
 ## Accept when
 
