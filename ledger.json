@@ -3817,41 +3817,63 @@
     "debugger"
    ],
    "manual": false
+  },
+  {
+   "issue": 360,
+   "title": "Contamination probe job for benchmark cases",
+   "epic": 25,
+   "order": 150,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-18T14:46:26+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [
+    16,
+    32
+   ],
+   "xdeps": [],
+   "areas": [
+    "agent"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 359,
+   "title": "`boneli case build` and `boneli bench`: benchmark rounds in the CLI",
+   "epic": 25,
+   "order": 151,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-18T14:46:26+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [
+    16,
+    338
+   ],
+   "xdeps": [],
+   "areas": [
+    "runner"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T00:45:24+00:00",
-   "issue": 205,
-   "from": "pr-review",
-   "to": "done",
-   "by": "4ebce359",
-   "note": null
-  },
-  {
-   "at": "2026-12-18T00:45:27+00:00",
-   "issue": 292,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-18T00:45:27+00:00",
-   "issue": 291,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-18T00:45:27+00:00",
-   "issue": 290,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-18T00:45:36+00:00",
    "issue": 290,
@@ -4219,6 +4241,38 @@
    "to": "implementing",
    "by": "aaca5fc2",
    "note": null
+  },
+  {
+   "at": "2026-12-18T14:46:26+00:00",
+   "issue": 360,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-18T14:46:26+00:00",
+   "issue": 359,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-18T14:46:26+00:00",
+   "issue": 360,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-18T14:46:26+00:00",
+   "issue": 359,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4250,10 +4304,12 @@
   354,
   355,
   356,
-  357
+  357,
+  359,
+  360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T14:44:29+00:00",
+ "updated_at": "2026-12-18T14:46:26+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
