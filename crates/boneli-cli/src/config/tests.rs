@@ -827,3 +827,54 @@ fn an_unknown_place_is_refused() {
     // This process's own table tells them.
     load_text(LEAST);
 }
+
+/// The trust directories `<base>/sigstore` and `<base>/github` are kept
+/// apart from `work` and the stores like `trust.base` itself (ADR-095, D5):
+/// a symlink at either leads a root's `lock` and `tuf/`, and its remedy,
+/// wherever it points. They may lie in `trust.base`, which is their place.
+#[test]
+fn trust_directories_are_apart_from_the_others() {
+    let scratch = Scratch::new();
+    let at = |p: &str| scratch.path().join(p).to_str().expect("UTF-8").to_owned();
+    fs::create_dir_all(scratch.path().join("w/p-999999-1")).expect("mkdir");
+    fs::create_dir_all(scratch.path().join("s")).expect("mkdir");
+    fs::create_dir_all(scratch.path().join("t")).expect("mkdir");
+    let text = || {
+        format!(
+            "{}[trust]\nbase = \"{}\"\n",
+            dirs(&at("w"), &at("s"), &at("i")),
+            at("t")
+        )
+    };
+    let also = ", also with symlinks resolved and through bind mounts";
+    load_text(&text());
+    symlink(
+        scratch.path().join("w/p-999999-1"),
+        scratch.path().join("t/sigstore"),
+    )
+    .expect("symlink");
+    assert_eq!(
+        problems(&text()),
+        [format!(
+            "trust.base/sigstore must not lie inside work{also}"
+        )]
+    );
+    fs::remove_file(scratch.path().join("t/sigstore")).expect("rm");
+    symlink(scratch.path().join("s"), scratch.path().join("t/github")).expect("symlink");
+    assert_eq!(
+        problems(&text()),
+        [format!(
+            "trust.base/github must not be the directory of store.root{also}"
+        )]
+    );
+    fs::remove_file(scratch.path().join("t/github")).expect("rm");
+    // Real directories in the base, and a link that leads beside them.
+    fs::create_dir_all(scratch.path().join("t/sigstore/tuf")).expect("mkdir");
+    fs::create_dir_all(scratch.path().join("elsewhere")).expect("mkdir");
+    symlink(
+        scratch.path().join("elsewhere"),
+        scratch.path().join("t/github"),
+    )
+    .expect("symlink");
+    load_text(&text());
+}

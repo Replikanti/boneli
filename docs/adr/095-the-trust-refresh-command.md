@@ -1,6 +1,8 @@
 # ADR-095: The trust refresh command
 
-- Status: proposed
+- Status: accepted (2026-12-18: `oci-acceptance` run 50187684735 met
+  Accept when on x86_64 and arm64; the fixes of the first review keep it,
+  see Record)
 - Date: 2026-12-18
 
 #32, part 2 of 7. `boneli trust refresh` refreshes the trusted roots of
@@ -64,9 +66,14 @@ failure later; its value is never echoed. The repositories are fixed per
 name (`https://tuf-repo-cdn.sigstore.dev`, `https://tuf-repo.github.com`)
 and have no key: mirrors stay out (ADR-033), and a key would let the file
 point a root at another repository while the pin still looks right.
-`trust.base` is one more directory under ADR-093 D4's rule (D5 below): a
-root's remedy removes its `tuf/`, which must never reach into `work` or a
-store.
+`trust.base` is one more directory under ADR-093 D4's rule (D5 below), and
+so are the two trust directories in it, `<base>/sigstore` and
+`<base>/github`, resolved, against `work` and the stores (not against the
+base or each other, where D3 rules): a root's remedy removes its `tuf/`,
+which must never reach into `work` or a store, also when a symlink or a
+bind mount at a trust directory leads there. A trust directory is
+reported only where the base itself is not already refused with the same
+directory.
 
 ### D2. The command
 
@@ -78,7 +85,10 @@ error, ADR-093 D3), before any request. Each root then:
 1. runs D3's identity check;
 2. reads the initial root fresh, at most 65,536 bytes (`MAX_ROOT_BYTES`
    of `boneli-tuf`; the file is read with a limit of one byte more, so a
-   larger one fails before `InitialRoot::new` without reading it whole);
+   larger one fails before `InitialRoot::new` without reading it whole).
+   It is opened with `O_NONBLOCK` (`boneli_sys::fs::open_read_nonblocking`)
+   and refused unless the descriptor is a regular file, so a FIFO at that
+   path fails the root at once instead of hanging a cron job;
 3. calls `refresh_trusted_root` with the configuration's `KexRouter`
    (ADR-093 D7), so the refresh dials through `tls.proxy` and with the
    classical key exchange only for a listed host, and with `start_secs`
@@ -108,11 +118,18 @@ made counts for the second:
 - every trust directory that exists is taken by `stat` (symlinks
   followed: what the refresh will open);
 - of each one's `tuf/`, by `lstat`, its own identity and that of every
-  directory beneath it; symlinks are not followed, since the refresh
-  writes through none (ADR-033 item 6), and what is no directory is not
-  walked;
-- refused when two directories have one identity (`(st_dev, st_ino)`) or
-  when one's identity is in the other's `tuf/` set.
+  entry beneath it, files included; symlinks are not followed, since the
+  refresh writes through none (ADR-033 item 6), and what is no directory
+  is not walked;
+- of each one's `lock`, its identity by `lstat`; a `lock` that is a
+  symlink is refused, since the refresh opens it with symlinks followed
+  and creates the file where a dangling one leads, and never makes one;
+- refused when two directories have one identity (`(st_dev, st_ino)`),
+  when one's identity is in the other's `tuf/` set, when the two `tuf/`
+  sets share an identity (one `tuf/` for both roots, or one below the
+  other, through a bind mount; a file of both, through a hard link), and
+  when the two locks are one file or one root's lock is in the other's
+  `tuf/` set.
 
 Both trust directories are checked, not only the configured ones: an
 unconfigured root's directory may hold state from an earlier
@@ -127,10 +144,13 @@ large tree by mistake. More is no TUF state and fails the check.
 
 This closes ADR-041's known limit on aliases: (1) a bind mount of a
 directory below the other's `tuf/` has that directory's identity, which
-the walk collects; (2) an alias set up during the other root's first
-refresh is a directory in the other's `tuf/` as soon as that `tuf/` exists,
-and the check runs before each root, so the second root is refused. A
-mount made *while* a root refreshes is not seen by that root (D6).
+the walk collects, and so does a `tuf/` bound onto or below the other's
+`tuf/` (the review of this PR found that case passing before the sets
+were compared with each other); (2) an alias set up during the other
+root's first refresh is a directory in the other's `tuf/` as soon as that
+`tuf/` exists, and the check runs before each root, so the second root is
+refused. A mount made *while* a root refreshes is not seen by that root
+(known limit 2).
 
 ### D4. Exit codes and logging of a refused configuration
 
@@ -141,11 +161,17 @@ the two names is a usage error (ADR-093 D2), before the file is read.
 ### D5. Directories apart through bind mounts (amends ADR-093 D4)
 
 ADR-093 D4 refuses two of `work`, `store.root`, `images.root` (and now
-`trust.base`) that are the same or nested, by resolved path and by device
-and inode. A bind mount of a directory *inside* another configured one
-gives it a second path whose inode is not the outer directory's, so the
-inode compare misses it (Context, 1). The rule now compares each
-directory's **place** next to its resolved path: the mount it lies on,
+`trust.base` and the trust directories, D1) that are the same or nested,
+by resolved path and by device and inode. A bind mount of a directory
+*inside* another configured one gives it a second path whose inode is not
+the outer directory's, so the inode compare misses it (Context, 1). The
+rule now compares each directory's **place** next to the inode compare,
+which stays: one holds the other when either says so. The inode compare
+is what tells two spellings of one directory on a case-folding file
+system apart (`/cf/work` and `/cf/WORK`: the paths and the places keep
+the case as given), and a file system of its own mounted inside another
+directory (its place is its own root). The place is
+the mount it lies on,
 from `statx(STATX_MNT_ID)` of its deepest existing ancestor
 (`boneli_sys::fs::mount_id`, `AT_SYMLINK_NOFOLLOW`), looked up in
 `/proc/self/mountinfo` by that id, gives the file system's device
@@ -159,11 +185,17 @@ and the path is a prefix. A bind mount shows its source's root in field
   gives per subvolume: two subvolumes of one btrfs share it, and their
   mount roots (`/root`, `/home`) keep their paths apart.
 - A directory whose mount has no line (the table changed between `statx`
-  and the read, or a chroot whose root's mounts are outside it), a table
-  that does not parse, or a path below no mount point is refused:
+  and the read, or a chroot whose root's mounts are outside it), whose
+  mount's line does not parse, or a path below no mount point is refused:
   "`<key>` cannot be compared with the other directories". The Linux
   adapter refuses a runner in another mount namespace anyway (ADR-042 D9),
   so this costs no supported host anything.
+- A line that does not parse fails only the directories on its own mount.
+  An nsfs bind (`ip netns add`, a container runtime's network namespace
+  file) has `net:[N]` in field 4, which is no path; refusing the whole
+  table for it made every configuration on such a host unloadable (the
+  review of this PR). A line whose mount id cannot be read could be any
+  mount's, so it still fails every place.
 - The table is read only when two or more directories are configured.
 - `STATX_MNT_ID` is Linux 5.8; the floor is 6.1 (ADR-044). A kernel that
   answers without it is refused as "cannot be compared" (`ENOSYS`).
@@ -231,6 +263,8 @@ stays: `check` may refuse what a run opens, never pass what a run refuses.
 
 ## Accept when
 
+Met on 2026-12-18 (`oci-acceptance` run 50187684735, both architectures):
+
 - `bind_mount_alias_is_refused` and
   `a_bind_mount_inside_another_directory_is_refused` pass under
   `unshare -Urm` in `oci-acceptance` on x86_64 and arm64, and
@@ -244,3 +278,11 @@ stays: `check` may refuse what a run opens, never pass what a run refuses.
   github `updated` root v10, timestamp v1046, snapshot v85, targets v11;
   7.2 s with 5 + 12 dials; the second run `unchanged` for both, 3.4 s with
   4 + 4 dials.
+- 2026-12-18, the first review of the PR (run 1 of 3) found four holes,
+  each closed in the same PR before acceptance stood: a mountinfo line
+  that is no path refused the whole table (D5), the inode compare had been
+  dropped so case-folding spellings passed (D5), the two `tuf/` and locks
+  were not compared with each other (D3), and the trust directories
+  themselves were outside the rule (D1). QA added a FIFO initial root (D2).
+  The host tests named above gained a row or a test for each, which ran in
+  `oci-acceptance` again before merge.

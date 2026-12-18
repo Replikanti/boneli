@@ -3001,7 +3001,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   file system comes from its mount's line in `/proc/self/mountinfo`
   (ADR-095 D5, `boneli_sys::fs::mount_id`), and one whose place cannot be
   told is refused. A configured path with a component of more than 255
-  bytes is refused too (ADR-095 D6).
+  bytes is refused too (ADR-095 D6). The identity of what exists of each
+  directory is compared as well, so two spellings of one directory on a
+  case-folding file system count as one, and so are the trust directories
+  `<trust.base>/sigstore` and `<trust.base>/github` against `work` and the
+  stores. A mountinfo line that cannot be read, such as an nsfs bind's,
+  fails only the directories on its mount.
 - `boneli` checks `egress.binary` at every start, by the rules of the shim
   (ADR-050 D4), and ends with 2 when it breaks one.
   `boneli_sandbox_linux::check_program` is those rules as a public
@@ -3021,8 +3026,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   in the log; one root's failure does not skip the other, and the exit
   code is 1 when any failed. Before each root the two trust directories
   are checked against each other by identity, so neither can be the
-  other, the other's `tuf/` or a directory in it (ADR-041's alias
-  limit), and the initial root is read at most 65,536 bytes.
+  other, the other's `tuf/` or a directory in it, the two `tuf/` share no
+  entry and the locks are apart (ADR-041's alias limit), and the initial
+  root is read at most 65,536 bytes, never waiting on a FIFO
+  (`boneli_sys::fs::open_read_nonblocking`).
 - `boneli-egress-process`: the production adapter of the `Egress` port
   (ADR-072 D8), one `boneli-egress` per session, its log kept byte for byte
   up to 64 MiB, also when the session failed. It replaces the acceptance

@@ -82,7 +82,11 @@ no Linux file system can make or open; `~` and variables are not expanded.
 
 `work`, `store.root`, `images.root` and `trust.base` are four directories
 apart: no two are the same, and none lies inside another, also through a
-symlink or a bind mount, a bind of a directory inside another included.
+symlink or a bind mount, a bind of a directory inside another included,
+and also as two spellings of one directory on a case-folding file system.
+The two trust directories, `<trust.base>/sigstore` and
+`<trust.base>/github`, are held apart from `work` and the stores the same
+way, so a symlink or a bind mount there cannot lead into them.
 Each is locked and cleaned up by name on its own: a store in `work` could
 be removed as a dead process's directory, one at `work` would hold the
 lock every start needs, and a trust directory's remedy removes its `tuf/`.
@@ -90,7 +94,9 @@ One directory above all four, as in the example, is fine. Besides the
 resolved paths, `boneli` compares where each directory lies in its file
 system, from its mount's line in `/proc/self/mountinfo`, so a second path
 that a bind mount gives a directory does not hide it; a directory whose
-mount has no such line is refused. What it cannot see through is a file
+mount has no such line, or one `boneli` cannot read, is refused. A line
+it cannot read on another mount, such as a network namespace file that
+`ip netns add` or a container runtime binds, does not matter. What it cannot see through is a file
 system that shows another one's files under a device of its own: an
 overlay's merged view of its upper directory, FUSE, or two network mounts
 of one export. Do not give `boneli` one directory through two such views.
@@ -221,16 +227,20 @@ there is one, and with the classical key exchange only for a host in
 
 Before each root it checks the two trust directories against each other
 by what they are, not by their paths: neither may be the other, nor `tuf/`
-of the other or a directory in it (a symlink or a bind mount can make
-one so, and the other root's remedy, removing `tuf/`, would then remove
-this root's state). Such a root fails at the step `identity` and is not
+of the other or a directory in it, the two `tuf/` may share no entry (one
+`tuf/` for both, or one below the other), and the two may not share their
+`lock` or have it in the other's `tuf/` (a symlink, a bind mount or a hard
+link can make one so, and the other root's remedy, removing `tuf/`, would
+then remove this root's state). A `lock` that is a symlink is refused. Such a root fails at the step `identity` and is not
 refreshed. A `tuf/` of more than 1,024 entries is no TUF state and fails
 the check. The check runs again before the second root, so a directory the
 first refresh made counts. A mount set up while a refresh runs is not
 seen.
 
 The initial root is read fresh for each refresh, at most 65,536 bytes, and
-must hash to its pin; otherwise that root fails at `initial root`.
+must be a regular file that hashes to its pin; otherwise that root fails
+at `initial root`. A FIFO there fails at once, without waiting for a
+writer.
 
 ## What lies in `work`
 

@@ -23,12 +23,23 @@ use std::path::{Path, PathBuf};
 
 /// The mount table this process sees, as far as a place needs it.
 #[derive(Debug)]
-pub(crate) struct Mounts(Vec<Mount>);
+pub(crate) struct Mounts {
+    lines: Vec<Line>,
+    /// Why a line has no mount id that can be read: such a line could be
+    /// any mount's, so while there is one no place is told.
+    no_id: Option<String>,
+}
+
+/// One line by its mount id, read or why it cannot be.
+#[derive(Debug)]
+struct Line {
+    /// Field 1, the number `statx` gives as `stx_mnt_id`.
+    id: u64,
+    mount: Result<Mount, String>,
+}
 
 #[derive(Debug)]
 struct Mount {
-    /// Field 1, the number `statx` gives as `stx_mnt_id`.
-    id: u64,
     /// Field 3, `major:minor`.
     device: Vec<u8>,
     /// Field 4, unescaped.
@@ -63,61 +74,56 @@ impl Mounts {
         Mounts::parse(&text).map_err(|e| format!("{file}: {e}"))
     }
 
-    /// A mountinfo text, every line parsed strictly: a line this reader
-    /// does not understand could be the one a directory is on.
+    /// A mountinfo text, every line parsed strictly. A line this reader
+    /// does not understand fails only the places on its own mount: an nsfs
+    /// bind (`ip netns add`, a container runtime) has `net:[N]` as its
+    /// root, and says nothing about a directory on another mount.
     pub(crate) fn parse(text: &[u8]) -> Result<Mounts, String> {
-        let mut mounts = Vec::new();
+        let mut lines = Vec::new();
+        let mut no_id = None;
         for (n, line) in text.split(|&b| b == b'\n').enumerate() {
             if line.is_empty() {
                 continue;
             }
             let bad = |what: &str| format!("line {}: {what}", n + 1);
             let mut fields = line.split(|&b| b == b' ');
-            let mut next = |name: &str| fields.next().ok_or_else(|| bad(&format!("no {name}")));
-            let id = next("mount id")?;
-            next("parent id")?;
-            let device = next("device")?;
-            let root = next("mount root")?;
-            let point = next("mount point")?;
-            let id = std::str::from_utf8(id)
-                .ok()
-                .filter(|t| t.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|t| t.parse().ok())
-                .ok_or_else(|| bad("a mount id that is no number"))?;
-            let numbers = |t: &[u8]| !t.is_empty() && t.iter().all(u8::is_ascii_digit);
-            let well_formed = matches!(device.iter().position(|&b| b == b':'),
-                Some(at) if numbers(&device[..at]) && numbers(&device[at + 1..]));
-            if !well_formed {
-                return Err(bad("a device that is not major:minor"));
-            }
-            let path = |field: &[u8]| -> Result<PathBuf, String> {
-                let bytes = unescape(field).ok_or_else(|| bad("a path with a broken escape"))?;
-                if bytes.first() != Some(&b'/') {
-                    return Err(bad("a path that is not absolute"));
-                }
-                Ok(PathBuf::from(OsStr::from_bytes(&bytes)))
+            let id = fields
+                .next()
+                .and_then(|t| std::str::from_utf8(t).ok())
+                .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|t| t.parse().ok());
+            let Some(id) = id else {
+                no_id.get_or_insert_with(|| bad("no mount id that is a number"));
+                continue;
             };
-            mounts.push(Mount {
+            lines.push(Line {
                 id,
-                device: device.to_vec(),
-                root: path(root)?,
-                point: path(point)?,
+                mount: Mount::parse(fields).map_err(|what| bad(&what)),
             });
         }
-        Ok(Mounts(mounts))
+        Ok(Mounts { lines, no_id })
     }
 
     /// The place of `existing`, a resolved directory that exists on the
     /// mount `id` (`boneli_sys::fs::mount_id`), with `missing`, the names
     /// still to be made below it, appended.
     pub(crate) fn place(&self, existing: &Path, id: u64, missing: &Path) -> Result<Place, String> {
-        let mut lines = self.0.iter().filter(|m| m.id == id);
-        let (Some(mount), None) = (lines.next(), lines.next()) else {
+        if let Some(why) = &self.no_id {
+            return Err(format!("mountinfo has a line with {why}"));
+        }
+        let mut lines = self.lines.iter().filter(|m| m.id == id);
+        let (Some(line), None) = (lines.next(), lines.next()) else {
             return Err(format!(
                 "{}: its mount has not exactly one line in mountinfo",
                 existing.display()
             ));
         };
+        let mount = line.mount.as_ref().map_err(|why| {
+            format!(
+                "{}: its mount's line cannot be read: {why}",
+                existing.display()
+            )
+        })?;
         // The mount point is where this process sees the mount, so a
         // resolved path on it starts with it.
         let Ok(below) = existing.strip_prefix(&mount.point) else {
@@ -147,6 +153,35 @@ impl Mounts {
         let id = boneli_sys::fs::mount_id(existing)
             .map_err(|e| format!("{}: its mount: {e}", existing.display()))?;
         self.place(existing, id, missing)
+    }
+}
+
+impl Mount {
+    /// Fields 2 to 5 of a line whose id was read.
+    fn parse<'a>(mut fields: impl Iterator<Item = &'a [u8]>) -> Result<Mount, String> {
+        let mut next = |name: &str| fields.next().ok_or_else(|| format!("no {name}"));
+        next("parent id")?;
+        let device = next("device")?;
+        let root = next("mount root")?;
+        let point = next("mount point")?;
+        let numbers = |t: &[u8]| !t.is_empty() && t.iter().all(u8::is_ascii_digit);
+        let well_formed = matches!(device.iter().position(|&b| b == b':'),
+            Some(at) if numbers(&device[..at]) && numbers(&device[at + 1..]));
+        if !well_formed {
+            return Err(String::from("a device that is not major:minor"));
+        }
+        let path = |field: &[u8]| -> Result<PathBuf, String> {
+            let bytes = unescape(field).ok_or("a path with a broken escape")?;
+            if bytes.first() != Some(&b'/') {
+                return Err(String::from("a path that is not absolute"));
+            }
+            Ok(PathBuf::from(OsStr::from_bytes(&bytes)))
+        };
+        Ok(Mount {
+            device: device.to_vec(),
+            root: path(root)?,
+            point: path(point)?,
+        })
     }
 }
 
@@ -240,20 +275,40 @@ pub(crate) mod tests {
             .expect_err("two lines of one id");
     }
 
+    /// A line this reader does not understand fails only the directories
+    /// on that mount: an nsfs bind (`ip netns add`, a container runtime)
+    /// shows `net:[N]` as its root, which no place can be built from, and
+    /// it says nothing about a directory on another mount. A line whose id
+    /// cannot be read could be any mount's, so it fails every place.
     #[test]
-    fn broken_lines_are_refused() {
+    fn broken_lines_fail_their_own_mount() {
         for line in [
-            &b"x 1 0:1 / / rw - t t rw"[..],
-            b"1 1 01 / / rw - t t rw",
-            b"1 1 0: / / rw - t t rw",
-            b"1 1 0:1 a / rw - t t rw",
-            b"1 1 0:1 / \\04 rw - t t rw",
-            b"1 1 0:1 / /\\08a rw - t t rw",
-            b"1 1 0:1 / /\\400 rw - t t rw",
-            b"1 1 0:1 /",
+            &b"90 1 01 / / rw - t t rw"[..],
+            b"90 1 0: / / rw - t t rw",
+            b"90 1 0:1 a / rw - t t rw",
+            b"90 1 0:1 / \\04 rw - t t rw",
+            b"90 1 0:1 / /\\08a rw - t t rw",
+            b"90 1 0:1 / /\\400 rw - t t rw",
+            b"90 1 0:1 /",
+            b"90 24 0:4 net:[4026533716] /run/netns/x rw shared:9 - nsfs nsfs rw",
         ] {
-            let got = Mounts::parse(line);
-            assert!(got.is_err(), "{:?}: {got:?}", String::from_utf8_lossy(line));
+            let said = String::from_utf8_lossy(line);
+            let mounts = Mounts::parse(&[TABLE, line, b"\n"].concat()).expect(&said);
+            let why = mounts
+                .place(Path::new("/run/netns/x"), 90, Path::new(""))
+                .expect_err(&said);
+            assert!(why.contains("its mount's line"), "{said}: {why}");
+            mounts
+                .place(Path::new("/home/u"), 25, Path::new(""))
+                .expect(&said);
+        }
+        for line in [&b"x 1 0:1 / / rw - t t rw"[..], b"-1 1 0:1 / / rw"] {
+            let said = String::from_utf8_lossy(line);
+            let mounts = Mounts::parse(&[TABLE, line, b"\n"].concat()).expect(&said);
+            let why = mounts
+                .place(Path::new("/home/u"), 25, Path::new(""))
+                .expect_err(&said);
+            assert!(why.contains("no mount id"), "{said}: {why}");
         }
         assert_eq!(unescape(b"/a\\011\\012\\134"), Some(b"/a\t\n\\".to_vec()));
     }

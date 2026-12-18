@@ -319,13 +319,17 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
     egress.done();
 
     let (trust, trust_base) = trust(&mut top);
+    let trust_dir = |root: RootName| trust_base.as_ref().map(|base| base.join(root.name()));
+    let (sigstore_dir, github_dir) = (trust_dir(RootName::Sigstore), trust_dir(RootName::Github));
     apart(
         &top,
         &[
-            ("work", work.as_deref()),
-            ("store.root", store_root.as_deref()),
-            ("images.root", images_root.as_deref()),
-            ("trust.base", trust_base.as_deref()),
+            ("work", work.as_deref(), Group::Own),
+            ("store.root", store_root.as_deref(), Group::Own),
+            ("images.root", images_root.as_deref(), Group::Own),
+            (TRUST_BASE, trust_base.as_deref(), Group::Trust),
+            ("trust.base/sigstore", sigstore_dir.as_deref(), Group::Trust),
+            ("trust.base/github", github_dir.as_deref(), Group::Trust),
         ],
     );
     top.done();
@@ -524,6 +528,18 @@ pub(crate) fn work_rule(path: &Path) -> Result<(), &'static str> {
     }
 }
 
+/// The key of the trust directories' base.
+const TRUST_BASE: &str = "trust.base";
+
+/// Which directories [`apart`] compares with each other: every pair but
+/// two of the trust directories, which lie in `trust.base` by design and
+/// which the refresh checks against each other itself (ADR-095, D3).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Own,
+    Trust,
+}
+
 /// Refuses two of `dirs` that are one directory, or of which one lies in
 /// another. `work`, both stores and the trust directories lock, sweep or
 /// evict in their directory by name: the run store takes the lock `work`
@@ -532,16 +548,22 @@ pub(crate) fn work_rule(path: &Path) -> Result<(), &'static str> {
 /// and a trust directory's remedy removes its `tuf/`. Which names meet
 /// depends on layouts that may change, so no pair is let through.
 ///
-/// Two are compared by their resolved paths and by their places in their
-/// file systems ([`places`]), which a bind mount does not hide, also of a
-/// directory inside another (ADR-095, D5). One whose place cannot be told
-/// is refused.
-fn apart(top: &Keys<'_>, dirs: &[(&str, Option<&Path>)]) {
+/// Two are compared by their resolved paths and the identity of what
+/// exists of them ([`by_identity`]), which a case-folding file system
+/// does not fool, and by their places in their file systems
+/// ([`places`]), which a bind mount does not hide, also of a directory
+/// inside another (ADR-095, D5). One whose place cannot be told is
+/// refused.
+fn apart(top: &Keys<'_>, dirs: &[(&str, Option<&Path>, Group)]) {
     let resolved: Vec<_> = dirs
         .iter()
-        .filter_map(|(key, dir)| {
+        .filter_map(|(key, dir, group)| {
             let dir = (*dir)?;
-            Some((*key, resolved_form(dir).unwrap_or(dir.to_path_buf())))
+            Some((
+                *key,
+                resolved_form(dir).unwrap_or(dir.to_path_buf()),
+                *group,
+            ))
         })
         .collect();
     if resolved.len() < 2 {
@@ -549,38 +571,71 @@ fn apart(top: &Keys<'_>, dirs: &[(&str, Option<&Path>)]) {
     }
     let mounts = Mounts::read();
     let mut seen = Vec::new();
-    for (key, dir) in resolved {
+    for (key, dir, group) in resolved {
         let place = mounts
             .as_ref()
             .map_err(String::clone)
             .and_then(|m| m.locate(&dir));
         match place {
-            Ok(place) => seen.push((key, dir, place)),
+            Ok(place) => seen.push((key, dir, group, place)),
             Err(why) => top.problem(
                 key,
                 &format!("cannot be compared with the other directories: {why}"),
             ),
         }
     }
-    let holds = |(_, outer, outer_place): &(&str, PathBuf, Place),
-                 (_, inner, inner_place): &(&str, PathBuf, Place)| {
-        inner.starts_with(outer) || outer_place.holds(inner_place)
+    let holds = |(_, outer, _, outer_place): &(&str, PathBuf, Group, Place),
+                 (_, inner, _, inner_place): &(&str, PathBuf, Group, Place)| {
+        by_identity(outer, inner) || outer_place.holds(inner_place)
     };
+    // The directories `trust.base` already met: a trust directory in it
+    // says nothing new about them.
+    let mut base_met = Vec::new();
     for (at, inner) in seen.iter().enumerate() {
         for outer in &seen[..at] {
+            if inner.2 == Group::Trust && outer.2 == Group::Trust {
+                continue;
+            }
             let (key, other) = (inner.0, outer.0);
+            if inner.2 == Group::Trust && inner.0 != TRUST_BASE && base_met.contains(&other) {
+                continue;
+            }
             let (key, why) = match (holds(outer, inner), holds(inner, outer)) {
                 (false, false) => continue,
                 (true, true) => (key, format!("must not be the directory of {other}")),
                 (true, false) => (key, format!("must not lie inside {other}")),
                 (false, true) => (other, format!("must not lie inside {key}")),
             };
+            if inner.0 == TRUST_BASE {
+                base_met.push(other);
+            }
             top.problem(
                 key,
                 &format!("{why}, also with symlinks resolved and through bind mounts"),
             );
         }
     }
+}
+
+/// Whether `inner` is `outer` or lies in it, both resolved, told by the
+/// identity of `outer`'s deepest existing ancestor among `inner`'s
+/// ancestors, so two spellings of one directory on a case-folding file
+/// system count as one; where nothing of `outer` exists but `/`, by the
+/// paths.
+fn by_identity(outer: &Path, inner: &Path) -> bool {
+    let id = |dir: &Path| fs::metadata(dir).ok().map(|m| (m.dev(), m.ino()));
+    let existing = outer.ancestors().find_map(|dir| Some((dir, id(dir)?)));
+    let Some((dir, there)) = existing else {
+        return inner.starts_with(outer);
+    };
+    // What of `outer` is still to be made in `dir`.
+    let missing = outer.strip_prefix(dir).unwrap_or(outer);
+    inner.ancestors().any(|at| {
+        id(at) == Some(there)
+            && inner
+                .strip_prefix(at)
+                .is_ok_and(|rest| rest.starts_with(missing))
+    })
 }
 
 /// `path` with its longest existing prefix resolved, or `None` where that

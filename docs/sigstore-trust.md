@@ -246,8 +246,9 @@ other's directory:
   below the other's `tuf/` and one set up while the other root runs its
   very first refresh, `boneli trust refresh` refuses: before each root
   it compares the two trust directories by identity, so neither may be
-  the other, the other's `tuf/` or a directory in it (ADR-095). A mount
-  made while a refresh runs is not seen.
+  the other, the other's `tuf/` or a directory in it, the two `tuf/` share
+  no entry and the two `lock` files are apart (ADR-095 D3). A mount made
+  while a refresh runs is not seen.
 
 **Refresh** with `boneli trust refresh` (`docs/cli.md`): it refreshes
 every configured root, one after another, each under its own lock, and

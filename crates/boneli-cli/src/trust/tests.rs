@@ -470,3 +470,136 @@ fn check_reruns_before_each_refresh() {
         ran.out
     );
 }
+
+/// Files of one `tuf/` that are files of the other (a hard link here, a
+/// bind mount of the whole `tuf/` on a host) make the two one state, and
+/// either root's remedy removes the other's: refused.
+#[test]
+fn shared_tuf_entries_are_refused() {
+    let scratch = Scratch::new();
+    let dirs = layout(&scratch, |base| {
+        fs::create_dir_all(base.join("github/tuf")).expect("mkdir");
+        fs::write(base.join("sigstore/tuf/root.json"), "{}").expect("write");
+        fs::hard_link(
+            base.join("sigstore/tuf/root.json"),
+            base.join("github/tuf/root.json"),
+        )
+        .expect("link");
+    });
+    assert_eq!(
+        check_apart(&dirs),
+        Err(String::from(
+            "the tuf/ of the trust directories of sigstore and github share an entry"
+        ))
+    );
+}
+
+/// The lock of one root is the other's lock, or a file in its `tuf/`:
+/// refused, since one refresh would then hold the other's lock or remove
+/// it with `tuf/`.
+#[test]
+fn shared_locks_are_refused() {
+    for (target, want) in [
+        (
+            "sigstore/lock",
+            "the trust directories of sigstore and github share their lock",
+        ),
+        (
+            "sigstore/tuf/pin",
+            "the lock of the trust directory of github lies in the tuf/ of the trust directory of sigstore",
+        ),
+    ] {
+        let scratch = Scratch::new();
+        let dirs = layout(&scratch, |base| {
+            fs::create_dir(base.join("github")).expect("mkdir");
+            fs::write(base.join("sigstore/lock"), "").expect("write");
+            fs::write(base.join("sigstore/tuf/pin"), "").expect("write");
+            fs::hard_link(base.join(target), base.join("github/lock")).expect("link");
+        });
+        assert_eq!(check_apart(&dirs), Err(String::from(want)), "{target}");
+    }
+    // A symlink, dangling or not: the refresh would follow it, and create
+    // the file where a dangling one leads.
+    for target in ["../sigstore/lock", "../sigstore/tuf/new"] {
+        let scratch = Scratch::new();
+        let dirs = layout(&scratch, |base| {
+            fs::create_dir(base.join("github")).expect("mkdir");
+            fs::write(base.join("sigstore/lock"), "").expect("write");
+            symlink(target, base.join("github/lock")).expect("ln");
+        });
+        let why = check_apart(&dirs).expect_err(target);
+        assert!(why.ends_with("github/lock: the lock is a symlink"), "{why}");
+    }
+}
+
+/// `--root github` alone still checks Sigstore's directory, also when the
+/// file configures no Sigstore root: its old `tuf/` is what that root's
+/// remedy removes (ADR-095, D3).
+#[test]
+fn one_root_checks_both_directories() {
+    let scratch = Scratch::new();
+    let config = configured(&scratch, &[RootName::Github], &sigstore_root());
+    let base = scratch.path().join("trust");
+    fs::create_dir_all(base.join("github/tuf")).expect("mkdir");
+    symlink("github/tuf", base.join("sigstore")).expect("ln");
+    let ran = run(&config, Some(RootName::Github), &ok);
+    assert!(ran.called.is_empty());
+    assert_eq!(ran.code, EXIT_FAILED);
+    assert_eq!(ran.out, "github: failed at identity\n");
+}
+
+/// Through a proxy the refresh takes the image store's longer setup
+/// bound (ADR-039, D9; ADR-095, D2), without one `boneli-tuf`'s own.
+#[test]
+fn proxied_refreshes_wait_longer_to_set_up() {
+    let proxied = Timeouts::new(IO_TIMEOUT, PROXIED_SETUP_TIMEOUT, 1_048_576).expect("valid");
+    assert_eq!(timeouts(true), proxied);
+    assert_eq!(timeouts(false), Timeouts::default());
+    assert_ne!(proxied, Timeouts::default());
+    let scratch = Scratch::new();
+    let plain = configured(&scratch, &[RootName::Sigstore], &sigstore_root());
+    let text = fs::read_to_string(&plain).expect("read");
+    let with_proxy = scratch.path().join("proxied.toml");
+    fs::write(
+        &with_proxy,
+        format!("{text}[tls]\nproxy = \"proxy.example:3128\"\n"),
+    )
+    .expect("write");
+    fs::set_permissions(&with_proxy, fs::Permissions::from_mode(0o600)).expect("chmod");
+    for (config, want) in [(&plain, Timeouts::default()), (&with_proxy, proxied)] {
+        let seen = RefCell::new(None);
+        let ran = run(config, None, &|name, refresh| {
+            *seen.borrow_mut() = Some(refresh.timeouts);
+            ok(name, refresh)
+        });
+        assert_eq!(ran.code, EXIT_OK, "{:?}", ran.lines.objects());
+        assert_eq!(seen.into_inner(), Some(want), "{}", config.display());
+    }
+}
+
+/// An initial root that is a FIFO fails that root at once instead of
+/// waiting for a writer.
+#[test]
+fn a_fifo_initial_root_does_not_hang() {
+    let scratch = Scratch::new();
+    let config = configured(&scratch, &[RootName::Sigstore], &sigstore_root());
+    let root = scratch.path().join("root.json");
+    fs::remove_file(&root).expect("rm");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&root)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success());
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ran = run(&config, None, &ok);
+        let error = text(&ran.lines.objects()[0], "error");
+        let _ = send.send((ran.code, ran.out, error));
+    });
+    let (code, out, error) = receive
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the run ended");
+    assert_eq!(code, EXIT_FAILED);
+    assert_eq!(out, "sigstore: failed at initial root\n");
+    assert_eq!(error, "trust.sigstore.initial_root: must be a regular file");
+}

@@ -133,3 +133,31 @@ fn bind_mount_alias_is_refused() {
     assert!(status.success());
     check_apart(&trust_dirs()).expect("a bind of a directory elsewhere");
 }
+
+/// The two `tuf/` directories through bind mounts: one shared by both
+/// roots, and GitHub's below Sigstore's. Neither trust directory is the
+/// other or in the other's `tuf/`, but either root's remedy would remove
+/// the other's state (review of #346): refused.
+#[test]
+#[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
+fn tuf_aliases_are_refused() {
+    let mounts = "mkdir -p a/sigstore/tuf/x a/github/tuf b/sigstore/tuf b/github/tuf
+        mount --bind a/github/tuf a/sigstore/tuf/x
+        mount --bind b/github/tuf b/sigstore/tuf";
+    if !in_own_root("trust::tuf_aliases_are_refused", mounts) {
+        return;
+    }
+    for base in ["/a", "/b"] {
+        let dirs: Vec<_> = ROOTS
+            .into_iter()
+            .map(|r| (r, Path::new(base).join(r.name())))
+            .collect();
+        assert_eq!(
+            check_apart(&dirs),
+            Err(String::from(
+                "the tuf/ of the trust directories of sigstore and github share an entry"
+            )),
+            "{base}"
+        );
+    }
+}

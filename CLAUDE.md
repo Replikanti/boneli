@@ -362,9 +362,12 @@ a dead process's directory fills, and so do
 `a_program_on_a_noexec_mount_is_refused`,
 `mounts_at_the_store_root_are_seen` (a read-only mount and a bind mount)
 and `a_bind_mount_inside_another_directory_is_refused` (ADR-095 D5, bind
-mounts of directories inside other configured ones), and in
+mounts of directories inside other configured ones, a tmpfs mounted
+inside `work`, two spellings on a casefold tmpfs and trust directories
+bound or linked into `work`, beside an nsfs bind), and in
 `tests/boneli_cli_tests/trust.rs` `bind_mount_alias_is_refused` (a trust
-directory bound below the other's `tuf/`, ADR-095 D3);
+directory bound below the other's `tuf/`) and `tuf_aliases_are_refused`
+(one `tuf/` bound onto or below the other's, ADR-095 D3);
 `real_egress_log_round_trip` sends one allowed and one refused `CONNECT`
 through the real `boneli-egress` and compares the stored log with what the
 proxy wrote. It connects to registry.npmjs.org and sends it nothing.

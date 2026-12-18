@@ -449,6 +449,20 @@ pub fn file_system_type(file: BorrowedFd<'_>) -> Result<u64> {
     Ok(st.f_type as u64)
 }
 
+/// Opens `path` for reading without waiting: `O_RDONLY | O_NONBLOCK |
+/// O_NOCTTY | O_CLOEXEC`, symlinks followed. A FIFO without a writer opens
+/// at once instead of blocking, and a terminal does not become the
+/// process's controlling one, so the caller can refuse what is not a
+/// regular file by the descriptor's `fstat` (ADR-095, D2). On a regular
+/// file `O_NONBLOCK` changes nothing.
+pub fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+}
+
 /// The id of the mount `path` is on: `statx`'s `stx_mnt_id`, the number
 /// the first field of `/proc/self/mountinfo` gives the same mount (Linux
 /// 5.8; the floor is 6.1). With its line the caller knows the file
@@ -489,7 +503,7 @@ pub fn mount_id(path: &std::path::Path) -> Result<u64> {
 mod tests {
     use super::*;
     use std::os::fd::AsFd;
-    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt, symlink};
     use std::path::PathBuf;
 
     /// A fresh directory next to the test binary, on the target
@@ -1070,6 +1084,26 @@ mod tests {
             kind
         );
         assert_ne!(kind, 0x9fa0);
+    }
+
+    /// A FIFO without a writer opens at once and says what it is; a
+    /// regular file reads as ever.
+    #[test]
+    fn nonblocking_open_does_not_wait() {
+        let s = Scratch::new("nonblocking");
+        let fifo = s.0.join("fifo");
+        let c = CString::new(fifo.as_os_str().as_encoded_bytes()).expect("no NUL");
+        // SAFETY: c is a NUL-terminated path for the call's duration.
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo");
+        let file = open_read_nonblocking(&fifo).expect("open");
+        assert!(file.metadata().expect("fstat").file_type().is_fifo());
+        let plain = s.0.join("plain");
+        std::fs::write(&plain, b"bytes").expect("write");
+        let mut text = Vec::new();
+        std::io::Read::read_to_end(&mut open_read_nonblocking(&plain).expect("open"), &mut text)
+            .expect("read");
+        assert_eq!(text, b"bytes");
     }
 
     /// The id `statx` gives is the first field of the mountinfo line of the

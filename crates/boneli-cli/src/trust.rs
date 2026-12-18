@@ -11,7 +11,7 @@
 //! directory the first one made is seen.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -271,9 +271,10 @@ fn timeouts(proxied: bool) -> Timeouts {
 /// The initial root's bytes: a regular file of at most
 /// [`MAX_ROOT_BYTES`], read before `InitialRoot::new` hashes and parses
 /// it. Who owns it does not matter: the pin in the configuration file
-/// decides whether the bytes are the ones the operator chose.
+/// decides whether the bytes are the ones the operator chose. Opened
+/// without waiting, so a FIFO is refused instead of hanging the refresh.
 fn read_initial_root(path: &Path) -> Result<Vec<u8>, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
+    let file = boneli_sys::fs::open_read_nonblocking(path).map_err(|e| e.to_string())?;
     let meta = file.metadata().map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err(String::from("must be a regular file"));
@@ -293,12 +294,15 @@ type Identity = (u64, u64);
 
 /// Refuses trust directories that are aliases of each other (ADR-095,
 /// D3): two that are one directory, or one that is `tuf/` of another or a
-/// directory anywhere in it, however each is reached (a symlink above it,
-/// a bind mount, a volume). A directory that does not exist yet is not
+/// directory anywhere in it; two whose `tuf/` share an entry, `tuf/`
+/// itself included, so that one is the other or lies below it; and two
+/// whose `lock` is one file, or one's `lock` a file in the other's `tuf/`.
+/// That holds however each is reached (a symlink above it, a bind mount, a
+/// volume, a hard link). A directory that does not exist yet is not
 /// compared; one that cannot be read refuses. Symlinks inside a `tuf/` are
 /// not followed: the refresh writes no file through one.
 pub fn check_apart(dirs: &[(RootName, PathBuf)]) -> Result<(), String> {
-    let mut found: Vec<(RootName, Identity, BTreeSet<Identity>)> = Vec::new();
+    let mut found: Vec<Found> = Vec::new();
     for (root, dir) in dirs {
         let meta = match fs::metadata(dir) {
             Ok(meta) => meta,
@@ -306,31 +310,55 @@ pub fn check_apart(dirs: &[(RootName, PathBuf)]) -> Result<(), String> {
             Err(e) => return Err(format!("{}: {e}", dir.display())),
         };
         // A file there fails the refresh itself, at its lock.
-        let inside = if meta.is_dir() {
-            tuf_identities(&dir.join("tuf"))?
+        let (tuf, lock) = if meta.is_dir() {
+            (
+                tuf_identities(&dir.join("tuf"))?,
+                lock_identity(&dir.join("lock"))?,
+            )
         } else {
-            BTreeSet::new()
+            (BTreeSet::new(), None)
         };
-        found.push((*root, (meta.dev(), meta.ino()), inside));
+        found.push(Found {
+            root: *root,
+            id: (meta.dev(), meta.ino()),
+            tuf,
+            lock,
+        });
     }
-    for (at, (root, id, _)) in found.iter().enumerate() {
-        for (other, other_id, _) in &found[at + 1..] {
-            if id == other_id {
+    for (at, one) in found.iter().enumerate() {
+        for other in &found[at + 1..] {
+            let (a, b) = (one.root.name(), other.root.name());
+            if one.id == other.id {
                 return Err(format!(
-                    "the trust directories of {} and {} are one directory",
-                    root.name(),
-                    other.name()
+                    "the trust directories of {a} and {b} are one directory"
+                ));
+            }
+            if one.lock.is_some() && one.lock == other.lock {
+                return Err(format!(
+                    "the trust directories of {a} and {b} share their lock"
+                ));
+            }
+            if !one.tuf.is_disjoint(&other.tuf) {
+                return Err(format!(
+                    "the tuf/ of the trust directories of {a} and {b} share an entry"
                 ));
             }
         }
     }
-    for (root, id, _) in &found {
-        for (other, _, other_tuf) in &found {
-            if other != root && other_tuf.contains(id) {
+    for one in &found {
+        for other in &found {
+            if other.root == one.root {
+                continue;
+            }
+            let (a, b) = (one.root.name(), other.root.name());
+            if other.tuf.contains(&one.id) {
                 return Err(format!(
-                    "the trust directory of {} lies in the tuf/ of the trust directory of {}",
-                    root.name(),
-                    other.name()
+                    "the trust directory of {a} lies in the tuf/ of the trust directory of {b}"
+                ));
+            }
+            if one.lock.is_some_and(|lock| other.tuf.contains(&lock)) {
+                return Err(format!(
+                    "the lock of the trust directory of {a} lies in the tuf/ of the trust directory of {b}"
                 ));
             }
         }
@@ -338,7 +366,32 @@ pub fn check_apart(dirs: &[(RootName, PathBuf)]) -> Result<(), String> {
     Ok(())
 }
 
-/// The identities of `tuf` and of every directory beneath it, by `lstat`,
+/// What [`check_apart`] knows of one trust directory that exists.
+struct Found {
+    root: RootName,
+    id: Identity,
+    /// `tuf/` and every entry beneath it.
+    tuf: BTreeSet<Identity>,
+    lock: Option<Identity>,
+}
+
+/// The identity of the lock file at `path`, `None` while there is none.
+/// The refresh opens it with symlinks followed and creates it where a
+/// dangling one leads, and never makes it a symlink itself, so a symlink
+/// there is refused: it could lead to the other root's lock or into its
+/// `tuf/`.
+fn lock_identity(path: &Path) -> Result<Option<Identity>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(format!("{}: the lock is a symlink", path.display()))
+        }
+        Ok(meta) => Ok(Some((meta.dev(), meta.ino()))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+/// The identities of `tuf` and of every entry beneath it, by `lstat`,
 /// walking at most [`MAX_TUF_ENTRIES`] entries. Empty when there is no
 /// `tuf` directory (a symlink or a file there fails the refresh at its
 /// lock).
@@ -365,8 +418,8 @@ fn tuf_identities(tuf: &Path) -> Result<BTreeSet<Identity>, String> {
             }
             // Not followed: `DirEntry::metadata` is an `lstat`.
             let meta = entry.metadata().map_err(|e| said(&entry.path(), e))?;
+            ids.insert((meta.dev(), meta.ino()));
             if meta.is_dir() {
-                ids.insert((meta.dev(), meta.ino()));
                 to_walk.push(entry.path());
             }
         }

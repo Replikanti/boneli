@@ -366,13 +366,21 @@ fn apart(work: &str, store: &str, images: &str, trust: &str) -> Option<Vec<Strin
 /// #341): the configuration names a directory below `work` that the sweep
 /// would take for a dead process's. The mount's line in mountinfo does
 /// show it, and so it is refused; a bind of a directory elsewhere is not.
+/// The table holds an nsfs bind, whose root `net:[N]` is no path, as
+/// `ip netns add` and container runtimes leave: it fails no other mount.
 #[test]
 #[ignore = "host: unprivileged user namespaces (unshare -Urm)"]
 fn a_bind_mount_inside_another_directory_is_refused() {
     let mounts = "mkdir -p data/work/p-1-1/x data/work/q data/other mnt/s mnt/t mnt/u mnt/v mnt/w
         mount --bind data/work/p-1-1 mnt/s; mount --bind data/work mnt/t
         mount --bind data/work/q mnt/u; mount --bind data/other mnt/v
-        mkdir -p sub/d; mount -t tmpfs none sub/d; mkdir sub/d/w; mount --bind sub/d/w mnt/w";
+        mkdir -p sub/d; mount -t tmpfs none sub/d; mkdir sub/d/w; mount --bind sub/d/w mnt/w
+        mkdir -p nest/work/s; mount -t tmpfs none nest/work/s
+        mkdir cf; mount -t tmpfs -o casefold none cf; mkdir cf/k; chattr +F cf/k
+        mkdir -p cf/k/work/p-1-1
+        mkdir -p tb/sigstore tb2; mount --bind data/work/p-1-1 tb/sigstore
+        ln -s /data/work/q tb2/github
+        : > nsfile; mount --bind /proc/self/ns/net nsfile";
     if !in_own_root(
         "host::a_bind_mount_inside_another_directory_is_refused",
         mounts,
@@ -430,6 +438,46 @@ fn a_bind_mount_inside_another_directory_is_refused() {
             "/i",
             "/t",
             "store.root must not lie inside work",
+        ),
+        // A file system of its own mounted inside `work`: its place is its
+        // own root, so only the path and the ancestors' identity show it.
+        (
+            "/nest/work",
+            "/nest/work/s",
+            "/i",
+            "/t",
+            "store.root must not lie inside work",
+        ),
+        // Two spellings of one directory on a case-folding file system:
+        // the identity of what exists tells them, the paths do not.
+        (
+            "/cf/k/work",
+            "/cf/k/WORK/p-1-1",
+            "/i",
+            "/t",
+            "store.root must not lie inside work",
+        ),
+        (
+            "/cf/k/work",
+            "/cf/k/WORK",
+            "/i",
+            "/t",
+            "store.root must not be the directory of work",
+        ),
+        // A trust directory bound or linked into `work` (ADR-095, D5).
+        (
+            "/data/work",
+            "/s",
+            "/i",
+            "/tb",
+            "trust.base/sigstore must not lie inside work",
+        ),
+        (
+            "/data/work",
+            "/s",
+            "/i",
+            "/tb2",
+            "trust.base/github must not lie inside work",
         ),
     ] {
         let got = apart(work, store, images, trust);
