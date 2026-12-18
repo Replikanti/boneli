@@ -1338,11 +1338,13 @@ fn cpu_stat_value_reads_the_exact_key() {
 /// loaded exec marked. A round right after a rise of `nr_throttled` was
 /// unmarked in at most 62 of 162 (#356: 100 runs of the test on the arm64
 /// CI leg with one extra `yes` per CPU; at most 1 of 101 rounds without
-/// it), a one-sided 95 % bound of 0.45, so 20 independent rounds all fail
-/// with odds of about 1.2e-7; even at 1/2 a round they stay under 1e-6
-/// (2^-20). Rounds of one pod under one load are not quite independent:
-/// the longest run took 11. Each round takes about one period of 100 ms.
-const ATTEMPTS: usize = 20;
+/// it), and 0 of 400 runs needed more than 11 rounds. Rounds of one pod
+/// are not independent: 7 of those 100 runs needed 5 or more rounds where
+/// independent rounds at 62/162 give about 2, so no failure odds are
+/// derived from the per-round rate. The bound is set at about four times
+/// the longest measured run; extra rounds cost only a run that would fail
+/// anyway, each about one period of 100 ms plus the exec.
+const ATTEMPTS: usize = 40;
 
 /// Whether the pod's own CPU limit held an exec back is reported with it
 /// (ADR-087, D6; review run 3 of #317, finding 1): in an idle pod of
