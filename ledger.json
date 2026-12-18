@@ -3664,17 +3664,33 @@
     "debugger"
    ],
    "manual": false
+  },
+  {
+   "issue": 348,
+   "title": "Flaky host test a_service_that_fills_the_pod_is_the_workloads (OOM kill lands on the exec)",
+   "epic": null,
+   "order": 144,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-18T00:00:49+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "sandbox"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-17T04:09:39+00:00",
-   "issue": 314,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #336 open"
-  },
   {
    "at": "2026-12-17T05:05:16+00:00",
    "issue": 333,
@@ -4066,6 +4082,14 @@
    "to": "claimed",
    "by": "d16f9a29",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-18T00:00:49+00:00",
+   "issue": 348,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -4095,10 +4119,11 @@
   330,
   338,
   339,
-  347
+  347,
+  348
  ],
  "xopen": [],
- "updated_at": "2026-12-18T00:00:30+00:00",
+ "updated_at": "2026-12-18T00:00:49+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
