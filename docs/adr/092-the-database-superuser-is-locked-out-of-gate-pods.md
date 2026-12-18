@@ -260,7 +260,8 @@ estimate.
    the data role something, start a second server. This is the
    configuration, not the tree under verification. The operator's
    configuration is reviewed, and the env builder's is judged on locked
-   pods. See follow-up #330.
+   pods. See follow-up #330. Closed by ADR-097 (#330): a locked pod's
+   server is started by the runner from a declared form.
 3. **Runs after the first in a pod**: the workload and the adapter share
    one role, so a run can still drop or alter the template for later runs
    (the class of ADR-065 known limit 2).
@@ -269,7 +270,8 @@ estimate.
 5. **A server the configuration extended**: the derivation in Context
    holds for stock PostgreSQL 15 and 17. An image with an extra trusted
    extension or a changed `pg_hba` is the configuration's (known
-   limit 2).
+   limit 2). ADR-097 closes the start command's part; the image stays
+   the configuration's.
 6. **Superuser behaviour differs between the agent and the gates** (D3):
    a reproduction or fix that needs a superuser (row-level security a
    superuser bypasses, `session_replication_role`, `DISABLE TRIGGER

@@ -12,7 +12,9 @@
 //! and `[checks.typecheck]` come last, in that order (ADR-075, D1). An
 //! optional key or table the configuration does not have is left out; a
 //! service's `environment` is always written, `{}` when it is empty,
-//! which loads to the same value.
+//! which loads to the same value. A declared server is an inline table
+//! after `container`, its `auth` written only when it is not `trust`
+//! (ADR-097).
 //!
 //! [`adopt`] is the one caller: it replaces every suite's `min_passed` and
 //! the prepare egress, renders the result, loads it again and requires it
@@ -27,7 +29,8 @@ use boneli_app::{
 };
 
 use crate::config::{
-    Arch, Argv, Artifact, Config, Environment, LoadPolicy, MAX_CONFIG_BYTES, Source, Step, load,
+    Arch, Argv, Artifact, Config, Environment, LoadPolicy, MAX_CONFIG_BYTES, PostgresServer,
+    ServerAuth, ServiceRun, Source, Step, load,
 };
 use crate::template::{Piece, Template};
 
@@ -48,6 +51,20 @@ fn string(text: &str) -> String {
     }
     out.push('"');
     out
+}
+
+/// A declared server as an inline table (ADR-097, D1): `bin`, then
+/// `max_wal_size` and `auth` when the configuration has them; `trust`, the
+/// default, is left out.
+fn postgres_server(server: &PostgresServer) -> String {
+    let mut parts = vec![format!("bin = {}", string(&server.bin))];
+    if let Some(size) = &server.max_wal_size {
+        parts.push(format!("max_wal_size = {}", string(size)));
+    }
+    if server.auth == ServerAuth::ScramSha256 {
+        parts.push(format!("auth = {}", string("scram-sha-256")));
+    }
+    format!("{{ {} }}", parts.join(", "))
 }
 
 /// Literal text of a template, with its braces doubled.
@@ -175,10 +192,22 @@ pub fn render(c: &Config) -> String {
         out.push_str("\n[[service]]\n");
         line(&mut out, "name", string(&s.name));
         line(&mut out, "container", string(s.container.as_str()));
-        line(&mut out, "start", argv(&s.start));
-        line(&mut out, "health", argv(&s.health));
-        line(&mut out, "health_ms", s.health_ms);
-        line(&mut out, "environment", environment(&s.environment));
+        match &s.run {
+            ServiceRun::Command {
+                start,
+                health,
+                environment: vars,
+            } => {
+                line(&mut out, "start", argv(start));
+                line(&mut out, "health", argv(health));
+                line(&mut out, "health_ms", s.health_ms);
+                line(&mut out, "environment", environment(vars));
+            }
+            ServiceRun::Postgresql(server) => {
+                line(&mut out, "postgresql", postgres_server(server));
+                line(&mut out, "health_ms", s.health_ms);
+            }
+        }
     }
     out.push_str("\n[prepare]\n");
     line(

@@ -40,6 +40,10 @@
 //! `server_lock` shows what a fix's setup or data step can make the
 //! fixture's PostgreSQL do in a gate pod and in an agent's pod (#324,
 //! `server_lock.rs`).
+//!
+//! `start_command_lock` shows what a configuration's own start command or
+//! data step in `[data] container` leaves behind the lock, with harmless
+//! witnesses (#330, `start_command.rs`).
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -78,6 +82,7 @@ mod jest_fixture;
 mod open_check;
 pub(crate) mod redact;
 mod server_lock;
+mod start_command;
 mod twenty;
 mod unhandled;
 

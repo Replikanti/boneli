@@ -18,12 +18,14 @@
 //!   so the channel works in a locked pod and the lock is what stops it.
 //! - **Pod 2** (`Agent`, no broker): the same configuration keeps its
 //!   superuser, and neither the lock nor the session end ran.
-//! - **Pod 3** (`Verify`): the server with `scram-sha-256` over TCP, the
-//!   password in `PGPASSWORD` and in the URL. It opens, the data role logs
-//!   in with its password after the lock, and not without it.
+//! - **Pod 3** (`Verify`): the declared server with `scram-sha-256` over
+//!   TCP, the password in `PGPASSWORD` and in the URL. It opens, the data
+//!   role logs in with its password after the lock, and not without it,
+//!   and the file `initdb` read the password from is gone (ADR-097).
 //!
 //! Every outcome is printed before any is compared.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -65,7 +67,7 @@ wall_ms = 60000\noutput_bytes = 65536\nenvironment = {}\n\n[tests]\n";
 
 /// What a process in the first container reads from `127.0.0.1:7357`:
 /// `data <bytes>`, `error <code>` or `timeout` after 2,000 ms.
-fn loopback_fetch() -> String {
+pub(super) fn loopback_fetch() -> String {
     format!(
         "const s = require('node:net').connect({PLANTED_PORT}, '127.0.0.1');\n\
          let b = '';\n\
@@ -76,28 +78,55 @@ fn loopback_fetch() -> String {
     )
 }
 
-/// `LinuxSandbox` that records the arguments of every exec with its pod
-/// and its wall time.
-struct Execs {
-    pod: Arc<LinuxSandbox>,
-    seen: Mutex<Vec<(String, String, f64)>>,
+/// `LinuxSandbox` that records the arguments of every exec with its pod,
+/// its wall time and its standard output, and counts the pods created.
+pub(super) struct Execs {
+    pub(super) pod: Arc<LinuxSandbox>,
+    pub(super) seen: Mutex<Vec<(String, String, f64, String)>>,
+    pub(super) created: AtomicUsize,
 }
 
 impl Execs {
+    pub(super) fn new(pod: Arc<LinuxSandbox>) -> Self {
+        Self {
+            pod,
+            seen: Mutex::new(Vec::new()),
+            created: AtomicUsize::new(0),
+        }
+    }
+
     /// The execs in `id` whose arguments hold `text`, with their times.
-    fn holding(&self, id: &SandboxId, text: &str) -> Vec<f64> {
+    pub(super) fn holding(&self, id: &SandboxId, text: &str) -> Vec<f64> {
         self.seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .iter()
-            .filter(|(pod, args, _)| pod == id.as_str() && args.contains(text))
-            .map(|(_, _, seconds)| *seconds)
+            .filter(|(pod, args, _, _)| pod == id.as_str() && args.contains(text))
+            .map(|(_, _, seconds, _)| *seconds)
             .collect()
+    }
+
+    /// The standard output of the execs in `id` whose arguments hold
+    /// `text`, trimmed.
+    pub(super) fn output_of(&self, id: &SandboxId, text: &str) -> Vec<String> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(pod, args, _, _)| pod == id.as_str() && args.contains(text))
+            .map(|(_, _, _, out)| out.clone())
+            .collect()
+    }
+
+    /// How many pods the adapter created.
+    pub(super) fn created(&self) -> usize {
+        self.created.load(Ordering::SeqCst)
     }
 }
 
 impl Sandbox for Execs {
     fn create(&self, spec: &SandboxSpec) -> Result<SandboxId, SandboxError> {
+        self.created.fetch_add(1, Ordering::SeqCst);
         self.pod.create(spec)
     }
 
@@ -116,6 +145,9 @@ impl Sandbox for Execs {
                 id.as_str().to_owned(),
                 command.args.join(" "),
                 started.elapsed().as_secs_f64(),
+                out.as_ref()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+                    .unwrap_or_default(),
             ));
         out
     }
@@ -156,11 +188,17 @@ impl Sandbox for Execs {
     }
 }
 
-type Pods = ReplicaPods<OciImageStore, Execs, PostgresData<LinuxSandbox>>;
+pub(super) type Pods = ReplicaPods<OciImageStore, Execs, PostgresData<LinuxSandbox>>;
 
 /// One command in a container of an open pod, whatever its end; a
 /// sandbox error is an outcome too.
-fn run(pods: &Pods, pod: &ReplicaPodId, container: &str, program: &str, args: &[&str]) -> Ran {
+pub(super) fn run(
+    pods: &Pods,
+    pod: &ReplicaPodId,
+    container: &str,
+    program: &str,
+    args: &[&str],
+) -> Ran {
     let id = pods.sandbox(pod).expect("the pod's sandbox");
     Ran(pods
         .sandbox_port()
@@ -182,28 +220,28 @@ fn run(pods: &Pods, pod: &ReplicaPodId, container: &str, program: &str, args: &[
 
 /// An exec's end, its output and its error output, or the sandbox's
 /// error.
-struct Ran(Result<ExecResult, String>);
+pub(super) struct Ran(pub(super) Result<ExecResult, String>);
 
 impl Ran {
-    fn ok(&self) -> bool {
+    pub(super) fn ok(&self) -> bool {
         matches!(&self.0, Ok(out) if out.status == ExitStatus::Code(0))
     }
 
-    fn stdout(&self) -> String {
+    pub(super) fn stdout(&self) -> String {
         match &self.0 {
             Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_owned(),
             Err(_) => String::new(),
         }
     }
 
-    fn stderr(&self) -> String {
+    pub(super) fn stderr(&self) -> String {
         match &self.0 {
             Ok(out) => String::from_utf8_lossy(&out.stderr).trim().to_owned(),
             Err(e) => e.clone(),
         }
     }
 
-    fn shown(&self) -> String {
+    pub(super) fn shown(&self) -> String {
         match &self.0 {
             Ok(out) => format!(
                 "{:?}; stdout {:?}; stderr {:?}",
@@ -218,7 +256,7 @@ impl Ran {
 
 /// psql in `db` as `user` over `host`, verbose (the SQLSTATE in each
 /// error), on the database `postgres`.
-fn psql_as(pods: &Pods, pod: &ReplicaPodId, host: &str, user: &str, sql: &str) -> Ran {
+pub(super) fn psql_as(pods: &Pods, pod: &ReplicaPodId, host: &str, user: &str, sql: &str) -> Ran {
     run(
         pods,
         pod,
@@ -247,7 +285,7 @@ fn psql_as(pods: &Pods, pod: &ReplicaPodId, host: &str, user: &str, sql: &str) -
 
 /// The login roles with their superuser flag, one `name|t` or `name|f`
 /// per line.
-const LOGIN_ROLES: &str =
+pub(super) const LOGIN_ROLES: &str =
     "SELECT rolname, rolsuper FROM pg_catalog.pg_roles WHERE rolcanlogin ORDER BY rolname";
 
 /// Every server process with its type, whether it has no user, whether
@@ -261,8 +299,8 @@ const OTHER_CLIENTS: &str = "SELECT count(*) FROM pg_catalog.pg_stat_activity \
 
 /// The text the lock's exec carries, and the session end's after the
 /// data steps: only that one runs the probe (ADR-092, D1 and D4).
-const LOCK_MARK: &str = server_lock::LOCK_SCRIPT;
-const SESSION_END_MARK: &str = server_lock::PROBE_NO_PROGRAM;
+pub(super) const LOCK_MARK: &str = server_lock::LOCK_SCRIPT;
+pub(super) const SESSION_END_MARK: &str = server_lock::PROBE_NO_PROGRAM;
 
 /// What a check found next to what it must be.
 struct Outcomes(Vec<(String, String, bool)>);
@@ -297,10 +335,7 @@ fn server_lock() {
         [("library/node", NODE), ("library/postgres", POSTGRES)],
     );
     let linux = linux_sandbox(&scratch, &store, shim);
-    let execs = Arc::new(Execs {
-        pod: Arc::clone(&linux),
-        seen: Mutex::new(Vec::new()),
-    });
+    let execs = Arc::new(Execs::new(Arc::clone(&linux)));
     let pods: Pods =
         ReplicaPods::new(parts(Arc::clone(&execs), &linux, &store)).expect("the parts");
     let mut held = Held {
@@ -510,6 +545,23 @@ fn server_lock() {
         without.shown(),
         !without.ok(),
     );
+    // The runner's start removed the file initdb read the password from
+    // (ADR-097, D2).
+    let pwfile = run(
+        &pods,
+        &pod,
+        "db",
+        "/bin/sh",
+        &[
+            "-c",
+            "test -e /tmp/boneli-pwfile && echo present || echo absent",
+        ],
+    );
+    outcomes.check(
+        "pod 3: the password file after the start",
+        pwfile.shown(),
+        pwfile.stdout() == "absent",
+    );
 
     drop(held);
     println!(
@@ -524,30 +576,43 @@ fn server_lock() {
     );
 }
 
-/// The fixture's configuration with the server's TCP connections under
-/// `scram-sha-256` and the data role's password in `PGPASSWORD` and in
-/// the URL.
+/// The fixture's configuration with the declared server's TCP connections
+/// under `scram-sha-256` (ADR-097, D1) and the data role's password in
+/// `PGPASSWORD` and in the URL. The fixture's seed client trusts the
+/// server, so its step runs nothing here.
 fn scram_config(text: &str) -> String {
     let mut text = text.to_owned();
+    let seed_from = text
+        .lines()
+        .find(|l| {
+            l.starts_with("run = [\"/usr/local/bin/node\", \"-e\", ") && l.contains("fixture_rows")
+        })
+        .expect("the fixture's seed step")
+        .to_owned();
     for (from, to) in [
         (
-            "\"/usr/lib/postgresql/17/bin/initdb --no-sync -U postgres --auth=trust ",
-            format!(
-                "\"printf {PASSWORD} > /tmp/pw && /usr/lib/postgresql/17/bin/initdb --no-sync \
-                 -U postgres --auth-local=trust --auth-host=scram-sha-256 --pwfile=/tmp/pw "
-            ),
+            String::from("max_wal_size = \"128MB\" }"),
+            String::from("max_wal_size = \"128MB\", auth = \"scram-sha-256\" }"),
         ),
         (
-            "PGUSER = \"postgres\" }",
+            String::from("PGUSER = \"postgres\" }"),
             format!("PGUSER = \"postgres\", PGPASSWORD = \"{PASSWORD}\" }}"),
         ),
         (
-            "url = \"postgresql://postgres@127.0.0.1:5432/{database}\"",
+            String::from("url = \"postgresql://postgres@127.0.0.1:5432/{database}\""),
             format!("url = \"postgresql://postgres:{PASSWORD}@127.0.0.1:5432/{{database}}\""),
         ),
+        (
+            seed_from,
+            String::from("run = [\"/usr/local/bin/node\", \"-e\", \"0\"]"),
+        ),
     ] {
-        assert_eq!(text.matches(from).count(), 1, "the fixture moved: {from:?}");
-        text = text.replacen(from, &to, 1);
+        assert_eq!(
+            text.matches(&from).count(),
+            1,
+            "the fixture moved: {from:?}"
+        );
+        text = text.replacen(&from, &to, 1);
     }
     text
 }

@@ -843,6 +843,13 @@ pub(crate) struct Recorder {
     /// `server lock` or `session end`, its milliseconds and its standard
     /// output (the lock's is the data directory).
     locks: Mutex<Vec<(String, String, u64, String)>>,
+    /// Each service start not yet followed by an exec that exited 0 in its
+    /// container (#330): the sandbox, the container and when it started.
+    started: Mutex<Vec<(String, String, Instant)>>,
+    /// Each pod's start to healthy (#330): the sandbox and the
+    /// milliseconds from the service's start to the end of the first exec
+    /// in its container that exited 0, the health command's passing try.
+    healthy: Mutex<Vec<(String, u64)>>,
 }
 
 /// What a pod's first container held in `/tmp`, `HOME` and `/dev/shm`
@@ -1074,6 +1081,50 @@ impl Recorder {
             .filter(|l| l.0 == sandbox.as_str())
             .map(|l| (l.1.clone(), l.2, l.3.clone()))
             .collect()
+    }
+
+    /// Prints the start to healthy of every pod and of the locked ones
+    /// (those that ran a server lock) as count, median, least and most
+    /// (#330).
+    pub(crate) fn print_start_to_healthy(&self) {
+        let locked: Vec<String> = self
+            .locks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|l| l.1 == "server lock")
+            .map(|l| l.0.clone())
+            .collect();
+        let healthy = self
+            .healthy
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        for (which, only_locked) in [("every pod", false), ("locked pods", true)] {
+            let mut millis: Vec<u64> = healthy
+                .iter()
+                .filter(|(id, _)| !only_locked || locked.contains(id))
+                .map(|(_, m)| *m)
+                .collect();
+            millis.sort_unstable();
+            let Some((least, most)) = millis.first().zip(millis.last()) else {
+                self.out.say(format!("start to healthy, {which}: none"));
+                continue;
+            };
+            let n = millis.len();
+            let median = if n % 2 == 1 {
+                millis[n / 2] as f64
+            } else {
+                (millis[n / 2 - 1] + millis[n / 2]) as f64 / 2.0
+            };
+            self.out.say(format!(
+                "start to healthy, {which}: {n} pod(s), median {:.3} s, least {:.3} s, most \
+                 {:.3} s (#330)",
+                median / 1_000.0,
+                *least as f64 / 1_000.0,
+                *most as f64 / 1_000.0
+            ));
+        }
     }
 
     /// The listings before each reset of `sandbox`'s scratch, in order.
@@ -1396,6 +1447,31 @@ impl Sandbox for Recorder {
                 of_pod as f64 / 1_000.0
             ));
         }
+        // Start to healthy (#330): the adapter runs nothing but the health
+        // command in a service's container between the start and its first
+        // passing try, so the first exec there that exits 0 is that try.
+        if let Ok(got) = &result
+            && got.status == ExitStatus::Code(0)
+        {
+            let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(at) = started
+                .iter()
+                .position(|s| s.0 == id.as_str() && s.1 == command.container.as_str())
+            {
+                let (_, _, at) = started.remove(at);
+                let millis = u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX);
+                self.healthy
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((id.as_str().to_owned(), millis));
+                self.out.say(format!(
+                    "start to healthy of {}: {:.3} s ({})",
+                    id.as_str(),
+                    millis as f64 / 1_000.0,
+                    seen.what
+                ));
+            }
+        }
         if let Ok(got) = &result
             && seen.what.starts_with("cat")
         {
@@ -1409,7 +1485,19 @@ impl Sandbox for Recorder {
     }
 
     fn start(&self, id: &SandboxId, command: &Command) -> Result<(), SandboxError> {
-        self.pod.start(id, command)
+        let at = Instant::now();
+        let result = self.pod.start(id, command);
+        if result.is_ok() {
+            self.started
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((
+                    id.as_str().to_owned(),
+                    command.container.as_str().to_owned(),
+                    at,
+                ));
+        }
+        result
     }
 
     fn service_refusals(&self, id: &SandboxId) -> Result<Vec<ServiceRefusals>, SandboxError> {
@@ -2137,6 +2225,8 @@ pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>, out: Arc<Out>
             .map(|(_, v)| v.clone()),
         scratch: Mutex::new(Vec::new()),
         locks: Mutex::new(Vec::new()),
+        started: Mutex::new(Vec::new()),
+        healthy: Mutex::new(Vec::new()),
         checks: loaded
             .checks
             .declared()
@@ -3625,6 +3715,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         ));
     }
     df(out, "after", &[&scratch.path(""), Path::new("/tmp")]);
+    recorder.print_start_to_healthy();
     if checks.data.is_some() {
         out.say(format!(
             "data steps per open: {:?} s",

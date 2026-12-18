@@ -65,8 +65,9 @@
 //!   `/workspace/<p>:1:1 found <text>` on stdout for each listed file that
 //!   holds `<text>`, before the `--stdout` bytes, as a tool names the
 //!   files it reports (#314, ADR-091 D2).
-//! - `/fake/health`: fails until the pod's health tries pass
-//!   [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
+//! - `/fake/health`, and a declared server's `<bin>/pg_isready -h
+//!   127.0.0.1 -p 5432` (ADR-097): fails until the pod's health tries
+//!   pass [`FakeSandbox::health_ok_after`], exiting 1 or timing out.
 //! - `/fake/postgres`: a service; it is only started.
 //! - `/bin/rm`, `/bin/cat`, `/usr/bin/find`, the shim, and the shell with
 //!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`], the
@@ -1209,7 +1210,11 @@ impl FakeSandbox {
                     throttled: false,
                 }
             }
-            "/fake/health" => {
+            // A declared server's health command (ADR-097, D2) answers as
+            // `/fake/health` does.
+            p if p == "/fake/health"
+                || (p.ends_with("/pg_isready") && args == ["-h", "127.0.0.1", "-p", "5432"]) =>
+            {
                 if let Some(clock) = &self.clock {
                     health_times.push(clock.now());
                 }
