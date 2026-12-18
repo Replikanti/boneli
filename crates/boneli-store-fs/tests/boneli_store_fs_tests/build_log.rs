@@ -55,7 +55,7 @@ fn job_failed_line(n: usize) -> String {
 /// The header line `create` writes for [`build_start`], without its `\n`.
 fn header_line(build: &str) -> String {
     format!(
-        "{{\"format\":\"boneli-build-log\",\"version\":2,\"build\":\"{build}\",\"limits\":{{\"attempts\":16,\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}}}}}}"
+        "{{\"format\":\"boneli-build-log\",\"version\":3,\"build\":\"{build}\",\"limits\":{{\"attempts\":16,\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}}}}}}"
     )
 }
 
@@ -199,12 +199,14 @@ fn build_unknown_format_or_version_fails_closed() {
     let (fresh, build, path) = one_build("build-format");
     let good = header_line("build-1");
     for header in [
-        // Version 1, from before the code-check probe (ADR-080, D8).
-        good.replace("\"version\":2", "\"version\":1"),
-        good.replace("\"version\":2", "\"version\":3"),
-        good.replace("\"version\":2", "\"version\":0"),
-        good.replace("\"version\":2", "\"version\":2.0"),
-        good.replace("\"version\":2", "\"version\":\"2\""),
+        // Version 1, from before the code-check probe (ADR-080, D8),
+        // version 2, from before `FileFailedAlone` (ADR-096, D8).
+        good.replace("\"version\":3", "\"version\":1"),
+        good.replace("\"version\":3", "\"version\":2"),
+        good.replace("\"version\":3", "\"version\":4"),
+        good.replace("\"version\":3", "\"version\":0"),
+        good.replace("\"version\":3", "\"version\":3.0"),
+        good.replace("\"version\":3", "\"version\":\"3\""),
         good.replace("boneli-build-log", "boneli-run-log"),
         good.replace("boneli-build-log", "boneli-build-log2"),
         good.replace("\"build\":", "\"run\":"),

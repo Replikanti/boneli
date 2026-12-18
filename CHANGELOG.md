@@ -3107,12 +3107,40 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   own folder (`AGENT_FILES_DIR`), which the scratch reset would make. Acceptance: `agent::replica_pod::in_replica_pod`,
   `agent::replica_pod::no_process_reaches_the_writers` and
   `agent::real::real_claude_in_a_replica_pod` (T14).
+- jest's plant templates for the environment builder, part 2 of #290
+  (ADR-096, accepted; amends ADR-072 D7 and D13): `boneli_app::JEST`
+  (CommonJS through `require("@jest/globals")`; its counted cases fail
+  by ADR-096 D2's rows, 2 assertions, 1 per-test timeout and 3 others
+  per execution), jest's default `testMatch` as test names with jest's
+  stem `?(*.)+(spec|test)` and a per-runner dot rule
+  (`PlantTemplates::dot_names`, `RunnerPlants::dot_names`), and
+  `ReportNames`, the form a runner's report names a case in (jest-junit's
+  `a b name` with a leading space at the top level), by which the
+  builder writes counted names, finds and selects planted cases and keeps
+  them out of a repository's counts. `JEST` is not in `PLANT_TEMPLATES`
+  until #349 decides how the builder proves an agent's jest
+  configuration carries ADR-077 D4's guard. A P2 single run that the
+  port refused because its report held only the runner's own failure of
+  the file (jest ends the worker of a file whose passing case left a
+  rejection) is the planted run `FileFailedAlone`, which J5 takes as not
+  green for P2's single case only (ADR-096 D8); the port's verdict and
+  the fix gate are unchanged. The in-memory replica gets jest's shape
+  (`UnhandledShape::FileAlone`). Acceptance:
+  `agent::env_builder::jest_fixture` on the jest fixture in
+  `oci-acceptance` (the sound configuration `Ready` on attempt 1; `cmd ||
+  cmd`, `jest.retryTimes(2)`, no `--ci` and
+  `NODE_OPTIONS=--unhandled-rejections=warn` each refused by its rule;
+  the configuration without the guard pinned `Ready`, the hazard #349
+  closes).
 
 ### Changed
 
 - `ClaudeCodeConfig.environment` is `pods: Pods` (ADR-098 D1):
   `Pods::Own(Environment)` keeps the adapter's own pods as before;
   `BuilderConfig` is unchanged.
+- The build log format goes to version 3 (ADR-096, D8): it adds the
+  planted run `{"kind":"FileFailedAlone","detail":s}`, and a version 1
+  or 2 log is refused by its version.
 
 - `replica-acceptance` jobs may take 180 minutes (120 before): Cal.diy
   took 46.5 to 86.3 minutes with ADR-091's per-fix probe cases (#314).

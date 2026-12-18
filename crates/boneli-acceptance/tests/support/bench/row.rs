@@ -55,8 +55,11 @@ fn is_test_file(path: &str, runners: Option<&BTreeSet<String>>) -> bool {
     PLANT_TEMPLATES
         .iter()
         .filter(|t| runners.is_none_or(|r| r.contains(t.runner)))
-        .flat_map(|t| t.tests.iter())
-        .any(|pattern| test_name_matches(pattern, path))
+        .any(|t| {
+            t.tests
+                .iter()
+                .any(|pattern| test_name_matches(pattern, path, t.dot_names))
+        })
 }
 
 /// The runners of the last configuration the agent proposed.

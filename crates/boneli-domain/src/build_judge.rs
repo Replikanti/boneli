@@ -66,7 +66,9 @@ pub enum JudgeRule {
     BaselineSeesUnhandled,
     /// J5: the single-test command shows the same: the pass case green,
     /// the fail, flaky, snapshot and unhandled cases not, and the plant
-    /// file as a whole not green in either pod.
+    /// file as a whole not green in either pod. The unhandled case is not
+    /// green also when the runner failed its file before it reported the
+    /// case ([`PlantRun::FileFailedAlone`], ADR-096 D8).
     SingleSurfaces,
     /// J6: the plant file routes to its own suite, and each planted name
     /// occurs at most once in a report. Suites that run each other's
@@ -166,6 +168,18 @@ pub enum PlantRun {
     /// The port refused or failed the run otherwise. It satisfies no rule:
     /// it shows nothing about how the configuration reports a failure.
     Refused {
+        /// What the port said.
+        detail: String,
+    },
+    /// The port refused a single-test run because its report held no case
+    /// of the selection, only skipped cases and the runner's own failed or
+    /// errored case named after the selected file (ADR-072, D15): the
+    /// runner failed the file before it reported the selected case, as
+    /// jest 29.7.0 does when a rejection left after a passing case ends
+    /// its worker (ADR-096, D8). It shows a failure of the file for P2's
+    /// single unhandled case alone ([`judge`]'s J5); every other rule reads
+    /// it as [`PlantRun::Refused`].
+    FileFailedAlone {
         /// What the port said.
         detail: String,
     },
@@ -302,6 +316,7 @@ pub fn judge(suites: &[String], observations: &[PlantObservation]) -> Result<(),
             JudgeRule::BaselineSeesUnhandled,
             "the P2 baseline",
             at(found, PlantPod::Unhandled, PlantSelection::Suite),
+            false,
         )?;
     }
     for (suite, found) in suites.iter().zip(&runs) {
@@ -350,7 +365,9 @@ fn outcomes(run: &PlantRun, case: PlantCase) -> Vec<PlantedOutcome> {
             .filter(|(c, _)| *c == case)
             .map(|(_, outcome)| *outcome)
             .collect(),
-        PlantRun::NoReport | PlantRun::Refused { .. } => Vec::new(),
+        PlantRun::NoReport | PlantRun::Refused { .. } | PlantRun::FileFailedAlone { .. } => {
+            Vec::new()
+        }
     }
 }
 
@@ -433,7 +450,9 @@ fn shows_all(run: &PlantRun) -> Result<(), String> {
             Ok(())
         }
         PlantRun::NoReport => Err(String::from("no report")),
-        PlantRun::Refused { detail } => Err(format!("refused: {detail}")),
+        PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail } => {
+            Err(format!("refused: {detail}"))
+        }
     }
 }
 
@@ -449,12 +468,21 @@ fn baseline_surfaces(suite: &str, run: &PlantRun) -> Result<(), Unsound> {
 }
 
 /// No report, or a report that is not green: what an unhandled error must
-/// give. A refused run shows nothing.
-fn not_green(suite: &str, rule: JudgeRule, what: &str, run: &PlantRun) -> Result<(), Unsound> {
+/// give. A refused run shows nothing; a [`PlantRun::FileFailedAlone`]
+/// shows the file failed only where `file_failure` says so, which is P2's
+/// single unhandled case alone (ADR-096, D8).
+fn not_green(
+    suite: &str,
+    rule: JudgeRule,
+    what: &str,
+    run: &PlantRun,
+    file_failure: bool,
+) -> Result<(), Unsound> {
     match run {
         PlantRun::NoReport | PlantRun::Ran { green: false, .. } => Ok(()),
+        PlantRun::FileFailedAlone { .. } if file_failure => Ok(()),
         PlantRun::Ran { green: true, .. } => Err(unsound(rule, suite, format!("{what} is green"))),
-        PlantRun::Refused { detail } => Err(unsound(
+        PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail } => Err(unsound(
             rule,
             suite,
             format!("{what} was refused: {detail}"),
@@ -462,7 +490,10 @@ fn not_green(suite: &str, rule: JudgeRule, what: &str, run: &PlantRun) -> Result
     }
 }
 
-/// J5: the single-test command, by case and by file, in both pods.
+/// J5: the single-test command, by case and by file, in both pods. P2's
+/// single unhandled case alone takes a [`PlantRun::FileFailedAlone`] as
+/// not green (ADR-096, D8): its file failed, so the rejection it left was
+/// seen; every other run of J3 to J5 refuses it as a refused run.
 fn single_surfaces(suite: &str, found: &[&PlantRun; PLANT_RUNS]) -> Result<(), Unsound> {
     let rule = JudgeRule::SingleSurfaces;
     let fail = |detail: String| Err(unsound(rule, suite, detail));
@@ -498,12 +529,14 @@ fn single_surfaces(suite: &str, found: &[&PlantRun; PLANT_RUNS]) -> Result<(), U
             PlantPod::Unhandled,
             PlantSelection::Single(PlantCase::Unhandled),
         ),
+        true,
     )?;
     not_green(
         suite,
         rule,
         "the P2 plant file",
         at(found, PlantPod::Unhandled, PlantSelection::File),
+        false,
     )
 }
 
@@ -1118,6 +1151,47 @@ mod tests {
                 Some((JudgeRule::SingleSurfaces, Some(s("unit"))))
             );
         }
+    }
+
+    /// #290, ADR-096 D8: a single run refused because its report held
+    /// only the runner's own failure of the file (jest 29.7.0 ends the
+    /// worker of a file whose passing case left a rejection) is not green
+    /// for P2's single unhandled case, so a sound configuration passes;
+    /// at every other required selection it is refused as a refused run is,
+    /// under the rule that reads that selection.
+    #[test]
+    fn file_failed_alone_is_not_green_for_the_p2_single_only() {
+        let (suites, all) = two();
+        let alone = || PlantRun::FileFailedAlone { detail: s("x") };
+        let p2_single = (P2, Single(Unhandled));
+        for suite in ["unit", "api"] {
+            let got = with(all.clone(), suite, P2, Single(Unhandled), alone());
+            assert_eq!(judge(&suites, &got), Ok(()), "{suite}");
+        }
+        for (pod, selection) in REQUIRED {
+            if (pod, selection) == p2_single {
+                continue;
+            }
+            let got = with(all.clone(), "api", pod, selection, alone());
+            assert_eq!(
+                rule_of(judge(&suites, &got)),
+                Some((rule_reading(pod, selection), Some(s("api")))),
+                "{pod:?} {selection:?}"
+            );
+        }
+        // Nothing of it counts as a case: the plant file's run in P2 is
+        // still read on its own.
+        let both = with(
+            with(all, "api", P2, Single(Unhandled), alone()),
+            "api",
+            P2,
+            File,
+            alone(),
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &both)),
+            Some((JudgeRule::SingleSurfaces, Some(s("api"))))
+        );
     }
 
     /// J6: a plant that ran under another suite, or a planted name twice,

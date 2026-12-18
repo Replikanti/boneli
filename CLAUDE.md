@@ -1033,7 +1033,16 @@ also declares a `grep` lint, which the code-check probe keeps, and a
 that leaves Node's fake timers on and that a second suite runs again:
 the first must end `Ready` on attempt 1 with two plant groups and every
 counted case of that file failing by its kind in both suites, the second,
-whose first suite runs the file twice, refused by J7 at the trial; next to the
+whose first suite runs the file twice, refused by J7 at the trial; and so
+does `agent::env_builder::jest_fixture` (#290, ADR-096 D6 to D8) on
+`fixtures/replica-jest` with jest's templates: the sound configuration
+must end `Ready` on attempt 1 with every counted run's failures read by
+the gate's map exactly (2 assertions, 1 timeout, 3 others per
+execution) and P2's single run refused for the file's own failure
+alone, `cmd || cmd`, `jest.retryTimes(2)`, no `--ci` and
+`NODE_OPTIONS=--unhandled-rejections=warn` must each be refused by its
+rule, and the configuration without the guard is pinned `Ready` (the
+hazard #349 closes); next to the
 test ports' contract suites `socket_tally_passes_contract` (every `cargo
 test`) and `egress_process_passes_contract` (needs
 `BONELI_EGRESS_BINARY`). Setup and what each line means:

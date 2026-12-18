@@ -66,7 +66,7 @@ pub use build_bounds::{
 };
 pub use build_environment::{
     AgentCheck, BuildEnvironment, BuildEnvironmentError, BuildReport, BuildRequest, RunnerPlants,
-    Source,
+    Source, single_refusal_of_file_failure,
 };
 pub use build_store::{BuildLog, BuildStart, BuildStore, replay_build};
 pub use check_probe::{
@@ -82,9 +82,10 @@ pub use debug_ticket::{
 pub use egress::{Egress, EgressError, EgressRecord, EgressSession, EgressSessionId};
 pub use environment::{
     COUNTED_CASES, COUNTED_DEPTHS, COUNTED_IMPORTED, COUNTED_LOAD, COUNTED_SUITES,
-    EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, NODE_TEST, PLANT_TEMPLATES,
-    PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, PlantTemplates, ProposalReport, VITEST, counted_mark,
-    counted_word, plant_token, test_name_matches, test_name_problem,
+    EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, JEST, JEST_STEM, NODE_TEST,
+    PLANT_TEMPLATES, PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, PlantTemplates, ProposalReport,
+    ReportNames, VITEST, counted_mark, counted_word, plant_token, test_name_matches,
+    test_name_problem,
 };
 pub use evidence::{Evidence, EvidenceError};
 pub use forge::{Attached, Forge, ForgeRef, PullRequest};

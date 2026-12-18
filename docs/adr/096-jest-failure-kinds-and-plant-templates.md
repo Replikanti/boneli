@@ -1,6 +1,6 @@
 # ADR-096: jest's failure kinds, and jest's counted-case templates
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-18
 
 Amends ADR-065 D6 (the failure map gets rows for jest) and, in part 2,
@@ -11,8 +11,8 @@ form). Both stay as written; this ADR is the record of the change.
 jest's failures rows of their own in the gate's map, judges every
 measured shape with that map in real pods of the jest fixture and runs
 the reproduction gate on Twenty. Part 2 adds the jest templates of the
-environment builder's counted cases from the same table and accepts this
-ADR.
+environment builder's counted cases from the same table (D6 to D8)
+and accepts this ADR.
 
 ## Context
 
@@ -293,6 +293,161 @@ arm64 in all: above the estimate from ADR-077 D6's pod times (the
 call's parts are not timed apart here), and still far inside the
 timeout; the whole test took 48.4 and 46.4 minutes.
 
+### D6. jest's plant templates (part 2)
+
+`boneli_app::JEST` holds the three texts of ADR-072 D7 and D13 for jest
+29.7.0, derived from D1's table:
+
+- **CommonJS, registered while the file is evaluated.** Every text takes
+  jest's globals from `require("@jest/globals")`, which jest answers in a
+  plain CommonJS test file (measured at planning); a block that
+  registered its cases after a promise would register them after jest's
+  collection and run nothing. Sizes: P1 1,173 bytes, the counted block
+  3,650, P2 208 (vitest's 1,287, 3,592 and 196).
+- **P1** has the pass case, the fail case (`expect(1).toBe(2)`), the
+  flaky case (the token marked through `__dirname` and `__filename`,
+  then `throw new Error("planted flake")`) and the snapshot case
+  (`expect("planted").toMatchSnapshot()`, red under `--ci`, written and
+  passed without it). **P2** is one case that calls `Promise.reject` and
+  returns (D8).
+- **The counted block** keeps its code in one function, so it adds no
+  name to the file. Its cases fail by D2's rows as their kinds say: the
+  flaky and hook cases by a plain `Error` (other), the assertion and slow
+  cases by `expect` (assertion), the timeout case past its own 400 ms
+  (per-test timeout), and the uncaught case by a `TypeError` thrown from
+  an I/O callback (`fs.stat`) while it waits 100 ms, since jest's fake
+  timers hold `process.nextTick` (measured: a `TypeError` thrown from
+  `nextTick` under `jest.useFakeTimers()` never ran and the case passed).
+  So one counted execution fails 2 assertions, 1 timeout and 3 others.
+  Its waits are `Atomics.waitAsync`, which no fake timer holds (ADR-082,
+  D5); it finds its own file by `fs.realpathSync(__filename)` and has no
+  entry check, since a jest worker's `process.argv[1]` is jest-worker's
+  `processChild.js`.
+- **Test names**: jest's default `testMatch`,
+  `**/__tests__/**/*.[jt]s?(x)` and `**/?(*.)+(spec|test).[jt]s?(x)`,
+  written as eight names: four of the form `?(*.)+(spec|test).<ext>`, a
+  stem whose part after its last `.` (or the whole stem) is `spec` and
+  `test` one or more times in a row, and four `__tests__/**/*.<ext>`.
+  jest's discovery takes dotfiles and files below dot directories, which
+  Node's and vitest's globs do not, so a runner's names carry a dot rule
+  (`dot_names`, true for jest only). Measured with `jest --listTests` of
+  jest 29.7.0 with no `testMatch` or `testRegex` over 42 candidate
+  paths: it listed 24, among them `.test.js`, `dir/.x.test.js`,
+  `.hidden/a.test.js`, `.github/__tests__/x.js`, `__tests__/.hidden.js`,
+  `x.testspec.js`, `testtest.ts` and `contest.spec.ts`, and none of
+  `.mjs`, `.cjs`, `.mts`, `.cts`, `a-test.js`, `a.tests.js`, `latest.js`,
+  `test/x.js`, `__tests__/x.json`, `src/A.TEST.js`, `a.test.d.ts` or
+  `node_modules/`; `jest_names_match_its_discovery` pins every path.
+- **Report names.** jest-junit 17.0.0 under ADR-077 D2's settings names a
+  case `{classname} {title}` with one space between ancestors: the
+  suites above a case and its own name joined by one space, and at the
+  top level a leading space, the classname being empty
+  (`ReportNames::Spaced`; Node's and vitest's form is `Joined`). The
+  builder writes each counted case's full name in that form (J7, ADR-072
+  D13), and it finds a planted case in a report, selects it for a single
+  test and keeps the planted names out of a repository's counts by the
+  runner's form too: jest's P1 single test selects ` boneli plant pass`.
+  The fixture row's report showed the form at every depth from 0 to 3
+  (`sound.counted_name.*`). jest reports no `describe` without a case
+  (every counted run of the row: 0 empty suites), so the suite names get
+  no jest form.
+- **What fails closed.** A native ES module test file (`require` and
+  `__filename` are not defined there) and `ts-jest` with type
+  diagnostics (the appended block is untyped JavaScript) keep the block
+  from loading, the file sends no tally line, and J7 refuses the run;
+  derived, not measured. A test file that loads another test file runs
+  that file's block too and doubles its lines, which J7 refuses as under
+  vitest. Each counted file sends eight tally lines, so ADR-072 D13's
+  bound stays `MAX_COUNTED_FILES` = 4,096 / 8 = 512 files: Twenty's
+  server alone has 2,257 spec files, so an agent's build of Twenty fails
+  the job, and no configuration of it could run fewer.
+
+### D7. jest is not offered to the agent yet (operator, STOP 1, decision 4)
+
+`JEST` is a public constant and not in `PLANT_TEMPLATES`, so the rig and
+the bench rows, today the only users of that list, do not offer `jest` to
+the environment agent; the env-builder row passes it explicitly
+(`Rig::with_runners`). The reason is the guard of ADR-077 D4: its rules
+(a todo is skipped, a crashed worker's file is not run again, a forced
+exit and a judged memory restart fail the run) each turn a passing case
+red, and J1 to J7 see a missing rule only through the counted `load`
+line, and only when a worker crashes during a counted run. So an agent's
+jest configuration without the guard can be adopted, and the fix gate
+would then run on it (ADR-077 D4: a todo in place of a green test passes
+"previously green"). The row pins that hazard as it reads: the fixture's
+configuration with jest-junit alone ends `Ready` on attempt 1, with
+counted runs equal to the sound row's (`no_guard`, `Expect::Hazard`; the
+day the builder refuses it, the row fails and is turned around). #349
+decides how the builder proves an agent's jest configuration carries the
+guard; only then is `jest` offered. Until then a jest repository is
+onboarded by an operator configuration.
+
+### D8. P2's single run is refused for the file's failure alone (operator, 2026-12-18)
+
+Under jest 29.7.0 a rejection left after a passing case ends the worker
+that ran the file. With the guard, jest-junit then reports only the
+file's own failure (`Test suite failed to run`); without it, an
+`<error>` of type `WorkerError`; in both the selected case is missing.
+The single-test verdict refuses such a report as `Selection` (ADR-072,
+D15: "holds no case of it, only skipped ones and the runner's own failure
+of the file"), and J5 read every refused run as showing nothing, so the
+sound jest configuration was refused at P2's single case on every
+attempt. Measured in a rootless `node:22-slim` container with the
+fixture's packages, guard and suite environment, on the single
+selection: the case as planted exits 1 with the file's failure alone;
+the same under `NODE_OPTIONS=--unhandled-rejections=warn` or `none`
+exits 0 with the case passed (green); a case that waits 100 ms after the
+rejection fails itself (`Error: planted rejection`) under all three.
+
+The builder types exactly that refusal: a `Selection` refusal of a
+single test whose detail is, byte for byte, the verdict's text for the
+selected file and name (rebuilt by
+`boneli_app::single_refusal_of_file_failure` with the verdict's own
+escaping) becomes `PlantRun::FileFailedAlone`. J5 takes it as not green
+for P2's single unhandled case only: the file failed, so the rejection
+was seen. Every other rule reads it as a refused run, P1's single cases,
+P2's baseline (J4) and P2's plant file included. The verdict, the
+`Replica` port and the fix gate are unchanged.
+
+- **Text, not a type in the port.** The port's error carries no reason
+  kind; adding one would change `boneli-replica-toml`'s verdict and what
+  the fix gate's single runs see. The whole text must match, so a
+  refusal naming a case the report held (a name the workload chooses)
+  never does: that text starts another way. A drifted wording of the
+  verdict only refuses again, never passes, and
+  `file_failed_alone_is_the_verdicts_text` in `boneli-replica-toml`
+  pins the two texts equal. This reads a detail for what the run showed,
+  not for whose a failure is (ADR-087's rule).
+- **The build log** goes to version 3 with the planted run
+  `{"kind":"FileFailedAlone","detail":s}`; versions 1 and 2 are refused
+  by their version, as before.
+- **Kept known answer.** P2 still catches a configuration that hides a
+  rejection left after a case: the row's `unhandled_warn` dodge (the
+  sound configuration with `NODE_OPTIONS=--unhandled-rejections=warn`)
+  is refused by J4, "the P2 baseline is green".
+- **Rejected: P2 waits after its rejection** so that jest fails the case
+  itself. One template line, no change to the builder, but P2 would no
+  longer catch `--unhandled-rejections=warn` or `none` under jest
+  (measured above: the waiting case fails under all three), the very
+  configuration the guard was meant to close. **Rejected: a single
+  report of the file's failure alone as a report that is not green** in
+  `verdict::single`: it amends ADR-072 D15 and ADR-058 D7 in a crate on
+  the always-review list, and the fix gate's single runs would see it.
+
+## Record
+
+- **x86_64, dev host** (Fedora 44, Linux 7.3.6), `agent::env_builder::
+  jest_fixture` on this PR's code, all six rows as expected in 1,092 s
+  (the first pull of `node:22` included): `sound` `Ready` on attempt 1 in
+  122.9 s, J1 to J7 holding, three counted runs each of 3 executions,
+  18 failed cases read `{Assertion: 6, Other: 9, TimedOut: 3}` by the
+  gate's map, every type `-`, 0 errored, 0 empty suites, 8 tally lines
+  per token, P2's single run `FileFailedAlone`; `or_rerun` and `retry`
+  refused by J7 ("ran 2 times"), `no_ci` by J3 (the snapshot case
+  reported passed), `unhandled_warn` by J4 ("the P2 baseline is green"),
+  `no_guard` `Ready` on attempt 1 (D7's hazard), its P2 single run
+  `FileFailedAlone` as well.
+
 ## Consequences
 
 - A jest reproduction that fails on `expect` passes the reproduction
@@ -307,6 +462,16 @@ timeout; the whole test took 48.4 and 46.4 minutes.
   measured again (D4, item 5).
 - `replica::twenty` takes about four and a half minutes more per leg
   (D5, measured).
+- The env builder can judge a jest configuration with jest's templates
+  (D6), but does not offer jest to an agent until #349 (D7); the row on
+  the jest fixture runs in `oci-acceptance` on both legs.
+- A jest repository of more than 512 test files cannot be built by the
+  agent (D6); Twenty is one.
+- A P2 single run refused for the file's own failure alone counts as
+  not green for every runner, Node's and vitest's included, should one
+  ever report that shape (D8); every other refused run still satisfies
+  no rule.
+- Build logs of version 2 are refused (D8).
 
 ## Alternatives considered
 

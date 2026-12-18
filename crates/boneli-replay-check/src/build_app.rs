@@ -23,8 +23,8 @@ use boneli_app::{
     EnvironmentProposal, EnvironmentRequest, Evidence, EvidenceError, ExitStatus, Git, GitError,
     Ids, ImageExemption, ImageOrigin, JobFailure, Limits, Phase, PodLimits, PrepareReport,
     PreparedId, ProbeFile, ProposalReport, PulledExemption, Refusals, RelativePath, Replica,
-    ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData, RunnerPlants, SandboxId,
-    Selection, Source, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, ReportNames, RunData, RunnerPlants,
+    SandboxId, Selection, Source, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord,
     TallySession, TestCase, TestReport, TreePath, WorkspaceBytes,
 };
 use boneli_app::{Broker, CaseOutcome, CodeCheck, CodeCheckRun, ExcludedFiles, WorkspaceExport};
@@ -873,6 +873,8 @@ pub fn memory_runner() -> RunnerPlants {
         ),
         unhandled: String::from("unhandled boneli plant unhandled\n"),
         tests: vec![String::from("*.test.ts"), String::from("*.spec.ts")],
+        dot_names: false,
+        names: ReportNames::Joined,
     }
 }
 

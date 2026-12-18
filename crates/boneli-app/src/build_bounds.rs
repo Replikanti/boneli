@@ -201,6 +201,9 @@ pub fn logged_plant_run(run: PlantRun) -> PlantRun {
         PlantRun::Refused { detail } => PlantRun::Refused {
             detail: plant_detail(detail),
         },
+        PlantRun::FileFailedAlone { detail } => PlantRun::FileFailedAlone {
+            detail: plant_detail(detail),
+        },
         PlantRun::Ran {
             green,
             suites,

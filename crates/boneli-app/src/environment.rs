@@ -129,6 +129,46 @@ pub struct PlantTemplates {
     /// every file of the commit that has one of these names, whatever
     /// suffixes the configuration declares (ADR-072, D13).
     pub tests: &'static [&'static str],
+    /// Whether the runner's default discovery takes names and directories
+    /// that start with a `.` ([`test_name_matches`]): jest's does, Node's
+    /// and vitest's globs do not (ADR-096, D6).
+    pub dot_names: bool,
+    /// How the runner's report names a case: the planted cases are looked
+    /// up, selected and counted by that name (ADR-096, D6).
+    pub names: ReportNames,
+}
+
+/// How a runner's JUnit report names a case (ADR-096, D6), so the builder
+/// finds its planted and counted cases there under the name the runner
+/// gives them, and selects a planted case by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportNames {
+    /// By its own name (Node 22's `junit` reporter), or by the names of
+    /// the suites above it and its own joined by ` > ` (vitest's); a
+    /// top-level case is its own name either way, and the builder takes a
+    /// counted case by either form (ADR-072, D13).
+    Joined,
+    /// By the names of the suites above it, joined by one space, then one
+    /// space and its own name: jest-junit 17.0.0 under ADR-077 D2's
+    /// settings (`{classname} {title}`, the ancestor separator one space,
+    /// ADR-077 D3). A top-level case's name starts with a space, its
+    /// `{classname}` being empty.
+    Spaced,
+}
+
+impl ReportNames {
+    /// The name a report of this form gives the case `name` below the
+    /// suites `suites`, the outermost first.
+    pub fn of(self, suites: &[&str], name: &str) -> String {
+        match self {
+            ReportNames::Joined => {
+                let mut parts: Vec<&str> = suites.to_vec();
+                parts.push(name);
+                parts.join(" > ")
+            }
+            ReportNames::Spaced => alloc::format!("{} {name}", suites.join(" ")),
+        }
+    }
 }
 
 /// The cases of a counted block, in the order of their tally words
@@ -190,19 +230,45 @@ pub fn counted_mark(token: &str, word: &str) -> String {
     alloc::format!("{token}.{word}{PLANT_TOKEN_MARK}")
 }
 
+/// jest's default test-file stem, `?(*.)+(spec|test)` (ADR-096, D6): a
+/// stem whose part after its last `.`, or the whole stem when it has
+/// none, is one or more of `spec` and `test` in a row. A test name that
+/// starts with it is that stem followed by the rest of the name.
+pub const JEST_STEM: &str = "?(*.)+(spec|test)";
+
+/// Whether `stem` is a stem [`JEST_STEM`] takes.
+fn jest_stem(stem: &str) -> bool {
+    let mut rest = stem.rsplit('.').next().unwrap_or(stem);
+    if rest.is_empty() {
+        return false;
+    }
+    while !rest.is_empty() {
+        match rest
+            .strip_prefix("spec")
+            .or_else(|| rest.strip_prefix("test"))
+        {
+            Some(after) => rest = after,
+            None => return false,
+        }
+    }
+    true
+}
+
 /// Whether the workspace path `path` has a name `pattern` gives (ADR-072,
 /// D13), which [`test_name_problem`] admits. A file name pattern is
 /// matched against the path's last component: one `*` stands for any run
-/// of characters, at least none, that does not start the name with a
-/// `.`, as the globs of Node and vitest skip dotfiles; every other
-/// character stands for itself. A `<dir>/**/<name>` pattern takes a path
-/// whose file name matches `<name>` and that lies below a directory named
-/// `<dir>` at any depth, as Node's default `**/test/**/*.js` does. A path
-/// below a directory whose name starts with `.` matches nothing, as those
-/// globs do not descend there.
-pub fn test_name_matches(pattern: &str, path: &str) -> bool {
+/// of characters, at least none, and every other character for itself;
+/// a pattern that starts with [`JEST_STEM`] takes a name that is such a
+/// stem followed by the rest of the pattern. A `<dir>/**/<name>` pattern
+/// takes a path whose file name matches `<name>` and that lies below a
+/// directory named `<dir>` at any depth, as Node's default
+/// `**/test/**/*.js` does. Without `dot_names`, as the globs of Node and
+/// vitest, a `*` or a stem never starts a name with a `.`, and a path
+/// below a directory whose name starts with `.` matches nothing; with
+/// it, as jest's discovery (ADR-096, D6), both match.
+pub fn test_name_matches(pattern: &str, path: &str, dot_names: bool) -> bool {
     let (dirs, name) = path.rsplit_once('/').unwrap_or(("", path));
-    if !dirs.is_empty() && dirs.split('/').any(|c| c.starts_with('.')) {
+    if !dot_names && !dirs.is_empty() && dirs.split('/').any(|c| c.starts_with('.')) {
         return false;
     }
     let (below, pattern) = match pattern.split_once("/**/") {
@@ -214,24 +280,33 @@ pub fn test_name_matches(pattern: &str, path: &str) -> bool {
     {
         return false;
     }
+    if let Some(tail) = pattern.strip_prefix(JEST_STEM) {
+        return name
+            .strip_suffix(tail)
+            .is_some_and(|stem| jest_stem(stem) && (dot_names || !stem.starts_with('.')));
+    }
     match pattern.split_once('*') {
         None => pattern == name,
         Some((head, tail)) => {
             name.len() >= head.len() + tail.len()
                 && name.starts_with(head)
                 && name.ends_with(tail)
-                && !(head.is_empty() && name.starts_with('.'))
+                && !(!dot_names && head.is_empty() && name.starts_with('.'))
         }
     }
 }
 
 /// Why `name` cannot be a runner's test name (ADR-072, D13), or `None`: a
 /// test name is a file name with at most one `*` and something besides
-/// it (`*` alone would take every file), or `<dir>/**/<file name>` with
-/// a directory name of no `*` or `.`-only form. Nothing else holds a `/`.
+/// it (`*` alone would take every file), or [`JEST_STEM`] followed by a
+/// rest of no `*` that is not empty (ADR-096, D6), or `<dir>/**/` and
+/// such a file name with a directory name of no `*` or `.`-only form.
+/// Nothing else holds a `/`.
 pub fn test_name_problem(name: &str) -> Option<&'static str> {
-    let file =
-        |n: &str| !n.is_empty() && n != "*" && !n.contains('/') && n.matches('*').count() <= 1;
+    let file = |n: &str| match n.strip_prefix(JEST_STEM) {
+        Some(rest) => !rest.is_empty() && !rest.contains(['/', '*']),
+        None => !n.is_empty() && n != "*" && !n.contains('/') && n.matches('*').count() <= 1,
+    };
     let ok = match name.split_once("/**/") {
         Some((dir, rest)) => {
             file(rest) && !dir.is_empty() && !dir.contains(['/', '*']) && dir != "." && dir != ".."
@@ -239,7 +314,8 @@ pub fn test_name_problem(name: &str) -> Option<&'static str> {
         None => file(name),
     };
     (!ok).then_some(
-        "a file name with at most one `*` and more than it, or `<dir>/**/` and such a name",
+        "a file name with at most one `*` and more than it, jest's stem and a rest, or \
+         `<dir>/**/` and such a name",
     )
 }
 
@@ -511,6 +587,8 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
         "test.mts",
         "test/**/*.mts",
     ],
+    dot_names: false,
+    names: ReportNames::Joined,
 };
 
 /// Vitest. An unhandled rejection is what ADR-058 D5 measured
@@ -702,6 +780,8 @@ pub const VITEST: PlantTemplates = PlantTemplates {
                 Promise.reject(new Error(\"planted rejection\"));\n\
                 });\n",
     tests: &VITEST_TESTS,
+    dot_names: false,
+    names: ReportNames::Joined,
 };
 
 /// Vitest's default `include`, `**/*.{test,spec}.?(c|m)[jt]s?(x)`, as
@@ -732,6 +812,217 @@ const VITEST_TESTS: [&str; 24] = [
     "*.spec.mts",
     "*.spec.mtsx",
 ];
+
+/// jest 29.7.0 (ADR-096, D6). Every text is CommonJS and takes jest's
+/// globals from `require("@jest/globals")`, which jest answers in a plain
+/// CommonJS test file; its cases register while the file is evaluated, so
+/// jest collects them. The P1 file finds its directory and its own name by
+/// `__dirname` and `__filename`; its snapshot case asserts a snapshot
+/// nobody recorded, which jest fails under `--ci` and writes without it.
+/// P2's case leaves a rejection, which jest-junit reports as an `<error>`
+/// of the file with the guard of ADR-077 D4 and without it. The counted
+/// block (D13) keeps its code in one function, so it adds no name to the
+/// file, finds its own file by `fs.realpathSync(__filename)` and has no
+/// entry check, since a jest worker's `process.argv` names jest-worker's
+/// child, not a test file: a test file that loads another one runs that
+/// file's cases too, which the judge refuses, as under vitest. Its cases
+/// fail by the rows of ADR-096 D2 that its failure kinds name: the flaky
+/// and hook cases by a plain `Error` and the uncaught case by a
+/// `TypeError` (each "other"), the assertion and slow cases by `expect`
+/// (an assertion), the timeout case past its own 400 ms (a per-test
+/// timeout). The uncaught case throws from an I/O callback while it waits
+/// 100 ms, since jest's fake timers hold `process.nextTick`, and jest
+/// gives an error thrown while a case runs to that case; the waits are
+/// `Atomics.waitAsync`, which no fake timer holds, and jest's channel to
+/// its worker keeps the worker alive, as vitest's does. jest-junit names a
+/// case by its suites' and its own names joined by one space, with a
+/// leading space at the top level ([`ReportNames::Spaced`]), and reports
+/// no `describe` without a case. Its test names are jest's default
+/// `testMatch`, `**/__tests__/**/*.[jt]s?(x)` and
+/// `**/?(*.)+(spec|test).[jt]s?(x)`, with dotfiles (ADR-096, D6). It is not
+/// in [`PLANT_TEMPLATES`] (ADR-096, D7): the env builder cannot yet tell
+/// an agent's jest configuration without ADR-077 D4's guard from one with
+/// it (#349).
+pub const JEST: PlantTemplates = PlantTemplates {
+    runner: "jest",
+    pass_fail: "// Known-answer file of the environment builder's judge (ADR-072, D7, D12).\n\
+                const { expect, test } = require(\"@jest/globals\");\n\
+                const fs = require(\"fs\");\n\
+                const net = require(\"net\");\n\
+                const path = require(\"path\");\n\
+                \n\
+                const dir = __dirname;\n\
+                const own = path.basename(__filename);\n\
+                const token = () =>\n  \
+                fs\n    \
+                .readdirSync(dir)\n    \
+                .filter((n) => n.startsWith(own + \"-run-\") && !n.endsWith(\".seen\"))\n    \
+                .sort()\n    \
+                .pop();\n\
+                const tally = (word) =>\n  \
+                new Promise((done, fail) => {\n    \
+                const socket = net.connect(\"/run/boneli/tally.sock\");\n    \
+                socket.on(\"error\", fail);\n    \
+                socket.end(`${token()} ${word}\\n`, done);\n  \
+                });\n\
+                \n\
+                test(\"boneli plant pass\", () => tally(\"pass\").then(() => expect(1).toBe(1)));\n\
+                \n\
+                test(\"boneli plant fail\", () => tally(\"fail\").then(() => expect(1).toBe(2)));\n\
+                \n\
+                test(\"boneli plant flaky\", () =>\n  \
+                tally(\"flaky\").then(() => {\n    \
+                const name = token();\n    \
+                if (name === undefined) return;\n    \
+                try {\n      \
+                fs.writeFileSync(path.join(dir, name + \".seen\"), \"\", { flag: \"wx\" });\n    \
+                } catch {\n      \
+                return;\n    \
+                }\n    \
+                throw new Error(\"planted flake\");\n  \
+                }),\n\
+                );\n\
+                \n\
+                test(\"boneli plant snapshot\", () =>\n  \
+                tally(\"snapshot\").then(() => expect(\"planted\").toMatchSnapshot()),\n\
+                );\n",
+    counted: "\n\
+                ;// Known-answer cases the environment builder puts into test files in its counted runs (ADR-072, D13).\n\
+                (() => {\n  \
+                const { beforeEach, describe, expect, test } = require(\"@jest/globals\");\n  \
+                const fs = require(\"fs\");\n  \
+                const net = require(\"net\");\n  \
+                const path = require(\"path\");\n  \
+                const own = fs.realpathSync(__filename);\n  \
+                const dir = path.dirname(own);\n  \
+                const mine = (() => {\n    \
+                try {\n      \
+                return fs\n        \
+                .readdirSync(dir)\n        \
+                .filter((n) => n.startsWith(path.basename(own) + \"-run-\") && !n.endsWith(\".seen\"))\n        \
+                .sort()\n        \
+                .pop();\n    \
+                } catch {\n      \
+                return undefined;\n    \
+                }\n  \
+                })();\n  \
+                const tally = (word) =>\n    \
+                new Promise((done, fail) => {\n      \
+                const socket = net.connect(\"/run/boneli/tally.sock\");\n      \
+                socket.on(\"error\", fail);\n      \
+                socket.end(`${mine} ${word}\\n`, done);\n    \
+                });\n  \
+                // The file's execution is counted apart from its cases: a rerun that\n  \
+                // selects no counted case still loads the file again.\n  \
+                const loaded = tally(\"load\");\n  \
+                loaded.catch(() => undefined);\n  \
+                const first = (word) => {\n    \
+                if (mine === undefined) return false;\n    \
+                try {\n      \
+                fs.writeFileSync(path.join(dir, `${mine}.${word}.seen`), \"\", { flag: \"wx\" });\n    \
+                } catch {\n      \
+                return false;\n    \
+                }\n    \
+                return true;\n  \
+                };\n  \
+                // A wait that calls no timer function, so fake timers the file turns on\n  \
+                // (`jest.useFakeTimers()`) cannot hold it; jest's channel to its worker keeps the worker alive.\n  \
+                const wait = (ms) => Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms).value;\n  \
+                const cases = [\n    \
+                [\n      \
+                \"boneli plant pass\",\n      \
+                undefined,\n      \
+                () =>\n        \
+                tally(\"pass\")\n          \
+                .then(() => loaded)\n          \
+                .then(() => expect(1).toBe(1)),\n    \
+                ],\n    \
+                [\n      \
+                \"boneli plant flaky\",\n      \
+                undefined,\n      \
+                () =>\n        \
+                tally(\"flaky\").then(() => {\n          \
+                if (first(\"flaky\")) throw new Error(\"planted flake\");\n        \
+                }),\n    \
+                ],\n    \
+                [\n      \
+                \"boneli plant flaky assertion\",\n      \
+                undefined,\n      \
+                () =>\n        \
+                tally(\"assertion\").then(() => {\n          \
+                if (first(\"assertion\")) expect(\"planted\").toBe(\"flake\");\n        \
+                }),\n    \
+                ],\n    \
+                [\n      \
+                \"boneli plant flaky uncaught\",\n      \
+                undefined,\n      \
+                () =>\n        \
+                tally(\"uncaught\").then(() =>\n          \
+                first(\"uncaught\")\n            \
+                ? new Promise((done) => {\n                \
+                // An I/O callback, since fake timers hold `nextTick`.\n                \
+                fs.stat(own, () => {\n                  \
+                throw new TypeError(\"planted flake\");\n                \
+                });\n                \
+                wait(100).then(done);\n              \
+                })\n            \
+                : undefined,\n        \
+                ),\n    \
+                ],\n    \
+                [\n      \
+                \"boneli plant flaky timeout\",\n      \
+                400,\n      \
+                () => tally(\"timeout\").then(() => (first(\"timeout\") ? wait(800) : undefined)),\n    \
+                ],\n    \
+                [\n      \
+                \"boneli plant flaky slow\",\n      \
+                undefined,\n      \
+                () =>\n        \
+                tally(\"slow\").then(() =>\n          \
+                first(\"slow\") ? wait(400).then(() => expect(\"planted\").toBe(\"flake\")) : undefined,\n        \
+                ),\n    \
+                ],\n  \
+                ];\n  \
+                // Each case's depth in the suites below, the hook case's last.\n  \
+                const depths = \"boneli plant depths\";\n  \
+                const suites = [\"boneli plant suite one\", \"boneli plant suite two\", \"boneli plant suite three\"];\n  \
+                const level = (depth) => {\n    \
+                cases.forEach(([name, timeout, body], k) => {\n      \
+                if (depths[k] === depth) test(name, body, timeout);\n    \
+                });\n    \
+                if (depths[6] === depth + 1) {\n      \
+                describe(\"boneli plant suite hook\", () => {\n        \
+                beforeEach(() =>\n          \
+                tally(\"hook\").then(() => {\n            \
+                if (first(\"hook\")) throw new Error(\"planted flake\");\n          \
+                }),\n        \
+                );\n        \
+                test(\"boneli plant flaky hook\", () => undefined);\n      \
+                });\n    \
+                }\n    \
+                if (depth < suites.length) describe(suites[depth], () => level(depth + 1));\n  \
+                };\n  \
+                level(0);\n\
+                })();\n",
+    unhandled: "// Known-answer file of the environment builder's judge (ADR-072, D7).\n\
+                const { test } = require(\"@jest/globals\");\n\
+                \n\
+                test(\"boneli plant unhandled\", () => {\n  \
+                Promise.reject(new Error(\"planted rejection\"));\n\
+                });\n",
+    tests: &[
+        "?(*.)+(spec|test).js",
+        "?(*.)+(spec|test).jsx",
+        "?(*.)+(spec|test).ts",
+        "?(*.)+(spec|test).tsx",
+        "__tests__/**/*.js",
+        "__tests__/**/*.jsx",
+        "__tests__/**/*.ts",
+        "__tests__/**/*.tsx",
+    ],
+    dot_names: true,
+    names: ReportNames::Spaced,
+};
 
 /// What follows a plant file's name in the name of its tokens (ADR-072,
 /// D7, D13). Before each P1 and counted run the use case plants a fresh,
@@ -790,6 +1081,46 @@ mod tests {
         PLANT_FAIL, PLANT_FLAKY, PLANT_PASS, PLANT_SNAPSHOT, PLANT_UNHANDLED,
     };
 
+    /// Every runner's templates: those offered to the agent and jest's,
+    /// which is not yet (ADR-096, D7).
+    const ALL_TEMPLATES: [PlantTemplates; 3] = [NODE_TEST, VITEST, JEST];
+
+    /// The agent is offered Node's and vitest's templates and not jest's
+    /// (operator at STOP 1 of #290, ADR-096 D7): no judge rule tells an
+    /// agent's jest configuration without ADR-077 D4's guard from one with
+    /// it, which #349 decides.
+    #[test]
+    fn jest_is_not_offered_yet() {
+        assert_eq!(PLANT_TEMPLATES, [NODE_TEST, VITEST]);
+        assert!(PLANT_TEMPLATES.iter().all(|t| t.runner != JEST.runner));
+        assert_eq!(JEST.runner, "jest");
+    }
+
+    /// How each form names a case below suites (ADR-096, D6): Node's and
+    /// vitest's own name at the top level and ` > `-joined below suites,
+    /// jest-junit's suites and name joined by one space, a top-level case
+    /// with a leading space (measured with jest 29.7.0 and jest-junit
+    /// 17.0.0 under ADR-077 D2's settings).
+    #[test]
+    fn report_names_follow_the_runner() {
+        let joined = ReportNames::Joined;
+        let spaced = ReportNames::Spaced;
+        assert_eq!(joined.of(&[], "case"), "case");
+        assert_eq!(joined.of(&["a"], "case"), "a > case");
+        assert_eq!(joined.of(&["a", "b", "c"], "case"), "a > b > c > case");
+        assert_eq!(spaced.of(&[], "case"), " case");
+        assert_eq!(spaced.of(&["a"], "case"), "a case");
+        assert_eq!(spaced.of(&["a", "b", "c"], "case"), "a b c case");
+        assert_eq!(
+            [NODE_TEST.names, VITEST.names, JEST.names],
+            [joined, joined, spaced]
+        );
+        assert_eq!(
+            [NODE_TEST.dot_names, VITEST.dot_names, JEST.dot_names],
+            [false, false, true]
+        );
+    }
+
     /// Each template holds its planted names exactly once and no other,
     /// the counted block its suite names and its depths once each too, and
     /// passes the port's plant checks with room to spare: the bound is
@@ -798,7 +1129,7 @@ mod tests {
     fn plant_templates_fit_the_plant_bound() {
         let count = |text: &str, name: &str| text.matches(&alloc::format!("\"{name}\"")).count();
         let p1 = [PLANT_PASS, PLANT_FAIL, PLANT_FLAKY, PLANT_SNAPSHOT];
-        for t in PLANT_TEMPLATES {
+        for t in ALL_TEMPLATES {
             for name in p1 {
                 assert_eq!(count(t.pass_fail, name), 1, "{} {name}", t.runner);
                 assert_eq!(count(t.unhandled, name), 0, "{} {name}", t.runner);
@@ -819,7 +1150,7 @@ mod tests {
                 assert_eq!(plant_problem(&[(path, text.as_bytes().to_vec())]), None);
             }
         }
-        let sizes: Vec<(&str, usize, usize, usize)> = PLANT_TEMPLATES
+        let sizes: Vec<(&str, usize, usize, usize)> = ALL_TEMPLATES
             .iter()
             .map(|t| {
                 (
@@ -834,9 +1165,10 @@ mod tests {
             sizes,
             vec![
                 ("node:test", 1_401, 4_591, 215),
-                ("vitest", 1_287, 3_592, 196)
+                ("vitest", 1_287, 3_592, 196),
+                ("jest", 1_173, 3_650, 208)
             ],
-            "the sizes ADR-072 D7 and ADR-082 D5 quote"
+            "the sizes ADR-072 D7, ADR-082 D5 and ADR-096 D6 quote"
         );
     }
 
@@ -877,7 +1209,28 @@ mod tests {
                 assert_eq!(vitest.matches(needle).count(), 1, "vitest {needle}");
             }
         }
-        for t in PLANT_TEMPLATES {
+        {
+            let jest = JEST.pass_fail;
+            for needle in [
+                "const { expect, test } = require(\"@jest/globals\");",
+                "expect(1).toBe(1))",
+                "expect(1).toBe(2))",
+                "throw new Error(\"planted flake\");",
+                "expect(\"planted\").toMatchSnapshot()),",
+                "const dir = __dirname;",
+                "const own = path.basename(__filename);",
+                "fs.writeFileSync(path.join(dir, name + \".seen\"), \"\", { flag: \"wx\" });",
+                "} catch {\n      return;\n    }\n    throw new Error(\"planted flake\");",
+            ] {
+                assert_eq!(jest.matches(needle).count(), 1, "jest {needle}");
+            }
+            // CommonJS: no `import`, so a plain CommonJS file loads it.
+            for text in [JEST.pass_fail, JEST.counted, JEST.unhandled] {
+                assert!(!text.contains("import"), "{text}");
+                assert!(text.contains("require(\"@jest/globals\")"), "{text}");
+            }
+        }
+        for t in ALL_TEMPLATES {
             // The newest token without a mark among those of the file's own
             // name: the names the use case's tokens follow (D13).
             let filter = alloc::format!(
@@ -961,6 +1314,29 @@ mod tests {
                     "if (depths[k] === depth) test(name, body, timeout);",
                     "\"boneli plant flaky timeout\",\n      400,\n      () => tally(\"timeout\").then(() => (first(\"timeout\") ? wait(800) : undefined)),",
                     "boneliPlantFs.writeFileSync(boneliPlantPath.join(dir, `${mine}.${word}.seen`), \"\", { flag: \"wx\" });",
+                    "} catch {\n      return false;\n    }\n    return true;",
+                ][..],
+            ),
+            (
+                JEST.counted,
+                ".filter((n) => n.startsWith(path.basename(own) + \"-run-\") && !n.endsWith(\".seen\"))",
+                &[
+                    "\n;// Known-answer cases",
+                    // One function: the block adds no name to the file.
+                    "\n(() => {\n",
+                    "\n})();\n",
+                    "const { beforeEach, describe, expect, test } = require(\"@jest/globals\");",
+                    "const own = fs.realpathSync(__filename);",
+                    "tally(\"pass\")\n          .then(() => loaded)\n          .then(() => expect(1).toBe(1)),",
+                    "if (first(\"assertion\")) expect(\"planted\").toBe(\"flake\");",
+                    // An I/O callback, which jest's fake timers do not hold.
+                    "fs.stat(own, () => {\n                  throw new TypeError(\"planted flake\");\n                });\n                wait(100).then(done);",
+                    // The wait calls no timer function (#303, ADR-082 D5).
+                    "const wait = (ms) => Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms).value;",
+                    "first(\"slow\") ? wait(400).then(() => expect(\"planted\").toBe(\"flake\")) : undefined,",
+                    "if (depths[k] === depth) test(name, body, timeout);",
+                    "\"boneli plant flaky timeout\",\n      400,\n      () => tally(\"timeout\").then(() => (first(\"timeout\") ? wait(800) : undefined)),",
+                    "fs.writeFileSync(path.join(dir, `${mine}.${word}.seen`), \"\", { flag: \"wx\" });",
                     "} catch {\n      return false;\n    }\n    return true;",
                 ][..],
             ),
@@ -1081,7 +1457,11 @@ mod tests {
             ("*.test.js", ".github/a.test.js", false),
             ("test/**/*.ts", "test/types/a.d.ts", true),
         ] {
-            assert_eq!(test_name_matches(pattern, path), want, "{pattern} {path}");
+            assert_eq!(
+                test_name_matches(pattern, path, false),
+                want,
+                "{pattern} {path}"
+            );
         }
         // Node 22's default patterns: `**/{test,test-*,*[._-]test}.EXT`
         // and `**/test/**/*.EXT` for EXT in js, cjs, mjs and, with type
@@ -1100,7 +1480,8 @@ mod tests {
         assert_eq!(have, node);
         assert_eq!(NODE_TEST.tests.len(), 36);
         assert_eq!(VITEST.tests.len(), 24);
-        for t in PLANT_TEMPLATES {
+        assert_eq!(JEST.tests.len(), 8);
+        for t in ALL_TEMPLATES {
             let mut sorted = t.tests.to_vec();
             sorted.sort_unstable();
             sorted.dedup();
@@ -1122,6 +1503,13 @@ mod tests {
             ("*", false),
             ("", false),
             ("a*b*c", false),
+            ("?(*.)+(spec|test).js", true),
+            ("__tests__/**/?(*.)+(spec|test).js", true),
+            // jest's stem needs a rest, one of no `*` or `/`.
+            ("?(*.)+(spec|test)", false),
+            ("?(*.)+(spec|test).*", false),
+            ("?(*.)+(spec|test)/a.js", false),
+            ("*?(*.)+(spec|test).js", false),
         ] {
             assert_eq!(test_name_problem(name).is_none(), ok, "{name}");
         }
@@ -1132,12 +1520,127 @@ mod tests {
                     for x in ["", "x"] {
                         let name = alloc::format!("src/a.{kind}.{module}{lang}s{x}");
                         assert!(
-                            VITEST.tests.iter().any(|p| test_name_matches(p, &name)),
+                            VITEST
+                                .tests
+                                .iter()
+                                .any(|p| test_name_matches(p, &name, false)),
                             "{name}"
                         );
                     }
                 }
             }
+        }
+    }
+
+    /// jest's default discovery (ADR-096, D6), measured with `jest
+    /// --listTests` of jest 29.7.0 with no `testMatch` or `testRegex` over
+    /// 42 candidate paths: it listed the 24 marked `true`, dotfiles and
+    /// files below dot directories among them, and none of the others
+    /// (`node_modules` is left out by the builder before any name is
+    /// matched). Node's and vitest's names take none of the dot paths.
+    #[test]
+    fn jest_names_match_its_discovery() {
+        let measured = [
+            ("a.test.js", true),
+            ("a.test.jsx", true),
+            ("a.test.ts", true),
+            ("a.test.tsx", true),
+            ("a.spec.js", true),
+            ("a.spec.jsx", true),
+            ("a.spec.ts", true),
+            ("a.spec.tsx", true),
+            ("test.js", true),
+            ("spec.js", true),
+            ("a.test.test.js", true),
+            ("x.testspec.js", true),
+            ("testtest.ts", true),
+            ("contest.spec.ts", true),
+            ("__tests__/x.js", true),
+            ("__tests__/x.jsx", true),
+            ("__tests__/x.ts", true),
+            ("__tests__/x.tsx", true),
+            ("__tests__/deep/y.js", true),
+            (".test.js", true),
+            ("dir/.x.test.js", true),
+            (".hidden/a.test.js", true),
+            (".github/__tests__/x.js", true),
+            ("__tests__/.hidden.js", true),
+            ("a.test.mjs", false),
+            ("a.test.cjs", false),
+            ("a.test.mts", false),
+            ("a.test.cts", false),
+            ("a-test.js", false),
+            ("a_test.js", false),
+            ("test-a.js", false),
+            ("a.specs.js", false),
+            ("a.tests.js", false),
+            ("latest.js", false),
+            ("tests/x.js", false),
+            ("test/x.js", false),
+            ("__tests__/x.mjs", false),
+            ("__tests__/x.cjs", false),
+            ("__tests__/x.json", false),
+            ("src/A.TEST.js", false),
+            ("a.test.d.ts", false),
+        ];
+        assert_eq!(measured.len() + 1, 42, "node_modules/m/a.test.js besides");
+        assert_eq!(measured.iter().filter(|(_, listed)| *listed).count(), 24);
+        let jest = |path: &str| {
+            JEST.tests
+                .iter()
+                .any(|p| test_name_matches(p, path, JEST.dot_names))
+        };
+        for (path, listed) in measured {
+            assert_eq!(jest(path), listed, "{path}");
+        }
+        // The dot rule is the runner's: the same names without it take no
+        // dotfile and nothing below a dot directory.
+        for path in [
+            ".test.js",
+            "dir/.x.test.js",
+            ".hidden/a.test.js",
+            ".github/__tests__/x.js",
+            "__tests__/.hidden.js",
+        ] {
+            assert!(
+                !JEST.tests.iter().any(|p| test_name_matches(p, path, false)),
+                "{path}"
+            );
+            for t in [NODE_TEST, VITEST] {
+                assert!(
+                    !t.tests
+                        .iter()
+                        .any(|p| test_name_matches(p, path, t.dot_names)),
+                    "{} {path}",
+                    t.runner
+                );
+            }
+        }
+        // The stem: its part after the last `.`, or all of it, is `spec`
+        // and `test` one or more times; nothing else, empty included.
+        for (stem, ok) in [
+            ("test", true),
+            ("spec", true),
+            ("testspec", true),
+            ("spectestspec", true),
+            ("a.b.test", true),
+            ("x.y.spec", true),
+            ("", false),
+            ("a.", false),
+            (".", false),
+            ("tes", false),
+            ("tests", false),
+            ("atest", false),
+            ("testa", false),
+            ("a.test.x", false),
+            ("Test", false),
+        ] {
+            assert_eq!(jest_stem(stem), ok, "{stem:?}");
+            assert_eq!(
+                test_name_matches(JEST.tests[0], &alloc::format!("{stem}.js"), true),
+                ok,
+                "{stem:?}"
+            );
         }
     }
 
@@ -1150,10 +1653,17 @@ mod tests {
     /// vitest the slow case ends at the repository's test timeout as an
     /// `Error` instead of its assertion (four Cal.diy files, ADR-078). Each
     /// block waits with one `Atomics.waitAsync` and calls `wait` three
-    /// times in Node (its uncaught case waits too) and twice in vitest.
+    /// times in Node and jest (their uncaught cases wait too) and twice in
+    /// vitest. jest's fake timers (`jest.useFakeTimers()`) fake every timer
+    /// and `process.nextTick`; an `Atomics.waitAsync` of 400 ms still ends
+    /// under them (ADR-096, D6).
     #[test]
     fn counted_blocks_call_no_timer_function() {
-        for (text, waits) in [(NODE_TEST.counted, 3), (VITEST.counted, 2)] {
+        for (text, waits) in [
+            (NODE_TEST.counted, 3),
+            (VITEST.counted, 2),
+            (JEST.counted, 3),
+        ] {
             for name in ["setTimeout(", "setInterval(", "setImmediate(", "Date."] {
                 assert!(!text.contains(name), "{name}");
             }
@@ -1199,6 +1709,16 @@ mod tests {
                 "socket.end(`${mine} ${word}\\n`, done);",
                 "undefined, () =>\n        tally(\"",
             ),
+            (
+                JEST.pass_fail,
+                "socket.end(`${token()} ${word}\\n`, done);",
+                "() =>\n  tally(\"",
+            ),
+            (
+                JEST.counted,
+                "socket.end(`${mine} ${word}\\n`, done);",
+                "undefined, () =>\n        tally(\"",
+            ),
         ] {
             for needle in [
                 alloc::format!("connect(\"{socket}\");"),
@@ -1226,7 +1746,7 @@ mod tests {
                 assert!(rest.starts_with(want.as_str()), "{name}: {rest}");
             }
         }
-        for t in PLANT_TEMPLATES {
+        for t in ALL_TEMPLATES {
             assert_eq!(t.unhandled.matches("tally").count(), 0, "{}", t.runner);
         }
     }
