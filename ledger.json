@@ -3063,7 +3063,7 @@
    "title": "Twenty replica: lint and typecheck in the fix gate",
    "epic": null,
    "order": 120,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "f614616c",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3071,8 +3071,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 365,
-   "note": "",
-   "updated_at": "2026-12-18T16:00:24+00:00",
+   "note": "PR 1 #365 merged; PR 2 in progress",
+   "updated_at": "2026-12-18T19:40:53+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3875,14 +3875,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T03:18:36+00:00",
-   "issue": 314,
-   "from": "pr-review",
-   "to": "done",
-   "by": "8411244c",
-   "note": null
-  },
-  {
    "at": "2026-12-18T03:18:39+00:00",
    "issue": 330,
    "from": "implementing",
@@ -4273,6 +4265,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #367 open"
+  },
+  {
+   "at": "2026-12-18T19:40:53+00:00",
+   "issue": 291,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "f614616c",
+   "note": "PR 1 #365 merged; PR 2 in progress"
   }
  ],
  "open": [
@@ -4307,7 +4307,7 @@
   360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T18:46:04+00:00",
+ "updated_at": "2026-12-18T19:40:53+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -4317,7 +4317,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797599305,
+  "at": 1797622853,
   "private": false
  },
  "schema": 2,
