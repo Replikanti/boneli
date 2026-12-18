@@ -3770,16 +3770,16 @@
    "title": "fix(gates): an unwritten vitest snapshot must not read as an assertion failure",
    "epic": null,
    "order": 148,
-   "state": "claimed",
-   "owner": "1a4bb620",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-18T09:56:11+00:00",
+   "note": "released",
+   "updated_at": "2026-12-18T13:29:59+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [],
@@ -3791,14 +3791,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-17T23:59:25+00:00",
-   "issue": 330,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "094d75de",
-   "note": null
-  },
   {
    "at": "2026-12-17T23:59:35+00:00",
    "issue": 347,
@@ -4190,6 +4182,14 @@
    "to": "implementing",
    "by": "2442ceef",
    "note": null
+  },
+  {
+   "at": "2026-12-18T13:29:59+00:00",
+   "issue": 354,
+   "from": "claimed",
+   "to": "ready",
+   "by": "1a4bb620",
+   "note": "released"
   }
  ],
  "open": [
@@ -4223,7 +4223,7 @@
   356
  ],
  "xopen": [],
- "updated_at": "2026-12-18T13:28:49+00:00",
+ "updated_at": "2026-12-18T13:29:59+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
