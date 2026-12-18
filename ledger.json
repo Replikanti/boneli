@@ -3722,7 +3722,7 @@
    "title": "Flaky host test an_exec_reports_the_pods_cpu_limit: loaded exec reports throttled false (outcomes.rs:1213)",
    "epic": null,
    "order": 146,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "0bad74a3",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3731,7 +3731,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-18T09:56:11+00:00",
+   "updated_at": "2026-12-18T10:00:48+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3791,14 +3791,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-17T21:15:38+00:00",
-   "issue": 329,
-   "from": "ready",
-   "to": "claimed",
-   "by": "167df155",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-17T21:40:50+00:00",
    "issue": 330,
@@ -4190,6 +4182,14 @@
    "to": "claimed",
    "by": "2442ceef",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-18T10:00:48+00:00",
+   "issue": 356,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "0bad74a3",
+   "note": null
   }
  ],
  "open": [
@@ -4223,7 +4223,7 @@
   356
  ],
  "xopen": [],
- "updated_at": "2026-12-18T09:57:27+00:00",
+ "updated_at": "2026-12-18T10:00:48+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
