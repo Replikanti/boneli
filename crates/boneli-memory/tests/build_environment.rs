@@ -88,6 +88,8 @@ fn memory_runner() -> RunnerPlants {
         unhandled: s("unhandled boneli plant unhandled\n"),
         tests: vec![s("*.test.ts"), s("*.spec.ts")],
         dot_names: false,
+        links: true,
+        haste: false,
         names: ReportNames::Joined,
     }
 }

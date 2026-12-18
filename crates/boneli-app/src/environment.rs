@@ -133,6 +133,16 @@ pub struct PlantTemplates {
     /// that start with a `.` ([`test_name_matches`]): jest's does, Node's
     /// and vitest's globs do not (ADR-096, D6).
     pub dot_names: bool,
+    /// Whether the runner's default discovery takes an entry that is no
+    /// file, a symlink or a gitlink, with one of these names as a test
+    /// file (`TreeFiles::links`): Node 22 runs a symlinked test file and
+    /// vitest 4.1.12 lists one, jest 29.7.0's haste map takes regular
+    /// files only (ADR-096, D6).
+    pub links: bool,
+    /// Whether the runner crawls the workspace with jest's haste map
+    /// ([`haste_lists`]), which lists no file below a version-control
+    /// directory and none without an extension (ADR-096, D6).
+    pub haste: bool,
     /// How the runner's report names a case: the planted cases are looked
     /// up, selected and counted by that name (ADR-096, D6).
     pub names: ReportNames,
@@ -294,6 +304,40 @@ pub fn test_name_matches(pattern: &str, path: &str, dot_names: bool) -> bool {
                 && !(!dot_names && head.is_empty() && name.starts_with('.'))
         }
     }
+}
+
+/// The directories jest's haste map never lists a file below, at any
+/// depth and by exact name (jest-haste-map 29.7.0's `VCS_DIRECTORIES`,
+/// added to every `ignorePattern`; ADR-096, D6).
+pub const HASTE_VCS_DIRS: [&str; 3] = [".git", ".hg", ".sl"];
+
+/// Whether jest's haste map lists the workspace file `path` (ADR-096,
+/// D6): no directory above it is one of [`HASTE_VCS_DIRS`], and its name
+/// has an extension as Node's `path.extname` reads one, a last `.` that
+/// is not its first character (`.js` has none, `..js` and `.x.js` have
+/// `.js`), since the crawlers keep only the files whose extension is one
+/// of `moduleFileExtensions`. Measured with both crawlers (`find` and
+/// `haste.forceNodeFilesystemAPI`).
+pub fn haste_lists(path: &str) -> bool {
+    let (dirs, name) = path.rsplit_once('/').unwrap_or(("", path));
+    !dirs.split('/').any(|c| HASTE_VCS_DIRS.contains(&c))
+        && name.rfind('.').is_some_and(|at| at > 0)
+}
+
+/// Whether a runner finds the workspace path `path` by its default
+/// discovery (ADR-072, D13; ADR-096, D6): one of its names `tests` gives
+/// it ([`test_name_matches`] under `dot_names`), and, for a runner that
+/// crawls with jest's haste map, [`haste_lists`] lists it.
+pub fn finds_by_default<S: AsRef<str>>(
+    tests: &[S],
+    dot_names: bool,
+    haste: bool,
+    path: &str,
+) -> bool {
+    (!haste || haste_lists(path))
+        && tests
+            .iter()
+            .any(|t| test_name_matches(t.as_ref(), path, dot_names))
 }
 
 /// Why `name` cannot be a runner's test name (ADR-072, D13), or `None`: a
@@ -588,6 +632,8 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
         "test/**/*.mts",
     ],
     dot_names: false,
+    links: true,
+    haste: false,
     names: ReportNames::Joined,
 };
 
@@ -781,6 +827,8 @@ pub const VITEST: PlantTemplates = PlantTemplates {
                 });\n",
     tests: &VITEST_TESTS,
     dot_names: false,
+    links: true,
+    haste: false,
     names: ReportNames::Joined,
 };
 
@@ -1021,6 +1069,8 @@ pub const JEST: PlantTemplates = PlantTemplates {
         "__tests__/**/*.tsx",
     ],
     dot_names: true,
+    links: false,
+    haste: true,
     names: ReportNames::Spaced,
 };
 
@@ -1117,6 +1167,16 @@ mod tests {
         );
         assert_eq!(
             [NODE_TEST.dot_names, VITEST.dot_names, JEST.dot_names],
+            [false, false, true]
+        );
+        // Node 22 runs a symlinked test file and vitest 4.1.12 lists one;
+        // jest 29.7.0's haste map takes regular files only (ADR-096, D6).
+        assert_eq!(
+            [NODE_TEST.links, VITEST.links, JEST.links],
+            [true, true, false]
+        );
+        assert_eq!(
+            [NODE_TEST.haste, VITEST.haste, JEST.haste],
             [false, false, true]
         );
     }
@@ -1537,7 +1597,9 @@ mod tests {
     /// 42 candidate paths: it listed the 24 marked `true`, dotfiles and
     /// files below dot directories among them, and none of the others
     /// (`node_modules` is left out by the builder before any name is
-    /// matched). Node's and vitest's names take none of the dot paths.
+    /// matched). Node's and vitest's names take none of the dot paths. A
+    /// second measurement, over 41 entries with both of jest's crawlers,
+    /// pins the haste map's own rules on its 35 regular files.
     #[test]
     fn jest_names_match_its_discovery() {
         let measured = [
@@ -1585,14 +1647,74 @@ mod tests {
         ];
         assert_eq!(measured.len() + 1, 42, "node_modules/m/a.test.js besides");
         assert_eq!(measured.iter().filter(|(_, listed)| *listed).count(), 24);
-        let jest = |path: &str| {
-            JEST.tests
-                .iter()
-                .any(|p| test_name_matches(p, path, JEST.dot_names))
-        };
+        let jest = |path: &str| finds_by_default(JEST.tests, JEST.dot_names, JEST.haste, path);
         for (path, listed) in measured {
             assert_eq!(jest(path), listed, "{path}");
         }
+        // The regular files of the second measurement (review run 1 of
+        // #290 part 2), with both of jest's crawlers: haste skips every
+        // file below a `.git`, `.hg` or `.sl` directory at any depth, case
+        // and all, and a file whose name is a `.` and its extension alone,
+        // where Node's `path.extname` reads none. The symlinks of that run
+        // are `TreeFiles::links` and judged by the runner's `links`.
+        let haste = [
+            ("plain.test.js", true),
+            (".git2/a.test.js", true),
+            ("__tests__/x.d.ts", true),
+            (".hg/a.test.js", false),
+            (".sl/a.test.js", false),
+            ("sub/.hg/a.test.js", false),
+            ("a/.hg/b/c.test.js", false),
+            ("deep/x/.sl/__tests__/y.js", false),
+            (".hg/__tests__/x.js", false),
+            (".HG/a.test.js", true),
+            (".SL/a.test.js", true),
+            (".hgx/a.test.js", true),
+            (".slx/a.test.js", true),
+            ("a.hg/a.test.js", true),
+            ("hg/a.test.js", true),
+            ("sl/a.test.js", true),
+            (".hg.test.js", true),
+            (".sl.test.js", true),
+            ("__tests__/.hg.js", true),
+            ("__tests__/.js", false),
+            ("__tests__/.jsx", false),
+            ("__tests__/.ts", false),
+            ("__tests__/.tsx", false),
+            ("__tests__/..js", true),
+            ("__tests__/...js", true),
+            ("__tests__/.x.js", true),
+            ("__tests__/x..js", true),
+            (".test.js", true),
+            ("..test.js", true),
+            ("x..test.js", true),
+            (".spec.ts", true),
+            ("dir/.test.js", true),
+            ("dir/..test.js", true),
+            ("real/c.test.js", true),
+            ("real/b.js", false),
+        ];
+        assert_eq!(haste.len(), 35, "41 entries, 6 of them symlinks");
+        assert_eq!(haste.iter().filter(|(_, listed)| *listed).count(), 24);
+        for (path, listed) in haste {
+            assert_eq!(jest(path), listed, "{path}");
+        }
+        // The rule is the haste map's: the same names without it take the
+        // files below a version-control directory and the bare extensions.
+        for path in [
+            ".hg/a.test.js",
+            "sub/.sl/__tests__/y.js",
+            "__tests__/.js",
+            "__tests__/.tsx",
+        ] {
+            assert!(
+                finds_by_default(JEST.tests, JEST.dot_names, false, path),
+                "{path}"
+            );
+            assert!(!haste_lists(path), "{path}");
+        }
+        assert!(haste_lists("a.test.js") && haste_lists(".git2/a.test.js"));
+        assert!(!haste_lists(".git/a.test.js") && !haste_lists("noext"));
         // The dot rule is the runner's: the same names without it take no
         // dotfile and nothing below a dot directory.
         for path in [

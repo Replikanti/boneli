@@ -874,6 +874,8 @@ pub fn memory_runner() -> RunnerPlants {
         unhandled: String::from("unhandled boneli plant unhandled\n"),
         tests: vec![String::from("*.test.ts"), String::from("*.spec.ts")],
         dot_names: false,
+        links: true,
+        haste: false,
         names: ReportNames::Joined,
     }
 }

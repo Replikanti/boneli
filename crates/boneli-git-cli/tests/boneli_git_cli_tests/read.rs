@@ -66,6 +66,7 @@ fn files_lists_regular_files_only() {
     source.gitlink("sub/mod", "1234567890123456789012345678901234567890");
     source.write_bytes(b"src/a\\b.test.js", b"backslash", false);
     source.write_bytes(b"src/x\xff.test.js", b"not utf-8", false);
+    source.link_bytes(b"src/l\\k.test.js", b"../a.test.js");
     let base = source.commit("base");
     for (entry, mode) in [("link.test.js", "120000"), ("mod.test.js", "160000")] {
         let listed = crate::support::fgit(&source.dir, &["ls-tree", "HEAD", entry]);
@@ -84,8 +85,22 @@ fn files_lists_regular_files_only() {
             b"link.test.js",
             b"mod.test.js",
             b"src/a\\b.test.js",
+            b"src/l\\k.test.js",
             b"src/x\xff.test.js",
             b"sub/mod",
+        ]
+    );
+    // The symlinks and gitlinks among them (ADR-096, D6), the uncitable
+    // regular files not.
+    let links: Vec<&[u8]> = listed.links.iter().map(|p| p.as_bytes()).collect();
+    assert_eq!(
+        links,
+        [
+            &b"dir-link"[..],
+            b"link.test.js",
+            b"mod.test.js",
+            b"src/l\\k.test.js",
+            b"sub/mod"
         ]
     );
     assert_eq!(

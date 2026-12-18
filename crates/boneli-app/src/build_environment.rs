@@ -35,7 +35,8 @@ use crate::egress::{Egress, EgressSession};
 use crate::environment::{
     COUNTED_CASES, COUNTED_DEPTHS, COUNTED_IMPORTED, COUNTED_LOAD, COUNTED_SUITES,
     EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, PLANT_TOKEN_MARK, PlantTemplates,
-    ReportNames, counted_mark, counted_word, plant_token, test_name_matches, test_name_problem,
+    ReportNames, counted_mark, counted_word, finds_by_default, haste_lists, plant_token,
+    test_name_problem,
 };
 use crate::evidence::{Evidence, EvidenceError};
 use crate::git::{CheckoutId, Git, RepoUrl};
@@ -93,8 +94,29 @@ pub struct RunnerPlants {
     /// Whether those names take names and directories that start with a
     /// `.` (ADR-096, D6).
     pub dot_names: bool,
+    /// Whether the runner takes a symlink or a gitlink with one of those
+    /// names as a test file (ADR-096, D6; [`crate::PlantTemplates::links`]).
+    pub links: bool,
+    /// Whether the runner crawls with jest's haste map (ADR-096, D6;
+    /// [`crate::haste_lists`]).
+    pub haste: bool,
     /// How the runner's report names a case (ADR-096, D6).
     pub names: ReportNames,
+}
+
+impl RunnerPlants {
+    /// Whether the runner finds the workspace path `path` by its default
+    /// discovery ([`finds_by_default`]).
+    fn finds(&self, path: &str) -> bool {
+        finds_by_default(&self.tests, self.dot_names, self.haste, path)
+    }
+
+    /// Whether the runner's crawl lists `path` at all, whatever names its
+    /// configuration routes: a runner on jest's haste map lists no path
+    /// [`haste_lists`] refuses (ADR-096, D6).
+    fn lists(&self, path: &str) -> bool {
+        !self.haste || haste_lists(path)
+    }
 }
 
 impl From<PlantTemplates> for RunnerPlants {
@@ -106,6 +128,8 @@ impl From<PlantTemplates> for RunnerPlants {
             unhandled: String::from(templates.unhandled),
             tests: templates.tests.iter().map(|t| String::from(*t)).collect(),
             dot_names: templates.dot_names,
+            links: templates.links,
+            haste: templates.haste,
             names: templates.names,
         }
     }
@@ -450,14 +474,18 @@ fn counted_layout(unique: &str, file: usize, used: &mut BTreeSet<String>) -> Lay
 /// The entries of `others` (ADR-072, D13) that a runner would run and no
 /// counted block can reach, by their paths read as UTF-8 with a
 /// replacement character for what is not: those a plan's runner finds by
-/// its default names, then those only the configuration's suffixes route;
-/// never one under `node_modules`. A symlink, a gitlink or a file at a
-/// path the citation rule refuses is such an entry: Node 22 runs a
-/// symlinked or a backslash-named test file by its default names (review
-/// run 3 of #273, finding 3).
+/// its default names, then those only the configuration's suffixes route
+/// to a suite whose runner lists them; never one under `node_modules`. A
+/// symlink, a gitlink or a file at a path the citation rule refuses is
+/// such an entry: Node 22 runs a symlinked or a backslash-named test file
+/// by its default names (review run 3 of #273, finding 3). An entry of
+/// `links` (a symlink or a gitlink) counts only for a runner that runs
+/// one; jest's haste map takes regular files only (ADR-096, D6).
 fn unreachable_test_files(
     others: &[TreePath],
+    links: &[TreePath],
     suites: &[SuiteInfo],
+    per_suite: &[&RunnerPlants],
     by_plan: &[&RunnerPlants],
 ) -> (Vec<String>, Vec<String>) {
     let mut named = Vec::new();
@@ -467,16 +495,17 @@ fn unreachable_test_files(
         if path.split('/').any(|c| c == "node_modules") {
             continue;
         }
+        let link = links.contains(other);
+        let runs = |r: &RunnerPlants| (r.links || !link) && r.lists(&path);
         let name = path
             .rsplit_once('/')
             .map_or(path.as_str(), |(_, name)| name);
-        if by_plan.iter().any(|r| {
-            r.tests
-                .iter()
-                .any(|t| test_name_matches(t, &path, r.dot_names))
-        }) {
+        if by_plan.iter().any(|r| runs(r) && r.finds(&path)) {
             named.push(path);
-        } else if route(name, suites).is_some() {
+        } else if route(name, suites)
+            .and_then(|(k, _)| per_suite.get(k))
+            .is_some_and(|r| runs(r))
+        {
             routed.push(path);
         }
     }
@@ -764,8 +793,10 @@ struct TestFile<'r> {
 /// a file the configuration's suffixes route to a suite, which takes that
 /// suite's runner, and a file one of the plans' runners finds by its
 /// default names, which takes the first such runner in plan order; never
-/// a file under a `node_modules` directory. With the number of files the
-/// default names find alone, which no configuration changes.
+/// a file under a `node_modules` directory, and never one the runner it
+/// would take does not list (jest's haste map, ADR-096 D6). With the
+/// number of files the default names find alone, which no configuration
+/// changes.
 fn test_files<'r>(
     files: &[RelativePath],
     suites: &[SuiteInfo],
@@ -783,13 +814,12 @@ fn test_files<'r>(
             Some(at) => (&path[..at], &path[at + 1..]),
             None => ("", path),
         };
-        let by_name = by_plan.iter().find(|r| {
-            r.tests
-                .iter()
-                .any(|t| test_name_matches(t, path, r.dot_names))
-        });
+        let by_name = by_plan.iter().find(|r| r.finds(path));
         named += usize::from(by_name.is_some());
-        let routed = route(name, suites);
+        // A file the routed suite's runner never lists is no test file of
+        // that suite (ADR-096, D6).
+        let routed =
+            route(name, suites).filter(|(k, _)| per_suite.get(*k).is_some_and(|r| r.lists(path)));
         let runner = match (routed, by_name) {
             (Some((k, _)), _) => per_suite.get(k).copied(),
             (None, Some(runner)) => Some(*runner),
@@ -799,18 +829,22 @@ fn test_files<'r>(
             continue;
         };
         // The place P1 and P2 take: their file must not be a file of the
-        // commit, and the configuration must route it to this suite.
+        // commit, the configuration must route it to this suite, and the
+        // suite's runner must list it.
         let place = routed.and_then(|(k, suffix)| {
             let place = Place {
                 dir: String::from(dir),
                 suffix: suffix.clone(),
             };
             let plant = place.name();
+            let at = joined(dir, &plant);
             let tracked = files
-                .binary_search_by(|f| f.as_str().as_bytes().cmp(joined(dir, &plant).as_bytes()))
+                .binary_search_by(|f| f.as_str().as_bytes().cmp(at.as_bytes()))
                 .is_ok();
-            (!tracked && route(&plant, suites).map(|(other, _)| other) == Some(k))
-                .then_some((k, place))
+            (!tracked
+                && route(&plant, suites).map(|(other, _)| other) == Some(k)
+                && per_suite.get(k).is_some_and(|r| r.lists(&at)))
+            .then_some((k, place))
         });
         out.push(TestFile {
             file: file.clone(),
@@ -1959,8 +1993,13 @@ impl BuildEnvironment<'_> {
             .git
             .files(base)
             .map_err(|e| format!("listing the commit's files failed: {e}"))?;
-        let (named_unreached, routed_unreached) =
-            unreachable_test_files(&listing.others, &suites, &by_plan);
+        let (named_unreached, routed_unreached) = unreachable_test_files(
+            &listing.others,
+            &listing.links,
+            &suites,
+            &per_suite,
+            &by_plan,
+        );
         if let Some(path) = named_unreached.first() {
             return Err(format!(
                 "the commit has {path:?}, a symlink, a gitlink or a file at a path no file can be \
@@ -3477,6 +3516,8 @@ mod tests {
             unhandled: String::new(),
             tests: tests.iter().map(|t| String::from(*t)).collect(),
             dot_names: false,
+            links: true,
+            haste: false,
             names: ReportNames::Joined,
         }
     }
@@ -3560,6 +3601,44 @@ mod tests {
             got.iter()
                 .any(|f| f.file.as_str() == "lib/x.test.ts" && f.place.is_none())
         );
+    }
+
+    /// Under jest (ADR-096, D6; review run 1 of #290 part 2) a regular file
+    /// its haste map never lists is no test file, by default names or by
+    /// the configuration's suffixes: one below a `.hg` or `.sl` directory
+    /// and one whose name is a `.` and its extension alone count nothing
+    /// and give no place, one below `.git2` does both. A plant name the
+    /// haste map would not list gives no place either.
+    #[test]
+    fn jest_test_files_follow_its_haste_map() {
+        let jest = RunnerPlants::from(crate::JEST);
+        let suites = [info("unit", &[".test.js"], 1)];
+        let files: Vec<RelativePath> = [
+            ".git2/a.test.js",
+            ".hg/a.test.js",
+            ".sl/__tests__/x.js",
+            "__tests__/.js",
+            "__tests__/..js",
+            "sub/.hg/b.test.js",
+        ]
+        .into_iter()
+        .map(rel)
+        .collect();
+        let (got, named) = test_files(&files, &suites, &[&jest], &[&jest]);
+        let seen: Vec<(&str, bool)> = got
+            .iter()
+            .map(|f| (f.file.as_str(), f.place.is_some()))
+            .collect();
+        assert_eq!(seen, [(".git2/a.test.js", true), ("__tests__/..js", false)]);
+        assert_eq!(named, 2);
+        // A suffix whose plant name has no extension: the file it routes is
+        // listed (`a.xjs`), `boneli-plantjs` would not be.
+        let bare = [info("unit", &["js"], 1)];
+        let files = [rel("src/a.xjs")];
+        let (got, named) = test_files(&files, &bare, &[&jest], &[&jest]);
+        assert_eq!(named, 0);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].routed == Some(0) && got[0].place.is_none());
     }
 
     fn case(name: &str, outcome: CaseOutcome) -> TestCase {
@@ -4331,23 +4410,32 @@ mod tests {
     /// review run 3 of #273, finding 3): a symlink, a gitlink or a file at a
     /// path no file can be cited at that a runner's default names find, or
     /// only the configuration's suffixes route; nothing under
-    /// `node_modules` and nothing else.
+    /// `node_modules` and nothing else. A link counts only for a runner
+    /// that runs one, and a runner on jest's haste map counts nothing it
+    /// does not list (ADR-096, D6; review run 1 of #290 part 2, which saw
+    /// jest 29.7.0 run none of `link.test.js`, `__tests__/linked.js` and
+    /// `.hg/a.test.js`, and the builder refuse all three).
     #[test]
     fn unreachable_test_files_are_found() {
+        let tree = |paths: &[&[u8]]| -> Vec<TreePath> {
+            paths
+                .iter()
+                .map(|p| TreePath::parse(p).expect("a tree path"))
+                .collect()
+        };
         let suites = [info("unit", &[".test.ts"], 1), info("e2e", &[".e2e.ts"], 1)];
         let node = runner("node", &["*.test.js", "test/**/*.js"]);
-        let others: Vec<TreePath> = [
-            &b"docs/link.md"[..],
+        let others = tree(&[
+            b"docs/link.md",
             b"node_modules/m/l.test.js",
             b"src/a\\b.test.js",
             b"src/x\xff.test.js",
             b"test/unit/linked.js",
             b"web/flow\\x.e2e.ts",
-        ]
-        .into_iter()
-        .map(|p| TreePath::parse(p).expect("a tree path"))
-        .collect();
-        let (named, routed) = unreachable_test_files(&others, &suites, &[&node]);
+        ]);
+        let links = tree(&[b"docs/link.md", b"test/unit/linked.js"]);
+        let (named, routed) =
+            unreachable_test_files(&others, &links, &suites, &[&node, &node], &[&node]);
         assert_eq!(
             named,
             [
@@ -4357,8 +4445,51 @@ mod tests {
             ]
         );
         assert_eq!(routed, ["web/flow\\x.e2e.ts"]);
-        let (named, routed) = unreachable_test_files(&[], &suites, &[&node]);
+        let (named, routed) = unreachable_test_files(&[], &[], &suites, &[&node, &node], &[&node]);
         assert!(named.is_empty() && routed.is_empty());
+
+        // jest: the entries the review measured, a symlink and a gitlink
+        // at an uncitable path, and the same under suffixes the
+        // configuration routes; only regular files the haste map lists.
+        let jest = RunnerPlants::from(crate::JEST);
+        let suites = [info("unit", &[".e2e.js"], 1)];
+        let others = tree(&[
+            b".hg/a\\b.test.js",
+            b".hg/f\\x.e2e.js",
+            b".sl/a\\b.test.js",
+            b"__tests__/linked.js",
+            b"link.test.js",
+            b"mod.test.js",
+            b"src/a\\b.test.js",
+            b"src/l\\k.test.js",
+            b"web/f\\x.e2e.js",
+            b"web/l\\k.e2e.js",
+        ]);
+        let links = tree(&[
+            b"__tests__/linked.js",
+            b"link.test.js",
+            b"mod.test.js",
+            b"src/l\\k.test.js",
+            b"web/l\\k.e2e.js",
+        ]);
+        let (named, routed) = unreachable_test_files(&others, &links, &suites, &[&jest], &[&jest]);
+        assert_eq!(named, ["src/a\\b.test.js"]);
+        assert_eq!(routed, ["web/f\\x.e2e.js"]);
+        // The rule is per runner: beside a Node plan, whose names take
+        // `*.test.js`, the symlinks Node runs count again.
+        let node = runner("node", &["*.test.js"]);
+        let (named, routed) =
+            unreachable_test_files(&others, &links, &suites, &[&jest], &[&jest, &node]);
+        assert_eq!(
+            named,
+            [
+                "link.test.js",
+                "mod.test.js",
+                "src/a\\b.test.js",
+                "src/l\\k.test.js"
+            ]
+        );
+        assert_eq!(routed, ["web/f\\x.e2e.js"]);
     }
 
     /// A counted run's integrity detail names a token, or a mark beside

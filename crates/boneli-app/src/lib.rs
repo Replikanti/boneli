@@ -82,10 +82,10 @@ pub use debug_ticket::{
 pub use egress::{Egress, EgressError, EgressRecord, EgressSession, EgressSessionId};
 pub use environment::{
     COUNTED_CASES, COUNTED_DEPTHS, COUNTED_IMPORTED, COUNTED_LOAD, COUNTED_SUITES,
-    EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, JEST, JEST_STEM, NODE_TEST,
-    PLANT_TEMPLATES, PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, PlantTemplates, ProposalReport,
-    ReportNames, VITEST, counted_mark, counted_word, plant_token, test_name_matches,
-    test_name_problem,
+    EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, HASTE_VCS_DIRS, JEST, JEST_STEM,
+    NODE_TEST, PLANT_TEMPLATES, PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, PlantTemplates, ProposalReport,
+    ReportNames, VITEST, counted_mark, counted_word, finds_by_default, haste_lists, plant_token,
+    test_name_matches, test_name_problem,
 };
 pub use evidence::{Evidence, EvidenceError};
 pub use forge::{Attached, Forge, ForgeRef, PullRequest};

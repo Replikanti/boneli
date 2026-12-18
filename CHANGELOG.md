@@ -3112,8 +3112,14 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (CommonJS through `require("@jest/globals")`; its counted cases fail
   by ADR-096 D2's rows, 2 assertions, 1 per-test timeout and 3 others
   per execution), jest's default `testMatch` as test names with jest's
-  stem `?(*.)+(spec|test)` and a per-runner dot rule
-  (`PlantTemplates::dot_names`, `RunnerPlants::dot_names`), and
+  stem `?(*.)+(spec|test)` and per-runner discovery rules
+  (`dot_names`; `links`, whether a symlink or a gitlink with a test name
+  is a test file, which jest's haste map never runs; `haste`, jest's
+  crawl, `boneli_app::haste_lists`: no file below a `.git`, `.hg` or
+  `.sl` directory and none whose name is a `.` and its extension alone;
+  on `PlantTemplates` and `RunnerPlants`), `Git::files` listing the
+  symlinks and gitlinks apart (`TreeFiles::links`, checked by the clause
+  `files-list-the-tree`), and
   `ReportNames`, the form a runner's report names a case in (jest-junit's
   `a b name` with a leading space at the top level), by which the
   builder writes counted names, finds and selects planted cases and keeps

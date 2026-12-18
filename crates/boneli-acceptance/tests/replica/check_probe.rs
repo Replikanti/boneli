@@ -304,6 +304,7 @@ pub(super) fn check_probe_shapes() {
             .map(|(p, _)| RelativePath::parse(p).expect("a path"))
             .collect(),
         others: Vec::new(),
+        links: Vec::new(),
     };
     for shape in shapes() {
         let config = operator(&shape_config(shape.name, &shape.setup, &shape.checks));

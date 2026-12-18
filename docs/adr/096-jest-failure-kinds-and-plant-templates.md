@@ -338,6 +338,53 @@ timeout; the whole test took 48.4 and 46.4 minutes.
   `.mjs`, `.cjs`, `.mts`, `.cts`, `a-test.js`, `a.tests.js`, `latest.js`,
   `test/x.js`, `__tests__/x.json`, `src/A.TEST.js`, `a.test.d.ts` or
   `node_modules/`; `jest_names_match_its_discovery` pins every path.
+- **What jest's crawl leaves out** (review run 1 of part 2). jest finds
+  its tests through its haste map, which lists regular files only (no
+  symlink to a file or a directory, dangling or not; `haste.enableSymlinks`
+  is off by default), no file below a `.git`, `.hg` or `.sl` directory at
+  any depth (jest-haste-map's `VCS_DIRECTORIES`, added to every
+  `ignorePattern`), and no file whose name is a `.` and its extension
+  alone, where Node's `path.extname` reads none, so the crawl's
+  `moduleFileExtensions` filter drops it. The builder had taken jest's
+  names to find tracked symlinks (`unreachable_test_files`, a rule from
+  Node 22, #273 review run 3), so it failed a sound jest configuration on
+  a commit with `link.test.js -> real/b.js`, and counted files jest
+  never runs toward `MAX_COUNTED_FILES`. A runner now carries two more
+  discovery rules next to `dot_names`: `links`, whether a symlink or a
+  gitlink with one of its names is a test file (Node 22 and vitest 4.1.12
+  yes, jest no), and `haste`, jest's crawl (`haste_lists`). `Git::files`
+  lists the symlinks and gitlinks apart (`TreeFiles::links`, a subset of
+  `others`; the clause `files-list-the-tree` requires it ascending, among
+  the other entries and unchanged by an added file, and
+  `files_lists_regular_files_only` pins it on `boneli-git-cli`, an
+  uncitable symlink included). A link counts only for a runner whose
+  `links` holds; a file a haste runner does not list is no test file,
+  neither by the default names nor by the configuration's suffixes, and a
+  plant name it would not list gives no place. Node and vitest are
+  unchanged: measured in `node:22-slim`, `node --test` (v22.23.4) ran
+  `link.test.js` and `test/linked.js`, both symlinks, and `vitest list
+  --filesOnly` (4.1.12) listed `link.test.js` and the files below a
+  symlinked directory. jest measured with `jest --listTests` of jest
+  29.7.0, no configuration but `rootDir`, over 41 entries (35 regular
+  files, 6 symlinks) and two directories named like tests, with both
+  crawlers (`find`, and `haste.forceNodeFilesystemAPI`), which listed the
+  same 24 files: among them `.git2/a.test.js`, `.HG/a.test.js`,
+  `.hgx/a.test.js`, `a.hg/a.test.js`, `.hg.test.js`, `__tests__/.hg.js`,
+  `__tests__/..js`, `__tests__/.x.js`, `..test.js` and `__tests__/x.d.ts`;
+  none of the six symlinks (`link.test.js`, `__tests__/linked.js`, one to
+  a test file, one named like a test to a directory, a `__tests__` to a
+  directory, a dangling one), `.hg/a.test.js`, `sub/.hg/a.test.js`,
+  `a/.hg/b/c.test.js`, `.hg/__tests__/x.js`, `.sl/a.test.js`,
+  `deep/x/.sl/__tests__/y.js`, `__tests__/.js`, `.jsx`, `.ts` and
+  `.tsx`, nor the directories. `jest_names_match_its_discovery` pins the
+  35 regular files, `unreachable_test_files_are_found` and
+  `jest_test_files_follow_its_haste_map` the rules (7 hand-applied
+  mutants of them, each killed). A configuration that turns
+  `haste.enableSymlinks` on (it needs `watchman: false` too) runs a
+  symlinked test file with no counted case in it: that is ADR-072's
+  residual 3, test files no default discovery finds, as a `testMatch` of
+  its own is; the names model jest's default discovery, as they model
+  Node's and vitest's.
 - **Report names.** jest-junit 17.0.0 under ADR-077 D2's settings names a
   case `{classname} {title}` with one space between ancestors: the
   suites above a case and its own name joined by one space, and at the

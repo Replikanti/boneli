@@ -119,8 +119,11 @@ with it (ADR-096, D7; #349), so a jest repository is onboarded by an
 operator configuration, and only a request that lists `JEST` itself (the
 jest fixture's row) judges with it. Each runner also says how its report
 names a case (`ReportNames`: jest-junit's `a b name`, with a leading
-space at the top level) and whether its default test names take
-dotfiles (`dot_names`, jest only). A plan for a
+space at the top level), whether its default test names take
+dotfiles (`dot_names`, jest only), whether a symlink or a gitlink with
+such a name is a test file (`links`, not under jest) and whether it
+crawls with jest's haste map (`haste`: no file below `.git`, `.hg` or
+`.sl`, none named a `.` and its extension alone). A plan for a
 runner the request does not offer, a suite without a plan or with two,
 refuses the attempt before the prepare, with feedback.
 

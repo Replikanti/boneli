@@ -840,6 +840,7 @@ mod repository {
                 files
             },
             others: Vec::new(),
+            links: Vec::new(),
         };
         assert!(tree_problems(&with("src/a.js")).is_empty());
         assert_eq!(
@@ -855,11 +856,13 @@ mod repository {
         let as_other = TreeFiles {
             files: good.clone(),
             others: vec![TreePath::parse(b"replica.toml").expect("a tree path")],
+            links: Vec::new(),
         };
         assert_eq!(tree_problems(&as_other), ["the tree holds replica.toml"]);
         let no_tests = TreeFiles {
             files: vec![path("package.json")],
             others: Vec::new(),
+            links: Vec::new(),
         };
         assert_eq!(tree_problems(&no_tests), ["the tree holds no test file"]);
     }

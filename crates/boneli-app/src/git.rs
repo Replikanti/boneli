@@ -203,6 +203,11 @@ pub struct TreeFiles {
     /// path the citation rule refuses (ADR-018, D5). No block can be put
     /// into such an entry.
     pub others: Vec<TreePath>,
+    /// The entries of `others` that are no file, a symlink or a gitlink,
+    /// ascending: a runner that takes regular files only (jest's haste
+    /// map) never runs one (ADR-096, D6). The rest of `others` are files
+    /// at paths the citation rule refuses.
+    pub links: Vec<TreePath>,
 }
 
 /// What differs between two workspaces, as [`Git::changes_between`] gives
