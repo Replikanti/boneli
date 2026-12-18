@@ -316,9 +316,9 @@ autovacuum; the shipped replicas stay green with it off (Measured).
 ## Measured
 
 Commits are named as pushed to this pull request; the runs are on it.
-The branch was rebased onto main twice afterwards (onto `772294e1` and
-`4fe03101`), so the same changes now carry other ids: the tests-only
-commit `3e6a087a` is `3fa954b0`, the fix `58c77808` is `0d12efd0`.
+The branch has been rebased onto main since, so the same changes carry
+other ids on the final branch; each run below names the commit it ran
+on.
 
 **Tests without the fix**: commit `3e6a087a` (on `625a8b41`),
 `oci-acceptance` run 50176053147, the acceptance target green on both
@@ -442,6 +442,31 @@ the main pod's one login role is `postgres|f`. The execs, in seconds
 The largest pod is 22 % of the 1.28 s pass line (0.280 / 1.28). D6's
 cost lies within the spread between runs: the locks with D6 are no
 slower than those of the first fix (0.038-0.153).
+
+**After ADR-097** (#330 merged while this pull request was open: the
+runner starts a gate pod's server from a declared form, with no option
+of the configuration's and no step in the database container). Commit
+`5bcc0ccb`, on `a66443d5`: `server_state` takes the declared server, so
+S8's prepared transaction is refused by PostgreSQL itself (`sqlstate
+55000`, `max_prepared_transactions` 0), S9's wire client in the first
+container answers SCRAM, and S10 waits up to 72 s for a worker against
+the default `autovacuum_naptime` of 60 s; `start_command`'s
+`server_settings_match_main` expects the lock's `autovacuum=off
+(configuration file)` on top of main's settings. The first push of that
+state (`dbd3360b`, run 50244299760) failed only on that line, on both
+legs.
+- `oci-acceptance` run 50246792386: the acceptance target green on both
+  legs (35 passed each); S10 refused by its own data step (`sqlstate
+  P0001`) after 74.8 s on x86_64 and 73.5 s on arm64; S9 refused after
+  the data steps because the runner's login fails; 175 `Verify` pods.
+  The three server execs per pod: x86_64 lock 0.100-0.196, check after
+  setup 0.096-0.156, session end with its check 0.087-0.159, at most
+  0.452 together; arm64 0.070-0.103, 0.053-0.079, 0.049-0.073, at most
+  0.238.
+- `replica-acceptance` run 50246792344: every row green on both legs.
+  Main pod: Cal.diy 0.178 s (x86_64) and 0.248 s (arm64), Documenso
+  0.168 s and 0.125 s; largest locked pod 0.234, 0.332, 0.194 and
+  0.165 s, the largest 26 % of the 1.28 s line.
 
 ## Accept when
 
