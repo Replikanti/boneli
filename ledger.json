@@ -178,7 +178,7 @@
    "state": "claimed",
    "owner": "2ff591ff",
    "pr": null,
-   "note": "parked: one large task too many for its holder's profile; opens again when there is a place",
+   "note": "",
    "updated_at": "2026-12-11T23:59:29+00:00",
    "priority": "P2",
    "size": "large",
@@ -196,7 +196,7 @@
    "machine": "df82df",
    "session": false,
    "dispatched": true,
-   "parked": true
+   "parked": null
   },
   {
    "issue": 15,
@@ -4124,7 +4124,7 @@
   348
  ],
  "xopen": [],
- "updated_at": "2026-12-18T00:45:36+00:00",
+ "updated_at": "2026-12-18T00:45:41+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
