@@ -334,7 +334,7 @@ Everything that runs at the customer is open source. Everything that makes up th
 | `Replikanti/boneli-cloud` | private | control plane, UI, billing, agent prompts and playbooks, benchmark cases, hosted runner deployment |
 
 - `boneli-cloud` depends on the public crates through a git dependency pinned to a tag, so the domain and ports live in one place.
-- **Prompts and playbooks** are not part of the runner. The runner receives them from the control plane with each job and keeps them in memory only. Stored transcripts replace the playbook text with its id and version hash. Before the control plane exists, the CLI loads them from a local checkout of the private repository.
+- **Prompts and playbooks** are not part of the runner. The runner receives them from the control plane with each job and keeps them in memory only. Stored transcripts replace the playbook text with its id and version hash. Before the control plane exists, the CLI loads them from a local checkout of the private repository, in the format of [playbooks.md](playbooks.md) (ADR-099).
 - **Benchmark cases** are private, because published cases end up in the training data of future models and contaminate the benchmark. The harness is public; only results are published.
 - **Limit:** when the runner runs in the customer's network, the agent has to read the prompts in plain text on the customer's machine. Protection there is contractual: the terms prohibit extracting them.
 - **Contributions** to the public repository only under a CLA, to keep the option to relicense.

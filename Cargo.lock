@@ -70,6 +70,7 @@ dependencies = [
 name = "boneli-cli"
 version = "0.0.0"
 dependencies = [
+ "boneli-agent-claude-code",
  "boneli-app",
  "boneli-domain",
  "boneli-egress-process",

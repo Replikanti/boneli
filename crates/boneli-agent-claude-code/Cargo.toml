@@ -28,8 +28,9 @@ boneli-app.workspace = true
 # it (ADR-008; ADR-053, D2 and D3).
 boneli-json.workspace = true
 # `Sha256`, the check of the Claude Code binary against its pin before it
-# is sealed (ADR-053, D5); its `fill_random` makes the tests' synthetic
-# tokens, never a real credential (D9).
+# is sealed (ADR-053, D5) and the playbook version (ADR-078; ADR-099,
+# D3); its `fill_random` makes the tests' synthetic tokens, never a real
+# credential (D9).
 boneli-https.workspace = true
 # The workspace format of the `Sandbox` port (ADR-042, D1): the binary's
 # layer is built as a workspace of one executable, and an export is read

@@ -1,7 +1,9 @@
 //! `boneli check`: everything a run needs of the configuration and the
 //! host, without a run (ADR-093, D6). The store of `store.root` is not
 //! opened: it has one user at a time (ADR-012), and a check must not fail
-//! because a run is under way. Its root is held to the rules only.
+//! because a run is under way. Its root is held to the rules only. The
+//! playbooks, where `[agent.claude_code]` names them, are loaded and
+//! logged by id and version (ADR-099).
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -12,7 +14,7 @@ use boneli_sys::fs::check_dir_writable;
 
 use crate::log::{self, Level, Log};
 use crate::sandbox::{ADAPTERS, Adapter};
-use crate::{EXIT_CONFIG, EXIT_OK, config, startup};
+use crate::{EXIT_CONFIG, EXIT_OK, config, playbooks, startup};
 
 /// Runs the command and gives its exit code.
 pub fn command(path: &Path, out: &mut dyn Write, log: &Log) -> u8 {
@@ -30,6 +32,23 @@ fn with(path: &Path, adapters: &[Adapter], out: &mut dyn Write, log: &Log) -> u8
             return EXIT_CONFIG;
         }
     };
+    // Before anything is made: the playbooks are configuration too, and a
+    // run reads them before its first pod (ADR-099).
+    if let Some(claude_code) = &config.claude_code {
+        match playbooks::load(&claude_code.playbooks) {
+            Ok(loaded) => loaded.log(log),
+            Err(e) => {
+                for problem in e.problems {
+                    let fields = [
+                        ("dir", log::path(&claude_code.playbooks)),
+                        ("error", problem.into()),
+                    ];
+                    log.event(Level::Error, "playbooks.error", fields);
+                }
+                return EXIT_CONFIG;
+            }
+        }
+    }
     let started = check_store_root(&config.store_root)
         .map_err(|e| format!("store.root: {e}"))
         .and_then(|()| startup::start(&config, adapters, log));
@@ -103,6 +122,18 @@ mod tests {
     /// `check` on a whole configuration below `scratch` with `store` as
     /// `store.root`: the exit code and the error, if there is one.
     fn check(scratch: &Scratch, store: &Path) -> (u8, Option<String>) {
+        let (code, lines) = check_with(scratch, store, "");
+        let error = lines
+            .objects()
+            .iter()
+            .find(|o| text(o, "event") == "start.failed")
+            .map(|o| text(o, "error"));
+        (code, error)
+    }
+
+    /// `check` as above, with `extra` lines at the end of the file: the
+    /// exit code and the log.
+    fn check_with(scratch: &Scratch, store: &Path, extra: &str) -> (u8, Lines) {
         let dir = scratch.path().display();
         let egress = scratch.path().join("egress");
         fs::write(&egress, "#!/bin/sh\n").expect("write");
@@ -110,7 +141,7 @@ mod tests {
         let file = scratch.path().join("boneli.toml");
         let config = format!(
             "work = \"{dir}/w\"\n[store]\nroot = \"{}\"\n[images]\nroot = \"{dir}/i\"\n\
-             [sandbox.linux]\nshim = \"{dir}/shim\"\n[egress]\nbinary = \"{dir}/egress\"\n",
+             [sandbox.linux]\nshim = \"{dir}/shim\"\n[egress]\nbinary = \"{dir}/egress\"\n{extra}",
             store.display()
         );
         fs::write(&file, config).expect("write");
@@ -119,12 +150,7 @@ mod tests {
         let mut out = Vec::new();
         let code = with(&file, &[("linux", memory)], &mut out, &log);
         assert_eq!(out.is_empty(), code != EXIT_OK);
-        let error = lines
-            .objects()
-            .iter()
-            .find(|o| text(o, "event") == "start.failed")
-            .map(|o| text(o, "error"));
-        (code, error)
+        (code, lines)
     }
 
     fn entries(dir: &Path) -> Vec<PathBuf> {
@@ -275,6 +301,41 @@ mod tests {
             assert!(!store.exists());
         }
         assert!(!scratch.path().join("deep").exists());
+    }
+
+    /// The playbooks are loaded before anything is made, and a directory
+    /// they refuse ends the check with 2 (ADR-099).
+    #[test]
+    fn playbooks_are_loaded_first() {
+        let scratch = Scratch::new();
+        let store = scratch.path().join("s");
+        let playbooks = crate::playbooks::tests::four();
+        let extra = format!(
+            "[agent.claude_code]\nplaybooks = \"{}\"\n",
+            playbooks.path().display()
+        );
+        let (code, lines) = check_with(&scratch, &store, &extra);
+        assert_eq!(code, EXIT_OK);
+        let events = lines.events();
+        assert_eq!(events[..4], ["playbook.loaded"; 4], "{events:?}");
+        assert!(
+            events[4..].iter().all(|e| e != "playbook.loaded"),
+            "{events:?}"
+        );
+        assert!(
+            events.contains(&String::from("sandbox.selected")),
+            "{events:?}"
+        );
+
+        fs::remove_file(playbooks.path().join("fix.toml")).expect("rm");
+        let scratch = Scratch::new();
+        let (code, lines) = check_with(&scratch, &store, &extra);
+        assert_eq!(code, EXIT_CONFIG);
+        let objects = lines.objects();
+        assert_eq!(objects.len(), 1, "{objects:?}");
+        assert_eq!(text(&objects[0], "event"), "playbooks.error");
+        assert!(text(&objects[0], "error").contains("fix"), "{objects:?}");
+        assert!(!scratch.path().join("w").exists());
     }
 
     /// A store another process holds passes, and is left as it is.

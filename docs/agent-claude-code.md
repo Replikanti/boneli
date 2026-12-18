@@ -31,7 +31,9 @@ every rule are in `docs/adr/053-claude-code-as-the-agent-adapter.md`.
   once as a layer by `prepare_binary` (below).
 - **A subscription token** from `claude setup-token` (below).
 - **The playbooks**, from the private repository: no playbook text lives
-  in this repository, and the runner keeps them in memory only.
+  in this repository, and the runner keeps them in memory only. Their
+  format and how `boneli` loads them: [`playbooks.md`](playbooks.md)
+  (ADR-099).
 
 ## The pinned binary
 

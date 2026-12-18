@@ -283,6 +283,16 @@ fn is_process_dir(name: &OsStr) -> bool {
 /// store bound there has a lock file nobody holds, and would be removed.
 /// Under the lock of `work`.
 fn look(work: &Path, log: &Log) -> io::Result<Vec<Dead>> {
+    look_with(work, log, &fs::DirEntry::file_type)
+}
+
+/// [`look`], with `kind` telling a listed entry's type: the seam the
+/// tests force another start's removal through.
+fn look_with(
+    work: &Path,
+    log: &Log,
+    kind: &dyn Fn(&fs::DirEntry) -> io::Result<fs::FileType>,
+) -> io::Result<Vec<Dead>> {
     let on = mount_of(work)?;
     let mut dead = Vec::new();
     for entry in fs::read_dir(work)? {
@@ -291,7 +301,16 @@ fn look(work: &Path, log: &Log) -> io::Result<Vec<Dead>> {
         if entry.file_name() == LOCK {
             continue;
         }
-        if !is_process_dir(&entry.file_name()) || !entry.file_type()?.is_dir() {
+        let is_dir = is_process_dir(&entry.file_name())
+            && match kind(&entry) {
+                Ok(kind) => kind.is_dir(),
+                // Another start removed it since it was listed, as below;
+                // a file system without the type in its listing makes this
+                // an `lstat`.
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+        if !is_dir {
             log.event(
                 Level::Warn,
                 "work.foreign_kept",
@@ -306,6 +325,9 @@ fn look(work: &Path, log: &Log) -> io::Result<Vec<Dead>> {
                 kept(log, &dir, ANOTHER_MOUNT);
                 continue;
             }
+            // Another start removed it since it was listed: that start's
+            // lock of `work` ended before its removal did.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 kept(log, &dir, &format!("its mount: {e}"));
                 continue;
