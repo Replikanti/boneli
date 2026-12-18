@@ -3647,7 +3647,7 @@
    "title": "Per-fix probe: read the module configuration, setup-rewritten and allowJs targets, repaired imports",
    "epic": null,
    "order": 143,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "eaaa69cc",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3655,8 +3655,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 367,
-   "note": "PR #367 open",
-   "updated_at": "2026-12-18T18:45:59+00:00",
+   "note": "STOP 2 fix: scope external-base gap to config folder",
+   "updated_at": "2026-12-18T22:53:07+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3874,14 +3874,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T07:00:10+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 3 of 7 (#353): fix round 1 after review run 1 (3) + QA (3, incl. rebase over #352)"
-  },
   {
    "at": "2026-12-18T08:35:59+00:00",
    "issue": 348,
@@ -4273,6 +4265,14 @@
    "to": "implementing",
    "by": "e187ff77",
    "note": "PR A #297, port #317, PR B #311 merged. Benchmark on the dev laptop only (operator 12-18). 8-CPU qualification also missed (counted 426-567 s, spam-booking 5 s timeout); host runs on power profile balanced (EPP balance_power). Waiting for the operator to switch to Performance for one rerun. Then PR C."
+  },
+  {
+   "at": "2026-12-18T22:53:07+00:00",
+   "issue": 347,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "eaaa69cc",
+   "note": "STOP 2 fix: scope external-base gap to config folder"
   }
  ],
  "open": [
@@ -4306,7 +4306,7 @@
   360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T22:06:37+00:00",
+ "updated_at": "2026-12-18T22:53:07+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
