@@ -289,6 +289,7 @@ fn start_command_lock() {
         ReplicaPods::new(parts(Arc::clone(&execs), &linux, &store)).expect("the parts");
     let mut held = Held {
         pods: &pods,
+        out: None,
         open: Vec::new(),
         prepared: Vec::new(),
     };
