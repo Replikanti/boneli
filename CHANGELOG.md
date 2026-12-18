@@ -3141,8 +3141,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `SnapshotCarriesLaterBytes`, `SnapshotCarriesLaterIds`), fixture guards
   that refuse a hook that reads no metadata or, where the later snapshot
   holds metadata, finds no later text in its objects or never names the
-  later commit; the fixture fields `later`, `later_only` (a new file's
-  content, its name and an edit of a base file) and `base_only`,
+  later commit, or whose answers disagree with the fixture's
+  `snapshots_hold_metadata`; the fixture fields `later`, `later_only` (a
+  new file's content, its name and an edit of a base file), `base_only`
+  and `snapshots_hold_metadata` (pinned on a real snapshot by each
+  adapter's test),
   `MIN_LATER_ONLY` and the hook `History` with `Held`: 184 clauses and 255
   mutant cases over all ports. `boneli-git-cli` tests:
   `sha1_snapshot_holds_only_the_base` and
@@ -3151,10 +3154,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pack and the store hold exactly what the base reaches),
   `pushed_base_snapshot_names_its_parent_only`, and `history::` (later
   trees with an index of the later tree, the later blob alone in a pack,
-  an object the base does not reach and a pack outside `objects/pack`
-  planted on a wrapper around `GitCli`, a hook that reads nothing and one
-  that names no commit, and every `.git` entry the test's reader has no
-  reader for, which fails closed); the contract source gains a later
+  an object the base does not reach, an index entry and a resolve-undo
+  record naming the later blob, one more ref to the base and a pack
+  outside `objects/pack` planted on a wrapper around `GitCli`; a hook
+  that reads nothing, one that checks names only and one that names no
+  commit; every `.git` entry the test's reader has no reader for, which
+  fails closed; the index compared byte for byte, extensions included); the contract source gains a later
   commit on branch `later`, tagged, and a bare clone made before it.
 
 ### Changed

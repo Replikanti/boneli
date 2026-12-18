@@ -480,3 +480,233 @@ fn unread_metadata_is_an_error() {
         assert!(got.is_err(), "{path}: {:?}", got.map(|g| g.files));
     }
 }
+
+/// The fixture's `snapshots_hold_metadata: true` is what `GitCli` does:
+/// the snapshots of the base and of the later commit hold a generated
+/// `.git` (ADR-010, D6; ADR-100, D1).
+#[test]
+fn git_cli_snapshots_hold_metadata() {
+    let tmp = TempDir::new("history-declared");
+    let (source, base) = contract_source(&tmp);
+    let r = repository(cli(&tmp), &source, &base, Vec::new());
+    assert!(r.snapshots_hold_metadata);
+    for commit in [&r.base, &r.later] {
+        let c = r.adapter.fetch_base(&r.repo, commit).expect("fetch");
+        let snapshot = r.adapter.snapshot(&c).expect("snapshot");
+        let metadata = decode(&snapshot)
+            .iter()
+            .filter(|(p, _, _)| p.is_repository_metadata())
+            .count();
+        assert!(metadata >= 5, "{metadata} metadata entries");
+    }
+}
+
+/// A hook that checks names only: an error for a metadata path outside
+/// `GitCli`'s own, as the trait asks, and otherwise nothing read.
+struct NamesOnly;
+
+impl<G> History<G> for NamesOnly {
+    fn held(&self, _: &G, snapshot: &[u8]) -> Result<Held, String> {
+        for (p, _, _) in decode(snapshot).iter() {
+            if !p.is_repository_metadata() {
+                continue;
+            }
+            let path = String::from_utf8_lossy(p.as_bytes()).into_owned();
+            let rest = path.strip_prefix(".git/").ok_or("nested metadata")?;
+            let known = matches!(
+                rest,
+                "HEAD" | "config" | "index" | "shallow" | "packed-refs"
+            ) || rest.starts_with("refs/")
+                || rest.starts_with("objects/");
+            if !known {
+                return Err(format!("no reader for {path}"));
+            }
+        }
+        Ok(Held::default())
+    }
+}
+
+/// A hook that fails on the planted entries and reads nothing else is
+/// refused, alone and with a full pack of the later commit: the fixture
+/// says `GitCli`'s snapshots hold metadata, so an answer of none is a
+/// hook that does not read them (review of PR #366, run 2, finding 1).
+#[test]
+fn names_only_hook_is_a_fixture_violation() {
+    let tmp = TempDir::new("history-names-only");
+    let (source, base) = contract_source(&tmp);
+    let later = later_of(&source);
+    let ids = later_objects(&source.dir, &base, &later, &["commit", "tree", "blob"]);
+    let full = pack_of(&source.dir, &tmp.path().join("pack"), &ids);
+    for (name, extra) in [("plain", Vec::new()), ("full pack", full)] {
+        let detail = history_detail(suite(
+            &TempDir::new("history-names-only-run"),
+            extra,
+            None,
+            &NamesOnly,
+        ));
+        assert!(
+            detail.starts_with(
+                "fixture: the fixture says the adapter's snapshots hold repository metadata, \
+                 and the history hook reports none in the later snapshot"
+            ),
+            "{name}: {detail}"
+        );
+    }
+}
+
+/// `GitCli`'s own index of the base, rewritten in the contract source by
+/// one `update-index --index-info` per batch of `infos` (lines `<mode>
+/// <id> <stage>\t<path>`), then `write-tree`, which rebuilds the cache
+/// of trees the updates dropped, as a writer of the index would.
+fn base_index_with(tmp: &TempDir, source_dir: &Path, base: &str, infos: &[String]) -> Vec<u8> {
+    let git = cli(tmp);
+    let c = git
+        .fetch_base(&base_only_of_dir(source_dir), &sha(base))
+        .expect("fetch");
+    let own = decode(&git.snapshot(&c).expect("snapshot"))
+        .get(&tpath(".git/index"))
+        .map(|(_, data)| data.to_vec())
+        .expect("an index");
+    let file = tmp.path().join("planted-index");
+    std::fs::write(&file, own).expect("write the index");
+    for info in infos {
+        piped(
+            source_dir,
+            &["update-index", "--index-info"],
+            info.as_bytes(),
+            &[("GIT_INDEX_FILE", &file)],
+        );
+    }
+    piped(
+        source_dir,
+        &["write-tree"],
+        b"",
+        &[("GIT_INDEX_FILE", &file)],
+    );
+    std::fs::read(&file).expect("read the index")
+}
+
+/// The base-only copy's URL beside a contract source directory.
+fn base_only_of_dir(source_dir: &Path) -> RepoUrl {
+    base_only_of(&crate::support::Source {
+        dir: source_dir.to_path_buf(),
+    })
+    .url()
+}
+
+/// `blob` of `path` at `rev` in `dir`.
+fn blob_at(dir: &Path, rev: &str, path: &str) -> String {
+    fgit(dir, &["rev-parse", &format!("{rev}:{path}")])
+}
+
+/// The index is compared byte for byte, so the base's own index rewritten
+/// with no change passes, and one whose `README` entry names the later
+/// blob, with no text and no commit of the later commit, differs from the
+/// base-only repository's (review of PR #366, run 2, finding 3).
+#[test]
+fn later_index_entry_differs_from_base_only() {
+    let tmp = TempDir::new("history-index-entry");
+    let (source, base) = contract_source(&tmp);
+    let later = later_of(&source);
+    let (old, new) = (
+        blob_at(&source.dir, &base, "README"),
+        blob_at(&source.dir, &later, "README"),
+    );
+    let same = base_index_with(
+        &tmp,
+        &source.dir,
+        &base,
+        &[format!("100644 {old} 0\tREADME\n")],
+    );
+    assert_eq!(
+        suite(
+            &TempDir::new("history-index-same"),
+            Vec::new(),
+            Some(same),
+            &PackHistory::new(&tmp)
+        ),
+        Ok(())
+    );
+    let planted = base_index_with(
+        &tmp,
+        &source.dir,
+        &base,
+        &[format!("100644 {new} 0\tREADME\n")],
+    );
+    let detail = history_detail(suite(
+        &TempDir::new("history-index-entry-run"),
+        Vec::new(),
+        Some(planted),
+        &PackHistory::new(&tmp),
+    ));
+    assert!(detail.starts_with("same-as-base-only: "), "{detail}");
+}
+
+/// An index extension is compared too: a resolve-undo (`REUC`) record
+/// that names the later `README` blob, beside stage-0 entries that are
+/// the base's own, differs from the base-only repository's (review of PR
+/// #366, run 2, finding 2).
+#[test]
+fn resolve_undo_extension_differs_from_base_only() {
+    let tmp = TempDir::new("history-reuc");
+    let (source, base) = contract_source(&tmp);
+    let later = later_of(&source);
+    let (old, new) = (
+        blob_at(&source.dir, &base, "README"),
+        blob_at(&source.dir, &later, "README"),
+    );
+    let zero = "0".repeat(old.len());
+    let infos = [
+        format!(
+            "0 {zero} 0\tREADME\n100644 {old} 1\tREADME\n100644 {old} 2\tREADME\n\
+             100644 {new} 3\tREADME\n"
+        ),
+        format!("100644 {old} 0\tREADME\n"),
+    ];
+    let planted = base_index_with(&tmp, &source.dir, &base, &infos);
+    // The plant is what the review found: stage 0 is the base's, the
+    // resolve-undo record names the later blob.
+    let file = tmp.path().join("reuc-index");
+    std::fs::write(&file, &planted).expect("write");
+    let stage = String::from_utf8(piped(
+        &source.dir,
+        &["ls-files", "--stage", "README"],
+        b"",
+        &[("GIT_INDEX_FILE", &file)],
+    ))
+    .expect("text");
+    assert_eq!(stage, format!("100644 {old} 0\tREADME\n"));
+    let undo = String::from_utf8(piped(
+        &source.dir,
+        &["ls-files", "--resolve-undo"],
+        b"",
+        &[("GIT_INDEX_FILE", &file)],
+    ))
+    .expect("text");
+    assert!(undo.contains(&format!("{new} 3\tREADME")), "{undo}");
+    let detail = history_detail(suite(
+        &TempDir::new("history-reuc-run"),
+        Vec::new(),
+        Some(planted),
+        &PackHistory::new(&tmp),
+    ));
+    assert!(detail.starts_with("same-as-base-only: "), "{detail}");
+}
+
+/// Another ref that names only the base adds a metadata entry the
+/// base-only repository's snapshot does not hold.
+#[test]
+fn extra_ref_to_the_base_differs_from_base_only() {
+    let tmp = TempDir::new("history-extra-ref");
+    let (_, base) = contract_source(&tmp);
+    let detail = history_detail(suite(
+        &TempDir::new("history-extra-ref-run"),
+        vec![(
+            String::from(".git/refs/tags/base"),
+            format!("{base}\n").into_bytes(),
+        )],
+        None,
+        &PackHistory::new(&tmp),
+    ));
+    assert!(detail.starts_with("same-as-base-only: "), "{detail}");
+}

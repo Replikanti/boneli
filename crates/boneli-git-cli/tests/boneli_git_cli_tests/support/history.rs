@@ -1,9 +1,8 @@
 //! What a snapshot's generated `.git` holds, read with the test's own git
 //! (ADR-100, D1): every object of its packs and loose objects, with type
 //! and uncompressed content, every id its other metadata names, and every
-//! other entry in a form two snapshots of one commit share. An entry it
-//! has no reader for is an error, so nothing it does not understand
-//! passes.
+//! other entry byte for byte. An entry it has no reader for is an error,
+//! so nothing it does not understand passes.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -30,9 +29,8 @@ pub struct SnapshotGit {
     pub files: Vec<String>,
     /// How many repository metadata entries the snapshot holds.
     pub entries: usize,
-    /// Every metadata entry outside `.git/objects/`, path and content:
-    /// the index as `ls-files --stage` lists it (mode, id, stage, path, no
-    /// stat data), the rest byte for byte.
+    /// Every metadata entry outside `.git/objects/`, path and content,
+    /// byte for byte, the index with its extensions included.
     pub normal: Vec<(String, Vec<u8>)>,
 }
 
@@ -50,16 +48,6 @@ impl SnapshotGit {
 /// Runs the test's own git in `cwd` as `fixture_git` does, with `stdin`
 /// fed to it; the output, or what failed, as text.
 fn git(cwd: &Path, args: &[&OsStr], stdin: &[u8]) -> Result<Vec<u8>, String> {
-    git_with(cwd, args, stdin, &[])
-}
-
-/// [`git`] with more variables.
-fn git_with(
-    cwd: &Path,
-    args: &[&OsStr],
-    stdin: &[u8],
-    vars: &[(&str, &Path)],
-) -> Result<Vec<u8>, String> {
     let mut child = Command::new(host_git())
         .args(args)
         .current_dir(cwd)
@@ -69,7 +57,6 @@ fn git_with(
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("LC_ALL", "C")
-        .envs(vars.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -172,7 +159,7 @@ enum Entry {
     PackIndex,
     /// A loose object.
     Loose,
-    /// The index, read as its entries.
+    /// The index, kept byte for byte with its extensions.
     Index,
     /// A ref, `HEAD`, `config`, `shallow` or `packed-refs`: text whose ids
     /// are every run of hex digits of the format's length.
@@ -185,8 +172,9 @@ enum Entry {
 /// anew by `index-pack`, so an index that leaves an object out hides
 /// nothing, and a given index must be the one `index-pack` writes; loose
 /// objects are copied as they are. Ids in other metadata are every run of
-/// hex digits of the object format's length. Any other metadata entry,
-/// one that is not a file, and metadata outside `.git/` are errors.
+/// hex digits of the object format's length; the index is kept byte for
+/// byte, its extensions included. Any other metadata entry, one that is
+/// not a file, and metadata outside `.git/` are errors.
 pub fn read_snapshot_git(scratch: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -253,26 +241,8 @@ fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
                 continue;
             }
             Entry::Index => {
-                let file = dir.join("index");
-                fs::write(&file, data).map_err(|e| format!("cannot copy {path}: {e}"))?;
-                let work = dir.join("work");
-                fs::create_dir_all(&work).map_err(|e| format!("cannot create a work tree: {e}"))?;
-                let listed = git_with(
-                    dir,
-                    &[
-                        OsStr::new("--git-dir"),
-                        repo.as_os_str(),
-                        OsStr::new("--work-tree"),
-                        work.as_os_str(),
-                        OsStr::new("ls-files"),
-                        OsStr::new("--stage"),
-                        OsStr::new("-z"),
-                    ],
-                    b"",
-                    &[("GIT_INDEX_FILE", &file)],
-                )?;
                 found.files.push(path.clone());
-                found.normal.push((path.clone(), listed));
+                found.normal.push((path.clone(), data.clone()));
                 continue;
             }
             Entry::PackIndex => {

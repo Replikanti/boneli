@@ -71,18 +71,23 @@ adapter is bound to it:
     and every other metadata entry, compared as sorted lists) equals what
     it reads in the base snapshot fetched from the fixture's `base_only`,
     a second repository that holds the same base commit and nothing after
-    it. A tree or an index of the later commit, or an object that names
-    its blobs by id, carries no commit id and need not carry a text of
-    the fix; this sub-check is what refuses it, and it states D1 as a
-    difference: the base snapshot holds what a repository without the
-    later commit would give, no more.
+    it. A tree of the later commit, an index entry or index extension
+    (a resolve-undo record, a cache tree) that names its blobs or trees,
+    an object that names its blobs by id, or one more ref carries no
+    commit id other than the base and need not carry a text of the fix;
+    this sub-check is what refuses it, and it states D1 as a difference:
+    the base snapshot holds what a repository without the later commit
+    would give, no more.
 
   The fixture `Repository` gains `later` (a commit the repository holds
   after the base), `later_only` (texts only the later commit holds, each
   at least `MIN_LATER_ONLY` = 32 bytes: the content of a file it adds,
   that file's name, and a text it writes into a base file, so that its
   new blobs, the trees it changes and an index read from its tree each
-  hold one) and `base_only`. A shorter text, a word or a number, can
+  hold one), `base_only`, and `snapshots_hold_metadata`, whether the
+  adapter's snapshots hold repository metadata at all, which each
+  adapter's test pins on a real snapshot (`GitCli`: a generated `.git`;
+  `MemoryGit`: none). A shorter text, a word or a number, can
   occur in a snapshot that holds nothing of the later commit (inside a
   base file, or in a pack's compressed bytes) and fail an adapter that is
   right; a 32-byte text written for the fixture does not occur there by
@@ -96,11 +101,19 @@ adapter is bound to it:
   or entry; the later commit's snapshot with the fixture's `metadata`
   entries planted (through `edit`) is either an error of the hook or an
   answer that reports metadata and differs from the answer without them;
-  and if the hook reports metadata in the later commit's own snapshot,
-  every text of `later_only` is in an object it reads there and it names
-  the later commit, else every text is in that snapshot's bytes. So a
-  hook that reads nothing is refused on any adapter, and an empty answer
-  passes only for a snapshot that holds no metadata.
+  the hook reports metadata in the later commit's own snapshot exactly
+  when `snapshots_hold_metadata` says the snapshots hold it; and if it
+  does, every text of `later_only` is in an object it reads there and it
+  names the later commit, else every text is in that snapshot's bytes.
+  After the three sub-checks, the hook's answers for the base snapshot
+  and the base-only one must agree with `snapshots_hold_metadata` the
+  same way (last, so a mutant that leaks metadata into an adapter
+  declared without it dies at its own sub-check first). So a hook that
+  reads nothing, or reads names only, is refused on an adapter whose
+  snapshots hold metadata, and an empty answer passes only where the
+  adapter's test declares, and pins, that its snapshots hold none. The
+  clause cannot count metadata entries itself: the snapshot format is
+  the adapter's own, and the core has no reader for it (ADR-001).
 - **Hook** `History<G>`: `held(adapter, snapshot) -> Held { metadata,
   commits, contents, files }`. Only an adapter's own test can read its
   snapshot's metadata, as with `Tripwire` and `Remote`, and a hook fails
@@ -113,8 +126,9 @@ adapter is bound to it:
   --batch-all-objects --batch`; `HEAD`, `config`, `shallow`,
   `packed-refs` and refs are kept byte for byte and every run of hex
   digits of the format's length in them counts as a named id; the index
-  is kept as `ls-files --stage` lists it (mode, id, stage, path, no stat
-  data). Any other entry under `.git/` (a pack elsewhere, `.rev`,
+  is kept byte for byte, its extensions included (`GitCli` writes it
+  with `read-tree`, without stat data, so two fetches of one commit give
+  the same bytes). Any other entry under `.git/` (a pack elsewhere, `.rev`,
   `.bitmap`, `.keep`, `.promisor`, `commit-graph`, `multi-pack-index`,
   `info/alternates`, a hook, a log), an entry that is not a file and
   metadata outside `.git/` are errors. `MemoryGit`'s hook reports nothing
@@ -158,14 +172,20 @@ operator writes, never for a ticket's repository: ADR-010 D5 keeps
   the adapter and require the sub-check that refuses it: the later
   commit's trees in a pack with an index of its tree (`no-later-bytes`),
   its trees alone and its new blob alone, compressed
-  (`no-later-bytes` in a held object), an object the base does not reach
-  (`same-as-base-only`) and a full pack stored as `.git/later.pack` (the
-  hook's error); and they run the suite with a hook that reads nothing
-  and with one that names no commit, both `fixture:` violations.
-- The clause cannot tell a hook that fails on the planted entries and
-  still reports no metadata in the adapter's own snapshots from a hook
-  that reads an adapter without metadata; the planted check refuses a
-  hook that reads nothing, not one written to deceive it. The hook is the
+  (`no-later-bytes` in a held object), an object the base does not
+  reach, an index whose `README` entry names the later blob, an index
+  whose resolve-undo record does, and one more ref that names the base
+  (each `same-as-base-only`), and a full pack stored as
+  `.git/later.pack` (the hook's error); and they run the suite with a
+  hook that reads nothing, one that checks names only (alone and with a
+  full pack of the later commit) and one that names no commit, each a
+  `fixture:` violation.
+- What the clause still takes on trust is only a hook that misreports
+  what it read: a count of metadata entries, or objects or commits, that
+  do not come from the snapshot, which only a hook written to pass
+  would report. A hook that reads nothing or checks names only, and so
+  reports no metadata, is a `fixture:` violation on an adapter whose
+  snapshots hold metadata. The hook is the
   adapter's own test code, as `Tripwire` and `Remote` are.
 - The `Git` suite takes a sixth argument, the `History` hook; every caller
   of `contract::git::run` passes one. The suite has 27 clauses; over all
@@ -187,6 +207,10 @@ operator writes, never for a ticket's repository: ADR-010 D5 keeps
   pack-of-a-tree break above passes a byte search and fails only the
   decompressed check, as `later_blob_in_a_pack_is_found_decompressed`
   pins. Rejected.
+- **Let the clause count metadata entries itself.** It would take no
+  declaration on trust, but the snapshot is in the adapter's own format,
+  and the core may not depend on an adapter's reader (ADR-001).
+  Rejected; the adapter's test declares and pins the flag instead.
 - **Canaries only, no comparison with a base-only repository.** A canary
   name in every tree the later commit changes would catch its trees, but
   not an object that names its content by id alone, and it binds the

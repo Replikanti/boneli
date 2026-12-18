@@ -623,6 +623,9 @@ pub fn repository<G>(
         later: sha(&later_of(source)),
         later_only: later_only(),
         base_only: base_only_of(source).url(),
+        // A generated `.git` (ADR-010, D6); pinned by
+        // `history::git_cli_snapshots_hold_metadata`.
+        snapshots_hold_metadata: true,
     }
 }
 

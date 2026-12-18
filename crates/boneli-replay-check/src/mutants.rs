@@ -3898,6 +3898,9 @@ fn git_repository_with(
         later,
         later_only: vec![LATER_ONLY.to_vec(), LATER_PATH.to_vec(), LATER_EDIT.to_vec()],
         base_only,
+        // `MemoryGit`'s snapshot is the tree alone; the mutants add
+        // metadata to snapshots of the base only.
+        snapshots_hold_metadata: false,
     }
 }
 

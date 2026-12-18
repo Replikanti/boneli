@@ -923,6 +923,8 @@ pub fn repository() -> contract::git::Repository<MemoryGit> {
         later,
         later_only: later_only(),
         base_only,
+        // The tree alone; pinned by `memory_git_snapshots_hold_no_metadata`.
+        snapshots_hold_metadata: false,
     }
 }
 
@@ -1486,15 +1488,21 @@ fn history_fixture_guards() {
             &NoMetadata,
         )
     };
-    let hooked = |history: &dyn contract::git::History<MemoryGit>| {
+    // The suite with `history`, on a fixture that says whether the
+    // snapshots hold metadata as `declared` does.
+    let hooked_as = |declared: bool, history: &dyn contract::git::History<MemoryGit>| {
         struct By<'a>(&'a dyn contract::git::History<MemoryGit>);
         impl contract::git::History<MemoryGit> for By<'_> {
             fn held(&self, g: &MemoryGit, s: &[u8]) -> Result<contract::git::Held, String> {
                 self.0.held(g, s)
             }
         }
+        let make = || contract::git::Repository {
+            snapshots_hold_metadata: declared,
+            ..repository()
+        };
         contract::git::run(
-            repository,
+            make,
             edit,
             retarget,
             &NothingRuns,
@@ -1502,6 +1510,7 @@ fn history_fixture_guards() {
             &By(history),
         )
     };
+    let hooked = |history: &dyn contract::git::History<MemoryGit>| hooked_as(false, history);
     let cases: Vec<(&str, Result<(), contract::Violation>, &str)> = vec![
         (
             "later is the base",
@@ -1562,28 +1571,52 @@ fn history_fixture_guards() {
         ),
         (
             "hook without the texts",
-            hooked(&Claims {
-                commits: vec![later()],
-                contents: vec![later_only()[0].clone(), later_only()[1].clone()],
-            }),
+            hooked_as(
+                true,
+                &Claims {
+                    commits: vec![later()],
+                    contents: vec![later_only()[0].clone(), later_only()[1].clone()],
+                },
+            ),
             "fixture: the history hook reads 1 metadata entries and 2 objects in the later \
              commit's snapshot, none of them holding its text 2",
         ),
         (
             "hook names the base only",
-            hooked(&Claims {
-                commits: vec![base()],
-                contents: later_only(),
-            }),
+            hooked_as(
+                true,
+                &Claims {
+                    commits: vec![base()],
+                    contents: later_only(),
+                },
+            ),
             "fixture: the history hook names 1 commits in the later commit's snapshot",
         ),
         (
             "commit-less hook",
+            hooked_as(
+                true,
+                &Claims {
+                    commits: Vec::new(),
+                    contents: later_only(),
+                },
+            ),
+            "fixture: the history hook names 0 commits in the later commit's snapshot",
+        ),
+        (
+            "hook that reads none where the snapshots hold metadata",
+            hooked_as(true, &NoMetadata),
+            "fixture: the fixture says the adapter's snapshots hold repository metadata, and \
+             the history hook reports none in the later snapshot",
+        ),
+        (
+            "hook that reads some where the snapshots hold none",
             hooked(&Claims {
-                commits: Vec::new(),
+                commits: vec![later()],
                 contents: later_only(),
             }),
-            "fixture: the history hook names 0 commits in the later commit's snapshot",
+            "fixture: the fixture says the adapter's snapshots hold no repository metadata, \
+             and the history hook reports 1 entries in the later snapshot",
         ),
         (
             "failing hook",
@@ -1598,6 +1631,25 @@ fn history_fixture_guards() {
     }
     // Texts of exactly `MIN_LATER_ONLY` bytes are enough.
     assert_eq!(run(&at_least), Ok(()));
+}
+
+/// The fixture's `snapshots_hold_metadata: false` is what `MemoryGit` does:
+/// the snapshots of the base and of the later commit hold no repository
+/// metadata entry (ADR-100, D1).
+#[test]
+fn memory_git_snapshots_hold_no_metadata() {
+    let r = repository();
+    assert!(!r.snapshots_hold_metadata);
+    for commit in [&r.base, &r.later] {
+        let checkout = boneli_app::Git::fetch_base(&r.adapter, &r.repo, commit).expect("fetch");
+        let snapshot = boneli_app::Git::snapshot(&r.adapter, &checkout).expect("snapshot");
+        let tree = unpack_tree(&snapshot).expect("MemoryGit's own format");
+        assert!(!tree.is_empty());
+        assert_eq!(
+            tree.keys().filter(|p| p.is_repository_metadata()).count(),
+            0
+        );
+    }
 }
 
 /// `MemoryGit` carries uncitable paths through its formats: unpacking

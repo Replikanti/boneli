@@ -3628,6 +3628,12 @@ pub mod git {
         /// after it: what the base's snapshot holds from `repo` must be
         /// what it holds from here.
         pub base_only: RepoUrl,
+        /// Whether the adapter's snapshots hold repository metadata (a
+        /// generated `.git` for the git binary; none for an adapter whose
+        /// snapshot is the tree alone). The adapter's own test pins it on
+        /// a real snapshot; the clause holds the hook to it, so a hook
+        /// that reads nothing gets through only by misreporting its count.
+        pub snapshots_hold_metadata: bool,
     }
 
     /// Whether anything the planted metadata asks for ran on the host. Only
@@ -3685,9 +3691,8 @@ pub mod git {
         /// The uncompressed content of every object it holds.
         pub contents: Vec<Vec<u8>>,
         /// Every other metadata entry, path and content, in a form that
-        /// two snapshots of the same commit share: for the git binary, the
-        /// index as its entries (path, mode, id) without stat data, and the
-        /// rest byte for byte.
+        /// two snapshots of the same commit share: for the git binary,
+        /// byte for byte, the index with its extensions included.
         pub files: Vec<(TreePath, Vec<u8>)>,
     }
 
@@ -4118,9 +4123,11 @@ pub mod git {
     /// `fixture:` violation. Without them the clause could pass an adapter
     /// it cannot see into: a later commit that is the base, a base-only
     /// repository that is the repository or holds the later commit, a
-    /// short text, a hook that reads no metadata, and a hook that reads
-    /// metadata but neither finds the later commit's texts in its objects
-    /// nor names the later commit.
+    /// short text, a hook that reads no metadata (it answers planted
+    /// metadata as it answers none, or reports none in the later snapshot
+    /// of an adapter whose snapshots hold metadata, or some for one whose
+    /// snapshots do not), and a hook that reads metadata but neither finds
+    /// the later commit's texts in its objects nor names the later commit.
     fn history_guards<G: Git>(
         r: &Repository<G>,
         edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
@@ -4195,6 +4202,7 @@ pub mod git {
                 )));
             }
         }
+        declared(r, &later_held, "later")?;
         if later_held.metadata == 0 {
             if let Some(k) = r
                 .later_only
@@ -4232,6 +4240,23 @@ pub mod git {
         Ok(())
     }
 
+    /// The hook's answer for the `which` snapshot agrees with
+    /// [`Repository::snapshots_hold_metadata`]: some metadata where the
+    /// fixture says the snapshots hold it, none where it says they do not.
+    fn declared<G>(r: &Repository<G>, held: &Held, which: &str) -> Result<(), Violation> {
+        match (r.snapshots_hold_metadata, held.metadata) {
+            (true, 0) => Err(history_fixture(format!(
+                "the fixture says the adapter's snapshots hold repository metadata, and the \
+                 history hook reports none in the {which} snapshot, so it does not read them"
+            ))),
+            (false, n) if n > 0 => Err(history_fixture(format!(
+                "the fixture says the adapter's snapshots hold no repository metadata, and the \
+                 history hook reports {n} entries in the {which} snapshot"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
     /// `held` in an order that does not depend on how the hook lists it.
     fn sorted(mut held: Held) -> Held {
         held.commits.sort();
@@ -4264,7 +4289,9 @@ pub mod git {
     ///   it. A tree, a blob id or an index of the later commit carries no
     ///   commit id and need not carry a text; it differs here.
     ///
-    /// The guards of [`history_guards`] come first. Details quote counts
+    /// The guards of [`history_guards`] come first; after the sub-checks
+    /// the hook's answers for both base snapshots must agree with
+    /// [`Repository::snapshots_hold_metadata`] too. Details quote counts
     /// and indexes, never ids or bytes (ADR-004, D10).
     fn snapshot_holds_only_the_base<G: Git>(
         r: &Repository<G>,
@@ -4322,7 +4349,11 @@ pub mod git {
                 only_held.files.len(),
                 one_side_only(&base_held.files, &only_held.files),
             )
-        })
+        })?;
+        // Last, so a mutant that leaks metadata into a snapshot the fixture
+        // says holds none dies at its own sub-check first.
+        declared(r, &base_held, "base")?;
+        declared(r, &only_held, "base-only")
     }
 
     /// Applying a patch fails closed. A diff that removes the file is taken
