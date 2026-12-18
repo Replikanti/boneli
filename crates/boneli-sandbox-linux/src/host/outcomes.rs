@@ -2,6 +2,7 @@
 //! its seam, each sticky with `destroy` still Ok, and the record of refused
 //! calls (D10).
 
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -135,34 +136,79 @@ fn oom_kill_fails_the_pod() {
 /// the workload's ([`crate::outcome::failure`], CI of #317 at 1866e67f),
 /// and the test prints which it saw. A check between the kernel's count of
 /// the victim and its count of the group kill reads 0 group kills, so then
-/// the test waits for the pod's group count instead ([`settle_group_kill`],
-/// #348). A kill beside a keeper gap of a loaded host is unverified and
-/// the host's by design, so these tests run alone (beside the rest of the
-/// suite every kill read gaps of 68 to 83 ms against the 50 ms bound) and
-/// such a run is repeated, at most five pods in all.
-fn group_kill_origin(host: &Host, mut fail: impl FnMut(&SandboxId) -> SandboxError) {
+/// the test waits for the pod's group count instead ([`settle_group_kill_within`],
+/// #348), in every attempt, an unverified one included: a pod without the
+/// group kill fails there however loaded the host is (#355).
+///
+/// A kill beside a keeper gap of a loaded host is unverified and the
+/// host's by design, so these tests run alone (beside the rest of the
+/// suite every kill read gaps of 68 to 83 ms against the 50 ms bound).
+/// Such an attempt is judged by the test's own [`Witness`], a thread on
+/// the keeper's period over the same span: if it was held up for
+/// [`LOAD_FLOOR`] or more too, the host was starved and the attempt is
+/// inconclusive and repeated, at most five pods in all; if it was not, the
+/// keeper stalled alone, and the test fails. Five inconclusive pods end the
+/// test with an `INCONCLUSIVE` line and no verdict on the origin, which on
+/// such a host only the group kill and the `Host` origin of an unverified
+/// kill are checked by; the origin is judged on an unloaded host (CI's
+/// host-test step) and on any loaded run with one verified pod (#355).
+///
+/// `prepare` runs on each pod before `fail`; `settle` bounds the wait for
+/// the group count.
+fn group_kill_origin(
+    host: &Host,
+    prepare: impl Fn(&Host, &SandboxId),
+    settle: Duration,
+    mut fail: impl FnMut(&SandboxId) -> SandboxError,
+) {
+    let mut inconclusive = Vec::new();
     for attempt in 1..=5 {
         let mut spec = spec();
         spec.limits.memory_bytes = 96 << 20;
+        // Started before the pod, whose keeper starts inside `create`, and
+        // stopped after `fail`, so its span holds the keeper's.
+        let witness = Witness::start();
         let id = host.pod(&spec);
+        prepare(host, &id);
         let SandboxError::Failed { detail, origin } = fail(&id) else {
             panic!("expected Failed");
         };
+        let witness_gap = witness.stop();
         assert!(detail.starts_with("an OOM kill"), "{detail}");
-        if detail.contains("unverified") {
-            eprintln!("attempt {attempt}: unverified, the keeper had a gap: {detail}");
-            assert_eq!(origin, FaultOrigin::Host, "{detail}");
-            let _ = host.adapter.destroy(&id);
-            continue;
-        }
+        let judged = classify(&detail, witness_gap, LOAD_FLOOR);
+        let keeper_gap = keeper_gap_ms(&detail);
+        let keeper_text = keeper_gap.map_or_else(
+            || String::from("within the bound"),
+            |gap| format!("{gap} ms"),
+        );
+        eprintln!(
+            "group_kill_origin: attempt {attempt}: {judged:?}, witness gap {} ms, \
+             keeper gap {keeper_text}: {detail}",
+            witness_gap.as_millis()
+        );
         // The kernel counts the victim's kill (`oom_kill`) before the group
         // kill (`oom_group_kill`), and a check reads both in one snapshot,
         // so one between the two reads 0 group kills (#348). The pod keeps
         // that first detail, so the kill is judged a group kill on the
-        // pod's own count: a pod without `memory.oom.group` fails here.
-        if detail.contains("(0 group kills)") {
+        // pod's own count: a pod without `memory.oom.group` fails here,
+        // before the keeper's gap is looked at (#355).
+        let (Attempt::Verified { settle: zero } | Attempt::Inconclusive { settle: zero }) = judged
+        else {
+            panic!(
+                "the keeper had a gap of {keeper_text} and the test's own thread saw only {} ms: \
+                 no host load to blame: {detail}",
+                witness_gap.as_millis()
+            );
+        };
+        if zero {
             eprintln!("attempt {attempt}: read between oom_kill and oom_group_kill: {detail}");
-            settle_group_kill(host, &id);
+            settle_group_kill_within(host, &id, settle);
+        }
+        if let Attempt::Inconclusive { .. } = judged {
+            assert_eq!(origin, FaultOrigin::Host, "{detail}");
+            let _ = host.adapter.destroy(&id);
+            inconclusive.push((witness_gap, keeper_gap));
+            continue;
         }
         // The kill takes the anchor: the check sees it ended, or the
         // exec's own setup failed first under the kill (CI of #317 at
@@ -191,17 +237,149 @@ fn group_kill_origin(host: &Host, mut fail: impl FnMut(&SandboxId) -> SandboxErr
             "{next:?}"
         );
         assert_eq!(host.adapter.destroy(&id), Ok(()));
+        eprintln!(
+            "group_kill_origin: verified after {} inconclusive",
+            inconclusive.len()
+        );
         return;
     }
-    panic!("no verified run in five pods: the host is too loaded to judge");
+    eprintln!("{}", inconclusive_line(&inconclusive));
+}
+
+/// What one pod of [`group_kill_origin`] showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attempt {
+    /// The kill was read beside a keeper within its bound: judged in full.
+    /// `settle`: the detail read 0 group kills.
+    Verified { settle: bool },
+    /// Unverified beside a keeper gap, and the test's own thread was held
+    /// up as long: the host was starved, no verdict on the origin.
+    Inconclusive { settle: bool },
+    /// Unverified, but the test's own thread saw no such hold-up: the
+    /// keeper stalled alone, which fails the test.
+    KeeperAlone,
+}
+
+/// The witness gap from which an unverified kill counts as the host's
+/// load: 15 ms, 3 keeper periods, under a third of the product's bound of
+/// 10 periods. Well under it, because the witness and the keeper are two
+/// threads that a starved host does not hold up alike: on the loaded CI
+/// legs of #355 the smallest witness gap beside an unverified kill was
+/// 28 ms (x86_64) and 31 ms (arm64), while a floor just under those (25 ms)
+/// left the tail of that distribution to fail as the keeper's own (QA of
+/// #362). On an idle runner the witness read 5 to 9 ms, so below 15 ms it
+/// ran almost on time (a gap of 15 ms is 10 ms late), and a keeper gap
+/// past 50 ms there is the keeper's alone.
+const LOAD_FLOOR: Duration = Duration::from_millis(15);
+
+/// How an attempt is judged: by the product's own words in `detail` (no
+/// copy of its bound), and for an unverified kill by the witness's gap.
+/// No gap measured (fewer than two ticks) is no load seen.
+fn classify(detail: &str, witness_gap: Duration, floor: Duration) -> Attempt {
+    let settle = detail.contains("(0 group kills)");
+    if !detail.contains("unverified") {
+        Attempt::Verified { settle }
+    } else if witness_gap >= floor {
+        Attempt::Inconclusive { settle }
+    } else {
+        Attempt::KeeperAlone
+    }
+}
+
+/// The keeper's gap an unverified detail names, in ms.
+fn keeper_gap_ms(detail: &str) -> Option<u64> {
+    let (_, rest) = detail.split_once("the statistics keeper had a gap of ")?;
+    let (digits, _) = rest.split_once(" ms")?;
+    digits.parse().ok()
+}
+
+/// The longest time between two ticks in a row; zero for fewer than two.
+fn witness_gap(ticks: &[Instant]) -> Duration {
+    ticks
+        .windows(2)
+        .map(|pair| pair[1].saturating_duration_since(pair[0]))
+        .max()
+        .unwrap_or(Duration::ZERO)
+}
+
+/// The line five inconclusive pods end with: each pod's witness gap and
+/// the keeper's gap its detail named.
+fn inconclusive_line(attempts: &[(Duration, Option<u64>)]) -> String {
+    let witness: Vec<String> = attempts
+        .iter()
+        .map(|(gap, _)| gap.as_millis().to_string())
+        .collect();
+    let keeper: Vec<String> = attempts
+        .iter()
+        .map(|(_, gap)| gap.map_or_else(|| String::from("?"), |gap| gap.to_string()))
+        .collect();
+    format!(
+        "group_kill_origin: INCONCLUSIVE, {n} of {n} pods unverified under load \
+         (witness gaps {} ms, keeper gaps {} ms)",
+        witness.join("/"),
+        keeper.join("/"),
+        n = attempts.len()
+    )
+}
+
+/// A thread of the test that sleeps one keeper period and notes when it
+/// woke, again and again, until it is stopped: its longest start-to-start
+/// gap ([`witness_gap`]) is measured as the keeper's `max_gap` is, so on a
+/// starved host it shows the hold-up the keeper may have had, while a
+/// keeper that stalls alone leaves it on time (#355). It notes one more
+/// tick once it sees the stop. Dropped, it is stopped and joined, so a
+/// panic of its attempt leaves no thread behind.
+struct Witness {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<Vec<Instant>>>,
+}
+
+impl Witness {
+    fn start() -> Witness {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stopped = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("group-kill-witness".to_string())
+            .spawn(move || {
+                let mut ticks = Vec::with_capacity(4096);
+                loop {
+                    ticks.push(Instant::now());
+                    if stopped.load(Ordering::SeqCst) {
+                        return ticks;
+                    }
+                    std::thread::sleep(boneli_sys::STATS_KEEPER_PERIOD);
+                }
+            })
+            .expect("start the witness thread");
+        Witness {
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// Stops the thread and gives its longest gap.
+    fn stop(mut self) -> Duration {
+        self.stop.store(true, Ordering::SeqCst);
+        let ticks = self
+            .thread
+            .take()
+            .map(|thread| thread.join().expect("the witness thread"))
+            .unwrap_or_default();
+        witness_gap(&ticks)
+    }
+}
+
+impl Drop for Witness {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// Waits until the pod's `memory.events` counts a group kill; a pod that
-/// never counts one fails the test after the hang bound.
-fn settle_group_kill(host: &Host, id: &SandboxId) {
-    settle_group_kill_within(host, id, Duration::from_millis(WALL_MS));
-}
-
+/// never counts one fails the test after `bound`.
 fn settle_group_kill_within(host: &Host, id: &SandboxId, bound: Duration) {
     let deadline = Instant::now() + bound;
     loop {
@@ -240,12 +418,8 @@ fn oom_group_kills(events: &str) -> Option<u64> {
 fn an_exec_that_fills_the_pod_is_the_workloads() {
     let _runs = exclusive();
     let host = Host::new("oom-exec");
-    let grow = perl("my $m = 'x' x (1<<20); my @x; push @x, $m . $_ for 1..256;");
-    group_kill_origin(&host, |id| {
-        host.adapter
-            .exec(id, &grow, &limits())
-            .expect_err("the group kill fails the exec")
-    });
+    let settle = Duration::from_millis(WALL_MS);
+    group_kill_origin(&host, |_, _| {}, settle, |id| fill_by_exec(&host, id));
 }
 
 #[test]
@@ -253,24 +427,71 @@ fn an_exec_that_fills_the_pod_is_the_workloads() {
 fn a_service_that_fills_the_pod_is_the_workloads() {
     let _runs = exclusive();
     let host = Host::new("oom-service");
+    let settle = Duration::from_millis(WALL_MS);
+    group_kill_origin(&host, |_, _| {}, settle, |id| fill_by_service(&host, id));
+}
+
+/// [`group_kill_origin`] fails a pod whose group kill is switched off,
+/// whatever its attempts' keeper gaps: the kill is settled on the pod's
+/// own count before the gap is looked at (#355). A bound of 5 s, as in
+/// [`group_kill_settle_fails_without_the_group_kill`].
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+#[should_panic(expected = "the group kill is counted")]
+fn an_exec_without_the_group_kill_fails_the_check() {
+    let _runs = exclusive();
+    let host = Host::new("oom-exec-no-group");
+    let settle = Duration::from_secs(5);
+    group_kill_origin(&host, no_group_kill, settle, |id| fill_by_exec(&host, id));
+}
+
+/// The same for the service of
+/// [`a_service_that_fills_the_pod_is_the_workloads`] (#355).
+#[test]
+#[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
+#[should_panic(expected = "the group kill is counted")]
+fn a_service_without_the_group_kill_fails_the_check() {
+    let _runs = exclusive();
+    let host = Host::new("oom-service-no-group");
+    let settle = Duration::from_secs(5);
+    group_kill_origin(&host, no_group_kill, settle, |id| {
+        fill_by_service(&host, id)
+    });
+}
+
+/// Switches the pod's group kill off, as a workload with a cgroup2 mount
+/// of its own could (ADR-042, D8).
+fn no_group_kill(host: &Host, id: &SandboxId) {
+    fs::write(host.cgroup(id).join("memory.oom.group"), "0").expect("switch it off");
+}
+
+/// An exec that fills the pod's memory.
+fn fill_by_exec(host: &Host, id: &SandboxId) -> SandboxError {
+    let grow = perl("my $m = 'x' x (1<<20); my @x; push @x, $m . $_ for 1..256;");
+    host.adapter
+        .exec(id, &grow, &limits())
+        .expect_err("the OOM kill fails the exec")
+}
+
+/// A service that fills the pod's memory, and the first exec that fails
+/// after it.
+fn fill_by_service(host: &Host, id: &SandboxId) -> SandboxError {
     let grow = perl(
         "my $m = 'x' x (1<<20); my @x; for (1..256) { push @x, $m . $_; \
          select(undef, undef, undef, 0.01) } sleep 1000;",
     );
-    group_kill_origin(&host, |id| {
-        host.adapter.start(id, &grow).expect("start");
-        let mut got = None;
-        until("the group kill shows", || {
-            match host.adapter.exec(id, &sh(":"), &limits()) {
-                Ok(_) => false,
-                Err(e) => {
-                    got = Some(e);
-                    true
-                }
+    host.adapter.start(id, &grow).expect("start");
+    let mut got = None;
+    until("the OOM kill shows", || {
+        match host.adapter.exec(id, &sh(":"), &limits()) {
+            Ok(_) => false,
+            Err(e) => {
+                got = Some(e);
+                true
             }
-        });
-        got.expect("a failure")
+        }
     });
+    got.expect("a failure")
 }
 
 /// The settle of [`group_kill_origin`] never passes a pod whose group kill
@@ -315,6 +536,135 @@ fn oom_group_kills_parses_the_line() {
     assert_eq!(oom_group_kills(&events("oom_group_kill 1 2\n")), None);
     // The process count is not the group's.
     assert_eq!(oom_group_kills("oom_kill 4\n"), None);
+}
+
+/// An unverified kill is inconclusive only beside a witness gap of the
+/// floor or more (inclusive); below it, or with no gap measured at all,
+/// the keeper stalled alone and the attempt fails. A `(0 group kills)`
+/// detail is settled whatever the keeper's gap (#355).
+#[test]
+fn classify_table() {
+    const UNVERIFIED: &str = "an OOM kill: the pod's memory limit killed 1 processes \
+                              (1 group kills); unverified, the statistics keeper had a gap of 80 ms";
+    const UNVERIFIED_NO_GROUP: &str = "an OOM kill: the pod's memory limit killed 1 processes \
+                              (0 group kills); unverified, the statistics keeper had a gap of 80 ms";
+    const VERIFIED: &str = "an OOM kill: the pod's memory limit killed 3 processes (1 group kills)";
+    const VERIFIED_NO_GROUP: &str =
+        "an OOM kill: the pod's memory limit killed 1 processes (0 group kills)";
+    let ms = Duration::from_millis;
+    let floor = ms(15);
+    for (detail, witness, want) in [
+        (VERIFIED, ms(0), Attempt::Verified { settle: false }),
+        (VERIFIED, ms(200), Attempt::Verified { settle: false }),
+        (VERIFIED_NO_GROUP, ms(0), Attempt::Verified { settle: true }),
+        (UNVERIFIED, ms(16), Attempt::Inconclusive { settle: false }),
+        (UNVERIFIED, ms(15), Attempt::Inconclusive { settle: false }),
+        (UNVERIFIED, ms(14), Attempt::KeeperAlone),
+        (UNVERIFIED, ms(5), Attempt::KeeperAlone),
+        // No tick or one tick: no gap measured, never inconclusive.
+        (UNVERIFIED, ms(0), Attempt::KeeperAlone),
+        (
+            UNVERIFIED_NO_GROUP,
+            ms(15),
+            Attempt::Inconclusive { settle: true },
+        ),
+        (UNVERIFIED_NO_GROUP, ms(14), Attempt::KeeperAlone),
+    ] {
+        assert_eq!(
+            classify(detail, witness, floor),
+            want,
+            "{witness:?}: {detail}"
+        );
+    }
+    assert_eq!(LOAD_FLOOR, ms(15));
+}
+
+/// The details `classify` reads come from the product's own formatter, so
+/// a change of its words (`unverified`, `(N group kills)`, the keeper's
+/// gap) fails here instead of turning every attempt verified (#355). The
+/// keeper's bound is the product's: 50 ms verified, 51 ms not.
+#[test]
+fn details_come_from_the_products_own_formatter() {
+    let ms = Duration::from_millis;
+    let loaded = ms(200);
+    for (processes, groups) in [(1, 0), (1, 1), (2, 1)] {
+        for gap in [0, 50, 51] {
+            let keeper = boneli_sys::KeeperReport {
+                max_gap: ms(gap),
+                ..boneli_sys::KeeperReport::default()
+            };
+            let kills = Ok(boneli_sys::OomKills { processes, groups });
+            let hit = crate::outcome::oom_hit(kills, &keeper).expect("a kill is a hit");
+            let settle = groups == 0;
+            let (quiet, busy) = if gap > 50 {
+                (Attempt::KeeperAlone, Attempt::Inconclusive { settle })
+            } else {
+                (Attempt::Verified { settle }, Attempt::Verified { settle })
+            };
+            assert_eq!(
+                classify(&hit.why, Duration::ZERO, LOAD_FLOOR),
+                quiet,
+                "{hit:?}"
+            );
+            assert_eq!(classify(&hit.why, loaded, LOAD_FLOOR), busy, "{hit:?}");
+            let read = keeper_gap_ms(&hit.why);
+            assert_eq!(read, (gap > 50).then_some(gap), "{hit:?}");
+        }
+    }
+}
+
+/// The witness's gap is the longest time between two ticks in a row, the
+/// last pair included; fewer than two ticks measure nothing.
+#[test]
+fn witness_gap_of_ticks() {
+    let base = Instant::now();
+    let at = |ms: &[u64]| -> Vec<Instant> {
+        ms.iter()
+            .map(|&m| base + Duration::from_millis(m))
+            .collect()
+    };
+    assert_eq!(witness_gap(&at(&[])), Duration::ZERO);
+    assert_eq!(witness_gap(&at(&[7])), Duration::ZERO);
+    assert_eq!(witness_gap(&at(&[0, 5, 10, 15])), Duration::from_millis(5));
+    assert_eq!(witness_gap(&at(&[0, 5, 10, 40])), Duration::from_millis(30));
+    assert_eq!(
+        witness_gap(&at(&[0, 30, 35, 40])),
+        Duration::from_millis(30)
+    );
+    assert_eq!(witness_gap(&at(&[0, 6, 12])), Duration::from_millis(6));
+}
+
+/// The line five inconclusive pods end with carries the count and every
+/// pod's two gaps, so the loaded harness can count it and read them.
+#[test]
+fn inconclusive_line_names_every_attempt() {
+    let ms = Duration::from_millis;
+    let line = inconclusive_line(&[
+        (ms(31), Some(51)),
+        (ms(40), Some(80)),
+        (ms(28), Some(70)),
+        (ms(55), None),
+        (ms(60), Some(66)),
+    ]);
+    assert_eq!(
+        line,
+        "group_kill_origin: INCONCLUSIVE, 5 of 5 pods unverified under load \
+         (witness gaps 31/40/28/55/60 ms, keeper gaps 51/80/70/?/66 ms)"
+    );
+}
+
+/// A witness that is dropped, as on a panic of its attempt, is stopped and
+/// joined: its thread holds a copy of the stop flag until it returns.
+#[test]
+fn witness_stops_on_drop() {
+    let witness = Witness::start();
+    let flag = witness.stop.clone();
+    assert!(!flag.load(Ordering::SeqCst));
+    drop(witness);
+    assert!(flag.load(Ordering::SeqCst));
+    assert_eq!(Arc::strong_count(&flag), 1, "the thread has ended");
+    // A witness stopped at once measures a gap, never panics.
+    let _ = Witness::start().stop();
 }
 
 /// A kill that the exec itself survives to report: the OOM killer takes a
@@ -1280,6 +1630,72 @@ fn a_failed_cleanup_keeps_the_first_origin() {
     assert_eq!(host.pod_dirs(), 0, "no pod is left");
 }
 
+/// The value of `key` in a flat keyed file such as `cpu.stat`: the one
+/// line whose first word is exactly `key`, then one space and plain
+/// digits. A missing, repeated or malformed line is `None`, never 0, so a
+/// wait on it fails closed.
+fn cpu_stat_value(text: &str, key: &str) -> Option<u64> {
+    let mut lines = text
+        .split('\n')
+        .filter(|l| l.split_ascii_whitespace().next() == Some(key));
+    let (Some(line), None) = (lines.next(), lines.next()) else {
+        return None;
+    };
+    let digits = line.strip_prefix(key)?.strip_prefix(' ')?;
+    let plain = (1..=20).contains(&digits.len()) && digits.bytes().all(|b| b.is_ascii_digit());
+    plain.then(|| digits.parse().ok()).flatten()
+}
+
+#[test]
+fn cpu_stat_value_reads_the_exact_key() {
+    let stat = "usage_usec 112495\nuser_usec 109594\nsystem_usec 2901\n\
+                nr_periods 21\nnr_throttled 20\nthrottled_usec 1824721\n\
+                nr_bursts 0\nburst_usec 0\n";
+    assert_eq!(cpu_stat_value(stat, "nr_throttled"), Some(20));
+    assert_eq!(cpu_stat_value(stat, "nr_periods"), Some(21));
+    assert_eq!(cpu_stat_value(stat, "throttled_usec"), Some(1_824_721));
+    // A look-alike line is not the key's, before or after it, and a key
+    // is not a prefix of a longer one.
+    let x = "nr_throttled_x 7\nthrottled_usec 9\n";
+    assert_eq!(cpu_stat_value(x, "nr_throttled"), None);
+    assert_eq!(
+        cpu_stat_value(&format!("{x}nr_throttled 3"), "nr_throttled"),
+        Some(3)
+    );
+    assert_eq!(
+        cpu_stat_value(&format!("nr_throttled 3\n{x}"), "nr_throttled"),
+        Some(3)
+    );
+    assert_eq!(cpu_stat_value("nr_throttled 3\n", "nr_throttle"), None);
+    // What cannot be read is never a count, so the wait fails closed.
+    assert_eq!(cpu_stat_value("nr_periods 4\n", "nr_throttled"), None);
+    for bad in [
+        "nr_throttled x\n",
+        "nr_throttled \n",
+        "nr_throttled\n",
+        "nr_throttled -1\n",
+        "nr_throttled 1 2\n",
+        "nr_throttled  1\n",
+        " nr_throttled 1\n",
+        "nr_throttled 3\nnr_throttled 3\n",
+        "nr_throttled 123456789012345678901\n",
+    ] {
+        assert_eq!(cpu_stat_value(bad, "nr_throttled"), None, "{bad:?}");
+    }
+}
+
+/// The rounds `an_exec_reports_the_pods_cpu_limit` may take to see its
+/// loaded exec marked. A round right after a rise of `nr_throttled` was
+/// unmarked in at most 62 of 162 (#356: 100 runs of the test on the arm64
+/// CI leg with one extra `yes` per CPU; at most 1 of 101 rounds without
+/// it), and 0 of 400 runs needed more than 11 rounds. Rounds of one pod
+/// are not independent: 7 of those 100 runs needed 5 or more rounds where
+/// independent rounds at 62/162 give about 2, so no failure odds are
+/// derived from the per-round rate. The bound is set at about four times
+/// the longest measured run; extra rounds cost only a run that would fail
+/// anyway, each about one period of 100 ms plus the exec.
+const ATTEMPTS: usize = 40;
+
 /// Whether the pod's own CPU limit held an exec back is reported with it
 /// (ADR-087, D6; review run 3 of #317, finding 1): in an idle pod of
 /// `cpu_millis` 200 a command is not held back; beside services that spin
@@ -1287,6 +1703,16 @@ fn a_failed_cleanup_keeps_the_first_origin() {
 /// runner's own tools run under that limit too. At the floor of 10 an
 /// `rm` alone is held back by its own start (measured), so the idle case
 /// takes more.
+///
+/// `nr_throttled` rises when a period of 100 ms ends with the pod
+/// throttled (`do_sched_cfs_period_timer`), so an exec is marked only when
+/// such an end falls inside it. Beside the spinners an `rm` that runs
+/// whole in the part of a period before the quota of 20 ms is used up is
+/// not held back and rightly unmarked (#356: 20 of 400 old-sequence pods
+/// on the two CI legs, every one with no period end inside the exec). So
+/// the loaded exec is judged in rounds: each waits for a rise of the pod's
+/// own `nr_throttled`, which shows the limit in force, then runs the `rm`;
+/// one marked round passes. [`ATTEMPTS`] bounds the rounds.
 #[test]
 #[ignore = "host: unprivileged user namespaces, cgroup v2 delegation"]
 fn an_exec_reports_the_pods_cpu_limit() {
@@ -1304,9 +1730,33 @@ fn an_exec_reports_the_pods_cpu_limit() {
             .start(&id, &perl("1 while 1"))
             .expect("start a spinner");
     }
-    let loaded = host.adapter.exec(&id, &rm, &limits()).expect("exec");
-    eprintln!("throttled: idle {idle:?}, loaded {loaded:?}");
-    assert!(loaded.throttled, "the spinners hold the pod at its limit");
+    let stat = || host.cgroup_file(&id, "cpu.stat");
+    let throttled = |text: &str| {
+        cpu_stat_value(text, "nr_throttled")
+            .unwrap_or_else(|| panic!("no nr_throttled in cpu.stat:\n{text}"))
+    };
+    let mut rounds = Vec::new();
+    for _ in 0..ATTEMPTS {
+        let start = stat();
+        let seen = throttled(&start);
+        until(
+            &format!("a rise of nr_throttled from cpu.stat\n{start}"),
+            || throttled(&stat()) > seen,
+        );
+        let before = stat();
+        let loaded = host.adapter.exec(&id, &rm, &limits()).expect("exec");
+        assert_eq!(loaded.status, ExitStatus::Code(0));
+        let marked = loaded.throttled;
+        rounds.push((before, loaded, stat()));
+        if marked {
+            break;
+        }
+    }
+    eprintln!("throttled: idle {idle:?}, loaded rounds {rounds:?}");
+    assert!(
+        rounds.last().is_some_and(|(_, loaded, _)| loaded.throttled),
+        "the spinners hold the pod at its limit in no round: {rounds:#?}"
+    );
     let cut = Limits {
         wall_ms: 300,
         ..limits()
