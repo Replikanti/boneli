@@ -3063,16 +3063,16 @@
    "title": "Twenty replica: lint and typecheck in the fix gate",
    "epic": null,
    "order": 120,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "f614616c",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 365,
    "note": "",
-   "updated_at": "2026-12-18T14:38:31+00:00",
+   "updated_at": "2026-12-18T16:00:24+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3875,14 +3875,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T01:29:38+00:00",
-   "issue": 16,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "aaca5fc2",
-   "note": null
-  },
-  {
    "at": "2026-12-18T01:32:35+00:00",
    "issue": 349,
    "from": null,
@@ -4273,6 +4265,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #364 open"
+  },
+  {
+   "at": "2026-12-18T16:00:24+00:00",
+   "issue": 291,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "f614616c",
+   "note": null
   }
  ],
  "open": [
@@ -4309,7 +4309,7 @@
   360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T15:42:42+00:00",
+ "updated_at": "2026-12-18T16:00:24+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
