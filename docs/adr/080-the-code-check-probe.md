@@ -525,7 +525,7 @@ its version.
      check is clean. The rest is in ADR-084's known limits; #314 takes
      those for files the fix adds, fixes over the cap, files the fix does
      not change and a red or broken base, and the others close as they
-     state.
+     state. ADR-091 takes those four, within its own known limits.
   2. **A check built for the plants (T4)** passes, and one that draws its
      outcome at random does in one probe of four (D4). The plant texts are
      public: they are in this repository. A command that implements

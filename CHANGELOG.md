@@ -2927,6 +2927,49 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `boneli-data-postgres` contract and forms tests run as a role without
   superuser, and the replicas' driver times the lock and session end and
   requires `postgres|f` as the one login role.
+- The per-fix probe closes its gaps (#314 part 2, ADR-091): a missed file
+  the fix adds gets a base pod that creates it as a file of its plants
+  alone (`check_probe::plant_only`); above the cap the aggregate pod is
+  gone, and 4 places drawn by `place_order` under an id the verifier
+  draws from its new `Ids` after F2 get a pod each
+  (`ReplicaVerifier::new(git, replica, ids, config)`); the free pods
+  under the cap probe unchanged files, first every file a changed file
+  stopped importing in a pod of its own (`dropped_targets`,
+  `dropped_pods`, `resolve_specifier`, `import_specifiers` on the base
+  side, `certain_imports` on the fix's side, which stops at the first
+  byte a lexer without a parse may misread, so a decoy in the fix's text
+  never keeps a target), then one importer of a changed file found in
+  `scan_order`, the two within `MAX_IMPORTER_READS` reads together; more
+  dropped targets than the free slots make every probed check
+  `Unknown(TooManyDropped)` with no probe pod, so the fix does not pass
+  (review run 1 of PR #336), and so does one the place rules refuse
+  (`Unknown(DroppedUnplantable)`, `check_probe::covers`); a file the fix
+  adds makes every unchanged file it may take an import's resolution
+  from a dropped target too, and a script it adds beneath an `@scope`
+  folder, which may take that package's name, gives
+  `Unknown(DroppedUnplantable)`; `resolve_specifier` knows `tsc`'s
+  declaration names (`.d.ts`, `.d.mts`, `.d.cts`, `candidate_names`),
+  and a relative import that resolves to several files drops each
+  (review run 2 of PR #336); the fix keeps a base specifier only by the
+  same string or by the one file it may load, every other file it may
+  match is dropped, package names resolve through the base's
+  `package.json` files (`check_probe::Manifest`), and a dropped import of
+  the repository's own that names no file gives
+  `Unknown(DroppedUnplantable)` (review run 3 of PR #336), as does every
+  dropped Node subpath import (`#x`), which only a manifest's `imports`
+  maps, and the `package.json` reads, the dropped targets and the scan
+  share the one budget with checked arithmetic (QA of review run 3);
+  base pods open on a
+  red or broken base too, where a planted file the check's whole output
+  names fails the gate (`SwitchedOff` with `basis: Named`). `NotRead`
+  counts changed places only; an unchanged miss claims nothing unless
+  the base pod reads it. `output_names` also counts `file://` before a
+  root, as `node` names an ES module. From the Cal.diy measurements on
+  both legs (ADR-091 accepted, its Record): the cap stays 4,
+  `MAX_IMPORTER_READS` is 3,670 (72.3 s over a slowest read of 19.7 ms)
+  and `replicas/cal-diy.toml`'s lint runs with
+  `--max-diagnostics=1889` (8 MiB / 8 over 555 B per diagnostic), so
+  Biome names a red base's planted file past 18 base errors.
 
 - `boneli-cli` with the binary `boneli` (ADR-093, #32 part 1) and its
   first command, `boneli check --config <file>`: it reads the
@@ -2974,6 +3017,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `replica-acceptance` jobs may take 180 minutes (120 before): Cal.diy
+  took 46.5 to 86.3 minutes with ADR-091's per-fix probe cases (#314).
 - The gates read every pod through `Replica::export_with_skipped` (#305
   part 2, ADR-089) and judge the nodes the export skips (empty folders,
   FIFOs, sockets, devices) as additions of the open: R2, R3 and R5 in
@@ -2991,6 +3036,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   base opens list the same nodes on both replicas and legs (Cal.diy one
   empty `.vite-temp`, Documenso none; M2), and 26 of 26 planted cells per
   leg are refused by R2 (M3).
+- The run log format goes to version 6 (ADR-091, D7):
+  `SwitchedOff` carries `basis` (`Exit` or `Named`), `TooManyPlaces`
+  carries `places` and `probed`, and `Unknown` may carry the causes
+  `TooManyDropped` and `DroppedUnplantable`; a version 5 log is refused
+  by its version. The report says which evidence failed a fix, how many
+  places were sampled and when the fix dropped more imports than the
+  probe could plant or one it cannot plant.
 - The build log format goes to version 2 (ADR-080, D8): it adds
   `ChecksProbed`, and a version 1 log is refused by its version. A build
   log holds at most 194 events (162 before), and the longest

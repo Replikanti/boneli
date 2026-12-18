@@ -70,14 +70,31 @@ pub enum CodeCheckStatus {
 pub enum CodeCheckFailure {
     /// Findings on the base with the fix, on a clean base (ADR-075, D3).
     Findings,
-    /// Clean with the fix on a clean base, and the probe showed that the
-    /// fix stopped the check reading a changed file it reads on the base.
+    /// Clean with the fix, and the probe showed that the fix stopped the
+    /// check reading a file it reads on the base: a file the fix changes,
+    /// adds or leaves as it is (ADR-084, D5; ADR-091, D6).
     SwitchedOff {
-        /// The changed files planted on the base because the check did not
-        /// read them with the fix; it reads at least one of them on the
-        /// base (ADR-084, D4).
+        /// The files planted on the base because the check did not read
+        /// them with the fix: with [`SwitchBasis::Exit`] it read at least
+        /// one of them on the base, with [`SwitchBasis::Named`] each
+        /// (ADR-084, D4; ADR-091, D6).
         missed: NonZeroU32,
+        /// What showed that the check read them on the base.
+        basis: SwitchBasis,
     },
+}
+
+/// What showed that a check read on the base a file it did not read with
+/// the fix (ADR-091, D6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SwitchBasis {
+    /// The check was clean in pod B, and with the plants on the base it
+    /// reported findings: it read at least one of the missed files there.
+    Exit,
+    /// The check had findings or broke in pod B, and its whole output in
+    /// the base pod named each of the missed files at a diagnostic
+    /// location (ADR-091, D2).
+    Named,
 }
 
 /// Why the gate could not tell a declared code check's result (ADR-084,
@@ -89,6 +106,17 @@ pub enum UnknownCause {
     Outcomes,
     /// A run of the per-fix probe was broken.
     ProbeBroken,
+    /// The fix stopped importing more unchanged files than the per-fix
+    /// probe has pods left for, or than its read bound lets it read: it
+    /// plants every such file in a pod of its own or none, so it opened
+    /// none (ADR-091, D4 and D5).
+    TooManyDropped,
+    /// The fix stopped importing, or took an import's resolution away
+    /// from, an unchanged file of a probed check's family that the place
+    /// rules refuse, or dropped an import of the repository's own or added
+    /// a script at a package's name, whose file the probe cannot tell: it
+    /// cannot plant that file, so it opened no pod (ADR-091, D4).
+    DroppedUnplantable,
 }
 
 /// Why a code check is `NotConfigured` for a fix (ADR-084, D5).
@@ -124,13 +152,43 @@ pub enum NotConfiguredReason {
         /// The changed files planted.
         places: NonZeroU32,
     },
-    /// More places than the probe plants one pod each; the one pod with
-    /// every place planted makes no claim per file.
-    TooManyPlaces {
-        /// The changed files that are a place for the lint or the
-        /// typecheck, each once: what the cap counts (ADR-084, D3).
-        places: NonZeroU32,
-    },
+    /// More places than the probe plants one pod each: it planted a sample
+    /// a fresh id drew, one pod each, and the check read every sampled
+    /// place, which claims nothing about the others (ADR-091, D3).
+    TooManyPlaces(Sample),
+}
+
+/// The counts of [`NotConfiguredReason::TooManyPlaces`] (ADR-091, D3): the
+/// changed files that are a place for the lint or the typecheck, each
+/// once, as the cap counts them, and how many of them the sample probed,
+/// fewer than all, since a probe that planted every place is no sample.
+/// One checked value, as [`Misses`], so the gate, the in-memory store and
+/// the run log's decoder accept exactly the same counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Sample {
+    places: NonZeroU32,
+    probed: NonZeroU32,
+}
+
+impl Sample {
+    /// The counts, or `None` when `probed` is not below `places`.
+    pub const fn new(places: NonZeroU32, probed: NonZeroU32) -> Option<Sample> {
+        if probed.get() < places.get() {
+            Some(Sample { places, probed })
+        } else {
+            None
+        }
+    }
+
+    /// The changed files the cap counted.
+    pub const fn places(self) -> NonZeroU32 {
+        self.places
+    }
+
+    /// Those the sample probed, fewer than [`Sample::places`].
+    pub const fn probed(self) -> NonZeroU32 {
+        self.probed
+    }
 }
 
 /// The counts of [`NotConfiguredReason::NotRead`] (ADR-084, D5 row 3):
@@ -506,18 +564,31 @@ pub(crate) fn every_code_check_status() -> Vec<CodeCheckStatus> {
     let mut all = Vec::new();
     for n in [NonZeroU32::MIN, NonZeroU32::MAX] {
         all.push(S::Passed { places: n });
-        all.push(S::Failed(CodeCheckFailure::SwitchedOff { missed: n }));
+        for basis in [SwitchBasis::Exit, SwitchBasis::Named] {
+            all.push(S::Failed(CodeCheckFailure::SwitchedOff {
+                missed: n,
+                basis,
+            }));
+        }
         all.push(S::NotConfigured(R::Unprobeable { files: n }));
         all.push(S::NotConfigured(R::NotRead(
             Misses::new(n, n).expect("missed equal to places"),
         )));
         all.push(S::NotConfigured(R::SetupChangedPlace { places: n }));
-        all.push(S::NotConfigured(R::TooManyPlaces { places: n }));
+    }
+    // A sample: the fewest places and the most, one fewer probed.
+    for (places, probed) in [(2, 1), (u32::MAX, u32::MAX - 1)] {
+        let n = |v: u32| NonZeroU32::new(v).expect("not 0");
+        all.push(S::NotConfigured(R::TooManyPlaces(
+            Sample::new(n(places), n(probed)).expect("probed below places"),
+        )));
     }
     all.extend([
         S::Failed(CodeCheckFailure::Findings),
         S::Unknown(UnknownCause::Outcomes),
         S::Unknown(UnknownCause::ProbeBroken),
+        S::Unknown(UnknownCause::TooManyDropped),
+        S::Unknown(UnknownCause::DroppedUnplantable),
         S::NotConfigured(R::NotDeclared),
         S::NotConfigured(R::NotProbed),
         S::NotConfigured(R::NoPlace),
@@ -836,7 +907,7 @@ mod tests {
     #[test]
     fn fix_gate_maps_code_check_statuses() {
         let all = every_code_check_status();
-        assert_eq!(all.len(), 18);
+        assert_eq!(all.len(), 22);
         for field in [FixCheck::Lint, FixCheck::Typecheck] {
             for status in all.iter().copied() {
                 let mut checks = passing();
@@ -860,7 +931,10 @@ mod tests {
         }
         // A switched-off lint fails before an unknown typecheck.
         let checks = FixChecks {
-            lint: CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed: ONE }),
+            lint: CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+                missed: ONE,
+                basis: SwitchBasis::Named,
+            }),
             typecheck: CodeCheckStatus::Unknown(UnknownCause::ProbeBroken),
             ..passing()
         };
@@ -888,6 +962,29 @@ mod tests {
             assert_eq!(got.is_some(), built, "{places} {missed}");
             if let Some(m) = got {
                 assert_eq!((m.places().get(), m.missed().get()), (places, missed));
+            }
+        }
+    }
+
+    /// `TooManyPlaces`' counts: `probed` below `places` is built, equal
+    /// or above is refused (a probe of every place is no sample), at the
+    /// smallest and the largest counts (ADR-091, D3).
+    #[test]
+    fn sample_refuses_probing_every_place() {
+        let n = |v: u32| NonZeroU32::new(v).expect("not 0");
+        for (places, probed, built) in [
+            (2, 1, true),
+            (5, 4, true),
+            (5, 5, false),
+            (5, 6, false),
+            (1, 1, false),
+            (u32::MAX, u32::MAX - 1, true),
+            (u32::MAX, u32::MAX, false),
+        ] {
+            let got = Sample::new(n(places), n(probed));
+            assert_eq!(got.is_some(), built, "{places} {probed}");
+            if let Some(s) = got {
+                assert_eq!((s.places().get(), s.probed().get()), (places, probed));
             }
         }
     }

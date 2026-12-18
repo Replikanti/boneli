@@ -38,7 +38,7 @@ use crate::error::DomainError;
 use crate::event::{EventKind, RunEvent, TriageVerdict};
 use crate::gate::{
     CheckStatus, CitationStatus, CodeCheckFailure, CodeCheckStatus, FixChecks, Misses,
-    NotConfiguredReason, PatchCheck, TestStatus, UnknownCause,
+    NotConfiguredReason, PatchCheck, Sample, SwitchBasis, TestStatus, UnknownCause,
 };
 use crate::patch::{PatchLimits, PatchVerdict, PatchViolation, TestDisabling, UnreadablePath};
 use crate::patch_path::ForbiddenClass;
@@ -476,10 +476,20 @@ const fn count(n: u32) -> NonZeroU32 {
 // One value of each case and reason of a code check (ADR-084, D6); the
 // default path's `Passed` is in `passing_checks`.
 const FINDINGS: CodeCheckStatus = CodeCheckStatus::Failed(CodeCheckFailure::Findings);
-const SWITCHED_OFF: CodeCheckStatus =
-    CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed: count(2) });
+const SWITCHED_OFF: CodeCheckStatus = CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+    missed: count(2),
+    basis: SwitchBasis::Exit,
+});
+const SWITCHED_OFF_NAMED: CodeCheckStatus =
+    CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+        missed: count(1),
+        basis: SwitchBasis::Named,
+    });
 const OUTCOMES: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::Outcomes);
 const PROBE_BROKEN: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::ProbeBroken);
+const TOO_MANY_DROPPED: CodeCheckStatus = CodeCheckStatus::Unknown(UnknownCause::TooManyDropped);
+const DROPPED_UNPLANTABLE: CodeCheckStatus =
+    CodeCheckStatus::Unknown(UnknownCause::DroppedUnplantable);
 const NOT_DECLARED: CodeCheckStatus =
     CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared);
 const NOT_PROBED: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotProbed);
@@ -494,8 +504,12 @@ const NOT_READ: CodeCheckStatus = CodeCheckStatus::NotConfigured(NotConfiguredRe
 ));
 const SETUP_CHANGED: CodeCheckStatus =
     CodeCheckStatus::NotConfigured(NotConfiguredReason::SetupChangedPlace { places: count(2) });
-const TOO_MANY: CodeCheckStatus =
-    CodeCheckStatus::NotConfigured(NotConfiguredReason::TooManyPlaces { places: count(5) });
+const TOO_MANY: CodeCheckStatus = CodeCheckStatus::NotConfigured(
+    NotConfiguredReason::TooManyPlaces(match Sample::new(count(5), count(4)) {
+        Some(sample) => sample,
+        None => panic!("4 probed of 5 places"),
+    }),
+);
 
 fn scenario(name: &'static str, events: Vec<RunEvent>) -> Scenario {
     Scenario {
@@ -880,7 +894,16 @@ pub fn all() -> Vec<Scenario> {
         // Every other case and reason of a code check (ADR-084, D6).
         scenario(
             "fix-lint-switched-off",
-            with(head(8), vec![verified(lint(SWITCHED_OFF), JOB)]),
+            with(
+                head(8),
+                vec![verified(
+                    fix_checks(|c| {
+                        c.lint = SWITCHED_OFF;
+                        c.typecheck = SWITCHED_OFF_NAMED;
+                    }),
+                    JOB,
+                )],
+            ),
         ),
         scenario(
             "fix-lint-outcomes-unknown",
@@ -889,6 +912,14 @@ pub fn all() -> Vec<Scenario> {
         scenario(
             "fix-typecheck-probe-broken",
             with(head(8), vec![verified(typecheck(PROBE_BROKEN), JOB)]),
+        ),
+        scenario(
+            "fix-typecheck-too-many-dropped",
+            with(head(8), vec![verified(typecheck(TOO_MANY_DROPPED), JOB)]),
+        ),
+        scenario(
+            "fix-lint-dropped-unplantable",
+            with(head(8), vec![verified(lint(DROPPED_UNPLANTABLE), JOB)]),
         ),
         scenario(
             "fix-typecheck-not-probed",
@@ -2282,6 +2313,16 @@ mod tests {
                 j(7),
             ),
             x(
+                "fix-typecheck-too-many-dropped",
+                fix_unsure(FixCheck::Typecheck),
+                j(7),
+            ),
+            x(
+                "fix-lint-dropped-unplantable",
+                fix_unsure(FixCheck::Lint),
+                j(7),
+            ),
+            x(
                 "fix-typecheck-not-probed",
                 delivered(typecheck(NOT_PROBED)),
                 j(7),
@@ -2579,9 +2620,18 @@ mod tests {
         match status {
             CodeCheckStatus::Passed { .. } => (0, 0),
             CodeCheckStatus::Failed(CodeCheckFailure::Findings) => (1, 0),
-            CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { .. }) => (1, 1),
+            CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+                basis: SwitchBasis::Exit,
+                ..
+            }) => (1, 1),
+            CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+                basis: SwitchBasis::Named,
+                ..
+            }) => (1, 2),
             CodeCheckStatus::Unknown(UnknownCause::Outcomes) => (2, 0),
             CodeCheckStatus::Unknown(UnknownCause::ProbeBroken) => (2, 1),
+            CodeCheckStatus::Unknown(UnknownCause::TooManyDropped) => (2, 2),
+            CodeCheckStatus::Unknown(UnknownCause::DroppedUnplantable) => (2, 3),
             CodeCheckStatus::NotConfigured(reason) => (
                 3,
                 match reason {
@@ -2591,7 +2641,7 @@ mod tests {
                     R::Unprobeable { .. } => 3,
                     R::NotRead(_) => 4,
                     R::SetupChangedPlace { .. } => 5,
-                    R::TooManyPlaces { .. } => 6,
+                    R::TooManyPlaces(_) => 6,
                 },
             ),
         }
@@ -2615,7 +2665,7 @@ mod tests {
             .into_iter()
             .map(shape)
             .collect();
-        assert_eq!(every.len(), 12);
+        assert_eq!(every.len(), 15);
         assert_eq!(seen, every);
     }
 
@@ -2623,11 +2673,11 @@ mod tests {
     fn expectations_and_scenarios_are_a_bijection() {
         let scenarios: Vec<&str> = all().iter().map(|s| s.name).collect();
         let expected: Vec<&str> = expectations().iter().map(|e| e.name).collect();
-        assert_eq!(scenarios.len(), 85);
+        assert_eq!(scenarios.len(), 87);
         assert_eq!(scenarios.len(), expected.len());
         let a: BTreeSet<&str> = scenarios.into_iter().collect();
         let b: BTreeSet<&str> = expected.into_iter().collect();
-        assert_eq!(a.len(), 85, "scenario names are unique");
+        assert_eq!(a.len(), 87, "scenario names are unique");
         assert_eq!(a, b);
     }
 
@@ -3142,7 +3192,7 @@ mod tests {
     #[test]
     fn every_answered_agent_job_has_one_entry() {
         let traces = traces();
-        assert_eq!(traces.len(), 85);
+        assert_eq!(traces.len(), 87);
         for (scenario, trace) in traces {
             let name = scenario.name;
             let want: Vec<JobTranscript> = trace

@@ -710,7 +710,7 @@ fn hide_tokens(detail: &str, counted: &[Counted]) -> String {
 
 /// FNV-1a over `parts`, each closed by a 0xff byte: the pick of a place by
 /// a fresh id, the same on every replay (ADR-004, D5).
-fn fnv(parts: &[&[u8]]) -> u64 {
+pub(crate) fn fnv(parts: &[&[u8]]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for part in parts {
         for byte in part.iter().chain(&[0xff]) {

@@ -483,18 +483,26 @@ and the gate `FixCheckFailed(Lint)`).
      typecheck: TS2345), through an unlisted file, is not caught; no
      plant covers every rule. Closure: ADR-075 D1's names and
      `config_paths` (ADR-075 known limit 3).
+     ADR-091 leaves this as it is (its known limit 4).
   2. **A file the fix adds has no base reference**, so a switch-off that
      hides only added files reads as `NotRead`, never `SwitchedOff`.
      Closure: #314 (gap 1), with the port change that lets
      `probe_checks` create a file the workspace lacks.
+     ADR-091 D1 closes it: the base pod creates the added file as a file
+     of its plants alone, padded to the planted fix's size.
   3. **Above 4 places no per-file claim is made**, and a narrow
      switch-off hidden behind read decoys reads as `TooManyPlaces`.
      Closure: #314 (gap 2, sampling places above the cap).
+     ADR-091 D3 replaces the aggregate pod with 4 places drawn by an id
+     made after F2, each in a pod of its own, so a narrowed file among N
+     places is caught with probability 4/N.
   4. **Probe pods run the fix's setup without ADR-079's comparison**; a
      setup the fix changes that behaves differently in F and in a probe
      pod can mislead an after-setup check's probe. On Cal.diy no fix can
      change setup's files (ADR-075 known limit 4 (a)).
+     ADR-091 leaves this as it is (its known limit 4).
   5. **A check built for the plants** passes (ADR-080 known limit 2).
+     ADR-091 leaves this as it is (its known limit 4).
   6. **Files the fix does not change are never probed.** A fix can change
      a function in X and, through a file that is neither a refused name
      nor in the check's `config_paths`, make the typecheck skip an
@@ -502,12 +510,19 @@ and the gate `FixCheckFailed(Lint)`).
      reported, so the check reads `Passed`. The `Passed` label and D6
      therefore claim only that the check was clean and read every changed
      file it could be probed in. Closure: #314 (gap 3).
+     ADR-091 D4 narrows it to the unchanged files it does not probe: the
+     files a changed file stopped importing and one importer of a changed
+     file take the free pods, and one read on the base and missed with
+     the fix fails the gate as `SwitchedOff`.
   7. **A base where the check is already red or broken has no base
      reference** (D4), so a switch-off on it reads as `NotRead`, never
      `SwitchedOff`: a fix that clears the base's finding and also stops
      the check reading a file it changes passes the gate, as every
      `NotConfigured` check does.
      Closure: #314 (gap 4).
+     ADR-091 D6 closes it where the check's whole output in the base pod
+     names the planted file (`SwitchedOff` with `basis: Named`); a tool
+     that prints no path keeps `NotRead` (ADR-091 known limit 1).
 - **A false `SwitchedOff` costs a good fix** (Context). Known route: an
   honest fix that makes tsc stop reaching a file outside every project's
   `include` by removing its only import while editing it; rare and

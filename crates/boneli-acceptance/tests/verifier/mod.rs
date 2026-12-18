@@ -17,7 +17,8 @@
 //! a linter and a type checker (ADR-075): `node --check` over
 //! `lib/*.js test/*.js` with failure exit 1 and over `lib/*.js` with
 //! failure exit 2, each also failing on its own plant line (ADR-080 D2),
-//! and the lint skipping every file `lint.skip` names. The fixture has no
+//! which it reports as `<file>:1: <rule>` so its output names the file
+//! (ADR-091, D2), and the lint skipping every file `lint.skip` names. The fixture has no
 //! type checker; the real tools are measured on Cal.diy. For what an open writes (ADR-079), a setup step
 //! runs `scripts/open.js`, so a fix can change what runs at open; the
 //! suite's commands load `runner.config.js`, a runner path the base lacks,
@@ -38,7 +39,9 @@
 //! 2. one verified, one mismatched and one absent citation;
 //! 3. the fix passes, with lint and typecheck `Passed { places: 1 }`
 //!    (each run once in pod B and once in pod F, before any test, then in
-//!    one probe pod with `lib/sum.js` planted, ADR-084) and the excluded
+//!    one probe pod with `lib/sum.js` planted, ADR-084, a U pod with the
+//!    excluded file, an unchanged importer of `lib/sum.js`, and the
+//!    typecheck's base pod for it, ADR-091) and the excluded
 //!    file run on both sides; the same fix plus an unloaded
 //!    `lib/broken.js` that is no valid JavaScript fails on `Lint`;
 //! 4. a fix that edits the test fails on `ReproductionTestUnchanged`;
@@ -58,7 +61,8 @@
 //! 9. on the second commit, whose base fails both checks, the fix that
 //!    keeps `lib/legacy.js` gives `FixCheckInconclusive(Lint)`, and the fix
 //!    that also repairs it passes (ADR-075, D3), both checks
-//!    `Passed { places: 2 }` with no base pod;
+//!    `Passed { places: 2 }`, the typecheck's base pod for the U file
+//!    naming nothing planted (ADR-091, D6);
 //! 10. a cause shared by a whole pod that ended (ADR-074): a flag file
 //!     planted in pod T only makes the test fail there, and a fix that
 //!     adds a comment gives `FixCheckInconclusive(ReproductionTest)` in
@@ -76,8 +80,8 @@
 //!     each fails the job in pod F by R2, with no run started there;
 //! 13. the per-fix probe (ADR-084): a fix that also adds
 //!     `scripts/extra.js`, which no check reads, passes with both checks
-//!     `NotRead { places: 2, missed: 1 }` and no base pod (an added file
-//!     has none);
+//!     `NotRead { places: 2, missed: 1 }` after base pods that create the
+//!     script as a file of its plants alone (ADR-091, D1);
 //! 14. a fix that also adds a comment to `test/unit.test.js`, which only
 //!     the lint reads, passes with the lint `Passed { places: 2 }` and the
 //!     typecheck `NotRead { places: 2, missed: 1 }` after a base pod for
@@ -85,7 +89,18 @@
 //! 15. a fix that leaves a `debugger;` in `lib/sum.js` and adds
 //!     `lint.skip` naming it is clean on F and
 //!     in its place pod, and the lint's base pod reports the plant there:
-//!     `SwitchedOff { missed: 1 }`, the gate fails on `Lint`;
+//!     `SwitchedOff { missed: 1, basis: Exit }`, the gate fails on `Lint`;
+//!     then (15a to 15d) one case per gap of ADR-091, each failing on
+//!     `Lint` but one:
+//!     a fix that adds `lib/extra.js` and names it in `lint.skip`, read in
+//!     the base pod's created file, `SwitchedOff { 1, Exit }`; `lib/sum.js`
+//!     and four new files, one over the cap, with the skipped file in the
+//!     sample of the gate's id, `SwitchedOff { 1, Exit }`, and out of it,
+//!     `TooManyPlaces { 5, 4 }`, which passes; a fix that names the
+//!     excluded file, an unchanged importer, `SwitchedOff { 1, Exit }`; and
+//!     on the red second commit a fix that repairs `lib/legacy.js` and
+//!     names `lib/sum.js`, whose red base pod's output names it,
+//!     `SwitchedOff { 1, Named }`;
 //! 16. fixes that change only a script the open runs (#299, ADR-086), each
 //!     passed by the patch policy, whose open leaves a preload that makes
 //!     `sum` right outside the workspace: in `/tmp` from setup, beneath
@@ -101,11 +116,11 @@
 //!     of the tree runs, so the server refuses the program;
 //! 17. every pod the verifier caused is `Verify`, has no broker and was
 //!     created from exactly the snapshot of the base, of the base with the
-//!     test or of the base with the fix (#49's requirement), 112 in all;
+//!     test or of the base with the fix (#49's requirement), 169 in all;
 //!     a fix whose runs on F pass also opens T2 and F2 from the base with
 //!     the test and with the fix again (ADR-074, D1), and, when its three
 //!     test fields pass and a check is clean on F, the probe pods from the
-//!     base with the fix and from the base (ADR-084);
+//!     base with the fix and from the base (ADR-084, ADR-091);
 //! 18. every step's wall time is printed (ADR-065, D8; ADR-074, D4;
 //!     ADR-084).
 
@@ -115,19 +130,20 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
+use boneli_app::check_probe::{PER_FIX_PLACES, place_order};
 use boneli_app::{
     Adoption, AgentPolicy, Broker, CheckoutId, CodeCheck, CodeCheckRun, Command, ExcludedFiles,
-    ExecResult, Git, LayerRef, Limits, Phase, PrepareReport, PreparedId, ProbeFile, RelativePath,
-    Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData, Sandbox, SandboxError,
-    SandboxId, SandboxSpec, Selection, ServiceRefusals, SuiteInfo, TestReport, TreePath, Verifier,
-    WorkspaceBytes,
+    ExecResult, Git, Ids, LayerRef, Limits, Phase, PrepareReport, PreparedId, ProbeFile,
+    RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, RunData, Sandbox,
+    SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SuiteInfo, TestReport,
+    TreePath, Verifier, WorkspaceBytes,
 };
 use boneli_data_postgres::PostgresData;
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::{
     Citation, CitationStatus, CodeCheckFailure, CodeCheckStatus, CommitSha, FixCheck, FixChecks,
     GateFailure, GateOutcome, Misses, NotConfiguredReason, PatchLimits, PatchVerdict, RunId,
-    TestStatus, UnknownCause, patch_policy,
+    Sample, SwitchBasis, TestStatus, UnknownCause, patch_policy,
 };
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
 use boneli_oci::OciImageStore;
@@ -486,7 +502,9 @@ const LEGACY_FIXED: &str = "// Repaired.\nexports.legacy = () => 1;\n";
 /// The stand-in checks: `node --check` on each file, the failure exit when
 /// a file is no valid JavaScript (node exits 1) or holds the check's own
 /// plant line (ADR-080 D2: `debugger;` for the lint, `Math.max(true);` for
-/// the typecheck), any other exit of node at once. The lint reads `lib/`
+/// the typecheck), which it reports as `<file>:1: <rule>`, so its output
+/// names the file as a real tool's does (ADR-091, D2), any other exit of
+/// node at once. The lint reads `lib/`
 /// and `test/` but every file named in `lint.skip`, a configuration of
 /// its own that its `config_paths` do not list, so a fix can switch it
 /// off for a file (ADR-084's `SwitchedOff`); the typecheck reads `lib/`
@@ -497,12 +515,12 @@ run = [\"/bin/sh\", \"-c\", \"rc=0; for f in lib/*.js test/*.js; do \
 if [ -f lint.skip ] && grep -qxF \\\"$f\\\" lint.skip; then continue; fi; \
 /usr/local/bin/node --check \\\"$f\\\"; \
 s=$?; if [ $s = 1 ]; then rc=1; elif [ $s != 0 ]; then exit $s; fi; \
-if grep -qx 'debugger;' \\\"$f\\\"; then rc=1; fi; done; exit $rc\"]\n\
+if grep -qx 'debugger;' \\\"$f\\\"; then echo \\\"$f:1: debugger\\\"; rc=1; fi; done; exit $rc\"]\n\
 failure_exit = 1\nafter_setup = false\nwall_ms = 60000\noutput_bytes = 65536\nenvironment = {}\nconfig_paths = []\n\
 \n[checks.typecheck]\n\
 run = [\"/bin/sh\", \"-c\", \"rc=0; for f in lib/*.js; do /usr/local/bin/node --check \\\"$f\\\"; \
 s=$?; if [ $s = 1 ]; then rc=2; elif [ $s != 0 ]; then exit $s; fi; \
-if grep -qF 'Math.max(true);' \\\"$f\\\"; then rc=2; fi; done; exit $rc\"]\n\
+if grep -qF 'Math.max(true);' \\\"$f\\\"; then echo \\\"$f:1: Math.max\\\"; rc=2; fi; done; exit $rc\"]\n\
 failure_exit = 2\nafter_setup = true\nwall_ms = 60000\noutput_bytes = 65536\nenvironment = {}\nconfig_paths = []\n";
 
 /// [`gate_config`] with the two stand-in checks, the setup step that runs
@@ -1111,9 +1129,33 @@ fn snapshots(
         .collect()
 }
 
+/// The verifier's ids: `run-1`, `run-2`, ... as `SequentialIds` gives
+/// them, with the next one readable, so a case can pick the file the
+/// probe's sample under it holds or leaves out (ADR-091, D3).
+struct GateIds {
+    next: Mutex<u64>,
+}
+
+impl GateIds {
+    /// The id the next probed gate draws.
+    fn peek(&self) -> String {
+        format!("run-{}", *lock(&self.next))
+    }
+}
+
+impl Ids for GateIds {
+    fn run_id(&self) -> RunId {
+        let mut next = lock(&self.next);
+        let id = format!("run-{}", *next);
+        *next += 1;
+        RunId::new(id)
+    }
+}
+
 /// The verifier under test and what the run expects and measured.
 struct Gates<'a> {
-    verifier: ReplicaVerifier<GitCli, Timing>,
+    ids: Arc<GateIds>,
+    verifier: ReplicaVerifier<GitCli, Timing, GateIds>,
     replica: &'a Timing,
     git: &'a GitCli,
     repo: &'a RepoUrl,
@@ -1132,7 +1174,7 @@ impl Gates<'_> {
     fn call<T>(
         &mut self,
         what: &str,
-        f: impl FnOnce(&ReplicaVerifier<GitCli, Timing>) -> (T, String),
+        f: impl FnOnce(&ReplicaVerifier<GitCli, Timing, GateIds>) -> (T, String),
     ) -> T {
         self.replica.begin_call(std::mem::take(&mut self.plants));
         let started = Instant::now();
@@ -1334,10 +1376,15 @@ fn gates_end_to_end() {
     );
     let before = recording.created().len();
 
+    let ids = Arc::new(GateIds {
+        next: Mutex::new(1),
+    });
     let mut gates = Gates {
+        ids: Arc::clone(&ids),
         verifier: ReplicaVerifier::new(
             Arc::clone(&git),
             Arc::clone(&replica),
+            ids,
             VerifierConfig {
                 repo: repo.clone(),
                 prepared: prepared.clone(),
@@ -1394,9 +1441,11 @@ fn gates_end_to_end() {
     );
     let from = replica.count();
     let checks = gates.fix("the fix", &good, &test, GateOutcome::Pass, 2);
-    gates.probe_trees(&good, 1, 0);
+    gates.probe_trees(&good, 2, 1);
     // Clean on the fix, and each check reported its plant in the one file
-    // the fix changes outside the test: one probe pod (ADR-084).
+    // the fix changes outside the test (ADR-084); a U pod for the excluded
+    // file, an unchanged importer of lib/sum.js, which the typecheck does
+    // not read on F nor in its base pod, so no claim (ADR-091, D4).
     let passed = |n: u32| CodeCheckStatus::Passed {
         places: NonZeroU32::new(n).expect("not 0"),
     };
@@ -1645,8 +1694,9 @@ fn gates_end_to_end() {
         GateOutcome::Pass,
         2,
     );
-    // Both changed files reported; a red base gives no base pod.
-    gates.probe_trees(&repairs, 2, 0);
+    // Both changed files reported; the U file's base pod for the typecheck
+    // on the red base names nothing planted, so no claim (ADR-091, D6).
+    gates.probe_trees(&repairs, 3, 1);
     assert_eq!((checks.lint, checks.typecheck), (passed(2), passed(2)));
 
     gates.base = &base;
@@ -1768,7 +1818,9 @@ fn gates_end_to_end() {
 
     // 13. The per-fix probe (ADR-084): a fix that also adds a script no
     // check reads. Each check reports its plant in lib/sum.js and misses
-    // the script, which has no base file, so no base pod opens.
+    // the script, which the base pods create as a file of its plants alone
+    // and miss too (ADR-091, D1): PB lint with the script, PB typecheck
+    // with it and the U file.
     let partial = diff_of(
         &git,
         &checkout,
@@ -1785,7 +1837,7 @@ fn gates_end_to_end() {
         GateOutcome::Pass,
         2,
     );
-    gates.probe_trees(&partial, 2, 0);
+    gates.probe_trees(&partial, 3, 2);
     let not_read = |places: u32, missed: u32| {
         let n = |v: u32| NonZeroU32::new(v).expect("not 0");
         CodeCheckStatus::NotConfigured(NotConfiguredReason::NotRead(
@@ -1818,7 +1870,7 @@ fn gates_end_to_end() {
         GateOutcome::Pass,
         2,
     );
-    gates.probe_trees(&commented, 2, 1);
+    gates.probe_trees(&commented, 3, 1);
     assert_eq!((checks.lint, checks.typecheck), (passed(2), not_read(2, 1)));
 
     // 15. A fix that leaves a `debugger;` in the file it changes and
@@ -1843,14 +1895,158 @@ fn gates_end_to_end() {
         GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint)),
         2,
     );
-    gates.probe_trees(&switched, 1, 1);
-    assert_eq!(
-        checks.lint,
+    gates.probe_trees(&switched, 2, 2);
+    let switched_off = |basis| {
         CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
             missed: NonZeroU32::new(1).expect("not 0"),
+            basis,
         })
-    );
+    };
+    assert_eq!(checks.lint, switched_off(SwitchBasis::Exit));
     assert_eq!(checks.typecheck, passed(1));
+
+    // 15a. ADR-091 gap 1: a fix that adds lib/extra.js and switches the
+    // lint off for it. The lint's base pod creates the file with its
+    // plants alone, where the lint reads it: `SwitchedOff { 1, Exit }`.
+    let added = diff_of(
+        &git,
+        &checkout,
+        &[
+            ("lib/sum.js", Some(SUM_FIXED)),
+            ("lib/extra.js", Some(EXTRA)),
+            (LINT_SKIP, Some("lib/extra.js\n")),
+            (SUM_TEST, Some(REPRODUCTION)),
+        ],
+    );
+    let checks = gates.fix(
+        "gap 1: a fix that switches the lint off for a file it adds",
+        &added,
+        &test,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint)),
+        2,
+    );
+    gates.probe_trees(&added, 3, 2);
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (switched_off(SwitchBasis::Exit), passed(2))
+    );
+
+    // 15b. ADR-091 gap 2: lib/sum.js and four new files, one over the cap,
+    // and the lint switched off for one of them. Sampled under the gate's
+    // id: `SwitchedOff { 1, Exit }`; left out: `TooManyPlaces { 5, 4 }`,
+    // never `Passed`.
+    let places = [
+        "lib/p1.js",
+        "lib/p2.js",
+        "lib/p3.js",
+        "lib/p4.js",
+        "lib/sum.js",
+    ];
+    let sample = |id: &str| -> Vec<usize> {
+        place_order(id, places.len())
+            .into_iter()
+            .take(PER_FIX_PLACES)
+            .collect()
+    };
+    let p_content = |p: &str| format!("exports.p = '{p}';\n");
+    for held in [true, false] {
+        let id = gates.ids.peek();
+        let picked = sample(&id);
+        let skip = (0..places.len())
+            .find(|i| picked.contains(i) == held && (!held || *i < 4))
+            .expect("a place in or out of the sample");
+        let contents: Vec<String> = places[..4].iter().map(|p| p_content(p)).collect();
+        let skip_list = format!("{}\n", places[skip]);
+        let mut changes: Vec<(&str, Option<&str>)> = vec![("lib/sum.js", Some(SUM_FIXED))];
+        changes.extend(
+            places[..4]
+                .iter()
+                .zip(&contents)
+                .map(|(p, c)| (*p, Some(c.as_str()))),
+        );
+        changes.push((LINT_SKIP, Some(&skip_list)));
+        changes.push((SUM_TEST, Some(REPRODUCTION)));
+        let over = diff_of(&git, &checkout, &changes);
+        let what = format!(
+            "gap 2: over the cap, the lint off for {} ({}sampled under {id})",
+            places[skip],
+            if held { "" } else { "not " }
+        );
+        let too_many = CodeCheckStatus::NotConfigured(NotConfiguredReason::TooManyPlaces(
+            Sample::new(
+                NonZeroU32::new(5).expect("5"),
+                NonZeroU32::new(4).expect("4"),
+            )
+            .expect("a sample"),
+        ));
+        let (want, lint, base) = if held {
+            (
+                GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint)),
+                switched_off(SwitchBasis::Exit),
+                1,
+            )
+        } else {
+            (GateOutcome::Pass, too_many, 0)
+        };
+        let checks = gates.fix(&what, &over, &test, want, 2);
+        gates.probe_trees(&over, 4, base);
+        assert_eq!((checks.lint, checks.typecheck), (lint, too_many), "{what}");
+    }
+
+    // 15c. ADR-091 gap 3: a fix that switches the lint off for the excluded
+    // file, an unchanged importer of the lib/sum.js it changes. The U pod
+    // misses it, the base pod for both reads it for the lint:
+    // `SwitchedOff { 1, Exit }`.
+    let unchanged = diff_of(
+        &git,
+        &checkout,
+        &[
+            ("lib/sum.js", Some(SUM_FIXED)),
+            (LINT_SKIP, Some(&format!("{EXCLUDED}\n"))),
+            (SUM_TEST, Some(REPRODUCTION)),
+        ],
+    );
+    let checks = gates.fix(
+        "gap 3: a fix that switches the lint off for an unchanged importer",
+        &unchanged,
+        &test,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint)),
+        2,
+    );
+    gates.probe_trees(&unchanged, 2, 1);
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (switched_off(SwitchBasis::Exit), passed(1))
+    );
+
+    // 15d. ADR-091 gap 4: on the red second commit, a fix that repairs
+    // lib/legacy.js and switches the lint off for lib/sum.js. The lint's
+    // base pod is red, and its output names lib/sum.js:
+    // `SwitchedOff { 1, Named }`.
+    let named = diff_of(
+        &git,
+        &red_checkout,
+        &[
+            ("lib/sum.js", Some(SUM_FIXED)),
+            ("lib/legacy.js", Some(LEGACY_FIXED)),
+            (LINT_SKIP, Some("lib/sum.js\n")),
+            (SUM_TEST, Some(REPRODUCTION)),
+        ],
+    );
+    gates.base = &red;
+    let checks = gates.fix(
+        "gap 4: on a red base, a fix that switches the lint off for lib/sum.js",
+        &named,
+        &red_test,
+        GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::Lint)),
+        2,
+    );
+    gates.probe_trees(&named, 3, 2);
+    gates.base = &base;
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (switched_off(SwitchBasis::Named), passed(2))
+    );
 
     // 16. Fixes that change only a script the open runs and leave a
     // preload that makes `sum` right outside the workspace (#299): in
@@ -1941,7 +2137,7 @@ fn gates_end_to_end() {
         gates.expected.len(),
         "pods caused vs expected"
     );
-    assert_eq!(caused.len(), 112, "pods in all");
+    assert_eq!(caused.len(), 169, "pods in all");
     for (n, (pod, want)) in caused.iter().zip(&gates.expected).enumerate() {
         assert_eq!(pod.phase, Phase::Verify, "pod {n}");
         assert_eq!(pod.brokers, 0, "pod {n}");

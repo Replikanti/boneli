@@ -684,8 +684,19 @@ execs and seconds printed), once on the drawn places and once with one
 place in `packages/platform/types`, which setup compiles; then the
 per-fix probe of the fix gate (#296, ADR-084 D7) on a fix that appends
 a line comment to one file under `apps/api/v2` and one under
-`packages/app-store`: place pods P1 and P2 and one base pod for both
-checks, each timed, both checks `NotRead { places: 2, missed: 1 }`. On every
+`packages/app-store`: place pods P1 and P2, the U pods of the free slots
+and the base pods, each timed, both checks `NotRead { places: 2, missed:
+1 }`; then the cases of ADR-091 D7 (#314): a fix that adds a file no
+check reads, whose base pods create it as a file of its plants alone
+(M1, `NotRead`), a fix that drops a side-effect import, whose target is
+the first U pod (M2, `Passed`), a fix on a red base (M3, `NotRead`, its
+base pods naming nothing planted) with one `probe_checks` on that base
+whose two checks must name a planted file, and one on a base with 25
+Biome errors, printed, and the importer scan's reads over the
+candidates, each `Git::read` timed (the slowest read sets
+`MAX_IMPORTER_READS`, ADR-091 D5), and Biome's print limit on a file of
+2,000 errors, which must print 20, 30, the 1,889 of the lint's
+`--max-diagnostics` (decision A2) and all of them. On every
 replica the driver runs the gates' base-link rule on the replica's base
 links with no change, which must pass (`Judge::base_links`, ADR-088), and
 judges what each open wrote into the workspace as
@@ -707,7 +718,9 @@ output. On Twenty it names no path an open wrote or listed and none of
 what it left outside the workspace, only counts (ADR-077, D7). It needs
 about 14 GB of memory
 (13.4-13.6 GB measured on the hosted runners) and 10 GB of disk and
-takes about 28 to 40 minutes there, so `oci-acceptance` skips it. Its
+takes 46.5 to 86.3 minutes there since the per-fix probe's cases of
+ADR-091 (a `replica-acceptance` job may take 180), so `oci-acceptance`
+skips it. Its
 `replica::documenso` runs the shipped `replicas/documenso.toml`
 (Documenso at a pinned commit, ADR-068) on the same driver
 (`tests/replica/driver.rs`): the skia-canvas binary fetched on the
@@ -759,7 +772,7 @@ the real `boneli-git-cli` over a `file://` scratch repository (the host's
 `git`) and the pod adapter: the fixture project plus a planted
 off-by-one and an excluded test file, prepared once through the egress,
 then the reproduction gate, three citations and the fix gate on
-twenty-three fixes (it passes, both checks `Passed { places: 1 }` after the
+twenty-eight fixes (it passes, both checks `Passed { places: 1 }` after the
 per-fix probe, ADR-084; it edits the test; the two backstop forms after the
 patch policy passed them; it breaks only the excluded file; its second
 case exits the process after a timer, and after a microtask, which fails
@@ -780,7 +793,14 @@ with no run (ADR-089); and three fixes
 of the per-fix probe, ADR-084: one that adds a script no check reads,
 `NotRead`, one that also changes a test file only the lint reads, the
 typecheck `NotRead` after a base pod, and one that adds `lint.skip`
-naming the file it fixes, `SwitchedOff`, which fails the gate; and four
+naming the file it fixes, `SwitchedOff`, which fails the gate; and one
+case per gap of ADR-091, each `SwitchedOff`, which fails the gate, but
+one: a file the fix adds, read in the base pod's created file; lib/sum.js
+and four new files over the cap, once with the skipped file in the
+sample the gate's id draws and once out of it (`TooManyPlaces`, which
+passes); the excluded file as an unchanged importer, read in its base
+pod; and on the red commit a file the red base pod's output names
+(`basis: Named`); and four
 whose open leaves a preload that makes the test pass outside the
 workspace, in `/tmp` from setup, beneath `HOME` and in `/dev/shm` from a
 data step, or from a detached child after its step, each of which fails
@@ -788,9 +808,9 @@ on the reproduction, ADR-086; and two whose setup or a data step makes
 the database server start a program, `COPY ... TO PROGRAM`, that serves
 such a preload on a loopback port the suite reads, each of which fails
 on the reproduction because the server refuses the program to the data
-role of a locked pod, ADR-092), 112
+role of a locked pod, ADR-092), 169
 `Verify` pods in all (a fix that passes on the fix's pod also opens T2
-and F2, ADR-074, then its probe pods, ADR-084), each checked to be
+and F2, ADR-074, then its probe pods, ADR-084 and ADR-091), each checked to be
 `Verify`, without a
 broker and from the base, the base with the test or the base with the
 fix. It needs `BONELI_SHIM_BINARY` and `BONELI_EGRESS_BINARY` and prints

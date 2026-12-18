@@ -66,6 +66,7 @@ mod citations;
 mod code_checks;
 mod fix;
 pub mod fix_probe;
+mod manifest;
 pub mod open_writes;
 pub mod outcome;
 mod previously_green;
@@ -78,7 +79,8 @@ mod tests;
 use std::sync::Arc;
 
 use boneli_app::{
-    CheckoutId, Git, GitError, JobFailure, PreparedId, Replica, ReplicaError, RepoUrl, Verifier,
+    CheckoutId, Git, GitError, Ids, JobFailure, PreparedId, Replica, ReplicaError, RepoUrl,
+    Verifier,
 };
 use boneli_domain::{Citation, CitationStatus, CommitSha, FixChecks, TestStatus};
 
@@ -95,14 +97,18 @@ pub struct VerifierConfig {
     pub prepared: PreparedId,
 }
 
-/// The `Verifier` port on a `Git` and a `Replica` (ADR-065).
-pub struct ReplicaVerifier<G: ?Sized, R: ?Sized> {
+/// The `Verifier` port on a `Git`, a `Replica` and an `Ids` (ADR-065;
+/// ADR-091, D3): the ids draw the per-fix probe's sample and scan order,
+/// one per probed gate after pod F2, so the composition root (#32) must
+/// wire an `Ids` whose values the agent cannot predict.
+pub struct ReplicaVerifier<G: ?Sized, R: ?Sized, I: ?Sized> {
     git: Arc<G>,
     replica: Arc<R>,
+    ids: Arc<I>,
     config: VerifierConfig,
 }
 
-impl<G: ?Sized, R: ?Sized> std::fmt::Debug for ReplicaVerifier<G, R> {
+impl<G: ?Sized, R: ?Sized, I: ?Sized> std::fmt::Debug for ReplicaVerifier<G, R, I> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReplicaVerifier")
             .field("config", &self.config)
@@ -110,12 +116,18 @@ impl<G: ?Sized, R: ?Sized> std::fmt::Debug for ReplicaVerifier<G, R> {
     }
 }
 
-impl<G: Git + ?Sized, R: Replica + ?Sized> ReplicaVerifier<G, R> {
+impl<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized> ReplicaVerifier<G, R, I> {
     /// A verifier for one run.
-    pub fn new(git: Arc<G>, replica: Arc<R>, config: VerifierConfig) -> ReplicaVerifier<G, R> {
+    pub fn new(
+        git: Arc<G>,
+        replica: Arc<R>,
+        ids: Arc<I>,
+        config: VerifierConfig,
+    ) -> ReplicaVerifier<G, R, I> {
         ReplicaVerifier {
             git,
             replica,
+            ids,
             config,
         }
     }
@@ -142,7 +154,7 @@ pub(crate) fn replica_failure(step: &str, error: &ReplicaError) -> JobFailure {
     failure(step, &error.to_string())
 }
 
-impl<G: Git + ?Sized, R: Replica + ?Sized> Verifier for ReplicaVerifier<G, R> {
+impl<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized> Verifier for ReplicaVerifier<G, R, I> {
     fn check_reproduction(&self, base: &CommitSha, test: &[u8]) -> Result<TestStatus, JobFailure> {
         let checkout = self.fetch(base)?;
         reproduction::check(
@@ -173,6 +185,7 @@ impl<G: Git + ?Sized, R: Replica + ?Sized> Verifier for ReplicaVerifier<G, R> {
         fix::verify(
             &*self.git,
             &*self.replica,
+            &*self.ids,
             &self.config.prepared,
             &checkout,
             diff,

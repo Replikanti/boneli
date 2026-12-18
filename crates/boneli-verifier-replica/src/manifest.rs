@@ -1,0 +1,161 @@
+//! The base's tracked `package.json` files as the per-fix probe resolves
+//! package names through them (ADR-091, D4; review run 3 of PR #336).
+
+use boneli_app::check_probe::{MAX_PLACE_BYTES, Manifest};
+use boneli_json::{Limits, MAX_DEPTH, Value, parse};
+
+/// The manifest of the package in `folder` from the bytes of its
+/// `package.json`; not `readable`, with nothing else in it, when there are
+/// none or they are no JSON object [`parse`] takes (after a byte order
+/// mark, which npm skips) below [`MAX_PLACE_BYTES`], the size bound of
+/// every file the probe reads. A value takes at least one byte, so the
+/// same number bounds the values.
+pub(crate) fn manifest(folder: &str, bytes: Option<&[u8]>) -> Manifest {
+    let unreadable = Manifest {
+        folder: String::from(folder),
+        ..Manifest::default()
+    };
+    let bytes = bytes.map(|b| b.strip_prefix("\u{feff}".as_bytes()).unwrap_or(b));
+    let root = Limits::new(MAX_PLACE_BYTES, MAX_DEPTH, MAX_PLACE_BYTES)
+        .ok()
+        .and_then(|limits| parse(bytes?, &limits).ok())
+        .filter(|root| root.as_object().is_some());
+    let Some(root) = root else {
+        return unreadable;
+    };
+    let mut maps = Vec::new();
+    for key in ["types", "typings", "main"] {
+        if let Some(target) = root.get(key).and_then(Value::as_str) {
+            maps.push((String::new(), String::from(target)));
+        }
+    }
+    if let Some(exports) = root.get("exports") {
+        let paths = exports
+            .as_object()
+            .filter(|o| o.keys().all(|k| k.starts_with('.')));
+        match paths {
+            Some(paths) => {
+                for (path, target) in paths.iter() {
+                    let path = path.trim_start_matches('.').trim_start_matches('/');
+                    strings(target, path, &mut maps);
+                }
+            }
+            None => strings(exports, "", &mut maps),
+        }
+    }
+    let versions = root.get("typesVersions").and_then(Value::as_object);
+    for (_, paths) in versions.into_iter().flat_map(|v| v.iter()) {
+        for (path, target) in paths.as_object().into_iter().flat_map(|p| p.iter()) {
+            strings(target, path.trim_start_matches("./"), &mut maps);
+        }
+    }
+    let declares = [
+        "dependencies",
+        "devDependencies",
+        "peerDependencies",
+        "optionalDependencies",
+    ]
+    .iter()
+    .filter_map(|table| root.get(table)?.as_object())
+    .flat_map(|table| table.keys().map(String::from))
+    .collect();
+    Manifest {
+        name: root.get("name").and_then(Value::as_str).map(String::from),
+        maps,
+        declares,
+        readable: true,
+        ..unreadable
+    }
+}
+
+/// Adds `path` with every string in `target`: the conditions and the
+/// alternatives a resolution may take.
+fn strings(target: &Value, path: &str, maps: &mut Vec<(String, String)>) {
+    if let Some(target) = target.as_str() {
+        maps.push((String::from(path), String::from(target)));
+    }
+    for inner in target.as_array().unwrap_or_default() {
+        strings(inner, path, maps);
+    }
+    for (_, inner) in target.as_object().into_iter().flat_map(|o| o.iter()) {
+        strings(inner, path, maps);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn maps(text: &str) -> Vec<(String, String)> {
+        manifest("p", Some(text.as_bytes())).maps
+    }
+
+    fn pairs(want: &[(&str, &str)]) -> Vec<(String, String)> {
+        want.iter()
+            .map(|(a, b)| (String::from(*a), String::from(*b)))
+            .collect()
+    }
+
+    /// The fields a package's entry and paths stand in.
+    #[test]
+    fn manifest_maps_table() {
+        for (text, want) in [
+            ("{}", &[][..]),
+            (
+                r#"{"main":"./a.js","types":"a.d.ts","typings":"b.d.ts","module":1}"#,
+                &[("", "a.d.ts"), ("", "b.d.ts"), ("", "./a.js")],
+            ),
+            (r#"{"exports":"./a.ts"}"#, &[("", "./a.ts")]),
+            (
+                r#"{"exports":{"import":"./a.ts","types":["./b.ts",{"x":"./c.ts"}]}}"#,
+                &[("", "./a.ts"), ("", "./b.ts"), ("", "./c.ts")],
+            ),
+            (
+                r#"{"exports":{".":{"types":"./a.ts"},"./lib/*":"./src/*.ts","./no":null}}"#,
+                &[("", "./a.ts"), ("lib/*", "./src/*.ts")],
+            ),
+            // Mixed keys, which Node refuses: read as conditions.
+            (
+                r#"{"exports":{".":"./a.ts","import":"./b.ts"}}"#,
+                &[("", "./a.ts"), ("", "./b.ts")],
+            ),
+            (
+                r#"{"typesVersions":{"*":{"*":["./types/*","./*"],"./i":["i.ts"]}}}"#,
+                &[("*", "./types/*"), ("*", "./*"), ("i", "i.ts")],
+            ),
+        ] {
+            assert_eq!(maps(text), pairs(want), "{text}");
+        }
+    }
+
+    /// The name and every dependency table; what is no manifest is not
+    /// readable.
+    #[test]
+    fn manifest_names_and_refusals() {
+        let got = manifest(
+            "packages/a",
+            Some(
+                "\u{feff}{\"name\":\"@s/a\",\"dependencies\":{\"b\":\"1\"},\"devDependencies\":{\"c\":\"1\"},\
+                 \"peerDependencies\":{\"d\":\"1\"},\"optionalDependencies\":{\"@s/e\":\"*\"}}"
+                    .as_bytes(),
+            ),
+        );
+        assert!(got.readable);
+        assert_eq!(got.folder, "packages/a");
+        assert_eq!(got.name.as_deref(), Some("@s/a"));
+        assert_eq!(got.declares, ["b", "c", "d", "@s/e"]);
+        let big = format!("{{\"name\":\"a\"}}{}", " ".repeat(MAX_PLACE_BYTES));
+        for bad in [
+            None,
+            Some(&b""[..]),
+            Some(b"[]"),
+            Some(b"{\"name\":\"a\",}"),
+            Some(b"{\"name\":\"a\",\"name\":\"b\"}"),
+            Some(big.as_bytes()),
+        ] {
+            let got = manifest("p", bad);
+            assert_eq!((got.readable, &got.name), (false, &None));
+            assert_eq!(got.folder, "p");
+        }
+    }
+}

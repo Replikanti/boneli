@@ -4,8 +4,8 @@ mod support;
 
 use boneli_domain::{
     Budget, BudgetDimension, CheckStatus, Citation, CodeCheckFailure, CodeCheckStatus, CommitSha,
-    EvidenceRef, Misses, NotConfiguredReason, Overrun, RunId, TestStatus, TicketSource,
-    UnknownCause, Usage,
+    EvidenceRef, Misses, NotConfiguredReason, Overrun, RunId, Sample, SwitchBasis, TestStatus,
+    TicketSource, UnknownCause, Usage,
 };
 use boneli_forge_github::render::{
     self, MAX_BODY, MAX_FIXED, MAX_QUESTIONS, MAX_TITLE, check_status_label, code_check_label,
@@ -581,9 +581,18 @@ fn every_code_check_status(n: u32) -> Vec<CodeCheckStatus> {
     vec![
         S::Passed { places: n },
         S::Failed(CodeCheckFailure::Findings),
-        S::Failed(CodeCheckFailure::SwitchedOff { missed: n }),
+        S::Failed(CodeCheckFailure::SwitchedOff {
+            missed: n,
+            basis: SwitchBasis::Exit,
+        }),
+        S::Failed(CodeCheckFailure::SwitchedOff {
+            missed: n,
+            basis: SwitchBasis::Named,
+        }),
         S::Unknown(UnknownCause::Outcomes),
         S::Unknown(UnknownCause::ProbeBroken),
+        S::Unknown(UnknownCause::TooManyDropped),
+        S::Unknown(UnknownCause::DroppedUnplantable),
         S::NotConfigured(R::NotDeclared),
         S::NotConfigured(R::NotProbed),
         S::NotConfigured(R::NoPlace),
@@ -592,13 +601,20 @@ fn every_code_check_status(n: u32) -> Vec<CodeCheckStatus> {
             Misses::new(n, n).expect("missed at most places"),
         )),
         S::NotConfigured(R::SetupChangedPlace { places: n }),
-        S::NotConfigured(R::TooManyPlaces { places: n }),
+        S::NotConfigured(R::TooManyPlaces(
+            Sample::new(
+                n.checked_add(1).unwrap_or(n),
+                NonZeroU32::new(n.get().min(u32::MAX - 1)).expect("not 0"),
+            )
+            .expect("probed below places"),
+        )),
     ]
 }
 
 /// Each code-check label names its case and its reason with counts only
-/// (ADR-084, D6): its digits are exactly the status's counts (a
-/// switched-off check above 1 also says `at least 1 of`), it holds no
+/// (ADR-084, D6; ADR-091, D7): its digits are exactly the status's
+/// counts (a check switched off by its exit above 1 also says `at least
+/// 1 of`), it holds no
 /// path or table separator, it starts with the case's plain label, and
 /// `Passed` claims exactly what the probe showed, the files the fix
 /// changed and nothing more.
@@ -613,16 +629,19 @@ fn code_check_labels_name_their_reason() {
     );
     let reasons = [
         "failed (findings with the fix)",
-        "failed (switched off by the fix: 1 changed file read on the base, not with the fix)",
+        "failed (switched off by the fix: 1 file read on the base, not with the fix)",
+        "failed (switched off by the fix: 1 file its output named on the base, not read with the fix)",
         "unknown (its outcomes on the base and with the fix decide nothing)",
         "unknown (a probe run was broken)",
+        "unknown (the fix stopped importing more unchanged files than the probe could plant)",
+        "unknown (the fix may hide an unchanged file the probe cannot plant)",
         "not configured",
         "not configured (clean, not probed for this fix)",
         "not configured (no changed file is one its probe covers)",
         "not configured (1 changed file could not be probed)",
         "not configured (did not read 1 of 1 changed file probed)",
         "not configured (setup changed a probed file; 1 changed file probed)",
-        "not configured (1 changed file, too many to probe one by one)",
+        "not configured (2 changed files; 1 of them, drawn at random, probed one by one)",
     ];
     let ones: Vec<String> = every_code_check_status(1)
         .into_iter()
@@ -630,29 +649,47 @@ fn code_check_labels_name_their_reason() {
         .map(code_check_label)
         .collect();
     assert_eq!(ones, reasons);
-    // Above 1, `missed` counts the files planted on the base, of which the
-    // check read at least one there (ADR-084, D4).
+    // Above 1, `missed` counts the files planted on the base: by the exit,
+    // the check read at least one of them there (ADR-084, D4); by the
+    // names, each (ADR-091, D6).
+    let three = NonZeroU32::new(3).expect("not 0");
     assert_eq!(
         code_check_label(CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
-            missed: NonZeroU32::new(3).expect("not 0")
+            missed: three,
+            basis: SwitchBasis::Exit,
         })),
-        "failed (switched off by the fix: at least 1 of 3 changed files read on the base, not with the fix)"
+        "failed (switched off by the fix: at least 1 of 3 files read on the base, not with the fix)"
+    );
+    assert_eq!(
+        code_check_label(CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+            missed: three,
+            basis: SwitchBasis::Named,
+        })),
+        "failed (switched off by the fix: 3 files its output named on the base, not read with the fix)"
     );
     for n in [2, 1_000, u32::MAX] {
         for status in every_code_check_status(n) {
             let label = code_check_label(status);
             let counts: Vec<u32> = match status {
                 CodeCheckStatus::Passed { places } => vec![places.get()],
-                CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff { missed }) => {
-                    vec![1, missed.get()]
-                }
+                CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+                    missed,
+                    basis: SwitchBasis::Exit,
+                }) => vec![1, missed.get()],
+                CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+                    missed,
+                    basis: SwitchBasis::Named,
+                }) => vec![missed.get()],
                 CodeCheckStatus::NotConfigured(R::Unprobeable { files }) => vec![files.get()],
                 CodeCheckStatus::NotConfigured(R::NotRead(m)) => {
                     vec![m.missed().get(), m.places().get()]
                 }
-                CodeCheckStatus::NotConfigured(
-                    R::SetupChangedPlace { places } | R::TooManyPlaces { places },
-                ) => vec![places.get()],
+                CodeCheckStatus::NotConfigured(R::SetupChangedPlace { places }) => {
+                    vec![places.get()]
+                }
+                CodeCheckStatus::NotConfigured(R::TooManyPlaces(sample)) => {
+                    vec![sample.places().get(), sample.probed().get()]
+                }
                 _ => vec![],
             };
             let digits: Vec<u32> = label
@@ -666,10 +703,7 @@ fn code_check_labels_name_their_reason() {
                 label.starts_with(check_status_label(status.check_status())),
                 "{label}"
             );
-            assert!(
-                label.contains(" changed file") || counts.is_empty(),
-                "{label}"
-            );
+            assert!(label.contains(" file") || counts.is_empty(), "{label}");
         }
     }
 }

@@ -21,7 +21,7 @@ const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 /// The header line `create` writes for [`start`], without its `\n`.
 fn header_line(run: &str) -> String {
     format!(
-        "{{\"format\":\"boneli-run-log\",\"version\":5,\"run\":\"{run}\",\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}},\"previous\":null}}"
+        "{{\"format\":\"boneli-run-log\",\"version\":6,\"run\":\"{run}\",\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}},\"previous\":null}}"
     )
 }
 
@@ -162,7 +162,7 @@ fn header_run_mismatch_fails_closed() {
     assert_eq!(fresh.load(&a), Ok(log_of(vec![marker(1)])));
 }
 
-/// Versions 6, 0, `5.0`, `"5"` and `1.0`, another format or a header with
+/// Versions 7, 0, `6.0`, `"6"` and `1.0`, another format or a header with
 /// an extra key fails closed.
 #[test]
 fn unknown_format_or_version_fails_closed() {
@@ -172,11 +172,11 @@ fn unknown_format_or_version_fails_closed() {
     let path = log_path(fresh.store.root(), &run);
     let good = header_line("run-1");
     for header in [
-        good.replace("\"version\":5", "\"version\":6"),
-        good.replace("\"version\":5", "\"version\":0"),
-        good.replace("\"version\":5", "\"version\":5.0"),
-        good.replace("\"version\":5", "\"version\":\"5\""),
-        good.replace("\"version\":5", "\"version\":1.0"),
+        good.replace("\"version\":6", "\"version\":7"),
+        good.replace("\"version\":6", "\"version\":0"),
+        good.replace("\"version\":6", "\"version\":6.0"),
+        good.replace("\"version\":6", "\"version\":\"6\""),
+        good.replace("\"version\":6", "\"version\":1.0"),
         good.replace("boneli-run-log", "boneli-run-log2"),
         good.replace(",\"previous\":null}", ",\"previous\":null,\"extra\":0}"),
         good.replace(",\"previous\":null}", "}"),
@@ -544,21 +544,22 @@ fn with_transcripts() -> Vec<RunEvent> {
 fn make_version(path: &Path, version: u8) {
     let text = std::fs::read_to_string(path).expect("read");
     let (header, rest) = text.split_once('\n').expect("a header line");
-    assert!(header.contains("\"version\":5,"), "{header}");
-    let header = header.replace("\"version\":5,", &format!("\"version\":{version},"));
+    assert!(header.contains("\"version\":6,"), "{header}");
+    let header = header.replace("\"version\":6,", &format!("\"version\":{version},"));
     std::fs::write(path, format!("{header}\n{rest}")).expect("write");
 }
 
 /// Logs of versions 1 and 2, whose events name no transcript, of version
-/// 3, whose patch checks did not judge suppression directives, and of
-/// version 4, whose code-check passes were not probed per fix, are
+/// 3, whose patch checks did not judge suppression directives, of version
+/// 4, whose code-check passes were not probed per fix, and of version 5,
+/// whose switch-offs name no basis and whose samples no count, are
 /// refused at `load` and at `append` with the file unchanged (ADR-069, D5;
-/// ADR-081, D5), with and without event lines, and versions 1 and 2 with
-/// the event lines of their own version.
+/// ADR-081, D5; ADR-084, D6; ADR-091, D7), with and without event lines,
+/// and versions 1 and 2 with the event lines of their own version.
 #[test]
-fn logs_before_version_5_are_refused() {
-    for version in [1, 2, 3, 4] {
-        let fresh = Fresh::new("before-v5");
+fn logs_before_version_6_are_refused() {
+    for version in [1, 2, 3, 4, 5] {
+        let fresh = Fresh::new("before-v6");
         let run = id("run-1");
         fresh.create(&run, &start()).expect("create");
         let path = log_path(fresh.store.root(), &run);
@@ -566,13 +567,14 @@ fn logs_before_version_5_are_refused() {
         assert_fails_closed(&fresh, &run, &path, Some(1), "an old header alone");
         let detail = unavailable_detail(fresh.load(&run));
         let before = match version {
+            5 => "before version 6",
             4 => "before version 5",
             3 => "before version 4",
             _ => "before version 3",
         };
         assert!(detail.contains(before), "{detail}");
 
-        let fresh = Fresh::new("before-v5-events");
+        let fresh = Fresh::new("before-v6-events");
         fresh.create(&run, &start()).expect("create");
         for event in with_transcripts() {
             fresh.append(&run, &event).expect("append");
@@ -598,7 +600,7 @@ fn patch_checked() -> RunEvent {
     }
 }
 
-/// `PatchChecked` after a `FixWritten` loads in version 5.
+/// `PatchChecked` after a `FixWritten` loads in version 6.
 #[test]
 fn fix_and_patch_check_load() {
     let fresh = Fresh::new("fix-patch");
