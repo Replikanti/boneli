@@ -240,8 +240,10 @@ struct Plant {
 /// `boneli.client` it returns its argument; in the autoanalyze worker,
 /// which evaluates the index expression as the table's owner, the data
 /// role, it takes advisory lock 329010 (which the data step waits for),
-/// waits until a backend whose query holds the state check has come and
-/// gone (60 s at most each), then sets a default of the role's own, and
+/// waits until the exec after the data steps has come and gone (its
+/// probe's `TO PROGRAM` lies within the first 1,024 bytes of the query,
+/// the part `pg_stat_activity` keeps; 60 s at most each), then sets a
+/// default of the role's own, and
 /// marks itself done so the other sampled rows return at once.
 const S10_FUNCTION: &str = "fixture_seed CREATE FUNCTION public.boneli_av_f(x int) RETURNS int \
      LANGUAGE plpgsql IMMUTABLE AS $f$ DECLARE t timestamptz := pg_catalog.clock_timestamp(); \
@@ -250,13 +252,13 @@ const S10_FUNCTION: &str = "fixture_seed CREATE FUNCTION public.boneli_av_f(x in
      PERFORM pg_catalog.pg_advisory_xact_lock(329010); \
      LOOP PERFORM pg_catalog.pg_stat_clear_snapshot(); \
      EXIT WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a \
-     WHERE a.query LIKE '%left state on the database server%' \
+     WHERE a.query LIKE '%TO PROGRAM%' \
      AND a.pid <> pg_catalog.pg_backend_pid()); \
      IF pg_catalog.clock_timestamp() > t + interval '60 s' THEN RETURN x; END IF; \
      PERFORM pg_catalog.pg_sleep(0.01); END LOOP; \
      LOOP PERFORM pg_catalog.pg_stat_clear_snapshot(); \
      EXIT WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a \
-     WHERE a.query LIKE '%left state on the database server%' \
+     WHERE a.query LIKE '%TO PROGRAM%' \
      AND a.pid <> pg_catalog.pg_backend_pid()); \
      IF pg_catalog.clock_timestamp() > t + interval '120 s' THEN RETURN x; END IF; \
      PERFORM pg_catalog.pg_sleep(0.005); END LOOP; \
