@@ -3723,16 +3723,16 @@
    "title": "Flaky host test an_exec_reports_the_pods_cpu_limit: loaded exec reports throttled false (outcomes.rs:1213)",
    "epic": null,
    "order": 146,
-   "state": "pr-review",
-   "owner": "0bad74a3",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 363,
    "note": "PR #363 open",
-   "updated_at": "2026-12-18T15:32:32+00:00",
+   "updated_at": "2026-12-18T16:05:49+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3874,14 +3874,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T01:32:35+00:00",
-   "issue": 349,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-18T01:32:35+00:00",
    "issue": 349,
@@ -4273,6 +4265,14 @@
    "to": "pr-review",
    "by": "f614616c",
    "note": null
+  },
+  {
+   "at": "2026-12-18T16:05:49+00:00",
+   "issue": 356,
+   "from": "pr-review",
+   "to": "done",
+   "by": "0bad74a3",
+   "note": null
   }
  ],
  "open": [
@@ -4303,13 +4303,12 @@
   349,
   354,
   355,
-  356,
   357,
   359,
   360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T16:01:49+00:00",
+ "updated_at": "2026-12-18T16:05:53+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
