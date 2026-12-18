@@ -184,42 +184,70 @@ mod tests {
     /// `enter` is asked before each directory is listed, the top included,
     /// and a refusal leaves that directory and what is in it: the walk ends
     /// with the refusal's error.
+    ///
+    /// Which of `a` and `b` the walk enters first is the listing's order,
+    /// which the file system decides (tmpfs lists the newest entry first,
+    /// ext4 by name hash): a walk that enters `b` first removes it before
+    /// the refusal at `a/kept`. So the test makes the tree in both orders,
+    /// which on tmpfs forces both walks, and makes `b` again before the
+    /// pass that counts, whose tree is then always the same five
+    /// directories.
     #[test]
     fn removal_asks_before_each_directory() {
-        let scratch = Scratch::new("enter");
-        let root = scratch.0.join("tree");
-        fs::create_dir_all(root.join("a/kept/inner")).expect("dirs");
-        fs::create_dir_all(root.join("b")).expect("dirs");
-        fs::write(root.join("a/kept/inner/f"), b"x").expect("file");
-        let asked = std::cell::RefCell::new(Vec::new());
-        let refuse_kept = |dir: &Path| {
-            asked
-                .borrow_mut()
-                .push(dir.strip_prefix(&root).expect("below").to_path_buf());
-            if dir.ends_with("kept") {
-                Err(std::io::Error::other("refused"))
-            } else {
-                Ok(())
+        for b_first in [false, true] {
+            let scratch = Scratch::new("enter");
+            let root = scratch.0.join("tree");
+            fs::create_dir(&root).expect("dirs");
+            if b_first {
+                fs::create_dir(root.join("b")).expect("dirs");
             }
-        };
-        let got = remove_tree_where(&root, &refuse_kept).expect_err("refused");
-        assert_eq!(got.to_string(), "refused");
-        assert!(root.join("a/kept/inner/f").exists());
-        let asked = asked.into_inner();
-        assert_eq!(asked.first().map(PathBuf::as_path), Some(Path::new("")));
-        assert!(asked.contains(&PathBuf::from("a/kept")), "{asked:?}");
-        assert!(!asked.contains(&PathBuf::from("a/kept/inner")), "{asked:?}");
-        let refuse_top = |_: &Path| Err(std::io::Error::other("top"));
-        remove_tree_where(&root, &refuse_top).expect_err("refused");
-        assert!(root.join("a").exists());
-        let every = std::cell::Cell::new(0);
-        let count = |_: &Path| {
-            every.set(every.get() + 1);
-            Ok(())
-        };
-        assert_eq!(remove_tree_where(&root, &count).expect("removed"), 5);
-        assert_eq!(every.get(), 5);
-        assert!(!root.exists());
+            fs::create_dir_all(root.join("a/kept/inner")).expect("dirs");
+            if !b_first {
+                fs::create_dir(root.join("b")).expect("dirs");
+            }
+            fs::write(root.join("a/kept/inner/f"), b"x").expect("file");
+            let asked = std::cell::RefCell::new(Vec::new());
+            let refuse_kept = |dir: &Path| {
+                asked
+                    .borrow_mut()
+                    .push(dir.strip_prefix(&root).expect("below").to_path_buf());
+                if dir.ends_with("kept") {
+                    Err(std::io::Error::other("refused"))
+                } else {
+                    Ok(())
+                }
+            };
+            let got = remove_tree_where(&root, &refuse_kept).expect_err("refused");
+            assert_eq!(got.to_string(), "refused");
+            assert!(root.join("a/kept/inner/f").exists());
+            let asked = asked.into_inner();
+            assert_eq!(asked.first().map(PathBuf::as_path), Some(Path::new("")));
+            assert!(asked.contains(&PathBuf::from("a/kept")), "{asked:?}");
+            assert!(!asked.contains(&PathBuf::from("a/kept/inner")), "{asked:?}");
+            // `b` was entered, and so removed, exactly when it came first.
+            assert_eq!(
+                root.join("b").exists(),
+                !asked.contains(&PathBuf::from("b")),
+                "{asked:?}"
+            );
+            let refuse_top = |_: &Path| Err(std::io::Error::other("top"));
+            remove_tree_where(&root, &refuse_top).expect_err("refused");
+            assert!(root.join("a").exists());
+            // The same tree for the count, whichever walk came first.
+            fs::create_dir_all(root.join("b")).expect("dirs");
+            let every = std::cell::Cell::new(0);
+            let count = |_: &Path| {
+                every.set(every.get() + 1);
+                Ok(())
+            };
+            assert_eq!(
+                remove_tree_where(&root, &count).expect("removed"),
+                5,
+                "b first: {b_first}"
+            );
+            assert_eq!(every.get(), 5);
+            assert!(!root.exists());
+        }
     }
 
     /// A top that ends in a slash, `.` or `..` names what a symlink there
