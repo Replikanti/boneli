@@ -3089,16 +3089,16 @@
    "title": "Gates: read jest failures (failure kinds for jest-junit reports, jest templates for counted cases)",
    "epic": null,
    "order": 121,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "f003d1ad",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 351,
    "note": "",
-   "updated_at": "2026-12-18T01:22:01+00:00",
+   "updated_at": "2026-12-18T03:16:27+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3720,14 +3720,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-17T14:01:52+00:00",
-   "issue": 337,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "8fc94910",
-   "note": null
-  },
-  {
    "at": "2026-12-17T14:27:34+00:00",
    "issue": 342,
    "from": "claimed",
@@ -4118,6 +4110,14 @@
    "to": "pr-review",
    "by": "cd2ea30c",
    "note": "PR 2 of 7 (#346): fix round 2 after review run 2 (2 findings); QA ship-it on 836f97a"
+  },
+  {
+   "at": "2026-12-18T03:16:27+00:00",
+   "issue": 290,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "f003d1ad",
+   "note": null
   }
  ],
  "open": [
@@ -4151,7 +4151,7 @@
   349
  ],
  "xopen": [],
- "updated_at": "2026-12-18T03:03:01+00:00",
+ "updated_at": "2026-12-18T03:16:27+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
