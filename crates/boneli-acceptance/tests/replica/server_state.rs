@@ -105,8 +105,9 @@ fn state_script() -> String {
 }
 
 /// The fixture with `max_prepared_transactions` 2, `autovacuum_naptime` 1 s
-/// (so S10's autoanalyze comes within its step's wait), the setup step and
-/// the data step of [`STATE_SCRIPT`] and its check after setup.
+/// (so S10's autoanalyze comes within its step's wait), every autovacuum
+/// action in the server's log [`SERVER_LOG`], the setup step and the
+/// data step of [`STATE_SCRIPT`] and its check after setup.
 fn state_config(text: &str) -> String {
     let step = |phase: &str| {
         format!(
@@ -120,7 +121,8 @@ fn state_config(text: &str) -> String {
         (
             String::from("-c max_wal_size=128MB"),
             String::from(
-                "-c max_wal_size=128MB -c max_prepared_transactions=2 -c autovacuum_naptime=1",
+                "-c max_wal_size=128MB -c max_prepared_transactions=2 -c autovacuum_naptime=1 \
+                 -c log_autovacuum_min_duration=0",
             ),
         ),
         (
@@ -240,30 +242,40 @@ struct Plant {
 /// `boneli.client` it returns its argument; in the autoanalyze worker,
 /// which evaluates the index expression as the table's owner, the data
 /// role, it takes advisory lock 329010 (which the data step waits for),
-/// waits until the exec after the data steps has come and gone (its
-/// probe's `TO PROGRAM` lies within the first 1,024 bytes of the query,
-/// the part `pg_stat_activity` keeps; 60 s at most each), then sets a
-/// default of the role's own, and
-/// marks itself done so the other sampled rows return at once.
+/// waits until the exec after the data steps has come and gone (an
+/// active query holding its probe's `TO PROGRAM`, which lies within the
+/// first 1,024 bytes `pg_stat_activity` keeps, and which the pattern,
+/// split in two, does not match in the idle session that created the
+/// function; 60 s at most each), then sets a default of the role's own,
+/// logging each stage. It marks itself first, so the other sampled rows
+/// return at once.
 const S10_FUNCTION: &str = "fixture_seed CREATE FUNCTION public.boneli_av_f(x int) RETURNS int \
      LANGUAGE plpgsql IMMUTABLE AS $f$ DECLARE t timestamptz := pg_catalog.clock_timestamp(); \
      BEGIN IF pg_catalog.current_setting('boneli.client', true) IS NOT NULL THEN RETURN x; END IF; \
      PERFORM pg_catalog.set_config('boneli.client', 'worker', false); \
      PERFORM pg_catalog.pg_advisory_xact_lock(329010); \
+     RAISE LOG 'boneli S10: in the worker as %', CURRENT_USER; \
      LOOP PERFORM pg_catalog.pg_stat_clear_snapshot(); \
      EXIT WHEN EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a \
-     WHERE a.query LIKE '%TO PROGRAM%' \
+     WHERE a.state = 'active' AND a.query LIKE '%TO PRO' || 'GRAM%' \
      AND a.pid <> pg_catalog.pg_backend_pid()); \
      IF pg_catalog.clock_timestamp() > t + interval '60 s' THEN RETURN x; END IF; \
      PERFORM pg_catalog.pg_sleep(0.01); END LOOP; \
+     RAISE LOG 'boneli S10: the exec after the data steps runs'; \
      LOOP PERFORM pg_catalog.pg_stat_clear_snapshot(); \
      EXIT WHEN NOT EXISTS (SELECT 1 FROM pg_catalog.pg_stat_activity a \
-     WHERE a.query LIKE '%TO PROGRAM%' \
+     WHERE a.state = 'active' AND a.query LIKE '%TO PRO' || 'GRAM%' \
      AND a.pid <> pg_catalog.pg_backend_pid()); \
      IF pg_catalog.clock_timestamp() > t + interval '120 s' THEN RETURN x; END IF; \
      PERFORM pg_catalog.pg_sleep(0.005); END LOOP; \
+     RAISE LOG 'boneli S10: the exec ended'; \
      EXECUTE 'ALTER ROLE CURRENT_USER SET application_name = ''boneli-autovacuum'''; \
+     RAISE LOG 'boneli S10: the default set'; \
      RETURN x; END $f$";
+
+/// The server's log in the database container, where the fixture's
+/// service writes it.
+const SERVER_LOG: &str = "/tmp/postgres.log";
 
 /// S10's wait: until the autoanalyze worker holds advisory lock 329010
 /// (it is in the function), 8 s at most, which the wire client's 10 s
@@ -536,6 +548,25 @@ fn server_state() {
                         &format!("{}: the check after setup", plant.name),
                         format!("{tails:?}"),
                         runs.len() == 1 && runs[0].tail.contains(&format!("row {PLANTED_NAME}")),
+                    );
+                }
+                if plant.name.starts_with("S10 ") {
+                    let log = run(
+                        &pods,
+                        &pod,
+                        "db",
+                        "/bin/sh",
+                        &[
+                            "-c",
+                            "grep -E 'S10|ERROR|FATAL|autovacuum|automatic' \"$0\" | tail -n 40",
+                            SERVER_LOG,
+                        ],
+                    );
+                    println!(
+                        "server state: {}: the server's log:\n{}\n{}",
+                        plant.name,
+                        log.stdout(),
+                        log.stderr()
                     );
                 }
                 let copy = pods
