@@ -206,8 +206,8 @@
    "state": "implementing",
    "owner": "e7bfafcd",
    "pr": 311,
-   "note": "PR A #297, port #317, PR B #311 merged. Benchmark runs on the dev laptop only (operator 12-18, no rented machine). 4-CPU qualification missed (counted 415-550 s, spam-booking 5 s timeout); re-qualifying with an 8-CPU scope when the host is quiet. Then PR C.",
-   "updated_at": "2026-12-18T13:30:13+00:00",
+   "note": "PR A #297, port #317, PR B #311 merged. Benchmark on the dev laptop only (operator 12-18). 8-CPU qualification also missed (counted 426-567 s, spam-booking 5 s timeout); host runs on power profile balanced (EPP balance_power). Waiting for the operator to switch to Performance for one rerun. Then PR C.",
+   "updated_at": "2026-12-18T22:06:37+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3875,14 +3875,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T06:24:55+00:00",
-   "issue": 330,
-   "from": "pr-review",
-   "to": "done",
-   "by": "094d75de",
-   "note": null
-  },
-  {
    "at": "2026-12-18T07:00:10+00:00",
    "issue": 32,
    "from": "pr-review",
@@ -4273,6 +4265,14 @@
    "to": "implementing",
    "by": "cd2ea30c",
    "note": "PR 4 of 7 merged (#361, closed #11); PR 5 (boneli run, M0 on Documenso) next"
+  },
+  {
+   "at": "2026-12-18T22:06:37+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "e187ff77",
+   "note": "PR A #297, port #317, PR B #311 merged. Benchmark on the dev laptop only (operator 12-18). 8-CPU qualification also missed (counted 426-567 s, spam-booking 5 s timeout); host runs on power profile balanced (EPP balance_power). Waiting for the operator to switch to Performance for one rerun. Then PR C."
   }
  ],
  "open": [
@@ -4306,7 +4306,7 @@
   360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T21:43:39+00:00",
+ "updated_at": "2026-12-18T22:06:37+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
