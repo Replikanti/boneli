@@ -2288,16 +2288,16 @@
    "title": "Replica configuration for Twenty and a green baseline in the sandbox",
    "epic": 24,
    "order": 89,
-   "state": "pr-review",
-   "owner": "b171e29d",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 295,
    "note": "PR #295 open",
-   "updated_at": "2026-12-12T06:06:49+00:00",
+   "updated_at": "2026-12-18T00:45:24+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -3036,7 +3036,7 @@
    "title": "Twenty replica: services, data and an integration baseline",
    "epic": null,
    "order": 119,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3045,7 +3045,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-12T01:42:29+00:00",
+   "updated_at": "2026-12-18T00:45:27+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -3062,7 +3062,7 @@
    "title": "Twenty replica: lint and typecheck in the fix gate",
    "epic": null,
    "order": 120,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3071,7 +3071,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-12T01:42:29+00:00",
+   "updated_at": "2026-12-18T00:45:27+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3089,7 +3089,7 @@
    "title": "Gates: read jest failures (failure kinds for jest-junit reports, jest templates for counted cases)",
    "epic": null,
    "order": 121,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3098,7 +3098,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-12T01:42:29+00:00",
+   "updated_at": "2026-12-18T00:45:27+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3694,38 +3694,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-17T11:27:14+00:00",
-   "issue": 32,
-   "from": "plan-review",
-   "to": "plan-review",
-   "by": "711cd172",
-   "note": "STOP 1 decided 2026-12-08; plan being revised to match (place free since 2026-12-10)"
-  },
-  {
-   "at": "2026-12-17T11:40:12+00:00",
-   "issue": 338,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-17T11:40:12+00:00",
-   "issue": 11,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-17T11:40:12+00:00",
-   "issue": 338,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-12-17T11:40:12+00:00",
    "issue": 11,
    "from": "ready",
@@ -4092,6 +4060,38 @@
    "to": "implementing",
    "by": "c8f8c625",
    "note": null
+  },
+  {
+   "at": "2026-12-18T00:45:24+00:00",
+   "issue": 205,
+   "from": "pr-review",
+   "to": "done",
+   "by": "4ebce359",
+   "note": null
+  },
+  {
+   "at": "2026-12-18T00:45:27+00:00",
+   "issue": 292,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-18T00:45:27+00:00",
+   "issue": 291,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-18T00:45:27+00:00",
+   "issue": 290,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4107,7 +4107,6 @@
   32,
   33,
   69,
-  205,
   251,
   266,
   290,
@@ -4125,7 +4124,7 @@
   348
  ],
  "xopen": [],
- "updated_at": "2026-12-18T00:12:30+00:00",
+ "updated_at": "2026-12-18T00:45:27+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
