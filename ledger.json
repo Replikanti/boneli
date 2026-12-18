@@ -175,11 +175,11 @@
    "title": "Case format and case builder: rebuild from the base SHA, sanitized issue, hidden oracle",
    "epic": 25,
    "order": 23,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "aaca5fc2",
    "pr": null,
    "note": "taken over from 2ff591ff",
-   "updated_at": "2026-12-18T01:29:38+00:00",
+   "updated_at": "2026-12-18T14:44:29+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -3821,14 +3821,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T00:12:15+00:00",
-   "issue": 348,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "c8f8c625",
-   "note": null
-  },
-  {
    "at": "2026-12-18T00:45:24+00:00",
    "issue": 205,
    "from": "pr-review",
@@ -4219,6 +4211,14 @@
    "to": "implementing",
    "by": "f614616c",
    "note": null
+  },
+  {
+   "at": "2026-12-18T14:44:29+00:00",
+   "issue": 16,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "aaca5fc2",
+   "note": null
   }
  ],
  "open": [
@@ -4253,7 +4253,7 @@
   357
  ],
  "xopen": [],
- "updated_at": "2026-12-18T14:38:31+00:00",
+ "updated_at": "2026-12-18T14:44:29+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
