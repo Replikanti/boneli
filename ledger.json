@@ -667,8 +667,8 @@
    "state": "pr-review",
    "owner": "711cd172",
    "pr": 361,
-   "note": "PR 4 of 7 (#361): fix round 2 (root-owned playbook layout) after review run 2; QA ship-it on 246e4171",
-   "updated_at": "2026-12-18T19:49:33+00:00",
+   "note": "PR 4 of 7 (#361): review capped (3), QA ship-it; doc-only ADR fix pushing, 2 hardening items carried to PR 5",
+   "updated_at": "2026-12-18T21:23:55+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3875,14 +3875,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T03:18:39+00:00",
-   "issue": 347,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-12-18T04:26:12+00:00",
    "issue": 32,
    "from": "pr-review",
@@ -4273,6 +4265,14 @@
    "to": "pr-review",
    "by": "cd2ea30c",
    "note": "PR 4 of 7 (#361): fix round 2 (root-owned playbook layout) after review run 2; QA ship-it on 246e4171"
+  },
+  {
+   "at": "2026-12-18T21:23:55+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 4 of 7 (#361): review capped (3), QA ship-it; doc-only ADR fix pushing, 2 hardening items carried to PR 5"
   }
  ],
  "open": [
@@ -4307,7 +4307,7 @@
   360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T19:49:33+00:00",
+ "updated_at": "2026-12-18T21:23:55+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
