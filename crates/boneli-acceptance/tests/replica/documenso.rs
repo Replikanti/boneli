@@ -214,6 +214,7 @@ pub(super) fn documenso() {
             frame_probe: None,
             // No code check declared: the driver asserts it.
             code_checks: None,
+            gates: None,
         },
     );
 }

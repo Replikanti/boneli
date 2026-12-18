@@ -3014,6 +3014,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The host-setup block's AppArmor profiles cover the CLI's host tests and
   the built `boneli`, and `oci-acceptance` runs the CLI's and the egress
   adapter's ignored tests on both architectures.
+- jest's failures in the gate's map, part 1 of #290 (ADR-096, proposed):
+  a jest-junit `<failure>` with neither `type` nor `message` whose text
+  starts with jest's matcher hint (`Error: expect(` or `Error: expect.`)
+  is an assertion, and one whose first line is jest's timeout of a test
+  (`Error: thrown: "Exceeded timeout of <n> ms for a test.`, also its
+  `done()` form) is a per-test timeout; every other jest failure (a
+  thrown `Error`, a hook's error or timeout, `node:assert`, a matcher
+  without a hint) stays "other", and ADR-065 D6's missing-symbol row is
+  still read first. So a jest reproduction that fails on `expect` passes
+  the reproduction gate; `jest_junit_failure_is_not_an_assertion_yet`
+  (ADR-077 D5) is flipped to `jest_junit_failure_is_an_assertion`.
+  `replica::jest_fixture_end_to_end` gains twelve failure shapes and
+  judges every scratch file's report with the gate's own map in its pod,
+  and `replica::twenty` runs the reproduction gate on three planted spec
+  files of ours (an `expect` that reproduces, a timeout and a thrown
+  `Error` that do not) with its output redacted.
 
 ### Changed
 

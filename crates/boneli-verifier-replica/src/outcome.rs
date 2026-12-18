@@ -32,7 +32,12 @@
 //! anything it does not name, a type this map does not know included, is
 //! no assertion, and neither is one whose message shows a missing symbol,
 //! the error a matcher or an `assert` caught included. Under vitest the
-//! last is a heuristic over message text (ADR-065 D6).
+//! last is a heuristic over message text (ADR-065 D6). jest-junit writes
+//! every jest failure with neither a type nor a message, so jest's are
+//! read by its text alone (ADR-096): a failed `expect` (row 10) starts
+//! with jest's matcher hint, a per-test timeout (row 8) is jest's first
+//! line for one, and everything else, a thrown `Error`, a hook's error or
+//! timeout and a failed `node:assert` included, is row 9.
 //!
 //! [`file_status_against`] is the same map with one more rule: a report
 //! that maps to `Passed` is `Unknown` unless it reports as passed every
@@ -109,6 +114,24 @@ pub const NODE_CATCHING_OPERATORS: [&str; 2] =
 /// `ReferenceError` as what the call threw.
 pub const NODE_CAUGHT_ERRORS: [&str; 2] = ["    actual: TypeError", "    actual: ReferenceError"];
 
+/// The starts of jest's text for a failed `expect`: the matcher hint of
+/// every built-in matcher and snapshot (`Error: expect(received).toBe(...`)
+/// and that of an unmet `expect.assertions` or `expect.hasAssertions`
+/// (jest 29.7.0 under jest-junit 17.0.0, ADR-096 D1 and D2).
+pub const JEST_ASSERTION: [&str; 2] = ["Error: expect(", "Error: expect."];
+
+/// The start of jest's first line for a test or a hook past its timeout;
+/// the number of milliseconds follows.
+pub const JEST_TIMEOUT: &str = "Error: thrown: \"Exceeded timeout of ";
+
+/// The ends of that first line, after the number, that name a test's own
+/// timeout, plain and for a `done` test (ADR-096, D2); a hook's ends
+/// `for a hook.` and is no per-test timeout.
+pub const JEST_TEST_TIMEOUT: [&str; 2] = [
+    " ms for a test.",
+    " ms for a test while waiting for `done()` to be called.",
+];
+
 /// What the runtime's message says of a missing symbol: V8's words for a
 /// call of a name that is no function, a name with no binding and a `new`
 /// of a name that is no constructor (measured under vitest 4.1.12 and Node
@@ -143,7 +166,9 @@ pub enum Ended {
 /// `Other`, whatever its type. A failure whose message or text shows a
 /// missing symbol ([`MISSING_SYMBOL`]) is `Other` too, also when a
 /// matcher or an `assert` caught the error: the test called what the
-/// base lacks, and the fix would only have to add the name.
+/// base lacks, and the fix would only have to add the name. A failure
+/// with neither a type nor a message is jest-junit's, read by jest's text
+/// ([`jest_ended`], ADR-096 D2).
 pub fn failure_ended(failure: &CaseFailure) -> Ended {
     if failure.kind != FailureKind::Failure {
         return Ended::Other;
@@ -162,7 +187,41 @@ pub fn failure_ended(failure: &CaseFailure) -> Ended {
             Some(cause) if !node_caught_error(cause) => Ended::Assertion,
             _ => Ended::Other,
         },
+        None if failure.message.is_none() => jest_ended(&failure.text),
         _ => Ended::Other,
+    }
+}
+
+/// How a jest failure ended, by its text from the first byte (ADR-096,
+/// D2): an assertion when the text starts with one of [`JEST_ASSERTION`];
+/// a per-test timeout when its first line is exactly [`JEST_TIMEOUT`], a
+/// number as jest prints the timeout and one of [`JEST_TEST_TIMEOUT`];
+/// else `Other`, a hook's timeout and a thrown `Error` included.
+fn jest_ended(text: &str) -> Ended {
+    if JEST_ASSERTION.iter().any(|start| text.starts_with(start)) {
+        return Ended::Assertion;
+    }
+    let first = text.split('\n').next().unwrap_or(text);
+    let test_timeout = first.strip_prefix(JEST_TIMEOUT).is_some_and(|rest| {
+        JEST_TEST_TIMEOUT
+            .iter()
+            .any(|end| rest.strip_suffix(end).is_some_and(jest_millis))
+    });
+    if test_timeout {
+        Ended::TimedOut
+    } else {
+        Ended::Other
+    }
+}
+
+/// Whether a text is a timeout as jest prints it (`String(timeout)` of a
+/// configured number of milliseconds): one or more ASCII digits,
+/// optionally `.` and one or more digits.
+fn jest_millis(text: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match text.split_once('.') {
+        Some((whole, fraction)) => digits(whole) && digits(fraction),
+        None => digits(text),
     }
 }
 

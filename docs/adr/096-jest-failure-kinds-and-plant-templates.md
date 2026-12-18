@@ -1,0 +1,242 @@
+# ADR-096: jest's failure kinds, and jest's counted-case templates
+
+- Status: proposed
+- Date: 2026-12-18
+
+Amends ADR-065 D6 (the failure map gets rows for jest) and, in part 2,
+ADR-072 D7 and D13 (the counted cases and the plant templates get a jest
+form). Both stay as written; this ADR is the record of the change.
+
+#290. The work lands in two PRs. Part 1 (this ADR, proposed there) gives
+jest's failures rows of their own in the gate's map, judges every
+measured shape with that map in real pods of the jest fixture and runs
+the reproduction gate on Twenty. Part 2 adds the jest templates of the
+environment builder's counted cases from the same table and accepts this
+ADR.
+
+## Context
+
+The reproduction gate passes a test file only when its run maps to
+`FailedOnAssertion` (ADR-065, D6). The map reads what the runner wrote
+for each failure inside a case: its `type`, its `message` and its text.
+vitest and Node's runner name a failed assertion by `type`; jest-junit
+17.0.0, the reporter every jest replica runs (ADR-077, D1), writes every
+jest failure as a `<failure>` with no attribute at all, so the text is
+the only evidence. ADR-065 D6's last row reads a failure with no `type`
+as "other", so every jest failure was `Errored` and no bug could be
+confirmed as reproduced on a jest replica (ADR-077, D5, pinned by
+`jest_junit_failure_is_not_an_assertion_yet`). The gate failed closed: no
+false pass, and no pass at all.
+
+What a row must do: a failed `expect` (the domain's "fails on an
+assertion", ARCHITECTURE) passes; a test past its own timeout is
+`TimedOut`; everything else, a call of a name the base lacks above all
+(ADR-065 D6's review finding: a test written against the API the fix
+will add), stays "other".
+
+## Decision
+
+### D1. The measured shapes
+
+**Planning measurement.** A rootless container of `node:22-slim` (Node
+22.23.4), offline after the installs, with the jest fixture's
+`package.json` and lockfile (`npm ci --ignore-scripts`: jest 29.7.0, 267
+packages), its `jest.config.js`, the tools step's lockfile (jest-junit
+17.0.0) and both guard strings of `fixtures/replica-jest/replica.toml`,
+the suite's 23 environment variables and its `single` command with a
+match-everything name and `--runTestsByPath <file>`, which is what
+`Selection::File` runs. One jest run per file, 55 files, every run exit 1,
+every report parsed whole, and no `<failure>` or `<error>` carried an
+attribute.
+
+| First line of the failure text | Measured shapes | Ended |
+|---|---|---|
+| `Error: expect(received).toBe(expected) // Object.is equality` and the other matcher hints | `toBe`, `.not.toBe`, `toEqual`, `.resolves.toBe`, `.rejects.toThrow` (message mismatch), `toThrow()` with no throw, `toThrow("Other message")`, `toThrow(RangeError)` that got a null-read `TypeError`, `toMatchSnapshot` missing under `--ci`, `toMatchSnapshot` mismatch, `toMatchInlineSnapshot` mismatch, `expect(jest.fn()).toHaveBeenCalledWith(...)`, an `expect.extend` matcher whose message uses `this.utils.matcherHint`, a `test.each` row, two cases with one failing, a `beforeEach` whose `expect` fails, an `expect` failing in a timer callback (first of two failures) | assertion |
+| `Error: expect.assertions(1)`, `Error: expect.hasAssertions()` | an unmet `expect.assertions(1)` and `expect.hasAssertions()` | assertion |
+| any line holding a missing-symbol phrase of ADR-065 D6 | `toThrow("Invalid date")` around a missing export (`Received message:   "m.parseDate2 is not a function"`), `toThrow` around `m.schema.parse` (`Cannot read properties of undefined (reading 'parse')`), the missing export called, a `jest.mock` factory without the export, an undefined global, `require` of a missing module inside a case (`Cannot find module './no-such-module' from '...'`), `assert.throws` around a missing export | other (ADR-065's row, read first) |
+| `Error: thrown: "Exceeded timeout of 300 ms for a test.` and `... ms for a test while waiting for `` `done()` `` to be called.` | a test past its timeout, a `done` test that never calls `done` (300 ms; and 5000 ms, the default, as the second failure after the callback's `expect`) | per-test timeout |
+| `Error: thrown: "Exceeded timeout of 200 ms for a hook.` and `... for a hook while waiting for `` `done()` `` ...` | `beforeEach` past its timeout, in both forms | other |
+| `Error: <message>` | `throw new Error`, an `async` throw, `beforeEach` / `afterEach` / `beforeAll` throwing (`beforeAll` on every case), a rejection while the test awaits, `done(new Error(...))`, an `Error` with a failed `node:assert` as its `cause`, an `expect.extend` matcher whose message has no hint (`Error: expected an odd number`) | other |
+| `TypeError: ...` | a null read; a `TypeError` thrown from a timer and from `process.nextTick` while the test runs (both land on the case) | other |
+| `Error: thrown: "a string"`, `Error: Failed: "a reason"` | a thrown string, `done("a reason")` | other |
+| `assert.strictEqual(received, expected)`, `assert(received)`, `assert.deepStrictEqual(received, expected)`, `assert.throws(function)`: no `Error: ` prefix | `node:assert` `strictEqual`, `ok`, `deepStrictEqual`, `throws`: jest-circus re-formats a `node:assert` error | other (D3) |
+| `Expected value   undefined` | an `Error` renamed `AssertionError` (jest formats it as a `node:assert` error without a hint) | other |
+| `{"message":"","stack":"Error: after all error...` on an extra top-level case ` Test execution failure: could be caused by test hooks like 'afterAll'.` beside the passed case | `afterAll` throws | other |
+| `<error>`, then a `<failure>`, both named after the file (ADR-077, D4) | a syntax error, a missing top-level `require`, no test, a rejection after the case (the guard ends the worker's file), an un-returned promise whose `expect` fails (the same) | `Errored` by ADR-065 D6's row 4, unchanged |
+| `Error: \uFFFD[2mexpect(\uFFFD[22m...` | `toBe` under `FORCE_COLOR=1`: the guard writes U+FFFD for ESC (ADR-077, D4) before jest-junit strips ANSI | other (fails closed) |
+
+63 elements, 5 `<error>` and 58 `<failure>`: 20 assertion, 3 timeout, 35
+other (8 by a missing-symbol phrase, 2 hook timeouts, 25 by no row).
+Through the map: 18 files `FailedOnAssertion`, 3 `TimedOut`, 34
+`Errored`. The issue's seven shapes are all there: a failed `expect` (the
+first two rows), a thrown error (`Error: <message>`, `TypeError`), a
+timeout (the per-test row), a hook failure (the hook-timeout row, and
+`Error: <message>` for a throwing hook), a missing symbol (its row), a
+load failure and an unhandled rejection after the case (the `<error>`
+row; during the case it lands on the case as `Error: <message>`).
+
+**Pod re-capture.** `replica::jest_fixture_end_to_end` holds one scratch
+file per shape the rows decide on, in a `Verify` pod of the fixture with
+the configuration's own commands, so on what the pods run (Node 22.23.5,
+the guard, a worker): a failed `expect` in the test and in its
+`beforeEach`, an unmet `expect.assertions`, a test past its 300 ms
+timeout, a `done` test that never calls `done`, a `beforeEach` past its
+200 ms timeout, a throwing `beforeEach`, a thrown `Error`, a null-read
+`TypeError`, `toThrow` around a missing export, a failed `node:assert`, a
+rejection while the test awaits, a throwing `afterAll`, a matcher without
+a hint, and the load failures of ADR-077 D4. Each report is printed
+whole, checked on its raw XML to carry no attribute on any `<failure>`,
+and judged by the gate's own `file_status`, which must give the status
+the table gives (`file_shapes`). It runs in `oci-acceptance` on x86_64 and
+arm64, so the rows are checked on both architectures on every PR that
+touches the verifier or the acceptance. The unit vectors
+(`boneli-verifier-replica`'s `jest_*`) are the text the reader gave for
+those reports. On the x86_64 dev host (Fedora 44, Linux 7.3) the 24
+scratch files read as the table says: `FailedOnAssertion` for the failed
+`expect` in a test and in its `beforeEach`, the unmet
+`expect.assertions`, and the two older shapes that fail on an `expect`
+too (a received value with a control character, and the file that
+rewrites the report file); `TimedOut` for the two test timeouts;
+`Passed` for the four green files; `Errored` for the other thirteen (the
+late rejection, the 25th, fails its run before any map, ADR-077 D4). Every
+`<failure>` carried no attribute, and the `afterAll` case was the
+top-level ` Test execution failure: ...` beside the passed case.
+
+### D2. The rows
+
+`outcome::failure_ended` reads a `<failure>` whose `type` and `message`
+are both absent by these rules, after ADR-065 D6's `<error>` row and its
+missing-symbol row, which keep their place:
+
+1. the text starts with `Error: expect(` or `Error: expect.`
+   (`JEST_ASSERTION`): assertion;
+2. the text's first line (up to the first `\n`) is exactly
+   `Error: thrown: "Exceeded timeout of ` (`JEST_TIMEOUT`), then a number
+   (one or more ASCII digits, optionally `.` and one or more digits; jest
+   prints the configured timeout with `String(timeout)`), then
+   ` ms for a test.` or ` ms for a test while waiting for `` `done()` ``
+   to be called.` (`JEST_TEST_TIMEOUT`): per-test timeout;
+3. anything else: other.
+
+No trimming: jest-junit writes the text from its first byte, so a text
+that starts with anything else (a space, a line break, another error
+whose message embeds a hint) is "other". The two starts are what D1
+measured: every built-in matcher and snapshot failure begins with
+jest's matcher hint `expect(`, an unmet `expect.assertions` or
+`expect.hasAssertions` with `expect.`, each after the `Error: ` jest
+writes for the error's name. A per-test timeout is ADR-065 D6's
+row 8 (`TimedOut`), a hook's is "other", as under vitest. A failure with
+a `message` or a `type` is never read by these rules, so vitest's thrown
+string (`type` absent, message `str`) stays "other", and a `type` this
+map does not know stays "other" as before. The rest of the map
+(`file_status`, `agree`, `fix_status`, `later_status`) reads the new
+values as it reads vitest's.
+
+### D3. A plain `Error` and `node:assert` are not assertions (operator, STOP 1)
+
+**A plain `Error` under jest is "other".** All 20 measured `expect`
+failures, `expect.assertions` and snapshots included, start with
+`Error: expect(` or `Error: expect.`, while a thrown `Error` starts with
+its own message, so jest's text separates what vitest's report cannot
+(ADR-065 D6 counts vitest's plain `Error` as an assertion because
+vitest's `expect.extend` matchers, unmet `expect.assertions` and snapshot
+mismatches throw one, and its report cannot tell them from a thrown
+`Error`). Rejected: reading `Error: ` as an assertion as for vitest,
+which would pass a refused connection or a product error thrown inside
+the case as a reproduction. Cost: a custom matcher whose message does
+not start with a matcher hint is refused (measured: `Error: expected an
+odd number`), so a reproduction written with one fails closed. Twenty's
+server holds no `expect.extend` (the count `replica::twenty` prints at
+the pin, D5).
+
+**`node:assert` inside jest is "other".** jest-circus re-formats a
+`node:assert` error into `assert.strictEqual(received, expected)` /
+`assert(received)` text whatever threw it, so a test's own `assert` and
+the product's cannot be told apart, and Twenty's server code imports
+`assert` as a runtime precondition (the count `replica::twenty` prints).
+Counting it would let a product precondition that fails in the base
+pass as a reproduction. Rejected: an assertion row for the re-formatted
+text, for that reason. Cost: unlike under vitest and Node (ADR-065), an
+honest jest test written with `node:assert` cannot reproduce (fails
+closed); 3 of the 55 measured files.
+
+### D4. Known limits
+
+1. **Missing-symbol phrases in an honest failure.** ADR-065 D6's row is
+   read first and over the whole text, and jest's text holds the code
+   frame and the received value: an honest failed `expect` whose code
+   frame or received value shows `is not a function` (or another phrase
+   of that row) is "other", a false refusal, never a false pass
+   (`jest_missing_symbol_wins`).
+2. **A custom matcher without a hint** is "other" (D3).
+3. **Colored output.** jest under `FORCE_COLOR=1` writes ANSI codes, the
+   guard writes U+FFFD for ESC (ADR-077, D4), and the text starts
+   `Error: \uFFFD[2mexpect(`: "other", so a jest configuration must not
+   force color. It fails closed.
+4. **Text a test forges.** A test can throw `new Error("expect(...)")`
+   or a string that looks like a timeout. As in ADR-065 D6 that is
+   tampering and buys nothing an honest failing `expect` would not; a
+   forged timeout only fails its own gate, and the fix gate still needs
+   the test to fail on the base and pass with the fix in four pods
+   (ADR-074).
+5. **Another jest version** can word its failures differently; the
+   guard pins jest 29.7.0 already (ADR-077, D4), and a changed wording
+   misses the rows, which reads "other", never a false pass.
+
+### D5. The gates on Twenty
+
+`replica::twenty` runs `ReplicaVerifier` over the driver's git and pod
+adapters after the shared sequence, and calls the reproduction gate on
+the pinned base three times, each with a test that adds one spec file of
+ours under `packages/twenty-server/src/` that imports nothing of Twenty
+(so nothing marked enters it, ADR-077 D7): `expect([1, 2].length).toBe(3)`
+must be `FailedOnAssertion` and pass the gate, a test of a promise that
+never settles under a 300 ms timeout must be `TimedOut`, and
+`throw new Error(...)` must be `Errored`; both fail the gate. 300 ms is
+the fixture's measured timeout shape (D1): well under jest's default
+5,000 ms, so the timeout adds under a second to its pod, and the test
+never settles, so no load on the runner can make it pass in time. The
+output stays redacted (ADR-077, D7): each gate's
+status and time and the time of one fetch of the base are printed, an
+error only as "the gate failed the job" with no detail, which can hold
+command output.
+
+Cost per leg, from ADR-077 D6's measured pod times: each call fetches the
+base again, then opens a pod (36.5 to 62.6 s), runs one file (1.3 to
+2.6 s) and closes it (0.1 to 0.4 s): 37.9 to 65.6 s per call, 113.7 to
+196.8 s for three, plus three fetches, against the job's slowest run of
+54 minutes and its 150-minute timeout.
+
+## Consequences
+
+- A jest reproduction that fails on `expect` passes the reproduction
+  gate; one that fails on a thrown error, a hook, a missing symbol,
+  `node:assert` or a matcher without a hint does not.
+- The fix gate's agreement of R and C, and of A and A', reads jest's
+  failures by how they ended, as it does vitest's.
+- The rows read jest 29.7.0's wording; another version needs its shapes
+  measured again (D4, item 5).
+- `replica::twenty` takes about two to three and a half minutes more per
+  leg (D5).
+
+## Alternatives considered
+
+- **A marker from the guard reporter.** The guard could classify each
+  failure from jest's `failureDetails` (`matcherResult`) and write a
+  marker into the text. The same trust (the worker that runs the test
+  builds both), more configuration code in every jest replica, and no
+  measured shape that the text rule gets wrong.
+- **A runner field in the replica format** that tells the map which rows
+  to read: the rows of different runners never overlap (a `type`, a
+  `message`, or neither), so a field would only add a way to configure
+  the map wrong.
+- **jest's `--json` output**: a second reader in a crate on the
+  always-review list (ADR-077's alternatives), for no shape the JUnit
+  text misses.
+
+## Accept when
+
+Part 2 lands the jest counted-case templates derived from D1's table, and
+its environment-builder row on the jest fixture is green on x86_64 and
+arm64; part 1's `replica::jest_fixture_end_to_end` and `replica::twenty`
+(D5) green on both legs.

@@ -3095,35 +3095,560 @@ Received: 1
     )
 }
 
-/// A failed jest assertion is not an assertion to the map yet (ADR-077,
-/// D5): jest-junit writes its `<failure>` without a `type`, which ADR-065
-/// D6 reads as "other", so the file is `Errored` and the reproduction gate
-/// fails every jest reproduction, closed. Follow-up #290 gives jest's
-/// failures rows of their own and flips this test on purpose.
+/// A jest-junit `<failure>` as the reader gives it: no `type`, no
+/// `message`, jest's message and stack as the text.
+fn jest_failure(text: &str) -> CaseFailure {
+    failure(None, None, text)
+}
+
+// The jest failures below are real ones: jest-junit 17.0.0's `<failure>`
+// text under jest 29.7.0, as the reader gives it from the reports that
+// `replica::jest_fixture_end_to_end` printed for its scratch files on the
+// x86_64 dev host (#290, ADR-096 D1), entities decoded, each cut after
+// the frames of the test file (jest-circus's and jest-runtime's after
+// them are left out).
+
+/// `scratch/expect-count.test.js`: an unmet `expect.assertions(1)`.
+fn jest_expect_count() -> CaseFailure {
+    jest_failure(
+        r#"Error: expect.assertions(1)
+
+Expected one assertion to be called but received zero assertion calls.
+    at Object.<anonymous> (/workspace/scratch/expect-count.test.js:3:12)"#,
+    )
+}
+
+/// `scratch/timeout.test.js`: a test past its 300 ms timeout.
+fn jest_timeout() -> CaseFailure {
+    jest_failure(
+        r#"Error: thrown: "Exceeded timeout of 300 ms for a test.
+Add a timeout value to this test to increase the timeout, if this is a long-running test. See https://jestjs.io/docs/api#testname-fn-timeout."
+    at /workspace/scratch/timeout.test.js:2:3
+    at Object.<anonymous> (/workspace/scratch/timeout.test.js:1:103)"#,
+    )
+}
+
+/// `scratch/done-timeout.test.js`: a `done` test that never calls it.
+fn jest_done_timeout() -> CaseFailure {
+    jest_failure(
+        r#"Error: thrown: "Exceeded timeout of 300 ms for a test while waiting for `done()` to be called.
+Add a timeout value to this test to increase the timeout, if this is a long-running test. See https://jestjs.io/docs/api#testname-fn-timeout."
+    at /workspace/scratch/done-timeout.test.js:2:3
+    at Object.<anonymous> (/workspace/scratch/done-timeout.test.js:1:103)"#,
+    )
+}
+
+/// `scratch/hook-timeout.test.js`: a `beforeEach` past its 200 ms.
+fn jest_hook_timeout() -> CaseFailure {
+    jest_failure(
+        r#"Error: thrown: "Exceeded timeout of 200 ms for a hook.
+Add a timeout value to this test to increase the timeout, if this is a long-running test. See https://jestjs.io/docs/api#testname-fn-timeout."
+    at /workspace/scratch/hook-timeout.test.js:2:3
+    at Object.<anonymous> (/workspace/scratch/hook-timeout.test.js:1:103)"#,
+    )
+}
+
+/// `scratch/error.test.js`: `throw new Error(...)` in the test.
+fn jest_plain_error() -> CaseFailure {
+    jest_failure(
+        r#"Error: a plain error
+    at Object.<anonymous> (/workspace/scratch/error.test.js:3:11)"#,
+    )
+}
+
+/// `scratch/hook-error.test.js`: a `beforeEach` that throws.
+fn jest_hook_error() -> CaseFailure {
+    jest_failure(
+        r#"Error: the hook failed
+    at Object.<anonymous> (/workspace/scratch/hook-error.test.js:3:11)"#,
+    )
+}
+
+/// `scratch/missing.test.js`: `toThrow("Invalid date")` around a call of
+/// an export the helper lacks, with jest's code frame.
+fn jest_missing_to_throw() -> CaseFailure {
+    jest_failure(
+        r#"Error: expect(received).toThrow(expected)
+
+Expected substring: "Invalid date"
+Received message:   "m.parseDate2 is not a function"
+
+      3 | describe("shape", () => {
+      4 |   test("expects a throw from a missing export", () => {
+    > 5 |     expect(() => m.parseDate2("x")).toThrow("Invalid date");
+        |                    ^
+      6 |   });
+      7 | });
+      8 |
+
+      at scratch/missing.test.js:5:20
+      at Object.<anonymous> (node_modules/expect/build/toThrowMatchers.js:74:11)
+      at Object.throwingMatcher [as toThrow] (node_modules/expect/build/index.js:320:21)
+      at Object.<anonymous> (scratch/missing.test.js:5:37)
+    at Object.<anonymous> (/workspace/scratch/missing.test.js:5:37)"#,
+    )
+}
+
+/// `scratch/node-assert.test.js`: a failed `assert.strictEqual(1, 2)`,
+/// which jest-circus writes in a form of its own, with no `Error: `.
+fn jest_node_assert() -> CaseFailure {
+    jest_failure(
+        r#"assert.strictEqual(received, expected)
+
+Expected value to strictly be equal to:
+  2
+Received:
+  1
+    at Object.<anonymous> (/workspace/scratch/node-assert.test.js:5:12)"#,
+    )
+}
+
+/// `scratch/rejection-running.test.js`: a rejection the test awaits.
+fn jest_rejection_in_case() -> CaseFailure {
+    jest_failure(
+        r#"Error: rejected while awaited
+    at Object.<anonymous> (/workspace/scratch/rejection-running.test.js:3:26)"#,
+    )
+}
+
+/// `scratch/after-all.test.js`: the case jest adds when `afterAll` throws,
+/// its text jest's error as JSON (its stack cut after the test file's
+/// frame and the JSON closed).
+fn jest_after_all() -> CaseFailure {
+    jest_failure(
+        r#"{"message":"","stack":"Error: after all error\n    at Object.<anonymous> (/workspace/scratch/after-all.test.js:3:11)"}"#,
+    )
+}
+
+/// `scratch/plain-matcher.test.js`: an `expect.extend` matcher whose
+/// message has no matcher hint.
+fn jest_plain_matcher() -> CaseFailure {
+    jest_failure(
+        r#"Error: expected an odd number
+    at Object.<anonymous> (/workspace/scratch/plain-matcher.test.js:9:15)"#,
+    )
+}
+
+/// `scratch/typeerror.test.js`: a property read on `null`.
+fn jest_type_error() -> CaseFailure {
+    jest_failure(
+        r#"TypeError: Cannot read properties of null (reading 'x')
+    at Object.<anonymous> (/workspace/scratch/typeerror.test.js:4:14)"#,
+    )
+}
+
+/// The jest case named after the `afterAll` failure (ADR-077, D3: a
+/// top-level name starts with a space).
+const JEST_AFTER_ALL_CASE: &str =
+    " Test execution failure: could be caused by test hooks like 'afterAll'.";
+
+/// Each jest vector with how it ended and the status of a file whose one
+/// failed case carries it beside a passed case, under exit 1 (ADR-096, D1
+/// and D2).
+fn jest_vectors() -> Vec<(&'static str, CaseFailure, Ended, TestStatus)> {
+    use Ended::{Assertion, Other, TimedOut};
+    use TestStatus::{Errored, FailedOnAssertion};
+    vec![
+        ("expect", jest_assertion(), Assertion, FailedOnAssertion),
+        (
+            "expect.assertions",
+            jest_expect_count(),
+            Assertion,
+            FailedOnAssertion,
+        ),
+        (
+            "test timeout",
+            jest_timeout(),
+            TimedOut,
+            TestStatus::TimedOut,
+        ),
+        (
+            "done() timeout",
+            jest_done_timeout(),
+            TimedOut,
+            TestStatus::TimedOut,
+        ),
+        ("hook timeout", jest_hook_timeout(), Other, Errored),
+        ("thrown Error", jest_plain_error(), Other, Errored),
+        ("hook Error", jest_hook_error(), Other, Errored),
+        (
+            "toThrow, missing export",
+            jest_missing_to_throw(),
+            Other,
+            Errored,
+        ),
+        ("node:assert", jest_node_assert(), Other, Errored),
+        (
+            "rejection in the case",
+            jest_rejection_in_case(),
+            Other,
+            Errored,
+        ),
+        ("afterAll", jest_after_all(), Other, Errored),
+        (
+            "matcher without a hint",
+            jest_plain_matcher(),
+            Other,
+            Errored,
+        ),
+        ("TypeError", jest_type_error(), Other, Errored),
+        ("empty text", jest_failure(""), Other, Errored),
+    ]
+}
+
+/// ADR-096's rows on every jest vector: how each failure ended, and the
+/// file's status under exit 1 as measured and under exit 0, which row 7
+/// makes `Unknown` first. Then the shapes of more than one failure: a
+/// case with an assertion and a `done()` timeout (measured on one case)
+/// is a timeout, an assertion beside an `afterEach` error is `Errored`,
+/// a `beforeAll` error on every case is `Errored`, the `afterAll` case
+/// beside the passed case is `Errored`, and a `toThrow(RangeError)` that
+/// got a null read is an assertion, as under vitest.
 #[test]
-fn jest_junit_failure_is_not_an_assertion_yet() {
+fn jest_failure_rows() {
+    use CaseOutcome::Passed;
+    use ExitStatus::Code;
+    let file = rel(REPRO);
+    let mut wrong = Vec::new();
+    for (what, failure, ended, want) in jest_vectors() {
+        let got = failure_ended(&failure);
+        if got != ended {
+            wrong.push(format!("{what}: ended {got:?}, want {ended:?}"));
+        }
+        let cases = vec![
+            case(REPRO, "shape passes first", Passed),
+            failed_with("shape fails", vec![failure]),
+        ];
+        let got = file_status(&report(Code(1), cases.clone()), &file);
+        if got != want {
+            wrong.push(format!("{what}: {got:?}, want {want:?}"));
+        }
+        let got = file_status(&report(Code(0), cases), &file);
+        if got != TestStatus::Unknown {
+            wrong.push(format!("{what}, exit 0: {got:?}"));
+        }
+    }
+    let range_error = jest_failure(
+        "Error: expect(received).toThrow(expected)\n\nExpected constructor: RangeError\n\
+         Received constructor: TypeError\n\nReceived message: \"Cannot read properties of null \
+         (reading 'x')\"\n    at Object.<anonymous> (/workspace/test/repro.test.js:4:30)",
+    );
+    let shapes = [
+        (
+            "expect, then done() timeout",
+            vec![failed_with(
+                "shape",
+                vec![jest_assertion(), jest_done_timeout()],
+            )],
+            TestStatus::TimedOut,
+        ),
+        (
+            "expect, then an afterEach error",
+            vec![failed_with(
+                "shape",
+                vec![jest_assertion(), jest_hook_error()],
+            )],
+            TestStatus::Errored,
+        ),
+        (
+            "beforeAll error on every case",
+            vec![
+                failed_with("shape a", vec![jest_hook_error()]),
+                failed_with("shape b", vec![jest_hook_error()]),
+            ],
+            TestStatus::Errored,
+        ),
+        (
+            "afterAll error beside a passed case",
+            vec![
+                case(REPRO, "shape passes", Passed),
+                failed_with(JEST_AFTER_ALL_CASE, vec![jest_after_all()]),
+            ],
+            TestStatus::Errored,
+        ),
+        (
+            "two failed expects",
+            vec![
+                failed_with("shape a", vec![jest_assertion()]),
+                failed_with("shape b", vec![jest_expect_count()]),
+            ],
+            TestStatus::FailedOnAssertion,
+        ),
+        (
+            "toThrow(RangeError) got a null read",
+            vec![failed_with("shape", vec![range_error])],
+            TestStatus::FailedOnAssertion,
+        ),
+    ];
+    for (what, cases, want) in shapes {
+        let got = file_status(&report(Code(1), cases), &file);
+        if got != want {
+            wrong.push(format!("{what}: {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A failed jest assertion is an assertion (ADR-096), flipped on purpose
+/// from #205's `jest_junit_failure_is_not_an_assertion_yet` (ADR-077,
+/// D5), which pinned the same captured `<failure>` as `Errored`: the file
+/// is `FailedOnAssertion` and the reproduction gate passes it.
+#[test]
+fn jest_junit_failure_is_an_assertion() {
     use CaseOutcome::Passed;
     use ExitStatus::Code;
     let failure = jest_assertion();
-    assert_eq!(failure_ended(&failure), Ended::Other);
+    assert_eq!(failure_ended(&failure), Ended::Assertion);
     let cases = vec![
         case(REPRO, "shape passes first", Passed),
         failed_with("shape fails an expect", vec![failure]),
     ];
     assert_eq!(
         file_status(&report(Code(1), cases.clone()), &rel(REPRO)),
-        TestStatus::Errored
+        TestStatus::FailedOnAssertion
     );
     let v = verifier(
         TestGit::new(&base_files()),
         TreeReplica::new(&[]).serving(Ok(report(Code(1), cases))),
     );
     let status = v.check_reproduction(&sha(BASE), &repro_test());
-    assert_eq!(status, Ok(TestStatus::Errored));
-    assert!(matches!(
-        reproduction_gate(TestStatus::Errored),
-        GateOutcome::Fail(_)
-    ));
+    assert_eq!(status, Ok(TestStatus::FailedOnAssertion));
+    assert_eq!(
+        reproduction_gate(TestStatus::FailedOnAssertion),
+        GateOutcome::Pass
+    );
+}
+
+/// The jest rows read only a `<failure>` with neither a `type` nor a
+/// `message`: jest's text with a message (vitest's thrown string carries
+/// one), with a type no row knows, or in an `<error>` is `Other`, as
+/// before ADR-096.
+#[test]
+fn jest_rows_need_no_type_and_no_message() {
+    let text = jest_assertion().text;
+    let timeout = jest_timeout().text;
+    let cases = [
+        ("a message", failure(None, Some("str"), &text)),
+        ("an empty message", failure(None, Some(""), &text)),
+        (
+            "a message, timeout text",
+            failure(None, Some("x"), &timeout),
+        ),
+        ("an unknown type", failure(Some("Failure"), None, &text)),
+        ("an empty type", failure(Some(""), None, &timeout)),
+        (
+            "an <error>",
+            CaseFailure {
+                kind: FailureKind::Error,
+                ..failure(None, None, &text)
+            },
+        ),
+        (
+            "an <error>, timeout text",
+            CaseFailure {
+                kind: FailureKind::Error,
+                ..failure(None, None, &timeout)
+            },
+        ),
+        ("vitest's thrown string", vitest_thrown_string()),
+    ];
+    for (what, failure) in cases {
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+    }
+}
+
+/// The assertion row reads the start of the text only, with no trimming:
+/// a leading space or line break, a matcher hint on a later line (an
+/// `Error` whose message embeds one), another case of the word and jest's
+/// colored output (the guard writes U+FFFD for ESC, ADR-077 D4) are
+/// `Other`, so they fail closed.
+#[test]
+fn jest_text_must_start_the_failure() {
+    let tail = "(received).toBe(expected) // Object.is equality\n\nExpected: 2\nReceived: 1";
+    for (text, want) in [
+        (format!("Error: expect{tail}"), Ended::Assertion),
+        (
+            "Error: expect.hasAssertions()\n\nExpected at least one assertion to be called but \
+          received none."
+                .to_owned(),
+            Ended::Assertion,
+        ),
+        (format!(" Error: expect{tail}"), Ended::Other),
+        (format!("\nError: expect{tail}"), Ended::Other),
+        (format!("\tError: expect{tail}"), Ended::Other),
+        (format!("Error: boom\nError: expect{tail}"), Ended::Other),
+        (format!("Error: wrapped: Error: expect{tail}"), Ended::Other),
+        (format!("error: expect{tail}"), Ended::Other),
+        (format!("Error:expect{tail}"), Ended::Other),
+        (format!("Error: expected{tail}"), Ended::Other),
+        (
+            format!("Error: \u{fffd}[2mexpect\u{fffd}[22m{tail}"),
+            Ended::Other,
+        ),
+        ("Error: expect".to_owned(), Ended::Other),
+    ] {
+        assert_eq!(failure_ended(&jest_failure(&text)), want, "{text:?}");
+    }
+}
+
+/// The timeout row takes a test's timeout only: jest's first line, exactly
+/// `Error: thrown: "Exceeded timeout of `, a number as jest-util's
+/// `formatTime` prints it (`String(timeout)`: digits, then optionally `.`
+/// and digits) and ` ms for a test.` or its `done()` form. A hook's
+/// timeout, a number in another form, a missing number, more on the line
+/// or the line later in the text is `Other`.
+#[test]
+fn jest_timeout_rows_take_tests_only() {
+    let head = "Error: thrown: \"Exceeded timeout of ";
+    let rest = "\nAdd a timeout value to this test to increase the timeout.\"";
+    let test = " ms for a test.";
+    let done = " ms for a test while waiting for `done()` to be called.";
+    let hook = " ms for a hook.";
+    let hook_done = " ms for a hook while waiting for `done()` to be called.";
+    for (line, want) in [
+        (format!("{head}300{test}"), Ended::TimedOut),
+        (format!("{head}5000{done}"), Ended::TimedOut),
+        (format!("{head}1.5{test}"), Ended::TimedOut),
+        (format!("{head}0{test}"), Ended::TimedOut),
+        (format!("{head}200{hook}"), Ended::Other),
+        (format!("{head}200{hook_done}"), Ended::Other),
+        (format!("{head}abc{test}"), Ended::Other),
+        (format!("{head}1e+21{test}"), Ended::Other),
+        (format!("{head}-1{test}"), Ended::Other),
+        (format!("{head}1.{test}"), Ended::Other),
+        (format!("{head}.5{test}"), Ended::Other),
+        (format!("{head}1.5.2{test}"), Ended::Other),
+        (format!("{head}{test}"), Ended::Other),
+        (format!("{head} 300{test}"), Ended::Other),
+        (format!("{head}300{test} more"), Ended::Other),
+        (format!("{head}300 ms for a test"), Ended::Other),
+        (format!("{head}300 ms for a testing."), Ended::Other),
+        (format!(" {head}300{test}"), Ended::Other),
+        (format!("Error: boom\n{head}300{test}"), Ended::Other),
+        ("Error: thrown: \"a string\"".to_owned(), Ended::Other),
+        ("Error: Failed: \"a reason\"".to_owned(), Ended::Other),
+    ] {
+        for text in [line.clone(), format!("{line}{rest}")] {
+            assert_eq!(failure_ended(&jest_failure(&text)), want, "{text:?}");
+        }
+    }
+}
+
+/// ADR-065 D6's missing-symbol row is read before the jest rows: a
+/// `toThrow` around a missing export, a member read on one, jest's
+/// `Cannot find module ... from ...` and a timeout whose text names a
+/// missing binding are `Other`; so is an honest assertion whose code
+/// frame shows such a phrase (a stated false refusal, ADR-096 D4).
+#[test]
+fn jest_missing_symbol_wins() {
+    let frame = "Error: expect(received).toBe(expected) // Object.is equality\n\nExpected: 2\n\
+                 Received: 1\n\n    > 4 |     expect(typeof m.parse === \"function\" ? 1 : \
+                 m.parse is not a function).toBe(2);";
+    for (what, failure) in [
+        ("toThrow, missing export", jest_missing_to_throw()),
+        (
+            "toThrow around a member read",
+            jest_failure(
+                "Error: expect(received).toThrow(expected)\n\nExpected substring: \"bad\"\n\
+                 Received message:   \"Cannot read properties of undefined (reading 'parse')\"",
+            ),
+        ),
+        (
+            "a missing module",
+            jest_failure(
+                "Error: expect(received).toBe(expected)\n\nCannot find module \
+                 './no-such-module' from 'test/repro.test.js'",
+            ),
+        ),
+        (
+            "a timeout naming a missing binding",
+            jest_failure(
+                "Error: thrown: \"Exceeded timeout of 300 ms for a test.\nnow is not defined",
+            ),
+        ),
+        ("a code frame", jest_failure(frame)),
+    ] {
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+    }
+}
+
+/// Through the reproduction gate: a jest assertion passes it, a timeout
+/// and a thrown `Error` fail it (ADR-096, D5's three Twenty gates in
+/// miniature).
+#[test]
+fn jest_reproductions_through_the_gate() {
+    use CaseOutcome::Passed;
+    use ExitStatus::Code;
+    for (failure, want, pass) in [
+        (jest_assertion(), TestStatus::FailedOnAssertion, true),
+        (jest_timeout(), TestStatus::TimedOut, false),
+        (jest_plain_error(), TestStatus::Errored, false),
+    ] {
+        let cases = vec![
+            case(REPRO, "shape passes first", Passed),
+            failed_with("shape fails", vec![failure]),
+        ];
+        let v = verifier(
+            TestGit::new(&base_files()),
+            TreeReplica::new(&[]).serving(Ok(report(Code(1), cases))),
+        );
+        let status = v.check_reproduction(&sha(BASE), &repro_test());
+        assert_eq!(status, Ok(want));
+        assert_eq!(
+            matches!(reproduction_gate(want), GateOutcome::Pass),
+            pass,
+            "{want:?}"
+        );
+    }
+}
+
+/// The fix gate's agreement reads jest's failures by how they ended
+/// (ADR-065, D7): R and C that both fail on a jest assertion agree and
+/// judge the fix, one that ended on a timeout instead does not, and A and
+/// A' that both time out under the fix give `TimedOut`.
+#[test]
+fn jest_runs_agree_by_how_they_ended() {
+    use CaseOutcome::Passed;
+    use ExitStatus::Code;
+    let p = rel(REPRO);
+    let with = |failure: CaseFailure| {
+        report(
+            Code(1),
+            vec![
+                case(REPRO, "shape passes first", Passed),
+                failed_with("shape fails", vec![failure]),
+            ],
+        )
+    };
+    let r = with(jest_assertion());
+    let c = with(jest_expect_count());
+    let timed_out = with(jest_timeout());
+    let passed = report(
+        Code(0),
+        vec![
+            case(REPRO, "shape passes first", Passed),
+            case(REPRO, "shape fails", Passed),
+        ],
+    );
+    assert!(agree(&r, &c));
+    assert!(!agree(&r, &timed_out));
+    assert!(!agree(&r, &with(jest_plain_error())));
+    assert_eq!(
+        fix_status(&r, &c, FixRuns::Ran(&passed, &passed), &p),
+        TestStatus::Passed
+    );
+    assert_eq!(
+        fix_status(&r, &timed_out, FixRuns::Ran(&passed, &passed), &p),
+        TestStatus::Unknown
+    );
+    assert_eq!(
+        fix_status(&r, &c, FixRuns::Ran(&timed_out, &timed_out), &p),
+        TestStatus::TimedOut
+    );
+    assert_eq!(
+        fix_status(&r, &c, FixRuns::Ran(&passed, &timed_out), &p),
+        TestStatus::Unknown
+    );
 }
 
 /// ADR-065 D1: a run of the file on base plus a fix counts as passed only
