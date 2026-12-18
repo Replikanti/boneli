@@ -3133,9 +3133,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   escaped) or "the playbook directory", and an unknown key by at most
   its first 16 bytes and its length. `docs/playbooks.md` has the format
   and a neutral example.
+- The snapshot holds only the base (ADR-100 D1, #16 part 1): the 27th
+  `Git` contract clause `snapshot-holds-only-the-base` with sub-checks
+  `no-later-object` and `no-later-bytes`, each with its mutant
+  (`SnapshotCarriesLaterRef`, `SnapshotCarriesLaterBytes`), the fixture
+  fields `later` and `later_only`, `MIN_LATER_ONLY` and the hook
+  `History` with `Held`: 184 clauses and 254 mutant cases over all ports.
+  `boneli-git-cli` tests: `sha1_snapshot_holds_only_the_base` and
+  `sha256_snapshot_holds_only_the_base` (a fix reachable from `main`, two
+  tags, a branch and a pull ref, a note and a replace ref on the base; the
+  pack and the store hold exactly what the base reaches) and
+  `pushed_base_snapshot_names_its_parent_only`; the contract source gains
+  a later commit on branch `later`, tagged.
 
 ### Changed
 
+- `contract::git::run` takes a sixth argument, the `History` hook
+  (ADR-100 D1).
 - `ClaudeCodeConfig.environment` is `pods: Pods` (ADR-098 D1):
   `Pods::Own(Environment)` keeps the adapter's own pods as before;
   `BuilderConfig` is unchanged.

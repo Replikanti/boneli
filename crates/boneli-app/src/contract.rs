@@ -3552,6 +3552,7 @@ pub mod git {
         "changes-agree-with-patch",
         "changes-refuse-an-unreadable-workspace",
         "with-files-extends-the-tree",
+        "snapshot-holds-only-the-base",
     ];
 
     /// The sub-checks of `workspace-metadata-inert`, each with its own
@@ -3577,6 +3578,10 @@ pub mod git {
     /// The sub-checks of `patch-uncitable-paths`, each with its own mutant
     /// (ADR-004, D2; ADR-023, D6).
     pub const PATCH_UNCITABLE_CHECKS: &[&str] = &["uncitable-carried", "unreadable-refused"];
+
+    /// The sub-checks of `snapshot-holds-only-the-base`, each with its own
+    /// mutant (ADR-004, D2; ADR-100, D1).
+    pub const HISTORY_CHECKS: &[&str] = &["no-later-object", "no-later-bytes"];
 
     /// An adapter with a repository whose content at the base commit the
     /// adapter's own test knows.
@@ -3608,6 +3613,13 @@ pub mod git {
         /// least one path that is not UTF-8, one with a backslash and one
         /// that is blank, none of them repository metadata (ADR-018, D6).
         pub uncitable: Vec<(TreePath, Vec<u8>)>,
+        /// A commit the repository holds after [`Repository::base`]: the
+        /// fix, as a later commit reachable from a tag, a branch or any
+        /// other ref (ADR-100, D1).
+        pub later: CommitSha,
+        /// At least [`MIN_LATER_ONLY`] bytes that only `later`'s tree holds,
+        /// so they occur in a snapshot only if something of `later` does.
+        pub later_only: Vec<u8>,
     }
 
     /// Whether anything the planted metadata asks for ran on the host. Only
@@ -3642,6 +3654,37 @@ pub mod git {
         ) -> Result<Option<(CommitSha, Vec<CommitSha>)>, String>;
     }
 
+    /// The fewest bytes of [`Repository::later_only`]. A short text (a
+    /// word, a number) can occur in a snapshot that holds nothing of the
+    /// later commit, inside a base file or in a pack's compressed bytes,
+    /// and fail an adapter that is right; a 32-byte text written for the
+    /// fixture does not occur there by chance (a given 32-byte string
+    /// shows up in n random bytes with probability below n / 2^256), and
+    /// it is still short enough to sit on one line of a fixture file.
+    pub const MIN_LATER_ONLY: usize = 32;
+
+    /// What a snapshot's repository metadata holds, as [`History`] reads
+    /// it.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Held {
+        /// Every commit id the metadata names: the commit objects it holds,
+        /// the ids its refs and its shallow list name.
+        pub commits: Vec<CommitSha>,
+        /// The uncompressed content of every object it holds.
+        pub contents: Vec<Vec<u8>>,
+    }
+
+    /// What a snapshot's repository metadata holds, as only the adapter's
+    /// own test can read it: for the git binary, the snapshot's packs read
+    /// with the test's own git, since a pack is compressed and its raw
+    /// bytes prove nothing; for an adapter whose snapshot holds no
+    /// metadata, nothing (ADR-100, D1).
+    pub trait History<G> {
+        /// What `snapshot`, a workspace in the adapter's format, holds. An
+        /// error is reported as the clause's detail.
+        fn held(&self, adapter: &G, snapshot: &[u8]) -> Result<Held, String>;
+    }
+
     /// Checks every clause; each clause gets a fresh adapter from `make`.
     ///
     /// `edit` takes a workspace in the adapter's snapshot format, a path
@@ -3653,14 +3696,16 @@ pub mod git {
     /// diff in the adapter's format and two paths and returns the diff with
     /// every change of the first path moved to the second; the suite proves
     /// on a content path that the result applies. `tripwire` reports what
-    /// the planted metadata of `workspace-metadata-inert` made run, and
-    /// `remote` what the push clauses left on the remote.
+    /// the planted metadata of `workspace-metadata-inert` made run,
+    /// `remote` what the push clauses left on the remote, and `history`
+    /// what a snapshot's repository metadata holds.
     pub fn run<G: Git>(
         make: impl Fn() -> Repository<G>,
         edit: impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
         retarget: impl Fn(&[u8], &RelativePath, &RelativePath) -> Vec<u8>,
         tripwire: &impl Tripwire<G>,
         remote: &impl Remote<G>,
+        history: &impl History<G>,
     ) -> Result<(), Violation> {
         read_at_base(&make())?;
         read_missing(&make())?;
@@ -3687,8 +3732,10 @@ pub mod git {
         changes_of_a_workspace_to_itself_are_empty(&make(), &edit)?;
         changes_agree_with_patch(&make(), &edit)?;
         changes_refuse_an_unreadable_workspace(&make())?;
-        // Last: it reads its result through `patch_between`.
-        with_files_extends_the_tree(&make())
+        // After the patch clauses: it reads its result through
+        // `patch_between`.
+        with_files_extends_the_tree(&make())?;
+        snapshot_holds_only_the_base(&make(), history)
     }
 
     /// A content path as the `edit` hook takes it.
@@ -3989,6 +4036,128 @@ pub mod git {
             })?;
         }
         Ok(())
+    }
+
+    const HISTORY: &str = "snapshot-holds-only-the-base";
+
+    /// A fixture that would make `snapshot-holds-only-the-base` vacuous.
+    fn history_fixture(detail: String) -> Violation {
+        violation(PORT, HISTORY, format!("fixture: {detail}"))
+    }
+
+    /// Whether `needle` occurs in `data`.
+    fn occurs(data: &[u8], needle: &[u8]) -> bool {
+        !needle.is_empty() && data.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// What the hook reads from `snapshot`; its error is the clause's.
+    fn held<G>(
+        r: &Repository<G>,
+        history: &impl History<G>,
+        snapshot: &[u8],
+        which: &str,
+    ) -> Result<Held, Violation> {
+        history.held(&r.adapter, snapshot).map_err(|error| {
+            violation(
+                PORT,
+                HISTORY,
+                format!("the history hook cannot read the {which} snapshot: {error}"),
+            )
+        })
+    }
+
+    /// Where `later_only` occurs in a snapshot: its bytes, then the index
+    /// of the first held object that holds it.
+    fn later_bytes_at(snapshot: &[u8], held: &Held, later_only: &[u8]) -> Option<String> {
+        if occurs(snapshot, later_only) {
+            return Some(String::from("the snapshot's bytes"));
+        }
+        held.contents
+            .iter()
+            .position(|content| occurs(content, later_only))
+            .map(|k| format!("held object {k}"))
+    }
+
+    /// The repository is rebuilt from the base commit only (ADR-100, D1;
+    /// ADR-010, D6): the base's snapshot holds nothing of a commit the
+    /// repository holds after it, whatever ref reaches that commit.
+    ///
+    /// - `no-later-object`: every commit the snapshot's repository
+    ///   metadata names (objects, refs, the shallow list) is the base;
+    /// - `no-later-bytes`: [`Repository::later_only`] occurs neither in the
+    ///   snapshot's bytes nor in the content of any object it holds. A
+    ///   pack is compressed, so the bytes alone prove nothing for an
+    ///   adapter that writes one; the hook decompresses.
+    ///
+    /// Fixture guards come first: `later` is another commit than the base,
+    /// `later_only` has at least [`MIN_LATER_ONLY`] bytes, and the later
+    /// commit's own snapshot holds them where the clause looks, and names
+    /// the later commit whenever its hook names any. Details quote counts
+    /// and indexes, never ids or bytes (ADR-004, D10).
+    fn snapshot_holds_only_the_base<G: Git>(
+        r: &Repository<G>,
+        history: &impl History<G>,
+    ) -> Result<(), Violation> {
+        if r.later == r.base {
+            return Err(history_fixture(String::from(
+                "the later commit is the base, so nothing comes after it",
+            )));
+        }
+        if r.later_only.len() < MIN_LATER_ONLY {
+            return Err(history_fixture(format!(
+                "the later commit's text has {} bytes, fewer than {MIN_LATER_ONLY}",
+                r.later_only.len()
+            )));
+        }
+        let later = call(
+            HISTORY,
+            "fetch_base of the later commit",
+            r.adapter.fetch_base(&r.repo, &r.later),
+        )?;
+        let later_snapshot = call(
+            HISTORY,
+            "snapshot of the later commit",
+            r.adapter.snapshot(&later),
+        )?;
+        let later_held = held(r, history, &later_snapshot, "later")?;
+        if later_bytes_at(&later_snapshot, &later_held, &r.later_only).is_none() {
+            return Err(history_fixture(format!(
+                "the later commit's snapshot ({} bytes, {} held objects) does not hold its \
+                 text, so the clause cannot see it",
+                later_snapshot.len(),
+                later_held.contents.len()
+            )));
+        }
+        if !later_held.commits.is_empty() && !later_held.commits.contains(&r.later) {
+            return Err(history_fixture(format!(
+                "the history hook names {} commits in the later commit's snapshot, none of \
+                 them the later commit, so it cannot see one",
+                later_held.commits.len()
+            )));
+        }
+        let base = checkout(r, HISTORY)?;
+        let snapshot = call(HISTORY, "snapshot", r.adapter.snapshot(&base))?;
+        let held = held(r, history, &snapshot, "base")?;
+        let others = held.commits.iter().filter(|c| **c != r.base).count();
+        ensure(others == 0, PORT, HISTORY, || {
+            format!(
+                "no-later-object: the base snapshot's metadata names {others} commits other than \
+                 the base, of {} named",
+                held.commits.len()
+            )
+        })?;
+        match later_bytes_at(&snapshot, &held, &r.later_only) {
+            None => Ok(()),
+            Some(at) => Err(violation(
+                PORT,
+                HISTORY,
+                format!(
+                    "no-later-bytes: the later commit's text ({} bytes) occurs in {at} of the \
+                     base snapshot",
+                    r.later_only.len()
+                ),
+            )),
+        }
     }
 
     /// Applying a patch fails closed. A diff that removes the file is taken

@@ -11,8 +11,8 @@ use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
 
 use crate::support::record::{Call, Recorder, silent_failure};
 use crate::support::{
-    HostRemote, Source, TempDir, Trip, contract_source, edit, failed, host_git, open, repository,
-    retarget, sha,
+    HostRemote, PackHistory, Source, TempDir, Trip, contract_source, edit, failed, host_git, open,
+    repository, retarget, sha,
 };
 
 /// The variables every call gets, besides the command-scope config.
@@ -114,7 +114,17 @@ fn recorded_suite(tmp: &TempDir) -> (Vec<Call>, std::path::PathBuf) {
             trip.metadata(),
         )
     };
-    assert_eq!(run(make, edit, retarget, &trip, &HostRemote), Ok(()));
+    assert_eq!(
+        run(
+            make,
+            edit,
+            retarget,
+            &trip,
+            &HostRemote,
+            &PackHistory::new(tmp)
+        ),
+        Ok(())
+    );
     let calls = recorder.calls();
     assert!(calls.len() > 100, "only {} calls", calls.len());
     (calls, tmp.path().to_path_buf())
@@ -362,7 +372,17 @@ fn host_environment_cannot_steer_git() {
         let (source, base) = contract_source(&tmp);
         let trip = Trip::new(&tmp);
         let make = || repository(crate::support::cli(&tmp), &source, &base, trip.metadata());
-        assert_eq!(run(make, edit, retarget, &trip, &HostRemote), Ok(()));
+        assert_eq!(
+            run(
+                make,
+                edit,
+                retarget,
+                &trip,
+                &HostRemote,
+                &PackHistory::new(&tmp)
+            ),
+            Ok(())
+        );
         assert_eq!(
             crate::support::listing(std::path::Path::new(&sentinel)),
             Vec::<String>::new()

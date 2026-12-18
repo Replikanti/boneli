@@ -12,8 +12,8 @@ use boneli_domain::{CommitSha, Patch, UnreadablePath};
 use boneli_git_cli::GitCli;
 
 use crate::support::{
-    HostRemote, Source, TempDir, Trip, cli, contract_source, decode, edit, encode, host_git,
-    repository, retarget, unpack_all,
+    HostRemote, PackHistory, Source, TempDir, Trip, cli, contract_source, decode, edit, encode,
+    host_git, repository, retarget, unpack_all,
 };
 
 /// What `patch_between` returns.
@@ -25,7 +25,17 @@ fn git_cli_passes_contract() {
     let (source, base) = contract_source(&tmp);
     let trip = Trip::new(&tmp);
     let make = || repository(cli(&tmp), &source, &base, trip.metadata());
-    assert_eq!(run(make, edit, retarget, &trip, &HostRemote), Ok(()));
+    assert_eq!(
+        run(
+            make,
+            edit,
+            retarget,
+            &trip,
+            &HostRemote,
+            &PackHistory::new(&tmp)
+        ),
+        Ok(())
+    );
     assert_eq!(trip.tripped(), Vec::<String>::new());
 }
 
@@ -125,7 +135,14 @@ fn metadata_fixture_trips_a_discovering_git() {
                 metadata(&trip),
             )
         };
-        let got = run(make, edit, retarget, &trip, &HostRemote);
+        let got = run(
+            make,
+            edit,
+            retarget,
+            &trip,
+            &HostRemote,
+            &PackHistory::new(&case),
+        );
         let Err(contract::Violation { clause, detail, .. }) = got else {
             panic!("{which}: the discovering git passed: {got:?}");
         };
@@ -194,7 +211,14 @@ fn nested_metadata_is_dropped() {
     let (source, base) = contract_source(&tmp);
     let trip = Trip::new(&tmp);
     let make = || repository(TopLevelOnly(cli(&tmp)), &source, &base, trip.metadata());
-    let got = run(make, edit, retarget, &trip, &HostRemote);
+    let got = run(
+        make,
+        edit,
+        retarget,
+        &trip,
+        &HostRemote,
+        &PackHistory::new(&tmp),
+    );
     let Err(contract::Violation { clause, detail, .. }) = got else {
         panic!("the top-level-only adapter passed: {got:?}");
     };

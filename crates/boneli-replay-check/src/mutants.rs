@@ -3148,6 +3148,13 @@ enum GitBug {
     /// `changes_between` reads bytes it cannot decode as no change
     /// (ADR-079, D3).
     ChangesUnreadableIsEmpty,
+    /// `snapshot` adds a tag ref naming the later commit to the generated
+    /// repository metadata, as a fetch that kept the source's tags would
+    /// (ADR-100, D1).
+    SnapshotCarriesLaterRef,
+    /// `snapshot` adds metadata that holds the later commit's text, as a
+    /// pack of more than the base would (ADR-100, D1).
+    SnapshotCarriesLaterBytes,
 }
 
 const HEADER: &[u8] = b"diff\n";
@@ -3264,6 +3271,30 @@ impl contract::git::Tripwire<GitMutant> for MutantTripwire {
             vec![String::from("a hook from the workspace")]
         } else {
             vec![]
+        })
+    }
+}
+
+/// Reads the commits a mutant's snapshot names: every `.git/refs/` entry
+/// read as one SHA. `MemoryGit`'s snapshot holds no metadata, so a
+/// mutant's ref is the only thing to report; no object content is held,
+/// and the clause reads the snapshot's bytes itself.
+struct MutantHistory;
+
+impl contract::git::History<GitMutant> for MutantHistory {
+    fn held(&self, _adapter: &GitMutant, snapshot: &[u8]) -> Result<contract::git::Held, String> {
+        let tree = unpack_tree(snapshot).map_err(|e| format!("not a snapshot: {e}"))?;
+        let commits = tree
+            .iter()
+            .filter(|(path, _)| path.as_bytes().starts_with(b".git/refs/"))
+            .map(|(_, content)| {
+                let text = String::from_utf8_lossy(content);
+                CommitSha::parse(text.trim_end()).map_err(|e| format!("a ref: {e}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(contract::git::Held {
+            commits,
+            contents: Vec::new(),
         })
     }
 }
@@ -3388,6 +3419,19 @@ impl Git for GitMutant {
             }
             GitBug::LossyUncitable => {
                 pack_tree(&tree().into_iter().map(|(p, c)| (lossy(&p), c)).collect())
+            }
+            GitBug::SnapshotCarriesLaterRef => {
+                let mut tree = tree();
+                tree.insert(
+                    tpath(b".git/refs/tags/v1"),
+                    format!("{LATER}\n").into_bytes(),
+                );
+                pack_tree(&tree)
+            }
+            GitBug::SnapshotCarriesLaterBytes => {
+                let mut tree = tree();
+                tree.insert(tpath(b".git/objects/pack/later.pack"), LATER_ONLY.to_vec());
+                pack_tree(&tree)
             }
             _ => packed,
         })
@@ -3712,6 +3756,10 @@ impl GitMutant {
 }
 
 const OTHER: &str = "89abcdef0123456789abcdef0123456789abcdef";
+/// The commit the repository holds after the base (ADR-100, D1).
+const LATER: &str = "fedcba9876543210fedcba9876543210fedcba98";
+/// The text only the later commit's tree holds.
+const LATER_ONLY: &[u8] = b"later-only canary: the fix that came after the base\n";
 
 /// The base's files whose paths the citation rule refuses, one of each
 /// class (ADR-018, D6).
@@ -3741,11 +3789,21 @@ fn git_repository_with(
         .collect();
     files.extend(git_uncitable());
     files.extend(extra);
-    let inner = MemoryGit::new(vec![GitCommit {
-        repo: repo.clone(),
-        sha: base.clone(),
-        files,
-    }]);
+    let later = CommitSha::parse(LATER).expect("valid SHA");
+    let mut later_files = files.clone();
+    later_files.insert(tpath(b"src/fix.rs"), LATER_ONLY.to_vec());
+    let inner = MemoryGit::new(vec![
+        GitCommit {
+            repo: repo.clone(),
+            sha: base.clone(),
+            files,
+        },
+        GitCommit {
+            repo: repo.clone(),
+            sha: later.clone(),
+            files: later_files,
+        },
+    ]);
     contract::git::Repository {
         adapter: GitMutant {
             bug,
@@ -3784,6 +3842,8 @@ fn git_repository_with(
             ),
         ],
         uncitable,
+        later,
+        later_only: LATER_ONLY.to_vec(),
     }
 }
 
@@ -6772,6 +6832,11 @@ pub fn mutants() -> Vec<Mutant> {
     };
     let git_patch_uncitable =
         |sub, bug| sub_mutant("Git", "patch-uncitable-paths", sub, move || git_suite(bug));
+    let git_history = |sub, bug| {
+        sub_mutant("Git", "snapshot-holds-only-the-base", sub, move || {
+            git_suite(bug)
+        })
+    };
     let image = |clause, bug| {
         mutant("ImageStore", clause, move || {
             contract::image::run(|| images(bug))
@@ -6959,6 +7024,8 @@ pub fn mutants() -> Vec<Mutant> {
             GitBug::ChangesUnreadableIsEmpty,
         ),
         git("with-files-extends-the-tree", GitBug::WithFilesIgnored),
+        git_history("no-later-object", GitBug::SnapshotCarriesLaterRef),
+        git_history("no-later-bytes", GitBug::SnapshotCarriesLaterBytes),
         image("pull-idempotent", ImageBug::NewRootfsPerPull),
         image("missing-image", ImageBug::MissingIsEmpty),
         image("digest-pinned", ImageBug::ByName),
@@ -7290,6 +7357,7 @@ fn git_suite(bug: GitBug) -> Result<(), Violation> {
         git_retarget,
         &MutantTripwire,
         &MutantRemote,
+        &MutantHistory,
     )
 }
 
@@ -7979,6 +8047,7 @@ pub fn vacuous_fixture_violations() -> Vec<(&'static str, &'static str, Result<(
             git_retarget,
             &MutantTripwire,
             &MutantRemote,
+            &MutantHistory,
         )
     };
     // Review round 2 of #61: an `edit` that skips only the nested entry,
@@ -8008,6 +8077,7 @@ pub fn vacuous_fixture_violations() -> Vec<(&'static str, &'static str, Result<(
             git_retarget,
             &MutantTripwire,
             &MutantRemote,
+            &MutantHistory,
         )
     };
     // Review round 2 of #61: a `retarget` that breaks diffs pointed at
@@ -8030,7 +8100,14 @@ pub fn vacuous_fixture_violations() -> Vec<(&'static str, &'static str, Result<(
     };
     let uncitable_run = |make: &dyn Fn() -> contract::git::Repository<GitMutant>,
                          edit: &EditHook| {
-        contract::git::run(make, edit, git_retarget, &MutantTripwire, &MutantRemote)
+        contract::git::run(
+            make,
+            edit,
+            git_retarget,
+            &MutantTripwire,
+            &MutantRemote,
+            &MutantHistory,
+        )
     };
     // A list without the non-UTF-8 path lets the lossy snapshot through,
     // and a twin at the base lets the mutant that drops new uncitable
@@ -8072,6 +8149,7 @@ pub fn vacuous_fixture_violations() -> Vec<(&'static str, &'static str, Result<(
                 garbles_metadata,
                 &MutantTripwire,
                 &MutantRemote,
+                &MutantHistory,
             ),
         ),
         (
