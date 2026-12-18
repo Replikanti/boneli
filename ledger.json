@@ -3647,16 +3647,16 @@
    "title": "Per-fix probe: read the module configuration, setup-rewritten and allowJs targets, repaired imports",
    "epic": null,
    "order": 143,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "eaaa69cc",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-18T16:06:54+00:00",
+   "pr": 367,
+   "note": "PR #367 open",
+   "updated_at": "2026-12-18T18:45:59+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3874,14 +3874,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T03:16:27+00:00",
-   "issue": 290,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "f003d1ad",
-   "note": null
-  },
   {
    "at": "2026-12-18T03:18:36+00:00",
    "issue": 314,
@@ -4273,6 +4265,14 @@
    "to": "done",
    "by": "2442ceef",
    "note": null
+  },
+  {
+   "at": "2026-12-18T18:45:59+00:00",
+   "issue": 347,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #367 open"
   }
  ],
  "open": [
@@ -4307,7 +4307,7 @@
   360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T18:16:31+00:00",
+ "updated_at": "2026-12-18T18:45:59+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
