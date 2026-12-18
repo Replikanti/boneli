@@ -4,25 +4,35 @@
 //! output redacted (ADR-077, D7): every line goes through `Out`, which
 //! withholds a text that names a file marked `@license Enterprise`, and
 //! the driver prints no command output of a `Verify` pod, no failure text
-//! and a count for the failing cases of marked files.
+//! and a count for the failing cases of marked files. Last, the
+//! reproduction gate runs on the pinned base with three planted spec
+//! files of ours (#290, ADR-096 D5): a failed `expect` must reproduce, a
+//! timeout and a thrown `Error` must not.
 //!
 //! Every path and case name below is of an unmarked file of the pinned
 //! commit or of our own scratch files (ADR-077, D7, R4).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Instant;
 
 use boneli_app::{
-    CaseOutcome, Command, ExitStatus, Limits, Replica, Sandbox, TestCase, TestReport,
+    CaseOutcome, Command, ExitStatus, Git, Limits, Replica, Sandbox, TestCase, TestReport, Verifier,
 };
+use boneli_domain::gate::reproduction_gate;
+use boneli_domain::{GateOutcome, TestStatus};
 use boneli_replica_toml::config::{Environment, Step};
 use boneli_replica_toml::{LoadPolicy, load};
+use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig};
+use boneli_workspace::{DEFAULT_MAX_NODES, Workspace};
 
-use super::driver::{Checks, PodCheck, Runner, end_to_end, exec_in, summary};
+use super::driver::{Checks, GateCheck, PodCheck, Runner, end_to_end, exec_in, summary};
 use super::jest_fixture::in_band_flags;
 use super::redact::Out;
 use super::{file as whole, operator, run, single};
+use crate::TreeRule;
+use crate::verifier::{GateIds, diff_of};
 
 /// The unmarked file the single tests pick from: describes three deep,
 /// two top-level tests and two `it.each` tables.
@@ -1000,6 +1010,144 @@ fn in_pod(check: &PodCheck<'_>) {
     });
 }
 
+/// The reproduction files of the gates on Twenty (#290, ADR-096 D5): each
+/// a spec file of our own beside the server's sources, importing nothing
+/// of Twenty, so nothing marked enters it (ADR-077, D7, R4); what it holds
+/// and the status the reproduction gate must give it. Only the failed
+/// `expect` passes the gate.
+const PLANTED: [(&str, &str, TestStatus); 3] = [
+    (
+        "assertion",
+        "describe(\"boneli planted\", () => {\n  it(\"fails an expect\", () => {\n    \
+         expect([1, 2].length).toBe(3);\n  });\n});\n",
+        TestStatus::FailedOnAssertion,
+    ),
+    (
+        "timeout",
+        "describe(\"boneli planted\", () => {\n  it(\"runs past its timeout\", () => new \
+         Promise(() => undefined), 300);\n});\n",
+        TestStatus::TimedOut,
+    ),
+    (
+        "error",
+        "describe(\"boneli planted\", () => {\n  it(\"throws an Error\", () => {\n    \
+         throw new Error(\"boneli planted error\");\n  });\n});\n",
+        TestStatus::Errored,
+    ),
+];
+
+/// A planted reproduction file's path: under the server's `src/`, where
+/// `testRegex` takes a `.spec.ts` and the suite's suffix does too.
+fn planted_path(kind: &str) -> String {
+    format!("{SERVER}/src/boneli-planted-{kind}.spec.ts")
+}
+
+/// Whether a line imports Node's `assert` module, by any of its names.
+fn imports_assert(line: &str) -> bool {
+    (line.contains("import") || line.contains("require("))
+        && [
+            "'assert'",
+            "\"assert\"",
+            "'assert/strict'",
+            "\"assert/strict\"",
+            "'node:assert'",
+            "\"node:assert\"",
+            "'node:assert/strict'",
+            "\"node:assert/strict\"",
+        ]
+        .iter()
+        .any(|name| line.contains(name))
+}
+
+/// The counts behind ADR-096's decisions 1 and 2, at the pin: lines that
+/// call `expect.extend(` and lines that import `assert`, and the files
+/// that hold them, under the server's package; counts only (ADR-077, D7).
+fn decision_counts(check: &GateCheck<'_>) {
+    let out = check.out;
+    let snapshot = out.must(check.git.snapshot(check.checkout), "the snapshot");
+    let workspace = out.must(
+        Workspace::<TreeRule>::decode(&snapshot, DEFAULT_MAX_NODES),
+        "the workspace decodes",
+    );
+    let prefix = format!("{SERVER}/");
+    // (lines, files) of `expect.extend(`, then of `assert` imports in spec
+    // files and in the other files.
+    let mut counts = [(0usize, 0usize); 3];
+    for (path, _, data) in workspace.iter() {
+        if !path.as_bytes().starts_with(prefix.as_bytes()) {
+            continue;
+        }
+        let Ok(text) = std::str::from_utf8(data) else {
+            continue;
+        };
+        let spec = path.as_bytes().ends_with(b".spec.ts");
+        let extend = text
+            .lines()
+            .filter(|l| l.contains("expect.extend("))
+            .count();
+        let assert = text.lines().filter(|l| imports_assert(l)).count();
+        for (slot, n) in [(0, extend), (if spec { 1 } else { 2 }, assert)] {
+            if n > 0 {
+                counts[slot].0 += n;
+                counts[slot].1 += 1;
+            }
+        }
+    }
+    out.say(format!(
+        "under {prefix} at the pin: `expect.extend(` on {} line(s) in {} file(s); `assert` \
+         imported on {} line(s) in {} spec file(s) and {} line(s) in {} other file(s) \
+         (ADR-096, D3)",
+        counts[0].0, counts[0].1, counts[1].0, counts[1].1, counts[2].0, counts[2].1
+    ));
+}
+
+/// The reproduction gate on Twenty (#290, ADR-096 D5): `ReplicaVerifier`
+/// over the driver's git and pod adapters, called on the pinned base with
+/// each [`PLANTED`] file as the test. It prints each gate's status and
+/// time and the time of a fetch of the base, which every call repeats; a
+/// gate that fails the job prints no detail, which can hold command
+/// output (ADR-077, D7).
+fn reproduction_gates(check: &GateCheck<'_>) {
+    let out = check.out;
+    decision_counts(check);
+    out.must(
+        out.timed(
+            "fetch of the base (each gate call fetches it again)",
+            || check.git.fetch_base(&check.repo, &check.base),
+        ),
+        "fetch",
+    );
+    let verifier = ReplicaVerifier::new(
+        Arc::clone(check.git),
+        Arc::clone(check.pods),
+        Arc::new(GateIds::new()),
+        VerifierConfig {
+            repo: check.repo.clone(),
+            prepared: check.prepared.clone(),
+        },
+    );
+    for (kind, text, want) in PLANTED {
+        let path = planted_path(kind);
+        let test = diff_of(check.git, check.checkout, &[(&path, Some(text))]);
+        let what = format!("reproduction gate, planted {kind}");
+        let got = out.timed(&what, || verifier.check_reproduction(&check.base, &test));
+        let Ok(status) = got else {
+            out.fail(format!(
+                "{what}: the gate failed the job (detail withheld: command output)"
+            ))
+        };
+        let outcome = reproduction_gate(status);
+        out.say(format!("{what}: {status:?}, {outcome:?}"));
+        out.check(status == want, || {
+            format!("{what}: {status:?}, want {want:?}")
+        });
+        out.check(
+            (outcome == GateOutcome::Pass) == (want == TestStatus::FailedOnAssertion),
+            || format!("{what}: {outcome:?}"),
+        );
+    }
+}
+
 pub(super) fn twenty() {
     end_to_end(
         "twenty.toml",
@@ -1057,6 +1205,8 @@ pub(super) fn twenty() {
             rejection_probe: None,
             frame_probe: None,
             code_checks: None,
+            // The reproduction gate on planted files of ours (#290).
+            gates: Some(reproduction_gates),
         },
     );
 }

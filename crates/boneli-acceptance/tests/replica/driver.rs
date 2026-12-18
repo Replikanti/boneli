@@ -192,6 +192,24 @@ pub(super) struct PodCheck<'a> {
 /// A check of the replica's own in an open pod.
 pub(super) type InPod = fn(&PodCheck<'_>);
 
+/// What a replica's own gate calls get (#290): the git adapter and the
+/// pod adapter, shared as `ReplicaVerifier::new` takes them, the
+/// repository and its pinned commit, the driver's checkout of it, the
+/// prepared replica and the output.
+pub(super) struct GateCheck<'a> {
+    pub git: &'a Arc<GitCli>,
+    pub pods: &'a Arc<Pods>,
+    pub repo: RepoUrl,
+    pub base: CommitSha,
+    pub checkout: &'a CheckoutId,
+    pub prepared: &'a PreparedId,
+    pub out: &'a Out,
+}
+
+/// Gate calls of the replica's own, after every pod of the shared
+/// sequence is closed and before the prepared replica is released.
+pub(super) type Gates = fn(&GateCheck<'_>);
+
 /// The data checks of a replica with `[data]`.
 pub(super) struct DataChecks {
     /// `psql` in the database container's image.
@@ -253,6 +271,9 @@ pub(super) struct Checks {
     /// What the code checks' pods plant and replace (#233, ADR-075):
     /// `Some` exactly when the configuration declares a check.
     pub code_checks: Option<CodeCheckProbes>,
+    /// Gate calls of the replica's own (#290): Twenty's reproduction gate
+    /// on planted files of ours.
+    pub gates: Option<Gates>,
 }
 
 /// Where [`rejection_probe`] plants its file: the suite whose baseline
@@ -2105,9 +2126,9 @@ pub(crate) struct Shipped {
     // Fields drop in this order: the egress and the pods first, the
     // scratch directory they live in last.
     pub(crate) egress: Egress,
-    pub(crate) pods: Pods,
+    pub(crate) pods: Arc<Pods>,
     pub(crate) recorder: Arc<Recorder>,
-    pub(crate) git: GitCli,
+    pub(crate) git: Arc<GitCli>,
     pub(crate) checkout: CheckoutId,
     pub(crate) workspace: WorkspaceBytes,
     pub(crate) prepared: PreparedId,
@@ -2427,11 +2448,15 @@ pub(crate) fn shipped(file: &str, sealed_file: Option<SealedFile>, out: Arc<Out>
     // The caller holds the prepared layer from here on.
     held.prepared.clear();
     drop(held);
+    // The verifier holds its ports in `Arc`s (ADR-065, the adapter), and
+    // the pod adapter is not `Sync` (its data factory is a boxed closure);
+    // the driver runs on one thread.
+    #[allow(clippy::arc_with_non_send_sync)]
     Shipped {
         egress,
-        pods,
+        pods: Arc::new(pods),
         recorder,
-        git,
+        git: Arc::new(git),
         checkout,
         workspace,
         prepared,
@@ -2498,6 +2523,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         excluded_files,
         scratch,
     } = &shipped;
+    let (pods, git): (&Pods, &GitCli) = (pods, git);
     let arch = *arch;
     let runner = checks.runner;
     out.check(loaded.data.is_some() == checks.data.is_some(), || {
@@ -3654,6 +3680,18 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         "close",
     );
     held.open.clear();
+    if let Some(gates) = checks.gates {
+        let repository = out.some(loaded.repository.as_ref(), "a pinned repository");
+        gates(&GateCheck {
+            git: &shipped.git,
+            pods: &shipped.pods,
+            repo: RepoUrl::new(repository.url.clone()),
+            base: out.must(CommitSha::parse(&repository.commit), "a commit"),
+            checkout,
+            prepared,
+            out,
+        });
+    }
     out.must_replica(out.timed("release", || pods.release(prepared)), "release");
     held.prepared.clear();
     drop(held);

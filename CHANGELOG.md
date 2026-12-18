@@ -3063,6 +3063,31 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The host-setup block's AppArmor profiles cover the CLI's host tests and
   the built `boneli`, and `oci-acceptance` runs the CLI's and the egress
   adapter's ignored tests on both architectures.
+- jest's failures in the gate's map, part 1 of #290 (ADR-096, proposed):
+  a jest-junit `<failure>` with neither `type` nor `message` whose text
+  starts with jest's matcher hint (`Error: expect(` or `Error: expect.`)
+  is an assertion, and one whose first line is jest's timeout of a test
+  (`Error: thrown: "Exceeded timeout of <n> ms for a test.`, also its
+  `done()` form) is a per-test timeout; every other jest failure (a
+  thrown `Error`, a hook's error or timeout, `node:assert`, a matcher
+  without a hint) stays "other", and ADR-065 D6's missing-symbol row is
+  still read first. A text holding jest-snapshot's `New snapshot was not
+  written.` (a snapshot `--ci` kept jest from writing) is "other" before
+  either row, so a fix that ships the missing snapshot file cannot pass
+  the fix gate, and the missing-symbol phrases gain jest-resolve's
+  `Could not locate module ` for a module a `moduleNameMapper` entry maps
+  to a file that is not there (review run 1; ADR-065 gets a pointer to
+  ADR-096's correction). vitest's missing snapshot under `CI` still
+  reads as an assertion (ADR-096 D4, item 6). So a jest reproduction
+  that fails on `expect` passes the reproduction gate;
+  `jest_junit_failure_is_not_an_assertion_yet`
+  (ADR-077 D5) is flipped to `jest_junit_failure_is_an_assertion`.
+  `replica::jest_fixture_end_to_end` gains sixteen failure shapes (and a
+  `moduleNameMapper` entry in the fixture's configuration) and judges
+  every scratch file's report with the gate's own map in its pod,
+  and `replica::twenty` runs the reproduction gate on three planted spec
+  files of ours (an `expect` that reproduces, a timeout and a thrown
+  `Error` that do not) with its output redacted.
 
 ### Changed
 

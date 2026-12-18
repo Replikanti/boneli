@@ -721,7 +721,7 @@ fn cal_diy() {
     );
     shipped.recorder.set_quiet(true);
     let held = Held {
-        pods: &shipped.pods,
+        pods: &*shipped.pods,
         out: None,
         open: Vec::new(),
         prepared: vec![shipped.prepared.clone()],
@@ -732,7 +732,7 @@ fn cal_diy() {
         false,
         &shipped.git,
         &shipped.checkout,
-        &shipped.pods,
+        &*shipped.pods,
         &shipped.prepared,
         &probe::CAL_DIY,
     );

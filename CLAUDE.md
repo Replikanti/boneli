@@ -762,9 +762,11 @@ of every `open`; `oci-acceptance` runs it too (about 4 to 5 minutes). Its
 the reporter and the guard reporter installed by a prepare step of the
 configuration's own through the egress, then in `Verify` pods with no
 service and no data the report layout, single tests, the selections
-that are not green, whole files, the File shapes, todos, a worker that
-exits, a worker force-exited at the end, which fails the run, a case
-name with control characters, jest-worker's memory restarts, each judged
+that are not green, whole files, the File shapes (jest's failure shapes
+of #290 among them, each report judged by the gate's own map, ADR-096),
+todos, a worker that exits, a worker force-exited at the end, which
+fails the run, a case name with control characters, jest-worker's
+memory restarts, each judged
 as the end of a run, a late rejection behind one, which fails the run, a
 worker that ran no file and outlives the end, which does not, and the
 checkout's jest-junit
@@ -775,9 +777,15 @@ driver: node:26.13.1 alone, a `yarn workspaces focus` on the eight
 workspaces the server's tests import and the reporter's tools install
 through registry.yarnpkg.com, the setup builds of those workspaces in
 every pod, and the server's jest unit suite, all 2,257 spec files, with
-single tests and the File shapes. It runs every setup step again under
-a trace hook and fails when setup executes, reads or looks up by name a
-workspace path no runner path covers, or when a name a resolver finds
+single tests and the File shapes, and, after every pod of that
+sequence, the reproduction gate through `ReplicaVerifier` on three spec
+files of ours planted beside the server's sources (#290, ADR-096 D5): a
+failed `expect` must reproduce, a 300 ms timeout and a thrown `Error`
+must not; it also prints how many lines of the server call
+`expect.extend(` and import `assert` at the pin. It runs every setup
+step again under a trace hook and fails when setup executes, reads or
+looks up by name a workspace path no runner path covers, or when a
+name a resolver finds
 before a file setup executes (its bare name first) is not one (ADR-077,
 D6). Its output is
 redacted (ADR-077, D7,

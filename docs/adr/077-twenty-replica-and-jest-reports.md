@@ -394,6 +394,7 @@ own. Pinned by `jest_junit_failure_is_not_an_assertion_yet` (a captured
 `expect(1).toBe(2)`, `Errored`). The baseline, single tests and the fix
 gate's mechanics are unaffected. Closed by #290, which measures jest's
 shapes as ADR-065 did for vitest and Node and flips that test.
+ADR-096 records those shapes and gives jest's failures their rows.
 
 ### D6. Twenty
 

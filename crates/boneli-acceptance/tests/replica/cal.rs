@@ -113,6 +113,7 @@ pub(super) fn cal_diy() {
                     "packages/embeds/embed-snippet",
                 ],
             }),
+            gates: None,
             // Every run loads the configuration.
         },
     );

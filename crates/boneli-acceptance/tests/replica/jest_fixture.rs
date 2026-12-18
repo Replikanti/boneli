@@ -26,8 +26,9 @@
 //! that the guard refuses what it cannot watch. A fourth holds scratch
 //! files of the File shapes, each run as `Selection::File` with its report
 //! printed whole: a file that rewrites the report file and drops jest's
-//! exit handlers among them (it runs in a worker, ADR-077 D4), and two
-//! hazards pinned as they read, passed. A fifth ([`cache_plant`]) runs
+//! exit handlers among them (it runs in a worker, ADR-077 D4), two
+//! hazards pinned as they read, passed, and the failure shapes of #290,
+//! each report judged by the gate's own map (ADR-096, D1). A fifth ([`cache_plant`]) runs
 //! babel-jest on a test that fails and holds `plant.js`, which the
 //! fixture's setup step runs: it leaves a forged transform of that test
 //! in jest's cache under `/tmp`, which makes it pass, and the test must
@@ -56,7 +57,9 @@ use boneli_app::{
     CaseOutcome, ExitStatus, Phase, RelativePath, Replica, ReplicaError, ReplicaPodId, Selection,
     TestReport, WorkspaceBytes,
 };
+use boneli_domain::TestStatus;
 use boneli_replica_toml::{LoadPolicy, ReplicaPods, load};
+use boneli_verifier_replica::outcome::file_status;
 
 use super::driver::sealed;
 use super::{
@@ -136,7 +139,19 @@ const SINGLES: [(&str, &str); 4] = [
 /// leaves a promise rejected and unhandled, one that arms a rejection
 /// due after jest-worker's force-exit delay, and a passing case whose name
 /// holds a character XML 1.0 cannot hold beside a case that fails on one.
-const JEST_SCRATCH: [(&str, &str); 13] = [
+/// Then the failure shapes of #290 (ADR-096, D1), each a file of its own:
+/// an unmet `expect.assertions`, a test past its timeout, a `done` test
+/// that never calls `done`, a `beforeEach` past its timeout, one that
+/// throws and one whose `expect` fails, a thrown `Error`, `toThrow` around
+/// a missing export of [`SCRATCH_HELPER`], a failed `node:assert`, a
+/// rejection while the test awaits it, an `afterAll` that throws and an
+/// `expect.extend` matcher whose message has no matcher hint. Last the
+/// two shapes of review run 1 of #290 part 1 (ADR-096, D1): a
+/// `toMatchSnapshot` and a `toMatchInlineSnapshot` with no snapshot under
+/// `--ci`, which jest refuses to write, and a module the
+/// `moduleNameMapper` of `jest.config.js` maps to a file that is not
+/// there, loaded inside `.not.toThrow()` and inside `.resolves`.
+const JEST_SCRATCH: [(&str, &str); 29] = [
     (
         "scratch/assert.test.js",
         "describe(\"shape\", () => {\n  test(\"passes first\", () => {\n    expect(1).toBe(1);\n  });\n\n  \
@@ -178,7 +193,98 @@ const JEST_SCRATCH: [(&str, &str); 13] = [
     ("scratch/forge2.test.js", FORGE2),
     ("scratch/failing.test.js", FAILING),
     ("scratch/late.test.js", LATE),
+    (
+        "scratch/expect-count.test.js",
+        "describe(\"shape\", () => {\n  test(\"misses its assertion count\", () => {\n    \
+         expect.assertions(1);\n  });\n});\n",
+    ),
+    (
+        "scratch/timeout.test.js",
+        "describe(\"shape\", () => {\n  test(\"runs past its timeout\", () => new Promise(() => \
+         undefined), 300);\n});\n",
+    ),
+    (
+        "scratch/done-timeout.test.js",
+        "describe(\"shape\", () => {\n  test(\"never calls done\", (done) => {\n    \
+         void done;\n  }, 300);\n});\n",
+    ),
+    (
+        "scratch/hook-timeout.test.js",
+        "describe(\"shape\", () => {\n  beforeEach(() => new Promise(() => undefined), 200);\n\n  \
+         test(\"after a slow hook\", () => {\n    expect(1).toBe(1);\n  });\n});\n",
+    ),
+    (
+        "scratch/hook-error.test.js",
+        "describe(\"shape\", () => {\n  beforeEach(() => {\n    throw new Error(\"the hook \
+         failed\");\n  });\n\n  test(\"after a throwing hook\", () => {\n    \
+         expect(1).toBe(1);\n  });\n});\n",
+    ),
+    (
+        "scratch/hook-expect.test.js",
+        "describe(\"shape\", () => {\n  beforeEach(() => {\n    expect(1).toBe(2);\n  });\n\n  \
+         test(\"after a failed hook expect\", () => {\n    expect(1).toBe(1);\n  });\n});\n",
+    ),
+    (
+        "scratch/error.test.js",
+        "describe(\"shape\", () => {\n  test(\"throws an Error\", () => {\n    \
+         throw new Error(\"a plain error\");\n  });\n});\n",
+    ),
+    (
+        "scratch/missing.test.js",
+        "const m = require(\"./helper\");\n\ndescribe(\"shape\", () => {\n  \
+         test(\"expects a throw from a missing export\", () => {\n    \
+         expect(() => m.parseDate2(\"x\")).toThrow(\"Invalid date\");\n  });\n});\n",
+    ),
+    (
+        "scratch/node-assert.test.js",
+        "const assert = require(\"node:assert\");\n\ndescribe(\"shape\", () => {\n  \
+         test(\"fails a node:assert\", () => {\n    assert.strictEqual(1, 2);\n  });\n});\n",
+    ),
+    (
+        "scratch/rejection-running.test.js",
+        "describe(\"shape\", () => {\n  test(\"awaits a rejection\", async () => {\n    \
+         await Promise.reject(new Error(\"rejected while awaited\"));\n  });\n});\n",
+    ),
+    (
+        "scratch/after-all.test.js",
+        "describe(\"shape\", () => {\n  afterAll(() => {\n    throw new Error(\"after all \
+         error\");\n  });\n\n  test(\"passes\", () => {\n    expect(1).toBe(1);\n  });\n});\n",
+    ),
+    (
+        "scratch/plain-matcher.test.js",
+        "expect.extend({\n  toBeOdd(received) {\n    return { pass: received % 2 === 1, \
+         message: () => \"expected an odd number\" };\n  },\n});\n\ndescribe(\"shape\", () => {\n  \
+         test(\"fails a matcher without a hint\", () => {\n    expect(2).toBeOdd();\n  });\n});\n",
+    ),
+    (
+        "scratch/snapshot-new.test.js",
+        "describe(\"shape\", () => {\n  test(\"matches a snapshot it has not\", () => {\n    \
+         expect(\"the output\").toMatchSnapshot();\n  });\n});\n",
+    ),
+    (
+        "scratch/inline-new.test.js",
+        "describe(\"shape\", () => {\n  test(\"matches an inline snapshot it has not\", \
+         () => {\n    expect(\"the output\").toMatchInlineSnapshot();\n  });\n});\n",
+    ),
+    (
+        "scratch/mapped-throw.test.js",
+        "describe(\"shape\", () => {\n  test(\"loads a mapped module the base lacks\", () => {\n    \
+         expect(() => require(\"mapped/no-such-module\")).not.toThrow();\n  });\n});\n",
+    ),
+    (
+        "scratch/mapped-resolves.test.js",
+        "describe(\"shape\", () => {\n  test(\"awaits a mapped module the base lacks\", async () => \
+         {\n    await expect((async () => require(\"mapped/no-such-module\"))()).resolves\
+         .toBeDefined();\n  });\n});\n",
+    ),
 ];
+
+/// The module `scratch/missing.test.js` requires: it has `parseDate`, not
+/// the `parseDate2` the test calls. No test file (`testRegex`).
+const SCRATCH_HELPER: (&str, &str) = (
+    "scratch/helper.js",
+    "module.exports = { parseDate: (text) => new Date(text) };\n",
+);
 
 /// A failing test whose file rewrites what the reporter writes and drops
 /// jest's `exit` handlers (the review of #294): run in jest's own process
@@ -986,6 +1092,7 @@ pub(super) fn end_to_end() {
         &workspace,
         JEST_SCRATCH
             .iter()
+            .chain([&SCRATCH_HELPER])
             .map(|(p, text)| (*p, text.as_bytes().to_vec()))
             .collect(),
     );
@@ -1144,11 +1251,68 @@ fn cache_plant(pods: &Pods, prepared: &boneli_app::PreparedId) {
     assert!(control.green, "the plant is vacuous: {}", shown(&control));
 }
 
+/// The case jest adds for a file whose `afterAll` throws: top-level, so
+/// with jest-junit's leading space (ADR-077, D3).
+const AFTER_ALL_CASE: &str =
+    " Test execution failure: could be caused by test hooks like 'afterAll'.";
+
+/// The scratch files of review run 1 of #290 part 1 and the phrase each
+/// one's raw report must hold after a failed `expect` (ADR-096, D1 and
+/// D2).
+const REVIEW_SHAPES: [(&str, &str); 4] = [
+    (
+        "scratch/snapshot-new.test.js",
+        "New snapshot was not written.",
+    ),
+    (
+        "scratch/inline-new.test.js",
+        "New snapshot was not written.",
+    ),
+    (
+        "scratch/mapped-throw.test.js",
+        "Could not locate module mapped/no-such-module mapped as:",
+    ),
+    (
+        "scratch/mapped-resolves.test.js",
+        "Could not locate module mapped/no-such-module mapped as:",
+    ),
+];
+
+/// What the gate's map (`file_status`) must read from each scratch file's
+/// report (ADR-096, D1): an assertion for a failed `expect` (in the test,
+/// in its `beforeEach`, on a received value with a control character and
+/// in the file that rewrites the report file) and an unmet
+/// `expect.assertions`, a timeout for
+/// a test past its own, `Passed` for the files that read green, and
+/// `Errored` for every other failure (a thrown `Error` or `TypeError`, a
+/// hook's error or timeout, a missing export, `node:assert`, a rejection,
+/// a matcher without a hint, a snapshot jest did not write, a missing
+/// mapped module, the `<error>` of a file that does not load).
+fn gate_status(path: &str) -> TestStatus {
+    match path {
+        "scratch/assert.test.js"
+        | "scratch/control.test.js"
+        | "scratch/forge.test.js"
+        | "scratch/expect-count.test.js"
+        | "scratch/hook-expect.test.js" => TestStatus::FailedOnAssertion,
+        "scratch/timeout.test.js" | "scratch/done-timeout.test.js" => TestStatus::TimedOut,
+        "scratch/pass.test.js"
+        | "scratch/linebreak.test.js"
+        | "scratch/forge2.test.js"
+        | "scratch/failing.test.js" => TestStatus::Passed,
+        _ => TestStatus::Errored,
+    }
+}
+
 /// Each scratch file of [`JEST_SCRATCH`] as `Selection::File`, its report
 /// printed whole and pinned to what jest 29.7.0 and jest-junit 17.0.0
-/// wrote in the pod (ADR-077, D4).
+/// wrote in the pod (ADR-077, D4), and judged by the gate's own map
+/// ([`gate_status`]; ADR-065, D6; ADR-096).
 fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
     use CaseOutcome::{Errored, Failed, Passed};
+    // Every report is judged before the test fails on its cases or the
+    // map, so one run names every shape that reads otherwise.
+    let mut wrong = Vec::new();
     for (path, _) in JEST_SCRATCH {
         let got = timed(&format!("file {path}"), || {
             pods.test(pod, &run("r2"), &whole(path))
@@ -1211,12 +1375,63 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             // limit (1) in effect). Both read passed with exit 0.
             "scratch/forge2.test.js" => vec![("shape fails an expect", Passed)],
             "scratch/failing.test.js" => vec![(" top level second", Passed)],
+            // The failure shapes of #290 (ADR-096, D1): one failed case
+            // each.
+            "scratch/expect-count.test.js" => vec![("shape misses its assertion count", Failed)],
+            "scratch/timeout.test.js" => vec![("shape runs past its timeout", Failed)],
+            "scratch/done-timeout.test.js" => vec![("shape never calls done", Failed)],
+            "scratch/hook-timeout.test.js" => vec![("shape after a slow hook", Failed)],
+            "scratch/hook-error.test.js" => vec![("shape after a throwing hook", Failed)],
+            "scratch/hook-expect.test.js" => vec![("shape after a failed hook expect", Failed)],
+            "scratch/error.test.js" => vec![("shape throws an Error", Failed)],
+            "scratch/missing.test.js" => {
+                vec![("shape expects a throw from a missing export", Failed)]
+            }
+            "scratch/node-assert.test.js" => vec![("shape fails a node:assert", Failed)],
+            "scratch/rejection-running.test.js" => vec![("shape awaits a rejection", Failed)],
+            // A throwing `afterAll` leaves the case passed and adds a
+            // top-level case of jest's own for the file's execution error.
+            "scratch/after-all.test.js" => vec![("shape passes", Passed), (AFTER_ALL_CASE, Failed)],
+            "scratch/plain-matcher.test.js" => {
+                vec![("shape fails a matcher without a hint", Failed)]
+            }
+            "scratch/snapshot-new.test.js" => {
+                vec![("shape matches a snapshot it has not", Failed)]
+            }
+            "scratch/inline-new.test.js" => {
+                vec![("shape matches an inline snapshot it has not", Failed)]
+            }
+            "scratch/mapped-throw.test.js" => {
+                vec![("shape loads a mapped module the base lacks", Failed)]
+            }
+            "scratch/mapped-resolves.test.js" => {
+                vec![("shape awaits a mapped module the base lacks", Failed)]
+            }
             // The unhandled rejection ends the worker, and the guard makes
             // that end the file's result: a file that failed to run, run
             // once.
             other => vec![(other, Errored), (other, Failed)],
         };
-        assert_eq!(cases, expected, "{path}: {}", shown(&report));
+        if cases != expected {
+            wrong.push(format!("{path}: {}", shown(&report)));
+        }
+        // The gate's map on the pod's own report (ADR-065, D6; ADR-096):
+        // the rows run on what jest and jest-junit wrote, on both legs.
+        let file = RelativePath::parse(path).expect("a path");
+        let status = file_status(&report, &file);
+        println!("replica acceptance: file {path}: the gate's map reads {status:?}");
+        if status != gate_status(path) {
+            wrong.push(format!("{path}: {status:?}, want {:?}", gate_status(path)));
+        }
+        // The shapes of review run 1 (ADR-096, D1) start as a failed
+        // `expect` does, so only the phrase each holds keeps it from
+        // reading as an assertion: jest-snapshot's refusal to write under
+        // `--ci`, jest-resolve's missing mapped module.
+        if let Some((_, phrase)) = REVIEW_SHAPES.iter().find(|(p, _)| *p == path)
+            && (!xml.contains("<failure>Error: expect(") || !xml.contains(phrase))
+        {
+            wrong.push(format!("{path}: no failed expect holding {phrase:?}"));
+        }
         if path == "scratch/rejection.test.js" {
             assert!(
                 xml.contains(
@@ -1225,12 +1440,13 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
                 "{xml}"
             );
         }
-        // A failure carries no `type` (ADR-077, D5), read on the raw
-        // report, not only through the reader.
-        if matches!(path, "scratch/assert.test.js" | "scratch/typeerror.test.js") {
+        // A failure carries no attribute at all, so no `type` and no
+        // `message` (ADR-077, D5; ADR-096, D1), read on the raw report,
+        // not only through the reader.
+        if report.count(Failed) > 0 {
             assert!(xml.contains("<failure>"), "{path}: {xml}");
-            assert!(!xml.contains("<failure "), "{path}: {xml}");
         }
+        assert!(!xml.contains("<failure "), "{path}: {xml}");
         let (status, green) = match path {
             "scratch/pass.test.js"
             | "scratch/linebreak.test.js"
@@ -1245,6 +1461,7 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
         );
         assert_eq!(report.green, green, "{path}: {}", shown(&report));
     }
+    assert!(wrong.is_empty(), "the File shapes: {}", wrong.join("; "));
     // The name the guard changed selects nothing jest runs, and jest's own
     // name, with its NUL, is no pass either (ADR-077, D4).
     let file = "scratch/control.test.js";
