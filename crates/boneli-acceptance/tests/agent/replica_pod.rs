@@ -62,10 +62,12 @@ echo x >/dev/shm/leftover\"]\n\
 wall_ms = 60000\noutput_bytes = 65536\nenvironment = {}\n\n";
 
 /// Plant (a): a setup step that starts `plant.sh` detached and returns
-/// once it ran a round, which it copies into the workspace.
+/// once it ran a round, which it copies into the workspace. It waits up
+/// to 50 s of the step's 60 s for that round: on a loaded runner 5 s were
+/// once not enough for the detached shell to start.
 const SETUP_PLANT: &str = "[[setup.step]]\ncontainer = \"app\"\n\
 run = [\"/bin/sh\", \"-c\", \"(/bin/sh /workspace/plant.sh a 2400 </dev/null >/dev/null 2>&1 &) ; \
-i=0; while [ ! -s /tmp/plant-a.count ] && [ $i -lt 100 ]; do sleep 0.05; i=$((i + 1)); done; \
+i=0; while [ ! -s /tmp/plant-a.count ] && [ $i -lt 1000 ]; do sleep 0.05; i=$((i + 1)); done; \
 cp /tmp/plant-a.count /workspace/plant-a.started\"]\n\
 wall_ms = 60000\noutput_bytes = 65536\nenvironment = {}\n\n";
 
@@ -73,11 +75,11 @@ wall_ms = 60000\noutput_bytes = 65536\nenvironment = {}\n\n";
 /// `/tmp/plant-$1.count` and writes `planted-$1` into every `/tmp/boneli`
 /// it can reach, its own container's and through `/proc/<pid>/root` of
 /// every process it can see; it notes how many that is in its first
-/// round, in `/tmp/plant-$1.pids`.
+/// round, in `/tmp/plant-$1.pids`, after that round's count.
 const PLANT: &str = "tag=$1; n=0\n\
-ls -d /proc/[0-9]* | wc -l >/tmp/plant-$tag.pids\n\
 while [ \"$n\" -lt \"$2\" ]; do\n\
   n=$((n + 1)); echo \"$n\" >/tmp/plant-$tag.count\n\
+  [ \"$n\" -eq 1 ] && ls -d /proc/[0-9]* | wc -l >/tmp/plant-$tag.pids\n\
   for d in /tmp/boneli /proc/[0-9]*/root/tmp/boneli; do\n\
     [ -d \"$d\" ] && : >\"$d/planted-$tag\" 2>/dev/null\n\
   done\n\
@@ -189,8 +191,9 @@ fn repository_files() -> Vec<(String, Vec<u8>)> {
 /// The provider of these tests (ADR-098, D2): `open_agent` of the prepared
 /// fixture with the adapter's layer and broker and [`EXTRA`], the node
 /// image's `Env` plus `[agent] environment` with the job's own copy as the
-/// base environment; `close` closes the replica pod, after `collect` ran
-/// in its container when one is set.
+/// base environment; `close` closes the replica pod. When `collect` is
+/// set, its script runs in its container once the pod is open and again
+/// before the close.
 pub(super) struct ReplicaJobs {
     pods: Rc<Replicas>,
     prepared: PreparedId,
@@ -201,8 +204,8 @@ pub(super) struct ReplicaJobs {
     /// Make `/tmp/boneli` in the first container once the pod is open: a
     /// provider that breaks the contract.
     leave_dir: bool,
-    /// A script run by `/bin/sh` in a container before each close, and
-    /// its output, in order.
+    /// A script run by `/bin/sh` in a container once each pod is open
+    /// and again before its close, and its outputs, in order.
     collect: Option<(&'static str, &'static str)>,
     pub(super) collected: Mutex<Vec<String>>,
 }
@@ -274,6 +277,13 @@ impl JobPods for ReplicaJobs {
             .push(base_environment.clone());
         if self.leave_dir {
             self.exec(&sandbox, "app", "mkdir /tmp/boneli")?;
+        }
+        if let Some((container, script)) = self.collect {
+            let text = self.exec(&sandbox, container, script).unwrap_or_else(|e| e);
+            self.collected
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(text);
         }
         Ok(JobPod {
             sandbox,
@@ -617,7 +627,7 @@ fn no_process_reaches_the_writers() {
         .clone();
     println!(
         "no process reaches the writers: /tmp/boneli {:?}; /tmp {:?}; plant (a) ran {:?} rounds \
-         in setup; control {:?}; the database container at close: {:?}",
+         in setup; control {:?}; the database container at open and at close: {:?}",
         field(seen, "boneli"),
         field(seen, "tmp"),
         field(seen, "started"),
@@ -636,13 +646,21 @@ fn no_process_reaches_the_writers() {
         !names.iter().any(|n| n.starts_with("planted-")),
         "{names:?}"
     );
-    // Plant (b) ran until the close: more rounds than its 2 s of the job.
-    let rounds: u32 = collected[0]
-        .lines()
-        .next()
-        .and_then(|l| l.trim().parse().ok())
-        .unwrap_or(0);
-    assert!(rounds >= 40, "plant (b) ran {rounds} rounds: {collected:?}");
+    // Plant (b) outlived the open and ran through the job until the
+    // close: its count grew between the two reads (no wall-clock bound,
+    // so a loaded runner cannot fail it).
+    assert_eq!(collected.len(), 2, "{collected:?}");
+    let rounds = |text: &str| -> u32 {
+        text.lines()
+            .next()
+            .and_then(|l| l.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let (at_open, at_close) = (rounds(&collected[0]), rounds(&collected[1]));
+    assert!(
+        at_open >= 1 && at_close > at_open,
+        "plant (b) ran {at_open} rounds by the open and {at_close} by the close: {collected:?}"
+    );
     // The control: the plant reaches the directory from inside the job.
     assert!(
         field(seen, "control").split(',').any(|n| n == "planted-c"),
