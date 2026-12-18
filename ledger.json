@@ -3746,7 +3746,7 @@
    "title": "Flaky host test group_kill_origin: 'no verified run in five pods' under host load",
    "epic": null,
    "order": 147,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "2442ceef",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3755,7 +3755,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-18T09:56:11+00:00",
+   "updated_at": "2026-12-18T10:02:14+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3791,14 +3791,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-17T21:40:50+00:00",
-   "issue": 330,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "094d75de",
-   "note": null
-  },
   {
    "at": "2026-12-17T21:43:50+00:00",
    "issue": 329,
@@ -4190,6 +4182,14 @@
    "to": "plan-review",
    "by": "0bad74a3",
    "note": null
+  },
+  {
+   "at": "2026-12-18T10:02:14+00:00",
+   "issue": 355,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "2442ceef",
+   "note": null
   }
  ],
  "open": [
@@ -4223,7 +4223,7 @@
   356
  ],
  "xopen": [],
- "updated_at": "2026-12-18T10:00:48+00:00",
+ "updated_at": "2026-12-18T10:02:14+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
