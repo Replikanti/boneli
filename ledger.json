@@ -3089,7 +3089,7 @@
    "title": "Gates: read jest failures (failure kinds for jest-junit reports, jest templates for counted cases)",
    "epic": null,
    "order": 121,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "f003d1ad",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3097,8 +3097,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 351,
-   "note": "",
-   "updated_at": "2026-12-18T03:16:27+00:00",
+   "note": "PR 1 #351 merged; PR 2 (jest plant templates) next",
+   "updated_at": "2026-12-18T11:22:17+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3792,14 +3792,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-17T21:49:17+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 1 of 7; review 3 of 3 approve, rebased on #331, CI and QA recheck running"
-  },
-  {
    "at": "2026-12-17T22:05:41+00:00",
    "issue": 329,
    "from": "plan-review",
@@ -4190,6 +4182,14 @@
    "to": "plan-review",
    "by": "f614616c",
    "note": null
+  },
+  {
+   "at": "2026-12-18T11:22:17+00:00",
+   "issue": 290,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "f003d1ad",
+   "note": "PR 1 #351 merged; PR 2 (jest plant templates) next"
   }
  ],
  "open": [
@@ -4223,7 +4223,7 @@
   356
  ],
  "xopen": [],
- "updated_at": "2026-12-18T10:18:26+00:00",
+ "updated_at": "2026-12-18T11:22:17+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
