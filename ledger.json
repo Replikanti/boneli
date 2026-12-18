@@ -3444,16 +3444,16 @@
    "title": "Gates: a data service's start command can arm the server before the server lock",
    "epic": null,
    "order": 135,
-   "state": "pr-review",
-   "owner": "094d75de",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 352,
    "note": "PR #352 open",
-   "updated_at": "2026-12-18T03:18:39+00:00",
+   "updated_at": "2026-12-18T06:24:55+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3719,14 +3719,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-17T18:02:12+00:00",
-   "issue": 342,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "d1ffb8c8",
-   "note": null
-  },
   {
    "at": "2026-12-17T18:04:19+00:00",
    "issue": 32,
@@ -4118,6 +4110,14 @@
    "to": "pr-review",
    "by": "cd2ea30c",
    "note": "PR 3 of 7 (#353 agent jobs in replica pods) in QA + review"
+  },
+  {
+   "at": "2026-12-18T06:24:55+00:00",
+   "issue": 330,
+   "from": "pr-review",
+   "to": "done",
+   "by": "094d75de",
+   "note": null
   }
  ],
  "open": [
@@ -4142,7 +4142,6 @@
   325,
   326,
   329,
-  330,
   338,
   339,
   347,
@@ -4150,7 +4149,7 @@
   349
  ],
  "xopen": [],
- "updated_at": "2026-12-18T06:22:21+00:00",
+ "updated_at": "2026-12-18T06:24:59+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
