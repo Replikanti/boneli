@@ -319,11 +319,11 @@
    "title": "Playbook format: id, content-hash version, stage, loaded by the CLI from a local directory",
    "epic": 25,
    "order": 18,
-   "state": "ready",
+   "state": "pr-review",
    "owner": null,
-   "pr": null,
-   "note": "delivered by PR 4 of #32 (operator decision at #32 STOP 1); no own flow or PR",
-   "updated_at": "2026-12-17T11:41:01+00:00",
+   "pr": 361,
+   "note": "PR #361 open",
+   "updated_at": "2026-12-18T15:02:06+00:00",
    "priority": "P1",
    "size": "small",
    "deps": [
@@ -3747,16 +3747,16 @@
    "title": "Flaky host test group_kill_origin: 'no verified run in five pods' under host load",
    "epic": null,
    "order": 147,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "2442ceef",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-18T13:28:49+00:00",
+   "pr": 362,
+   "note": "PR #362 open",
+   "updated_at": "2026-12-18T15:02:06+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3874,22 +3874,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T00:45:36+00:00",
-   "issue": 290,
-   "from": "ready",
-   "to": "claimed",
-   "by": "f003d1ad",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-18T00:49:27+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 2 of 7 (#346): fix round 1 after review run 1 (4 findings) + QA"
-  },
   {
    "at": "2026-12-18T01:00:07+00:00",
    "issue": 16,
@@ -4273,6 +4257,22 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-18T15:02:06+00:00",
+   "issue": 355,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #362 open"
+  },
+  {
+   "at": "2026-12-18T15:02:06+00:00",
+   "issue": 11,
+   "from": "ready",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #361 open"
   }
  ],
  "open": [
@@ -4309,7 +4309,7 @@
   360
  ],
  "xopen": [],
- "updated_at": "2026-12-18T14:46:26+00:00",
+ "updated_at": "2026-12-18T15:02:06+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
