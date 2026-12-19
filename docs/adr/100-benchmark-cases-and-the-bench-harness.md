@@ -182,21 +182,26 @@ operator writes, never for a ticket's repository: ADR-010 D5 keeps
 A case is two types of `boneli-domain` (`case.rs`), so no function can
 take the one for the other:
 
-- `Visible`: the case id, its set (`CaseSet`: A, B, C), its root cause
-  category (`Category`: code, data, configuration, runtime), the ticket,
-  and the name, email and message of the base commit `BuildCase` pushes
-  (`CommitText`). Everything the debugger may see.
-- `Hidden`: the kind (`CaseKind::Real` with the day the fix landed and
-  its commits, or `CaseKind::Injected`), the oracle's path, the truth
-  spans, the canaries the author lists, the allowances (D3) and the probe
-  records (D8, part 5). Everything it may not see.
+- `Visible`: the case id, the ticket, and the name, email and message of
+  the base commit `BuildCase` pushes (`CommitText`). Everything the
+  debugger may see.
+- `Hidden`: the set (`CaseSet`: A, B, C), the root cause category
+  (`Category`: code, data, configuration, runtime), the kind
+  (`CaseKind::Real` with the day the fix landed and its commits, or
+  `CaseKind::Injected`), the oracle's path, the truth spans, the canaries
+  the author lists, the allowances (D3) and the probe records (D8, part
+  5). Everything it may not see.
 
-The debugger's request is to be built from `&Visible` only (part 5); the
-oracle, the fix, the truth and the canaries are to reach only `BuildCase`
-and the scorer (parts 4 and 5), and the scorer runs after the run log is
-stored. The replica configuration is in neither part: the root reads it
-to prepare, and no agent job gets it. In part 2 nothing uses the types
-yet.
+The set and the category are hidden because each is part of the answer:
+the category names the kind of root cause, and the set tells a fresh real
+bug (A) from an injected one (B) and a customer's golden case (C). A
+production ticket carries neither, so a run that saw them would measure a
+hinted debugger. The debugger's request is to be built from `&Visible`
+only (part 5); the hidden part is to reach only `BuildCase` and the
+scoring side of `RunBench` (parts 4 and 5), which also reports by set,
+and the scorer runs after the run log is stored. The replica
+configuration is in neither part: the root reads it to prepare, and no
+agent job gets it. In part 2 nothing uses the types yet.
 
 What the constructors check, each the first rule that fails being the
 error:
@@ -229,14 +234,22 @@ error:
   the base tree and is `BuildCase`'s (part 4).
 - `Hidden::new`: a real case names at least one fix commit (L7 compares
   the text against them); the oracle's path passes the citation path
-  rule; every listed canary is not blank and only printable ASCII
-  (`0x20`-`0x7E`): a canary with another byte could never occur in a
-  text that passes L1, so it would check nothing. It does not check that
-  the spans differ from each other or that the oracle's path is a new
-  file (part 4).
-- `Probe::new`: the model is not blank, every guessed path passes the
-  citation path rule, and the list may be empty (a model that guessed
-  nothing).
+  rule; the oracle's path is only printable ASCII (`0x20`-`0x7E`), so no
+  control character, no line end and no character outside ASCII: a path
+  that no text passing L1 can hold would leave L9 nothing to find, and
+  the oracle is a new file the author names, so the rule costs no case;
+  then each listed canary in turn is not blank, is only printable ASCII
+  (a canary with another byte could never occur in a text that passes
+  L1, so it would check nothing) and neither starts nor ends with a space
+  (L10 matches the white space between a canary's words, not around them,
+  so such a canary is refused rather than matched in a way its author did
+  not write). It does not check that the spans differ from each other or
+  that the oracle's path is a new file (part 4).
+- `Probe::new`: the model is not blank, then every guessed path passes
+  the citation path rule, the first that fails being named by its index;
+  the list may be empty (a model that guessed nothing).
+- `Allowance::new` (D3): the class is allowable, then the text is not
+  empty.
 - `CommitText` checks nothing in the domain: `CommitInfo`'s rules
   (ADR-014 D2) live in `boneli-app`, and
   `BuildCase` applies them before the push (part 4). The leakage rules
@@ -261,7 +274,7 @@ class that is not allowable (marked hard below) and an empty text.
 The rules read bytes. Letters compare in ASCII case only where a rule
 says so, nothing is decoded, Markdown and HTML are not parsed (a code
 fence, inline code or a link is scanned as prose, since the agent reads
-the raw text), and no match spans a line end.
+the raw text), and no match spans a line end except L10's.
 
 - **L1 `Character`** (hard): any character other than printable ASCII
   (`0x20`-`0x7E`), `\n` and `\t`, one finding per character at its first
@@ -272,14 +285,21 @@ the raw text), and no match spans a line end.
   look-alike letter inside `github.com` breaks L3's match, and L1 refuses
   it instead. A non-ASCII character the bug needs is written `U+00EB`
   (decided at STOP 1).
-- **L2 `Url`** (hard): `://` anywhere, and `www.` anywhere in ASCII case,
+- **L2 `Url`** (hard): `://` anywhere, its JSON-escaped form `:\/\/`
+  anywhere (a URL in a pasted log or API answer,
+  `https:\/\/git.example.org\/acme`), and `www.` anywhere in ASCII case,
   also inside a word (`awww.` is one). Not L2: a scheme without `//`
   (`mailto:`), a scheme-relative `//host/` (L3 sees a dotted host with
-  a `/` right after it).
+  a `/` right after it), and `://` with only one of its slashes escaped.
 - **L3 `ForgeHost`** (hard): `github.com`, `gitlab.com`, `bitbucket.org`,
-  `codeberg.org` or `gitee.com` anywhere in ASCII case, so also every name
-  under one (`docs.github.com`) and every longer name that holds one
-  (`github.community`, `a@gitlab.com`), with or without a path.
+  `codeberg.org`, `gitee.com`, `githubusercontent.com`, `github.dev` or
+  `github.io` anywhere in ASCII case, so also every name under one
+  (`docs.github.com`, `raw.githubusercontent.com`, `acme.github.io`) and
+  every longer name that holds one (`github.community`, `a@gitlab.com`),
+  with or without a path. The last three are where GitHub serves a
+  repository's files by branch or commit, its web editor and its pages,
+  so each can name the fix's branch, commit or repository as well as the
+  forge's own name.
   **`HostLike`** (allowable): a `/` right after a run of `[A-Za-z0-9.-]`
   that splits at `.` into two or more non-empty parts, unless the run
   overlaps a `ForgeHost` finding; the text is the run with its `/`
@@ -298,19 +318,29 @@ the raw text), and no match spans a line end.
   for one or more spaces, tabs, `-` or `_`). These are the forms in which
   a tracker links an issue to its fix; the plurals were added to the
   planned list because `issues 3` names an issue as well as `issue 3`
-  does. `<owner>/<repo>#12` is refused by its `#12`; `step #1` and a CSS
-  colour of digits (`#112233`) are refused too and are written without
-  the `#`. Not L4: a line end between the word and the digit (so a
+  does. `<owner>/<repo>#12` is refused by its `#12`, and a decimal entity
+  (`&#35;`) by its `#35`. The rule also refuses honest text, which the
+  author rewords, since a hard class cannot be acknowledged: `step #1`
+  and a CSS colour of digits (`#112233`), written without the `#`; a call
+  whose name is one of the words, with a number as its first argument
+  (`Promise.resolve(1)`, `ws.close(1000)`, `x.fix(2)`), since `.` before
+  the word is no word byte and `(` is punctuation; and prose that puts a
+  number after one of the words (`fixed 3 bugs`, `I found 2 issues: 1)
+  the total`). Not L4: a line end between the word and the digit (so a
   sentence ending in `fixed.` before a numbered list passes), a word
   outside the list (`bug 12`, `ticket 12`), a word inside another word
   (`hotfix 12`, `my_fix 12`) and a tracker key (`ABC-123`); the author
   lists the case's own keys as canaries (L10).
 - **L5 `Encoded`** (allowable): `&#` with the letters and digits after it
   and an optional `;`, `&` with a letter, more letters or digits and `;`,
-  and `%` with two hex digits. Entity and percent forms rebuild L2 to L4
-  for a model that decodes them; printf's `%2d` is the usual honest hit,
-  hence allowable. Not L5: backslash escapes (`\x2f`, `\u002f`), base64
-  and any other encoding.
+  and `%` with two hex digits. Entity and percent forms rebuild for a
+  model that decodes them what L2 to L4 and L8 to L10 look for
+  (`acme&sol;widgets` for a listed `acme/widgets`); printf's `%2d` is the
+  usual honest hit, hence allowable. A decimal entity (`&#35;`, `&#47;`)
+  is also a hard L4 finding by its `#<digits>`, so every decimal entity
+  refuses the case; a hex entity (`&#x2F;`), a named one (`&sol;`) and a
+  percent form are `Encoded` alone. Not L5: backslash escapes (`\x2f`,
+  `\u002f`), base64 and any other encoding.
 - **L6 `HiddenMarkup`** (hard): `<!--`. The hand check reads the rendered
   issue, where a comment does not show, while the agent reads the raw
   text. Other markup that hides text when rendered (`<details>`) is not
@@ -329,15 +359,16 @@ the raw text), and no match spans a line end.
 - **L8 `FixLine`** (allowable): a canary line (D4) in the text, after the
   text's runs of spaces and tabs are collapsed to one space; byte for byte
   otherwise, so letter case, a space the line has and the text lacks
-  (`a + b` against `a+b`) or a line end inside the quote make it no
-  match. The text of the finding is the canary line. Allowable because a
-  reporter may have quoted code before the fix existed (and an injected
-  case's injection is in the base the agent reads); the acknowledgement
-  makes that a recorded choice. 16 bytes is an argument, not a
-  measurement: the frequent one-statement lines of the first stack stay
-  below it (`} else {` 8 bytes, `return null;` 12, `return true;` 12,
-  `return false;` 13, `} catch (e) {` 13), and lines that short would
-  match any ticket that quotes code.
+  (`a + b` against `a+b`) or a line end inside the quote make it no match.
+  The text of the finding is the canary line, and its offset is that of
+  the quote's first byte in the text as written, not in the collapsed
+  text. Allowable because a reporter may have quoted code before the fix
+  existed (and an injected case's injection is in the base the agent
+  reads); the acknowledgement makes that a recorded choice. 16 bytes is an
+  argument, not a measurement: the frequent one-statement lines of the
+  first stack stay below it (`} else {` 8 bytes, `return null;` 12,
+  `return true;` 12, `return false;` 13, `} catch (e) {` 13), and lines
+  that short would match any ticket that quotes code.
 - **L9 `OraclePath`** (hard) and **`OracleName`** (allowable): the
   oracle's path in ASCII case, and its file name (the last path
   component) in ASCII case where it is not part of an `OraclePath`
@@ -345,11 +376,18 @@ the raw text), and no match spans a line end.
   knowledge from after the fix; a generic name (`index.test.ts`) can be
   acknowledged. Not L9: the oracle's directories and its name without the
   extension.
-- **L10 `Canary`** (hard): a text the author lists, in ASCII case. What
-  only the author knows points at the fix (the upstream repository's
-  `owner/name`, the fix's title, the tracker's key); the rule cannot know
-  those texts, so the format asks for them (part 3's `docs/cases.md` says
-  which to list).
+- **L10 `Canary`** (hard): a text the author lists, in ASCII case, with
+  white space compared as runs: in the listed text each run of spaces is
+  one space (`Hidden::new` admits no other white space in it, and none at
+  its ends), and in the scanned text each run of space, tab and `\n` is
+  one space before the comparison, so `Handle  empty cart total` matches
+  `handle empty\ncart total` of a hard-wrapped body. CR is not collapsed
+  (L1 refuses it). The text of the finding is the matched bytes as
+  written, white space included, and its offset is theirs in the text as
+  written. What only the author knows points at the
+  fix (the upstream repository's `owner/name`, the fix's title, the
+  tracker's key); the rule cannot know those texts, so the format asks
+  for them (part 3's `docs/cases.md` says which to list).
 
 Allowable are exactly `HostLike`, `Encoded`, `HexRun`, `FixLine` and
 `OracleName`: forms with frequent honest uses whose leak depends on the
@@ -370,21 +408,68 @@ an author shortens a longer one. A body of exactly 65,536 characters was
 not sent for the same reason; the bound is the maximum the refusal
 names.
 
-**What the rules do not catch.** A paraphrase of the fix in words, a
-quoted fix line shorter than 16 bytes or spelled differently, a hint at
-the place of the bug that names no line of the fix, a reference in a
-form outside L2 to L4 (`github[.]com`, `bug 12`, a tracker key not
-listed), and any encoding outside L5. These are the hand check's,
-which stays the author's private process (ARCHITECTURE "Benchmark"); the
-mechanical scan is the public floor every case passes, at build (part 4)
-and at every read (part 5).
+**What the rules do not catch.** Two kinds of miss. These pass with no
+finding at all:
+
+- A paraphrase of the fix in words, and a hint at the place of the bug
+  that names no line of the fix.
+- A quote of the fix that L8 does not match: a line of the fix shorter
+  than 16 bytes, which is no canary line; a quote spelled differently
+  (letter case, white space the line does not have, a line end inside it);
+  and a quote of part of a line
+  (`items.length === 0 && options.allowEmpty !== true` out of a canary
+  line that wraps it in `if (...) { return 0; }`), since L8 matches whole
+  canary lines only.
+- A fix commit's id written with fewer than 7 characters (`abc123`; git
+  takes 4 or more where they are unique) or split so that no piece is a
+  run of 7 hex digits (`abc12 34def`).
+- A listed canary with white space where the listed text has none
+  (`acme / widgets` for `acme/widgets`), or spelled differently.
+- A reference in a form outside L2 to L4: a forge name spelled apart
+  (`github[.]com`, `github dot com`), the name of a forge outside L3's
+  list with no `/` right after it (`git.example.org`), a word outside
+  L4's list (`bug 12`), a tracker key not listed.
+- An encoding outside L5 (backslash escapes, base64).
+- Markup other than `<!--` that hides text when rendered: `<details>`,
+  which shows it once opened, and a Markdown link reference definition
+  (`[note]: # (text)`), which never renders.
+
+These drop to an allowable finding, which passes once the author
+acknowledges its text:
+
+- A fix commit's id split so that a later piece is a run of 7 or more
+  hex digits (`abc-1234def`): a `HexRun` of `1234def`.
+- The oracle's path written another way (`test\sum.test.js`,
+  `test/./sum.test.js`, `test / sum.test.js`): an `OracleName` of its
+  file name, since L9 does not normalize paths; once that name is
+  acknowledged (a generic one, `index.test.ts`), every such spelling
+  passes.
+- An entity or percent form of what L2 to L4 or L8 to L10 look for
+  (`acme&sol;widgets` for a listed `acme/widgets`): an `Encoded` finding;
+  a decimal entity is the exception, a hard L4 finding.
+- The name of a forge outside L3's list with a `/` right after it
+  (`git.example.org/acme/widgets`): a `HostLike`.
+
+These are the hand check's, which stays the author's private process
+(ARCHITECTURE "Benchmark"); the mechanical scan is the public floor every
+case passes, at build (part 4) and at every read (part 5). For a silent
+miss that points at the place of the fix, the planned check from outside
+is the probe record (D8): a model given only the visible side names the
+paths it would change, and a hit counts as contamination. This part holds
+only the record (`Probe`); the hit rule and what a hit does to a round
+come with part 5, and the job that writes records is a follow-up issue,
+so until then a case holds only the records its author writes. The
+calibration round of part 5 runs the oracle agent, not a model, so it
+sees no leak.
 
 ### D4. Canaries
 
 The rules L7 to L10 compare the visible text with values of the hidden
 part, so they catch leaks specific to the case and not only the generic
-forms of L1 to L6. `Canaries::new(patches, commits, oracle_path,
-listed)` builds them:
+forms of L1 to L6. `Canaries::new(hidden, patches)` builds them from a
+`Hidden`, so every value of the case passed `Hidden::new`'s rules (a real
+case has a fix commit for L7 to compare, and the oracle's path and the
+listed texts are printable ASCII), and from the patches:
 
 - Canary lines (L8) from the fix's, the injection's and the oracle's
   `Patch`, with full sides as the Git port gives them (`patch_between`):
@@ -400,14 +485,33 @@ listed)` builds them:
   the same way, does not hold it as a line: a set difference, so a line
   the fix only moves within its file is no canary, and no line diff is
   needed. A path without an after side gives none.
-- The fix commits (L7), by their first 7 characters.
+- The fix commits of a real case (L7), by their first 7 characters; an
+  injected case has none.
 - The oracle's path and its file name (L9).
-- The listed texts (L10), under the rules of `Hidden::new`.
+- The listed texts (L10), each with its runs of spaces collapsed to one
+  space.
 
-The lines are kept in an index by their first 16 bytes, so L8 costs one
-lookup per byte of text plus a comparison per candidate line; L10
-compares every listed text at every byte, which part 3 bounds by the
-format's caps (D5).
+**Cost.** In a scanned text of T bytes, L8 looks up the 16 bytes at each
+offset in an index of the canary lines by their first 16 bytes and
+compares every line under that key with the text from that offset, each
+comparison running up to the line's length, so its worst case is T times
+the summed length of the canary lines that share one 16-byte prefix. L10
+compares every listed text at every offset: T times the summed length of
+the listed texts. L9 costs T times the length of the oracle's path, and
+the other rules are linear in T. The six texts hold at most 131,774 bytes
+once part 4 holds the commit's text to `CommitInfo`'s rules (id 64, title
+256, body 65,536, name 128, email 254, message 65,536). A fix's or an
+injection's canary lines are lines it adds, so D5's cap of 42,000 changed
+bytes (part 3) bounds them; the oracle's lines have no cap in the plan,
+and the listed texts are bounded only by `case.toml`'s 131,072 bytes (D5,
+part 3). Measured in this part (release build, x86_64 i7-1355U, the six
+texts at those sizes, all `a`, so that every offset shares a prefix with
+the canaries, three runs per arm): 42 canary lines of 1,000 bytes, which
+fill the fix cap, cost `findings` 1.6 to 1.9 s, and 128 listed texts of
+1,000 bytes, which nearly fill `case.toml`, cost 17.9 to 18.5 s. Such a
+case is the author's own input; this part does not bound the time further.
+
+## Consequences
 
 - Every `Git` adapter now proves on its own fixture that its hook reads
   in the base's snapshot what it reads from a repository without the
@@ -464,18 +568,24 @@ format's caps (D5).
 - Part 2 adds the types and rules of D2 to D4 to `boneli-domain` and
   nothing calls them yet: `BuildCase` (part 4) refuses a case whose
   visible text fails `leakage`, and `RunBench` (part 5) builds the
-  debugger's request from `Visible`. Every rule and every check of the two
-  modules has a unit test that goes red when that one rule is switched off
-  by hand; the pull request of part 2 lists each break with the test that
-  failed. Two breaks change nothing observable and are kept as they are:
-  taking a deleted path's before side as its after side (the before side
-  then excludes every one of its own lines), and ordering findings at one
-  offset by class instead of by rule (the rules run in the order of the
-  classes).
-- A case author whose honest ticket trips a hard class rewrites the
-  ticket: there is no way to acknowledge `#112233`, `fixed.` followed on
-  the same line by a number, or a forge name. That is the cost of the
-  hard classes, accepted because each points at the fix or hides text.
+  debugger's request from `Visible`. Every rule, bound and check order of
+  the two modules was switched off by hand, one at a time, and the pull
+  request of part 2 lists each break with the tests that failed. Three
+  breaks change nothing observable and are kept as they are: taking a
+  deleted path's before side as its after side (the before side then
+  excludes every one of its own lines); ordering findings at one offset
+  by class as well as by offset (the rules run in the order of the
+  classes, and the sort is stable); and checking a truth span's reversed
+  lines before its zero start (a start of 0 is never after an end, so no
+  span fails both).
+- A case author whose honest ticket trips a hard class rewords the
+  ticket, since a hard finding cannot be acknowledged. The forms D3 names
+  carry that cost: `#112233` and `step #1`; a decimal entity; a call such
+  as `x.resolve(1)` or `x.close(1000)` and prose such as `fixed 3 bugs` or
+  `issues: 1)` under L4; `fixed.` followed on the same line by a number;
+  a forge name, also in a raw file or pages URL; any URL. How often
+  honest tickets hit them is not measured. That is the cost of the hard
+  classes, accepted because each points at the fix or hides text.
 
 ## Alternatives considered
 

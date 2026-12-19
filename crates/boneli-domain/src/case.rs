@@ -1,11 +1,11 @@
 //! A benchmark case: the visible part the debugger may see and the hidden
 //! part it may not (`docs/ARCHITECTURE.md`, "Benchmark"; ADR-100, D2).
 //!
-//! The two parts are separate types. [`Visible`] holds the case id, its
-//! set and category, the ticket and the text of the base commit;
-//! [`Hidden`] holds the case kind with its fix commits, the oracle's path,
-//! the localization truth, the canaries the author lists, the allowances
-//! and the probe records. The leakage rules over the visible text are in
+//! The two parts are separate types. [`Visible`] holds the case id, the
+//! ticket and the text of the base commit; [`Hidden`] holds the case's
+//! set and root cause category, the case kind with its fix commits, the
+//! oracle's path, the localization truth, the canaries the author lists,
+//! the allowances and the probe records. The leakage rules over the visible text are in
 //! [`crate::case_text`]. The replica configuration is in neither part: the
 //! root that prepares the replica reads it, and no agent job gets it.
 //!
@@ -59,6 +59,11 @@ pub enum CaseError {
     BlankTruthLabel,
     /// The oracle's path fails the citation path rule.
     OraclePath(CitationProblem),
+    /// The oracle's path holds a byte outside printable ASCII
+    /// (`0x20`-`0x7E`): a control character, a line end or a byte of a
+    /// character outside ASCII, which no text that passes
+    /// [`LeakClass::Character`] holds.
+    OracleNotPrintable,
     /// A real case names no fix commit.
     NoFixCommit,
     /// A listed canary is blank.
@@ -70,6 +75,14 @@ pub enum CaseError {
     /// (`0x20`-`0x7E`), so it could never occur in a text that passes
     /// [`LeakClass::Character`].
     CanaryNotPrintable {
+        /// Its index in the list.
+        index: usize,
+    },
+    /// A listed canary starts or ends with a space. [`LeakClass::Canary`]
+    /// matches the white space between a listed text's words, not around
+    /// them, so such a text is refused rather than matched in a way its
+    /// author did not write.
+    CanarySpaceAtEdge {
         /// Its index in the list.
         index: usize,
     },
@@ -307,12 +320,11 @@ pub struct CommitText {
     pub message: String,
 }
 
-/// Everything of a case the debugger may see (ADR-100, D2).
+/// Everything of a case the debugger may see (ADR-100, D2): the case id,
+/// the ticket and the base commit's text.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Visible {
     id: CaseId,
-    set: CaseSet,
-    category: Category,
     ticket: Ticket,
     commit: CommitText,
 }
@@ -326,8 +338,6 @@ impl Visible {
     /// character.
     pub fn new(
         id: CaseId,
-        set: CaseSet,
-        category: Category,
         source: TicketSource,
         title: String,
         body: String,
@@ -348,28 +358,12 @@ impl Visible {
             title,
             body,
         };
-        Ok(Visible {
-            id,
-            set,
-            category,
-            ticket,
-            commit,
-        })
+        Ok(Visible { id, ticket, commit })
     }
 
     /// The case id.
     pub fn id(&self) -> &CaseId {
         &self.id
-    }
-
-    /// The set.
-    pub fn set(&self) -> CaseSet {
-        self.set
-    }
-
-    /// The root cause category.
-    pub fn category(&self) -> Category {
-        self.category
     }
 
     /// The ticket; its key is the case id.
@@ -409,8 +403,9 @@ pub struct Probe {
 
 impl Probe {
     /// The record, or the first rule it fails: the model is not blank (see
-    /// [`is_blank`]), then every path passes [`path_problem`]. The paths
-    /// may be empty: a model that guessed nothing.
+    /// [`is_blank`]), then every path passes [`path_problem`], the first
+    /// path that fails being reported. The paths may be empty: a model that
+    /// guessed nothing.
     pub fn new(
         model: &str,
         probed_on: Date,
@@ -456,9 +451,14 @@ impl Probe {
     }
 }
 
-/// Everything of a case the debugger may not see (ADR-100, D2).
+/// Everything of a case the debugger may not see (ADR-100, D2). The set
+/// and the category are here too: the set tells a real bug from an
+/// injected one, and the category is the root cause's, so both are part
+/// of the answer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hidden {
+    set: CaseSet,
+    category: Category,
     kind: CaseKind,
     oracle_path: String,
     truth: Vec<TruthSpan>,
@@ -470,12 +470,18 @@ pub struct Hidden {
 impl Hidden {
     /// The hidden part, or the first rule it fails, in this order: a real
     /// case names at least one fix commit; the oracle's path passes
-    /// [`path_problem`]; every listed canary is not blank and is printable
-    /// ASCII (`0x20`-`0x7E`). Truth spans, allowances and probe records
-    /// carry their own rules from their constructors. Whether `truth` is
-    /// empty is not checked here (`BuildCase`, #16 part 4, refuses a case
-    /// without a span).
+    /// [`path_problem`]; the oracle's path is printable ASCII
+    /// (`0x20`-`0x7E`); then each listed canary in turn is not blank, is
+    /// printable ASCII and neither starts nor ends with a space. Truth
+    /// spans, allowances and probe records carry their own rules from
+    /// their constructors. Whether `truth` is empty is not checked here
+    /// (`BuildCase`, #16 part 4, refuses a case without a span).
+    // Eight parts, each its own type or rule; a struct of them would only
+    // restate the fields.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
+        set: CaseSet,
+        category: Category,
         kind: CaseKind,
         oracle_path: &str,
         truth: Vec<TruthSpan>,
@@ -488,9 +494,26 @@ impl Hidden {
         {
             return Err(CaseError::NoFixCommit);
         }
-        check_oracle_path(oracle_path)?;
-        check_listed(&canaries)?;
+        if let Some(problem) = path_problem(oracle_path) {
+            return Err(CaseError::OraclePath(problem));
+        }
+        if !oracle_path.bytes().all(printable) {
+            return Err(CaseError::OracleNotPrintable);
+        }
+        for (index, text) in canaries.iter().enumerate() {
+            if is_blank(text) {
+                return Err(CaseError::BlankCanary { index });
+            }
+            if !text.bytes().all(printable) {
+                return Err(CaseError::CanaryNotPrintable { index });
+            }
+            if text.starts_with(' ') || text.ends_with(' ') {
+                return Err(CaseError::CanarySpaceAtEdge { index });
+            }
+        }
         Ok(Hidden {
+            set,
+            category,
             kind,
             oracle_path: String::from(oracle_path),
             truth,
@@ -498,6 +521,16 @@ impl Hidden {
             allow,
             probes,
         })
+    }
+
+    /// The set.
+    pub fn set(&self) -> CaseSet {
+        self.set
+    }
+
+    /// The root cause category.
+    pub fn category(&self) -> Category {
+        self.category
     }
 
     /// Real or injected, with the fix's date and commits.
@@ -531,27 +564,9 @@ impl Hidden {
     }
 }
 
-/// The oracle path rule shared by [`Hidden::new`] and
-/// [`crate::case_text::Canaries::new`].
-pub(crate) fn check_oracle_path(path: &str) -> Result<(), CaseError> {
-    match path_problem(path) {
-        Some(problem) => Err(CaseError::OraclePath(problem)),
-        None => Ok(()),
-    }
-}
-
-/// The listed canary rule shared by [`Hidden::new`] and
-/// [`crate::case_text::Canaries::new`].
-pub(crate) fn check_listed(listed: &[String]) -> Result<(), CaseError> {
-    for (index, text) in listed.iter().enumerate() {
-        if is_blank(text) {
-            return Err(CaseError::BlankCanary { index });
-        }
-        if !text.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
-            return Err(CaseError::CanaryNotPrintable { index });
-        }
-    }
-    Ok(())
+/// Printable ASCII, `0x20` to `0x7E`.
+fn printable(b: u8) -> bool {
+    (0x20..=0x7E).contains(&b)
 }
 
 #[cfg(test)]
@@ -580,15 +595,7 @@ mod tests {
 
     fn visible(title: String, body: String) -> Result<Visible, CaseError> {
         let id = CaseId::parse("sum-off-by-one").expect("an id");
-        Visible::new(
-            id,
-            CaseSet::B,
-            Category::Code,
-            TicketSource::GitHub,
-            title,
-            body,
-            commit(),
-        )
+        Visible::new(id, TicketSource::GitHub, title, body, commit())
     }
 
     #[test]
@@ -694,6 +701,17 @@ mod tests {
         );
         assert_eq!(ok(String::new(), String::new()), Err(CaseError::BlankTitle));
         assert_eq!((MAX_TITLE, MAX_BODY), (256, 65_536));
+        // The first rule that fails, in the documented order: a blank title
+        // that is too long is blank; a title and a body both too long give
+        // the title's error.
+        assert_eq!(
+            ok(" ".repeat(MAX_TITLE + 1), String::new()),
+            Err(CaseError::BlankTitle)
+        );
+        assert_eq!(
+            ok("t".repeat(MAX_TITLE + 1), "b".repeat(MAX_BODY + 1)),
+            Err(CaseError::TitleTooLong)
+        );
     }
 
     #[test]
@@ -704,7 +722,6 @@ mod tests {
         assert_eq!(v.ticket().body, "body");
         assert_eq!(v.ticket().source, TicketSource::GitHub);
         assert_eq!(v.id().as_str(), "sum-off-by-one");
-        assert_eq!((v.set(), v.category()), (CaseSet::B, Category::Code));
         assert_eq!(v.commit(), &commit());
         let text = v.text();
         assert_eq!(
@@ -759,6 +776,20 @@ mod tests {
             TruthSpan::new("lib/sum.js", 1, 1, " "),
             Err(CaseError::BlankTruthLabel)
         );
+        // The first rule that fails, in the documented order. A start of 0
+        // is never after an end, so those two cannot fail together.
+        assert_eq!(
+            TruthSpan::new("/lib/sum.js", 0, 4, " "),
+            Err(CaseError::TruthPath(CitationProblem::AbsolutePath))
+        );
+        assert_eq!(
+            TruthSpan::new("lib/sum.js", 0, 4, " "),
+            Err(CaseError::TruthStartZero)
+        );
+        assert_eq!(
+            TruthSpan::new("lib/sum.js", 5, 4, " "),
+            Err(CaseError::TruthReversed)
+        );
     }
 
     #[test]
@@ -768,7 +799,17 @@ mod tests {
             commits,
         };
         let hidden = |kind: CaseKind, oracle: &str, canaries: Vec<String>| {
-            Hidden::new(kind, oracle, Vec::new(), canaries, Vec::new(), Vec::new()).map(|_| ())
+            Hidden::new(
+                CaseSet::A,
+                Category::Code,
+                kind,
+                oracle,
+                Vec::new(),
+                canaries,
+                Vec::new(),
+                Vec::new(),
+            )
+            .map(|_| ())
         };
         assert_eq!(
             hidden(real(vec![sha("abc")]), "test/sum.test.js", Vec::new()),
@@ -790,22 +831,79 @@ mod tests {
             hidden(CaseKind::Injected, "", Vec::new()),
             Err(CaseError::OraclePath(CitationProblem::BlankPath))
         );
+        // The oracle's path is printable ASCII, both edges included.
+        for good in ["test/a b.js", "test/a~.js", "test/!.js"] {
+            assert_eq!(
+                hidden(CaseKind::Injected, good, Vec::new()),
+                Ok(()),
+                "{good:?}"
+            );
+        }
+        for bad in [
+            "test/a\u{7F}.js",
+            "test/a\u{1F}.js",
+            "test/a\t.js",
+            "test/a\n.js",
+            "test/na\u{ef}ve.test.js",
+        ] {
+            assert_eq!(
+                hidden(CaseKind::Injected, bad, Vec::new()),
+                Err(CaseError::OracleNotPrintable),
+                "{bad:?}"
+            );
+        }
         let listed = |texts: &[&str]| texts.iter().map(|t| t.to_string()).collect::<Vec<_>>();
-        assert_eq!(
-            hidden(CaseKind::Injected, "t.js", listed(&["acme/widgets"])),
-            Ok(())
-        );
+        // Listed canaries are printable ASCII, both edges included, with
+        // spaces between words.
+        for good in ["acme/widgets", "Handle empty cart total", "a~b", "!"] {
+            assert_eq!(
+                hidden(CaseKind::Injected, "t.js", listed(&[good])),
+                Ok(()),
+                "{good:?}"
+            );
+        }
         assert_eq!(
             hidden(CaseKind::Injected, "t.js", listed(&["acme", "  "])),
             Err(CaseError::BlankCanary { index: 1 })
         );
+        for bad in ["acm\u{e9}", "a\tb", "a\u{7F}b", "a\u{1F}b", "a\nb"] {
+            assert_eq!(
+                hidden(CaseKind::Injected, "t.js", listed(&["acme", bad])),
+                Err(CaseError::CanaryNotPrintable { index: 1 }),
+                "{bad:?}"
+            );
+        }
+        for bad in [" acme", "acme ", "  acme widgets  "] {
+            assert_eq!(
+                hidden(CaseKind::Injected, "t.js", listed(&["acme", bad])),
+                Err(CaseError::CanarySpaceAtEdge { index: 1 }),
+                "{bad:?}"
+            );
+        }
+        // The first rule that fails, in the documented order.
         assert_eq!(
-            hidden(CaseKind::Injected, "t.js", listed(&["acme", "acm\u{e9}"])),
-            Err(CaseError::CanaryNotPrintable { index: 1 })
+            hidden(real(Vec::new()), "", listed(&[" "])),
+            Err(CaseError::NoFixCommit)
         );
         assert_eq!(
-            hidden(CaseKind::Injected, "t.js", listed(&["a\tb"])),
+            hidden(CaseKind::Injected, "/test/na\u{ef}ve.js", Vec::new()),
+            Err(CaseError::OraclePath(CitationProblem::AbsolutePath))
+        );
+        assert_eq!(
+            hidden(CaseKind::Injected, "na\u{ef}ve.js", listed(&[" "])),
+            Err(CaseError::OracleNotPrintable)
+        );
+        assert_eq!(
+            hidden(CaseKind::Injected, "t.js", listed(&["\t"])),
+            Err(CaseError::BlankCanary { index: 0 })
+        );
+        assert_eq!(
+            hidden(CaseKind::Injected, "t.js", listed(&[" \u{e9}"])),
             Err(CaseError::CanaryNotPrintable { index: 0 })
+        );
+        assert_eq!(
+            hidden(CaseKind::Injected, "t.js", listed(&[" acme", " "])),
+            Err(CaseError::CanarySpaceAtEdge { index: 0 })
         );
         let span = TruthSpan::new("lib/sum.js", 1, 2, "sum").expect("a span");
         let probe = Probe::new(
@@ -816,6 +914,8 @@ mod tests {
         )
         .expect("a probe");
         let h = Hidden::new(
+            CaseSet::B,
+            Category::Data,
             real(vec![sha("abc")]),
             "test/sum.test.js",
             vec![span.clone()],
@@ -824,6 +924,7 @@ mod tests {
             vec![probe.clone()],
         )
         .expect("hidden");
+        assert_eq!((h.set(), h.category()), (CaseSet::B, Category::Data));
         assert_eq!(h.kind(), &real(vec![sha("abc")]));
         assert_eq!(h.oracle_path(), "test/sum.test.js");
         assert_eq!(h.truth(), &[span]);
@@ -851,6 +952,18 @@ mod tests {
             Err(CaseError::ProbePath {
                 index: 1,
                 problem: CitationProblem::AbsolutePath
+            })
+        );
+        // The first rule that fails, in the documented order.
+        assert_eq!(
+            Probe::new(" ", day, paths(&["/etc/x"]), false),
+            Err(CaseError::BlankProbeModel)
+        );
+        assert_eq!(
+            Probe::new("model-x", day, paths(&["a//b", "/etc/x"]), false),
+            Err(CaseError::ProbePath {
+                index: 0,
+                problem: CitationProblem::EmptyComponent
             })
         );
     }
