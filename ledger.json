@@ -204,7 +204,7 @@
    "epic": 24,
    "order": 21,
    "state": "implementing",
-   "owner": "e7bfafcd",
+   "owner": "e187ff77",
    "pr": 311,
    "note": "PR A #297, port #317, PR B #311 merged. Benchmark on the dev laptop only (operator 12-18). 8-CPU qualification also missed (counted 426-567 s, spam-booking 5 s timeout); host runs on power profile balanced (EPP balance_power). Waiting for the operator to switch to Performance for one rerun. Then PR C.",
    "updated_at": "2026-12-18T22:06:37+00:00",
@@ -4043,14 +4043,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T23:41:43+00:00",
-   "issue": 370,
-   "from": "ready",
-   "to": "claimed",
-   "by": "80bf9b4c",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-18T23:44:57+00:00",
    "issue": 370,
    "from": "claimed",
@@ -4441,6 +4433,14 @@
    "to": "implementing",
    "by": "0a9a1d21",
    "note": "implementing on main after #383"
+  },
+  {
+   "at": "2026-12-19T16:44:44+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "dispatch",
+   "note": "its flow went on in a branch of its conversation: e7bfafcd → e187ff77"
   }
  ],
  "open": [
@@ -4474,7 +4474,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T16:36:19+00:00",
+ "updated_at": "2026-12-19T16:44:44+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
