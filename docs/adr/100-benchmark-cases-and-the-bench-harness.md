@@ -1010,12 +1010,17 @@ authors.
   give the same text.
 - Part 3 adds the `Cases` port, its contract of nine clauses,
   `MemoryCases` and `boneli-cases-toml`; over all ports, 193 clauses and
-  264 mutant cases, plus 39 regression mutants of the port: 11 for the
+  264 mutant cases, plus 50 regression mutants of the port: 11 for the
   later checks inside the clauses, 25 stamps that each leave out one
   part of the sources other than the oracle (the clause's own mutant),
-  a stamp of each file's length instead of its
-  bytes, a stamp of the visible description alone (review run 1) and an
-  adapter that shows the stamp of a case's first read. Nothing calls the
+  a stamp of each file's length instead of its bytes, a stamp of the
+  visible description alone (review run 1), an adapter that shows the
+  stamp of a case's first read, and 11 from QA: oracle and change bytes
+  read back as lossy UTF-8, a dropped probe hit, a truth span clipped to
+  its first line or below 4,294,967,295, a place count clipped below
+  it, an unknown id that reads `Invalid` after a refused
+  `write_built`, ids in the order written, and a refusal that echoes a
+  truth path, a probe path or a fix line. Nothing calls the
   port yet: `BuildCase` (part 4)
   reads and writes through it. Every rule, cap, refusal and check order
   of the port's description rules, the memory adapter and the file

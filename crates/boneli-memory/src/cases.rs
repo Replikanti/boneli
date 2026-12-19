@@ -354,6 +354,31 @@ mod tests {
 
     /// `write_built` checks in its documented order: unknown, read
     /// errors, already built, stale.
+    /// `put` keeps a build record: the same case put again reads built,
+    /// another case under the name reads stale.
+    #[test]
+    fn put_keeps_the_build_record() {
+        let cases = MemoryCases::new();
+        let first = case("case-1", true);
+        cases.put("case-1", MemoryCase::of(&first));
+        let stamp = cases.read(&id("case-1")).expect("read").stamp;
+        cases
+            .write_built(&id("case-1"), &stamp, &built())
+            .expect("write");
+        cases.put("case-1", MemoryCase::of(&first));
+        assert_eq!(
+            cases.read(&id("case-1")).expect("read").built,
+            Some(built())
+        );
+        let mut other = MemoryCase::of(&first);
+        edit(&mut other, SourcePart::Title);
+        cases.put("case-1", other);
+        assert_eq!(
+            cases.read(&id("case-1")),
+            Err(CasesError::Stale(id("case-1")))
+        );
+    }
+
     #[test]
     fn write_built_checks_in_order() {
         let cases = MemoryCases::new();

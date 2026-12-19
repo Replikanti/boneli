@@ -626,6 +626,7 @@ fn file_names_cannot_leave_the_case_directory() {
         "../x.js",
         "a/b.js",
         ".hidden.js",
+        "a\0b.js",
         long.as_str(),
     ];
     for bad in bad_oracle {
@@ -639,11 +640,29 @@ fn file_names_cannot_leave_the_case_directory() {
         assert_eq!(key, "oracle.file", "{bad:?}");
         assert!(detail.starts_with("not one file name"), "{bad:?}: {detail}");
     }
-    let mut bad_replica: Vec<String> = ["", "..", "../replica.toml", "a/b", ".x", long.as_str()]
-        .iter()
-        .map(|s| String::from(*s))
-        .collect();
-    bad_replica.extend(RESERVED.iter().map(|s| String::from(*s)));
+    // The format's own names, written out: a changed `RESERVED` goes red.
+    let reserved = [
+        "case.toml",
+        "ticket.md",
+        "fix.diff",
+        "injection.diff",
+        "built.toml",
+        "oracle",
+    ];
+    assert_eq!(RESERVED, reserved);
+    let mut bad_replica: Vec<String> = [
+        "",
+        "..",
+        "../replica.toml",
+        "a/b",
+        ".x",
+        "a\0b.toml",
+        long.as_str(),
+    ]
+    .iter()
+    .map(|s| String::from(*s))
+    .collect();
+    bad_replica.extend(reserved.iter().map(|s| String::from(*s)));
     for bad in &bad_replica {
         let f = with_case_toml(|t| {
             t.replace(
@@ -900,6 +919,7 @@ fn ids_refuse_what_is_no_case_and_skip_hidden_entries() {
 
 #[test]
 fn ids_stop_past_ten_thousand_entries() {
+    assert_eq!(crate::MAX_ENTRIES, 10_000);
     let f = Fixture::new();
     for i in 0..crate::MAX_ENTRIES {
         fs::write(f.root.join(format!(".e{i}")), b"").expect("entry");
@@ -941,6 +961,12 @@ fn the_root_follows_the_store_root_rules() {
     );
     assert_eq!(
         root_refusal(&s.0.join("..").join(s.0.file_name().expect("name"))).as_deref(),
+        Some("must be absolute, without a `.` or `..` component")
+    );
+    // A `.` component, which `Path` would skip when it walks the path.
+    let dotted = PathBuf::from(format!("{}/.", s.0.display()));
+    assert_eq!(
+        root_refusal(&dotted).as_deref(),
         Some("must be absolute, without a `.` or `..` component")
     );
     assert_eq!(
@@ -1507,6 +1533,112 @@ fn file_tables_are_checked_before_fix_commits() {
     }
 }
 
+/// The order `docs/cases.md` gives, one pair at a time: `case.toml`
+/// before `ticket.md`; the first unknown key in document order, at the
+/// top and in a table; a table's unknown keys before its values; each
+/// file name's rule right after its key.
+#[test]
+fn checks_keep_their_documented_order() {
+    let whole_line = |text: &str, start: &str, to: &str| -> String {
+        let at = text.find(start).expect("line");
+        let end = at + text[at..].find('\n').expect("end");
+        format!("{}{to}{}", &text[..at], &text[end..])
+    };
+    let refused = |edit: &dyn Fn(&Path, String) -> String| {
+        let (f, _) = one(true);
+        let dir = f.dir("case-1");
+        let text = fs::read_to_string(dir.join("case.toml")).expect("case.toml");
+        fs::write(dir.join("case.toml"), edit(&dir, text)).expect("write");
+        key_of(f.read(&id("case-1"))).map(|(k, _)| k)
+    };
+    // A syntax error in case.toml, with ticket.md missing.
+    assert_eq!(
+        refused(&|dir, t| {
+            fs::remove_file(dir.join("ticket.md")).expect("rm");
+            format!("{t}\n= broken\n")
+        }),
+        Some(String::from("case.toml"))
+    );
+    // Two unknown keys: the first in the document, not in sorted order.
+    assert_eq!(
+        refused(&|_, t| format!("zz = 1\naa = 1\n{t}")),
+        Some(String::from("zz"))
+    );
+    assert_eq!(
+        refused(&|_, t| t.replacen("[ticket]\n", "[ticket]\nzz = 1\naa = 1\n", 1)),
+        Some(String::from("ticket.zz"))
+    );
+    // An unknown key in [ticket] with its title missing.
+    assert_eq!(
+        refused(&|_, t| {
+            let t = whole_line(&t, "title = ", "");
+            t.replacen("[ticket]\n", "[ticket]\nx = 1\n", 1)
+        }),
+        Some(String::from("ticket.x"))
+    );
+    // A bad replica file name before the type of [oracle] path; a bad
+    // oracle file name before the type of fix_commits.
+    assert_eq!(
+        refused(&|_, t| {
+            let t = t.replacen(&format!("file = \"{REPLICA_FILE}\""), "file = \"../x\"", 1);
+            whole_line(&t, "path = ", "path = 1")
+        }),
+        Some(String::from("replica.file"))
+    );
+    assert_eq!(
+        refused(&|_, t| {
+            let t = t.replacen(&format!("file = \"{ORACLE_FILE}\""), "file = \"../x\"", 1);
+            whole_line(&t, "fix_commits = [", "fix_commits = 1")
+        }),
+        Some(String::from("oracle.file"))
+    );
+}
+
+/// The nesting each file admits: 4 levels counting the document as 1, so
+/// a value three arrays deep reads up to its type check, four do not
+/// parse.
+#[test]
+fn nesting_stops_past_four_levels() {
+    let (f, _) = one(true);
+    let path = path_of(&f);
+    let text = fs::read_to_string(&path).expect("case.toml");
+    let deep = |arrays: usize| format!("{}1{}", "[".repeat(arrays), "]".repeat(arrays));
+    let fixed_on = |value: String| {
+        let at = text.find("fixed_on = ").expect("fixed_on");
+        let end = at + text[at..].find('\n').expect("end");
+        format!("{}fixed_on = {value}{}", &text[..at], &text[end..])
+    };
+    fs::write(&path, fixed_on(deep(3))).expect("write");
+    assert_eq!(read_key(&f, "case-1").as_deref(), Some("fixed_on"));
+    fs::write(&path, fixed_on(deep(4))).expect("write");
+    assert_eq!(read_key(&f, "case-1").as_deref(), Some("case.toml"));
+    let with_x = |value: String| {
+        move |t: String| t.replacen("format = 1", &format!("format = 1\nx = {value}"), 1)
+    };
+    assert_eq!(
+        record_with(with_x(deep(3))),
+        Some((String::from("built.x"), String::from("unknown key")))
+    );
+    assert_eq!(
+        record_with(with_x(deep(4))).map(|(k, _)| k).as_deref(),
+        Some("built.toml")
+    );
+}
+
+/// The record is written with mode 0600.
+#[test]
+fn the_record_is_private() {
+    let (f, _) = one(true);
+    let stamp = f.read(&id("case-1")).expect("read").stamp;
+    f.write_built(&id("case-1"), &stamp, &built_of(0))
+        .expect("write");
+    let mode = fs::metadata(f.dir("case-1").join("built.toml"))
+        .expect("record")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o7777, 0o600);
+}
+
 fn path_of(f: &Fixture) -> PathBuf {
     f.dir("case-1").join("case.toml")
 }
@@ -1534,6 +1666,110 @@ fn root_entries_are_shown_escaped() {
                 key: String::from("directory"),
                 detail: String::from("not a case id"),
             })
+        );
+    }
+}
+
+/// The record with the second gate's `lint` line replaced by `value`.
+fn record_with_lint(value: &str) -> Option<(String, String)> {
+    let value = String::from(value);
+    record_with(move |t| {
+        let at = t.rfind("\nlint = ").expect("lint") + 1;
+        let end = at + t[at..].find('\n').expect("end");
+        format!("{}lint = {value}{}", &t[..at], &t[end..])
+    })
+}
+
+/// Every table of a record refuses a key it does not know, whatever its
+/// status and reason, and so does a `[[fix_gate]]` entry; a count outside
+/// 1 to 4,294,967,295 is refused, not wrapped into range.
+#[test]
+fn every_table_of_a_record_is_strict() {
+    let lint = "built.fix_gate[1].lint";
+    let unknown = |key: &str| Some((format!("{lint}.{key}"), String::from("unknown key")));
+    for value in [
+        r#"{ status = "not-configured", reason = "not-declared", x = 1 }"#,
+        r#"{ status = "not-configured", reason = "not-probed", x = 1 }"#,
+        r#"{ status = "not-configured", reason = "no-place", x = 1 }"#,
+        r#"{ status = "not-configured", reason = "unprobeable", files = 1, x = 1 }"#,
+        r#"{ status = "not-configured", reason = "not-read", places = 2, missed = 1, x = 1 }"#,
+        r#"{ status = "not-configured", reason = "setup-changed-place", places = 1, x = 1 }"#,
+        r#"{ status = "not-configured", reason = "too-many-places", places = 9, probed = 4, x = 1 }"#,
+        r#"{ status = "passed", places = 1, x = 1 }"#,
+        r#"{ status = "unknown", cause = "outcomes", x = 1 }"#,
+        r#"{ status = "failed", failure = "findings", x = 1 }"#,
+        r#"{ status = "failed", failure = "switched-off", missed = 1, basis = "exit", x = 1 }"#,
+    ] {
+        assert_eq!(record_with_lint(value), unknown("x"), "{value}");
+        // Without the extra key the value reads.
+        let honest = value.replace(", x = 1", "");
+        assert_eq!(record_with_lint(&honest), None, "{honest}");
+    }
+    // A key that another reason or failure has is unknown beside this one.
+    for (value, key) in [
+        (
+            r#"{ status = "not-configured", reason = "not-declared", files = 1 }"#,
+            "files",
+        ),
+        (
+            r#"{ status = "not-configured", reason = "not-probed", places = 1 }"#,
+            "places",
+        ),
+        (
+            r#"{ status = "not-configured", reason = "no-place", missed = 1 }"#,
+            "missed",
+        ),
+        (
+            r#"{ status = "not-configured", reason = "unprobeable", files = 1, places = 1 }"#,
+            "places",
+        ),
+        (
+            r#"{ status = "not-configured", reason = "not-read", places = 2, missed = 1, probed = 1 }"#,
+            "probed",
+        ),
+        (
+            r#"{ status = "not-configured", reason = "setup-changed-place", places = 1, files = 1 }"#,
+            "files",
+        ),
+        (
+            r#"{ status = "not-configured", reason = "too-many-places", places = 9, probed = 4, missed = 1 }"#,
+            "missed",
+        ),
+        (
+            r#"{ status = "failed", failure = "findings", missed = 1 }"#,
+            "missed",
+        ),
+    ] {
+        assert_eq!(record_with_lint(value), unknown(key), "{value}");
+    }
+    assert_eq!(
+        record_with(|t| {
+            let at = t.rfind("[[fix_gate]]\n").expect("gate") + "[[fix_gate]]\n".len();
+            format!("{}x = 1\n{}", &t[..at], &t[at..])
+        }),
+        Some((
+            String::from("built.fix_gate[1].x"),
+            String::from("unknown key")
+        ))
+    );
+    let range = || {
+        Some((
+            format!("{lint}.places"),
+            String::from("not an integer from 1 to 4,294,967,295"),
+        ))
+    };
+    for places in ["-1", "0", "4294967296", "4294967297"] {
+        assert_eq!(
+            record_with_lint(&format!(r#"{{ status = "passed", places = {places} }}"#)),
+            range(),
+            "{places}"
+        );
+    }
+    for places in ["1", "4294967295"] {
+        assert_eq!(
+            record_with_lint(&format!(r#"{{ status = "passed", places = {places} }}"#)),
+            None,
+            "{places}"
         );
     }
 }
