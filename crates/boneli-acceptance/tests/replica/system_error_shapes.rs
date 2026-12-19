@@ -1,0 +1,216 @@
+//! The file-system error shapes of a vitest replica's scratch pod (#374):
+//! test files that fail on a Node file-system error a change to the
+//! workspace tree can cause or end (a fixture the base lacks, a file where
+//! a folder is, a folder where a file is, a link loop, a missing exec bit),
+//! thrown inside the case or caught by a matcher, each run whole and judged
+//! by the gate's own map (`outcome::file_status`), and its first failure's
+//! raw form pinned: the code's word in its message or text, as vitest 4.1.8
+//! and 4.1.12 write it. A vitest or a Node that changes its words fails the
+//! run instead of passing quietly (ADR-096, D1's rule).
+//!
+//! Controls: a refused connection (no code of the rule, decision 2 at STOP
+//! 1 of #374), a dynamic `import()` of a missing JSON file (the loader's
+//! words, read since ADR-065 D6), a file that reads its own bytes and then
+//! fails a `toBe`, and a code inside a longer word.
+
+use boneli_domain::TestStatus;
+
+use super::snapshot_shapes::{Form, Shape};
+
+/// What every shape imports.
+const HEAD: &str = "import { expect, test } from \"vitest\";\n\
+     import { execFileSync } from \"node:child_process\";\n\
+     import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, \
+     symlinkSync, writeFileSync } from \"node:fs\";\n\
+     import { readFile } from \"node:fs/promises\";\n\
+     import { connect } from \"node:net\";\n\
+     import { tmpdir } from \"node:os\";\n\
+     import { join } from \"node:path\";\n\
+     import { fileURLToPath } from \"node:url\";\n\n\
+     const here = fileURLToPath(new URL(\".\", import.meta.url));\n\
+     const self = fileURLToPath(import.meta.url);\n\
+     void [execFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, \
+     rmdirSync, symlinkSync, writeFileSync, readFile, connect, tmpdir, join, here, self];\n\n";
+
+/// The fixture no shape's folder holds.
+const ABSENT: &str = "join(here, \"boneli-absent.txt\")";
+
+/// One test named `name` whose body is `body`, after [`HEAD`].
+fn one_test(name: &str, body: &str) -> String {
+    format!("{HEAD}test(\"{name}\", async () => {{\n  {body}\n}});\n")
+}
+
+/// A shape that must read `Errored` and hold `code` in its first failure.
+fn refused(stem: &'static str, code: &str, name: &str, body: &str) -> Shape {
+    Shape {
+        stem,
+        text: one_test(name, body),
+        status: TestStatus::Errored,
+        form: Form::Holds(String::from(code)),
+    }
+}
+
+/// The eighteen shapes. Thirteen must be `Errored` (on main all thirteen
+/// read `FailedOnAssertion`): a missing fixture read by `readFileSync`, by
+/// an awaited `readFile`, inside `.not.toThrow()`, inside `.resolves` and
+/// inside `toThrow("Invalid")`; a file listed as a folder (`ENOTDIR`), a
+/// folder read as a file (`EISDIR`), a folder made where one is
+/// (`EEXIST`), a folder that is not empty removed (`ENOTEMPTY`), a link
+/// loop (`ELOOP`), a file without its exec bit run (`EACCES`), a missing
+/// tool run (`ENOENT` at the end of `spawnSync`'s words) and a folder
+/// linked (`EPERM`). One more `Errored` on main as after: a dynamic
+/// `import()` of a missing JSON file. Four `FailedOnAssertion` on both: a
+/// refused connection, a file that reads its own bytes and fails a `toBe`,
+/// a code inside a longer word, and a test name nobody reads.
+pub(super) fn shapes() -> Vec<Shape> {
+    use TestStatus::{Errored, FailedOnAssertion};
+    vec![
+        refused(
+            "fs-missing-sync",
+            "ENOENT",
+            "reads a fixture the base lacks",
+            &format!("expect(readFileSync({ABSENT}, \"utf8\")).toBe(\"2\");"),
+        ),
+        refused(
+            "fs-missing-promise",
+            "ENOENT",
+            "awaits a fixture the base lacks",
+            "expect(await readFile(new URL(\"./boneli-absent.txt\", import.meta.url), \
+             \"utf8\")).toBe(\"2\");",
+        ),
+        refused(
+            "fs-missing-not-to-throw",
+            "ENOENT",
+            "reads a fixture the base lacks inside not.toThrow",
+            &format!("expect(() => readFileSync({ABSENT}, \"utf8\")).not.toThrow();"),
+        ),
+        refused(
+            "fs-missing-resolves",
+            "ENOENT",
+            "awaits a fixture the base lacks inside resolves",
+            &format!("await expect(readFile({ABSENT}, \"utf8\")).resolves.toBe(\"2\");"),
+        ),
+        refused(
+            "fs-missing-to-throw",
+            "ENOENT",
+            "expects another error around a fixture the base lacks",
+            &format!(
+                "expect(() => JSON.parse(readFileSync({ABSENT}, \"utf8\"))).toThrow(\"Invalid\");"
+            ),
+        ),
+        refused(
+            "fs-not-dir",
+            "ENOTDIR",
+            "lists its own file as a folder",
+            "expect(readdirSync(self)).toEqual([]);",
+        ),
+        refused(
+            "fs-is-dir",
+            "EISDIR",
+            "reads its own folder as a file",
+            "expect(readFileSync(here, \"utf8\")).toBe(\"2\");",
+        ),
+        refused(
+            "fs-exists",
+            "EEXIST",
+            "makes its own folder",
+            "mkdirSync(here);\n  expect(1).toBe(1);",
+        ),
+        refused(
+            "fs-not-empty",
+            "ENOTEMPTY",
+            "removes a folder that is not empty",
+            "const d = mkdtempSync(join(tmpdir(), \"boneli-\"));\n  \
+             writeFileSync(join(d, \"x\"), \"x\");\n  rmdirSync(d);\n  expect(1).toBe(1);",
+        ),
+        refused(
+            "fs-loop",
+            "ELOOP",
+            "reads through a link loop",
+            "const d = mkdtempSync(join(tmpdir(), \"boneli-\"));\n  \
+             symlinkSync(join(d, \"b\"), join(d, \"a\"));\n  \
+             symlinkSync(join(d, \"a\"), join(d, \"b\"));\n  \
+             expect(readFileSync(join(d, \"a\"), \"utf8\")).toBe(\"2\");",
+        ),
+        refused(
+            "exec-not-executable",
+            "EACCES",
+            "runs a file without its exec bit",
+            "const d = mkdtempSync(join(tmpdir(), \"boneli-\"));\n  \
+             writeFileSync(join(d, \"tool\"), \"#!/bin/sh\\necho 2\\n\", { mode: 0o644 });\n  \
+             expect(execFileSync(join(d, \"tool\"), { encoding: \"utf8\" })).toBe(\"2\\n\");",
+        ),
+        refused(
+            "exec-missing",
+            "ENOENT",
+            "runs a tool the base lacks",
+            "expect(execFileSync(join(here, \"boneli-absent-tool\"), { encoding: \"utf8\" \
+             })).toBe(\"2\\n\");",
+        ),
+        refused(
+            "link-dir",
+            "EPERM",
+            "links its own folder",
+            "linkSync(here, join(here, \"boneli-link\"));\n  expect(1).toBe(1);",
+        ),
+        Shape {
+            stem: "import-missing-json",
+            text: one_test(
+                "imports a JSON fixture the base lacks",
+                "const m = await import(\"./boneli-absent.json\");\n  \
+                 expect(m.default).toEqual({ a: 2 });",
+            ),
+            status: Errored,
+            form: Form::Holds(String::from("Cannot find module ")),
+        },
+        Shape {
+            stem: "connect-refused",
+            text: one_test(
+                "connects to a port nobody serves",
+                "await new Promise((resolve, reject) => {\n    \
+                 const s = connect(1, \"127.0.0.1\", () => resolve(s));\n    \
+                 s.on(\"error\", reject);\n  });\n  expect(1).toBe(1);",
+            ),
+            status: FailedOnAssertion,
+            form: Form::Holds(String::from("ECONNREFUSED")),
+        },
+        Shape {
+            stem: "fs-present",
+            text: one_test(
+                "reads its own file and fails a toBe",
+                "expect(readFileSync(self, \"utf8\").length > 0).toBe(false);",
+            ),
+            status: FailedOnAssertion,
+            form: Form::Status,
+        },
+        Shape {
+            stem: "code-word-inside",
+            text: one_test(
+                "a code word inside a word",
+                "expect(\"XENOENT_\").toBe(\"y\");",
+            ),
+            status: FailedOnAssertion,
+            form: Form::Holds(String::from("XENOENT_")),
+        },
+        Shape {
+            stem: "code-in-name",
+            text: one_test("handles ENOENT from the store", "expect(1).toBe(2);"),
+            status: FailedOnAssertion,
+            form: Form::Status,
+        },
+    ]
+}
+
+#[test]
+fn eighteen_shapes_with_their_statuses() {
+    let out = super::redact::Out::plain();
+    let shapes = shapes();
+    let count = |status| shapes.iter().filter(|s| s.status == status).count();
+    out.check(shapes.len() == 18, || format!("{} shapes", shapes.len()));
+    out.check(
+        count(TestStatus::Errored) == 14 && count(TestStatus::FailedOnAssertion) == 4,
+        || String::from("the statuses"),
+    );
+    let stems: std::collections::BTreeSet<&str> = shapes.iter().map(|s| s.stem).collect();
+    out.check(stems.len() == 18, || String::from("unique stems"));
+}
