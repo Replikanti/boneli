@@ -1296,8 +1296,9 @@ fn vitest_received_missing() -> [CaseFailure; 3] {
 /// vitest: failures that are assertions by the operator's rule (review run
 /// 2): an `expect.extend` matcher, `toSatisfy`, an asymmetric matcher in
 /// `toEqual`, a spy never called, `.not.toThrow()` around a `RangeError`,
-/// an unmet `expect.assertions`, a snapshot missing under `CI`, and a
-/// plain `throw new Error`.
+/// an unmet `expect.assertions` and a plain `throw new Error`. A snapshot
+/// missing under `CI` left this list with #354: it is in
+/// [`vitest_unwritten_snapshots`].
 fn vitest_assertions_by_rule() -> Vec<(&'static str, CaseFailure)> {
     vec![
         (
@@ -1345,14 +1346,6 @@ fn vitest_assertions_by_rule() -> Vec<(&'static str, CaseFailure)> {
                 "\nError: expected number of assertions to be 1, but got 0\n            ",
             ),
         ),
-        (
-            "snapshot missing under CI",
-            vitest_failure(
-                "Error",
-                "Snapshot `snapshot missing in CI 1` mismatched",
-                "",
-            ),
-        ),
         ("throw new Error", vitest_failure("Error", "plain", "")),
     ]
 }
@@ -1365,6 +1358,162 @@ fn vitest_poll_missing() -> CaseFailure {
         "parseDate2 is not a function",
         " \u{276f} test/repro.test.js:20:66\n\nCaused by: Error: Matcher did not succeed in time.",
     )
+}
+
+// The snapshot failures below (#354) are cut from the JUnit reports of
+// vitest 4.1.8 and 4.1.12 under `CI` (the same in both), as the reader
+// gives them. A snapshot vitest does not have and a snapshot that differs
+// carry the same `type` and message; only the text tells them apart.
+
+/// vitest's message for the snapshot `key` (its name and count).
+fn snapshot_message(key: &str) -> String {
+    format!("Snapshot `{key}` mismatched")
+}
+
+/// vitest: a snapshot failure for `key`, its text `Error: ` and the
+/// message, then `rest`, then the frame of `stem`'s file.
+fn vitest_snapshot(key: &str, rest: &str, stem: &str) -> CaseFailure {
+    let message = snapshot_message(key);
+    failure(
+        Some("Error"),
+        Some(&message),
+        &format!("\nError: {message}{rest}\n \u{276f} t/{stem}.test.ts:3:24\n            "),
+    )
+}
+
+/// vitest: the seven shapes of a snapshot it does not have under `CI`,
+/// where nothing follows the message but the frame: `toMatchSnapshot()`
+/// with no `.snap`, the same with a hint, `toMatchInlineSnapshot()`,
+/// `toThrowErrorMatchingInlineSnapshot()`, `toThrowErrorMatchingSnapshot()`,
+/// `toMatchFileSnapshot()` of a missing file, and property matchers that
+/// hold while the snapshot is missing.
+fn vitest_unwritten_snapshots() -> Vec<(&'static str, CaseFailure)> {
+    let unwritten = |key: &str, stem: &str| vitest_snapshot(key, "", stem);
+    vec![
+        (
+            "toMatchSnapshot, no .snap",
+            unwritten("matches a snapshot it has not 1", "snapshot-new"),
+        ),
+        (
+            "toMatchSnapshot with a hint, no .snap",
+            unwritten(
+                "matches a hinted snapshot it has not > a hint 1",
+                "snapshot-hint-new",
+            ),
+        ),
+        (
+            "toMatchInlineSnapshot()",
+            unwritten("matches an inline snapshot it has not 1", "inline-new"),
+        ),
+        (
+            "toThrowErrorMatchingInlineSnapshot()",
+            unwritten(
+                "matches a thrown error inline snapshot it has not 1",
+                "throw-inline-new",
+            ),
+        ),
+        (
+            "toThrowErrorMatchingSnapshot, no .snap",
+            unwritten(
+                "matches a thrown error snapshot it has not 1",
+                "throw-snapshot-new",
+            ),
+        ),
+        (
+            "toMatchFileSnapshot of a missing file",
+            unwritten("matches a file snapshot it has not 1", "file-snapshot-new"),
+        ),
+        (
+            "property matchers hold, snapshot missing",
+            unwritten(
+                "property matchers hold, snapshot missing 1",
+                "properties-hold-new",
+            ),
+        ),
+    ]
+}
+
+/// vitest's single-line comparison block after the message.
+fn expected_received(expected: &str, received: &str) -> String {
+    format!("\n\nExpected: {expected}\nReceived: {received}\n")
+}
+
+/// vitest: snapshots that exist and differ, and a property matcher that
+/// does not hold, each with one of vitest's two comparison blocks right
+/// after the message.
+fn vitest_differing_snapshots() -> Vec<(&'static str, CaseFailure)> {
+    let long_name = format!("a long name {} 1", "n".repeat(388));
+    let large = format!(
+        "\n\n- Expected\n+ Received\n\n- \"{}A\"\n+ \"{}B\"\n",
+        "x".repeat(25_000),
+        "x".repeat(25_000)
+    );
+    vec![
+        (
+            "a .snap that differs",
+            vitest_snapshot(
+                "matches a snapshot that differs 1",
+                &expected_received("\"\"another output\"\"", "\"\"the output\"\""),
+                "snapshot-differs",
+            ),
+        ),
+        (
+            "an inline snapshot that differs",
+            vitest_snapshot(
+                "matches an inline snapshot that differs 1",
+                &expected_received("\"\"another output\"\"", "\"\"the output\"\""),
+                "inline-differs",
+            ),
+        ),
+        (
+            "a file snapshot that differs",
+            vitest_snapshot(
+                "matches a file snapshot that differs 1",
+                &expected_received("\"another output\"", "\"the output\""),
+                "file-snapshot-differs",
+            ),
+        ),
+        (
+            "an object snapshot that differs",
+            vitest_snapshot(
+                "matches an object snapshot that differs 1",
+                "\n\n- Expected\n+ Received\n\n@@ -1,7 +1,7 @@\n  {\n-   \"a\": 2,\n+   \"a\":                  1,\n    \"b\": [\n      1,\n      2,\n      3,\n    ],\n",
+                "snapshot-object-differs",
+            ),
+        ),
+        (
+            "a string over the diff limit that differs",
+            vitest_snapshot(
+                "matches a large snapshot that differs 1",
+                &large,
+                "snapshot-large-differs",
+            ),
+        ),
+        (
+            "an empty inline snapshot",
+            vitest_snapshot(
+                "matches an empty inline snapshot 1",
+                "\n\n- Expected\n+ Received\n\n+ \"the output\"\n",
+                "inline-empty",
+            ),
+        ),
+        (
+            "a 400-character name, an inline snapshot that differs",
+            vitest_snapshot(
+                &long_name,
+                &expected_received("\"\"another output\"\"", "\"\"the output\"\""),
+                "long-name-differs",
+            ),
+        ),
+        (
+            "property matchers that do not hold",
+            failure(
+                Some("Error"),
+                Some("Snapshot properties mismatched"),
+                "\nError: Snapshot properties mismatched\n\n- Expected\n+ Received\n\n  {\n-                    \"a\": Any<String>,\n+   \"a\": 1,\n  }\n\n \u{276f}                  t/properties-differ.test.ts:3:20\n            ",
+            ),
+        ),
+    ]
 }
 
 /// Node: an error as `actual`, its first frame kept.
@@ -3783,17 +3932,373 @@ fn jest_unwritten_snapshot_is_no_reproduction() {
     }
 }
 
-/// What stays open of the same hole under vitest (ADR-096, D4): vitest
-/// 4.1.12 under `CI` reports a snapshot it does not have as the same
-/// `Error` with the same message as a snapshot that differs, so the map
-/// reads it as an assertion, as ADR-065 D6's row 10 does for every plain
-/// `Error`. Built from `@vitest/snapshot` 4.1.12's source
-/// (``Snapshot `<name> 1` mismatched``, no diff since the expected value
-/// is undefined), not captured from a pod.
+/// A failed case of the reproduction file with one failure, after a
+/// passing case, in a report that exits 1.
+fn one_failure(failure: CaseFailure) -> TestReport {
+    report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            failed_with("fails on the bug", vec![failure]),
+        ],
+    )
+}
+
+/// #354, flipped on purpose from `vitest_unwritten_snapshot_stays_an_assertion`
+/// (ADR-096 D4, item 6): a snapshot vitest does not have under `CI` is no
+/// assertion in any of its seven measured shapes, so its file is
+/// `Errored`.
 #[test]
-fn vitest_unwritten_snapshot_stays_an_assertion() {
-    let missing = vitest_failure("Error", "Snapshot `shape fails 1` mismatched", "");
-    assert_eq!(failure_ended(&missing), Ended::Assertion);
+fn vitest_unwritten_snapshot_is_no_assertion() {
+    let file = rel(REPRO);
+    for (what, failure) in vitest_unwritten_snapshots() {
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        assert_eq!(
+            file_status(&one_failure(failure), &file),
+            TestStatus::Errored,
+            "{what}"
+        );
+    }
+}
+
+/// #354: a snapshot that exists and differs prints one of vitest's two
+/// comparison blocks right after the message and stays an assertion, the
+/// single-line form, the diff form, a string past `@vitest/utils`' diff
+/// limit, an empty inline snapshot and a name of 400 characters included;
+/// so do property matchers that do not hold, whose message is not the
+/// snapshot form. A missing-symbol phrase inside a diff still wins.
+#[test]
+fn vitest_snapshot_that_differs_is_an_assertion() {
+    let file = rel(REPRO);
+    for (what, failure) in vitest_differing_snapshots() {
+        assert_eq!(failure_ended(&failure), Ended::Assertion, "{what}");
+        assert_eq!(
+            file_status(&one_failure(failure), &file),
+            TestStatus::FailedOnAssertion,
+            "{what}"
+        );
+    }
+    let missing = vitest_snapshot(
+        "matches a snapshot that differs 1",
+        &expected_received("\"\"x is not a function\"\"", "\"\"the output\"\""),
+        "snapshot-differs",
+    );
+    assert_eq!(failure_ended(&missing), Ended::Other);
+}
+
+/// #354, the mirror of `jest_unwritten_snapshot_is_no_reproduction`: a
+/// vitest reproduction whose only failure is a snapshot vitest does not
+/// have fails the reproduction gate, and R and C that both hold one judge
+/// no fix even when A and A' pass.
+#[test]
+fn vitest_unwritten_snapshot_is_no_reproduction() {
+    let p = rel(REPRO);
+    let passed = report(
+        ExitStatus::Code(0),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+        ],
+    );
+    for (what, failure) in vitest_unwritten_snapshots() {
+        let v = verifier(
+            TestGit::new(&base_files()),
+            TreeReplica::new(&[]).serving(Ok(one_failure(failure.clone()))),
+        );
+        let status = v.check_reproduction(&sha(BASE), &repro_test());
+        assert_eq!(status, Ok(TestStatus::Errored), "{what}");
+        assert!(
+            matches!(reproduction_gate(TestStatus::Errored), GateOutcome::Fail(_)),
+            "{what}"
+        );
+        let r = one_failure(failure);
+        assert_eq!(
+            fix_status(&r, &r, FixRuns::Ran(&passed, &passed), &p),
+            TestStatus::Unknown,
+            "{what}"
+        );
+    }
+}
+
+/// #354: the comparison block counts only right after `\nError: ` and the
+/// message attribute, byte for byte. A name whose line breaks forge a
+/// block reads "other", because the attribute has spaces where the text
+/// has line breaks (XML attribute normalization), and so does an honest
+/// mismatch whose name holds a line break (a false refusal that fails
+/// closed). A block after the frame line, `\r\n` line ends, no leading
+/// line break, white space before the error line, colour codes, and an
+/// `Expected: ` line with no `Received: ` line after it read "other" too.
+/// A message that is not vitest's snapshot form stays row 10.
+#[test]
+fn vitest_snapshot_block_is_read_after_the_message_only() {
+    let key = "matches a snapshot that differs 1";
+    let message = snapshot_message(key);
+    let block = expected_received("\"a\"", "\"b\"");
+    let frame = "\n \u{276f} t/x.test.ts:3:24\n            ";
+    let with_text = |message: &str, text: String| failure(Some("Error"), Some(message), &text);
+    // The control: the honest form is an assertion.
+    let honest = with_text(&message, format!("\nError: {message}{block}{frame}"));
+    assert_eq!(failure_ended(&honest), Ended::Assertion);
+    let forged_name = "forged\n\n- Expected\n+ Received\n\n- a\n+ b";
+    let forged_raw = snapshot_message(&format!("{forged_name} 1"));
+    let forged_attr = forged_raw.replace('\n', " ");
+    let honest_raw = snapshot_message("spans\ntwo lines 1");
+    let others: Vec<(&str, CaseFailure)> = vec![
+        (
+            "a forged block in the name",
+            with_text(&forged_attr, format!("\nError: {forged_raw}{frame}")),
+        ),
+        (
+            "an honest mismatch whose name has a line break",
+            with_text(
+                &honest_raw.replace('\n', " "),
+                format!("\nError: {honest_raw}{block}{frame}"),
+            ),
+        ),
+        (
+            "a block after the frame line",
+            with_text(&message, format!("\nError: {message}{frame}{block}")),
+        ),
+        (
+            "\\r\\n line ends",
+            with_text(
+                &message,
+                format!("\nError: {message}{block}{frame}").replace('\n', "\r\n"),
+            ),
+        ),
+        (
+            "no leading line break",
+            with_text(&message, format!("Error: {message}{block}{frame}")),
+        ),
+        (
+            "white space before the error line",
+            with_text(&message, format!("\n  \nError: {message}{block}{frame}")),
+        ),
+        (
+            "colour codes (FORCE_COLOR)",
+            with_text(
+                &message,
+                format!(
+                    "\nError: {message}\n\n\u{1b}[32m- Expected\u{1b}[39m\n\u{1b}[31m+ \
+                     Received\u{1b}[39m\n{frame}"
+                ),
+            ),
+        ),
+        (
+            "Expected: with no Received: line after it",
+            with_text(
+                &message,
+                format!("\nError: {message}\n\nExpected: \"a\"\nGot: \"b\"\n{frame}"),
+            ),
+        ),
+    ];
+    for (what, failure) in others {
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+    }
+    for (what, message) in [
+        ("the start without the end", "Snapshot `x` mismatched!"),
+        ("property matchers", "Snapshot properties mismatched"),
+    ] {
+        let plain = with_text(message, format!("\nError: {message}{frame}"));
+        assert_eq!(failure_ended(&plain), Ended::Assertion, "{what}");
+    }
+}
+
+/// #354: `expect.soft` lets a case go on past a snapshot vitest does not
+/// have; a failed `toBe` after it does not make the case an assertion.
+#[test]
+fn vitest_soft_unwritten_snapshot_fails_the_case() {
+    let unwritten = vitest_snapshot(
+        "soft: a missing snapshot then a failed toBe 1",
+        "",
+        "soft-new",
+    );
+    let soft = report(
+        ExitStatus::Code(1),
+        vec![failed_with(
+            "soft: a missing snapshot then a failed toBe",
+            vec![unwritten, vitest_assertion()],
+        )],
+    );
+    assert_eq!(file_status(&soft, &rel(REPRO)), TestStatus::Errored);
+}
+
+/// #354: R with a snapshot vitest does not have and C with one that
+/// differs (a snapshot that appeared between the runs) do not agree, so
+/// no fix is judged.
+#[test]
+fn vitest_runs_disagree_on_unwritten_and_differing_snapshot() {
+    let key = "matches a snapshot 1";
+    let r = one_failure(vitest_snapshot(key, "", "snapshot"));
+    let c = one_failure(vitest_snapshot(
+        key,
+        &expected_received("\"\"x\"\"", "\"\"y\"\""),
+        "snapshot",
+    ));
+    assert!(!agree(&r, &c));
+    let passed = report(
+        ExitStatus::Code(0),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+        ],
+    );
+    assert_eq!(
+        fix_status(&r, &c, FixRuns::Ran(&passed, &passed), &rel(REPRO)),
+        TestStatus::Unknown
+    );
+}
+
+/// #354: jest-snapshot's words for a snapshot it did not write are read
+/// for every runner, in the message or the text: an `expect.extend`
+/// matcher under vitest that reuses them (as jest-image-snapshot 6.5.2
+/// does, read in its source), vitest's `AssertionError`, and Node's
+/// `node:assert` cause. jest's reading is unchanged.
+#[test]
+fn snapshot_not_written_phrase_for_every_runner() {
+    let words = "New snapshot was not written. The update flag must be explicitly passed to \
+                 write a new snapshot.";
+    let extend = vitest_failure("Error", words, "");
+    let mut assertion = vitest_assertion();
+    assertion.text = assertion.text.replace("- 2", &format!("- {words}"));
+    let mut node = node_assertion();
+    node.text = node.text.replace(
+        "cause: AssertionError [ERR_ASSERTION]: Expected values",
+        &format!("cause: AssertionError [ERR_ASSERTION]: {words} Expected values"),
+    );
+    for (what, failure) in [
+        ("vitest expect.extend", extend),
+        ("vitest AssertionError", assertion),
+        ("Node testCodeFailure", node),
+        ("jest", jest_snapshot_not_written()),
+    ] {
+        assert!(
+            failure
+                .message
+                .as_deref()
+                .unwrap_or("")
+                .contains(JEST_SNAPSHOT_NOT_WRITTEN)
+                || failure.text.contains(JEST_SNAPSHOT_NOT_WRITTEN),
+            "{what}"
+        );
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+    }
+    // Without the words each is an assertion.
+    assert_eq!(failure_ended(&vitest_assertion()), Ended::Assertion);
+    assert_eq!(failure_ended(&node_assertion()), Ended::Assertion);
+    assert_eq!(
+        failure_ended(&vitest_failure(
+            "Error",
+            "expected element to be in the document",
+            ""
+        )),
+        Ended::Assertion
+    );
+}
+
+/// The files of `base_files()` plus `extra`, each a stand-in snapshot
+/// file (#354).
+fn on_base_with(extra: &[&'static str]) -> Vec<(&'static str, Vec<u8>)> {
+    base_files()
+        .into_iter()
+        .map(|(p, d)| (p, d.to_vec()))
+        .chain(
+            extra
+                .iter()
+                .map(|p| (*p, b"// Vitest Snapshot v1\n".to_vec())),
+        )
+        .collect()
+}
+
+/// The reproduction gate on a test at `test` over a base with the files
+/// of `base_files()` plus `extra`, and the symlinks `links` in the
+/// listing: whether it refused before any pod, with its detail.
+fn snapshot_rule(
+    test: &str,
+    extra: &[&'static str],
+    links: &[&str],
+) -> (Result<TestStatus, String>, usize) {
+    let files = on_base_with(extra);
+    let files: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+    let mut git = TestGit::new(&files);
+    git.faults.others = links.iter().map(|l| tree_path(l)).collect();
+    let v = verifier(git, TreeReplica::new(&[]).serving(Ok(reproduced())));
+    let got = v
+        .check_reproduction(&sha(BASE), &add(test, repro_bytes().as_slice()))
+        .map_err(|f| String::from(f.detail()));
+    (got, v.replica.opens())
+}
+
+/// #354: a reproduction test whose default snapshot file is on the base
+/// (the orphan form: a `.snap` left by a removed test, which a new test of
+/// the same name would read its expectation from) is refused before any
+/// pod; the refusal names the rule, never the path.
+#[test]
+fn reproduction_refuses_a_test_whose_snapshot_file_is_on_the_base() {
+    let (got, opens) = snapshot_rule(REPRO, &["test/__snapshots__/repro.test.js.snap"], &[]);
+    let detail = got.expect_err("refused");
+    assert!(detail.contains("snapshot"), "{detail}");
+    assert!(!detail.contains("__snapshots__"), "{detail}");
+    assert_eq!(opens, 0);
+}
+
+/// #354: the fix gate refuses the same test before pod B opens.
+#[test]
+fn fix_gate_refuses_a_test_whose_snapshot_file_is_on_the_base() {
+    let mut gate = Gate::new();
+    gate.base.push((
+        "test/__snapshots__/repro.test.js.snap",
+        b"exports[`x 1`] = `2`;\n".to_vec(),
+    ));
+    let (got, v) = gate.verify(gate.replica());
+    let detail = got.expect_err("refused");
+    assert!(detail.contains("snapshot"), "{detail}");
+    assert!(!detail.contains("__snapshots__"), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
+}
+
+/// #354: the forms of the default-path rule. A test in a folder and one
+/// at the root are refused over a file at their default path, and so is a
+/// symlink there (an entry of the listing's `others`); a file in another
+/// folder, of another test or under a case look-alike of `__snapshots__`
+/// is not (paths compare as written; vitest and jest read exactly
+/// `__snapshots__`).
+#[test]
+fn snapshot_path_rule_forms() {
+    for (what, test, extra, links) in [
+        (
+            "a test in a folder",
+            "a/b/x.test.ts",
+            &["a/b/__snapshots__/x.test.ts.snap"][..],
+            &[][..],
+        ),
+        (
+            "a root test",
+            "x.test.ts",
+            &["__snapshots__/x.test.ts.snap"],
+            &[],
+        ),
+        (
+            "a symlink at the path",
+            "a/b/x.test.ts",
+            &[],
+            &["a/b/__snapshots__/x.test.ts.snap"],
+        ),
+    ] {
+        let (got, opens) = snapshot_rule(test, extra, links);
+        assert!(got.is_err(), "{what}: {got:?}");
+        assert_eq!(opens, 0, "{what}");
+    }
+    for (what, extra) in [
+        ("the parent's folder", "a/__snapshots__/x.test.ts.snap"),
+        ("another test's file", "a/b/__snapshots__/y.test.ts.snap"),
+        ("a case look-alike", "a/b/__Snapshots__/x.test.ts.snap"),
+        ("no .snap suffix", "a/b/__snapshots__/x.test.ts"),
+    ] {
+        let (got, opens) = snapshot_rule("a/b/x.test.ts", &[extra], &[]);
+        assert!(got.is_ok(), "{what}: {got:?}");
+        assert_eq!(opens, 1, "{what}");
+    }
 }
 
 /// The fix gate's agreement reads jest's failures by how they ended

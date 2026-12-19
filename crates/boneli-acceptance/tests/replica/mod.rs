@@ -83,6 +83,7 @@ mod open_check;
 pub(crate) mod redact;
 mod server_lock;
 mod server_state;
+mod snapshot_shapes;
 mod start_command;
 mod twenty;
 mod unhandled;

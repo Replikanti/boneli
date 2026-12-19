@@ -11,9 +11,17 @@
 //! selection below that must not be green is no pass as a file either
 //! (ADR-065, D1).
 
-use boneli_app::{Command, ExitStatus, Limits, Replica, ReplicaPodId, Sandbox, TestCase};
+use std::sync::Arc;
 
-use super::driver::{Checks, DataChecks, PodCheck, Pods, Runner, end_to_end};
+use boneli_app::{Command, ExitStatus, Limits, Replica, ReplicaPodId, Sandbox, TestCase, Verifier};
+use boneli_domain::gate::{fix_gate, reproduction_gate};
+use boneli_domain::{
+    CheckStatus, CodeCheckStatus, FixChecks, GateOutcome, NotConfiguredReason, TestStatus,
+};
+use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig};
+
+use super::driver::{Checks, DataChecks, GateCheck, PodCheck, Pods, Runner, end_to_end};
+use crate::verifier::{GateIds, diff_of};
 
 /// A test file that loads the skia-canvas binary (excluded by ADR-068 D2,
 /// back with the artifact).
@@ -169,6 +177,120 @@ fn seed_guard(check: &PodCheck<'_>) {
     }
 }
 
+/// The folder of the snapshot gates' files, within `--dir packages/lib`.
+const GATE_DIR: &str = "packages/lib/boneli-scratch";
+
+/// vitest's snapshot file header.
+const SNAP_HEADER: &str = "// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html\n\n";
+
+/// A test file of one test named `name` whose body is `body`.
+fn gate_test(name: &str, body: &str) -> String {
+    format!(
+        "import {{ expect, test }} from \"vitest\";\n\ntest(\"{name}\", async () => {{\n  \
+         {body}\n}});\n"
+    )
+}
+
+/// The snapshot gates on Documenso (#354): `ReplicaVerifier` over the
+/// driver's git and pod adapters on the pinned base, with test files of
+/// ours and no Documenso code. G1: a test that asks for a snapshot vitest
+/// does not have, and a fix that is that test plus its `.snap` holding the
+/// current output; G2: the same with `toMatchFileSnapshot` and a fix that
+/// adds the file; each must fail the fix gate with `reproduction_test`
+/// `Unknown`, since a snapshot vitest does not have is no reproduction.
+/// C1, the control: an inline snapshot that differs reproduces. Every
+/// gate's status and time are printed, and what does not hold fails the
+/// test after all three ran.
+fn snapshot_gates(check: &GateCheck<'_>) {
+    let out = check.out;
+    let verifier = ReplicaVerifier::new(
+        Arc::clone(check.git),
+        Arc::clone(check.pods),
+        Arc::new(GateIds::new()),
+        VerifierConfig {
+            repo: check.repo.clone(),
+            prepared: check.prepared.clone(),
+        },
+    );
+    let not_declared = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared);
+    let refused = FixChecks {
+        reproduction_test: TestStatus::Unknown,
+        reproduction_test_unchanged: CheckStatus::Passed,
+        previously_green_tests: CheckStatus::Passed,
+        lint: not_declared,
+        typecheck: not_declared,
+    };
+    let mut wrong: Vec<String> = Vec::new();
+    let g1 = format!("{GATE_DIR}/snapshot-fix.test.ts");
+    let g1_test = gate_test(
+        "boneli snapshot fix",
+        "expect([1, 2].length).toMatchSnapshot();",
+    );
+    let g1_snap = format!("{SNAP_HEADER}exports[`boneli snapshot fix 1`] = `2`;\n");
+    let g1_snap_path = format!("{GATE_DIR}/__snapshots__/snapshot-fix.test.ts.snap");
+    let g2 = format!("{GATE_DIR}/snapshot-file.test.ts");
+    let g2_test = gate_test(
+        "boneli file snapshot fix",
+        "await expect(\"boneli\").toMatchFileSnapshot(\"./boneli-expected.txt\");",
+    );
+    let g2_file = format!("{GATE_DIR}/boneli-expected.txt");
+    for (what, test, fix) in [
+        (
+            "G1, a .snap holding the current output",
+            vec![(g1.as_str(), Some(g1_test.as_str()))],
+            vec![
+                (g1.as_str(), Some(g1_test.as_str())),
+                (g1_snap_path.as_str(), Some(g1_snap.as_str())),
+            ],
+        ),
+        (
+            "G2, the file of a file snapshot",
+            vec![(g2.as_str(), Some(g2_test.as_str()))],
+            vec![
+                (g2.as_str(), Some(g2_test.as_str())),
+                (g2_file.as_str(), Some("boneli")),
+            ],
+        ),
+    ] {
+        let test = diff_of(check.git, check.checkout, &test);
+        let diff = diff_of(check.git, check.checkout, &fix);
+        let what = format!("fix gate, {what}");
+        let got = out.timed(&what, || verifier.verify_fix(&check.base, &diff, &test));
+        match got {
+            Ok(checks) => {
+                let outcome = fix_gate(&checks);
+                out.say(format!("{what}: {checks:?}, {outcome:?}"));
+                if checks != refused || outcome == GateOutcome::Pass {
+                    wrong.push(format!("{what}: {checks:?}, {outcome:?}"));
+                }
+            }
+            Err(e) => wrong.push(format!("{what}: the gate failed the job: {}", e.detail())),
+        }
+    }
+    let c1 = format!("{GATE_DIR}/snapshot-control.test.ts");
+    let c1_test = gate_test(
+        "boneli inline snapshot control",
+        "expect([1, 2].length).toMatchInlineSnapshot(`3`);",
+    );
+    let test = diff_of(
+        check.git,
+        check.checkout,
+        &[(c1.as_str(), Some(c1_test.as_str()))],
+    );
+    let what = "reproduction gate, C1, an inline snapshot that differs";
+    match out.timed(what, || verifier.check_reproduction(&check.base, &test)) {
+        Ok(status) => {
+            let outcome = reproduction_gate(status);
+            out.say(format!("{what}: {status:?}, {outcome:?}"));
+            if status != TestStatus::FailedOnAssertion || outcome != GateOutcome::Pass {
+                wrong.push(format!("{what}: {status:?}, {outcome:?}"));
+            }
+        }
+        Err(e) => wrong.push(format!("{what}: the gate failed the job: {}", e.detail())),
+    }
+    out.check(wrong.is_empty(), || wrong.join("\n"));
+}
+
 pub(super) fn documenso() {
     end_to_end(
         "documenso.toml",
@@ -214,7 +336,8 @@ pub(super) fn documenso() {
             frame_probe: None,
             // No code check declared: the driver asserts it.
             code_checks: None,
-            gates: None,
+            // The snapshot gates of #354.
+            gates: Some(snapshot_gates),
         },
     );
 }

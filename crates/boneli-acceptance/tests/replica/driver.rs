@@ -73,6 +73,7 @@ use boneli_verifier_replica::open_writes::OpenAdded;
 use super::code_checks::{self, CodeCheckProbes, LintTool};
 use super::open_check::{self, Judge};
 use super::redact::{Marked, Out};
+use super::snapshot_shapes;
 use super::unhandled::{FrameProbe, frame_probe, quiet_block};
 use super::{
     EGRESS_BUILD, EGRESS_VAR, Egress, Held, file as whole, image_store, linux_sandbox,
@@ -2580,6 +2581,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         out,
     };
     judge.base_links();
+    snapshot_shapes::counts(out, workspace);
     let mut first_added = OpenAdded::default();
     let mut first_outside = BTreeSet::new();
     let mut first_scratch = Vec::new();
@@ -3567,11 +3569,35 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             )
         })
         .collect();
+    // The snapshot shapes and their support files (#354), vitest only.
+    let snapshot_shapes = match runner {
+        Runner::Vitest => snapshot_shapes::shapes(),
+        Runner::Jest => Vec::new(),
+    };
+    let snapshot_files: Vec<(String, Vec<u8>)> = snapshot_shapes
+        .iter()
+        .map(|s| {
+            (
+                format!("{}/{}{}", checks.scratch_dir, s.stem, checks.scratch_suffix),
+                s.text.clone().into_bytes(),
+            )
+        })
+        .chain(if snapshot_shapes.is_empty() {
+            Vec::new()
+        } else {
+            snapshot_shapes::support(checks.scratch_dir, checks.scratch_suffix)
+        })
+        .collect();
     let scratch_workspace = workspace_plus(
         workspace,
         scratch_files
             .iter()
             .map(|(p, _, text)| (p.as_str(), text.as_bytes().to_vec()))
+            .chain(
+                snapshot_files
+                    .iter()
+                    .map(|(p, data)| (p.as_str(), data.clone())),
+            )
             .collect(),
     );
     let mark = recorder.seen().len();
@@ -3584,7 +3610,11 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     held.open.push(spod.clone());
     // As the gates judge pods T and F: opened without the code checks, from
     // the base with new files.
-    let extra: Vec<&str> = scratch_files.iter().map(|(p, _, _)| p.as_str()).collect();
+    let extra: Vec<&str> = scratch_files
+        .iter()
+        .map(|(p, _, _)| p.as_str())
+        .chain(snapshot_files.iter().map(|(p, _)| p.as_str()))
+        .collect();
     judge.check(
         &spod,
         "the scratch files' pod",
@@ -3713,6 +3743,33 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             || format!("{path}: {}", summary(out, &report)),
         );
     }
+    // Each snapshot shape run whole and judged by the gate's own map; what
+    // does not hold fails the test after the gates ran, so one run shows
+    // every shape and every gate.
+    let mut snapshot_wrong: Vec<String> = Vec::new();
+    for shape in &snapshot_shapes {
+        let path = format!(
+            "{}/{}{}",
+            checks.scratch_dir, shape.stem, checks.scratch_suffix
+        );
+        let got = out.timed(&format!("file {path}"), || {
+            pods.test(&spod, &run("s"), &whole(&path))
+        });
+        let xml = exec_in(
+            out,
+            pods,
+            &spod,
+            "app",
+            "/bin/sh",
+            &["-c", "head -c 6000 /tmp/junit.xml 2>&1 || true"],
+        );
+        let report = out.must_replica(got, &format!("file {path}"));
+        out.say(format!(
+            "file {path}: {}\nits report:\n{xml}",
+            summary(out, &report)
+        ));
+        snapshot_wrong.extend(snapshot_shapes::judge(out, &path, shape, &report));
+    }
     out.must_replica(
         out.timed("close (the scratch files' pod)", || pods.close(&spod)),
         "close",
@@ -3730,6 +3787,9 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
             out,
         });
     }
+    out.check(snapshot_wrong.is_empty(), || {
+        format!("snapshot shapes (#354): {}", snapshot_wrong.join("\n"))
+    });
     out.must_replica(out.timed("release", || pods.release(prepared)), "release");
     held.prepared.clear();
     drop(held);
