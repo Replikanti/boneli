@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use boneli_agent_claude_code::{JobKind, JobPod, JobPods};
 use boneli_app::{
-    Broker, ContainerName, Ids, LayerRef, PreparedId, Replica, ReplicaError, ReplicaPodId, Sandbox,
-    SandboxId, WorkspaceBytes,
+    Broker, ContainerName, FaultOrigin, Ids, LayerRef, PreparedId, Replica, ReplicaError,
+    ReplicaPodId, Sandbox, SandboxId, WorkspaceBytes,
 };
 use boneli_data_postgres::PostgresData;
 use boneli_oci::OciImageStore;
@@ -70,7 +70,12 @@ impl AgentPods for Replicas {
     }
 }
 
-/// `JobPods` over a prepared replica: one `Agent` pod per job.
+/// `JobPods` over a prepared replica: one `Agent` pod per job. A pod whose
+/// open fails after it was made is closed before the error returns; the
+/// first such failure is kept with its origin, since the adapter hands the
+/// run only its text (ADR-087), and [`ReplicaJobPods::close_left`] closes
+/// whatever the adapter left open, so the job's egress session never ends
+/// under a pod.
 pub struct ReplicaJobPods {
     pods: Rc<dyn AgentPods>,
     prepared: PreparedId,
@@ -80,6 +85,18 @@ pub struct ReplicaJobPods {
     ids: Rc<dyn Ids>,
     /// The open pods, by their sandbox.
     open: RefCell<Vec<(SandboxId, ReplicaPodId)>>,
+    /// The first failed open: whose it was and what happened.
+    failed: RefCell<Option<(FaultOrigin, String)>>,
+}
+
+/// What [`ReplicaJobPods::close_left`] found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Left {
+    /// How many pods the adapter had left open.
+    pub pods: usize,
+    /// Each close that failed; its pod stays counted by
+    /// [`ReplicaJobPods::open_pods`].
+    pub problems: Vec<String>,
 }
 
 impl ReplicaJobPods {
@@ -101,12 +118,47 @@ impl ReplicaJobPods {
             extra,
             ids,
             open: RefCell::new(Vec::new()),
+            failed: RefCell::new(None),
         }
     }
 
     /// How many pods are open.
     pub fn open_pods(&self) -> usize {
         self.open.borrow().len()
+    }
+
+    /// The first open that failed, with its origin.
+    pub fn open_failure(&self) -> Option<(FaultOrigin, String)> {
+        self.failed.borrow().clone()
+    }
+
+    /// Closes every pod still open, each tried whatever the one before
+    /// gave.
+    pub fn close_left(&self) -> Left {
+        let left: Vec<SandboxId> = self.open.borrow().iter().map(|(s, _)| s.clone()).collect();
+        let mut problems = Vec::new();
+        for sandbox in &left {
+            if let Err(e) = JobPods::close(self, sandbox) {
+                problems.push(e);
+            }
+        }
+        Left {
+            pods: left.len(),
+            problems,
+        }
+    }
+
+    /// Keeps `error` as the open's failure, unless one is kept already, and
+    /// gives its text.
+    fn note(&self, error: &ReplicaError, more: Option<String>) -> String {
+        let mut text = error.to_string();
+        if let Some(more) = more {
+            text.push_str(&format!("; closing its pod: {more}"));
+        }
+        self.failed
+            .borrow_mut()
+            .get_or_insert_with(|| (error.origin(), text.clone()));
+        text
     }
 }
 
@@ -127,19 +179,24 @@ impl JobPods for ReplicaJobPods {
                 layers.to_vec(),
                 self.extra,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| self.note(&e, None))?;
         let sandbox = match self.pods.replica().sandbox(&pod) {
             Ok(sandbox) => sandbox,
             Err(e) => {
-                let _ = self.pods.replica().close(&pod);
-                return Err(e.to_string());
+                let closed = self.pods.replica().close(&pod).err().map(|c| c.to_string());
+                return Err(self.note(&e, closed));
             }
         };
         self.open.borrow_mut().push((sandbox.clone(), pod.clone()));
-        let environment = self
-            .pods
-            .agent_environment(&pod, &self.ids.run_id())
-            .map_err(|e| e.to_string())?;
+        let environment = match self.pods.agent_environment(&pod, &self.ids.run_id()) {
+            Ok(environment) => environment,
+            Err(e) => {
+                // Its services run and it holds the prepared layer: closed
+                // here, since the adapter never got its sandbox.
+                let closed = JobPods::close(self, &sandbox).err();
+                return Err(self.note(&e, closed));
+            }
+        };
         Ok(JobPod {
             sandbox,
             container: self.first.clone(),
@@ -149,13 +206,17 @@ impl JobPods for ReplicaJobPods {
 
     fn close(&self, sandbox: &SandboxId) -> Result<(), String> {
         let pod = {
-            let mut open = self.open.borrow_mut();
-            let at = open
+            let open = self.open.borrow();
+            let (_, pod) = open
                 .iter()
-                .position(|(s, _)| s == sandbox)
+                .find(|(s, _)| s == sandbox)
                 .ok_or("not a pod of this run")?;
-            open.remove(at).1
+            pod.clone()
         };
-        self.pods.replica().close(&pod).map_err(|e| e.to_string())
+        // Counted as open until its close succeeds, so a pod whose close
+        // failed is still named at the end of the job.
+        self.pods.replica().close(&pod).map_err(|e| e.to_string())?;
+        self.open.borrow_mut().retain(|(s, _)| s != sandbox);
+        Ok(())
     }
 }

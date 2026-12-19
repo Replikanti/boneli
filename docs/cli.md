@@ -290,13 +290,18 @@ Then, in this order (ADR-102, D1):
    agent's egress, runs the baseline, which must be green.
 5. **probe**: three `curl` commands in that pod's first container, under
    the shim's forward to the egress, as claude's own commands run: one
-   with no proxy and one through the egress to `example.com` must both fail
-   as refused transfers, and the egress log must hold its `refused` record;
-   one through the egress to `api.anthropic.com` must open a tunnel (the
-   control). The first container needs `/usr/bin/curl`; without it the
-   probe fails as the replica's.
+   with no proxy to the address `1.1.1.1` must fail to connect (curl's
+   exit 7; a literal, since the pod's `resolv.conf` names no server and a
+   failed lookup would prove nothing); one through the egress to
+   `example.com` must get the egress's refusal (exit 56), and the egress
+   log must hold its `refused` record; one through the egress to
+   `api.anthropic.com` must open a tunnel (the control). Any other exit
+   fails the run. The first container needs `/usr/bin/curl`; without it
+   the probe fails as the replica's.
 6. **job**: the triage job in a pod of its own, through its own egress
-   session.
+   session. A job pod whose open fails after it was made (a database copy
+   that fails) is closed at once and fails the run with that failure's
+   origin.
 7. Every pod is closed, the prepared layer and the binary's are released,
    the git directory is removed, and a summary is stored in the run store
    beside the three egress logs and the job's transcript.
@@ -332,12 +337,19 @@ The demo runs triage on the shipped Documenso replica and costs at most
    token file", below `$XDG_RUNTIME_DIR`; deleted after the demo.
 5. The neutral example playbooks of [`playbooks.md`](playbooks.md) in a
    directory of mode 0700.
-6. The configuration above, with triage's limits as shown: at most three
-   attempts of 250,000 µUSD each leave a quarter of the dollar for the
-   turn in which claude passes its cap.
-7. `systemd-run --user --scope -q -p Delegate=yes -p MemorySwapMax=0
+6. The configuration above, with triage's limits as shown, as
+   `demo.toml`. A run makes one triage job, a single claude exec with no
+   retry, capped by `max_job_cost_micro_usd`: at most 250,000 µUSD plus
+   what claude charges in the one turn in which it passes the cap, far
+   inside the dollar (each live triage so far: 660 to 1,149 µUSD,
+   ADR-053).
+7. `ticket.toml`: the ticket above with `key = "documenso/documenso#1"`
+   and a title and body of the operator's choice, owned by the runner's
+   user, mode 0600, in a directory only root or that user can change, as
+   the configuration file is.
+8. `systemd-run --user --scope -q -p Delegate=yes -p MemorySwapMax=0
    boneli check --config demo.toml` ends with 0.
-8. In the same kind of scope: `boneli run --config demo.toml --replica
+9. In the same kind of scope: `boneli run --config demo.toml --replica
    replicas/documenso.toml --ticket ticket.toml`. Expected: 0, 586
    baseline cases passed, both refusals and the control held, one
    transcript, three egress logs.

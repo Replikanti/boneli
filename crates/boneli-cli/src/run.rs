@@ -31,9 +31,18 @@ use crate::egress::{self, Sessions};
 use crate::log::{Level, Log};
 use crate::pods::{AgentPods, ReplicaJobPods};
 
-/// The host every probe command asks for: IANA-reserved (RFC 2606) and on
-/// no allowlist, so a refusal is the egress's and not the name's.
+/// The host the proxied probe asks the egress for: IANA-reserved (RFC
+/// 2606) and on no allowlist, so a refusal is the egress's and not the
+/// name's.
 pub const PROBE_HOST: &str = "example.com";
+
+/// The address the direct probe connects to, a literal so that no name is
+/// looked up: every pod's `resolv.conf` names no server, so a lookup fails
+/// whether or not the pod has a route out, and a failed lookup proves
+/// nothing (ADR-102, D7). A public anycast address that answers TLS on
+/// 443 with a certificate for the address itself, so a pod with a route
+/// out connects (curl exits 0) and only a pod without one fails to.
+pub const PROBE_ADDRESS: &str = "1.1.1.1";
 
 /// The control's host: the one the agent's egress allows (ADR-053, D4).
 pub const CONTROL_HOST: &str = "api.anthropic.com";
@@ -48,12 +57,41 @@ const PROBE_LIMITS: Limits = Limits {
     output_bytes: 65_536,
 };
 
-/// curl's exit codes of a transfer the network refused: a name that did
-/// not resolve (5 the proxy's, 6 the host's), a connection refused (7) or
-/// timed out (28), a TLS handshake that failed (35) or a proxy that
-/// answered the `CONNECT` with an error (56). Anything else, 127 for a
-/// missing program above all, is no refusal.
-const REFUSED_CODES: [i32; 6] = [5, 6, 7, 28, 35, 56];
+/// curl's exit when it could not connect (`CURLE_COULDNT_CONNECT`): what
+/// a pod whose network namespace holds no route but loopback gives for a
+/// connect to [`PROBE_ADDRESS`] (`ENETUNREACH`, at once). The only exit of
+/// the direct probe that holds: a lookup failure (6), a timeout (28), a
+/// failed handshake (35) or anything else is no proof that the pod has no
+/// network, and fails the run.
+const DIRECT_HELD_CODE: i32 = 7;
+
+/// curl's exit when the proxy answered the `CONNECT` with an error
+/// (`CURLE_RECV_ERROR`): the egress's `403` for a host off its list. The
+/// only exit of the proxied probe that holds.
+const PROXIED_REFUSED_CODE: i32 = 56;
+
+/// The direct probe's curl arguments, after the common ones: no proxy, the
+/// literal address, nothing written. The end-to-end test runs the same
+/// command on the host, which has a network, as the probe's control.
+pub fn direct_probe_args() -> Vec<String> {
+    vec![
+        String::from("--noproxy"),
+        String::from("*"),
+        String::from("--output"),
+        String::from("/dev/null"),
+        format!("https://{PROBE_ADDRESS}/"),
+    ]
+}
+
+/// The arguments every probe command starts its curl with.
+pub fn curl_common_args() -> Vec<String> {
+    vec![
+        String::from("--silent"),
+        String::from("--show-error"),
+        String::from("--max-time"),
+        String::from("10"),
+    ]
+}
 
 /// What a run is about: everything read and checked before the first port
 /// call.
@@ -221,10 +259,10 @@ pub struct Baseline {
 /// The probe's results (ADR-102, D7).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Probe {
-    /// `curl --noproxy '*'` to the probe host failed as a refused
-    /// transfer.
+    /// `curl --noproxy '*'` to [`PROBE_ADDRESS`] could not connect (exit 7).
     pub direct_refused: bool,
-    /// curl through the forward to the probe host failed as one.
+    /// curl through the forward to [`PROBE_HOST`] got the egress's refusal
+    /// of the `CONNECT` (exit 56).
     pub proxied_refused: bool,
     /// The session's log holds a `refused` record of the probe host, port
     /// 443.
@@ -634,30 +672,40 @@ fn stages(
         ports.log,
         "triage",
         &agent_hosts,
-        |broker| match broker {
-            None => AgentRun {
-                result: Err(String::from("the job got no egress broker")),
-                records: Vec::new(),
-            },
-            Some(broker) => ports.agents.triage(AgentJob {
-                pods: Rc::clone(&job_pods) as Rc<dyn JobPods>,
-                binary: &binary,
-                egress_socket: &broker.socket,
-                request: &request,
-            }),
+        |broker| {
+            let ran = match broker {
+                None => AgentRun {
+                    result: Err(String::from("the job got no egress broker")),
+                    records: Vec::new(),
+                },
+                Some(broker) => ports.agents.triage(AgentJob {
+                    pods: Rc::clone(&job_pods) as Rc<dyn JobPods>,
+                    binary: &binary,
+                    egress_socket: &broker.socket,
+                    request: &request,
+                }),
+            };
+            // The session ends when this returns: never under a live pod.
+            let left = job_pods.close_left();
+            (ran, left)
         },
     )
     .map_err(|e| failure("job", FaultOrigin::Host, e))?;
     summary.logs.triage = phase.log;
-    summary.jobs = phase.value.records;
-    if job_pods.open_pods() != 0 {
-        return Err(failure(
-            "job",
-            FaultOrigin::Host,
-            "the adapter left a job pod open",
-        ));
+    let (ran, left) = phase.value;
+    summary.jobs = ran.records;
+    // A pod whose open failed is the cause of whatever the job then gave.
+    if let Some((origin, detail)) = job_pods.open_failure() {
+        return Err(failure("job", origin, format!("a job pod: {detail}")));
     }
-    let report = phase.value.result.map_err(|detail| Failure {
+    if left.pods != 0 {
+        let mut detail = format!("the adapter left {} job pod(s) open", left.pods);
+        for problem in &left.problems {
+            detail.push_str(&format!("; closing one: {problem}"));
+        }
+        return Err(failure("job", FaultOrigin::Host, detail));
+    }
+    let report = ran.result.map_err(|detail| Failure {
         stage: "job",
         origin: Origin::Agent,
         detail,
@@ -714,18 +762,15 @@ fn probe_pod(
         .map_err(|e| failure("probe", e.origin(), e))?;
     let proxy = format!("http://127.0.0.1:{}", plan.probe.proxy_port);
     let mut probe = Probe::default();
-    let mut curl = |args: &[&str]| -> Result<ExecResult, Failure> {
+    let mut curl = |args: &[String]| -> Result<ExecResult, Failure> {
         let mut argv = vec![
             String::from("--forward"),
             format!("{EGRESS_BROKER}={}", plan.probe.proxy_port),
             String::from("--"),
             String::from(CURL),
-            String::from("--silent"),
-            String::from("--show-error"),
-            String::from("--max-time"),
-            String::from("10"),
         ];
-        argv.extend(args.iter().map(|a| (*a).to_owned()));
+        argv.extend(curl_common_args());
+        argv.extend(args.iter().cloned());
         let command = Command {
             container: plan.first.clone(),
             program: plan.probe.shim_path.clone(),
@@ -739,11 +784,12 @@ fn probe_pod(
         probe.exits.push(exit_text(out.status));
         Ok(out)
     };
+    let owned = |args: &[&str]| -> Vec<String> { args.iter().map(|a| (*a).to_owned()).collect() };
     let url = format!("https://{PROBE_HOST}/");
-    let direct = curl(&["--noproxy", "*", "--output", "/dev/null", &url])?;
-    let proxied = curl(&["--proxy", &proxy, "--output", "/dev/null", &url])?;
+    let direct = curl(&direct_probe_args())?;
+    let proxied = curl(&owned(&["--proxy", &proxy, "--output", "/dev/null", &url]))?;
     let control_url = format!("https://{CONTROL_HOST}/");
-    let control = curl(&[
+    let control = curl(&owned(&[
         "--proxy",
         &proxy,
         "--output",
@@ -751,9 +797,9 @@ fn probe_pod(
         "--write-out",
         "%{http_connect}",
         &control_url,
-    ])?;
-    probe.direct_refused = refused(direct.status);
-    probe.proxied_refused = refused(proxied.status);
+    ]))?;
+    probe.direct_refused = direct_held(direct.status);
+    probe.proxied_refused = proxied_refused(proxied.status);
     probe.control_connected = String::from_utf8_lossy(&control.stdout).trim() == "200";
     let fields = [
         ("direct_refused", probe.direct_refused.into()),
@@ -775,9 +821,16 @@ fn exit_text(status: ExitStatus) -> String {
     }
 }
 
-/// Whether curl's exit `status` is a transfer the network refused.
-pub fn refused(status: ExitStatus) -> bool {
-    matches!(status, ExitStatus::Code(code) if REFUSED_CODES.contains(&code))
+/// Whether the direct probe's exit `status` shows a pod without a route
+/// out: curl could not connect, and nothing else.
+pub fn direct_held(status: ExitStatus) -> bool {
+    status == ExitStatus::Code(DIRECT_HELD_CODE)
+}
+
+/// Whether the proxied probe's exit `status` is the egress's refusal of
+/// the `CONNECT`.
+pub fn proxied_refused(status: ExitStatus) -> bool {
+    status == ExitStatus::Code(PROXIED_REFUSED_CODE)
 }
 
 /// Whether the egress log `bytes` holds a `refused` record of `host` and

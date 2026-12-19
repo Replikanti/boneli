@@ -463,21 +463,31 @@ pub fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs:
         .open(path)
 }
 
-/// The two attributes in which Linux keeps a POSIX ACL beyond the mode
-/// bits: the access ACL of a file or directory and the default ACL a
-/// directory hands to what is made in it.
-pub const POSIX_ACL_NAMES: [&str; 2] = ["system.posix_acl_access", "system.posix_acl_default"];
+/// The attributes in which Linux file systems show an ACL beyond the mode
+/// bits: the POSIX access ACL of a file or directory and the default ACL a
+/// directory hands to what is made in it, then the NFSv4 ACL of an NFS
+/// file (`fs/nfs/nfs4proc.c`) and the Windows security descriptor of a
+/// CIFS/SMB file (`fs/smb/client/xattr.c`), which those clients show under
+/// these names while they answer the POSIX ones with `EOPNOTSUPP`.
+pub const ACL_NAMES: [&str; 4] = [
+    "system.posix_acl_access",
+    "system.posix_acl_default",
+    "system.nfs4_acl",
+    "system.cifs_acl",
+];
 
-/// The names of [`POSIX_ACL_NAMES`] that `file` carries, in that order,
-/// read from the descriptor (`fgetxattr` with an empty buffer, which
-/// gives the size of a value and copies nothing). A file system without
-/// extended attributes or without ACLs (`ENOTSUP`) carries none, and so
-/// does an attribute that is absent (`ENODATA`). Linux stores no access
-/// ACL for a file whose ACL is its mode alone, so a name here means an
-/// entry the mode bits do not show (ADR-102, D9).
-pub fn posix_acl_names(file: BorrowedFd<'_>) -> Result<Vec<&'static str>> {
+/// The names of [`ACL_NAMES`] that `file` carries, in that order, read
+/// from the descriptor (`fgetxattr` with an empty buffer, which gives the
+/// size of a value and copies nothing). A name the file system does not
+/// know (`ENOTSUP`) is not carried, and neither is an attribute that is
+/// absent (`ENODATA`). Linux stores no POSIX access ACL for a file whose
+/// ACL is its mode alone, so a POSIX name here means an entry the mode
+/// bits do not show; the NFSv4 and CIFS names are shown for every file of
+/// such a mount, so a caller that must know who can read a file refuses
+/// one that carries them (ADR-102, D9).
+pub fn acl_names(file: BorrowedFd<'_>) -> Result<Vec<&'static str>> {
     let mut found = Vec::new();
-    for name in POSIX_ACL_NAMES {
+    for name in ACL_NAMES {
         let c_name = CString::new(name).map_err(|_| Error::Nul("xattr name"))?;
         // SAFETY: file is an open descriptor and c_name is NUL-terminated,
         // both alive for the call; with a null buffer of size 0

@@ -264,15 +264,138 @@ fn wrong_binary_is_refused_first() {
 }
 
 /// `AGENT_EXTRA` is ADR-102 D6's rule on T11's peaks, the larger of each
-/// over every job pod on both `oci-acceptance` legs (run 50419224597):
-/// `memory.peak` × 1.5 rounded up to 64 MiB, 2 × `pids.peak`.
+/// over every job pod on both `oci-acceptance` legs of runs 50419224597
+/// and 50434766751: `memory.peak` × 1.5 rounded up to 64 MiB, 2 ×
+/// `pids.peak`.
 #[test]
 fn agent_extra_follows_the_measured_peaks() {
-    const MEMORY_PEAK: u64 = 144_744_448;
-    const PIDS_PEAK: u32 = 19;
+    // Per run, leg and job pod (triage, fix, environment).
+    const MEMORY_PEAKS: [u64; 12] = [
+        132_702_208,
+        139_972_608,
+        133_398_528,
+        137_781_248,
+        144_744_448,
+        137_883_648,
+        132_300_800,
+        139_780_096,
+        133_074_944,
+        137_162_752,
+        146_071_552,
+        182_484_992,
+    ];
+    const PIDS_PEAKS: [u32; 12] = [19, 18, 13, 19, 19, 14, 34, 19, 28, 19, 18, 14];
     const STEP: u64 = 64 << 20;
-    let memory = (MEMORY_PEAK * 3).div_ceil(2).div_ceil(STEP) * STEP;
+    let memory_peak = MEMORY_PEAKS.into_iter().max().expect("peaks");
+    let pids_peak = PIDS_PEAKS.into_iter().max().expect("peaks");
+    let memory = (memory_peak * 3).div_ceil(2).div_ceil(STEP) * STEP;
     assert_eq!(AGENT_EXTRA.memory_bytes, memory);
-    assert_eq!(AGENT_EXTRA.memory_bytes, 268_435_456);
-    assert_eq!(AGENT_EXTRA.processes, 2 * PIDS_PEAK);
+    assert_eq!(AGENT_EXTRA.memory_bytes, 335_544_320);
+    assert_eq!(AGENT_EXTRA.processes, 2 * pids_peak);
+    assert_eq!(AGENT_EXTRA.processes, 68);
+}
+
+/// Pods no job opens: `claude_config` only hands them on.
+struct NoPods;
+
+impl boneli_agent_claude_code::JobPods for NoPods {
+    fn open(
+        &self,
+        _: boneli_agent_claude_code::JobKind,
+        _: boneli_app::WorkspaceBytes,
+        _: &[boneli_app::LayerRef],
+        _: boneli_app::Broker,
+    ) -> Result<boneli_agent_claude_code::JobPod, String> {
+        Err(String::from("no pods"))
+    }
+
+    fn close(&self, _: &boneli_app::SandboxId) -> Result<(), String> {
+        Err(String::from("no pods"))
+    }
+}
+
+/// Every key of `[agent.claude_code]` the adapter takes reaches its
+/// configuration unchanged: the cost cap and the turn bound are what bound
+/// a job's charge.
+#[test]
+fn claude_keys_reach_the_adapter() {
+    use boneli_agent_claude_code::{BinaryLayer, JobLimits, Playbook};
+    let limits = |n: u64| Limits {
+        wall_ms: 600_000 + n,
+        output_bytes: (16 << 20) + n,
+    };
+    let claude = ClaudeCode {
+        binary: PathBuf::from("/opt/claude"),
+        token_file: PathBuf::from("/run/token"),
+        playbooks: PathBuf::from("/etc/playbooks"),
+        model: String::from("haiku"),
+        max_turns: 10,
+        max_job_cost_micro_usd: 250_000,
+        proxy_port: 61_234,
+        limits: JobLimits {
+            triage: limits(0),
+            reproduction: limits(1),
+            root_cause: limits(2),
+            fix: limits(3),
+        },
+    };
+    let one = |id: &str| Playbook {
+        id: id.to_owned(),
+        version: String::from("1"),
+        system: format!("Placeholder system text {id}."),
+        task: format!("Placeholder task {id}."),
+    };
+    let playbooks = Playbooks::new(one("t"), one("r"), one("c"), one("f")).expect("playbooks");
+    let token = OauthToken::new("x".repeat(MIN_TOKEN_BYTES)).expect("a token");
+    let access = Access::Subscription(token);
+    let repo = RepoUrl::new(String::from("https://example.org/app"));
+    let binary = BinaryLayer {
+        layer: boneli_app::LayerRef::new(String::from("layer-binary")),
+        program: String::from(boneli_agent_claude_code::BINARY_PROGRAM),
+    };
+    let request = boneli_app::TriageRequest {
+        ticket: Ticket {
+            source: boneli_domain::TicketSource::GitHub,
+            key: String::from("acme/app#1"),
+            title: String::from("Off by one"),
+            body: String::new(),
+        },
+        base: CommitSha::parse("0123456789abcdef0123456789abcdef01234567").expect("a sha"),
+        previous: None,
+    };
+    let job = AgentJob {
+        pods: Rc::new(NoPods),
+        binary: &binary,
+        egress_socket: "/s/3",
+        request: &request,
+    };
+    let config = claude_config(&claude, &repo, &access, &playbooks, &job);
+    assert_eq!(config.max_turns, 10);
+    assert_eq!(config.max_job_cost_micro_usd, 250_000);
+    assert_eq!(config.model, "haiku");
+    assert_eq!(config.proxy_port, 61_234);
+    assert_eq!(config.job_limits, claude.limits);
+    assert_eq!(config.egress_socket, "/s/3");
+    assert_eq!(config.shim_path, SHIM_PATH);
+    assert_eq!(config.repo, repo);
+    assert_eq!(config.playbooks, playbooks);
+    assert_eq!(config.binary, binary);
+    assert!(matches!(config.pods, Pods::Provided(_)));
+}
+
+/// Exit 0 only when the run held and its summary was stored.
+#[test]
+fn exit_is_zero_only_for_a_stored_run_that_held() {
+    let held = run::Summary {
+        run: String::from("run-1"),
+        ..run::Summary::default()
+    };
+    let stored = boneli_domain::EvidenceRef::parse(&"a".repeat(64)).expect("a reference");
+    assert_eq!(exit_code(&held, Some(&stored)), EXIT_OK);
+    assert_eq!(exit_code(&held, None), EXIT_FAILED);
+    let failed = run::Summary {
+        cleanup: vec![String::from("releasing the binary's layer: busy")],
+        ..held.clone()
+    };
+    assert_eq!(exit_code(&failed, Some(&stored)), EXIT_FAILED);
 }
