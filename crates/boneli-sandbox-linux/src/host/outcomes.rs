@@ -138,7 +138,8 @@ fn oom_kill_fails_the_pod() {
 /// the victim and its count of the group kill reads 0 group kills, so then
 /// the test waits for the pod's group count instead ([`settle_group_kill_within`],
 /// #348), in every attempt, an unverified one included: a pod without the
-/// group kill fails there however loaded the host is (#355).
+/// group kill fails there however loaded the host is (#355), and before a
+/// keeper that stalled alone is judged ([`decide`], #370).
 ///
 /// A kill beside a keeper gap of a loaded host is unverified and the
 /// host's by design, so these tests run alone (beside the rest of the
@@ -191,24 +192,31 @@ fn group_kill_origin(
         // so one between the two reads 0 group kills (#348). The pod keeps
         // that first detail, so the kill is judged a group kill on the
         // pod's own count: a pod without `memory.oom.group` fails here,
-        // before the keeper's gap is looked at (#355).
-        let (Attempt::Verified { settle: zero } | Attempt::Inconclusive { settle: zero }) = judged
-        else {
-            panic!(
-                "the keeper had a gap of {keeper_text} and the test's own thread saw only {} ms: \
-                 no host load to blame: {detail}",
-                witness_gap.as_millis()
-            );
-        };
-        if zero {
-            eprintln!("attempt {attempt}: read between oom_kill and oom_group_kill: {detail}");
-            settle_group_kill_within(host, &id, settle);
-        }
-        if let Attempt::Inconclusive { .. } = judged {
-            assert_eq!(origin, FaultOrigin::Host, "{detail}");
-            let _ = host.adapter.destroy(&id);
-            inconclusive.push((witness_gap, keeper_gap));
-            continue;
+        // before the keeper's gap is looked at (#355), a lone keeper's
+        // attempt included ([`decide`], #370).
+        let next = decide(
+            judged,
+            || {
+                eprintln!("attempt {attempt}: read between oom_kill and oom_group_kill: {detail}");
+                settle_group_kill_within(host, &id, settle);
+            },
+            || {
+                format!(
+                    "the keeper had a gap of {keeper_text} and the test's own thread saw only \
+                     {} ms: no host load to blame: {detail}",
+                    witness_gap.as_millis()
+                )
+            },
+        );
+        match next {
+            Err(why) => panic!("{why}"),
+            Ok(Next::Repeat) => {
+                assert_eq!(origin, FaultOrigin::Host, "{detail}");
+                let _ = host.adapter.destroy(&id);
+                inconclusive.push((witness_gap, keeper_gap));
+                continue;
+            }
+            Ok(Next::Verify) => {}
         }
         // The kill takes the anchor: the check sees it ended, or the
         // exec's own setup failed first under the kill (CI of #317 at
@@ -256,8 +264,41 @@ enum Attempt {
     /// up as long: the host was starved, no verdict on the origin.
     Inconclusive { settle: bool },
     /// Unverified, but the test's own thread saw no such hold-up: the
-    /// keeper stalled alone, which fails the test.
-    KeeperAlone,
+    /// keeper stalled alone, which fails the test, after the settle of a
+    /// `(0 group kills)` detail ([`decide`], #370).
+    KeeperAlone { settle: bool },
+}
+
+/// What [`group_kill_origin`] does with a pod once [`decide`] has judged it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Next {
+    /// Judge the origin in full.
+    Verify,
+    /// Destroy the pod and try another: no verdict on the origin.
+    Repeat,
+}
+
+/// The order an attempt is judged in: a `(0 group kills)` detail is
+/// settled on the pod's own count first (`settle`, which fails the test
+/// on a pod without the group kill), in every attempt; only then does a
+/// keeper that stalled alone fail it, with the text `keeper_alone` gives
+/// (#355, #370).
+fn decide(
+    judged: Attempt,
+    settle: impl FnOnce(),
+    keeper_alone: impl FnOnce() -> String,
+) -> Result<Next, String> {
+    let (Attempt::Verified { settle: zero }
+    | Attempt::Inconclusive { settle: zero }
+    | Attempt::KeeperAlone { settle: zero }) = judged;
+    if zero {
+        settle();
+    }
+    match judged {
+        Attempt::Verified { .. } => Ok(Next::Verify),
+        Attempt::Inconclusive { .. } => Ok(Next::Repeat),
+        Attempt::KeeperAlone { .. } => Err(keeper_alone()),
+    }
 }
 
 /// The witness gap from which an unverified kill counts as the host's
@@ -282,7 +323,7 @@ fn classify(detail: &str, witness_gap: Duration, floor: Duration) -> Attempt {
     } else if witness_gap >= floor {
         Attempt::Inconclusive { settle }
     } else {
-        Attempt::KeeperAlone
+        Attempt::KeeperAlone { settle }
     }
 }
 
@@ -559,16 +600,31 @@ fn classify_table() {
         (VERIFIED_NO_GROUP, ms(0), Attempt::Verified { settle: true }),
         (UNVERIFIED, ms(16), Attempt::Inconclusive { settle: false }),
         (UNVERIFIED, ms(15), Attempt::Inconclusive { settle: false }),
-        (UNVERIFIED, ms(14), Attempt::KeeperAlone),
-        (UNVERIFIED, ms(5), Attempt::KeeperAlone),
+        (UNVERIFIED, ms(14), Attempt::KeeperAlone { settle: false }),
+        (UNVERIFIED, ms(5), Attempt::KeeperAlone { settle: false }),
         // No tick or one tick: no gap measured, never inconclusive.
-        (UNVERIFIED, ms(0), Attempt::KeeperAlone),
+        (UNVERIFIED, ms(0), Attempt::KeeperAlone { settle: false }),
         (
             UNVERIFIED_NO_GROUP,
             ms(15),
             Attempt::Inconclusive { settle: true },
         ),
-        (UNVERIFIED_NO_GROUP, ms(14), Attempt::KeeperAlone),
+        (
+            UNVERIFIED_NO_GROUP,
+            ms(14),
+            Attempt::KeeperAlone { settle: true },
+        ),
+        // The floor run of #370: a witness on time beside 0 group kills.
+        (
+            UNVERIFIED_NO_GROUP,
+            ms(5),
+            Attempt::KeeperAlone { settle: true },
+        ),
+        (
+            UNVERIFIED_NO_GROUP,
+            ms(0),
+            Attempt::KeeperAlone { settle: true },
+        ),
     ] {
         assert_eq!(
             classify(detail, witness, floor),
@@ -597,7 +653,10 @@ fn details_come_from_the_products_own_formatter() {
             let hit = crate::outcome::oom_hit(kills, &keeper).expect("a kill is a hit");
             let settle = groups == 0;
             let (quiet, busy) = if gap > 50 {
-                (Attempt::KeeperAlone, Attempt::Inconclusive { settle })
+                (
+                    Attempt::KeeperAlone { settle },
+                    Attempt::Inconclusive { settle },
+                )
             } else {
                 (Attempt::Verified { settle }, Attempt::Verified { settle })
             };
@@ -610,6 +669,74 @@ fn details_come_from_the_products_own_formatter() {
             let read = keeper_gap_ms(&hit.why);
             assert_eq!(read, (gap > 50).then_some(gap), "{hit:?}");
         }
+    }
+}
+
+/// A lone keeper's attempt with `(0 group kills)` is settled before the
+/// keeper is judged, so a pod without the group kill fails with the
+/// settle's message whatever the witness saw (floor run 50398659423 of
+/// #370 failed on the keeper's instead).
+#[test]
+#[should_panic(expected = "the group kill is counted")]
+fn decide_settles_before_it_fails_a_lone_keeper() {
+    let _ = decide(
+        Attempt::KeeperAlone { settle: true },
+        || panic!("the group kill is counted: not within 5000 ms"),
+        || panic!("no host load to blame: the keeper was judged before the settle"),
+    );
+}
+
+/// Every attempt and flag: the settle runs exactly when the detail read
+/// 0 group kills, always before the keeper is judged, and a lone keeper
+/// still fails the test once the settle has returned (#370).
+#[test]
+fn decide_order() {
+    use std::cell::RefCell;
+    const KEEPER: &str = "the keeper had a gap of 51 ms and the test's own thread saw \
+                          only 5 ms: no host load to blame";
+    for (judged, calls, want) in [
+        (
+            Attempt::Verified { settle: false },
+            &[][..],
+            Ok(Next::Verify),
+        ),
+        (
+            Attempt::Verified { settle: true },
+            &["settle"][..],
+            Ok(Next::Verify),
+        ),
+        (
+            Attempt::Inconclusive { settle: false },
+            &[][..],
+            Ok(Next::Repeat),
+        ),
+        (
+            Attempt::Inconclusive { settle: true },
+            &["settle"][..],
+            Ok(Next::Repeat),
+        ),
+        (
+            Attempt::KeeperAlone { settle: false },
+            &["keeper"][..],
+            Err(KEEPER.to_string()),
+        ),
+        (
+            Attempt::KeeperAlone { settle: true },
+            &["settle", "keeper"][..],
+            Err(KEEPER.to_string()),
+        ),
+    ] {
+        let seen = RefCell::new(Vec::new());
+        let got = decide(
+            judged,
+            || seen.borrow_mut().push("settle"),
+            || {
+                seen.borrow_mut().push("keeper");
+                KEEPER.to_string()
+            },
+        );
+        assert_eq!(got, want, "{judged:?}");
+        assert_eq!(seen.into_inner(), calls, "{judged:?}");
     }
 }
 
