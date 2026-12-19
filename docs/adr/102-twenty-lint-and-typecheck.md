@@ -303,9 +303,11 @@ ending in `;`, so a formatter-aware lint would find no style issue in
 the other pod. A file can have no such line in a project that ends its
 statements in `;`: 44 of the server's 107 `*.enum.ts` files at the pin
 are enums alone (review run 1 of PR #379, about 0.27 % of the server's
-drawable places), and oxfmt, whose default is `;`, reports the plant
-there. Pod T's lint then reads a finding the type plant never meant,
-and `plants_are_formatting_neutral` fails.
+drawable places; the acceptance counts 73 candidates under the server's
+`src` and `test` with no line ending in `;`, Record), and oxfmt, whose
+default is `;`, reports the plant there. Pod T's lint then reads a
+finding the type plant never meant, and `plants_are_formatting_neutral`
+fails.
 
 A plant now ends its statements in `;` when a line of the file does,
 and also when no line ends a statement without one: a line whose code
@@ -362,6 +364,19 @@ reported L and stayed clean on T, the typecheck the other way round
 missed: 2 }`, the typecheck `NotRead { places: 3, missed: 1 }`, in
 every run. One of 8 drawn places lay under the server's `src` or
 `test` and was read by both checks; oxfmt reported none of the plants.
+
+After review run 1 the PR's own run, 50479938266, ran the 14 GiB pods
+and D9's plants on both legs, green: the lint took 63.2-65.6 s on
+x86_64 and 49.0-49.4 s on arm64 in pod K and the main pod, the
+typecheck 41.6-43.1 s and 30.6 s, both `Clean`; the lint's
+unreclaimable peak was 9,145,036,800 B and 9,899,798,528 B (× 1.4 =
+12,803,051,520 B and 13,859,717,939 B of 15,032,385,536 B), the
+typecheck's 8,290,852,864 B and 8,637,669,376 B, with no event. 206 of
+the 40,180 candidates the content skip keeps have no line ending in
+`;`, 73 of them under the server's `src` or `test`; with D9 oxfmt
+exited 0 on all 73 with each plant, and with the plants as written
+before D9 it exited 1 naming all 73, for each plant. The jobs took
+83.7 minutes on x86_64 and 77.5 on arm64.
 
 ## Consequences
 
