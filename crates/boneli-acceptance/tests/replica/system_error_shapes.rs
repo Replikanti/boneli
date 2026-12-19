@@ -17,7 +17,12 @@ use boneli_domain::TestStatus;
 
 use super::snapshot_shapes::{Form, Shape};
 
-/// What every shape imports.
+/// What every shape imports. The paths come from `import.meta.url` alone:
+/// under a jsdom environment (Cal.diy) vite rewrites `new URL("…",
+/// import.meta.url)` against the window's `self`, so the URL is not a
+/// `file:` one (measured: `The URL must be of scheme file`), and a
+/// top-level `self` of the shape hid the window's (the tests-only push's
+/// Cal.diy runs: `Cannot access 'self' before initialization`).
 const HEAD: &str = "import { expect, test } from \"vitest\";\n\
      import { execFileSync } from \"node:child_process\";\n\
      import { linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmdirSync, \
@@ -25,12 +30,13 @@ const HEAD: &str = "import { expect, test } from \"vitest\";\n\
      import { readFile } from \"node:fs/promises\";\n\
      import { connect } from \"node:net\";\n\
      import { tmpdir } from \"node:os\";\n\
-     import { join } from \"node:path\";\n\
-     import { fileURLToPath } from \"node:url\";\n\n\
-     const here = fileURLToPath(new URL(\".\", import.meta.url));\n\
-     const self = fileURLToPath(import.meta.url);\n\
+     import { dirname, join } from \"node:path\";\n\
+     import { fileURLToPath, pathToFileURL } from \"node:url\";\n\n\
+     const ownFile = fileURLToPath(import.meta.url);\n\
+     const here = dirname(ownFile);\n\
      void [execFileSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, \
-     rmdirSync, symlinkSync, writeFileSync, readFile, connect, tmpdir, join, here, self];\n\n";
+     rmdirSync, symlinkSync, writeFileSync, readFile, connect, tmpdir, join, here, ownFile, \
+     pathToFileURL];\n\n";
 
 /// The fixture no shape's folder holds.
 const ABSENT: &str = "join(here, \"boneli-absent.txt\")";
@@ -75,7 +81,7 @@ pub(super) fn shapes() -> Vec<Shape> {
             "fs-missing-promise",
             "ENOENT",
             "awaits a fixture the base lacks",
-            "expect(await readFile(new URL(\"./boneli-absent.txt\", import.meta.url), \
+            "expect(await readFile(pathToFileURL(join(here, \"boneli-absent.txt\")), \
              \"utf8\")).toBe(\"2\");",
         ),
         refused(
@@ -102,7 +108,7 @@ pub(super) fn shapes() -> Vec<Shape> {
             "fs-not-dir",
             "ENOTDIR",
             "lists its own file as a folder",
-            "expect(readdirSync(self)).toEqual([]);",
+            "expect(readdirSync(ownFile)).toEqual([]);",
         ),
         refused(
             "fs-is-dir",
@@ -178,7 +184,7 @@ pub(super) fn shapes() -> Vec<Shape> {
             stem: "fs-present",
             text: one_test(
                 "reads its own file and fails a toBe",
-                "expect(readFileSync(self, \"utf8\").length > 0).toBe(false);",
+                "expect(readFileSync(ownFile, \"utf8\").length > 0).toBe(false);",
             ),
             status: FailedOnAssertion,
             form: Form::Status,

@@ -32,8 +32,10 @@
 //! anything it does not name, a type this map does not know included, is
 //! no assertion, and neither is one whose message shows a missing symbol,
 //! the error a matcher or an `assert` caught included, nor one that holds
-//! jest-snapshot's words for a snapshot it did not write, under any runner
-//! (ADR-096 D2, ADR-104 D3). Under vitest the missing symbol is a
+//! jest-snapshot's words for a snapshot it did not write, nor one that
+//! holds the code of a Node file-system error a change to the workspace
+//! tree can cause or end ([`SYSTEM_ERROR_CODES`]), under any runner
+//! (ADR-096 D2, ADR-104 D3, ADR-105 D2). Under vitest the missing symbol is a
 //! heuristic over message text (ADR-065 D6), and a plain `Error` with
 //! vitest's snapshot message is an assertion only when one of vitest's two
 //! comparison blocks follows the message in its text; without one, vitest
@@ -83,10 +85,12 @@ pub const VITEST_ASSERTION: &str = "AssertionError";
 /// vitest's `type` for a plain `Error`: the name of what an
 /// `expect.extend` matcher, `toSatisfy`, `toHaveBeenCalledWith`, an unmet
 /// `expect.assertions` and a snapshot mismatch throw, and of vitest's
-/// timeouts. An assertion unless its message starts with one of
+/// timeouts and of every error Node's `fs` and `child_process` throw. An
+/// assertion unless its message starts with one of
 /// [`VITEST_TIMEOUT`] or [`VITEST_HOOK_TIMEOUT`] (ADR-065 D6, operator
 /// decision on review run 2 of part 2), or it is vitest's snapshot message
-/// with no comparison after it ([`VITEST_SNAPSHOT`], ADR-104 D2).
+/// with no comparison after it ([`VITEST_SNAPSHOT`], ADR-104 D2); a failure
+/// that holds one of [`SYSTEM_ERROR_CODES`] never gets here (ADR-105 D2).
 pub const VITEST_ERROR: &str = "Error";
 
 /// The start and the end of vitest's message for a snapshot that did not
@@ -184,6 +188,39 @@ pub const MISSING_SYMBOL: [&str; 7] = [
     "Could not locate module ",
 ];
 
+/// The codes of Node's file-system errors that a change to the workspace
+/// tree can cause or end in a pod (ADR-105, D3), each with the difference
+/// that does it (measured under vitest 4.1.8 and 4.1.12, jest 29.7.0 and
+/// Node 22 and 24's runner, M1 of #374, and in the vitest replicas' pods):
+///
+/// - `ENOENT`: a file, a folder or a program the base lacks (`open`,
+///   `scandir`, `spawnSync <path>`);
+/// - `ENOTDIR`: a file where a folder is expected (`scandir`, a path
+///   through a file);
+/// - `EISDIR`: a folder where a file is expected (`read`);
+/// - `EEXIST`: a file or a folder already where one is made (`mkdir`);
+/// - `ENOTEMPTY`: a folder that holds files where an empty one is removed
+///   (`rmdir`);
+/// - `ELOOP`: symbolic links that lead to each other (`open`);
+/// - `EACCES`: a file without its exec bit run (`spawnSync`), the one mode
+///   bit git keeps;
+/// - `EPERM`: a folder where a file is linked (`link`).
+///
+/// A failure whose message or text holds one as a whole word is no
+/// assertion (ADR-105, D2): a fix that only adds, removes or replaces the
+/// file would make it pass. Network and DNS codes are not here (ADR-105,
+/// D3): a fix cannot add a service or a name.
+pub const SYSTEM_ERROR_CODES: [&str; 8] = [
+    "ENOENT",
+    "ENOTDIR",
+    "EISDIR",
+    "EEXIST",
+    "ENOTEMPTY",
+    "ELOOP",
+    "EACCES",
+    "EPERM",
+];
+
 /// How the runner says a failure inside a case ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ended {
@@ -205,7 +242,11 @@ pub enum Ended {
 /// whose message or text holds [`JEST_SNAPSHOT_NOT_WRITTEN`], under any
 /// runner (ADR-104 D3), and a vitest snapshot failure with no comparison
 /// after its message ([`vitest_snapshot_unwritten`], ADR-104 D2): the fix
-/// would only have to ship the snapshot. A failure with neither a type
+/// would only have to ship the snapshot. So is one whose message or text
+/// holds one of [`SYSTEM_ERROR_CODES`] as a whole word ([`system_error`],
+/// ADR-105 D2), under any runner and before its type is read, the error a
+/// matcher or an `assert` caught included: the fix would only have to add,
+/// remove or replace a file. A failure with neither a type
 /// nor a message is jest-junit's, read by jest's text ([`jest_ended`],
 /// ADR-096 D2).
 pub fn failure_ended(failure: &CaseFailure) -> Ended {
@@ -218,6 +259,9 @@ pub fn failure_ended(failure: &CaseFailure) -> Ended {
         return Ended::Other;
     }
     if message.contains(JEST_SNAPSHOT_NOT_WRITTEN) || text.contains(JEST_SNAPSHOT_NOT_WRITTEN) {
+        return Ended::Other;
+    }
+    if system_error(message) || system_error(text) {
         return Ended::Other;
     }
     match failure.type_name.as_deref() {
@@ -306,6 +350,24 @@ fn vitest_snapshot_compared(message: &str, text: &str) -> bool {
             .strip_prefix(single)
             .and_then(|r| r.split_once('\n'))
             .is_some_and(|(_, next)| next.starts_with(VITEST_SNAPSHOT_RECEIVED))
+}
+
+/// Whether a text holds one of [`SYSTEM_ERROR_CODES`] as a whole word
+/// (ADR-105, D2): at some occurrence, neither the byte before it nor the
+/// byte after it is an ASCII letter, an ASCII digit or `_`. Any other byte
+/// beside it (punctuation, white space, a byte of a character that is not
+/// ASCII) or the text's own start or end counts as a boundary, which fails
+/// closed. Bytes are read through `get`, so no text can make it panic.
+fn system_error(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let word = |at: Option<usize>| {
+        at.and_then(|i| bytes.get(i))
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    };
+    SYSTEM_ERROR_CODES.iter().any(|code| {
+        text.match_indices(code)
+            .any(|(at, _)| !word(at.checked_sub(1)) && !word(Some(at + code.len())))
+    })
 }
 
 /// Whether a text shows one of [`MISSING_SYMBOL`].
