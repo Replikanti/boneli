@@ -665,7 +665,7 @@
    "epic": 23,
    "order": 14,
    "state": "pr-review",
-   "owner": "711cd172",
+   "owner": "cd2ea30c",
    "pr": 369,
    "note": "PR 5 #369 fix round 2 running; QA ship-it; review run 3 next (last)",
    "updated_at": "2026-12-19T13:49:50+00:00",
@@ -4043,14 +4043,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T23:44:57+00:00",
-   "issue": 370,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "80bf9b4c",
-   "note": null
-  },
-  {
    "at": "2026-12-18T23:46:18+00:00",
    "issue": 370,
    "from": "plan-review",
@@ -4441,6 +4433,14 @@
    "to": "implementing",
    "by": "dispatch",
    "note": "its flow went on in a branch of its conversation: e7bfafcd → e187ff77"
+  },
+  {
+   "at": "2026-12-19T16:44:49+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "dispatch",
+   "note": "its flow went on in a branch of its conversation: 711cd172 → cd2ea30c"
   }
  ],
  "open": [
@@ -4474,7 +4474,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T16:44:44+00:00",
+ "updated_at": "2026-12-19T16:44:49+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
