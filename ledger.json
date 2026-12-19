@@ -3647,16 +3647,16 @@
    "title": "Per-fix probe: read the module configuration, setup-rewritten and allowJs targets, repaired imports",
    "epic": null,
    "order": 143,
-   "state": "pr-review",
-   "owner": "eaaa69cc",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 367,
    "note": "PR #367 open",
-   "updated_at": "2026-12-18T22:56:19+00:00",
+   "updated_at": "2026-12-19T13:36:35+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4042,14 +4042,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T21:23:55+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 4 of 7 (#361): review capped (3), QA ship-it; doc-only ADR fix pushing, 2 hardening items carried to PR 5"
-  },
   {
    "at": "2026-12-18T21:43:31+00:00",
    "issue": 11,
@@ -4441,6 +4433,14 @@
    "to": "implementing",
    "by": "0a9a1d21",
    "note": "plan approved at STOP 1; implementation starts once PR #376 (#354) merges (same lines)"
+  },
+  {
+   "at": "2026-12-19T13:36:35+00:00",
+   "issue": 347,
+   "from": "pr-review",
+   "to": "done",
+   "by": "eaaa69cc",
+   "note": null
   }
  ],
  "open": [
@@ -4464,7 +4464,6 @@
   326,
   338,
   339,
-  347,
   349,
   354,
   359,
@@ -4476,7 +4475,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T13:31:47+00:00",
+ "updated_at": "2026-12-19T13:36:39+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
