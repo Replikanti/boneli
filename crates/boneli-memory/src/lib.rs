@@ -57,9 +57,9 @@ pub use git::{
 };
 pub use image::MemoryImageStore;
 pub use replica::{
-    MEMORY_BROKEN_EXIT, MEMORY_FAILURE_EXIT, MemoryReplica, Pipeline, Racy, ReplicaScript, Rerun,
-    ScratchReset, ScratchRun, ScriptCheck, ScriptScratch, SetupCopy, Surface, UnhandledShape,
-    script_command,
+    GuardGaps, MEMORY_BROKEN_EXIT, MEMORY_FAILURE_EXIT, MemoryReplica, Pipeline, Racy,
+    ReplicaScript, Rerun, ScratchReset, ScratchRun, ScriptCheck, ScriptScratch, SetupCopy, Surface,
+    UnhandledShape, script_command,
 };
 pub use sandbox::{MemorySandbox, Program, WORKSPACE, Write};
 pub use store::{MemoryBuildStore, MemoryEventStore};
