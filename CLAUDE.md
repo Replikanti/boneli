@@ -863,8 +863,9 @@ kind of an adapter error whose detail holds command output, and a count
 for the failing cases of marked files, which its own marked probe
 checks (`marked_probe_prints_a_count_only`);
 `redact::tests::driver_prints_only_through_out` keeps `driver.rs`,
-`twenty.rs`, `twenty_checks.rs`, `redact.rs`, `open_check.rs` and
-`code_checks.rs` from printing or failing another way; on a redacted replica a code check's run
+`twenty.rs`, `twenty_checks.rs`, `redact.rs`, `open_check.rs`,
+`code_checks.rs` and `snapshot_shapes.rs` from printing or failing
+another way; on a redacted replica a code check's run
 prints its figures and counts of the marked and the planted files its
 tail names, never the tail (#291). A red
 run is read again by hand on a prepared host with 16 GB or more and

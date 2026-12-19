@@ -62,7 +62,10 @@ shm_bytes = 67108864
 # largest arm64 run, so by review run 1 of PR #379's estimate about one
 # run in seven would fail the margin by chance. The pod gets 14 GiB =
 # 15,032,385,536 B (operator), which holds a peak up to
-# 15,032,385,536 / 1.4 = 10,737,418,240 B, 770 MB above it.
+# 15,032,385,536 / 1.4 = 10,737,418,240 B. The PR's second run in 14 GiB
+# pods (50488155942) then gave a new arm64 lint maximum, 9,971,044,352
+# B: times 1.4 it is 818 KB over the 13 GiB pods' 13,958,643,712 B, and
+# 766 MB under the 14 GiB bound.
 [limits.run]
 memory_bytes = 15032385536
 processes = 1024

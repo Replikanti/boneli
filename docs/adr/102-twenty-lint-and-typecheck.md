@@ -204,7 +204,11 @@ so by review run 1 of PR #379's estimate about one run in seven would
 fail `checks_memory` by chance. So (operator, review run 1) the run pods
 get 14 GiB = 15,032,385,536 B, which holds a peak up to
 15,032,385,536 / 1.4 = 10,737,418,240 B (10 GiB): 769,978,368 B above
-the largest run, 2.5 times the spread. The limit is a ceiling, not a
+the largest of those runs, 2.5 times the spread. The PR's second run in
+14 GiB pods (Record) then gave a new arm64 maximum, 9,971,044,352 B,
+whose 1.4 times, 13,959,462,092 B, is 818 KB over the 13 GiB pods'
+13,958,643,712 B, so it would have failed there; it is 766,373,888 B
+(766 MB) under the 14 GiB bound. The limit is a ceiling, not a
 reservation: the pods' `memory.current` stayed at or under
 10,977,845,248 B in every run, and the hosted runners have 16 GB, so a
 pod that grew to the limit would press the host before its own OOM
@@ -377,6 +381,16 @@ the 40,180 candidates the content skip keeps have no line ending in
 exited 0 on all 73 with each plant, and with the plants as written
 before D9 it exited 1 naming all 73, for each plant. The jobs took
 83.7 minutes on x86_64 and 77.5 on arm64.
+
+The PR's second run, 50488155942, on the same code, green on both legs:
+the lint took 69.5-71.8 s on x86_64 and 51.0-52.6 s on arm64 in pod K
+and the main pod, the typecheck 35.1-37.8 s and 31.4-34.9 s, both
+`Clean`; the lint's unreclaimable peak was 9,003,696,128 B and
+9,971,044,352 B, the largest of every run (× 1.4 = 12,605,174,579 B and
+13,959,462,092 B of 15,032,385,536 B), the typecheck's 8,444,022,784 B
+and 8,372,637,696 B, with no event; the plant figures as in the first
+run (73 files, exit 0 with D9's plants, exit 1 naming all 73 before
+it). The jobs took 81.8 minutes on x86_64 and 79.0 on arm64.
 
 ## Consequences
 
