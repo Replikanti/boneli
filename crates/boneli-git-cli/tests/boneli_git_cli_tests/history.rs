@@ -820,7 +820,8 @@ fn renamed_pack_is_a_violation() {
 
 /// A loose object reads at the path of its own id and is refused at any
 /// other: the same file under the later commit's id names that commit
-/// without holding it.
+/// without holding it. `fsck --strict` refuses it first, as a hash-path
+/// mismatch; the reader's own hash check stays behind it.
 #[test]
 fn loose_object_lies_at_its_own_id() {
     let tmp = TempDir::new("history-loose");
@@ -852,8 +853,9 @@ fn loose_object_lies_at_its_own_id() {
     let wrong = edit(&snapshot, &tpath(&at(&later)), Some(&file));
     let got = read_snapshot_git(tmp.path(), &wrong).map(|g| g.files);
     assert!(
-        got.as_ref()
-            .is_err_and(|e| e.contains("not stored under its own id")),
+        got.as_ref().is_err_and(
+            |e| e.starts_with("a malformed loose object") && e.contains("hash-path mismatch")
+        ),
         "{got:?}"
     );
 }
@@ -1478,4 +1480,152 @@ fn index_as_its_stage_lines_is_a_fixture_violation() {
             "{name}: {detail}"
         );
     }
+}
+
+/// `GitCli` whose snapshots all carry one extra loose object, the same
+/// blob in the base and the base-only snapshots, and whose snapshots of
+/// checkouts not fetched from `base_only` append `tail` after that loose
+/// object's zlib stream: one adapter fault, bytes left over from an
+/// earlier fetch (review run 2 of #378).
+struct LooseTail {
+    inner: GitCli,
+    base_only: RepoUrl,
+    loose: (String, Vec<u8>),
+    tail: Vec<u8>,
+    clean: Mutex<Vec<CheckoutId>>,
+}
+
+impl Git for LooseTail {
+    fn fetch_base(&self, r: &RepoUrl, b: &CommitSha) -> Result<CheckoutId, GitError> {
+        let c = self.inner.fetch_base(r, b)?;
+        if *r == self.base_only {
+            self.clean.lock().expect("not poisoned").push(c.clone());
+        }
+        Ok(c)
+    }
+    fn read(&self, c: &CheckoutId, p: &RelativePath) -> Result<Option<Vec<u8>>, GitError> {
+        self.inner.read(c, p)
+    }
+    fn files(&self, c: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
+        self.inner.files(c)
+    }
+    fn with_files(
+        &self,
+        c: &CheckoutId,
+        f: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        self.inner.with_files(c, f)
+    }
+    fn snapshot(&self, c: &CheckoutId) -> Result<Vec<u8>, GitError> {
+        let own = self.inner.snapshot(c)?;
+        let mut list: Vec<(TreePath, Kind, Vec<u8>)> = decode(&own)
+            .iter()
+            .map(|(p, k, d)| (p.clone(), k, d.to_vec()))
+            .collect();
+        let mut data = self.loose.1.clone();
+        if !self.clean.lock().expect("not poisoned").contains(c) {
+            data.extend_from_slice(&self.tail);
+        }
+        list.push((tpath(&self.loose.0), Kind::File, data));
+        Ok(encode(list))
+    }
+    fn diff(&self, c: &CheckoutId, w: &[u8]) -> Result<Vec<u8>, GitError> {
+        self.inner.diff(c, w)
+    }
+    fn changes_between(&self, a: &[u8], b: &[u8]) -> Result<WorkspaceChanges, GitError> {
+        self.inner.changes_between(a, b)
+    }
+    fn apply(&self, c: &CheckoutId, d: &[u8]) -> Result<CheckoutId, GitError> {
+        self.inner.apply(c, d)
+    }
+    fn patch_between(&self, b: &CheckoutId, a: &CheckoutId) -> PatchResult {
+        self.inner.patch_between(b, a)
+    }
+    fn push(&self, c: &CheckoutId, b: &BranchName, i: &CommitInfo) -> Result<CommitSha, GitError> {
+        self.inner.push(c, b, i)
+    }
+}
+
+/// A loose object carrying a full pack of the later commit after its zlib
+/// stream, in the base snapshot only, is the same object to git and a
+/// container entry the clause does not compare, so it passed the whole
+/// suite; `PackHistory` now refuses it, and a truncated loose object too
+/// (review run 2 of #378).
+#[test]
+fn loose_object_with_trailing_bytes_is_a_violation() {
+    let tmp = TempDir::new("history-loose-tail");
+    let (source, base) = contract_source(&tmp);
+    let later = later_of(&source);
+    let ids = later_objects(&source.dir, &base, &later, &["commit", "tree", "blob"]);
+    let tail: Vec<u8> = pack_of(&source.dir, &tmp.path().join("tail-pack"), &ids)
+        .into_iter()
+        .flat_map(|(_, data)| data)
+        .collect();
+    for text in crate::support::later_only() {
+        assert!(!tail.windows(text.len()).any(|w| w == text.as_slice()));
+    }
+    let id = String::from_utf8(piped(
+        &source.dir,
+        &["hash-object", "-w", "--stdin"],
+        b"an extra loose object both fetches leave\n",
+        &[],
+    ))
+    .expect("an id");
+    let id = id.trim().to_owned();
+    let file = std::fs::read(
+        source
+            .dir
+            .join(".git/objects")
+            .join(&id[..2])
+            .join(&id[2..]),
+    )
+    .expect("the loose object");
+    let at = format!(".git/objects/{}/{}", &id[..2], &id[2..]);
+    let trip = Trip::new(&tmp);
+    let make = || {
+        repository(
+            LooseTail {
+                inner: cli(&tmp),
+                base_only: base_only_of(&source).url(),
+                loose: (at.clone(), file.clone()),
+                tail: tail.clone(),
+                clean: Mutex::new(Vec::new()),
+            },
+            &source,
+            &base,
+            trip.metadata(),
+        )
+    };
+    // The leak is real: the base snapshot carries the later pack's bytes.
+    let r = make();
+    let c = r.adapter.fetch_base(&r.repo, &r.base).expect("fetch");
+    let snapshot = r.adapter.snapshot(&c).expect("snapshot");
+    assert!(snapshot.windows(tail.len()).any(|w| w == tail.as_slice()));
+    let detail = history_detail(run(
+        make,
+        edit,
+        retarget,
+        &trip,
+        &HostRemote,
+        &PackHistory::new(&tmp),
+    ));
+    assert!(
+        detail.starts_with(
+            "the history hook cannot read the later snapshot: a malformed loose object"
+        ) && detail.contains("garbage at end of loose object"),
+        "{detail}"
+    );
+    // The same object without the tail reads; cut short, it does not.
+    let git = cli(&tmp);
+    let c = git.fetch_base(&source.url(), &sha(&base)).expect("fetch");
+    let own = git.snapshot(&c).expect("snapshot");
+    let whole = edit(&own, &tpath(&at), Some(&file));
+    read_snapshot_git(tmp.path(), &whole).expect("a whole loose object reads");
+    let cut = edit(&own, &tpath(&at), Some(&file[..file.len() - 4]));
+    let got = read_snapshot_git(tmp.path(), &cut).map(|g| g.files);
+    assert!(
+        got.as_ref()
+            .is_err_and(|e| e.starts_with("a malformed loose object")),
+        "{got:?}"
+    );
 }

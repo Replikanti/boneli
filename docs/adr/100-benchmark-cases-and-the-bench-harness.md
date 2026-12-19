@@ -179,8 +179,15 @@ adapter is bound to it:
   always writes both, and G4 needs the hook to fail without either), and
   a given index must be byte for byte the one `index-pack` writes under
   the same name; a pack and its index are one container of the objects
-  `verify-pack -v` lists; a loose object is copied, must lie at the path
-  of its own id and is a container alone; every object is read with
+  `verify-pack -v` lists; a loose object is copied, must pass `git fsck
+  --strict` before any pack is indexed (git reads a loose object up to
+  the end of its zlib stream and ignores what follows, so without the
+  check a loose file could carry a later commit's pack after its stream
+  that no object shows; fsck refuses trailing bytes, a header whose type
+  or size disagrees with the content and a file under another id's
+  path), must lie at the path of its own id and is a container alone; a
+  pack cannot carry such bytes, because `index-pack` refuses junk after
+  its trailer; every object is read with
   `cat-file --batch-all-objects --batch`; every run of hex digits of the
   format's length in `HEAD`, `config`, `shallow`, `packed-refs` and refs
   counts as a named id; these entries and the index are left to the
@@ -248,7 +255,11 @@ operator writes, never for a ticket's repository: ADR-010 D5 keeps
   clause), and that the hook reports each container it names truly: that
   the objects it lists are what the container's entries hold, and that
   those entries hold nothing else beyond data about the same objects (a
-  pack's index, a name after the pack's own trailer). A hook that lists
+  pack's index, a name after the pack's own trailer). `GitCli`'s hook
+  holds the second part for what it reads: a pack with bytes after its
+  trailer fails `index-pack`, an index must be the one `index-pack`
+  writes, and a loose object must pass `git fsck --strict`, which
+  refuses bytes after its stream (review run 2 of #378). A hook that lists
   the wrong objects for a container inside a store, or that counts into
   a container a store entry holding more and also refuses to read the
   container without that entry, is not caught. Everything else is
@@ -284,7 +295,10 @@ operator writes, never for a ticket's repository: ADR-010 D5 keeps
   `pack_without_its_index_is_an_error`, and its readers by
   `unread_metadata_is_an_error` and `pack_outside_objects_is_a_violation`
   (no entry passes unread), `renamed_pack_is_a_violation` and
-  `loose_object_lies_at_its_own_id` (object file names). The regression
+  `loose_object_lies_at_its_own_id` (object file names), and
+  `loose_object_with_trailing_bytes_is_a_violation` (a later commit's
+  pack after a loose object's stream, in the base snapshot only, and a
+  truncated loose object, both refused). The regression
   mutant `SnapshotIndexNamesLater` (an index naming the later commit,
   which no hook reports) dies at `same-as-base-only`. The hook is the
   adapter's own test code, as `Tripwire` and `Remote` are.

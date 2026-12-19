@@ -176,12 +176,13 @@ enum Entry {
 /// nothing, a pack must be named after the hash in its own trailer and
 /// come with its index, and a given index must be the one `index-pack`
 /// writes; a pack and its index are one container of the objects
-/// `verify-pack` lists. A loose object must lie at the path of its own id
-/// and is a container alone. Ids in other metadata are every run of hex
-/// digits of the object format's length; the index and the other entries
-/// are left to the clause, which compares them byte for byte. Any other
-/// metadata entry, one that is not a file, and metadata outside `.git/`
-/// are errors.
+/// `verify-pack` lists. A loose object must pass `git fsck --strict` (no
+/// bytes after its stream, a header that fits its content), must lie at
+/// the path of its own id and is a container alone. Ids in other metadata
+/// are every run of hex digits of the object format's length; the index
+/// and the other entries are left to the clause, which compares them byte
+/// for byte. Any other metadata entry, one that is not a file, and
+/// metadata outside `.git/` are errors.
 pub fn read_snapshot_git(scratch: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -277,6 +278,26 @@ fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
         fs::create_dir_all(target.parent().ok_or("an object path without a parent")?)
             .map_err(|e| format!("cannot create the object directory: {e}"))?;
         fs::write(&target, data).map_err(|e| format!("cannot copy {path}: {e}"))?;
+    }
+    // Git reads a loose object up to the end of its zlib stream and ignores
+    // what follows, so a loose file could carry any bytes past it (a pack
+    // of a later commit, say) that no object shows. `fsck --strict` refuses
+    // trailing bytes, a header whose type or size disagrees with the
+    // content, and any object it cannot unpack; it runs before the packs
+    // are indexed, so it judges the loose objects alone (review run 2 of
+    // #378).
+    if !loose.is_empty() {
+        git(
+            &repo,
+            &[
+                OsStr::new("fsck"),
+                OsStr::new("--strict"),
+                OsStr::new("--no-dangling"),
+                OsStr::new("--no-progress"),
+            ],
+            b"",
+        )
+        .map_err(|e| format!("a malformed loose object: {e}"))?;
     }
     // `GitCli` writes every pack with its index, and the two are one
     // container, so a pack without one is refused: the clause then sees
