@@ -262,3 +262,17 @@ fn wrong_binary_is_refused_first() {
     assert_eq!(production.transports, Transports::Https);
     assert_eq!(production.git, Path::new(GIT_BINARY));
 }
+
+/// `AGENT_EXTRA` is ADR-102 D6's rule on T11's peaks, the larger of each
+/// over every job pod on both `oci-acceptance` legs (run 50419224597):
+/// `memory.peak` × 1.5 rounded up to 64 MiB, 2 × `pids.peak`.
+#[test]
+fn agent_extra_follows_the_measured_peaks() {
+    const MEMORY_PEAK: u64 = 144_744_448;
+    const PIDS_PEAK: u32 = 19;
+    const STEP: u64 = 64 << 20;
+    let memory = (MEMORY_PEAK * 3).div_ceil(2).div_ceil(STEP) * STEP;
+    assert_eq!(AGENT_EXTRA.memory_bytes, memory);
+    assert_eq!(AGENT_EXTRA.memory_bytes, 268_435_456);
+    assert_eq!(AGENT_EXTRA.processes, 2 * PIDS_PEAK);
+}

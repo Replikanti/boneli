@@ -3351,7 +3351,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `max_job_cost_micro_usd`, `proxy_port`, the four
   `[agent.claude_code.limits.<job>]` tables and `replica.user` (default
   999). The ticket file takes `source`, `key`, `title` and `body`. Run
-  ids come from a secret no pod sees. `docs/cli.md` has the stages and
+  ids come from a secret no pod sees. An agent pod gets the replica's
+  `[limits.run]` plus 268,435,456 bytes and 38 processes (`AgentExtra`,
+  ADR-102 D6: T11's largest job pod peaks, 144,744,448 bytes × 1.5
+  rounded up to 64 MiB, and 2 × 19 processes). `docs/cli.md` has the stages and
   the M0 demo's operator steps, bounded at 1 USD.
 - `boneli_private_dir::read_secret_file` (ADR-102 D4): the one copy of
   the secret file rules (absolute, no symlink, regular, the runner's

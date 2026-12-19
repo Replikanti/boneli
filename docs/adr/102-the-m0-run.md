@@ -134,7 +134,23 @@ claude's share plus the image's shell and probes, an upper bound of it.
 The memory share is the larger measured `memory.peak` × 1.5, rounded up
 to a multiple of 64 MiB; the processes, 2 × the larger `pids.peak`. The
 margin covers a real model's longer sessions, which T11's scripted ones
-do not reach. Measured and derived in the Record below.
+do not reach.
+
+Measured in `oci-acceptance` run 50419224597 (2026-12-19), job pods
+triage, fix and environment:
+
+| Leg | `memory.peak` (bytes) | `pids.peak` |
+| --- | --- | --- |
+| x86_64 | 132,702,208 / 139,972,608 / 133,398,528 | 19 / 18 / 13 |
+| arm64 | 137,781,248 / 144,744,448 / 137,883,648 | 19 / 19 / 14 |
+
+Memory: 144,744,448 × 1.5 = 217,116,672, rounded up to 4 × 64 MiB =
+268,435,456 bytes. Processes: 2 × 19 = 38. An agent pod of Documenso
+then gets 4,294,967,296 + 268,435,456 = 4,563,402,752 bytes and
+1,024 + 38 = 1,062 processes; one of Cal.diy 8,589,934,592 + 268,435,456
+= 8,858,370,048 bytes and 1,062 processes. The live M0 run prints its
+job pod's peaks too (`docs/agent-claude-code.md`); a peak there above
+the share's margin means a new measurement, not a silent raise.
 
 ### D7. The network probe
 
@@ -244,18 +260,20 @@ runs it in the CLI step.
 ## Accept when
 
 The operator's live M0 run on Documenso (`docs/cli.md`, "The M0 demo by
-hand") exits 0 within 1 USD: 586 baseline cases passed, both refusals and
-the control held, one transcript and three egress logs, with the stage
-times, the peaks, the egress hosts, the charge and the layers' disk after
-the release recorded on the PR.
+hand") exits 0 within 1 USD: 586 baseline cases passed, both refusals
+and the control held, one transcript and three egress logs, with the
+stage times, the job pod's peaks, the egress hosts, the charge and the
+layers' disk after the release recorded on the PR.
 
 ## Record
 
 - 2026-12-18, the end-to-end host test (D10) on the dev host (x86_64):
   the run held in 89 s (seal 52.0 s, fetch 0.1 s, prepare 30.4 s, open
   2.2 s, baseline 0.4 s, probe 0.3 s, job 3.4 s; the seal and the
-  prepare pull into an empty image store); probe exits 6, 56 and 35 (the control's tunnel was
-  closed by the fake proxy after its `200`); after the release no layer
-  kept. Its first run found the program's own leak: a process directory
-  left in `work` because the replica adapter outlived the directory's
-  drop; fixed before the PR.
+  prepare pull into an empty image store); probe exits 6, 56 and 35
+  (the control's tunnel was closed by the fake proxy after its `200`);
+  after the release no layer kept. On `oci-acceptance` run 50419224597
+  it held in 53.4 s (x86_64) and 77.4 s (arm64). Its first run found
+  the program's own leak: a process directory left in `work` because
+  the replica adapter outlived the directory's drop; fixed before the
+  PR.
