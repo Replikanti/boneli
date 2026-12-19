@@ -2,7 +2,8 @@
 //! `ReplicaPods` (`boneli-oci`, `boneli-sandbox-linux`,
 //! `boneli-data-postgres`), `GitCli` on a repository ([`RigRepository`]:
 //! the `file://` repository made from `fixtures/replica-node` without its
-//! `replica.toml` and `hidden/`, or a repository on GitHub at a pinned
+//! `replica.toml` and `hidden/`, the one made from `fixtures/replica-jest`
+//! without its `replica.toml`, or a repository on GitHub at a pinned
 //! commit), the real `boneli-egress` per prepare ([`RecordedEgress`]), the
 //! tally on Unix sockets ([`SocketTally`]) and the build logs in `FsStore`.
 //!
@@ -14,7 +15,9 @@
 //! adoption) runs in `oci-acceptance` first. The sandbox target's
 //! `env_builder::vitest_cal_diy` and `vitest_documenso` run it on the two
 //! public replicas' repositories with scripted vitest configurations
-//! (#15, ADR-078 D2), in `replica-acceptance`.
+//! (#15, ADR-078 D2), in `replica-acceptance`, and
+//! `env_builder::jest_fixture` on the jest fixture with jest's templates
+//! (#290, ADR-096 D7), in `oci-acceptance`.
 //!
 //! What it prints is counts, times, sizes, steps and rules, and refusal
 //! details of the runner cut to [`DETAIL_SHOWN`] bytes; never a proposal,
@@ -38,7 +41,7 @@ use boneli_app::{
 };
 use boneli_app::{
     Egress as EgressPort, EnvironmentProposal, EnvironmentRequest, ExcludedFiles, ImageStore,
-    JobFailure, ProposalReport, RelativePath,
+    JobFailure, ProposalReport, RelativePath, ReportNames,
 };
 use boneli_data_postgres::{PostgresConfig, PostgresData};
 use boneli_domain::build_judge::PLANT_UNHANDLED;
@@ -52,6 +55,7 @@ use boneli_replica_toml::artifact::ArtifactTimeouts;
 use boneli_replica_toml::{ArtifactFetch, DataAdapter, DataPlan, LoadPolicy, Parts, ReplicaPods};
 use boneli_sandbox_linux::{LinuxSandbox, SHIM_PATH};
 use boneli_store_fs::FsStore;
+use boneli_verifier_replica::outcome::failure_ended;
 use boneli_workspace::DEFAULT_MAX_NODES;
 
 use super::bench::classify::{CallLog, RecAgent, RecEgress, RecGit, RecReplica, RecTally};
@@ -103,8 +107,25 @@ pub fn left_out(path: &str) -> bool {
     path == "replica.toml" || path == "hidden" || path.starts_with("hidden/")
 }
 
+/// The jest fixture project's directory (#205, ADR-077).
+pub fn jest_fixture_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/replica-jest")
+}
+
+/// The jest fixture's hand configuration, its `replica.toml`.
+pub fn jest_hand_config() -> String {
+    fs::read_to_string(jest_fixture_dir().join("replica.toml"))
+        .expect("the jest fixture's replica.toml")
+}
+
 /// Every fixture file the repository holds, by path, in byte order.
 pub fn repository_files() -> Vec<(String, Vec<u8>)> {
+    repository_files_in(&fixture_dir())
+}
+
+/// Every file of the fixture project at `root` the repository holds, by
+/// path, in byte order: all but [`left_out`]'s.
+pub fn repository_files_in(root: &Path) -> Vec<(String, Vec<u8>)> {
     fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
         for entry in fs::read_dir(dir).expect("read the fixture") {
             let path = entry.expect("an entry").path();
@@ -124,9 +145,8 @@ pub fn repository_files() -> Vec<(String, Vec<u8>)> {
             }
         }
     }
-    let root = fixture_dir();
     let mut files = Vec::new();
-    walk(&root, &root, &mut files);
+    walk(root, root, &mut files);
     files.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
     files
 }
@@ -168,10 +188,19 @@ pub fn fixture_repo_with(
     scratch: &Scratch,
     extra: &[(&str, &[u8])],
 ) -> (GitCli, RepoUrl, CommitSha) {
+    fixture_repo_from(scratch, &fixture_dir(), extra)
+}
+
+/// [`fixture_repo_with`] on the fixture project at `root`.
+pub fn fixture_repo_from(
+    scratch: &Scratch,
+    root: &Path,
+    extra: &[(&str, &[u8])],
+) -> (GitCli, RepoUrl, CommitSha) {
     let source = scratch.path("repo");
     fs::create_dir(&source).expect("mkdir repo");
     fixture_git(&source, &["init", "-q", "-b", "main", "."]);
-    let mut files = repository_files();
+    let mut files = repository_files_in(root);
     for (path, bytes) in extra {
         assert!(
             files.iter().all(|(p, _)| p != path),
@@ -418,6 +447,12 @@ pub struct CountedReport {
     /// case's first failure, counted: the hook case's shows here (vitest
     /// 4 writes every error inside a case as a failure).
     pub failure_types: BTreeMap<String, u64>,
+    /// How each failed or errored case ended by the gate's own map
+    /// (`boneli_verifier_replica::outcome::failure_ended` of its first
+    /// failure: `Assertion`, `TimedOut` or `Other`), counted: the only
+    /// kind jest-junit's reports carry, which write no type (#290,
+    /// ADR-096 D2).
+    pub ended: BTreeMap<String, u64>,
 }
 
 impl CountedReport {
@@ -443,6 +478,11 @@ impl CountedReport {
                     .and_then(|f| f.type_name.clone())
                     .unwrap_or_else(|| "-".to_owned());
                 *out.failure_types.entry(kind).or_default() += 1;
+                let ended = case
+                    .failures
+                    .first()
+                    .map_or_else(|| "-".to_owned(), |f| format!("{:?}", failure_ended(f)));
+                *out.ended.entry(ended).or_default() += 1;
                 let empty = case.failures.iter().any(|f| {
                     f.message
                         .as_deref()
@@ -473,6 +513,9 @@ impl CountedReport {
         self.joined += other.joined;
         for (kind, n) in &other.failure_types {
             *self.failure_types.entry(kind.clone()).or_default() += n;
+        }
+        for (kind, n) in &other.ended {
+            *self.ended.entry(kind.clone()).or_default() += n;
         }
     }
 }
@@ -653,7 +696,11 @@ impl Replica for Metered<'_> {
                     _ => meter.counted.push(seen),
                 }
             }
-            (Selection::Single { name, .. }, _) if name == PLANT_UNHANDLED => {
+            // By its own name or jest-junit's top-level form (ADR-096, D6).
+            (Selection::Single { name, .. }, _)
+                if *name == ReportNames::Joined.of(&[], PLANT_UNHANDLED)
+                    || *name == ReportNames::Spaced.of(&[], PLANT_UNHANDLED) =>
+            {
                 let seen = match &out {
                     Ok(report) => format!(
                         "green {}, {} passed, {} failed, {} errored",
@@ -808,6 +855,9 @@ pub enum RigRepository {
     /// from the repository's root ([`fixture_repo_with`]), and the same
     /// hand configuration.
     FixtureWith(Vec<(String, Vec<u8>)>),
+    /// The `file://` repository made from `fixtures/replica-jest`, with its
+    /// `replica.toml` as the hand configuration (#290, ADR-096 D7).
+    Jest,
     /// A repository on GitHub at a pinned commit, fetched over HTTPS as the
     /// runner fetches a base, and its hand configuration's text.
     Remote {
@@ -869,6 +919,9 @@ pub struct Rig {
     pub scratch: Scratch,
     /// Whether the repository is the fixture's ([`RigRepository::Fixture`]).
     pub fixture: bool,
+    /// The runners whose templates every build gets: [`runners`], unless
+    /// [`Rig::with_runners`] set others.
+    pub runners: Vec<RunnerPlants>,
     /// The hand configuration's text.
     pub hand_text: String,
     /// Every build's budget.
@@ -926,6 +979,10 @@ impl Rig {
                 let (git, repo, commit) = fixture_repo_with(&scratch, &extra);
                 (git, repo, commit, hand_config())
             }
+            RigRepository::Jest => {
+                let (git, repo, commit) = fixture_repo_from(&scratch, &jest_fixture_dir(), &[]);
+                (git, repo, commit, jest_hand_config())
+            }
             RigRepository::Remote { url, commit, hand } => {
                 let git = GitCli::open(GitCliConfig {
                     git: host_git(),
@@ -946,6 +1003,7 @@ impl Rig {
         Rig {
             scratch,
             fixture,
+            runners: runners(),
             hand_text,
             budget,
             image,
@@ -962,6 +1020,14 @@ impl Rig {
             ids: RandomIds,
             private,
         }
+    }
+
+    /// The rig with `runners` as every build's runners in place of
+    /// [`runners`] (#290: the jest row passes jest's templates, which are
+    /// not offered to the agent, ADR-096 D7).
+    pub fn with_runners(mut self, runners: Vec<RunnerPlants>) -> Rig {
+        self.runners = runners;
+        self
     }
 
     /// The commit's tree, checked before any build.
@@ -1051,7 +1117,7 @@ impl Rig {
             commit: self.commit.clone(),
             operator,
             budget: self.budget,
-            runners: runners(),
+            runners: self.runners.clone(),
         });
         let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let log = onboarded

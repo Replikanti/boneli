@@ -139,6 +139,14 @@ pub enum UnhandledShape {
     /// [`MEMORY_FAILURE_EXIT`]: Node 22's shape (ADR-072, D7's table). It
     /// applies to the baseline, a suite, a single test and a file alike.
     FileCase,
+    /// The `unhandled` case is left out of the report and the runner adds
+    /// a failed case named after its file, whatever the name filter, and
+    /// the run exits with [`MEMORY_FAILURE_EXIT`]: jest 29.7.0's shape,
+    /// whose worker a rejection left after a passing case ends before
+    /// the case is reported (ADR-096, D8). A single test of the case is
+    /// then refused as the port's verdict refuses it
+    /// ([`boneli_app::single_refusal_of_file_failure`]).
+    FileAlone,
 }
 
 /// The copy of the workspace a setup step keeps for a later rerun.
@@ -1161,6 +1169,16 @@ impl MemoryReplica {
                 // The runner's own failed case for the file stands beside
                 // the selection (ADR-072, D15); one alone is no case of it,
                 // and one that did not fail is a case that ran.
+                // The file's own failure alone is refused in the verdict's
+                // words, which the builder types (ADR-096, D8).
+                if cases
+                    .iter()
+                    .all(|c| c.name != *name && named_after(&c.name, file) && is_failure(c))
+                {
+                    return Err(ReplicaError::Selection {
+                        detail: boneli_app::single_refusal_of_file_failure(file.as_str(), name),
+                    });
+                }
                 if !cases.iter().any(|c| c.name == *name)
                     || cases
                         .iter()
@@ -1712,6 +1730,10 @@ fn planted_cases(
                         match pipeline.unhandled_shape {
                             UnhandledShape::NoReport => out.unhandled = true,
                             UnhandledShape::FileCase => file_failed = true,
+                            UnhandledShape::FileAlone => {
+                                file_failed = true;
+                                continue;
+                            }
                         }
                     }
                     CaseOutcome::Passed

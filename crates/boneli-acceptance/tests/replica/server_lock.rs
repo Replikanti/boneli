@@ -8,16 +8,18 @@
 //!   through `COPY ... TO PROGRAM` and writes the answer into the
 //!   workspace, and one that leaves `SELECT pg_sleep(600)` running in a
 //!   session whose client is gone. After the open: one login role,
-//!   `postgres` without superuser; `boneli_superuser` refused over
+//!   `postgres` without superuser; autovacuum off (ADR-094, D6);
+//!   `boneli_superuser` refused over
 //!   `127.0.0.1` and over the `/tmp` socket; `COPY ... TO PROGRAM` refused
 //!   with 42501; nothing on port 7357; no client backend but the harness's;
 //!   the data step's answer 42501; the lock run again as the data role
-//!   refused by its own superuser check; the lock and the session end
-//!   each ran once. Then the control: the harness starts the same server with
+//!   refused by its own superuser check; the lock, the state check after
+//!   setup (ADR-094) and the session end each ran once. Then the control: the harness starts the same server with
 //!   `Sandbox::start` in `db`, and the first container reads its preload,
 //!   so the channel works in a locked pod and the lock is what stops it.
 //! - **Pod 2** (`Agent`, no broker): the same configuration keeps its
-//!   superuser, and neither the lock nor the session end ran.
+//!   superuser, and neither the lock, a state check nor the session end
+//!   ran.
 //! - **Pod 3** (`Verify`): the declared server with `scram-sha-256` over
 //!   TCP, the password in `PGPASSWORD` and in the URL. It opens, the data
 //!   role logs in with its password after the lock, and not without it,
@@ -54,7 +56,7 @@ const PLANT_OUT: &str = "/workspace/plant.out";
 const LINGER_SCRIPT: &str = "scripts/linger.js";
 
 /// The password of pod 3's data role.
-const PASSWORD: &str = "lock-test-password";
+pub(super) const PASSWORD: &str = "lock-test-password";
 
 /// The two data steps of pods 1 and 2, in the first container, before
 /// `[tests]`.
@@ -302,6 +304,10 @@ const OTHER_CLIENTS: &str = "SELECT count(*) FROM pg_catalog.pg_stat_activity \
 pub(super) const LOCK_MARK: &str = server_lock::LOCK_SCRIPT;
 pub(super) const SESSION_END_MARK: &str = server_lock::PROBE_NO_PROGRAM;
 
+/// The text of the state checks after setup and after the data steps
+/// (#329, ADR-094).
+const STATE_MARK: &str = server_lock::STATE_MESSAGE;
+
 /// What a check found next to what it must be.
 struct Outcomes(Vec<(String, String, bool)>);
 
@@ -387,11 +393,24 @@ fn server_lock() {
     // The open's own execs, before any of the harness's.
     let locks = execs.holding(&id, LOCK_MARK);
     let ends = execs.holding(&id, SESSION_END_MARK);
+    // The state check after setup (ADR-094): the exec that holds the
+    // check and not the probe.
+    let checks = execs
+        .holding(&id, STATE_MARK)
+        .len()
+        .saturating_sub(ends.len());
     let roles = psql_as(&pods, &pod, "127.0.0.1", "postgres", LOGIN_ROLES);
     outcomes.check(
         "pod 1: login roles",
         roles.shown(),
         roles.ok() && roles.stdout() == "postgres|f",
+    );
+    // Autovacuum is off for the server's life (#329, ADR-094 D6).
+    let autovacuum = psql_as(&pods, &pod, "127.0.0.1", "postgres", "SHOW autovacuum");
+    outcomes.check(
+        "pod 1: autovacuum",
+        autovacuum.shown(),
+        autovacuum.ok() && autovacuum.stdout() == "off",
     );
     for host in ["127.0.0.1", "/tmp"] {
         let retired = psql_as(&pods, &pod, host, "boneli_superuser", "SELECT 1");
@@ -461,6 +480,11 @@ fn server_lock() {
         format!("{ends:?}"),
         ends.len() == 1,
     );
+    outcomes.check(
+        "pod 1: state checks after setup",
+        format!("{checks}"),
+        checks == 1,
+    );
 
     // The control: the same server started by the harness in `db` is
     // read from the first container, so the channel exists in a locked
@@ -504,6 +528,7 @@ fn server_lock() {
     let agent_id = pods.sandbox(&agent).expect("the pod's sandbox");
     let marks = (
         execs.holding(&agent_id, LOCK_MARK).len(),
+        execs.holding(&agent_id, STATE_MARK).len(),
         execs.holding(&agent_id, SESSION_END_MARK).len(),
     );
     let roles = psql_as(&pods, &agent, "127.0.0.1", "postgres", LOGIN_ROLES);
@@ -513,9 +538,9 @@ fn server_lock() {
         roles.ok() && roles.stdout() == "postgres|t",
     );
     outcomes.check(
-        "pod 2: lock and session-end execs",
+        "pod 2: lock, state-check and session-end execs",
         format!("{marks:?}"),
-        marks == (0, 0),
+        marks == (0, 0, 0),
     );
 
     // Pod 3: password authentication.
@@ -580,7 +605,7 @@ fn server_lock() {
 /// under `scram-sha-256` (ADR-097, D1) and the data role's password in
 /// `PGPASSWORD` and in the URL. The fixture's seed client trusts the
 /// server, so its step runs nothing here.
-fn scram_config(text: &str) -> String {
+pub(super) fn scram_config(text: &str) -> String {
     let mut text = text.to_owned();
     let seed_from = text
         .lines()

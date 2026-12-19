@@ -185,15 +185,34 @@ healthy, the pod adapter runs one fixed SQL lock as your `[data]` role:
 - a new role with the old name gets `LOGIN CREATEDB` and nothing else,
   with the old password hash when there was one, so `[data] url` and
   your scripts keep working unchanged;
-- every client session the open started is ended, after the lock and
-  again after the data steps.
+- every client session the open started is ended, after the lock, after
+  setup and again after the data steps;
+- autovacuum is turned off for the server's life (`ALTER SYSTEM SET
+  autovacuum = off`), so no autovacuum worker runs your role's code, an
+  index expression for example, after a check (ADR-094, D6); the runs'
+  copies have no autovacuum either. One path stays (ADR-094 known
+  limit 5): past 2^31 multixact members, about 10.75 GB of member files,
+  the server starts a vacuum worker anyway; the shipped replicas cap the
+  run pods' `/tmp`, where the data lives, at 1 GiB, and a bound for
+  every configuration is follow-up #357;
+- after setup and after the data steps the role must have left nothing on
+  the server outside the seed (ADR-094): no setting of its own (`ALTER
+  ROLE ... SET`, also `IN DATABASE`), no database but the seed (none
+  after setup), nothing it owns in another database (a large object or
+  default privileges in `postgres` or `template1`), no prepared
+  transaction and no database at half of either freeze age, at which
+  the server would start a vacuum worker even with autovacuum off. The
+  seed database's own settings, comment and privileges are allowed.
 
 So in these pods the setup steps, the data steps, the restore and the
 test runs use a role without superuser. A dump that needs a superuser to
 restore (an extension that is not trusted, `ALTER SYSTEM`, a role it
 creates) fails the open as `Data`; restore it without owners and
 privileges, as the adapter does (`pg_restore --no-owner
---no-privileges`). The names `boneli_lock` and `boneli_superuser` are
+--no-privileges`). A seed, migration or setup step that sets a role or
+database default, creates another database, or leaves a large object in
+`postgres` or `template1` fails the open as `Data` too, with the counts
+of what it left. The names `boneli_lock` and `boneli_superuser` are
 reserved, and a configuration of such pods may run one service only,
 the database server in the `[data]` container. The debugging agent's own pod keeps the superuser.
 

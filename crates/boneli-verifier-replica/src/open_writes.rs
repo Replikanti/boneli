@@ -418,6 +418,7 @@ mod tests {
         TreeFiles {
             files,
             others: paths(others),
+            links: Vec::new(),
         }
     }
 

@@ -35,7 +35,8 @@ use crate::egress::{Egress, EgressSession};
 use crate::environment::{
     COUNTED_CASES, COUNTED_DEPTHS, COUNTED_IMPORTED, COUNTED_LOAD, COUNTED_SUITES,
     EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, PLANT_TOKEN_MARK, PlantTemplates,
-    counted_mark, counted_word, plant_token, test_name_matches, test_name_problem,
+    ReportNames, counted_mark, counted_word, finds_by_default, haste_lists, plant_token,
+    test_name_problem,
 };
 use crate::evidence::{Evidence, EvidenceError};
 use crate::git::{CheckoutId, Git, RepoUrl};
@@ -90,6 +91,32 @@ pub struct RunnerPlants {
     /// The file names the runner finds tests in by default (ADR-072, D13;
     /// [`crate::test_name_matches`]).
     pub tests: Vec<String>,
+    /// Whether those names take names and directories that start with a
+    /// `.` (ADR-096, D6).
+    pub dot_names: bool,
+    /// Whether the runner takes a symlink or a gitlink with one of those
+    /// names as a test file (ADR-096, D6; [`crate::PlantTemplates::links`]).
+    pub links: bool,
+    /// Whether the runner crawls with jest's haste map (ADR-096, D6;
+    /// [`crate::haste_lists`]).
+    pub haste: bool,
+    /// How the runner's report names a case (ADR-096, D6).
+    pub names: ReportNames,
+}
+
+impl RunnerPlants {
+    /// Whether the runner finds the workspace path `path` by its default
+    /// discovery ([`finds_by_default`]).
+    fn finds(&self, path: &str) -> bool {
+        finds_by_default(&self.tests, self.dot_names, self.haste, path)
+    }
+
+    /// Whether the runner's crawl lists `path` at all, whatever names its
+    /// configuration routes: a runner on jest's haste map lists no path
+    /// [`haste_lists`] refuses (ADR-096, D6).
+    fn lists(&self, path: &str) -> bool {
+        !self.haste || haste_lists(path)
+    }
 }
 
 impl From<PlantTemplates> for RunnerPlants {
@@ -100,6 +127,10 @@ impl From<PlantTemplates> for RunnerPlants {
             counted: String::from(templates.counted),
             unhandled: String::from(templates.unhandled),
             tests: templates.tests.iter().map(|t| String::from(*t)).collect(),
+            dot_names: templates.dot_names,
+            links: templates.links,
+            haste: templates.haste,
+            names: templates.names,
         }
     }
 }
@@ -312,16 +343,18 @@ struct Layout {
 }
 
 impl Layout {
-    /// Each case's name as a runner that joins the names of the suites
-    /// above a case to its own reports it (vitest's `a > b > name`), in
-    /// the order of [`COUNTED_CASES`].
-    fn full(&self) -> Vec<String> {
+    /// Each case's name as a runner whose report names a case by the
+    /// suites above it and its own (`names`, [`ReportNames::of`]) reports
+    /// it: vitest's `a > b > name` ([`ReportNames::Joined`]), jest-junit's
+    /// `a b name` and ` name` at the top level ([`ReportNames::Spaced`],
+    /// ADR-096 D6), in the order of [`COUNTED_CASES`].
+    fn full(&self, names: ReportNames) -> Vec<String> {
         self.names
             .iter()
             .enumerate()
             .map(|(k, name)| {
                 let depth = usize::from(self.depths.get(k).copied().unwrap_or(0));
-                let mut parts: Vec<&str> = if k == HOOK {
+                let parts: Vec<&str> = if k == HOOK {
                     self.suites
                         .iter()
                         .take(depth.saturating_sub(1))
@@ -331,8 +364,7 @@ impl Layout {
                 } else {
                     self.suites.iter().take(depth).map(String::as_str).collect()
                 };
-                parts.push(name);
-                parts.join(" > ")
+                names.of(&parts, name)
             })
             .collect()
     }
@@ -442,14 +474,18 @@ fn counted_layout(unique: &str, file: usize, used: &mut BTreeSet<String>) -> Lay
 /// The entries of `others` (ADR-072, D13) that a runner would run and no
 /// counted block can reach, by their paths read as UTF-8 with a
 /// replacement character for what is not: those a plan's runner finds by
-/// its default names, then those only the configuration's suffixes route;
-/// never one under `node_modules`. A symlink, a gitlink or a file at a
-/// path the citation rule refuses is such an entry: Node 22 runs a
-/// symlinked or a backslash-named test file by its default names (review
-/// run 3 of #273, finding 3).
+/// its default names, then those only the configuration's suffixes route
+/// to a suite whose runner lists them; never one under `node_modules`. A
+/// symlink, a gitlink or a file at a path the citation rule refuses is
+/// such an entry: Node 22 runs a symlinked or a backslash-named test file
+/// by its default names (review run 3 of #273, finding 3). An entry of
+/// `links` (a symlink or a gitlink) counts only for a runner that runs
+/// one; jest's haste map takes regular files only (ADR-096, D6).
 fn unreachable_test_files(
     others: &[TreePath],
+    links: &[TreePath],
     suites: &[SuiteInfo],
+    per_suite: &[&RunnerPlants],
     by_plan: &[&RunnerPlants],
 ) -> (Vec<String>, Vec<String>) {
     let mut named = Vec::new();
@@ -459,15 +495,17 @@ fn unreachable_test_files(
         if path.split('/').any(|c| c == "node_modules") {
             continue;
         }
+        let link = links.contains(other);
+        let runs = |r: &RunnerPlants| (r.links || !link) && r.lists(&path);
         let name = path
             .rsplit_once('/')
             .map_or(path.as_str(), |(_, name)| name);
-        if by_plan
-            .iter()
-            .any(|r| r.tests.iter().any(|t| test_name_matches(t, &path)))
-        {
+        if by_plan.iter().any(|r| runs(r) && r.finds(&path)) {
             named.push(path);
-        } else if route(name, suites).is_some() {
+        } else if route(name, suites)
+            .and_then(|(k, _)| per_suite.get(k))
+            .is_some_and(|r| runs(r))
+        {
             routed.push(path);
         }
     }
@@ -755,8 +793,10 @@ struct TestFile<'r> {
 /// a file the configuration's suffixes route to a suite, which takes that
 /// suite's runner, and a file one of the plans' runners finds by its
 /// default names, which takes the first such runner in plan order; never
-/// a file under a `node_modules` directory. With the number of files the
-/// default names find alone, which no configuration changes.
+/// a file under a `node_modules` directory, and never one the runner it
+/// would take does not list (jest's haste map, ADR-096 D6). With the
+/// number of files the default names find alone, which no configuration
+/// changes.
 fn test_files<'r>(
     files: &[RelativePath],
     suites: &[SuiteInfo],
@@ -774,11 +814,12 @@ fn test_files<'r>(
             Some(at) => (&path[..at], &path[at + 1..]),
             None => ("", path),
         };
-        let by_name = by_plan
-            .iter()
-            .find(|r| r.tests.iter().any(|t| test_name_matches(t, path)));
+        let by_name = by_plan.iter().find(|r| r.finds(path));
         named += usize::from(by_name.is_some());
-        let routed = route(name, suites);
+        // A file the routed suite's runner never lists is no test file of
+        // that suite (ADR-096, D6).
+        let routed =
+            route(name, suites).filter(|(k, _)| per_suite.get(*k).is_some_and(|r| r.lists(path)));
         let runner = match (routed, by_name) {
             (Some((k, _)), _) => per_suite.get(k).copied(),
             (None, Some(runner)) => Some(*runner),
@@ -788,18 +829,22 @@ fn test_files<'r>(
             continue;
         };
         // The place P1 and P2 take: their file must not be a file of the
-        // commit, and the configuration must route it to this suite.
+        // commit, the configuration must route it to this suite, and the
+        // suite's runner must list it.
         let place = routed.and_then(|(k, suffix)| {
             let place = Place {
                 dir: String::from(dir),
                 suffix: suffix.clone(),
             };
             let plant = place.name();
+            let at = joined(dir, &plant);
             let tracked = files
-                .binary_search_by(|f| f.as_str().as_bytes().cmp(joined(dir, &plant).as_bytes()))
+                .binary_search_by(|f| f.as_str().as_bytes().cmp(at.as_bytes()))
                 .is_ok();
-            (!tracked && route(&plant, suites).map(|(other, _)| other) == Some(k))
-                .then_some((k, place))
+            (!tracked
+                && route(&plant, suites).map(|(other, _)| other) == Some(k)
+                && per_suite.get(k).is_some_and(|r| r.lists(&at)))
+            .then_some((k, place))
         });
         out.push(TestFile {
             file: file.clone(),
@@ -952,11 +997,24 @@ const P2_RUNS: [PlantSelection; 3] = [
     PlantSelection::File,
 ];
 
-/// The planted cases a report gives, by name, in report order.
-fn plant_run(result: Result<TestReport, ReplicaError>) -> PlantRun {
+/// The planted cases a report gives, by the name a report of the form
+/// `names` gives a top-level case of a planted case's name (ADR-096, D6),
+/// in report order. A single-test run (`chosen`) the port refused because
+/// its report held only the runner's own failure of the file is
+/// [`PlantRun::FileFailedAlone`] ([`file_failed_alone`], ADR-096 D8).
+fn plant_run(
+    result: Result<TestReport, ReplicaError>,
+    names: ReportNames,
+    chosen: &Selection,
+) -> PlantRun {
     let report = match result {
         Ok(report) => report,
         Err(ReplicaError::NoReport { .. }) => return PlantRun::NoReport,
+        Err(ReplicaError::Selection { detail }) if file_failed_alone(chosen, &detail) => {
+            return PlantRun::FileFailedAlone {
+                detail: plant_detail(ReplicaError::Selection { detail }.to_string()),
+            };
+        }
         Err(error) => {
             return PlantRun::Refused {
                 detail: plant_detail(error.to_string()),
@@ -966,7 +1024,10 @@ fn plant_run(result: Result<TestReport, ReplicaError>) -> PlantRun {
     let mut cases = Vec::new();
     for run in &report.runs {
         for case in &run.cases {
-            let Some(planted) = PlantCase::ALL.into_iter().find(|c| c.name() == case.name) else {
+            let Some(planted) = PlantCase::ALL
+                .into_iter()
+                .find(|c| names.of(&[], c.name()) == case.name)
+            else {
                 continue;
             };
             let outcome = match case.outcome {
@@ -983,6 +1044,41 @@ fn plant_run(result: Result<TestReport, ReplicaError>) -> PlantRun {
         suites: report.runs.iter().map(|r| r.suite.clone()).collect(),
         cases,
     }
+}
+
+/// Whether `detail` is, byte for byte, the refusal the `Replica` port's
+/// single-test verdict gives the selection `chosen` when the report holds
+/// no case of it, only skipped cases and the runner's own failed or
+/// errored case named after the file (ADR-072, D15; `boneli-replica-toml`'s
+/// `verdict::single`, which `file_failed_alone_is_the_verdicts_text` there
+/// pins against [`single_refusal_of_file_failure`]). Only a whole match
+/// counts: every other `Selection` refusal, one that names a case the
+/// report holds included, stays a refused run. A text that drifts from the
+/// verdict's only refuses more, never passes a run (ADR-096, D8).
+fn file_failed_alone(chosen: &Selection, detail: &str) -> bool {
+    match chosen {
+        Selection::Single { file, name } => {
+            detail == single_refusal_of_file_failure(file.as_str(), name)
+        }
+        Selection::Baseline | Selection::File { .. } | Selection::Suite { .. } => false,
+    }
+}
+
+/// The detail of the `Selection` refusal the single-test verdict gives a
+/// report of the case `name` in `file` that holds no case of it, only
+/// skipped cases and the runner's own failure of the file (ADR-072, D15;
+/// ADR-096, D8): the name escaped as the verdict escapes text for a detail
+/// (its first 64 characters, each `char::escape_debug`, then `...` when
+/// more follow), both quoted as `{:?}` quotes them.
+pub fn single_refusal_of_file_failure(file: &str, name: &str) -> String {
+    let mut escaped: String = name.chars().take(64).flat_map(char::escape_debug).collect();
+    if name.chars().nth(64).is_some() {
+        escaped.push_str("...");
+    }
+    format!(
+        "the report of {escaped:?} in {file:?} holds no case of it, only skipped ones and the \
+         runner's own failure of the file"
+    )
 }
 
 /// Why a baseline report is not green, for the agent: each suite's exit
@@ -1897,8 +1993,13 @@ impl BuildEnvironment<'_> {
             .git
             .files(base)
             .map_err(|e| format!("listing the commit's files failed: {e}"))?;
-        let (named_unreached, routed_unreached) =
-            unreachable_test_files(&listing.others, &suites, &by_plan);
+        let (named_unreached, routed_unreached) = unreachable_test_files(
+            &listing.others,
+            &listing.links,
+            &suites,
+            &per_suite,
+            &by_plan,
+        );
         if let Some(path) = named_unreached.first() {
             return Err(format!(
                 "the commit has {path:?}, a symlink, a gitlink or a file at a path no file can be \
@@ -1983,7 +2084,7 @@ impl BuildEnvironment<'_> {
                 place: test.place,
                 routed: test.routed,
                 file: test.file,
-                full: layout.full(),
+                full: layout.full(test.runner.names),
                 suites: layout.suite_names(),
                 names: layout.names,
                 dir: test.dir,
@@ -2496,13 +2597,17 @@ impl BuildEnvironment<'_> {
                                 },
                                 PlantSelection::Single(case) => Selection::Single {
                                     file: spot.file.clone(),
-                                    name: String::from(case.name()),
+                                    name: spot.runner.names.of(&[], case.name()),
                                 },
                                 PlantSelection::File => Selection::File {
                                     file: spot.file.clone(),
                                 },
                             };
-                            let mut observed = plant_run(self.replica.test(&pod, &run, &chosen));
+                            let mut observed = plant_run(
+                                self.replica.test(&pod, &run, &chosen),
+                                spot.runner.names,
+                                &chosen,
+                            );
                             if let Some((_, mark)) =
                                 token.as_ref().filter(|_| reports_flaky_failed(&observed))
                             {
@@ -2839,10 +2944,22 @@ fn tallied(run: PlantRun, token: &str, record: &TallyRecord) -> PlantRun {
     run
 }
 
-/// Whether a case name is one of the planted cases' (ADR-072, D7) or one
-/// of `own`, the counted cases' names of the run (D13).
+/// Whether a case name is one of the planted cases' (ADR-072, D7), as a
+/// report of any form names a top-level case ([`planted_case_name`]), or
+/// one of `own`, the counted cases' names of the run (D13).
 fn is_planted(name: &str, own: &BTreeSet<&str>) -> bool {
-    PlantCase::ALL.iter().any(|case| case.name() == name) || own.contains(name)
+    planted_case_name(name) || own.contains(name)
+}
+
+/// Whether `name` is a planted case's name as a report of any form of
+/// [`ReportNames`] gives a top-level case: its own name, or a space and
+/// its own name (ADR-096, D6).
+fn planted_case_name(name: &str) -> bool {
+    PlantCase::ALL.iter().any(|case| {
+        [ReportNames::Joined, ReportNames::Spaced]
+            .iter()
+            .any(|form| form.of(&[], case.name()) == name)
+    })
 }
 
 /// A counted run judged (ADR-072, D13, J7) cell by cell, a cell being a
@@ -2994,10 +3111,9 @@ fn judge_counted(
             }
         }
     }
-    if let Some(other) = PlantCase::ALL
-        .iter()
-        .map(|case| case.name())
-        .find(|name| all().any(|c| c.name == *name))
+    if let Some(other) = all()
+        .map(|c| c.name.as_str())
+        .find(|n| planted_case_name(n))
     {
         return planted(format!(
             "the report holds the case {other:?}, which no counted run carries"
@@ -3217,7 +3333,7 @@ fn reports_flaky_failed(run: &PlantRun) -> bool {
             *case == PlantCase::Flaky
                 && matches!(outcome, PlantedOutcome::Failed | PlantedOutcome::Errored)
         }),
-        PlantRun::NoReport | PlantRun::Refused { .. } => false,
+        PlantRun::NoReport | PlantRun::Refused { .. } | PlantRun::FileFailedAlone { .. } => false,
     }
 }
 
@@ -3343,7 +3459,7 @@ fn passed_problem(passed: &[(String, u64)]) -> Option<String> {
 fn void(observations: &mut [PlantObservation], detail: &str) {
     for o in observations {
         let was = match &o.run {
-            PlantRun::Refused { detail } => detail.clone(),
+            PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail } => detail.clone(),
             PlantRun::NoReport => String::from("no report"),
             PlantRun::Ran { green, .. } => format!("a report, green {green}"),
         };
@@ -3357,7 +3473,8 @@ fn void(observations: &mut [PlantObservation], detail: &str) {
 mod tests {
     use super::*;
     use crate::environment::{NODE_TEST, VITEST};
-    use crate::replica::TestCase;
+    use crate::replica::{SuiteRun, TestCase};
+    use crate::sandbox::Refusals;
     use boneli_domain::{Budget, BuildBudget, BuildEventKind};
 
     /// QA of #268 (M12): a build that still waits is `Stalled`, naming
@@ -3398,6 +3515,10 @@ mod tests {
             counted: format!("block of {name}"),
             unhandled: String::new(),
             tests: tests.iter().map(|t| String::from(*t)).collect(),
+            dot_names: false,
+            links: true,
+            haste: false,
+            names: ReportNames::Joined,
         }
     }
 
@@ -3480,6 +3601,68 @@ mod tests {
             got.iter()
                 .any(|f| f.file.as_str() == "lib/x.test.ts" && f.place.is_none())
         );
+    }
+
+    /// Under jest (ADR-096, D6; review runs 1 and 2 of #290 part 2) a
+    /// regular file its haste map never lists is no test file, by default
+    /// names or by the configuration's suffixes: one below a `.hg` or `.sl`
+    /// directory counts nothing and gives no place, one below `.git2` does
+    /// both. A file whose name is a `.` and its extension alone is one,
+    /// since native `find` lists it. A plant name the haste map would not
+    /// list gives no place either.
+    #[test]
+    fn jest_test_files_follow_its_haste_map() {
+        let jest = RunnerPlants::from(crate::JEST);
+        let suites = [info("unit", &[".test.js"], 1)];
+        let files: Vec<RelativePath> = [
+            ".git2/a.test.js",
+            ".hg/a.test.js",
+            ".sl/__tests__/x.js",
+            "__tests__/.js",
+            "__tests__/..js",
+            "sub/.hg/b.test.js",
+        ]
+        .into_iter()
+        .map(rel)
+        .collect();
+        let (got, named) = test_files(&files, &suites, &[&jest], &[&jest]);
+        let seen: Vec<(&str, bool)> = got
+            .iter()
+            .map(|f| (f.file.as_str(), f.place.is_some()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (".git2/a.test.js", true),
+                ("__tests__/.js", false),
+                ("__tests__/..js", false),
+            ]
+        );
+        assert_eq!(named, 3);
+        // Routed by a `.js` suffix, a bare-extension file is a test file of
+        // the suite with a place, as `__tests__/a.js` is (review run 2).
+        let js = [info("unit", &[".js"], 1)];
+        let files = [rel("__tests__/.js"), rel("__tests__/a.js")];
+        let (got, _) = test_files(&files, &js, &[&jest], &[&jest]);
+        let seen: Vec<(&str, Option<usize>, bool)> = got
+            .iter()
+            .map(|f| (f.file.as_str(), f.routed, f.place.is_some()))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("__tests__/.js", Some(0), true),
+                ("__tests__/a.js", Some(0), true),
+            ]
+        );
+        // A suffix whose plant name has no extension: the file it routes is
+        // listed (`a.xjs`), `boneli-plantjs` would not be.
+        let bare = [info("unit", &["js"], 1)];
+        let files = [rel("src/a.xjs")];
+        let (got, named) = test_files(&files, &bare, &[&jest], &[&jest]);
+        assert_eq!(named, 0);
+        assert_eq!(got.len(), 1);
+        assert!(got[0].routed == Some(0) && got[0].place.is_none());
     }
 
     fn case(name: &str, outcome: CaseOutcome) -> TestCase {
@@ -3907,6 +4090,245 @@ mod tests {
         );
     }
 
+    /// jest-junit's names of the counted cases at every depth (ADR-096,
+    /// D6), as jest 29.7.0 with jest-junit 17.0.0 under ADR-077 D2's
+    /// settings wrote them for a block of this layout (the plan's
+    /// measurement before the form; the jest row of `oci-acceptance` reads
+    /// them through J7 in pods): the suites above a case and its own name
+    /// joined by one space, the top level with a leading space, the hook
+    /// case under the suites above its own and that one. jest reports no
+    /// `describe` without a case, so the suite names gain no jest form.
+    #[test]
+    fn counted_names_in_the_jest_layout() {
+        let word = |n: &str| String::from(n.rsplit(' ').next().unwrap_or(n));
+        let layout = Layout {
+            names: COUNTED_CASES
+                .iter()
+                .map(|c| format!("fa case {}", word(c)))
+                .collect(),
+            suites: COUNTED_SUITES
+                .iter()
+                .map(|s| format!("fa suite {}", word(s)))
+                .collect(),
+            depths: [2, 0, 1, 2, 3, 0, 1],
+        };
+        assert_eq!(
+            layout.full(ReportNames::Spaced),
+            [
+                "fa suite one fa suite two fa case pass",
+                " fa case flaky",
+                "fa suite one fa case assertion",
+                "fa suite one fa suite two fa case uncaught",
+                "fa suite one fa suite two fa suite three fa case timeout",
+                " fa case slow",
+                "fa suite hook fa case hook",
+            ]
+        );
+        let deep = Layout {
+            depths: [1, 3, 0, 1, 2, 3, 3],
+            ..layout.clone()
+        };
+        assert_eq!(
+            deep.full(ReportNames::Spaced)[6],
+            "fa suite one fa suite two fa suite hook fa case hook"
+        );
+        // Node's and vitest's forms are unchanged.
+        assert_eq!(
+            layout.full(ReportNames::Joined)[2],
+            "fa suite one > fa case assertion"
+        );
+        assert_eq!(layout.full(ReportNames::Joined)[1], "fa case flaky");
+        // A counted file takes a case by its own name or the full name of
+        // its runner's form, and nothing else.
+        let file = Counted {
+            place: None,
+            routed: Some(0),
+            file: rel("test/a.test.js"),
+            names: layout.names.clone(),
+            full: layout.full(ReportNames::Spaced),
+            dir: String::from("test"),
+            tokens: Vec::new(),
+            token_paths: Vec::new(),
+            suites: layout.suite_names(),
+        };
+        assert!(file.is_case(1, " fa case flaky"));
+        assert!(file.is_case(1, "fa case flaky"));
+        assert!(file.is_case(2, "fa suite one fa case assertion"));
+        assert!(!file.is_case(2, "fa suite one > fa case assertion"));
+        assert!(!file.is_case(2, " fa suite one fa case assertion"));
+        assert!(!file.is_case(2, "fa suite one fa case assertion "));
+    }
+
+    /// A planted case is read from a report, and selected alone, by the
+    /// name the runner's report gives a top-level case (ADR-096, D6):
+    /// jest-junit writes ` boneli plant pass` for the P1 file's case, which
+    /// a `Joined` runner's lookup does not take, and the other way round.
+    /// The planted names in either form stay out of a repository count.
+    #[test]
+    fn planted_cases_are_read_by_the_runners_names() {
+        let report = |names: [&str; 2]| TestReport {
+            runs: vec![SuiteRun {
+                suite: String::from("unit"),
+                status: ExitStatus::Code(1),
+                cases: vec![
+                    case(names[0], CaseOutcome::Passed),
+                    case(names[1], CaseOutcome::Failed),
+                ],
+                refusals: Refusals::none(),
+            }],
+            green: false,
+        };
+        let spaced = [" boneli plant pass", " boneli plant fail"];
+        let joined = ["boneli plant pass", "boneli plant fail"];
+        let want = vec![
+            (PlantCase::Pass, PlantedOutcome::Passed),
+            (PlantCase::Fail, PlantedOutcome::Failed),
+        ];
+        for (names, form, expect) in [
+            (spaced, ReportNames::Spaced, want.clone()),
+            (joined, ReportNames::Joined, want.clone()),
+            (spaced, ReportNames::Joined, Vec::new()),
+            (joined, ReportNames::Spaced, Vec::new()),
+        ] {
+            match plant_run(Ok(report(names)), form, &Selection::Baseline) {
+                PlantRun::Ran { cases, .. } => assert_eq!(cases, expect, "{form:?} {names:?}"),
+                other => panic!("{other:?}"),
+            }
+        }
+        assert_eq!(
+            ReportNames::Spaced.of(&[], PlantCase::Snapshot.name()),
+            " boneli plant snapshot"
+        );
+        for name in [
+            "boneli plant unhandled",
+            " boneli plant unhandled",
+            " boneli plant flaky",
+        ] {
+            assert!(is_planted(name, &BTreeSet::new()), "{name:?}");
+        }
+        for name in [
+            "  boneli plant pass",
+            "boneli plant pass ",
+            "x boneli plant pass",
+            "boneli plant",
+        ] {
+            assert!(!is_planted(name, &BTreeSet::new()), "{name:?}");
+        }
+    }
+
+    /// #290, ADR-096 D8: a single-test run the port refused because its
+    /// report held only the runner's own failure of the selected file is
+    /// typed as [`PlantRun::FileFailedAlone`], for that selection's exact
+    /// refusal only. Every other refusal stays [`PlantRun::Refused`]: the
+    /// same text for another file or name, for a file or suite selection,
+    /// a report with only skipped cases, a refusal that names a case the
+    /// report held (whose name a workload chooses), and the text with
+    /// anything before or after it.
+    #[test]
+    fn a_single_refused_for_its_file_failure_alone_is_typed() {
+        let file = rel("test/boneli-plant.test.js");
+        let single = |name: &str| Selection::Single {
+            file: file.clone(),
+            name: String::from(name),
+        };
+        let refused = |detail: String| Err(ReplicaError::Selection { detail });
+        for name in [" boneli plant unhandled", "boneli plant unhandled"] {
+            let exact = single_refusal_of_file_failure(file.as_str(), name);
+            assert_eq!(
+                exact,
+                format!(
+                    "the report of {name:?} in \"test/boneli-plant.test.js\" holds no case of \
+                     it, only skipped ones and the runner's own failure of the file"
+                )
+            );
+            match plant_run(refused(exact.clone()), ReportNames::Spaced, &single(name)) {
+                PlantRun::FileFailedAlone { detail } => {
+                    assert_eq!(detail, format!("the test selection is refused: {exact}"));
+                }
+                other => panic!("{name:?}: {other:?}"),
+            }
+            let other_file = rel("test/other.test.js");
+            for (chosen, detail) in [
+                (single(name), exact.replace("the file", "the file.")),
+                (single(name), format!("x{exact}")),
+                (single(name), format!("{exact} ")),
+                (
+                    single(name),
+                    exact
+                        .replace(", only skipped ones and", ", only skipped ones")
+                        .replace(" the runner's own failure of the file", ""),
+                ),
+                (
+                    single(name),
+                    single_refusal_of_file_failure(file.as_str(), "x"),
+                ),
+                (
+                    single(name),
+                    single_refusal_of_file_failure(other_file.as_str(), name),
+                ),
+                (
+                    single(name),
+                    format!(
+                        "the report holds the case {:?} in \"test/boneli-plant.test.js\", which \
+                         was not selected and not skipped",
+                        exact
+                    ),
+                ),
+                (Selection::File { file: file.clone() }, exact.clone()),
+                (
+                    Selection::Suite {
+                        suite: String::from("unit"),
+                    },
+                    exact.clone(),
+                ),
+                (Selection::Baseline, exact.clone()),
+            ] {
+                assert!(
+                    matches!(
+                        plant_run(refused(detail.clone()), ReportNames::Spaced, &chosen),
+                        PlantRun::Refused { .. }
+                    ),
+                    "{chosen:?} {detail:?}"
+                );
+            }
+        }
+        // Only a `Selection` refusal is typed: the same text in any other
+        // error is a refused run.
+        let exact = single_refusal_of_file_failure(file.as_str(), " boneli plant unhandled");
+        let chosen = single(" boneli plant unhandled");
+        for error in [
+            ReplicaError::Config {
+                detail: exact.clone(),
+            },
+            ReplicaError::Failed {
+                detail: exact.clone(),
+                origin: crate::sandbox::FaultOrigin::Workload,
+                timed_out: false,
+            },
+        ] {
+            assert!(matches!(
+                plant_run(Err(error), ReportNames::Spaced, &chosen),
+                PlantRun::Refused { .. }
+            ));
+        }
+        // The verdict's escape: control characters escaped, a name of more
+        // than 64 characters cut with `...`, both quoted again.
+        let long = "n".repeat(70);
+        assert_eq!(
+            single_refusal_of_file_failure("a\tb.test.js", &long),
+            format!(
+                "the report of \"{}...\" in \"a\\tb.test.js\" holds no case of it, only skipped \
+                 ones and the runner's own failure of the file",
+                "n".repeat(64)
+            )
+        );
+        assert_eq!(
+            single_refusal_of_file_failure("a.test.js", "x\ny"),
+            "the report of \"x\\\\ny\" in \"a.test.js\" holds no case of it, only skipped ones \
+             and the runner's own failure of the file"
+        );
+    }
+
     #[test]
     fn counted_layouts_cover_every_depth() {
         let run = |unique: &str| {
@@ -3939,7 +4361,8 @@ mod tests {
             for (k, d) in layout.depths.iter().enumerate() {
                 seen[k][usize::from(*d)] = true;
             }
-            let full = layout.full();
+            let full = layout.full(ReportNames::Joined);
+            let spaced = layout.full(ReportNames::Spaced);
             for (k, name) in layout.names.iter().enumerate() {
                 let depth = usize::from(layout.depths[k]);
                 let above: Vec<&str> = if k == 6 {
@@ -3951,6 +4374,8 @@ mod tests {
                 } else {
                     layout.suites[..depth].iter().map(String::as_str).collect()
                 };
+                // jest-junit's `{classname} {title}` (ADR-096, D6).
+                assert_eq!(spaced[k], format!("{} {name}", above.join(" ")));
                 let want = above
                     .into_iter()
                     .chain([name.as_str()])
@@ -4009,23 +4434,32 @@ mod tests {
     /// review run 3 of #273, finding 3): a symlink, a gitlink or a file at a
     /// path no file can be cited at that a runner's default names find, or
     /// only the configuration's suffixes route; nothing under
-    /// `node_modules` and nothing else.
+    /// `node_modules` and nothing else. A link counts only for a runner
+    /// that runs one, and a runner on jest's haste map counts nothing it
+    /// does not list (ADR-096, D6; review run 1 of #290 part 2, which saw
+    /// jest 29.7.0 run none of `link.test.js`, `__tests__/linked.js` and
+    /// `.hg/a.test.js`, and the builder refuse all three).
     #[test]
     fn unreachable_test_files_are_found() {
+        let tree = |paths: &[&[u8]]| -> Vec<TreePath> {
+            paths
+                .iter()
+                .map(|p| TreePath::parse(p).expect("a tree path"))
+                .collect()
+        };
         let suites = [info("unit", &[".test.ts"], 1), info("e2e", &[".e2e.ts"], 1)];
         let node = runner("node", &["*.test.js", "test/**/*.js"]);
-        let others: Vec<TreePath> = [
-            &b"docs/link.md"[..],
+        let others = tree(&[
+            b"docs/link.md",
             b"node_modules/m/l.test.js",
             b"src/a\\b.test.js",
             b"src/x\xff.test.js",
             b"test/unit/linked.js",
             b"web/flow\\x.e2e.ts",
-        ]
-        .into_iter()
-        .map(|p| TreePath::parse(p).expect("a tree path"))
-        .collect();
-        let (named, routed) = unreachable_test_files(&others, &suites, &[&node]);
+        ]);
+        let links = tree(&[b"docs/link.md", b"test/unit/linked.js"]);
+        let (named, routed) =
+            unreachable_test_files(&others, &links, &suites, &[&node, &node], &[&node]);
         assert_eq!(
             named,
             [
@@ -4035,8 +4469,51 @@ mod tests {
             ]
         );
         assert_eq!(routed, ["web/flow\\x.e2e.ts"]);
-        let (named, routed) = unreachable_test_files(&[], &suites, &[&node]);
+        let (named, routed) = unreachable_test_files(&[], &[], &suites, &[&node, &node], &[&node]);
         assert!(named.is_empty() && routed.is_empty());
+
+        // jest: the entries the review measured, a symlink and a gitlink
+        // at an uncitable path, and the same under suffixes the
+        // configuration routes; only regular files the haste map lists.
+        let jest = RunnerPlants::from(crate::JEST);
+        let suites = [info("unit", &[".e2e.js"], 1)];
+        let others = tree(&[
+            b".hg/a\\b.test.js",
+            b".hg/f\\x.e2e.js",
+            b".sl/a\\b.test.js",
+            b"__tests__/linked.js",
+            b"link.test.js",
+            b"mod.test.js",
+            b"src/a\\b.test.js",
+            b"src/l\\k.test.js",
+            b"web/f\\x.e2e.js",
+            b"web/l\\k.e2e.js",
+        ]);
+        let links = tree(&[
+            b"__tests__/linked.js",
+            b"link.test.js",
+            b"mod.test.js",
+            b"src/l\\k.test.js",
+            b"web/l\\k.e2e.js",
+        ]);
+        let (named, routed) = unreachable_test_files(&others, &links, &suites, &[&jest], &[&jest]);
+        assert_eq!(named, ["src/a\\b.test.js"]);
+        assert_eq!(routed, ["web/f\\x.e2e.js"]);
+        // The rule is per runner: beside a Node plan, whose names take
+        // `*.test.js`, the symlinks Node runs count again.
+        let node = runner("node", &["*.test.js"]);
+        let (named, routed) =
+            unreachable_test_files(&others, &links, &suites, &[&jest], &[&jest, &node]);
+        assert_eq!(
+            named,
+            [
+                "link.test.js",
+                "mod.test.js",
+                "src/a\\b.test.js",
+                "src/l\\k.test.js"
+            ]
+        );
+        assert_eq!(routed, ["web/f\\x.e2e.js"]);
     }
 
     /// A counted run's integrity detail names a token, or a mark beside

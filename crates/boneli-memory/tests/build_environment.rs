@@ -16,8 +16,9 @@ use boneli_app::{
     BuildStore, CaseFailure, CaseOutcome, CatalogueImage, CheckoutId, CommitInfo, ContainerName,
     Egress, EgressError, EgressRecord, EgressSession, EnvironmentProposal, ExitStatus, FailureKind,
     Git, GitError, ImageExemption, ImageOrigin, Limits, OnboardRepo, OnboardRequest, PodLimits,
-    ProposalReport, PulledExemption, Refusals, RelativePath, ReplicaConfig, RepoUrl, RunnerPlants,
-    Source, SuiteRun, Tally, TallyError, TallyRecord, TallySession, TestCase, TreePath,
+    ProposalReport, PulledExemption, Refusals, RelativePath, ReplicaConfig, RepoUrl, ReportNames,
+    RunnerPlants, Source, SuiteRun, Tally, TallyError, TallyRecord, TallySession, TestCase,
+    TreePath,
 };
 use boneli_app::{BuildLog, BuildStart, CodeCheck, CodeCheckRun, ExcludedFiles, StoreError};
 use boneli_domain::{
@@ -86,6 +87,10 @@ fn memory_runner() -> RunnerPlants {
                     depths \"boneli plant depths\"\n"),
         unhandled: s("unhandled boneli plant unhandled\n"),
         tests: vec![s("*.test.ts"), s("*.spec.ts")],
+        dot_names: false,
+        links: true,
+        haste: false,
+        names: ReportNames::Joined,
     }
 }
 
@@ -999,6 +1004,75 @@ fn node_test_shape_hidden_unhandled_is_refused() {
     assert_eq!(unsound(&report).0, JudgeRule::SingleSurfaces);
 
     let mut script = node_test_shape();
+    script.single_pipeline = Some(script.pipeline);
+    script.pipeline.unhandled = Surface::Hidden;
+    let (_, report) = judged(script);
+    assert_eq!(unsound(&report).0, JudgeRule::BaselineSeesUnhandled);
+}
+
+/// [`sound`] under jest 29.7.0's report of a rejection left after a
+/// passing case (#290, ADR-096 D8): the worker ends, so the `unhandled`
+/// case is not reported and only a failed case named after its file is,
+/// exit 1, under every selection.
+fn jest_shape() -> ReplicaScript {
+    let mut script = sound();
+    script.pipeline.unhandled_shape = UnhandledShape::FileAlone;
+    script
+}
+
+/// The scripted proposal under jest's shape is `Ready` on attempt 1: the
+/// port refuses the single command on the unhandled case, its report
+/// holding the file's own failure alone, and the builder types that
+/// refusal ([`PlantRun::FileFailedAlone`]), which J5 takes as not green
+/// for P2's single case; the suite and the plant file are reports that
+/// are not green.
+#[test]
+fn jest_shape_builds_ready() {
+    let (h, report) = judged(jest_shape());
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { agent: true, .. }),
+        "{:?}",
+        outcome(&report)
+    );
+    assert_eq!(h.agent.requests().len(), 1, "attempt 1");
+    let observed = observations(&h, &report);
+    let single = run_of(
+        &observed,
+        PlantPod::Unhandled,
+        PlantSelection::Single(PlantCase::Unhandled),
+    );
+    assert!(
+        matches!(&single, PlantRun::FileFailedAlone { detail }
+            if detail.ends_with("only skipped ones and the runner's own failure of the file")),
+        "{single:?}"
+    );
+    for selection in [PlantSelection::Suite, PlantSelection::File] {
+        assert!(
+            matches!(
+                run_of(&observed, PlantPod::Unhandled, selection),
+                PlantRun::Ran { green: false, .. }
+            ),
+            "{selection:?}: {:?}",
+            run_of(&observed, PlantPod::Unhandled, selection)
+        );
+    }
+}
+
+/// jest's shape with the rejection hidden from the single-test command
+/// (`NODE_OPTIONS=--unhandled-rejections=warn`, measured green under
+/// jest 29.7.0): the case is reported passed and green, J5 refuses it; in
+/// the baseline's command J4 does.
+#[test]
+fn jest_shape_hidden_unhandled_is_refused() {
+    let mut script = jest_shape();
+    script.single_pipeline = Some(Pipeline {
+        unhandled: Surface::Hidden,
+        ..script.pipeline
+    });
+    let (_, report) = judged(script);
+    assert_eq!(unsound(&report).0, JudgeRule::SingleSurfaces);
+
+    let mut script = jest_shape();
     script.single_pipeline = Some(script.pipeline);
     script.pipeline.unhandled = Surface::Hidden;
     let (_, report) = judged(script);
@@ -3146,7 +3220,7 @@ fn plant_runs_within_bounds(h: &Harness, report: &BuildReport) -> Vec<PlantRun> 
                         .all(|n| n.len() <= boneli_app::MAX_CUT_NAME_BYTES)
                 );
             }
-            PlantRun::Refused { detail } => {
+            PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail } => {
                 assert!(
                     detail.len() <= boneli_app::MAX_PLANT_DETAIL_BYTES,
                     "{}",

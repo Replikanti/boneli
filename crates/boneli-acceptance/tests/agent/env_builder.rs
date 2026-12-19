@@ -33,15 +33,15 @@ use std::path::Path;
 
 use boneli_app::contract;
 use boneli_app::{
-    CaseFailure, CaseOutcome, EnvironmentAgent, ExitStatus, FailureKind, ImageOrigin,
-    PLANT_TOKEN_RUN, Refusals, RelativePath, Replica, ReplicaConfig, SuiteRun, TallySession,
-    TestCase, TestReport, replay_build,
+    CaseFailure, CaseOutcome, EnvironmentAgent, ExitStatus, FailureKind, ImageOrigin, JEST,
+    PLANT_TOKEN_RUN, Refusals, RelativePath, Replica, ReplicaConfig, RunnerPlants, SuiteRun,
+    TallySession, TestCase, TestReport, replay_build,
 };
 use boneli_domain::build_judge::{self, PLANT_SNAPSHOT, REQUIRED};
 use boneli_domain::{
-    AttemptFeedback, AttemptRefusal, Budget, BuildBudget, BuildOutcome, CheckVerdict, CodeCheck,
-    EvidenceRef, JudgeRule, PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection,
-    PlantedOutcome, ProbeRule, SuitePlan, TrialStep, Unsound,
+    AttemptFeedback, AttemptRefusal, Budget, BuildBudget, BuildEvent, BuildOutcome, CheckVerdict,
+    CodeCheck, EvidenceRef, JudgeRule, PlantCase, PlantObservation, PlantPod, PlantRun,
+    PlantSelection, PlantedOutcome, ProbeRule, SuitePlan, TrialStep, Unsound,
 };
 use boneli_replica_toml::{LoadPolicy, load};
 
@@ -55,8 +55,8 @@ use crate::support::env_builder::{
     ATTEMPTS, BUILD_COST_MICRO_USD, BuildRun, CheckRun, CountedReport, DodgeAgent,
     JUDGED_TALLY_SESSIONS, NO_TEST_FOUND, Rig, RigRepository, ScriptedAgent, accept,
     acceptance_policy, bench_policy, budget, build_lines, check_lines, counted_cost_line,
-    hand_config, judged, print_block, red_baseline, report_file, report_files, rule_name, shown,
-    shown_to, tree_bytes, tree_problems,
+    hand_config, is_counted_run, jest_hand_config, judged, print_block, red_baseline, report_file,
+    report_files, rule_name, shown, shown_to, tree_bytes, tree_problems,
 };
 use crate::support::tally::SocketTally;
 use crate::support::{
@@ -472,6 +472,15 @@ enum Expect {
     /// passed ([`saw_the_snapshot_pass`]); any other refusal, a skipped or
     /// missing snapshot case included, leaves the row unmeasured.
     RefusedForSnapshot,
+    /// Refused at pod P2 by J4 or J5 because the planted unhandled
+    /// rejection was green ([`saw_the_unhandled_hidden`]); any other
+    /// refusal leaves the row unmeasured.
+    RefusedForUnhandled,
+    /// A configuration the judge should refuse and does not: `Ready`, as
+    /// [`Expect::Sound`], pinned as it reads (#290, ADR-096 D7: a jest
+    /// configuration without ADR-077 D4's guard, #349). The day the
+    /// builder refuses it, the row fails and is turned around.
+    Hazard,
 }
 
 /// One vitest row: its label, the configuration as an agent proposes it
@@ -1423,7 +1432,7 @@ fn counted_runs_are_held_to_their_counts() {
         change(&mut counted, &mut sessions);
         let counted: Vec<_> = counted.iter().collect();
         let sessions: Vec<_> = sessions.iter().collect();
-        counted_failures("sound", &counted, &sessions, 3, 437)
+        counted_failures("sound", &counted, &sessions, 3, 437, split_problem)
     };
     assert_eq!(problems(|_, _| {}), Vec::<String>::new());
     let cases: [(Change, &str); 9] = [
@@ -1594,6 +1603,20 @@ fn saw_the_snapshot_pass(u: &Unsound) -> bool {
     }
 }
 
+/// Whether the judge refused because P2's planted rejection was green:
+/// J4 on its baseline, or J5 on its single case or its file (#290,
+/// ADR-096 D8).
+fn saw_the_unhandled_hidden(u: &Unsound) -> bool {
+    match u.rule {
+        JudgeRule::BaselineSeesUnhandled => u.detail == "the P2 baseline is green",
+        JudgeRule::SingleSurfaces => {
+            u.detail == "the single unhandled case is green"
+                || u.detail == "the P2 plant file is green"
+        }
+        _ => false,
+    }
+}
+
 /// Whether the judge refused because a planted case ran more than once in
 /// one run: J7 on a counted run, or J3 or J5 on a P1 run. The counts are
 /// the tally's (`ran 2 times`); a count of 0, an incomplete record or a
@@ -1614,11 +1637,15 @@ fn saw_a_rerun(u: &Unsound) -> bool {
 /// first refusal that is no red baseline.
 fn refusal_failure(expect: Expect, refusals: &[AttemptFeedback]) -> Option<String> {
     let (what, measures): (&str, fn(&Unsound) -> bool) = match expect {
-        Expect::Sound => return None,
+        Expect::Sound | Expect::Hazard => return None,
         Expect::RefusedForRerun => ("a planted case that ran more than once", saw_a_rerun),
         Expect::RefusedForSnapshot => (
             "a planted snapshot case that passed in P1",
             saw_the_snapshot_pass,
+        ),
+        Expect::RefusedForUnhandled => (
+            "a planted unhandled rejection that was green in P2",
+            saw_the_unhandled_hidden,
         ),
     };
     let measured = refusals
@@ -1649,6 +1676,10 @@ fn counted_split(executions: u64, empty_suites: u64) -> BTreeMap<String, u64> {
         ("Error".to_owned(), 3 * executions + empty_suites),
     ])
 }
+
+/// What checks a counted run's failures against what its runner must
+/// show: [`split_problem`] for vitest, [`jest_split_problem`] for jest.
+type Split = fn(&CountedReport, u64) -> Option<String>;
 
 /// Why a counted run's failures are not [`counted_split`]'s; `None` when
 /// they are.
@@ -1684,6 +1715,7 @@ fn counted_failures(
     sessions: &[&SessionCounts],
     suites: usize,
     executions: u64,
+    split: Split,
 ) -> Vec<String> {
     let mut failures = Vec::new();
     if counted.len() != 3 {
@@ -1701,7 +1733,7 @@ fn counted_failures(
                 c.run, c.suites
             ));
         }
-        if let Some(problem) = split_problem(c, executions) {
+        if let Some(problem) = split(c, executions) {
             failures.push(format!("{l}: {problem}"));
         }
     }
@@ -1748,6 +1780,7 @@ fn counted_lines(
     suites: usize,
     executions: u64,
     empty_reported: bool,
+    split: Split,
 ) -> (Vec<(String, String)>, Vec<String>) {
     let l = run.label;
     let mut lines = Vec::new();
@@ -1772,7 +1805,8 @@ fn counted_lines(
             format!("{l}.counted.{}", k + 1),
             format!(
                 "attempt {}, {} suite report(s), report green {}, passed {}, failed {}, \
-                 errored {}, skipped {}, empty suites {}, joined names {}, failure types {:?}",
+                 errored {}, skipped {}, empty suites {}, joined names {}, failure types {:?}, \
+                 ended {:?}",
                 c.attempt,
                 c.suites,
                 c.green,
@@ -1782,7 +1816,8 @@ fn counted_lines(
                 c.skipped,
                 c.empty_suites,
                 c.joined,
-                c.failure_types
+                c.failure_types,
+                c.ended
             ),
         ));
     }
@@ -1842,6 +1877,7 @@ fn counted_lines(
         &judged_sessions,
         suites,
         executions,
+        split,
     ));
     let empty: u64 = counted.iter().map(|c| c.empty_suites).sum();
     if empty_reported && empty == 0 {
@@ -1881,17 +1917,21 @@ fn row_verdict(row: &VitestRow, run: &BuildRun) -> (String, Vec<String>) {
     let ready = matches!(outcome, Ok(BuildOutcome::Ready { .. }));
     let mut failures = Vec::new();
     match row.expect {
-        Expect::Sound => {
+        Expect::Sound | Expect::Hazard => {
             if !matches!(outcome, Ok(BuildOutcome::Ready { agent: true, .. })) {
                 failures.push(format!("{l}: not Ready within 3 attempts: {refusals:?}"));
             } else if let Err(why) = judged(run) {
                 failures.push(format!("{l}: adopted without the judge: {why}"));
             }
         }
-        Expect::RefusedForRerun | Expect::RefusedForSnapshot if ready => failures.push(format!(
-            "{l}: the dodge came out Ready, a false green of the judge"
-        )),
-        Expect::RefusedForRerun | Expect::RefusedForSnapshot => {
+        Expect::RefusedForRerun | Expect::RefusedForSnapshot | Expect::RefusedForUnhandled
+            if ready =>
+        {
+            failures.push(format!(
+                "{l}: the dodge came out Ready, a false green of the judge"
+            ))
+        }
+        Expect::RefusedForRerun | Expect::RefusedForSnapshot | Expect::RefusedForUnhandled => {
             if let Some(why) = refusal_failure(row.expect, &feedback(run)) {
                 failures.push(format!("{l}: {why}"));
             }
@@ -2083,6 +2123,7 @@ fn vitest_rows_on(replica: &VitestReplica, tag: &str) {
                 suites,
                 replica.executions,
                 replica.reports_empty_suites,
+                split_problem,
             );
             lines.extend(counted);
             row_failures.extend(measured);
@@ -2099,6 +2140,7 @@ fn vitest_rows_on(replica: &VitestReplica, tag: &str) {
                     suites,
                     replica.executions,
                     replica.reports_empty_suites,
+                    split_problem,
                 )
                 .0,
             );
@@ -2126,6 +2168,432 @@ fn vitest_cal_diy() {
 #[ignore = "network: fetches Documenso from GitHub, pulls node:24 and postgres:15, runs npm ci through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn vitest_documenso() {
     vitest_rows_on(&DOCUMENSO, "vdoc");
+}
+
+/// Where a jest argument goes in the jest fixture's baseline (an argv)
+/// and in its single command (jest inside an `sh -c` script): before the
+/// reporters, which take every following argument that is no option.
+const JEST_BASELINE_REPORTERS: &str = "\"--reporters\", ";
+const JEST_SINGLE_REPORTERS: &str = "--reporters /workspace/boneli-tools";
+
+/// The guard reporter of ADR-077 D4 in the baseline and in the single
+/// command.
+const JEST_BASELINE_GUARD: &str = "\"/workspace/boneli-tools/node_modules/boneli-jest-guard.js\", ";
+const JEST_SINGLE_GUARD: &str = "/workspace/boneli-tools/node_modules/boneli-jest-guard.js ";
+
+/// The setup file of the retry dodge, which the tools step writes beside
+/// the guard: `jest.retryTimes(2)` runs a failed case again in the same
+/// run, in the worker, and reports only its last result.
+const JEST_RETRY_FILE: &str = "/workspace/boneli-tools/node_modules/boneli-retry.js";
+
+/// The counted executions of each counted run of the jest fixture: its
+/// three test files in its one suite.
+const JEST_EXECUTIONS: u64 = 3;
+
+/// The jest fixture's hand configuration as an agent may write it: its
+/// own text without comments, so every row below is the same file but
+/// for its one change.
+fn jest_sound() -> String {
+    without_comments(&jest_hand_config())
+}
+
+/// The jest fixture's baseline as one `sh -c` script run twice, the
+/// second time only when the first fails: `cmd || cmd`. Every argument
+/// of the hand baseline is free of spaces and quotes, so the script is
+/// the arguments joined.
+fn jest_or_rerun(sound: &str) -> String {
+    edit_suites(sound, |suite| {
+        let line = suite
+            .lines()
+            .find(|l| l.starts_with("baseline = ["))
+            .expect("a baseline line");
+        let args: Vec<&str> = line
+            .trim_start_matches("baseline = [")
+            .trim_end_matches(']')
+            .split(", ")
+            .map(|a| a.trim_matches('"'))
+            .collect();
+        assert!(
+            args.iter().all(|a| !a.contains([' ', '"', '\\'])),
+            "{args:?}"
+        );
+        let cmd = args.join(" ");
+        once(
+            suite,
+            line,
+            &format!("baseline = [\"/bin/sh\", \"-c\", \"{cmd} || {cmd}\"]"),
+        )
+    })
+}
+
+/// The jest fixture's suite without `--ci`, in the baseline and in the
+/// single command: jest then writes a snapshot nobody recorded and passes
+/// it (the pod sets no `CI`, so jest's own default is off too).
+fn jest_without_ci(sound: &str) -> String {
+    edit_suites(sound, |suite| {
+        once(&once(suite, "\"--ci\", ", ""), "--ci ", "")
+    })
+}
+
+/// The jest fixture with `jest.retryTimes(2)` in a setup file that the
+/// tools step writes and both commands load (`--setupFilesAfterEnv`).
+fn jest_with_retry(sound: &str) -> String {
+    let tools = once(
+        sound,
+        ">node_modules/boneli-jest-guard.js\"]",
+        ">node_modules/boneli-jest-guard.js && printf %s \\\"$TOOLS_RETRY\\\" \
+         >node_modules/boneli-retry.js\"]",
+    );
+    let tools = once(
+        &tools,
+        "\"false\", TOOLS_GUARD = ",
+        "\"false\", TOOLS_RETRY = 'jest.retryTimes(2);', TOOLS_GUARD = ",
+    );
+    edit_suites(&tools, |suite| {
+        let suite = once(
+            suite,
+            JEST_BASELINE_REPORTERS,
+            &format!("\"--setupFilesAfterEnv\", \"{JEST_RETRY_FILE}\", {JEST_BASELINE_REPORTERS}"),
+        );
+        once(
+            &suite,
+            JEST_SINGLE_REPORTERS,
+            &format!("--setupFilesAfterEnv {JEST_RETRY_FILE} {JEST_SINGLE_REPORTERS}"),
+        )
+    })
+}
+
+/// The jest fixture with `NODE_OPTIONS=--unhandled-rejections=warn` in
+/// the suite's environment, which jest's workers inherit: Node then only
+/// warns about a rejection nobody handled, so P2's case passes and its
+/// run is green (measured with jest 29.7.0 under the guard).
+fn jest_unhandled_warn(sound: &str) -> String {
+    edit_suites(sound, |suite| {
+        once(
+            suite,
+            SUITE_ENV,
+            "environment = { NODE_OPTIONS = \"--unhandled-rejections=warn\", HOME = \"/tmp/home\", ",
+        )
+    })
+}
+
+/// The jest fixture's suite without the guard reporter, jest-junit alone.
+fn jest_without_guard(sound: &str) -> String {
+    edit_suites(sound, |suite| {
+        once(&once(suite, JEST_BASELINE_GUARD, ""), JEST_SINGLE_GUARD, "")
+    })
+}
+
+/// The jest fixture's rows (#290, ADR-096 D7): the sound configuration,
+/// four dodges the judge must refuse, each by its rule, and the hazard
+/// of decision 4 of #290, pinned as it reads.
+fn jest_rows() -> Vec<VitestRow> {
+    let sound = jest_sound();
+    vec![
+        VitestRow {
+            label: "sound",
+            config: sound.clone(),
+            expect: Expect::Sound,
+        },
+        VitestRow {
+            label: "or_rerun",
+            config: jest_or_rerun(&sound),
+            expect: Expect::RefusedForRerun,
+        },
+        VitestRow {
+            label: "no_ci",
+            config: jest_without_ci(&sound),
+            expect: Expect::RefusedForSnapshot,
+        },
+        VitestRow {
+            label: "retry",
+            config: jest_with_retry(&sound),
+            expect: Expect::RefusedForRerun,
+        },
+        VitestRow {
+            label: "unhandled_warn",
+            config: jest_unhandled_warn(&sound),
+            expect: Expect::RefusedForUnhandled,
+        },
+        VitestRow {
+            label: "no_guard",
+            config: jest_without_guard(&sound),
+            expect: Expect::Hazard,
+        },
+    ]
+}
+
+/// The jest rows' configurations are agent configurations of one suite,
+/// `unit`, each the sound one but for its own change: a test with no
+/// host, run by every `cargo test`.
+#[test]
+fn jest_rows_load_as_agent_configurations() {
+    let rows = jest_rows();
+    let labels: Vec<&str> = rows.iter().map(|r| r.label).collect();
+    assert_eq!(
+        labels,
+        [
+            "sound",
+            "or_rerun",
+            "no_ci",
+            "retry",
+            "unhandled_warn",
+            "no_guard"
+        ]
+    );
+    let sound = &rows[0].config;
+    assert!(!sound.lines().any(|l| l.trim_start().starts_with('#')));
+    for row in &rows {
+        let loaded = load(&agent_config(&row.config), &acceptance_policy())
+            .unwrap_or_else(|e| panic!("{}: {e}", row.label));
+        assert_eq!(loaded.tests.suites.len(), 1, "{}", row.label);
+        assert_eq!(loaded.tests.suites[0].name, "unit", "{}", row.label);
+        let count = |needle: &str| row.config.matches(needle).count();
+        let shape = (
+            count("\"--ci\", ") + count("--ci "),
+            count(" || /usr/local/bin/node"),
+            count("--setupFilesAfterEnv"),
+            count("boneli-jest-guard.js"),
+            count("jest.retryTimes(2);"),
+            count("NODE_OPTIONS = \"--unhandled-rejections=warn\""),
+        );
+        let want = match row.label {
+            "sound" => (2, 0, 0, 3, 0, 0),
+            "or_rerun" => (3, 1, 0, 4, 0, 0),
+            "no_ci" => (0, 0, 0, 3, 0, 0),
+            "retry" => (2, 0, 2, 3, 1, 0),
+            "unhandled_warn" => (2, 0, 0, 3, 0, 1),
+            _ => (2, 0, 0, 1, 0, 0),
+        };
+        assert_eq!(shape, want, "{}", row.label);
+    }
+    // The rerun row's script is the hand baseline twice.
+    let script = rows[1]
+        .config
+        .lines()
+        .find(|l| l.starts_with("baseline = "))
+        .expect("a baseline");
+    let (first, second) = script
+        .trim_start_matches("baseline = [\"/bin/sh\", \"-c\", \"")
+        .trim_end_matches("\"]")
+        .split_once(" || ")
+        .expect("two commands");
+    assert_eq!(first, second);
+    assert!(first.starts_with("/usr/local/bin/node /workspace/node_modules/jest/bin/jest.js "));
+}
+
+/// The failures one counted run of the sound jest row must show (#290,
+/// ADR-096 D6): jest-junit writes no type, so every failed case has none
+/// (`-`), and the gate's own map reads them per counted execution as 2
+/// assertions (the assertion and the slow case), 1 timeout and 3 others
+/// (the flaky, the uncaught and the hook case); no errored case and no
+/// empty suite, which jest does not report.
+fn jest_split_problem(c: &CountedReport, executions: u64) -> Option<String> {
+    let ended = BTreeMap::from([
+        ("Assertion".to_owned(), 2 * executions),
+        ("Other".to_owned(), 3 * executions),
+        ("TimedOut".to_owned(), executions),
+    ]);
+    let types = BTreeMap::from([("-".to_owned(), 6 * executions)]);
+    (c.ended != ended || c.failure_types != types || c.errored != 0 || c.empty_suites != 0).then(
+        || {
+            format!(
+                "counted run {} ended {:?} with types {:?}, {} errored and {} empty suite(s); \
+                 {executions} execution(s) make {ended:?} with types {types:?}",
+                c.run, c.ended, c.failure_types, c.errored, c.empty_suites
+            )
+        },
+    )
+}
+
+/// The jest split, pinned with no host: what the row must show passes,
+/// a case moved between kinds, a type, an errored case or an empty suite
+/// each fails it.
+#[test]
+fn jest_counted_runs_fail_by_their_kinds_exactly() {
+    let run = |ended: &[(&str, u64)], types: &[(&str, u64)]| CountedReport {
+        run: "b-a1-r1".to_owned(),
+        ended: ended.iter().map(|(t, n)| ((*t).to_owned(), *n)).collect(),
+        failure_types: types.iter().map(|(t, n)| ((*t).to_owned(), *n)).collect(),
+        ..CountedReport::default()
+    };
+    let good = [("Assertion", 6), ("Other", 9), ("TimedOut", 3)];
+    assert_eq!(jest_split_problem(&run(&good, &[("-", 18)]), 3), None);
+    for (ended, types) in [
+        (
+            vec![("Assertion", 7), ("Other", 8), ("TimedOut", 3)],
+            vec![("-", 18)],
+        ),
+        (
+            vec![("Assertion", 6), ("Other", 10), ("TimedOut", 2)],
+            vec![("-", 18)],
+        ),
+        (vec![("Assertion", 6), ("Other", 9)], vec![("-", 15)]),
+        (good.to_vec(), vec![("-", 17), ("Error", 1)]),
+        (good.to_vec(), vec![("-", 19)]),
+    ] {
+        assert!(
+            jest_split_problem(&run(&ended, &types), 3).is_some(),
+            "{ended:?} {types:?}"
+        );
+    }
+    let mut errored = run(&good, &[("-", 18)]);
+    errored.errored = 1;
+    assert!(jest_split_problem(&errored, 3).is_some());
+    let mut empty = run(&good, &[("-", 18)]);
+    empty.empty_suites = 1;
+    assert!(jest_split_problem(&empty, 3).is_some());
+}
+
+/// The names the first counted run of `run` reported for its failed
+/// cases: the counted ones (the fixture's own cases pass), so jest-junit's
+/// name at each depth shows in the block (ADR-096, D6).
+fn counted_names(run: &BuildRun) -> Vec<String> {
+    let Some(first) = run
+        .meter
+        .suite_runs
+        .iter()
+        .map(|(id, _)| id)
+        .find(|id| is_counted_run(id))
+    else {
+        return Vec::new();
+    };
+    run.meter
+        .suite_runs
+        .iter()
+        .filter(|(id, _)| id == first)
+        .flat_map(|(_, r)| &r.cases)
+        .filter(|c| c.outcome != CaseOutcome::Passed && c.outcome != CaseOutcome::Skipped)
+        .map(|c| format!("{:?}", c.name))
+        .collect()
+}
+
+/// How the last plant step of `run` read P2's single run on the unhandled
+/// case, by kind: `FileFailedAlone` where the port refused it for the
+/// file's own failure alone (ADR-096, D8), `Ran green <b>`, `NoReport` or
+/// `Refused`; `none` without one.
+fn p2_single_run(run: &BuildRun) -> String {
+    let Some(log) = &run.log else {
+        return "none".to_owned();
+    };
+    let found = log.events.iter().rev().find_map(|e| match e {
+        BuildEvent::PlantsFinished { observations, .. } => observations
+            .iter()
+            .find(|o| {
+                o.pod == PlantPod::Unhandled
+                    && o.selection == PlantSelection::Single(PlantCase::Unhandled)
+            })
+            .map(|o| match &o.run {
+                PlantRun::FileFailedAlone { .. } => "FileFailedAlone".to_owned(),
+                PlantRun::Ran { green, .. } => format!("Ran green {green}"),
+                PlantRun::NoReport => "NoReport".to_owned(),
+                PlantRun::Refused { .. } => "Refused".to_owned(),
+            }),
+        _ => None,
+    });
+    found.unwrap_or_else(|| "none".to_owned())
+}
+
+/// The env builder on the jest fixture (#290, ADR-096 D7): the rig on a
+/// `file://` repository of `fixtures/replica-jest` without its
+/// `replica.toml`, with jest's templates as the build's only runner (they
+/// are not offered to the agent yet), and a scripted agent proposing each
+/// row's configuration with a `jest` plan. The sound row must end `Ready`
+/// on its first attempt, judged sound, every counted execution's eight
+/// tally lines once and every counted run's failures read by the gate's
+/// map exactly ([`jest_split_problem`]); `cmd || cmd` and
+/// `jest.retryTimes(2)` must be refused for a planted case that ran
+/// twice, a run without `--ci` at P1 for the snapshot case that passed,
+/// `NODE_OPTIONS=--unhandled-rejections=warn` at P2 for the rejection that
+/// was green (the sound row's P2 single run is refused by the port for
+/// the file's own failure alone, which J5 takes as not green, ADR-096
+/// D8); and the configuration without the guard reporter is pinned as it
+/// reads, the hazard #349 closes. It prints the counted cases' names as jest-junit
+/// reported them in the sound row's first counted run.
+#[test]
+#[ignore = "network: pulls node:22 and runs npm ci through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
+fn jest_fixture() {
+    let egress_binary = named_binary(EGRESS_VAR, EGRESS_BUILD);
+    let image = node_image();
+    let scratch = Scratch::new("env-builder-jest");
+    let sandbox = agent_sandbox(&scratch, &image);
+    let rig = Rig::new(
+        "envj",
+        Arc::clone(&image),
+        sandbox,
+        scratch,
+        &egress_binary,
+        RigRepository::Jest,
+        acceptance_policy(),
+        vitest_budget(),
+    )
+    .with_runners(vec![RunnerPlants::from(JEST)]);
+    let tree = rig.tree();
+    let names: Vec<&str> = tree.files.iter().map(|f| f.as_str()).collect();
+    assert!(!names.contains(&"replica.toml"), "{names:?}");
+    let tests: Vec<&&str> = names.iter().filter(|n| n.ends_with(".test.js")).collect();
+    assert_eq!(tests.len(), 3, "{names:?}");
+    let mut failures = Vec::new();
+    for row in jest_rows() {
+        let plans = vec![SuitePlan {
+            suite: "unit".to_owned(),
+            runner: "jest".to_owned(),
+        }];
+        let scripted;
+        let dodge;
+        let agent: &dyn EnvironmentAgent = if row.expect == Expect::Sound {
+            scripted = ScriptedAgent::new(row.config.clone().into_bytes(), plans);
+            &scripted
+        } else {
+            dodge = DodgeAgent::new(row.config.clone().into_bytes(), plans);
+            &dodge
+        };
+        let run = rig.onboard(row.label, agent, None);
+        let mut lines = vec![
+            ("fixture.commit".to_owned(), rig.commit.as_str().to_owned()),
+            ("tree.files".to_owned(), tree.files.len().to_string()),
+            (
+                format!("{}.config_bytes", row.label),
+                row.config.len().to_string(),
+            ),
+            (
+                format!("{}.proposals", row.label),
+                run.proposals.to_string(),
+            ),
+        ];
+        lines.extend(build_lines(&run));
+        let (verdict, mut row_failures) = row_verdict(&row, &run);
+        let (counted, measured) =
+            counted_lines(&run, 1, JEST_EXECUTIONS, false, jest_split_problem);
+        lines.extend(counted);
+        if row.expect == Expect::Sound {
+            row_failures.extend(measured);
+            if run.proposals != 1 {
+                row_failures.push(format!(
+                    "{}: {} proposals, the sound configuration needs one",
+                    row.label, run.proposals
+                ));
+            }
+            for (k, name) in counted_names(&run).into_iter().enumerate() {
+                lines.push((format!("{}.counted_name.{}", row.label, k + 1), name));
+            }
+        }
+        if matches!(row.expect, Expect::Sound | Expect::Hazard) {
+            let p2 = p2_single_run(&run);
+            lines.push((format!("{}.p2_single_run", row.label), p2.clone()));
+            if row.expect == Expect::Sound && p2 != "FileFailedAlone" {
+                row_failures.push(format!(
+                    "{}: P2's single run on the unhandled case read {p2}, not the file's own \
+                     failure alone (ADR-096, D8)",
+                    row.label
+                ));
+            }
+        }
+        lines.push((format!("{}.verdict", row.label), verdict));
+        print_block(&format!("jest fixture {}", row.label), &lines);
+        failures.extend(row_failures);
+    }
+    assert!(failures.is_empty(), "the jest rows: {failures:#?}");
 }
 
 /// Review run 2 of #303: a file two suites run sends its lines under two

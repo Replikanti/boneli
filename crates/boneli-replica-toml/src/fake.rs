@@ -71,9 +71,10 @@
 //! - `/fake/postgres`: a service; it is only started.
 //! - `/bin/rm`, `/bin/cat`, `/usr/bin/find`, the shim, and the shell with
 //!   the adapter's own scripts ([`PSQL_SCRIPT`], [`STAT_SCRIPT`], the
-//!   server lock's [`LOCK_SCRIPT`] and the session end after the data
-//!   steps, which answer only once a service was started in the pod and
-//!   take their faults from [`Knobs`] (ADR-092),
+//!   server lock's [`LOCK_SCRIPT`], the session end after the data
+//!   steps and the session end and state check after setup, which answer
+//!   only once a service was started in the pod and take their faults
+//!   from [`Knobs`] (ADR-092, ADR-094),
 //!   [`PLANT_SCRIPT`] over [`Knobs::workspace_files`], refusing any entry
 //!   at the path, [`PLANT_EMPTY_SCRIPT`] the same way path by path, and
 //!   the placement's [`PLACE_START`] and
@@ -122,7 +123,7 @@ use crate::pod::{
     PROBE_CREATE, PROBE_LOOK, PROBE_LOOK_ABSENT, PROBE_NOT_LEFT, PROBE_REMOVE, PROBE_START,
     PSQL_SCRIPT, READ_REGULAR, RESET_SCRIPT, RM, STAT_SCRIPT, Timer,
 };
-use crate::server_lock::{DATA_DIRECTORY, LOCK_SCRIPT, PROBE_NO_PROGRAM};
+use crate::server_lock::{DATA_DIRECTORY, LOCK_SCRIPT, PROBE_NO_PROGRAM, STATE_MESSAGE};
 use crate::template::{MATCH_ALL, name_from_pattern};
 
 /// The shim's path in the fake pods.
@@ -312,7 +313,20 @@ pub(crate) struct Knobs {
     /// The session end after the data steps ends with this exit instead
     /// (ADR-092, D4).
     pub(crate) session_end_exit: Option<i32>,
+    /// The session end and state check after setup ends with this exit
+    /// and this error instead, as the server's check refusing what setup
+    /// left (#329, ADR-094 D1); `TIMED_OUT` ends it at its wall limit.
+    pub(crate) after_setup_fails: Option<(i32, String)>,
+    /// The state check after the data steps ends with this exit and this
+    /// error instead (#329, ADR-094 D1); `TIMED_OUT` ends it at its wall
+    /// limit.
+    pub(crate) after_data_check_fails: Option<(i32, String)>,
 }
+
+/// An exit of [`Knobs::after_setup_fails`] and
+/// [`Knobs::after_data_check_fails`] that ends the exec at its wall limit
+/// instead of with a code.
+pub(crate) const TIMED_OUT: i32 = -1;
 
 /// A role name the workload chose, printed by a failing lock: the detail
 /// carries it escaped and cut, as any output.
@@ -353,6 +367,17 @@ fn result(code: i32, stdout: Vec<u8>, stderr: &str) -> ExecResult {
         status: ExitStatus::Code(code),
         stdout,
         stderr: stderr.as_bytes().to_vec(),
+        refusals: Refusals::none(),
+        throttled: false,
+    }
+}
+
+/// An exec its wall limit ended, with no output.
+fn timed_out() -> ExecResult {
+    ExecResult {
+        status: ExitStatus::TimedOut,
+        stdout: Vec::new(),
+        stderr: Vec::new(),
         refusals: Refusals::none(),
         throttled: false,
     }
@@ -947,15 +972,38 @@ impl FakeSandbox {
                     } else if sql.starts_with("SET statement_timeout")
                         && sql.contains(PROBE_NO_PROGRAM)
                     {
-                        match knobs.session_end_exit {
-                            Some(exit) => result(exit, Vec::new(), "ERROR: canceling statement"),
-                            None => result(0, Vec::new(), ""),
+                        match (knobs.session_end_exit, &knobs.after_data_check_fails) {
+                            (Some(exit), _) => {
+                                result(exit, Vec::new(), "ERROR: canceling statement")
+                            }
+                            (None, Some((TIMED_OUT, _))) => return Ok(timed_out()),
+                            (None, Some((exit, error))) => result(
+                                *exit,
+                                LOCK_PLANTED_NAME.as_bytes().to_vec(),
+                                &format!("{error} {LOCK_PLANTED_NAME}"),
+                            ),
+                            (None, None) => result(0, Vec::new(), ""),
+                        }
+                    } else if sql.starts_with("SET statement_timeout")
+                        && sql.contains(STATE_MESSAGE)
+                    {
+                        // After setup (ADR-094): only once a service runs.
+                        match (&knobs.after_setup_fails, pod.serving) {
+                            (_, false) => result(2, Vec::new(), "psql: error: connection refused"),
+                            (Some((TIMED_OUT, _)), true) => return Ok(timed_out()),
+                            (Some((exit, error)), true) => result(
+                                *exit,
+                                LOCK_PLANTED_NAME.as_bytes().to_vec(),
+                                &format!("{error} {LOCK_PLANTED_NAME}"),
+                            ),
+                            (None, true) => result(0, Vec::new(), ""),
                         }
                     } else {
                         result(3, Vec::new(), "unknown SQL")
                     }
                 } else if script == LOCK_SCRIPT {
-                    let wanted = args.get(6).map(String::as_str) == Some(DATA_DIRECTORY);
+                    let wanted =
+                        args.len() == 10 && args.last().map(String::as_str) == Some(DATA_DIRECTORY);
                     match (&knobs.lock_fails, pod.serving, wanted) {
                         (_, _, false) => result(3, Vec::new(), "unknown SQL"),
                         (_, false, _) => result(2, Vec::new(), "psql: error: connection refused"),

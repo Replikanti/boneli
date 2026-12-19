@@ -3924,10 +3924,12 @@ pub mod git {
     /// `files` lists a checkout's tree: the fixture's file is in the
     /// base's list and its missing path is not, a file an applied diff
     /// adds is in the new checkout's list and nothing else changed, the
-    /// other entries are the same in both and name no listed file, and
-    /// each list is in strictly ascending byte order (ADR-072, D13: the
+    /// other entries are the same in both and name no listed file, the
+    /// links are the same in both and among the other entries, and each
+    /// list is in strictly ascending byte order (ADR-072, D13: the
     /// builder puts its blocks into the files of this list and refuses a
-    /// test name among the other entries).
+    /// test name among the other entries; ADR-096, D6: a link only for a
+    /// runner that runs one).
     fn files_list_the_tree<G: Git>(
         r: &Repository<G>,
         edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
@@ -3965,7 +3967,31 @@ pub mod git {
                     )
                 },
             )?;
+            let links = &listed.links;
+            ensure(
+                links.windows(2).all(|w| w[0].as_bytes() < w[1].as_bytes())
+                    && links.iter().all(|l| others.contains(l)),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "{which} links are not strictly ascending or not among the other entries: \
+                         {links:?}"
+                    )
+                },
+            )?;
         }
+        ensure(
+            listed_before.links == listed_now.links,
+            PORT,
+            clause,
+            || {
+                format!(
+                    "a diff that adds a file changed the links from {:?} to {:?}",
+                    listed_before.links, listed_now.links
+                )
+            },
+        )?;
         ensure(
             listed_before.others == listed_now.others,
             PORT,

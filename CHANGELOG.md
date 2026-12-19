@@ -2991,6 +2991,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   pods and kept in a plain `Agent` pod, and that the runner's server
   reports the settings main's start gave; the replicas' driver prints
   each pod's start-to-healthy time.
+- The data role leaves nothing on the database server outside the
+  template (#329, ADR-094, accepted): in every pod ADR-092 locks, one new
+  exec right after the scratch reset that follows setup, and ADR-092's
+  exec after the data steps, end every other client session and then run
+  `server_lock::state_check`, which refuses, as `Data` of the workload, a
+  setting of the data role's own (also `IN DATABASE`), a database other
+  than the seed (none after setup), an object the role owns in another
+  database (a large object or default privileges in `postgres` or
+  `template1`) and a prepared transaction, and a database at half of
+  either freeze age, naming the five counts, after waiting until no
+  other process is attached to a database. Both execs pin `search_path`.
+  The seed database's own settings pass. ADR-092's lock now also turns
+  autovacuum off for the server's life (`ALTER SYSTEM`, a reload and a
+  wait until no autovacuum process is left, then a read-back), so
+  autoanalyze never runs the data role's index expressions after a
+  check (review run 1 of PR #345); the runs' copies have no autovacuum
+  either.
+  `verifier::gates_end_to_end` gains two fixes that set the data role's
+  `application_name` default from setup and from a data step, which the
+  suite reads as a preload; each fails the job in pod F with no run there
+  (175 `Verify` pods). The new `replica::server_state` plants eleven
+  kinds of server state in real pods, the replicas' driver classifies the new
+  exec as `server check` and prints the main pod's three server execs
+  against the 1.28 s line.
 
 - `boneli-cli` with the binary `boneli` (ADR-093, #32 part 1) and its
   first command, `boneli check --config <file>`: it reads the
@@ -3164,6 +3188,38 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   which fail closed; the index compared byte for byte, extensions
   included); the contract source gains a later commit on branch `later`,
   tagged, and a bare clone made before it.
+- jest's plant templates for the environment builder, part 2 of #290
+  (ADR-096, accepted; amends ADR-072 D7 and D13): `boneli_app::JEST`
+  (CommonJS through `require("@jest/globals")`; its counted cases fail
+  by ADR-096 D2's rows, 2 assertions, 1 per-test timeout and 3 others
+  per execution), jest's default `testMatch` as test names with jest's
+  stem `?(*.)+(spec|test)` and per-runner discovery rules
+  (`dot_names`; `links`, whether a symlink or a gitlink with a test name
+  is a test file, which jest's haste map never runs; `haste`, jest's
+  crawl, `boneli_app::haste_lists`: no file below a `.git`, `.hg` or
+  `.sl` directory and none whose name holds no `.`, so a file named a `.`
+  and its extension alone, which native `find` lists under any `haste`
+  key, is a test file; on `PlantTemplates` and `RunnerPlants`), `Git::files` listing the
+  symlinks and gitlinks apart (`TreeFiles::links`, checked by the clause
+  `files-list-the-tree`), and
+  `ReportNames`, the form a runner's report names a case in (jest-junit's
+  `a b name` with a leading space at the top level), by which the
+  builder writes counted names, finds and selects planted cases and keeps
+  them out of a repository's counts. `JEST` is not in `PLANT_TEMPLATES`
+  until #349 decides how the builder proves an agent's jest
+  configuration carries ADR-077 D4's guard. A P2 single run that the
+  port refused because its report held only the runner's own failure of
+  the file (jest ends the worker of a file whose passing case left a
+  rejection) is the planted run `FileFailedAlone`, which J5 takes as not
+  green for P2's single case only (ADR-096 D8); the port's verdict and
+  the fix gate are unchanged. The in-memory replica gets jest's shape
+  (`UnhandledShape::FileAlone`). Acceptance:
+  `agent::env_builder::jest_fixture` on the jest fixture in
+  `oci-acceptance` (the sound configuration `Ready` on attempt 1; `cmd ||
+  cmd`, `jest.retryTimes(2)`, no `--ci` and
+  `NODE_OPTIONS=--unhandled-rejections=warn` each refused by its rule;
+  the configuration without the guard pinned `Ready`, the hazard #349
+  closes).
 
 ### Changed
 
@@ -3172,6 +3228,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `ClaudeCodeConfig.environment` is `pods: Pods` (ADR-098 D1):
   `Pods::Own(Environment)` keeps the adapter's own pods as before;
   `BuilderConfig` is unchanged.
+- The build log format goes to version 3 (ADR-096, D8): it adds the
+  planted run `{"kind":"FileFailedAlone","detail":s}`, and a version 1
+  or 2 log is refused by its version.
 
 - `replica-acceptance` jobs may take 180 minutes (120 before): Cal.diy
   took 46.5 to 86.3 minutes with ADR-091's per-fix probe cases (#314).
