@@ -53,8 +53,14 @@ ADR-099 D4.
    whole; the log stored.
 5. **job**: an egress session of its own; the triage job through
    `ReplicaJobPods` (ADR-098), whose pods take the first container's image
-   `Env` overlaid with `[agent] environment`; its log stored. A job pod
-   the adapter leaves open fails the run as the host's.
+   `Env` overlaid with `[agent] environment`; its log stored. A pod whose
+   open fails after it was made (`agent_environment`: a database copy
+   the workload broke) is closed before the open returns, since the
+   adapter never gets its sandbox, and fails the run with that error's
+   origin, which `ReplicaJobPods` keeps because the adapter hands the run
+   only its text (ADR-087). Every job pod the adapter leaves open is
+   closed before the session ends (never a session ended under a live
+   pod) and fails the run as the host's.
 6. **cleanup**, on every path: the prepared layer and the binary's are
    released (#232: room in the total budget comes back only through
    `release`), and the host's part ends (the git root removed, D2). Each
@@ -136,19 +142,25 @@ to a multiple of 64 MiB; the processes, 2 × the larger `pids.peak`. The
 margin covers a real model's longer sessions, which T11's scripted ones
 do not reach.
 
-Measured in `oci-acceptance` run 50419224597 (2026-12-19), job pods
-triage, fix and environment:
+Measured in two `oci-acceptance` runs on 2026-12-19, run 50419224597
+(an earlier head of the PR, 7e87694) and run 50434766751 (61b7020,
+whose T11 code is the same), job pods triage, fix and environment:
 
-| Leg | `memory.peak` (bytes) | `pids.peak` |
-| --- | --- | --- |
-| x86_64 | 132,702,208 / 139,972,608 / 133,398,528 | 19 / 18 / 13 |
-| arm64 | 137,781,248 / 144,744,448 / 137,883,648 | 19 / 19 / 14 |
+| Run | Leg | `memory.peak` (bytes) | `pids.peak` |
+| --- | --- | --- | --- |
+| 50419224597 | x86_64 | 132,702,208 / 139,972,608 / 133,398,528 | 19 / 18 / 13 |
+| 50419224597 | arm64 | 137,781,248 / 144,744,448 / 137,883,648 | 19 / 19 / 14 |
+| 50434766751 | x86_64 | 132,300,800 / 139,780,096 / 133,074,944 | 34 / 19 / 28 |
+| 50434766751 | arm64 | 137,162,752 / 146,071,552 / 182,484,992 | 19 / 18 / 14 |
 
-Memory: 144,744,448 × 1.5 = 217,116,672, rounded up to 4 × 64 MiB =
-268,435,456 bytes. Processes: 2 × 19 = 38. An agent pod of Documenso
-then gets 4,294,967,296 + 268,435,456 = 4,563,402,752 bytes and
-1,024 + 38 = 1,062 processes; one of Cal.diy 8,589,934,592 + 268,435,456
-= 8,858,370,048 bytes and 1,062 processes. The live M0 run prints its
+The same scripted jobs vary between runs (the triage pod's processes 19
+and 34 on x86_64, the environment pod's memory 137,883,648 and
+182,484,992 bytes on arm64), so the rule takes the larger of each over
+both runs. Memory: 182,484,992 × 1.5 = 273,727,488, rounded up to
+5 × 64 MiB = 335,544,320 bytes. Processes: 2 × 34 = 68. An agent pod of
+Documenso then gets 4,294,967,296 + 335,544,320 = 4,630,511,616 bytes
+and 1,024 + 68 = 1,092 processes; one of Cal.diy 8,589,934,592 +
+335,544,320 = 8,925,478,912 bytes and 1,092 processes. The live M0 run prints its
 job pod's peaks too (`docs/agent-claude-code.md`); a peak there above
 the share's margin means a new measurement, not a silent raise.
 
@@ -158,17 +170,32 @@ In the probe pod's first container, under the shim with the `egress`
 forward, as claude's own commands run (no `--relay-output`), three
 `/usr/bin/curl` commands of at most 10 s each:
 
-1. `--noproxy '*'` to `https://example.com/` must fail as a transfer
-   that could not connect (curl's codes 5, 6, 7, 28, 35 and 56): the pod
-   has no network of its own.
-2. Through the egress (`--proxy http://127.0.0.1:<port>`) to the same
-   host must fail the same way, and the session's log must hold a
-   `refused` record of `example.com` port 443 (ADR-006 D8's format).
+1. `--noproxy '*'` to `https://1.1.1.1/` must fail to connect, curl's
+   exit 7 and no other: the pod has no network of its own. An address
+   literal, because every pod's `resolv.conf` names no server
+   (`boneli-sandbox-linux`'s `names.rs`), so a request by name fails its
+   lookup (exit 6) whether or not the pod has a route out, and a failed
+   lookup proves nothing. 1.1.1.1 is a public anycast address that
+   answers TLS on 443 with a certificate for the address, so a pod with
+   a route out connects (exit 0; measured on the dev host, also for
+   8.8.8.8 and 9.9.9.9), while a network namespace with loopback alone
+   gives `ENETUNREACH` at once (exit 7; measured under `unshare -rn`, for
+   IPv4 and IPv6 literals). A timeout (28), a failed handshake (35) or
+   any other exit fails the run: each can come from a pod with a network
+   whose path is merely slow or filtered. Without a network the probe
+   sends nothing to that address.
+2. Through the egress (`--proxy http://127.0.0.1:<port>`) to
+   `example.com` must get the egress's `403` to the `CONNECT`, curl's
+   exit 56 and no other, and the session's log must hold a `refused`
+   record of `example.com` port 443 (ADR-006 D8's format).
 3. The control: through the egress to `api.anthropic.com` must open the
    tunnel (`%{http_connect}` 200). Without it the two refusals prove
    nothing: a pod whose proxy is broken refuses everything.
 
-`example.com` because it is reserved (RFC 2606) and on no allowlist.
+`example.com` because it is reserved (RFC 2606) and on no allowlist; the
+egress resolves names itself, so the proxied request may name one. The
+end-to-end test (D10) runs the direct command on the host as well, which
+has a network, and requires that it does not hold there.
 A first container without curl (exit 127 or 126) fails the probe as the
 workload's: the replica's image must carry it, as the shipped ones' do.
 
@@ -201,8 +228,20 @@ ADR-099 D4's two gaps are closed in the loader, so `boneli check` and
 2. A playbook directory or file that carries `system.posix_acl_access`
    or `system.posix_acl_default` is refused in either layout: an ACL
    with named entries lets another user read, or write, behind modes
-   0750/0640 (`boneli_sys::fs::posix_acl_names`, read on the opened
-   descriptor).
+   0750/0640. So is one that carries `system.nfs4_acl` or
+   `system.cifs_acl`: NFSv4 and CIFS clients answer the POSIX names with
+   `EOPNOTSUPP` and keep their ACLs under these, for every file, so the
+   loader cannot tell which uids such an ACL admits
+   (`boneli_sys::fs::acl_names`, read on the opened descriptor). And so
+   is one on a network or FUSE file system by its `fstatfs` type (NFS,
+   SMB, CIFS, SMB2/3, NCP, FUSE, 9p, Ceph, AFS, kAFS, Coda, Lustre, GPFS;
+   the magic numbers `boneli-data-postgres` refuses a dump on, ADR-056
+   D2, without the stacking types): there a server or a daemon decides
+   who reads a file, by rules the mode bits and those names need not
+   show (a FUSE daemon without `default_permissions` checks nothing the
+   kernel sees). Fail closed: a type or an attribute that cannot be read
+   is a refusal too. The alternative, the NFSv4 and CIFS names alone,
+   would still pass a FUSE or 9p mount whose server refuses nothing.
 
 ### D10. The run on a fake API
 
@@ -223,9 +262,11 @@ runs it in the CLI step.
 
 - The M0 demo is one command on a prepared host (`docs/cli.md`, "The
   M0 demo by hand"). Its cost is bounded by the configuration: `haiku`,
-  10 turns, 250,000 µUSD per job, at most three attempts, so 750,000 µUSD
-  and a quarter of the dollar for the turn in which claude passes its
-  cap; each live triage so far charged 660 to 1,149 µUSD (ADR-053).
+  10 turns, one triage job, which is one claude exec with no retry in
+  the run or the adapter, capped at 250,000 µUSD (`--max-budget-usd
+  0.25`), so 250,000 µUSD plus what claude charges in the one turn in
+  which it passes the cap; each live triage so far charged 660 to 1,149
+  µUSD (ADR-053).
 - A replica's first image must carry `/usr/bin/curl`, or the probe fails.
 - The run needs the first container's image twice (the seal and the
   prepare); the second pull is warm.
@@ -267,6 +308,14 @@ layers' disk after the release recorded on the PR.
 
 ## Record
 
+- 2026-12-19, review run 1 of the PR: the direct probe's request by
+  name failed its lookup (exit 6) in every pod, so it held with or
+  without a network; now an address literal and exit 7 alone (D7). A job
+  pod whose environment failed was left open, blamed on the host and
+  kept the prepared layer from its release; now closed with its
+  origin (D1). NFSv4 and CIFS ACLs passed the POSIX-only ACL check; now
+  refused with network and FUSE file systems (D9). D6 re-derived from a
+  second `oci-acceptance` run (QA).
 - 2026-12-18, the end-to-end host test (D10) on the dev host (x86_64):
   the run held in 89 s (seal 52.0 s, fetch 0.1 s, prepare 30.4 s, open
   2.2 s, baseline 0.4 s, probe 0.3 s, job 3.4 s; the seal and the

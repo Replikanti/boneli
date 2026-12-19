@@ -68,9 +68,13 @@ user owns, or reached through a symlink that user owns, could be
 renamed away and replaced by the runner with a tree of its own, which
 would then load as runner-owned. A playbook directory or file that
 carries an ACL (`system.posix_acl_access` or
-`system.posix_acl_default`) is refused in either layout, since an ACL
-can let another user read the texts behind modes 0750 and 0640. The
-first entry that breaks a rule is named.
+`system.posix_acl_default`, or a network file system's
+`system.nfs4_acl` or `system.cifs_acl`) is refused in either layout,
+since an ACL can let another user read the texts behind modes 0750 and
+0640, and so is one on a network or FUSE file system (NFS, SMB/CIFS,
+FUSE, 9p, Ceph, AFS, Coda, Lustre, GPFS, NCP), whose server or daemon
+decides who reads it whatever the mode bits say: keep the playbooks on
+a local file system. The first entry that breaks a rule is named.
 
 Or owned by the runner's user, here `boneli`, which may then edit them:
 

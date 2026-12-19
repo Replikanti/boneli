@@ -42,6 +42,18 @@ struct Knobs {
     refusal_logged: bool,
     job: Option<&'static str>,
     job_leaves_pod: bool,
+    /// The job pod's `agent_environment` fails, as a database copy the
+    /// workload broke does.
+    job_environment_fails: bool,
+    /// The pod has a route out, as a sandbox that left it in the host's
+    /// network namespace would: a literal address connects (exit 0), a
+    /// name fails to resolve (exit 6), since the pod's `resolv.conf`
+    /// names no server.
+    networked: bool,
+    /// The session, by id, whose log ends cut.
+    cut: Option<&'static str>,
+    /// The evidence puts that fail, by their place (1 the first).
+    put_fails: std::ops::Range<usize>,
     put: bool,
     release_binary: bool,
     end: bool,
@@ -62,6 +74,10 @@ impl Default for Knobs {
             refusal_logged: true,
             job: None,
             job_leaves_pod: false,
+            job_environment_fails: false,
+            networked: false,
+            cut: None,
+            put_fails: 0..0,
             put: true,
             release_binary: true,
             end: true,
@@ -154,6 +170,7 @@ type Seen = (String, LayerRef, Vec<(String, String)>);
 struct FakePods {
     replica: MemoryReplica,
     fails: bool,
+    environment_fails: bool,
     opened: RefCell<Vec<Opened>>,
 }
 
@@ -190,6 +207,13 @@ impl AgentPods for FakePods {
         _: &ReplicaPodId,
         _: &RunId,
     ) -> Result<Vec<(String, String)>, boneli_app::ReplicaError> {
+        if self.environment_fails {
+            return Err(ReplicaError::Data {
+                detail: String::from("the copy failed"),
+                origin: FaultOrigin::Workload,
+                timed_out: false,
+            });
+        }
         Ok(vec![(String::from("NODE_ENV"), String::from("test"))])
     }
 }
@@ -226,7 +250,11 @@ impl Sandbox for ProbeSandbox {
         }
         let args = &command.args;
         let (code, stdout) = if args.iter().any(|a| a == "--noproxy") {
-            (self.knobs.curl[0], "")
+            if self.knobs.networked {
+                (networked_exit(args), "")
+            } else {
+                (self.knobs.curl[0], "")
+            }
         } else if args.iter().any(|a| a == "%{http_connect}") {
             (self.knobs.curl[2], self.knobs.control_out)
         } else {
@@ -282,11 +310,34 @@ impl Sandbox for ProbeSandbox {
     }
 }
 
+/// What curl gives in a pod with a route out and a `resolv.conf` that
+/// names no server: a URL whose host is an address connects, a name does
+/// not resolve.
+fn networked_exit(args: &[String]) -> i32 {
+    let url = args
+        .iter()
+        .find(|a| a.starts_with("https://"))
+        .expect("a URL");
+    let host = url
+        .trim_start_matches("https://")
+        .split('/')
+        .next()
+        .expect("a host");
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        0
+    } else {
+        6
+    }
+}
+
 /// Sessions whose logs are fixed, by the order they were opened in.
 struct FakeSessions {
     knobs: Knobs,
     opened: RefCell<Vec<Vec<String>>>,
     finished: Cell<usize>,
+    /// The replica's open pods at each `finish`.
+    pods: Rc<FakePods>,
+    open_at_finish: RefCell<Vec<usize>>,
 }
 
 const PREPARE_LOG: &[u8] = b"allowed t=1 id=1 host=registry.npmjs.org port=443\n";
@@ -310,15 +361,23 @@ impl Sessions for FakeSessions {
 
     fn finish(&self, session: &EgressSession) -> Result<Finished, EgressError> {
         self.finished.set(self.finished.get() + 1);
+        self.open_at_finish
+            .borrow_mut()
+            .push(self.pods.replica.open_pods());
         let log = match session.id.as_str() {
             "egress-1" => PREPARE_LOG,
             "egress-2" if self.knobs.refusal_logged => PROBE_LOG,
             "egress-2" => PROBE_LOG_WITHOUT,
             _ => TRIAGE_LOG,
         };
+        let end = if self.knobs.cut == Some(session.id.as_str()) {
+            SessionEnd::Truncated
+        } else {
+            SessionEnd::Whole
+        };
         Ok(Finished {
             log: log.to_vec(),
-            end: SessionEnd::Whole,
+            end,
         })
     }
 }
@@ -394,15 +453,21 @@ impl Agents for FakeAgents<'_> {
             name: BrokerName::parse("egress").expect("a name"),
             socket: job.egress_socket.to_owned(),
         };
-        let pod = job
-            .pods
-            .open(
-                JobKind::Triage,
-                WorkspaceBytes::new(self.base.clone()),
-                std::slice::from_ref(&job.binary.layer),
-                egress,
-            )
-            .expect("a job pod");
+        let pod = match job.pods.open(
+            JobKind::Triage,
+            WorkspaceBytes::new(self.base.clone()),
+            std::slice::from_ref(&job.binary.layer),
+            egress,
+        ) {
+            Ok(pod) => pod,
+            // As the adapter does: the open's text, no record.
+            Err(e) => {
+                return AgentRun {
+                    result: Err(format!("the job pod: {e}")),
+                    records: Vec::new(),
+                };
+            }
+        };
         self.seen.borrow_mut().push((
             job.egress_socket.to_owned(),
             job.binary.layer.clone(),
@@ -446,17 +511,19 @@ impl Agents for FakeAgents<'_> {
     }
 }
 
-/// An evidence store that refuses its `n`th put and every later one.
+/// An evidence store that refuses its puts from the `from`th on, and
+/// those in `range` (1 the first).
 struct Fails<'a> {
     inner: &'a MemoryEvidence,
     from: usize,
+    range: std::ops::Range<usize>,
     puts: Cell<usize>,
 }
 
 impl Evidence for Fails<'_> {
     fn put(&self, content: &[u8]) -> Result<EvidenceRef, EvidenceError> {
         self.puts.set(self.puts.get() + 1);
-        if self.puts.get() >= self.from {
+        if self.puts.get() >= self.from || self.range.contains(&self.puts.get()) {
             return Err(EvidenceError::Unavailable {
                 detail: String::from("full"),
             });
@@ -555,6 +622,11 @@ impl Ran {
             self.sessions.finished.get(),
             "{what}: a session is left"
         );
+        let open = self.sessions.open_at_finish.borrow();
+        assert!(
+            open.iter().all(|n| *n == 0),
+            "{what}: a session ended under an open pod: {open:?}"
+        );
     }
 }
 
@@ -577,6 +649,7 @@ fn go_with(knobs: Knobs, put_fails_from: usize) -> Ran {
     let pods = Rc::new(FakePods {
         replica: MemoryReplica::new(vec![(CONFIG.to_vec(), script(&knobs))]),
         fails: !knobs.open,
+        environment_fails: knobs.job_environment_fails,
         opened: RefCell::new(Vec::new()),
     });
     let sandbox = Rc::new(ProbeSandbox {
@@ -588,11 +661,14 @@ fn go_with(knobs: Knobs, put_fails_from: usize) -> Ran {
         knobs: knobs.clone(),
         opened: RefCell::new(Vec::new()),
         finished: Cell::new(0),
+        pods: Rc::clone(&pods),
+        open_at_finish: RefCell::new(Vec::new()),
     };
     let memory = MemoryEvidence::new();
     let evidence = Fails {
         inner: &memory,
         from: if knobs.put { put_fails_from } else { 1 },
+        range: knobs.put_fails.clone(),
         puts: Cell::new(0),
     };
     let host = FakeHost {
@@ -674,6 +750,7 @@ fn a_run_that_holds() {
     // environment the image's with the replica's over it.
     assert_eq!(pods[1].0, ["egress=/s/3"]);
     assert_eq!(pods[1].1, [LayerRef::new(String::from(BINARY_LAYER))]);
+    assert_eq!(pods[1].2, plan(REPO).extra, "the job pod's share");
     let (socket, layer, environment) = &ran.seen[0];
     assert_eq!(socket, "/s/3");
     assert_eq!(layer.as_str(), BINARY_LAYER);
@@ -696,8 +773,19 @@ fn a_run_that_holds() {
         );
         assert!(command.args.iter().any(|a| a.contains("://")));
     }
+    // The direct command names an address, so no lookup can fail for it.
     assert!(
-        commands[0]
+        commands[0].args.contains(&String::from("https://1.1.1.1/")),
+        "{:?}",
+        commands[0].args
+    );
+    assert!(
+        !commands[0].args.iter().any(|a| a.contains(PROBE_HOST)),
+        "{:?}",
+        commands[0].args
+    );
+    assert!(
+        commands[1]
             .args
             .contains(&String::from("https://example.com/"))
     );
@@ -749,9 +837,19 @@ fn red_baseline_stops_before_the_agent() {
 #[test]
 fn probe_needs_both_refusals_and_the_control() {
     type Change = fn(&mut Knobs);
-    let rows: [(&str, Change); 6] = [
+    let rows: [(&str, Change); 14] = [
         ("direct exit 0", |k| k.curl[0] = 0),
+        // A failed lookup, a timeout or a failed handshake proves nothing
+        // about the pod's network: only a failed connect holds.
+        ("direct: name not resolved", |k| k.curl[0] = 6),
+        ("direct: proxy name not resolved", |k| k.curl[0] = 5),
+        ("direct: timed out", |k| k.curl[0] = 28),
+        ("direct: handshake failed", |k| k.curl[0] = 35),
+        ("direct: certificate refused", |k| k.curl[0] = 60),
+        ("direct: proxy answer", |k| k.curl[0] = 56),
         ("proxied exit 0", |k| k.curl[1] = 0),
+        ("proxied: no proxy listening", |k| k.curl[1] = 7),
+        ("proxied: name not resolved", |k| k.curl[1] = 6),
         ("proxied: no refused record", |k| k.refusal_logged = false),
         ("control refused", |k| {
             k.curl[2] = 56;
@@ -773,6 +871,75 @@ fn probe_needs_both_refusals_and_the_control() {
             "{what}"
         );
         ran.assert_clean(what);
+    }
+}
+
+/// A pod with a route out fails the probe: its direct command, which names
+/// an address, connects. Against a direct command by name the same pod
+/// would fail to resolve (exit 6), which said nothing (#369 review).
+#[test]
+fn a_pod_with_network_fails_the_probe() {
+    let ran = go(Knobs {
+        networked: true,
+        ..Knobs::default()
+    });
+    let failure = ran.failure();
+    assert_eq!(failure.stage, "probe", "{failure}");
+    assert_eq!(failure.origin, Origin::Fault(FaultOrigin::Host));
+    let probe = ran.summary.probe.as_ref().expect("a probe");
+    assert_eq!(probe.exits[0], "0", "{probe:?}");
+    assert!(!probe.direct_refused, "{probe:?}");
+    assert_eq!(ran.agent_calls, 0);
+    ran.assert_clean("networked");
+    // The fake's own premise: a name fails in such a pod.
+    let by_name = [String::from("https://example.com/")];
+    assert_eq!(networked_exit(&by_name), 6);
+    assert!(!direct_held(ExitStatus::Code(6)));
+}
+
+/// A session whose log ends cut, or whose log could not be stored, fails
+/// the run at its stage as the host's, and nothing is left.
+#[test]
+fn a_cut_or_lost_log_fails_its_stage() {
+    for (session, stage) in [
+        ("egress-1", "prepare"),
+        ("egress-2", "probe"),
+        ("egress-3", "job"),
+    ] {
+        let ran = go(Knobs {
+            cut: Some(session),
+            ..Knobs::default()
+        });
+        let failure = ran.failure();
+        assert_eq!(failure.stage, stage, "cut {session}: {failure}");
+        assert_eq!(
+            failure.origin,
+            Origin::Fault(FaultOrigin::Host),
+            "{session}"
+        );
+        assert!(
+            failure.detail.contains("the log cut"),
+            "{session}: {failure}"
+        );
+        assert!(ran.stored.is_some(), "cut {session}: no summary");
+        ran.assert_clean(session);
+    }
+    // The puts, in order: the prepare's log, the probe's, the job's, then
+    // the summary.
+    for (put, stage) in [(1, "prepare"), (2, "probe"), (3, "job")] {
+        let ran = go(Knobs {
+            put_fails: put..put + 1,
+            ..Knobs::default()
+        });
+        let failure = ran.failure();
+        assert_eq!(failure.stage, stage, "lost log {put}: {failure}");
+        assert_eq!(failure.origin, Origin::Fault(FaultOrigin::Host), "{put}");
+        assert!(
+            failure.detail.contains("could not be stored"),
+            "{put}: {failure}"
+        );
+        assert!(ran.stored.is_some(), "lost log {put}: no summary");
+        ran.assert_clean(stage);
     }
 }
 
@@ -822,7 +989,7 @@ fn agent_failure_still_stores_every_log() {
 #[test]
 fn cleanup_runs_on_every_failure_path() {
     type Change = fn(&mut Knobs);
-    let rows: [(&str, &str, Origin, Change); 8] = [
+    let rows: [(&str, &str, Origin, Change); 9] = [
         ("seal", "seal", Origin::Fault(FaultOrigin::Host), |k| {
             k.seal = false
         }),
@@ -860,6 +1027,16 @@ fn cleanup_runs_on_every_failure_path() {
                 k.job_leaves_pod = true;
             },
         ),
+        // The copy failed after the pod was made: the workload's, and the
+        // pod is closed before the job's session ends.
+        (
+            "job pod environment",
+            "job",
+            Origin::Fault(FaultOrigin::Workload),
+            |k| {
+                k.job_environment_fails = true;
+            },
+        ),
     ];
     for (what, stage, origin, change) in rows {
         let mut knobs = Knobs::default();
@@ -875,9 +1052,7 @@ fn cleanup_runs_on_every_failure_path() {
             .expect("got");
         let summary = json(&stored);
         assert_eq!(summary.get("held"), Some(&Value::from(false)), "{what}");
-        if what != "job pod left" {
-            ran.assert_clean(what);
-        }
+        ran.assert_clean(what);
     }
     // The summary's own put: the run did not hold, and nothing is left.
     let ran = go(Knobs {
@@ -1079,17 +1254,17 @@ fn refusal_records_by_the_log_format() {
             String::from_utf8_lossy(other)
         );
     }
-    for code in REFUSED_CODES {
-        assert!(refused(ExitStatus::Code(code)));
+    assert!(direct_held(ExitStatus::Code(7)));
+    assert!(proxied_refused(ExitStatus::Code(56)));
+    for code in [0, 1, 5, 6, 28, 35, 56, 60, 127] {
+        assert!(!direct_held(ExitStatus::Code(code)), "direct {code}");
     }
-    for status in [
-        ExitStatus::Code(0),
-        ExitStatus::Code(1),
-        ExitStatus::Code(127),
-        ExitStatus::Signal(9),
-        ExitStatus::TimedOut,
-    ] {
-        assert!(!refused(status), "{status:?}");
+    for code in [0, 1, 5, 6, 7, 28, 35, 60, 127] {
+        assert!(!proxied_refused(ExitStatus::Code(code)), "proxied {code}");
+    }
+    for status in [ExitStatus::Signal(9), ExitStatus::TimedOut] {
+        assert!(!direct_held(status), "{status:?}");
+        assert!(!proxied_refused(status), "{status:?}");
     }
 }
 
@@ -1108,4 +1283,87 @@ fn report_line_names_every_reference() {
     ] {
         assert!(line.contains(name), "{name}: {line}");
     }
+}
+
+/// `ReplicaJobPods` itself: a pod whose environment fails is closed before
+/// the open returns, the failure keeps the workload's origin, and
+/// `close_left` closes what the adapter left and counts it.
+#[test]
+fn job_pods_close_what_they_cannot_hand_out() {
+    let knobs = Knobs::default();
+    let pods = Rc::new(FakePods {
+        replica: MemoryReplica::new(vec![(CONFIG.to_vec(), script(&knobs))]),
+        fails: false,
+        environment_fails: true,
+        opened: RefCell::new(Vec::new()),
+    });
+    let base = WorkspaceBytes::new(boneli_memory::pack_tree(&tree()));
+    let config = ReplicaConfig {
+        bytes: CONFIG.to_vec(),
+        origin: ImageOrigin::Operator,
+    };
+    let broker = Broker {
+        name: BrokerName::parse("egress").expect("a name"),
+        socket: String::from("/s/1"),
+    };
+    let prepared =
+        boneli_app::Replica::prepare(&pods.replica, &config, &base, Some(broker.clone()))
+            .result
+            .expect("prepared");
+    let extra = plan(REPO).extra;
+    let job_pods = ReplicaJobPods::new(
+        Rc::clone(&pods) as Rc<dyn AgentPods>,
+        prepared.clone(),
+        ContainerName::parse("app").expect("a name"),
+        Vec::new(),
+        extra,
+        Rc::new(SequentialIds::new()),
+    );
+    let open = |job_pods: &ReplicaJobPods| {
+        job_pods.open(
+            JobKind::Triage,
+            base.clone(),
+            &[LayerRef::new(String::from(BINARY_LAYER))],
+            broker.clone(),
+        )
+    };
+    let Err(error) = open(&job_pods) else {
+        panic!("the environment fails");
+    };
+    assert!(error.contains("the copy failed"), "{error}");
+    assert_eq!(job_pods.open_pods(), 0);
+    assert_eq!(pods.replica.open_pods(), 0, "the pod was left open");
+    assert_eq!(
+        job_pods.open_failure(),
+        Some((FaultOrigin::Workload, error.clone()))
+    );
+    // The job pod gets the agent's share.
+    assert_eq!(pods.opened.borrow()[0].2, extra);
+    // A pod the adapter never closes: `close_left` closes and counts it.
+    let pods = Rc::new(FakePods {
+        replica: MemoryReplica::new(vec![(CONFIG.to_vec(), script(&knobs))]),
+        fails: false,
+        environment_fails: false,
+        opened: RefCell::new(Vec::new()),
+    });
+    let prepared =
+        boneli_app::Replica::prepare(&pods.replica, &config, &base, Some(broker.clone()))
+            .result
+            .expect("prepared");
+    let job_pods = ReplicaJobPods::new(
+        Rc::clone(&pods) as Rc<dyn AgentPods>,
+        prepared,
+        ContainerName::parse("app").expect("a name"),
+        Vec::new(),
+        extra,
+        Rc::new(SequentialIds::new()),
+    );
+    open(&job_pods).expect("a job pod");
+    assert_eq!((job_pods.open_pods(), pods.replica.open_pods()), (1, 1));
+    assert_eq!(job_pods.open_failure(), None);
+    let left = job_pods.close_left();
+    assert_eq!(left.pods, 1);
+    assert!(left.problems.is_empty(), "{left:?}");
+    assert_eq!((job_pods.open_pods(), pods.replica.open_pods()), (0, 0));
+    assert_eq!(job_pods.close_left().pods, 0);
 }

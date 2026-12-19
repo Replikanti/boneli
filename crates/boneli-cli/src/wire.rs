@@ -60,12 +60,12 @@ pub const GIT_BINARY: &str = "/usr/bin/git";
 pub const DATA_PREFIX: &str = "boneli";
 
 /// The agent's share of its pod beyond `[limits.run]`: claude, its shim
-/// and their tasks (ADR-102, D6): T11's largest job pod `memory.peak`,
-/// 144,744,448 bytes, × 1.5 rounded up to 64 MiB, and 2 × its largest
-/// `pids.peak`, 19.
+/// and their tasks (ADR-102, D6): T11's largest job pod `memory.peak` over
+/// two `oci-acceptance` runs, 182,484,992 bytes, × 1.5 rounded up to
+/// 64 MiB, and 2 × its largest `pids.peak`, 34.
 pub const AGENT_EXTRA: AgentExtra = AgentExtra {
-    memory_bytes: 268_435_456,
-    processes: 38,
+    memory_bytes: 335_544_320,
+    processes: 68,
 };
 
 /// Each command of a data adapter: the limits of the acceptance tests'
@@ -486,22 +486,36 @@ struct ClaudeAgents<'a> {
     claude: &'a ClaudeCode,
 }
 
+/// The Claude Code adapter's configuration for `job`: the replica's
+/// repository, the credential, the playbooks and every key of
+/// `[agent.claude_code]` the adapter takes, unchanged; the cost cap and the
+/// turn bound are what bound a job's charge (ADR-102, Consequences).
+pub fn claude_config(
+    claude: &ClaudeCode,
+    repo: &RepoUrl,
+    access: &Access,
+    playbooks: &Playbooks,
+    job: &AgentJob<'_>,
+) -> ClaudeCodeConfig {
+    ClaudeCodeConfig {
+        repo: repo.clone(),
+        access: access.clone(),
+        playbooks: playbooks.clone(),
+        pods: Pods::Provided(Rc::clone(&job.pods)),
+        binary: job.binary.clone(),
+        egress_socket: job.egress_socket.to_owned(),
+        proxy_port: claude.proxy_port,
+        shim_path: SHIM_PATH.to_owned(),
+        model: claude.model.clone(),
+        max_turns: claude.max_turns,
+        job_limits: claude.limits,
+        max_job_cost_micro_usd: claude.max_job_cost_micro_usd,
+    }
+}
+
 impl Agents for ClaudeAgents<'_> {
     fn triage(&self, job: AgentJob<'_>) -> AgentRun {
-        let config = ClaudeCodeConfig {
-            repo: self.repo.clone(),
-            access: self.access.clone(),
-            playbooks: self.playbooks.clone(),
-            pods: Pods::Provided(job.pods),
-            binary: job.binary.clone(),
-            egress_socket: job.egress_socket.to_owned(),
-            proxy_port: self.claude.proxy_port,
-            shim_path: SHIM_PATH.to_owned(),
-            model: self.claude.model.clone(),
-            max_turns: self.claude.max_turns,
-            job_limits: self.claude.limits,
-            max_job_cost_micro_usd: self.claude.max_job_cost_micro_usd,
-        };
+        let config = claude_config(self.claude, self.repo, self.access, self.playbooks, &job);
         let agent = match ClaudeCodeAgent::new(config, self.git, self.sandbox, self.evidence) {
             Ok(agent) => agent,
             Err(e) => {
@@ -700,6 +714,12 @@ fn wired(
     drop(sandbox);
     drop(images);
     drop(work);
+    exit_code(&summary, stored.as_ref())
+}
+
+/// The exit code of a run (ADR-102, D1): 0 only when every check held and
+/// the summary was stored, so the reference on standard output resolves.
+pub fn exit_code(summary: &run::Summary, stored: Option<&boneli_domain::EvidenceRef>) -> u8 {
     if summary.held() && stored.is_some() {
         EXIT_OK
     } else {

@@ -986,6 +986,70 @@ fn extended_acls_are_refused() {
     }
 }
 
+/// The verdict on what was read: a network or FUSE file system is refused
+/// whatever the file carries, a type or names that cannot be read are
+/// refused, a network file system's ACL names are refused with their own
+/// remedy, and a local file without ACL names passes (ADR-102, D9).
+#[test]
+fn acl_verdict_fails_closed() {
+    const EXT4: u64 = 0xef53;
+    assert_eq!(acl_verdict(Ok(EXT4), Ok(Vec::new())), None);
+    for (magic, name) in NOT_LOCAL {
+        let why = acl_verdict(Ok(magic), Ok(Vec::new())).expect("refused");
+        assert!(
+            why.contains(name) && why.contains("local file system"),
+            "{why}"
+        );
+    }
+    for (magic, name) in [
+        (0x6969, "NFS"),
+        (0xff53_4d42, "CIFS"),
+        (0x6573_5546, "FUSE"),
+    ] {
+        let why = acl_verdict(Ok(magic), Ok(Vec::new())).expect("refused");
+        assert!(why.contains(name), "{why}");
+    }
+    let why = acl_verdict(Err(String::from("EIO")), Ok(Vec::new())).expect("refused");
+    assert!(why.contains("file system cannot be told: EIO"), "{why}");
+    let why = acl_verdict(Ok(EXT4), Err(String::from("EIO"))).expect("refused");
+    assert!(why.contains("ACL cannot be read: EIO"), "{why}");
+    let why = acl_verdict(Ok(EXT4), Ok(vec!["system.posix_acl_access"])).expect("refused");
+    assert!(why.contains("setfacl -b"), "{why}");
+    for name in ["system.nfs4_acl", "system.cifs_acl"] {
+        let why = acl_verdict(Ok(EXT4), Ok(vec![name])).expect("refused");
+        assert!(
+            why.contains(name) && why.contains("network file system"),
+            "{why}"
+        );
+        assert!(!why.contains("setfacl"), "{why}");
+    }
+    let why = acl_verdict(
+        Ok(EXT4),
+        Ok(vec!["system.posix_acl_access", "system.nfs4_acl"]),
+    )
+    .expect("refused");
+    assert!(why.contains("network file system"), "{why}");
+    // Every name the system call layer reads is one the verdict weighs.
+    for name in boneli_sys::fs::ACL_NAMES {
+        assert!(acl_verdict(Ok(EXT4), Ok(vec![name])).is_some(), "{name}");
+    }
+}
+
+/// A directory swapped between its checks and its open is refused.
+#[test]
+fn a_replaced_directory_is_refused() {
+    let one = four();
+    let other = four();
+    let meta = fs::symlink_metadata(one.path()).expect("stat");
+    let opened = fs::File::open(one.path()).expect("open");
+    same_file(&opened, &meta).expect("the same directory");
+    let swapped = fs::File::open(other.path()).expect("open");
+    assert_eq!(
+        same_file(&swapped, &meta),
+        Err(String::from("it was replaced while it was read"))
+    );
+}
+
 /// One entry of the fake file system of the path rule's tests.
 fn entry(owner: u32, mode: u32, link: Option<&str>) -> PathEntry {
     PathEntry {

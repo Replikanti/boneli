@@ -205,13 +205,7 @@ pub fn load(dir: &Path) -> Result<Loaded, PlaybookError> {
         root_path_on_disk(configured).map_err(at_dir)?;
     }
     let opened = fs::File::open(&resolved).map_err(|e| at_dir(e.to_string()))?;
-    let same = opened
-        .metadata()
-        .map(|m| (m.dev(), m.ino()) == (meta.dev(), meta.ino()))
-        .map_err(|e| at_dir(e.to_string()))?;
-    if !same {
-        return Err(at_dir(String::from("it was replaced while it was read")));
-    }
+    same_file(&opened, &meta).map_err(at_dir)?;
     if let Some(why) = acl_problem(&opened) {
         return Err(at_dir(why));
     }
@@ -511,16 +505,78 @@ fn root_path_on_disk(path: &Path) -> Result<(), String> {
     })
 }
 
-/// Why an open playbook file or directory is refused for its POSIX ACL
-/// (ADR-102, D9, closing ADR-099 D4's second gap): a named entry grants
-/// another user or group what the mode bits do not show.
+/// The file systems on which a server or a daemon decides who reads a
+/// file, by an ACL the mode bits do not show (NFSv4, SMB, AFS, GPFS) or by
+/// rules of its own (FUSE without `default_permissions`, 9p, Ceph, Coda,
+/// Lustre, NCP): `f_type` magic numbers of uapi `linux/magic.h` and the
+/// clients' sources, as `boneli-data-postgres` refuses a dump on them
+/// (ADR-056, D2). A playbook there is refused whatever its mode (ADR-102,
+/// D9).
+const NOT_LOCAL: [(u64, &str); 13] = [
+    (0x6969, "NFS"),
+    (0x517b, "SMB"),
+    (0xff53_4d42, "CIFS"),
+    (0xfe53_4d42, "SMB2/3"),
+    (0x564c, "NCP"),
+    (0x6573_5546, "FUSE"),
+    (0x0102_1997, "9p"),
+    (0x00c3_6400, "Ceph"),
+    (0x5346_414f, "AFS"),
+    (0x6b41_4653, "kAFS"),
+    (0x7375_7245, "Coda"),
+    (0x0bd0_0bd0, "Lustre"),
+    (0x4750_4653, "GPFS"),
+];
+
+/// Whether `opened` is the entry `meta` described: a directory swapped
+/// between the checks and the open is refused.
+fn same_file(opened: &fs::File, meta: &fs::Metadata) -> Result<(), String> {
+    let now = opened.metadata().map_err(|e| e.to_string())?;
+    if (now.dev(), now.ino()) == (meta.dev(), meta.ino()) {
+        Ok(())
+    } else {
+        Err(String::from("it was replaced while it was read"))
+    }
+}
+
+/// Why an open playbook file or directory is refused for who else may
+/// read it beyond its mode bits (ADR-102, D9, closing ADR-099 D4's second
+/// gap): its file system decides that elsewhere, or it carries an ACL.
 fn acl_problem(file: &fs::File) -> Option<String> {
     use std::os::fd::AsFd;
-    match boneli_sys::fs::posix_acl_names(file.as_fd()) {
+    acl_verdict(
+        boneli_sys::fs::file_system_type(file.as_fd()).map_err(|e| e.to_string()),
+        boneli_sys::fs::acl_names(file.as_fd()).map_err(|e| e.to_string()),
+    )
+}
+
+/// [`acl_problem`] on what was read: the descriptor's file system type and
+/// the ACL names it carries. Either read failing is a refusal.
+fn acl_verdict(
+    file_system: Result<u64, String>,
+    names: Result<Vec<&str>, String>,
+) -> Option<String> {
+    match file_system {
+        Err(e) => return Some(format!("its file system cannot be told: {e}")),
+        Ok(kind) => {
+            if let Some((_, name)) = NOT_LOCAL.iter().find(|(magic, _)| *magic == kind) {
+                return Some(format!(
+                    "it is on {name}, where a server or a daemon decides who reads it by rules \
+                     the mode bits do not show; keep the playbooks on a local file system"
+                ));
+            }
+        }
+    }
+    match names {
         Ok(names) if names.is_empty() => None,
-        Ok(names) => Some(format!(
+        Ok(names) if names.iter().all(|n| n.starts_with("system.posix_acl_")) => Some(format!(
             "it carries an extended ACL ({}), which can let others read or write what the \
              mode bits do not show; remove it (setfacl -b)",
+            names.join(", ")
+        )),
+        Ok(names) => Some(format!(
+            "it carries the ACL of a network file system ({}), which can let others read what \
+             the mode bits do not show; keep the playbooks on a local file system",
             names.join(", ")
         )),
         Err(e) => Some(format!("its ACL cannot be read: {e}")),

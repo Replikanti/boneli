@@ -649,6 +649,29 @@ fn runs_the_fixture() {
     ] {
         assert!(flag(probe, key), "{key}: {probe:?}");
     }
+    // The direct command could not connect in the pod (no route), and the
+    // same command on this host, which has a network (the prepare reached
+    // the registry from it), does not hold: the probe tells the two apart
+    // (ADR-102, D7).
+    let Some(Value::Array(exits)) = probe.get("exits") else {
+        panic!("no exits: {probe:?}");
+    };
+    assert_eq!(exits.first(), Some(&Value::from("7")), "{exits:?}");
+    let on_host = Process::new(boneli_cli::run::CURL)
+        .args(boneli_cli::run::curl_common_args())
+        .args(boneli_cli::run::direct_probe_args())
+        .stdin(Stdio::null())
+        .output()
+        .expect("curl on the host");
+    let code = on_host.status.code().expect("an exit code");
+    println!(
+        "e2e: the direct probe on the host exits {code}: {}",
+        String::from_utf8_lossy(&on_host.stderr).trim()
+    );
+    assert!(
+        !boneli_cli::run::direct_held(boneli_app::ExitStatus::Code(code)),
+        "the direct probe held on a host with a network"
+    );
     assert_eq!(
         object(summary.get("verdict")).get("verdict"),
         Some(&Value::from("ready"))
