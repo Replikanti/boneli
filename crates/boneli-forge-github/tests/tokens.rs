@@ -13,8 +13,8 @@ use std::time::Duration;
 use boneli_app::Forge;
 use boneli_forge_github::time::{civil_from_days, days_from_civil, format_rfc3339, parse_rfc3339};
 use boneli_forge_github::{
-    ClientId, HEADER, KeyFileError, KeyFileFacts, KeyFileProblem, MAX_TOKEN, app_jwt, base64,
-    claims, key_file_problem, load_key, token_problem,
+    ClientId, HEADER, KeyFileError, MAX_TOKEN, SecretFileError, app_jwt, base64, claims, load_key,
+    token_problem,
 };
 use support::*;
 
@@ -496,11 +496,15 @@ fn key_file_rules() {
         let key = load_key(&path).expect("a private key file loads");
         assert_eq!(key.modulus_bits(), 2048);
     }
-    for mode in [0o640, 0o604, 0o644, 0o610, 0o601, 0o660, 0o666] {
+    // 0700 and 0500 too: the one rule of secret files (ADR-106, D4) is
+    // 0600 or 0400 exactly, so an executable key file is refused.
+    for mode in [
+        0o640, 0o604, 0o644, 0o610, 0o601, 0o660, 0o666, 0o700, 0o500,
+    ] {
         let path = key_file(dir, &format!("open-{mode:o}.key"), mode);
         let error = refused(&path);
         assert!(
-            matches!(error, KeyFileError::Problem(KeyFileProblem::Mode(m)) if m == mode),
+            matches!(error, KeyFileError::File(SecretFileError::Mode(m)) if m == mode),
             "{mode:o}: {error:?}"
         );
         assert!(
@@ -508,14 +512,21 @@ fn key_file_rules() {
             "{error}"
         );
     }
-    // 0700 has no group or other bit: an executable key file is odd but
-    // private, so the rule (ssh's) accepts it.
-    assert!(load_key(&key_file(dir, "exec.key", 0o700)).is_ok());
+    // One trailing newline more is no problem for a key.
+    let mut newline = KEY_PEM.to_vec();
+    newline.push(b'\n');
+    let path = dir.join("newline.key");
+    fs::write(&path, newline).expect("write");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("chmod");
+    load_key(&path).expect("a key with one more newline");
 
     // Relative and tilde paths.
     for path in ["key.pem", "./key.pem", "~/key.pem"] {
         assert!(
-            matches!(refused(Path::new(path)), KeyFileError::NotAbsolute),
+            matches!(
+                refused(Path::new(path)),
+                KeyFileError::File(SecretFileError::NotAbsolute)
+            ),
             "{path}"
         );
     }
@@ -525,7 +536,7 @@ fn key_file_rules() {
     symlink(&target, &link).expect("symlink");
     assert!(matches!(
         refused(&link),
-        KeyFileError::Problem(KeyFileProblem::Symlink)
+        KeyFileError::File(SecretFileError::Symlink)
     ));
     // A directory.
     let sub = dir.join("dir.key");
@@ -533,7 +544,7 @@ fn key_file_rules() {
     fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).expect("chmod");
     assert!(matches!(
         refused(&sub),
-        KeyFileError::Problem(KeyFileProblem::NotRegular)
+        KeyFileError::File(SecretFileError::NotRegular)
     ));
     // A FIFO, refused before it is opened (an open would block).
     let fifo = dir.join("fifo.key");
@@ -546,12 +557,12 @@ fn key_file_rules() {
     assert!(status.success());
     assert!(matches!(
         refused(&fifo),
-        KeyFileError::Problem(KeyFileProblem::NotRegular)
+        KeyFileError::File(SecretFileError::NotRegular)
     ));
     // Missing.
     assert!(matches!(
         refused(&dir.join("missing.key")),
-        KeyFileError::Io(std::io::ErrorKind::NotFound)
+        KeyFileError::File(SecretFileError::Io(std::io::ErrorKind::NotFound))
     ));
     // Too large: a valid key with 16 KiB of text in front.
     let large = dir.join("large.key");
@@ -559,36 +570,18 @@ fn key_file_rules() {
     content.extend_from_slice(KEY_PEM);
     fs::write(&large, content).expect("write");
     fs::set_permissions(&large, fs::Permissions::from_mode(0o600)).expect("chmod");
-    assert!(matches!(refused(&large), KeyFileError::TooLarge));
+    assert!(matches!(
+        refused(&large),
+        KeyFileError::File(SecretFileError::TooLarge { .. })
+    ));
     // Not a key.
     let junk = dir.join("junk.key");
     fs::write(&junk, b"not a key").expect("write");
     fs::set_permissions(&junk, fs::Permissions::from_mode(0o600)).expect("chmod");
     assert!(matches!(refused(&junk), KeyFileError::Key(_)));
 
-    // The owner rule, on synthetic facts: no test user can own a file as
-    // another uid.
-    let facts = KeyFileFacts {
-        symlink: false,
-        regular: true,
-        uid: 1000,
-        mode: 0o100_600,
-    };
-    assert_eq!(key_file_problem(&facts, 1000), None);
-    assert_eq!(
-        key_file_problem(&facts, 1001),
-        Some(KeyFileProblem::Owner {
-            owner: 1000,
-            process: 1001
-        })
-    );
-    assert_eq!(
-        key_file_problem(&KeyFileFacts { uid: 0, ..facts }, 1000),
-        Some(KeyFileProblem::Owner {
-            owner: 0,
-            process: 1000
-        })
-    );
+    // The owner rule is `boneli_private_dir::secret`'s, tested there on
+    // synthetic facts.
     // No error message quotes key bytes.
     let windows = key_base64();
     for error in [refused(&junk), refused(&large)] {

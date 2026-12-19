@@ -40,13 +40,16 @@ boneli-tuf.workspace = true
 # The playbooks: their type, their version (ADR-078) and the rules every
 # job holds them to (ADR-053, D2; ADR-099).
 boneli-agent-claude-code.workspace = true
+# `boneli run` (ADR-106): the replica pods, the git checkout of the
+# replica's repository, the database of a pod, and the run store that
+# keeps the summary, the egress logs and the transcripts.
+boneli-replica-toml.workspace = true
+boneli-git-cli.workspace = true
+boneli-data-postgres.workspace = true
+boneli-store-fs.workspace = true
 
 [dev-dependencies]
-# The evidence store that keeps an egress log byte for byte, the replica
-# format's broker name and GitHub list compared with this root's, and the
-# in-memory ports.
+# The in-memory ports `boneli run` is tested on.
 boneli-memory.workspace = true
-boneli-replica-toml.workspace = true
-boneli-store-fs.workspace = true
 # The empty workspace of the host tests' pod.
 boneli-workspace.workspace = true

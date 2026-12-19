@@ -58,15 +58,25 @@ chmod 0640 /etc/boneli/playbooks/*.toml
 
 Keep such a directory below root-owned ancestors only, as
 `/etc/boneli` is, and set no ACL on it or its files (`getfacl` shows
-none beyond the owner, group and other lines). This version does not
-check either: a directory below one the runner's user owns, or reached
-through a symlink that user owns, can be renamed away and replaced by
-the runner with a tree of its own, which then loads as runner-owned,
-and an ACL can let another user read the texts behind modes 0750 and
-0640. `boneli run` (part 5 of #32) will refuse both: for a root-owned
-directory every directory above it and every link on its path must be
-root's and writable by neither group nor others, and a playbook
-directory or file with an ACL is refused.
+none beyond the owner, group and other lines). Both are checked
+(ADR-106, D9): for a root-owned directory every directory above it,
+every component of its configured path and every symlink on the way,
+with each entry its target passes through, must be root's, and every
+one that is not a symlink writable by neither group nor others, the
+sticky bit no exception; otherwise a directory below one the runner's
+user owns, or reached through a symlink that user owns, could be
+renamed away and replaced by the runner with a tree of its own, which
+would then load as runner-owned. A playbook directory or file that
+carries an ACL (`system.posix_acl_access` or
+`system.posix_acl_default`, or a network file system's
+`system.nfs4_acl` or `system.cifs_acl`) is refused in either layout,
+since an ACL can let another user read the texts behind modes 0750 and
+0640, and so is one on a network, FUSE, cluster or stacking file system
+or a hypervisor's shared folder (the 27 types of
+`boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS`, among them NFS, SMB/CIFS,
+FUSE, 9p, Ceph, OrangeFS, GFS2, vboxsf, overlayfs and eCryptfs), whose
+server, daemon or lower file system decides who reads it whatever the
+mode bits say: keep the playbooks on a local file system. The first entry that breaks a rule is named.
 
 Or owned by the runner's user, here `boneli`, which may then edit them:
 

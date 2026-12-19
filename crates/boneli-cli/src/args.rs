@@ -17,6 +17,7 @@ pub const HELP: &str = "\
 boneli: reproduce a bug in a replica and find its root cause
 
 usage: boneli check --config <file>
+       boneli run --config <file> --replica <file> --ticket <file>
        boneli trust refresh --config <file> [--root sigstore|github]
        boneli --help
 
@@ -25,12 +26,17 @@ commands:
                   open the image store and build the sandbox adapter (its
                   host checks run), then exit; nothing is pulled and no pod
                   is started
+  run             the replica's repository at its commit, the replica
+                  prepared, a green baseline, the probe of the agent pod's
+                  network, the triage job, and a summary in the run store
   trust refresh   refresh trusted_root.json of every configured TUF root
                   through TUF, sigstore first, or of the one --root names;
                   a root that fails does not stop the other
 
 options:
   --config <file>   the configuration file (docs/cli.md lists its keys)
+  --replica <file>  run only: the replica's configuration
+  --ticket <file>   run only: the ticket
   --root <name>     trust refresh only: sigstore or github
   --help            this text
 
@@ -51,6 +57,15 @@ pub enum Invocation {
     Check {
         /// `--config`.
         config: PathBuf,
+    },
+    /// `run`: the M0 run (ADR-106).
+    Run {
+        /// `--config`.
+        config: PathBuf,
+        /// `--replica`.
+        replica: PathBuf,
+        /// `--ticket`.
+        ticket: PathBuf,
     },
     /// `trust refresh`: refresh the configured TUF roots (ADR-095).
     TrustRefresh {
@@ -78,33 +93,29 @@ fn refused(message: impl Into<String>) -> UsageError {
 }
 
 /// The commands, as the words that name them.
-const COMMANDS: [&[&[u8]]; 2] = [&[b"check"], &[b"trust", b"refresh"]];
+const COMMANDS: [&[&[u8]]; 3] = [&[b"check"], &[b"run"], &[b"trust", b"refresh"]];
+
+/// The flags that take a value.
+const FLAGS: [&str; 4] = ["--config", "--replica", "--ticket", "--root"];
 
 /// Reads the arguments, without the program's name. `--help` wins over
 /// whatever follows it.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, UsageError> {
     let mut args = args.into_iter().enumerate();
     let mut words: Vec<&[u8]> = Vec::new();
-    let mut config: Option<PathBuf> = None;
-    let mut root: Option<OsString> = None;
+    let mut values: [Option<OsString>; 4] = Default::default();
     while let Some((at, arg)) = args.next() {
         match arg.as_bytes() {
             b"--help" => return Ok(Invocation::Help),
-            flag @ (b"--config" | b"--root") => {
-                let name = if flag == b"--config" {
-                    "--config"
-                } else {
-                    "--root"
+            flag if FLAGS.iter().any(|f| f.as_bytes() == flag) => {
+                let Some(slot) = FLAGS.iter().position(|f| f.as_bytes() == flag) else {
+                    continue;
                 };
+                let name = FLAGS[slot];
                 let (_, value) = args
                     .next()
                     .ok_or_else(|| refused(format!("{name} needs a value")))?;
-                let twice = if name == "--config" {
-                    config.replace(PathBuf::from(value)).is_some()
-                } else {
-                    root.replace(value).is_some()
-                };
-                if twice {
+                if values[slot].replace(value).is_some() {
                     return Err(refused(format!("{name} is given twice")));
                 }
             }
@@ -139,19 +150,46 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
             }
         }
     }
-    let config = || config.clone().ok_or_else(|| refused("--config is missing"));
+    let [config, replica, ticket, root] = values;
+    let path = |value: Option<OsString>, name: &str| {
+        value
+            .map(PathBuf::from)
+            .ok_or_else(|| refused(format!("{name} is missing")))
+    };
+    let foreign = |given: bool, name: &str, of: &str| {
+        if given {
+            Err(refused(format!("{name} belongs to {of}")))
+        } else {
+            Ok(())
+        }
+    };
+    let run_flags = |command: &str| {
+        foreign(replica.is_some(), "--replica", "run")
+            .and_then(|()| foreign(ticket.is_some(), "--ticket", "run"))
+            .map_err(|e| refused(format!("{e}, not to {command}")))
+    };
     match words[..] {
         [] => Err(refused("no command is given (--help lists them)")),
         [b"check"] => {
-            if root.is_some() {
-                return Err(refused("--root belongs to trust refresh"));
-            }
-            Ok(Invocation::Check { config: config()? })
+            foreign(root.is_some(), "--root", "trust refresh")?;
+            run_flags("check")?;
+            Ok(Invocation::Check {
+                config: path(config, "--config")?,
+            })
+        }
+        [b"run"] => {
+            foreign(root.is_some(), "--root", "trust refresh")?;
+            Ok(Invocation::Run {
+                config: path(config, "--config")?,
+                replica: path(replica.clone(), "--replica")?,
+                ticket: path(ticket.clone(), "--ticket")?,
+            })
         }
         [b"trust"] => Err(refused(
             "trust needs its command, refresh (--help lists it)",
         )),
         _ => {
+            run_flags("trust refresh")?;
             let root = match root.as_ref().map(|r| r.as_bytes()) {
                 None => None,
                 Some(name) => Some(
@@ -160,7 +198,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Usa
                 ),
             };
             Ok(Invocation::TrustRefresh {
-                config: config()?,
+                config: path(config, "--config")?,
                 root,
             })
         }
@@ -341,5 +379,78 @@ mod tests {
             assert!(why.contains(want), "{args:?}: {why}");
         }
         assert!(!why(&["check", "hunter2"]).contains("hunter2"));
+    }
+
+    #[test]
+    fn run_takes_three_files() {
+        let want = Invocation::Run {
+            config: PathBuf::from("/c"),
+            replica: PathBuf::from("/r"),
+            ticket: PathBuf::from("/t"),
+        };
+        for args in [
+            &["run", "--config", "/c", "--replica", "/r", "--ticket", "/t"][..],
+            &["--ticket", "/t", "--replica", "/r", "run", "--config", "/c"],
+        ] {
+            assert_eq!(parse_text(args), Ok(want.clone()), "{args:?}");
+        }
+        for (args, want) in [
+            (
+                &["run", "--replica", "/r", "--ticket", "/t"][..],
+                "--config is missing",
+            ),
+            (
+                &["run", "--config", "/c", "--ticket", "/t"],
+                "--replica is missing",
+            ),
+            (
+                &["run", "--config", "/c", "--replica", "/r"],
+                "--ticket is missing",
+            ),
+            (
+                &[
+                    "run",
+                    "--config",
+                    "/c",
+                    "--replica",
+                    "/r",
+                    "--ticket",
+                    "/t",
+                    "--ticket",
+                    "/t",
+                ],
+                "--ticket is given twice",
+            ),
+            (
+                &[
+                    "run",
+                    "--config",
+                    "/c",
+                    "--replica",
+                    "/r",
+                    "--ticket",
+                    "/t",
+                    "--root",
+                    "github",
+                ],
+                "--root belongs to trust refresh",
+            ),
+            (
+                &["check", "--config", "/c", "--replica", "/r"],
+                "--replica belongs to run, not to check",
+            ),
+            (
+                &["trust", "refresh", "--config", "/c", "--ticket", "/t"],
+                "--ticket belongs to run, not to trust refresh",
+            ),
+            (
+                &["run", "check", "--config", "/c"],
+                "argument 2 is no command",
+            ),
+            (&["run", "--replica=/r"], "--replica is given with '='"),
+        ] {
+            let why = why(args);
+            assert!(why.starts_with(want), "{args:?}: {why}");
+        }
     }
 }

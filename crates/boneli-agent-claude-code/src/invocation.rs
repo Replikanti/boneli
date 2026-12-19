@@ -1223,6 +1223,17 @@ pub(crate) struct InvocationConfig<'a> {
     pub(crate) redactor: &'a Redactor,
 }
 
+/// Whether `model` is a `--model` value the adapter takes: 1 to
+/// [`MAX_MODEL_BYTES`] bytes of printable ASCII without space, not
+/// starting with `-`. Public so a composition root refuses a configured
+/// model at load (ADR-106, D2).
+pub fn valid_model(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= MAX_MODEL_BYTES
+        && !model.starts_with('-')
+        && model.bytes().all(|b| b.is_ascii_graphic())
+}
+
 impl FixedInvocation {
     /// The fixed part of `config`, or the first rule it breaks.
     pub(crate) fn new(config: FixedConfig<'_>) -> Result<FixedInvocation, InvocationProblem> {
@@ -1232,11 +1243,7 @@ impl FixedInvocation {
             });
         }
         let model = config.model;
-        let model_ok = !model.is_empty()
-            && model.len() <= MAX_MODEL_BYTES
-            && !model.starts_with('-')
-            && model.bytes().all(|b| b.is_ascii_graphic());
-        if !model_ok {
+        if !valid_model(model) {
             return Err(InvocationProblem::Model);
         }
         if config.max_turns == 0 {

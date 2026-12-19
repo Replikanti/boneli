@@ -164,8 +164,15 @@ fn refused_playbooks_exit_2() {
                   that is no playbook either, long enough to pass its marker too'\n";
     scratch.file("p/triage.toml", triage.as_bytes());
     let extra = format!(
-        "[agent.claude_code]\nplaybooks = \"{}\"\n",
-        playbooks.display()
+        "[agent.claude_code]\nbinary = \"/opt/claude\"\ntoken_file = \"/run/token\"\n\
+         playbooks = \"{}\"\nmodel = \"haiku\"\nmax_turns = 10\n\
+         max_job_cost_micro_usd = 250000\n{}",
+        playbooks.display(),
+        ["triage", "reproduction", "root_cause", "fix"]
+            .map(|job| format!(
+                "[agent.claude_code.limits.{job}]\nwall_ms = 600000\noutput_bytes = 16777216\n"
+            ))
+            .concat()
     );
     let file = scratch.file(
         "boneli.toml",

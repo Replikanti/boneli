@@ -13,7 +13,7 @@ use std::fmt;
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use boneli_agent_claude_code::{
     JobKind, MAX_TASK_BYTES, Playbook, Playbooks, check_playbook, playbook_version,
@@ -200,6 +200,15 @@ pub fn load(dir: &Path) -> Result<Loaded, PlaybookError> {
     )
     .map_err(at_dir)?;
     check_ancestor_dirs(&resolved).map_err(|e| at_dir(ancestor_problem(&resolved, e)))?;
+    if layout == Layout::RootOwned {
+        let configured = if dir.is_absolute() { dir } else { &resolved };
+        root_path_on_disk(configured).map_err(at_dir)?;
+    }
+    let opened = fs::File::open(&resolved).map_err(|e| at_dir(e.to_string()))?;
+    same_file(&opened, &meta).map_err(at_dir)?;
+    if let Some(why) = acl_problem(&opened) {
+        return Err(at_dir(why));
+    }
     let names = entries(&resolved).map_err(at_dir)?;
     let mut problems = Vec::new();
     let mut files = Vec::new();
@@ -220,6 +229,7 @@ pub fn load(dir: &Path) -> Result<Loaded, PlaybookError> {
                 Ok(file) => layout_mismatch(layout, file),
                 Err(why) => Some(why),
             },
+            &acl_problem,
         )
         .map_err(|e| vec![format!("{shown}: {e}")])
         .and_then(|bytes| parse(&shown, &bytes));
@@ -382,6 +392,180 @@ pub fn layout_mismatch(dir: Layout, file: Layout) -> Option<String> {
             owned(dir)
         )
     })
+}
+
+/// One entry of a path as the rule of layout (b) looks at it, without
+/// following a symlink.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PathEntry {
+    /// Its owner.
+    pub owner: u32,
+    /// `st_mode`, type bits included.
+    pub mode: u32,
+    /// Where it leads, when it is a symlink.
+    pub link: Option<PathBuf>,
+}
+
+/// The most symlinks one resolution follows, Linux's own bound
+/// (`MAXSYMLINKS`).
+const MAX_SYMLINKS: usize = 40;
+
+/// The rule of layout (b) on the path it is reached by (ADR-106, D9,
+/// closing ADR-099 D4's first gap): every entry the resolution of `path`
+/// looks at, from `/` on, the configured components, each symlink and
+/// every entry its target's path passes through, is owned by root, and
+/// every one that is not a symlink is writable by neither group nor
+/// others, the sticky bit no exception. So no process of the runner's
+/// user, nor anyone else but root, can rename the directory away or
+/// point the path elsewhere and put a tree of its own in its place.
+/// `look` gives an entry without following a symlink. The first entry
+/// that breaks the rule is named.
+pub fn root_path_problem(
+    path: &Path,
+    look: &dyn Fn(&Path) -> std::io::Result<PathEntry>,
+) -> Result<(), String> {
+    use std::collections::VecDeque;
+    use std::path::Component;
+    let shown = |p: &Path| escaped(p.as_os_str().as_bytes());
+    let check = |at: &Path| -> Result<PathEntry, String> {
+        let entry = look(at).map_err(|e| format!("{}: {e}", shown(at)))?;
+        if entry.owner != 0 {
+            return Err(format!(
+                "{} is owned by uid {}; on the path of a playbook directory owned by root \
+                 every directory and symlink is root's",
+                shown(at),
+                entry.owner
+            ));
+        }
+        if entry.link.is_none() && entry.mode & 0o022 != 0 {
+            return Err(format!(
+                "{} has mode {:04o} and is writable by its group or others; on the path of a \
+                 playbook directory owned by root no directory is",
+                shown(at),
+                entry.mode & 0o7777
+            ));
+        }
+        Ok(entry)
+    };
+    let mut at = PathBuf::from("/");
+    check(&at)?;
+    let mut rest: VecDeque<_> = path
+        .components()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .map(|c| c.as_os_str().to_os_string())
+        .collect();
+    let mut followed = 0;
+    while let Some(part) = rest.pop_front() {
+        match Path::new(&part).components().next() {
+            Some(Component::RootDir) | Some(Component::CurDir) | None => continue,
+            Some(Component::ParentDir) => {
+                at.pop();
+                continue;
+            }
+            _ => {}
+        }
+        let next = at.join(&part);
+        let entry = check(&next)?;
+        let Some(target) = entry.link else {
+            at = next;
+            continue;
+        };
+        followed += 1;
+        if followed > MAX_SYMLINKS {
+            return Err(format!(
+                "{} leads through more than {MAX_SYMLINKS} symlinks",
+                shown(path)
+            ));
+        }
+        if target.is_absolute() {
+            at = PathBuf::from("/");
+        }
+        for part in target.components().rev() {
+            rest.push_front(part.as_os_str().to_os_string());
+        }
+    }
+    Ok(())
+}
+
+/// [`root_path_problem`] on the file system.
+fn root_path_on_disk(path: &Path) -> Result<(), String> {
+    root_path_problem(path, &|at| {
+        let meta = fs::symlink_metadata(at)?;
+        let link = if meta.file_type().is_symlink() {
+            Some(fs::read_link(at)?)
+        } else {
+            None
+        };
+        Ok(PathEntry {
+            owner: meta.uid(),
+            mode: meta.mode(),
+            link,
+        })
+    })
+}
+
+/// Whether `opened` is the entry `meta` described: a directory swapped
+/// between the checks and the open is refused.
+fn same_file(opened: &fs::File, meta: &fs::Metadata) -> Result<(), String> {
+    let now = opened.metadata().map_err(|e| e.to_string())?;
+    if (now.dev(), now.ino()) == (meta.dev(), meta.ino()) {
+        Ok(())
+    } else {
+        Err(String::from("it was replaced while it was read"))
+    }
+}
+
+/// Why an open playbook file or directory is refused for who else may
+/// read it beyond its mode bits (ADR-106, D9, closing ADR-099 D4's second
+/// gap): its file system decides that elsewhere, or it carries an ACL.
+fn acl_problem(file: &fs::File) -> Option<String> {
+    use std::os::fd::AsFd;
+    acl_verdict(
+        boneli_sys::fs::file_system_type(file.as_fd()).map_err(|e| e.to_string()),
+        boneli_sys::fs::acl_names(file.as_fd()).map_err(|e| e.to_string()),
+    )
+}
+
+/// [`acl_problem`] on what was read: the descriptor's file system type and
+/// the ACL names it carries. Either read failing is a refusal.
+fn acl_verdict(
+    file_system: Result<u64, String>,
+    names: Result<Vec<&str>, String>,
+) -> Option<String> {
+    match file_system {
+        Err(e) => return Some(format!("its file system cannot be told: {e}")),
+        Ok(kind) => {
+            // The runner's one list of file systems that are not the host's
+            // own (ADR-106, D9), the one `boneli-data-postgres` refuses a
+            // dump on: a server, a daemon or a hidden lower file system
+            // decides who reads a file there.
+            let not_local = boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS
+                .iter()
+                .find(|(magic, ..)| *magic == kind);
+            if let Some((_, _, name, _)) = not_local {
+                return Some(format!(
+                    "it is on {name}, where a server, a daemon or a hidden lower file system \
+                     decides who reads it by rules the mode bits do not show; keep the \
+                     playbooks on a local file system"
+                ));
+            }
+        }
+    }
+    match names {
+        Ok(names) if names.is_empty() => None,
+        Ok(names) if names.iter().all(|n| n.starts_with("system.posix_acl_")) => Some(format!(
+            "it carries an extended ACL ({}), which can let others read or write what the \
+             mode bits do not show; remove it (setfacl -b)",
+            names.join(", ")
+        )),
+        Ok(names) => Some(format!(
+            "it carries the ACL of a network file system ({}), which can let others read what \
+             the mode bits do not show; keep the playbooks on a local file system",
+            names.join(", ")
+        )),
+        Err(e) => Some(format!("its ACL cannot be read: {e}")),
+    }
 }
 
 /// The ancestor rule's refusal of `resolved` (ADR-021, D2) in the

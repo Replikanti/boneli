@@ -934,3 +934,247 @@ fn documented_example_loads() {
     let loaded = load(dir.path()).expect("the documented example");
     assert_eq!(loaded.environment, None);
 }
+
+/// Runs `setfacl` with `args`; the test fails, naming the program, where
+/// it is missing or the file system takes no ACL.
+fn setfacl(args: &[&str], path: &Path) {
+    let done = Command::new("setfacl")
+        .args(args)
+        .arg(path)
+        .status()
+        .expect("setfacl (the acl package) runs");
+    assert!(done.success(), "setfacl {args:?} {}", path.display());
+}
+
+/// A POSIX ACL with a named entry is refused on every playbook file and
+/// on the directory, also one that grants nothing and so leaves the
+/// mode bits as they were, and a default ACL on the directory too
+/// (ADR-099 D4, gap 2; ADR-106 D9). Without it the same tree loads.
+#[test]
+fn extended_acls_are_refused() {
+    // The file's access ACL: `---` keeps the mask, so the mode stays 0600
+    // and only the attribute tells.
+    let dir = four();
+    let fix = dir.path().join("fix.toml");
+    setfacl(&["-m", "u:65534:---"], &fix);
+    let mode = fs::metadata(&fix).expect("stat").permissions().mode() & 0o7777;
+    assert_eq!(mode, 0o600);
+    let problems = refused(dir.path());
+    assert_eq!(problems.len(), 1, "{problems:?}");
+    assert!(
+        says(&problems, &["fix.toml", "system.posix_acl_access", "ACL"]),
+        "{problems:?}"
+    );
+    setfacl(&["-b"], &fix);
+    load(dir.path()).expect("the ACL removed");
+
+    // The directory's access and default ACLs.
+    for (args, name) in [
+        (&["-m", "u:65534:---"][..], "system.posix_acl_access"),
+        (&["-d", "-m", "u:65534:---"], "system.posix_acl_default"),
+    ] {
+        let dir = four();
+        setfacl(args, dir.path());
+        let problems = refused(dir.path());
+        assert_eq!(problems.len(), 1, "{args:?}: {problems:?}");
+        assert!(
+            says(&problems, &["the playbook directory", name, "ACL"]),
+            "{args:?}: {problems:?}"
+        );
+        setfacl(&["-b"], dir.path());
+        load(dir.path()).expect("the ACL removed");
+    }
+}
+
+/// The verdict on what was read: a network or FUSE file system is refused
+/// whatever the file carries, a type or names that cannot be read are
+/// refused, a network file system's ACL names are refused with their own
+/// remedy, and a local file without ACL names passes (ADR-106, D9).
+#[test]
+fn acl_verdict_fails_closed() {
+    const EXT4: u64 = 0xef53;
+    assert_eq!(acl_verdict(Ok(EXT4), Ok(Vec::new())), None);
+    // Every type of the runner's one list, the stacking ones included.
+    for (magic, _, name, _) in boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS {
+        let why = acl_verdict(Ok(magic), Ok(Vec::new())).expect("refused");
+        assert!(
+            why.contains(name) && why.contains("local file system"),
+            "{why}"
+        );
+    }
+    for (magic, name) in [
+        (0x6969, "NFS"),
+        (0xff53_4d42, "CIFS"),
+        (0x6573_5546, "FUSE"),
+        (0x2003_0528, "OrangeFS"),
+        (0x1983_0326, "BeeGFS"),
+        (0x7461_636f, "OCFS2"),
+        (0x0116_1970, "GFS2"),
+        (0x786f_4256, "vboxsf"),
+        (0x7c7c_6673, "prl_fs"),
+        (0xbacb_acbc, "vmhgfs"),
+        (0x794c_7630, "overlayfs"),
+        (0xf15f, "eCryptfs"),
+        (0x6175_6673, "aufs"),
+    ] {
+        let why = acl_verdict(Ok(magic), Ok(Vec::new())).expect("refused");
+        assert!(why.contains(name), "{why}");
+    }
+    let why = acl_verdict(Err(String::from("EIO")), Ok(Vec::new())).expect("refused");
+    assert!(why.contains("file system cannot be told: EIO"), "{why}");
+    let why = acl_verdict(Ok(EXT4), Err(String::from("EIO"))).expect("refused");
+    assert!(why.contains("ACL cannot be read: EIO"), "{why}");
+    let why = acl_verdict(Ok(EXT4), Ok(vec!["system.posix_acl_access"])).expect("refused");
+    assert!(why.contains("setfacl -b"), "{why}");
+    for name in ["system.nfs4_acl", "system.cifs_acl"] {
+        let why = acl_verdict(Ok(EXT4), Ok(vec![name])).expect("refused");
+        assert!(
+            why.contains(name) && why.contains("network file system"),
+            "{why}"
+        );
+        assert!(!why.contains("setfacl"), "{why}");
+    }
+    let why = acl_verdict(
+        Ok(EXT4),
+        Ok(vec!["system.posix_acl_access", "system.nfs4_acl"]),
+    )
+    .expect("refused");
+    assert!(why.contains("network file system"), "{why}");
+    // Every name the system call layer reads is one the verdict weighs.
+    for name in boneli_sys::fs::ACL_NAMES {
+        assert!(acl_verdict(Ok(EXT4), Ok(vec![name])).is_some(), "{name}");
+    }
+}
+
+/// A directory swapped between its checks and its open is refused.
+#[test]
+fn a_replaced_directory_is_refused() {
+    let one = four();
+    let other = four();
+    let meta = fs::symlink_metadata(one.path()).expect("stat");
+    let opened = fs::File::open(one.path()).expect("open");
+    same_file(&opened, &meta).expect("the same directory");
+    let swapped = fs::File::open(other.path()).expect("open");
+    assert_eq!(
+        same_file(&swapped, &meta),
+        Err(String::from("it was replaced while it was read"))
+    );
+}
+
+/// One entry of the fake file system of the path rule's tests.
+fn entry(owner: u32, mode: u32, link: Option<&str>) -> PathEntry {
+    PathEntry {
+        owner,
+        mode,
+        link: link.map(PathBuf::from),
+    }
+}
+
+const DIR: u32 = 0o040_000;
+const LINK: u32 = 0o120_000;
+
+/// The path rule of layout (b) on a fake file system of `entries`:
+/// every entry its resolution looks at, symlinks and their targets'
+/// paths included, owned by root and, if not a symlink, writable by
+/// neither group nor others (ADR-106, D9).
+fn path_rule(entries: &[(&str, PathEntry)], path: &str) -> Result<(), String> {
+    let look = |p: &Path| -> std::io::Result<PathEntry> {
+        entries
+            .iter()
+            .find(|(at, _)| Path::new(at) == p)
+            .map(|(_, e)| e.clone())
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+    };
+    root_path_problem(Path::new(path), &look)
+}
+
+#[test]
+fn root_owned_layout_needs_a_root_owned_path() {
+    let good = || {
+        vec![
+            ("/", entry(0, DIR | 0o755, None)),
+            ("/etc", entry(0, DIR | 0o755, None)),
+            ("/etc/boneli", entry(0, DIR | 0o755, None)),
+            ("/etc/boneli/playbooks", entry(0, DIR | 0o750, None)),
+            ("/opt", entry(0, DIR | 0o755, None)),
+            ("/opt/pb", entry(0, DIR | 0o750, None)),
+            ("/etc/link", entry(0, LINK | 0o777, Some("/opt/pb"))),
+            ("/etc/rel", entry(0, LINK | 0o777, Some("../opt/pb"))),
+            ("/etc/hop", entry(0, LINK | 0o777, Some("link"))),
+        ]
+    };
+    for path in ["/etc/boneli/playbooks", "/etc/link", "/etc/rel", "/etc/hop"] {
+        path_rule(&good(), path).unwrap_or_else(|e| panic!("{path}: {e}"));
+    }
+    // Each break, with the entry the problem must name.
+    type Break = (&'static str, PathEntry, &'static str, &'static str);
+    let breaks: [Break; 8] = [
+        // The review's case: a parent of the runner's.
+        (
+            "/etc/boneli",
+            entry(1000, DIR | 0o755, None),
+            "/etc/boneli/playbooks",
+            "uid 1000",
+        ),
+        (
+            "/etc",
+            entry(0, DIR | 0o775, None),
+            "/etc/boneli/playbooks",
+            "writable",
+        ),
+        (
+            "/",
+            entry(0, DIR | 0o757, None),
+            "/etc/boneli/playbooks",
+            "writable",
+        ),
+        // Sticky, as /tmp: others can still make entries in it.
+        (
+            "/etc/boneli",
+            entry(0, DIR | 0o1777, None),
+            "/etc/boneli/playbooks",
+            "writable",
+        ),
+        // A symlink of the runner's on the configured path.
+        (
+            "/etc/link",
+            entry(1000, LINK | 0o777, Some("/opt/pb")),
+            "/etc/link",
+            "uid 1000",
+        ),
+        // A directory only the symlink's target passes through.
+        (
+            "/opt",
+            entry(1000, DIR | 0o755, None),
+            "/etc/link",
+            "uid 1000",
+        ),
+        ("/opt", entry(0, DIR | 0o775, None), "/etc/rel", "writable"),
+        // A symlink a symlink leads to.
+        (
+            "/etc/link",
+            entry(1000, LINK | 0o777, Some("/opt/pb")),
+            "/etc/hop",
+            "uid 1000",
+        ),
+    ];
+    for (at, broken, path, word) in breaks {
+        let mut entries = good();
+        let slot = entries
+            .iter_mut()
+            .find(|(p, _)| *p == at)
+            .expect("an entry");
+        slot.1 = broken;
+        let why = path_rule(&entries, path).expect_err(path);
+        assert!(
+            why.contains(at) && why.contains(word),
+            "{path} by {at}: {why}"
+        );
+    }
+    // A loop of symlinks ends, refused.
+    let mut entries = good();
+    entries.push(("/etc/a", entry(0, LINK | 0o777, Some("/etc/b"))));
+    entries.push(("/etc/b", entry(0, LINK | 0o777, Some("/etc/a"))));
+    let why = path_rule(&entries, "/etc/a").expect_err("a loop");
+    assert!(why.contains("symlinks"), "{why}");
+}

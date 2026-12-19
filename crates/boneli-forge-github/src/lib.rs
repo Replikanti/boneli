@@ -45,7 +45,7 @@ pub use config::{
 };
 pub use forge::{ConfigError, ForgeConfig, GitHubForge, MAX_SLUG, branch_name, run_slug};
 pub use jwt::{BACKDATE, HEADER, JwtError, LIFETIME, app_jwt, claims};
-pub use key::{KeyFileError, KeyFileFacts, KeyFileProblem, key_file_problem, load_key};
+pub use key::{KeyFileError, SecretFileError, load_key};
 pub use time::{SystemClock, WallClock};
 pub use tokens::{
     App, InstallationTokens, MARGIN, MAX_LIFETIME, MAX_TOKEN, PERMISSIONS, Token, token_problem,

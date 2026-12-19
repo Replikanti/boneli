@@ -3,6 +3,7 @@
 //! work, and never a second one when the first cannot be built.
 
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::{
     Command, ExecResult, LayerRef, Limits, RelativePath, Sandbox, SandboxError, SandboxId,
@@ -34,6 +35,18 @@ pub struct Inputs<'a> {
     pub rootfs: Box<dyn Rootfs>,
     /// The log; what the adapter was allowed to overlook goes there.
     pub log: &'a Log,
+    /// Where the adapter keeps its sealed layers' disk, as it last told it.
+    pub disk: DiskCell,
+}
+
+/// The sealed layers' disk as the adapter last told it (ADR-073): after
+/// its construction, every seal and every release. `None` for an adapter
+/// that does not tell it.
+pub type DiskCell = Arc<Mutex<Option<LayerDisk>>>;
+
+/// What `cell` holds.
+pub fn disk_now(cell: &DiskCell) -> Option<LayerDisk> {
+    *cell.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Builds an adapter, its checks of the host included, or says why not.
@@ -110,31 +123,41 @@ fn construct_linux(inputs: Inputs<'_>) -> Result<Box<dyn Sandbox>, String> {
         sandbox,
         LinuxSandbox::layer_disk,
         inputs.log.clone(),
+        inputs.disk,
     )))
 }
 
-/// A sandbox whose sealed layers' disk is logged after its construction,
-/// after every seal, failed ones included, and at its end (ADR-073).
+/// A sandbox whose sealed layers' disk is logged and kept in a
+/// [`DiskCell`] after its construction, after every seal, failed ones
+/// included, after every release and at its end (ADR-073).
 struct LoggedLayers<S: Sandbox, D: Fn(&S) -> LayerDisk> {
     inner: S,
     disk: D,
     log: Log,
+    cell: DiskCell,
 }
 
 impl<S: Sandbox, D: Fn(&S) -> LayerDisk> LoggedLayers<S, D> {
-    fn new(inner: S, disk: D, log: Log) -> LoggedLayers<S, D> {
-        let logged = LoggedLayers { inner, disk, log };
+    fn new(inner: S, disk: D, log: Log, cell: DiskCell) -> LoggedLayers<S, D> {
+        let logged = LoggedLayers {
+            inner,
+            disk,
+            log,
+            cell,
+        };
         logged.report("start");
         logged
     }
 
     fn report(&self, at: &str) {
+        let now = (self.disk)(&self.inner);
+        *self.cell.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
         let LayerDisk {
             budget,
             kept,
             sealing,
             removing,
-        } = (self.disk)(&self.inner);
+        } = now;
         let mut disk = Object::new();
         disk.insert("budget", budget);
         disk.insert("kept", kept);
@@ -192,7 +215,9 @@ impl<S: Sandbox, D: Fn(&S) -> LayerDisk> Sandbox for LoggedLayers<S, D> {
     }
 
     fn release(&self, layer: &LayerRef) -> Result<(), SandboxError> {
-        self.inner.release(layer)
+        let released = self.inner.release(layer);
+        self.report("release");
+        released
     }
 
     fn destroy(&self, id: &SandboxId) -> Result<(), SandboxError> {
@@ -279,14 +304,22 @@ mod tests {
             sealing: 2,
             removing: 1,
         };
-        let sandbox = LoggedLayers::new(MemorySandbox::new(Vec::new()), disk, log);
+        let cell = DiskCell::default();
+        let sandbox =
+            LoggedLayers::new(MemorySandbox::new(Vec::new()), disk, log, Arc::clone(&cell));
         let unknown = SandboxId::new(String::from("none"));
         assert!(sandbox.seal(&unknown, &[]).is_err());
+        assert!(
+            sandbox
+                .release(&LayerRef::new(String::from("none")))
+                .is_err()
+        );
         assert!(sandbox.destroy(&unknown).is_err());
+        assert_eq!(disk_now(&cell), Some(disk(&MemorySandbox::new(Vec::new()))));
         drop(sandbox);
         let objects = lines.objects();
         let at: Vec<_> = objects.iter().map(|o| text(o, "at")).collect();
-        assert_eq!(at, ["start", "seal", "end"]);
+        assert_eq!(at, ["start", "seal", "release", "end"]);
         let bytes = objects[0].get("bytes").expect("bytes");
         assert_eq!(
             boneli_json::to_string(bytes).expect("JSON"),

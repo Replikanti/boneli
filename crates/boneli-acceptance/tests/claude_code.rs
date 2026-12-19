@@ -44,15 +44,15 @@ mod env_builder;
 mod support;
 
 use std::ffi::OsString;
-use std::io::Read;
 use std::path::Path;
 use std::time::Instant;
 
 use boneli_agent_claude_code::{
-    Access, BinarySpec, ClaudeCodeAgent, ClaudeCodeBuilder, MAX_TOKEN_BYTES, OauthToken,
-    TokenProblem, VERSION, prepare_binary,
+    Access, BinarySpec, ClaudeCodeAgent, ClaudeCodeBuilder, MAX_TOKEN_BYTES, MIN_TOKEN_BYTES,
+    OauthToken, TokenProblem, VERSION, prepare_binary,
 };
 use boneli_app::Sandbox;
+use boneli_private_dir::secret::read_secret_file;
 
 use support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
 use support::live::{self, LiveTexts, Observed};
@@ -98,27 +98,15 @@ fn missing_variables(get: impl Fn(&str) -> Option<OsString>) -> Vec<&'static str
         .collect()
 }
 
-/// Reads the token from `path` under the rules: absolute; `lstat`, open,
-/// `fstat` naming the same device and inode, the rules on both; at most
-/// [`MAX_TOKEN_BYTES`] and one newline read; one trailing `\n` removed
-/// (the form `claude setup-token`'s output takes when saved with `echo`),
-/// nothing else trimmed. Returns the token and its text, which the test
-/// only searches for; the buffer is wiped on every refusal.
+/// Reads the token from `path` under the secret-file rules
+/// (`boneli_private_dir::secret`, ADR-106 D4: one trailing `\n` removed,
+/// nothing else trimmed), then `OauthToken::new`. Returns the token and
+/// its text, which the test only searches for; the buffer is wiped on
+/// every refusal.
 fn read_token_file(path: &Path) -> Result<(OauthToken, String), TokenFileError> {
-    let file = open_private(path)?;
-    let cap = MAX_TOKEN_BYTES as u64 + 1;
-    let mut bytes = Vec::with_capacity(MAX_TOKEN_BYTES + 2);
-    if let Err(e) = file.take(cap + 1).read_to_end(&mut bytes) {
-        bytes.fill(0);
-        return Err(TokenFileError::Io(e.kind()));
-    }
-    if bytes.len() as u64 > cap {
-        bytes.fill(0);
-        return Err(TokenFileError::TooLarge);
-    }
-    if bytes.last() == Some(&b'\n') {
-        bytes.pop();
-    }
+    let bytes = read_secret_file(path, MIN_TOKEN_BYTES, MAX_TOKEN_BYTES)
+        .map_err(TokenFileError::File)?
+        .take();
     let text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(e) => {
@@ -275,7 +263,7 @@ mod token_file {
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
 
-    use boneli_forge_github::KeyFileProblem;
+    use boneli_private_dir::secret::SecretFileError;
 
     use super::*;
 
@@ -370,13 +358,13 @@ mod token_file {
         let dir = Dir::new("other");
         let token = synthetic();
         for (mode, want) in [
-            (0o644, TokenFileError::Problem(KeyFileProblem::Mode(0o644))),
-            (0o640, TokenFileError::Problem(KeyFileProblem::Mode(0o640))),
-            (0o604, TokenFileError::Problem(KeyFileProblem::Mode(0o604))),
-            (0o700, TokenFileError::Mode(0o700)),
-            (0o500, TokenFileError::Mode(0o500)),
-            (0o200, TokenFileError::Mode(0o200)),
-            (0o000, TokenFileError::Mode(0o000)),
+            (0o644, TokenFileError::File(SecretFileError::Mode(0o644))),
+            (0o640, TokenFileError::File(SecretFileError::Mode(0o640))),
+            (0o604, TokenFileError::File(SecretFileError::Mode(0o604))),
+            (0o700, TokenFileError::File(SecretFileError::Mode(0o700))),
+            (0o500, TokenFileError::File(SecretFileError::Mode(0o500))),
+            (0o200, TokenFileError::File(SecretFileError::Mode(0o200))),
+            (0o000, TokenFileError::File(SecretFileError::Mode(0o000))),
         ] {
             let path = dir.file(&format!("m{mode:o}"), token.as_bytes(), mode);
             assert_eq!(refused(&path), want, "mode {mode:o}");
@@ -390,20 +378,20 @@ mod token_file {
         let real = dir.file("real", token.as_bytes(), 0o600);
         assert_eq!(
             refused(Path::new("token-file")),
-            TokenFileError::NotAbsolute
+            TokenFileError::File(SecretFileError::NotAbsolute)
         );
         let link = dir.0.join("link");
         symlink(&real, &link).expect("symlink");
         assert_eq!(
             refused(&link),
-            TokenFileError::Problem(KeyFileProblem::Symlink)
+            TokenFileError::File(SecretFileError::Symlink)
         );
         let sub = dir.0.join("sub");
         fs::create_dir(&sub).expect("mkdir");
         fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).expect("chmod");
         assert_eq!(
             refused(&sub),
-            TokenFileError::Problem(KeyFileProblem::NotRegular)
+            TokenFileError::File(SecretFileError::NotRegular)
         );
         // A socket address holds 107 bytes; a deep target directory passes
         // it, so the socket then lies in a directory of its own under the
@@ -422,12 +410,12 @@ mod token_file {
         fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).expect("chmod");
         assert_eq!(
             refused(&socket),
-            TokenFileError::Problem(KeyFileProblem::NotRegular)
+            TokenFileError::File(SecretFileError::NotRegular)
         );
         drop(socket_dir);
         assert_eq!(
             refused(&dir.0.join("absent")),
-            TokenFileError::Io(io::ErrorKind::NotFound)
+            TokenFileError::File(SecretFileError::Io(io::ErrorKind::NotFound))
         );
     }
 
@@ -435,25 +423,24 @@ mod token_file {
     fn empty_short_and_oversized_files_are_refused() {
         let dir = Dir::new("sizes");
         let empty = dir.file("empty", b"", 0o600);
-        assert!(matches!(
-            refused(&empty),
-            TokenFileError::Token(TokenProblem::TooShort { length: 0 })
-        ));
+        let short = TokenFileError::File(SecretFileError::TooShort {
+            min: MIN_TOKEN_BYTES,
+        });
+        assert_eq!(refused(&empty), short);
         let newline = dir.file("newline", b"\n", 0o600);
-        assert!(matches!(
-            refused(&newline),
-            TokenFileError::Token(TokenProblem::TooShort { length: 0 })
-        ));
+        assert_eq!(refused(&newline), short);
+        let under = dir.file("under", "A".repeat(MIN_TOKEN_BYTES - 1).as_bytes(), 0o600);
+        assert_eq!(refused(&under), short);
         let max = "A".repeat(MAX_TOKEN_BYTES);
         let at_cap = dir.file("cap", format!("{max}\n").as_bytes(), 0o600);
         read_token_file(&at_cap).expect("the longest token and its newline");
         let over = dir.file("over", format!("{max}AA").as_bytes(), 0o600);
-        assert_eq!(refused(&over), TokenFileError::TooLarge);
+        let large = TokenFileError::File(SecretFileError::TooLarge {
+            max: MAX_TOKEN_BYTES,
+        });
+        assert_eq!(refused(&over), large);
         let long = dir.file("long", format!("{max}A").as_bytes(), 0o600);
-        assert!(matches!(
-            refused(&long),
-            TokenFileError::Token(TokenProblem::TooLong { .. })
-        ));
+        assert_eq!(refused(&long), large);
         let binary = dir.file("binary", &[0xff; 40], 0o600);
         assert!(matches!(
             refused(&binary),

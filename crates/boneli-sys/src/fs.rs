@@ -463,6 +463,122 @@ pub fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs:
         .open(path)
 }
 
+/// The file systems on which neither the bytes nor who reads them are the
+/// host's own (ADR-056, D2; ADR-059, D5; ADR-106, D9), by `statfs`
+/// `f_type`, by the type names mountinfo shows for them, with what to call
+/// them and whether the type stacks. Network file systems wait on a
+/// server, FUSE (with fuseblk, virtiofs, sshfs, glusterfs and every
+/// `fuse.<subtype>` and `fuseblk.<subtype>`) on a userspace daemon,
+/// cluster and parallel file systems on a lock manager or servers over
+/// the network, a hypervisor's shared folders on the host behind it, and
+/// each of them decides who reads a file by rules the local mode bits need
+/// not show. A stacking file system reports its own type and hides its
+/// lower one, which may be any of those. `boneli-data-postgres` refuses a
+/// registered dump on one, `boneli-cli` a playbook.
+///
+/// The first 15 come from uapi `linux/magic.h` and `linux/gfs2_ondisk.h`
+/// (ADR-056, D2). The 12 added by ADR-059 D5 are the types coreutils'
+/// `src/stat.c` marks remote that hold files and are not refused yet
+/// (11), and OrangeFS (fs/orangefs/protocol.h), which coreutils lacks. A
+/// name is listed only where its source was read: `lustre` (Lustre's
+/// llite/super25.c), `beegfs` (the BeeGFS client's common/Common.h, its
+/// magic in filesystem/FhgfsOpsSuper.h), `pvfs2` (fs/orangefs/
+/// orangefs-mod.c), `aufs` (aufs' include/uapi/linux/aufs_type.h) and
+/// `vboxsf` (fs/vboxsf/super.c); the others are by magic only.
+pub const NOT_LOCAL_FILE_SYSTEMS: [(u64, &[&str], &str, bool); 27] = [
+    (0x6969, &["nfs", "nfs4"], "NFS", false),
+    (0x517b, &["smbfs"], "SMB", false),
+    (0xff53_4d42, &["cifs"], "CIFS", false),
+    (0xfe53_4d42, &["smb3"], "SMB2/3", false),
+    (0x564c, &["ncpfs"], "NCP", false),
+    (0x6573_5546, &["fuse", "fuseblk", "virtiofs"], "FUSE", false),
+    (0x0102_1997, &["9p"], "9p", false),
+    (0x00c3_6400, &["ceph"], "Ceph", false),
+    (0x5346_414f, &["afs"], "AFS", false),
+    (0x6b41_4653, &[], "kAFS", false),
+    (0x7375_7245, &["coda"], "Coda", false),
+    (0x7461_636f, &["ocfs2"], "OCFS2", false),
+    (0x0116_1970, &["gfs2", "gfs2meta"], "GFS2", false),
+    (
+        0x794c_7630,
+        &["overlay"],
+        "overlayfs, a stacking file system",
+        true,
+    ),
+    (
+        0xf15f,
+        &["ecryptfs"],
+        "eCryptfs, a stacking file system",
+        true,
+    ),
+    (0x6163_6673, &[], "ACFS", false),
+    (0x6175_6673, &["aufs"], "aufs, a stacking file system", true),
+    (0x1983_0326, &["beegfs"], "BeeGFS", false),
+    (0x4750_4653, &[], "GPFS", false),
+    (0x0131_11a8, &[], "IBRIX", false),
+    (0x0bd0_0bd0, &["lustre"], "Lustre", false),
+    (0xaad7_aaea, &[], "PanFS", false),
+    (0x7c7c_6673, &[], "Parallels shared folders (prl_fs)", false),
+    (0xbeef_dead, &[], "StorNext", false),
+    (
+        0x786f_4256,
+        &["vboxsf"],
+        "VirtualBox shared folders (vboxsf)",
+        false,
+    ),
+    (0xbacb_acbc, &[], "VMware shared folders (vmhgfs)", false),
+    (0x2003_0528, &["pvfs2"], "OrangeFS", false),
+];
+
+/// The attributes in which Linux file systems show an ACL beyond the mode
+/// bits: the POSIX access ACL of a file or directory and the default ACL a
+/// directory hands to what is made in it, then the NFSv4 ACL of an NFS
+/// file (`fs/nfs/nfs4proc.c`) and the Windows security descriptor of a
+/// CIFS/SMB file (`fs/smb/client/xattr.c`), which those clients show under
+/// these names while they answer the POSIX ones with `EOPNOTSUPP`.
+pub const ACL_NAMES: [&str; 4] = [
+    "system.posix_acl_access",
+    "system.posix_acl_default",
+    "system.nfs4_acl",
+    "system.cifs_acl",
+];
+
+/// The names of [`ACL_NAMES`] that `file` carries, in that order, read
+/// from the descriptor (`fgetxattr` with an empty buffer, which gives the
+/// size of a value and copies nothing). A name the file system does not
+/// know (`ENOTSUP`) is not carried, and neither is an attribute that is
+/// absent (`ENODATA`). Linux stores no POSIX access ACL for a file whose
+/// ACL is its mode alone, so a POSIX name here means an entry the mode
+/// bits do not show; the NFSv4 and CIFS names are shown for every file of
+/// such a mount, so a caller that must know who can read a file refuses
+/// one that carries them (ADR-106, D9).
+pub fn acl_names(file: BorrowedFd<'_>) -> Result<Vec<&'static str>> {
+    let mut found = Vec::new();
+    for name in ACL_NAMES {
+        let c_name = CString::new(name).map_err(|_| Error::Nul("xattr name"))?;
+        // SAFETY: file is an open descriptor and c_name is NUL-terminated,
+        // both alive for the call; with a null buffer of size 0
+        // fgetxattr writes nothing and returns the value's size.
+        let n =
+            unsafe { libc::fgetxattr(file.as_raw_fd(), c_name.as_ptr(), std::ptr::null_mut(), 0) };
+        if n >= 0 {
+            found.push(name);
+            continue;
+        }
+        match Error::last("fgetxattr") {
+            Error::Sys { errno, .. }
+                if errno == libc::ENODATA
+                    || errno == libc::ENOTSUP
+                    || errno == libc::EOPNOTSUPP =>
+            {
+                continue;
+            }
+            e => return Err(e),
+        }
+    }
+    Ok(found)
+}
+
 /// The id of the mount `path` is on: `statx`'s `stx_mnt_id`, the number
 /// the first field of `/proc/self/mountinfo` gives the same mount (Linux
 /// 5.8; the floor is 6.1). With its line the caller knows the file

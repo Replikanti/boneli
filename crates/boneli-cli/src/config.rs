@@ -16,13 +16,17 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
+use boneli_agent_claude_code::{
+    DEFAULT_PROXY_PORT, JobLimits, MAX_MODEL_BYTES, MIN_PROXY_PORT, valid_model,
+};
+use boneli_app::Limits;
 use boneli_http::Target;
 use boneli_oci::CACHE_BUDGET_BYTES;
 use boneli_private_dir::check_ancestor_dirs;
 use boneli_sandbox_linux::{
     DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides,
 };
-use boneli_toml::{Limits, MAX_DEPTH, Table, Value};
+use boneli_toml::{Limits as TomlLimits, MAX_DEPTH, Table, Value};
 
 use crate::log::escaped;
 use crate::places::{Mounts, Place};
@@ -66,14 +70,38 @@ pub struct Config {
     pub trust: Option<Trust>,
     /// `[agent.claude_code]`, absent when the file has no such table.
     pub claude_code: Option<ClaudeCode>,
+    /// `[replica] user`: the uid of every replica pod (ADR-058, D9).
+    pub replica_user: u32,
 }
 
-/// `[agent.claude_code]`: what the Claude Code agent runs with.
+/// `[agent.claude_code]`: what the Claude Code agent runs with. No key has
+/// a default but `proxy_port` (ADR-053 D10 left the values to #32;
+/// ADR-106, D2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaudeCode {
+    /// `binary`: the pinned Claude Code file, checked against its pin
+    /// before it is sealed (ADR-053, D5).
+    pub binary: PathBuf,
+    /// `token_file`: the subscription token, read once under the rules of
+    /// secret files (ADR-106, D4).
+    pub token_file: PathBuf,
     /// `playbooks`: the directory of the playbook files (ADR-099).
     pub playbooks: PathBuf,
+    /// `model`: `--model`.
+    pub model: String,
+    /// `max_turns`: `--max-turns`.
+    pub max_turns: u32,
+    /// `max_job_cost_micro_usd`: the cap per job.
+    pub max_job_cost_micro_usd: u64,
+    /// `proxy_port`: the shim's loopback forwarder in the pod.
+    pub proxy_port: u16,
+    /// `[agent.claude_code.limits.<job>]`: each job's exec limits.
+    pub limits: JobLimits,
 }
+
+/// `[replica] user` when the file has none: the user of the `postgres`
+/// images the shipped replicas pin; `initdb` refuses 0 (ADR-106, D2).
+pub const DEFAULT_REPLICA_USER: u32 = 999;
 
 /// `[trust]`: the trust directories of the TUF roots (ADR-041, D2) and the
 /// pinned initial root of each one `boneli trust refresh` keeps current
@@ -196,6 +224,13 @@ pub fn load(path: &Path) -> Result<Config, ConfigError> {
 }
 
 fn read(path: &Path) -> Result<Vec<u8>, String> {
+    read_operator_file(path, MAX_CONFIG_BYTES)
+}
+
+/// Reads a file only root or the runner's user may be able to change, at
+/// most `cap` bytes: the configuration file and those of `boneli run`, the
+/// replica's and the ticket's (ADR-106, D3), each under this file's rules.
+pub(crate) fn read_operator_file(path: &Path, cap: usize) -> Result<Vec<u8>, String> {
     let io = |what: &str, e: std::io::Error| format!("{what}: {e}");
     let name = path.file_name().ok_or("the path names no file")?;
     let parent = match path.parent() {
@@ -206,19 +241,21 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
     // there and the file is opened where they were checked.
     let parent = parent.canonicalize().map_err(|e| io("its directory", e))?;
     check_ancestor_dirs(&parent).map_err(|e| format!("its directory: {e}"))?;
-    read_checked_file(&parent.join(name), MAX_CONFIG_BYTES, &|_| None)
+    read_checked_file(&parent.join(name), cap, &|_| None, &|_| None)
 }
 
 /// Reads the file at `path`, at most `cap` bytes, in a directory that is
 /// its own resolved path and whose ancestors the caller checked: a regular
 /// file, not a symlink, owned by root or the runner's user, not writable
 /// by group or others, under `rule` too (on the opened file, which
-/// returns why it is refused), and opened where it was looked at. An
+/// returns why it is refused) and `opened` on the open file, and opened
+/// where it was looked at. An
 /// error says which rule failed and never quotes the file.
 pub(crate) fn read_checked_file(
     path: &Path,
     cap: usize,
     rule: &dyn Fn(&fs::Metadata) -> Option<String>,
+    opened: &dyn Fn(&File) -> Option<String>,
 ) -> Result<Vec<u8>, String> {
     let io = |what: &str, e: std::io::Error| format!("{what}: {e}");
     let seen = fs::symlink_metadata(path).map_err(|e| io("the file", e))?;
@@ -249,6 +286,9 @@ pub(crate) fn read_checked_file(
         return Err(String::from(why));
     }
     if let Some(why) = rule(&meta) {
+        return Err(why);
+    }
+    if let Some(why) = opened(&file) {
         return Err(why);
     }
     let mut bytes = Vec::new();
@@ -284,7 +324,7 @@ pub(crate) fn writer_problem(owner: u32, mode: u32, uid: u32) -> Option<&'static
 pub fn parse(bytes: &[u8]) -> Result<Config, ConfigError> {
     // The crate's own depth limit: the file nests four levels, and the size
     // is what bounds the work.
-    let limits = Limits::new(MAX_CONFIG_BYTES, MAX_DEPTH)
+    let limits = TomlLimits::new(MAX_CONFIG_BYTES, MAX_DEPTH)
         .map_err(|e| ConfigError::one(format!("the limits: {e}")))?;
     let table = boneli_toml::parse(bytes, &limits)
         .map_err(|e| ConfigError::one(format!("it is no TOML this program reads: {e}")))?;
@@ -354,6 +394,7 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
     egress.done();
 
     let claude_code = claude_code(&mut top);
+    let replica_user = replica_user(&mut top);
     let (trust, trust_base) = trust(&mut top);
     let dirs = directories(
         work.as_deref(),
@@ -393,6 +434,7 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
         },
         trust: trust?,
         claude_code: claude_code?,
+        replica_user: replica_user?,
     })
 }
 
@@ -402,14 +444,125 @@ fn claude_code(top: &mut Keys<'_>) -> Option<Option<ClaudeCode>> {
     let mut agent = top.section("agent");
     let present = agent.table.is_some_and(|t| t.get("claude_code").is_some());
     let mut keys = agent.section("claude_code");
-    let playbooks = if present {
-        keys.required(Keys::path, "playbooks").map(Some)
-    } else {
-        Some(None)
+    if !present {
+        keys.done();
+        agent.done();
+        return Some(None);
+    }
+    let binary = keys.required(Keys::path, "binary");
+    let token_file = keys.required(Keys::path, "token_file");
+    let playbooks = keys.required(Keys::path, "playbooks");
+    let model = keys.required(Keys::text, "model").and_then(|model| {
+        if valid_model(model) {
+            Some(model.to_owned())
+        } else {
+            keys.problem(
+                "model",
+                &format!(
+                    "must be 1 to {MAX_MODEL_BYTES} bytes of printable ASCII without space, not \
+                     starting with '-'"
+                ),
+            );
+            None
+        }
+    });
+    let max_turns = keys.required(Keys::integer, "max_turns").and_then(|n| {
+        let turns = u32::try_from(n).ok().filter(|&t| t > 0);
+        if turns.is_none() {
+            keys.problem("max_turns", "must be an integer from 1 to 4294967295");
+        }
+        turns
+    });
+    let max_cost = keys
+        .required(Keys::bytes, "max_job_cost_micro_usd")
+        .and_then(|n| {
+            if n == 0 {
+                keys.problem("max_job_cost_micro_usd", "must be larger than 0");
+                None
+            } else {
+                Some(n)
+            }
+        });
+    let proxy_port = match keys.integer("proxy_port") {
+        None => Some(DEFAULT_PROXY_PORT),
+        Some(n) => {
+            let port = u16::try_from(n).ok().filter(|&p| p >= MIN_PROXY_PORT);
+            if port.is_none() {
+                keys.problem(
+                    "proxy_port",
+                    &format!("must be from {MIN_PROXY_PORT} to 65535, above the ephemeral range"),
+                );
+            }
+            port
+        }
     };
+    let mut limit_keys = keys.section("limits");
+    let mut job = |name: &'static str| {
+        let mut one = limit_keys.section(name);
+        let read = |key: &'static str, one: &mut Keys<'_>| {
+            one.required(Keys::bytes, key).and_then(|n| {
+                if n == 0 {
+                    one.problem(key, "must be larger than 0");
+                    None
+                } else {
+                    Some(n)
+                }
+            })
+        };
+        let wall_ms = read("wall_ms", &mut one);
+        let output_bytes = read("output_bytes", &mut one);
+        one.done();
+        Some(Limits {
+            wall_ms: wall_ms?,
+            output_bytes: output_bytes?,
+        })
+    };
+    let (triage, reproduction, root_cause, fix) = (
+        job("triage"),
+        job("reproduction"),
+        job("root_cause"),
+        job("fix"),
+    );
+    limit_keys.done();
     keys.done();
     agent.done();
-    Some(playbooks?.map(|playbooks| ClaudeCode { playbooks }))
+    Some(Some(ClaudeCode {
+        binary: binary?,
+        token_file: token_file?,
+        playbooks: playbooks?,
+        model: model?,
+        max_turns: max_turns?,
+        max_job_cost_micro_usd: max_cost?,
+        proxy_port: proxy_port?,
+        limits: JobLimits {
+            triage: triage?,
+            reproduction: reproduction?,
+            root_cause: root_cause?,
+            fix: fix?,
+        },
+    }))
+}
+
+/// `[replica]`: `user`, [`DEFAULT_REPLICA_USER`] when absent.
+fn replica_user(top: &mut Keys<'_>) -> Option<u32> {
+    let mut keys = top.section("replica");
+    let user = match keys.integer("user") {
+        None => Some(DEFAULT_REPLICA_USER),
+        Some(0) => {
+            keys.problem("user", "must not be 0: initdb refuses root");
+            None
+        }
+        // `u32::MAX` is `(uid_t) -1`, which no file or process can have.
+        Some(n) => match u32::try_from(n).ok().filter(|&u| u != u32::MAX && u > 0) {
+            Some(user) => Some(user),
+            None => {
+                keys.problem("user", "must be a uid from 1 to 4294967294");
+                None
+            }
+        },
+    };
+    keys.done();
+    user
 }
 
 /// `[trust]`: `None` inside when a key of it has a problem, and `Some(None)`
@@ -899,6 +1052,12 @@ impl<'a> Keys<'a> {
             .collect()
     }
 
+    /// An integer as written.
+    pub(crate) fn integer(&mut self, key: &'static str) -> Option<i64> {
+        let value = self.get(key)?;
+        self.typed(key, value, "an integer", Value::as_integer)
+    }
+
     fn flag(&mut self, key: &'static str) -> Option<bool> {
         let value = self.get(key)?;
         self.typed(key, value, "a boolean", Value::as_bool)
@@ -963,4 +1122,4 @@ impl<'a> Keys<'a> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
