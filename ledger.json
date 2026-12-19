@@ -3697,7 +3697,7 @@
    "title": "feat(env-builder): prove an agent's jest configuration carries the ADR-077 D4 guard before offering jest",
    "epic": null,
    "order": 145,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "e12f4496",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3706,7 +3706,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-19T13:36:52+00:00",
+   "updated_at": "2026-12-19T14:21:19+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4042,14 +4042,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T22:06:37+00:00",
-   "issue": 15,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "e187ff77",
-   "note": "PR A #297, port #317, PR B #311 merged. Benchmark on the dev laptop only (operator 12-18). 8-CPU qualification also missed (counted 426-567 s, spam-booking 5 s timeout); host runs on power profile balanced (EPP balance_power). Waiting for the operator to switch to Performance for one rerun. Then PR C."
-  },
   {
    "at": "2026-12-18T22:53:07+00:00",
    "issue": 347,
@@ -4441,6 +4433,14 @@
    "to": "pr-review",
    "by": "cd2ea30c",
    "note": "PR 5 #369 fix round 2 running; QA ship-it; review run 3 next (last)"
+  },
+  {
+   "at": "2026-12-19T14:21:19+00:00",
+   "issue": 349,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "e12f4496",
+   "note": null
   }
  ],
  "open": [
@@ -4475,7 +4475,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T13:54:23+00:00",
+ "updated_at": "2026-12-19T14:21:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -4485,7 +4485,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797667357,
+  "at": 1797690079,
   "private": false
  },
  "schema": 2,
