@@ -65,7 +65,9 @@ fn refused(stem: &'static str, code: &str, name: &str, body: &str) -> Shape {
 /// loop (`ELOOP`), a file without its exec bit run (`EACCES`), a missing
 /// tool run (`ENOENT` at the end of `spawnSync`'s words) and a folder
 /// linked (`EPERM`). One more `Errored` on main as after: a dynamic
-/// `import()` of a missing JSON file. Four `FailedOnAssertion` on both: a
+/// `import()` of a missing JSON file, by a computed path (a literal one
+/// fails vite's import analysis under jsdom, so the file does not load
+/// and reads `FailedToBuild` on Cal.diy, no assertion either). Four `FailedOnAssertion` on both: a
 /// refused connection, a file that reads its own bytes and fails a `toBe`,
 /// a code inside a longer word, and a test name nobody reads.
 pub(super) fn shapes() -> Vec<Shape> {
@@ -163,7 +165,7 @@ pub(super) fn shapes() -> Vec<Shape> {
             stem: "import-missing-json",
             text: one_test(
                 "imports a JSON fixture the base lacks",
-                "const m = await import(\"./boneli-absent.json\");\n  \
+                "const m = await import(/* @vite-ignore */ join(here, \"boneli-absent.json\"));\n  \
                  expect(m.default).toEqual({ a: 2 });",
             ),
             status: Errored,

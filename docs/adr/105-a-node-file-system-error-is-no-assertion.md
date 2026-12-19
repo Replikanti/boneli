@@ -71,7 +71,11 @@ write the same words; only Node's internal line numbers differ.
   "ENOENT: ..."`. Every one of these is an assertion on main.
 - A dynamic `import()` of a missing JSON file: `Cannot find module
   '<path>' imported from <file>`, with `code: 'ERR_MODULE_NOT_FOUND'`,
-  already "other" by ADR-065 D6's missing-symbol words.
+  already "other" by ADR-065 D6's missing-symbol words. Under a jsdom
+  environment a literal path fails vite's import analysis instead
+  (`Failed to resolve import "./<file>" ... Does the file exist?`), so
+  the file does not load and reads `FailedToBuild`; a computed path gives
+  `Cannot find module` under both environments.
 - A refused connection: vitest `type="Error"`, message `connect
   ECONNREFUSED 127.0.0.1:1`, row 10.
 
@@ -99,7 +103,7 @@ each report, and its first failure must hold the word given here:
 | exec-not-executable | `execFileSync` of a file mode 0644 | `EACCES` | FailedOnAssertion | Errored |
 | exec-missing | `execFileSync` of a missing tool | `ENOENT` | FailedOnAssertion | Errored |
 | link-dir | `linkSync` of its own folder | `EPERM` | FailedOnAssertion | Errored |
-| import-missing-json | `import()` of a missing JSON file | `Cannot find module ` | Errored | Errored |
+| import-missing-json | `import()` of a missing JSON file, by a computed path | `Cannot find module ` | Errored | Errored |
 | connect-refused | `connect` to 127.0.0.1:1 | `ECONNREFUSED` | FailedOnAssertion | FailedOnAssertion |
 | fs-present | reads its own file, fails a `toBe` | (status only) | FailedOnAssertion | FailedOnAssertion |
 | code-word-inside | `expect("XENOENT_").toBe("y")` | `XENOENT_` | FailedOnAssertion | FailedOnAssertion |
@@ -256,7 +260,24 @@ files alone.
     `fixture_checked_without_its_error_stays_an_assertion`,
     `missing_json_fixture_import_is_no_assertion` and
     `refused_connection_stays_row_10` passed there as pins.
-- Fix push: pending.
+- Fix push, commit c7e2c395 (rebased on main), CI run 50535176941,
+  `oci-acceptance` run 50535176871 and `replica-acceptance` run
+  50535176875, x86_64 and arm64 each:
+  - Documenso: all eighteen shapes at their status in D1's table; G3
+    failed the fix gate with `reproduction_test` `Unknown`
+    (`FixCheckInconclusive(ReproductionTest)`) in all four runs, 70.0 to
+    95.6 s, since R and C are no longer assertions and T2/F2 never open;
+    R3 `Errored` (`ReproductionNotAnAssertion(Errored)`), 18.0 to
+    25.3 s; C2 reproduced, 18.0 to 25.0 s.
+  - jest and Node fixtures: all five `enoent` shapes `Errored`.
+  - Cal.diy (jsdom): the thirteen flipped shapes `Errored`, `link-dir`
+    with `EPERM` from `link` in the pod, the four controls
+    `FailedOnAssertion`; `import-missing-json` read `FailedToBuild`,
+    because its literal path fails vite's import analysis under jsdom
+    (Context). The shape now imports a computed path, measured under
+    vitest 4.1.8 in a container with jsdom and with node: `Cannot find
+    module` in both.
+- Last push: pending.
 - Hand mutants of the fix, each killed by the unit tests: each of the
   eight codes dropped (8 mutants), the message only, the text only, the
   rule under vitest's `Error` only, the boundary before dropped, the
