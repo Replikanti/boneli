@@ -185,7 +185,9 @@ pub enum LeakClass {
     /// lacks (`a + b` against `a+b`) and a line end inside the quote make
     /// it no match. The text is the canary line.
     FixLine,
-    /// L9, hard: the oracle's path in ASCII case.
+    /// L9, hard: the oracle's path in ASCII case, spaces as written (a
+    /// path with two spaces inside a component misses its spelling with
+    /// one).
     OraclePath,
     /// L9, allowable: the oracle's file name, its last path component, in
     /// ASCII case, where it is not part of an [`OraclePath`] finding. The
@@ -795,8 +797,6 @@ mod tests {
 
     const ORACLE: &str = "test/sum.test.js";
 
-    /// The canaries of a case with these fix commits (none: an injected
-    /// case), this oracle and these listed texts.
     /// The canaries of a case whose fix patch is `fix` (and whose
     /// injection and oracle patches are empty): real when `commits` is not
     /// empty, else injected.
@@ -1697,6 +1697,79 @@ mod tests {
         assert_eq!(
             classes_with("Handle empty\x0bcart total", &title),
             vec![LeakClass::Character]
+        );
+    }
+
+    #[test]
+    fn fix_line_after_a_byte_order_mark_keeps_the_mark() {
+        // Kept and matchable with the mark in `U+` form only (ADR-100, D3
+        // and D4): a quote as an editor shows the line, without the mark,
+        // gets no finding at all.
+        let fix = patch(vec![(
+            "test/sum.test.js",
+            None,
+            file("\u{feff}import { sum } from \"../lib/sum\";\nexpect(sum(2, 3)).toBe(5);\n"),
+        )]);
+        assert_eq!(
+            lines_of(&fix),
+            vec![
+                "U+FEFFimport { sum } from \"../lib/sum\";".to_string(),
+                "expect(sum(2, 3)).toBe(5);".to_string(),
+            ]
+        );
+        let c = canaries_of(&fix, Vec::new(), ORACLE, &[]);
+        assert_eq!(scan_with("import { sum } from \"../lib/sum\";", &c), vec![]);
+        assert_eq!(
+            classes_with("U+FEFFimport { sum } from \"../lib/sum\";", &c),
+            vec![LeakClass::FixLine]
+        );
+    }
+
+    #[test]
+    fn utf16_fix_line_is_kept_but_never_matched() {
+        // UTF-16LE text of ASCII is valid UTF-8: each character followed by
+        // a NUL byte. The line is kept with its NUL bytes (ADR-100, D4), so
+        // only a text holding them, which L1 refuses, could match it, and
+        // the quote as an editor shows it gets no finding (D3).
+        let data: Vec<u8> = "const total = sum(items);\n"
+            .bytes()
+            .flat_map(|b| [b, 0])
+            .collect();
+        let line: String = "const total = sum(items);"
+            .chars()
+            .flat_map(|c| [c, '\0'])
+            .collect();
+        let fix = Patch {
+            changes: vec![Change {
+                path: "lib/total.js".to_string(),
+                before: None,
+                after: Some(Entry {
+                    kind: EntryKind::File,
+                    data,
+                }),
+            }],
+            base_links: Vec::new(),
+        };
+        assert_eq!(lines_of(&fix), vec![line.clone()]);
+        let c = canaries_of(&fix, Vec::new(), ORACLE, &[]);
+        assert_eq!(scan_with("const total = sum(items);", &c), vec![]);
+        let held = classes_with(&line, &c);
+        assert!(held.contains(&LeakClass::Character), "{held:?}");
+    }
+
+    #[test]
+    fn oracle_path_with_a_space_run_matches_only_as_written() {
+        // Accepted by `Hidden::new` (ADR-100, D2), and L9 matches that
+        // exact spelling only (D3).
+        let c = canaries_of(&patch(Vec::new()), Vec::new(), "lib/my  file.js", &[]);
+        assert_eq!(scan_with("see lib/my file.js", &c), vec![]);
+        assert_eq!(
+            scan_with("see lib/my  file.js", &c),
+            one(LeakClass::OraclePath, 4, "lib/my  file.js")
+        );
+        assert_eq!(
+            scan_with("see my  file.js", &c),
+            one(LeakClass::OracleName, 4, "my  file.js")
         );
     }
 

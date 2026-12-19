@@ -248,7 +248,10 @@ error:
   nothing to find; no component of the oracle's path starts or ends with a
   space, since L9 matches the path and its file name as written and such a
   space would keep both from matching ordinary text (`test/x.js ` would
-  miss `see test/x.js.`); the oracle is a new file the author names, so
+  miss `see test/x.js.`); a run of two or more spaces inside a component
+  is accepted, and L9 then matches only that exact spelling
+  (`lib/my  file.js` misses `see lib/my file.js`); the oracle is a new
+  file the author names, so
   neither rule costs a case; then each listed canary in turn is not blank,
   is only printable ASCII (a canary with another byte could never occur in
   a text that passes L1, so it would check nothing) and neither starts nor
@@ -270,8 +273,9 @@ error:
 
 The leakage rules (`case_text.rs`) read six texts, `VisibleText`: the
 ticket's key, title and body and the base commit's name, email and
-message. The key is the case id, which the author chooses, and the agent
-reads it like the rest, so it is scanned too (`pr-1234` as an id is a
+message. In this part the key is the case id, which the author chooses
+(part 5 has the harness assign the key the debugger sees, D2), and the
+agent reads it like the rest, so it is scanned too (`pr-1234` as an id is a
 finding). `findings` gives every finding with its class, the text it is
 in, its byte offset there and the bytes it matched, ordered by text, then
 by offset; findings at one offset keep the order of the rules.
@@ -446,10 +450,18 @@ finding at all:
   (`items.length === 0 && options.allowEmpty !== true` out of a canary
   line that wraps it in `if (...) { return 0; }`), since L8 matches whole
   canary lines only.
-- A line of the fix in a file that is not UTF-8 (a Latin-1 file),
-  quoted in the `U+` form L1 asks for: D4 drops such a line, because no
-  text that passes L1 holds its raw bytes, so there is no canary line to
-  match the quote (`JosU+00E9` for a Latin-1 `Jos\xe9`).
+- A line of the fix that is not valid UTF-8 (a line of a Latin-1 file
+  holding `\xe9`), quoted in the `U+` form L1 asks for: D4 drops such a
+  line, because no text that passes L1 holds its raw bytes, so there is
+  no canary line to match the quote (`JosU+00E9` for `Jos\xe9`).
+- The first line of a file that starts with a byte-order mark, quoted as
+  an editor shows it: D4 keeps the line with the mark written `U+FEFF`
+  at its start, so only a quote that writes the mark that way matches
+  it.
+- A line of a UTF-16 file: text of ASCII in UTF-16 is valid UTF-8, each
+  character followed by a NUL byte, so D4 keeps the line with its NUL
+  bytes, and only a text that holds them, which L1 refuses, could match
+  it.
 - A fix commit's id written with fewer than 7 characters (`abc123`; git
   takes 4 or more where they are unique) or split so that no piece is a
   run of 7 hex digits (`abc12 34def`).
@@ -457,6 +469,8 @@ finding at all:
   (`acme / widgets` for `acme/widgets`), with a line prefix at a wrap
   between its words (`> Handle empty` and `> cart total` on two lines
   for `Handle empty cart total`), or spelled differently.
+- An oracle path with a run of spaces inside a component, quoted with
+  one space (D2).
 - On an injected case that lists no canary, a text only its author
   knows (L10 has nothing to compare it with).
 - A reference in a form outside L2 to L4: a forge name spelled apart
@@ -514,17 +528,23 @@ line; `BuildCase` (part 4) makes them from the case's own files.
 - Canary lines (L8) from the fix's, the injection's and the oracle's
   `Patch`, with full sides as the Git port gives them (`patch_between`):
   the data of every after side, whatever its entry kind, split at `\n`.
-  Each line is normalized: a line that is not UTF-8 is dropped (it holds
-  a byte outside ASCII, so no text that passes L1 can hold it), spaces,
-  tabs and CR at both ends are trimmed, runs of spaces and tabs inside
-  are collapsed to one space, and every character outside ASCII is
-  written `U+` with at least four uppercase hex digits, as L1 asks an
-  author to write it (`U+00EB`; another spelling, `U+00eb` or `\u00eb`,
-  is not matched). A normalized line is a canary line when it is at
-  least 16 bytes long and the before side of the same change, normalized
-  the same way, does not hold it as a line: a set difference, so a line
-  the fix only moves within its file is no canary, and no line diff is
-  needed. A path without an after side gives none.
+  Each line is normalized: a line that is not valid UTF-8 is dropped (it
+  holds a byte outside ASCII, so no text that passes L1 can hold it);
+  every other line is kept, with spaces, tabs and CR at both ends trimmed,
+  runs of spaces and tabs inside collapsed to one space, and every
+  character outside ASCII written `U+` with at least four uppercase hex
+  digits, as L1 asks an author to write it (`U+00EB`; another spelling,
+  `U+00eb` or `\u00eb`, is not matched). A kept line is matchable when
+  what is left is printable ASCII, a byte-order mark included: it becomes
+  `U+FEFF`, so the first line of a file that starts with one begins with
+  `U+FEFF`. A kept line that still holds another ASCII control character
+  (the NUL bytes of a UTF-16 file, a CR or a form feed inside the line) is
+  never matched in a text that passes L1, which refuses those characters.
+  A normalized line is a canary line when it is at least 16 bytes long and
+  the before side of the same change, normalized the same way, does not
+  hold it as a line: a set difference, so a line the fix only moves within
+  its file is no canary, and no line diff is needed. A path without an
+  after side gives none.
 - The fix commits of a real case (L7), by their first 7 characters,
   sorted; an injected case has none.
 - The oracle's path and its file name (L9).
@@ -570,6 +590,25 @@ canary lines of 1,000 bytes, which fill the fix cap, 0.232 to 0.264 s;
 L10, 128 listed texts of 1,000 bytes, which nearly fill `case.toml`,
 2.066 to 2.439 s. Such a case is the author's own input; this part does
 not bound the time further.
+
+**Memory.** Every finding keeps its own copy of the text it matched: L8
+the canary line, L10 the matched bytes as written. Overlapping matches
+each give a finding, so L8 and L10 can hold the number of matches times
+the matched length. A canary line or a listed text of m bytes gives at
+most one finding per offset of the collapsed text, so at most n − m + 1 in
+a text of n bytes; each holds m bytes (a listed text's match as written is
+longer only by the white space it spans), so (n − m + 1) × m bytes per
+line or listed text and per text, which is largest at m = n/2: for a body
+of 65,536 bytes, 32,769 findings of 32,768 bytes, about 1.07 GB (computed,
+not run). Nothing in this part bounds that sum beyond the bounds above,
+and L10's listed texts are as many as `case.toml` holds; a bound on it is
+planned for a later part (4), which builds the case. Measured on the code
+of this part (release build, run as the cost arms above, peak resident
+memory by `/usr/bin/time`, three runs): two listed texts of 1,000 `a`
+against the six texts of `a` at their bounds give 258,154 findings holding
+258,279,774 bytes of text, at a peak of 268 to 269 MiB; two canary lines
+of 1,000 and 999 `a` give 258,156 findings holding 258,152,698 bytes, at a
+peak of 265 to 266 MiB.
 
 ## Consequences
 

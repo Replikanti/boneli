@@ -486,9 +486,10 @@ impl Hidden {
     /// (`0x20`-`0x7E`) and has no component that starts or ends with a
     /// space; then each listed canary in turn is not blank, is printable
     /// ASCII and neither starts nor ends with a space. An injected case
-    /// may list none. Truth
-    /// spans, allowances and probe records carry their own rules from
-    /// their constructors. Whether `truth` is empty is not checked here
+    /// may list none. A run of spaces inside an oracle path component is
+    /// accepted, and L9 then matches only that spelling. Truth spans,
+    /// allowances and probe records carry their own rules from their
+    /// constructors. Whether `truth` is empty is not checked here
     /// (`BuildCase`, #16 part 4, refuses a case without a span).
     // Eight parts, each its own type or rule; a struct of them would only
     // restate the fields.
