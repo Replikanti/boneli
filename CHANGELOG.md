@@ -4530,3 +4530,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lacks (#374), an expectation read from a base file the fix rewrites
   (#375) and a reproduction that writes its own expectation file when it
   is absent, so a fix of only that file passes (also #375), stay open.
+- `boneli-verifier-replica` (#374, ADR-105, proposed): a failure that holds
+  the code of a Node file-system error a change to the workspace tree can
+  cause or end (`ENOENT`, `ENOTDIR`, `EISDIR`, `EEXIST`, `ENOTEMPTY`,
+  `ELOOP`, `EACCES`, `EPERM`) as a whole word, in its message or its text,
+  is no assertion any more, under every runner and before its type is
+  read. A vitest reproduction that read a fixture the base lacks failed
+  with a plain `Error`, read as an assertion, and the same error caught by
+  `.not.toThrow()`, `.resolves`, `toThrow(...)` (vitest and jest) or
+  `assert.doesNotThrow` (Node) was one too, so a fix that only added the
+  fixture passed the fix gate. A refused connection stays an assertion.
+  The scratch pods of `replica::cal_diy` and `replica::documenso` run
+  eighteen file-system error shapes judged by the gate's map with their
+  words pinned, the jest and Node fixtures three and two, and
+  `replica::documenso` runs the fixture gates G3, R3 and C2. A test that
+  checks the tree without letting the error through stays open (#375).

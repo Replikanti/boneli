@@ -74,6 +74,7 @@ use super::code_checks::{self, CodeCheckProbes, LintTool};
 use super::open_check::{self, Judge};
 use super::redact::{Marked, Out};
 use super::snapshot_shapes;
+use super::system_error_shapes;
 use super::unhandled::{FrameProbe, frame_probe, quiet_block};
 use super::{
     EGRESS_BUILD, EGRESS_VAR, Egress, Held, file as whole, image_store, linux_sandbox,
@@ -3590,8 +3591,15 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         Runner::Vitest => snapshot_shapes::shapes(),
         Runner::Jest => Vec::new(),
     };
+    // The file-system error shapes (#374), vitest only, with no support
+    // file: what they read is not there.
+    let system_shapes = match runner {
+        Runner::Vitest => system_error_shapes::shapes(),
+        Runner::Jest => Vec::new(),
+    };
     let snapshot_files: Vec<(String, Vec<u8>)> = snapshot_shapes
         .iter()
+        .chain(&system_shapes)
         .map(|s| {
             (
                 format!("{}/{}{}", checks.scratch_dir, s.stem, checks.scratch_suffix),
@@ -3786,6 +3794,37 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         ));
         snapshot_wrong.extend(snapshot_shapes::judge(out, &path, shape, &report));
     }
+    // Each file-system error shape the same way (#374).
+    let mut system_wrong: Vec<String> = Vec::new();
+    for shape in &system_shapes {
+        let path = format!(
+            "{}/{}{}",
+            checks.scratch_dir, shape.stem, checks.scratch_suffix
+        );
+        let got = out.timed(&format!("file {path}"), || {
+            pods.test(&spod, &run("s"), &whole(&path))
+        });
+        let xml = exec_in(
+            out,
+            pods,
+            &spod,
+            "app",
+            "/bin/sh",
+            &["-c", "head -c 6000 /tmp/junit.xml 2>&1 || true"],
+        );
+        let report = out.must_replica(got, &format!("file {path}"));
+        out.say(format!(
+            "file {path}: {}\nits report:\n{xml}",
+            summary(out, &report)
+        ));
+        system_wrong.extend(snapshot_shapes::judge_as(
+            out,
+            "system error shape",
+            &path,
+            shape,
+            &report,
+        ));
+    }
     out.must_replica(
         out.timed("close (the scratch files' pod)", || pods.close(&spod)),
         "close",
@@ -3805,6 +3844,9 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
     }
     out.check(snapshot_wrong.is_empty(), || {
         format!("snapshot shapes (#354): {}", snapshot_wrong.join("\n"))
+    });
+    out.check(system_wrong.is_empty(), || {
+        format!("system error shapes (#374): {}", system_wrong.join("\n"))
     });
     out.must_replica(out.timed("release", || pods.release(prepared)), "release");
     held.prepared.clear();

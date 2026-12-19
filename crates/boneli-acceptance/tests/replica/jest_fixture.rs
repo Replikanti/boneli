@@ -150,8 +150,10 @@ const SINGLES: [(&str, &str); 4] = [
 /// `toMatchSnapshot` and a `toMatchInlineSnapshot` with no snapshot under
 /// `--ci`, which jest refuses to write, and a module the
 /// `moduleNameMapper` of `jest.config.js` maps to a file that is not
-/// there, loaded inside `.not.toThrow()` and inside `.resolves`.
-const JEST_SCRATCH: [(&str, &str); 29] = [
+/// there, loaded inside `.not.toThrow()` and inside `.resolves`. Then the
+/// shapes of #374: a fixture the base does not have, read inside the case,
+/// inside `.not.toThrow()` and inside `.resolves`.
+const JEST_SCRATCH: [(&str, &str); 32] = [
     (
         "scratch/assert.test.js",
         "describe(\"shape\", () => {\n  test(\"passes first\", () => {\n    expect(1).toBe(1);\n  });\n\n  \
@@ -276,6 +278,27 @@ const JEST_SCRATCH: [(&str, &str); 29] = [
         "describe(\"shape\", () => {\n  test(\"awaits a mapped module the base lacks\", async () => \
          {\n    await expect((async () => require(\"mapped/no-such-module\"))()).resolves\
          .toBeDefined();\n  });\n});\n",
+    ),
+    (
+        "scratch/enoent-thrown.test.js",
+        "const { readFileSync } = require(\"node:fs\");\nconst { join } = require(\"node:path\");\n\n\
+         describe(\"shape\", () => {\n  test(\"reads a fixture the base lacks\", () => {\n    \
+         expect(readFileSync(join(__dirname, \"boneli-absent.txt\"), \"utf8\")).toBe(\"2\");\n  \
+         });\n});\n",
+    ),
+    (
+        "scratch/enoent-not-to-throw.test.js",
+        "const { readFileSync } = require(\"node:fs\");\nconst { join } = require(\"node:path\");\n\n\
+         describe(\"shape\", () => {\n  test(\"reads a fixture the base lacks inside not.toThrow\", \
+         () => {\n    expect(() => readFileSync(join(__dirname, \"boneli-absent.txt\"), \
+         \"utf8\")).not.toThrow();\n  });\n});\n",
+    ),
+    (
+        "scratch/enoent-resolves.test.js",
+        "const { readFile } = require(\"node:fs/promises\");\nconst { join } = \
+         require(\"node:path\");\n\ndescribe(\"shape\", () => {\n  test(\"awaits a fixture the \
+         base lacks inside resolves\", async () => {\n    await expect(readFile(join(__dirname, \
+         \"boneli-absent.txt\"), \"utf8\")).resolves.toBe(\"2\");\n  });\n});\n",
     ),
 ];
 
@@ -1278,6 +1301,29 @@ const REVIEW_SHAPES: [(&str, &str); 4] = [
     ),
 ];
 
+/// The scratch files of #374 and how each one's raw report must start
+/// its failure: jest's own `Error` for the file the case could not read,
+/// and jest's matcher hint for the two a matcher caught, whose text must
+/// then hold the code too ([`ENOENT_WORDS`]).
+const ENOENT_SHAPES: [(&str, &str); 3] = [
+    (
+        "scratch/enoent-thrown.test.js",
+        "<failure>Error: ENOENT: no such file or directory, open ",
+    ),
+    (
+        "scratch/enoent-not-to-throw.test.js",
+        "<failure>Error: expect(received).not.toThrow()",
+    ),
+    (
+        "scratch/enoent-resolves.test.js",
+        "<failure>Error: expect(received).resolves.toBe()",
+    ),
+];
+
+/// Node's words for the missing fixture, in every shape of
+/// [`ENOENT_SHAPES`].
+const ENOENT_WORDS: &str = "ENOENT: no such file or directory, open ";
+
 /// What the gate's map (`file_status`) must read from each scratch file's
 /// report (ADR-096, D1): an assertion for a failed `expect` (in the test,
 /// in its `beforeEach`, on a received value with a control character and
@@ -1287,7 +1333,8 @@ const REVIEW_SHAPES: [(&str, &str); 4] = [
 /// `Errored` for every other failure (a thrown `Error` or `TypeError`, a
 /// hook's error or timeout, a missing export, `node:assert`, a rejection,
 /// a matcher without a hint, a snapshot jest did not write, a missing
-/// mapped module, the `<error>` of a file that does not load).
+/// mapped module, the `<error>` of a file that does not load, and a
+/// fixture the base lacks, thrown or caught by a matcher, #374).
 fn gate_status(path: &str) -> TestStatus {
     match path {
         "scratch/assert.test.js"
@@ -1407,6 +1454,21 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             "scratch/mapped-resolves.test.js" => {
                 vec![("shape awaits a mapped module the base lacks", Failed)]
             }
+            "scratch/enoent-thrown.test.js" => {
+                vec![("shape reads a fixture the base lacks", Failed)]
+            }
+            "scratch/enoent-not-to-throw.test.js" => {
+                vec![(
+                    "shape reads a fixture the base lacks inside not.toThrow",
+                    Failed,
+                )]
+            }
+            "scratch/enoent-resolves.test.js" => {
+                vec![(
+                    "shape awaits a fixture the base lacks inside resolves",
+                    Failed,
+                )]
+            }
             // The unhandled rejection ends the worker, and the guard makes
             // that end the file's result: a file that failed to run, run
             // once.
@@ -1431,6 +1493,15 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
             && (!xml.contains("<failure>Error: expect(") || !xml.contains(phrase))
         {
             wrong.push(format!("{path}: no failed expect holding {phrase:?}"));
+        }
+        // The shapes of #374: the failure starts as measured, and the code
+        // is in its text, the one thing that reads it "other".
+        if let Some((_, start)) = ENOENT_SHAPES.iter().find(|(p, _)| *p == path)
+            && (!xml.contains(start) || !xml.contains(ENOENT_WORDS))
+        {
+            wrong.push(format!(
+                "{path}: no failure starting {start:?} holding the code"
+            ));
         }
         if path == "scratch/rejection.test.js" {
             assert!(
