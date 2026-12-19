@@ -3797,16 +3797,16 @@
    "title": "Gates: bound the storage of locked pods below the multixact member threshold",
    "epic": null,
    "order": 149,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "92dc0d66",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 377,
    "note": "",
-   "updated_at": "2026-12-19T01:38:02+00:00",
+   "updated_at": "2026-12-19T04:25:19+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -3996,14 +3996,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T14:46:26+00:00",
-   "issue": 359,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
   {
    "at": "2026-12-18T15:02:06+00:00",
    "issue": 355,
@@ -4395,6 +4387,14 @@
    "to": "pr-review",
    "by": "cd2ea30c",
    "note": "PR 5 of 7 (#369 boneli run, M0) in QA + review; live M0 run after review"
+  },
+  {
+   "at": "2026-12-19T04:25:19+00:00",
+   "issue": 357,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "92dc0d66",
+   "note": null
   }
  ],
  "open": [
@@ -4430,7 +4430,7 @@
   375
  ],
  "xopen": [],
- "updated_at": "2026-12-19T04:05:17+00:00",
+ "updated_at": "2026-12-19T04:25:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
