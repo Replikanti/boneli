@@ -156,6 +156,8 @@ pub(super) fn cal_diy() {
                         many_lint_errors: 25,
                     }),
                 }),
+                replaced: &[],
+                evidence: None,
             }),
             gates: None,
             // Every run loads the configuration.

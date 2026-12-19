@@ -18,7 +18,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use boneli_app::{
-    CaseOutcome, Command, ExitStatus, Git, Limits, Replica, Sandbox, TestCase, TestReport, Verifier,
+    CaseOutcome, CodeCheck, Command, ExitStatus, Git, Limits, Replica, Sandbox, TestCase,
+    TestReport, Verifier,
 };
 use boneli_domain::gate::reproduction_gate;
 use boneli_domain::{GateOutcome, TestStatus};
@@ -27,6 +28,7 @@ use boneli_replica_toml::{LoadPolicy, load};
 use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig};
 use boneli_workspace::{DEFAULT_MAX_NODES, Workspace};
 
+use super::code_checks::{CodeCheckProbes, FixProbeCases, LintTool};
 use super::driver::{Checks, GateCheck, PodCheck, Runner, end_to_end, exec_in, summary};
 use super::jest_fixture::in_band_flags;
 use super::redact::Out;
@@ -99,7 +101,7 @@ fn probe_source(marked: bool) -> String {
 }
 
 /// Writes `text` to `path` in the pod's workspace.
-fn plant(check: &PodCheck<'_>, path: &str, text: &str) {
+pub(super) fn plant(check: &PodCheck<'_>, path: &str, text: &str) {
     exec_in(
         check.out,
         check.pods,
@@ -117,7 +119,7 @@ fn plant(check: &PodCheck<'_>, path: &str, text: &str) {
 }
 
 /// One `/bin/sh -c` script in the pod, which must exit 0: its output.
-fn sh(check: &PodCheck<'_>, script: &str, args: &[&str]) -> String {
+pub(super) fn sh(check: &PodCheck<'_>, script: &str, args: &[&str]) -> String {
     let mut argv = vec!["-c", script, "sh"];
     argv.extend(args);
     exec_in(check.out, check.pods, check.pod, "app", "/bin/sh", &argv)
@@ -367,7 +369,7 @@ fn report_ends(check: &PodCheck<'_>) {
 /// One command in the pod with `environment`: its status, standard output
 /// and standard error. Nothing of the output is printed here (ADR-077,
 /// D7, R1); the callers print counts and screened paths only.
-fn run_raw(
+pub(super) fn run_raw(
     check: &PodCheck<'_>,
     program: &str,
     args: Vec<String>,
@@ -408,7 +410,7 @@ fn run_try(
 }
 
 /// A configuration's variables with `{junit}` given `junit`.
-fn variables(environment: &Environment, junit: &str) -> Vec<(String, String)> {
+pub(super) fn variables(environment: &Environment, junit: &str) -> Vec<(String, String)> {
     environment
         .0
         .iter()
@@ -429,7 +431,7 @@ fn variables(environment: &Environment, junit: &str) -> Vec<(String, String)> {
 /// still shows), and every workspace name looked up and missing, which
 /// shows the names a tool searches for. Each line carries the step, the process id and whether
 /// the process is a jest worker. Written to a file, never to the output.
-const TRACE_HOOK: &str = r#""use strict";
+pub(super) const TRACE_HOOK: &str = r#""use strict";
 const fs = require("fs");
 const path = require("path");
 const { fileURLToPath } = require("url");
@@ -507,15 +509,15 @@ mod.syncBuiltinESMExports();
 "#;
 
 /// Where [`TRACE_HOOK`] writes.
-const TRACE_LOG: &str = "/tmp/boneli-trace.log";
+pub(super) const TRACE_LOG: &str = "/tmp/boneli-trace.log";
 
 /// One line of the trace log: kind, step, `w` for a jest worker, and the
 /// workspace path from the root.
-struct Traced {
-    kind: String,
-    step: String,
-    worker: bool,
-    path: String,
+pub(super) struct Traced {
+    pub(super) kind: String,
+    pub(super) step: String,
+    pub(super) worker: bool,
+    pub(super) path: String,
 }
 
 /// The trace log's lines whose file is in the workspace.
@@ -552,14 +554,14 @@ fn traced(log: &str) -> (Vec<Traced>, BTreeSet<String>) {
 
 /// Whether a path runs through a `node_modules` folder: sealed, so no fix
 /// changes it.
-fn sealed(path: &str) -> bool {
+pub(super) fn sealed(path: &str) -> bool {
     path.split('/').any(|c| c == "node_modules")
 }
 
 /// Whether `path` is a runner path or beneath one, or a path the patch
 /// policy refuses in every fix (a dependency file such as a
 /// `package.json`), which no fix can change either (ADR-013).
-fn covered(path: &str, runner: &[String]) -> bool {
+pub(super) fn covered(path: &str, runner: &[String]) -> bool {
     boneli_domain::patch_path::forbidden_class(path).is_some()
         || runner.iter().any(|r| {
             path == r
@@ -571,7 +573,7 @@ fn covered(path: &str, runner: &[String]) -> bool {
 
 /// A name a tool may look up to load as code or configuration: a dot
 /// file, an `rc` file, a `config` name, or a script outside `src/`.
-fn config_like(path: &str) -> bool {
+pub(super) fn config_like(path: &str) -> bool {
     let last = path.rsplit('/').next().unwrap_or(path);
     if path.split('/').any(|c| c == "dist") || last == "package.json" {
         return false;
@@ -637,7 +639,12 @@ fn workspace_of(path: &str) -> String {
 /// is a path the pod's open wrote (`written`): a build's output can be
 /// named after its source, and that source can be a marked file (ADR-077,
 /// D7).
-fn show_written(out: &Out, what: &str, paths: &BTreeSet<String>, written: &BTreeSet<String>) {
+pub(super) fn show_written(
+    out: &Out,
+    what: &str,
+    paths: &BTreeSet<String>,
+    written: &BTreeSet<String>,
+) {
     let marked = paths.iter().filter(|p| out.is_marked_file(p)).count();
     let output = paths
         .iter()
@@ -656,7 +663,7 @@ fn show_written(out: &Out, what: &str, paths: &BTreeSet<String>, written: &BTree
 
 /// The executed paths of a trace outside the sealed trees: modules loaded
 /// and files a vite configuration bundle holds, without the bundle itself.
-fn executed(lines: &[Traced], keep: impl Fn(&Traced) -> bool) -> BTreeSet<String> {
+pub(super) fn executed(lines: &[Traced], keep: impl Fn(&Traced) -> bool) -> BTreeSet<String> {
     lines
         .iter()
         .filter(|l| (l.kind == "load" || l.kind == "bundled") && keep(l))
@@ -671,7 +678,7 @@ fn executed(lines: &[Traced], keep: impl Fn(&Traced) -> bool) -> BTreeSet<String
 /// processes (step and pid: each exec has a pid namespace of its own)
 /// that wrote a line. Read through the sandbox port with a cap
 /// of 16 MiB, never printed.
-fn trace_log(check: &PodCheck<'_>) -> (Vec<Traced>, BTreeSet<String>, usize) {
+pub(super) fn trace_log(check: &PodCheck<'_>) -> (Vec<Traced>, BTreeSet<String>, usize) {
     let script = "set -eu; f=$1; \
          cut -d' ' -f2,3 \"$f\" | sort -u | wc -l; \
          awk '$1 == \"hooks\" || ($5 ~ /^[/]workspace[/]/ && $0 !~ /[/]node_modules[/]/) \
@@ -1148,6 +1155,23 @@ fn reproduction_gates(check: &GateCheck<'_>) {
     }
 }
 
+/// The files pod P adds (#291), our own and formatted as oxfmt formats
+/// Twenty's sources (`.oxfmtrc.jsonc`: single quotes): a `debugger`
+/// statement for the lint's `no-debugger`, and a string given a `number`
+/// type for the typecheck (TS2322).
+const CHECK_PLANTS: [(CodeCheck, &str, &str); 2] = [
+    (
+        CodeCheck::Lint,
+        "packages/twenty-server/src/boneli-probe-lint.ts",
+        "debugger;\n",
+    ),
+    (
+        CodeCheck::Typecheck,
+        "packages/twenty-server/src/boneli-probe-type.ts",
+        "export const boneliProbe: number = 'boneli';\n",
+    ),
+];
+
 pub(super) fn twenty() {
     end_to_end(
         "twenty.toml",
@@ -1204,7 +1228,48 @@ pub(super) fn twenty() {
             scratch_suffix: ".spec.ts",
             rejection_probe: None,
             frame_probe: None,
-            code_checks: None,
+            code_checks: Some(CodeCheckProbes {
+                plants: &CHECK_PLANTS,
+                guard: None,
+                trace: None,
+                // Setup's first step makes it.
+                setup_marker: ".cache/vite-temp",
+                // ADR-077 D6: before the checks.
+                passed_before: &[("unit", 15_927)],
+                typecheck_projects: &["packages/twenty-server"],
+                // The paths of the lint script's oxlint, in its order.
+                lint_scope: &["packages/twenty-server/src", "packages/twenty-server/test"],
+                lint_tool: LintTool::Oxlint,
+                setup_compiled: None,
+                // Three places (#291, edge case 12), in byte order of the
+                // files they give: the server's sources, which both checks
+                // read; a folder the server's lint configuration ignores,
+                // which only the typecheck reads; twenty-shared's sources,
+                // which neither reads (the server reads its declarations).
+                fix_probe: Some(FixProbeCases {
+                    places: &[
+                        (
+                            "packages/twenty-server/src/",
+                            &[CodeCheck::Lint, CodeCheck::Typecheck],
+                        ),
+                        (
+                            "packages/twenty-server/src/engine/workspace-manager/dev-seeder/data/constants/",
+                            &[CodeCheck::Typecheck],
+                        ),
+                        ("packages/twenty-shared/src/", &[]),
+                    ],
+                    test_file: "packages/twenty-server/src/boneli-probe/repro.spec.ts",
+                    gaps: None,
+                }),
+                // The plugin's source, replaced by a module that throws
+                // when loaded: the sealed bundle of the base still runs
+                // (ADR-102, D3).
+                replaced: &[(
+                    "packages/twenty-oxlint-rules/oxlint-plugin.ts",
+                    "throw new Error('boneli: the plugin source ran');\n",
+                )],
+                evidence: Some(super::twenty_checks::evidence),
+            }),
             // The reproduction gate on planted files of ours (#290).
             gates: Some(reproduction_gates),
         },
@@ -1420,4 +1485,48 @@ fn twenty_config_loads() {
     out.check(suite.environment.0.iter().all(|(n, _)| n != "CI"), || {
         "CI is set".to_owned()
     });
+    // The code checks (#291, ADR-102): lint then typecheck, both after
+    // setup; their configuration paths among the runner paths; the plugin
+    // bundle sealed by the prepare and built by no setup step (D3); each
+    // `wall_ms` a whole minute, at most 4 h (ADR-075 D5's rule).
+    let declared: Vec<CodeCheck> = config.checks.declared().map(|(c, _)| c).collect();
+    out.check(declared == [CodeCheck::Lint, CodeCheck::Typecheck], || {
+        format!("declared {declared:?}")
+    });
+    let all: Vec<String> = config
+        .runner_paths()
+        .iter()
+        .map(|p| p.as_str().to_owned())
+        .collect();
+    for (check, spec) in config.checks.declared() {
+        out.check(spec.after_setup, || format!("{check}: after_setup"));
+        out.check(
+            spec.limits.wall_ms % 60_000 == 0 && spec.limits.wall_ms <= 14_400_000,
+            || format!("{check}: wall_ms {}", spec.limits.wall_ms),
+        );
+        for path in &spec.config_paths {
+            out.check(all.iter().any(|r| r == path.as_str()), || {
+                format!("{check}: {} is no runner path", path.as_str())
+            });
+        }
+    }
+    out.check(
+        config
+            .prepare
+            .seal
+            .paths
+            .iter()
+            .map(|p| p.as_str())
+            .eq(["packages/twenty-oxlint-rules/dist"]),
+        || "the seal paths".to_owned(),
+    );
+    out.check(
+        config.setup.iter().all(|s| {
+            s.run
+                .args
+                .iter()
+                .all(|a| !a.literal().unwrap_or_default().contains("oxlint-plugin"))
+        }),
+        || "a setup step builds the plugin bundle".to_owned(),
+    );
 }

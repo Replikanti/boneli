@@ -86,6 +86,7 @@ mod server_state;
 mod snapshot_shapes;
 mod start_command;
 mod twenty;
+mod twenty_checks;
 mod unhandled;
 
 use super::{

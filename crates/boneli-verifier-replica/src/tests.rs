@@ -8131,6 +8131,122 @@ fn check_config_names_refused_only_with_checks() {
     assert!(got.is_ok(), "{got:?}");
 }
 
+/// oxlint's and oxfmt's configuration names (#291, ADR-102 D4): a change
+/// at one, at the root, one folder deep or five folders deep, added,
+/// modified, deleted or renamed away (a deletion beside an addition, as
+/// the patch carries a rename), is refused before any pod on a replica
+/// with a check, naming the rule.
+#[test]
+fn oxc_config_names_refused_at_any_depth() {
+    let names = [
+        ".oxlintrc.json",
+        ".oxlintrc.jsonc",
+        "oxlint.config.ts",
+        "oxlint.config.mts",
+        ".oxfmtrc.json",
+        ".oxfmtrc.jsonc",
+        "oxfmt.config.ts",
+        "oxfmt.config.mts",
+        ".prettierignore",
+        ".editorconfig",
+    ];
+    let entry = |text: &str| Some(file_entry(EntryKind::File, text.as_bytes()));
+    let gate = Gate::new();
+    for name in names {
+        for folder in ["", "packages/", "packages/twenty-server/src/a/b/c/"] {
+            let path = format!("{folder}{name}");
+            let kinds: [(&str, Vec<Change>); 4] = [
+                ("added", vec![change(&path, None, entry("{}\n"))]),
+                (
+                    "modified",
+                    vec![change(&path, entry("{}\n"), entry("{\"x\":1}\n"))],
+                ),
+                ("deleted", vec![change(&path, entry("{}\n"), None)]),
+                (
+                    "renamed away",
+                    vec![
+                        change(&path, entry("{}\n"), None),
+                        change("lib/moved.json", None, entry("{}\n")),
+                    ],
+                ),
+            ];
+            for (kind, extra) in kinds {
+                let mut changes = vec![
+                    change(
+                        "lib/sum.js",
+                        Some(file_entry(EntryKind::File, base_files()[0].1)),
+                        Some(file_entry(EntryKind::File, FIXED_SUM)),
+                    ),
+                    change(
+                        REPRO,
+                        None,
+                        Some(file_entry(EntryKind::File, &repro_bytes())),
+                    ),
+                ];
+                changes.extend(extra);
+                changes.sort_by(|a, b| a.path.cmp(&b.path));
+                let mut git = gate.git();
+                git.faults
+                    .patch_to
+                    .insert(String::from("checkout-3"), Ok(patch(changes, vec![])));
+                let (got, v) = gate.verify_on(git, gate.replica().checking(&[CodeCheck::Lint]));
+                let detail = got.expect_err(&format!("{path} {kind}"));
+                assert!(detail.starts_with("the fix: "), "{path} {kind}: {detail}");
+                assert!(
+                    detail.contains("configuration from"),
+                    "{path} {kind}: {detail}"
+                );
+                assert!(!detail.contains(&path), "{path} {kind}: {detail}");
+                assert_eq!(v.replica.opens(), 0, "{path} {kind}");
+            }
+        }
+    }
+}
+
+/// The same names on a replica without checks: no code check reads
+/// them, so they pass the name rule (ADR-075, D1).
+#[test]
+fn oxc_config_names_pass_without_checks() {
+    for path in [
+        ".oxlintrc.json",
+        "packages/oxfmt.config.ts",
+        "packages/twenty-server/src/a/b/c/.editorconfig",
+        "lib/.prettierignore",
+    ] {
+        let gate = Gate::new().fixing(path, Some(b"{}\n"));
+        let (got, _) = gate.verify(gate.replica());
+        assert!(got.is_ok(), "{path}: {got:?}");
+    }
+}
+
+/// Near misses of the names pass the rule with a check: the tools read
+/// exact bytes on Linux, so a prefix, a suffix, another case, a Cyrillic
+/// look-alike letter, a zero-width space, a trailing space and a file
+/// beneath a folder of that name are other files.
+#[test]
+fn oxc_config_name_near_misses_pass() {
+    for path in [
+        "lib/x.oxlintrc.json",
+        "lib/.oxlintrc.json.bak",
+        "lib/.OXLINTRC.json",
+        "lib/.oxlintr\u{0441}.json",
+        "lib/.oxlint\u{200b}rc.json",
+        "lib/.oxfmtrc.jsonc ",
+        "lib/.oxlintrc.json/x.js",
+        "lib/.oxlintrc.i18n.json",
+        "lib/vite.config.ts",
+    ] {
+        let gate = Gate::new().fixing(Box::leak(path.to_owned().into_boxed_str()), Some(b"{}\n"));
+        let (got, _) = gate.verify(gate.replica().checking(&[CodeCheck::Lint]));
+        assert!(
+            got.as_ref()
+                .err()
+                .is_none_or(|d| !d.contains("configuration from")),
+            "{path:?}: {got:?}"
+        );
+    }
+}
+
 /// `tsc` with `incremental` or `composite` trusts a `.tsbuildinfo` over
 /// the sources, so a forged one turns a type error into exit 0: a fix that
 /// adds one, by whatever stem, is refused with a declared check (ADR-075,
@@ -8180,6 +8296,11 @@ fn check_config_base_links_refused() {
     for (link, refused) in [
         ("apps/web/biome.json", true),
         ("tsconfig.json", true),
+        (".oxlintrc.json", true),
+        ("packages/twenty-server/src/a/b/c/.oxfmtrc.jsonc", true),
+        ("packages/twenty-server/.prettierignore", true),
+        ("a/b/.editorconfig", true),
+        ("a/x.oxlintrc.json", false),
         ("a/tsconfig.tsbuildinfo", true),
         ("node_modules/x", true),
         ("lib/link.js", false),

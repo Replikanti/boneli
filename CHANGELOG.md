@@ -3306,6 +3306,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Cal.diy fix commits: 15 inconclusive, from 14 (122 parents carry an
   Expo app whose configuration extends `expo/tsconfig.base` with its own
   `include`; with every gap tree-wide it was 129).
+- Twenty's lint and typecheck in the fix gate (#291, ADR-102):
+  `replicas/twenty.toml` declares `[checks.lint]` (oxlint 1.53.0 with
+  type-aware rules and `oxfmt --check`, from the server's package, file
+  names given the workspace prefix, `GOMEMLIMIT=2GiB` for tsgolint) and
+  `[checks.typecheck]` (tsgo on the server's project, `failure_exit` 2);
+  oxlint-tsgolint 0.16.0 and @types/semver 7.7.1 installed in prepare
+  from integrity-pinned npm lockfiles; the twenty-oxlint-rules bundle
+  built in prepare from the base and sealed (`[prepare.seal]`); setup
+  builds the declarations of twenty-emails, twenty-client-sdk and
+  twenty-sdk; run pods 14 GiB. The base is clean on both legs. A
+  plant now ends its statements in `;` unless the file shows a style
+  without them (`check_probe::planted`, ADR-102 D9, amends ADR-080 D2):
+  a file whose lines tell no style, an enum alone, gets the formatters'
+  default. The verifier refuses ten more configuration names at any
+  depth on a replica with checks (`.oxlintrc.json`, `.oxlintrc.jsonc`,
+  `oxlint.config.ts`, `oxlint.config.mts`, `.oxfmtrc.json`,
+  `.oxfmtrc.jsonc`, `oxfmt.config.ts`, `oxfmt.config.mts`,
+  `.prettierignore`, `.editorconfig`), and `check_config_name` is public.
+  `replica::twenty` runs pods K, P, L and T and a per-fix case on
+  Twenty, and `twenty_checks.rs` adds the checks' memory, each lint layer
+  alone, the plants under oxfmt, the checks' writes and trace and
+  oxlint's print limit; `CodeCheckProbes` gains `replaced` and
+  `evidence`, and the probe's candidates with no line ending in `;` are
+  counted and handed to the evidence.
 
 ### Changed
 

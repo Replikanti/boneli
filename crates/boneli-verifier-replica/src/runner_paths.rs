@@ -170,7 +170,19 @@ pub(crate) fn tool_config_name(path: &str) -> Option<&'static str> {
 ///   (`package.json` is refused at any depth already,
 ///   [`MACRO_CONFIG_NAMES`]);
 /// - tool caches the checks trust over the sources: ESLint's `--cache`
-///   file `.eslintcache`.
+///   file `.eslintcache`;
+/// - oxlint 1.53 (`oxc_config`'s `OXLINT_CONFIG_FILE_NAMES`):
+///   `.oxlintrc.json`, `.oxlintrc.jsonc`, `oxlint.config.ts` and
+///   `oxlint.config.mts`, looked up in the working folder for the root
+///   configuration and, without `-c`, in every folder of a linted file as
+///   a nested one; its ignore file is `.eslintignore`, above (#291,
+///   ADR-102 D4);
+/// - oxfmt 0.72 (`OXFMT_CONFIG_FILE_NAMES`): `.oxfmtrc.json`,
+///   `.oxfmtrc.jsonc`, `oxfmt.config.ts` and `oxfmt.config.mts`, looked up
+///   from the working folder upwards and, without `-c`, nested in every
+///   folder of a formatted file; `.prettierignore`, read from the working
+///   folder; `.editorconfig`, the nearest from the working folder upwards,
+///   whose properties fill what the configuration leaves unset.
 ///
 /// Every `tsconfig.<name>.json` and every name ending in `.tsbuildinfo` is
 /// refused besides (see [`check_config_name`]): a configuration extends or
@@ -179,7 +191,7 @@ pub(crate) fn tool_config_name(path: &str) -> Option<&'static str> {
 /// type information for files whose hashes match from the latter, named
 /// after the configuration or `outFile`, so a forged one turns a type
 /// error into exit 0.
-pub(crate) const CHECK_CONFIG_NAMES: [&str; 22] = [
+pub const CHECK_CONFIG_NAMES: [&str; 32] = [
     "biome.json",
     "biome.jsonc",
     ".biome.json",
@@ -202,14 +214,25 @@ pub(crate) const CHECK_CONFIG_NAMES: [&str; 22] = [
     ".eslintrc.json",
     ".eslintignore",
     ".eslintcache",
+    ".oxlintrc.json",
+    ".oxlintrc.jsonc",
+    "oxlint.config.ts",
+    "oxlint.config.mts",
+    ".oxfmtrc.json",
+    ".oxfmtrc.jsonc",
+    "oxfmt.config.ts",
+    "oxfmt.config.mts",
+    ".prettierignore",
+    ".editorconfig",
 ];
 
 /// Why `path` is a name the code checks read their configuration from,
 /// if it is: a name of [`CHECK_CONFIG_NAMES`], a `tsconfig.<name>.json`, a
 /// name ending in `.tsbuildinfo`, or a path through a `node_modules` folder,
 /// whose packages and `@types` the type checker and the linters resolve
-/// before the sealed dependencies. Exact, as Linux compares names.
-fn check_config_name(path: &str) -> Option<&'static str> {
+/// before the sealed dependencies. Exact, as Linux compares names. Public
+/// so the replica acceptance judges paths by the same rule (#291).
+pub fn check_config_name(path: &str) -> Option<&'static str> {
     let last = path.rsplit('/').next().unwrap_or(path);
     let tsconfig = last
         .strip_prefix("tsconfig.")
@@ -1649,6 +1672,17 @@ mod tests {
             "apps/web/node_modules/@types/x/index.d.ts",
             "node_modules/x",
             "a/node_modules",
+            ".oxlintrc.json",
+            "packages/twenty-server/.oxlintrc.json",
+            "a/.oxlintrc.jsonc",
+            "a/oxlint.config.ts",
+            "a/oxlint.config.mts",
+            ".oxfmtrc.jsonc",
+            "a/b/.oxfmtrc.json",
+            "a/oxfmt.config.ts",
+            "a/oxfmt.config.mts",
+            "packages/twenty-server/.prettierignore",
+            "a/.editorconfig",
         ] {
             assert!(check_config_name(yes).is_some(), "{yes}");
         }
@@ -1670,6 +1704,15 @@ mod tests {
             "a/x.tsbuildinfo/y.ts",
             "a/.eslintcache.json",
             "a/b.ts",
+            "a/.oxlintrc.i18n.json",
+            "a/x.oxlintrc.json",
+            "a/.oxlintrc.json.bak",
+            "a/.OXLINTRC.json",
+            "a/oxlint.config.js",
+            "a/vite.config.ts",
+            "a/.oxlintignore",
+            "a/.prettierrc",
+            "a/.editorconfig/x.ts",
         ] {
             assert!(check_config_name(no).is_none(), "{no}");
         }

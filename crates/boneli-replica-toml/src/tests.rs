@@ -4261,9 +4261,22 @@ fn twenty_runner_paths_cover_setup_inputs() {
     }
     // What the setup builds write is no runner path: the gates refuse an
     // open that adds one (ADR-079, R2) and judge that output by what the
-    // open changed or added instead (ADR-077, D6).
+    // open changed or added instead (ADR-077, D6). The plugin bundle the
+    // lint loads is the prepare's, sealed, and a configuration path of the
+    // lint (#291, ADR-102 D3).
+    let sealed: Vec<&str> = config
+        .prepare
+        .seal
+        .paths
+        .iter()
+        .map(|p| p.as_str())
+        .collect();
+    assert_eq!(sealed, ["packages/twenty-oxlint-rules/dist"]);
     for r in &runner {
-        assert!(!r.split('/').any(|c| c == "dist"), "{r}: setup's output");
+        assert!(
+            !r.split('/').any(|c| c == "dist") || sealed.contains(&r.as_str()),
+            "{r}: setup's output"
+        );
     }
     let mut lookups = 0;
     for (folder, names) in TWENTY_SETUP_LOOKUPS {

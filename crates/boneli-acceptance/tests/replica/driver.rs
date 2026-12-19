@@ -431,7 +431,7 @@ pub(crate) struct Seen {
 }
 
 /// The `boneli-*` cgroups beside the test's own: the pods'.
-fn pod_cgroups() -> BTreeSet<PathBuf> {
+pub(super) fn pod_cgroups() -> BTreeSet<PathBuf> {
     fs::read_dir(parent().path())
         .into_iter()
         .flatten()
@@ -3514,6 +3514,22 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
         && probes.lint_tool == LintTool::Biome
     {
         code_checks::biome_per_rule(out, pods, &pod, loaded, probes, &places.drawn);
+    }
+    // Then the replica's own evidence of its checks (#291).
+    if let (Some(probes), Some(places)) = (&checks.code_checks, &probe_places)
+        && let Some(evidence) = probes.evidence
+    {
+        evidence(
+            &PodCheck {
+                pods,
+                pod: &pod,
+                config: loaded,
+                report: &report,
+                out,
+                added: &written,
+            },
+            places,
+        );
     }
 
     out.must_replica(out.timed("close", || pods.close(&pod)), "close");

@@ -791,7 +791,7 @@ what it left outside the workspace, only counts (ADR-077, D7). It needs
 about 14 GB of memory
 (13.4-13.6 GB measured on the hosted runners) and 10 GB of disk and
 takes 46.5 to 86.3 minutes there since the per-fix probe's cases of
-ADR-091 (a `replica-acceptance` job may take 180), so `oci-acceptance`
+ADR-091 (a `replica-acceptance` job may take 190), so `oci-acceptance`
 skips it. Its
 `replica::documenso` runs the shipped `replicas/documenso.toml`
 (Documenso at a pinned commit, ADR-068) on the same driver
@@ -839,7 +839,22 @@ step again under a trace hook and fails when setup executes, reads or
 looks up by name a workspace path no runner path covers, or when a
 name a resolver finds
 before a file setup executes (its bare name first) is not one (ADR-077,
-D6). Its output is
+D6). It runs Twenty's lint and typecheck as the fix gate runs them
+(#291, ADR-102): oxlint with type-aware rules (tsgolint from its own
+pinned folder, the plugin bundle sealed from the base, `GOMEMLIMIT=2GiB`)
+and `oxfmt --check` from the server's package, and tsgo on the server's
+project after setup built the declarations it reads, in pod K, the main
+pod, pod P (with a plugin source that throws, which must not reach the
+lint), pods L and T and a per-fix case on three places (lint
+`NotRead { places: 3, missed: 2 }`, typecheck `NotRead { places: 3,
+missed: 1 }`); then in the main pod each check again with the pod's
+unreclaimable memory sampled, which times 1.4 must fit the run pods'
+14 GiB, each lint layer alone on a file of ours, the plants under oxfmt
+on the drawn places and on every server file with no line ending in
+`;` (with `;` in a file that tells no style, ADR-102 D9),
+what the checks write and the lint's trace, and oxlint's print limit
+(`twenty_checks.rs`); a Twenty job took 61.8 to 94.3 minutes with them
+(ADR-102 D7), so a `replica-acceptance` job may take 190. Its output is
 redacted (ADR-077, D7,
 `tests/replica/redact.rs`): every line goes through `Out`, which
 withholds a text naming a file marked `@license Enterprise`, and it
@@ -848,8 +863,9 @@ kind of an adapter error whose detail holds command output, and a count
 for the failing cases of marked files, which its own marked probe
 checks (`marked_probe_prints_a_count_only`);
 `redact::tests::driver_prints_only_through_out` keeps `driver.rs`,
-`twenty.rs`, `redact.rs`, `open_check.rs` and `code_checks.rs` from
-printing or failing another way; on a redacted replica a code check's run
+`twenty.rs`, `twenty_checks.rs`, `redact.rs`, `open_check.rs`,
+`code_checks.rs` and `snapshot_shapes.rs` from printing or failing
+another way; on a redacted replica a code check's run
 prints its figures and counts of the marked and the planted files its
 tail names, never the tail (#291). A red
 run is read again by hand on a prepared host with 16 GB or more and
@@ -964,7 +980,7 @@ its unit suite runs too, 437 executions per counted run, #303, ADR-082)
 and three dodges on
 its smallest suite (`--retry=2`, `-u`, no `CI`; the judge must refuse the
 first for a planted case that ran twice and the last two at P1 for the
-planted snapshot case reported passed, any other refusal fails the row), up to 180 minutes per job (Cal.diy 45.1
+planted snapshot case reported passed, any other refusal fails the row), up to 190 minutes per job (Cal.diy 45.1
 and 51.8 minutes, Documenso 16.3 and 14.6 on x86_64 and arm64, run
 49597144064). The other tests of the target need the
 network and a prepared host, as the host tests above, and run in the `oci-acceptance`
