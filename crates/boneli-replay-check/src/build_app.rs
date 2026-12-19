@@ -872,6 +872,7 @@ pub fn memory_runner() -> RunnerPlants {
              depths \"boneli plant depths\"\n",
         ),
         unhandled: String::from("unhandled boneli plant unhandled\n"),
+        guard: None,
         tests: vec![String::from("*.test.ts"), String::from("*.spec.ts")],
         dot_names: false,
         links: true,

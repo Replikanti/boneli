@@ -55,7 +55,7 @@ fn job_failed_line(n: usize) -> String {
 /// The header line `create` writes for [`build_start`], without its `\n`.
 fn header_line(build: &str) -> String {
     format!(
-        "{{\"format\":\"boneli-build-log\",\"version\":3,\"build\":\"{build}\",\"limits\":{{\"attempts\":16,\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}}}}}}"
+        "{{\"format\":\"boneli-build-log\",\"version\":4,\"build\":\"{build}\",\"limits\":{{\"attempts\":16,\"budget\":{{\"cost_micro_usd\":1000000,\"duration_ms\":600000}}}}}}"
     )
 }
 
@@ -200,13 +200,15 @@ fn build_unknown_format_or_version_fails_closed() {
     let good = header_line("build-1");
     for header in [
         // Version 1, from before the code-check probe (ADR-080, D8),
-        // version 2, from before `FileFailedAlone` (ADR-096, D8).
-        good.replace("\"version\":3", "\"version\":1"),
-        good.replace("\"version\":3", "\"version\":2"),
-        good.replace("\"version\":3", "\"version\":4"),
-        good.replace("\"version\":3", "\"version\":0"),
-        good.replace("\"version\":3", "\"version\":3.0"),
-        good.replace("\"version\":3", "\"version\":\"3\""),
+        // version 2, from before `FileFailedAlone` (ADR-096, D8), version
+        // 3, from before the guard pod (ADR-105).
+        good.replace("\"version\":4", "\"version\":1"),
+        good.replace("\"version\":4", "\"version\":2"),
+        good.replace("\"version\":4", "\"version\":3"),
+        good.replace("\"version\":4", "\"version\":5"),
+        good.replace("\"version\":4", "\"version\":0"),
+        good.replace("\"version\":4", "\"version\":4.0"),
+        good.replace("\"version\":4", "\"version\":\"4\""),
         good.replace("boneli-build-log", "boneli-run-log"),
         good.replace("boneli-build-log", "boneli-build-log2"),
         good.replace("\"build\":", "\"run\":"),
@@ -336,23 +338,25 @@ fn repeated_cases(suites: usize, cases: usize) -> BuildEvent {
                 cases: vec![(PlantCase::Pass, PlantedOutcome::Passed); cases],
             },
         }],
+        guarded: vec![],
         usage: Usage::default(),
     }
 }
 
 /// An event over the value limit cannot be appended: the append is
 /// `Unavailable` naming the limit, the file is byte for byte as before,
-/// and the log loads as it was. Such an event costs 16 values around its
-/// suites and cases, 1 per suite and 3 per case (D10): 3 suites and
-/// 21,839 cases are exactly `MAX_VALUES`, one suite more is over.
+/// and the log loads as it was. Such an event costs 18 values around its
+/// suites and cases (version 4: the pod an object, the `guarded` array,
+/// ADR-105), 1 per suite and 3 per case (D10): 4 suites and 21,838 cases
+/// are exactly `MAX_VALUES`, one suite more is over.
 #[test]
 fn build_value_limit_boundary() {
-    assert_eq!(16 + 3 + 3 * 21_839, MAX_VALUES);
+    assert_eq!(18 + 4 + 3 * 21_838, MAX_VALUES);
     let (fresh, build, path) = one_build("build-values");
-    let fits = repeated_cases(3, 21_839);
+    let fits = repeated_cases(4, 21_838);
     BuildStore::append(&fresh, &build, &fits).expect("exactly the limit fits");
     let before = std::fs::read(&path).expect("read");
-    let over = repeated_cases(4, 21_839);
+    let over = repeated_cases(5, 21_838);
     let refused = unwritable_detail(BuildStore::append(&fresh, &build, &over));
     assert!(refused.contains("TooManyValues"), "{refused}");
     assert_eq!(std::fs::read(&path).expect("read"), before);
@@ -460,7 +464,8 @@ fn largest_bounded_events_fit() {
         MAX_PLANT_DETAIL_BYTES, MAX_PLANT_SUITES, MAX_PLANTED_PAIRS, MAX_PROBE_TEXT_BYTES,
         MAX_REFUSED_HOSTS,
     };
-    use boneli_domain::build_judge::PLANT_RUNS;
+    use boneli_domain::GuardArm;
+    use boneli_domain::build_judge::{GUARD_RUNS, PLANT_RUNS};
     use boneli_domain::{
         BuildSource, CodeCheck, CodeCheckOutcome, CommitSha, DeclaredCheck, EgressSummary,
         ExemptionRecord, ExitStatus, ProbeObservation, ProbePod, ProbeRun, Proposal, SuitePlan,
@@ -491,11 +496,11 @@ fn largest_bounded_events_fit() {
         vec![
             PlantObservation {
                 suite: escaped(MAX_BUILD_NAME_BYTES),
-                pod: PlantPod::Unhandled,
+                pod: PlantPod::Guard(GuardArm::Restart),
                 selection: PlantSelection::Single(PlantCase::Snapshot),
                 run,
             };
-            MAX_BUILD_SUITES * PLANT_RUNS
+            MAX_BUILD_SUITES * (PLANT_RUNS + GUARD_RUNS)
         ]
     };
     let probe_observations = |run: fn(usize) -> ProbeRun| {
@@ -591,6 +596,7 @@ fn largest_bounded_events_fit() {
             observations: observations(PlantRun::Refused {
                 detail: escaped(MAX_PLANT_DETAIL_BYTES),
             }),
+            guarded: vec![escaped(MAX_BUILD_NAME_BYTES); MAX_BUILD_SUITES],
             usage: most_usage(),
         },
         BuildEvent::PlantsFinished {
@@ -599,6 +605,7 @@ fn largest_bounded_events_fit() {
                 suites: vec![escaped(MAX_CUT_NAME_BYTES); MAX_PLANT_SUITES],
                 cases: vec![(PlantCase::Unhandled, PlantedOutcome::Skipped); MAX_PLANTED_PAIRS],
             }),
+            guarded: vec![escaped(MAX_BUILD_NAME_BYTES); MAX_BUILD_SUITES],
             usage: most_usage(),
         },
         BuildEvent::Adopted {
@@ -686,6 +693,7 @@ fn most_events_of_a_build_load() {
             },
             BuildEvent::PlantsFinished {
                 observations: vec![],
+                guarded: vec![],
                 usage: Usage::default(),
             },
         ]

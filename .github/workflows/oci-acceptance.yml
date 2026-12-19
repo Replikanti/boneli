@@ -202,7 +202,12 @@ jobs:
     # 45 before part 3a; its pod tests add the download, one more pull of
     # node:22 (about 3 minutes measured on a dev host) and the seal of the
     # 400 MB binary (about 1 minute), and run their sessions one at a time.
-    timeout-minutes: 60
+    # 75 since the jest guard proof (#349, ADR-105): its nine rows of
+    # `agent::env_builder::jest_fixture` took 24 minutes more on the dev
+    # host, two in-band rows 6.5 minutes each (one P3 run waits out the
+    # command's 300 s wall limit), against 15 to 21 minutes for the job
+    # before them.
+    timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:

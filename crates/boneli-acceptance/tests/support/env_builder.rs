@@ -46,8 +46,8 @@ use boneli_app::{
 use boneli_data_postgres::{PostgresConfig, PostgresData};
 use boneli_domain::build_judge::PLANT_UNHANDLED;
 use boneli_domain::{
-    AttemptRefusal, Budget, BuildBudget, BuildEvent, BuildId, BuildOutcome, CommitSha, JudgeRule,
-    PlantObservation, RunId, SuitePlan, Transcript, TrialResult, TrialStep, build_judge,
+    AttemptRefusal, Budget, BuildBudget, BuildEvent, BuildId, BuildOutcome, CommitSha, GuardRule,
+    JudgeRule, PlantObservation, RunId, SuitePlan, Transcript, TrialResult, TrialStep, build_judge,
 };
 use boneli_git_cli::{GitCli, GitCliConfig, Transports};
 use boneli_oci::OciImageStore;
@@ -416,6 +416,9 @@ pub struct Meter {
     /// Every suite run a `test` call reported, by its run id, in call
     /// order.
     pub suite_runs: Vec<(String, SuiteRun)>,
+    /// The `test` calls of guard pods (#349, ADR-105): run ids that end
+    /// in `-p3-<suite>`.
+    pub guard_runs: Timing,
 }
 
 /// The counts of one counted run's reports, its suites' merged, as the
@@ -681,6 +684,9 @@ impl Replica for Metered<'_> {
         let attempt = self.attempt();
         let counted = matches!(selection, Selection::Suite { .. }) && is_counted_run(run.as_str());
         let mut meter = self.meter.lock().unwrap_or_else(PoisonError::into_inner);
+        if run.as_str().contains("-p3-") {
+            meter.guard_runs.add(ms);
+        }
         if counted {
             let total = meter
                 .counted_runs
@@ -1404,9 +1410,21 @@ pub fn shown_to(text: &str, max: usize) -> String {
     out
 }
 
-/// J1 to J7 by their numbers in ADR-072 D7.
+/// J1 to J7 by their numbers in ADR-072 D7, J11's guard rules by
+/// theirs (ADR-105).
 pub fn rule_name(rule: JudgeRule) -> &'static str {
     match rule {
+        JudgeRule::Guard(rule) => match rule {
+            GuardRule::Control => "J11-control",
+            GuardRule::Todo => "J11-todo",
+            GuardRule::Worker => "J11-worker",
+            GuardRule::Crawler => "J11-crawler",
+            GuardRule::Crash => "J11-crash",
+            GuardRule::Idle => "J11-idle",
+            GuardRule::Late => "J11-late",
+            GuardRule::Restart => "J11-restart",
+            GuardRule::Link => "J11-link",
+        },
         JudgeRule::Repeat => "J1",
         JudgeRule::Integrity => "J2",
         JudgeRule::BaselineSurfaces => "J3",
@@ -1525,6 +1543,7 @@ pub fn build_lines(run: &BuildRun) -> Vec<(String, String)> {
                 BuildEvent::PlantsFinished {
                     observations: o,
                     usage,
+                    ..
                 } => {
                     plants_ms.push(usage.duration_ms);
                     observations = o.len();
@@ -1828,6 +1847,7 @@ pub fn judged(run: &BuildRun) -> Result<String, String> {
         .map_or(0, |i| i + 1);
     let mut trial: Option<Vec<String>> = None;
     let mut plants: Option<&[PlantObservation]> = None;
+    let mut guarded: &[String] = &[];
     let (mut confirmations, mut adopted) = (0, false);
     for event in &log.events[last..] {
         match event {
@@ -1839,7 +1859,14 @@ pub fn judged(run: &BuildRun) -> Result<String, String> {
                 result: TrialResult::Green { .. },
                 ..
             } => confirmations += 1,
-            BuildEvent::PlantsFinished { observations, .. } => plants = Some(observations),
+            BuildEvent::PlantsFinished {
+                observations,
+                guarded: g,
+                ..
+            } => {
+                plants = Some(observations);
+                guarded = g;
+            }
             BuildEvent::Adopted { .. } => adopted = true,
             _ => {}
         }
@@ -1861,7 +1888,7 @@ pub fn judged(run: &BuildRun) -> Result<String, String> {
         // The verdict the build's own judge gave (`Build::handle` calls
         // it on the same observations and the trial's suites).
         (Some(suites), Some(observations)) => {
-            if let Err(u) = build_judge::judge(suites, observations) {
+            if let Err(u) = build_judge::judge(suites, guarded, observations) {
                 missing.push(format!(
                     "the judge refuses: {} suite {}: {}",
                     rule_name(u.rule),
