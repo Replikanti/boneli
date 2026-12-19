@@ -1011,6 +1011,55 @@ mod tests {
         assert!(t.assemble().is_ok());
         assert_eq!(MAX_TRUTH_SPANS, 1_000);
         assert_eq!(MAX_TRUTH_PATHS, 25);
+        // Over both caps, the span count is named first.
+        let mut t = text();
+        t.truth = (0..1_001)
+            .map(|i| TruthText {
+                path: format!("lib/f{}.js", i % 26),
+                ..t.truth[0].clone()
+            })
+            .collect();
+        let refused = t.assemble().expect_err("refused");
+        assert_eq!(
+            (refused.key.as_str(), refused.detail),
+            ("truth", "more than 1,000 spans")
+        );
+        t.truth.truncate(1_000);
+        let refused = t.assemble().expect_err("refused");
+        assert_eq!(
+            (refused.key.as_str(), refused.detail),
+            ("truth", "more than 25 distinct paths")
+        );
+    }
+
+    /// The class names an author writes in `[[leakage.allow]]`, as the
+    /// format documents them: a changed name in the table goes red here.
+    #[test]
+    fn class_names_are_the_documented_ones() {
+        let names: Vec<(LeakClass, &str)> = CLASS_NAMES.to_vec();
+        assert_eq!(
+            names,
+            vec![
+                (LeakClass::Character, "character"),
+                (LeakClass::Url, "url"),
+                (LeakClass::ForgeHost, "forge-host"),
+                (LeakClass::HostLike, "host-like"),
+                (LeakClass::Reference, "reference"),
+                (LeakClass::Encoded, "encoded"),
+                (LeakClass::HiddenMarkup, "hidden-markup"),
+                (LeakClass::HexRun, "hex-run"),
+                (LeakClass::KnownCommit, "known-commit"),
+                (LeakClass::FixLine, "fix-line"),
+                (LeakClass::OraclePath, "oracle-path"),
+                (LeakClass::OracleName, "oracle-name"),
+                (LeakClass::Canary, "canary"),
+            ]
+        );
+        assert_eq!(class_name(LeakClass::OracleName), "oracle-name");
+        assert_eq!(class_name(LeakClass::Reference), "reference");
+        let mut t = text();
+        t.allow[0].class = String::from("oracle-name");
+        assert!(t.assemble().is_ok());
     }
 
     #[test]

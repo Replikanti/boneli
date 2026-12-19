@@ -13,6 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::num::NonZeroU32;
 use std::sync::Mutex;
 
 use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
@@ -37,9 +38,9 @@ use boneli_app::{
     WorkspaceBytes, WorkspaceChanges, WorkspaceExport, Written, output_names,
 };
 use boneli_domain::{
-    Budget, BuildBudget, BuildEvent, BuildId, CaseId, Change, Citation, CitationStatus, CommitSha,
-    Entry, EntryKind, EvidenceRef, FixChecks, Hidden, Patch, Proposal, RunEvent, RunId, TestStatus,
-    Ticket, Transcript, TriageVerdict, UnreadablePath,
+    Budget, BuildBudget, BuildEvent, BuildId, CaseId, Change, Citation, CitationStatus,
+    CodeCheckStatus, CommitSha, Entry, EntryKind, EvidenceRef, FixChecks, Hidden, Patch, Proposal,
+    RunEvent, RunId, TestStatus, Ticket, Transcript, TriageVerdict, UnreadablePath,
 };
 use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryBuildStore,
@@ -372,6 +373,30 @@ enum CasesBug {
     StampSkips(SourcePart),
     /// The stamp takes each file's length, not its bytes.
     StampFilesByLength,
+    /// The oracle's bytes read back as lossy UTF-8.
+    LossyOracle,
+    /// The change's bytes read back as lossy UTF-8.
+    LossyChange,
+    /// Every probe record reads back as no hit.
+    DropsHit,
+    /// Every truth span reads back ending on its first line.
+    ClipsLines,
+    /// A truth span's end reads back clipped below 4,294,967,295.
+    ClipsTruthEnd,
+    /// A passing code check's place count is stored clipped below
+    /// 4,294,967,295.
+    ClipsCounts,
+    /// `write_built` of an unknown id refuses it but leaves a directory, so
+    /// a later read of that id is `Invalid`, not unknown.
+    PhantomAfterWrite,
+    /// `ids` lists the cases in the order they were written.
+    InsertionOrder,
+    /// A refusal's text holds the last truth span's path.
+    EchoesTruthPath,
+    /// A refusal's text holds the last probe record's last path.
+    EchoesProbePath,
+    /// A refusal's text holds the fix's first line.
+    EchoesFixLine,
     /// `read` shows the stamp of the case's first read, while staleness
     /// is judged by the current one: an edit never shows in the stamp.
     StampCached,
@@ -429,6 +454,27 @@ struct CasesMutant {
     built: Mutex<BTreeMap<String, (SourceStamp, Built)>>,
     /// The stamp of each case's first read, for `StampCached`.
     first: Mutex<BTreeMap<String, SourceStamp>>,
+    /// The names in the order they were written, for `InsertionOrder`.
+    order: Mutex<Vec<String>>,
+}
+
+/// A copy of what `stored` would read as, with `change` made first.
+fn read_changed(
+    name: &str,
+    stored: MemoryCase,
+    id: &CaseId,
+    change: impl FnOnce(&mut MemoryCase),
+) -> Result<Case, CasesError> {
+    let mut changed = stored;
+    change(&mut changed);
+    let copy = MemoryCases::new();
+    copy.put(name, changed);
+    copy.read(id)
+}
+
+/// The first line of `bytes`, as text.
+fn first_line(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes.split(|b| *b == b'\n').next().unwrap_or_default()).into_owned()
 }
 
 impl CasesMutant {
@@ -490,6 +536,34 @@ impl CasesMutant {
                     detail: format!("{detail}: {value}"),
                 })
             }
+            (
+                CasesBug::EchoesTruthPath | CasesBug::EchoesProbePath | CasesBug::EchoesFixLine,
+                CasesError::Invalid { case, key, detail },
+            ) => {
+                let stored = self.inner.stored(id.as_str());
+                let value = stored
+                    .map(|c| match self.bug {
+                        CasesBug::EchoesTruthPath => c
+                            .text
+                            .truth
+                            .last()
+                            .map(|t| t.path.clone())
+                            .unwrap_or_default(),
+                        CasesBug::EchoesProbePath => c
+                            .text
+                            .probes
+                            .last()
+                            .and_then(|p| p.paths.last().cloned())
+                            .unwrap_or_default(),
+                        _ => first_line(c.fix.as_deref().unwrap_or_default()),
+                    })
+                    .unwrap_or_default();
+                Err(CasesError::Invalid {
+                    case,
+                    key,
+                    detail: format!("{detail}: {value}"),
+                })
+            }
             (CasesBug::FindsByStoredId, CasesError::UnknownId(_)) => {
                 let elsewhere = self.inner.ids().unwrap_or_default().iter().any(|name| {
                     self.inner
@@ -531,12 +605,59 @@ impl Cases for CasesMutant {
         if self.bug == CasesBug::Reversed {
             ids.reverse();
         }
+        if self.bug == CasesBug::InsertionOrder {
+            let order = Mutex::lock(&self.order).expect("not poisoned");
+            let mut seen = BTreeSet::new();
+            ids = order
+                .iter()
+                .filter(|name| seen.insert(name.as_str()))
+                .filter_map(|name| CaseId::parse(name).ok())
+                .collect();
+        }
         Ok(ids)
     }
 
     fn read(&self, id: &CaseId) -> Result<Case, CasesError> {
-        let mut case = match self.inner.read(id) {
+        let name = id.as_str();
+        let changed = |change: fn(&mut MemoryCase)| match self.inner.stored(name) {
+            Some(stored) => read_changed(name, stored, id, change),
+            None => self.inner.read(id),
+        };
+        let read = match self.bug {
+            CasesBug::LossyOracle => changed(|c| {
+                c.oracle = String::from_utf8_lossy(&c.oracle).into_owned().into_bytes();
+            }),
+            CasesBug::LossyChange => changed(|c| {
+                for bytes in c.fix.iter_mut().chain(c.injection.iter_mut()) {
+                    *bytes = String::from_utf8_lossy(bytes).into_owned().into_bytes();
+                }
+            }),
+            CasesBug::DropsHit => changed(|c| c.text.probes.iter_mut().for_each(|p| p.hit = false)),
+            CasesBug::ClipsLines => {
+                changed(|c| c.text.truth.iter_mut().for_each(|t| t.end = t.start))
+            }
+            CasesBug::ClipsTruthEnd => changed(|c| {
+                c.text
+                    .truth
+                    .iter_mut()
+                    .for_each(|t| t.end = t.end.min(u32::MAX - 1).max(t.start));
+            }),
+            _ => self.inner.read(id),
+        };
+        let mut case = match read {
             Ok(case) => case,
+            Err(CasesError::UnknownId(_))
+                if self.bug == CasesBug::PhantomAfterWrite
+                    && Mutex::lock(&self.built)
+                        .expect("not poisoned")
+                        .contains_key(name) =>
+            {
+                return Err(CasesError::Invalid {
+                    case: String::from(name),
+                    key: String::from("case.toml"),
+                    detail: String::from("missing"),
+                });
+            }
             Err(error) => return self.refusal(id, error),
         };
         let built = Mutex::lock(&self.built).expect("not poisoned");
@@ -596,6 +717,12 @@ impl Cases for CasesMutant {
     ) -> Result<(), CasesError> {
         let case = match (self.bug, self.read(id)) {
             (CasesBug::UnknownWriteOk, Err(CasesError::UnknownId(_))) => return Ok(()),
+            (CasesBug::PhantomAfterWrite, Err(CasesError::UnknownId(_))) => {
+                Mutex::lock(&self.built)
+                    .expect("not poisoned")
+                    .insert(String::from(id.as_str()), (stamp.clone(), built.clone()));
+                return Err(CasesError::UnknownId(id.clone()));
+            }
             (CasesBug::MismatchWritable, Err(CasesError::Invalid { key, .. })) if key == "id" => {
                 return Ok(());
             }
@@ -603,6 +730,18 @@ impl Cases for CasesMutant {
         };
         let stamp_now = self.stamp(id.as_str());
         let mut record = built.clone();
+        if self.bug == CasesBug::ClipsCounts {
+            let clip = |check: &mut CodeCheckStatus| {
+                if let CodeCheckStatus::Passed { places } = check {
+                    *places =
+                        (*places).min(NonZeroU32::new(u32::MAX - 1).unwrap_or(NonZeroU32::MIN));
+                }
+            };
+            for gate in &mut record.validation.fix_gates {
+                clip(&mut gate.lint);
+                clip(&mut gate.typecheck);
+            }
+        }
         if self.bug == CasesBug::SecondGateDropped {
             record.validation.fix_gates[1] = record.validation.fix_gates[0];
         }
@@ -689,10 +828,14 @@ impl CasesAuthor<CasesMutant> for CasesMutantAuthor {
             inner: MemoryCases::new(),
             built: Mutex::new(BTreeMap::new()),
             first: Mutex::new(BTreeMap::new()),
+            order: Mutex::new(Vec::new()),
         }
     }
 
     fn write(&self, adapter: &CasesMutant, name: &str, case: &Case) -> Result<(), String> {
+        Mutex::lock(&adapter.order)
+            .expect("not poisoned")
+            .push(String::from(name));
         MemoryCasesAuthor.write(&adapter.inner, name, case)
     }
 
@@ -787,7 +930,7 @@ enum CasesHook {
     EditGrows,
     /// `write_broken` names the same key for every break.
     SameKeys,
-    /// `write_broken` names a blank key.
+    /// `write_broken` names a blank key for the first break.
     BlankKey,
     /// `write_broken` fails.
     BrokenFails,
@@ -816,7 +959,9 @@ impl CasesAuthor<MemoryCases> for HookAuthor {
         let key = MemoryCasesAuthor.write_broken(adapter, case, broken)?;
         match self.0 {
             CasesHook::SameKeys => Ok(String::from("id")),
-            CasesHook::BlankKey => Ok(String::from(" ")),
+            // Only the first key: blank keys would also be one key twice,
+            // which another guard refuses first.
+            CasesHook::BlankKey if broken == contract::cases::BROKEN[0] => Ok(String::from(" ")),
             CasesHook::BrokenFails => Err(String::from("disk full")),
             _ => Ok(key),
         }
@@ -8345,6 +8490,17 @@ pub fn regression_mutants() -> Vec<Mutant> {
         ("edited-source-is-stale", CasesBug::StampFilesByLength),
         ("edited-source-is-stale", CasesBug::StampVisibleOnly),
         ("edited-source-is-stale", CasesBug::StampCached),
+        ("read-round-trip", CasesBug::LossyOracle),
+        ("read-round-trip", CasesBug::LossyChange),
+        ("read-round-trip", CasesBug::DropsHit),
+        ("read-round-trip", CasesBug::ClipsLines),
+        ("read-round-trip", CasesBug::ClipsTruthEnd),
+        ("built-round-trip", CasesBug::ClipsCounts),
+        ("unknown-id", CasesBug::PhantomAfterWrite),
+        ("ids-ascending", CasesBug::InsertionOrder),
+        ("refusal-names-the-key", CasesBug::EchoesTruthPath),
+        ("refusal-names-the-key", CasesBug::EchoesProbePath),
+        ("refusal-names-the-key", CasesBug::EchoesFixLine),
     ] {
         all.push(mutant("Cases", clause, move || cases_suite(bug)));
     }
