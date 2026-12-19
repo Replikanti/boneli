@@ -4,6 +4,7 @@
 //! `trust refresh` against the real TUF repositories runs by hand and in
 //! `oci-acceptance`.
 
+mod cases_doc;
 mod cli;
 mod host;
 mod playbooks;

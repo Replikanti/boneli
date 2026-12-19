@@ -6,7 +6,7 @@ use boneli_app::Evidence;
 use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
 use boneli_app::contract::{self, SilentFailure};
 use boneli_app::{
-    BranchName, Broker, BrokerName, Command, ContainerName, ContainerSpec, DatabaseCopy,
+    BranchName, Broker, BrokerName, Case, Command, ContainerName, ContainerSpec, DatabaseCopy,
     ExecResult, ExitStatus, ImageExemption, ImageOrigin, ImageRef, Limits, Phase, PodLimits,
     Refusal, Refusals, RelativePath, RepoUrl, RootCauseReport, RootfsRef, SandboxId, SandboxSpec,
     ServiceRefusals, SkippedKind, SkippedNode, SnapshotSource, TreePath, TriageReport,
@@ -14,11 +14,11 @@ use boneli_app::{
 };
 use boneli_domain::{CitationStatus, CommitSha, FixChecks, Transcript, TriageVerdict};
 use boneli_memory::{
-    AgentScript, ForgeScript, GitCommit, MemoryAgent, MemoryBuildStore, MemoryDataSnapshot,
-    MemoryEgress, MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence, MemoryForge, MemoryGit,
-    MemoryImageStore, MemorySandbox, MemoryTally, MemoryVerifier, Program, Response,
-    ScriptedFailure, SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree,
-    unpack_tree,
+    AgentScript, ForgeScript, GitCommit, MemoryAgent, MemoryBuildStore, MemoryCase, MemoryCases,
+    MemoryDataSnapshot, MemoryEgress, MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence,
+    MemoryForge, MemoryGit, MemoryImageStore, MemorySandbox, MemoryTally, MemoryVerifier, Program,
+    Response, ScriptedFailure, SequentialIds, StepClock, Tree, VerifierScript, WORKSPACE, Write,
+    pack_tree, unpack_tree,
 };
 
 /// The status the silent-failure fixtures report.
@@ -98,6 +98,73 @@ fn in_memory_event_store_passes_contract() {
 // The Evidence suite runs in the unit tests of `src/evidence.rs`: its
 // `tampered-content-rejected` clause writes behind the store, which only
 // test code inside the crate may do (ADR-004, D9).
+
+/// The contract's `Author` for `MemoryCases`: writes through `put` and
+/// `update`, breaks and edits through the suite's own helpers.
+struct CasesAuthor;
+
+impl contract::cases::Author<MemoryCases> for CasesAuthor {
+    fn fresh(&self) -> MemoryCases {
+        MemoryCases::new()
+    }
+
+    fn write(&self, adapter: &MemoryCases, name: &str, case: &Case) -> Result<(), String> {
+        adapter.put(name, MemoryCase::of(case));
+        Ok(())
+    }
+
+    fn write_broken(
+        &self,
+        adapter: &MemoryCases,
+        case: &Case,
+        broken: contract::cases::Broken,
+    ) -> Result<String, String> {
+        let mut stored = MemoryCase::of(case);
+        let key = contract::cases::break_text(&mut stored.text, broken);
+        adapter.put(case.visible.id().as_str(), stored);
+        Ok(key)
+    }
+
+    fn edit(
+        &self,
+        adapter: &MemoryCases,
+        name: &str,
+        part: contract::cases::SourcePart,
+    ) -> Result<(), String> {
+        let edited = adapter.update(name, |stored| {
+            let sources = contract::cases::SourcesMut {
+                text: &mut stored.text,
+                fix: &mut stored.fix,
+                injection: &mut stored.injection,
+                oracle: &mut stored.oracle,
+                replica: &mut stored.replica,
+            };
+            contract::cases::edit_sources(sources, part);
+        });
+        if edited {
+            Ok(())
+        } else {
+            Err(format!("no case stored under {name:?}"))
+        }
+    }
+}
+
+#[test]
+fn in_memory_cases_passes_contract() {
+    assert_eq!(contract::cases::run(&CasesAuthor), Ok(()));
+}
+
+/// Each clause passes on its own, on a fresh set.
+#[test]
+fn in_memory_cases_pass_each_clause_alone() {
+    for &clause in contract::cases::CLAUSES {
+        assert_eq!(
+            contract::cases::check(clause, &CasesAuthor),
+            Ok(()),
+            "{clause}"
+        );
+    }
+}
 
 #[test]
 fn in_memory_build_store_passes_contract() {

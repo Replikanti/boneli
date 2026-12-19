@@ -4,7 +4,8 @@ use std::collections::BTreeSet;
 
 use boneli_app::contract;
 use boneli_replay_check::mutants::{
-    blank_status_violations, mutants, regression_mutants, vacuous_fixture_violations,
+    blank_status_violations, cases_default_violations, cases_fixture_violations, mutants,
+    regression_mutants, vacuous_fixture_violations,
 };
 
 /// Every mutant, and every regression mutant from review, fails its suite
@@ -49,7 +50,7 @@ fn every_clause_is_killed() {
 #[test]
 fn mutant_table_covers_every_clause() {
     type SubChecks = &'static [(&'static str, &'static [&'static str])];
-    let suites: [(&str, &[&str], SubChecks); 17] = [
+    let suites: [(&str, &[&str], SubChecks); 18] = [
         ("EventStore", contract::event_store::CLAUSES, &[]),
         ("Evidence", contract::evidence::CLAUSES, &[]),
         ("Clock", contract::clock::CLAUSES, &[]),
@@ -109,6 +110,7 @@ fn mutant_table_covers_every_clause() {
         ("Egress", contract::egress::CLAUSES, &[]),
         ("Tally", contract::tally::CLAUSES, &[]),
         ("BuildStore", contract::build_store::CLAUSES, &[]),
+        ("Cases", contract::cases::CLAUSES, &[]),
         (
             "Replica",
             contract::replica::CLAUSES,
@@ -273,4 +275,40 @@ fn vacuous_fixture_hooks_are_violations() {
         transcript[1].starts_with("triage/succeeds:"),
         "{transcript:?}"
     );
+}
+
+/// Author hooks that would make a `Cases` clause vacuous (an edit that
+/// changes nothing or another part, one key or a blank key for every
+/// break, a failing write) are `fixture:` violations of the clause whose
+/// guard holds them (ADR-100, D5).
+#[test]
+fn vacuous_cases_hooks_are_violations() {
+    let rows = cases_fixture_violations();
+    assert_eq!(rows.len(), 8);
+    for (bug, clause, result) in rows {
+        let violation = result.expect_err("a vacuous fixture must not pass");
+        assert_eq!(
+            (violation.port, violation.clause),
+            ("Cases", clause),
+            "{bug}"
+        );
+        assert!(
+            violation.detail.starts_with("fixture:"),
+            "{bug}: {violation:?}"
+        );
+    }
+}
+
+/// Every `Cases` clause, run alone, fails on an adapter that answers
+/// with defaults (no ids, every read unknown, every write accepted), and
+/// not on a fixture guard.
+#[test]
+fn cases_clauses_fail_on_a_defaults_adapter() {
+    let rows = cases_default_violations();
+    assert_eq!(rows.len(), contract::cases::CLAUSES.len());
+    for (clause, result) in rows {
+        let violation = result.expect_err("a defaults adapter must not pass");
+        assert_eq!((violation.port, violation.clause), ("Cases", clause));
+        assert!(!violation.detail.starts_with("fixture:"), "{violation:?}");
+    }
 }

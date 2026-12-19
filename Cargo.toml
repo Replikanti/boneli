@@ -49,5 +49,6 @@ boneli-sandbox-linux = { path = "crates/boneli-sandbox-linux" }
 boneli-data-postgres = { path = "crates/boneli-data-postgres" }
 boneli-agent-claude-code = { path = "crates/boneli-agent-claude-code" }
 boneli-replica-toml = { path = "crates/boneli-replica-toml" }
+boneli-cases-toml = { path = "crates/boneli-cases-toml" }
 boneli-verifier-replica = { path = "crates/boneli-verifier-replica" }
 boneli-egress-process = { path = "crates/boneli-egress-process" }

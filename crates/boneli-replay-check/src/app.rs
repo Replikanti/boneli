@@ -27,7 +27,7 @@ use std::sync::{Mutex, PoisonError};
 use std::num::NonZeroU32;
 
 use boneli_app::{
-    Agent, BranchName, BuildEnvironmentError, CheckoutId, Clock, CommitInfo, DataError,
+    Agent, BranchName, BuildEnvironmentError, CasesError, CheckoutId, Clock, CommitInfo, DataError,
     DebugReport, DebugRequest, DebugTicket, DebugTicketError, EgressError, EventStore, Evidence,
     EvidenceError, FixRequest, Forge, ForgeRef, Git, GitError, Ids, ImageError, JobFailure,
     PreviousRunError, PullRequest, RelativePath, ReplicaError, RepoUrl, ReproductionRequest,
@@ -40,7 +40,7 @@ use boneli_app::{
     WorkspaceExport,
 };
 use boneli_domain::{
-    Budget, BuildEventKind, CheckStatus, Citation, CitationStatus, CodeCheckFailure,
+    Budget, BuildEventKind, CaseId, CheckStatus, Citation, CitationStatus, CodeCheckFailure,
     CodeCheckStatus, CommitSha, DomainError, EventKind, EvidenceRef, FixChecks, Patch, PatchLimits,
     RunEvent, RunId, Stage, TestStatus, Ticket, TicketSource, Transcript, TriageVerdict,
     UnreadablePath,
@@ -911,6 +911,38 @@ pub fn render_app_errors() -> String {
         },
     ];
     for error in tally {
+        let _ = writeln!(out, "display app: {error}\n{error:?}");
+    }
+    // The `Cases` port's errors (ADR-100, D5), every variant and the set's
+    // own refusals, whose case is empty.
+    let case = CaseId::parse("case-0001").expect("case-0001 is a case id");
+    let named = |case: &str| String::from(case);
+    let cases = [
+        CasesError::UnknownId(case.clone()),
+        CasesError::Invalid {
+            case: named("case-0001"),
+            key: named("truth[1].lines"),
+            detail: named("starts on line 0; lines count from 1"),
+        },
+        CasesError::Invalid {
+            case: String::new(),
+            key: named("root"),
+            detail: named("more than 10,000 entries"),
+        },
+        CasesError::Stale(case.clone()),
+        CasesError::AlreadyBuilt(case),
+        CasesError::Storage {
+            case: named("case-0001"),
+            key: named("built.toml"),
+            detail: unavailable(),
+        },
+        CasesError::Storage {
+            case: String::new(),
+            key: named("root"),
+            detail: unavailable(),
+        },
+    ];
+    for error in cases {
         let _ = writeln!(out, "display app: {error}\n{error:?}");
     }
     // The pod spec problems of ADR-042 (D2), every variant.

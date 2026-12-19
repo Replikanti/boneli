@@ -3306,9 +3306,45 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Cal.diy fix commits: 15 inconclusive, from 14 (122 parents carry an
   Expo app whose configuration extends `expo/tsconfig.base` with its own
   `include`; with every gap tree-wide it was 129).
+- The case format and the `Cases` port (ADR-100 D5, #16 part 3):
+  `boneli_app::Cases` (`ids`, `read`, `write_built`) with `Case`,
+  `CaseSource`, `SourceStamp`, `Built`, `Validation` and `CasesError`
+  (`UnknownId`, `Invalid` and `Storage` naming the case and the key,
+  never a value, `Stale`, `AlreadyBuilt`); `CaseText::assemble_as`, the
+  description's rules in one documented order for every adapter, with
+  the truth list at most 1,000 spans and 25 distinct paths; the contract
+  suite `contract::cases`, nine clauses (`ids-ascending`,
+  `read-round-trip`, `unknown-id`, `id-matches-directory`,
+  `unbuilt-reads-unbuilt`, `built-round-trip`, `built-is-create-only`,
+  `edited-source-is-stale`, `refusal-names-the-key`), each with its
+  mutant, 50 regression mutants for their later checks (28 of them a
+  stamp that misses an edit: one leaving out each key of the
+  description, visible and hidden, or each source file but the oracle,
+  whose stamp mutant is the clause's own, one by length,
+  one of the visible part alone and one frozen at the first read),
+  guarded fixtures
+  and a defaults adapter every clause fails: 193 clauses and 264 mutant
+  cases over all ports; `boneli_memory::MemoryCases`; and the adapter
+  crate `boneli-cases-toml`, one directory per case (`case.toml`,
+  `ticket.md`, `oracle/<file>`, `fix.diff` or `injection.diff`, the
+  replica configuration, `built.toml`), every file read beneath its case
+  directory without following a link, only as a regular file and under
+  a cap (131,072, 65,536, 42,000, 1,048,576, 262,144 and 16,384 bytes),
+  the root under the store roots' rules, a SHA-256 stamp over the five
+  sources, and the build record written by the program alone through a
+  temporary file under a random name, created only where no name exists,
+  and a hard link, so of two writers one builds, a partial record is
+  never read and a leftover never stops a write; an unknown key or a
+  root entry that is no case id is named escaped and cut to 16 bytes. `docs/cases.md` has the format, the
+  order of the refusals and a synthetic example, whose replica
+  configuration `boneli-cli`'s test `documented_case_replica_loads`
+  loads.
 
 ### Changed
 
+- `Hidden::new` refuses an oracle path with a run of two or more spaces
+  inside a component (`CaseError::OracleSpaceRun`, ADR-100 D2), which L9
+  would match only as written.
 - `contract::git::run` takes a sixth argument, the `History` hook
   (ADR-100 D1).
 - The `History` hook names object containers instead of handing over
