@@ -13,8 +13,9 @@
 //! file is not the one that resolves it. What it does not model is a
 //! [`ConfigGap`]: `rootDirs` with two or more folders, `moduleSuffixes`
 //! with an entry other than `""`, a file it cannot read, an `extends` it
-//! cannot resolve to a tracked file (an external base), a closure file the
-//! fix changes, a file the fix adds or changes at an `extends` candidate
+//! cannot resolve to a tracked file as `tsc` does, a bare package name
+//! outside the tree (an external base, the only `extends` that may name no
+//! tracked file), a closure file the fix changes, a file the fix adds or changes at an `extends` candidate
 //! `tsc` looks at, an `extends` candidate beneath a link. Each is
 //! tree-wide but one: an external base under a configuration that a file
 //! the probe read gives its `include` or `files` (`tsc`'s merge, array
@@ -257,6 +258,103 @@ fn scope_root(value: &str, dir: &str, leaf: &str) -> Option<String> {
     joined("", &prefix.join("/"))
 }
 
+/// The package name and the subpath of a bare `extends` (after
+/// `normalizeSlashes`), as `tsc`'s `parsePackageName` splits it: the
+/// first component, or the first two when it starts with `@`. `None` for
+/// any other form: starting with `.`, with a `:` in the first component
+/// (a drive or a scheme), with an empty component (an empty name, an
+/// absolute path, a doubled or a trailing `/`), or a `.` or `..` one
+/// (which `tsc` would normalise into another path).
+fn package_name(spec: &str) -> Option<(&str, &str)> {
+    if spec.starts_with('.') {
+        return None;
+    }
+    let components: Vec<&str> = spec.split('/').collect();
+    if components[0].contains(':')
+        || components
+            .iter()
+            .any(|c| c.is_empty() || *c == "." || *c == "..")
+    {
+        return None;
+    }
+    let count = if spec.starts_with('@') { 2 } else { 1 }.min(components.len());
+    let length = components[..count].iter().map(|c| c.len()).sum::<usize>() + count - 1;
+    Some((&spec[..length], spec[length..].trim_start_matches('/')))
+}
+
+/// The files, from the root, `tsc` 5.9.3 may read in a configuration
+/// lookup of the path `at` in a package (`loadModuleFromFile`, then
+/// `loadNodeModuleFromDirectoryWorker`), pushed to `candidates`: `at`
+/// and the same with its last extension replaced by `.json` when its
+/// name has a `.`, `at.json` and `at/tsconfig.json`; and `at/package.json`, whose
+/// `tsconfig` field `tsc` would follow, pushed to `nested`. A superset:
+/// the union counts every one.
+fn file_candidates(at: &str, candidates: &mut Vec<String>, nested: &mut Vec<String>) {
+    let name = at.rsplit_once('/').map_or(at, |(_, name)| name);
+    if let Some((stem, _)) = name.rsplit_once('.') {
+        candidates.push(String::from(at));
+        let folder = &at[..at.len() - name.len()];
+        candidates.push(format!("{folder}{stem}.json"));
+    }
+    candidates.push(format!("{at}.json"));
+    candidates.push(format!("{at}/tsconfig.json"));
+    nested.push(format!("{at}/package.json"));
+}
+
+/// The targets, in the package, `exports` (a [`Manifest::exports`]) gives
+/// the subpath (`.` or `./<rest>`) in a configuration lookup, as `tsc`
+/// 5.9.3's `loadModuleFromExports` resolves it: the key equal to it when
+/// one is (with no `*` and no `/` end), else every key with a `*` it
+/// matches (its `*` in the target replaced by what the `*` matched) and
+/// every key ending in `/` it starts with (the rest appended to a target
+/// that ends in `/`); `tsc` takes the most specific of these, the probe
+/// all of them. A target must start with `./`, hold no `.`, `..` or
+/// `node_modules` component after that and end in `.json`, else `tsc`
+/// reads no file from it. `None` for a shape the probe does not model: a
+/// key with two `*`, or a `*` key whose head and tail overlap in the
+/// subpath.
+fn export_targets(exports: &[(String, String)], subpath: &str) -> Option<Vec<String>> {
+    let plain = |k: &str| !k.contains('*') && !k.ends_with('/');
+    let exact: Vec<&str> = exports
+        .iter()
+        .filter(|(k, _)| plain(k) && k == subpath)
+        .map(|(_, t)| t.as_str())
+        .collect();
+    let mut targets: Vec<String> = Vec::new();
+    if !exact.is_empty() {
+        targets.extend(exact.iter().map(|t| String::from(*t)));
+    } else if subpath != "." {
+        for (key, target) in exports {
+            if key.matches('*').count() > 1 {
+                return None;
+            }
+            if let Some((head, tail)) = key.split_once('*') {
+                if !(subpath.starts_with(head) && subpath.ends_with(tail)) {
+                    continue;
+                }
+                if subpath.len() < head.len() + tail.len() {
+                    return None;
+                }
+                let star = &subpath[head.len()..subpath.len() - tail.len()];
+                targets.push(target.replace('*', star));
+            } else if key.ends_with('/')
+                && subpath.starts_with(key.as_str())
+                && target.ends_with('/')
+            {
+                targets.push(format!("{target}{}", &subpath[key.len()..]));
+            }
+        }
+    }
+    targets.retain(|t| {
+        t.strip_prefix("./").is_some_and(|after| {
+            after
+                .split('/')
+                .all(|c| !matches!(c, "" | "." | ".." | "node_modules"))
+        }) && t.ends_with(".json")
+    });
+    Some(targets)
+}
+
 /// The base's tree, the fix's changes and the manifests the closure's
 /// paths and package names resolve over.
 struct Closure<'a> {
@@ -311,27 +409,29 @@ impl Closure<'_> {
     }
 
     /// The tracked files `spec`, an `extends` of a file in `dir`, may name,
-    /// as `tsc` 5.9 resolves it: a relative path as written, then with
-    /// `.json` appended when it has no such end; a package name through
-    /// the workspace manifests of that name (`<folder>/<rest>`, the same
-    /// with `.json`, for the bare name the file its `tsconfig` field names
-    /// (with `.json` and `/tsconfig.json` too when it has no `.json` end)
-    /// and `<folder>/tsconfig.json`, and what the manifest maps the path
-    /// to). None for an absolute path or a package no tracked manifest
-    /// holds: an external base. The gaps of [`Closure::checked`]: a
-    /// candidate beneath a link, or one the fix changes, of a relative
-    /// path up to the one taken, of a package name any; a `tsconfig` field
-    /// that names nothing of the tree is [`ConfigGap::Unreadable`].
+    /// as `tsc` 5.9.3 resolves it (`getExtendsConfigPath`), after it puts
+    /// every `\\` through `normalizeSlashes` (review run 2 of PR #367,
+    /// finding 1): a path starting with `./` or `../` as written, then with
+    /// `.json` appended when it has no such end; a package name through the
+    /// workspace manifests of that name ([`Closure::package`]). None only
+    /// for an external base: a bare package name ([`package_name`]) that no
+    /// tracked manifest holds, while every tracked manifest was read and no
+    /// tracked `node_modules` folder above `dir` holds that name. Every
+    /// other form the probe cannot resolve to a tracked file as `tsc` does
+    /// is [`ConfigGap::Unreadable`]: an absolute path (the checkout is
+    /// `/workspace` in a pod), a drive or a scheme, `.`, `..` (a relative
+    /// module to `tsc`), an empty name, a relative path that names no
+    /// tracked file, a name a manifest holds that gives no tracked file
+    /// (review run 2, the broader rule). The gaps of [`Closure::checked`]:
+    /// a candidate beneath a link, or one the fix changes, of a relative
+    /// path up to the one taken, of a package name any.
     fn extends(&self, dir: &str, spec: &str) -> Result<Vec<String>, ConfigGap> {
-        let mut candidates = Vec::new();
-        let relative =
-            spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../");
-        if relative {
-            if let Some(path) = joined(dir, spec) {
-                if !path.ends_with(".json") {
-                    candidates.push(format!("{path}.json"));
-                }
-                candidates.insert(0, path);
+        let spec = spec.replace('\\', "/");
+        if spec.starts_with("./") || spec.starts_with("../") {
+            let path = joined(dir, &spec).ok_or(ConfigGap::Unreadable)?;
+            let mut candidates = vec![path.clone()];
+            if !path.ends_with(".json") {
+                candidates.push(format!("{path}.json"));
             }
             // As `tsc`: the path as written when it is a file, else with
             // `.json`; with neither, it looked at both.
@@ -340,53 +440,132 @@ impl Closure<'_> {
                 .position(|c| self.tracked(c) || self.other(c));
             let looked = at.map_or(candidates.len(), |k| k + 1);
             self.checked(&candidates, &candidates[..looked])?;
-            return Ok(at.map(|k| candidates[k].clone()).into_iter().collect());
+            let at = at.ok_or(ConfigGap::Unreadable)?;
+            return Ok(vec![candidates[at].clone()]);
         }
-        if outside(spec) {
+        let (name, rest) = package_name(&spec).ok_or(ConfigGap::Unreadable)?;
+        if self.manifests.iter().any(|m| !m.readable) || self.node_modules_holds(dir, name) {
+            return Err(ConfigGap::Unreadable);
+        }
+        let holders: Vec<&Manifest> = self
+            .manifests
+            .iter()
+            .filter(|m| m.name.as_deref() == Some(name))
+            .collect();
+        if holders.is_empty() {
             return Ok(Vec::new());
         }
-        for m in self.manifests {
-            let Some(rest) = m.name.as_deref().and_then(|n| spec.strip_prefix(n)) else {
-                continue;
-            };
-            if !(rest.is_empty() || rest.starts_with('/')) {
-                continue;
-            }
-            let rest = rest.trim_start_matches('/');
-            if rest.is_empty() {
-                // A configuration lookup reads the `tsconfig` field, then
-                // falls back to `tsconfig.json` (review run 1 of PR #367,
-                // finding 3).
-                if let Some(field) = &m.tsconfig {
-                    let at = joined(&m.folder, field)
-                        .filter(|_| !outside(field) && !field.contains('\\'))
-                        .ok_or(ConfigGap::Unreadable)?;
-                    if !at.ends_with(".json") {
-                        candidates.push(format!("{at}.json"));
-                        candidates.push(format!("{at}/tsconfig.json"));
-                    }
-                    candidates.push(at);
-                }
-                candidates.extend(joined(&m.folder, "tsconfig.json"));
-            } else {
-                candidates.extend(joined(&m.folder, rest));
-                candidates.extend(joined(&m.folder, &format!("{rest}.json")));
-            }
-            for (key, target) in &m.maps {
-                if key.trim_start_matches("./") == rest {
-                    candidates.extend(joined(&m.folder, target));
-                }
-            }
+        let mut candidates = Vec::new();
+        let mut nested = Vec::new();
+        for m in holders {
+            Closure::package(m, rest, &mut candidates, &mut nested)?;
         }
-        // A union: every candidate counts as looked at.
-        self.checked(&candidates, &candidates)?;
+        // A union: every candidate counts as looked at, and so does a
+        // `package.json` whose `tsconfig` field `tsc` would read.
+        let looked: Vec<String> = candidates.iter().chain(&nested).cloned().collect();
+        self.checked(&looked, &looked)?;
+        if nested.iter().any(|n| self.tracked(n) || self.other(n)) {
+            return Err(ConfigGap::Unreadable);
+        }
         let mut out: Vec<String> = Vec::new();
         for c in candidates {
             if (self.tracked(&c) || self.other(&c)) && !out.contains(&c) {
                 out.push(c);
             }
         }
+        if out.is_empty() {
+            return Err(ConfigGap::Unreadable);
+        }
         Ok(out)
+    }
+
+    /// The files of the package of manifest `m` that `tsc` 5.9.3 may read
+    /// for the subpath `rest` (empty for the bare name) in a configuration
+    /// lookup (`loadModuleFromSpecificNodeModulesDirectory`), pushed to
+    /// `candidates`, and the `package.json` files whose `tsconfig` field it
+    /// would follow beneath them, pushed to `nested`. With `exports`, only
+    /// what `exports` names ([`export_targets`], review run 2 of PR #367,
+    /// finding 2). Without, for the bare name the file its `tsconfig`
+    /// field names ([`file_candidates`]) and `tsconfig.json`; for a subpath
+    /// [`file_candidates`] of `<folder>/<rest>`. A `tsconfig` field that
+    /// names nothing of the tree, or a subpath of a package with
+    /// `typesVersions` (which `tsc` applies first), is
+    /// [`ConfigGap::Unreadable`].
+    fn package(
+        m: &Manifest,
+        rest: &str,
+        candidates: &mut Vec<String>,
+        nested: &mut Vec<String>,
+    ) -> Result<(), ConfigGap> {
+        if let Some(exports) = &m.exports {
+            let subpath = if rest.is_empty() {
+                String::from(".")
+            } else {
+                format!("./{rest}")
+            };
+            let targets = export_targets(exports, &subpath).ok_or(ConfigGap::Unreadable)?;
+            candidates.extend(targets.iter().filter_map(|t| joined(&m.folder, t)));
+            return Ok(());
+        }
+        if rest.is_empty() {
+            // A configuration lookup reads the `tsconfig` field, then
+            // falls back to `tsconfig.json` (review run 1 of PR #367,
+            // finding 3).
+            if let Some(field) = &m.tsconfig {
+                let at = joined(&m.folder, field)
+                    .filter(|_| !outside(field) && !field.contains('\\'))
+                    .ok_or(ConfigGap::Unreadable)?;
+                file_candidates(&at, candidates, nested);
+            }
+            candidates.extend(joined(&m.folder, "tsconfig.json"));
+            return Ok(());
+        }
+        if m.types_versions {
+            return Err(ConfigGap::Unreadable);
+        }
+        let at = joined(&m.folder, rest).ok_or(ConfigGap::Unreadable)?;
+        file_candidates(&at, candidates, nested);
+        Ok(())
+    }
+
+    /// Whether a tracked file, a link or another path the base holds, or a
+    /// path the fix changes, lies at or beneath `node_modules/<name>` (or
+    /// is `<name>` with an extension there) in `dir` or a folder above it,
+    /// where `tsc` looks for the package `name` before any link setup made.
+    fn node_modules_holds(&self, dir: &str, name: &str) -> bool {
+        let parts: Vec<&str> = name.split('/').collect();
+        let above = |prefix: &str| {
+            prefix.is_empty() || dir == prefix || dir.starts_with(&format!("{prefix}/"))
+        };
+        let holds = |path: &str| {
+            let components: Vec<&str> = path.split('/').collect();
+            components.iter().enumerate().any(|(i, c)| {
+                if *c != "node_modules" || !above(&components[..i].join("/")) {
+                    return false;
+                }
+                let after = &components[i + 1..];
+                for (j, part) in parts.iter().enumerate() {
+                    let Some(at) = after.get(j) else {
+                        // The path ends above the package: a link there.
+                        return true;
+                    };
+                    if j + 1 == parts.len() {
+                        return at == part || at.starts_with(&format!("{part}."));
+                    }
+                    if at != part {
+                        return false;
+                    }
+                }
+                false
+            })
+        };
+        self.tree.files.iter().any(|f| holds(f.as_str()))
+            || self
+                .tree
+                .others
+                .iter()
+                .any(|o| holds(&String::from_utf8_lossy(o.as_bytes())))
+            || self.changes.iter().any(|c| holds(&c.path))
     }
 
     /// The configuration a `references` entry's `path` names, from `dir`:
@@ -956,6 +1135,60 @@ mod tests {
             ),
             (
                 vec![("tsconfig.json", r#"{"extends": "./missing.json"}"#)],
+                Some(Unreadable),
+            ),
+            (
+                vec![("tsconfig.json", r#"{"extends": "../up.json"}"#)],
+                Some(Unreadable),
+            ),
+            (
+                vec![
+                    ("a/tsconfig.json", r#"{"extends": "..\\b\\c"}"#),
+                    ("b/c.json", "{}"),
+                ],
+                None,
+            ),
+            (
+                vec![("a/tsconfig.json", r#"{"extends": "..\\b\\c"}"#)],
+                Some(Unreadable),
+            ),
+            (
+                vec![("tsconfig.json", r#"{"extends": "."}"#)],
+                Some(Unreadable),
+            ),
+            (
+                vec![
+                    ("a/tsconfig.json", r#"{"extends": ".."}"#),
+                    ("tsconfig.json", "{}"),
+                ],
+                Some(Unreadable),
+            ),
+            (
+                vec![("tsconfig.json", r#"{"extends": ""}"#)],
+                Some(Unreadable),
+            ),
+            (
+                vec![("tsconfig.json", r#"{"extends": "c:/ts.json"}"#)],
+                Some(Unreadable),
+            ),
+            (
+                vec![("tsconfig.json", r#"{"extends": "C:\\ts.json"}"#)],
+                Some(Unreadable),
+            ),
+            (
+                vec![("tsconfig.json", r#"{"extends": "\\\\host\\ts.json"}"#)],
+                Some(Unreadable),
+            ),
+            (
+                vec![("tsconfig.json", r#"{"extends": "expo/../ts.json"}"#)],
+                Some(Unreadable),
+            ),
+            (
+                vec![("tsconfig.json", r#"{"extends": "expo/tsconfig.base"}"#)],
+                Some(ExternalBase),
+            ),
+            (
+                vec![("tsconfig.json", r#"{"extends": "expo\\tsconfig.base"}"#)],
                 Some(ExternalBase),
             ),
             (
@@ -967,7 +1200,7 @@ mod tests {
             ),
             (
                 vec![("tsconfig.json", r#"{"extends": "/etc/ts.json"}"#)],
-                Some(ExternalBase),
+                Some(Unreadable),
             ),
             (
                 vec![("tsconfig.json", r#"{"include": "src"}"#)],
@@ -1409,12 +1642,24 @@ mod tests {
             let text = format!(r#"{{"extends": "{extends}", "include": ["src"]}}"#);
             let at = boneli_app::TreePath::parse(format!("app/{link}").as_bytes()).expect("path");
             let tree = TreeFiles {
-                files: vec![RelativePath::parse("app/tsconfig.json").expect("path")],
+                files: ["app/shared/base.json", "app/tsconfig.json"]
+                    .iter()
+                    .filter(|p| p.as_bytes() != at.as_bytes())
+                    .map(|p| RelativePath::parse(p).expect("path"))
+                    .collect(),
                 others: vec![at.clone()],
                 links: vec![at],
             };
-            let got = module_config(&tree, &[], &[], usize::MAX, |_: &RelativePath| {
-                Ok::<_, ()>(Some(text.clone().into_bytes()))
+            let got = module_config(&tree, &[], &[], usize::MAX, |p: &RelativePath| {
+                let leaf = p.as_str() == "app/tsconfig.json";
+                Ok::<_, ()>(Some(
+                    if leaf {
+                        text.clone()
+                    } else {
+                        String::from("{}")
+                    }
+                    .into_bytes(),
+                ))
             })
             .expect("no error")
             .expect("in budget")
@@ -1523,11 +1768,15 @@ mod tests {
             let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
             assert_eq!(gap_of(&files), want, "{name}");
         }
-        // Package candidates that disagree: `@x/cfg` may be either file.
+        // Package candidates that disagree: `@x/cfg` may be either file
+        // (two conditions of `exports`).
         let manifests = [Manifest {
             folder: String::from("packages/cfg"),
             name: Some(String::from("@x/cfg")),
-            maps: vec![(String::new(), String::from("./main.json"))],
+            exports: Some(vec![
+                (String::from("."), String::from("./main.json")),
+                (String::from("."), String::from("./tsconfig.json")),
+            ]),
             readable: true,
             ..Manifest::default()
         }];
@@ -1545,6 +1794,354 @@ mod tests {
             ];
             let (got, _) = read_config(&files, &[], &manifests, usize::MAX);
             assert_eq!(got.expect("in budget").0.gap, want, "{main}");
+        }
+    }
+
+    /// Review run 2 of PR #367: the package name and subpath of a bare
+    /// `extends` as `tsc`'s `parsePackageName` splits it, and the forms
+    /// that are no bare name.
+    #[test]
+    fn package_name_table() {
+        for (spec, want) in [
+            ("expo", Some(("expo", ""))),
+            ("expo/tsconfig.base", Some(("expo", "tsconfig.base"))),
+            ("@x/cfg", Some(("@x/cfg", ""))),
+            ("@x/cfg/a/b.json", Some(("@x/cfg", "a/b.json"))),
+            ("@x", Some(("@x", ""))),
+            ("", None),
+            ("/abs", None),
+            (".", None),
+            ("..", None),
+            (".hidden", None),
+            ("c:/x", None),
+            ("http://x", None),
+            ("a//b", None),
+            ("a/./b", None),
+            ("a/../b", None),
+            ("a/", None),
+            ("@x/", None),
+        ] {
+            assert_eq!(package_name(spec), want, "{spec}");
+        }
+    }
+
+    /// Review run 2 of PR #367, finding 2: what `exports` gives a subpath
+    /// in a configuration lookup, checked against `tsc` 5.9.3 for the
+    /// wildcard, the pattern with a head, the folder key and conditions.
+    #[test]
+    fn export_targets_table() {
+        let e = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, t)| (String::from(*k), String::from(*t)))
+                .collect()
+        };
+        let wild = e(&[("./*", "./c/*.json")]);
+        for (exports, subpath, want) in [
+            (wild.clone(), "./base", Some(vec!["./c/base.json"])),
+            (wild.clone(), ".", Some(vec![])),
+            (e(&[(".", "./m.json")]), ".", Some(vec!["./m.json"])),
+            (e(&[(".", "./m.json")]), "./m", Some(vec![])),
+            (
+                e(&[("./base", "./exact.json"), ("./*", "./c/*.json")]),
+                "./base",
+                Some(vec!["./exact.json"]),
+            ),
+            (
+                e(&[("./b-*", "./c/b-*.json"), ("./*", "./d/*.json")]),
+                "./b-x",
+                Some(vec!["./c/b-x.json", "./d/b-x.json"]),
+            ),
+            (
+                e(&[("./*.json", "./c/*.json")]),
+                "./x.json",
+                Some(vec!["./c/x.json"]),
+            ),
+            (e(&[("./*.json", "./c/*.json")]), "./x", Some(vec![])),
+            (
+                e(&[("./", "./c/")]),
+                "./a/b.json",
+                Some(vec!["./c/a/b.json"]),
+            ),
+            (e(&[("./", "./c")]), "./b.json", Some(vec![])),
+            (e(&[("./a*a", "./c/*.json")]), "./a", None),
+            (e(&[("./*/*", "./c/*.json")]), "./a/b", None),
+            (e(&[("./*", "./c/*")]), "./base", Some(vec![])),
+            (e(&[("./*", "c/*.json")]), "./base", Some(vec![])),
+            (e(&[("./*", "./c/../*.json")]), "./base", Some(vec![])),
+            (
+                e(&[("./*", "./node_modules/*.json")]),
+                "./base",
+                Some(vec![]),
+            ),
+            (
+                e(&[("./a*b", "./c/*.json")]),
+                "./a*b",
+                Some(vec!["./c/*.json"]),
+            ),
+        ] {
+            let want = want.map(|w| w.into_iter().map(String::from).collect::<Vec<_>>());
+            assert_eq!(
+                export_targets(&exports, subpath),
+                want,
+                "{exports:?} {subpath}"
+            );
+        }
+    }
+
+    /// Review run 2 of PR #367: a package name is no external base when a
+    /// tracked file, a link or a fix's path lies at `node_modules/<name>`
+    /// in the configuration's folder or above it.
+    #[test]
+    fn node_modules_copy_table() {
+        let leaf = r#"{"extends": "@x/cfg/base", "include": ["src"]}"#;
+        for (held, gap) in [
+            (
+                "app/node_modules/@x/cfg/base.json",
+                Some(ConfigGap::Unreadable),
+            ),
+            (
+                "node_modules/@x/cfg/package.json",
+                Some(ConfigGap::Unreadable),
+            ),
+            ("node_modules/@x/cfg.json", Some(ConfigGap::Unreadable)),
+            ("node_modules/@x/cfg", Some(ConfigGap::Unreadable)),
+            ("node_modules/@x", Some(ConfigGap::Unreadable)),
+            ("node_modules", Some(ConfigGap::Unreadable)),
+            ("node_modules/@x/cfgx/base.json", None),
+            ("node_modules/@y/cfg/base.json", None),
+            ("lib/node_modules/@x/cfg/base.json", None),
+            ("ap/node_modules/@x/cfg/base.json", None),
+            ("node_modules/x/cfg/base.json", None),
+        ] {
+            let files = [("app/tsconfig.json", leaf), (held, "{}")];
+            assert_eq!(gap_of(&files), gap, "{held}");
+            let (got, _) = read_config(&files[..1], &[held], &[], usize::MAX);
+            assert_eq!(got.expect("in budget").0.gap, gap, "{held} changed");
+        }
+    }
+
+    /// Review run 2 of PR #367: a package name a manifest holds reads the
+    /// files `tsc` 5.9.3 may read, and is unreadable when none is tracked;
+    /// any unreadable manifest makes every package name unreadable.
+    #[test]
+    fn package_extends_table() {
+        let cfg = |exports: Option<&[(&str, &str)]>, versions: bool| Manifest {
+            folder: String::from("packages/cfg"),
+            name: Some(String::from("@x/cfg")),
+            exports: exports.map(|e| {
+                e.iter()
+                    .map(|(k, t)| (String::from(*k), String::from(*t)))
+                    .collect()
+            }),
+            types_versions: versions,
+            readable: true,
+            ..Manifest::default()
+        };
+        let leaf = |spec: &str| format!(r#"{{"extends": "{spec}", "include": ["src"]}}"#);
+        type Row<'a> = (
+            &'a str,
+            String,
+            Vec<&'a str>,
+            Vec<Manifest>,
+            Option<ConfigGap>,
+            &'a str,
+        );
+        let rows: Vec<Row<'_>> = vec![
+            (
+                "subpath",
+                leaf("@x/cfg/base"),
+                vec!["packages/cfg/base.json"],
+                vec![cfg(None, false)],
+                None,
+                "packages/cfg/base.json",
+            ),
+            (
+                "subpath with .json",
+                leaf("@x/cfg/base.json"),
+                vec!["packages/cfg/base.json"],
+                vec![cfg(None, false)],
+                None,
+                "packages/cfg/base.json",
+            ),
+            (
+                "subpath .json.json",
+                leaf("@x/cfg/base.json"),
+                vec!["packages/cfg/base.json.json"],
+                vec![cfg(None, false)],
+                None,
+                "packages/cfg/base.json.json",
+            ),
+            (
+                "subpath extension replaced",
+                leaf("@x/cfg/base.v2"),
+                vec!["packages/cfg/base.json"],
+                vec![cfg(None, false)],
+                None,
+                "packages/cfg/base.json",
+            ),
+            (
+                "subpath folder",
+                leaf("@x/cfg/sub"),
+                vec!["packages/cfg/sub/tsconfig.json"],
+                vec![cfg(None, false)],
+                None,
+                "packages/cfg/sub/tsconfig.json",
+            ),
+            (
+                "subpath written without .json is no file",
+                leaf("@x/cfg/base"),
+                vec!["packages/cfg/base"],
+                vec![cfg(None, false)],
+                Some(ConfigGap::Unreadable),
+                "",
+            ),
+            (
+                "nested package.json",
+                leaf("@x/cfg/sub"),
+                vec![
+                    "packages/cfg/sub/tsconfig.json",
+                    "packages/cfg/sub/package.json",
+                ],
+                vec![cfg(None, false)],
+                Some(ConfigGap::Unreadable),
+                "",
+            ),
+            (
+                "typesVersions",
+                leaf("@x/cfg/base"),
+                vec!["packages/cfg/base.json"],
+                vec![cfg(None, true)],
+                Some(ConfigGap::Unreadable),
+                "",
+            ),
+            (
+                "typesVersions, bare",
+                leaf("@x/cfg"),
+                vec!["packages/cfg/tsconfig.json"],
+                vec![cfg(None, true)],
+                None,
+                "packages/cfg/tsconfig.json",
+            ),
+            (
+                "exports beat typesVersions",
+                leaf("@x/cfg/base"),
+                vec!["packages/cfg/c/base.json"],
+                vec![cfg(Some(&[("./*", "./c/*.json")]), true)],
+                None,
+                "packages/cfg/c/base.json",
+            ),
+            (
+                "exports alone",
+                leaf("@x/cfg/base"),
+                vec!["packages/cfg/base.json"],
+                vec![cfg(Some(&[("./*", "./c/*.json")]), false)],
+                Some(ConfigGap::Unreadable),
+                "",
+            ),
+            (
+                "exports, unmodelled key",
+                leaf("@x/cfg/base"),
+                vec!["packages/cfg/c/base.json"],
+                vec![cfg(
+                    Some(&[("./*/*", "./c/*.json"), ("./*", "./c/*.json")]),
+                    false,
+                )],
+                Some(ConfigGap::Unreadable),
+                "",
+            ),
+            (
+                "bare through exports",
+                leaf("@x/cfg"),
+                vec!["packages/cfg/tsconfig.json"],
+                vec![cfg(Some(&[("./x", "./x.json")]), false)],
+                Some(ConfigGap::Unreadable),
+                "",
+            ),
+            (
+                "bare",
+                leaf("@x/cfg"),
+                vec!["packages/cfg/tsconfig.json"],
+                vec![cfg(None, false)],
+                None,
+                "packages/cfg/tsconfig.json",
+            ),
+            (
+                "bare, nothing",
+                leaf("@x/cfg"),
+                vec!["packages/cfg/base.json"],
+                vec![cfg(None, false)],
+                Some(ConfigGap::Unreadable),
+                "",
+            ),
+            (
+                "an unreadable manifest elsewhere",
+                leaf("@x/cfg/base"),
+                vec!["packages/cfg/base.json"],
+                vec![
+                    cfg(None, false),
+                    Manifest {
+                        folder: String::from("other"),
+                        ..Manifest::default()
+                    },
+                ],
+                Some(ConfigGap::Unreadable),
+                "",
+            ),
+            (
+                "an unreadable manifest, external name",
+                leaf("expo/tsconfig.base"),
+                vec![],
+                vec![Manifest {
+                    folder: String::from("other"),
+                    ..Manifest::default()
+                }],
+                Some(ConfigGap::Unreadable),
+                "",
+            ),
+            (
+                "external name",
+                leaf("expo/tsconfig.base"),
+                vec![],
+                vec![cfg(None, false)],
+                None,
+                "",
+            ),
+        ];
+        for (name, text, held, manifests, gap, read) in rows {
+            let mut files: Vec<(&str, &str)> = vec![("app/tsconfig.json", text.as_str())];
+            files.extend(held.iter().map(|h| (*h, "{}")));
+            let (got, log) = read_config(&files, &[], &manifests, usize::MAX);
+            let got = got.expect("in budget").0;
+            assert_eq!(got.gap, gap, "{name}");
+            if gap.is_none() && !read.is_empty() {
+                assert!(log.iter().any(|l| l == read), "{name}: {log:?}");
+            }
+        }
+        // Changes: every candidate of a package counts, the nested
+        // `package.json` too; a path no candidate is does not.
+        for (changed, gap) in [
+            ("packages/cfg/sub.json", Some(ConfigGap::ChangedByFix)),
+            (
+                "packages/cfg/sub/tsconfig.json",
+                Some(ConfigGap::ChangedByFix),
+            ),
+            (
+                "packages/cfg/sub/package.json",
+                Some(ConfigGap::ChangedByFix),
+            ),
+            ("packages/cfg/sub", Some(ConfigGap::ChangedByFix)),
+            ("packages/cfg/other.json", None),
+        ] {
+            let files = [
+                (
+                    "app/tsconfig.json",
+                    r#"{"extends": "@x/cfg/sub", "include": ["src"]}"#,
+                ),
+                ("packages/cfg/sub/tsconfig.json", "{}"),
+            ];
+            let (got, _) = read_config(&files, &[changed], &[cfg(None, false)], usize::MAX);
+            assert_eq!(got.expect("in budget").0.gap, gap, "{changed}");
         }
     }
 }

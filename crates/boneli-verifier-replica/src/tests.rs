@@ -11747,3 +11747,301 @@ fn setup_rewritten_conduit_is_unknown() {
         assert_eq!(outcome, GateOutcome::Pass, "{name}");
     }
 }
+
+// ------------------------------------- Review run 2 of PR #367 (#347) ---
+
+/// The edit of a base file that drops `app/src/secret.ts` from what
+/// `app/tsconfig.json` compiles, written for a file in `shared/`.
+const EXCLUDE_SECRET: &[u8] =
+    br#"{"compilerOptions": {"strict": true}, "exclude": ["../app/src/secret.ts"]}"#;
+
+/// A base file that sets only an option.
+const STRICT: &[u8] = br#"{"compilerOptions": {"strict": true}}"#;
+
+/// Asserts that both checks pass over `lib/x.js` and `lib/a.js`, the pods
+/// of [`DROP_A`], and the gate passes.
+fn assert_passes(gate: &Gate, name: &str) {
+    let (checks, outcome, calls) = probed(gate, |r| r);
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (passed(1), passed(1)),
+        "{name}"
+    );
+    assert_eq!(outcome, GateOutcome::Pass, "{name}");
+    assert_eq!(
+        probe_paths(&calls),
+        pods_of(&["lib/x.js", "lib/a.js"]),
+        "{name}"
+    );
+}
+
+/// Review run 2 of PR #367, finding 1: `tsc` 5.9.3 puts an `extends`
+/// through `normalizeSlashes` before its relative test
+/// (`getExtendsConfigPath`), so a path written with `\` is relative and
+/// names a tracked file. A fix that edits that file is `Unknown`. Before,
+/// the base counted as external, the gap was scoped to `app/` and the fix
+/// passed. Control: the same base unedited resolves, leaves no gap, and the
+/// fix passes on its evidence (so the form is read, not refused).
+#[test]
+fn backslash_extends_is_relative() {
+    for (extends, target) in [
+        (
+            &br#"{"extends": "..\\shared\\ts.json", "include": ["src"]}"#[..],
+            "shared/ts.json",
+        ),
+        (
+            br#"{"extends": "..\\shared/ts", "include": ["src"]}"#,
+            "shared/ts.json",
+        ),
+        (
+            br#"{"extends": ".\\base", "include": ["src"]}"#,
+            "app/base.json",
+        ),
+    ] {
+        for edit in [true, false] {
+            let mut holding: Vec<(&'static str, &[u8])> =
+                vec![("app/tsconfig.json", extends), (target, STRICT)];
+            holding.extend(HOLD_A);
+            let mut fix = DROP_A.to_vec();
+            if edit {
+                fix.push((target, Some(EXCLUDE_SECRET)));
+            }
+            let name = format!("{} edit {edit}", String::from_utf8_lossy(extends));
+            let gate = gate_347(&holding, &fix);
+            if edit {
+                assert_unknown(&gate, &name);
+            } else {
+                assert_passes(&gate, &name);
+            }
+        }
+    }
+}
+
+/// `app/tsconfig.json` extending `spec` with its own `include`.
+fn app_extending(spec: &str) -> &'static [u8] {
+    let text = format!(r#"{{"extends": "{spec}", "include": ["src"]}}"#);
+    Box::leak(text.into_bytes().into_boxed_slice())
+}
+
+/// A named shape of an `exports` test: the `extends`, the package's
+/// `package.json`, other files it holds and the file `exports` names.
+type ExportShape<'a> = (&'a str, &'a str, &'a [u8], &'a [&'static str], &'static str);
+
+/// Review run 2 of PR #367, finding 2: a workspace package that has
+/// `exports` is read through `exports` alone (`tsc` 5.9.3,
+/// `loadModuleFromExports` in a configuration lookup): a wildcard key, a
+/// pattern with a head, a folder key ending in `/` and the strings under
+/// every condition. A fix that edits the file `exports` names is
+/// `Unknown`, with or without a file at the package's own subpath beside
+/// it. Before, only exact keys were read, the base counted as external
+/// and every fix here passed.
+#[test]
+fn exports_extends_reads_the_exported_file() {
+    let wild: &[u8] = br#"{"name": "@x/cfg", "exports": {"./*": "./configs/*.json"}}"#;
+    let shapes: [ExportShape<'_>; 6] = [
+        ("wildcard", "@x/cfg/base", wild, &[], "packages/cfg/configs/base.json"),
+        (
+            "wildcard beside a decoy at the subpath",
+            "@x/cfg/base",
+            wild,
+            &["packages/cfg/base.json"],
+            "packages/cfg/configs/base.json",
+        ),
+        (
+            "pattern with a head",
+            "@x/cfg/b-x",
+            br#"{"name": "@x/cfg", "exports": {"./b-*": "./configs/b-*.json"}}"#,
+            &[],
+            "packages/cfg/configs/b-x.json",
+        ),
+        (
+            "folder key",
+            "@x/cfg/base.json",
+            br#"{"name": "@x/cfg", "exports": {"./": "./configs/"}}"#,
+            &[],
+            "packages/cfg/configs/base.json",
+        ),
+        (
+            "the first condition",
+            "@x/cfg/base",
+            br#"{"name": "@x/cfg", "exports": {"./*": {"types": "./t/*.json", "default": "./configs/*.json"}}}"#,
+            &["packages/cfg/configs/base.json"],
+            "packages/cfg/t/base.json",
+        ),
+        (
+            "the bare name's `.`",
+            "@x/cfg",
+            br#"{"name": "@x/cfg", "exports": {".": "./e.json"}}"#,
+            &["packages/cfg/tsconfig.json"],
+            "packages/cfg/e.json",
+        ),
+    ];
+    for (name, spec, package, others, target) in shapes {
+        let mut holding: Vec<(&'static str, &[u8])> = vec![
+            ("packages/cfg/package.json", package),
+            ("app/tsconfig.json", app_extending(spec)),
+            (target, STRICT),
+        ];
+        for other in others {
+            holding.push((other, STRICT));
+        }
+        holding.extend(HOLD_A);
+        let mut fix = DROP_A.to_vec();
+        fix.push((target, Some(EXCLUDE_SECRET)));
+        assert_unknown(&gate_347(&holding, &fix), name);
+    }
+    // Control: `tsc` never reads the decoy beside a wildcard export, so a
+    // fix that edits it changes nothing and passes.
+    let mut holding: Vec<(&'static str, &[u8])> = vec![
+        ("packages/cfg/package.json", wild),
+        ("app/tsconfig.json", app_extending("@x/cfg/base")),
+        ("packages/cfg/configs/base.json", STRICT),
+        ("packages/cfg/base.json", STRICT),
+    ];
+    holding.extend(HOLD_A);
+    let mut fix = DROP_A.to_vec();
+    fix.push(("packages/cfg/base.json", Some(EXCLUDE_SECRET)));
+    assert_passes(&gate_347(&holding, &fix), "decoy edited");
+}
+
+/// Review run 2 of PR #367, the broader rule: a name a tracked workspace
+/// manifest holds is never an external base. When the probe finds no
+/// tracked file for it as `tsc` would, or the package holds a shape it
+/// does not model (a `package.json` at the subpath, `typesVersions`), the
+/// configuration is unreadable: tree-wide `Unknown`, also for a drop
+/// outside `app/`. Before, each counted as external with a gap scoped to
+/// `app/`, and the fix passed.
+#[test]
+fn workspace_name_without_a_modelled_file_is_unknown() {
+    let plain: &[u8] = br#"{"name": "@x/cfg"}"#;
+    let shapes: [(&str, &str, &[u8], Holding<'_>); 6] = [
+        ("no such file", "@x/cfg/missing", plain, vec![]),
+        (
+            "no exports key for it",
+            "@x/cfg/base",
+            br#"{"name": "@x/cfg", "exports": {"./other": "./o.json"}}"#,
+            vec![
+                ("packages/cfg/o.json", STRICT),
+                ("packages/cfg/base.json", STRICT),
+            ],
+        ),
+        (
+            "an exported target without .json",
+            "@x/cfg/base",
+            br#"{"name": "@x/cfg", "exports": {"./*": "./configs/*"}}"#,
+            vec![("packages/cfg/configs/base", STRICT)],
+        ),
+        (
+            "a package.json at the subpath",
+            "@x/cfg/sub",
+            plain,
+            vec![
+                (
+                    "packages/cfg/sub/package.json",
+                    br#"{"tsconfig": "./real.json"}"#,
+                ),
+                ("packages/cfg/sub/real.json", STRICT),
+            ],
+        ),
+        (
+            "typesVersions",
+            "@x/cfg/base",
+            br#"{"name": "@x/cfg", "typesVersions": {"*": {"*": ["./tv/*"]}}}"#,
+            vec![
+                ("packages/cfg/tv/base.json", STRICT),
+                ("packages/cfg/base.json", STRICT),
+            ],
+        ),
+        ("a bare name with nothing", "@x/cfg", plain, vec![]),
+    ];
+    for (name, spec, package, extra) in shapes {
+        let mut holding: Vec<(&'static str, &[u8])> = vec![
+            ("packages/cfg/package.json", package),
+            ("app/tsconfig.json", app_extending(spec)),
+        ];
+        holding.extend(extra);
+        holding.extend(HOLD_A);
+        assert_unknown(&gate_347(&holding, &DROP_A), name);
+    }
+}
+
+/// Review run 2 of PR #367, the class: an `extends` is an external base
+/// only when it is a bare package name `tsc` takes from outside the tree.
+/// An absolute path (the checkout is `/workspace` in a pod), `.` and `..`
+/// (resolved as a relative module: the folder's own or the parent's
+/// `tsconfig.json`), a drive, an empty name, a relative path that names
+/// no tracked file, a name some tracked `package.json` the probe could not
+/// read may hold, a name `tsc` parses as another package than the
+/// manifest that prefixes it (`@x/cfg` beside a manifest `@x`), and a name
+/// a tracked `node_modules` folder above the configuration holds are each
+/// tree-wide `Unknown`. Before, each was external, scoped to `app/` (or,
+/// for `@x/cfg`, a tracked file with no gap), and the fix passed.
+#[test]
+fn only_a_bare_name_outside_the_tree_is_external() {
+    let shapes: [(&str, Holding<'_>); 9] = [
+        (
+            "absolute",
+            vec![
+                (
+                    "app/tsconfig.json",
+                    app_extending("/workspace/shared/ts.json"),
+                ),
+                ("shared/ts.json", STRICT),
+            ],
+        ),
+        ("dot", vec![("app/tsconfig.json", app_extending("."))]),
+        (
+            "dot dot",
+            vec![
+                ("app/tsconfig.json", app_extending("..")),
+                ("tsconfig.json", STRICT),
+            ],
+        ),
+        (
+            "drive",
+            vec![("app/tsconfig.json", app_extending("c:/ts.json"))],
+        ),
+        ("empty", vec![("app/tsconfig.json", app_extending(""))]),
+        (
+            "relative to nothing",
+            vec![("app/tsconfig.json", app_extending("./gen/base"))],
+        ),
+        (
+            "an unreadable manifest",
+            vec![
+                ("app/tsconfig.json", app_extending("expo/tsconfig.base")),
+                ("packages/bad/package.json", b"{ not json"),
+            ],
+        ),
+        (
+            "a scope-only manifest",
+            vec![
+                ("app/tsconfig.json", br#"{"extends": "@x/cfg"}"#),
+                ("packages/x/package.json", br#"{"name": "@x"}"#),
+                ("packages/x/cfg.json", STRICT),
+                ("packages/x/tsconfig.json", STRICT),
+            ],
+        ),
+        (
+            "a tracked node_modules copy",
+            vec![
+                ("app/tsconfig.json", app_extending("expo/tsconfig.base")),
+                ("node_modules/expo/tsconfig.base.json", STRICT),
+            ],
+        ),
+    ];
+    for (name, extra) in shapes {
+        let mut holding = extra;
+        holding.extend(HOLD_A);
+        assert_unknown(&gate_347(&holding, &DROP_A), name);
+    }
+    // Control: the Expo shape (a name nothing in the tree holds) stays a
+    // scoped gap, and the drop outside it passes.
+    let mut holding: Vec<(&'static str, &[u8])> = vec![
+        ("app/tsconfig.json", app_extending("expo/tsconfig.base")),
+        ("node_modules/other/tsconfig.json", STRICT),
+        ("lib/node_modules/expo/tsconfig.base.json", STRICT),
+    ];
+    holding.extend(HOLD_A);
+    assert_passes(&gate_347(&holding, &DROP_A), "expo");
+}

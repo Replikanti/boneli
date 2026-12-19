@@ -3274,14 +3274,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `rootDirs` with two or more folders, `moduleSuffixes` other than `""`,
   a closure file the fix changes, a file the fix adds or changes at an
   `extends` candidate `tsc` looks at, an `extends` through a linked
-  folder, an external `extends` where no read file gives the
+  folder, an `extends` the probe cannot resolve to a tracked file as
+  `tsc` does, an external `extends` where no read file gives the
   configuration its `include` or `files` under `tsc`'s merge, array
-  order included). An external `extends` otherwise is scoped to the
+  order included). Only a bare package name that no tracked manifest
+  holds is an external `extends`, while every tracked manifest was read
+  and no `node_modules` copy above holds it; it is scoped to the
   configuration's folder and those values' roots
   (`ModuleConfig::gap_scopes`): only a fix that drops an import in a
   file there, adds a script or a link there or stops importing a file
-  there is `Unknown`. A bare-name package `extends` reads the manifest's
-  `tsconfig` field (`Manifest::tsconfig`). A `paths` or `baseUrl` hit
+  there is `Unknown`. An `extends` is read after `\` becomes `/`; a
+  package `extends` goes through `exports` alone when the package has it
+  (`Manifest::exports`, wildcard and folder keys, every condition), else
+  through the manifest's `tsconfig` field (`Manifest::tsconfig`) and the
+  files `tsc`'s configuration lookup tries. A `paths` or `baseUrl` hit
   names nothing the rules leave unnamed. A
   dropped target setup changed is `Unknown(DroppedUnplantable)` for a
   check after setup (judge row 2b), and in a TypeScript-only tree with

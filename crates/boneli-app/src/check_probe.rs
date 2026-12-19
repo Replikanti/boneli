@@ -1457,6 +1457,16 @@ pub struct Manifest {
     /// file a configuration `extends` of the bare package name reads,
     /// ahead of `tsconfig.json` (`tsc` 5.9.3, a configuration lookup).
     pub tsconfig: Option<String>,
+    /// Its `exports` field as a configuration `extends` reads it (review
+    /// run 2 of PR #367), `None` when it has none: each key as written
+    /// (`.`, `./<path>`, with at most one `*` or ending in `/`) with every
+    /// string of its value, under every condition and alternative. An
+    /// `exports` without keys that start with `.` stands under `.`; one
+    /// that mixes both kinds gives `.` its `.` value only, as `tsc` reads it.
+    pub exports: Option<Vec<(String, String)>>,
+    /// It has a `typesVersions` field, which `tsc` applies to a package
+    /// subpath without `exports`.
+    pub types_versions: bool,
     /// It was read whole. One that was not may name any package, so no
     /// package counts as external then.
     pub readable: bool,

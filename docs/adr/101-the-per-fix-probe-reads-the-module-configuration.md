@@ -86,16 +86,28 @@ every probed file (`MAX_PLACE_BYTES`). Every gated fix adds its
 reproduction test, a script, so in the gates the configuration is read
 for every fix.
 
-- **`extends`** (a string or an array): a relative path as written, else
-  with `.json` appended (as `tsc` 5.9.3: the written path wins when that
-  file exists); a package name through the manifests of that name
-  (`<folder>/<rest>`, the same with `.json`, the manifest's maps, and for
-  the bare name the file the manifest's `tsconfig` field names, with
-  `.json` and `/tsconfig.json` too when it has no `.json` end, then
-  `<folder>/tsconfig.json`: `tsc`'s configuration lookup reads that field
-  and falls back to the default, so the union holds both; review run 1 of
-  PR #367). A package's candidates are a union: every tracked one is
-  read.
+- **`extends`** (a string or an array), after every `\` is read as
+  `/` (`tsc`'s `normalizeSlashes` comes before its relative test; review
+  run 2 of PR #367, finding 1): a path starting with `./` or `../` as
+  written, else with `.json` appended (as `tsc` 5.9.3: the written path
+  wins when that file exists); a package name, split as `tsc`'s
+  `parsePackageName` splits it (the first component, the first two after
+  an `@`), through the manifests of exactly that name, which stand for
+  the link setup makes, as ADR-091 D4 takes them for imports. A package
+  with `exports` is read through `exports` alone (`tsc`'s
+  `loadModuleFromExports`; review run 2, finding 2): the key equal to the
+  subpath, else every `*` key it matches and every key ending in `/` it
+  starts with, the strings under every condition and alternative, each
+  target only when it starts with `./`, ends in `.json` and has no `.`,
+  `..` or `node_modules` component after that (else `tsc` reads no file
+  from it). Without `exports`, for the bare name the file the manifest's
+  `tsconfig` field names, then `<folder>/tsconfig.json` (`tsc`'s
+  configuration lookup reads that field and falls back to the default, so
+  the union holds both; review run 1 of PR #367), and for a subpath
+  `<folder>/<rest>`; for each such path `p`, `p` and `p` with its last
+  extension replaced by `.json` when its name has a `.`, `p.json`,
+  `p/tsconfig.json` (`loadModuleFromFile`, then the folder). A package's
+  candidates are a union: every tracked one is read.
   **`references[].path`**: the file when it ends in `.json`, else the
   folder's `tsconfig.json`; each referenced file is read as a
   configuration of its own.
@@ -156,15 +168,35 @@ for every fix.
   candidate beneath a folder the base holds as a link (`tsc` follows the
   link to a file the probe does not read and the fix may edit; the probe
   does not follow links), a `tsconfig` field that names nothing of the
-  tree, and an unreadable configuration:
+  tree, an `extends` the probe cannot resolve to a tracked file as `tsc`
+  does (review run 2 of PR #367; only a bare name outside the tree is an
+  external base, below): an absolute path (the checkout is `/workspace`
+  in a pod, so it may name a tracked file), a drive or a scheme, `.` and
+  `..` (a relative module to `tsc`, the folder's own or the parent's
+  `tsconfig.json`), an empty name, a name with an empty, `.` or `..`
+  component, a relative path that names no tracked file, a name a
+  manifest holds that gives no tracked candidate, a package subpath of a
+  package with `typesVersions` and no `exports` (`tsc` applies it first),
+  a `package.json` at a candidate folder (`tsc` would follow its
+  `tsconfig` field), an `exports` key with two `*` or a `*` key whose
+  head and tail overlap in the subpath, any package name while a tracked
+  `package.json` could not be read (it may hold that name), and a package
+  name that a tracked file, a link or a path the fix changes holds at
+  `node_modules/<name>` in the configuration's folder or above it (`tsc`
+  looks there before any link setup makes), and an unreadable
+  configuration:
   a file missing, over the size bound, not parsable, not an object,
   reached again by a cycle, an option (`include` and `files` among
   them) of the wrong type, a `paths` key or target with two `*`, or a
   configuration name the base holds as a link, a gitlink or an
   uncitable path. The first such gap ends the reading.
-- **An external base** (an `extends` that resolves to no tracked file:
-  a package no tracked manifest holds, a missing path, an absolute
-  path; STOP 2). `tsc` takes `include` and `files` from the child when
+- **An external base** (STOP 2): an `extends` that is a bare package
+  name no tracked manifest holds, where every tracked manifest was read
+  and no `node_modules` copy above holds it (review run 2 of PR #367: a
+  missing path and an absolute path were external bases before, and are
+  now unreadable configurations above, as is a workspace name that gives
+  no tracked file; the scoping rests on the base being out of the fix's
+  reach, and a workspace package never is). `tsc` takes `include` and `files` from the child when
   the child sets them, each apart, and every other option from the
   base when the child does not set it; a child's `paths` replaces the
   base's whole, and so does its `baseUrl`. An `extends` array is applied
@@ -324,10 +356,12 @@ folders, where even a `TS2307` line would say nothing.
   can make it `TooManyDropped`, never a pass.
 - **Known limits.**
   1. Every fix on a base with `rootDirs`, a `moduleSuffixes` entry, an
-     unreadable configuration, an `extends` through a linked folder or an
-     external `extends` where no read file gives the configuration its
-     `include` or `files` is inconclusive (decision 2), wherever in the
-     tree that configuration sits. On Cal.diy's history that is none of
+     unreadable configuration, an `extends` through a linked folder, an
+     `extends` the probe cannot resolve to a tracked file as `tsc` does
+     (review run 2 of PR #367) or an external `extends` where no read
+     file gives the configuration its `include` or `files` is
+     inconclusive (decision 2), wherever in the tree that configuration
+     sits. On Cal.diy's history that is none of
      the 300 parents.
   2. A scoped gap trusts that the configuration compiles nothing outside
      its scope under the base's options, and that the base adds no
@@ -476,6 +510,47 @@ package candidates taken as agreeing (`external_base_setter_table`), a
 configuration hit naming (`config_hit_keeps_an_unnamed_rule`), the
 conduit rewrite ignored, no watch files, no conduits returned
 (`setup_rewritten_conduit_is_unknown`).
+
+**Review run 2 of PR #367.** Both findings are one class: the
+candidate code called an `extends` external when it found no tracked
+file, so any form it did not model was scoped. Now only a bare package
+name outside the tree is external, and every other form it cannot
+resolve as `tsc` does is unreadable. `tsc` 5.9.3 checks on scratch
+fixtures (`--listFilesOnly`, 16 of 16 as now modelled): a `\` in a
+relative `extends` is read as `/`; with `exports`, a wildcard key, a
+pattern with a head and a folder key ending in `/` name the file read,
+a decoy at the package's own subpath is never read, the first matching
+condition wins (`types` before `default`), a target without `.json`
+names no file, the bare name reads `exports["."]`; without `exports`, a
+`package.json` at the subpath folder redirects through its `tsconfig`
+field, the subpath folder's `tsconfig.json` is read, `typesVersions`
+redirects; an absolute path names the file; `.` and `..` resolve to the
+folder's own and the parent's `tsconfig.json`; a self-name reads its
+own `exports`; a name a tracked file holds at `node_modules/<name>` is
+read from there. Four gate-level tests were written first:
+`backslash_extends_is_relative`, `exports_extends_reads_the_exported_file`,
+`workspace_name_without_a_modelled_file_is_unknown`,
+`only_a_bare_name_outside_the_tree_is_external`; on the reviewed head
+25 of their 29 shapes failed (each a `Pass` where `Unknown` was due, or
+the decoy edit `Unknown` where `tsc` reads nothing of it), 4 passed and
+pin what stays (both backslash controls without the edit resolve and
+pass, the Expo control stays scoped, the bare name's `exports["."]` was
+already read). Unit tables `package_name_table`, `export_targets_table`,
+`node_modules_copy_table`, `package_extends_table`,
+`manifest_config_exports_table`, and rows in `config_gaps_table`.
+Mutants, 22 of 22 killed (one more, the `/` test in `package_name`, was
+equivalent, as an absolute path has an empty first component, and the
+test was removed): no `\` normalisation; a relative path to nothing,
+and a held name without a tracked file, external; a drive and `.`/`..`
+components taken as names; an unreadable manifest, and a `node_modules`
+copy, ignored, and a copy outside the folders above counted; holders by
+name prefix; `exports` ignored, read beside the file candidates,
+without wildcard or folder keys, with the exact key not winning, with
+overlapping keys matched, and with targets kept that do not end in
+`.json`; `typesVersions` ignored; a nested `package.json` ignored or not
+counted as looked at; no `<path>/tsconfig.json` candidate; mixed
+`exports` keys read as conditions. The 300-commit harness on this
+round's code: 15 / 300, every column equal to the run before.
 
 **Mutants** (hand-applied, 22 of 22 killed, each by the named test):
 no `paths` targets in `resolve_import` (`resolve_import_reads_paths_table`,

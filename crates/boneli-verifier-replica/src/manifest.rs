@@ -45,6 +45,27 @@ pub(crate) fn manifest(folder: &str, bytes: Option<&[u8]>) -> Manifest {
             None => strings(exports, "", &mut maps),
         }
     }
+    // As a configuration `extends` reads it: keys as written, `tsc`'s
+    // reading of keys that are not all subpaths (review run 2 of PR #367).
+    let config_exports = root.get("exports").map(|exports| {
+        let mut entries = Vec::new();
+        let object = exports.as_object();
+        let dotted = |o: &boneli_json::Object| o.keys().filter(|k| k.starts_with('.')).count();
+        match object {
+            Some(o) if dotted(o) == o.len() => {
+                for (path, target) in o.iter() {
+                    strings(target, path, &mut entries);
+                }
+            }
+            Some(o) if dotted(o) > 0 => {
+                if let Some(main) = o.get(".") {
+                    strings(main, ".", &mut entries);
+                }
+            }
+            _ => strings(exports, ".", &mut entries),
+        }
+        entries
+    });
     let versions = root.get("typesVersions").and_then(Value::as_object);
     for (_, paths) in versions.into_iter().flat_map(|v| v.iter()) {
         for (path, target) in paths.as_object().into_iter().flat_map(|p| p.iter()) {
@@ -77,6 +98,8 @@ pub(crate) fn manifest(folder: &str, bytes: Option<&[u8]>) -> Manifest {
             .get("tsconfig")
             .and_then(Value::as_str)
             .map(String::from),
+        exports: config_exports,
+        types_versions: root.get("typesVersions").is_some(),
         readable: true,
         ..unreadable
     }
@@ -108,6 +131,52 @@ mod tests {
         want.iter()
             .map(|(a, b)| (String::from(*a), String::from(*b)))
             .collect()
+    }
+
+    /// Review run 2 of PR #367: `exports` as a configuration `extends`
+    /// reads it, keys as written, and whether `typesVersions` is set.
+    #[test]
+    fn manifest_config_exports_table() {
+        let got = |text: &str| {
+            let m = manifest("p", Some(text.as_bytes()));
+            (m.exports, m.types_versions)
+        };
+        for (text, want, versions) in [
+            ("{}", None, false),
+            (
+                r#"{"exports": "./a.json"}"#,
+                Some(pairs(&[(".", "./a.json")])),
+                false,
+            ),
+            (
+                r#"{"exports": {"types": "./t.json", "default": ["./d.json", null]}}"#,
+                Some(pairs(&[(".", "./t.json"), (".", "./d.json")])),
+                false,
+            ),
+            (
+                r#"{"exports": {".": "./m.json", "./*": {"x": "./c/*.json"}, "./": "./f/", "./no": null}}"#,
+                Some(pairs(&[
+                    (".", "./m.json"),
+                    ("./*", "./c/*.json"),
+                    ("./", "./f/"),
+                ])),
+                false,
+            ),
+            (
+                r#"{"exports": {".": "./m.json", "./a": "./a.json", "import": "./i.json"}}"#,
+                Some(pairs(&[(".", "./m.json")])),
+                false,
+            ),
+            (
+                r#"{"exports": {"./a": "./a.json", "import": "./i.json"}}"#,
+                Some(vec![]),
+                false,
+            ),
+            (r#"{"exports": null}"#, Some(vec![]), false),
+            (r#"{"typesVersions": {}}"#, None, true),
+        ] {
+            assert_eq!(got(text), (want, versions), "{text}");
+        }
     }
 
     /// The fields a package's entry and paths stand in.
