@@ -3,7 +3,7 @@
 - Status: proposed
 - Date: 2026-12-18
 
-#16, parts 1 and 2 of 6. The benchmark (ARCHITECTURE "Benchmark") runs
+#16, parts 1 to 3 of 6. The benchmark (ARCHITECTURE "Benchmark") runs
 the debugger over cases and scores it against a hidden part of each case.
 A case is a directory with a visible part (ticket, base commit,
 repository, replica configuration) and a hidden part (one new test file
@@ -12,10 +12,10 @@ localization truth, the canaries the leakage rules check visible text
 against). This ADR is written over the six parts: part 1 decides D1, the
 guarantee every later part rests on, that the agent's repository holds
 nothing from after the base commit; part 2 decides the case model and the
-leakage rules over the visible text (D2 to D4). The format and the
-`Cases` port (D5), `BuildCase` and its validation (D6, D7), and
-`RunBench`, its metrics, rounds and roots (D8 to D11) follow in parts 3
-to 6, each in the pull request that implements it.
+leakage rules over the visible text (D2 to D4); part 3 decides the format
+on disk and the `Cases` port (D5). `BuildCase` and its validation (D6,
+D7), and `RunBench`, its metrics, rounds and roots (D8 to D11) follow in
+parts 4 to 6, each in the pull request that implements it.
 
 ## Context
 
@@ -310,11 +310,11 @@ error:
   nothing to find; no component of the oracle's path starts or ends with a
   space, since L9 matches the path and its file name as written and such a
   space would keep both from matching ordinary text (`test/x.js ` would
-  miss `see test/x.js.`); a run of two or more spaces inside a component
-  is accepted, and L9 then matches only that exact spelling
-  (`lib/my  file.js` misses `see lib/my file.js`); the oracle is a new
-  file the author names, so
-  neither rule costs a case; then each listed canary in turn is not blank,
+  miss `see test/x.js.`); no component holds a run of two or more
+  spaces, since L9 would then match only that exact spelling
+  (`lib/my  file.js` would miss `see lib/my file.js`); the oracle is a
+  new file the author names, so none of these three rules costs a case;
+  then each listed canary in turn is not blank,
   is only printable ASCII (a canary with another byte could never occur in
   a text that passes L1, so it would check nothing) and neither starts nor
   ends with a space (L10 matches the white space between a canary's words,
@@ -533,8 +533,6 @@ finding at all:
   (`acme / widgets` for `acme/widgets`), with a line prefix at a wrap
   between its words (`> Handle empty` and `> cart total` on two lines
   for `Handle empty cart total`), or spelled differently.
-- An oracle path with a run of spaces inside a component, quoted with
-  one space (D2).
 - On an injected case that lists no canary, a text only its author
   knows (L10 has nothing to compare it with).
 - A reference in a form outside L2 to L4: a forge name spelled apart
@@ -627,13 +625,15 @@ offset, and a run of digits or of the bytes it skips is read only from the
 so it is linear in T. L7 reads each hex run once and looks each of its
 7-byte windows up in the sorted prefixes, so T × 7 × log2 P for P fix
 commits; a commit id takes at least 40 bytes, so `case.toml`'s 131,072
-bytes (D5, part 3) hold at most 3,276. L8 looks up the 16 bytes at each
+bytes (D5) hold at most 3,276. L8 looks up the 16 bytes at each
 offset in an index of the canary lines by their first 16 bytes and
 compares every line under that key with the text from that offset, each
 comparison running up to the line's length: T times the summed length of
 the canary lines that share one 16-byte prefix. A fix's or an injection's
-canary lines are lines it adds, so D5's cap of 42,000 changed bytes bounds
-them; the oracle's lines have no cap in the plan. L9 searches the path and
+canary lines are lines it adds: a fix's are bounded by the patch policy's
+42,000 changed bytes (ADR-013), to which `BuildCase` is to hold the fix
+(part 4), an injection's only by D5's cap of 1,048,576 bytes on its file; the
+oracle's by D5's cap of 42,000 bytes on the oracle file. L9 searches the path and
 the file name at every offset, T times the path's length, and looks each
 match of the name up among the ascending matches of the path once, a
 binary search. L10 compares every listed text at every offset: T times the
@@ -673,6 +673,169 @@ against the six texts of `a` at their bounds give 258,154 findings holding
 258,279,774 bytes of text, at a peak of 268 to 269 MiB; two canary lines
 of 1,000 and 999 `a` give 258,156 findings holding 258,152,698 bytes, at a
 peak of 265 to 266 MiB.
+
+### D5. The format and the `Cases` port
+
+A case set is a directory, one directory per case named by its id, in
+the format `docs/cases.md` gives in full: `case.toml` (the description,
+written by the author, never by the program), `ticket.md` (the body),
+`oracle/<file>`, `fix.diff` for a real case or `injection.diff` for an
+injected one, the replica configuration under the name `[replica] file`
+gives, and `built.toml`, the build record the program writes. The keys of
+`case.toml` are top-level; `set` and `category` are values of `Hidden`
+(D2), not of the directory layout, so a set's cases are not told apart by
+where they lie.
+
+**The port.** `Cases` in `boneli-app` (`cases.rs`) has three calls:
+`ids` (every case id, ascending by bytes), `read` (one case whole: its
+`Visible` and `Hidden`, the sources `BuildCase` needs, the stamp and the
+build record, if any) and `write_built` (the record, created only, for
+the stamp the caller read). What a description must hold is checked once,
+for every adapter, by `CaseText::assemble_as` in the port: the adapter
+decodes its files into the raw strings of `CaseText` and the port turns
+them into the domain's parts in a documented order, naming the key of the
+first rule that fails (`truth[1].lines`, `leakage.canaries[0]`). The
+truth list is held to at most 1,000 spans and 25 distinct paths, the
+patch policy's line and file limits (ADR-013), the most a fix may
+change. The id must equal the name the case is stored under, right after
+its own rule.
+`CasesError` is `UnknownId`, `Invalid { case, key, detail }`, `Stale`,
+`AlreadyBuilt` and `Storage { case, key, detail }`. It carries no
+`FaultOrigin` (ADR-087): no variant can be either side's, the first four
+are the case author's and `Storage` is the host's. No variant holds a
+value of the case: a detail is a fixed text, a count, an I/O error's
+kind or a system call with its errno, never a fix line, listed canary,
+oracle path, truth path or label, file name or path, so a refusal may
+reach a log; a domain `LeakRefusal` (D3) is never
+wrapped in one.
+
+**Contract.** `contract::cases`, nine clauses, each with a mutant in
+`boneli-replay-check`, and 11 regression mutants for the later checks
+inside the clauses: `ids-ascending`,
+`read-round-trip` (every value of five sample cases, real and injected,
+every set, category and source, none, one or two of each list, back as
+written),
+`unknown-id`, `id-matches-directory`, `unbuilt-reads-unbuilt`,
+`built-round-trip` (every status of every field of a build record, the
+bounds of every count included), `built-is-create-only`,
+`edited-source-is-stale` (an edit of each of the five sources changes the
+stamp, a record written for the old one is refused as `Stale`, and a
+built case edited afterwards reads `Stale`) and `refusal-names-the-key`
+(each of ten broken values is refused naming its exact key, with no
+hidden value in the error's text). An adapter's `Author` writes cases in
+its own format; its guards (a write or an edit that fails, an edit that
+changes nothing or changes another part, two broken values under one
+key, a blank key) are `fixture:` violations, and every clause fails on an adapter that
+answers with defaults. An author that keeps a case as `CaseText` breaks
+and edits it through the suite's `break_text` and `edit_sources`, as
+`MemoryCases`' author in `boneli-memory`'s contract test does; the
+library code of `boneli-memory` names no part of the suite (ADR-004
+D10).
+
+**The file adapter**, `boneli-cases-toml`:
+
+- *The root.* `TomlCases::open` refuses a relative root or one with a
+  `.` or `..` component, a missing one (it is never created), a symbolic
+  link, a resolved root or ancestor that breaks the store roots'
+  ancestor rule (`boneli_private_dir::check_ancestor_dirs`, ADR-021 D2),
+  a root not owned by the caller or with any group or other permission
+  bit, and a root swapped between these checks and its open. The rule
+  is not "mode 0700" because the owner's own bits do not let anyone
+  else write.
+- *Every file* is opened beneath its case directory (`openat2` with
+  `RESOLVE_BENEATH`, `RESOLVE_NO_SYMLINKS`, `RESOLVE_NO_MAGICLINKS`,
+  `RESOLVE_NO_XDEV` and `O_NOFOLLOW`), first as itself (`O_PATH`) and
+  checked to be a regular file, so a FIFO or a device is never opened for
+  reading, then for reading and checked to be the same file. A link at
+  any component, a mount point, a directory, a FIFO, a socket or a device
+  is refused naming the file's key. The two names `case.toml` gives
+  (`[replica] file`, `[oracle] file`) are single names: 1 to 255 bytes,
+  no `/`, not starting with `.`, and the replica file none of the
+  format's own names, so neither can leave the case directory or alias
+  another source.
+- *Caps*, each refused at one byte more, naming its key. `case.toml`
+  131,072 bytes: the base commit's message, at most `MAX_COMMIT_MESSAGE`
+  = 65,536 (the Git port's), plus 65,536 for the rest. `ticket.md`
+  65,536 (`MAX_BODY`, D3). The oracle file 42,000, the patch policy's
+  changed bytes (ADR-013): its lines are lines the oracle adds, which L8
+  reads (D4). A change file 1,048,576: 42,000 changed bytes, 25 file
+  headers of 400 bytes and 6 context lines of 160 bytes around each of
+  1,000 changed lines is 1,012,000, rounded up; the patch policy holds a
+  fix to its own limits in part 4, and the file cap only bounds what is
+  read before that. The replica configuration 262,144, the replica
+  format's own cap (ADR-058). `built.toml` 16,384, eight times the longest
+  record the program writes (under 2,048, which a test pins). A case
+  directory has no limit on its other files, which are never read; the
+  root at most 10,000 entries (`MAX_ENTRIES`), hidden ones included, so
+  `ids` is bounded.
+- *Unknown, duplicate and wrong-type keys and a wrong `format`* are
+  refused: an unknown key by its name, a `format` other than `1` as
+  `format`, a value of the wrong type by its key, with the type it must
+  have. A key defined twice, like any
+  TOML syntax error, names the file, line and column, not the key:
+  `boneli-toml` reports a duplicate at its position only.
+- *The stamp* is `sha256:` and the SHA-256 in lowercase hex of
+  `boneli-case-stamp-1`, a NUL, and for each of `case.toml`,
+  `ticket.md`, `oracle/<file>`, the change file and the replica
+  configuration, in that order, its path in the case directory, a NUL,
+  its length as 8 bytes little-endian and its bytes. It covers exactly
+  those five files: the description (and so every hidden value), the
+  body, the oracle, the change and the replica. The length keeps a byte
+  moved from one file to the next from giving the same stamp; the path
+  changes it when the oracle or replica file is renamed. It does not
+  cover other files in the case directory or `built.toml` itself.
+- *`write_built`* checks, in order: the case exists, it reads (every
+  refusal of `read` comes first, a stale record among them), it has no
+  record, the stamp given is the current one. It then writes the record
+  to `.built.toml.tmp-<pid>-<n>` in the case directory (created new, mode
+  0600), syncs it, links it to `built.toml`, which fails when the name
+  exists, so of two writers exactly one links and the other gets
+  `AlreadyBuilt`, removes the temporary name and syncs the directory. A
+  reader opens `built.toml` only, so a partial record is never read as a
+  build; a record that does not decode under the strict reader (every
+  key known, exactly two `[[fix_gate]]` entries, every count from 1 to
+  4,294,967,295) is `Invalid` naming `built.<key>`. A file system without
+  hard links fails the write as `Storage`.
+
+**Cost.** Computed from the caps, not measured. A `read` reads at most
+the five caps and `built.toml` plus one byte each, 1,565,718 bytes,
+holds them with the parsed tree of `case.toml`, makes two `openat2` and
+two `fstat` calls per file, one more `openat2` for the case directory and
+one for each of the two change file names, and hashes at most the
+1,549,328 bytes of the five sources plus the 20-byte prefix and, for each
+source, its path, a NUL and 8 bytes of length. `ids` lists at most 10,000 names of at most 255
+bytes (2,550,000 bytes) and opens each name that does not start with `.`
+once, as itself. `write_built` is one `read`, a record under 2,048 bytes
+and two syncs. The leakage scan's cost over a read case is D4's, bounded
+by these caps.
+
+**What passes without a refusal.** These are limits of the format, not
+errors:
+
+- An entry of the root whose name starts with `.` (a `.git`, an editor's
+  file) is skipped by `ids`, silently.
+- Other files in a case directory are neither read nor stamped,
+  silently: an edit to one changes nothing.
+- A temporary record a crashed writer left stays in the case directory;
+  nothing reads or removes it, silently.
+- `built.toml` is not authenticated: a record written by hand with the
+  current stamp in `source` reads as a build. The root rule limits who
+  can write one to the caller's user; the record is a cache of
+  `BuildCase`'s result, which part 4 can run again.
+- The replica configuration and the diffs are read as bytes and the base
+  commit's name, email and message only as strings; their own formats
+  and rules are `BuildCase`'s (part 4), so a broken one reads without a
+  refusal until then. The example in `docs/cases.md` is held to the
+  replica format by `boneli-cli`'s test `documented_case_replica_loads`,
+  since the cases adapter takes no replica adapter.
+- An edit while a case is read may give bytes of two versions; the stamp
+  is the stamp of the bytes read, so a record written from such a read is
+  `Stale` at the next read of the edited files. This fails closed.
+
+Real cases are kept in the private repository; this one holds the format,
+the synthetic example of `docs/cases.md` and synthetic fixtures only.
+An id names nothing of the bug (D2), which `docs/cases.md` states for
+authors.
 
 ## Consequences
 
@@ -794,6 +957,19 @@ peak of 265 to 266 MiB.
   white space (space and tab) instead of L10's (space, tab and `\n`):
   `Hidden::new` admits no tab and no line end in a listed text, so both
   give the same text.
+- Part 3 adds the `Cases` port, its contract of nine clauses,
+  `MemoryCases` and `boneli-cases-toml`; over all ports, 193 clauses and
+  264 mutant cases. Nothing calls the port yet: `BuildCase` (part 4)
+  reads and writes through it. Every rule, cap, refusal and check order
+  of the port's description rules, the memory adapter and the file
+  adapter was switched off by hand, one at a time, and the pull request
+  of part 3 lists each break with the tests that failed. One break
+  changes nothing observable and is kept: dropping the presence byte of
+  an absent part from `MemoryCase`'s stamp, since a present part's marker
+  byte (1) never equals a part's tag letter, so no two cases collide.
+- `Hidden::new` refuses an oracle path with a run of two or more spaces
+  inside a component (D2), so such a path, which L9 would match only as
+  written, can no longer pass the scan unmatched.
 - A case author whose honest ticket trips a hard class rewords the
   ticket, since a hard finding cannot be acknowledged. Every hard class
   refuses its form wherever it stands (D3), honest uses included; the

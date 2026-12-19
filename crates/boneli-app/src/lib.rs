@@ -18,7 +18,9 @@
 //! which prepares and opens a repository's replica on them (#13, ADR-058).
 //! The environment builder (#14, ADR-072) adds [`EnvironmentAgent`], the
 //! job that proposes a replica configuration, [`Egress`], the proxy
-//! session of a prepare, and [`BuildStore`], the log of a build. Paths
+//! session of a prepare, and [`BuildStore`], the log of a build. The
+//! benchmark (#16, ADR-100) adds [`Cases`], a set of benchmark cases and
+//! the record of each case's build. Paths
 //! that ports take are [`RelativePath`]s, the citation path rule of the
 //! domain; the paths a tree holds are [`TreePath`]s, which also carry
 //! names an agent cannot cite (ADR-018). An [`ImageRef`] carries who
@@ -33,6 +35,7 @@ pub mod agent;
 pub mod build_bounds;
 pub mod build_environment;
 pub mod build_store;
+pub mod cases;
 pub mod check_probe;
 pub mod clock;
 pub mod contract;
@@ -69,6 +72,11 @@ pub use build_environment::{
     Source, single_refusal_of_file_failure,
 };
 pub use build_store::{BuildLog, BuildStart, BuildStore, replay_build};
+pub use cases::{
+    AllowText, Assembled, Built, CLASS_NAMES, Case, CaseSource, CaseText, Cases, CasesError,
+    KeyProblem, MAX_TRUTH_PATHS, MAX_TRUTH_SPANS, ProbeText, SourceStamp, TruthText, Validation,
+    change_problem, class_name,
+};
 pub use check_probe::{
     Candidates, Family, FixPlace, FixPlaces, PER_FIX_PLACES, PROBE_PLACES, PROBE_READS, Place,
     candidates, fix_places, holds_plant, output_names, place_order, places, planted,

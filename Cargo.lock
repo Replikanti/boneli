@@ -67,6 +67,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "boneli-cases-toml"
+version = "0.0.0"
+dependencies = [
+ "boneli-app",
+ "boneli-domain",
+ "boneli-https",
+ "boneli-private-dir",
+ "boneli-sys",
+ "boneli-toml",
+]
+
+[[package]]
 name = "boneli-cli"
 version = "0.0.0"
 dependencies = [

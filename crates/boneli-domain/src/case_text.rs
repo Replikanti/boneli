@@ -185,9 +185,10 @@ pub enum LeakClass {
     /// lacks (`a + b` against `a+b`) and a line end inside the quote make
     /// it no match. The text is the canary line.
     FixLine,
-    /// L9, hard: the oracle's path in ASCII case, spaces as written (a
-    /// path with two spaces inside a component misses its spelling with
-    /// one).
+    /// L9, hard: the oracle's path in ASCII case, spaces as written
+    /// ([`Hidden::new`] refuses a run of two or more spaces inside a
+    /// component, so the path holds single spaces only, and a text that
+    /// writes one of them as two misses it).
     OraclePath,
     /// L9, allowable: the oracle's file name, its last path component, in
     /// ASCII case, where it is not part of an [`OraclePath`] finding. The
@@ -1759,18 +1760,31 @@ mod tests {
 
     #[test]
     fn oracle_path_with_a_space_run_matches_only_as_written() {
-        // Accepted by `Hidden::new` (ADR-100, D2), and L9 matches that
-        // exact spelling only (D3).
-        let c = canaries_of(&patch(Vec::new()), Vec::new(), "lib/my  file.js", &[]);
-        assert_eq!(scan_with("see lib/my file.js", &c), vec![]);
+        // `Hidden::new` refuses a run of spaces inside a component (ADR-100,
+        // D2), so no oracle path holds one and L9's matches as written
+        // cover every spelling with single spaces; one space between two
+        // words of a component is matched as written.
+        let refused = Hidden::new(
+            CaseSet::A,
+            Category::Code,
+            CaseKind::Injected,
+            "lib/my  file.js",
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert_eq!(refused, Err(CaseError::OracleSpaceRun));
+        let c = canaries_of(&patch(Vec::new()), Vec::new(), "lib/my file.js", &[]);
         assert_eq!(
-            scan_with("see lib/my  file.js", &c),
-            one(LeakClass::OraclePath, 4, "lib/my  file.js")
+            scan_with("see lib/my file.js", &c),
+            one(LeakClass::OraclePath, 4, "lib/my file.js")
         );
         assert_eq!(
-            scan_with("see my  file.js", &c),
-            one(LeakClass::OracleName, 4, "my  file.js")
+            scan_with("see my file.js", &c),
+            one(LeakClass::OracleName, 4, "my file.js")
         );
+        assert_eq!(scan_with("see lib/my  file.js", &c), vec![]);
     }
 
     #[test]

@@ -1,0 +1,36 @@
+[package]
+name = "boneli-cases-toml"
+description = "Boneli adapter: the Cases port over a directory of benchmark cases, one directory per case with a case.toml (ADR-100, D5)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+# Adapter crate: the core and four support crates. No external edge.
+[dependencies]
+# `CaseId`, `Hidden`, `Visible`, the gate statuses a build record holds
+# and `CommitSha` (ADR-100, D2). An adapter depends on the core.
+boneli-domain.workspace = true
+# The `Cases` port this crate adapts and `CaseText`, the rules every
+# adapter applies to a description in one order (ADR-100, D5).
+boneli-app.workspace = true
+# The strict TOML parser with limits, for `case.toml` and `built.toml`
+# (ADR-011). A support crate.
+boneli-toml.workspace = true
+# The store roots' ancestor rule for the case set's root
+# (`check_ancestor_dirs`, ADR-021 D2). A std-only support crate.
+boneli-private-dir.workspace = true
+# `Sha256`, ring's SHA-256, the repository's one content hash (ADR-009,
+# D6), for the source stamp, as boneli-store-fs uses it. A support crate.
+boneli-https.workspace = true
+# Every file of a case is opened in the case's directory with `openat2`,
+# `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV` and
+# `O_NOFOLLOW` (`fs::open_beneath`), so no name leaves the directory or
+# passes a link or a mount point, and the set is listed with a cap
+# (`fs::read_dir`): the one crate with syscalls. A support crate.
+boneli-sys.workspace = true

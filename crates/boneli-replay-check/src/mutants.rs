@@ -16,37 +16,39 @@ use std::fmt::Write as _;
 use std::sync::Mutex;
 
 use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
+use boneli_app::contract::cases::{Author as CasesAuthor, Broken as CaseBroken, SourcePart};
 use boneli_app::contract::{self, SilentFailure, Violation};
 use boneli_app::{
     Adoption, Agent, AgentPolicy, BranchName, Broker, BrokerName, BuildLog, BuildStart, BuildStore,
-    CODE_CHECK_TAIL_BYTES, CaseFailure, CaseOutcome, CatalogueImage, CheckCommand, CheckoutId,
-    Clock, CodeCheck, CodeCheckOutcome, CodeCheckRun, Command as SandboxCommand, CommitInfo,
-    ContainerName, ContainerSpec, DataError, DataSnapshot, DatabaseCopy, Egress, EgressError,
-    EgressRecord, EgressSession, EgressSessionId, EnvironmentAgent, EnvironmentRequest, EventStore,
-    Evidence, EvidenceError, ExcludedFiles, ExecResult, ExitStatus, FailureKind, FixRequest, Forge,
-    ForgeRef, Git, GitError, Ids, ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore,
-    JobFailure, LayerRef, Limits, MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport,
-    PreparedId, ProbeFile, ProbedChecks, ProposalReport, PullRequest, Pulled, PulledExemption,
-    Refusal, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl,
-    ReproductionRequest, RootCauseReport, RootCauseRequest, RootfsRef, RunData, RunLog, RunStart,
-    Sandbox, SandboxError, SandboxId, SandboxSpec, Selection, ServiceRefusals, SkippedKind,
-    SkippedNode, SnapshotId, SnapshotSource, StoreError, SuiteInfo, SuiteRun, Tally, TallyError,
-    TallyRecord, TallySession, TallySessionId, TestCase, TestReport, TreePath, TriageReport,
-    TriageRequest, Verifier, WorkspaceBytes, WorkspaceChanges, WorkspaceExport, Written,
-    output_names,
+    Built, CODE_CHECK_TAIL_BYTES, Case, CaseFailure, CaseOutcome, Cases, CasesError,
+    CatalogueImage, CheckCommand, CheckoutId, Clock, CodeCheck, CodeCheckOutcome, CodeCheckRun,
+    Command as SandboxCommand, CommitInfo, ContainerName, ContainerSpec, DataError, DataSnapshot,
+    DatabaseCopy, Egress, EgressError, EgressRecord, EgressSession, EgressSessionId,
+    EnvironmentAgent, EnvironmentRequest, EventStore, Evidence, EvidenceError, ExcludedFiles,
+    ExecResult, ExitStatus, FailureKind, FixRequest, Forge, ForgeRef, Git, GitError, Ids,
+    ImageError, ImageExemption, ImageOrigin, ImageRef, ImageStore, JobFailure, LayerRef, Limits,
+    MAX_TALLY_CONNECTIONS, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile, ProbedChecks,
+    ProposalReport, PullRequest, Pulled, PulledExemption, Refusal, Refusals, RelativePath, Replica,
+    ReplicaConfig, ReplicaError, ReplicaPodId, RepoUrl, ReproductionRequest, RootCauseReport,
+    RootCauseRequest, RootfsRef, RunData, RunLog, RunStart, Sandbox, SandboxError, SandboxId,
+    SandboxSpec, Selection, ServiceRefusals, SkippedKind, SkippedNode, SnapshotId, SnapshotSource,
+    SourceStamp, StoreError, SuiteInfo, SuiteRun, Tally, TallyError, TallyRecord, TallySession,
+    TallySessionId, TestCase, TestReport, TreePath, TriageReport, TriageRequest, Verifier,
+    WorkspaceBytes, WorkspaceChanges, WorkspaceExport, Written, output_names,
 };
 use boneli_domain::{
-    Budget, BuildBudget, BuildEvent, BuildId, Change, Citation, CitationStatus, CommitSha, Entry,
-    EntryKind, EvidenceRef, FixChecks, Patch, Proposal, RunEvent, RunId, TestStatus, Ticket,
-    Transcript, TriageVerdict, UnreadablePath,
+    Budget, BuildBudget, BuildEvent, BuildId, CaseId, Change, Citation, CitationStatus, CommitSha,
+    Entry, EntryKind, EvidenceRef, FixChecks, Hidden, Patch, Proposal, RunEvent, RunId, TestStatus,
+    Ticket, Transcript, TriageVerdict, UnreadablePath,
 };
 use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryBuildStore,
-    MemoryDataSnapshot, MemoryEgress, MemoryEnvironmentAgent, MemoryEventStore, MemoryEvidence,
-    MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica, MemorySandbox, MemoryTally,
-    MemoryVerifier, Pipeline, Program, ReplicaScript, Response, ScratchReset, ScratchRun,
-    ScriptCheck, ScriptScratch, ScriptedFailure, SequentialIds, StepClock, Tree, VerifierScript,
-    WORKSPACE, Write, pack_tree, script_command, tree_patch, unpack_tree,
+    MemoryCase, MemoryCases, MemoryDataSnapshot, MemoryEgress, MemoryEnvironmentAgent,
+    MemoryEventStore, MemoryEvidence, MemoryForge, MemoryGit, MemoryImageStore, MemoryReplica,
+    MemorySandbox, MemoryTally, MemoryVerifier, Pipeline, Program, ReplicaScript, Response,
+    ScratchReset, ScratchRun, ScriptCheck, ScriptScratch, ScriptedFailure, SequentialIds,
+    StepClock, Tree, VerifierScript, WORKSPACE, Write, pack_tree, script_command, tree_patch,
+    unpack_tree,
 };
 
 use crate::isolation;
@@ -317,6 +319,472 @@ impl BuildStore for BuildStoreMutant {
             _ => self.inner.load(&key),
         }
     }
+}
+
+// --------------------------------------------------------------------- Cases
+
+/// How a [`CasesMutant`] breaks the `Cases` port (ADR-100, D5): one bug
+/// per clause, and the regression of review.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CasesBug {
+    /// `ids` in descending order.
+    Reversed,
+    /// `read` drops the probe records.
+    DropsProbes,
+    /// `read` of an unknown id answers the first case.
+    UnknownIsFirst,
+    /// A case whose stored id differs from its name reads as unknown.
+    MismatchIsUnknown,
+    /// A case without a build record reads with another case's.
+    SharedBuilt,
+    /// `write_built` keeps the first fix gate twice.
+    SecondGateDropped,
+    /// A second `write_built` replaces the first record.
+    Overwrites,
+    /// The stamp leaves out the oracle.
+    StampSkipsOracle,
+    /// A refusal of `oracle.path` names the value in its detail.
+    EchoesValue,
+    /// A refusal of a list's second entry names index 0.
+    IndexZeroKeys,
+    /// `write_built` of an unknown id succeeds.
+    UnknownWriteOk,
+    /// `write_built` of a case stored under another name succeeds.
+    MismatchWritable,
+    /// `read` of an id stored only under another name is not unknown.
+    FindsByStoredId,
+    /// `write_built` succeeds and stores nothing.
+    ForgetsBuilt,
+    /// A built case reads with another stamp than its build's.
+    StampMarksBuilt,
+    /// A built case reads without its probe records.
+    DropsProbesWhenBuilt,
+    /// A second `write_built` is refused but replaces the record.
+    OverwritesQuietly,
+    /// `write_built` takes any stamp.
+    AcceptsOldStamp,
+    /// A built case reads with its record after an edit.
+    NeverStale,
+    /// A refusal names another case (every key but `id`).
+    WrongCase,
+}
+
+/// The in-memory adapter for the cases, with the build records kept by the
+/// mutant itself so that every bug can reach them.
+struct CasesMutant {
+    bug: CasesBug,
+    inner: MemoryCases,
+    built: Mutex<BTreeMap<String, (SourceStamp, Built)>>,
+}
+
+impl CasesMutant {
+    fn stamp(&self, name: &str) -> SourceStamp {
+        let Some(mut stored) = self.inner.stored(name) else {
+            return SourceStamp::new(Vec::new());
+        };
+        if self.bug == CasesBug::StampSkipsOracle {
+            stored.oracle.clear();
+        }
+        stored.stamp()
+    }
+
+    fn refusal(&self, id: &CaseId, error: CasesError) -> Result<Case, CasesError> {
+        match (self.bug, error) {
+            (CasesBug::UnknownIsFirst, CasesError::UnknownId(_)) => {
+                match self.inner.ids().ok().and_then(|ids| ids.into_iter().next()) {
+                    Some(first) => self.read(&first),
+                    None => Err(CasesError::UnknownId(id.clone())),
+                }
+            }
+            (CasesBug::MismatchIsUnknown, CasesError::Invalid { case, key, detail }) => {
+                let other = self
+                    .inner
+                    .stored(id.as_str())
+                    .is_some_and(|stored| stored.text.id != id.as_str());
+                if other {
+                    Err(CasesError::UnknownId(id.clone()))
+                } else {
+                    Err(CasesError::Invalid { case, key, detail })
+                }
+            }
+            (CasesBug::EchoesValue, CasesError::Invalid { case, key, detail })
+                if key == "oracle.path" =>
+            {
+                let value = self
+                    .inner
+                    .stored(id.as_str())
+                    .map(|stored| stored.text.oracle_path)
+                    .unwrap_or_default();
+                Err(CasesError::Invalid {
+                    case,
+                    key,
+                    detail: format!("{detail}: {value}"),
+                })
+            }
+            (CasesBug::FindsByStoredId, CasesError::UnknownId(_)) => {
+                let elsewhere = self.inner.ids().unwrap_or_default().iter().any(|name| {
+                    self.inner
+                        .stored(name.as_str())
+                        .is_some_and(|stored| stored.text.id == id.as_str())
+                });
+                if elsewhere {
+                    Err(CasesError::Invalid {
+                        case: String::from(id.as_str()),
+                        key: String::from("id"),
+                        detail: String::from("stored under another name"),
+                    })
+                } else {
+                    Err(CasesError::UnknownId(id.clone()))
+                }
+            }
+            (CasesBug::WrongCase, CasesError::Invalid { key, detail, .. }) if key != "id" => {
+                Err(CasesError::Invalid {
+                    case: String::from("another-case"),
+                    key,
+                    detail,
+                })
+            }
+            (CasesBug::IndexZeroKeys, CasesError::Invalid { case, key, detail }) => {
+                Err(CasesError::Invalid {
+                    case,
+                    key: key.replace("[1]", "[0]"),
+                    detail,
+                })
+            }
+            (_, error) => Err(error),
+        }
+    }
+}
+
+impl Cases for CasesMutant {
+    fn ids(&self) -> Result<Vec<CaseId>, CasesError> {
+        let mut ids = self.inner.ids()?;
+        if self.bug == CasesBug::Reversed {
+            ids.reverse();
+        }
+        Ok(ids)
+    }
+
+    fn read(&self, id: &CaseId) -> Result<Case, CasesError> {
+        let mut case = match self.inner.read(id) {
+            Ok(case) => case,
+            Err(error) => return self.refusal(id, error),
+        };
+        let built = Mutex::lock(&self.built).expect("not poisoned");
+        let has_record = built.contains_key(id.as_str());
+        drop(built);
+        if self.bug == CasesBug::DropsProbes
+            || (self.bug == CasesBug::DropsProbesWhenBuilt && has_record)
+        {
+            let h = &case.hidden;
+            case.hidden = Hidden::new(
+                h.set(),
+                h.category(),
+                h.kind().clone(),
+                h.oracle_path(),
+                h.truth().to_vec(),
+                h.canaries().to_vec(),
+                h.allow().to_vec(),
+                Vec::new(),
+            )
+            .map_err(|_| CasesError::UnknownId(id.clone()))?;
+        }
+        case.stamp = self.stamp(id.as_str());
+        let built = Mutex::lock(&self.built).expect("not poisoned");
+        match built.get(id.as_str()) {
+            Some((stamp, _)) if *stamp != case.stamp && self.bug != CasesBug::NeverStale => {
+                return Err(CasesError::Stale(id.clone()));
+            }
+            Some((_, record)) => {
+                case.built = Some(record.clone());
+                if self.bug == CasesBug::StampMarksBuilt {
+                    let mut marked = case.stamp.as_bytes().to_vec();
+                    marked.push(1);
+                    case.stamp = SourceStamp::new(marked);
+                }
+            }
+            None if self.bug == CasesBug::SharedBuilt => {
+                case.built = built.values().next().map(|(_, record)| record.clone());
+            }
+            None => {}
+        }
+        Ok(case)
+    }
+
+    fn write_built(
+        &self,
+        id: &CaseId,
+        stamp: &SourceStamp,
+        built: &Built,
+    ) -> Result<(), CasesError> {
+        let case = match (self.bug, self.read(id)) {
+            (CasesBug::UnknownWriteOk, Err(CasesError::UnknownId(_))) => return Ok(()),
+            (CasesBug::MismatchWritable, Err(CasesError::Invalid { key, .. })) if key == "id" => {
+                return Ok(());
+            }
+            (_, result) => result?,
+        };
+        let stamp_now = self.stamp(id.as_str());
+        let mut record = built.clone();
+        if self.bug == CasesBug::SecondGateDropped {
+            record.validation.fix_gates[1] = record.validation.fix_gates[0];
+        }
+        if case.built.is_some() && self.bug == CasesBug::OverwritesQuietly {
+            Mutex::lock(&self.built)
+                .expect("not poisoned")
+                .insert(String::from(id.as_str()), (stamp_now, record));
+            return Err(CasesError::AlreadyBuilt(id.clone()));
+        }
+        if case.built.is_some() && self.bug != CasesBug::Overwrites {
+            return Err(CasesError::AlreadyBuilt(id.clone()));
+        }
+        if case.stamp != *stamp && self.bug != CasesBug::AcceptsOldStamp {
+            return Err(CasesError::Stale(id.clone()));
+        }
+        if self.bug != CasesBug::ForgetsBuilt {
+            Mutex::lock(&self.built)
+                .expect("not poisoned")
+                .insert(String::from(id.as_str()), (stamp_now, record));
+        }
+        Ok(())
+    }
+}
+
+/// The honest author of [`MemoryCases`], as `boneli-memory`'s contract test
+/// has it: writes through `put` and `update`, breaks and edits through the
+/// suite's own helpers.
+struct MemoryCasesAuthor;
+
+impl CasesAuthor<MemoryCases> for MemoryCasesAuthor {
+    fn fresh(&self) -> MemoryCases {
+        MemoryCases::new()
+    }
+
+    fn write(&self, adapter: &MemoryCases, name: &str, case: &Case) -> Result<(), String> {
+        adapter.put(name, MemoryCase::of(case));
+        Ok(())
+    }
+
+    fn write_broken(
+        &self,
+        adapter: &MemoryCases,
+        case: &Case,
+        broken: CaseBroken,
+    ) -> Result<String, String> {
+        let mut stored = MemoryCase::of(case);
+        let key = contract::cases::break_text(&mut stored.text, broken);
+        adapter.put(case.visible.id().as_str(), stored);
+        Ok(key)
+    }
+
+    fn edit(&self, adapter: &MemoryCases, name: &str, part: SourcePart) -> Result<(), String> {
+        let edited = adapter.update(name, |stored| {
+            let sources = contract::cases::SourcesMut {
+                text: &mut stored.text,
+                fix: &mut stored.fix,
+                injection: &mut stored.injection,
+                oracle: &mut stored.oracle,
+                replica: &mut stored.replica,
+            };
+            contract::cases::edit_sources(sources, part);
+        });
+        if edited {
+            Ok(())
+        } else {
+            Err(format!("no case stored under {name:?}"))
+        }
+    }
+}
+
+/// Writes into a [`CasesMutant`]'s in-memory set as the honest author does.
+struct CasesMutantAuthor(CasesBug);
+
+impl CasesAuthor<CasesMutant> for CasesMutantAuthor {
+    fn fresh(&self) -> CasesMutant {
+        CasesMutant {
+            bug: self.0,
+            inner: MemoryCases::new(),
+            built: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn write(&self, adapter: &CasesMutant, name: &str, case: &Case) -> Result<(), String> {
+        MemoryCasesAuthor.write(&adapter.inner, name, case)
+    }
+
+    fn write_broken(
+        &self,
+        adapter: &CasesMutant,
+        case: &Case,
+        broken: CaseBroken,
+    ) -> Result<String, String> {
+        MemoryCasesAuthor.write_broken(&adapter.inner, case, broken)
+    }
+
+    fn edit(&self, adapter: &CasesMutant, name: &str, part: SourcePart) -> Result<(), String> {
+        MemoryCasesAuthor.edit(&adapter.inner, name, part)
+    }
+}
+
+fn cases_suite(bug: CasesBug) -> Result<(), Violation> {
+    contract::cases::run(&CasesMutantAuthor(bug))
+}
+
+/// An adapter that answers with defaults: no ids, every read unknown,
+/// every write accepted. Each clause must fail on it.
+struct EmptyCases;
+
+impl Cases for EmptyCases {
+    fn ids(&self) -> Result<Vec<CaseId>, CasesError> {
+        Ok(Vec::new())
+    }
+
+    fn read(&self, id: &CaseId) -> Result<Case, CasesError> {
+        Err(CasesError::UnknownId(id.clone()))
+    }
+
+    fn write_built(&self, _: &CaseId, _: &SourceStamp, _: &Built) -> Result<(), CasesError> {
+        Ok(())
+    }
+}
+
+/// Writes nothing anywhere and names the keys the honest author names.
+struct EmptyCasesAuthor;
+
+impl CasesAuthor<EmptyCases> for EmptyCasesAuthor {
+    fn fresh(&self) -> EmptyCases {
+        EmptyCases
+    }
+
+    fn write(&self, _: &EmptyCases, _: &str, _: &Case) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn write_broken(
+        &self,
+        _: &EmptyCases,
+        case: &Case,
+        broken: CaseBroken,
+    ) -> Result<String, String> {
+        Ok(contract::cases::break_text(
+            &mut MemoryCase::of(case).text,
+            broken,
+        ))
+    }
+
+    fn edit(&self, _: &EmptyCases, _: &str, _: SourcePart) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// The violation of every `Cases` clause on [`EmptyCases`], run alone:
+/// none passes vacuously on an adapter that answers with defaults.
+pub fn cases_default_violations() -> Vec<(&'static str, Result<(), Violation>)> {
+    contract::cases::CLAUSES
+        .iter()
+        .map(|&clause| (clause, contract::cases::check(clause, &EmptyCasesAuthor)))
+        .collect()
+}
+
+/// A hook of the `Cases` suite's author that makes a clause vacuous.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CasesHook {
+    /// `write` fails.
+    WriteFails,
+    /// `edit` fails.
+    EditFails,
+    /// `edit` changes nothing.
+    EditDoesNothing,
+    /// `edit` changes only the stamp's input, never what a read shows of
+    /// the part: the oracle edit lands in the replica.
+    EditElsewhere,
+    /// `write_broken` names the same key for every break.
+    SameKeys,
+    /// `write_broken` names a blank key.
+    BlankKey,
+    /// `write_broken` fails.
+    BrokenFails,
+}
+
+struct HookAuthor(CasesHook);
+
+impl CasesAuthor<MemoryCases> for HookAuthor {
+    fn fresh(&self) -> MemoryCases {
+        MemoryCases::new()
+    }
+
+    fn write(&self, adapter: &MemoryCases, name: &str, case: &Case) -> Result<(), String> {
+        if self.0 == CasesHook::WriteFails {
+            return Err(String::from("disk full"));
+        }
+        MemoryCasesAuthor.write(adapter, name, case)
+    }
+
+    fn write_broken(
+        &self,
+        adapter: &MemoryCases,
+        case: &Case,
+        broken: CaseBroken,
+    ) -> Result<String, String> {
+        let key = MemoryCasesAuthor.write_broken(adapter, case, broken)?;
+        match self.0 {
+            CasesHook::SameKeys => Ok(String::from("id")),
+            CasesHook::BlankKey => Ok(String::from(" ")),
+            CasesHook::BrokenFails => Err(String::from("disk full")),
+            _ => Ok(key),
+        }
+    }
+
+    fn edit(&self, adapter: &MemoryCases, name: &str, part: SourcePart) -> Result<(), String> {
+        match self.0 {
+            CasesHook::EditFails => Err(String::from("disk full")),
+            CasesHook::EditDoesNothing => Ok(()),
+            CasesHook::EditElsewhere if part == SourcePart::Oracle => {
+                MemoryCasesAuthor.edit(adapter, name, SourcePart::Replica)
+            }
+            _ => MemoryCasesAuthor.edit(adapter, name, part),
+        }
+    }
+}
+
+/// Author hooks that would make a `Cases` clause vacuous, each with the
+/// clause whose fixture guard must refuse it: every one is a `fixture:`
+/// violation of that clause.
+pub fn cases_fixture_violations() -> Vec<(&'static str, &'static str, Result<(), Violation>)> {
+    let run = |hook| contract::cases::run(&HookAuthor(hook));
+    vec![
+        ("write fails", "ids-ascending", run(CasesHook::WriteFails)),
+        (
+            "edit fails",
+            "edited-source-is-stale",
+            run(CasesHook::EditFails),
+        ),
+        (
+            "edit changes nothing",
+            "edited-source-is-stale",
+            run(CasesHook::EditDoesNothing),
+        ),
+        (
+            "oracle edit lands in another part",
+            "edited-source-is-stale",
+            run(CasesHook::EditElsewhere),
+        ),
+        (
+            "one key for every break",
+            "refusal-names-the-key",
+            run(CasesHook::SameKeys),
+        ),
+        (
+            "blank key",
+            "refusal-names-the-key",
+            run(CasesHook::BlankKey),
+        ),
+        (
+            "write_broken fails",
+            "refusal-names-the-key",
+            run(CasesHook::BrokenFails),
+        ),
+    ]
 }
 
 // -------------------------------------------------------------------- Egress
@@ -7333,6 +7801,7 @@ pub fn mutants() -> Vec<Mutant> {
         })
     };
     let egress = |clause, bug| mutant("Egress", clause, move || egress_suite(bug));
+    let cases = |clause, bug| mutant("Cases", clause, move || cases_suite(bug));
     let tally = |clause, bug| mutant("Tally", clause, move || tally_suite(bug));
     all.extend([
         build_store("create-then-load", StoreBug::LazyCreate),
@@ -7343,6 +7812,15 @@ pub fn mutants() -> Vec<Mutant> {
         build_store("create-twice", StoreBug::CreateTwiceOk),
         build_store("round-trip", StoreBug::StripsNul),
         build_store("hostile-run-ids", StoreBug::LastComponent),
+        cases("ids-ascending", CasesBug::Reversed),
+        cases("read-round-trip", CasesBug::DropsProbes),
+        cases("unknown-id", CasesBug::UnknownIsFirst),
+        cases("id-matches-directory", CasesBug::MismatchIsUnknown),
+        cases("unbuilt-reads-unbuilt", CasesBug::SharedBuilt),
+        cases("built-round-trip", CasesBug::SecondGateDropped),
+        cases("built-is-create-only", CasesBug::Overwrites),
+        cases("edited-source-is-stale", CasesBug::StampSkipsOracle),
+        cases("refusal-names-the-key", CasesBug::EchoesValue),
         egress("close-reports-its-session", EgressBug::MergedRecords),
         egress("closed-session-is-unknown", EgressBug::CloseTwiceOk),
         egress("open-of-no-host-is-refused", EgressBug::OpensNothing),
@@ -7755,6 +8233,23 @@ pub fn regression_mutants() -> Vec<Mutant> {
             contract::replica::run(|| replicas(ReplicaBug::PrepareFailureIsHost), &ReplicaPods)
         }),
     ];
+    // ADR-100 D5: the second and later checks of each `Cases` clause, and
+    // a refusal of a list's second entry named by the first.
+    for (clause, bug) in [
+        ("unknown-id", CasesBug::UnknownWriteOk),
+        ("id-matches-directory", CasesBug::MismatchWritable),
+        ("id-matches-directory", CasesBug::FindsByStoredId),
+        ("unbuilt-reads-unbuilt", CasesBug::ForgetsBuilt),
+        ("built-round-trip", CasesBug::StampMarksBuilt),
+        ("built-round-trip", CasesBug::DropsProbesWhenBuilt),
+        ("built-is-create-only", CasesBug::OverwritesQuietly),
+        ("edited-source-is-stale", CasesBug::AcceptsOldStamp),
+        ("edited-source-is-stale", CasesBug::NeverStale),
+        ("refusal-names-the-key", CasesBug::WrongCase),
+        ("refusal-names-the-key", CasesBug::IndexZeroKeys),
+    ] {
+        all.push(mutant("Cases", clause, move || cases_suite(bug)));
+    }
     all.extend(isolation_regressions());
     // The second, third and fourth lie of each `transcript-stored` end
     // (#196): a success naming NotRun, and the two lies of an adapter that
