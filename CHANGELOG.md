@@ -3256,6 +3256,56 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   their words. Allowances acknowledge findings of the five allowable
   classes by exact text, and an allowance that acknowledges nothing is
   refused.
+- The per-fix probe reads the module configuration (#347, ADR-101,
+  accepted): when a fix drops an import or adds a script or a link, the
+  probe reads the base's `tsconfig.json`, `jsconfig.json` and
+  `tsconfig.<name>.json` files with their `extends` and `references`
+  (`tsconfig::module_config`, comments and trailing commas allowed) and
+  the manifests' `imports`, inside the one read budget after the
+  `package.json` files; `resolve_import` adds what every `paths` entry,
+  `baseUrl` and `imports` target of the whole tree gives (a union, never
+  a subtraction; an empty capture keeps the target's `*` as `tsc` 5.9.3
+  does), an added file at one `paths` target shadows the others, the
+  key under every `baseUrl` and the package it names, and an added
+  script at an unscoped package's name under a `baseUrl` is
+  `Unknown(DroppedUnplantable)` (`takes_a_bare_package_name`); so is
+  every fix that drops an import or adds a script on a base whose
+  configuration the probe cannot rely on (`ConfigGap`: unreadable,
+  `rootDirs` with two or more folders, `moduleSuffixes` other than `""`,
+  a closure file the fix changes, a file the fix adds or changes at an
+  `extends` candidate `tsc` looks at, an `extends` through a linked
+  folder, an `extends` the probe cannot resolve to a tracked file as
+  `tsc` does, an external `extends` where no read file gives the
+  configuration its `include` or `files` under `tsc`'s merge, array
+  order included). Only a bare package name that no tracked manifest
+  holds and that a manifest at or above the configuration declares
+  with a registry range (`Manifest::registry`) is an external `extends`,
+  while every tracked manifest was read, no `node_modules` copy above
+  holds it, no manifest declares it in a form that may link a folder
+  (`Manifest::aliased`, `Manifest::workspace`) or names it in an
+  override (`Manifest::overrides`) and the tree holds no pnpm workspace
+  file or hook; it is scoped to the
+  configuration's folder and those values' roots
+  (`ModuleConfig::gap_scopes`): only a fix that drops an import in a
+  file there, adds a script or a link there or stops importing a file
+  there is `Unknown`. An `extends` is read after `\` becomes `/`; a
+  package `extends` goes through `exports` alone when the package has it
+  (`Manifest::exports`, wildcard and folder keys, every condition), else
+  through the manifest's `tsconfig` field (`Manifest::tsconfig`) and the
+  files `tsc`'s configuration lookup tries; a `#` name, a package with
+  `typesVersions`, an `exports` target not ending in `.json` and a field
+  or subpath with another extension are unreadable. A `paths` or `baseUrl` hit
+  names nothing the rules leave unnamed. A
+  dropped target setup changed is `Unknown(DroppedUnplantable)` for a
+  check after setup (judge row 2b), and in a TypeScript-only tree with
+  the typecheck probed a dropped `.js` target is walked to the
+  TypeScript files behind it, each a dropped target of its own
+  (`Conduits`); every probe pod watches the walked conduits, and one
+  setup rewrote makes the typecheck after setup `Unknown`
+  (`DroppedPods::Fit` carries them). A repaired import stays `Unknown`. Measured on 300 recent
+  Cal.diy fix commits: 15 inconclusive, from 14 (122 parents carry an
+  Expo app whose configuration extends `expo/tsconfig.base` with its own
+  `include`; with every gap tree-wide it was 129).
 
 ### Changed
 

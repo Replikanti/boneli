@@ -75,6 +75,7 @@ pub mod runner_paths;
 mod shape;
 #[cfg(test)]
 mod tests;
+mod tsconfig;
 
 use std::sync::Arc;
 
