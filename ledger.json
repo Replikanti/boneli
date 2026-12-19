@@ -667,8 +667,8 @@
    "state": "pr-review",
    "owner": "711cd172",
    "pr": 369,
-   "note": "PR 5 of 7 (#369 boneli run, M0) in QA + review; live M0 run after review",
-   "updated_at": "2026-12-19T04:05:17+00:00",
+   "note": "PR 5 #369 fix round 1 running (3 review + 3 QA findings)",
+   "updated_at": "2026-12-19T07:53:00+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3997,14 +3997,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T15:21:04+00:00",
-   "issue": 32,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 4 of 7 (#361 playbooks, closes #11) in QA + review"
-  },
-  {
    "at": "2026-12-18T15:32:32+00:00",
    "issue": 356,
    "from": "implementing",
@@ -4395,6 +4387,14 @@
    "to": "pr-review",
    "by": "f614616c",
    "note": null
+  },
+  {
+   "at": "2026-12-19T07:53:00+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 5 #369 fix round 1 running (3 review + 3 QA findings)"
   }
  ],
  "open": [
@@ -4430,7 +4430,7 @@
   375
  ],
  "xopen": [],
- "updated_at": "2026-12-19T05:25:53+00:00",
+ "updated_at": "2026-12-19T07:53:00+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
