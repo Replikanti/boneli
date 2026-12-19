@@ -3272,17 +3272,24 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   every fix that drops an import or adds a script on a base whose
   configuration the probe cannot rely on (`ConfigGap`: unreadable,
   `rootDirs` with two or more folders, `moduleSuffixes` other than `""`,
-  a closure file the fix changes, an external `extends` under a
-  configuration that sets no `include` or `files` of its own). An
-  external `extends` under one that does is scoped to its folder and
-  those values' roots (`ModuleConfig::gap_scopes`): only a fix that
-  drops an import in a file there, adds a script or a link there or
-  stops importing a file there is `Unknown`. A
+  a closure file the fix changes, a file the fix adds or changes at an
+  `extends` candidate `tsc` looks at, an `extends` through a linked
+  folder, an external `extends` where no read file gives the
+  configuration its `include` or `files` under `tsc`'s merge, array
+  order included). An external `extends` otherwise is scoped to the
+  configuration's folder and those values' roots
+  (`ModuleConfig::gap_scopes`): only a fix that drops an import in a
+  file there, adds a script or a link there or stops importing a file
+  there is `Unknown`. A bare-name package `extends` reads the manifest's
+  `tsconfig` field (`Manifest::tsconfig`). A `paths` or `baseUrl` hit
+  names nothing the rules leave unnamed. A
   dropped target setup changed is `Unknown(DroppedUnplantable)` for a
   check after setup (judge row 2b), and in a TypeScript-only tree with
   the typecheck probed a dropped `.js` target is walked to the
   TypeScript files behind it, each a dropped target of its own
-  (`Conduits`). A repaired import stays `Unknown`. Measured on 300 recent
+  (`Conduits`); every probe pod watches the walked conduits, and one
+  setup rewrote makes the typecheck after setup `Unknown`
+  (`DroppedPods::Fit` carries them). A repaired import stays `Unknown`. Measured on 300 recent
   Cal.diy fix commits: 15 inconclusive, from 14 (122 parents carry an
   Expo app whose configuration extends `expo/tsconfig.base` with its own
   `include`; with every gap tree-wide it was 129).

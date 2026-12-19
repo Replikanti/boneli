@@ -14,10 +14,13 @@
 //! [`ConfigGap`]: `rootDirs` with two or more folders, `moduleSuffixes`
 //! with an entry other than `""`, a file it cannot read, an `extends` it
 //! cannot resolve to a tracked file (an external base), a closure file the
-//! fix changes. Each is tree-wide but one: an external base under a
-//! configuration whose own closure sets `include` or `files` with values
-//! it can bound is scoped to what that configuration compiles, its folder
-//! and those values' roots (#347 STOP 2, [`ModuleConfig::gap_scopes`]).
+//! fix changes, a file the fix adds or changes at an `extends` candidate
+//! `tsc` looks at, an `extends` candidate beneath a link. Each is
+//! tree-wide but one: an external base under a configuration that a file
+//! the probe read gives its `include` or `files` (`tsc`'s merge, array
+//! order included), with values it can bound, is scoped to what that
+//! configuration compiles, its folder and those values' roots (#347 STOP
+//! 2, [`ModuleConfig::gap_scopes`]).
 
 use std::collections::BTreeMap;
 
@@ -109,20 +112,64 @@ fn config_object(bytes: &[u8]) -> Option<Value> {
 }
 
 /// One configuration file as read: its path, the tracked files its
-/// `extends` resolves to, whether an `extends` names no tracked file (an
-/// external base), the configurations its `references` name, its
-/// `include` and `files` values, whether it sets either, and its `baseUrl`
-/// and `paths` as written.
+/// `extends` resolves to, all of them and each entry's in the array's
+/// order (none for an entry that names no tracked file: an external
+/// base), whether one is external, the configurations its `references`
+/// name, its `include` and `files` values, whether it sets each, and its
+/// `baseUrl` and `paths` as written.
 #[derive(Clone, Debug, Default)]
 struct ConfigFile {
     folder: String,
     extends: Vec<String>,
+    entries: Vec<Vec<String>>,
     external: bool,
     references: Vec<String>,
     compiles: Vec<String>,
-    bounds: bool,
+    sets_include: bool,
+    sets_files: bool,
     base_url: Option<String>,
     paths: Vec<(String, Vec<String>)>,
+}
+
+/// Who gives a configuration its `include` or its `files` (review run 1
+/// of PR #367, finding 4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Setter {
+    /// A file the probe read.
+    Tracked,
+    /// Nobody: `tsc`'s default.
+    Unset,
+    /// Maybe an external base.
+    Unknown,
+}
+
+/// Who gives the configuration at `path` its `include` (`files` when
+/// `include` is false), as `tsc` 5.9.3 merges them
+/// (`applyExtendedConfig`): the file's own value when it sets one (an
+/// empty list included), else that of the last `extends` entry that gives
+/// one, each entry by the same rule; an external entry may give one, so
+/// it is `Unknown`, and so is an entry whose candidates (several tracked
+/// files a package name may resolve to) do not agree.
+fn setter(files: &BTreeMap<String, ConfigFile>, path: &str, include: bool) -> Setter {
+    let Some(file) = files.get(path) else {
+        return Setter::Unknown;
+    };
+    if (include && file.sets_include) || (!include && file.sets_files) {
+        return Setter::Tracked;
+    }
+    for entry in file.entries.iter().rev() {
+        let mut each = entry.iter().map(|p| setter(files, p, include));
+        let first = each.next().unwrap_or(Setter::Unknown);
+        let agreed = if each.all(|s| s == first) {
+            first
+        } else {
+            Setter::Unknown
+        };
+        if agreed != Setter::Unset {
+            return agreed;
+        }
+    }
+    Setter::Unset
 }
 
 /// What reading one path of the closure gave.
@@ -230,14 +277,52 @@ impl Closure<'_> {
             .any(|o| o.as_bytes() == path.as_bytes())
     }
 
+    /// The folders above `path`, nearest last.
+    fn ancestors(path: &str) -> impl Iterator<Item = &str> {
+        path.match_indices('/').map(move |(at, _)| &path[..at])
+    }
+
+    /// Whether the fix changes `path` or a folder above it (a link it
+    /// adds there leads `tsc` elsewhere), an addition included.
+    fn changed(&self, path: &str) -> bool {
+        self.changes
+            .iter()
+            .any(|c| c.path == path || Closure::ancestors(path).any(|a| c.path == a))
+    }
+
+    /// [`ConfigGap::Unreadable`] when a folder above one of `candidates`
+    /// is a link, a gitlink or an uncitable path of the base (review run
+    /// 1 of PR #367, finding 2): `tsc` follows the link to a file the
+    /// probe does not read, which may be one the fix edits;
+    /// [`ConfigGap::ChangedByFix`] when the fix changes one of `taken`,
+    /// the candidates `tsc` looks at up to and including the one it takes
+    /// (finding 1), or a folder above one.
+    fn checked(&self, candidates: &[String], taken: &[String]) -> Result<(), ConfigGap> {
+        let linked = candidates
+            .iter()
+            .any(|c| Closure::ancestors(c).any(|a| self.other(a)));
+        if linked {
+            return Err(ConfigGap::Unreadable);
+        }
+        if taken.iter().any(|c| self.changed(c)) {
+            return Err(ConfigGap::ChangedByFix);
+        }
+        Ok(())
+    }
+
     /// The tracked files `spec`, an `extends` of a file in `dir`, may name,
     /// as `tsc` 5.9 resolves it: a relative path as written, then with
     /// `.json` appended when it has no such end; a package name through
     /// the workspace manifests of that name (`<folder>/<rest>`, the same
-    /// with `.json`, `<folder>/tsconfig.json` for the bare name, and what
-    /// the manifest maps the path to). None for an absolute path or a
-    /// package no tracked manifest holds: an external base.
-    fn extends(&self, dir: &str, spec: &str) -> Vec<String> {
+    /// with `.json`, for the bare name the file its `tsconfig` field names
+    /// (with `.json` and `/tsconfig.json` too when it has no `.json` end)
+    /// and `<folder>/tsconfig.json`, and what the manifest maps the path
+    /// to). None for an absolute path or a package no tracked manifest
+    /// holds: an external base. The gaps of [`Closure::checked`]: a
+    /// candidate beneath a link, or one the fix changes, of a relative
+    /// path up to the one taken, of a package name any; a `tsconfig` field
+    /// that names nothing of the tree is [`ConfigGap::Unreadable`].
+    fn extends(&self, dir: &str, spec: &str) -> Result<Vec<String>, ConfigGap> {
         let mut candidates = Vec::new();
         let relative =
             spec == "." || spec == ".." || spec.starts_with("./") || spec.starts_with("../");
@@ -249,15 +334,16 @@ impl Closure<'_> {
                 candidates.insert(0, path);
             }
             // As `tsc`: the path as written when it is a file, else with
-            // `.json`.
-            return candidates
-                .into_iter()
-                .find(|c| self.tracked(c) || self.other(c))
-                .into_iter()
-                .collect();
+            // `.json`; with neither, it looked at both.
+            let at = candidates
+                .iter()
+                .position(|c| self.tracked(c) || self.other(c));
+            let looked = at.map_or(candidates.len(), |k| k + 1);
+            self.checked(&candidates, &candidates[..looked])?;
+            return Ok(at.map(|k| candidates[k].clone()).into_iter().collect());
         }
         if outside(spec) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         for m in self.manifests {
             let Some(rest) = m.name.as_deref().and_then(|n| spec.strip_prefix(n)) else {
@@ -268,6 +354,19 @@ impl Closure<'_> {
             }
             let rest = rest.trim_start_matches('/');
             if rest.is_empty() {
+                // A configuration lookup reads the `tsconfig` field, then
+                // falls back to `tsconfig.json` (review run 1 of PR #367,
+                // finding 3).
+                if let Some(field) = &m.tsconfig {
+                    let at = joined(&m.folder, field)
+                        .filter(|_| !outside(field) && !field.contains('\\'))
+                        .ok_or(ConfigGap::Unreadable)?;
+                    if !at.ends_with(".json") {
+                        candidates.push(format!("{at}.json"));
+                        candidates.push(format!("{at}/tsconfig.json"));
+                    }
+                    candidates.push(at);
+                }
                 candidates.extend(joined(&m.folder, "tsconfig.json"));
             } else {
                 candidates.extend(joined(&m.folder, rest));
@@ -279,13 +378,15 @@ impl Closure<'_> {
                 }
             }
         }
+        // A union: every candidate counts as looked at.
+        self.checked(&candidates, &candidates)?;
         let mut out: Vec<String> = Vec::new();
         for c in candidates {
             if (self.tracked(&c) || self.other(&c)) && !out.contains(&c) {
                 out.push(c);
             }
         }
-        out
+        Ok(out)
     }
 
     /// The configuration a `references` entry's `path` names, from `dir`:
@@ -351,11 +452,15 @@ impl Closure<'_> {
                 },
             };
             for spec in specs {
-                let found = self.extends(folder, &spec);
+                let found = match self.extends(folder, &spec) {
+                    Ok(found) => found,
+                    Err(gap) => return Ok(Loaded::Gap(gap)),
+                };
                 // An external base: judged with the closure's own
                 // `include` and `files` (#347 STOP 2).
                 file.external |= found.is_empty();
-                file.extends.extend(found);
+                file.extends.extend(found.iter().cloned());
+                file.entries.push(found);
             }
         }
         for key in ["include", "files"] {
@@ -363,7 +468,11 @@ impl Closure<'_> {
                 let Some(values) = strings(values) else {
                     return Ok(Loaded::Gap(Unreadable));
                 };
-                file.bounds = true;
+                if key == "include" {
+                    file.sets_include = true;
+                } else {
+                    file.sets_files = true;
+                }
                 file.compiles.extend(values);
             }
         }
@@ -434,8 +543,9 @@ impl Closure<'_> {
 /// reads made; `TooManyDropped` when the budget ends before every file of
 /// the closure is read, with no read past it. The first tree-wide gap ends
 /// the reading: the configuration then carries it, and what was read
-/// before it does not count. A scoped gap (an external base under a
-/// closure that sets `include` or `files`, every value bounded by
+/// before it does not count. A scoped gap (an external base where a read
+/// file gives the configuration its `include` or `files`, [`setter`],
+/// every value bounded by
 /// [`scope_root`]) adds its configuration's folder and those roots to
 /// [`ModuleConfig::gap_scopes`] and the reading goes on, the
 /// configuration's own `baseUrl` and `paths` taken as any other's. A
@@ -535,11 +645,16 @@ pub(crate) fn module_config<E>(
         let leaf_folder = folder_of(&leaf);
         // An external base in the chain (#347 STOP 2): scoped to what the
         // closure's own `include` and `files` reach, with the leaf's
-        // folder, when the closure sets either and every value is bounded;
-        // else the base may supply them, and the gap is tree-wide.
+        // folder, when a file the probe read gives the leaf its `include`
+        // or its `files` under `tsc`'s merge (an external base later in an
+        // `extends` array replaces an earlier file's, review run 1 of PR
+        // #367, finding 4) and every value is bounded; else the base may
+        // supply them, and the gap is tree-wide.
         let chain_files = || chain.iter().filter_map(|p| files.get(p));
         if chain_files().any(|f| f.external) {
-            if !chain_files().any(|f| f.bounds) {
+            let bounded = setter(&files, &leaf, true) == Setter::Tracked
+                || setter(&files, &leaf, false) == Setter::Tracked;
+            if !bounded {
                 return gap(ConfigGap::ExternalBase, reads);
             }
             let mut scopes = vec![String::from(leaf_folder)];
@@ -656,6 +771,7 @@ mod tests {
                 .map(|(p, _)| RelativePath::parse(p).expect("path"))
                 .collect(),
             others: Vec::new(),
+            links: Vec::new(),
         };
         tree.files
             .sort_by(|a, b| a.as_str().as_bytes().cmp(b.as_str().as_bytes()));
@@ -1075,6 +1191,7 @@ mod tests {
         let tree = TreeFiles {
             files: vec![RelativePath::parse("lib/a.ts").expect("path")],
             others: vec![boneli_app::TreePath::parse(b"apps/tsconfig.json").expect("path")],
+            links: vec![boneli_app::TreePath::parse(b"apps/tsconfig.json").expect("path")],
         };
         let mut reads = 0;
         let got = module_config(&tree, &[], &[], usize::MAX, |_: &RelativePath| {
@@ -1100,5 +1217,334 @@ mod tests {
         let (got, log) = read_config(&files, &[], &[], 1);
         assert_eq!(got, Err(UnknownCause::TooManyDropped));
         assert_eq!(log.len(), 1);
+    }
+
+    /// Review run 1 of PR #367, findings 1 and 3: the `extends` candidates
+    /// a fix's change counts at. A relative path: the written one, then
+    /// with `.json`, up to the one the base resolves to, both when it
+    /// resolves to none, and a folder above them (a link the fix adds); a
+    /// package name: every candidate, its `tsconfig` field's among them.
+    #[test]
+    fn extends_candidates_changed_table() {
+        let cfg = |field: Option<&str>| Manifest {
+            folder: String::from("packages/cfg"),
+            name: Some(String::from("@x/cfg")),
+            tsconfig: field.map(String::from),
+            readable: true,
+            ..Manifest::default()
+        };
+        type Row<'a> = (
+            &'a str,
+            Vec<(&'a str, &'a str)>,
+            Option<&'a str>,
+            &'a str,
+            Option<ConfigGap>,
+        );
+        let rel = r#"{"extends": "./base"}"#;
+        let pkg = r#"{"extends": "@x/cfg"}"#;
+        let rows: Vec<Row<'_>> = vec![
+            (
+                "written path added",
+                vec![("tsconfig.json", rel), ("base.json", "{}")],
+                None,
+                "base",
+                Some(ConfigGap::ChangedByFix),
+            ),
+            (
+                "taken .json changed",
+                vec![("tsconfig.json", rel), ("base.json", "{}")],
+                None,
+                "base.json",
+                Some(ConfigGap::ChangedByFix),
+            ),
+            (
+                "a .json after the taken path",
+                vec![("tsconfig.json", rel), ("base", "{}")],
+                None,
+                "base.json",
+                None,
+            ),
+            (
+                "written path of none",
+                vec![(
+                    "tsconfig.json",
+                    r#"{"extends": "./base", "include": ["x"]}"#,
+                )],
+                None,
+                "base",
+                Some(ConfigGap::ChangedByFix),
+            ),
+            (
+                ".json of none",
+                vec![(
+                    "tsconfig.json",
+                    r#"{"extends": "./base", "include": ["x"]}"#,
+                )],
+                None,
+                "base.json",
+                Some(ConfigGap::ChangedByFix),
+            ),
+            (
+                "a folder above",
+                vec![(
+                    "tsconfig.json",
+                    r#"{"extends": "./gen/base.json", "include": ["x"]}"#,
+                )],
+                None,
+                "gen",
+                Some(ConfigGap::ChangedByFix),
+            ),
+            (
+                "unrelated",
+                vec![("tsconfig.json", rel), ("base.json", "{}")],
+                None,
+                "other.json",
+                None,
+            ),
+            (
+                "field target",
+                vec![
+                    ("tsconfig.json", pkg),
+                    ("packages/cfg/tsconfig.json", "{}"),
+                    ("packages/cfg/base.json", "{}"),
+                ],
+                Some("./base.json"),
+                "packages/cfg/base.json",
+                Some(ConfigGap::ChangedByFix),
+            ),
+            (
+                "field without .json",
+                vec![("tsconfig.json", pkg), ("packages/cfg/tsconfig.json", "{}")],
+                Some("./base"),
+                "packages/cfg/base.json",
+                Some(ConfigGap::ChangedByFix),
+            ),
+            (
+                "field's folder default",
+                vec![("tsconfig.json", pkg), ("packages/cfg/tsconfig.json", "{}")],
+                Some("./base"),
+                "packages/cfg/base/tsconfig.json",
+                Some(ConfigGap::ChangedByFix),
+            ),
+            (
+                "no field",
+                vec![
+                    ("tsconfig.json", pkg),
+                    ("packages/cfg/tsconfig.json", "{}"),
+                    ("packages/cfg/base.json", "{}"),
+                ],
+                None,
+                "packages/cfg/base.json",
+                None,
+            ),
+            (
+                "field outside",
+                vec![("tsconfig.json", pkg), ("packages/cfg/tsconfig.json", "{}")],
+                Some("/etc/base.json"),
+                "x",
+                Some(ConfigGap::Unreadable),
+            ),
+            (
+                "field above the root",
+                vec![("tsconfig.json", pkg), ("packages/cfg/tsconfig.json", "{}")],
+                Some("../../../base.json"),
+                "x",
+                Some(ConfigGap::Unreadable),
+            ),
+            (
+                "field with a backslash",
+                vec![("tsconfig.json", pkg), ("packages/cfg/tsconfig.json", "{}")],
+                Some(".\\base.json"),
+                "x",
+                Some(ConfigGap::Unreadable),
+            ),
+        ];
+        for (name, files, field, changed, want) in rows {
+            let (got, _) = read_config(&files, &[changed], &[cfg(field)], usize::MAX);
+            assert_eq!(got.expect("in budget").0.gap, want, "{name}");
+        }
+        // The field's file is read, and so is `tsconfig.json`, the union
+        // (the latter first, as a discovered file of its own).
+        let files = [
+            ("tsconfig.json", pkg),
+            (
+                "packages/cfg/tsconfig.json",
+                r#"{"compilerOptions": {"baseUrl": "a"}}"#,
+            ),
+            (
+                "packages/cfg/base.json",
+                r#"{"compilerOptions": {"baseUrl": "b"}}"#,
+            ),
+        ];
+        let (got, log) = read_config(&files, &[], &[cfg(Some("./base.json"))], usize::MAX);
+        assert_eq!(
+            got.expect("in budget").0.base_urls,
+            ["packages/cfg/a", "packages/cfg/b"]
+        );
+        assert_eq!(
+            log,
+            [
+                "packages/cfg/tsconfig.json",
+                "tsconfig.json",
+                "packages/cfg/base.json"
+            ]
+        );
+    }
+
+    /// Review run 1 of PR #367, finding 2: an `extends` candidate beneath a
+    /// folder the base holds as a link is a tree-wide gap, read or not.
+    #[test]
+    fn extends_through_a_link_table() {
+        for (extends, link, want) in [
+            ("./shared/base.json", "shared", Some(ConfigGap::Unreadable)),
+            ("./shared/deep/base", "shared", Some(ConfigGap::Unreadable)),
+            (
+                "./shared/base.json",
+                "shared/base.json",
+                Some(ConfigGap::Unreadable),
+            ),
+            ("./shared/base.json", "other", None),
+            ("./shared/base.json", "shared2", None),
+        ] {
+            let text = format!(r#"{{"extends": "{extends}", "include": ["src"]}}"#);
+            let at = boneli_app::TreePath::parse(format!("app/{link}").as_bytes()).expect("path");
+            let tree = TreeFiles {
+                files: vec![RelativePath::parse("app/tsconfig.json").expect("path")],
+                others: vec![at.clone()],
+                links: vec![at],
+            };
+            let got = module_config(&tree, &[], &[], usize::MAX, |_: &RelativePath| {
+                Ok::<_, ()>(Some(text.clone().into_bytes()))
+            })
+            .expect("no error")
+            .expect("in budget")
+            .0;
+            assert_eq!(got.gap, want, "{extends} {link}");
+        }
+    }
+
+    /// Review run 1 of PR #367, finding 4: who gives the configuration its
+    /// `include` and `files` under `tsc`'s merge decides whether an
+    /// external base's gap is scoped. Checked against `tsc` 5.9.3: a later
+    /// `extends` entry's value replaces an earlier one's, the child's own
+    /// wins (an empty list too); `include` and `files` apart.
+    #[test]
+    fn external_base_setter_table() {
+        let ext = "extbase/tsconfig.json";
+        type Row<'a> = (&'a str, Vec<(&'a str, String)>, Option<ConfigGap>);
+        let rows: Vec<Row<'_>> = vec![
+            (
+                "tracked then external",
+                vec![
+                    (
+                        "app/tsconfig.json",
+                        format!(r#"{{"extends": ["./t.json", "{ext}"]}}"#),
+                    ),
+                    ("app/t.json", String::from(r#"{"include": ["src"]}"#)),
+                ],
+                Some(ConfigGap::ExternalBase),
+            ),
+            (
+                "external then tracked",
+                vec![
+                    (
+                        "app/tsconfig.json",
+                        format!(r#"{{"extends": ["{ext}", "./t.json"]}}"#),
+                    ),
+                    ("app/t.json", String::from(r#"{"include": ["src"]}"#)),
+                ],
+                None,
+            ),
+            (
+                "own over a later external",
+                vec![
+                    (
+                        "app/tsconfig.json",
+                        format!(r#"{{"extends": ["./t.json", "{ext}"], "include": []}}"#),
+                    ),
+                    ("app/t.json", String::from("{}")),
+                ],
+                None,
+            ),
+            (
+                "files from a later tracked entry",
+                vec![
+                    (
+                        "app/tsconfig.json",
+                        format!(r#"{{"extends": ["{ext}", "./t.json"]}}"#),
+                    ),
+                    ("app/t.json", String::from(r#"{"files": ["a.ts"]}"#)),
+                ],
+                None,
+            ),
+            (
+                "a later entry that sets nothing",
+                vec![
+                    (
+                        "app/tsconfig.json",
+                        String::from(r#"{"extends": ["./t.json", "./u.json"]}"#),
+                    ),
+                    (
+                        "app/t.json",
+                        format!(r#"{{"extends": "{ext}", "include": ["src"]}}"#),
+                    ),
+                    ("app/u.json", String::from("{}")),
+                ],
+                None,
+            ),
+            (
+                "a later entry over an external",
+                vec![
+                    (
+                        "app/tsconfig.json",
+                        String::from(r#"{"extends": ["./t.json", "./u.json"]}"#),
+                    ),
+                    ("app/t.json", String::from(r#"{"include": ["src"]}"#)),
+                    ("app/u.json", format!(r#"{{"extends": "{ext}"}}"#)),
+                ],
+                Some(ConfigGap::ExternalBase),
+            ),
+            (
+                "an external above the setter",
+                vec![
+                    (
+                        "app/tsconfig.json",
+                        String::from(r#"{"extends": "./t.json"}"#),
+                    ),
+                    (
+                        "app/t.json",
+                        format!(r#"{{"extends": "{ext}", "include": ["src"]}}"#),
+                    ),
+                ],
+                None,
+            ),
+        ];
+        for (name, files, want) in rows {
+            let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+            assert_eq!(gap_of(&files), want, "{name}");
+        }
+        // Package candidates that disagree: `@x/cfg` may be either file.
+        let manifests = [Manifest {
+            folder: String::from("packages/cfg"),
+            name: Some(String::from("@x/cfg")),
+            maps: vec![(String::new(), String::from("./main.json"))],
+            readable: true,
+            ..Manifest::default()
+        }];
+        for (main, want) in [
+            (r#"{"include": ["a"]}"#, None),
+            ("{}", Some(ConfigGap::ExternalBase)),
+        ] {
+            let files = [
+                (
+                    "app/tsconfig.json",
+                    r#"{"extends": ["extbase/tsconfig.json", "@x/cfg"]}"#,
+                ),
+                ("packages/cfg/tsconfig.json", r#"{"include": ["a"]}"#),
+                ("packages/cfg/main.json", main),
+            ];
+            let (got, _) = read_config(&files, &[], &manifests, usize::MAX);
+            assert_eq!(got.expect("in budget").0.gap, want, "{main}");
+        }
     }
 }

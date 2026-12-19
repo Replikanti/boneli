@@ -40,7 +40,10 @@
 //!   ([`takes_a_bare_package_name`]), is `DroppedUnplantable` too. Where
 //!   the typecheck reads TypeScript alone, a dropped JavaScript target is
 //!   walked as an `allowJs` conduit to the TypeScript files behind it,
-//!   which become dropped targets (ADR-101 D3). Then, while a slot is free,
+//!   which become dropped targets (ADR-101 D3); every probe pod of the fix
+//!   watches each conduit (its own bytes as the planted ones), and one
+//!   setup rewrote makes the typecheck after setup
+//!   `Unknown(DroppedUnplantable)`. Then, while a slot is free,
 //!   one unchanged importer of a changed file ([`first_importer`]); the
 //!   manifests, the configuration files, the dropped targets and conduits
 //!   and the scan read at most [`MAX_IMPORTER_READS`] files together.
@@ -427,15 +430,19 @@ enum Item {
 /// then, while a slot is free, one importer of a changed file found by
 /// [`first_importer`] with the reads left. The dropped targets are read
 /// even when no slot is free, since one of them makes the probe
-/// inconclusive. Gives the files, the dropped targets first, and how many
-/// of them are dropped targets.
+/// inconclusive. Gives the files, the dropped targets first, how many of
+/// them are dropped targets, and the `allowJs` conduits the walk read with
+/// their bytes, which every probe pod watches (review run 1 of PR #367,
+/// finding 6).
+#[allow(clippy::type_complexity)]
 fn unchanged_files<G: Git + ?Sized>(
     git: &G,
     fix: &Fix<'_>,
     runner: &[RelativePath],
     probed: &[CodeCheck],
     free: usize,
-) -> Result<Result<(Vec<FixPlace>, usize), UnknownCause>, JobFailure> {
+) -> Result<Result<(Vec<FixPlace>, usize, Vec<(RelativePath, Vec<u8>)>), UnknownCause>, JobFailure>
+{
     let changes = &fix.patch.changes;
     if takes_a_package_name(changes) {
         return Ok(Err(UnknownCause::DroppedUnplantable));
@@ -519,14 +526,14 @@ fn unchanged_files<G: Git + ?Sized>(
             config: &config,
         });
     let (pods, reads) = dropped_pods(&dropped.targets, free, bound, read, take, covered, conduits)?;
-    let mut out = match pods {
-        DroppedPods::Fit(out) => out,
+    let (mut out, walked) = match pods {
+        DroppedPods::Fit(out, walked) => (out, walked),
         DroppedPods::Over => return Ok(Err(UnknownCause::TooManyDropped)),
         DroppedPods::Unplantable => return Ok(Err(UnknownCause::DroppedUnplantable)),
     };
     let targets = out.len();
     if targets == free {
-        return Ok(Ok((out, targets)));
+        return Ok(Ok((out, targets, walked)));
     }
     let changed: Vec<RelativePath> = changes
         .iter()
@@ -547,7 +554,7 @@ fn unchanged_files<G: Git + ?Sized>(
     };
     let (importer, _reads) = first_importer(&candidates, fix.id, &changed, left, read, take)?;
     out.extend(importer);
-    Ok(Ok((out, targets)))
+    Ok(Ok((out, targets, walked)))
 }
 
 /// The per-fix probe of ADR-084 and ADR-091: the place pods, the unchanged
@@ -603,7 +610,7 @@ pub fn probe<G: Git + ?Sized, R: Replica + ?Sized>(
     // The unchanged files (D4), in the slots left free; dropped targets
     // that do not fit, or one the place rules refuse, make every probed
     // check inconclusive before any pod opens (D5).
-    let (unchanged, targets) = match unchanged_files(
+    let (unchanged, targets, walked) = match unchanged_files(
         git,
         fix,
         runner,
@@ -635,6 +642,29 @@ pub fn probe<G: Git + ?Sized, R: Replica + ?Sized>(
             }
         })
         .collect::<Result<_, _>>()?;
+    // Each pod also watches every `allowJs` conduit, its bytes as the
+    // planted ones: setup that rewrites one may lead the typecheck to other
+    // files than the walk derived (review run 1 of PR #367, finding 6).
+    let watched = |file: ProbeFile| -> Vec<ProbeFile> {
+        let watch: Vec<ProbeFile> = walked
+            .iter()
+            .filter(|(path, _)| *path != file.path)
+            .map(|(path, bytes)| ProbeFile {
+                path: path.clone(),
+                base: Some(bytes.clone()),
+                planted: bytes.clone(),
+            })
+            .collect();
+        core::iter::once(file).chain(watch).collect()
+    };
+    let mut conduit_rewritten = false;
+    let mut rewrote = |files: &[ProbeFile], runs: &PodRuns| {
+        conduit_rewritten |= runs.skipped.iter().any(|k| {
+            files
+                .get(*k)
+                .is_some_and(|f| walked.iter().any(|(path, _)| *path == f.path))
+        });
+    };
     let mut pods: Vec<(Item, PodRuns)> = Vec::new();
     for (n, i) in sampled.iter().enumerate() {
         let place = &places[*i];
@@ -643,6 +673,7 @@ pub fn probe<G: Git + ?Sized, R: Replica + ?Sized>(
             base: fix_bytes[*i].clone(),
             planted: planted_with(&place.content, &place.checks).into_bytes(),
         };
+        let files = watched(file);
         let runs = probe_pod(
             git,
             replica,
@@ -651,8 +682,9 @@ pub fn probe<G: Git + ?Sized, R: Replica + ?Sized>(
             "the fix",
             &format!("P{}", n + 1),
             &declared,
-            &[file],
+            &files,
         )?;
+        rewrote(&files, &runs);
         pods.push((Item::Place(*i), runs));
     }
     for (n, u) in unchanged.iter().enumerate() {
@@ -661,6 +693,7 @@ pub fn probe<G: Git + ?Sized, R: Replica + ?Sized>(
             base: Some(u.content.clone().into_bytes()),
             planted: planted_with(&u.content, &u.checks).into_bytes(),
         };
+        let files = watched(file);
         let runs = probe_pod(
             git,
             replica,
@@ -669,8 +702,9 @@ pub fn probe<G: Git + ?Sized, R: Replica + ?Sized>(
             "the fix",
             &format!("U{}", n + 1),
             &declared,
-            &[file],
+            &files,
         )?;
+        rewrote(&files, &runs);
         pods.push((Item::Unchanged(n), runs));
     }
     let checks_of = |item: Item| match item {
@@ -714,6 +748,11 @@ pub fn probe<G: Git + ?Sized, R: Replica + ?Sized>(
                     unchanged_runs.push(seen);
                 }
             }
+        }
+        // A conduit setup rewrote in a pod: the typecheck after setup may
+        // read other files than the walk derived (ADR-101 D3).
+        if check == CodeCheck::Typecheck && after_setup(check) && conduit_rewritten {
+            dropped_setup_changed = true;
         }
         evidence.push((
             *probed,

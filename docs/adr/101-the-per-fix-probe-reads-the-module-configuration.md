@@ -87,9 +87,15 @@ reproduction test, a script, so in the gates the configuration is read
 for every fix.
 
 - **`extends`** (a string or an array): a relative path as written, else
-  with `.json` appended (as `tsc` 5.9.3); a package name through the
-  manifests of that name (`<folder>/<rest>`, the same with `.json`,
-  `<folder>/tsconfig.json` for the bare name, and the manifest's maps).
+  with `.json` appended (as `tsc` 5.9.3: the written path wins when that
+  file exists); a package name through the manifests of that name
+  (`<folder>/<rest>`, the same with `.json`, the manifest's maps, and for
+  the bare name the file the manifest's `tsconfig` field names, with
+  `.json` and `/tsconfig.json` too when it has no `.json` end, then
+  `<folder>/tsconfig.json`: `tsc`'s configuration lookup reads that field
+  and falls back to the default, so the union holds both; review run 1 of
+  PR #367). A package's candidates are a union: every tracked one is
+  read.
   **`references[].path`**: the file when it ends in `.json`, else the
   folder's `tsconfig.json`; each referenced file is read as a
   configuration of its own.
@@ -116,8 +122,15 @@ for every fix.
   it). `tsc` puts no empty capture into a target: the target keeps its
   `*` as written, so an empty capture gives both spellings. Nothing is
   ever taken away, so no target ADR-091's rules find is lost. A `#`
-  specifier that maps to no tracked file, or that a manifest the probe
-  could not read may map, stays unnamed and `Unknown`.
+  specifier the `imports` fields map to a tracked file is named; one that
+  maps to none, or that a manifest the probe could not read may map,
+  stays unnamed and `Unknown`. A `paths` or `baseUrl` hit adds its files
+  but names nothing ADR-091's rules leave unnamed (review run 1 of PR
+  #367): the union cannot tell which programs compile the importer, and
+  a program whose configuration lacks that entry resolves the specifier
+  by the rules, to a file they cannot name, such as one setup generates
+  (known limit 3). A specifier the rules name, or call external, stays
+  named.
 - **Shadowing.** An added file at one target of a `paths` entry, with
   capture `w`, shadows the base files at every other target with `w`
   (either order of precedence, as ADR-091 D4 takes for folder
@@ -134,7 +147,16 @@ for every fix.
   with two or more folders, `moduleSuffixes` with an entry other than
   `""`, a closure file the fix changes or removes (a fix cannot change a
   discovered configuration, the code-check name rule refuses it, but an
-  `extends` target may have any name), and an unreadable configuration:
+  `extends` target may have any name), a change at an `extends` candidate
+  `tsc` looks at (review run 1 of PR #367: for a relative path the
+  candidates up to and including the one the base resolves to, both when
+  it resolves to none, so an added `base` ahead of a tracked `base.json`
+  counts; for a package name every candidate; a folder above one counts
+  too, as a link added there leads `tsc` elsewhere), an `extends`
+  candidate beneath a folder the base holds as a link (`tsc` follows the
+  link to a file the probe does not read and the fix may edit; the probe
+  does not follow links), a `tsconfig` field that names nothing of the
+  tree, and an unreadable configuration:
   a file missing, over the size bound, not parsable, not an object,
   reached again by a cycle, an option (`include` and `files` among
   them) of the wrong type, a `paths` key or target with two `*`, or a
@@ -145,16 +167,25 @@ for every fix.
   path; STOP 2). `tsc` takes `include` and `files` from the child when
   the child sets them, each apart, and every other option from the
   base when the child does not set it; a child's `paths` replaces the
-  base's whole, and so does its `baseUrl`. So the base can still give
-  `rootDirs`, `moduleSuffixes`, `baseUrl`, `paths` where the child sets
-  none, and the module rules of every file the configuration compiles,
-  and it can name what it compiles only where the child's closure (the
-  configuration and the tracked files of its `extends` chain) sets
-  neither `include` nor `files`. The gap is therefore:
-  - **tree-wide** where that closure sets neither, or where one of its
-    `include` or `files` values cannot be bounded (absolute, a scheme
-    or a drive, a `\`, which `tsc` reads as `/`, a climb above the
-    root, or a `..` after a wildcard, which can lead anywhere);
+  base's whole, and so does its `baseUrl`. An `extends` array is applied
+  in order, so a later entry's `include` or `files` replaces an earlier
+  one's, and the child's own value wins over all (an empty list too;
+  `applyExtendedConfig`, checked on `tsc` 5.9.3 in review run 1 of PR
+  #367). So the base can still give `rootDirs`, `moduleSuffixes`,
+  `baseUrl`, `paths` where the child sets none, and the module rules of
+  every file the configuration compiles, and it can name what it
+  compiles unless a file the probe read gives the configuration its
+  `include` or its `files` under that merge: the child itself, or an
+  `extends` entry after every external one on its path, by the same rule
+  recursively (an entry whose package candidates disagree counts as
+  external). The gap is therefore:
+  - **tree-wide** where no read file gives the configuration its
+    `include` or its `files` (an external base later in an array
+    replaces the tracked `include` before it; review run 1 of PR #367,
+    finding 4), or where one of the closure's `include` or `files`
+    values cannot be bounded (absolute, a scheme or a drive, a `\`,
+    which `tsc` reads as `/`, a climb above the root, or a `..` after a
+    wildcard, which can lead anywhere);
   - else **scoped**: its scope is the configuration's folder and, for
     every `include` and `files` value of the closure, taken from the
     folder of the file that sets it (`${configDir}` the
@@ -205,6 +236,20 @@ specifier in a conduit, or a conduit that is not UTF-8, is
 reached, is `Over`. Targets keep ascending path order. In a tree where
 the typecheck reads JavaScript too, the `.js` target carries the type
 plant itself and no walk is needed.
+
+The walk reads a conduit's tracked bytes; setup may rewrite it in a pod,
+and then the files the typecheck reaches through it are not the ones the
+walk derived (review run 1 of PR #367, finding 6). So every probe pod of
+the fix, place and unchanged alike, also gets each conduit the walk read
+as a `ProbeFile` whose planted bytes are its own: the adapter writes them
+around the check runs as any other and names the conduit in `skipped`
+when setup left other bytes there. A conduit so named in any pod makes
+the typecheck, when it runs after setup, `Unknown(DroppedUnplantable)`,
+row 2b of D2, also for a conduit that reached no file or that no probed
+check covers. No port changes: a planted file equal to its base is a
+file the contract already writes and compares. The cost is the
+adapter's writes and read-backs of each conduit in each pod; none of the
+300 measured fixes walks a conduit (Record).
 
 ### D4. The budget
 
@@ -279,10 +324,11 @@ folders, where even a `TS2307` line would say nothing.
   can make it `TooManyDropped`, never a pass.
 - **Known limits.**
   1. Every fix on a base with `rootDirs`, a `moduleSuffixes` entry, an
-     unreadable configuration or an external `extends` under a closure
-     without its own `include` or `files` is inconclusive (decision 2),
-     wherever in the tree that configuration sits. On Cal.diy's history
-     that is none of the 300 parents.
+     unreadable configuration, an `extends` through a linked folder or an
+     external `extends` where no read file gives the configuration its
+     `include` or `files` is inconclusive (decision 2), wherever in the
+     tree that configuration sits. On Cal.diy's history that is none of
+     the 300 parents.
   2. A scoped gap trusts that the configuration compiles nothing outside
      its scope under the base's options, and that the base adds no
      folder to its module rules. It can: a file outside that a file
@@ -297,7 +343,8 @@ folders, where even a `TS2307` line would say nothing.
      and `companion/tsconfig.json` sets its own `baseUrl` and `paths`,
      which replace the base's; whether `expo/tsconfig.base` sets
      `rootDirs` or `files` is not read (an npm file, never fetched).
-  3. What ADR-091 known limit 6 names beyond the configuration stays:
+  3. What ADR-091 known limit 6 names beyond the configuration stays
+     (a configuration's hit names none of these, D1):
      a specifier written with an escape, a file loaded by `///
      <reference path>` (4 at Cal.diy's pinned commit, 2 of them to one
      tracked declaration file) or through a link the fix replaces, and
@@ -343,6 +390,18 @@ or under 17; it gave 15 (Record).
 
 ## Record
 
+**`tsc` checks of review run 1 of PR #367** (TypeScript 5.9.3,
+`--listFilesOnly` on scratch fixtures, 10 of 10 as now modelled): an
+`extends` of `./base` takes `base` over a tracked `base.json` once it
+exists; an `extends` through a linked folder is followed, and that
+file's `exclude` applies; a package's `tsconfig` field names the file a
+bare-name `extends` reads, the default `tsconfig.json` when the field's
+file is missing, and the field with `.json` when written without; an
+external base after a tracked file in an `extends` array replaces its
+`include`, and a tracked file after an external one wins; an extended
+`files` applies when the child sets only `include` (known limit 2); an
+empty own `include` wins over an extended one.
+
 **`tsc` checks** (TypeScript 5.9.3, Cal.diy's, `--listFiles` and
 `--traceResolution` on scratch fixtures, `moduleResolution` `bundler`;
 15 of 15 as modelled): a `paths` key that maps a declared workspace
@@ -374,6 +433,11 @@ a file outside `companion/` by a relative specifier or names a
 workspace package (a scan of every import line of its scripts against
 the names of the tracked manifests outside it). None of the 300 drops a `.js` target, so no
 fix walks a conduit. The most reads one fix makes before the scan: 186.
+After review run 1 of PR #367 (finding 1 to 6 closed, rebased on
+`main` at `b6ff742e`): 15, the same 15 commits, every column of the
+harness's output equal to the run before; no parent extends through a
+link, through a `tsconfig` field or with an external base later in an
+array, and no fix adds a file at an `extends` candidate.
 Case 2 costs nothing on Cal.diy (derived): its replica acceptance
 requires setup to write runner paths only, and a dropped target at a
 runner path is refused by the place rules already.
@@ -388,6 +452,30 @@ nothing `Unknown`, the reading ended at a scoped gap, the walk's control
 outside the scope `Unknown`), 3 passed there and pin what stays
 (`Unknown` inside a scope, tree-wide without a bounded `include`, the
 other gaps tree-wide).
+
+**Review run 1 of PR #367.** Six gate-level tests, one per finding,
+were written first and failed on the reviewed head (each a `Pass` where
+`Unknown` was due): `added_extends_candidate_is_unknown`,
+`extends_through_a_linked_folder_is_unknown`,
+`package_tsconfig_field_is_read`,
+`external_base_later_in_an_extends_array_is_tree_wide`,
+`config_hit_keeps_an_unnamed_rule`, `setup_rewritten_conduit_is_unknown`;
+unit tables `extends_candidates_changed_table`,
+`extends_through_a_link_table`, `external_base_setter_table`,
+`config_hit_keeps_the_rules_unnamed`, `manifest_tsconfig_field` and the
+conduit list in `conduit_walk_table`. Mutants, 13 of 13 killed: only
+the taken candidate checked (`added_extends_candidate_is_unknown`), the
+package union unchecked and the folder above not counted
+(`extends_candidates_changed_table`), no link check
+(`extends_through_a_linked_folder_is_unknown`), the `tsconfig` field
+ignored or not widened without `.json`
+(`package_tsconfig_field_is_read`), any closure setter bounding, the
+array taken in written order
+(`external_base_later_in_an_extends_array_is_tree_wide`), disagreeing
+package candidates taken as agreeing (`external_base_setter_table`), a
+configuration hit naming (`config_hit_keeps_an_unnamed_rule`), the
+conduit rewrite ignored, no watch files, no conduits returned
+(`setup_rewritten_conduit_is_unknown`).
 
 **Mutants** (hand-applied, 22 of 22 killed, each by the named test):
 no `paths` targets in `resolve_import` (`resolve_import_reads_paths_table`,

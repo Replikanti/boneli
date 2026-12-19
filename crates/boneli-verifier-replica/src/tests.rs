@@ -100,6 +100,10 @@ struct GitFaults {
     /// The same, only for the patch to the checkout with this id
     /// (`checkout-2` is the test's tree, `checkout-3` the fix's).
     patch_to: BTreeMap<String, Result<Result<Patch, UnreadablePath>, GitError>>,
+    /// Paths `files` lists as links of every tree beside `MemoryGit`'s
+    /// files (review run 1 of PR #367: a base link the configuration
+    /// resolves through).
+    others: Vec<TreePath>,
 }
 
 /// `MemoryGit` that records every call and can fail or answer otherwise.
@@ -157,7 +161,13 @@ impl Git for TestGit {
         self.record(format!("files {}", checkout.as_str()));
         match &self.faults.files {
             Some(e) => Err(e.clone()),
-            None => self.inner.files(checkout),
+            None => self.inner.files(checkout).map(|mut tree| {
+                tree.others.extend(self.faults.others.iter().cloned());
+                tree.others.sort();
+                tree.links.extend(self.faults.others.iter().cloned());
+                tree.links.sort();
+                tree
+            }),
         }
     }
 
@@ -7763,13 +7773,16 @@ fn probes(calls: &[Call]) -> Vec<(Vec<u8>, Vec<ProbeFile>)> {
         .collect()
 }
 
-/// The paths each probe call planted, in order.
+/// The paths each probe call planted, in order: not the `allowJs`
+/// conduits a pod only watches, whose planted bytes are their own (review
+/// run 1 of PR #367, finding 6).
 fn probe_paths(calls: &[Call]) -> Vec<Vec<String>> {
     probes(calls)
         .iter()
         .map(|(_, files)| {
             files
                 .iter()
+                .filter(|f| f.base.as_ref() != Some(&f.planted))
                 .map(|f| String::from(f.path.as_str()))
                 .collect()
         })
@@ -11465,5 +11478,272 @@ fn repaired_import_stays_unknown() {
         );
         assert_ne!(outcome, GateOutcome::Pass);
         assert!(probe_paths(&calls).is_empty());
+    }
+}
+
+// ------------------------------------- Review run 1 of PR #367 (#347) ---
+
+/// Review run 1 of PR #367, finding 1: `tsc` takes an `extends` path as
+/// written when that file exists, before the same with `.json` (5.9.3,
+/// `getExtendsConfigPath`). A fix that adds a file at a candidate up to
+/// and including the one the base resolves to, or at any candidate where
+/// the base resolves to none, changes the configuration: tree-wide
+/// `Unknown`. Before, the probe read `shared/ts.json` and passed.
+#[test]
+fn added_extends_candidate_is_unknown() {
+    type Holding<'a> = (&'static str, &'a [u8]);
+    let config: &[u8] = br#"{"compilerOptions": {"strict": true}, "exclude": ["lib/a.js"]}"#;
+    let cases: [(&str, Vec<Holding<'_>>, &'static str); 3] = [
+        (
+            "the written path before a tracked .json",
+            vec![
+                ("tsconfig.json", br#"{"extends": "./shared/ts"}"#),
+                (
+                    "shared/ts.json",
+                    br#"{"compilerOptions": {"strict": true}}"#,
+                ),
+            ],
+            "shared/ts",
+        ),
+        (
+            "the .json of an external base under a scope",
+            vec![(
+                "companion/tsconfig.json",
+                br#"{"extends": "./gen/base", "include": ["src"]}"#,
+            )],
+            "companion/gen/base.json",
+        ),
+        (
+            "the written path of an external base under a scope",
+            vec![(
+                "companion/tsconfig.json",
+                br#"{"extends": "./gen/base", "include": ["src"]}"#,
+            )],
+            "companion/gen/base",
+        ),
+    ];
+    for (name, mut holding, added) in cases {
+        holding.extend(HOLD_A);
+        let mut fix = DROP_A.to_vec();
+        fix.push((added, Some(config)));
+        assert_unknown(&gate_347(&holding, &fix), name);
+    }
+    // Control: a fix that adds the `.json` after a tracked written path
+    // changes nothing `tsc` reads.
+    let mut holding: Vec<(&'static str, &[u8])> = vec![
+        ("tsconfig.json", br#"{"extends": "./shared/ts"}"#),
+        ("shared/ts", br#"{"compilerOptions": {"strict": true}}"#),
+    ];
+    holding.extend(HOLD_A);
+    let mut fix = DROP_A.to_vec();
+    fix.push(("shared/ts.json", Some(config)));
+    let (checks, outcome, calls) = probed(&gate_347(&holding, &fix), |r| r);
+    assert_eq!((checks.lint, checks.typecheck), (passed(1), passed(1)));
+    assert_eq!(outcome, GateOutcome::Pass);
+    assert_eq!(probe_paths(&calls), pods_of(&["lib/x.js", "lib/a.js"]));
+}
+
+/// Review run 1 of PR #367, finding 2: an `extends` through a folder the
+/// base holds as a link. `tsc` follows the link and reads a tracked file
+/// the fix may edit; the probe does not follow links, so it is a tree-wide
+/// gap (`Unknown`), also for a drop outside the configuration's folder.
+/// Before, the base counted as external, the gap was scoped to `app/`, and
+/// the fix that edits `config/base.json` passed.
+#[test]
+fn extends_through_a_linked_folder_is_unknown() {
+    for edit in [true, false] {
+        let mut holding: Vec<(&'static str, &[u8])> = vec![
+            (
+                "app/tsconfig.json",
+                br#"{"extends": "./shared/base.json", "include": ["src"]}"#,
+            ),
+            (
+                "config/base.json",
+                br#"{"compilerOptions": {"strict": true}}"#,
+            ),
+        ];
+        holding.extend(HOLD_A);
+        let mut fix = DROP_A.to_vec();
+        if edit {
+            fix.push((
+                "config/base.json",
+                Some(br#"{"compilerOptions": {"strict": true}, "exclude": ["../src/a.ts"]}"#),
+            ));
+        }
+        let gate = gate_347(&holding, &fix);
+        let mut git = gate.git();
+        git.faults.others = vec![TreePath::parse(b"app/shared").expect("tree path")];
+        let (got, v) = gate.verify_on(git, gate.replica().checking(&BOTH));
+        let checks = got.unwrap_or_else(|e| panic!("observed: {e}"));
+        assert_eq!(
+            (checks.lint, checks.typecheck),
+            (DROPPED_UNPLANTABLE, DROPPED_UNPLANTABLE),
+            "edit {edit}"
+        );
+        assert_ne!(fix_gate(&checks), GateOutcome::Pass, "edit {edit}");
+        assert!(probe_paths(&v.replica.calls()).is_empty(), "edit {edit}");
+    }
+}
+
+/// Review run 1 of PR #367, finding 3: a package `extends` reads the file
+/// the package's `tsconfig` field names (`tsc` 5.9.3 in a configuration
+/// lookup: `base.json`, not `tsconfig.json`), so a fix that edits it
+/// changes the configuration: `Unknown`. Before, the probe read
+/// `tsconfig.json` and the edit passed. A field without `.json` names the
+/// file with it too.
+#[test]
+fn package_tsconfig_field_is_read() {
+    for field in [
+        &br#"{"name": "@x/cfg", "tsconfig": "./base.json"}"#[..],
+        br#"{"name": "@x/cfg", "tsconfig": "./base"}"#,
+    ] {
+        let mut holding: Vec<(&'static str, &[u8])> = vec![
+            ("packages/cfg/package.json", field),
+            ("packages/cfg/tsconfig.json", br#"{"compilerOptions": {}}"#),
+            ("packages/cfg/base.json", br#"{"compilerOptions": {}}"#),
+            (
+                "app/tsconfig.json",
+                br#"{"extends": "@x/cfg", "include": ["src"]}"#,
+            ),
+        ];
+        holding.extend(HOLD_A);
+        let mut fix = DROP_A.to_vec();
+        fix.push((
+            "packages/cfg/base.json",
+            Some(br#"{"compilerOptions": {}, "exclude": ["../../app/src/a.ts"]}"#),
+        ));
+        assert_unknown(&gate_347(&holding, &fix), &String::from_utf8_lossy(field));
+    }
+}
+
+/// Review run 1 of PR #367, finding 4: `tsc` applies an `extends` array in
+/// order, so an external base after the tracked file that sets `include`
+/// replaces that `include`; nothing then bounds what the configuration
+/// compiles, and the gap is tree-wide (`Unknown` for a drop outside
+/// `app/`). With the tracked file last, its `include` wins and the gap
+/// stays scoped to `app/` (control, passes). The same through a tracked
+/// file that extends the external base.
+#[test]
+fn external_base_later_in_an_extends_array_is_tree_wide() {
+    for (extends, scoped) in [
+        (
+            &br#"{"extends": ["./t.json", "extbase/tsconfig.json"]}"#[..],
+            false,
+        ),
+        (
+            br#"{"extends": ["extbase/tsconfig.json", "./t.json"]}"#,
+            true,
+        ),
+        (br#"{"extends": ["./u.json", "./t.json"]}"#, true),
+        (br#"{"extends": ["./t.json", "./u.json"]}"#, false),
+    ] {
+        let mut holding: Vec<(&'static str, &[u8])> = vec![
+            ("app/tsconfig.json", extends),
+            ("app/t.json", br#"{"include": ["src"]}"#),
+            ("app/u.json", br#"{"extends": "extbase/tsconfig.json"}"#),
+        ];
+        holding.extend(HOLD_A);
+        let gate = gate_347(&holding, &DROP_A);
+        let name = String::from_utf8_lossy(extends);
+        if scoped {
+            let (checks, outcome, calls) = probed(&gate, |r| r);
+            assert_eq!(
+                (checks.lint, checks.typecheck),
+                (passed(1), passed(1)),
+                "{name}"
+            );
+            assert_eq!(outcome, GateOutcome::Pass, "{name}");
+            assert_eq!(
+                probe_paths(&calls),
+                pods_of(&["lib/x.js", "lib/a.js"]),
+                "{name}"
+            );
+        } else {
+            assert_unknown(&gate, &name);
+        }
+    }
+}
+
+/// Review run 1 of PR #367, finding 5: a specifier the rules call the
+/// repository's own and naming no file (`@acme/db/enums`, a subpath setup
+/// generates) stays unnamed when one configuration's `paths` maps it to a
+/// tracked file: a program without that entry resolves it through the
+/// package, to the generated file (ADR-101 known limit 3). Before, the
+/// configuration's hit named it and the fix passed over the mapped file's
+/// pod.
+#[test]
+fn config_hit_keeps_an_unnamed_rule() {
+    let holding: Vec<(&'static str, &[u8])> = vec![
+        (
+            "packages/db/package.json",
+            br#"{"name": "@acme/db", "main": "./index.ts"}"#,
+        ),
+        ("packages/db/index.ts", TS_X),
+        ("packages/db/src/enums.ts", TS_X),
+        (
+            "packages/other/tsconfig.json",
+            br#"{"compilerOptions": {"paths": {"@acme/db/*": ["../db/src/*"]}}}"#,
+        ),
+        (
+            "apps/web/x.ts",
+            b"import { n } from '@acme/db/enums';\nexport const m = n;\n",
+        ),
+    ];
+    let gate = gate_347(
+        &holding,
+        &[("apps/web/x.ts", Some(b"export const m = 1;\n"))],
+    );
+    assert_unknown(&gate, "@acme/db/enums");
+}
+
+/// Review run 1 of PR #367, finding 6: setup rewrites an `allowJs` conduit
+/// (`lib/x.js`), so the TypeScript files it imports in the pod are not the
+/// ones the walk derived from its tracked bytes; the typecheck, after
+/// setup, is `Unknown(DroppedUnplantable)` as for a dropped target setup
+/// changed (ADR-101 D2), also when the conduit reached no file. Every
+/// probe pod watches each conduit with its own bytes as the planted ones.
+/// The lint, before setup, is unaffected. Before, both passed.
+#[test]
+fn setup_rewritten_conduit_is_unknown() {
+    for (x_js, extra) in [
+        (
+            &b"import { f } from './y';\nexport const n = f();\n"[..],
+            &[("lib/y.ts", Y)][..],
+        ),
+        (b"import React from 'react';\nexport const n = 1;\n", &[]),
+    ] {
+        let x_js: &'static [u8] = Box::leak(x_js.to_vec().into_boxed_slice());
+        let gate = conduit_gate(x_js, extra);
+        let (checks, outcome, calls) = probed(&gate, |mut r| {
+            r.probe.setup_changes.push((gate.f(), "lib/x.js"));
+            r
+        });
+        let name = String::from_utf8_lossy(x_js);
+        assert_eq!(
+            (checks.lint, checks.typecheck),
+            (passed(1), DROPPED_UNPLANTABLE),
+            "{name}"
+        );
+        assert_eq!(
+            outcome,
+            GateOutcome::Fail(GateFailure::FixCheckInconclusive(FixCheck::Typecheck)),
+            "{name}"
+        );
+        // The conduit is watched in every pod of the fix.
+        for (_, files) in probes(&calls).iter().filter(|(w, _)| *w == gate.f()) {
+            let watch = files.iter().find(|f| f.path.as_str() == "lib/x.js");
+            assert!(
+                watch.is_some_and(|f| f.base.as_deref() == Some(x_js)),
+                "{name}: {files:?}"
+            );
+        }
+        // Without the rewrite the same fix passes.
+        let (checks, outcome, _) = probed(&gate, |r| r);
+        assert_eq!(
+            (checks.lint, checks.typecheck),
+            (passed(1), passed(1)),
+            "{name}"
+        );
+        assert_eq!(outcome, GateOutcome::Pass, "{name}");
     }
 }

@@ -1,6 +1,7 @@
 //! The base's tracked `package.json` files as the per-fix probe resolves
 //! package names through them (ADR-091, D4; review run 3 of PR #336) and
-//! Node subpath imports through their `imports` field (#347, ADR-101 D1).
+//! Node subpath imports through their `imports` field (#347, ADR-101 D1),
+//! and the `tsconfig` field a configuration `extends` of a package reads.
 
 use boneli_app::check_probe::{MAX_PLACE_BYTES, Manifest};
 use boneli_json::{Limits, MAX_DEPTH, Value, parse};
@@ -72,6 +73,10 @@ pub(crate) fn manifest(folder: &str, bytes: Option<&[u8]>) -> Manifest {
         maps,
         declares,
         imports,
+        tsconfig: root
+            .get("tsconfig")
+            .and_then(Value::as_str)
+            .map(String::from),
         readable: true,
         ..unreadable
     }
@@ -135,6 +140,18 @@ mod tests {
         ] {
             assert_eq!(maps(text), pairs(want), "{text}");
         }
+    }
+
+    /// The `tsconfig` field, a string only (review run 1 of PR #367).
+    #[test]
+    fn manifest_tsconfig_field() {
+        let field = |text: &str| manifest("p", Some(text.as_bytes())).tsconfig;
+        assert_eq!(
+            field(r#"{"tsconfig":"./base.json"}"#).as_deref(),
+            Some("./base.json")
+        );
+        assert_eq!(field(r#"{"tsconfig":1}"#), None);
+        assert_eq!(field("{}"), None);
     }
 
     /// Node subpath imports (#347, ADR-101 D1): `#` keys only, every

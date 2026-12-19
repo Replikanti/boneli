@@ -1453,6 +1453,10 @@ pub struct Manifest {
     /// and with at most one `*`, with every string of its value, a target
     /// in its folder that may hold the key's `*`.
     pub imports: Vec<(String, String)>,
+    /// Its `tsconfig` field, when a string (review run 1 of PR #367): the
+    /// file a configuration `extends` of the bare package name reads,
+    /// ahead of `tsconfig.json` (`tsc` 5.9.3, a configuration lookup).
+    pub tsconfig: Option<String>,
     /// It was read whole. One that was not may name any package, so no
     /// package counts as external then.
     pub readable: bool,
@@ -1502,7 +1506,10 @@ pub enum ConfigGap {
     /// closure is a link, a gitlink or an uncitable path, missing, over
     /// [`MAX_PLACE_BYTES`], no JSON object after its comments and trailing
     /// commas are removed, reached by a cycle, an option or an `include` or
-    /// `files` of the wrong type; or a `paths` key holds two `*`.
+    /// `files` of the wrong type; or a `paths` key holds two `*`; an
+    /// `extends` candidate lies beneath a link of the base, which `tsc`
+    /// follows and the probe does not, or a package's `tsconfig` field
+    /// names nothing of the tree (review run 1 of PR #367).
     Unreadable,
     /// An `extends` that names no tracked file (an external base, #347
     /// STOP 2): its options are not what the probe read. Tree-wide unless
@@ -1516,8 +1523,11 @@ pub enum ConfigGap {
     /// `moduleSuffixes` with an entry other than `""`: an import may load
     /// `a.ios.ts` for `./a`, which the probe does not model.
     ModuleSuffixes,
-    /// The fix changes or removes a file of a closure, so the
-    /// configuration it is checked under is not the one the probe read.
+    /// The fix changes or removes a file of a closure, or adds or changes
+    /// a file at an `extends` candidate `tsc` looks at (a relative path's
+    /// up to the one it takes, a package's any, or a folder above one;
+    /// review run 1 of PR #367), so the configuration it is checked under
+    /// is not the one the probe read.
     ChangedByFix,
 }
 
@@ -1539,9 +1549,9 @@ pub struct ModuleConfig {
     /// Why what was read cannot be relied on anywhere in the tree, if it
     /// cannot.
     pub gap: Option<ConfigGap>,
-    /// The scopes of the [`ConfigGap::ExternalBase`] gaps whose
-    /// configuration's own closure sets `include` or `files` (#347 STOP 2,
-    /// ADR-101 D1): paths from the root, empty for the root, each a folder
+    /// The scopes of the [`ConfigGap::ExternalBase`] gaps where a file the
+    /// probe read gives the configuration its `include` or `files` under
+    /// `tsc`'s merge (#347 STOP 2, ADR-101 D1): paths from the root, empty for the root, each a folder
     /// or a file at or beneath which that configuration may compile a file
     /// under options the probe did not read. A fix is inconclusive when it
     /// drops an import in a file there, adds a script or a link there, or
@@ -1662,9 +1672,13 @@ fn at_path<'f>(
 /// `paths` entry maps it to, at it under each `baseUrl`, and, for a
 /// subpath import, at what the `imports` field of each manifest at or
 /// above the importer's folder maps it to (Node takes the nearest; the
-/// union holds it). A specifier one of these names is named. A subpath
-/// import under a manifest that could not be read is never named, as that
-/// manifest may map it anywhere.
+/// union holds it). A subpath import the `imports` fields name is named;
+/// one under a manifest that could not be read never is, as that manifest
+/// may map it anywhere. A `paths` or `baseUrl` hit names nothing the rules
+/// left unnamed (review run 1 of PR #367, finding 5): the union cannot
+/// tell which programs compile the importer, and one whose configuration
+/// lacks that entry resolves the specifier by the rules, to a file they
+/// cannot name (one setup generates, ADR-101 known limit 3).
 fn resolve_import<'f>(
     importer: &str,
     spec: &str,
@@ -1685,14 +1699,22 @@ fn resolve_import<'f>(
     let scope = manifests
         .iter()
         .filter(|m| m.folder.is_empty() || at_or_beneath(folder, &m.folder));
+    let mut imported: Vec<String> = Vec::new();
     if subpath {
         for m in scope.clone() {
-            paths.extend(m.imported(spec));
+            imported.extend(m.imported(spec));
         }
     }
-    for path in paths.iter().filter(|p| !p.is_empty()) {
+    for (path, names) in paths
+        .iter()
+        .map(|p| (p, false))
+        .chain(imported.iter().map(|p| (p, true)))
+    {
+        if path.is_empty() {
+            continue;
+        }
         for file in at_path(path, files, manifests) {
-            named = true;
+            named |= names;
             if !found.contains(&file) {
                 found.push(file);
             }
@@ -2027,8 +2049,10 @@ pub fn first_importer<E>(
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DroppedPods {
     /// Every dropped target of a probed check's family, in the order
-    /// given.
-    Fit(Vec<FixPlace>),
+    /// given, and every `allowJs` conduit the walk read with the bytes it
+    /// read, in the order read (review run 1 of PR #367, finding 6): each
+    /// probe pod watches them, as setup may rewrite one.
+    Fit(Vec<FixPlace>, Vec<(RelativePath, Vec<u8>)>),
     /// More of them than the free slots, or the read bound ended before
     /// every target was read: the probe cannot show that the checks read
     /// each, so it is inconclusive.
@@ -2081,7 +2105,8 @@ pub struct Conduits<'a> {
 /// is [`DroppedPods::Unplantable`]: what it reaches is unknown; so is a
 /// file it reaches in a scope of [`ModuleConfig::gap_scopes`], as a
 /// dropped target there is in [`dropped_targets`]. Every read of the walk
-/// counts against `bound`.
+/// counts against `bound`. The conduits come back with their bytes, so
+/// the probe can tell whether setup rewrote one in a pod.
 #[allow(clippy::too_many_arguments)]
 pub fn dropped_pods<E>(
     dropped: &[RelativePath],
@@ -2096,6 +2121,7 @@ pub fn dropped_pods<E>(
     // The bytes each conduit read gave, so no file is read twice.
     let mut read_once: Vec<(RelativePath, Option<Vec<u8>>)> = Vec::new();
     let mut targets: Vec<RelativePath> = dropped.to_vec();
+    let mut walked: Vec<(RelativePath, Vec<u8>)> = Vec::new();
     if let Some(walk) = conduits {
         let javascript = |p: &RelativePath| has_extension(p.as_str(), &JAVASCRIPT_EXTENSIONS);
         let mut queue: Vec<RelativePath> =
@@ -2116,6 +2142,7 @@ pub fn dropped_pods<E>(
             let Some(text) = text else {
                 return Ok((DroppedPods::Unplantable, reads));
             };
+            walked.push((conduit.clone(), text.clone().into_bytes()));
             for spec in import_specifiers(&text) {
                 let (found, named) = resolve_import(
                     conduit.as_str(),
@@ -2173,7 +2200,7 @@ pub fn dropped_pods<E>(
         }
         out.push(place);
     }
-    Ok((DroppedPods::Fit(out), reads))
+    Ok((DroppedPods::Fit(out, walked), reads))
 }
 
 /// The typecheck's extension family in `fix_tree` (ADR-084, D1):
@@ -4139,7 +4166,7 @@ mod tests {
         // a and d take the rules; c is no family file and is not read.
         let (pods, reads) =
             dropped_pods(&dropped, 2, 10, read, take, covered, None).expect("no error");
-        let DroppedPods::Fit(got) = pods else {
+        let DroppedPods::Fit(got, _) = pods else {
             panic!("fits")
         };
         assert_eq!(
@@ -4164,12 +4191,12 @@ mod tests {
         // Exactly the bound: fits.
         assert!(matches!(
             dropped_pods(&dropped, 4, 2, read, take, covered, None).expect("no error"),
-            (DroppedPods::Fit(_), 2)
+            (DroppedPods::Fit(_, _), 2)
         ));
         // Nothing dropped: no read, whatever is free.
         assert_eq!(
             dropped_pods(&[], 0, 0, read, take, covered, None).expect("no error"),
-            (DroppedPods::Fit(Vec::new()), 0)
+            (DroppedPods::Fit(Vec::new(), Vec::new()), 0)
         );
         // A read error ends it.
         let fail = |_: &RelativePath| -> Result<Option<Vec<u8>>, ()> { Err(()) };
@@ -4415,12 +4442,12 @@ mod tests {
         let typecheck = |p: &RelativePath| covers(p, &[CodeCheck::Typecheck], Family::TypeScript);
         assert_eq!(
             dropped_pods(&dropped, 4, 10, read, take, typecheck, None).expect("no error"),
-            (DroppedPods::Fit(Vec::new()), 0)
+            (DroppedPods::Fit(Vec::new(), Vec::new()), 0)
         );
         let (pods, reads) =
             dropped_pods(&dropped, 4, 10, read, take, covered, None).expect("no error");
         assert_eq!(reads, 1);
-        assert!(matches!(pods, DroppedPods::Fit(ref got) if got.len() == 1));
+        assert!(matches!(pods, DroppedPods::Fit(ref got, _) if got.len() == 1));
     }
 
     /// Review run 1 of PR #336: a fix's version that the lexer can be made
@@ -4825,8 +4852,10 @@ mod tests {
                 (vec!["src/ui/b.ts", "gen/ui/b.ts"], true),
             ),
             // An empty capture: the target with nothing put in, and with
-            // its `*` as written, as `tsc` reads it.
-            ("app/x.ts", "@x/", (vec!["src/x/index.ts"], true)),
+            // its `*` as written, as `tsc` reads it. `@x/` names no file by
+            // the rules, so the hit leaves it unnamed (review run 1 of PR
+            // #367, finding 5).
+            ("app/x.ts", "@x/", (vec!["src/x/index.ts"], false)),
             ("app/x.ts", "@s", (vec!["src/s.ts", "src/s*.ts"], true)),
             // A bare name under a baseUrl, and one with no file there.
             (
@@ -4847,6 +4876,65 @@ mod tests {
             let (found, named) = resolve_import(importer, spec, &files, &manifests, &config);
             let found: Vec<&str> = found.into_iter().map(RelativePath::as_str).collect();
             assert_eq!((found, named), want, "{importer} {spec}");
+        }
+    }
+
+    /// Review run 1 of PR #367, finding 5: a `paths` or `baseUrl` hit adds
+    /// its files but names nothing the rules left unnamed (a subpath setup
+    /// generates in a workspace package); what the rules name, or call
+    /// external, stays named.
+    #[test]
+    fn config_hit_keeps_the_rules_unnamed() {
+        let files: Vec<RelativePath> = [
+            "apps/web/x.ts",
+            "packages/db/index.ts",
+            "packages/db/src/enums.ts",
+            "gen/enums.ts",
+        ]
+        .iter()
+        .map(|p| path(p))
+        .collect();
+        let manifests = [manifest(
+            "packages/db",
+            "@acme/db",
+            &[("", "./index.ts")],
+            &["react"],
+        )];
+        let config = module_config(
+            &[
+                ("@acme/db/*", &["packages/db/src/*"]),
+                ("react/*", &["gen/*"]),
+            ],
+            &["gen"],
+        );
+        let none: Vec<&str> = Vec::new();
+        for (spec, rules, with_config) in [
+            (
+                "@acme/db/enums",
+                (none.clone(), false),
+                (vec!["packages/db/src/enums.ts"], false),
+            ),
+            (
+                "@acme/db",
+                (vec!["packages/db/index.ts"], true),
+                (vec!["packages/db/index.ts"], true),
+            ),
+            (
+                "react/enums",
+                (none.clone(), true),
+                (vec!["gen/enums.ts"], true),
+            ),
+            ("enums", (none.clone(), true), (vec!["gen/enums.ts"], true)),
+        ] {
+            for (config, want) in [
+                (ModuleConfig::default(), rules),
+                (config.clone(), with_config),
+            ] {
+                let (found, named) =
+                    resolve_import("apps/web/x.ts", spec, &files, &manifests, &config);
+                let found: Vec<&str> = found.into_iter().map(RelativePath::as_str).collect();
+                assert_eq!((found, named), want, "{spec} {config:?}");
+            }
         }
     }
 
@@ -5167,7 +5255,7 @@ mod tests {
         let (pods, reads) =
             dropped_pods(&[path("lib/x.js")], 4, 10, read, take, covered, Some(walk))
                 .expect("no error");
-        let DroppedPods::Fit(got) = pods else {
+        let DroppedPods::Fit(got, walked) = pods else {
             panic!("fits: {pods:?}")
         };
         assert_eq!(
@@ -5176,6 +5264,15 @@ mod tests {
         );
         assert_eq!(log, ["lib/x.js", "lib/w.js", "lib/y.ts", "lib/z.ts"]);
         assert_eq!(reads, 4);
+        // The conduits come back with the bytes read, in read order
+        // (review run 1 of PR #367, finding 6).
+        assert_eq!(
+            walked,
+            [
+                (path("lib/x.js"), bytes("lib/x.js").expect("bytes")),
+                (path("lib/w.js"), bytes("lib/w.js").expect("bytes")),
+            ]
+        );
         // Every read counts: three leave `lib/z.ts` none.
         let read = |p: &RelativePath| -> Result<Option<Vec<u8>>, ()> { Ok(bytes(p.as_str())) };
         assert_eq!(
@@ -5205,7 +5302,7 @@ mod tests {
             fix_files: &fewer,
             ..walk
         };
-        let DroppedPods::Fit(got) =
+        let DroppedPods::Fit(got, _) =
             dropped_pods(&[path("lib/x.js")], 4, 10, read, take, covered, Some(gone))
                 .expect("no error")
                 .0
@@ -5246,7 +5343,7 @@ mod tests {
             DroppedPods::Unplantable
         );
         // Without the walk: `lib/x.js` alone.
-        let DroppedPods::Fit(got) =
+        let DroppedPods::Fit(got, walked) =
             dropped_pods(&[path("lib/x.js")], 4, 10, read, take, covered, None)
                 .expect("no error")
                 .0
@@ -5254,5 +5351,6 @@ mod tests {
             panic!("fits")
         };
         assert_eq!(got.len(), 1);
+        assert!(walked.is_empty());
     }
 }
