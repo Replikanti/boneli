@@ -3901,16 +3901,16 @@
    "title": "Flaky host test a_service_without_the_group_kill_fails_the_check: a keeper gap panics before the group-kill settle",
    "epic": null,
    "order": 153,
-   "state": "pr-review",
-   "owner": "80bf9b4c",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 371,
    "note": "",
-   "updated_at": "2026-12-19T01:18:43+00:00",
+   "updated_at": "2026-12-19T02:27:53+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3946,14 +3946,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T13:34:34+00:00",
-   "issue": 356,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "0bad74a3",
-   "note": null
-  },
   {
    "at": "2026-12-18T13:52:07+00:00",
    "issue": 347,
@@ -4345,6 +4337,14 @@
    "to": "claimed",
    "by": "8cc1f5d0",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-19T02:27:53+00:00",
+   "issue": 370,
+   "from": "pr-review",
+   "to": "done",
+   "by": "80bf9b4c",
+   "note": null
   }
  ],
  "open": [
@@ -4375,11 +4375,10 @@
   359,
   360,
   368,
-  370,
   373
  ],
  "xopen": [],
- "updated_at": "2026-12-19T02:03:38+00:00",
+ "updated_at": "2026-12-19T02:27:57+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
