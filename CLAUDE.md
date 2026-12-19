@@ -807,8 +807,8 @@ snapshot vitest does not have and a fix that adds its `.snap` with the
 current output, and G2, the same with `toMatchFileSnapshot` and the file,
 must each fail the fix gate with `reproduction_test` `Unknown`, and C1,
 an inline snapshot that differs, must reproduce; `oci-acceptance` runs it
-too (7.4 and 10.0 minutes on x86_64 and arm64 with the snapshot gates,
-which take 4.6 and 5.8 of them). Its
+too (6.1 and 8.7 minutes on x86_64 and arm64 with the snapshot gates,
+which take 3.0 and 3.8 of them). Its
 `replica::jest_fixture_end_to_end` runs jest 29.7.0 with jest-junit
 17.0.0 on the fixture project `fixtures/replica-jest` (#205, ADR-077):
 the reporter and the guard reporter installed by a prepare step of the

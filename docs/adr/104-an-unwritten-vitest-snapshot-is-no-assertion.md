@@ -1,6 +1,6 @@
 # ADR-104: An unwritten vitest snapshot is no assertion
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-19
 
 #354, ADR-096 D4 item 6. Under `CI`, which both vitest replicas set,
@@ -221,6 +221,14 @@ has an orphan, and no honest test on them is refused by D4.
   - The unit tests of this PR failed 9 of their 11 on main (`check`);
     `vitest_snapshot_that_differs_is_an_assertion` passed there as a
     regression pin.
+- Fix push, commit a59e3659, `replica-acceptance` run 50448396607 and
+  `oci-acceptance` run 50448396595, x86_64 and arm64 each: all twenty
+  shapes at their status in D1's table on Cal.diy and Documenso; G1 and
+  G2 failed the fix gate with `reproduction_test` `Unknown`
+  (`FixCheckInconclusive(ReproductionTest)`) in all four Documenso runs,
+  78.9 to 103.2 s each, since R and C no longer read as assertions and
+  T2/F2 never open; C1 still reproduced, 20.8 to 26.3 s. Twenty, the
+  env builder rows and the pod-order smoke stayed green.
 - Hand mutants of the fix, each killed by the unit tests: the row
   removed, any text after the message accepted, the block read anywhere
   in the text, the `Expected:` form dropped, the text trimmed first, the

@@ -4486,8 +4486,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   failed on that warning in 22 of 100 runs on a loaded host, 0 of 100
   after; `a_directory_removed_while_looked_at_is_skipped` forces both
   races through a seam.
-- `boneli-verifier-replica` (#354, ADR-104): a snapshot vitest does not
-  have under `CI` is no assertion any more. vitest writes it with the
+- `boneli-verifier-replica` (#354, ADR-104, accepted): a snapshot vitest
+  does not have under `CI` is no assertion any more. vitest writes it with the
   same `Error` and message as a snapshot that differs, so a reproduction
   that only asked for a missing snapshot reproduced, and a fix that
   shipped the `.snap`, the file of a file snapshot or an inline snapshot
