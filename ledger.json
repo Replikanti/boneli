@@ -3901,16 +3901,16 @@
    "title": "Flaky host test a_service_without_the_group_kill_fails_the_check: a keeper gap panics before the group-kill settle",
    "epic": null,
    "order": 153,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "80bf9b4c",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 371,
    "note": "",
-   "updated_at": "2026-12-18T23:46:18+00:00",
+   "updated_at": "2026-12-19T01:18:43+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -3922,14 +3922,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T11:36:46+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 3 of 7 (#353): approved (review run 2) + QA ship-it; rebased over #351, CI running"
-  },
   {
    "at": "2026-12-18T13:08:25+00:00",
    "issue": 32,
@@ -4321,6 +4313,14 @@
    "to": "plan-review",
    "by": "27d3b594",
    "note": null
+  },
+  {
+   "at": "2026-12-19T01:18:43+00:00",
+   "issue": 370,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "80bf9b4c",
+   "note": null
   }
  ],
  "open": [
@@ -4355,7 +4355,7 @@
   370
  ],
  "xopen": [],
- "updated_at": "2026-12-19T00:59:28+00:00",
+ "updated_at": "2026-12-19T01:18:43+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
