@@ -76,6 +76,7 @@ fn least_config_has_the_defaults() {
             },
             trust: None,
             claude_code: None,
+            replica_user: DEFAULT_REPLICA_USER,
         }
     );
 }
@@ -653,7 +654,16 @@ fn every_key_is_documented() {
         "egress.binary",
         "egress.nat64_prefixes",
         "trust.base",
+        "agent.claude_code.binary",
+        "agent.claude_code.token_file",
         "agent.claude_code.playbooks",
+        "agent.claude_code.model",
+        "agent.claude_code.max_turns",
+        "agent.claude_code.max_job_cost_micro_usd",
+        "agent.claude_code.proxy_port",
+        "agent.claude_code.limits.<job>.wall_ms",
+        "agent.claude_code.limits.<job>.output_bytes",
+        "replica.user",
         "trust.sigstore.initial_root",
         "trust.sigstore.pin",
         "trust.github.initial_root",
@@ -967,27 +977,206 @@ fn trust_entries_cover_every_root() {
     assert_eq!(got, want);
 }
 
+/// Every key of `[agent.claude_code]` but `proxy_port`, as a demo would
+/// write them (ADR-102, D2).
+pub(crate) const AGENT_KEYS: &str = "binary = \"/opt/claude\"\n\
+token_file = \"/run/user/1000/token\"\n\
+playbooks = \"/p\"\n\
+model = \"haiku\"\n\
+max_turns = 10\n\
+max_job_cost_micro_usd = 250000\n\
+[agent.claude_code.limits.triage]\nwall_ms = 600000\noutput_bytes = 16777216\n\
+[agent.claude_code.limits.reproduction]\nwall_ms = 600001\noutput_bytes = 16777217\n\
+[agent.claude_code.limits.root_cause]\nwall_ms = 600002\noutput_bytes = 16777218\n\
+[agent.claude_code.limits.fix]\nwall_ms = 600003\noutput_bytes = 16777219\n";
+
+/// `AGENT_KEYS` without the line or table that starts with `drop`.
+fn agent_without(drop: &str) -> String {
+    let mut out = String::new();
+    let mut skipping = false;
+    for line in AGENT_KEYS.lines() {
+        if line.starts_with('[') {
+            skipping = line == drop;
+        } else if !skipping && line.starts_with(drop) && !drop.starts_with('[') {
+            continue;
+        }
+        if !skipping {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 #[test]
-fn playbooks_key_is_read() {
-    let config = load_text(&also("agent.claude_code", "playbooks = \"/p\""));
-    let claude_code = config.claude_code.expect("[agent.claude_code]");
-    assert_eq!(claude_code.playbooks, Path::new("/p"));
+fn agent_keys_are_read() {
+    let config = load_text(&also("agent.claude_code", AGENT_KEYS));
+    let cc = config.claude_code.expect("[agent.claude_code]");
+    assert_eq!(cc.binary, Path::new("/opt/claude"));
+    assert_eq!(cc.token_file, Path::new("/run/user/1000/token"));
+    assert_eq!(cc.playbooks, Path::new("/p"));
+    assert_eq!(cc.model, "haiku");
+    assert_eq!(cc.max_turns, 10);
+    assert_eq!(cc.max_job_cost_micro_usd, 250_000);
+    assert_eq!(cc.proxy_port, DEFAULT_PROXY_PORT);
+    let limits = [
+        cc.limits.triage,
+        cc.limits.reproduction,
+        cc.limits.root_cause,
+        cc.limits.fix,
+    ];
+    for (n, limits) in (0u64..).zip(limits) {
+        assert_eq!(limits.wall_ms, 600_000 + n);
+        assert_eq!(limits.output_bytes, 16_777_216 + n);
+    }
+    let port = load_text(&also(
+        "agent.claude_code",
+        &format!("proxy_port = 61001\n{AGENT_KEYS}"),
+    ));
+    assert_eq!(port.claude_code.expect("table").proxy_port, 61_001);
     // An `[agent]` table without `claude_code` configures nothing.
     assert_eq!(load_text(&also("agent", "")).claude_code, None);
-    let missing = problems(&also("agent.claude_code", ""));
-    assert_eq!(missing, ["agent.claude_code.playbooks is missing"]);
-    let relative = problems(&also("agent.claude_code", "playbooks = \"p\""));
-    assert!(relative[0].starts_with("agent.claude_code.playbooks must be an absolute"));
-    let unknown = problems(&also(
-        "agent.claude_code",
-        "playbooks = \"/p\"\nmodel = \"x\"",
-    ));
+}
+
+/// The plan's edge case: no key of `[agent.claude_code]` has a default
+/// but `proxy_port`; each missing one is named (ADR-053 D10 left the
+/// values to #32).
+#[test]
+fn agent_keys_have_no_defaults() {
+    for key in [
+        "binary",
+        "token_file",
+        "playbooks",
+        "model",
+        "max_turns",
+        "max_job_cost_micro_usd",
+    ] {
+        let got = problems(&also("agent.claude_code", &agent_without(key)));
+        assert_eq!(
+            got,
+            [format!("agent.claude_code.{key} is missing")],
+            "{key}"
+        );
+    }
+    for job in ["triage", "reproduction", "root_cause", "fix"] {
+        let table = format!("[agent.claude_code.limits.{job}]");
+        let got = problems(&also("agent.claude_code", &agent_without(&table)));
+        assert_eq!(
+            got,
+            [
+                format!("agent.claude_code.limits.{job}.wall_ms is missing"),
+                format!("agent.claude_code.limits.{job}.output_bytes is missing"),
+            ],
+            "{job}"
+        );
+    }
+    let empty = problems(&also("agent.claude_code", ""));
+    assert_eq!(empty.len(), 6 + 8, "{empty:?}");
+}
+
+#[test]
+fn agent_key_rules() {
+    let refused = |line: &str, want: &str| {
+        let got = problems(&also("agent.claude_code", &format!("{line}\n{AGENT_KEYS}")));
+        assert_eq!(got.len(), 1, "{line}: {got:?}");
+        assert!(got[0].starts_with(want), "{line}: {got:?}");
+    };
+    let replaced = |key: &str, line: &str, want: &str| {
+        let text = format!("{line}\n{}", agent_without(key));
+        let got = problems(&also("agent.claude_code", &text));
+        assert_eq!(got.len(), 1, "{line}: {got:?}");
+        assert!(got[0].starts_with(want), "{line}: {got:?}");
+    };
+    replaced(
+        "playbooks",
+        "playbooks = \"p\"",
+        "agent.claude_code.playbooks must be an absolute",
+    );
+    replaced(
+        "binary",
+        "binary = \"claude\"",
+        "agent.claude_code.binary must be an absolute",
+    );
+    replaced(
+        "token_file",
+        "token_file = \"~/t\"",
+        "agent.claude_code.token_file must be an absolute",
+    );
+    for model in ["", "-x", "has space", "\\u00e9"] {
+        replaced(
+            "model",
+            &format!("model = \"{model}\""),
+            "agent.claude_code.model must be",
+        );
+    }
+    replaced(
+        "model",
+        &format!("model = \"{}\"", "m".repeat(129)),
+        "agent.claude_code.model must be",
+    );
+    replaced(
+        "max_turns",
+        "max_turns = 0",
+        "agent.claude_code.max_turns must be",
+    );
+    replaced(
+        "max_turns",
+        "max_turns = 4294967296",
+        "agent.claude_code.max_turns must be",
+    );
+    replaced(
+        "max_job_cost_micro_usd",
+        "max_job_cost_micro_usd = 0",
+        "agent.claude_code.max_job_cost_micro_usd must be",
+    );
+    refused("proxy_port = 60999", "agent.claude_code.proxy_port must be");
+    refused("proxy_port = 65536", "agent.claude_code.proxy_port must be");
+    refused(
+        "model2 = 1",
+        "agent.claude_code.model2 is no key this program knows",
+    );
+    let zero = AGENT_KEYS.replace("wall_ms = 600002", "wall_ms = 0");
+    let got = problems(&also("agent.claude_code", &zero));
     assert_eq!(
-        unknown,
-        ["agent.claude_code.model is no key this program knows"]
+        got,
+        ["agent.claude_code.limits.root_cause.wall_ms must be larger than 0"]
+    );
+    let zero = AGENT_KEYS.replace("output_bytes = 16777219", "output_bytes = 0");
+    let got = problems(&also("agent.claude_code", &zero));
+    assert_eq!(
+        got,
+        ["agent.claude_code.limits.fix.output_bytes must be larger than 0"]
     );
     let other = problems(&also("agent", "codex = 1"));
     assert_eq!(other, ["agent.codex is no key this program knows"]);
     let typed = problems(&format!("agent = 1\n{LEAST}"));
     assert_eq!(typed, ["agent must be a table, it is an integer"]);
+}
+
+/// The plan's edge case: `[replica] user` is 999 by default, the user of
+/// the `postgres` images the shipped replicas pin, and 0 is refused.
+#[test]
+fn replica_user_default_and_zero() {
+    assert_eq!(load_text(LEAST).replica_user, DEFAULT_REPLICA_USER);
+    assert_eq!(DEFAULT_REPLICA_USER, 999);
+    assert_eq!(
+        load_text(&also("replica", "user = 1000")).replica_user,
+        1000
+    );
+    assert_eq!(
+        problems(&also("replica", "user = 0")),
+        ["replica.user must not be 0: initdb refuses root"]
+    );
+    assert_eq!(
+        problems(&also("replica", "user = -1"))[0],
+        "replica.user must be a uid from 1 to 4294967294"
+    );
+    assert_eq!(
+        problems(&also("replica", "user = 4294967295"))[0],
+        "replica.user must be a uid from 1 to 4294967294"
+    );
+    assert_eq!(
+        problems(&also("replica", "users = 1")),
+        ["replica.users is no key this program knows"]
+    );
 }

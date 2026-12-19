@@ -31,3 +31,6 @@ boneli-https.workspace = true
 # Strict parsing of GitHub's responses under limits, and request bodies
 # (ADR-008, ADR-014 D10). A support crate, no new external edge.
 boneli-json.workspace = true
+# The one reader of secret files, the App key's (ADR-102, D4). A std-only
+# support crate, no new external edge.
+boneli-private-dir.workspace = true

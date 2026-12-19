@@ -497,6 +497,12 @@ pub struct PodView {
     pub debug: String,
     /// The collect exec's output, by its `BEGIN <name>` sections.
     pub sections: Vec<(String, String)>,
+    /// The largest `memory.peak` and `pids.peak` of the pods' cgroups
+    /// beside the test's own at the destroy, 0 where none could be read:
+    /// what an agent pod needs beyond `[limits.run]` (ADR-102, D6).
+    pub memory_peak: u64,
+    /// As `memory_peak`, of `pids.peak`.
+    pub pids_peak: u64,
 }
 
 impl PodView {
@@ -651,9 +657,32 @@ impl Sandbox for Observed<'_> {
         if let Ok(out) = self.run(id, COLLECT) {
             view.sections = sections(&String::from_utf8_lossy(&out.stdout));
         }
+        (view.memory_peak, view.pids_peak) = pod_peaks();
         lock(&self.pods).push(view);
         self.inner.destroy(id)
     }
+}
+
+/// The largest `memory.peak` and `pids.peak` of the `boneli-*` cgroups
+/// beside the test's own, the pods' (ADR-042, D3); 0 for a value none
+/// gives. Read before the destroy, when the job's pod is the only one.
+pub fn pod_peaks() -> (u64, u64) {
+    let read = |path: &std::path::Path| {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    let mut peaks = (0, 0);
+    let pods = std::fs::read_dir(super::parent().path())
+        .into_iter()
+        .flatten()
+        .flatten();
+    for pod in pods.filter(|e| e.file_name().to_string_lossy().starts_with("boneli-")) {
+        peaks.0 = peaks.0.max(read(&pod.path().join("memory.peak")));
+        peaks.1 = peaks.1.max(read(&pod.path().join("pids.peak")));
+    }
+    peaks
 }
 
 /// One job of a live run.
@@ -1233,6 +1262,12 @@ fn environment_report(r: &mut Report, job: &LiveJob, texts: &LiveTexts, token: &
         format!("{j}.wall_seconds"),
         format!("{:.1}", job.wall.as_secs_f64()),
     );
+    let (memory_peak, pids_peak) = job
+        .pod
+        .as_ref()
+        .map_or((0, 0), |v| (v.memory_peak, v.pids_peak));
+    r.put(format!("{j}.pod.memory_peak"), memory_peak.to_string());
+    r.put(format!("{j}.pod.pids_peak"), pids_peak.to_string());
     let transcript = job
         .transcript
         .as_deref()
@@ -1430,6 +1465,12 @@ fn job_report(
         format!("{j}.wall_seconds"),
         format!("{:.1}", job.wall.as_secs_f64()),
     );
+    let (memory_peak, pids_peak) = job
+        .pod
+        .as_ref()
+        .map_or((0, 0), |v| (v.memory_peak, v.pids_peak));
+    r.put(format!("{j}.pod.memory_peak"), memory_peak.to_string());
+    r.put(format!("{j}.pod.pids_peak"), pids_peak.to_string());
     let Some(record) = &job.record else {
         r.failures.push(format!("{j}: no record"));
         return;

@@ -383,6 +383,20 @@ other owner, group and mode is refused by its rule (ADR-099 D4);
 `real_egress_log_round_trip` sends one allowed and one refused `CONNECT`
 through the real `boneli-egress` and compares the stored log with what the
 proxy wrote. It connects to registry.npmjs.org and sends it nothing.
+`run::run_end_to_end_on_the_fake_api` (`tests/boneli_cli_tests/run.rs`,
+ADR-102 D10) runs `boneli run` through every stage in a process of its
+own (the test binary again, `run::runs_the_fixture`, which does nothing
+on its own) on `boneli-acceptance`'s fixture replica with a
+`[repository]` of a scratch `file://` repository (the host's `git`): it
+pulls the fixture's two images into a store of its own, prepares through
+the real egress (registry.npmjs.org), probes through a fake `CONNECT`
+proxy, and runs triage with the pinned claude, named by
+`BONELI_CLAUDE_CODE_BINARY`, on a copy of the acceptance fake Messages
+API; it checks the summary, the store, the sessions' host lists, that
+the probe pod's network namespace is not the runner's and holds `lo`
+alone, that the probe's direct commands could not connect in the pod
+while the IPv4 one does not hold when run on the host, and that nothing
+is left in `work` (about 90 s on the dev host).
 `boneli-egress-process` has one ignored test, the `Egress` contract suite on
 the real proxy. They need the host and the `BONELI_SYS_TEST_CGROUP` of
 boneli-sys's, and fail, naming the variable, when a binary is not named.
@@ -401,6 +415,7 @@ systemd-run --user --scope -q -p Delegate=yes \
   env BONELI_SYS_TEST_CGROUP=self \
   BONELI_EGRESS_BINARY=target/release/boneli-egress \
   BONELI_SHIM_BINARY=target/x86_64-unknown-linux-musl/release/boneli-shim \
+  BONELI_CLAUDE_CODE_BINARY=<the pinned linux-x64 claude> \
   cargo test -p boneli-cli -p boneli-egress-process -- --ignored --nocapture \
   --skip trust::trust_refresh_live
 ```

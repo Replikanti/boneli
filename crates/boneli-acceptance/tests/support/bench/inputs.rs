@@ -19,6 +19,7 @@ use boneli_toml::{Limits, Table, Value};
 use super::record::{Record, RecordError, RowId, parse_records};
 use super::{DRAWN_ROWS, HostClass, HostSettings, LAST_STEP, Salt, SaltError, salted_hash};
 use crate::support::private_file::{TokenFileError, open_private};
+use boneli_private_dir::secret::SecretFileError;
 
 /// The variable that names the run file.
 pub const RUN_VAR: &str = "BONELI_BENCH_RUN";
@@ -272,7 +273,7 @@ fn read_private(path: &Path, cap: usize) -> Result<String, InputError> {
     let mut bytes = Vec::new();
     file.take(cap as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| InputError::File(TokenFileError::Io(e.kind())))?;
+        .map_err(|e| InputError::File(TokenFileError::File(SecretFileError::Io(e.kind()))))?;
     if bytes.len() > cap {
         return Err(InputError::TooLarge { cap });
     }

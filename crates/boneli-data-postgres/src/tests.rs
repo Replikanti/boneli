@@ -1814,6 +1814,8 @@ fn no_network_path() {
                     "fs::open_beneath(",
                     "fs::file_system_type(",
                     "fs::{Met, Open}",
+                    // A constant table: the refused file systems (ADR-102, D9).
+                    "fs::NOT_LOCAL_FILE_SYSTEMS",
                 ][..],
             ),
             (

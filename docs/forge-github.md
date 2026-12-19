@@ -50,13 +50,16 @@ install -m 0600 /dev/null "$KEY_FILE"   # an absolute path of your choice
 cat downloaded-key.pem > "$KEY_FILE"
 ```
 
-The adapter refuses the key file unless (ADR-014, D6):
+The adapter refuses the key file unless (ADR-014, D6; the rules of every
+secret file, ADR-102 D4):
 
 - the path is absolute (`~` is not expanded);
 - it is a regular file, not a symlink, a directory or a FIFO;
 - the process's uid owns it;
-- group and others have no permission bit: mode `0600` or `0400`;
-- it is at most 16,384 bytes and holds exactly one PEM key section.
+- its mode is `0600` or `0400` exactly: no permission bit for group and
+  others, and no execute, set-id or sticky bit;
+- it is at most 16,384 bytes and one trailing newline and holds exactly
+  one PEM key section.
 
 The key is read once, when the adapter starts. It never goes into an
 environment variable, a log, an error message or the run store.
