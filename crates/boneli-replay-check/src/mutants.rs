@@ -367,6 +367,58 @@ enum CasesBug {
     NeverStale,
     /// A refusal names another case (every key but `id`).
     WrongCase,
+    /// The stamp leaves out the one part named (ADR-100 D5: it covers
+    /// every source).
+    StampSkips(SourcePart),
+    /// The stamp takes each file's length, not its bytes.
+    StampFilesByLength,
+    /// `read` shows the stamp of the case's first read, while staleness
+    /// is judged by the current one: an edit never shows in the stamp.
+    StampCached,
+    /// The stamp takes the visible part of the description only (the id,
+    /// the ticket's title and body, the base commit's text): review run 1
+    /// of #16 part 3.
+    StampVisibleOnly,
+}
+
+/// `stored` with the one value of `part` made the same for every case,
+/// so a stamp over it no longer sees that part.
+fn erase(stored: &mut MemoryCase, part: SourcePart) {
+    let t = &mut stored.text;
+    match part {
+        SourcePart::Set => t.set.clear(),
+        SourcePart::Category => t.category.clear(),
+        SourcePart::TicketSource => t.ticket_source.clear(),
+        SourcePart::Title => t.title.clear(),
+        SourcePart::Repository => t.repository.clear(),
+        SourcePart::Commit => t.commit.clear(),
+        SourcePart::AuthorName => t.name.clear(),
+        SourcePart::AuthorEmail => t.email.clear(),
+        SourcePart::Message => t.message.clear(),
+        SourcePart::FixCommit => t.fix_commits.iter_mut().flatten().for_each(String::clear),
+        SourcePart::FixedOn => t.fixed_on.iter_mut().for_each(String::clear),
+        SourcePart::OraclePath => t.oracle_path.clear(),
+        SourcePart::TruthPath => t.truth.iter_mut().for_each(|s| s.path.clear()),
+        SourcePart::TruthLines => t.truth.iter_mut().for_each(|s| {
+            s.start = 0;
+            s.end = 0;
+        }),
+        SourcePart::TruthLabel => t.truth.iter_mut().for_each(|s| s.label.clear()),
+        SourcePart::Canary => t.canaries.iter_mut().for_each(String::clear),
+        SourcePart::AllowanceClass => t.allow.iter_mut().for_each(|a| a.class.clear()),
+        SourcePart::AllowanceText => t.allow.iter_mut().for_each(|a| a.text.clear()),
+        SourcePart::ProbeModel => t.probes.iter_mut().for_each(|p| p.model.clear()),
+        SourcePart::ProbedOn => t.probes.iter_mut().for_each(|p| p.probed_on.clear()),
+        SourcePart::ProbePaths => t.probes.iter_mut().for_each(|p| p.paths.clear()),
+        SourcePart::ProbeHit => t.probes.iter_mut().for_each(|p| p.hit = false),
+        SourcePart::Body | SourcePart::BodySameLength => t.body.clear(),
+        SourcePart::Oracle | SourcePart::OracleSameLength => stored.oracle.clear(),
+        SourcePart::Change | SourcePart::ChangeSameLength => {
+            stored.fix.iter_mut().for_each(Vec::clear);
+            stored.injection.iter_mut().for_each(Vec::clear);
+        }
+        SourcePart::Replica | SourcePart::ReplicaSameLength => stored.replica.clear(),
+    }
 }
 
 /// The in-memory adapter for the cases, with the build records kept by the
@@ -375,6 +427,8 @@ struct CasesMutant {
     bug: CasesBug,
     inner: MemoryCases,
     built: Mutex<BTreeMap<String, (SourceStamp, Built)>>,
+    /// The stamp of each case's first read, for `StampCached`.
+    first: Mutex<BTreeMap<String, SourceStamp>>,
 }
 
 impl CasesMutant {
@@ -382,8 +436,23 @@ impl CasesMutant {
         let Some(mut stored) = self.inner.stored(name) else {
             return SourceStamp::new(Vec::new());
         };
-        if self.bug == CasesBug::StampSkipsOracle {
-            stored.oracle.clear();
+        match self.bug {
+            CasesBug::StampSkipsOracle => stored.oracle.clear(),
+            CasesBug::StampSkips(part) => erase(&mut stored, part),
+            CasesBug::StampFilesByLength => {
+                let blank = |bytes: &mut Vec<u8>| bytes.iter_mut().for_each(|b| *b = 0);
+                stored.text.body = " ".repeat(stored.text.body.len());
+                blank(&mut stored.oracle);
+                blank(&mut stored.replica);
+                stored.fix.iter_mut().for_each(blank);
+                stored.injection.iter_mut().for_each(blank);
+            }
+            CasesBug::StampVisibleOnly => {
+                let t = &stored.text;
+                let visible = [&t.id, &t.title, &t.body, &t.name, &t.email, &t.message];
+                return SourceStamp::new(format!("{visible:?}").into_bytes());
+            }
+            _ => {}
         }
         stored.stamp()
     }
@@ -508,6 +577,14 @@ impl Cases for CasesMutant {
             }
             None => {}
         }
+        drop(built);
+        if self.bug == CasesBug::StampCached {
+            let mut first = Mutex::lock(&self.first).expect("not poisoned");
+            case.stamp = first
+                .entry(String::from(id.as_str()))
+                .or_insert(case.stamp)
+                .clone();
+        }
         Ok(case)
     }
 
@@ -538,7 +615,13 @@ impl Cases for CasesMutant {
         if case.built.is_some() && self.bug != CasesBug::Overwrites {
             return Err(CasesError::AlreadyBuilt(id.clone()));
         }
-        if case.stamp != *stamp && self.bug != CasesBug::AcceptsOldStamp {
+        // `StampCached` judges by the current stamp, not the one it shows.
+        let current = if self.bug == CasesBug::StampCached {
+            &stamp_now
+        } else {
+            &case.stamp
+        };
+        if current != stamp && self.bug != CasesBug::AcceptsOldStamp {
             return Err(CasesError::Stale(id.clone()));
         }
         if self.bug != CasesBug::ForgetsBuilt {
@@ -605,6 +688,7 @@ impl CasesAuthor<CasesMutant> for CasesMutantAuthor {
             bug: self.0,
             inner: MemoryCases::new(),
             built: Mutex::new(BTreeMap::new()),
+            first: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -698,6 +782,9 @@ enum CasesHook {
     /// `edit` changes only the stamp's input, never what a read shows of
     /// the part: the oracle edit lands in the replica.
     EditElsewhere,
+    /// A same-length edit adds bytes: the oracle's lands as the edit
+    /// that adds them.
+    EditGrows,
     /// `write_broken` names the same key for every break.
     SameKeys,
     /// `write_broken` names a blank key.
@@ -742,6 +829,9 @@ impl CasesAuthor<MemoryCases> for HookAuthor {
             CasesHook::EditElsewhere if part == SourcePart::Oracle => {
                 MemoryCasesAuthor.edit(adapter, name, SourcePart::Replica)
             }
+            CasesHook::EditGrows if part == SourcePart::OracleSameLength => {
+                MemoryCasesAuthor.edit(adapter, name, SourcePart::Oracle)
+            }
             _ => MemoryCasesAuthor.edit(adapter, name, part),
         }
     }
@@ -768,6 +858,11 @@ pub fn cases_fixture_violations() -> Vec<(&'static str, &'static str, Result<(),
             "oracle edit lands in another part",
             "edited-source-is-stale",
             run(CasesHook::EditElsewhere),
+        ),
+        (
+            "same-length edit changes the length",
+            "edited-source-is-stale",
+            run(CasesHook::EditGrows),
         ),
         (
             "one key for every break",
@@ -8247,8 +8342,29 @@ pub fn regression_mutants() -> Vec<Mutant> {
         ("edited-source-is-stale", CasesBug::NeverStale),
         ("refusal-names-the-key", CasesBug::WrongCase),
         ("refusal-names-the-key", CasesBug::IndexZeroKeys),
+        ("edited-source-is-stale", CasesBug::StampFilesByLength),
+        ("edited-source-is-stale", CasesBug::StampVisibleOnly),
+        ("edited-source-is-stale", CasesBug::StampCached),
     ] {
         all.push(mutant("Cases", clause, move || cases_suite(bug)));
+    }
+    // ADR-100 D5: a stamp that leaves out any one part of the sources.
+    // The oracle's bytes are the clause's own mutant; a same-length edit
+    // erases what its file's edit erases, and `StampFilesByLength` is the
+    // stamp that misses it alone.
+    let own = [
+        SourcePart::Oracle,
+        SourcePart::BodySameLength,
+        SourcePart::OracleSameLength,
+        SourcePart::ChangeSameLength,
+        SourcePart::ReplicaSameLength,
+    ];
+    for part in contract::cases::PARTS {
+        if !own.contains(&part) {
+            all.push(mutant("Cases", "edited-source-is-stale", move || {
+                cases_suite(CasesBug::StampSkips(part))
+            }));
+        }
     }
     all.extend(isolation_regressions());
     // The second, third and fourth lie of each `transcript-stored` end

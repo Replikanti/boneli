@@ -54,7 +54,7 @@ byte more is refused, naming its key:
 |------|------------------|-------------|-----|
 | `case.toml` | `case.toml` | 131,072 | the base commit's message, at most 65,536 bytes (the Git port's bound), plus 65,536 for the rest; a description whose lists are longer still (1,000 spans with long paths) is refused, never cut |
 | `ticket.md` | `ticket.md` | 65,536 | `MAX_BODY`, the ticket body's bound (ADR-100, D3); UTF-8 |
-| `oracle/<file>` | `oracle.file` | 42,000 | the patch policy's changed bytes (ADR-013): every oracle line is an added line the leakage scan reads |
+| `oracle/<file>` | `oracle.file` | 42,000 | a chosen bound on the leakage scan's cost, which compares every text with each oracle line; the patch policy's number of changed bytes (ADR-013), though that policy never applies to the oracle. Trim an upstream test file over it to the tests the case needs |
 | `fix.diff`, `injection.diff` | the file's name | 1,048,576 | 42,000 changed bytes, 25 file headers of 400 bytes and 6 context lines of 160 bytes for each of 1,000 changed lines, 1,012,000 in all, rounded up |
 | the replica configuration | `replica.file` | 262,144 | the replica format's own cap |
 | `built.toml` | `built.toml` | 16,384 | 8 times the longest record the program writes (under 2,048) |
@@ -105,8 +105,14 @@ A refusal names the case and the key, never a value: no fix line, listed
 canary, oracle path or file name, truth path or label is part of an
 error, since an error may reach a log. A list entry is named by its index
 from 0 (`truth[1].lines`, `leakage.canaries[1]`), a key of a table by its
-dotted name (`ticket.title`). The checks run in this order, and the first
-that fails is the error:
+dotted name (`ticket.title`). A name you chose that an error does carry,
+an unknown key or an entry of the root that is no case id, is shown as it
+is when it is at most 16 bytes of ASCII letters, digits, `-` and `_`;
+any other is shown in quotes with every byte outside printable ASCII, a
+quote and a backslash escaped (`"a\nb"`, `"\x1b[2J"`), and cut after 16
+bytes with its length (`"abcdefghijklmnop"... (17 bytes)`), so an error
+never carries a line break or an escape sequence of yours. The checks run
+in this order, and the first that fails is the error:
 
 1. the case directory: a missing one is an unknown id, anything but a
    directory is refused (`directory`);
@@ -144,11 +150,15 @@ not.
 `write_built` checks, in order: the case exists; it reads as above; it
 has no `built.toml`; the stamp it is given is the case's current one.
 Then it writes the record to a temporary file in the case directory
-(`.built.toml.tmp-<pid>-<n>`, a name no read opens), syncs it, links it
-to `built.toml`, which fails when that name exists, so of two writers one
-links and the other gets "already built", removes the temporary name and
-syncs the directory. A temporary file a crashed writer left behind is
-ignored. A record whose `source` is not the case's current stamp makes
+(`.built.toml.tmp-` and 32 random hex digits, a name no read opens),
+created only where no file of that name exists, syncs it, links it to
+`built.toml`, which fails when that name exists, so of two writers one
+links and the other gets "already built", removes its own temporary
+file and syncs the directory. A temporary file a crashed writer left
+behind stays where it is: no read opens it and no write opens, removes
+or is stopped by it, since a writer that meets a taken name draws
+another (at most 4 names, then a storage error). Remove such a file by
+hand. A record whose `source` is not the case's current stamp makes
 the case stale: `read` refuses it, and so does `write_built`; the author
 removes `built.toml` and the case is built again.
 

@@ -11342,30 +11342,115 @@ pub mod cases {
         "refusal-names-the-key",
     ];
 
-    /// A source of a case that [`Author::edit`] changes, each so that a
-    /// read shows another value.
+    /// One value of a case's sources that [`Author::edit`] changes, each so
+    /// that a read shows another value there: every key of the
+    /// description, visible and hidden, and each source file, once with
+    /// bytes added and once with its length kept.
+    ///
+    /// Two keys have no part of their own. The id: an edited id is
+    /// refused (`id-matches-directory`), so it never reads as stale. The
+    /// kind: a real case is exactly one with fix commits and a fix date,
+    /// an injected one exactly one without, so no edit of the kind alone
+    /// gives a case, and the kind follows from [`SourcePart::FixCommit`]
+    /// and [`SourcePart::FixedOn`]. A list's edit changes its last entry,
+    /// so an adapter must stamp past the first.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum SourcePart {
-        /// What describes the case (the ticket's title among it); the
-        /// edit changes the title.
-        Description,
-        /// The ticket's body.
+        /// `set`.
+        Set,
+        /// `category`.
+        Category,
+        /// The ticket's source.
+        TicketSource,
+        /// The ticket's title.
+        Title,
+        /// The case repository.
+        Repository,
+        /// The source commit.
+        Commit,
+        /// The base commit's author name.
+        AuthorName,
+        /// The base commit's author email.
+        AuthorEmail,
+        /// The base commit's message.
+        Message,
+        /// The last fix commit (a real case).
+        FixCommit,
+        /// The day the fix landed (a real case).
+        FixedOn,
+        /// The oracle's path.
+        OraclePath,
+        /// The last truth span's path.
+        TruthPath,
+        /// The last truth span's lines.
+        TruthLines,
+        /// The last truth span's label.
+        TruthLabel,
+        /// The last listed canary.
+        Canary,
+        /// The last allowance's class.
+        AllowanceClass,
+        /// The last allowance's text.
+        AllowanceText,
+        /// The last probe record's model.
+        ProbeModel,
+        /// The last probe record's day.
+        ProbedOn,
+        /// The last probe record's paths.
+        ProbePaths,
+        /// The last probe record's hit.
+        ProbeHit,
+        /// The ticket's body, bytes added.
         Body,
-        /// The oracle's bytes.
+        /// The ticket's body, its first byte changed.
+        BodySameLength,
+        /// The oracle, bytes added.
         Oracle,
-        /// The fix of a real case, the injection of an injected one.
+        /// The oracle, its first byte changed.
+        OracleSameLength,
+        /// The fix of a real case, the injection of an injected one, bytes
+        /// added.
         Change,
-        /// The replica configuration's bytes.
+        /// The change, its first byte changed.
+        ChangeSameLength,
+        /// The replica configuration, bytes added.
         Replica,
+        /// The replica configuration, its first byte changed.
+        ReplicaSameLength,
     }
 
     /// Every [`SourcePart`], in the order the clause edits them.
-    pub const PARTS: [SourcePart; 5] = [
-        SourcePart::Description,
+    pub const PARTS: [SourcePart; 30] = [
+        SourcePart::Set,
+        SourcePart::Category,
+        SourcePart::TicketSource,
+        SourcePart::Title,
+        SourcePart::Repository,
+        SourcePart::Commit,
+        SourcePart::AuthorName,
+        SourcePart::AuthorEmail,
+        SourcePart::Message,
+        SourcePart::FixCommit,
+        SourcePart::FixedOn,
+        SourcePart::OraclePath,
+        SourcePart::TruthPath,
+        SourcePart::TruthLines,
+        SourcePart::TruthLabel,
+        SourcePart::Canary,
+        SourcePart::AllowanceClass,
+        SourcePart::AllowanceText,
+        SourcePart::ProbeModel,
+        SourcePart::ProbedOn,
+        SourcePart::ProbePaths,
+        SourcePart::ProbeHit,
         SourcePart::Body,
+        SourcePart::BodySameLength,
         SourcePart::Oracle,
+        SourcePart::OracleSameLength,
         SourcePart::Change,
+        SourcePart::ChangeSameLength,
         SourcePart::Replica,
+        SourcePart::ReplicaSameLength,
     ];
 
     /// One value [`Author::write_broken`] writes so that it breaks a rule
@@ -11491,23 +11576,154 @@ pub mod cases {
     }
 
     /// Changes `part` of `sources` so that a read shows another value
-    /// there: the edit the in-memory author makes for
-    /// `edited-source-is-stale`.
+    /// there, keeping the case valid: the edit the in-memory author makes
+    /// for `edited-source-is-stale`, and one an author of another format
+    /// can make on the description it decoded. A part the case lacks (a
+    /// list without entries, the fix commits of an injected case, an empty
+    /// body for a same-length edit) is left as it is.
     pub fn edit_sources(sources: SourcesMut<'_>, part: SourcePart) {
+        fn next(value: &mut String, cycle: &[&str]) {
+            let at = cycle.iter().position(|c| *c == value.as_str());
+            let to = at.map_or(0, |i| (i + 1) % cycle.len());
+            *value = String::from(cycle[to]);
+        }
+        fn other_hex(id: &mut String) {
+            if let Some(last) = id.pop() {
+                id.push(if last == '0' { '1' } else { '0' });
+            }
+        }
+        fn other_day(day: &mut String, a: &str, b: &str) {
+            *day = String::from(if day == a { b } else { a });
+        }
+        fn first_byte(bytes: &mut [u8]) {
+            if let Some(first) = bytes.first_mut() {
+                *first = if *first == b'a' { b'b' } else { b'a' };
+            }
+        }
+        let t = sources.text;
         match part {
-            SourcePart::Description => sources.text.title.push_str(" (edited)"),
-            SourcePart::Body => sources.text.body.push_str("\nEdited."),
+            SourcePart::Set => next(&mut t.set, &["a", "b", "c"]),
+            SourcePart::Category => {
+                next(
+                    &mut t.category,
+                    &["code", "data", "configuration", "runtime"],
+                );
+            }
+            SourcePart::TicketSource => {
+                next(
+                    &mut t.ticket_source,
+                    &["github", "gitlab", "jira", "sentry"],
+                );
+            }
+            SourcePart::Title => t.title.push_str(" (edited)"),
+            SourcePart::Repository => t.repository.push_str("-edited"),
+            SourcePart::Commit => other_hex(&mut t.commit),
+            SourcePart::AuthorName => t.name.push_str(" Edited"),
+            SourcePart::AuthorEmail => t.email.push_str(".edited"),
+            SourcePart::Message => t.message.push_str("Edited.\n"),
+            SourcePart::FixCommit => {
+                if let Some(last) = t.fix_commits.as_mut().and_then(|l| l.last_mut()) {
+                    other_hex(last);
+                }
+            }
+            SourcePart::FixedOn => {
+                if let Some(day) = t.fixed_on.as_mut() {
+                    other_day(day, "2026-01-01", "2026-01-02");
+                }
+            }
+            SourcePart::OraclePath => t.oracle_path.insert_str(0, "edited-"),
+            SourcePart::TruthPath => {
+                if let Some(last) = t.truth.last_mut() {
+                    last.path.insert_str(0, "edited-");
+                }
+            }
+            SourcePart::TruthLines => {
+                if let Some(last) = t.truth.last_mut() {
+                    if last.end < u32::MAX {
+                        last.end += 1;
+                    } else if last.start > 1 {
+                        last.start -= 1;
+                    } else {
+                        last.end -= 1;
+                    }
+                }
+            }
+            SourcePart::TruthLabel => {
+                if let Some(last) = t.truth.last_mut() {
+                    last.label.push_str("Edited");
+                }
+            }
+            SourcePart::Canary => {
+                if let Some(last) = t.canaries.last_mut() {
+                    last.push_str("-edited");
+                }
+            }
+            SourcePart::AllowanceClass => {
+                if let Some(last) = t.allow.last_mut() {
+                    let hex_run = class_name(LeakClass::HexRun);
+                    let encoded = class_name(LeakClass::Encoded);
+                    let to = if last.class == hex_run {
+                        encoded
+                    } else {
+                        hex_run
+                    };
+                    last.class = String::from(to);
+                }
+            }
+            SourcePart::AllowanceText => {
+                if let Some(last) = t.allow.last_mut() {
+                    last.text.push_str("-edited");
+                }
+            }
+            SourcePart::ProbeModel => {
+                if let Some(last) = t.probes.last_mut() {
+                    last.model.push_str("-edited");
+                }
+            }
+            SourcePart::ProbedOn => {
+                if let Some(last) = t.probes.last_mut() {
+                    other_day(&mut last.probed_on, "2026-01-01", "2026-01-02");
+                }
+            }
+            SourcePart::ProbePaths => {
+                if let Some(last) = t.probes.last_mut() {
+                    match last.paths.first_mut() {
+                        Some(path) => path.insert_str(0, "edited-"),
+                        None => last.paths.push(String::from("lib/edited.js")),
+                    }
+                }
+            }
+            SourcePart::ProbeHit => {
+                if let Some(last) = t.probes.last_mut() {
+                    last.hit = !last.hit;
+                }
+            }
+            SourcePart::Body => t.body.push_str("\nEdited."),
+            SourcePart::BodySameLength => {
+                // The body is text: an ASCII first character only, so the
+                // edit keeps it UTF-8 and its length.
+                if t.body.chars().next().is_some_and(|c| c.is_ascii()) {
+                    let to = if t.body.starts_with('a') { "b" } else { "a" };
+                    t.body.replace_range(0..1, to);
+                }
+            }
             SourcePart::Oracle => sources.oracle.extend_from_slice(b"// edited\n"),
-            SourcePart::Change => {
+            SourcePart::OracleSameLength => first_byte(sources.oracle),
+            SourcePart::Change | SourcePart::ChangeSameLength => {
                 let change = match sources.fix.as_mut() {
                     Some(fix) => Some(fix),
                     None => sources.injection.as_mut(),
                 };
                 if let Some(bytes) = change {
-                    bytes.extend_from_slice(b" edited\n");
+                    if part == SourcePart::Change {
+                        bytes.extend_from_slice(b" edited\n");
+                    } else {
+                        first_byte(bytes);
+                    }
                 }
             }
             SourcePart::Replica => sources.replica.extend_from_slice(b"# edited\n"),
+            SourcePart::ReplicaSameLength => first_byte(sources.replica),
         }
     }
 
@@ -12199,18 +12415,110 @@ pub mod cases {
 
     /// What a read shows of `part`.
     fn part_value(case: &Case, part: SourcePart) -> Vec<u8> {
-        match part {
-            SourcePart::Description => case.visible.ticket().title.clone().into_bytes(),
-            SourcePart::Body => case.visible.ticket().body.clone().into_bytes(),
-            SourcePart::Oracle => case.source.oracle.clone(),
-            SourcePart::Change => {
+        let h = &case.hidden;
+        let v = &case.visible;
+        let shown = match part {
+            SourcePart::Set => format!("{:?}", h.set()),
+            SourcePart::Category => format!("{:?}", h.category()),
+            SourcePart::TicketSource => format!("{:?}", v.ticket().source),
+            SourcePart::Title => v.ticket().title.clone(),
+            SourcePart::Repository => String::from(case.source.repo.as_str()),
+            SourcePart::Commit => String::from(case.source.commit.as_str()),
+            SourcePart::AuthorName => v.commit().name.clone(),
+            SourcePart::AuthorEmail => v.commit().email.clone(),
+            SourcePart::Message => v.commit().message.clone(),
+            SourcePart::FixCommit | SourcePart::FixedOn => format!("{:?}", h.kind()),
+            SourcePart::OraclePath => String::from(h.oracle_path()),
+            SourcePart::TruthPath | SourcePart::TruthLines | SourcePart::TruthLabel => {
+                format!("{:?}", h.truth())
+            }
+            SourcePart::Canary => format!("{:?}", h.canaries()),
+            SourcePart::AllowanceClass | SourcePart::AllowanceText => {
+                format!("{:?}", h.allow())
+            }
+            SourcePart::ProbeModel
+            | SourcePart::ProbedOn
+            | SourcePart::ProbePaths
+            | SourcePart::ProbeHit => format!("{:?}", h.probes()),
+            SourcePart::Body | SourcePart::BodySameLength => v.ticket().body.clone(),
+            SourcePart::Oracle | SourcePart::OracleSameLength => {
+                return case.source.oracle.clone();
+            }
+            SourcePart::Change | SourcePart::ChangeSameLength => {
                 let mut bytes = case.source.fix.clone().unwrap_or_default();
                 bytes.push(0xFE);
                 bytes.extend(case.source.injection.clone().unwrap_or_default());
-                bytes
+                return bytes;
             }
-            SourcePart::Replica => case.source.replica.bytes.clone(),
+            SourcePart::Replica | SourcePart::ReplicaSameLength => {
+                return case.source.replica.bytes.clone();
+            }
+        };
+        shown.into_bytes()
+    }
+
+    /// The bytes a same-length edit must keep: the length of the file it
+    /// changes, or `None` for any other part.
+    fn part_length(case: &Case, part: SourcePart) -> Option<usize> {
+        match part {
+            SourcePart::BodySameLength => Some(case.visible.ticket().body.len()),
+            SourcePart::OracleSameLength => Some(case.source.oracle.len()),
+            SourcePart::ChangeSameLength => Some(
+                case.source
+                    .fix
+                    .as_ref()
+                    .or(case.source.injection.as_ref())
+                    .map_or(0, Vec::len),
+            ),
+            SourcePart::ReplicaSameLength => Some(case.source.replica.bytes.len()),
+            _ => None,
         }
+    }
+
+    /// Whether a case of `form` has the value `part` edits.
+    fn has_part(form: Form, part: SourcePart) -> bool {
+        let [commits, canaries, spans, allows, probes] = form.lists;
+        match part {
+            SourcePart::FixCommit => form.real && commits > 0,
+            SourcePart::FixedOn => form.real,
+            SourcePart::TruthPath | SourcePart::TruthLines | SourcePart::TruthLabel => spans > 0,
+            SourcePart::Canary => canaries > 0,
+            SourcePart::AllowanceClass | SourcePart::AllowanceText => allows > 0,
+            SourcePart::ProbeModel
+            | SourcePart::ProbedOn
+            | SourcePart::ProbePaths
+            | SourcePart::ProbeHit => probes > 0,
+            SourcePart::BodySameLength => !form.empty_body,
+            _ => true,
+        }
+    }
+
+    /// The edits `edited-source-is-stale` makes: each of `parts` on each
+    /// of the real and the injected form that has it. A plan with no edit
+    /// is a fixture violation: the clause would pass checking nothing.
+    fn edit_plan(parts: &[SourcePart]) -> Result<Vec<(Form, SourcePart)>, Violation> {
+        let plan: Vec<(Form, SourcePart)> = parts
+            .iter()
+            .flat_map(|&part| {
+                [FULL, INJECTED]
+                    .into_iter()
+                    .filter(move |form| has_part(*form, part))
+                    .map(move |form| (form, part))
+            })
+            .collect();
+        if plan.is_empty() {
+            return Err(fixture_fail(
+                "edited-source-is-stale",
+                String::from("there is no edit to make"),
+            ));
+        }
+        Ok(plan)
+    }
+
+    /// How many edits [`edit_plan`] makes of `parts`, for the guard's test.
+    #[cfg(test)]
+    pub(crate) fn edit_count(parts: &[SourcePart]) -> Result<usize, Violation> {
+        edit_plan(parts).map(|plan| plan.len())
     }
 
     fn edited_source_is_stale<C: Cases, A: Author<C>>(
@@ -12223,64 +12531,65 @@ pub mod cases {
                 fixture_fail(clause, format!("editing {part:?} of {name} failed: {e}"))
             })
         };
-        for (n, form) in [FULL, INJECTED].into_iter().enumerate() {
-            for (p, part) in PARTS.into_iter().enumerate() {
-                let k = n * 10 + p;
-                // `open` stays unbuilt, `done` is built before its edit.
-                let open_name = format!("open-{k}");
-                let done_name = format!("done-{k}");
-                let open = case_of(clause, &open_name, k, form)?;
-                let done = case_of(clause, &done_name, k, form)?;
-                write(clause, author, adapter, &open_name, &open)?;
-                write(clause, author, adapter, &done_name, &done)?;
-                let before = read(clause, adapter, open.visible.id())?;
-                edit(&open_name, part)?;
-                let after = read(clause, adapter, open.visible.id())?;
-                if part_value(&after, part) == part_value(&before, part) {
-                    return Err(fixture_fail(
-                        clause,
-                        format!("the edit of {part:?} of {open_name} changed nothing a read shows"),
-                    ));
-                }
-                ensure(after.stamp != before.stamp, PORT, clause, || {
-                    format!(
-                        "an edit of {part:?} of {open_name} left its stamp {:?}",
-                        after.stamp
-                    )
-                })?;
-                let built = passing_built(clause, k)?;
-                let old = adapter.write_built(open.visible.id(), &before.stamp, &built);
-                ensure(
-                    old == Err(CasesError::Stale(open.visible.id().clone())),
-                    PORT,
+        for (k, (form, part)) in edit_plan(&PARTS)?.into_iter().enumerate() {
+            // `open` stays unbuilt, `done` is built before its edit.
+            let open_name = format!("open-{k}");
+            let done_name = format!("done-{k}");
+            let open = case_of(clause, &open_name, k, form)?;
+            let done = case_of(clause, &done_name, k, form)?;
+            write(clause, author, adapter, &open_name, &open)?;
+            write(clause, author, adapter, &done_name, &done)?;
+            let before = read(clause, adapter, open.visible.id())?;
+            edit(&open_name, part)?;
+            let after = read(clause, adapter, open.visible.id())?;
+            if part_value(&after, part) == part_value(&before, part) {
+                return Err(fixture_fail(
                     clause,
-                    || {
-                        format!(
-                            "write_built of {open_name} with its stamp from before an edit of \
-                             {part:?} gave {old:?}, expected Stale"
-                        )
-                    },
-                )?;
-                let stamp = read(clause, adapter, done.visible.id())?.stamp;
-                adapter
-                    .write_built(done.visible.id(), &stamp, &built)
-                    .map_err(|e| {
-                        fail(clause, format!("write_built of {done_name} failed: {e:?}"))
-                    })?;
-                edit(&done_name, part)?;
-                let got = adapter.read(done.visible.id());
-                ensure(
-                    got == Err(CasesError::Stale(done.visible.id().clone())),
-                    PORT,
-                    clause,
-                    || {
-                        format!(
-                            "read of {done_name}, built and then its {part:?} edited, gave \
-                             {got:?}, expected Stale"
-                        )
-                    },
-                )?;
+                    format!("the edit of {part:?} of {open_name} changed nothing a read shows"),
+                ));
             }
+            if part_length(&after, part) != part_length(&before, part) {
+                return Err(fixture_fail(
+                    clause,
+                    format!("the edit of {part:?} of {open_name} changed the file's length"),
+                ));
+            }
+            ensure(after.stamp != before.stamp, PORT, clause, || {
+                format!(
+                    "an edit of {part:?} of {open_name} left its stamp {:?}",
+                    after.stamp
+                )
+            })?;
+            let built = passing_built(clause, k)?;
+            let old = adapter.write_built(open.visible.id(), &before.stamp, &built);
+            ensure(
+                old == Err(CasesError::Stale(open.visible.id().clone())),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "write_built of {open_name} with its stamp from before an edit of \
+                         {part:?} gave {old:?}, expected Stale"
+                    )
+                },
+            )?;
+            let stamp = read(clause, adapter, done.visible.id())?.stamp;
+            adapter
+                .write_built(done.visible.id(), &stamp, &built)
+                .map_err(|e| fail(clause, format!("write_built of {done_name} failed: {e:?}")))?;
+            edit(&done_name, part)?;
+            let got = adapter.read(done.visible.id());
+            ensure(
+                got == Err(CasesError::Stale(done.visible.id().clone())),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "read of {done_name}, built and then its {part:?} edited, gave \
+                         {got:?}, expected Stale"
+                    )
+                },
+            )?;
         }
         Ok(())
     }
@@ -12454,5 +12763,23 @@ mod tests {
             let unique: BTreeSet<&str> = clauses.iter().copied().collect();
             assert_eq!(unique.len(), clauses.len(), "{clauses:?}");
         }
+    }
+
+    /// `edited-source-is-stale` refuses to run with no edit to make, and
+    /// makes every part on each form that has it: all 30 on the real form,
+    /// all but the fix commits and the fix date on the injected one.
+    #[test]
+    fn stale_clause_edits_every_part() {
+        let empty = cases::edit_count(&[]).expect_err("no edits");
+        assert!(empty.detail.starts_with("fixture: "), "{empty:?}");
+        assert_eq!(empty.clause, "edited-source-is-stale");
+        assert_eq!(cases::edit_count(&cases::PARTS), Ok(58));
+        for part in cases::PARTS {
+            let real_only = [cases::SourcePart::FixCommit, cases::SourcePart::FixedOn];
+            let want = if real_only.contains(&part) { 1 } else { 2 };
+            assert_eq!(cases::edit_count(&[part]), Ok(want), "{part:?}");
+        }
+        let distinct: BTreeSet<String> = cases::PARTS.iter().map(|p| format!("{p:?}")).collect();
+        assert_eq!(distinct.len(), cases::PARTS.len());
     }
 }

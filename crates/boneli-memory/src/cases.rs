@@ -327,6 +327,10 @@ mod tests {
     fn every_part_edit_changes_the_stamp() {
         for real in [true, false] {
             for part in PARTS {
+                let real_only = [SourcePart::FixCommit, SourcePart::FixedOn];
+                if !real && real_only.contains(&part) {
+                    continue;
+                }
                 let mut stored = MemoryCase::of(&case("case-1", real));
                 let before = stored.stamp();
                 edit(&mut stored, part);

@@ -1,20 +1,24 @@
 //! The adapter's tests: the contract suite on temporary directories, and
 //! the file, root and codec rules (ADR-100, D5).
 
+use std::cell::Cell;
 use std::fs;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Barrier};
 
 use boneli_app::contract::cases::{
-    Author, BROKEN, Broken, PARTS, SourcePart, every_built, hidden_values, sample,
+    Author, BROKEN, Broken, SourcePart, every_built, hidden_values, sample,
 };
 use boneli_app::{Built, Case, CaseText, Cases, CasesError, SourceStamp, contract};
 use boneli_domain::CaseId;
 
 use crate::case_file::{self, RESERVED};
-use crate::{MAX_CASE_TOML, MAX_CHANGE, MAX_ORACLE, MAX_REPLICA, TomlCases, built_file};
+use crate::{
+    MAX_CASE_TOML, MAX_CHANGE, MAX_ORACLE, MAX_REPLICA, TEMP_TRIES, TomlCases, built_file,
+};
 
 static SCRATCH: AtomicU64 = AtomicU64::new(0);
 
@@ -44,6 +48,29 @@ pub(crate) mod seam {
         HOOK.with(|h| *h.borrow_mut() = Some(Box::new(hook)));
         let out = body();
         HOOK.with(|h| *h.borrow_mut() = None);
+        out
+    }
+
+    type Names = Box<dyn FnMut() -> Option<String>>;
+
+    thread_local! {
+        static NAMES: RefCell<Option<Names>> = const { RefCell::new(None) };
+    }
+
+    /// The temporary name the adapter takes next, when a test forces one:
+    /// `Some(None)` is a random source that failed.
+    pub(crate) fn temp_name() -> Option<Option<String>> {
+        NAMES.with(|names| names.borrow_mut().as_mut().map(|f| f()))
+    }
+
+    /// Runs `body` with every temporary name on this thread from `names`.
+    pub(crate) fn with_names<T>(
+        names: impl FnMut() -> Option<String> + 'static,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        NAMES.with(|n| *n.borrow_mut() = Some(Box::new(names)));
+        let out = body();
+        NAMES.with(|n| *n.borrow_mut() = None);
         out
     }
 }
@@ -131,6 +158,44 @@ fn write_dir(dir: &Path, text: &CaseText, case: &Case) -> std::io::Result<()> {
         fs::write(dir.join("injection.diff"), injection)?;
     }
     fs::write(dir.join(REPLICA_FILE), &case.source.replica.bytes)
+}
+
+/// Decodes the case directory `dir`, changes `part` with
+/// `contract::cases::edit_sources` and writes every file back.
+fn edit_dir(dir: &Path, part: SourcePart) -> std::io::Result<()> {
+    let bad = |e: String| std::io::Error::other(e);
+    let file = case_file::decode(&fs::read(dir.join("case.toml"))?)
+        .map_err(|r| bad(format!("{}: {}", r.key, r.detail)))?;
+    let mut text = file.text;
+    text.body = fs::read_to_string(dir.join("ticket.md"))?;
+    let oracle_path = dir.join("oracle").join(&file.oracle_file);
+    let mut oracle = fs::read(&oracle_path)?;
+    let mut fix = fs::read(dir.join("fix.diff")).ok();
+    let mut injection = fs::read(dir.join("injection.diff")).ok();
+    let mut replica = fs::read(dir.join(&file.replica_file))?;
+    contract::cases::edit_sources(
+        contract::cases::SourcesMut {
+            text: &mut text,
+            fix: &mut fix,
+            injection: &mut injection,
+            oracle: &mut oracle,
+            replica: &mut replica,
+        },
+        part,
+    );
+    fs::write(
+        dir.join("case.toml"),
+        case_file::render(&text, &file.replica_file, &file.oracle_file),
+    )?;
+    fs::write(dir.join("ticket.md"), &text.body)?;
+    fs::write(&oracle_path, &oracle)?;
+    if let Some(fix) = fix {
+        fs::write(dir.join("fix.diff"), fix)?;
+    }
+    if let Some(injection) = injection {
+        fs::write(dir.join("injection.diff"), injection)?;
+    }
+    fs::write(dir.join(&file.replica_file), &replica)
 }
 
 fn text_of(case: &Case) -> CaseText {
@@ -221,32 +286,11 @@ impl Author<Fixture> for TomlAuthor {
         Ok(String::from(key))
     }
 
+    /// Edits as an author edits the files: decodes `case.toml` and every
+    /// source, changes `part` through the suite's own edit and writes every
+    /// file again.
     fn edit(&self, adapter: &Fixture, name: &str, part: SourcePart) -> Result<(), String> {
-        let dir = adapter.dir(name);
-        let done = match part {
-            SourcePart::Description => {
-                let path = dir.join("case.toml");
-                fs::read_to_string(&path).and_then(|text| {
-                    fs::write(
-                        &path,
-                        text.replacen("\ntitle = \"", "\ntitle = \"Edited: ", 1),
-                    )
-                })
-            }
-            SourcePart::Body => append(&dir.join("ticket.md"), b"\nEdited."),
-            SourcePart::Oracle => append(&dir.join("oracle").join(ORACLE_FILE), b"// edited\n"),
-            SourcePart::Change => {
-                let fix = dir.join("fix.diff");
-                let path = if fix.exists() {
-                    fix
-                } else {
-                    dir.join("injection.diff")
-                };
-                append(&path, b" edited\n")
-            }
-            SourcePart::Replica => append(&dir.join(REPLICA_FILE), b"# edited\n"),
-        };
-        done.map_err(|e| e.to_string())
+        edit_dir(&adapter.dir(name), part).map_err(|e| e.to_string())
     }
 }
 
@@ -973,6 +1017,166 @@ fn two_writers_build_a_case_once() {
     }
 }
 
+/// The temporary names a test forces, one per call, and how many the
+/// adapter took.
+fn forced(names: &[&str]) -> (Rc<Cell<usize>>, impl FnMut() -> Option<String> + 'static) {
+    let taken = Rc::new(Cell::new(0));
+    let count = Rc::clone(&taken);
+    let names: Vec<String> = names.iter().map(|n| String::from(*n)).collect();
+    (taken, move || {
+        let at = count.get();
+        count.set(at + 1);
+        Some(
+            names
+                .get(at)
+                .cloned()
+                .unwrap_or_else(|| String::from(".unused")),
+        )
+    })
+}
+
+/// The names in a case directory that start with `.`, with their bytes.
+fn dot_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut found: Vec<_> = fs::read_dir(dir)
+        .expect("list")
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with('.'))
+        .map(|n| {
+            let bytes = fs::read(dir.join(&n)).expect("read");
+            (n, bytes)
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// Review run 1 of #16 part 3: a leftover at the name a writer takes made
+/// that write fail and was then removed. Now a taken name is neither
+/// opened, truncated nor removed, and the writer takes the next name;
+/// without a forced name, an earlier scheme's leftover is not in the way.
+#[test]
+fn a_taken_temporary_name_is_left_and_another_tried() {
+    let (f, _) = one(true);
+    let dir = f.dir("case-1");
+    let leftover = (
+        String::from(".built.toml.tmp-taken"),
+        b"another writer's".to_vec(),
+    );
+    fs::write(dir.join(&leftover.0), &leftover.1).expect("leftover");
+    let stamp = f.read(&id("case-1")).expect("read").stamp;
+    let (taken, names) = forced(&[".built.toml.tmp-taken", ".built.toml.tmp-free"]);
+    let got = seam::with_names(names, || f.write_built(&id("case-1"), &stamp, &built_of(0)));
+    assert_eq!(got, Ok(()));
+    assert_eq!(taken.get(), 2);
+    assert_eq!(dot_files(&dir), vec![leftover.clone()]);
+    assert_eq!(
+        f.read(&id("case-1")).expect("read").built,
+        Some(built_of(0))
+    );
+    // An unforced write, past a leftover of the pid-and-counter scheme.
+    let (g, _) = one(true);
+    let old = (
+        format!(".built.toml.tmp-{}-0", std::process::id()),
+        b"x".to_vec(),
+    );
+    fs::write(g.dir("case-1").join(&old.0), &old.1).expect("leftover");
+    let stamp = g.read(&id("case-1")).expect("read").stamp;
+    assert_eq!(g.write_built(&id("case-1"), &stamp, &built_of(1)), Ok(()));
+    assert_eq!(dot_files(&g.dir("case-1")), vec![old]);
+}
+
+/// A write tries [`TEMP_TRIES`] names and no more: the last one free is
+/// taken, and with all of them taken the write is a named storage error
+/// that leaves every name as it was.
+#[test]
+fn taken_temporary_names_end_after_the_bound() {
+    let taken_name = ".built.toml.tmp-taken";
+    let leftover = (String::from(taken_name), b"keep".to_vec());
+    for all_taken in [false, true] {
+        let (f, _) = one(true);
+        let dir = f.dir("case-1");
+        fs::write(dir.join(taken_name), &leftover.1).expect("leftover");
+        let stamp = f.read(&id("case-1")).expect("read").stamp;
+        let mut list = vec![taken_name; TEMP_TRIES - 1];
+        list.push(if all_taken {
+            taken_name
+        } else {
+            ".built.toml.tmp-last"
+        });
+        list.push(".built.toml.tmp-past-the-bound");
+        let (taken, names) = forced(&list);
+        let got = seam::with_names(names, || f.write_built(&id("case-1"), &stamp, &built_of(0)));
+        assert_eq!(taken.get(), TEMP_TRIES, "all taken: {all_taken}");
+        assert_eq!(dot_files(&dir), vec![leftover.clone()]);
+        if all_taken {
+            assert_eq!(
+                got,
+                Err(CasesError::Storage {
+                    case: String::from("case-1"),
+                    key: String::from("built.toml"),
+                    detail: String::from("all 4 temporary names tried were taken"),
+                })
+            );
+            assert_eq!(f.read(&id("case-1")).expect("read").built, None);
+        } else {
+            assert_eq!(got, Ok(()));
+        }
+    }
+}
+
+/// A random source that fails is a named storage error, with nothing
+/// created.
+#[test]
+fn no_random_bytes_is_a_named_error() {
+    let (f, _) = one(true);
+    let stamp = f.read(&id("case-1")).expect("read").stamp;
+    let got = seam::with_names(
+        || None,
+        || f.write_built(&id("case-1"), &stamp, &built_of(0)),
+    );
+    assert_eq!(
+        got,
+        Err(CasesError::Storage {
+            case: String::from("case-1"),
+            key: String::from("built.toml"),
+            detail: String::from("no random bytes for a temporary name"),
+        })
+    );
+    assert_eq!(dot_files(&f.dir("case-1")), vec![]);
+    assert_eq!(f.read(&id("case-1")).expect("read").built, None);
+}
+
+/// A writer that lost the link to another removes its own temporary
+/// file, and only that: the winner's record and a taken name stay.
+#[test]
+fn the_loser_removes_only_its_own_temporary_file() {
+    let (f, _) = one(true);
+    let dir = f.dir("case-1");
+    let leftover = (String::from(".built.toml.tmp-taken"), b"keep".to_vec());
+    fs::write(dir.join(&leftover.0), &leftover.1).expect("leftover");
+    let stamp = f.read(&id("case-1")).expect("read").stamp;
+    let winner = built_file::render(&String::from_utf8_lossy(stamp.as_bytes()), &built_of(1));
+    let record = dir.join("built.toml");
+    let (_, mut names) = forced(&[".built.toml.tmp-taken", ".built.toml.tmp-mine"]);
+    // The other writer links its record after this one's checks.
+    let got = seam::with_names(
+        move || {
+            if !record.exists() {
+                fs::write(&record, &winner).expect("winner");
+            }
+            names()
+        },
+        || f.write_built(&id("case-1"), &stamp, &built_of(0)),
+    );
+    assert_eq!(got, Err(CasesError::AlreadyBuilt(id("case-1"))));
+    assert_eq!(dot_files(&dir), vec![leftover]);
+    assert_eq!(
+        f.read(&id("case-1")).expect("read").built,
+        Some(built_of(1))
+    );
+}
+
 #[test]
 fn a_partial_record_is_never_a_build() {
     let (f, _) = one(true);
@@ -1112,26 +1316,91 @@ fn the_stamp_covers_exactly_the_five_sources() {
     assert_ne!(renamed, first);
 }
 
-/// Each of the five sources edited after the build makes the case stale,
-/// on a real and an injected case (the contract's clause, here per file).
+/// What only this format has, edited after the build, makes the case
+/// stale: any byte of `case.toml` (a comment included, since the stamp
+/// covers the file, not its keys), each other source file, and a renamed
+/// oracle or replica file. The contract's clause edits every key and file
+/// through the description.
+/// One edit of a case directory.
+type DirEdit = Box<dyn Fn(&Path)>;
+
 #[test]
-fn an_edit_of_each_source_is_stale() {
+fn an_edit_of_each_file_and_name_is_stale() {
+    type FileEdit = fn(&Path);
+    let rename = |dir: &Path, from: &Path, to: &Path, old: &str, new: &str| {
+        fs::rename(from, to).expect("rename");
+        let path = dir.join("case.toml");
+        let text = fs::read_to_string(&path).expect("case.toml");
+        assert!(text.contains(old), "{old}");
+        fs::write(&path, text.replacen(old, new, 1)).expect("case.toml");
+    };
+    let edits: [(&str, FileEdit); 5] = [
+        ("case.toml", |d| {
+            append(&d.join("case.toml"), b"# edited\n").expect("edit")
+        }),
+        ("ticket.md", |d| {
+            append(&d.join("ticket.md"), b"x").expect("edit")
+        }),
+        ("oracle", |d| {
+            append(&d.join("oracle").join(ORACLE_FILE), b"x").expect("edit")
+        }),
+        ("change", |d| {
+            let fix = d.join("fix.diff");
+            let path = if fix.exists() {
+                fix
+            } else {
+                d.join("injection.diff")
+            };
+            append(&path, b"x").expect("edit");
+        }),
+        ("replica", |d| {
+            append(&d.join(REPLICA_FILE), b"x").expect("edit")
+        }),
+    ];
     for real in [true, false] {
-        for part in PARTS {
+        let mut runs: Vec<(&str, DirEdit)> = edits
+            .iter()
+            .map(|(name, edit)| (*name, Box::new(*edit) as DirEdit))
+            .collect();
+        runs.push((
+            "oracle name",
+            Box::new(move |d: &Path| {
+                rename(
+                    d,
+                    &d.join("oracle").join(ORACLE_FILE),
+                    &d.join("oracle").join("renamed.test.js"),
+                    &format!("file = \"{ORACLE_FILE}\""),
+                    "file = \"renamed.test.js\"",
+                );
+            }),
+        ));
+        runs.push((
+            "replica name",
+            Box::new(move |d: &Path| {
+                rename(
+                    d,
+                    &d.join(REPLICA_FILE),
+                    &d.join("renamed.toml"),
+                    &format!("file = \"{REPLICA_FILE}\""),
+                    "file = \"renamed.toml\"",
+                );
+            }),
+        ));
+        for (what, edit) in runs {
             let (f, _) = one(real);
             let stamp = f.read(&id("case-1")).expect("read").stamp;
             f.write_built(&id("case-1"), &stamp, &built_of(0))
                 .expect("write");
-            TomlAuthor.edit(&f, "case-1", part).expect("edit");
+            edit(&f.dir("case-1"));
             assert_eq!(
                 f.read(&id("case-1")),
                 Err(CasesError::Stale(id("case-1"))),
-                "{part:?}"
+                "{what}"
             );
             assert_eq!(
                 f.write_built(&id("case-1"), &stamp, &built_of(0)),
                 Err(CasesError::Stale(id("case-1"))),
-                "{part:?}"
+                "{what}"
             );
         }
     }
@@ -1150,6 +1419,123 @@ fn record_with(edit: impl Fn(String) -> String) -> Option<(String, String)> {
     fs::remove_file(&path).expect("rm");
     fs::write(&path, edited).expect("write");
     key_of(f.read(&id("case-1")))
+}
+
+/// How [`crate::shown`] renders a name: bare at most 16 bytes of
+/// letters, digits, `-` and `_`; quoted and escaped otherwise; cut after
+/// 16 bytes with the length.
+#[test]
+fn names_in_errors_are_escaped_and_bounded() {
+    let shown = crate::shown;
+    assert_eq!(crate::MAX_SHOWN_BYTES, 16);
+    assert_eq!(shown(b"extra"), "extra");
+    assert_eq!(shown(b"a-b_C9"), "a-b_C9");
+    assert_eq!(shown(b"abcdefghijklmnop"), "abcdefghijklmnop");
+    assert_eq!(
+        shown(b"abcdefghijklmnopq"),
+        "\"abcdefghijklmnop\"... (17 bytes)"
+    );
+    assert_eq!(shown(b""), "\"\"");
+    assert_eq!(shown(b"a.b"), "\"a.b\"");
+    assert_eq!(shown(b"a\nb"), "\"a\\nb\"");
+    assert_eq!(shown(b"\x1b[2J"), "\"\\x1b[2J\"");
+    assert_eq!(shown("caf\u{e9}".as_bytes()), "\"caf\\xc3\\xa9\"");
+    assert_eq!(shown(b"\"\\"), "\"\\\"\\\\\"");
+    assert_eq!(shown(b"\xff"), "\"\\xff\"");
+    let long = format!("x\n{}", "y".repeat(40));
+    assert_eq!(
+        shown(long.as_bytes()),
+        "\"x\\nyyyyyyyyyyyyyy\"... (42 bytes)"
+    );
+}
+
+/// An unknown key with a line break, an escape or many bytes reaches no
+/// error as it is: neither in `case.toml`, at the top and in a table, nor
+/// in `built.toml`.
+#[test]
+fn unknown_keys_are_shown_escaped() {
+    let forged = "x\nINFO forged\u{1b}[2J";
+    let want = "\"x\\nINFO forged\\x1b[2\"... (17 bytes)";
+    let (f, _) = one(true);
+    let path = f.dir("case-1").join("case.toml");
+    let text = fs::read_to_string(&path).expect("case.toml");
+    let quoted = format!("{forged:?}").replace("\\u{1b}", "\\u001B");
+    fs::write(&path, format!("{quoted} = 1\n{text}")).expect("write");
+    assert_eq!(
+        key_of(f.read(&id("case-1"))),
+        Some((String::from(want), String::from("unknown key")))
+    );
+    let (f, _) = one(true);
+    let text = fs::read_to_string(path_of(&f)).expect("case.toml");
+    fs::write(
+        path_of(&f),
+        text.replacen("[ticket]\n", &format!("[ticket]\n{quoted} = 1\n"), 1),
+    )
+    .expect("write");
+    assert_eq!(
+        key_of(f.read(&id("case-1"))),
+        Some((format!("ticket.{want}"), String::from("unknown key")))
+    );
+    assert_eq!(
+        record_with(|t| t.replacen("format = 1", &format!("format = 1\n{quoted} = 1"), 1)),
+        Some((format!("built.{want}"), String::from("unknown key")))
+    );
+}
+
+/// `[replica]` and `[oracle]` are checked before `fix_commits`, as
+/// `case_file::decode` says: with both wrong, the table is named.
+#[test]
+fn file_tables_are_checked_before_fix_commits() {
+    let whole_line = |text: &str, start: &str, to: &str| -> String {
+        let at = text.find(start).expect("line");
+        let end = at + text[at..].find('\n').expect("end");
+        format!("{}{to}{}", &text[..at], &text[end..])
+    };
+    for (start, key) in [
+        (format!("file = \"{REPLICA_FILE}\""), "replica.file"),
+        (format!("file = \"{ORACLE_FILE}\""), "oracle.file"),
+    ] {
+        let (f, _) = one(true);
+        let text = fs::read_to_string(path_of(&f)).expect("case.toml");
+        let broken = whole_line(&text, "fix_commits = [", "fix_commits = 1");
+        let broken = whole_line(&broken, &start, "file = 1");
+        fs::write(path_of(&f), broken).expect("write");
+        assert_eq!(
+            key_of(f.read(&id("case-1"))),
+            Some((String::from(key), String::from("not a string")))
+        );
+    }
+}
+
+fn path_of(f: &Fixture) -> PathBuf {
+    f.dir("case-1").join("case.toml")
+}
+
+/// A root entry that is no case id is named escaped and bounded.
+#[test]
+fn root_entries_are_shown_escaped() {
+    for (name, want) in [
+        (&b"Bad_Id"[..], "Bad_Id"),
+        (b"bad\nINFO forged", "\"bad\\nINFO forged\""),
+        (b"\x1b[2Jcase-1", "\"\\x1b[2Jcase-1\""),
+        (b"\xffcase", "\"\\xffcase\""),
+        (
+            b"Case-0000000000000001",
+            "\"Case-00000000000\"... (21 bytes)",
+        ),
+    ] {
+        use std::os::unix::ffi::OsStrExt;
+        let (f, _) = one(true);
+        fs::create_dir(f.root.join(std::ffi::OsStr::from_bytes(name))).expect("dir");
+        assert_eq!(
+            f.ids(),
+            Err(CasesError::Invalid {
+                case: String::from(want),
+                key: String::from("directory"),
+                detail: String::from("not a case id"),
+            })
+        );
+    }
 }
 
 /// One edit of a record's text.

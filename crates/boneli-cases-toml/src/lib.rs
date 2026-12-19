@@ -30,13 +30,12 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use boneli_app::{
     Case, CaseSource, Cases, CasesError, ImageOrigin, ReplicaConfig, SourceStamp, change_problem,
 };
 use boneli_domain::{CaseId, MAX_BODY};
-use boneli_https::Sha256;
+use boneli_https::{Sha256, fill_random};
 use boneli_sys::fs::{Met, Open, open_beneath, read_dir};
 
 pub use built_file::MAX_BUILT_TOML;
@@ -49,10 +48,14 @@ use case_file::Refusal;
 /// (ADR-100, D5).
 pub const MAX_ENTRIES: usize = 10_000;
 
-/// The longest oracle: the patch policy's default bound on the bytes a fix
-/// changes (42,000, ADR-013), since every line of the oracle is an added
-/// line of the oracle's patch, which the leakage scan reads as it reads
-/// the fix's (ADR-100, D3).
+/// The longest oracle, a chosen bound on what the leakage scan's L8
+/// compares with: every line of the oracle is a canary line, and L8's
+/// cost grows with their summed length (ADR-100, D4). 42,000 is the same
+/// number as the patch policy's bound on the bytes a fix changes
+/// (ADR-013), so an oracle costs L8 no more than a fix the policy admits;
+/// the patch policy itself never applies to the oracle. An upstream test
+/// file over the cap is trimmed by the case's author to the tests the
+/// case needs.
 pub const MAX_ORACLE: usize = 42_000;
 
 /// The longest `fix.diff` or `injection.diff`: the patch policy's 42,000
@@ -69,12 +72,46 @@ pub const MAX_REPLICA: usize = 262_144;
 /// version never equals one of this.
 const STAMP_PREFIX: &[u8] = b"boneli-case-stamp-1\0";
 
-/// The temporary name `write_built` writes a record under before it links
-/// it to `built.toml`; it starts with `.`, so no case file is ever named so.
+/// The prefix of the temporary name `write_built` writes a record under
+/// before it links it to `built.toml`; it starts with `.`, so no case file
+/// is ever named so. The rest of the name is 16 random bytes in hex.
 const TEMP_PREFIX: &str = ".built.toml.tmp-";
 
-/// The writer's counter for temporary names, unique within the process.
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+/// How many temporary names one `write_built` tries before it gives up.
+/// A name is 128 random bits, so a name already taken is a leftover only
+/// by chance, which never happens twice in a row; four names make an
+/// error from a taken name a sign that the random source repeats itself
+/// (ADR-100, D5).
+pub const TEMP_TRIES: usize = 4;
+
+/// The most bytes of an author's name (an unknown key, a root entry that
+/// is no case id) an error shows, the playbook loader's bound for an
+/// unknown key (ADR-099, D7): a longer name is shown by its first 16
+/// bytes and its length.
+pub const MAX_SHOWN_BYTES: usize = 16;
+
+/// An author's name as an error shows it: as it is when it is at most
+/// [`MAX_SHOWN_BYTES`] bytes of ASCII letters, digits, `-` and `_`; else
+/// in quotes with every byte that is no printable ASCII, a quote and a
+/// backslash escaped (`\n`, `\x1b`, `\xc3`), cut to its first
+/// [`MAX_SHOWN_BYTES`] bytes and followed by its length when longer. So
+/// no name an error carries holds a line break, an escape sequence or
+/// more than 16 of its bytes (ADR-100, D5).
+pub(crate) fn shown(name: &[u8]) -> String {
+    let cut = &name[..name.len().min(MAX_SHOWN_BYTES)];
+    let bare = !name.is_empty()
+        && cut.len() == name.len()
+        && name
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    if bare {
+        String::from_utf8_lossy(name).into_owned()
+    } else if cut.len() == name.len() {
+        format!("\"{}\"", cut.escape_ascii())
+    } else {
+        format!("\"{}\"... ({} bytes)", cut.escape_ascii(), name.len())
+    }
+}
 
 /// A case set on the file system.
 pub struct TomlCases {
@@ -355,6 +392,45 @@ fn group(n: usize) -> String {
 /// The path of `name` in the directory `dir` through `/proc/self/fd`, for
 /// the calls std has only by path: the directory is the one opened, not
 /// one found by name again.
+/// A temporary name for `write_built`: the prefix and 16 random bytes
+/// in hex.
+fn temp_name() -> Option<String> {
+    #[cfg(test)]
+    if let Some(forced) = tests::seam::temp_name() {
+        return forced;
+    }
+    let mut bytes = [0u8; 16];
+    fill_random(&mut bytes).ok()?;
+    Some(format!("{TEMP_PREFIX}{}", hex(&bytes)))
+}
+
+/// Creates a new temporary file in `dir` for case `case`: only where no
+/// name exists (`O_CREAT | O_EXCL`, so an existing name, a symbolic link
+/// included, is never opened), mode 0600. A taken name is left as it is
+/// and the next tried, [`TEMP_TRIES`] names in all.
+fn create_temp(dir: BorrowedFd<'_>, case: &str) -> Result<(PathBuf, File), CasesError> {
+    for _ in 0..TEMP_TRIES {
+        let temp = temp_name()
+            .ok_or_else(|| storage(case, "built.toml", "no random bytes for a temporary name"))?;
+        let path = in_dir(dir, &temp);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(storage(case, "built.toml", io_detail(&e))),
+        }
+    }
+    Err(storage(
+        case,
+        "built.toml",
+        format!("all {TEMP_TRIES} temporary names tried were taken"),
+    ))
+}
+
 fn in_dir(dir: BorrowedFd<'_>, name: &str) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()))
 }
@@ -375,7 +451,7 @@ impl Cases for TomlCases {
             if raw.first() == Some(&b'.') {
                 continue;
             }
-            let shown = String::from_utf8_lossy(&raw).into_owned();
+            let shown = shown(&raw);
             let id = std::str::from_utf8(&raw)
                 .ok()
                 .and_then(|name| CaseId::parse(name).ok())
@@ -405,10 +481,13 @@ impl Cases for TomlCases {
     }
 
     /// Writes `built.toml` create-only: the record goes to a temporary
-    /// file in the case's directory (a name starting with `.`, which no
-    /// read opens), synced, then linked to `built.toml`, which fails when
-    /// that name exists, so of two writers exactly one links; the
-    /// temporary name is removed either way and the directory synced.
+    /// file in the case's directory under a random name starting with `.`
+    /// (which no read opens), created only where no name exists, synced,
+    /// then linked to `built.toml`, which fails when that name exists, so
+    /// of two writers exactly one links. A taken temporary name is left as
+    /// it is and another tried, at most [`TEMP_TRIES`] in all; the
+    /// temporary name this call created is removed either way and the
+    /// directory synced.
     fn write_built(
         &self,
         id: &CaseId,
@@ -426,23 +505,13 @@ impl Cases for TomlCases {
         }
         let source = String::from_utf8_lossy(case.stamp.as_bytes()).into_owned();
         let record = built_file::render(&source, built);
-        let temp_name = format!(
-            "{TEMP_PREFIX}{}-{}",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        );
-        let temp = in_dir(dir.as_fd(), &temp_name);
-        let written = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(0)
-            .open(&temp)
-            .and_then(|mut f| {
-                f.write_all(record.as_bytes())?;
-                f.sync_all()
-            });
+        let (temp, mut file) = create_temp(dir.as_fd(), name)?;
+        let written = file
+            .write_all(record.as_bytes())
+            .and_then(|()| file.sync_all());
+        drop(file);
         if let Err(e) = written {
+            // The name is this call's: `create_temp` made it.
             let _ = std::fs::remove_file(&temp);
             return Err(storage(name, "built.toml", io_detail(&e)));
         }
