@@ -4743,7 +4743,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lacks (#374), an expectation read from a base file the fix rewrites
   (#375) and a reproduction that writes its own expectation file when it
   is absent, so a fix of only that file passes (also #375), stay open.
-- `boneli-verifier-replica` (#374, ADR-105, proposed): a failure that holds
+- `boneli-verifier-replica` (#374, ADR-105, accepted): a failure that holds
   the code of a Node file-system error a change to the workspace tree can
   cause or end (`ENOENT`, `ENOTDIR`, `EISDIR`, `EEXIST`, `ENOTEMPTY`,
   `ELOOP`, `EACCES`, `EPERM`) as a whole word, in its message or its text,

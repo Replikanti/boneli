@@ -1,6 +1,6 @@
 # ADR-105: A Node file-system error is no assertion
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-19
 
 #374, ADR-104 D5 item 3. A vitest reproduction that reads a fixture the
@@ -277,7 +277,13 @@ files alone.
     (Context). The shape now imports a computed path, measured under
     vitest 4.1.8 in a container with jsdom and with node: `Cannot find
     module` in both.
-- Last push: pending.
+- Last push, commit d0cf2607, CI run 50544270960, `oci-acceptance` run
+  50544271030, `replica-acceptance` run 50544271027 and `pod-order` run
+  50544270959, all green on x86_64 and arm64: all eighteen shapes at
+  their status in D1's table on Cal.diy and Documenso, G3 refused, R3
+  `Errored` and C2 reproduced on Documenso in both workflows, the jest
+  and Node fixtures' shapes `Errored`, Twenty and the env builder rows
+  green. Accepted on these runs.
 - Hand mutants of the fix, each killed by the unit tests: each of the
   eight codes dropped (8 mutants), the message only, the text only, the
   rule under vitest's `Error` only, the boundary before dropped, the
