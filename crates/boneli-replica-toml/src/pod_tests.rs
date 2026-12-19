@@ -1280,8 +1280,9 @@ fn config_origin_reaches_every_pull() {
 // ----------------------------------------------------------------- data
 
 /// The data is built in order: the server lock, which prints the data
-/// directory (ADR-092), the seed database, the data steps with the seed's
-/// URL, the session end, the snapshot from `database:<seed>`, the seed
+/// directory (ADR-092), the session end and state check after setup
+/// (ADR-094), the seed database, the data steps with the seed's URL, the
+/// session end and its state check, the snapshot from `database:<seed>`, the seed
 /// dropped, the size and free-space reads; the plan the root builds the
 /// data adapter from carries the prefix and the rendered environment.
 #[test]
@@ -1296,15 +1297,16 @@ fn data_is_built_then_sized() {
         .map(|c| c.args.last().cloned().unwrap_or_default())
         .collect();
     assert_eq!(sql[0], DATA_DIRECTORY);
-    assert_eq!(sql[1], "CREATE DATABASE \"fake_seed\"");
-    assert!(sql[2].starts_with("SET statement_timeout"), "{sql:?}");
-    assert_eq!(sql[3], "DROP DATABASE \"fake_seed\" WITH (FORCE)");
+    assert_eq!(sql[1], server_lock::after_setup(DATA_WALL_MS));
+    assert_eq!(sql[2], "CREATE DATABASE \"fake_seed\"");
+    assert_eq!(sql[3], server_lock::after_data_steps(DATA_WALL_MS));
+    assert_eq!(sql[4], "DROP DATABASE \"fake_seed\" WITH (FORCE)");
     assert_eq!(
-        sql[4],
+        sql[5],
         "SELECT pg_database_size('rp_s1'), pg_size_bytes(current_setting('max_wal_size'))"
     );
-    assert_eq!(sql[5], "/tmp/pgdata");
-    assert_eq!(sql.len(), 6, "{sql:?}");
+    assert_eq!(sql[6], "/tmp/pgdata");
+    assert_eq!(sql.len(), 7, "{sql:?}");
     let seed = rig
         .sandbox
         .execs()
@@ -5530,7 +5532,8 @@ fn verify_open_resets_scratch_last() {
 
 /// The first reset comes right after the last setup step and before the
 /// first check after setup, and the check before setup comes before it
-/// (ADR-086, D1).
+/// (ADR-086, D1); between the reset and the check after setup the session
+/// end and state check after setup (ADR-094, D2).
 #[test]
 fn reset_precedes_later_checks() {
     let rig = Rig::new();
@@ -5553,7 +5556,8 @@ fn reset_precedes_later_checks() {
     let typecheck = at(&|c| c.args.iter().any(|a| a == "--scratch-findings=2"));
     assert!(lint < setup, "{execs:?}");
     assert_eq!(reset, setup + 1, "{execs:?}");
-    assert_eq!(typecheck, reset + 1, "{execs:?}");
+    assert!(is_after_setup(&execs[reset + 1]), "{execs:?}");
+    assert_eq!(typecheck, reset + 2, "{execs:?}");
     assert!(
         runs.iter().all(|r| r.outcome == CodeCheckOutcome::Clean),
         "{runs:?}"
@@ -5584,8 +5588,9 @@ fn probe_resets_after_setup_only_with_a_later_check() {
         .position(|c| c.args.last().map(String::as_str) == Some("setup-2"))
         .expect("setup ran");
     assert_eq!(resets, [setup + 1], "{execs:?}");
+    assert!(is_after_setup(&execs[setup + 2]), "{execs:?}");
     assert_eq!(
-        execs[setup + 2].args.get(1).map(String::as_str),
+        execs[setup + 3].args.get(1).map(String::as_str),
         Some(PROBE_LOOK)
     );
 
@@ -6879,6 +6884,14 @@ fn is_session_end(c: &boneli_app::Command) -> bool {
             == Some(server_lock::after_data_steps(DATA_WALL_MS).as_str())
 }
 
+/// The session end and state check after setup (ADR-094, D2).
+fn is_after_setup(c: &boneli_app::Command) -> bool {
+    c.program == SHELL
+        && c.args.get(1).map(String::as_str) == Some(crate::pod::PSQL_SCRIPT)
+        && c.args.last().map(String::as_str)
+            == Some(server_lock::after_setup(DATA_WALL_MS).as_str())
+}
+
 /// The read of the data directory in a pod that is not locked (ADR-092,
 /// D6).
 fn is_directory_read(c: &boneli_app::Command) -> bool {
@@ -7015,7 +7028,10 @@ fn verify_open_locks_before_setup() {
             String::from("sh"),
             String::from("postgres"),
             server_lock::lock_statement(DATA_WALL_MS),
+            String::from(server_lock::AUTOVACUUM_OFF),
+            server_lock::autovacuum_stopped(DATA_WALL_MS),
             server_lock::end_sessions(DATA_WALL_MS),
+            String::from(server_lock::AUTOVACUUM_READ_BACK),
             String::from(DATA_DIRECTORY),
         ]
     );
@@ -7039,7 +7055,7 @@ fn session_end_runs_after_the_data_steps() {
     let got = rig.open(&green());
     assert!(
         matches!(&got, Err(ReplicaError::Data { detail, origin: FaultOrigin::Workload, timed_out: false })
-            if detail.starts_with("ending the sessions after the data steps (ADR-092): Code(3)")
+            if detail.starts_with("ending the sessions and checking the server after the data steps (ADR-092, ADR-094): Code(3)")
                 && detail.contains("canceling statement")),
         "{got:?}"
     );
@@ -7979,4 +7995,270 @@ fn agent_environment_overlays_the_image() {
         crate::overlay_environment(&[], vec![pair("TZ", "UTC")]),
         [pair("TZ", "UTC")]
     );
+}
+
+// ------------------------------- server state outside the template (ADR-094)
+
+/// How many locks, state checks after setup and session ends with their
+/// state check after the data steps `execs` hold, in that order.
+fn state_counts(execs: &[(boneli_app::Command, Limits)]) -> (usize, usize, usize) {
+    let count =
+        |what: fn(&boneli_app::Command) -> bool| execs.iter().filter(|(c, _)| what(c)).count();
+    (count(is_lock), count(is_after_setup), count(is_session_end))
+}
+
+/// A `Verify` pod runs the lock, the state check after setup and the one
+/// after the data steps once each, in that order: the check after setup
+/// right after the reset that follows setup, as the data role in the
+/// database container with the adapter's environment and limits, and
+/// before the first check after setup and the seed's creation (#329,
+/// ADR-094, D2).
+#[test]
+fn state_checks_run_once_each_in_verify_pod() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&with_checks()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    let (pod, _) = rig
+        .pods
+        .open_checked(&prepared, &workspace())
+        .expect("open_checked");
+    let execs = execs_since(&rig, from);
+    assert_eq!(state_counts(&execs), (1, 1, 1));
+    let at = |what: &dyn Fn(&boneli_app::Command) -> bool| {
+        execs.iter().position(|(c, _)| what(c)).expect("the exec")
+    };
+    let lock = at(&is_lock);
+    let setup = at(&|c| c.args.last().map(String::as_str) == Some("setup-2"));
+    let reset = at(&is_reset);
+    let after_setup = at(&is_after_setup);
+    let check = at(&|c| c.program == "/fake/check");
+    let create =
+        at(&|c| c.args.last().map(String::as_str) == Some("CREATE DATABASE \"fake_seed\""));
+    let after_data = at(&is_session_end);
+    let order = [lock, setup, reset, after_setup, check, create, after_data];
+    assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?} {execs:?}");
+    assert_eq!(after_setup, reset + 1, "{execs:?}");
+    let (command, limits) = &execs[after_setup];
+    assert_eq!(command.container.as_str(), "db");
+    assert_eq!(
+        command.args,
+        [
+            String::from("-c"),
+            String::from(crate::pod::PSQL_SCRIPT),
+            String::from("sh"),
+            String::from("postgres"),
+            server_lock::after_setup(DATA_WALL_MS),
+        ]
+    );
+    assert_eq!(
+        command.environment,
+        [(String::from("PGUSER"), String::from("postgres"))]
+    );
+    assert_eq!(
+        (limits.wall_ms, limits.output_bytes),
+        (DATA_WALL_MS, SMALL_OUTPUT_BYTES)
+    );
+    rig.pods.close(&pod).expect("close");
+}
+
+/// What the server's check prints when it refuses, with bytes no detail
+/// may carry raw.
+const REFUSED: &str = "ERROR:  boneli: the data role left state on the database server: \
+     2 setting(s), 0 database(s), 0 object(s) in other databases, 0 prepared transaction(s), \
+     0 database(s) near wraparound (ADR-094)\x1b[2J";
+
+/// A state check after setup that refuses ends the open as `Data` of the
+/// workload, its output escaped and cut, before any check after setup
+/// and any data step; the pod is destroyed and the layer stays
+/// releasable. One its wall limit ends carries the clock mark (#329,
+/// ADR-094, D4; ADR-087).
+#[test]
+fn state_check_failure_after_setup_fails_as_data() {
+    for (exit, timed) in [(3, false), (crate::fake::TIMED_OUT, true)] {
+        let rig = Rig::knobs(|k| k.after_setup_fails = Some((exit, String::from(REFUSED))));
+        let prepared = rig.prepare(&with_checks()).expect("prepare");
+        let got = rig.pods.open_checked(&prepared, &workspace());
+        let Err(ReplicaError::Data {
+            detail,
+            origin: FaultOrigin::Workload,
+            timed_out,
+        }) = &got
+        else {
+            panic!("{got:?}");
+        };
+        assert_eq!(*timed_out, timed, "{detail}");
+        assert!(
+            detail
+                .starts_with("ending the sessions and checking the server after setup (ADR-094): "),
+            "{detail}"
+        );
+        if !timed {
+            assert!(detail.contains("2 setting(s)"), "{detail}");
+            assert!(detail.contains(crate::fake::LOCK_PLANTED_NAME), "{detail}");
+        }
+        assert!(!detail.contains('\x1b'), "{detail:?}");
+        let execs = rig.sandbox.execs();
+        assert!(
+            !execs.iter().any(|c| c.program == "/fake/check"),
+            "no check after setup"
+        );
+        assert!(
+            !execs.iter().any(|c| c.args.iter().any(|a| a == "seed")),
+            "no data step"
+        );
+        assert!(rig.data().loads.is_empty(), "no snapshot");
+        assert_eq!(rig.sandbox.live_pods(), 0);
+        rig.pods.release(&prepared).expect("release");
+        assert_eq!(rig.sandbox.live_layers(), 0);
+    }
+}
+
+/// A state check after the data steps that refuses ends the open as
+/// `Data` of the workload, its output escaped and cut, after the data
+/// step and before any snapshot; the pod is destroyed. One its wall limit
+/// ends carries the clock mark (#329, ADR-094, D4; ADR-087).
+#[test]
+fn state_check_failure_after_data_fails_as_data() {
+    for (exit, timed) in [(3, false), (crate::fake::TIMED_OUT, true)] {
+        let rig = Rig::knobs(|k| k.after_data_check_fails = Some((exit, String::from(REFUSED))));
+        let got = rig.open(&green());
+        let Err(ReplicaError::Data {
+            detail,
+            origin: FaultOrigin::Workload,
+            timed_out,
+        }) = &got
+        else {
+            panic!("{got:?}");
+        };
+        assert_eq!(*timed_out, timed, "{detail}");
+        assert!(
+            detail.starts_with(
+                "ending the sessions and checking the server after the data steps (ADR-092, \
+                 ADR-094): "
+            ),
+            "{detail}"
+        );
+        if !timed {
+            assert!(detail.contains("2 setting(s)"), "{detail}");
+            assert!(detail.contains(crate::fake::LOCK_PLANTED_NAME), "{detail}");
+        }
+        assert!(!detail.contains('\x1b'), "{detail:?}");
+        assert!(
+            rig.sandbox
+                .execs()
+                .iter()
+                .any(|c| c.args.iter().any(|a| a == "seed")),
+            "the data step ran"
+        );
+        assert!(rig.data().loads.is_empty(), "no snapshot");
+        assert_eq!(rig.sandbox.live_pods(), 0);
+    }
+}
+
+/// An `Agent` pod without the tally's broker runs no state check: it is
+/// not locked (ADR-092 D3, ADR-094 D3).
+#[test]
+fn agent_pod_has_no_state_check() {
+    for brokers in [Vec::new(), vec![broker("gateway")]] {
+        let rig = Rig::new();
+        let prepared = rig.prepare(&green()).expect("prepare");
+        let pod = rig
+            .pods
+            .open(&prepared, Phase::Agent, &workspace(), brokers)
+            .expect("open agent");
+        assert_eq!(state_counts(&execs_since(&rig, 0)), (0, 0, 0));
+        rig.pods.close(&pod).expect("close");
+    }
+}
+
+/// An `Agent` pod with the tally's broker checks the server state as a
+/// `Verify` pod does (ADR-094, D3).
+#[test]
+fn tally_pod_checks_server_state() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&green()).expect("prepare");
+    let pod = rig
+        .pods
+        .open(
+            &prepared,
+            Phase::Agent,
+            &workspace(),
+            vec![broker(TALLY_BROKER)],
+        )
+        .expect("open a tally pod");
+    assert_eq!(state_counts(&execs_since(&rig, 0)), (1, 1, 1));
+    rig.pods.close(&pod).expect("close");
+}
+
+/// An agent job's pod empties its scratch as a `Verify` pod does but keeps
+/// the superuser (ADR-098, D2; ADR-092, D3), so it checks no server
+/// state: no lock, no check after setup and no session end with its check
+/// after the data steps, though its open resets the scratch twice
+/// (ADR-094, D3).
+#[test]
+fn agent_job_pod_checks_no_server_state() {
+    let rig = Rig::new();
+    let prepared = rig.prepare(&green()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    let pod = open_agent(&rig, &prepared).expect("open the agent's pod");
+    let execs = execs_since(&rig, from);
+    assert_eq!(state_counts(&execs), (0, 0, 0));
+    assert!(
+        !execs.iter().any(|(c, _)| c
+            .args
+            .iter()
+            .any(|a| a.contains(server_lock::STATE_MESSAGE))),
+        "{execs:?}"
+    );
+    assert_eq!(execs.iter().filter(|(c, _)| is_reset(c)).count(), 2);
+    rig.pods.close(&pod).expect("close");
+}
+
+/// `probe_checks` checks the state after setup when it starts the
+/// services, that is when a check after setup follows, and runs no check
+/// after data steps, which it never runs; with no check after setup it
+/// starts no service and checks nothing (ADR-094, D3).
+#[test]
+fn probe_pod_checks_state_only_when_services_start() {
+    let rig = probe_rig();
+    let prepared = rig.prepare(&probe_config()).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    rig.pods
+        .probe_checks(&prepared, &workspace(), &probe_files("type-finding"))
+        .expect("probe");
+    let execs = execs_since(&rig, from);
+    assert_eq!(state_counts(&execs), (1, 1, 0));
+    let checked = execs.iter().position(|(c, _)| is_after_setup(c));
+    let typecheck = execs
+        .iter()
+        .rposition(|(c, _)| c.program == "/fake/check")
+        .expect("a check");
+    assert!(checked.is_some_and(|at| at < typecheck), "{execs:?}");
+
+    let early = with_check_tables(&check_table_at("lint", "\"--exit=0\"", 1, false));
+    let prepared = rig.prepare(&early).expect("prepare");
+    let from = rig.sandbox.calls().len();
+    rig.pods
+        .probe_checks(&prepared, &workspace(), &[])
+        .expect("probe");
+    assert_eq!(state_counts(&execs_since(&rig, from)), (0, 0, 0));
+}
+
+/// A configuration without `[data]` (and so without a service in a
+/// `Verify` pod) runs no state check (ADR-094, D3).
+#[test]
+fn no_state_check_without_data() {
+    let text = cut(&green_text(false), "[[service]]", "[prepare]");
+    let text = cut(&text, "[data]", "[tests]");
+    let config = operator(&text.replace("{ DATABASE_URL = \"{database_url}\" }", "{}"));
+    let rig = Rig::new();
+    let pod = rig.open(&config).expect("open");
+    let execs = execs_since(&rig, 0);
+    assert_eq!(state_counts(&execs), (0, 0, 0));
+    assert!(
+        !execs.iter().any(|(c, _)| c.program == SHELL
+            && c.args.get(1).map(String::as_str) == Some(crate::pod::PSQL_SCRIPT)),
+        "{execs:?}"
+    );
+    rig.pods.close(&pod).expect("close");
 }

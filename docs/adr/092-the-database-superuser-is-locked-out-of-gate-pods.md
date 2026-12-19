@@ -121,7 +121,9 @@ name already taken, a server that refuses the connection), and one
 that ended at the exec's wall limit carries ADR-087 D6's clock mark too;
 an exec the sandbox refused
 keeps the sandbox error's own origin. The session end after the data
-steps (D4) is classified the same way.
+steps (D4) is classified the same way. ADR-094 D6 adds three commands
+to this exec, after the lock's transaction: autovacuum off, a reload
+with a wait until no autovacuum process is left, and a read-back.
 
 Why rename the superuser rather than log in as a new role: nothing has to
 change in a configuration, a playbook, `[data] url` or a test that names
@@ -254,7 +256,7 @@ estimate.
 1. **Cluster-level state the open leaves**: the data role's own `ALTER
    ROLE ... SET` defaults, databases it created, and settings a seed
    made. They are SQL, the class #324 leaves out, and they reach every
-   run of the pod. See follow-up #329.
+   run of the pod. See follow-up #329; ADR-094 refuses it.
 2. **A configuration's start command** runs as the server's owner before
    the lock and can arm the server: install an untrusted language, grant
    the data role something, start a second server. This is the

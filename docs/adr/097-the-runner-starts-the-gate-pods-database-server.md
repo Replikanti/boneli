@@ -127,6 +127,8 @@ health tries are `<bin>/pg_isready -h 127.0.0.1 -p 5432` with the same
 environment, every 500 ms up to `health_ms`, as before. This is the
 shipped start and health of Context, and `server_settings_match_main`
 pins that the server it gives reports the same settings ("Measured").
+ADR-094 D6 adds one after the lock, `autovacuum=off` from the
+configuration file, which the test expects on top.
 
 ### D3. What a locked pod refuses
 
