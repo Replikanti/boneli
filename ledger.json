@@ -175,11 +175,11 @@
    "title": "Case format and case builder: rebuild from the base SHA, sanitized issue, hidden oracle",
    "epic": 25,
    "order": 23,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "aaca5fc2",
-   "pr": 372,
-   "note": "PR 2 of 6 merged (#372: case model + leakage rules); PR 3 next (Cases port, boneli-cases-toml)",
-   "updated_at": "2026-12-19T09:40:53+00:00",
+   "pr": 380,
+   "note": "PR 3 of 6 open (#380: case format + Cases port + boneli-cases-toml); QA and review run 1 next",
+   "updated_at": "2026-12-19T13:05:20+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -4043,14 +4043,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T18:16:27+00:00",
-   "issue": 355,
-   "from": "pr-review",
-   "to": "done",
-   "by": "2442ceef",
-   "note": null
-  },
-  {
    "at": "2026-12-18T18:45:59+00:00",
    "issue": 347,
    "from": "implementing",
@@ -4441,6 +4433,14 @@
    "to": "claimed",
    "by": "0a9a1d21",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-19T13:05:20+00:00",
+   "issue": 16,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "aaca5fc2",
+   "note": "PR 3 of 6 open (#380: case format + Cases port + boneli-cases-toml); QA and review run 1 next"
   }
  ],
  "open": [
@@ -4476,7 +4476,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T12:55:27+00:00",
+ "updated_at": "2026-12-19T13:05:20+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
