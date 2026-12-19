@@ -3090,16 +3090,16 @@
    "title": "Gates: read jest failures (failure kinds for jest-junit reports, jest templates for counted cases)",
    "epic": null,
    "order": 121,
-   "state": "pr-review",
-   "owner": "f003d1ad",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 364,
    "note": "PR #364 open",
-   "updated_at": "2026-12-18T15:42:42+00:00",
+   "updated_at": "2026-12-19T02:02:47+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3697,7 +3697,7 @@
    "title": "feat(env-builder): prove an agent's jest configuration carries the ADR-077 D4 guard before offering jest",
    "epic": null,
    "order": 145,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3706,7 +3706,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-18T01:32:35+00:00",
+   "updated_at": "2026-12-19T02:02:52+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -3771,7 +3771,7 @@
    "title": "fix(gates): an unwritten vitest snapshot must not read as an assertion failure",
    "epic": null,
    "order": 148,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3780,7 +3780,7 @@
    "parked": null,
    "pr": null,
    "note": "released",
-   "updated_at": "2026-12-18T13:30:10+00:00",
+   "updated_at": "2026-12-19T02:02:52+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -3946,30 +3946,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T13:30:10+00:00",
-   "issue": 354,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-18T13:30:10+00:00",
-   "issue": 357,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-18T13:30:13+00:00",
-   "issue": 15,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "e187ff77",
-   "note": "PR A #297, port #317, PR B #311 merged. Benchmark runs on the dev laptop only (operator 12-18, no rented machine). 4-CPU qualification missed (counted 415-550 s, spam-booking 5 s timeout); re-qualifying with an 8-CPU scope when the host is quiet. Then PR C."
-  },
   {
    "at": "2026-12-18T13:30:22+00:00",
    "issue": 347,
@@ -4345,6 +4321,30 @@
    "to": "ready",
    "by": "sync",
    "note": "added"
+  },
+  {
+   "at": "2026-12-19T02:02:47+00:00",
+   "issue": 290,
+   "from": "pr-review",
+   "to": "done",
+   "by": "f003d1ad",
+   "note": null
+  },
+  {
+   "at": "2026-12-19T02:02:52+00:00",
+   "issue": 349,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-19T02:02:52+00:00",
+   "issue": 354,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4361,7 +4361,6 @@
   69,
   251,
   266,
-  290,
   291,
   292,
   321,
@@ -4380,7 +4379,7 @@
   373
  ],
  "xopen": [],
- "updated_at": "2026-12-19T01:53:43+00:00",
+ "updated_at": "2026-12-19T02:02:52+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
