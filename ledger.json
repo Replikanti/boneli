@@ -3697,16 +3697,16 @@
    "title": "feat(env-builder): prove an agent's jest configuration carries the ADR-077 D4 guard before offering jest",
    "epic": null,
    "order": 145,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "e12f4496",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-19T02:02:52+00:00",
+   "note": "",
+   "updated_at": "2026-12-19T13:36:52+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4042,14 +4042,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T21:43:31+00:00",
-   "issue": 11,
-   "from": "pr-review",
-   "to": "done",
-   "by": "cd2ea30c",
-   "note": null
-  },
   {
    "at": "2026-12-18T21:43:39+00:00",
    "issue": 32,
@@ -4441,6 +4433,14 @@
    "to": "done",
    "by": "eaaa69cc",
    "note": null
+  },
+  {
+   "at": "2026-12-19T13:36:52+00:00",
+   "issue": 349,
+   "from": "ready",
+   "to": "claimed",
+   "by": "e12f4496",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4475,7 +4475,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T13:36:39+00:00",
+ "updated_at": "2026-12-19T13:36:52+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
