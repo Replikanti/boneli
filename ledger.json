@@ -3946,7 +3946,7 @@
   },
   {
    "issue": 375,
-   "title": "fix(gates): a reproduction that reads its expectation from a base file the fix rewrites",
+   "title": "fix(gates): a reproduction whose expectation comes from a non-code file the fix adds or rewrites",
    "epic": null,
    "order": 155,
    "state": "blocked",
@@ -4475,7 +4475,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T13:49:50+00:00",
+ "updated_at": "2026-12-19T13:54:23+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
