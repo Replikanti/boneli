@@ -3797,16 +3797,16 @@
    "title": "Gates: bound the storage of locked pods below the multixact member threshold",
    "epic": null,
    "order": 149,
-   "state": "pr-review",
-   "owner": "92dc0d66",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 377,
    "note": "",
-   "updated_at": "2026-12-19T04:25:19+00:00",
+   "updated_at": "2026-12-19T08:10:19+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -3996,14 +3996,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T15:32:32+00:00",
-   "issue": 356,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #363 open"
-  },
   {
    "at": "2026-12-18T15:42:42+00:00",
    "issue": 290,
@@ -4395,6 +4387,14 @@
    "to": "pr-review",
    "by": "cd2ea30c",
    "note": "PR 5 #369 fix round 1 running (3 review + 3 QA findings)"
+  },
+  {
+   "at": "2026-12-19T08:10:19+00:00",
+   "issue": 357,
+   "from": "pr-review",
+   "to": "done",
+   "by": "92dc0d66",
+   "note": null
   }
  ],
  "open": [
@@ -4421,7 +4421,6 @@
   347,
   349,
   354,
-  357,
   359,
   360,
   368,
@@ -4430,7 +4429,7 @@
   375
  ],
  "xopen": [],
- "updated_at": "2026-12-19T08:02:37+00:00",
+ "updated_at": "2026-12-19T08:10:23+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
