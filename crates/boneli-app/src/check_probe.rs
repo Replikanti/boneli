@@ -1965,6 +1965,7 @@ mod tests {
         TreeFiles {
             files: files.iter().map(|f| path(f)).collect(),
             others: Vec::new(),
+            links: Vec::new(),
         }
     }
 

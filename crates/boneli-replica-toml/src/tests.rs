@@ -1426,6 +1426,45 @@ fn single_file_case_alone_is_selection() {
     }
 }
 
+/// The env builder types this refusal by its text alone (#290, ADR-096
+/// D8): `boneli_app::single_refusal_of_file_failure` must give, byte for
+/// byte, the detail `single` gives a report of skipped cases and the
+/// file's own failure, for the planted names in both report forms and for
+/// a name and a file the verdict escapes; a report of skipped cases alone,
+/// or of no case, gives another text.
+#[test]
+fn file_failed_alone_is_the_verdicts_text() {
+    use CaseOutcome::{Errored, Failed, Skipped};
+    let name_long = format!("{UNHANDLED} {}", "x".repeat(60));
+    for name in [
+        UNHANDLED,
+        " boneli plant unhandled",
+        "a\tb\"c",
+        name_long.as_str(),
+    ] {
+        for cases in [
+            vec![("", PLANT_FILE, Failed)],
+            vec![("", PLANT_FILE, Errored)],
+            vec![("", "other", Skipped), ("", PLANT_FILE, Failed)],
+        ] {
+            let got = node_single(PLANT_FILE, name, &cases, 1);
+            let want = boneli_app::single_refusal_of_file_failure(PLANT_FILE, name);
+            assert!(
+                matches!(&got, Err(ReplicaError::Selection { detail }) if *detail == want),
+                "{name:?} {cases:?}: {got:?}"
+            );
+        }
+        for cases in [vec![("", "other", Skipped)], vec![]] {
+            let got = node_single(PLANT_FILE, name, &cases, 1);
+            let want = boneli_app::single_refusal_of_file_failure(PLANT_FILE, name);
+            assert!(
+                matches!(&got, Err(ReplicaError::Selection { detail }) if *detail != want),
+                "{name:?} {cases:?}: {got:?}"
+            );
+        }
+    }
+}
+
 /// Another file's failure beside the selection is a case that ran outside
 /// it, by its name or by its file attribute.
 #[test]

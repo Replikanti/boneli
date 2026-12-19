@@ -1105,7 +1105,12 @@ impl Git for GitCli {
             // a path no file can be cited at is an other entry, which no
             // block can be put into and Node runs all the same (ADR-072,
             // D13).
+            // The entries that are no file are links as well (ADR-096,
+            // D6).
             let regular = entry.mode == "100644" || entry.mode == "100755";
+            if !regular {
+                listed.links.push(path.clone());
+            }
             match path.citable() {
                 Ok(file) if regular => listed.files.push(file),
                 _ => listed.others.push(path),

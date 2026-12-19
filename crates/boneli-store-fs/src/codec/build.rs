@@ -1,9 +1,9 @@
-//! The build log format, version 2 (ADR-072, D10; ADR-080, D8): one JSON object per
-//! line under the run log's rules (ADR-012, D3; the parent module), with a
+//! The build log format, version 3 (ADR-072, D10; ADR-080, D8; ADR-096, D8): one
+//! JSON object per line under the run log's rules (ADR-012, D3; the parent module), with a
 //! header of its own so that neither kind of log reads as the other.
 //!
 //! Line 1 is the header,
-//! `{"format":"boneli-build-log","version":2,"build":s,"limits":{"attempts":n,"budget":{"cost_micro_usd":n,"duration_ms":n}}}`;
+//! `{"format":"boneli-build-log","version":3,"build":s,"limits":{"attempts":n,"budget":{"cost_micro_usd":n,"duration_ms":n}}}`;
 //! every further line is one event, `{"event":"<BuildEvent variant>", ...}`
 //! with the variant's fields in declaration order and named as in
 //! `boneli_domain`. As in the run log, enums without data are their
@@ -17,7 +17,8 @@
 //! `{"case":s,"outcome":s}` for a planted case as a report gave it. A
 //! probe's exit status is `{"kind":"Code","code":n}`, `{"kind":"Signal",
 //! "signal":n}` or `{"kind":"TimedOut"}`, its numbers the domain's `i32`s
-//! (signed lexemes); version 1, without `ChecksProbed`, is refused.
+//! (signed lexemes). Version 1, without `ChecksProbed`, and version 2, without
+//! the planted run `FileFailedAlone`, are refused.
 //!
 //! The run log's limits hold for every line (D10 derives what fits): the
 //! deepest line is a planted case inside a `PlantsFinished` event, event →
@@ -45,9 +46,10 @@ use super::{
 /// loads as a build's and a build log never as a run's.
 const FORMAT: &str = "boneli-build-log";
 
-/// The one version this store reads and writes: 2 adds `ChecksProbed`
-/// (ADR-080, D8); a version 1 log is refused by its version.
-const VERSION: u64 = 2;
+/// The one version this store reads and writes: 2 added `ChecksProbed`
+/// (ADR-080, D8), 3 adds the planted run `FileFailedAlone` (ADR-096, D8);
+/// a version 1 or 2 log is refused by its version.
+const VERSION: u64 = 3;
 
 /// Every trial step, in declaration order.
 pub(super) const TRIAL_STEPS: [TrialStep; 6] = [
@@ -250,6 +252,10 @@ fn plant_run_value(run: &PlantRun) -> Value {
         }
         PlantRun::Refused { detail } => {
             o.insert("kind", "Refused");
+            o.insert("detail", detail.as_str());
+        }
+        PlantRun::FileFailedAlone { detail } => {
+            o.insert("kind", "FileFailedAlone");
             o.insert("detail", detail.as_str());
         }
         PlantRun::Ran {
@@ -617,6 +623,12 @@ fn plant_run(value: &Value) -> Decoded<PlantRun> {
                 detail: string(o, "detail")?,
             })
         }
+        "FileFailedAlone" => {
+            let o = object(value, "run", &["kind", "detail"])?;
+            Ok(PlantRun::FileFailedAlone {
+                detail: string(o, "detail")?,
+            })
+        }
         "Ran" => {
             let o = object(value, "run", &["kind", "green", "suites", "cases"])?;
             Ok(PlantRun::Ran {
@@ -701,7 +713,7 @@ fn probe_observation(value: &Value) -> Decoded<ProbeObservation> {
     })
 }
 
-/// The header: the build id and how the build started, in version 2.
+/// The header: the build id and how the build started, in version 3.
 pub(crate) fn decode_header(value: &Value) -> Decoded<(BuildId, BuildStart)> {
     let o = value
         .as_object()
@@ -712,7 +724,7 @@ pub(crate) fn decode_header(value: &Value) -> Decoded<(BuildId, BuildStart)> {
     if o.get("version")
         .and_then(Value::as_number)
         .map(|n| n.as_str())
-        != Some("2")
+        != Some("3")
     {
         return Err(Malformed::Line("an unsupported build log version"));
     }
@@ -1071,6 +1083,11 @@ mod tests {
                 .into_iter()
                 .map(|detail| PlantRun::Refused { detail }),
         );
+        all.extend(
+            texts()
+                .into_iter()
+                .map(|detail| PlantRun::FileFailedAlone { detail }),
+        );
         let mut cases = Vec::new();
         for case in every_case() {
             for outcome in every_outcome() {
@@ -1327,10 +1344,10 @@ mod tests {
         }
     }
 
-    /// The on-disk format of version 2, pinned: a hand-written log of every
+    /// The on-disk format of version 3, pinned: a hand-written log of every
     /// event kind decodes to known events, and encoding them gives the
     /// bytes back exactly.
-    /// QA of #274: every leaf name of version 2, spelled out here and not
+    /// QA of #274: every leaf name of version 3, spelled out here and not
     /// by the codec's own name functions, so a consistent swap of two
     /// names (which a round trip cannot see) fails: each value is written
     /// as these exact bytes and these bytes read as it.
@@ -1429,6 +1446,20 @@ mod tests {
             )
         };
         let no_report = r#"{"kind":"NoReport"}"#;
+        pinned(
+            observed(
+                PlantPod::Unhandled,
+                PlantSelection::Single(PlantCase::Unhandled),
+                PlantRun::FileFailedAlone {
+                    detail: String::from("d"),
+                },
+            ),
+            line(
+                "Unhandled",
+                r#"{"kind":"Single","case":"Unhandled"}"#,
+                r#"{"kind":"FileFailedAlone","detail":"d"}"#,
+            ),
+        );
         for (pod, name) in pods {
             pinned(
                 observed(pod, PlantSelection::Suite, PlantRun::NoReport),
@@ -1558,7 +1589,7 @@ mod tests {
     #[test]
     fn golden_build_log() {
         let golden = concat!(
-            r#"{"format":"boneli-build-log","version":2,"build":"build-7","limits":{"attempts":16,"budget":{"cost_micro_usd":1000000,"duration_ms":600000}}}"#,
+            r#"{"format":"boneli-build-log","version":3,"build":"build-7","limits":{"attempts":16,"budget":{"cost_micro_usd":1000000,"duration_ms":600000}}}"#,
             "\n",
             r#"{"event":"Requested","commit":"0123456789abcdef0123456789abcdef01234567","source":{"kind":"Agent"}}"#,
             "\n",
@@ -1572,7 +1603,7 @@ mod tests {
             "\n",
             r#"{"event":"ChecksProbed","declared":[{"check":"Lint","after_setup":false},{"check":"Typecheck","after_setup":true}],"places":["src/a.ts","lib/b.ts"],"skipped_l":["lib/b.ts"],"skipped_t":["lib/b.ts"],"observations":[{"check":"Lint","pod":"L","run":{"kind":"Ran","status":{"kind":"Code","code":1},"outcome":"Findings","tail":"src/a.ts:1 lint"}},{"check":"Lint","pod":"T","run":{"kind":"Ran","status":{"kind":"Code","code":0},"outcome":"Clean","tail":""}},{"check":"Typecheck","pod":"L","run":{"kind":"Ran","status":{"kind":"TimedOut"},"outcome":"Broken","tail":"..."}},{"check":"Typecheck","pod":"T","run":{"kind":"Refused","detail":"no pod T"}}],"usage":{"cost_micro_usd":0,"duration_ms":55}}"#,
             "\n",
-            r#"{"event":"PlantsFinished","observations":[{"suite":"unit","pod":"PassFail","selection":{"kind":"Single","case":"Flaky"},"run":{"kind":"Ran","green":false,"suites":["unit"],"cases":[{"case":"Flaky","outcome":"Failed"}]}},{"suite":"unit","pod":"Unhandled","selection":{"kind":"File"},"run":{"kind":"NoReport"}},{"suite":"unit","pod":"PassFail","selection":{"kind":"Suite"},"run":{"kind":"Refused","detail":"no pod"}}],"usage":{"cost_micro_usd":0,"duration_ms":60}}"#,
+            r#"{"event":"PlantsFinished","observations":[{"suite":"unit","pod":"PassFail","selection":{"kind":"Single","case":"Flaky"},"run":{"kind":"Ran","green":false,"suites":["unit"],"cases":[{"case":"Flaky","outcome":"Failed"}]}},{"suite":"unit","pod":"Unhandled","selection":{"kind":"File"},"run":{"kind":"NoReport"}},{"suite":"unit","pod":"PassFail","selection":{"kind":"Suite"},"run":{"kind":"Refused","detail":"no pod"}},{"suite":"unit","pod":"Unhandled","selection":{"kind":"Single","case":"Unhandled"},"run":{"kind":"FileFailedAlone","detail":"the file failed"}}],"usage":{"cost_micro_usd":0,"duration_ms":60}}"#,
             "\n",
             r#"{"event":"Adopted","config":"sha256:a1","usage":{"cost_micro_usd":0,"duration_ms":0}}"#,
             "\n",
@@ -1712,6 +1743,14 @@ mod tests {
                         selection: PlantSelection::Suite,
                         run: PlantRun::Refused {
                             detail: String::from("no pod"),
+                        },
+                    },
+                    PlantObservation {
+                        suite: String::from("unit"),
+                        pod: PlantPod::Unhandled,
+                        selection: PlantSelection::Single(PlantCase::Unhandled),
+                        run: PlantRun::FileFailedAlone {
+                            detail: String::from("the file failed"),
                         },
                     },
                 ],
@@ -1872,6 +1911,12 @@ mod tests {
             obs(r#""Suite""#, r#"{"kind":"NoReport"}"#),
             obs(suite, r#"{"kind":"NoReport","detail":"d"}"#),
             obs(suite, r#"{"kind":"Refused"}"#),
+            obs(suite, r#"{"kind":"FileFailedAlone"}"#),
+            obs(suite, r#"{"kind":"FileFailedAlone","detail":7}"#),
+            obs(
+                suite,
+                r#"{"kind":"FileFailedAlone","detail":"d","green":false}"#,
+            ),
             obs(
                 suite,
                 r#"{"kind":"Ran","green":"false","suites":[],"cases":[]}"#,
@@ -1937,16 +1982,18 @@ mod tests {
         for text in &bad {
             assert!(read_event(text.as_bytes()).is_err(), "{text}");
         }
-        let header = r#"{"format":"boneli-build-log","version":2,"build":"b","limits":{"attempts":1,"budget":{"cost_micro_usd":1,"duration_ms":1}}}"#;
+        let header = r#"{"format":"boneli-build-log","version":3,"build":"b","limits":{"attempts":1,"budget":{"cost_micro_usd":1,"duration_ms":1}}}"#;
         assert!(read_header(header.as_bytes()).is_ok());
         for text in [
             header.replace("\"b\"", "\"\""),
             header.replace("\"b\"", "\"\u{200B}\""),
             header.replace(":1,\"budget\"", ":4294967296,\"budget\""),
             header.replace("\"attempts\":1,", ""),
-            // Version 1, from before the probe (ADR-080, D8), and the next.
-            header.replace("\"version\":2", "\"version\":1"),
-            header.replace("\"version\":2", "\"version\":3"),
+            // Version 1, from before the probe (ADR-080, D8), version 2, from
+            // before `FileFailedAlone` (ADR-096, D8), and the next.
+            header.replace("\"version\":3", "\"version\":1"),
+            header.replace("\"version\":3", "\"version\":2"),
+            header.replace("\"version\":3", "\"version\":4"),
             header.replace("boneli-build-log", "boneli-run-log"),
         ] {
             assert!(read_header(text.as_bytes()).is_err(), "{text}");

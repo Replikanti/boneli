@@ -112,7 +112,18 @@ Each suite of a proposal comes with a plan, `SuitePlan { suite, runner }`,
 that names the runner whose planted files judge it. The shipped
 templates are `PLANT_TEMPLATES` in `boneli-app` (`node:test` and
 `vitest`); `RunnerPlants::from` makes the request's list from them, and
-`OnboardRequest::runners` is what the agent may name. A plan for a
+`OnboardRequest::runners` is what the agent may name. jest's templates,
+`JEST` (ADR-096, D6), are not in that list yet: the builder cannot tell
+an agent's jest configuration without the guard of ADR-077 D4 from one
+with it (ADR-096, D7; #349), so a jest repository is onboarded by an
+operator configuration, and only a request that lists `JEST` itself (the
+jest fixture's row) judges with it. Each runner also says how its report
+names a case (`ReportNames`: jest-junit's `a b name`, with a leading
+space at the top level), whether its default test names take
+dotfiles (`dot_names`, jest only), whether a symlink or a gitlink with
+such a name is a test file (`links`, not under jest) and whether it
+crawls with jest's haste map (`haste`: no file below `.git`, `.hg` or
+`.sl`, none whose name holds no `.`). A plan for a
 runner the request does not offer, a suite without a plan or with two,
 refuses the attempt before the prepare, with feedback.
 
@@ -198,6 +209,11 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
   failure and is not green (ADR-072 D15 a), so J5 reads the P2 case as
   surfaced; any other case beside the selection that is not skipped
   still means the command ignored its selection, and J5 refuses it.
+  Under jest 29.7.0 the worker that ran P2's file ends before the case
+  is reported, so the single-test report holds only the file's own
+  failure and the port refuses it; the builder keeps that exact refusal
+  as `FileFailedAlone`, which J5 takes as not green for P2's single case
+  only (ADR-096, D8). Every other refused plant run satisfies no rule.
 - **J7 Counted**: a counted run runs the suites one at a time, and for
   each test file and suite the block ran exactly once under that suite's
   token where the suite's report holds the file, and not at all where it
