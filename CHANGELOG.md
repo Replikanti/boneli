@@ -4530,3 +4530,30 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lacks (#374), an expectation read from a base file the fix rewrites
   (#375) and a reproduction that writes its own expectation file when it
   is absent, so a fix of only that file passes (also #375), stay open.
+- `boneli-verifier-replica` (#375, ADR-106, proposed): a fix whose test
+  passes only through a file that is no code no longer passes the fix
+  gate. A file is code when its name ends with one of the 11 module
+  extensions `tsc` resolves (`MODULE_EXTENSIONS`, now public in
+  `boneli-app`), byte for byte. A fix that changes no code outside its
+  test is judged as a fix that changes only the test
+  (`FixRuns::TestOnly` is now `NoCodeChange`): `FailedOnAssertion` with
+  no run on F. A fix that changes code and another file gets one more
+  `Verify` pod after F2, pod D: F's tree with the fix's modified and
+  removed code put back to the base's bytes through `Git::with_files`,
+  where the test runs twice (`verify-file-without-code`, `…-again`) and
+  must reproduce alike R both times, else the fix fails
+  (`FailedOnAssertion` when both pass, `Unknown` otherwise); a fix whose
+  code changes cannot be put back (only additions or kind changes)
+  fails with no pod D. The five planted forms (a custom snapshot
+  resolver's file, a file snapshot of a base file, a fixture read, a
+  self-written `.snap`, a marker) passed the gate on main on both legs
+  and fail now, with or without a comment in a code file beside them;
+  the acceptance gains them in `verifier::gates_end_to_end`,
+  `replica::jest_fixture_end_to_end` (the fixture project gets a
+  `snapshotResolver`, a runner path) and `replica::documenso`, and the
+  fixture's lint-switch gates open pod D (181 pods before #375's gates).
+  On the 767 merged human fixes of ADR-081 D4, 44 of the 232 that change
+  a test file open pod D, none of whose data alone passes its test (by
+  reading), and 1 is refused as data-only. An expectation in a code file
+  the fix changes or adds, and one moved to the fix's own output, stay
+  open (ADR-106 D7).

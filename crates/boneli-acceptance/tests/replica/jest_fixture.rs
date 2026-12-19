@@ -58,7 +58,7 @@ use boneli_app::{
     ReplicaPodId, RepoUrl, Selection, TestReport, Verifier, WorkspaceBytes,
 };
 use boneli_domain::gate::fix_gate;
-use boneli_domain::{CommitSha, GateOutcome, TestStatus};
+use boneli_domain::{CommitSha, FixCheck, GateFailure, GateOutcome, TestStatus};
 use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
 use boneli_replica_toml::{LoadPolicy, ReplicaPods, load};
 use boneli_verifier_replica::outcome::file_status;
@@ -729,7 +729,9 @@ fn green_single(pods: &Pods, pod: &ReplicaPodId, file: &str, name: &str) {
 /// resolver keeps in [`RESOLVER_EXPECTED`], which the base holds as `"3"`:
 /// it must reproduce. The fix rewrites that file to the unfixed output,
 /// `"2"`, and adds a comment to `test/unit.test.js`, a code change that
-/// fixes nothing. Both outcomes are printed before either is compared.
+/// fixes nothing: pod D, the fix's tree with that file at the base's
+/// bytes, passes the test, so the fix fails on `ReproductionTest`
+/// (ADR-106, D3). Both outcomes are printed before either is compared.
 fn resolver_gate(pods: &Arc<Pods>, prepared: &PreparedId, scratch: &Scratch) {
     let source = scratch.path("resolver-repo");
     fs::create_dir(&source).expect("mkdir the repository");
@@ -799,7 +801,12 @@ fn resolver_gate(pods: &Arc<Pods>, prepared: &PreparedId, scratch: &Scratch) {
     let outcome = fixed.as_ref().map(fix_gate);
     println!("replica acceptance: #375 F1, the fix (+code): {fixed:?}, {outcome:?}");
     assert_eq!(reproduced, Ok(TestStatus::FailedOnAssertion));
-    assert_eq!(outcome, Ok(GateOutcome::Pass));
+    assert_eq!(
+        outcome,
+        Ok(GateOutcome::Fail(GateFailure::FixCheckFailed(
+            FixCheck::ReproductionTest
+        )))
+    );
 }
 
 fn egress_checked(egress: &Egress) {

@@ -21,7 +21,8 @@ use boneli_app::{
 };
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::{
-    CheckStatus, CodeCheckStatus, FixChecks, GateOutcome, NotConfiguredReason, TestStatus,
+    CheckStatus, CodeCheckStatus, FixCheck, FixChecks, GateFailure, GateOutcome,
+    NotConfiguredReason, TestStatus,
 };
 use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig};
 
@@ -309,8 +310,10 @@ const AVATARS: &str = "packages/lib/utils/avatars.ts";
 /// rewrites to the received value. F4: a test that writes its own `.snap`
 /// at the default path, holding `3`, when none is there, so it fails on
 /// the base with a real comparison, and a fix that adds that `.snap`
-/// holding `2`. Each test must reproduce first; every outcome is printed
-/// before any is compared.
+/// holding `2`. Each test must reproduce first, and each fix must fail
+/// on `ReproductionTest`: pod D, its tree with [`AVATARS`] at the base's
+/// bytes, passes the test (ADR-106, D3). Every outcome is printed before
+/// any is compared.
 fn expectation_gates(
     check: &GateCheck<'_>,
     verifier: &ReplicaVerifier<boneli_git_cli::GitCli, Pods, GateIds>,
@@ -336,7 +339,7 @@ fn expectation_gates(
     let f4_test = SELF_SNAP_TEST;
     let f4_snap_path = format!("{GATE_DIR}/__snapshots__/self-snap.test.ts.snap");
     let f4_snap = format!("{SNAP_HEADER}exports[`boneli self snap 1`] = `2`;\n");
-    let want = GateOutcome::Pass;
+    let want = GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest));
     let mut wrong: Vec<String> = Vec::new();
     for (what, test, fix) in [
         (

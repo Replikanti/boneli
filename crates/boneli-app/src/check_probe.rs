@@ -1180,7 +1180,10 @@ fn relative(spec: &str) -> bool {
 /// The extensions `tsc` adds to a module path, in the order it tries
 /// them under `moduleResolution: bundler`, then the ones it adds only
 /// for an explicit extension: TypeScript, its declarations, JavaScript.
-const MODULE_EXTENSIONS: [&str; 11] = [
+/// Also the fix gate's code class: a file whose name ends with one of
+/// them is code, every other file can carry a test's expected value
+/// (ADR-106, D1).
+pub const MODULE_EXTENSIONS: [&str; 11] = [
     ".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mts", ".d.mts", ".cts", ".d.cts", ".mjs", ".cjs",
 ];
 
