@@ -3949,16 +3949,16 @@
    "title": "fix(gates): a reproduction whose expectation comes from a non-code file the fix adds or rewrites",
    "epic": null,
    "order": 155,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "a33e5866",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-19T16:32:38+00:00",
+   "note": "",
+   "updated_at": "2026-12-19T16:32:46+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -4042,14 +4042,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T22:56:19+00:00",
-   "issue": 347,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #367 open"
-  },
   {
    "at": "2026-12-18T23:41:43+00:00",
    "issue": 370,
@@ -4441,6 +4433,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-19T16:32:46+00:00",
+   "issue": 375,
+   "from": "ready",
+   "to": "claimed",
+   "by": "a33e5866",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4474,7 +4474,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T16:32:38+00:00",
+ "updated_at": "2026-12-19T16:32:46+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
