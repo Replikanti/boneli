@@ -9,7 +9,8 @@
 //! (ADR-070, D7), whose guard is checked on the real image. The files of
 //! the name with `"` and of the skia-canvas case run whole, and each
 //! selection below that must not be green is no pass as a file either
-//! (ADR-065, D1).
+//! (ADR-065, D1). After the shared sequence, the snapshot gates of #354
+//! (ADR-104) run on test files of ours ([`snapshot_gates`]).
 
 use std::sync::Arc;
 

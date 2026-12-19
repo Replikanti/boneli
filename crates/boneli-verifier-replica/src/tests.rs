@@ -1371,13 +1371,17 @@ fn snapshot_message(key: &str) -> String {
 }
 
 /// vitest: a snapshot failure for `key`, its text `Error: ` and the
-/// message, then `rest`, then the frame of `stem`'s file.
-fn vitest_snapshot(key: &str, rest: &str, stem: &str) -> CaseFailure {
+/// message, then `rest`, then the frame `at` in Documenso's scratch
+/// folder, as the pods of `replica::documenso` printed it (run 50436924984,
+/// the same on x86_64 and arm64).
+fn vitest_snapshot(key: &str, rest: &str, at: &str) -> CaseFailure {
     let message = snapshot_message(key);
     failure(
         Some("Error"),
         Some(&message),
-        &format!("\nError: {message}{rest}\n \u{276f} t/{stem}.test.ts:3:24\n            "),
+        &format!(
+            "\nError: {message}{rest}\n \u{276f} packages/lib/boneli-scratch/{at}\n            "
+        ),
     )
 }
 
@@ -1392,45 +1396,85 @@ fn vitest_unwritten_snapshots() -> Vec<(&'static str, CaseFailure)> {
     vec![
         (
             "toMatchSnapshot, no .snap",
-            unwritten("matches a snapshot it has not 1", "snapshot-new"),
+            unwritten(
+                "matches a snapshot it has not 1",
+                "snapshot-new.test.ts:4:24",
+            ),
         ),
         (
             "toMatchSnapshot with a hint, no .snap",
             unwritten(
                 "matches a hinted snapshot it has not > a hint 1",
-                "snapshot-hint-new",
+                "snapshot-hint-new.test.ts:4:24",
             ),
         ),
         (
             "toMatchInlineSnapshot()",
-            unwritten("matches an inline snapshot it has not 1", "inline-new"),
+            unwritten(
+                "matches an inline snapshot it has not 1",
+                "inline-new.test.ts:4:24",
+            ),
         ),
         (
             "toThrowErrorMatchingInlineSnapshot()",
             unwritten(
                 "matches a thrown error inline snapshot it has not 1",
-                "throw-inline-new",
+                "throw-inline-new.test.ts:6:6",
             ),
         ),
         (
             "toThrowErrorMatchingSnapshot, no .snap",
             unwritten(
                 "matches a thrown error snapshot it has not 1",
-                "throw-snapshot-new",
+                "throw-snapshot-new.test.ts:6:6",
             ),
         ),
         (
             "toMatchFileSnapshot of a missing file",
-            unwritten("matches a file snapshot it has not 1", "file-snapshot-new"),
+            unwritten(
+                "matches a file snapshot it has not 1",
+                "file-snapshot-new.test.ts:4:3",
+            ),
         ),
         (
             "property matchers hold, snapshot missing",
             unwritten(
                 "property matchers hold, snapshot missing 1",
-                "properties-hold-new",
+                "properties-hold-new.test.ts:4:20",
             ),
         ),
     ]
+}
+
+/// vitest: an `expect.extend` matcher that calls `toMatchSnapshot()`
+/// without catching: vitest's own error comes through, with a frame
+/// line for the matcher before the test's.
+fn vitest_wrapped_unwritten() -> CaseFailure {
+    let message = snapshot_message("an extend matcher that wraps toMatchSnapshot 1");
+    failure(
+        Some("Error"),
+        Some(&message),
+        &format!(
+            "\nError: {message}\n \u{276f} Object.toMatchWrapped \
+             packages/lib/boneli-scratch/extend-wraps-snapshot.test.ts:5:22\n \u{276f} \
+             packages/lib/boneli-scratch/extend-wraps-snapshot.test.ts:11:67\n            "
+        ),
+    )
+}
+
+/// vitest: an `expect.extend` matcher whose message is jest-snapshot's
+/// words for a snapshot it did not write.
+fn vitest_extend_not_written() -> CaseFailure {
+    let message = "New snapshot was not written. The update flag must be explicitly passed to \
+                   write a new snapshot.";
+    failure(
+        Some("Error"),
+        Some(message),
+        &format!(
+            "\nError: {message}\n \u{276f} \
+             packages/lib/boneli-scratch/extend-not-written.test.ts:14:69\n            "
+        ),
+    )
 }
 
 /// vitest's single-line comparison block after the message.
@@ -1454,7 +1498,7 @@ fn vitest_differing_snapshots() -> Vec<(&'static str, CaseFailure)> {
             vitest_snapshot(
                 "matches a snapshot that differs 1",
                 &expected_received("\"\"another output\"\"", "\"\"the output\"\""),
-                "snapshot-differs",
+                "snapshot-differs.test.ts:4:24",
             ),
         ),
         (
@@ -1462,7 +1506,7 @@ fn vitest_differing_snapshots() -> Vec<(&'static str, CaseFailure)> {
             vitest_snapshot(
                 "matches an inline snapshot that differs 1",
                 &expected_received("\"\"another output\"\"", "\"\"the output\"\""),
-                "inline-differs",
+                "inline-differs.test.ts:4:24",
             ),
         ),
         (
@@ -1470,7 +1514,7 @@ fn vitest_differing_snapshots() -> Vec<(&'static str, CaseFailure)> {
             vitest_snapshot(
                 "matches a file snapshot that differs 1",
                 &expected_received("\"another output\"", "\"the output\""),
-                "file-snapshot-differs",
+                "file-snapshot-differs.test.ts:4:3",
             ),
         ),
         (
@@ -1478,7 +1522,7 @@ fn vitest_differing_snapshots() -> Vec<(&'static str, CaseFailure)> {
             vitest_snapshot(
                 "matches an object snapshot that differs 1",
                 "\n\n- Expected\n+ Received\n\n@@ -1,7 +1,7 @@\n  {\n-   \"a\": 2,\n+   \"a\":                  1,\n    \"b\": [\n      1,\n      2,\n      3,\n    ],\n",
-                "snapshot-object-differs",
+                "snapshot-object-differs.test.ts:4:34",
             ),
         ),
         (
@@ -1486,7 +1530,7 @@ fn vitest_differing_snapshots() -> Vec<(&'static str, CaseFailure)> {
             vitest_snapshot(
                 "matches a large snapshot that differs 1",
                 &large,
-                "snapshot-large-differs",
+                "snapshot-large-differs.test.ts:4:35",
             ),
         ),
         (
@@ -1494,7 +1538,7 @@ fn vitest_differing_snapshots() -> Vec<(&'static str, CaseFailure)> {
             vitest_snapshot(
                 "matches an empty inline snapshot 1",
                 "\n\n- Expected\n+ Received\n\n+ \"the output\"\n",
-                "inline-empty",
+                "inline-empty.test.ts:4:24",
             ),
         ),
         (
@@ -1502,7 +1546,7 @@ fn vitest_differing_snapshots() -> Vec<(&'static str, CaseFailure)> {
             vitest_snapshot(
                 &long_name,
                 &expected_received("\"\"another output\"\"", "\"\"the output\"\""),
-                "long-name-differs",
+                "long-name-differs.test.ts:4:24",
             ),
         ),
         (
@@ -1510,7 +1554,7 @@ fn vitest_differing_snapshots() -> Vec<(&'static str, CaseFailure)> {
             failure(
                 Some("Error"),
                 Some("Snapshot properties mismatched"),
-                "\nError: Snapshot properties mismatched\n\n- Expected\n+ Received\n\n  {\n-                    \"a\": Any<String>,\n+   \"a\": 1,\n  }\n\n \u{276f}                  t/properties-differ.test.ts:3:20\n            ",
+                "\nError: Snapshot properties mismatched\n\n- Expected\n+ Received\n\n  {\n-                    \"a\": Any<String>,\n+   \"a\": 1,\n  }\n\n \u{276f}                  packages/lib/boneli-scratch/properties-differ.test.ts:4:20\n            ",
             ),
         ),
     ]
@@ -3946,12 +3990,17 @@ fn one_failure(failure: CaseFailure) -> TestReport {
 
 /// #354, flipped on purpose from `vitest_unwritten_snapshot_stays_an_assertion`
 /// (ADR-096 D4, item 6): a snapshot vitest does not have under `CI` is no
-/// assertion in any of its seven measured shapes, so its file is
+/// assertion in any of its seven measured shapes, nor when an
+/// `expect.extend` matcher lets vitest's error through, so its file is
 /// `Errored`.
 #[test]
 fn vitest_unwritten_snapshot_is_no_assertion() {
     let file = rel(REPRO);
-    for (what, failure) in vitest_unwritten_snapshots() {
+    let wrapped = (
+        "a matcher that wraps toMatchSnapshot",
+        vitest_wrapped_unwritten(),
+    );
+    for (what, failure) in vitest_unwritten_snapshots().into_iter().chain([wrapped]) {
         assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
         assert_eq!(
             file_status(&one_failure(failure), &file),
@@ -3981,7 +4030,7 @@ fn vitest_snapshot_that_differs_is_an_assertion() {
     let missing = vitest_snapshot(
         "matches a snapshot that differs 1",
         &expected_received("\"\"x is not a function\"\"", "\"\"the output\"\""),
-        "snapshot-differs",
+        "snapshot-differs.test.ts:4:24",
     );
     assert_eq!(failure_ended(&missing), Ended::Other);
 }
@@ -4111,7 +4160,7 @@ fn vitest_soft_unwritten_snapshot_fails_the_case() {
     let unwritten = vitest_snapshot(
         "soft: a missing snapshot then a failed toBe 1",
         "",
-        "soft-new",
+        "soft-new.test.ts:4:29",
     );
     let soft = report(
         ExitStatus::Code(1),
@@ -4129,11 +4178,11 @@ fn vitest_soft_unwritten_snapshot_fails_the_case() {
 #[test]
 fn vitest_runs_disagree_on_unwritten_and_differing_snapshot() {
     let key = "matches a snapshot 1";
-    let r = one_failure(vitest_snapshot(key, "", "snapshot"));
+    let r = one_failure(vitest_snapshot(key, "", "snapshot.test.ts:4:24"));
     let c = one_failure(vitest_snapshot(
         key,
         &expected_received("\"\"x\"\"", "\"\"y\"\""),
-        "snapshot",
+        "snapshot.test.ts:4:24",
     ));
     assert!(!agree(&r, &c));
     let passed = report(
@@ -4158,7 +4207,7 @@ fn vitest_runs_disagree_on_unwritten_and_differing_snapshot() {
 fn snapshot_not_written_phrase_for_every_runner() {
     let words = "New snapshot was not written. The update flag must be explicitly passed to \
                  write a new snapshot.";
-    let extend = vitest_failure("Error", words, "");
+    let extend = vitest_extend_not_written();
     let mut assertion = vitest_assertion();
     assertion.text = assertion.text.replace("- 2", &format!("- {words}"));
     let mut node = node_assertion();

@@ -7,8 +7,12 @@
 //! replace a file, and cannot add a symlink, an executable or a gitlink.
 //! Every refusal names the rule and the count or the kind, never the
 //! agent's bytes or path.
+//!
+//! [`snapshot_file_on_base`] refuses a test whose default snapshot file
+//! is already on the base (ADR-104, D4): a `.snap` left by a removed test
+//! that a new test of the same name would read its expectation from.
 
-use boneli_app::{JobFailure, RelativePath};
+use boneli_app::{JobFailure, RelativePath, TreeFiles};
 use boneli_domain::{EntryKind, Patch, UnreadablePath};
 
 use crate::failure;
@@ -54,4 +58,37 @@ pub(crate) fn new_test_file(
         ))
     })?;
     Ok((patch, file))
+}
+
+/// The default path of `file`'s snapshot file under vitest's and jest's
+/// resolver: `<parent>/__snapshots__/<name>.snap`, and
+/// `__snapshots__/<name>.snap` for a file at the root.
+fn default_snapshot_path(file: &RelativePath) -> String {
+    match file.as_str().rsplit_once('/') {
+        Some((parent, name)) => format!("{parent}/__snapshots__/{name}.snap"),
+        None => format!("__snapshots__/{}.snap", file.as_str()),
+    }
+}
+
+/// Refuses the test `file` when the listing `base` (the base, or the base
+/// with the test, which adds only `file`) holds an entry at its default
+/// snapshot path, a file in `files` or anything in `others` (ADR-104,
+/// D4). Paths compare as written: vitest and jest read exactly
+/// `__snapshots__`. The refusal names the rule, never the path.
+pub(crate) fn snapshot_file_on_base(
+    file: &RelativePath,
+    base: &TreeFiles,
+) -> Result<(), JobFailure> {
+    let path = default_snapshot_path(file);
+    let held = base.files.iter().any(|f| f.as_str() == path)
+        || base.others.iter().any(|o| o.as_bytes() == path.as_bytes());
+    if held {
+        Err(failure(
+            "the reproduction test",
+            "must not be a test whose snapshot file is already on the base: the base holds an \
+             entry at its default snapshot path, which the test would read its expectation from",
+        ))
+    } else {
+        Ok(())
+    }
 }

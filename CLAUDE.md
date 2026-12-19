@@ -760,8 +760,16 @@ candidates, each `Git::read` timed (the slowest read sets
 `MAX_IMPORTER_READS`, ADR-091 D5), and Biome's print limit on a file of
 2,000 errors, which must print 20, 30, the 1,889 of the lint's
 `--max-diagnostics` (decision A2) and all of them. On every
-replica the driver runs the gates' base-link rule on the replica's base
-links with no change, which must pass (`Judge::base_links`, ADR-088), and
+replica the driver prints the snapshot files at a default path at the
+pin, those with no test file beside their folder and the lines naming a
+custom snapshot resolver, counts only (#354, ADR-104), and on a vitest
+replica its scratch pod also runs twenty snapshot shapes
+(`snapshot_shapes.rs`), each judged by the gate's own map and its first
+failure's raw form pinned (a snapshot vitest does not have and one that
+differs, ADR-104 D1); the driver fails on them after the replica's gate
+calls, so one run shows both. It runs the gates' base-link rule on the
+replica's base links with no change, which must pass
+(`Judge::base_links`, ADR-088), and
 judges what each open wrote into the workspace as
 the gates do (`open_check.rs`, ADR-079, ADR-089): two base opens must add
 the same paths, list the same nodes the export skips and change or
@@ -793,7 +801,14 @@ runner as an operator artifact and placed into the Prepare pod (ADR-070),
 Documenso's own seed (its guard checked on the real image), the whole
 vitest suite of `packages/lib` with no exclusion, single tests and the
 data copies; it prints the fetch, the placement and the data-step time
-of every `open`; `oci-acceptance` runs it too (about 4 to 5 minutes). Its
+of every `open`; then the snapshot gates of #354 (ADR-104) through
+`ReplicaVerifier` on test files of ours: G1, a test asking for a
+snapshot vitest does not have and a fix that adds its `.snap` with the
+current output, and G2, the same with `toMatchFileSnapshot` and the file,
+must each fail the fix gate with `reproduction_test` `Unknown`, and C1,
+an inline snapshot that differs, must reproduce; `oci-acceptance` runs it
+too (7.4 and 10.0 minutes on x86_64 and arm64 with the snapshot gates,
+which take 4.6 and 5.8 of them). Its
 `replica::jest_fixture_end_to_end` runs jest 29.7.0 with jest-junit
 17.0.0 on the fixture project `fixtures/replica-jest` (#205, ADR-077):
 the reporter and the guard reporter installed by a prepare step of the

@@ -31,8 +31,13 @@
 //! failed assertion. Only a failure the runner names an assertion is one;
 //! anything it does not name, a type this map does not know included, is
 //! no assertion, and neither is one whose message shows a missing symbol,
-//! the error a matcher or an `assert` caught included. Under vitest the
-//! last is a heuristic over message text (ADR-065 D6). jest-junit writes
+//! the error a matcher or an `assert` caught included, nor one that holds
+//! jest-snapshot's words for a snapshot it did not write, under any runner
+//! (ADR-096 D2, ADR-104 D3). Under vitest the missing symbol is a
+//! heuristic over message text (ADR-065 D6), and a plain `Error` with
+//! vitest's snapshot message is an assertion only when one of vitest's two
+//! comparison blocks follows the message in its text; without one, vitest
+//! had no snapshot to compare with (ADR-104 D2). jest-junit writes
 //! every jest failure with neither a type nor a message, so jest's are
 //! read by its text alone (ADR-096): a failed `expect` (row 10) starts
 //! with jest's matcher hint, a per-test timeout (row 8) is jest's first
@@ -80,8 +85,25 @@ pub const VITEST_ASSERTION: &str = "AssertionError";
 /// `expect.assertions` and a snapshot mismatch throw, and of vitest's
 /// timeouts. An assertion unless its message starts with one of
 /// [`VITEST_TIMEOUT`] or [`VITEST_HOOK_TIMEOUT`] (ADR-065 D6, operator
-/// decision on review run 2 of part 2).
+/// decision on review run 2 of part 2), or it is vitest's snapshot message
+/// with no comparison after it ([`VITEST_SNAPSHOT`], ADR-104 D2).
 pub const VITEST_ERROR: &str = "Error";
+
+/// The start and the end of vitest's message for a snapshot that did not
+/// match (`` Snapshot `<name> <count>` mismatched ``): the same for a
+/// snapshot vitest does not have under `CI` as for one that differs
+/// (vitest 4.1.8 and 4.1.12, ADR-104 D1).
+pub const VITEST_SNAPSHOT: (&str, &str) = ("Snapshot `", "` mismatched");
+
+/// The starts of vitest's two comparison blocks, one of which follows the
+/// snapshot message in the text when a snapshot exists and differs: the
+/// single-line form, whose next line starts with
+/// [`VITEST_SNAPSHOT_RECEIVED`], and the diff form (vitest 4.1.8 and
+/// 4.1.12, ADR-104 D1). A snapshot vitest does not have prints neither.
+pub const VITEST_SNAPSHOT_COMPARED: [&str; 2] = ["\n\nExpected: ", "\n\n- Expected\n+ Received\n"];
+
+/// The start of the line after the single-line form's `Expected: ` line.
+pub const VITEST_SNAPSHOT_RECEIVED: &str = "Received: ";
 
 /// The start of vitest's message for a test past its timeout.
 pub const VITEST_TIMEOUT: &str = "Test timed out in ";
@@ -125,7 +147,9 @@ pub const JEST_ASSERTION: [&str; 2] = ["Error: expect(", "Error: expect."];
 /// `toMatchSnapshot`, `toMatchInlineSnapshot` or
 /// `toThrowErrorMatchingSnapshot` failure (jest 29.7.0, ADR-096 D1 and
 /// D2): no assertion, since a fix that ships the snapshot file with the
-/// base's output would pass.
+/// base's output would pass. Read in the message and the text of every
+/// runner's failure (ADR-104 D3): a third-party matcher can reuse the
+/// words under vitest or Node.
 pub const JEST_SNAPSHOT_NOT_WRITTEN: &str = "New snapshot was not written.";
 
 /// The start of jest's first line for a test or a hook past its timeout;
@@ -177,21 +201,30 @@ pub enum Ended {
 /// `Other`, whatever its type. A failure whose message or text shows a
 /// missing symbol ([`MISSING_SYMBOL`]) is `Other` too, also when a
 /// matcher or an `assert` caught the error: the test called what the
-/// base lacks, and the fix would only have to add the name. A failure
-/// with neither a type nor a message is jest-junit's, read by jest's text
-/// ([`jest_ended`], ADR-096 D2).
+/// base lacks, and the fix would only have to add the name. So is one
+/// whose message or text holds [`JEST_SNAPSHOT_NOT_WRITTEN`], under any
+/// runner (ADR-104 D3), and a vitest snapshot failure with no comparison
+/// after its message ([`vitest_snapshot_unwritten`], ADR-104 D2): the fix
+/// would only have to ship the snapshot. A failure with neither a type
+/// nor a message is jest-junit's, read by jest's text ([`jest_ended`],
+/// ADR-096 D2).
 pub fn failure_ended(failure: &CaseFailure) -> Ended {
     if failure.kind != FailureKind::Failure {
         return Ended::Other;
     }
     let message = failure.message.as_deref().unwrap_or("");
-    if missing_symbol(message) || missing_symbol(&failure.text) {
+    let text = failure.text.as_str();
+    if missing_symbol(message) || missing_symbol(text) {
+        return Ended::Other;
+    }
+    if message.contains(JEST_SNAPSHOT_NOT_WRITTEN) || text.contains(JEST_SNAPSHOT_NOT_WRITTEN) {
         return Ended::Other;
     }
     match failure.type_name.as_deref() {
         Some(VITEST_ASSERTION) => Ended::Assertion,
         Some(VITEST_ERROR) if message.starts_with(VITEST_TIMEOUT) => Ended::TimedOut,
         Some(VITEST_ERROR) if message.starts_with(VITEST_HOOK_TIMEOUT) => Ended::Other,
+        Some(VITEST_ERROR) if vitest_snapshot_unwritten(message, text) => Ended::Other,
         Some(VITEST_ERROR) => Ended::Assertion,
         Some(NODE_TIMEOUT) => Ended::TimedOut,
         Some(NODE_CODE_FAILURE) => match node_assertion(&failure.text) {
@@ -204,15 +237,13 @@ pub fn failure_ended(failure: &CaseFailure) -> Ended {
 }
 
 /// How a jest failure ended, by its text from the first byte (ADR-096,
-/// D2): `Other` when the text holds [`JEST_SNAPSHOT_NOT_WRITTEN`]
-/// anywhere; an assertion when it starts with one of [`JEST_ASSERTION`];
-/// a per-test timeout when its first line is exactly [`JEST_TIMEOUT`], a
+/// D2): an assertion when it starts with one of [`JEST_ASSERTION`]; a
+/// per-test timeout when its first line is exactly [`JEST_TIMEOUT`], a
 /// number as jest prints the timeout and one of [`JEST_TEST_TIMEOUT`];
-/// else `Other`, a hook's timeout and a thrown `Error` included.
+/// else `Other`, a hook's timeout and a thrown `Error` included. A text
+/// that holds [`JEST_SNAPSHOT_NOT_WRITTEN`] never gets here: [`failure_ended`]
+/// reads those words for every runner first (ADR-104 D3).
 fn jest_ended(text: &str) -> Ended {
-    if text.contains(JEST_SNAPSHOT_NOT_WRITTEN) {
-        return Ended::Other;
-    }
     if JEST_ASSERTION.iter().any(|start| text.starts_with(start)) {
         return Ended::Assertion;
     }
@@ -238,6 +269,43 @@ fn jest_millis(text: &str) -> bool {
         Some((whole, fraction)) => digits(whole) && digits(fraction),
         None => digits(text),
     }
+}
+
+/// Whether a vitest `Error` is a snapshot vitest did not have (ADR-104,
+/// D2): its message is [`VITEST_SNAPSHOT`]'s form, and its text is not
+/// `\n`, `Error: `, that message byte for byte and then one of
+/// [`VITEST_SNAPSHOT_COMPARED`] (the single-line form only with a
+/// [`VITEST_SNAPSHOT_RECEIVED`] line after it). The text is read from its
+/// first byte, untrimmed, and against the message attribute, whose line
+/// breaks the report's XML reads as spaces: a test name whose line breaks
+/// forge a block leaves the attribute no prefix of the text, and reads as
+/// no comparison. Anything that is not exactly the measured comparison
+/// reads as none, which fails closed.
+fn vitest_snapshot_unwritten(message: &str, text: &str) -> bool {
+    let (start, end) = VITEST_SNAPSHOT;
+    let snapshot = message.len() >= start.len() + end.len()
+        && message.starts_with(start)
+        && message.ends_with(end);
+    snapshot && !vitest_snapshot_compared(message, text)
+}
+
+/// Whether the text is `\n`, `Error: `, the message, then one of vitest's
+/// comparison blocks.
+fn vitest_snapshot_compared(message: &str, text: &str) -> bool {
+    let Some(rest) = text
+        .strip_prefix('\n')
+        .and_then(|t| t.strip_prefix(VITEST_ERROR))
+        .and_then(|t| t.strip_prefix(": "))
+        .and_then(|t| t.strip_prefix(message))
+    else {
+        return false;
+    };
+    let [single, diff] = VITEST_SNAPSHOT_COMPARED;
+    rest.starts_with(diff)
+        || rest
+            .strip_prefix(single)
+            .and_then(|r| r.split_once('\n'))
+            .is_some_and(|(_, next)| next.starts_with(VITEST_SNAPSHOT_RECEIVED))
 }
 
 /// Whether a text shows one of [`MISSING_SYMBOL`].
