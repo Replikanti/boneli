@@ -664,11 +664,11 @@
    "title": "boneli-cli: composition root for local runs and the M0 demo",
    "epic": 23,
    "order": 14,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "711cd172",
-   "pr": 361,
-   "note": "PR 4 of 7 merged (#361, closed #11); PR 5 (boneli run, M0 on Documenso) next",
-   "updated_at": "2026-12-18T21:43:39+00:00",
+   "pr": 369,
+   "note": "PR 5 of 7 (#369 boneli run, M0) in QA + review; live M0 run after review",
+   "updated_at": "2026-12-19T04:05:17+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3998,14 +3998,6 @@
  "log": [
   {
    "at": "2026-12-18T14:46:26+00:00",
-   "issue": 360,
-   "from": "ready",
-   "to": "blocked",
-   "by": "sync",
-   "note": null
-  },
-  {
-   "at": "2026-12-18T14:46:26+00:00",
    "issue": 359,
    "from": "ready",
    "to": "blocked",
@@ -4395,6 +4387,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #376 open"
+  },
+  {
+   "at": "2026-12-19T04:05:17+00:00",
+   "issue": 32,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 5 of 7 (#369 boneli run, M0) in QA + review; live M0 run after review"
   }
  ],
  "open": [
@@ -4430,7 +4430,7 @@
   375
  ],
  "xopen": [],
- "updated_at": "2026-12-19T03:24:35+00:00",
+ "updated_at": "2026-12-19T04:05:17+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
