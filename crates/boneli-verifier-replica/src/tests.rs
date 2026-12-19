@@ -8,8 +8,8 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use boneli_app::check_probe::{
-    MAX_IMPORTER_READS, MAX_PLACE_BYTES, PER_FIX_PLACES, place_order, plant_only, planted_padded,
-    planted_with,
+    MAX_IMPORTER_READS, MAX_PLACE_BYTES, Manifest, PER_FIX_PLACES, place_order, plant_only,
+    planted_padded, planted_with,
 };
 use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
@@ -90,6 +90,8 @@ struct GitFaults {
     apply: Option<GitError>,
     snapshot: Option<GitError>,
     read: Option<GitError>,
+    /// The error `read` answers for this path alone (#382: a lockfile).
+    read_at: Option<(RelativePath, GitError)>,
     /// What `read` answers for this path instead of its bytes.
     read_bytes: Option<(RelativePath, Vec<u8>)>,
     files: Option<GitError>,
@@ -167,6 +169,11 @@ impl Git for TestGit {
         self.record(format!("read {}", path.as_str()));
         if let Some(e) = self.injected() {
             return Err(e);
+        }
+        if let Some((at, e)) = &self.faults.read_at
+            && at == path
+        {
+            return Err(e.clone());
         }
         match (&self.faults.read, &self.faults.read_bytes) {
             (Some(e), _) => Err(e.clone()),
@@ -11142,15 +11149,69 @@ type Fixing<'a> = Vec<(&'static str, Option<&'a [u8]>)>;
 /// A gate on [`Gate::excluding`]'s base plus `holding`, whose fix makes
 /// each change of `fix`, leaves `lib/sum.js` and adds `conf/skip.txt`,
 /// the switch [`probe_dropping`] hides a file by (#347).
+///
+/// Unless `holding` brings a lockfile or a `.yarnrc.yml` of its own, the
+/// base also holds the install's record its manifests imply (#382,
+/// ADR-107): a root `yarn.lock` with a workspace entry for every name a
+/// manifest holds and a registry entry for every other name a manifest
+/// declares with a registry range, and Yarn's `node_modules` linker, so
+/// that a package-name `extends` is judged as before by what the test
+/// pins.
 fn gate_347(holding: &[(&'static str, &[u8])], fix: &[(&'static str, Option<&[u8]>)]) -> Gate {
     let mut gate = Gate::excluding().without_change_at("lib/sum.js");
     for (path, content) in holding {
         gate = gate.holding(path, content);
     }
+    if let Some(lock) = implied_lockfile(holding) {
+        gate = gate
+            .holding("yarn.lock", lock)
+            .holding(NODE_MODULES_RC.0, NODE_MODULES_RC.1);
+    }
     for (path, content) in fix {
         gate = gate.fixing(path, *content);
     }
     gate.fixing("conf/skip.txt", Some(b"x\n"))
+}
+
+/// The root `yarn.lock` the manifests of `holding` imply (#382): a
+/// workspace entry for every name a manifest holds, a registry entry for
+/// every other name a manifest declares with a registry range; `None`
+/// when `holding` brings a lockfile or a `.yarnrc.yml` of its own.
+fn implied_lockfile(holding: &[(&'static str, &[u8])]) -> Option<&'static [u8]> {
+    let install = |path: &str| {
+        let last = path.rsplit('/').next().unwrap_or(path);
+        crate::lockfile::LOCKFILE_NAMES.contains(&last) || last == ".yarnrc.yml"
+    };
+    if holding.iter().any(|(path, _)| install(path)) {
+        return None;
+    }
+    let manifests: Vec<Manifest> = holding
+        .iter()
+        .filter_map(|(path, bytes)| {
+            let (folder, last) = path.rsplit_once('/').unwrap_or(("", path));
+            (last == "package.json").then(|| crate::manifest::manifest(folder, Some(bytes)))
+        })
+        .collect();
+    let held: Vec<&str> = manifests.iter().filter_map(|m| m.name.as_deref()).collect();
+    let mut entries: Vec<(String, String, &str)> = Vec::new();
+    for m in &manifests {
+        if let Some(name) = &m.name {
+            let at = if m.folder.is_empty() { "." } else { &m.folder };
+            let locator = format!("{name}@workspace:{at}");
+            entries.push((locator.clone(), locator, "soft"));
+        }
+        for name in m.registry.iter().filter(|n| !held.contains(&n.as_str())) {
+            let key = format!("{name}@npm:^1.0.0");
+            if !entries.iter().any(|(k, ..)| *k == key) {
+                entries.push((key, format!("{name}@npm:1.0.0"), "hard"));
+            }
+        }
+    }
+    let rows: Vec<(&str, &str, &str)> = entries
+        .iter()
+        .map(|(k, r, l)| (k.as_str(), r.as_str(), *l))
+        .collect();
+    Some(yarn_lock(&rows))
 }
 
 /// Each path alone, as `probe_paths` lists a pod of one file.
@@ -14079,4 +14140,463 @@ fn a_fix_rule_refuses_after_the_pre_checks_pod() {
         .expect_err("a runner path");
     assert_eq!(v.replica.opens(), 1, "{}", failure.detail());
     assert_eq!(failure.origin(), Some(FaultOrigin::Workload));
+}
+
+// ------------------------- #382: the install's record (ADR-107) ---
+
+/// `text` as `'static` bytes, for a [`Holding`].
+fn leaked(text: String) -> &'static [u8] {
+    Box::leak(text.into_bytes().into_boxed_slice())
+}
+
+/// A Yarn berry `yarn.lock` (`__metadata.version` 8) of `entries`, each a
+/// key (its descriptors), a resolution and a `linkType`, as Yarn 4 writes
+/// them.
+fn yarn_lock(entries: &[(&str, &str, &str)]) -> &'static [u8] {
+    let mut text = String::from(
+        "# This file is generated by running \"yarn install\" inside your project.\n\
+         # Manual changes might be lost - proceed with caution!\n\n\
+         __metadata:\n  version: 8\n  cacheKey: 10\n",
+    );
+    for (key, resolution, link) in entries {
+        text.push_str(&format!(
+            "\n\"{key}\":\n  version: 1.0.0\n  resolution: \"{resolution}\"\n  \
+             checksum: 10/00\n  languageName: node\n  linkType: {link}\n"
+        ));
+    }
+    leaked(text)
+}
+
+/// Yarn's settings as the shipped replicas have them: the `node_modules`
+/// linker, no plugin, no package extension.
+const NODE_MODULES_RC: (&str, &[u8]) = (".yarnrc.yml", b"nodeLinker: node-modules\n");
+
+/// The workspace entry of `app/package.json` in a root `yarn.lock`.
+const APP_ENTRY: (&str, &str, &str) = ("app@workspace:app", "app@workspace:app", "soft");
+
+/// A base whose `app/tsconfig.json` extends `my-base/base.json` with its
+/// own `include`, whose `app/package.json` declares `my-base` with a
+/// registry range, which tracks `vendor/my-base/base.json` in a folder no
+/// manifest names `my-base`, and which holds `install` (lockfiles and
+/// settings) and [`HOLD_A`].
+fn my_base(install: &[(&'static str, &'static [u8])]) -> Holding<'static> {
+    let mut holding: Holding<'static> = vec![
+        (
+            "app/package.json",
+            br#"{"name": "app", "devDependencies": {"my-base": "^1.0.0"}}"#,
+        ),
+        ("app/tsconfig.json", app_extending("my-base/base.json")),
+        ("vendor/my-base/base.json", STRICT),
+    ];
+    holding.extend_from_slice(install);
+    holding.extend(HOLD_A);
+    holding
+}
+
+/// [`DROP_A`] plus an edit of `vendor/my-base/base.json` that makes it
+/// stop compiling a file.
+fn drop_a_and_edit_vendor() -> Fixing<'static> {
+    let mut fix = DROP_A.to_vec();
+    fix.push(("vendor/my-base/base.json", Some(EXCLUDE_SECRET)));
+    fix
+}
+
+/// A root `package-lock.json` (npm 7+, `lockfileVersion` 3) whose
+/// `node_modules/my-base` entry is `entry`.
+fn npm_lock(entry: &str) -> &'static [u8] {
+    leaked(format!(
+        r#"{{"name": "r", "lockfileVersion": 3, "requires": true, "packages": {{
+  "": {{"name": "r", "workspaces": ["app"]}},
+  "app": {{"name": "app"}},
+  "node_modules/app": {{"resolved": "app", "link": true}},
+  "node_modules/my-base": {entry}
+}}}}"#
+    ))
+}
+
+/// A root `bun.lock` (text, `lockfileVersion` 1) whose `my-base` entry is
+/// `entry`.
+fn bun_lock(entry: &str) -> &'static [u8] {
+    leaked(format!(
+        r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{"": {{"name": "r"}}}},
+  "packages": {{
+    "my-base": {entry},
+  }}
+}}"#
+    ))
+}
+
+/// The registry copy of `my-base` in each lockfile format the probe
+/// reads, beside the settings it needs; the last row is Cal.diy's Expo
+/// shape: the name in `app/bun.lock` only, absent from the root
+/// `yarn.lock`.
+fn registry_installs() -> Vec<(&'static str, Holding<'static>)> {
+    vec![
+        (
+            "Yarn",
+            vec![
+                (
+                    "yarn.lock",
+                    yarn_lock(&[
+                        APP_ENTRY,
+                        ("my-base@npm:^1.0.0", "my-base@npm:1.0.0", "hard"),
+                    ]),
+                ),
+                NODE_MODULES_RC,
+            ],
+        ),
+        (
+            "npm",
+            vec![(
+                "package-lock.json",
+                npm_lock(
+                    r#"{"version": "1.0.0", "resolved": "https://registry.npmjs.org/my-base/-/my-base-1.0.0.tgz", "integrity": "sha512-AAAA"}"#,
+                ),
+            )],
+        ),
+        (
+            "bun",
+            vec![(
+                "bun.lock",
+                bun_lock(r#"["my-base@1.0.0", "", {}, "sha512-AAAA"]"#),
+            )],
+        ),
+        (
+            "bun in the app, Yarn at the root",
+            vec![
+                ("yarn.lock", yarn_lock(&[APP_ENTRY])),
+                NODE_MODULES_RC,
+                (
+                    "app/bun.lock",
+                    bun_lock(r#"["my-base@1.0.0", "", {}, "sha512-AAAA"]"#),
+                ),
+            ],
+        ),
+    ]
+}
+
+/// AC 2 of #382: the manifest declares `my-base` with a registry range,
+/// but the base's lockfile links it to the tracked `vendor/my-base`, so
+/// `tsc` reads `vendor/my-base/base.json`, which the fix edits. Each
+/// format's link (Yarn `portal:`, `link:` and `file:`, npm `link: true`,
+/// bun `file:` and `link:`) makes the drop outside `app/` tree-wide
+/// `Unknown`. On `main` each passed, the base counted as external and the
+/// gap scoped to `app/`.
+#[test]
+fn lockfile_linking_an_external_name_is_unknown() {
+    let locator = "::locator=app%40workspace%3Aapp";
+    let yarn = |resolution: String, link: &'static str| -> Holding<'static> {
+        let resolution: &'static str = Box::leak(resolution.into_boxed_str());
+        vec![
+            (
+                "yarn.lock",
+                yarn_lock(&[APP_ENTRY, ("my-base@npm:^1.0.0", resolution, link)]),
+            ),
+            NODE_MODULES_RC,
+        ]
+    };
+    let rows: Vec<(&str, Holding<'static>)> = vec![
+        (
+            "Yarn portal:",
+            yarn(format!("my-base@portal:vendor/my-base{locator}"), "soft"),
+        ),
+        (
+            "Yarn link:",
+            yarn(format!("my-base@link:vendor/my-base{locator}"), "soft"),
+        ),
+        (
+            "Yarn file:",
+            yarn(
+                format!("my-base@file:vendor/my-base#vendor/my-base::hash=0a1b2c{locator}"),
+                "hard",
+            ),
+        ),
+        (
+            "npm link: true",
+            vec![(
+                "package-lock.json",
+                npm_lock(r#"{"resolved": "vendor/my-base", "link": true}"#),
+            )],
+        ),
+        (
+            "bun file:",
+            vec![(
+                "bun.lock",
+                bun_lock(r#"["my-base@file:vendor/my-base", {}]"#),
+            )],
+        ),
+        (
+            "bun link:",
+            vec![("bun.lock", bun_lock(r#"["my-base@link:my-base"]"#))],
+        ),
+    ];
+    for (name, install) in rows {
+        let gate = gate_347(&my_base(&install), &drop_a_and_edit_vendor());
+        assert_unknown(&gate, name);
+    }
+}
+
+/// The control of AC 2: a lockfile that takes `my-base` from the registry
+/// keeps ADR-101's scoped gap in each format and in Cal.diy's Expo shape:
+/// the drop outside `app/` passes, with or without the edit of the
+/// tracked folder of that name, whose file `tsc` does not read; a script
+/// added in `app/` is `Unknown`.
+#[test]
+fn registry_lockfile_keeps_the_scoped_gap() {
+    for (name, install) in registry_installs() {
+        assert_passes(
+            &gate_347(&my_base(&install), &DROP_A),
+            &format!("{name}, the drop"),
+        );
+        assert_passes(
+            &gate_347(&my_base(&install), &drop_a_and_edit_vendor()),
+            &format!("{name}, the drop and the edit"),
+        );
+        assert_unknown(
+            &gate_347(&my_base(&install), &[("app/src/new.ts", Some(TS_X))]),
+            &format!("{name}, a script in the scope"),
+        );
+    }
+}
+
+/// A base whose `app/tsconfig.json` extends `@acme/cfg/base.json`, a file
+/// of the workspace package at `pkgs/cfg`, which `app/package.json`
+/// declares `declared`; with `record` and [`HOLD_A`].
+fn held_cfg(declared: &str, record: &'static [u8]) -> Holding<'static> {
+    let app = leaked(format!(
+        r#"{{"name": "app", "devDependencies": {{"@acme/cfg": "{declared}"}}}}"#
+    ));
+    let mut holding: Holding<'static> = vec![
+        (
+            "pkgs/cfg/package.json",
+            br#"{"name": "@acme/cfg", "version": "1.0.0"}"#,
+        ),
+        ("pkgs/cfg/base.json", STRICT),
+        ("app/package.json", app),
+        ("app/tsconfig.json", app_extending("@acme/cfg/base.json")),
+        ("yarn.lock", record),
+        NODE_MODULES_RC,
+    ];
+    holding.extend(HOLD_A);
+    holding
+}
+
+/// The workspace entry of `@acme/cfg` at `pkgs/cfg`.
+const CFG_ENTRY: (&str, &str, &str) = (
+    "@acme/cfg@workspace:*, @acme/cfg@workspace:pkgs/cfg",
+    "@acme/cfg@workspace:pkgs/cfg",
+    "soft",
+);
+
+/// The second part of #382: `app/package.json` declares the workspace
+/// package `@acme/cfg` (version 1.0.0) as `^2.0.0`, and the lockfile takes
+/// that copy from the registry beside the workspace link. `tsc` may read
+/// the registry copy from `app/`, whose options the probe did not read,
+/// so the drop is tree-wide `Unknown`. On `main` it passed: the name a
+/// workspace manifest holds was read from that package. Control: the
+/// workspace link alone, declared `workspace:*`, passes.
+#[test]
+fn held_name_registry_copy_is_unknown() {
+    let both = yarn_lock(&[
+        APP_ENTRY,
+        ("@acme/cfg@npm:^2.0.0", "@acme/cfg@npm:2.0.0", "hard"),
+        CFG_ENTRY,
+    ]);
+    assert_unknown(&gate_347(&held_cfg("^2.0.0", both), &DROP_A), "both");
+    let linked = yarn_lock(&[APP_ENTRY, CFG_ENTRY]);
+    assert_passes(
+        &gate_347(&held_cfg("workspace:*", linked), &DROP_A),
+        "the link alone",
+    );
+}
+
+/// The `bun.lockb` bun 1.1 writes, only its head: the probe reads no
+/// binary lockfile.
+const BUN_LOCKB: &[u8] = b"#!/usr/bin/env bun\nbun-lockfile-format-v0\n\x03\x00\x00\x00";
+
+/// Decision 2 of #382 (Cal.diy's `packages/embeds/embed-core` shape): a
+/// `bun.lockb` in `pkgs/a`, a member of the root's `pkgs/*` workspaces
+/// with a `package.json`, is not counted, since bun installs a member
+/// from the workspace root; the root `yarn.lock` links the held name, so
+/// the drop passes. The same `bun.lockb` in a folder above the
+/// configuration that is no member, or in a member folder without a
+/// `package.json`, counts, and the probe reads no binary lockfile:
+/// `Unknown`. On `main` all three passed.
+#[test]
+fn member_bun_lockb_is_not_counted() {
+    let base = |config: &'static str, lockb: &'static str, member: Option<&'static str>| {
+        let mut holding: Holding<'static> = vec![
+            (
+                "package.json",
+                br#"{"name": "root", "workspaces": ["pkgs/*"]}"#,
+            ),
+            ("pkgs/cfg/package.json", br#"{"name": "@acme/cfg"}"#),
+            ("pkgs/cfg/base.json", STRICT),
+            (
+                config,
+                br#"{"extends": "@acme/cfg/base.json", "include": ["src"]}"#,
+            ),
+            (lockb, BUN_LOCKB),
+            (
+                "yarn.lock",
+                yarn_lock(&[CFG_ENTRY, ("root@workspace:.", "root@workspace:.", "soft")]),
+            ),
+            NODE_MODULES_RC,
+        ];
+        if let Some(manifest) = member {
+            holding.push((
+                manifest,
+                br#"{"name": "a", "devDependencies": {"@acme/cfg": "workspace:*"}}"#,
+            ));
+        }
+        holding.extend(HOLD_A);
+        holding
+    };
+    assert_passes(
+        &gate_347(
+            &base(
+                "pkgs/a/tsconfig.json",
+                "pkgs/a/bun.lockb",
+                Some("pkgs/a/package.json"),
+            ),
+            &DROP_A,
+        ),
+        "a member's bun.lockb",
+    );
+    assert_unknown(
+        &gate_347(
+            &base(
+                "tools/x/tsconfig.json",
+                "tools/bun.lockb",
+                Some("tools/package.json"),
+            ),
+            &DROP_A,
+        ),
+        "a bun.lockb above, in no member",
+    );
+    assert_unknown(
+        &gate_347(
+            &base("pkgs/b/tsconfig.json", "pkgs/b/bun.lockb", None),
+            &DROP_A,
+        ),
+        "a bun.lockb in a member folder without a package.json",
+    );
+}
+
+/// Decision 1 and rule 4 of #382: install settings the probe does not
+/// model make the base tree-wide `Unknown` beside a registry `yarn.lock`:
+/// a Yarn plugin, a package extension, Plug'n'Play, Yarn's default
+/// linker (no `nodeLinker`), a pnpm hook named in `.npmrc`, any
+/// `bunfig.toml` at or above the configuration. Cal.diy's settings pass.
+/// On `main` every row passed.
+#[test]
+fn install_settings_are_unknown() {
+    let record = (
+        "yarn.lock",
+        yarn_lock(&[
+            APP_ENTRY,
+            ("my-base@npm:^1.0.0", "my-base@npm:1.0.0", "hard"),
+        ]),
+    );
+    let rows: [(&str, Holding<'static>); 7] = [
+        (
+            "a plugin",
+            vec![(
+                ".yarnrc.yml",
+                b"nodeLinker: node-modules\nplugins:\n  - path: .yarn/plugins/x.cjs\n",
+            )],
+        ),
+        (
+            "a package extension",
+            vec![(
+                ".yarnrc.yml",
+                b"nodeLinker: node-modules\npackageExtensions:\n  \"x@*\":\n    dependencies:\n      my-base: \"portal:./vendor/my-base\"\n",
+            )],
+        ),
+        ("Plug'n'Play", vec![(".yarnrc.yml", b"nodeLinker: pnp\n")]),
+        (
+            "no nodeLinker",
+            vec![(".yarnrc.yml", b"enableGlobalCache: false\n")],
+        ),
+        (
+            "a pnpm hook in .npmrc",
+            vec![NODE_MODULES_RC, (".npmrc", b"pnpmfile=hooks.cjs\n")],
+        ),
+        (
+            "bunfig.toml at the root",
+            vec![NODE_MODULES_RC, ("bunfig.toml", b"[install]\n")],
+        ),
+        (
+            "bunfig.toml in the app",
+            vec![NODE_MODULES_RC, ("app/bunfig.toml", b"[install]\n")],
+        ),
+    ];
+    for (name, settings) in rows {
+        let mut install = vec![record];
+        install.extend(settings);
+        assert_unknown(&gate_347(&my_base(&install), &DROP_A), name);
+    }
+    let cal_diy: Holding<'static> = vec![
+        record,
+        (
+            ".yarnrc.yml",
+            b"compressionLevel: mixed\n\nenableGlobalCache: false\n\nnodeLinker: node-modules\n\n\
+              npmAuditIgnoreAdvisories:\n  - 1102341\n\nyarnPath: .yarn/releases/yarn-4.12.0.cjs\n",
+        ),
+        (".npmrc", b"engine-strict=true\n"),
+    ];
+    assert_passes(&gate_347(&my_base(&cal_diy), &DROP_A), "Cal.diy's settings");
+}
+
+/// Rule 3 of #382: an external base needs a counted lockfile with an
+/// entry for its name. None at or above the configuration, one only in a
+/// sibling folder (it places no `node_modules` on `tsc`'s lookup from
+/// `app/`), and one with no entry for `my-base` are each tree-wide
+/// `Unknown`. On `main` all three passed.
+#[test]
+fn external_base_without_a_lockfile_is_unknown() {
+    let sibling = yarn_lock(&[("my-base@npm:^1.0.0", "my-base@npm:1.0.0", "hard")]);
+    let rows: [(&str, Holding<'static>); 3] = [
+        ("no lockfile", vec![NODE_MODULES_RC]),
+        (
+            "a lockfile in a sibling only",
+            vec![
+                ("other/yarn.lock", sibling),
+                ("other/.yarnrc.yml", b"nodeLinker: node-modules\n"),
+            ],
+        ),
+        (
+            "no entry for the name",
+            vec![("yarn.lock", yarn_lock(&[APP_ENTRY])), NODE_MODULES_RC],
+        ),
+    ];
+    for (name, install) in rows {
+        assert_unknown(&gate_347(&my_base(&install), &DROP_A), name);
+    }
+}
+
+/// A `Git::read` error on a lockfile ends the gate with a `JobFailure`
+/// naming the step, as one on a configuration file does, before any probe
+/// pod.
+#[test]
+fn lockfile_read_error_is_a_job_failure() {
+    let (_, install) = registry_installs().remove(0);
+    let gate = gate_347(&my_base(&install), &DROP_A);
+    let mut git = gate.git();
+    git.faults.read_at = Some((
+        rel("yarn.lock"),
+        GitError::Failed {
+            detail: String::from("exit status 128"),
+        },
+    ));
+    let (got, v) = gate.verify_on(git, gate.replica().checking(&BOTH));
+    let text = got.expect_err("a job failure");
+    assert!(
+        text.contains("a file of the module configuration"),
+        "{text}"
+    );
+    assert!(text.contains("exit status 128"), "{text}");
+    assert!(probes(&v.replica.calls()).is_empty());
 }

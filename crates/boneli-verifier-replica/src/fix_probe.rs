@@ -34,7 +34,9 @@
 //!   ([`takes_a_package_name`]), `Unknown(DroppedUnplantable)`
 //!   ([`dropped_pods`]). Imports resolve through the base's module
 //!   configuration too (#347, ADR-101 D1: `paths`, `baseUrl`, `imports`),
-//!   read when the fix drops a specifier or adds a script or a link; a
+//!   read when the fix drops a specifier or adds a script or a link, with
+//!   the lockfiles and install settings that say where a package-name
+//!   `extends` comes from (#382, ADR-107); a
 //!   configuration the probe cannot model, or an added script at an
 //!   unscoped package's name under a `baseUrl`
 //!   ([`takes_a_bare_package_name`]), is `DroppedUnplantable` too. Where
@@ -45,8 +47,10 @@
 //!   setup rewrote makes the typecheck after setup
 //!   `Unknown(DroppedUnplantable)`. Then, while a slot is free,
 //!   one unchanged importer of a changed file ([`first_importer`]); the
-//!   manifests, the configuration files, the dropped targets and conduits
-//!   and the scan read at most [`MAX_IMPORTER_READS`] files together.
+//!   manifests, the configuration files with their lockfiles and settings
+//!   (a lockfile costs [`lockfile_charge`] of its size), the dropped
+//!   targets and conduits and the scan read at most [`MAX_IMPORTER_READS`]
+//!   files together.
 //! - **Base pods** (ADR-084 D4, ADR-091 D1 and D6): for each probed check,
 //!   its misses that the base can carry, places and unchanged files alike,
 //!   on a fresh snapshot of the base: a modified place with the base's
@@ -81,6 +85,7 @@
 //!
 //! [`ProbedChecks::skipped`]: boneli_app::ProbedChecks::skipped
 //! [`ProbedChecks::named`]: boneli_app::ProbedChecks::named
+//! [`lockfile_charge`]: boneli_app::check_probe::lockfile_charge
 
 use std::num::NonZeroU32;
 
@@ -457,8 +462,9 @@ fn unchanged_files<G: Git + ?Sized>(
             .map_err(|e| git_failure(step, &e))
     };
     // One budget for every read of the probe: the manifests, then the
-    // configuration, then the dropped targets and conduits, then the scan
-    // (ADR-091, D5; ADR-101 D4). Spent is Unknown.
+    // configuration with its lockfiles and settings, then the dropped
+    // targets and conduits, then the scan (ADR-091, D5; ADR-101 D4;
+    // ADR-107 D6). Spent is Unknown.
     let mut spent = 0usize;
     let mut manifests: Vec<Manifest> = Vec::new();
     let mut config = ModuleConfig::default();
@@ -485,7 +491,7 @@ fn unchanged_files<G: Git + ?Sized>(
         };
         let read_base = |path: &RelativePath| {
             git.read(fix.base, path)
-                .map_err(|e| git_failure("read (the base, a TypeScript configuration)", &e))
+                .map_err(|e| git_failure("read (the base, a file of the module configuration)", &e))
         };
         match module_config(fix.base_tree, changes, &manifests, left, read_base)? {
             Ok((read_config, reads)) => {

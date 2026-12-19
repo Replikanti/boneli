@@ -701,13 +701,41 @@ pub const IMPORTER_PODS: usize = 1;
 /// The most files the probe reads before and in its unchanged pods, one
 /// budget in this order: the base's `package.json` files ([`Manifest`]),
 /// its TypeScript configuration files and their closure ([`ModuleConfig`],
-/// #347, ADR-101 D4), the dropped targets and the `allowJs` conduits
+/// #347, ADR-101 D4) with the lockfiles and install settings their
+/// package-name `extends` reach (#382, ADR-107 D6; a lockfile costs
+/// [`lockfile_charge`] of its size), the dropped targets and the `allowJs` conduits
 /// ([`dropped_pods`]), then the importer scan ([`first_importer`])
 /// (ADR-091, D5): `floor((T - (cap + 2) × t_max) / r_max)`, the
 /// time the doubling of the slowest Cal.diy gate leaves after the probe's
 /// pods, over the slowest measured read: `floor((1,248.9 - 6 × 196.1) /
 /// 0.0197)`, 72.3 s over 19.7 ms (x86_64, `replica::cal_diy`).
 pub const MAX_IMPORTER_READS: usize = 3_670;
+
+/// The bytes of a lockfile that cost one read of [`MAX_IMPORTER_READS`]
+/// (#382, ADR-107 D5): `floor(r_max / (t × 2.14))`, the slowest measured
+/// read of ADR-091 D5 (19.7 ms) over the slowest time per byte of a
+/// lockfile read and parsed on the dev host (`t`), scaled by the ratio of
+/// that read on CI to the dev-host estimate it was planned on (19.7 ms
+/// over 9.2 ms): `floor(0.0197 / (47.339e-9 × 2.14))`, where `t` is
+/// Cal.diy's `companion/bun.lock` (354,529 B, slowest of 20 runs
+/// 16.8 ms; the shipped root lockfiles of 1,498,966 and 1,762,893 B took
+/// at most 23.3 and 25.7 ns per byte).
+pub const LOCKFILE_BYTES_PER_READ: usize = 194_460;
+
+/// The largest lockfile the probe reads (#382, ADR-107 D5), inclusive:
+/// the largest whole MiB whose [`lockfile_charge`] is at most 36 reads,
+/// 1 % of [`MAX_IMPORTER_READS`], so a configuration that counts `k`
+/// lockfiles gives up at most `k` % of the importer scan: 6 MiB costs 33
+/// reads, 7 MiB would cost 38. It is 3.6 times the largest shipped
+/// lockfile (Twenty's, 1,762,893 B). A larger lockfile is unreadable.
+pub const MAX_LOCKFILE_BYTES: usize = 6 * 1024 * 1024;
+
+/// What reading a lockfile of `bytes` bytes costs of
+/// [`MAX_IMPORTER_READS`] (#382, ADR-107 D5): one read per
+/// [`LOCKFILE_BYTES_PER_READ`] bytes or part of them, at least one.
+pub fn lockfile_charge(bytes: usize) -> usize {
+    bytes.div_ceil(LOCKFILE_BYTES_PER_READ).max(1)
+}
 
 /// The import specifiers of a script, lexically (ADR-091, D4): the string
 /// literal after `from`, after `import(` or `require(`, and after a bare
@@ -1533,6 +1561,11 @@ pub struct Manifest {
     /// It was read whole. One that was not may name any package, so no
     /// package counts as external then.
     pub readable: bool,
+    /// Its `workspaces` patterns (#382, ADR-107 D1): the array of strings,
+    /// or the one under `workspaces.packages`; `None` for any other value
+    /// or none. A bun lockfile in a member folder they match is not
+    /// counted, since bun installs a member from its workspace root.
+    pub workspaces: Option<Vec<String>>,
 }
 
 impl Manifest {
@@ -1582,12 +1615,23 @@ pub enum ConfigGap {
     /// `files` of the wrong type; or a `paths` key holds two `*`; an
     /// `extends` candidate lies beneath a link of the base, which `tsc`
     /// follows and the probe does not, or a package's `tsconfig` field
-    /// names nothing of the tree (review run 1 of PR #367).
+    /// names nothing of the tree (review run 1 of PR #367); or the
+    /// install's record does not confirm where a package-name `extends`
+    /// comes from (#382, ADR-107): no counted lockfile at or above the
+    /// configuration has an entry for the name, one has an entry that is
+    /// not a registry copy (an external name) or a workspace link to a
+    /// holder's folder (a name a workspace manifest holds), a counted
+    /// lockfile is of a format the probe does not read, over
+    /// [`MAX_LOCKFILE_BYTES`] or refused by its reader, or install
+    /// settings there may change what an install links (a Yarn plugin or
+    /// package extension, a linker other than `node-modules`, a pnpm hook
+    /// named in `.npmrc`, a `bunfig.toml`).
     Unreadable,
     /// An `extends` that names no tracked file (an external base, #347
     /// STOP 2): a bare package name a tracked manifest at or above the
     /// configuration declares with a registry range and nothing links to
-    /// the tree (review run 3 of PR #367). Its options are not what the
+    /// the tree (review run 3 of PR #367), and that every counted lockfile
+    /// entry for it takes from the registry (#382, ADR-107). Its options are not what the
     /// probe read. Tree-wide unless
     /// the configuration's own closure bounds what it compiles
     /// ([`ModuleConfig::gap_scopes`]).
@@ -1602,8 +1646,10 @@ pub enum ConfigGap {
     /// The fix changes or removes a file of a closure, or adds or changes
     /// a file at an `extends` candidate `tsc` looks at (a relative path's
     /// up to the one it takes, a package's any, or a folder above one;
-    /// review run 1 of PR #367), so the configuration it is checked under
-    /// is not the one the probe read.
+    /// review run 1 of PR #367), or adds, changes or removes a lockfile,
+    /// a `.yarnrc.yml`, an `.npmrc` or a `bunfig.toml` at or above a
+    /// configuration with a package-name `extends` (#382, ADR-107 D4), so
+    /// the configuration it is checked under is not the one the probe read.
     ChangedByFix,
 }
 
@@ -5497,5 +5543,28 @@ mod tests {
         };
         assert_eq!(got.len(), 1);
         assert!(walked.is_empty());
+    }
+
+    /// The charge of a lockfile (#382, ADR-107 D5): one read per
+    /// `LOCKFILE_BYTES_PER_READ` bytes or part of them, at least one, and
+    /// the bound costs at most 36 reads while one MiB more would not.
+    #[test]
+    fn lockfile_charge_table() {
+        for (bytes, charge) in [
+            (0, 1),
+            (1, 1),
+            (LOCKFILE_BYTES_PER_READ, 1),
+            (LOCKFILE_BYTES_PER_READ + 1, 2),
+            (354_529, 2),
+            (1_498_966, 8),
+            (1_762_893, 10),
+            (MAX_LOCKFILE_BYTES, 33),
+            (usize::MAX, usize::MAX.div_ceil(LOCKFILE_BYTES_PER_READ)),
+        ] {
+            assert_eq!(lockfile_charge(bytes), charge, "{bytes}");
+        }
+        assert!(lockfile_charge(MAX_LOCKFILE_BYTES) <= MAX_IMPORTER_READS / 100);
+        assert!(lockfile_charge(MAX_LOCKFILE_BYTES + (1 << 20)) > MAX_IMPORTER_READS / 100);
+        assert_eq!(MAX_LOCKFILE_BYTES % (1 << 20), 0);
     }
 }
