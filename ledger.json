@@ -3036,7 +3036,7 @@
    "title": "Twenty replica: services, data and an integration baseline",
    "epic": null,
    "order": 119,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3045,7 +3045,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-18T14:38:25+00:00",
+   "updated_at": "2026-12-19T18:36:51+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -3063,16 +3063,16 @@
    "title": "Twenty replica: lint and typecheck in the fix gate",
    "epic": null,
    "order": 120,
-   "state": "pr-review",
-   "owner": "f614616c",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 379,
    "note": "PR 1 #365 merged; PR 2 in progress",
-   "updated_at": "2026-12-19T05:25:53+00:00",
+   "updated_at": "2026-12-19T18:36:47+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -4043,22 +4043,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T00:46:46+00:00",
-   "issue": 357,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "92dc0d66",
-   "note": null
-  },
-  {
-   "at": "2026-12-19T00:59:28+00:00",
-   "issue": 368,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "27d3b594",
-   "note": null
-  },
-  {
    "at": "2026-12-19T01:18:43+00:00",
    "issue": 370,
    "from": "implementing",
@@ -4441,6 +4425,22 @@
    "to": "implementing",
    "by": "a33e5866",
    "note": null
+  },
+  {
+   "at": "2026-12-19T18:36:47+00:00",
+   "issue": 291,
+   "from": "pr-review",
+   "to": "done",
+   "by": "f614616c",
+   "note": null
+  },
+  {
+   "at": "2026-12-19T18:36:51+00:00",
+   "issue": 292,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4457,7 +4457,6 @@
   69,
   251,
   266,
-  291,
   292,
   321,
   325,
@@ -4474,7 +4473,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T18:35:34+00:00",
+ "updated_at": "2026-12-19T18:36:51+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
