@@ -4,7 +4,9 @@
 //! In this order: apply the test to the fetched base, the shape rule (D4)
 //! on the patch between them, the runner-path rule (D5) on the same
 //! patch, the snapshot of the base with the test and the listing of its
-//! checkout, one `Verify` pod opened from it with no broker, the check of
+//! checkout, the rule against a snapshot file at the test's default path
+//! on that listing (ADR-104, D4), one `Verify` pod opened from it with no
+//! broker, the check of
 //! what the open wrote into the workspace ([`open_writes`], without R4:
 //! there is no earlier pod to compare with), `Selection::File` of the test
 //! under the run `verify-file`, the close, and the outcome map (D6). Every
@@ -49,6 +51,7 @@ pub(crate) fn check<G: Git + ?Sized, R: Replica + ?Sized>(
     let tree = git
         .files(&with_test)
         .map_err(|e| git_failure("files", &e))?;
+    shape::snapshot_file_on_base(&file, &tree)?;
     let pod = replica
         .open(prepared, Phase::Verify, &workspace, Vec::new())
         .map_err(|e| replica_failure("open", &e))?;

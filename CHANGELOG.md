@@ -4486,3 +4486,23 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   failed on that warning in 22 of 100 runs on a loaded host, 0 of 100
   after; `a_directory_removed_while_looked_at_is_skipped` forces both
   races through a seam.
+- `boneli-verifier-replica` (#354, ADR-104, accepted): a snapshot vitest
+  does not have under `CI` is no assertion any more. vitest writes it with the
+  same `Error` and message as a snapshot that differs, so a reproduction
+  that only asked for a missing snapshot reproduced, and a fix that
+  shipped the `.snap`, the file of a file snapshot or an inline snapshot
+  holding the base's output passed the fix gate. The map now reads such a
+  failure as an assertion only when one of vitest's two comparison
+  blocks follows the message attribute in its text, byte for byte;
+  jest-snapshot's `New snapshot was not written.` is read for every
+  runner; and both gates refuse a reproduction test whose default
+  snapshot file (`<parent>/__snapshots__/<name>.snap`, or Node's
+  `<file>.snapshot`) is already on the base, or one of whose ancestors is
+  a symlink, a gitlink or an uncitable file there, before any pod. The scratch pods of `replica::cal_diy` and
+  `replica::documenso` run twenty snapshot shapes judged by the gate's
+  map with their raw forms pinned, `replica::documenso` runs the snapshot
+  gates G1, G2 and C1, and every replica prints its snapshot files and
+  resolver lines at the pin. A reproduction that reads a fixture the base
+  lacks (#374), an expectation read from a base file the fix rewrites
+  (#375) and a reproduction that writes its own expectation file when it
+  is absent, so a fix of only that file passes (also #375), stay open.

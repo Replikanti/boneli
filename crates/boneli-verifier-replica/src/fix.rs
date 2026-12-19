@@ -419,6 +419,9 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
     let base_tree = git
         .files(base)
         .map_err(|e| git_failure("files (the base)", &e))?;
+    // No snapshot file at the test's default path on the base (ADR-104,
+    // D4), before any pod.
+    shape::snapshot_file_on_base(&file, &base_tree)?;
     let checks_first = !checks.is_empty();
     let ((b_checks, b_baseline, b_files), base_added) = in_pod(
         git,

@@ -263,6 +263,7 @@ closed); 3 of the 55 measured files.
    file for the test, which would close it for every runner. Pinned by
    `vitest_unwritten_snapshot_stays_an_assertion`, whose text is built
    from that source, so the change that closes it flips that test.
+   Closed by ADR-104.
 
 ### D5. The gates on Twenty
 
@@ -544,7 +545,7 @@ P2's baseline (J4) and P2's plant file included. The verdict, the
   missing mapped module included), `node:assert`, a matcher without a
   hint or a snapshot jest did not write does not.
 - A vitest reproduction that asks only for a missing snapshot still
-  passes (D4, item 6).
+  passes (D4, item 6). Closed by ADR-104.
 - The fix gate's agreement of R and C, and of A and A', reads jest's
   failures by how they ended, as it does vitest's.
 - The rows read jest 29.7.0's wording; another version needs its shapes
