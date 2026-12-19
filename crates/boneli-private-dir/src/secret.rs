@@ -1,4 +1,4 @@
-//! The one reader of secret files (ADR-102, D4): the forge's App key
+//! The one reader of secret files (ADR-106, D4): the forge's App key
 //! (ADR-014, D6), the subscription token of `boneli run` and of the live
 //! tests (ADR-053), each under the same rules, so ADR-039 D3's "no third
 //! copy" holds.

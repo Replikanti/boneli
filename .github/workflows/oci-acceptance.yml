@@ -159,7 +159,7 @@ name: oci-acceptance
 # And for `crates/boneli-cli/**` and `crates/boneli-egress-process/**`
 # (ADR-093): the program's adapter, its sweep of a killed process's pod and
 # the egress adapter on the real proxy run only here, in a step of their
-# own, and `boneli run` end to end on the fixture replica (ADR-102). `boneli trust refresh` against both TUF
+# own, and `boneli run` end to end on the fixture replica (ADR-106). `boneli trust refresh` against both TUF
 # repositories (ADR-095, `trust::trust_refresh_live`) runs in the TUF step
 # instead, next to boneli-tuf's own refreshes, with the same requests per
 # architecture per run as those: 9 to tuf-repo-cdn.sigstore.dev and 15 to
@@ -330,7 +330,7 @@ jobs:
       # killed process's pod, and the egress adapter on the real proxy: its
       # contract suite and one log compared byte for byte, with one
       # connection to registry.npmjs.org. The log lines of `boneli` and the
-      # proxy's are printed. Also when a step above failed. ADR-102: `boneli
+      # proxy's are printed. Also when a step above failed. ADR-106: `boneli
       # run` end to end on the fixture replica, with the pinned claude on a
       # fake Messages API (`run::run_end_to_end_on_the_fake_api`): it pulls
       # the fixture's two images into a store of its own and installs one

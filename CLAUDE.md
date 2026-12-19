@@ -384,7 +384,7 @@ other owner, group and mode is refused by its rule (ADR-099 D4);
 through the real `boneli-egress` and compares the stored log with what the
 proxy wrote. It connects to registry.npmjs.org and sends it nothing.
 `run::run_end_to_end_on_the_fake_api` (`tests/boneli_cli_tests/run.rs`,
-ADR-102 D10) runs `boneli run` through every stage in a process of its
+ADR-106 D10) runs `boneli run` through every stage in a process of its
 own (the test binary again, `run::runs_the_fixture`, which does nothing
 on its own) on `boneli-acceptance`'s fixture replica with a
 `[repository]` of a scratch `file://` repository (the host's `git`): it
@@ -393,8 +393,8 @@ the real egress (registry.npmjs.org), probes through a fake `CONNECT`
 proxy, and runs triage with the pinned claude, named by
 `BONELI_CLAUDE_CODE_BINARY`, on a copy of the acceptance fake Messages
 API; it checks the summary, the store, the sessions' host lists, that
-the probe pod's network namespace is not the runner's and holds `lo`
-alone, that the probe's direct commands could not connect in the pod
+the probe pod's network namespace is not the runner's and holds no
+interface out (`lo` and at most the kernel's fallback tunnels), that the probe's direct commands could not connect in the pod
 while the IPv4 one does not hold when run on the host, and that nothing
 is left in `work` (about 90 s on the dev host).
 `boneli-egress-process` has one ignored test, the `Egress` contract suite on

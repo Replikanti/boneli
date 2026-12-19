@@ -1,4 +1,4 @@
-# ADR-102: The M0 run
+# ADR-106: The M0 run
 
 - Status: proposed
 - Date: 2026-12-18
@@ -175,19 +175,55 @@ the share's margin means a new measurement, not a silent raise.
 
 In the probe pod's first container, under the shim with the `egress`
 forward, as claude's own commands run (no `--relay-output`), five
-commands of at most 10 s each, all of which must hold:
+commands, all of which must hold. Each runs under the probe's exec
+limit of 30 s wall time and 64 KiB of output; the four `curl` commands
+also carry `--max-time 10`:
 
 1. **The namespace** (the proof): `/bin/sh -c` with `readlink
    /proc/self/ns/net` and `/proc/net/dev` read by the shell's own `read`
    loop. The pod's network namespace (`net:[<inode>]`) must differ from
    the runner's own (`/proc/self/ns/net` read by the runner), and the
-   pod's interfaces must be `lo` and nothing else. Both links must be
-   read and in the kernel's form, and `/proc/net/dev` must have its two
-   header lines and 16 counters per interface; any other output, a
-   non-zero exit or a runner namespace that cannot be read fails the
-   run. A pod in its own namespace with loopback alone has no route out,
-   whatever the host's firewall does; a pod left in the runner's
-   namespace, or given any interface beside `lo`, fails here.
+   pod's interfaces must be `lo` first and after it only the kernel's
+   fallback tunnel devices, each at most once. Both links must be read
+   and in the kernel's form, and `/proc/net/dev` must have its two
+   header lines and 16 counters per interface under a non-empty name;
+   any other output, a non-zero exit or a runner namespace that cannot
+   be read fails the run. A pod in its own namespace with no interface
+   out has no route out, whatever the host's firewall does; a pod left
+   in the runner's namespace, or given any other interface beside `lo`
+   (a look-alike such as `tunl1` or `sit0x` included), fails here.
+   The fallback devices: while a tunnel module is loaded and
+   `net.core.fb_tunnels_only_for_init_net` is 0 (the default), the
+   kernel adds that module's fallback device to every network
+   namespace, existing ones and new ones, the pod's among them (review
+   run 3 of the PR saw `lo`, `tunl0`, `sit0` in a fresh user + network
+   namespace on 7.3.6 in a VM after `ipip` and `sit` loaded; a
+   Kubernetes node with Calico in IPIP mode has `ipip` loaded). Their
+   names, from Linux v7.3: `tunl0` (`net/ipv4/ipip.c`), `sit0`
+   (`net/ipv6/sit.c`), `ip6tnl0` (`net/ipv6/ip6_tunnel.c`), `gre0`,
+   `gretap0`, `erspan0` (`net/ipv4/ip_gre.c`; `gre0` is the `gre%d` of
+   `__ip_tunnel_create` in `net/ipv4/ip_tunnel.c`, the first and only
+   such device at a namespace's init), `ip6gre0` (`net/ipv6/ip6_gre.c`),
+   `ip_vti0` (`net/ipv4/ip_vti.c`) and `ip6_vti0` (`net/ipv6/ip6_vti.c`).
+   Each is created down, with no address and no route, and a tunnel's
+   outer packets need a route out of the namespace, which only `lo` and
+   these devices could give. Bringing one up or giving it an address or
+   a remote is an rtnetlink request or an `ioctl` that needs
+   `CAP_NET_ADMIN` in the user namespace owning the pod's network
+   namespace (`netlink_net_capable` in `net/core/rtnetlink.c`), and no
+   pod process holds a capability: every exec's sequence ends with
+   `capset` to empty sets, an empty bounding set and locked `NOROOT`
+   securebits before `execve` (`boneli_sys::child::Step::Capset` in
+   `EXEC_SEQUENCE`, ADR-007 D9), pinned by the host tests
+   `privileges_all_dropped`, `root_inside_gains_nothing_on_exec` and
+   `anchor_holds_no_privileges` (all green on the dev host for this
+   round). A user namespace a pod process could make holds capabilities
+   over its own namespaces only, not over the pod's. Admitting the
+   fixed names, and not any `tunl*`, keeps every interface a pod
+   process could have made a failure. Judging the routes instead
+   (`/proc/net/route`, `/proc/net/ipv6_route`) was the other way the
+   review named; the names are the smaller change and fail closed on
+   anything new.
    The `Sandbox` port has no call that names a pod's namespace, and
    adding one means a port change with its contract clause and mutant
    in every adapter (ADR-004). The smallest honest route is to read it
@@ -353,6 +389,11 @@ layers' disk after the release recorded on the PR.
   origin (D1). NFSv4 and CIFS ACLs passed the POSIX-only ACL check; now
   refused with network and FUSE file systems (D9). D6 re-derived from a
   second `oci-acceptance` run (QA).
+- 2026-12-19, review run 3: `lo` alone failed every run on a host with
+  a tunnel module loaded, whose fallback device the kernel puts into
+  the pod's namespace; the nine fallback names of Linux v7.3 are now
+  admitted beside `lo`, any other name still fails (D7). D7 states the
+  probe's 30 s exec limit.
 - 2026-12-19, review run 2: exit 7 also comes from a firewall's reject or
   a namespace with routes but none to the address, so the direct leg
   held in a pod with a network on a proxy-only host; now the proof is

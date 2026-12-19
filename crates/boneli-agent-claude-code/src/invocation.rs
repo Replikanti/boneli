@@ -1226,7 +1226,7 @@ pub(crate) struct InvocationConfig<'a> {
 /// Whether `model` is a `--model` value the adapter takes: 1 to
 /// [`MAX_MODEL_BYTES`] bytes of printable ASCII without space, not
 /// starting with `-`. Public so a composition root refuses a configured
-/// model at load (ADR-102, D2).
+/// model at load (ADR-106, D2).
 pub fn valid_model(model: &str) -> bool {
     !model.is_empty()
         && model.len() <= MAX_MODEL_BYTES

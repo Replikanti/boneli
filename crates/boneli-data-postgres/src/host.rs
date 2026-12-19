@@ -146,7 +146,7 @@ pub(crate) fn argv_exposure(mounts: &[Mount]) -> Option<String> {
 
 /// The file systems a registered dump may not be on (ADR-056, D2; ADR-059,
 /// D5): the runner's one list, `boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS`,
-/// which the playbook loader refuses too (ADR-102, D9). A lookup through
+/// which the playbook loader refuses too (ADR-106, D9). A lookup through
 /// one can wait as well as a read; a walk through a stacking one above the
 /// dump's own file system is not refused (an overlay at `/` on ostree and
 /// composefs hosts).

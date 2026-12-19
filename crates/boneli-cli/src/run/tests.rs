@@ -1,5 +1,5 @@
 //! The stages of a run on the in-memory ports: every check, every fault at
-//! every stage, and what a run leaves behind (ADR-102, D1).
+//! every stage, and what a run leaves behind (ADR-106, D1).
 
 use super::*;
 
@@ -902,7 +902,7 @@ fn red_baseline_stops_before_the_agent() {
 #[test]
 fn probe_needs_both_refusals_and_the_control() {
     type Change = fn(&mut Knobs);
-    let rows: [(&str, Change); 25] = [
+    let rows: [(&str, Change); 30] = [
         // The proof is the namespace: apart from the runner's, loopback
         // alone, read and well formed.
         ("namespace: the runner's", |k| {
@@ -912,6 +912,21 @@ fn probe_needs_both_refusals_and_the_control() {
             k.interfaces = &["lo", "eth0"];
         }),
         ("namespace: no loopback", |k| k.interfaces = &[]),
+        // Only the kernel's own fallback tunnel names are admitted beside
+        // `lo`: a look-alike is an interface someone made.
+        ("namespace: tunl1", |k| {
+            k.interfaces = &["lo", "tunl0", "tunl1"]
+        }),
+        ("namespace: sit0x", |k| k.interfaces = &["lo", "sit0x"]),
+        ("namespace: a real interface beside the fallbacks", |k| {
+            k.interfaces = &["lo", "tunl0", "sit0", "eth0"];
+        }),
+        ("namespace: a fallback before lo", |k| {
+            k.interfaces = &["tunl0", "lo"];
+        }),
+        ("namespace: a fallback twice", |k| {
+            k.interfaces = &["lo", "gre0", "gre0"];
+        }),
         ("namespace: probe failed", |k| k.structure_exit = 1),
         ("namespace: malformed link", |k| k.pod_namespace = "net:[x]"),
         ("namespace: no output", |k| k.structure_out = Some("")),
@@ -979,7 +994,7 @@ fn a_pod_with_network_fails_the_probe() {
     let probe = ran.summary.probe.as_ref().expect("a probe");
     assert_eq!(probe.exits[1..3], ["0", "0"], "{probe:?}");
     assert!(!probe.direct_refused, "{probe:?}");
-    assert!(!probe.loopback_only, "{probe:?}");
+    assert!(!probe.no_interface_out, "{probe:?}");
     assert_eq!(probe.interfaces, ["lo", "eth0"]);
     assert_eq!(ran.agent_calls, 0);
     ran.assert_clean("networked");
@@ -1068,8 +1083,51 @@ fn a_rejecting_host_does_not_hide_a_shared_namespace() {
     }
     let ran = go(Knobs::default());
     let probe = ran.summary.probe.as_ref().expect("a probe");
-    assert!(probe.namespace_apart && probe.loopback_only, "{probe:?}");
+    assert!(probe.namespace_apart && probe.no_interface_out, "{probe:?}");
     assert_eq!(probe.interfaces, ["lo"]);
+}
+
+/// A pod on a host with the tunnel modules loaded holds: the kernel puts
+/// its fallback tunnel devices into every new network namespace, and they
+/// lead nowhere (#369 review run 3, seen in a VM on 7.3.6 with `ipip` and
+/// `sit` loaded: `lo`, `tunl0`, `sit0`).
+#[test]
+fn kernel_fallback_tunnels_do_not_fail_the_probe() {
+    let ran = go(Knobs {
+        interfaces: &["lo", "tunl0", "sit0"],
+        ..Knobs::default()
+    });
+    let probe = ran.summary.probe.as_ref().expect("a probe");
+    assert!(probe.held(), "{probe:?}");
+    assert_eq!(probe.interfaces, ["lo", "tunl0", "sit0"]);
+    assert!(ran.summary.failure.is_none());
+    ran.assert_clean("fallback tunnels");
+    let owned = |names: &[&str]| names.iter().map(|n| String::from(*n)).collect::<Vec<_>>();
+    let mut all = vec!["lo"];
+    all.extend(FALLBACK_TUNNELS);
+    assert!(no_interface_out(&owned(&all)));
+    for name in FALLBACK_TUNNELS {
+        assert!(no_interface_out(&owned(&["lo", name])), "{name}");
+        for look_alike in [
+            format!("{name}x"),
+            name.replace('0', "1"),
+            name.to_uppercase(),
+        ] {
+            assert!(
+                !no_interface_out(&owned(&["lo", &look_alike])),
+                "{look_alike}"
+            );
+        }
+    }
+    for refused in [
+        &[][..],
+        &["lo", "eth0"],
+        &["lo", "lo"],
+        &["lo", ""],
+        &["sit0"],
+    ] {
+        assert!(!no_interface_out(&owned(refused)), "{refused:?}");
+    }
 }
 
 /// The namespace report's reader: the kernel's form only.
@@ -1090,6 +1148,32 @@ fn namespace_report_reads_the_kernels_form() {
     let headless = format!("net:[1]\n{}", dev_line("lo"));
     assert_eq!(namespace_report(headless.as_bytes()), None, "headers");
     assert_eq!(namespace_report(b"\xff"), None, "UTF-8");
+    // Each header line is the kernel's, and no interface name is empty.
+    let body = out.split_once('\n').expect("a link line").1;
+    let (first, rest) = body.split_once('\n').expect("a first header");
+    let (second, devices) = rest.split_once('\n').expect("a second header");
+    for (what, changed) in [
+        (
+            "first header",
+            format!("net:[1]\nInter|\n{second}\n{devices}"),
+        ),
+        (
+            "second header",
+            format!("net:[1]\n{first}\nface\n{devices}"),
+        ),
+        (
+            "headers swapped",
+            format!("net:[1]\n{second}\n{first}\n{devices}"),
+        ),
+        (
+            "empty name",
+            format!("net:[1]\n{first}\n{second}\n{}", dev_line("")),
+        ),
+    ] {
+        assert_eq!(namespace_report(changed.as_bytes()), None, "{what}");
+    }
+    let whole = format!("net:[1]\n{first}\n{second}\n{devices}");
+    assert!(namespace_report(whole.as_bytes()).is_some());
 }
 
 /// A first container without curl: the probe fails, and says whose.

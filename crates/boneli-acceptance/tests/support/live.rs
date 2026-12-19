@@ -499,7 +499,7 @@ pub struct PodView {
     pub sections: Vec<(String, String)>,
     /// The largest `memory.peak` and `pids.peak` of the pods' cgroups
     /// beside the test's own at the destroy, 0 where none could be read:
-    /// what an agent pod needs beyond `[limits.run]` (ADR-102, D6).
+    /// what an agent pod needs beyond `[limits.run]` (ADR-106, D6).
     pub memory_peak: u64,
     /// As `memory_peak`, of `pids.peak`.
     pub pids_peak: u64,

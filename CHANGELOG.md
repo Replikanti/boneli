@@ -3330,7 +3330,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   oxlint's print limit; `CodeCheckProbes` gains `replaced` and
   `evidence`, and the probe's candidates with no line ending in `;` are
   counted and handed to the evidence.
-- `boneli run` (ADR-102, #32 part 5): `boneli run --config <file>
+- `boneli run` (ADR-106, #32 part 5): `boneli run --config <file>
   --replica <file> --ticket <file>` runs M0 on one replica, in stages:
   the pinned Claude Code binary checked against its pin first and sealed
   once per process, the replica's `[repository]` fetched at its commit
@@ -3338,7 +3338,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   an egress session on the replica's allowlist, an agent pod whose
   baseline must be green and whose network is probed (its network
   namespace, read in the pod, must not be the runner's and must hold
-  `lo` alone; direct `curl` to the address literals `1.1.1.1` and
+  `lo` and at most the kernel's nine fallback tunnel devices; direct `curl` to the address literals `1.1.1.1` and
   `[2606:4700:4700::1111]` must fail to connect, exit 7; one through the
   egress to `example.com` must get the egress's refusal, exit 56, and
   the egress log must record it; a tunnel to `api.anthropic.com` must
@@ -3359,16 +3359,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   999). The ticket file takes `source`, `key`, `title` and `body`. Run
   ids come from a secret no pod sees. An agent pod gets the replica's
   `[limits.run]` plus 335,544,320 bytes and 68 processes (`AgentExtra`,
-  ADR-102 D6: T11's largest job pod peaks over four `oci-acceptance`
+  ADR-106 D6: T11's largest job pod peaks over four `oci-acceptance`
   runs, 198,483,968 bytes × 1.5 rounded up to 64 MiB, and 2 × 34
   processes). `docs/cli.md` has the stages and
   the M0 demo's operator steps, bounded at 1 USD.
-- `boneli_private_dir::read_secret_file` (ADR-102 D4): the one copy of
+- `boneli_private_dir::read_secret_file` (ADR-106 D4): the one copy of
   the secret file rules (absolute, no symlink, regular, the runner's
   uid, 0600 or 0400, `lstat`/`fstat` agreeing, size bounds, one trailing
   newline). The token file, the forge's App key and the live tests'
   token files read through it.
-- Playbooks (ADR-102 D9, closing ADR-099 D4's gaps): a root-owned
+- Playbooks (ADR-106 D9, closing ADR-099 D4's gaps): a root-owned
   playbook directory must be reached through entries that are all
   root's and writable by neither group nor others, symlinks and their
   targets included; a playbook directory or file with an ACL is refused
@@ -3378,7 +3378,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   hypervisor shared folders, stacking), the 27 types
   `boneli-data-postgres` refuses a dump on, now one list in
   `boneli-sys` that both read.
-- `boneli-cli` host test `run::run_end_to_end_on_the_fake_api` (ADR-102
+- `boneli-cli` host test `run::run_end_to_end_on_the_fake_api` (ADR-106
   D10): `boneli run` through every stage on the fixture replica, the real
   egress, a fake proxy for the probe and the pinned claude on a fake
   Messages API; run in `oci-acceptance`. The Claude Code measurement
@@ -3409,7 +3409,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `SnapshotIndexNamesLater` (an index no hook reports) dies at
   `same-as-base-only`; the table stays at 184 clauses and 255 mutant
   cases.
-- `boneli-forge-github`'s App key file (ADR-102 D4) follows the one
+- `boneli-forge-github`'s App key file (ADR-106 D4) follows the one
   secret file rule: mode 0600 or 0400 exactly, so a key of mode 0700 or
   0500, accepted before, is refused; one trailing newline more is
   accepted.

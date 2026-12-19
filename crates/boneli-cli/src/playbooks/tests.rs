@@ -949,7 +949,7 @@ fn setfacl(args: &[&str], path: &Path) {
 /// A POSIX ACL with a named entry is refused on every playbook file and
 /// on the directory, also one that grants nothing and so leaves the
 /// mode bits as they were, and a default ACL on the directory too
-/// (ADR-099 D4, gap 2; ADR-102 D9). Without it the same tree loads.
+/// (ADR-099 D4, gap 2; ADR-106 D9). Without it the same tree loads.
 #[test]
 fn extended_acls_are_refused() {
     // The file's access ACL: `---` keeps the mask, so the mode stays 0600
@@ -989,7 +989,7 @@ fn extended_acls_are_refused() {
 /// The verdict on what was read: a network or FUSE file system is refused
 /// whatever the file carries, a type or names that cannot be read are
 /// refused, a network file system's ACL names are refused with their own
-/// remedy, and a local file without ACL names passes (ADR-102, D9).
+/// remedy, and a local file without ACL names passes (ADR-106, D9).
 #[test]
 fn acl_verdict_fails_closed() {
     const EXT4: u64 = 0xef53;
@@ -1076,7 +1076,7 @@ const LINK: u32 = 0o120_000;
 /// The path rule of layout (b) on a fake file system of `entries`:
 /// every entry its resolution looks at, symlinks and their targets'
 /// paths included, owned by root and, if not a symlink, writable by
-/// neither group nor others (ADR-102, D9).
+/// neither group nor others (ADR-106, D9).
 fn path_rule(entries: &[(&str, PathEntry)], path: &str) -> Result<(), String> {
     let look = |p: &Path| -> std::io::Result<PathEntry> {
         entries

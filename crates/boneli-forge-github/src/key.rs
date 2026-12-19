@@ -3,7 +3,7 @@
 //! The key comes from a file, never from an environment variable, which
 //! every child process would inherit. The file is read once, by
 //! [`load_key`], under the one set of rules for secret files in
-//! `boneli_private_dir::secret` (ADR-102, D4): an absolute path to a
+//! `boneli_private_dir::secret` (ADR-106, D4): an absolute path to a
 //! regular file, not a symlink, owned by the process's uid, mode 0600 or
 //! 0400. Disclosure is the threat; replacement is not (a swapped key only
 //! signs JWTs GitHub refuses), so no ancestor directory is checked.

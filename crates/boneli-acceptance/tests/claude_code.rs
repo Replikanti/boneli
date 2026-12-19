@@ -99,7 +99,7 @@ fn missing_variables(get: impl Fn(&str) -> Option<OsString>) -> Vec<&'static str
 }
 
 /// Reads the token from `path` under the secret-file rules
-/// (`boneli_private_dir::secret`, ADR-102 D4: one trailing `\n` removed,
+/// (`boneli_private_dir::secret`, ADR-106 D4: one trailing `\n` removed,
 /// nothing else trimmed), then `OauthToken::new`. Returns the token and
 /// its text, which the test only searches for; the buffer is wiped on
 /// every refusal.

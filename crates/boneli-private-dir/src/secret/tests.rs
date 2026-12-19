@@ -47,7 +47,7 @@ fn read(path: &Path) -> Result<Vec<u8>, SecretFileError> {
     read_secret_file(path, MIN, MAX).map(|s| s.as_bytes().to_vec())
 }
 
-/// The plan's edge case `secret_file_rules` (ADR-102, D4).
+/// The plan's edge case `secret_file_rules` (ADR-106, D4).
 #[test]
 fn secret_file_rules() {
     let dir = Scratch::new();

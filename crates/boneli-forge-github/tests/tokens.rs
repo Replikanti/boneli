@@ -496,7 +496,7 @@ fn key_file_rules() {
         let key = load_key(&path).expect("a private key file loads");
         assert_eq!(key.modulus_bits(), 2048);
     }
-    // 0700 and 0500 too: the one rule of secret files (ADR-102, D4) is
+    // 0700 and 0500 too: the one rule of secret files (ADR-106, D4) is
     // 0600 or 0400 exactly, so an executable key file is refused.
     for mode in [
         0o640, 0o604, 0o644, 0o610, 0o601, 0o660, 0o666, 0o700, 0o500,

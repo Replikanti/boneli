@@ -464,7 +464,7 @@ pub fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs:
 }
 
 /// The file systems on which neither the bytes nor who reads them are the
-/// host's own (ADR-056, D2; ADR-059, D5; ADR-102, D9), by `statfs`
+/// host's own (ADR-056, D2; ADR-059, D5; ADR-106, D9), by `statfs`
 /// `f_type`, by the type names mountinfo shows for them, with what to call
 /// them and whether the type stacks. Network file systems wait on a
 /// server, FUSE (with fuseblk, virtiofs, sshfs, glusterfs and every
@@ -551,7 +551,7 @@ pub const ACL_NAMES: [&str; 4] = [
 /// ACL is its mode alone, so a POSIX name here means an entry the mode
 /// bits do not show; the NFSv4 and CIFS names are shown for every file of
 /// such a mount, so a caller that must know who can read a file refuses
-/// one that carries them (ADR-102, D9).
+/// one that carries them (ADR-106, D9).
 pub fn acl_names(file: BorrowedFd<'_>) -> Result<Vec<&'static str>> {
     let mut found = Vec::new();
     for name in ACL_NAMES {

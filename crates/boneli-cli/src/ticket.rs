@@ -1,4 +1,4 @@
-//! The ticket file of `boneli run` (ADR-102, D3): the bug report the run
+//! The ticket file of `boneli run` (ADR-106, D3): the bug report the run
 //! starts from, as an operator writes it. TOML, at most 1 MiB, four keys:
 //! `source` (`github`, `gitlab`, `jira` or `sentry`), `key`, `title` and
 //! `body`. An unknown key is an error, and so is a blank key or title

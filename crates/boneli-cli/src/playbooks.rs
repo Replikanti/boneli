@@ -410,7 +410,7 @@ pub struct PathEntry {
 /// (`MAXSYMLINKS`).
 const MAX_SYMLINKS: usize = 40;
 
-/// The rule of layout (b) on the path it is reached by (ADR-102, D9,
+/// The rule of layout (b) on the path it is reached by (ADR-106, D9,
 /// closing ADR-099 D4's first gap): every entry the resolution of `path`
 /// looks at, from `/` on, the configured components, each symlink and
 /// every entry its target's path passes through, is owned by root, and
@@ -517,7 +517,7 @@ fn same_file(opened: &fs::File, meta: &fs::Metadata) -> Result<(), String> {
 }
 
 /// Why an open playbook file or directory is refused for who else may
-/// read it beyond its mode bits (ADR-102, D9, closing ADR-099 D4's second
+/// read it beyond its mode bits (ADR-106, D9, closing ADR-099 D4's second
 /// gap): its file system decides that elsewhere, or it carries an ACL.
 fn acl_problem(file: &fs::File) -> Option<String> {
     use std::os::fd::AsFd;
@@ -537,7 +537,7 @@ fn acl_verdict(
         Err(e) => return Some(format!("its file system cannot be told: {e}")),
         Ok(kind) => {
             // The runner's one list of file systems that are not the host's
-            // own (ADR-102, D9), the one `boneli-data-postgres` refuses a
+            // own (ADR-106, D9), the one `boneli-data-postgres` refuses a
             // dump on: a server, a daemon or a hidden lower file system
             // decides who reads a file there.
             let not_local = boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS

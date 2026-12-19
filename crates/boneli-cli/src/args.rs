@@ -58,7 +58,7 @@ pub enum Invocation {
         /// `--config`.
         config: PathBuf,
     },
-    /// `run`: the M0 run (ADR-102).
+    /// `run`: the M0 run (ADR-106).
     Run {
         /// `--config`.
         config: PathBuf,

@@ -76,14 +76,14 @@ pub struct Config {
 
 /// `[agent.claude_code]`: what the Claude Code agent runs with. No key has
 /// a default but `proxy_port` (ADR-053 D10 left the values to #32;
-/// ADR-102, D2).
+/// ADR-106, D2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaudeCode {
     /// `binary`: the pinned Claude Code file, checked against its pin
     /// before it is sealed (ADR-053, D5).
     pub binary: PathBuf,
     /// `token_file`: the subscription token, read once under the rules of
-    /// secret files (ADR-102, D4).
+    /// secret files (ADR-106, D4).
     pub token_file: PathBuf,
     /// `playbooks`: the directory of the playbook files (ADR-099).
     pub playbooks: PathBuf,
@@ -100,7 +100,7 @@ pub struct ClaudeCode {
 }
 
 /// `[replica] user` when the file has none: the user of the `postgres`
-/// images the shipped replicas pin; `initdb` refuses 0 (ADR-102, D2).
+/// images the shipped replicas pin; `initdb` refuses 0 (ADR-106, D2).
 pub const DEFAULT_REPLICA_USER: u32 = 999;
 
 /// `[trust]`: the trust directories of the TUF roots (ADR-041, D2) and the
@@ -229,7 +229,7 @@ fn read(path: &Path) -> Result<Vec<u8>, String> {
 
 /// Reads a file only root or the runner's user may be able to change, at
 /// most `cap` bytes: the configuration file and those of `boneli run`, the
-/// replica's and the ticket's (ADR-102, D3), each under this file's rules.
+/// replica's and the ticket's (ADR-106, D3), each under this file's rules.
 pub(crate) fn read_operator_file(path: &Path, cap: usize) -> Result<Vec<u8>, String> {
     let io = |what: &str, e: std::io::Error| format!("{what}: {e}");
     let name = path.file_name().ok_or("the path names no file")?;

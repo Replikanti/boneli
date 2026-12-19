@@ -1,4 +1,4 @@
-//! `boneli run` end to end on a prepared host with no model (ADR-102,
+//! `boneli run` end to end on a prepared host with no model (ADR-106,
 //! D10): every stage of the run, on the real adapters, on `boneli-acceptance`'s
 //! fixture replica `fixtures/replica-node` with a `[repository]` of a
 //! scratch git repository, through the real `boneli-egress` for the
@@ -649,13 +649,13 @@ fn runs_the_fixture() {
     ] {
         assert!(flag(probe, key), "{key}: {probe:?}");
     }
-    // The pod's network namespace is not the runner's and holds `lo`
-    // alone; its direct commands could not connect (no route), and the
+    // The pod's network namespace is not the runner's and holds no
+    // interface out (`lo`, at most the kernel's fallback tunnels); its direct commands could not connect (no route), and the
     // same IPv4 command on this host, which has a network (the prepare
     // reached the registry from it), does not hold: the probe tells the
-    // two apart (ADR-102, D7).
+    // two apart (ADR-106, D7).
     assert!(flag(probe, "namespace_apart"), "{probe:?}");
-    assert!(flag(probe, "loopback_only"), "{probe:?}");
+    assert!(flag(probe, "no_interface_out"), "{probe:?}");
     let Some(Value::Array(exits)) = probe.get("exits") else {
         panic!("no exits: {probe:?}");
     };

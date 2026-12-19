@@ -25,7 +25,7 @@
 //! before each directory it enters.
 //!
 //! [`secret`] reads secret files, a key or a token, under one set of rules
-//! (ADR-102, D4).
+//! (ADR-106, D4).
 //!
 //! [`lock`] holds the one file-lock type of the workspace (ADR-030): a
 //! `flock` lock wrapped from the moment it is taken and released by an

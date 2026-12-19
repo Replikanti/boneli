@@ -1,5 +1,5 @@
 //! Run identifiers nothing in a pod can predict (ADR-091 D3 asks this of
-//! the composition root; ADR-102, D5): the SHA-256 of a 32-byte secret
+//! the composition root; ADR-106, D5): the SHA-256 of a 32-byte secret
 //! drawn once from `boneli_https::fill_random` and a counter. A pod sees
 //! ids it is handed, never the secret, so it cannot tell the next one.
 

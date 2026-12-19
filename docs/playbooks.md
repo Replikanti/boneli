@@ -59,7 +59,7 @@ chmod 0640 /etc/boneli/playbooks/*.toml
 Keep such a directory below root-owned ancestors only, as
 `/etc/boneli` is, and set no ACL on it or its files (`getfacl` shows
 none beyond the owner, group and other lines). Both are checked
-(ADR-102, D9): for a root-owned directory every directory above it,
+(ADR-106, D9): for a root-owned directory every directory above it,
 every component of its configured path and every symlink on the way,
 with each entry its target passes through, must be root's, and every
 one that is not a symlink writable by neither group nor others, the

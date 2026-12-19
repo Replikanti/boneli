@@ -2,7 +2,7 @@
 //! env builder's playbook and the onboarding benchmark's run file and list
 //! (#15, ADR-078) are each opened under them. They are
 //! `boneli_private_dir::secret`'s, the one copy of the secret-file rules
-//! (ADR-102, D4). Shared by both pod targets, since the benchmark's
+//! (ADR-106, D4). Shared by both pod targets, since the benchmark's
 //! scripted row reads a run file in the sandbox target too.
 
 use std::fs::File;

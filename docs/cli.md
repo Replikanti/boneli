@@ -3,10 +3,10 @@
 `boneli` runs Boneli by hand on one host (`boneli-cli`, ADR-093). This
 version has three commands: `check`, which shows whether a configuration
 and a host can carry a run, `run`, the M0 run of the agent's triage job on
-a replica (ADR-102), and `trust refresh`, which keeps the trusted roots of
+a replica (ADR-106), and `trust refresh`, which keeps the trusted roots of
 image signatures current (ADR-095). The reasons behind the rules are in
 `docs/adr/093-boneli-cli-and-its-configuration.md`,
-`docs/adr/102-the-m0-run.md` and
+`docs/adr/106-the-m0-run.md` and
 `docs/adr/095-the-trust-refresh-command.md`.
 
 ## Commands
@@ -202,9 +202,9 @@ user = 999
 | `trust.sigstore.pin` | 64 lower-case hex | required in `[trust.sigstore]` | Its SHA-256 |
 | `trust.github.initial_root` | path | required in `[trust.github]` | GitHub's root v3, as for Sigstore (ADR-041 D1) |
 | `trust.github.pin` | 64 lower-case hex | required in `[trust.github]` | Its SHA-256 |
-| `agent.claude_code.playbooks` | path | required in `[agent.claude_code]` | The directory of the playbooks ([`playbooks.md`](playbooks.md)): the ancestor rule of this file holds for it, and the directory and every file in it are either owned by the runner's user (directory 0700 or 0500, files 0600 or 0400) or by root with a group of the runner's (directory 0750 or 0550, files 0640 or 0440), so no one else may write or read them. For the root-owned layout every directory from `/` down to it, through each symlink on the way, must be root's and not writable by its group or others, and neither it nor a playbook may carry an ACL (ADR-102 D9). Without `[agent.claude_code]` none are loaded, and `run` refuses to start |
+| `agent.claude_code.playbooks` | path | required in `[agent.claude_code]` | The directory of the playbooks ([`playbooks.md`](playbooks.md)): the ancestor rule of this file holds for it, and the directory and every file in it are either owned by the runner's user (directory 0700 or 0500, files 0600 or 0400) or by root with a group of the runner's (directory 0750 or 0550, files 0640 or 0440), so no one else may write or read them. For the root-owned layout every directory from `/` down to it, through each symlink on the way, must be root's and not writable by its group or others, and neither it nor a playbook may carry an ACL (ADR-106 D9). Without `[agent.claude_code]` none are loaded, and `run` refuses to start |
 | `agent.claude_code.binary` | path | required in `[agent.claude_code]` | The pinned Claude Code build of this platform ([`agent-claude-code.md`](agent-claude-code.md)), under this file's owner rule. `run` checks its size and SHA-256 before anything else and refuses any other file |
-| `agent.claude_code.token_file` | path | required in `[agent.claude_code]` | The subscription token (ADR-053): absolute, a regular file and no symlink, owned by the runner's user, mode exactly 0600 or 0400, 27 to 8,192 bytes after one trailing newline (ADR-102 D4) |
+| `agent.claude_code.token_file` | path | required in `[agent.claude_code]` | The subscription token (ADR-053): absolute, a regular file and no symlink, owned by the runner's user, mode exactly 0600 or 0400, 27 to 8,192 bytes after one trailing newline (ADR-106 D4) |
 | `agent.claude_code.model` | text | required in `[agent.claude_code]` | The model claude runs, 1 to 128 bytes of printable ASCII without a space, not starting with `-` |
 | `agent.claude_code.max_turns` | integer | required in `[agent.claude_code]` | claude's `--max-turns` for every job, 1 or more |
 | `agent.claude_code.max_job_cost_micro_usd` | integer | required in `[agent.claude_code]` | The most one job may cost, in micro-USD, above 0. A job past it fails as the agent's |
@@ -276,7 +276,7 @@ that is blank, invisible characters included, is refused. The body may be
 empty. Every file, the playbooks and the token are read and checked before
 anything is made; a problem ends the run with 2.
 
-Then, in this order (ADR-102, D1):
+Then, in this order (ADR-106, D1):
 
 1. **seal**: the Claude Code binary is checked against its pin, then
    sealed as a layer on the replica's first image, once per process.
@@ -291,7 +291,9 @@ Then, in this order (ADR-102, D1):
 5. **probe**: in that pod's first container, under the shim's forward
    to the egress, as claude's own commands run: the pod's network
    namespace (`readlink /proc/self/ns/net`) must not be the runner's and
-   its `/proc/net/dev` must list `lo` alone; with no proxy, `curl` to the
+   its `/proc/net/dev` must list `lo` and at most the kernel's fallback
+   tunnel devices (`tunl0`, `sit0` and the like, which a loaded tunnel
+   module adds to every namespace); with no proxy, `curl` to the
    addresses `1.1.1.1` and `[2606:4700:4700::1111]` must fail to connect
    (exit 7; literals, since the pod's `resolv.conf` names no server); one
    through the egress to `example.com` must get the egress's refusal

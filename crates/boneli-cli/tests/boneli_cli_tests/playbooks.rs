@@ -178,7 +178,7 @@ fn root_owned_playbooks_are_read_through_the_group() {
     );
     named("/other-owner", &["the playbook directory", "uid 5"]);
 
-    // ADR-099 D4's first gap (ADR-102, D9): a root-owned tree whose path
+    // ADR-099 D4's first gap (ADR-106, D9): a root-owned tree whose path
     // the runner can change. Reached through a symlink of root's it loads.
     load(Path::new("/root-link")).unwrap_or_else(|e| panic!("/root-link: {e}"));
     named(

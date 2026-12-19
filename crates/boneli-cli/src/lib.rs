@@ -21,7 +21,7 @@
 //!   trust directories (ADR-095).
 //! - [`playbooks`]: the playbook format and the directory they are loaded
 //!   from (ADR-099).
-//! - [`run`]: the stages of `boneli run` over the ports (ADR-102), and
+//! - [`run`]: the stages of `boneli run` over the ports (ADR-106), and
 //!   [`wire`]: the adapters it runs on. [`pods`] gives the agent's jobs
 //!   their replica pods, [`ticket`] reads the ticket file, [`ids`] makes
 //!   ids nobody in a pod can predict.

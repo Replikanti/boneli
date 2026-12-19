@@ -51,7 +51,7 @@ cat downloaded-key.pem > "$KEY_FILE"
 ```
 
 The adapter refuses the key file unless (ADR-014, D6; the rules of every
-secret file, ADR-102 D4):
+secret file, ADR-106 D4):
 
 - the path is absolute (`~` is not expanded);
 - it is a regular file, not a symlink, a directory or a FIFO;

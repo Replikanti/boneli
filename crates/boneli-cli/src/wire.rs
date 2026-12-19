@@ -1,4 +1,4 @@
-//! The real adapters of `boneli run` (ADR-102, D1 and D2): what the run's
+//! The real adapters of `boneli run` (ADR-106, D1 and D2): what the run's
 //! files give, checked before anything is made, then the run of
 //! [`crate::run`] on the adapters this program wires.
 //!
@@ -60,7 +60,7 @@ pub const GIT_BINARY: &str = "/usr/bin/git";
 pub const DATA_PREFIX: &str = "boneli";
 
 /// The agent's share of its pod beyond `[limits.run]`: claude, its shim
-/// and their tasks (ADR-102, D6): T11's largest job pod `memory.peak` over
+/// and their tasks (ADR-106, D6): T11's largest job pod `memory.peak` over
 /// four `oci-acceptance` runs, 198,483,968 bytes, × 1.5 rounded up to
 /// 64 MiB, and 2 × its largest `pids.peak`, 34.
 pub const AGENT_EXTRA: AgentExtra = AgentExtra {
@@ -497,7 +497,7 @@ struct ClaudeAgents<'a> {
 /// The Claude Code adapter's configuration for `job`: the replica's
 /// repository, the credential, the playbooks and every key of
 /// `[agent.claude_code]` the adapter takes, unchanged; the cost cap and the
-/// turn bound are what bound a job's charge (ADR-102, Consequences).
+/// turn bound are what bound a job's charge (ADR-106, Consequences).
 pub fn claude_config(
     claude: &ClaudeCode,
     repo: &RepoUrl,
@@ -725,7 +725,7 @@ fn wired(
     exit_code(&summary, stored.as_ref())
 }
 
-/// The exit code of a run (ADR-102, D1): 0 only when every check held and
+/// The exit code of a run (ADR-106, D1): 0 only when every check held and
 /// the summary was stored, so the reference on standard output resolves.
 pub fn exit_code(summary: &run::Summary, stored: Option<&boneli_domain::EvidenceRef>) -> u8 {
     if summary.held() && stored.is_some() {

@@ -275,7 +275,7 @@ the test never skips.
 
 **The token file.** The test reads the token from a file, never from its
 environment, under the rules `boneli` applies to its `token_file`
-(`boneli_private_dir::read_secret_file`, ADR-102 D4). The path must be
+(`boneli_private_dir::read_secret_file`, ADR-106 D4). The path must be
 absolute, and the file a regular file (not
 a symlink, directory, FIFO, socket or device) owned by the user who runs
 the test, of mode `0600` or `0400`; the file is opened and must be the
@@ -373,7 +373,7 @@ planted variables by digest, the token in a command, the plants, claude's
 own environment names), and the job pod's `memory.peak` and `pids.peak`
 (`<job>.pod.memory_peak`, `<job>.pod.pids_peak`), read before its
 destroy, which size an agent pod's share beyond the replica's
-`[limits.run]` (ADR-102, D6). Then it fails naming every assertion that
+`[limits.run]` (ADR-106, D6). Then it fails naming every assertion that
 did not hold.
 
 The same jobs, texts, repository, probes and assertions run on a fake

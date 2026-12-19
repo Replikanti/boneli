@@ -1,4 +1,4 @@
-//! The agent's job pods in replica pods (ADR-098; ADR-102, D6): each job of
+//! The agent's job pods in replica pods (ADR-098; ADR-106, D6): each job of
 //! the Claude Code adapter runs in an `Agent` pod of the prepared replica,
 //! opened through `ReplicaPods::open_agent` with the binary's layer, the
 //! egress broker and the agent's share of the pod beyond `[limits.run]`.

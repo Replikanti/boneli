@@ -1,5 +1,5 @@
 //! A copy of `boneli-acceptance`'s `tests/agent/fake_api.rs` for the run
-//! of `boneli run` on the fake API (ADR-102, D10): a composition root
+//! of `boneli run` on the fake API (ADR-106, D10): a composition root
 //! depends on no other root, so the two cannot share it. What follows is
 //! its text, unchanged but for the hash helper, so the parts this run
 //! does not use stay.

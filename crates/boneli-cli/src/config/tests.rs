@@ -978,7 +978,7 @@ fn trust_entries_cover_every_root() {
 }
 
 /// Every key of `[agent.claude_code]` but `proxy_port`, as a demo would
-/// write them (ADR-102, D2).
+/// write them (ADR-106, D2).
 pub(crate) const AGENT_KEYS: &str = "binary = \"/opt/claude\"\n\
 token_file = \"/run/user/1000/token\"\n\
 playbooks = \"/p\"\n\

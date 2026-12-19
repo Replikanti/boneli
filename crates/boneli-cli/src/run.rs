@@ -1,4 +1,4 @@
-//! The stages of `boneli run` (ADR-102, D1), the M0 run: the replica's
+//! The stages of `boneli run` (ADR-106, D1), the M0 run: the replica's
 //! repository at its commit, the replica prepared through the egress, a
 //! green baseline in an agent pod, the probe of that pod's network, the
 //! triage job in a pod of its own, and a summary in the evidence store.
@@ -38,7 +38,7 @@ pub const PROBE_HOST: &str = "example.com";
 
 /// The addresses the direct probe connects to, IPv4 and IPv6, literals so
 /// that no name is looked up: every pod's `resolv.conf` names no server,
-/// so a lookup fails whether or not the pod has a route out (ADR-102,
+/// so a lookup fails whether or not the pod has a route out (ADR-106,
 /// D7). Public anycast addresses that answer TLS on 443 with a certificate
 /// for the address itself, so a pod with a route to them connects (curl
 /// exits 0). A failed connect is only the second signal: a firewall's
@@ -49,15 +49,46 @@ pub const PROBE_ADDRESSES: [&str; 2] = ["1.1.1.1", "[2606:4700:4700::1111]"];
 /// The shell of the namespace probe in the first container.
 pub const SHELL: &str = "/bin/sh";
 
-/// The namespace probe (ADR-102, D7): the network namespace the pod's
+/// The namespace probe (ADR-106, D7): the network namespace the pod's
 /// processes are in (`readlink` of `/proc/self/ns/net`, `net:[<inode>]`,
 /// the inode the runner compares with its own) and the pod's interfaces
-/// (`/proc/net/dev`, read by the shell's own `read`, so only `readlink` is
-/// the image's). The Sandbox port has no call that names a pod's
-/// namespace; this is what the pod's own procfs says, through the pinned
-/// image's `sh` and `readlink`, the same trust as curl's exits.
+/// (`/proc/net/dev`, read by the shell's own `read`). The Sandbox port has
+/// no call that names a pod's namespace; this is what the pod's own
+/// procfs says, through the pinned image's `sh` and `readlink`, both the
+/// image's, the same trust as curl's exits.
 pub const PROBE_SCRIPT: &str = "readlink /proc/self/ns/net && \
 while IFS= read -r line; do printf '%s\\n' \"$line\"; done < /proc/net/dev";
+
+/// The fallback tunnel devices the kernel adds to every network namespace,
+/// the pod's included, while the module that owns one is loaded and
+/// `net.core.fb_tunnels_only_for_init_net` is 0 (the default), by the
+/// names Linux v7.3 gives them: `tunl0` (`net/ipv4/ipip.c`), `sit0`
+/// (`net/ipv6/sit.c`), `ip6tnl0` (`net/ipv6/ip6_tunnel.c`), `gre0`,
+/// `gretap0` and `erspan0` (`net/ipv4/ip_gre.c`; `gre0` is the `gre%d` of
+/// `__ip_tunnel_create` in `net/ipv4/ip_tunnel.c`, the only one at a new
+/// namespace's init), `ip6gre0` (`net/ipv6/ip6_gre.c`), `ip_vti0`
+/// (`net/ipv4/ip_vti.c`) and `ip6_vti0` (`net/ipv6/ip6_vti.c`). They carry
+/// nothing out of the pod (ADR-106, D7): created down, with no address,
+/// no route and no underlay device, and setting one up needs
+/// `CAP_NET_ADMIN` over the pod's namespace, which no pod process holds
+/// (every capability set empty, ADR-007 D9). Any other name beside `lo`
+/// fails the probe.
+pub const FALLBACK_TUNNELS: [&str; 9] = [
+    "tunl0", "sit0", "ip6tnl0", "gre0", "gretap0", "erspan0", "ip6gre0", "ip_vti0", "ip6_vti0",
+];
+
+/// Whether `interfaces`, as the pod's `/proc/net/dev` lists them, lead
+/// nowhere: `lo` first, then only [`FALLBACK_TUNNELS`], each at most once.
+pub fn no_interface_out(interfaces: &[String]) -> bool {
+    let Some((first, rest)) = interfaces.split_first() else {
+        return false;
+    };
+    first == "lo"
+        && rest
+            .iter()
+            .enumerate()
+            .all(|(i, name)| FALLBACK_TUNNELS.contains(&name.as_str()) && !rest[..i].contains(name))
+}
 
 /// The control's host: the one the agent's egress allows (ADR-053, D4).
 pub const CONTROL_HOST: &str = "api.anthropic.com";
@@ -126,7 +157,7 @@ pub struct Plan {
     pub ticket: Ticket,
     /// How the probe reaches the egress.
     pub probe: ProbeSpec,
-    /// The agent's share of a pod beyond `[limits.run]` (ADR-102, D6).
+    /// The agent's share of a pod beyond `[limits.run]` (ADR-106, D6).
     pub extra: AgentExtra,
 }
 
@@ -275,14 +306,15 @@ pub struct Baseline {
     pub skipped: u64,
 }
 
-/// The probe's results (ADR-102, D7).
+/// The probe's results (ADR-106, D7).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Probe {
     /// The pod's network namespace is not the runner's: both read and
     /// well formed, and different.
     pub namespace_apart: bool,
-    /// The pod's network namespace holds `lo` and no other interface.
-    pub loopback_only: bool,
+    /// The pod's network namespace holds `lo` and at most the kernel's
+    /// fallback tunnel devices ([`no_interface_out`]).
+    pub no_interface_out: bool,
     /// The interfaces the pod's `/proc/net/dev` lists, as read.
     pub interfaces: Vec<String>,
     /// `curl --noproxy '*'` to each of [`PROBE_ADDRESSES`] could not
@@ -305,7 +337,7 @@ impl Probe {
     /// control. Without the control the refusals prove nothing.
     pub fn held(&self) -> bool {
         self.namespace_apart
-            && self.loopback_only
+            && self.no_interface_out
             && self.direct_refused
             && self.proxied_refused
             && self.refusal_logged
@@ -357,7 +389,7 @@ impl Summary {
         self.failure.is_none() && self.cleanup.is_empty()
     }
 
-    /// The summary as one JSON object (ADR-102, D8).
+    /// The summary as one JSON object (ADR-106, D8).
     pub fn to_json(&self) -> Value {
         let reference =
             |r: &Option<EvidenceRef>| r.as_ref().map_or(Value::Null, |r| r.as_str().into());
@@ -412,7 +444,7 @@ impl Summary {
             self.probe.as_ref().map_or(Value::Null, |p| {
                 let mut o = Object::new();
                 o.insert("namespace_apart", p.namespace_apart);
-                o.insert("loopback_only", p.loopback_only);
+                o.insert("no_interface_out", p.no_interface_out);
                 o.insert(
                     "interfaces",
                     Value::Array(p.interfaces.iter().map(|i| i.as_str().into()).collect()),
@@ -681,7 +713,7 @@ fn stages(
             "probe",
             origin,
             "the probe did not hold: a network namespace apart from the runner's with \
-             loopback alone, both refusals, the refused record and the control are required",
+             no interface out, both refusals, the refused record and the control are required",
         ));
     }
 
@@ -855,7 +887,7 @@ fn probe_pod(
             .ok()
             .and_then(namespace_inode)
             .is_some_and(|runner| namespace_inode(&namespace) != Some(runner));
-        probe.loopback_only = interfaces == ["lo"];
+        probe.no_interface_out = no_interface_out(&interfaces);
         probe.interfaces = interfaces;
     }
     if let Err(e) = &runner_namespace {
@@ -867,7 +899,7 @@ fn probe_pod(
     probe.control_connected = String::from_utf8_lossy(&control.stdout).trim() == "200";
     let fields = [
         ("namespace_apart", probe.namespace_apart.into()),
-        ("loopback_only", probe.loopback_only.into()),
+        ("no_interface_out", probe.no_interface_out.into()),
         (
             "interfaces",
             Value::Array(probe.interfaces.iter().map(|i| i.as_str().into()).collect()),
