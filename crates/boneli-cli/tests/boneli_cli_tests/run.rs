@@ -649,17 +649,26 @@ fn runs_the_fixture() {
     ] {
         assert!(flag(probe, key), "{key}: {probe:?}");
     }
-    // The direct command could not connect in the pod (no route), and the
-    // same command on this host, which has a network (the prepare reached
-    // the registry from it), does not hold: the probe tells the two apart
-    // (ADR-102, D7).
+    // The pod's network namespace is not the runner's and holds `lo`
+    // alone; its direct commands could not connect (no route), and the
+    // same IPv4 command on this host, which has a network (the prepare
+    // reached the registry from it), does not hold: the probe tells the
+    // two apart (ADR-102, D7).
+    assert!(flag(probe, "namespace_apart"), "{probe:?}");
+    assert!(flag(probe, "loopback_only"), "{probe:?}");
     let Some(Value::Array(exits)) = probe.get("exits") else {
         panic!("no exits: {probe:?}");
     };
-    assert_eq!(exits.first(), Some(&Value::from("7")), "{exits:?}");
+    assert_eq!(
+        exits.get(..3),
+        Some(&[Value::from("0"), Value::from("7"), Value::from("7")][..]),
+        "{exits:?}"
+    );
     let on_host = Process::new(boneli_cli::run::CURL)
         .args(boneli_cli::run::curl_common_args())
-        .args(boneli_cli::run::direct_probe_args())
+        .args(boneli_cli::run::direct_probe_args(
+            boneli_cli::run::PROBE_ADDRESSES[0],
+        ))
         .stdin(Stdio::null())
         .output()
         .expect("curl on the host");

@@ -994,7 +994,8 @@ fn extended_acls_are_refused() {
 fn acl_verdict_fails_closed() {
     const EXT4: u64 = 0xef53;
     assert_eq!(acl_verdict(Ok(EXT4), Ok(Vec::new())), None);
-    for (magic, name) in NOT_LOCAL {
+    // Every type of the runner's one list, the stacking ones included.
+    for (magic, _, name, _) in boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS {
         let why = acl_verdict(Ok(magic), Ok(Vec::new())).expect("refused");
         assert!(
             why.contains(name) && why.contains("local file system"),
@@ -1005,6 +1006,16 @@ fn acl_verdict_fails_closed() {
         (0x6969, "NFS"),
         (0xff53_4d42, "CIFS"),
         (0x6573_5546, "FUSE"),
+        (0x2003_0528, "OrangeFS"),
+        (0x1983_0326, "BeeGFS"),
+        (0x7461_636f, "OCFS2"),
+        (0x0116_1970, "GFS2"),
+        (0x786f_4256, "vboxsf"),
+        (0x7c7c_6673, "prl_fs"),
+        (0xbacb_acbc, "vmhgfs"),
+        (0x794c_7630, "overlayfs"),
+        (0xf15f, "eCryptfs"),
+        (0x6175_6673, "aufs"),
     ] {
         let why = acl_verdict(Ok(magic), Ok(Vec::new())).expect("refused");
         assert!(why.contains(name), "{why}");

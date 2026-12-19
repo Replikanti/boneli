@@ -71,10 +71,12 @@ carries an ACL (`system.posix_acl_access` or
 `system.posix_acl_default`, or a network file system's
 `system.nfs4_acl` or `system.cifs_acl`) is refused in either layout,
 since an ACL can let another user read the texts behind modes 0750 and
-0640, and so is one on a network or FUSE file system (NFS, SMB/CIFS,
-FUSE, 9p, Ceph, AFS, Coda, Lustre, GPFS, NCP), whose server or daemon
-decides who reads it whatever the mode bits say: keep the playbooks on
-a local file system. The first entry that breaks a rule is named.
+0640, and so is one on a network, FUSE, cluster or stacking file system
+or a hypervisor's shared folder (the 27 types of
+`boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS`, among them NFS, SMB/CIFS,
+FUSE, 9p, Ceph, OrangeFS, GFS2, vboxsf, overlayfs and eCryptfs), whose
+server, daemon or lower file system decides who reads it whatever the
+mode bits say: keep the playbooks on a local file system. The first entry that breaks a rule is named.
 
 Or owned by the runner's user, here `boneli`, which may then edit them:
 

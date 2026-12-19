@@ -36,8 +36,18 @@ struct Knobs {
     test: bool,
     green: bool,
     probe_exec: bool,
-    /// The exits of the direct, proxied and control curl.
-    curl: [i32; 3],
+    /// The exits of the direct IPv4 and IPv6, proxied and control curl.
+    curl: [i32; 4],
+    /// The namespace probe's exit.
+    structure_exit: i32,
+    /// The pod's network namespace as its `readlink` prints it.
+    pod_namespace: &'static str,
+    /// The interfaces of the pod's `/proc/net/dev`.
+    interfaces: &'static [&'static str],
+    /// The namespace probe's whole output instead of the two above.
+    structure_out: Option<&'static str>,
+    /// The runner's own network namespace, or why it could not be read.
+    host_namespace: Result<&'static str, &'static str>,
     control_out: &'static str,
     refusal_logged: bool,
     job: Option<&'static str>,
@@ -69,7 +79,12 @@ impl Default for Knobs {
             test: true,
             green: true,
             probe_exec: true,
-            curl: [7, 56, 0],
+            curl: [7, 7, 56, 0],
+            structure_exit: 0,
+            pod_namespace: "net:[4026532501]",
+            interfaces: &["lo"],
+            structure_out: None,
+            host_namespace: Ok(HOST_NAMESPACE),
             control_out: "200",
             refusal_logged: true,
             job: None,
@@ -249,20 +264,25 @@ impl Sandbox for ProbeSandbox {
             });
         }
         let args = &command.args;
-        let (code, stdout) = if args.iter().any(|a| a == "--noproxy") {
+        let (code, stdout) = if args.iter().any(|a| a == PROBE_SCRIPT) {
+            (self.knobs.structure_exit, structure_output(&self.knobs))
+        } else if args.iter().any(|a| a == "--noproxy") {
+            let v6 = args.iter().any(|a| a.starts_with("https://["));
             if self.knobs.networked {
-                (networked_exit(args), "")
+                (networked_exit(args), String::new())
+            } else if v6 {
+                (self.knobs.curl[1], String::new())
             } else {
-                (self.knobs.curl[0], "")
+                (self.knobs.curl[0], String::new())
             }
         } else if args.iter().any(|a| a == "%{http_connect}") {
-            (self.knobs.curl[2], self.knobs.control_out)
+            (self.knobs.curl[3], String::from(self.knobs.control_out))
         } else {
-            (self.knobs.curl[1], "")
+            (self.knobs.curl[2], String::new())
         };
         Ok(ExecResult {
             status: ExitStatus::Code(code),
-            stdout: stdout.as_bytes().to_vec(),
+            stdout: stdout.into_bytes(),
             stderr: Vec::new(),
             refusals: Refusals::none(),
             throttled: false,
@@ -310,6 +330,35 @@ impl Sandbox for ProbeSandbox {
     }
 }
 
+/// The runner's network namespace in these tests.
+const HOST_NAMESPACE: &str = "net:[4026531840]";
+
+/// One `/proc/net/dev` line of `name`, as the kernel writes it.
+fn dev_line(name: &str) -> String {
+    format!("{name:>6}: 1000 10 0 0 0 0 0 0 1000 10 0 0 0 0 0 0\n")
+}
+
+/// What the namespace probe prints in the fake pod: its namespace, then
+/// `/proc/net/dev`; a networked pod has `eth0` too.
+fn structure_output(knobs: &Knobs) -> String {
+    if let Some(out) = knobs.structure_out {
+        return String::from(out);
+    }
+    let mut out = format!(
+        "{}\nInter-|   Receive                            |  Transmit\n \
+         face |bytes    packets errs drop fifo frame compressed multicast|bytes    \
+         packets errs drop fifo colls carrier compressed\n",
+        knobs.pod_namespace
+    );
+    for name in knobs.interfaces {
+        out.push_str(&dev_line(name));
+    }
+    if knobs.networked {
+        out.push_str(&dev_line("eth0"));
+    }
+    out
+}
+
 /// What curl gives in a pod with a route out and a `resolv.conf` that
 /// names no server: a URL whose host is an address connects, a name does
 /// not resolve.
@@ -323,6 +372,7 @@ fn networked_exit(args: &[String]) -> i32 {
         .split('/')
         .next()
         .expect("a host");
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     if host.parse::<std::net::IpAddr>().is_ok() {
         0
     } else {
@@ -409,6 +459,13 @@ impl RunHost for FakeHost {
 
     fn image_env(&self) -> Result<Vec<(String, String)>, String> {
         Ok(vec![(String::from("PATH"), String::from("/usr/bin"))])
+    }
+
+    fn net_namespace(&self) -> Result<String, String> {
+        self.knobs
+            .host_namespace
+            .map(String::from)
+            .map_err(String::from)
     }
 
     fn disk(&self) -> Option<LayerDisk> {
@@ -761,41 +818,49 @@ fn a_run_that_holds() {
             (String::from("NODE_ENV"), String::from("test")),
         ]
     );
-    // The probe: three curl commands under the shim's forward.
+    // The probe: the namespace probe, then four curl commands, all under
+    // the shim's forward.
     let commands = ran.sandbox.commands.borrow();
-    assert_eq!(commands.len(), 3);
-    for command in commands.iter() {
+    assert_eq!(commands.len(), 5);
+    for (i, command) in commands.iter().enumerate() {
         assert_eq!(command.program, "/run/boneli/shim");
         assert_eq!(command.container.as_str(), "app");
+        let program = if i == 0 { SHELL } else { CURL };
         assert_eq!(
             &command.args[..4],
-            ["--forward", "egress=61000", "--", CURL]
+            ["--forward", "egress=61000", "--", program]
         );
-        assert!(command.args.iter().any(|a| a.contains("://")));
     }
-    // The direct command names an address, so no lookup can fail for it.
+    assert_eq!(&commands[0].args[4..], ["-c", PROBE_SCRIPT]);
+    // The direct commands name addresses, IPv4 and IPv6, so no lookup can
+    // fail for them.
+    for (command, url) in [
+        (&commands[1], "https://1.1.1.1/"),
+        (&commands[2], "https://[2606:4700:4700::1111]/"),
+    ] {
+        assert!(
+            command.args.contains(&String::from(url)),
+            "{:?}",
+            command.args
+        );
+        assert!(
+            !command.args.iter().any(|a| a.contains(PROBE_HOST)),
+            "{:?}",
+            command.args
+        );
+    }
     assert!(
-        commands[0].args.contains(&String::from("https://1.1.1.1/")),
-        "{:?}",
-        commands[0].args
-    );
-    assert!(
-        !commands[0].args.iter().any(|a| a.contains(PROBE_HOST)),
-        "{:?}",
-        commands[0].args
-    );
-    assert!(
-        commands[1]
+        commands[3]
             .args
             .contains(&String::from("https://example.com/"))
     );
     assert!(
-        commands[1]
+        commands[3]
             .args
             .contains(&String::from("http://127.0.0.1:61000"))
     );
     assert!(
-        commands[2]
+        commands[4]
             .args
             .contains(&String::from("https://api.anthropic.com/"))
     );
@@ -837,7 +902,31 @@ fn red_baseline_stops_before_the_agent() {
 #[test]
 fn probe_needs_both_refusals_and_the_control() {
     type Change = fn(&mut Knobs);
-    let rows: [(&str, Change); 14] = [
+    let rows: [(&str, Change); 25] = [
+        // The proof is the namespace: apart from the runner's, loopback
+        // alone, read and well formed.
+        ("namespace: the runner's", |k| {
+            k.pod_namespace = HOST_NAMESPACE
+        }),
+        ("namespace: an extra interface", |k| {
+            k.interfaces = &["lo", "eth0"];
+        }),
+        ("namespace: no loopback", |k| k.interfaces = &[]),
+        ("namespace: probe failed", |k| k.structure_exit = 1),
+        ("namespace: malformed link", |k| k.pod_namespace = "net:[x]"),
+        ("namespace: no output", |k| k.structure_out = Some("")),
+        ("namespace: no device table", |k| {
+            k.structure_out = Some("net:[4026532501]\n");
+        }),
+        ("namespace: runner's unreadable", |k| {
+            k.host_namespace = Err("the runner's network namespace: EACCES");
+        }),
+        ("namespace: runner's malformed", |k| {
+            k.host_namespace = Ok("mnt:[4026531840]");
+        }),
+        // A failed connect is the second signal, on both families.
+        ("direct IPv6 exit 0", |k| k.curl[1] = 0),
+        ("direct IPv6: timed out", |k| k.curl[1] = 28),
         ("direct exit 0", |k| k.curl[0] = 0),
         // A failed lookup, a timeout or a failed handshake proves nothing
         // about the pod's network: only a failed connect holds.
@@ -847,12 +936,12 @@ fn probe_needs_both_refusals_and_the_control() {
         ("direct: handshake failed", |k| k.curl[0] = 35),
         ("direct: certificate refused", |k| k.curl[0] = 60),
         ("direct: proxy answer", |k| k.curl[0] = 56),
-        ("proxied exit 0", |k| k.curl[1] = 0),
-        ("proxied: no proxy listening", |k| k.curl[1] = 7),
-        ("proxied: name not resolved", |k| k.curl[1] = 6),
+        ("proxied exit 0", |k| k.curl[2] = 0),
+        ("proxied: no proxy listening", |k| k.curl[2] = 7),
+        ("proxied: name not resolved", |k| k.curl[2] = 6),
         ("proxied: no refused record", |k| k.refusal_logged = false),
         ("control refused", |k| {
-            k.curl[2] = 56;
+            k.curl[3] = 56;
             k.control_out = "403";
         }),
         ("control: no tunnel", |k| k.control_out = "000"),
@@ -874,9 +963,10 @@ fn probe_needs_both_refusals_and_the_control() {
     }
 }
 
-/// A pod with a route out fails the probe: its direct command, which names
-/// an address, connects. Against a direct command by name the same pod
-/// would fail to resolve (exit 6), which said nothing (#369 review).
+/// A pod with a route out fails the probe: it lists an interface beside
+/// `lo`, and its direct commands, which name addresses, connect. Against a
+/// direct command by name the same pod would fail to resolve (exit 6),
+/// which said nothing (#369 review).
 #[test]
 fn a_pod_with_network_fails_the_probe() {
     let ran = go(Knobs {
@@ -887,8 +977,10 @@ fn a_pod_with_network_fails_the_probe() {
     assert_eq!(failure.stage, "probe", "{failure}");
     assert_eq!(failure.origin, Origin::Fault(FaultOrigin::Host));
     let probe = ran.summary.probe.as_ref().expect("a probe");
-    assert_eq!(probe.exits[0], "0", "{probe:?}");
+    assert_eq!(probe.exits[1..3], ["0", "0"], "{probe:?}");
     assert!(!probe.direct_refused, "{probe:?}");
+    assert!(!probe.loopback_only, "{probe:?}");
+    assert_eq!(probe.interfaces, ["lo", "eth0"]);
     assert_eq!(ran.agent_calls, 0);
     ran.assert_clean("networked");
     // The fake's own premise: a name fails in such a pod.
@@ -943,11 +1035,68 @@ fn a_cut_or_lost_log_fails_its_stage() {
     }
 }
 
+/// The probe's own proof does not rest on a failed connect: a pod in the
+/// runner's network namespace whose host rejects every direct connect
+/// (curl exits 7, as behind a firewall's `REJECT`) fails, and so does a
+/// pod of its own namespace with a second interface (#369 review run 2).
+#[test]
+fn a_rejecting_host_does_not_hide_a_shared_namespace() {
+    type Change = fn(&mut Knobs);
+    let rows: [(&str, Change); 2] = [
+        ("shares the runner's namespace", |k| {
+            k.pod_namespace = HOST_NAMESPACE;
+            k.interfaces = &["lo", "eth0"];
+        }),
+        ("an interface beside lo", |k| {
+            k.interfaces = &["lo", "veth1"]
+        }),
+    ];
+    for (what, change) in rows {
+        let mut knobs = Knobs::default();
+        change(&mut knobs);
+        // Every direct connect is rejected: 7, as with no route.
+        assert_eq!(knobs.curl[..2], [7, 7]);
+        let ran = go(knobs);
+        let probe = ran.summary.probe.as_ref().expect("a probe");
+        assert!(probe.direct_refused, "{what}: {probe:?}");
+        assert!(!probe.held(), "{what}: {probe:?}");
+        let failure = ran.failure();
+        assert_eq!(failure.stage, "probe", "{what}");
+        assert_eq!(failure.origin, Origin::Fault(FaultOrigin::Host), "{what}");
+        assert_eq!(ran.agent_calls, 0, "{what}");
+        ran.assert_clean(what);
+    }
+    let ran = go(Knobs::default());
+    let probe = ran.summary.probe.as_ref().expect("a probe");
+    assert!(probe.namespace_apart && probe.loopback_only, "{probe:?}");
+    assert_eq!(probe.interfaces, ["lo"]);
+}
+
+/// The namespace report's reader: the kernel's form only.
+#[test]
+fn namespace_report_reads_the_kernels_form() {
+    assert_eq!(namespace_inode("net:[4026531840]"), Some(4_026_531_840));
+    for bad in ["net:[]", "net:[12a]", "mnt:[1]", "net:[1] ", "net:1", ""] {
+        assert_eq!(namespace_inode(bad), None, "{bad:?}");
+    }
+    let knobs = Knobs::default();
+    let out = structure_output(&knobs);
+    assert_eq!(
+        namespace_report(out.as_bytes()),
+        Some((String::from("net:[4026532501]"), vec![String::from("lo")]))
+    );
+    let short = "net:[1]\nInter-|\n face |\n    lo: 1 2 3\n";
+    assert_eq!(namespace_report(short.as_bytes()), None, "counters");
+    let headless = format!("net:[1]\n{}", dev_line("lo"));
+    assert_eq!(namespace_report(headless.as_bytes()), None, "headers");
+    assert_eq!(namespace_report(b"\xff"), None, "UTF-8");
+}
+
 /// A first container without curl: the probe fails, and says whose.
 #[test]
 fn missing_curl_fails_the_probe() {
     let ran = go(Knobs {
-        curl: [127, 127, 127],
+        curl: [127, 127, 127, 127],
         control_out: "",
         ..Knobs::default()
     });
@@ -955,7 +1104,7 @@ fn missing_curl_fails_the_probe() {
     assert_eq!(failure.stage, "probe");
     assert_eq!(failure.origin, Origin::Fault(FaultOrigin::Workload));
     let probe = ran.summary.probe.as_ref().expect("a probe");
-    assert_eq!(probe.exits, ["127", "127", "127"]);
+    assert_eq!(probe.exits, ["0", "127", "127", "127", "127"]);
     assert!(!probe.direct_refused && !probe.proxied_refused);
     assert_eq!(ran.agent_calls, 0);
     ran.assert_clean("no curl");

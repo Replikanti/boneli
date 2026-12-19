@@ -61,7 +61,7 @@ pub const DATA_PREFIX: &str = "boneli";
 
 /// The agent's share of its pod beyond `[limits.run]`: claude, its shim
 /// and their tasks (ADR-102, D6): T11's largest job pod `memory.peak` over
-/// three `oci-acceptance` runs, 197,795,840 bytes, × 1.5 rounded up to
+/// four `oci-acceptance` runs, 198,483,968 bytes, × 1.5 rounded up to
 /// 64 MiB, and 2 × its largest `pids.peak`, 34.
 pub const AGENT_EXTRA: AgentExtra = AgentExtra {
     memory_bytes: 335_544_320,
@@ -451,6 +451,14 @@ impl RunHost for CliHost<'_> {
 
     fn disk(&self) -> Option<LayerDisk> {
         disk_now(self.disk)
+    }
+
+    fn net_namespace(&self) -> Result<String, String> {
+        let link = fs::read_link("/proc/self/ns/net")
+            .map_err(|e| format!("the runner's network namespace: {e}"))?;
+        link.into_os_string()
+            .into_string()
+            .map_err(|_| String::from("the runner's network namespace: not UTF-8"))
     }
 
     fn end(&self) -> Result<(), String> {
