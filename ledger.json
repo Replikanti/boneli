@@ -3983,8 +3983,8 @@
    "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "plan approved at STOP 1; implementation starts once PR #376 (#354) merges (same lines)",
-   "updated_at": "2026-12-19T13:31:47+00:00",
+   "note": "implementing on main after #383",
+   "updated_at": "2026-12-19T16:36:19+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [],
@@ -4042,14 +4042,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T23:41:43+00:00",
-   "issue": 370,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-18T23:41:43+00:00",
    "issue": 370,
@@ -4441,6 +4433,14 @@
    "to": "claimed",
    "by": "a33e5866",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-19T16:36:19+00:00",
+   "issue": 374,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "0a9a1d21",
+   "note": "implementing on main after #383"
   }
  ],
  "open": [
@@ -4474,7 +4474,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T16:33:14+00:00",
+ "updated_at": "2026-12-19T16:36:19+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
