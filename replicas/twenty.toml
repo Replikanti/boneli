@@ -52,16 +52,19 @@ shm_bytes = 67108864
 # arm64, more than 12 GiB keeps with a margin of 1.4, and memory.peak is
 # no measure here, since it counts page cache and stood at the limit at
 # 10 and at 12 GiB alike. So tsgolint runs under GOMEMLIMIT=2GiB (see
-# [checks.lint]), and the pod gets 13 GiB = 13,958,643,712 B, the Prepare
-# pod's, which holds an unreclaimable peak up to 13,958,643,712 / 1.4 =
-# 9,970,459,794 B. Measured with the final commands (#291, 6 runs per
-# leg, ADR-102's Record; each check run once more in the main pod with the pod's memory
+# the lint below), and the margin of 1.4 applies to the unreclaimable
+# peak. Measured with the final commands (#291, 6 runs per leg, ADR-102's
+# Record; each check run once more in the main pod with the pod's memory
 # sampled every 50 ms): the lint 8,792,129,536-9,166,753,792 B on x86_64
-# and 9,658,400,768-9,967,439,872 B on arm64, the typecheck
-# 8,234,860,544-8,757,866,496 B; the arm64 lint's largest times 1.4 is
-# 13,954,415,820 B, 4,227,892 B under the limit.
+# and 9,658,400,768-9,967,439,872 B on arm64 (309 MB between the arm64
+# runs), the typecheck 8,234,860,544-8,757,866,496 B. 13 GiB would hold a
+# peak up to 13,958,643,712 / 1.4 = 9,970,459,794 B, 3.0 MB above the
+# largest arm64 run, so by review run 1 of PR #379's estimate about one
+# run in seven would fail the margin by chance. The pod gets 14 GiB =
+# 15,032,385,536 B (operator), which holds a peak up to
+# 15,032,385,536 / 1.4 = 10,737,418,240 B, 770 MB above it.
 [limits.run]
-memory_bytes = 13958643712
+memory_bytes = 15032385536
 processes = 1024
 cpu_millis = 4000
 workspace_bytes = 1073741824
@@ -481,9 +484,9 @@ environment = { TZ = "UTC" }
 #
 # The limits, by rules fixed before the measurement: `wall_ms` = 6.2 x
 # the slowest clean run, rounded up to a whole minute (6.2 as ADR-075
-# D5): the lint took 47.6-78.3 s and the typecheck 25.2-53.6 s in 6 runs
-# per leg, so 6.2 x 78.3 s = 485.5 s -> 540,000 ms and 6.2 x 53.6 s =
-# 332.3 s -> 360,000 ms. `output_bytes` stays 8,388,608 while a clean
+# D5): in pod K and the main pod the lint took 48.0-78.3 s and the
+# typecheck 25.2-53.6 s in 6 runs per leg, so 6.2 x 78.3 s = 485.5 s ->
+# 540,000 ms and 6.2 x 53.6 s = 332.3 s -> 360,000 ms. `output_bytes` stays 8,388,608 while a clean
 # run prints at most 1/8 of it, 1,048,576 B: the lint 116 B, the
 # typecheck 0 B. oxlint prints every finding (2,000 in one file of ours,
 # 239,024 B, the longest line b = 120 B with its end), so a red base's

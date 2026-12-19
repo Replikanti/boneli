@@ -11,8 +11,10 @@ targets run them and records what that takes.
 It amends, without editing them, ADR-075 D1 (the configuration names
 refused at any depth gain oxlint's, oxfmt's and two of Prettier's, D4)
 and ADR-077 D6 (the twenty-oxlint-rules bundle moves from setup to
-prepare and is sealed, D3; the run pods get 13 GiB, D5; setup builds
-three more workspaces' declarations, D6). Part 1 of #291 (PR #365) made
+prepare and is sealed, D3; the run pods get 14 GiB, D5; setup builds
+three more workspaces' declarations, D6) and ADR-080 D2 (a plant ends
+its statements in `;` unless its file shows a style without them, D9).
+Part 1 of #291 (PR #365) made
 the code-check acceptance print only through the redacted `Out`
 (ADR-077 D7); this part adds the checks.
 
@@ -186,23 +188,32 @@ runner's side. With tsgolint's Go runtime unbounded it reached
 9.13 GB, the lint then 1.7 times slower (79.9 s against 46.5 s on
 x86_64, 35.5 s against 20.3 s on arm64). tsgo alone held 7.8-8.4 GB.
 
-So (operator, STOP 2) the lint runs with `GOMEMLIMIT=2GiB`, the run pods
-get 13 GiB = 13,958,643,712 B, the Prepare pod's, and the 1.4 margin of
-ADR-075 D5 applies to the unreclaimable peak: 13 GiB holds a peak up to
-13,958,643,712 / 1.4 = 9,970,459,794 B. `checks_memory` runs each
-declared check once more in the main pod, samples it and fails when the
-peak times 1.4 is over `memory_bytes` or the run adds a `max`, `oom` or
-`oom_kill` event. Measured with the final commands in 6 runs per leg
-(Record): the lint 8,792,129,536-9,166,753,792 B on x86_64 and
+So (operator, STOP 2) the lint runs with `GOMEMLIMIT=2GiB` and the 1.4
+margin of ADR-075 D5 applies to the unreclaimable peak. `checks_memory`
+runs each declared check once more in the main pod, samples it and fails
+when the peak times 1.4 is over `memory_bytes` or the run adds a `max`,
+`oom` or `oom_kill` event. Measured with the final commands in 6 runs
+per leg (Record): the lint 8,792,129,536-9,166,753,792 B on x86_64 and
 9,658,400,768-9,967,439,872 B on arm64, the typecheck
-8,234,860,544-8,757,866,496 B on both, no event in any run. The arm64
-lint's largest times 1.4 is 13,954,415,820 B, 4,227,892 B (0.03 %) under
-the limit: the margin holds, with nothing to spare, and a Twenty bump
-that grows the lint's memory fails `checks_memory` before it fails a
-gate pod.
+8,234,860,544-8,757,866,496 B on both, no event in any run.
+
+The first choice, 13 GiB = 13,958,643,712 B, the Prepare pod's, holds a
+peak up to 13,958,643,712 / 1.4 = 9,970,459,794 B: 3.0 MB above the
+largest arm64 run, where the six arm64 runs spread over 309 MB,
+so by review run 1 of PR #379's estimate about one run in seven would
+fail `checks_memory` by chance. So (operator, review run 1) the run pods
+get 14 GiB = 15,032,385,536 B, which holds a peak up to
+15,032,385,536 / 1.4 = 10,737,418,240 B (10 GiB): 769,978,368 B above
+the largest run, 2.5 times the spread. The limit is a ceiling, not a
+reservation: the pods' `memory.current` stayed at or under
+10,977,845,248 B in every run, and the hosted runners have 16 GB, so a
+pod that grew to the limit would press the host before its own OOM
+killed it; `checks_memory` fails first, at 10 GiB unreclaimable.
 
 Rejected: 12 GiB, the plan's pre-approved ceiling (its bound,
-9,203,501,348 B, is under the 2GiB measurements' margin); dropping the
+9,203,501,348 B, is under the 2GiB measurements' margin); 13 GiB (above);
+a margin below 1.4 at 13 GiB, which would loosen ADR-075 D5's rule for
+one replica; dropping the
 type-aware rules, which would need a configuration of our own derived
 from Twenty's.
 
@@ -239,7 +250,8 @@ steps took 0.1-0.9 s each.
 Rules fixed before the measurement (plan, STOP 1):
 
 - **`wall_ms`** = 6.2 × the slowest clean run, rounded up to a whole
-  minute (6.2 as in ADR-075 D5). The lint took 47.6-78.3 s and the
+  minute (6.2 as in ADR-075 D5). In pod K and the main pod the lint took
+  48.0-78.3 s and the
   typecheck 25.2-53.6 s in the Record's clean runs, so the lint gets
   6.2 × 78.3 = 485.5 s → 540,000 ms and the typecheck 6.2 × 53.6 =
   332.3 s → 360,000 ms.
@@ -262,25 +274,59 @@ Rules fixed before the measurement (plan, STOP 1):
 Cal.diy's (pod K and the main pod clean with equal statuses, pod P with
 a plant per check, pods L and T of the code-check probe, the per-fix
 probe), with Twenty's cases: plants in files of our own (`debugger;` and
-a string assigned to a `number`, formatting-neutral under oxfmt, checked
-on every drawn place); a per-fix case on three places, one under the
-server's `src` that both checks read, one in a folder the server's
-ignore patterns name that only the typecheck reads, one under
+a string assigned to a `number`); a per-fix case on three places, one
+under the server's `src` that both checks read, one in a folder the
+server's ignore patterns name that only the typecheck reads, one under
 twenty-shared's `src` that neither reads (the server reads its
 declarations), so the lint is `NotRead { places: 3, missed: 2 }` and the
 typecheck `NotRead { places: 3, missed: 1 }`. Twenty's own evidence
 (`twenty_checks.rs`) then runs in the main pod: `checks_memory` (D5);
 each lint layer alone on a file of ours, oxlint's `no-debugger`,
 tsgolint's `typescript/no-floating-promises`, the plugin's
-`twenty/no-miscased-acronym-in-identifier` (chosen because its spec is
-a plain identifier rule a one-line file triggers) and oxfmt on a
+`twenty/no-miscased-acronym-in-identifier` (chosen because its spec is a
+plain identifier rule a one-line file triggers) and oxfmt on a
 mis-indented line, each exiting 1 and naming its rule or file;
-`plants_are_formatting_neutral`; `checks_write_nothing` with the lint's
-trace (every workspace path its Node processes load, read or look up is
-sealed or a runner path); and oxlint's print limit, which prints every
-one of 2,000 findings in one file. ADR-080 D2's lint plant has three
-rules; with `correctness` off only `no-debugger` fires on Twenty. Every
-line prints counts and exit codes only.
+`plants_are_formatting_neutral`, `oxfmt --check` exiting 0 with each
+plant on the drawn places the lint's oxfmt formats and on every
+candidate there with no line ending in `;` (D9), where the plants as
+written before D9 must be reported; `checks_write_nothing` with the
+lint's trace (every workspace path its Node processes load, read or look
+up is sealed or a runner path); and oxlint's print limit, which prints
+every one of 2,000 findings in one file. ADR-080 D2's lint plant has
+three rules; with `correctness` off only `no-debugger` fires on Twenty.
+Every line prints counts and exit codes only.
+
+### D9. The plants' statement style
+
+ADR-080 D2 wrote a plant's statements without `;` in a file with no line
+ending in `;`, so a formatter-aware lint would find no style issue in
+the other pod. A file can have no such line in a project that ends its
+statements in `;`: 44 of the server's 107 `*.enum.ts` files at the pin
+are enums alone (review run 1 of PR #379, about 0.27 % of the server's
+drawable places), and oxfmt, whose default is `;`, reports the plant
+there. Pod T's lint then reads a finding the type plant never meant,
+and `plants_are_formatting_neutral` fails.
+
+A plant now ends its statements in `;` when a line of the file does,
+and also when no line ends a statement without one: a line whose code
+(before a ` //` comment, outside a block comment, not a decorator) ends
+in an identifier or number character, `$`, `)`, `]` or a quote. A file
+that tells no style that way, an enum or a declaration of braces and
+commas alone, an empty file or comments alone, gets `;`, the default of
+Prettier, oxfmt and Biome. Where the old rule gave `;` nothing changes;
+a file of a project without semicolons tells its style by its imports
+and statements. Both plants still take the same style in one file, so
+they stay equal in size (ADR-080 D2).
+
+Known limit: a file that tells no style in a project without semicolons
+(an enum alone there) now gets `;`, which a formatter-aware lint of
+that project reports; the style is the project's, not the file's, and
+no replica declares it. Without a lexer, a ` //` inside a string cuts a
+line early and a block comment opened mid-line is read as code. Rejected:
+a statement style declared by the replica, a format change for a case
+the default covers on every replica so far; leaving such files out of
+the draw, which would leave a project without semicolons with no
+place.
 
 ## Record
 
@@ -330,13 +376,18 @@ every run. One of 8 drawn places lay under the server's `src` or
   oxfmt in its sealed `node_modules`, and formatting is the playbook's
   job.
 - The lint's evidence for the code-check probe is the union of oxlint
-  and oxfmt; `plants_are_formatting_neutral` keeps oxfmt from reporting
-  a plant, so a place the lint covers is one oxlint read.
+  and oxfmt. With D9's style oxfmt reports no plant on the drawn places
+  and on the server's files with no line ending in `;`, which
+  `plants_are_formatting_neutral` checks on every run, so a place the
+  lint covers is one oxlint read; a plant on a line D9's heuristic
+  misreads could still read as an oxfmt finding.
 - Ten more names are refused at any depth on every replica that
   declares a check: 0.11 % of Twenty's fix commits and none of
   Cal.diy's.
-- The run pods take 13 GiB and the lint runs about 1.7 times slower
+- The run pods take 14 GiB and the lint runs about 1.7 times slower
   under `GOMEMLIMIT`.
+- Every replica's plants take `;` in a file that tells no style (D9);
+  Cal.diy's lint reads no formatting, so its probe reads as before.
 - Every pod's setup runs six more steps (D6).
 
 ## Alternatives considered

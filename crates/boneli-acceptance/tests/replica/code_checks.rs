@@ -120,7 +120,7 @@ pub(crate) struct CodeCheckProbes {
 }
 
 /// A replica's own evidence of its checks in the main pod (#291).
-pub(crate) type Evidence = fn(&super::driver::PodCheck<'_>, &[boneli_app::check_probe::Place]);
+pub(crate) type Evidence = fn(&super::driver::PodCheck<'_>, &ProbePlaces);
 
 /// The base link a guard step keeps (ADR-075, known limit 4).
 pub(crate) struct Guard {
@@ -1053,6 +1053,10 @@ const PROBE_ID: &str = "replica-acceptance-probe";
 pub(super) struct ProbePlaces {
     pub(super) drawn: Vec<Place>,
     pub(super) setup_compiled: Option<Vec<Place>>,
+    /// Every candidate the content skip keeps that has no line ending in
+    /// `;`: the files the plants' style rule judges by their other lines
+    /// (ADR-102 D9; review run 1 of PR #379).
+    pub(super) no_semicolon_line: Vec<Place>,
 }
 
 /// The places of the probe on the checkout, drawn as the build draws them
@@ -1088,13 +1092,21 @@ pub(super) fn probe_places(
     let found = candidates(&tree, &declared, &suites, &runner);
     // The content skip over every candidate, by reason (ADR-080, D1).
     let (mut large, mut binary, mut suppressed) = (0usize, 0usize, 0usize);
+    let mut no_semicolon_line = Vec::new();
     for path in &found.files {
         let content = out.some(out.must(git.read(checkout, path), "read"), "a tracked file");
         if content.len() > boneli_app::check_probe::MAX_PLACE_BYTES {
             large += 1;
         } else if std::str::from_utf8(&content).is_err() {
             binary += 1;
-        } else if boneli_app::check_probe::accepted(&content).is_none() {
+        } else if let Some(text) = boneli_app::check_probe::accepted(&content) {
+            if !text.split('\n').any(|l| l.trim_end().ends_with(';')) {
+                no_semicolon_line.push(Place {
+                    path: path.clone(),
+                    content: text.to_owned(),
+                });
+            }
+        } else {
             suppressed += 1;
         }
     }
@@ -1108,6 +1120,11 @@ pub(super) fn probe_places(
         found.family,
         100.0 * skipped as f64 / total.max(1) as f64,
         boneli_app::check_probe::MAX_PLACE_BYTES
+    ));
+    out.say(format!(
+        "probe candidates with no line ending in `;`: {} of {}",
+        no_semicolon_line.len(),
+        total - skipped
     ));
     let picked = out.must(
         places(&found.files, PROBE_ID, |p| git.read(checkout, p)),
@@ -1167,6 +1184,7 @@ pub(super) fn probe_places(
     ProbePlaces {
         drawn: picked,
         setup_compiled,
+        no_semicolon_line,
     }
 }
 

@@ -849,7 +849,9 @@ lint), pods L and T and a per-fix case on three places (lint
 `NotRead { places: 3, missed: 2 }`, typecheck `NotRead { places: 3,
 missed: 1 }`); then in the main pod each check again with the pod's
 unreclaimable memory sampled, which times 1.4 must fit the run pods'
-13 GiB, each lint layer alone on a file of ours, the plants under oxfmt,
+14 GiB, each lint layer alone on a file of ours, the plants under oxfmt
+on the drawn places and on every server file with no line ending in
+`;` (with `;` in a file that tells no style, ADR-102 D9),
 what the checks write and the lint's trace, and oxlint's print limit
 (`twenty_checks.rs`); a Twenty job took 61.8 to 94.3 minutes with them
 (ADR-102 D7), so a `replica-acceptance` job may take 190. Its output is

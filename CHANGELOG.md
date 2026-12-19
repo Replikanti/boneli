@@ -3315,9 +3315,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   from integrity-pinned npm lockfiles; the twenty-oxlint-rules bundle
   built in prepare from the base and sealed (`[prepare.seal]`); setup
   builds the declarations of twenty-emails, twenty-client-sdk and
-  twenty-sdk; run pods 13 GiB. The base is clean on both legs. The
-  verifier refuses ten more configuration names at any depth on a
-  replica with checks (`.oxlintrc.json`, `.oxlintrc.jsonc`,
+  twenty-sdk; run pods 14 GiB. The base is clean on both legs. A
+  plant now ends its statements in `;` unless the file shows a style
+  without them (`check_probe::planted`, ADR-102 D9, amends ADR-080 D2):
+  a file whose lines tell no style, an enum alone, gets the formatters'
+  default. The verifier refuses ten more configuration names at any
+  depth on a replica with checks (`.oxlintrc.json`, `.oxlintrc.jsonc`,
   `oxlint.config.ts`, `oxlint.config.mts`, `.oxfmtrc.json`,
   `.oxfmtrc.jsonc`, `oxfmt.config.ts`, `oxfmt.config.mts`,
   `.prettierignore`, `.editorconfig`), and `check_config_name` is public.
@@ -3325,7 +3328,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Twenty, and `twenty_checks.rs` adds the checks' memory, each lint layer
   alone, the plants under oxfmt, the checks' writes and trace and
   oxlint's print limit; `CodeCheckProbes` gains `replaced` and
-  `evidence`.
+  `evidence`, and the probe's candidates with no line ending in `;` are
+  counted and handed to the evidence.
 
 ### Changed
 

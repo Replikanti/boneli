@@ -3528,7 +3528,7 @@ pub(super) fn end_to_end(file: &str, checks: &Checks) {
                 out,
                 added: &written,
             },
-            &places.drawn,
+            places,
         );
     }
 

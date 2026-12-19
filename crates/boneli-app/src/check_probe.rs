@@ -21,7 +21,8 @@
 //!   [`PROBE_READS`] were read.
 //! - **Plants** ([`planted`]): the file with its trailing whitespace
 //!   removed, two line ends, the plant, one line end, in the file's own
-//!   line end and semicolon style.
+//!   line end and semicolon style, `;` where its lines tell none (ADR-102
+//!   D9).
 //!
 //! The fix gate's per-fix probe (#296, ADR-084 D1 and D2) takes its places
 //! from the fix instead: [`fix_places`] gives the changed regular files of
@@ -341,24 +342,68 @@ fn line_end_of(content: &str) -> &'static str {
     }
 }
 
-/// Whether some line of the file ends in `;` once its trailing
-/// whitespace is removed.
-fn ends_statements(content: &str) -> bool {
-    content
-        .split('\n')
-        .any(|line| line.trim_end().ends_with(';'))
+/// Whether the plants in this file end their statements in `;` (ADR-080
+/// D2, amended by ADR-102 D9): when some line of the file ends in `;`
+/// once its trailing whitespace is removed, and when no line ends a
+/// statement without one ([`ends_bare_statement`]), so a file whose style
+/// its lines cannot tell, an enum or a declaration of braces and commas
+/// only, empty or comments alone, gets the formatters' default, `;`
+/// (Prettier's, oxfmt's and Biome's). A file of a project without
+/// semicolons tells its style by its imports and statements; one that
+/// cannot (an enum alone) gets `;`, which a formatter-aware lint of such
+/// a project reports (ADR-102, known limit).
+fn takes_semicolons(content: &str) -> bool {
+    let mut bare = false;
+    let mut in_comment = false;
+    for line in content.split('\n') {
+        let line = line.trim_end();
+        if line.ends_with(';') {
+            return true;
+        }
+        let start = line.trim_start();
+        if in_comment {
+            in_comment = !line.contains("*/");
+            continue;
+        }
+        if let Some(rest) = start.strip_prefix("/*") {
+            in_comment = !rest.contains("*/");
+            continue;
+        }
+        bare = bare || ends_bare_statement(start);
+    }
+    !bare
+}
+
+/// Whether a line, its leading white space removed and outside a block
+/// comment, ends a statement without `;` as a project without semicolons
+/// writes it: its code before a line comment (a `//` after white space)
+/// ends in an identifier or number character, `$`, `)`, `]` or a quote.
+/// A comment line, a decorator line and a line that ends in `{`, `}`,
+/// `,`, `(`, `[`, an operator or `;` end none. A heuristic without a
+/// lexer: a ` //` inside a string cuts the line early.
+fn ends_bare_statement(start: &str) -> bool {
+    if start.starts_with("//") || start.starts_with('*') || start.starts_with('@') {
+        return false;
+    }
+    let code = match start.find(" //").or_else(|| start.find("\t//")) {
+        Some(at) => &start[..at],
+        None => start,
+    };
+    code.trim_end().chars().next_back().is_some_and(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '_' | '$' | ')' | ']' | '\'' | '"' | '`')
+    })
 }
 
 /// `content` with the plant of `check` appended (ADR-080, D2): its
 /// trailing whitespace removed, two line ends, the plant, one line end;
 /// an empty or blank file gets the plant and one line end only. The line
 /// end is CRLF when the file's first line end is, else LF; statements end
-/// in `;` when a line of the file does, else they have none, so a
-/// formatter-aware lint finds no style finding in the other pod. A UTF-8
-/// byte order mark stays where it is.
+/// in `;` unless the file shows a style without them
+/// (ADR-102 D9), so a formatter-aware lint finds no style
+/// finding in the other pod. A UTF-8 byte order mark stays where it is.
 pub fn planted(content: &str, check: CodeCheck) -> String {
     let line_end = line_end_of(content);
-    let semicolons = ends_statements(content);
+    let semicolons = takes_semicolons(content);
     let kept = content.trim_end();
     let mut out = String::from(kept);
     if !kept.is_empty() {
@@ -2679,11 +2724,80 @@ mod tests {
         plant_text(CodeCheck::Typecheck, line_end, semicolons)
     }
 
+    /// An empty or blank file tells no style: the formatters' default,
+    /// `;` (ADR-102 D9).
     #[test]
     fn plant_on_empty_file() {
         for empty in ["", "  \n\t\n", "\n\n"] {
             let got = planted(empty, CodeCheck::Typecheck);
-            assert_eq!(got, format!("{}\n", type_plant("\n", false)), "{empty:?}");
+            assert_eq!(got, format!("{}\n", type_plant("\n", true)), "{empty:?}");
+        }
+    }
+
+    /// A file whose lines cannot tell the style, no line ending in `;`
+    /// and none ending a statement without it, gets `;` (ADR-102 D9,
+    /// review run 1 of PR #379: an enum-only file of a Prettier-style
+    /// project, whose formatter adds the `;` the old rule left out).
+    #[test]
+    fn plant_in_a_file_that_tells_no_style_takes_semicolons() {
+        for file in [
+            // An enum alone, as the server's `*.enum.ts` files are.
+            "export enum Kind {\n  A = 'A',\n  B = 'B',\n}\n",
+            // With a comment after a member and a header comment.
+            "/**\n * Kinds\n */\nexport enum Kind {\n  A = 'A', // the first\n  B = 'B',\n}\n",
+            // A block comment whose lines do not start with `*`.
+            "/*\n  Licensed under the terms\n*/\nexport enum Kind {\n  A,\n}\n",
+            // Line comments alone.
+            "// nothing here\n// at all\n",
+            // A decorated class with an empty body.
+            "@Injectable()\nexport class Empty {\n}\n",
+            // CRLF.
+            "export enum Kind {\r\n  A = 1,\r\n}\r\n",
+        ] {
+            assert!(takes_semicolons(file), "{file:?}");
+            let line_end = line_end_of(file);
+            let got = planted(file, CodeCheck::Typecheck);
+            assert!(
+                got.ends_with(&format!("{}{line_end}", type_plant(line_end, true))),
+                "{file:?}"
+            );
+        }
+    }
+
+    /// A line ends a statement without `;` when its code ends in an
+    /// identifier or number character, `$`, `)`, `]` or a quote; its
+    /// comment and a decorator do not count.
+    #[test]
+    fn bare_statement_ends() {
+        for line in [
+            "import x from './x'",
+            "import x from \"./x\"",
+            "x()",
+            "const a = [1, 2]",
+            "let a = b",
+            "let $ = 1",
+            "let _a = 0x1",
+            "const t = `t`",
+            "export default x // the default",
+            "})",
+        ] {
+            assert!(ends_bare_statement(line), "{line:?}");
+        }
+        for line in [
+            "",
+            "// a comment",
+            "* a doc line",
+            "@Decorator()",
+            "export enum Kind {",
+            "A = 'A',",
+            "}",
+            "foo(",
+            "const a =",
+            "a &&",
+            "x();",
+            "A, // the first",
+        ] {
+            assert!(!ends_bare_statement(line), "{line:?}");
         }
     }
 

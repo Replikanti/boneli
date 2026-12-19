@@ -11,6 +11,7 @@ use boneli_app::ExitStatus;
 use boneli_app::check_probe::Place;
 use boneli_domain::CodeCheck;
 
+use super::code_checks::ProbePlaces;
 use super::driver::PodCheck;
 use super::driver::pod_cgroups;
 #[cfg(test)]
@@ -252,53 +253,98 @@ fn oxlint_layers(check: &PodCheck<'_>) {
     );
 }
 
-/// ADR-080's plants on the probe's drawn places that oxfmt formats (the
-/// server's `src` and `test`), each plant alone, are formatted as oxfmt
-/// formats them (#291, edge case 11): `oxfmt --check` on them exits 0, so
-/// no plant can read as a lint finding at a place oxlint does not read.
-/// The places get their base content back after.
-fn plants_are_formatting_neutral(check: &PodCheck<'_>, drawn: &[Place]) {
+/// Whether a place lies under the server's `src` or `test`, which the
+/// lint's `oxfmt --check` formats.
+fn under_oxfmt(place: &Place) -> bool {
+    ["src/", "test/"]
+        .iter()
+        .any(|d| place.path.as_str().starts_with(&format!("{SERVER}/{d}")))
+}
+
+/// `oxfmt --check` as the lint runs it, on these places with the text
+/// `text` gives each: its status and how many of the places its output
+/// names. The places get their base content back after.
+fn oxfmt_on(
+    check: &PodCheck<'_>,
+    places: &[&Place],
+    text: impl Fn(&Place) -> String,
+) -> (ExitStatus, usize) {
+    let (_, _, environment) = declared(check, CodeCheck::Lint);
+    for place in places {
+        put(check, place.path.as_str(), &text(place));
+    }
+    let relative: Vec<String> = places
+        .iter()
+        .map(|p| p.path.as_str()[SERVER.len() + 1..].to_owned())
+        .collect();
+    let mut args = vec![
+        "-c".to_owned(),
+        format!(
+            "cd {SERVER} && exec /usr/local/bin/node /workspace/node_modules/oxfmt/bin/oxfmt -c ../../.oxfmtrc.jsonc --check \"$@\""
+        ),
+        "oxfmt".to_owned(),
+    ];
+    args.extend(relative.iter().cloned());
+    let (status, stdout, _) = run_raw(check, "/bin/sh", args, environment, 600_000);
+    let printed = String::from_utf8_lossy(&stdout);
+    let named = relative
+        .iter()
+        .filter(|r| printed.contains(r.as_str()))
+        .count();
+    for place in places {
+        put(check, place.path.as_str(), &place.content);
+    }
+    (status, named)
+}
+
+/// The plant of `check` appended as ADR-080 D2 wrote it before ADR-102
+/// D9: without `;` in a file with no line ending in `;`.
+fn planted_before_d9(content: &str, check: CodeCheck) -> String {
+    let line_end = if content
+        .find('\n')
+        .is_some_and(|at| content[..at].ends_with('\r'))
+    {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let semicolons = content.split('\n').any(|l| l.trim_end().ends_with(';'));
+    let kept = content.trim_end();
+    let mut out = String::from(kept);
+    if !kept.is_empty() {
+        out.push_str(line_end);
+        out.push_str(line_end);
+    }
+    out.push_str(&boneli_app::check_probe::plant_text(
+        check, line_end, semicolons,
+    ));
+    out.push_str(line_end);
+    out
+}
+
+/// ADR-080's plants, each alone, are formatted as oxfmt formats them
+/// (#291, edge case 11): `oxfmt --check` exits 0 on them, so no plant
+/// can read as a lint finding at a place oxlint does not read. First on
+/// the probe's drawn places under the server's `src` and `test`; then on
+/// every candidate there with no line ending in `;` (ADR-102 D9, review
+/// run 1 of PR #379: an enum-only file, whose plant ADR-080 D2 wrote
+/// without `;`, which oxfmt adds), where the plants as written before D9
+/// must still be reported (exit 1, a file named) on the files whose plant
+/// D9 changed, so the case is real. Counts only.
+fn plants_are_formatting_neutral(check: &PodCheck<'_>, places: &ProbePlaces) {
     use boneli_app::check_probe::planted;
     let out = check.out;
-    let (_, _, environment) = declared(check, CodeCheck::Lint);
-    let formatted: Vec<&Place> = drawn
-        .iter()
-        .filter(|p| {
-            ["src/", "test/"]
-                .iter()
-                .any(|d| p.path.as_str().starts_with(&format!("{SERVER}/{d}")))
-        })
-        .collect();
+    let formatted: Vec<&Place> = places.drawn.iter().filter(|p| under_oxfmt(p)).collect();
     out.say(format!(
         "plants and oxfmt: {} of {} drawn places under the server's src or test",
         formatted.len(),
-        drawn.len()
+        places.drawn.len()
     ));
     for which in [CodeCheck::Lint, CodeCheck::Typecheck] {
         if formatted.is_empty() {
             break;
         }
-        for place in &formatted {
-            put(check, place.path.as_str(), &planted(&place.content, which));
-        }
-        let relative: Vec<String> = formatted
-            .iter()
-            .map(|p| p.path.as_str()[SERVER.len() + 1..].to_owned())
-            .collect();
-        let mut args = vec![
-            "-c".to_owned(),
-            format!(
-                "cd {SERVER} && exec /usr/local/bin/node /workspace/node_modules/oxfmt/bin/oxfmt -c ../../.oxfmtrc.jsonc --check \"$@\""
-            ),
-            "oxfmt".to_owned(),
-        ];
-        args.extend(relative);
-        let (status, stdout, _) = run_raw(check, "/bin/sh", args, environment.clone(), 600_000);
-        let text = String::from_utf8_lossy(&stdout);
-        let named = formatted
-            .iter()
-            .filter(|p| text.contains(&p.path.as_str()[SERVER.len() + 1..]))
-            .count();
+        let (status, named) = oxfmt_on(check, &formatted, |p| planted(&p.content, which));
         out.say(format!(
             "plants and oxfmt: the {which} plant on {} place(s): {status:?}, {named} named",
             formatted.len()
@@ -306,9 +352,55 @@ fn plants_are_formatting_neutral(check: &PodCheck<'_>, drawn: &[Place]) {
         out.check(status == ExitStatus::Code(0), || {
             format!("oxfmt reports the {which} plant: {status:?}, {named} place(s) named")
         });
-        for place in &formatted {
-            put(check, place.path.as_str(), &place.content);
+    }
+    let bare: Vec<&Place> = places
+        .no_semicolon_line
+        .iter()
+        .filter(|p| under_oxfmt(p))
+        .collect();
+    out.check(!bare.is_empty(), || {
+        "no candidate under the server's src or test without a line ending in `;`".to_owned()
+    });
+    for which in [CodeCheck::Lint, CodeCheck::Typecheck] {
+        let changed: Vec<&Place> = bare
+            .iter()
+            .copied()
+            .filter(|p| planted(&p.content, which) != planted_before_d9(&p.content, which))
+            .collect();
+        let (status, named) = oxfmt_on(check, &bare, |p| planted(&p.content, which));
+        out.say(format!(
+            "plants and oxfmt, files with no line ending in `;`: the {which} plant on {} \
+             file(s), {} of them now with `;`: {status:?}, {named} named",
+            bare.len(),
+            changed.len()
+        ));
+        out.check(status == ExitStatus::Code(0), || {
+            format!(
+                "oxfmt reports the {which} plant in files with no line ending in `;`: \
+                 {status:?}, {named} named"
+            )
+        });
+        out.check(!changed.is_empty(), || {
+            format!("the {which} plant changed in none of the files with no line ending in `;`")
+        });
+        if changed.is_empty() {
+            continue;
         }
+        // Not every one need be named: a file the server's ignore file
+        // names is one the lint's oxfmt never checks either.
+        let (before, named_before) =
+            oxfmt_on(check, &changed, |p| planted_before_d9(&p.content, which));
+        out.say(format!(
+            "plants and oxfmt, the {which} plant as before ADR-102 D9 on those {}: \
+             {before:?}, {named_before} named",
+            changed.len()
+        ));
+        out.check(before == ExitStatus::Code(1) && named_before > 0, || {
+            format!(
+                "the {which} plant as before D9: {before:?}, {named_before} of {} named",
+                changed.len()
+            )
+        });
     }
 }
 
@@ -505,10 +597,10 @@ fn checks_memory(check: &PodCheck<'_>) {
 /// ADR-102): the lint's layers, the plants under oxfmt, the checks'
 /// writes with the lint's trace, oxlint's print limit and the checks'
 /// memory.
-pub(super) fn evidence(check: &PodCheck<'_>, drawn: &[Place]) {
+pub(super) fn evidence(check: &PodCheck<'_>, places: &ProbePlaces) {
     checks_memory(check);
     oxlint_layers(check);
-    plants_are_formatting_neutral(check, drawn);
+    plants_are_formatting_neutral(check, places);
     checks_write_nothing(check);
     oxlint_print_limit(check);
 }
@@ -725,8 +817,8 @@ fn lint_tools_are_pinned() {
     );
     out.check(
         variable(&lint.environment, "GOMEMLIMIT").as_deref() == Some("2GiB")
-            && config.run_limits.memory_bytes == 13 << 30,
-        || "the lint's GOMEMLIMIT and the run pods' 13 GiB (ADR-102 D5)".to_owned(),
+            && config.run_limits.memory_bytes == 14 << 30,
+        || "the lint's GOMEMLIMIT and the run pods' 14 GiB (ADR-102 D5)".to_owned(),
     );
 }
 
