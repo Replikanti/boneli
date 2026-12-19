@@ -3771,16 +3771,16 @@
    "title": "fix(gates): an unwritten vitest snapshot must not read as an assertion failure",
    "epic": null,
    "order": 148,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "8cc1f5d0",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-19T02:39:34+00:00",
+   "pr": 376,
+   "note": "PR #376 open",
+   "updated_at": "2026-12-19T03:24:35+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -3996,14 +3996,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T14:46:26+00:00",
-   "issue": 359,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-18T14:46:26+00:00",
    "issue": 360,
@@ -4395,6 +4387,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-19T03:24:35+00:00",
+   "issue": 354,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #376 open"
   }
  ],
  "open": [
@@ -4430,7 +4430,7 @@
   375
  ],
  "xopen": [],
- "updated_at": "2026-12-19T02:44:09+00:00",
+ "updated_at": "2026-12-19T03:24:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
