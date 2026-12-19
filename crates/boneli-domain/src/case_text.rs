@@ -1,0 +1,1369 @@
+//! The leakage rules over a case's visible text (`docs/ARCHITECTURE.md`,
+//! "Benchmark", leakage through the environment; ADR-100, D3 and D4).
+//!
+//! [`findings`] scans the six visible texts of a case ([`VisibleText`]:
+//! the ticket's key, title and body and the base commit's name, email and
+//! message) with rules L1 to L10 and returns every finding with its
+//! class, the text it is in, its byte offset there and the bytes it
+//! matched. [`leakage`] refuses every finding that no [`Allowance`]
+//! acknowledges, and every allowance that acknowledges nothing.
+//!
+//! The rules are mechanical: they read bytes, compare letters in ASCII
+//! case only where a rule says so, and decode nothing. What each rule does
+//! not look at is stated on its class ([`LeakClass`]); the hand check of
+//! ARCHITECTURE stays the private process beside them.
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::case::{CaseError, check_listed, check_oracle_path};
+use crate::patch::Patch;
+use crate::values::CommitSha;
+
+/// The shortest canary line, in bytes after normalization (ADR-100, D3,
+/// L8): lines shorter than this, such as `return false;` (13 bytes), would
+/// match any ticket that quotes code.
+pub const MIN_FIX_LINE: usize = 16;
+
+/// The shortest run of hex digits L7 reports (ADR-100, D3): the length git
+/// and GitHub use for a short commit id.
+pub const MIN_HEX_RUN: usize = 7;
+
+/// The forge host names of L3 (ADR-100, D3).
+pub const FORGE_HOSTS: [&str; 5] = [
+    "github.com",
+    "gitlab.com",
+    "bitbucket.org",
+    "codeberg.org",
+    "gitee.com",
+];
+
+/// The words and phrases of L4 (ADR-100, D3). A space in a phrase stands
+/// for one or more bytes of space, tab, `-` or `_`.
+pub const REFERENCE_WORDS: [&str; 23] = [
+    "pr",
+    "prs",
+    "pull",
+    "pulls",
+    "pull request",
+    "pull requests",
+    "merge request",
+    "merge requests",
+    "mr",
+    "mrs",
+    "issue",
+    "issues",
+    "commit",
+    "commits",
+    "fix",
+    "fixes",
+    "fixed",
+    "close",
+    "closes",
+    "closed",
+    "resolve",
+    "resolves",
+    "resolved",
+];
+
+/// One of the six visible texts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Field {
+    /// The ticket's key, which is the case id.
+    Key,
+    /// The ticket's title.
+    Title,
+    /// The ticket's body.
+    Body,
+    /// The base commit's author and committer name.
+    CommitName,
+    /// The base commit's author and committer email.
+    CommitEmail,
+    /// The base commit's message.
+    CommitMessage,
+}
+
+/// The six texts of a case the debugger sees, as
+/// [`crate::case::Visible::text`] gives them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisibleText<'a> {
+    /// The ticket's key.
+    pub key: &'a str,
+    /// The ticket's title.
+    pub title: &'a str,
+    /// The ticket's body.
+    pub body: &'a str,
+    /// The base commit's name.
+    pub name: &'a str,
+    /// The base commit's email.
+    pub email: &'a str,
+    /// The base commit's message.
+    pub message: &'a str,
+}
+
+impl<'a> VisibleText<'a> {
+    fn fields(&self) -> [(Field, &'a str); 6] {
+        [
+            (Field::Key, self.key),
+            (Field::Title, self.title),
+            (Field::Body, self.body),
+            (Field::CommitName, self.name),
+            (Field::CommitEmail, self.email),
+            (Field::CommitMessage, self.message),
+        ]
+    }
+}
+
+/// The class of a finding (ADR-100, D3). Only the classes for which
+/// [`LeakClass::allowable`] is true can be acknowledged by an
+/// [`Allowance`]; the others always refuse the case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LeakClass {
+    /// L1, hard: a character other than printable ASCII (`0x20`-`0x7E`),
+    /// `\n` and `\t`, one finding per character. CR is one, so CRLF is
+    /// refused.
+    Character,
+    /// L2, hard: `://` anywhere, and `www.` anywhere in ASCII case, also
+    /// inside a word. Markdown is not parsed, so code fences, inline code
+    /// and link forms are scanned as prose. A scheme without `//`
+    /// (`mailto:`) and a scheme-relative `//host/` are not L2.
+    Url,
+    /// L3, hard: one of [`FORGE_HOSTS`] anywhere in ASCII case, so also
+    /// every name under one and every longer name that holds one
+    /// (`docs.github.com`, `github.community`), with or without a path.
+    /// Spelled apart (`github[.]com`, `github dot com`) it is not L3.
+    ForgeHost,
+    /// L3, allowable: a `/` right after a run of `[A-Za-z0-9.-]` that
+    /// splits at `.` into two or more non-empty parts
+    /// (`lodash.debounce/`), unless the run overlaps a [`ForgeHost`]
+    /// finding. The text is the run with its `/`. A dotted name not
+    /// followed by `/` (`example.com`, `example.com:8080/`) is not L3.
+    ///
+    /// [`ForgeHost`]: LeakClass::ForgeHost
+    HostLike,
+    /// L4, hard: `#` or `!` followed by a digit; `gh-` in ASCII case not
+    /// preceded by `[A-Za-z0-9_]` and followed by a digit; or one of
+    /// [`REFERENCE_WORDS`] in ASCII case, not preceded by `[A-Za-z0-9_]`,
+    /// followed by any number of spaces, tabs and ASCII punctuation and
+    /// then a digit. `<owner>/<repo>#12` is refused by its `#12`. A line
+    /// end between the word and the digit, a word outside the list (`bug
+    /// 12`, `ticket 12`) and a tracker key (`ABC-123`) are not L4. The
+    /// text runs to the end of the digits.
+    Reference,
+    /// L5, allowable: `&#` with the letters and digits after it and an
+    /// optional `;`; `&` with a letter, more letters and digits and `;`;
+    /// `%` with two hex digits. Backslash escapes (`\x2f`, `\u002f`) and
+    /// base64 are not L5.
+    Encoded,
+    /// L6, hard: `<!--` anywhere.
+    HiddenMarkup,
+    /// L7, allowable: a run of [`MIN_HEX_RUN`] or more `[0-9A-Fa-f]`, the
+    /// whole run as its text, digits alone included. The run is maximal
+    /// without regard to word edges, so the `abc1234` of `0xabc1234` is
+    /// one.
+    HexRun,
+    /// L7, hard: a [`HexRun`] that holds, in ASCII case, the first
+    /// [`MIN_HEX_RUN`] characters of one of the case's fix commits. A run
+    /// that holds a later part of a commit id only is a [`HexRun`].
+    ///
+    /// [`HexRun`]: LeakClass::HexRun
+    KnownCommit,
+    /// L8, allowable: a canary line ([`Canaries::new`]) in the text after
+    /// the text's runs of spaces and tabs are collapsed to one space. Byte
+    /// for byte otherwise: letter case, a space the line has and the text
+    /// lacks (`a + b` against `a+b`) and a line end inside the quote make
+    /// it no match. The text is the canary line.
+    FixLine,
+    /// L9, hard: the oracle's path in ASCII case.
+    OraclePath,
+    /// L9, allowable: the oracle's file name, its last path component, in
+    /// ASCII case, where it is not part of an [`OraclePath`] finding. The
+    /// oracle's directories and its name without its extension are not
+    /// looked at.
+    ///
+    /// [`OraclePath`]: LeakClass::OraclePath
+    OracleName,
+    /// L10, hard: a listed canary in ASCII case.
+    Canary,
+}
+
+impl LeakClass {
+    /// Whether an [`Allowance`] can acknowledge a finding of this class:
+    /// [`LeakClass::HostLike`], [`LeakClass::Encoded`],
+    /// [`LeakClass::HexRun`], [`LeakClass::FixLine`] and
+    /// [`LeakClass::OracleName`].
+    pub fn allowable(self) -> bool {
+        matches!(
+            self,
+            LeakClass::HostLike
+                | LeakClass::Encoded
+                | LeakClass::HexRun
+                | LeakClass::FixLine
+                | LeakClass::OracleName
+        )
+    }
+}
+
+/// One finding of the leakage rules.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Finding {
+    /// The rule's class.
+    pub class: LeakClass,
+    /// The text it is in.
+    pub field: Field,
+    /// The byte offset of the match in that text.
+    pub offset: usize,
+    /// What matched, as written in the text; for [`LeakClass::FixLine`]
+    /// the canary line.
+    pub text: String,
+}
+
+/// The author's acknowledgement of the findings of one allowable class
+/// with exactly one text (ADR-100, D3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Allowance {
+    class: LeakClass,
+    text: String,
+}
+
+impl Allowance {
+    /// The allowance, or [`CaseError::HardClassAllowed`] for a class that
+    /// is not [`LeakClass::allowable`], or [`CaseError::EmptyAllowance`].
+    pub fn new(class: LeakClass, text: &str) -> Result<Allowance, CaseError> {
+        if !class.allowable() {
+            return Err(CaseError::HardClassAllowed(class));
+        }
+        if text.is_empty() {
+            return Err(CaseError::EmptyAllowance);
+        }
+        Ok(Allowance {
+            class,
+            text: String::from(text),
+        })
+    }
+
+    /// The class it acknowledges.
+    pub fn class(&self) -> LeakClass {
+        self.class
+    }
+
+    /// The exact text it acknowledges.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+}
+
+/// Why [`leakage`] refused a case: every finding no allowance
+/// acknowledges, and every allowance that acknowledges no finding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeakRefusal {
+    /// The findings left, in the order [`findings`] gave them.
+    pub findings: Vec<Finding>,
+    /// The allowances that matched nothing, in their given order.
+    pub stale: Vec<Allowance>,
+}
+
+/// The hidden values the visible text must not hold (ADR-100, D4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Canaries {
+    lines: BTreeSet<String>,
+    by_prefix: BTreeMap<Vec<u8>, Vec<String>>,
+    commits: Vec<String>,
+    oracle_path: String,
+    oracle_name: String,
+    listed: Vec<String>,
+}
+
+impl Canaries {
+    /// The canaries of a case:
+    ///
+    /// - Canary lines (L8) from the patches (the fix's, the injection's and
+    ///   the oracle's, with full sides as the Git port gives them): the
+    ///   data of every after side, whatever its entry kind, split at `\n`;
+    ///   each line normalized: a line that is not UTF-8 is dropped (it
+    ///   holds a byte outside ASCII, so no text that passes L1 can hold
+    ///   it), spaces, tabs and CR at both ends are trimmed, runs of spaces
+    ///   and tabs are collapsed to one space, and every character outside
+    ///   ASCII is written `U+` and at least four uppercase hex digits, as
+    ///   L1 asks an author to write it. A normalized line is a canary
+    ///   line when it is at least [`MIN_FIX_LINE`] bytes long and the
+    ///   before side of the same change, normalized the same way, does not
+    ///   hold it as a line.
+    /// - The fix commits (L7), by their first [`MIN_HEX_RUN`] characters.
+    /// - The oracle's path and file name (L9).
+    /// - The listed texts (L10).
+    ///
+    /// Refused: an oracle path that fails the citation path rule, and a
+    /// listed text that is blank or not printable ASCII, as
+    /// [`crate::case::Hidden::new`] refuses them.
+    pub fn new(
+        patches: &[&Patch],
+        commits: &[CommitSha],
+        oracle_path: &str,
+        listed: &[String],
+    ) -> Result<Canaries, CaseError> {
+        check_oracle_path(oracle_path)?;
+        check_listed(listed)?;
+        let mut lines = BTreeSet::new();
+        for patch in patches {
+            for change in &patch.changes {
+                let Some(after) = &change.after else {
+                    continue;
+                };
+                let before: BTreeSet<String> = change
+                    .before
+                    .as_ref()
+                    .map(|entry| normalized_lines(&entry.data).collect())
+                    .unwrap_or_default();
+                for line in normalized_lines(&after.data) {
+                    if line.len() >= MIN_FIX_LINE && !before.contains(&line) {
+                        lines.insert(line);
+                    }
+                }
+            }
+        }
+        let mut by_prefix: BTreeMap<Vec<u8>, Vec<String>> = BTreeMap::new();
+        for line in &lines {
+            let prefix = Vec::from(&line.as_bytes()[..MIN_FIX_LINE]);
+            by_prefix.entry(prefix).or_default().push(line.clone());
+        }
+        let commits = commits
+            .iter()
+            .map(|sha| String::from(&sha.as_str()[..MIN_HEX_RUN]))
+            .collect();
+        let oracle_name = oracle_path.rsplit('/').next().unwrap_or(oracle_path);
+        Ok(Canaries {
+            lines,
+            by_prefix,
+            commits,
+            oracle_path: String::from(oracle_path),
+            oracle_name: String::from(oracle_name),
+            listed: Vec::from(listed),
+        })
+    }
+
+    /// The canary lines, ascending.
+    pub fn lines(&self) -> impl Iterator<Item = &str> {
+        self.lines.iter().map(String::as_str)
+    }
+}
+
+/// Every finding of rules L1 to L10 in the six texts, ordered by field (as
+/// in [`Field`]), then by offset; findings at one offset keep the order of
+/// the rules, L1 to L10 as [`LeakClass`] lists them.
+pub fn findings(text: &VisibleText<'_>, canaries: &Canaries) -> Vec<Finding> {
+    let mut all = Vec::new();
+    for (field, s) in text.fields() {
+        let mut found = Vec::new();
+        character(s, &mut found);
+        url(s, &mut found);
+        let forge = forge_host(s, &mut found);
+        host_like(s, &forge, &mut found);
+        reference(s, &mut found);
+        encoded(s, &mut found);
+        hidden_markup(s, &mut found);
+        hex_run(s, canaries, &mut found);
+        fix_line(s, canaries, &mut found);
+        oracle(s, canaries, &mut found);
+        listed(s, canaries, &mut found);
+        found.sort_by_key(|f| f.0);
+        all.extend(found.into_iter().map(|(offset, class, text)| Finding {
+            class,
+            field,
+            offset,
+            text,
+        }));
+    }
+    all
+}
+
+/// Passes when every finding is acknowledged and every allowance
+/// acknowledges at least one finding. An allowance acknowledges a finding
+/// when their classes are equal and its text equals the finding's text
+/// byte for byte.
+pub fn leakage(findings: &[Finding], allow: &[Allowance]) -> Result<(), LeakRefusal> {
+    let acknowledges =
+        |a: &Allowance, f: &Finding| a.class == f.class && a.text.as_str() == f.text.as_str();
+    let left: Vec<Finding> = findings
+        .iter()
+        .filter(|f| !allow.iter().any(|a| acknowledges(a, f)))
+        .cloned()
+        .collect();
+    let stale: Vec<Allowance> = allow
+        .iter()
+        .filter(|a| !findings.iter().any(|f| acknowledges(a, f)))
+        .cloned()
+        .collect();
+    if left.is_empty() && stale.is_empty() {
+        Ok(())
+    } else {
+        Err(LeakRefusal {
+            findings: left,
+            stale,
+        })
+    }
+}
+
+type Found = Vec<(usize, LeakClass, String)>;
+
+fn push(found: &mut Found, offset: usize, class: LeakClass, s: &str, end: usize) {
+    found.push((offset, class, String::from(&s[offset..end])));
+}
+
+/// Start offsets of every occurrence of `needle` in `hay` in ASCII case,
+/// overlapping ones included.
+fn find_ascii_case(hay: &[u8], needle: &[u8]) -> Vec<usize> {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return Vec::new();
+    }
+    (0..=hay.len() - needle.len())
+        .filter(|&i| hay[i..i + needle.len()].eq_ignore_ascii_case(needle))
+        .collect()
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn word_start(b: &[u8], i: usize) -> bool {
+    i == 0 || !is_word_byte(b[i - 1])
+}
+
+/// L1.
+fn character(s: &str, found: &mut Found) {
+    for (i, c) in s.char_indices() {
+        if !(c == '\n' || c == '\t' || (' '..='~').contains(&c)) {
+            push(found, i, LeakClass::Character, s, i + c.len_utf8());
+        }
+    }
+}
+
+/// L2.
+fn url(s: &str, found: &mut Found) {
+    let b = s.as_bytes();
+    for i in find_ascii_case(b, b"://") {
+        push(found, i, LeakClass::Url, s, i + 3);
+    }
+    for i in find_ascii_case(b, b"www.") {
+        push(found, i, LeakClass::Url, s, i + 4);
+    }
+}
+
+/// L3, forge hosts; returns their byte ranges.
+fn forge_host(s: &str, found: &mut Found) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for name in FORGE_HOSTS {
+        for i in find_ascii_case(s.as_bytes(), name.as_bytes()) {
+            push(found, i, LeakClass::ForgeHost, s, i + name.len());
+            ranges.push((i, i + name.len()));
+        }
+    }
+    ranges
+}
+
+/// L3, host-like tokens.
+fn host_like(s: &str, forge: &[(usize, usize)], found: &mut Found) {
+    let b = s.as_bytes();
+    for (slash, _) in b.iter().enumerate().filter(|(_, c)| **c == b'/') {
+        let mut start = slash;
+        while start > 0
+            && (b[start - 1].is_ascii_alphanumeric() || matches!(b[start - 1], b'.' | b'-'))
+        {
+            start -= 1;
+        }
+        let run = &s[start..slash];
+        let dotted = run.split('.').count() >= 2 && run.split('.').all(|part| !part.is_empty());
+        let overlaps = forge.iter().any(|&(a, z)| a < slash && start < z);
+        if dotted && !overlaps {
+            push(found, start, LeakClass::HostLike, s, slash + 1);
+        }
+    }
+}
+
+/// The end of the digit run that starts at `i`, or `None` when `b[i]` is
+/// not a digit.
+fn digits_end(b: &[u8], i: usize) -> Option<usize> {
+    if !b.get(i)?.is_ascii_digit() {
+        return None;
+    }
+    let mut end = i;
+    while end < b.len() && b[end].is_ascii_digit() {
+        end += 1;
+    }
+    Some(end)
+}
+
+/// The end of `phrase` matched at `i` in ASCII case, a space in it standing
+/// for one or more bytes of space, tab, `-` or `_`.
+fn phrase_end(b: &[u8], i: usize, phrase: &str) -> Option<usize> {
+    let mut at = i;
+    for (n, word) in phrase.split(' ').enumerate() {
+        if n > 0 {
+            let gap = at;
+            while at < b.len() && matches!(b[at], b' ' | b'\t' | b'-' | b'_') {
+                at += 1;
+            }
+            if at == gap {
+                return None;
+            }
+        }
+        let end = at + word.len();
+        if !b.get(at..end)?.eq_ignore_ascii_case(word.as_bytes()) {
+            return None;
+        }
+        at = end;
+    }
+    Some(at)
+}
+
+/// L4.
+fn reference(s: &str, found: &mut Found) {
+    let b = s.as_bytes();
+    for i in 0..b.len() {
+        if matches!(b[i], b'#' | b'!')
+            && let Some(end) = digits_end(b, i + 1)
+        {
+            push(found, i, LeakClass::Reference, s, end);
+        }
+        if !word_start(b, i) {
+            continue;
+        }
+        if b.get(i..i + 3)
+            .is_some_and(|w| w.eq_ignore_ascii_case(b"gh-"))
+            && let Some(end) = digits_end(b, i + 3)
+        {
+            push(found, i, LeakClass::Reference, s, end);
+        }
+        for phrase in REFERENCE_WORDS {
+            let Some(mut at) = phrase_end(b, i, phrase) else {
+                continue;
+            };
+            while at < b.len() && (matches!(b[at], b' ' | b'\t') || b[at].is_ascii_punctuation()) {
+                at += 1;
+            }
+            if let Some(end) = digits_end(b, at) {
+                push(found, i, LeakClass::Reference, s, end);
+            }
+        }
+    }
+}
+
+/// L5.
+fn encoded(s: &str, found: &mut Found) {
+    let b = s.as_bytes();
+    let alnum_end = |mut at: usize| {
+        while at < b.len() && b[at].is_ascii_alphanumeric() {
+            at += 1;
+        }
+        at
+    };
+    for i in 0..b.len() {
+        match b[i] {
+            b'&' if b.get(i + 1) == Some(&b'#') => {
+                let mut end = alnum_end(i + 2);
+                if b.get(end) == Some(&b';') {
+                    end += 1;
+                }
+                push(found, i, LeakClass::Encoded, s, end);
+            }
+            b'&' if b.get(i + 1).is_some_and(u8::is_ascii_alphabetic) => {
+                let end = alnum_end(i + 1);
+                if b.get(end) == Some(&b';') {
+                    push(found, i, LeakClass::Encoded, s, end + 1);
+                }
+            }
+            b'%' if b.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                && b.get(i + 2).is_some_and(u8::is_ascii_hexdigit) =>
+            {
+                push(found, i, LeakClass::Encoded, s, i + 3);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// L6.
+fn hidden_markup(s: &str, found: &mut Found) {
+    for i in find_ascii_case(s.as_bytes(), b"<!--") {
+        push(found, i, LeakClass::HiddenMarkup, s, i + 4);
+    }
+}
+
+/// L7.
+fn hex_run(s: &str, canaries: &Canaries, found: &mut Found) {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if !b[i].is_ascii_hexdigit() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && b[i].is_ascii_hexdigit() {
+            i += 1;
+        }
+        if i - start < MIN_HEX_RUN {
+            continue;
+        }
+        let run = &b[start..i];
+        let known = canaries
+            .commits
+            .iter()
+            .any(|prefix| !find_ascii_case(run, prefix.as_bytes()).is_empty());
+        let class = if known {
+            LeakClass::KnownCommit
+        } else {
+            LeakClass::HexRun
+        };
+        push(found, start, class, s, i);
+    }
+}
+
+/// L8.
+fn fix_line(s: &str, canaries: &Canaries, found: &mut Found) {
+    // The text with every run of spaces and tabs collapsed to one space,
+    // and the offset in `s` of every byte kept.
+    let mut norm = Vec::with_capacity(s.len());
+    let mut at = Vec::with_capacity(s.len());
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if matches!(b[i], b' ' | b'\t') {
+            norm.push(b' ');
+            at.push(i);
+            while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                i += 1;
+            }
+        } else {
+            norm.push(b[i]);
+            at.push(i);
+            i += 1;
+        }
+    }
+    for n in 0..norm.len().saturating_sub(MIN_FIX_LINE - 1) {
+        let Some(lines) = canaries.by_prefix.get(&norm[n..n + MIN_FIX_LINE]) else {
+            continue;
+        };
+        for line in lines {
+            if norm[n..].starts_with(line.as_bytes()) {
+                found.push((at[n], LeakClass::FixLine, line.clone()));
+            }
+        }
+    }
+}
+
+/// L9.
+fn oracle(s: &str, canaries: &Canaries, found: &mut Found) {
+    let b = s.as_bytes();
+    let path = canaries.oracle_path.as_bytes();
+    let paths = find_ascii_case(b, path);
+    for &i in &paths {
+        push(found, i, LeakClass::OraclePath, s, i + path.len());
+    }
+    let name = canaries.oracle_name.as_bytes();
+    for i in find_ascii_case(b, name) {
+        let inside = paths
+            .iter()
+            .any(|&p| p <= i && i + name.len() <= p + path.len());
+        if !inside {
+            push(found, i, LeakClass::OracleName, s, i + name.len());
+        }
+    }
+}
+
+/// L10.
+fn listed(s: &str, canaries: &Canaries, found: &mut Found) {
+    for text in &canaries.listed {
+        for i in find_ascii_case(s.as_bytes(), text.as_bytes()) {
+            push(found, i, LeakClass::Canary, s, i + text.len());
+        }
+    }
+}
+
+/// The lines of `data` as [`Canaries::new`] normalizes them; a line that is
+/// not UTF-8 is dropped.
+fn normalized_lines(data: &[u8]) -> impl Iterator<Item = String> + '_ {
+    data.split(|&b| b == b'\n')
+        .filter_map(|line| core::str::from_utf8(line).ok())
+        .map(normalize_line)
+}
+
+fn normalize_line(line: &str) -> String {
+    let trimmed = line.trim_matches(|c| matches!(c, ' ' | '\t' | '\r'));
+    let mut out = String::with_capacity(trimmed.len());
+    let mut in_gap = false;
+    for c in trimmed.chars() {
+        if matches!(c, ' ' | '\t') {
+            if !in_gap {
+                out.push(' ');
+            }
+            in_gap = true;
+            continue;
+        }
+        in_gap = false;
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            out.push_str(&alloc::format!("U+{:04X}", u32::from(c)));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::string::ToString;
+    use alloc::vec;
+
+    use super::*;
+    use crate::gate::CitationProblem;
+    use crate::patch::{Change, Entry, EntryKind};
+
+    const ORACLE: &str = "test/sum.test.js";
+
+    fn canaries() -> Canaries {
+        Canaries::new(&[], &[], ORACLE, &[]).expect("canaries")
+    }
+
+    fn text(body: &str) -> VisibleText<'_> {
+        VisibleText {
+            key: "sum-off-by-one",
+            title: "Total is short by one",
+            body,
+            name: "Ada Author",
+            email: "ada@example.invalid",
+            message: "Base of the case",
+        }
+    }
+
+    /// The findings of a body under `c`, as (class, offset, text).
+    fn scan_with(body: &str, c: &Canaries) -> Vec<(LeakClass, usize, String)> {
+        findings(&text(body), c)
+            .into_iter()
+            .map(|f| {
+                assert_eq!(f.field, Field::Body, "{f:?}");
+                (f.class, f.offset, f.text)
+            })
+            .collect()
+    }
+
+    fn scan(body: &str) -> Vec<(LeakClass, usize, String)> {
+        scan_with(body, &canaries())
+    }
+
+    fn classes(body: &str) -> Vec<LeakClass> {
+        scan(body).into_iter().map(|(class, _, _)| class).collect()
+    }
+
+    fn one(class: LeakClass, offset: usize, t: &str) -> Vec<(LeakClass, usize, String)> {
+        vec![(class, offset, t.to_string())]
+    }
+
+    fn file(data: &str) -> Option<Entry> {
+        Some(Entry {
+            kind: EntryKind::File,
+            data: data.as_bytes().to_vec(),
+        })
+    }
+
+    fn patch(changes: Vec<(&str, Option<Entry>, Option<Entry>)>) -> Patch {
+        Patch {
+            changes: changes
+                .into_iter()
+                .map(|(path, before, after)| Change {
+                    path: path.to_string(),
+                    before,
+                    after,
+                })
+                .collect(),
+            base_links: Vec::new(),
+        }
+    }
+
+    fn lines_of(patches: &[&Patch]) -> Vec<String> {
+        Canaries::new(patches, &[], ORACLE, &[])
+            .expect("canaries")
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn neutral_text_has_no_finding() {
+        assert_eq!(
+            scan("The total of 2 and 3 is 4.\nSteps: open the page."),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn non_ascii_is_refused_at_its_offset() {
+        for (body, offset, c) in [
+            ("a\u{200B}b", 1, "\u{200B}"),
+            ("a\u{00A0}b", 1, "\u{00A0}"),
+            ("see \u{FF03}12", 4, "\u{FF03}"),
+            ("a\u{2215}b", 1, "\u{2215}"),
+            ("end\u{FE52}", 3, "\u{FE52}"),
+            ("g\u{0456}thub", 1, "\u{0456}"),
+            ("\u{7F}", 0, "\u{7F}"),
+            ("a\u{0}b", 1, "\u{0}"),
+        ] {
+            assert_eq!(scan(body), one(LeakClass::Character, offset, c), "{body:?}");
+        }
+        // A look-alike breaks the forge name, and L1 refuses it.
+        let spoofed = classes("g\u{0456}thub.com/o/r");
+        assert!(spoofed.contains(&LeakClass::Character));
+        assert!(!spoofed.contains(&LeakClass::ForgeHost));
+        // One finding per character, each at its own byte offset.
+        assert_eq!(
+            classes("\u{e9}\u{e9}"),
+            vec![LeakClass::Character, LeakClass::Character]
+        );
+        assert_eq!(scan("\u{e9}\u{e9}")[1].1, 2);
+    }
+
+    #[test]
+    fn line_ends_and_tabs() {
+        assert_eq!(scan("a\rb"), one(LeakClass::Character, 1, "\r"));
+        assert_eq!(scan("a\r\nb"), one(LeakClass::Character, 1, "\r"));
+        assert_eq!(scan("a\tb\nc\n"), vec![]);
+    }
+
+    #[test]
+    fn urls_in_every_markdown_form() {
+        for body in [
+            "see https://x",
+            "HTTP://X",
+            "ftp://x",
+            "www.x",
+            "WWW.x",
+            "awww.x",
+            "```\nhttps://x\n```",
+            "`https://x`",
+            "<https://x>",
+            "[a](https://x)",
+            "[a]: https://x",
+        ] {
+            assert!(classes(body).contains(&LeakClass::Url), "{body:?}");
+        }
+        assert_eq!(scan("a https://x"), one(LeakClass::Url, 7, "://"));
+        assert_eq!(scan("a Www.x"), one(LeakClass::Url, 2, "Www."));
+        // Not L2: a scheme without `//`.
+        assert_eq!(scan("mailto:a"), vec![]);
+    }
+
+    #[test]
+    fn host_tokens() {
+        for name in [
+            "github.com",
+            "gitlab.com",
+            "bitbucket.org",
+            "codeberg.org",
+            "gitee.com",
+        ] {
+            assert_eq!(scan(name), one(LeakClass::ForgeHost, 0, name), "{name}");
+        }
+        for body in [
+            "github.com/o/r/pull/1",
+            "GitHub.COM/o/r",
+            "docs.github.com/x",
+            "see github.com.",
+            "github.community",
+            "a@gitlab.com",
+        ] {
+            let found = classes(body);
+            assert!(found.contains(&LeakClass::ForgeHost), "{body:?}");
+            assert!(!found.contains(&LeakClass::HostLike), "{body:?}");
+        }
+        assert_eq!(
+            scan("x GitHub.COM"),
+            one(LeakClass::ForgeHost, 2, "GitHub.COM")
+        );
+        assert_eq!(
+            scan("use lodash.debounce/index.js"),
+            one(LeakClass::HostLike, 4, "lodash.debounce/")
+        );
+        assert_eq!(scan("v1.2/"), one(LeakClass::HostLike, 0, "v1.2/"));
+        assert_eq!(scan("a.b-c.d/x"), one(LeakClass::HostLike, 0, "a.b-c.d/"));
+        for body in [
+            "github[.]com",
+            "example.com",
+            "example.com:8080/x",
+            "../x",
+            "./x",
+            "a..b/",
+            ".a/",
+            "a./",
+            "lib/sum.js",
+            "/",
+        ] {
+            assert_eq!(scan(body), vec![], "{body:?}");
+        }
+    }
+
+    #[test]
+    fn references_and_their_neighbours() {
+        for body in [
+            "#1",
+            "#123",
+            "#112233",
+            "step #1",
+            "GH-9",
+            "gh-9",
+            "!12",
+            "o/r#3",
+            "PR 12",
+            "pr12",
+            "Prs 3",
+            "pull 4",
+            "pulls 4",
+            "pull request #12",
+            "Pull Request 12",
+            "pull-request 12",
+            "pull_request 12",
+            "pull requests 3",
+            "merge  request 4",
+            "merge\trequests 4",
+            "MR 5",
+            "mrs 5",
+            "issue 4",
+            "issues 3",
+            "Fixes: 12",
+            "fix-12",
+            "fix_12",
+            "fixed 1",
+            "close 2",
+            "closes 2",
+            "closed by commit 1234567",
+            "commits 7",
+            "resolve 1",
+            "resolves (12",
+            "Resolved: #12",
+            "x.fix 1",
+        ] {
+            assert!(classes(body).contains(&LeakClass::Reference), "{body:?}");
+        }
+        assert_eq!(scan("see PR 12."), one(LeakClass::Reference, 4, "PR 12"));
+        assert_eq!(scan("a !12"), one(LeakClass::Reference, 2, "!12"));
+        assert_eq!(scan("a gh-34"), one(LeakClass::Reference, 2, "gh-34"));
+        for body in [
+            "step 1",
+            "v1.2.3",
+            "100%",
+            "x != 1",
+            "prefix 12",
+            "hotfix 12",
+            "ugh-1",
+            "fixed.\n1. Open the page",
+            "bug 12",
+            "ticket 12",
+            "ABC-123",
+            "pullrequest 12",
+            "issue: the count is 3",
+            "#",
+            "! 1",
+            "# 1. Steps",
+            "my_fix 12",
+            "v2fix 3",
+        ] {
+            assert_eq!(scan(body), vec![], "{body:?}");
+        }
+    }
+
+    #[test]
+    fn encoded_forms_and_allowances() {
+        assert!(scan("a&#47;b").contains(&(LeakClass::Encoded, 1, "&#47;".to_string())));
+        assert_eq!(scan("a&#x2F;b"), one(LeakClass::Encoded, 1, "&#x2F;"));
+        assert_eq!(scan("a&#x2Fb"), one(LeakClass::Encoded, 1, "&#x2Fb"));
+        assert_eq!(scan("a&sol;b"), one(LeakClass::Encoded, 1, "&sol;"));
+        assert_eq!(scan("&frac12;"), one(LeakClass::Encoded, 0, "&frac12;"));
+        assert_eq!(scan("a%2Fb"), one(LeakClass::Encoded, 1, "%2F"));
+        for body in ["&amp", "& x;", "&1;", "100%", "%g1", "%2", "50 %"] {
+            assert_eq!(scan(body), vec![], "{body:?}");
+        }
+        let found = findings(&text("printf(\"%2d\")"), &canaries());
+        assert_eq!(found.len(), 1);
+        assert!(leakage(&found, &[]).is_err());
+        let allow = Allowance::new(LeakClass::Encoded, "%2d").expect("allowable");
+        assert_eq!(leakage(&found, &[allow]), Ok(()));
+        assert_eq!(
+            Allowance::new(LeakClass::Url, "%2d"),
+            Err(CaseError::HardClassAllowed(LeakClass::Url))
+        );
+    }
+
+    #[test]
+    fn html_comment_is_refused() {
+        assert_eq!(
+            scan("a <!-- b -->"),
+            one(LeakClass::HiddenMarkup, 2, "<!--")
+        );
+        assert_eq!(
+            Allowance::new(LeakClass::HiddenMarkup, "<!--"),
+            Err(CaseError::HardClassAllowed(LeakClass::HiddenMarkup))
+        );
+    }
+
+    #[test]
+    fn hex_runs_and_known_commits() {
+        assert_eq!(scan("ff00aa"), vec![]);
+        assert_eq!(scan("ff00aa1"), one(LeakClass::HexRun, 0, "ff00aa1"));
+        assert_eq!(scan("1234567"), one(LeakClass::HexRun, 0, "1234567"));
+        assert_eq!(scan("x ABCDEF0"), one(LeakClass::HexRun, 2, "ABCDEF0"));
+        assert_eq!(scan("acceded"), one(LeakClass::HexRun, 0, "acceded"));
+        let fix = CommitSha::parse(&("abc1234def".to_string() + &"0".repeat(30))).expect("sha");
+        let c = Canaries::new(&[], &[fix], ORACLE, &[]).expect("canaries");
+        assert_eq!(
+            scan_with("0xabc1234", &c),
+            one(LeakClass::KnownCommit, 2, "abc1234")
+        );
+        assert_eq!(
+            scan_with("at 99ABC1234DE", &c),
+            one(LeakClass::KnownCommit, 3, "99ABC1234DE")
+        );
+        // A later part of the id alone is a hex run.
+        assert_eq!(
+            scan_with("c1234de", &c),
+            one(LeakClass::HexRun, 0, "c1234de")
+        );
+        assert_eq!(scan_with("abc123", &c), vec![]);
+        assert_eq!(
+            Allowance::new(LeakClass::KnownCommit, "abc1234"),
+            Err(CaseError::HardClassAllowed(LeakClass::KnownCommit))
+        );
+    }
+
+    #[test]
+    fn fix_line_threshold_and_whitespace() {
+        let sixteen = "const s = a + b;";
+        let fifteen = "const s = a +b;";
+        assert_eq!(
+            (sixteen.len(), fifteen.len()),
+            (MIN_FIX_LINE, MIN_FIX_LINE - 1)
+        );
+        let fix = patch(vec![(
+            "lib/sum.js",
+            None,
+            file("  const   s = a + b;  \n\tconst s = a +b;\n"),
+        )]);
+        assert_eq!(lines_of(&[&fix]), vec![sixteen.to_string()]);
+        let c = Canaries::new(&[&fix], &[], ORACLE, &[]).expect("canaries");
+        assert_eq!(
+            scan_with("x const s = a + b; y", &c),
+            one(LeakClass::FixLine, 2, sixteen)
+        );
+        assert_eq!(
+            scan_with("x const\ts\t=  a + b;", &c),
+            one(LeakClass::FixLine, 2, sixteen)
+        );
+        assert_eq!(scan_with("const s = a+b;;;;", &c), vec![]);
+        assert_eq!(scan_with("const s = a +b;", &c), vec![]);
+        assert_eq!(scan_with("const s = a\n+ b;", &c), vec![]);
+        // A line the before side already holds, in any indentation, is no
+        // canary.
+        let edit = patch(vec![(
+            "lib/sum.js",
+            file("\t\tconst s = a + b;\n"),
+            file("const s = a + b;\nconst other = 1 + 2;\n"),
+        )]);
+        assert_eq!(lines_of(&[&edit]), vec!["const other = 1 + 2;".to_string()]);
+        // CR at the end is trimmed; a character outside ASCII is written
+        // as L1 asks.
+        let crlf = patch(vec![("a.js", None, file("const s = a + b;\r\n"))]);
+        assert_eq!(lines_of(&[&crlf]), vec![sixteen.to_string()]);
+        let accent = patch(vec![("a.js", None, file("name = \"Zo\u{eb}\";"))]);
+        assert_eq!(
+            lines_of(&[&accent]),
+            vec!["name = \"ZoU+00EB\";".to_string()]
+        );
+        let c = Canaries::new(&[&accent], &[], ORACLE, &[]).expect("canaries");
+        assert_eq!(
+            classes_with("name = \"ZoU+00EB\";", &c),
+            vec![LeakClass::FixLine]
+        );
+        // Not UTF-8: dropped. Deleted: no after side. A symlink's target
+        // is data like any other.
+        let raw = Patch {
+            changes: vec![Change {
+                path: "bin.dat".to_string(),
+                before: None,
+                after: Some(Entry {
+                    kind: EntryKind::File,
+                    data: core::iter::once(0xFFu8)
+                        .chain(core::iter::repeat_n(b'x', 20))
+                        .collect(),
+                }),
+            }],
+            base_links: Vec::new(),
+        };
+        assert_eq!(lines_of(&[&raw]), Vec::<String>::new());
+        let gone = patch(vec![("lib/sum.js", file("const s = a + b - 1;\n"), None)]);
+        assert_eq!(lines_of(&[&gone]), Vec::<String>::new());
+        let link = patch(vec![(
+            "lib/link",
+            None,
+            Some(Entry {
+                kind: EntryKind::Symlink,
+                data: b"../vendor/sum/index.js".to_vec(),
+            }),
+        )]);
+        assert_eq!(
+            lines_of(&[&link]),
+            vec!["../vendor/sum/index.js".to_string()]
+        );
+        // Every patch counts.
+        let oracle = patch(vec![(ORACLE, None, file("expect(sum(2, 3)).toBe(5);\n"))]);
+        assert_eq!(
+            lines_of(&[&fix, &oracle]),
+            vec![
+                sixteen.to_string(),
+                "expect(sum(2, 3)).toBe(5);".to_string()
+            ]
+        );
+        // An acknowledged fix line passes.
+        let c = Canaries::new(&[&fix], &[], ORACLE, &[]).expect("canaries");
+        let found = findings(&text("const s = a + b;"), &c);
+        let allow = Allowance::new(LeakClass::FixLine, sixteen).expect("allowable");
+        assert_eq!(leakage(&found, &[allow]), Ok(()));
+    }
+
+    fn classes_with(body: &str, c: &Canaries) -> Vec<LeakClass> {
+        scan_with(body, c)
+            .into_iter()
+            .map(|(class, _, _)| class)
+            .collect()
+    }
+
+    #[test]
+    fn oracle_names() {
+        assert_eq!(
+            scan("see test/sum.test.js"),
+            one(LeakClass::OraclePath, 4, ORACLE)
+        );
+        assert_eq!(
+            scan("see TEST/Sum.Test.JS"),
+            one(LeakClass::OraclePath, 4, "TEST/Sum.Test.JS")
+        );
+        assert_eq!(
+            scan("see sum.test.js"),
+            one(LeakClass::OracleName, 4, "sum.test.js")
+        );
+        assert_eq!(scan("see sum.test"), vec![]);
+        let root = Canaries::new(&[], &[], "sum.test.js", &[]).expect("canaries");
+        assert_eq!(
+            scan_with("sum.test.js", &root),
+            one(LeakClass::OraclePath, 0, "sum.test.js")
+        );
+        assert_eq!(
+            Allowance::new(LeakClass::OraclePath, ORACLE),
+            Err(CaseError::HardClassAllowed(LeakClass::OraclePath))
+        );
+        let found = findings(&text("see sum.test.js"), &canaries());
+        let allow = Allowance::new(LeakClass::OracleName, "sum.test.js").expect("allowable");
+        assert_eq!(leakage(&found, &[allow]), Ok(()));
+        assert_eq!(
+            Canaries::new(&[], &[], "/test/sum.test.js", &[]),
+            Err(CaseError::OraclePath(CitationProblem::AbsolutePath))
+        );
+    }
+
+    #[test]
+    fn stale_allowance_is_refused() {
+        let stale = Allowance::new(LeakClass::HexRun, "deadbeef0").expect("allowable");
+        assert_eq!(
+            leakage(&[], core::slice::from_ref(&stale)),
+            Err(LeakRefusal {
+                findings: Vec::new(),
+                stale: vec![stale],
+            })
+        );
+        // The right text under another class acknowledges nothing.
+        let found = findings(&text("deadbeef0"), &canaries());
+        let wrong = Allowance::new(LeakClass::Encoded, "deadbeef0").expect("allowable");
+        assert_eq!(
+            leakage(&found, core::slice::from_ref(&wrong)),
+            Err(LeakRefusal {
+                findings: found.clone(),
+                stale: vec![wrong],
+            })
+        );
+        // The same class with another text acknowledges nothing either.
+        let other = Allowance::new(LeakClass::HexRun, "deadbeef").expect("allowable");
+        assert_eq!(
+            leakage(&found, core::slice::from_ref(&other)),
+            Err(LeakRefusal {
+                findings: found.clone(),
+                stale: vec![other],
+            })
+        );
+        assert_eq!(
+            Allowance::new(LeakClass::HexRun, ""),
+            Err(CaseError::EmptyAllowance)
+        );
+        let ok = Allowance::new(LeakClass::HexRun, "deadbeef0").expect("allowable");
+        assert_eq!((ok.class(), ok.text()), (LeakClass::HexRun, "deadbeef0"));
+    }
+
+    #[test]
+    fn listed_canaries() {
+        let listed = vec!["acme/widgets".to_string()];
+        let c = Canaries::new(&[], &[], ORACLE, &listed).expect("canaries");
+        assert_eq!(
+            scan_with("from ACME/Widgets", &c),
+            one(LeakClass::Canary, 5, "ACME/Widgets")
+        );
+        assert_eq!(
+            Allowance::new(LeakClass::Canary, "ACME/Widgets"),
+            Err(CaseError::HardClassAllowed(LeakClass::Canary))
+        );
+        let bad = |t: &str| Canaries::new(&[], &[], ORACLE, &[t.to_string()]);
+        assert_eq!(bad(" "), Err(CaseError::BlankCanary { index: 0 }));
+        assert_eq!(
+            bad("\u{e9}t\u{e9}"),
+            Err(CaseError::CanaryNotPrintable { index: 0 })
+        );
+        assert_eq!(bad("a\tb"), Err(CaseError::CanaryNotPrintable { index: 0 }));
+    }
+
+    #[test]
+    fn allowable_classes() {
+        let all = [
+            LeakClass::Character,
+            LeakClass::Url,
+            LeakClass::ForgeHost,
+            LeakClass::HostLike,
+            LeakClass::Reference,
+            LeakClass::Encoded,
+            LeakClass::HiddenMarkup,
+            LeakClass::HexRun,
+            LeakClass::KnownCommit,
+            LeakClass::FixLine,
+            LeakClass::OraclePath,
+            LeakClass::OracleName,
+            LeakClass::Canary,
+        ];
+        let allowable: Vec<LeakClass> = all.into_iter().filter(|c| c.allowable()).collect();
+        assert_eq!(
+            allowable,
+            vec![
+                LeakClass::HostLike,
+                LeakClass::Encoded,
+                LeakClass::HexRun,
+                LeakClass::FixLine,
+                LeakClass::OracleName
+            ]
+        );
+    }
+
+    #[test]
+    fn every_visible_text_is_scanned() {
+        let c = canaries();
+        let clean = text("");
+        assert_eq!(findings(&clean, &c), vec![]);
+        let cases: [(Field, VisibleText<'_>); 6] = [
+            (
+                Field::Key,
+                VisibleText {
+                    key: "pr-12",
+                    ..clean
+                },
+            ),
+            (
+                Field::Title,
+                VisibleText {
+                    title: "pr-12",
+                    ..clean
+                },
+            ),
+            (
+                Field::Body,
+                VisibleText {
+                    body: "pr-12",
+                    ..clean
+                },
+            ),
+            (
+                Field::CommitName,
+                VisibleText {
+                    name: "pr-12",
+                    ..clean
+                },
+            ),
+            (
+                Field::CommitEmail,
+                VisibleText {
+                    email: "pr-12",
+                    ..clean
+                },
+            ),
+            (
+                Field::CommitMessage,
+                VisibleText {
+                    message: "pr-12",
+                    ..clean
+                },
+            ),
+        ];
+        for (field, t) in cases {
+            assert_eq!(
+                findings(&t, &c),
+                vec![Finding {
+                    class: LeakClass::Reference,
+                    field,
+                    offset: 0,
+                    text: "pr-12".to_string(),
+                }],
+                "{field:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn findings_are_ordered() {
+        // Rule order would give the URL first; offsets order them.
+        assert_eq!(
+            classes("#1 www.x"),
+            vec![LeakClass::Reference, LeakClass::Url]
+        );
+        assert_eq!(
+            classes("&#47;"),
+            vec![LeakClass::Encoded, LeakClass::Reference]
+        );
+        // At one offset, in rule order: L4 before L10.
+        let listed = ["#12".to_string()];
+        let c = Canaries::new(&[], &[], ORACLE, &listed).expect("canaries");
+        assert_eq!(
+            classes_with("#12", &c),
+            vec![LeakClass::Reference, LeakClass::Canary]
+        );
+        // By field first.
+        let t = VisibleText {
+            title: "www.x",
+            message: "#1",
+            ..text("")
+        };
+        let fields: Vec<Field> = findings(&t, &canaries())
+            .into_iter()
+            .map(|f| f.field)
+            .collect();
+        assert_eq!(fields, vec![Field::Title, Field::CommitMessage]);
+    }
+
+    #[test]
+    fn leakage_refuses_what_is_not_acknowledged() {
+        let found = findings(&text("ff00aa1 and #3"), &canaries());
+        let allow = Allowance::new(LeakClass::HexRun, "ff00aa1").expect("allowable");
+        let refusal = leakage(&found, core::slice::from_ref(&allow)).expect_err("refused");
+        assert_eq!(refusal.stale, Vec::new());
+        assert_eq!(
+            refusal
+                .findings
+                .iter()
+                .map(|f| (f.class, f.text.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(LeakClass::Reference, "#3")]
+        );
+        assert_eq!(leakage(&[], &[]), Ok(()));
+    }
+}

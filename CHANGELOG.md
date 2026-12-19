@@ -3231,6 +3231,22 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `NODE_OPTIONS=--unhandled-rejections=warn` each refused by its rule;
   the configuration without the guard pinned `Ready`, the hazard #349
   closes).
+- The case model and the leakage rules (ADR-100 D2 to D4, #16 part 2):
+  `boneli_domain::case` with `CaseId` (1 to 64 bytes of `[a-z0-9-]`,
+  starting and ending with `[a-z0-9]`), `CaseSet`, `Category`, `Date`
+  (`YYYY-MM-DD`, proleptic Gregorian), `CaseKind`, `TruthSpan`,
+  `CommitText`, `Visible` (the ticket's key is the case id; title at most
+  256 bytes and not blank, body at most 65,536 bytes), `Probe` and
+  `Hidden`, and `boneli_domain::case_text` with the rules L1 to L10 over
+  the ticket's key, title and body and the base commit's name, email and
+  message (`findings`, `leakage`, `Allowance`, `Canaries`): characters
+  outside printable ASCII, `\n` and `\t`; URLs; forge hosts and host-like
+  tokens; issue, pull and commit references; entity and percent
+  encodings; HTML comments; hex runs of 7 or more and the fix commits'
+  short ids; lines of the fix, the injection and the oracle of 16 bytes
+  or more; the oracle's path and file name; the author's listed
+  canaries. Allowances acknowledge findings of the five allowable classes
+  by exact text, and an allowance that acknowledges nothing is refused.
 
 ### Changed
 
