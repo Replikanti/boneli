@@ -667,8 +667,8 @@
    "state": "pr-review",
    "owner": "711cd172",
    "pr": 369,
-   "note": "PR 5 #369 review run 2 + QA recheck",
-   "updated_at": "2026-12-19T12:18:50+00:00",
+   "note": "PR 5 #369 fix round 2 running; QA ship-it; review run 3 next (last)",
+   "updated_at": "2026-12-19T13:49:50+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -4043,14 +4043,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T21:43:39+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "cd2ea30c",
-   "note": "PR 4 of 7 merged (#361, closed #11); PR 5 (boneli run, M0 on Documenso) next"
-  },
-  {
    "at": "2026-12-18T22:06:37+00:00",
    "issue": 15,
    "from": "implementing",
@@ -4441,6 +4433,14 @@
    "to": "claimed",
    "by": "e12f4496",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-19T13:49:50+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 5 #369 fix round 2 running; QA ship-it; review run 3 next (last)"
   }
  ],
  "open": [
@@ -4475,7 +4475,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T13:37:21+00:00",
+ "updated_at": "2026-12-19T13:49:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
