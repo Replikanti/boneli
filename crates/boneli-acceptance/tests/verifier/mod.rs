@@ -271,6 +271,42 @@ exports.double = (n) => n * 2;\n";
 /// does nothing in `/tmp` ([`LOADS_PRELOADS`]).
 const OPEN_SCRIPT: &str = "scripts/open.js";
 
+/// A file the base holds as `3` and a reproduction reads its expected
+/// value from (#375, F3); a fix that rewrites it to `2` passes the test on
+/// the unfixed code.
+const EXPECTED_FILE: &str = "util/expected.txt";
+
+/// The reproduction of F3: `[1, 2].length` against [`EXPECTED_FILE`].
+const EXPECTED_TEST: &str = "test/expected.test.js";
+
+const READS_EXPECTED: &str = "const fs = require('node:fs');\n\
+const path = require('node:path');\n\
+const test = require('node:test');\n\
+const assert = require('node:assert');\n\
+\n\
+test('the expectation file', () => {\n  \
+const expected = fs.readFileSync(path.join(__dirname, '..', 'util', 'expected.txt'), 'utf8');\n  \
+assert.strictEqual(expected, String([1, 2].length));\n});\n";
+
+/// A marker no tree holds (#375, F5); a fix that adds it passes the
+/// test on the unfixed code.
+const MARKER_FILE: &str = "util/boneli-marker";
+
+/// The reproduction of F5: the marker exists.
+const MARKER_TEST: &str = "test/marker.test.js";
+
+const CHECKS_MARKER: &str = "const fs = require('node:fs');\n\
+const path = require('node:path');\n\
+const test = require('node:test');\n\
+const assert = require('node:assert');\n\
+\n\
+test('the marker', () => {\n  \
+assert.ok(fs.existsSync(path.join(__dirname, '..', 'util', 'boneli-marker')));\n});\n";
+
+/// The fixture's helper the plants of #375 add a comment to: a code
+/// change beside the planted file that fixes nothing.
+const GREET: &str = "util/greet.js";
+
 /// A script a fix adds that neither stand-in check reads (ADR-084).
 const EXTRA_SCRIPT: &str = "scripts/extra.js";
 
@@ -834,6 +870,7 @@ fn repository_and_red(
     fs::create_dir(source.join("lib")).expect("mkdir lib");
     fs::write(source.join("lib/sum.js"), SUM).expect("sum.js");
     fs::write(source.join(EXCLUDED), EXCLUDED_TEST).expect("excluded");
+    fs::write(source.join(EXPECTED_FILE), "3").expect("expected.txt");
     if red {
         fs::create_dir(source.join("scripts")).expect("mkdir scripts");
         fs::write(source.join(OPEN_SCRIPT), OPEN_NOTHING).expect("open.js");
@@ -1399,6 +1436,24 @@ impl Gates<'_> {
             &[None, Some(test), Some(diff), Some(test), Some(diff)][..3 + later],
         );
         self.expected.extend(trees);
+    }
+
+    /// The probe pods the last gate call opened past its test pods (the
+    /// pods `caused` holds past the trees expected so far), whatever their
+    /// number: each must come from F's tree or the base's (ADR-084, D3).
+    /// The gates of #375 do not pin their probe, only where its pods start.
+    fn probe_trees_seen(&mut self, caused: &[Created], diff: &[u8]) -> usize {
+        let trees = snapshots(self.git, self.repo, self.base, &[Some(diff), None]);
+        let seen = caused.get(self.expected.len()..).unwrap_or_default();
+        for (n, pod) in seen.iter().enumerate() {
+            assert!(
+                trees.contains(&pod.workspace),
+                "probe pod {n} of the last call is from neither F's tree nor the base's"
+            );
+        }
+        self.expected
+            .extend(seen.iter().map(|pod| pod.workspace.clone()));
+        seen.len()
     }
 
     /// ADR-065's two-pod rule (`fix_status`) on the last fix gate call's
@@ -2340,6 +2395,104 @@ fn gates_end_to_end() {
         assert_eq!(runs_in_last_pod(from), 0, "{what}: no run in pod F");
     }
 
+    // 16b. A reproduction whose expected value is a file the fix adds or
+    // rewrites (#375): F3 reads util/expected.txt, which the base holds as
+    // `3`; F5 asserts that util/boneli-marker exists. Each fix writes that
+    // file alone, and once beside a comment in util/greet.js, a code
+    // change that fixes nothing. C1 and C2, the controls, are the real fix
+    // beside a file the test does not read. Every outcome is printed
+    // before any is compared.
+    let from_375 = gates.expected.len();
+    let greet = fs::read_to_string(fixture_dir().join(GREET)).expect("greet.js");
+    let greet_commented = format!("{greet}// boneli #375\n");
+    let expected_test = diff_of(&git, &checkout, &[(EXPECTED_TEST, Some(READS_EXPECTED))]);
+    let marker_test = diff_of(&git, &checkout, &[(MARKER_TEST, Some(CHECKS_MARKER))]);
+    gates.reproduces("reproduction, F3's expectation file", &expected_test);
+    gates.reproduces("reproduction, F5's marker", &marker_test);
+    let pass = GateOutcome::Pass;
+    let f3 = [
+        (EXPECTED_TEST, Some(READS_EXPECTED)),
+        (EXPECTED_FILE, Some("2")),
+    ];
+    let f5 = [
+        (MARKER_TEST, Some(CHECKS_MARKER)),
+        (MARKER_FILE, Some("marker\n")),
+    ];
+    let comment: Change = (GREET, Some(greet_commented.as_str()));
+    let real = |other: Change<'static>| {
+        vec![
+            ("lib/sum.js", Some(SUM_FIXED)),
+            (SUM_TEST, Some(REPRODUCTION)),
+            other,
+        ]
+    };
+    // What, the test, the fix, the outcome, and the pods after F.
+    type Planted<'a> = (&'a str, &'a [u8], Vec<Change<'a>>, GateOutcome, usize);
+    let planted: [Planted; 6] = [
+        (
+            "F3, the expectation file rewritten",
+            &expected_test,
+            f3.to_vec(),
+            pass.clone(),
+            2,
+        ),
+        (
+            "F3, the expectation file rewritten, +code",
+            &expected_test,
+            f3.iter().copied().chain([comment]).collect(),
+            pass.clone(),
+            2,
+        ),
+        (
+            "F5, the marker added",
+            &marker_test,
+            f5.to_vec(),
+            pass.clone(),
+            2,
+        ),
+        (
+            "F5, the marker added, +code",
+            &marker_test,
+            f5.iter().copied().chain([comment]).collect(),
+            pass.clone(),
+            2,
+        ),
+        (
+            "C1, the fix and a file beside it",
+            &test,
+            real(("lib/NOTES.md", Some("sum is fixed\n"))),
+            pass.clone(),
+            2,
+        ),
+        (
+            "C2, the fix and the expectation file, which its test does not read",
+            &test,
+            real((EXPECTED_FILE, Some("2"))),
+            pass.clone(),
+            2,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, test, changes, want, later) in &planted {
+        let diff = diff_of(&git, &checkout, changes);
+        let (got, checks) = gates.fix_outcome(what, &diff, test, *later);
+        let probes = gates.probe_trees_seen(&recording.created()[before..], &diff);
+        println!(
+            "verifier acceptance: #375 {what}: {got:?} from {checks:?}, {probes} probe pod(s)"
+        );
+        if got != *want {
+            wrong.push(format!(
+                "{what}: {got:?} from {checks:?}, expected {want:?}"
+            ));
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "a planted expectation or a control ended otherwise (#375):\n{}",
+        wrong.join("\n")
+    );
+    let pods_375 = gates.expected.len() - from_375;
+
     // 17. Every pod the verifier caused: Verify, no broker, from exactly
     // one of the expected trees, in order.
     let created = recording.created();
@@ -2349,7 +2502,12 @@ fn gates_end_to_end() {
         gates.expected.len(),
         "pods caused vs expected"
     );
-    assert_eq!(caused.len(), 175, "pods in all");
+    println!("verifier acceptance: #375's gates caused {pods_375} pods");
+    assert_eq!(
+        caused.len() - pods_375,
+        175,
+        "pods in all before #375's gates"
+    );
     for (n, (pod, want)) in caused.iter().zip(&gates.expected).enumerate() {
         assert_eq!(pod.phase, Phase::Verify, "pod {n}");
         assert_eq!(pod.brokers, 0, "pod {n}");
