@@ -3771,16 +3771,16 @@
    "title": "fix(gates): an unwritten vitest snapshot must not read as an assertion failure",
    "epic": null,
    "order": 148,
-   "state": "pr-review",
-   "owner": "8cc1f5d0",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 383,
    "note": "PR #376 open",
-   "updated_at": "2026-12-19T03:24:35+00:00",
+   "updated_at": "2026-12-19T16:32:34+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -3949,7 +3949,7 @@
    "title": "fix(gates): a reproduction whose expectation comes from a non-code file the fix adds or rewrites",
    "epic": null,
    "order": 155,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3958,7 +3958,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-19T02:44:09+00:00",
+   "updated_at": "2026-12-19T16:32:38+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -4042,22 +4042,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T22:53:53+00:00",
-   "issue": 16,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "aaca5fc2",
-   "note": "PR 1 of 6 merged (#366, ADR-100); PR 2 next"
-  },
-  {
-   "at": "2026-12-18T22:56:19+00:00",
-   "issue": 368,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-18T22:56:19+00:00",
    "issue": 347,
@@ -4441,6 +4425,22 @@
    "to": "implementing",
    "by": "e12f4496",
    "note": null
+  },
+  {
+   "at": "2026-12-19T16:32:34+00:00",
+   "issue": 354,
+   "from": "pr-review",
+   "to": "done",
+   "by": "8cc1f5d0",
+   "note": null
+  },
+  {
+   "at": "2026-12-19T16:32:38+00:00",
+   "issue": 375,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4465,7 +4465,6 @@
   338,
   339,
   349,
-  354,
   359,
   360,
   373,
@@ -4475,7 +4474,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T16:32:01+00:00",
+ "updated_at": "2026-12-19T16:32:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
