@@ -159,9 +159,14 @@ fn refusal(key: impl Into<String>, detail: &str) -> Refusal {
     }
 }
 
+/// A key the format does not know, in document order, named as
+/// [`crate::shown`] shows it.
 fn known(table: &Table, prefix: &str, allowed: &[&str]) -> Result<(), Refusal> {
     match table.keys().find(|key| !allowed.contains(key)) {
-        Some(key) => Err(refusal(format!("{prefix}.{key}"), "unknown key")),
+        Some(key) => Err(refusal(
+            format!("{prefix}.{}", crate::shown(key.as_bytes())),
+            "unknown key",
+        )),
         None => Ok(()),
     }
 }

@@ -284,7 +284,7 @@ fn vacuous_fixture_hooks_are_violations() {
 #[test]
 fn vacuous_cases_hooks_are_violations() {
     let rows = cases_fixture_violations();
-    assert_eq!(rows.len(), 7);
+    assert_eq!(rows.len(), 8);
     for (bug, clause, result) in rows {
         let violation = result.expect_err("a vacuous fixture must not pass");
         assert_eq!(

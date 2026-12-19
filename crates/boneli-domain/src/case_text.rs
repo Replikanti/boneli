@@ -1761,9 +1761,10 @@ mod tests {
     #[test]
     fn oracle_path_with_a_space_run_matches_only_as_written() {
         // `Hidden::new` refuses a run of spaces inside a component (ADR-100,
-        // D2), so no oracle path holds one and L9's matches as written
-        // cover every spelling with single spaces; one space between two
-        // words of a component is matched as written.
+        // D2), so no oracle path holds one. L9 matches as written: one
+        // space between two words of a component is matched, and a text
+        // that writes two spaces there gives no finding (a miss ADR-100
+        // D3 lists).
         let refused = Hidden::new(
             CaseSet::A,
             Category::Code,

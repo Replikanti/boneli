@@ -60,10 +60,14 @@ fn join(prefix: &str, key: &str) -> String {
     }
 }
 
-/// A key the format does not know, in document order.
+/// A key the format does not know, in document order, named as
+/// [`crate::shown`] shows it.
 fn known(table: &Table, prefix: &str, allowed: &[&str]) -> Result<(), KeyProblem> {
     match table.keys().find(|key| !allowed.contains(key)) {
-        Some(key) => Err(problem(join(prefix, key), "unknown key")),
+        Some(key) => Err(problem(
+            join(prefix, &crate::shown(key.as_bytes())),
+            "unknown key",
+        )),
         None => Ok(()),
     }
 }
@@ -138,9 +142,12 @@ fn line_number(value: &Value, key: &str) -> Result<u32, KeyProblem> {
 }
 
 /// Reads `case.toml`'s bytes, in this order: the size, the TOML syntax,
-/// the top-level keys, `format`, then each key's type in the order of
-/// [`CaseText`]'s fields, each table's keys before its values. The rules
-/// on the values are [`CaseText::assemble_as`]'s, after this.
+/// the top-level keys, `format`, then each key's type in this order:
+/// `id`, `set`, `category`, `kind`, `[ticket]`, `[base]`, `[replica]`
+/// with its file name rule, `[oracle]` with its file name rule,
+/// `fix_commits`, `fixed_on`, `[[truth]]`, `[leakage]`, `[[probe]]`; each
+/// table's keys before its values. The rules on the values are
+/// [`CaseText::assemble_as`]'s, after this.
 pub fn decode(bytes: &[u8]) -> Result<CaseFile, Refusal> {
     if bytes.len() > MAX_CASE_TOML {
         return Err(Refusal::of(problem(

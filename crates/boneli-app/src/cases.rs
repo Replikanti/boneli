@@ -180,9 +180,12 @@ impl fmt::Display for CasesError {
 
 /// A set of benchmark cases (ADR-100, D5).
 pub trait Cases {
-    /// Every case id in the set, in ascending byte order. A stored name
-    /// that is no case id, or a node that is not a case, is
-    /// [`CasesError::Invalid`]: nothing in the set is skipped.
+    /// Every case id in the set, in ascending byte order. Which stored
+    /// names are the set's is the adapter's format: a name of the set
+    /// that is no case id, or one that holds no case, is
+    /// [`CasesError::Invalid`], so nothing of the set is skipped. An
+    /// adapter may keep names outside the set (the file adapter: a root
+    /// entry whose name starts with `.`), which `ids` never lists.
     fn ids(&self) -> Result<Vec<CaseId>, CasesError>;
 
     /// The case stored under `id`, read whole: every source, its stamp
