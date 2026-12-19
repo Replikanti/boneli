@@ -290,7 +290,8 @@ autovacuum; the shipped replicas stay green with it off (Measured).
    so a bound for every configuration is follow-up #357. Closed by
    ADR-103 (#357): a configuration with a declared server is refused at
    load when its run pods' `tmp_bytes` is above 9 GiB, below the least
-   `/tmp` that reaches the threshold on PostgreSQL 15 to 19.
+   `/tmp` that reaches the threshold on PostgreSQL 15 to 18; 19 has no
+   member-space trigger.
 
 ## Consequences
 

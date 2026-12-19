@@ -13,7 +13,9 @@ much member space is in use, so no check of ours can see it coming.
 This ADR makes the state unreachable instead: a configuration that
 declares its PostgreSQL server (ADR-097) is refused at load when its run
 pods' `/tmp` could hold the member files that path needs. The bound is
-9 GiB (9,663,676,416 bytes), inclusive, for PostgreSQL 15 to 19.
+9 GiB (9,663,676,416 bytes), inclusive. The path exists on PostgreSQL 15
+to 18; 19 has no member-space trigger at all, and its only way to start
+a worker with autovacuum off, ID age, is refused by ADR-094's check.
 
 This ADR amends ADR-097 D1 (one load rule added to the declared form)
 and supersedes nothing.
@@ -54,15 +56,20 @@ From the PostgreSQL sources at the tags of the two pinned images,
   one at risk of wraparound and starts a worker, whatever `autovacuum`
   says. The least live span that does it is 2^31 = 2,147,483,648
   members.
-- **19:** `MultiXactOffset` is a `uint64` (`src/include/c.h`), the
-  member wraparound is gone, and the safe threshold is replaced by
-  `MULTIXACT_MEMBER_LOW_THRESHOLD` = 2,000,000,000. Above it
-  `MultiXactMemberFreezeThreshold` lowers the effective freeze age the
-  same way; `src/backend/postmaster/autovacuum.c` derives its
-  `multiForceLimit` from it and starts a worker for a database whose
-  `datminmxid` precedes that limit, and `GetNewMultiXactId` signals the
-  launcher at every 65,536th multixact. The least span is 2,000,000,001
-  members.
+- **19 has no member-space trigger.** `MultiXactOffset` is a `uint64`
+  (`src/include/c.h`) and never wraps, and 19 removed both member
+  branches above: the members branch of `GetNewMultiXactId` and
+  `needs_offset_vacuum` in `SetMultiXactIdLimit` (`SetOldestOffset` only
+  records the offset). With autovacuum off the postmaster starts a
+  launcher only on `PMSIGNAL_START_AUTOVAC_LAUNCHER`, and every sender
+  of it in 19 depends on ID age alone: `GetNewMultiXactId` past
+  `multiVacLimit` (= oldest `datminmxid` + the multixact freeze age),
+  `SetMultiXactIdLimit` on the same limit, and `varsup.c` on XID age.
+  `MULTIXACT_MEMBER_LOW_THRESHOLD` (2,000,000,000) only changes which
+  database a launcher that already runs picks (`autovacuum.c`,
+  `multiForceLimit`). So on 19 a worker needs ID age first, which
+  ADR-094's check refuses past half of either freeze age, and no session
+  of the data role exists after the check to consume more.
 
 The branch of the same condition taken when the oldest offset is unknown
 needs an offsets page missing from disk, which only a hand on the data
@@ -77,18 +84,17 @@ still in the server's buffers, which are not written yet. The runner
 starts the server with the default buffers (ADR-097 D2 sets only
 `max_wal_size`): `NUM_MULTIXACTMEMBER_BUFFERS` = 16 in 15
 (`src/include/access/multixact.h`), `multixact_member_buffers` = 32 in
-17, 18 and 19 (`guc_tables.c`, from 19 `guc_parameters.dat`). The slack
-is the larger, 32 x 8,192 = 262,144 bytes.
+17 and 18 (`guc_tables.c`). The slack is the larger, 32 x 8,192 =
+262,144 bytes.
 
 | Version | Least span | Pages | Files | Least `/tmp` |
 |---|---|---|---|---|
 | 15 to 18 | 2,147,483,648 | 1,312,643 | 10,753,171,456 | 10,752,909,312 |
-| 19 | 2,000,000,001 | 1,222,494 | 10,014,670,848 | 10,014,408,704 |
+| 19 | no member-space trigger (above) | | | |
 
-ADR-094's "about 10.75 GB" is the first row's files; it was derived from
-15 and 17 before 19 was read. Everything else in `/tmp` (the rest of the
-data directory, the WAL, the snapshot and the copies) only makes the
-state harder to reach.
+ADR-094's "about 10.75 GB" is the first row's files. Everything else in
+`/tmp` (the rest of the data directory, the WAL, the snapshot and the
+copies) only makes the state harder to reach.
 
 ## Decision
 
@@ -103,12 +109,14 @@ server keeps its data under `/tmp`, and this ADR.
 
 ### D2. The number
 
-The least `/tmp` that reaches the threshold is 10,014,408,704 bytes, on
-19. 9 GiB is 350,732,288 bytes (3.5 %) below it and 1,089,232,896 bytes
-below the 15 to 18 figure, a round value an operator reads in a
-configuration. 10 GiB, the first value proposed, sits above the 19
-figure and so would leave the window open for a configuration on a 19
-image. A value higher than 10,014,408,704 opens it; a much lower one
+The least `/tmp` that reaches the threshold is 10,752,909,312 bytes, on
+15 to 18. 9 GiB is 1,089,232,896 bytes (10.1 %) below it, a round value
+an operator reads in a configuration. 10 GiB, the first value proposed,
+would sit only 15,491,072 bytes (0.14 %) below it, a margin smaller than
+what known limits 2 and 3 leave open: a derivation from the sources,
+not a measurement, on default buffers and the default block size. A
+value higher than 10,752,909,312 opens the window on 15 to 18; a much
+lower one
 (the shipped 1 GiB, say) only refuses replicas whose database needs more
 `/tmp`, and none of the shipped ones does (Cal.diy and Documenso use
 1 GiB in `[limits.run]`, a ninth of the bound; Twenty declares no
@@ -133,14 +141,16 @@ server).
 
 ### D4. A new major version
 
-The derivation holds for PostgreSQL 15 to 19; the format does not
+The derivation covers PostgreSQL 15 to 18, and 19 has no member-space
+trigger (Context); the format does not
 restrict the server's major version (`bin` is a path, and
 `boneli-data-postgres` refuses only versions below 15, ADR-052). A new
 major version reopens this ADR: its `multixact.c` (member group layout,
-the member threshold and how it forces a worker) and its default member
-buffers are read again and the table above gets a row before a replica
-on it is shipped. A smaller threshold there lowers the bound in a new
-ADR.
+whether member space can start a launcher with autovacuum off, the
+threshold and how it forces a worker) and its default member buffers
+are read again and the table above gets a row before a replica on it is
+shipped. A trigger that needs less `/tmp` than the bound lowers the
+bound in a new ADR.
 
 ### Relation to other ADRs
 
@@ -170,7 +180,9 @@ and ADR-097's "Relation to other ADRs".
   check and by the env builder's trial alike; `docs/data-postgres.md`
   and `docs/env-builder.md` state it.
 - ADR-094's last known way for code of the data role to run between the
-  state check and the snapshot is closed for PostgreSQL 15 to 19.
+  state check and the snapshot is closed: on PostgreSQL 15 to 18 by this
+  bound, on 19 by ADR-094's age check, since 19 has no member-space
+  trigger.
 - A replica whose database needs more `/tmp` cannot run gates until a
   new derivation (D4) widens the bound.
 
@@ -180,11 +192,9 @@ and ADR-097's "Relation to other ADRs".
    `pg_multixact/members` after the data steps): the launcher is
    signalled while the members are written, so the BRIN function would
    already have run before any check of ours.
-2. **10 GiB**, the bound first planned from 15 and 17 alone: above 19's
-   least `/tmp` (D2).
-3. **10 GiB plus a refusal of server majors 19 and up at open**: a new
-   runtime rule (`server_version_num` in the lock's exec) to keep a
-   tenth more room no shipped replica needs.
-4. **A bound per major version**: needs the version at load, which the
-   format does not carry, so a new key for the same reason.
-5. **Bound `memory_bytes`**: wider than needed (D3).
+2. **10 GiB**, the bound first planned: 0.14 % below the 15 to 18
+   figure, less margin than known limits 2 and 3 leave (D2).
+3. **No bound for a 19 server**: it needs the version at load, which the
+   format does not carry, so a new key to keep room no shipped replica
+   needs.
+4. **Bound `memory_bytes`**: wider than needed (D3).

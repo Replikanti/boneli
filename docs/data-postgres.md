@@ -191,10 +191,10 @@ healthy, the pod adapter runs one fixed SQL lock as your `[data]` role:
 - autovacuum is turned off for the server's life (`ALTER SYSTEM SET
   autovacuum = off`), so no autovacuum worker runs your role's code, an
   index expression for example, after a check (ADR-094, D6); the runs'
-  copies have no autovacuum either. Past a number of multixact members
-  (2^31 on PostgreSQL 15 to 18, 2,000,000,000 on 19) the server forces a
-  vacuum worker anyway (ADR-094 known limit 5), and the member files that
-  takes need more than 9.3 GiB of `/tmp`, where the data lives. So a
+  copies have no autovacuum either. On PostgreSQL 15 to 18, past 2^31
+  multixact members the server forces a vacuum worker anyway (ADR-094
+  known limit 5), and the member files that takes need more than 10 GiB
+  of `/tmp`, where the data lives (19 has no such trigger). So a
   configuration with a declared server is refused at load when its
   `[limits.run] tmp_bytes` is above 9 GiB (9,663,676,416 bytes,
   inclusive; ADR-103); `[limits.prepare]` is not bounded, since the

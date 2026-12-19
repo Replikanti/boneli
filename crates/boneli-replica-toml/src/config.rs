@@ -1513,8 +1513,8 @@ pub const LOCKED_DATA_ENVIRONMENT: [&str; 4] = ["PGHOST", "PGPORT", "PGUSER", "P
 /// GiB, inclusive (ADR-103). The server keeps its data under `/tmp`
 /// (ADR-097, D1), and the least `/tmp` that holds enough multixact
 /// member files to start an anti-wraparound worker with autovacuum off
-/// is 10,014,408,704 bytes on PostgreSQL 19 and 10,752,909,312 on 15 to
-/// 18, so below the bound that worker never starts.
+/// is 10,752,909,312 bytes on PostgreSQL 15 to 18 (19 has no such
+/// trigger), so below the bound that worker never starts.
 pub const MAX_SERVER_TMP_BYTES: u64 = 9_663_676_416;
 
 /// The literal value of `key` in `[data] environment`, if it has one.

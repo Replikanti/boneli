@@ -5318,9 +5318,9 @@ fn with_run_tmp(text: &str, tmp: u64, memory: u64) -> String {
 const ROOMY: u64 = 68_719_476_736;
 
 /// The derivation of ADR-103, from the constants of PostgreSQL 15.20,
-/// 17.12, 18 and 19.0: the least `/tmp` that can hold enough multixact
-/// member files to force an anti-wraparound worker, and the bound below
-/// the lower of the two.
+/// 17.12 and 18: the least `/tmp` that can hold enough multixact member
+/// files to force an anti-wraparound worker, and the bound below it.
+/// PostgreSQL 19 has no member-space trigger (ADR-103, Context).
 #[test]
 fn member_space_bound_derivation() {
     use crate::config::MAX_SERVER_TMP_BYTES;
@@ -5329,32 +5329,30 @@ fn member_space_bound_derivation() {
     const FLAG_BYTES_PER_GROUP: u64 = 4; // MULTIXACT_FLAGBYTES_PER_GROUP
     const MEMBERS_PER_GROUP: u64 = FLAG_BYTES_PER_GROUP; // one flag byte each
     const GROUP_BYTES: u64 = XID_BYTES * MEMBERS_PER_GROUP + FLAG_BYTES_PER_GROUP;
-    const MAX_OFFSET_15: u64 = 0xFFFF_FFFF; // MaxMultiXactOffset, 15 to 18
-    const LOW_THRESHOLD_19: u64 = 2_000_000_000; // MULTIXACT_MEMBER_LOW_THRESHOLD
+    const MAX_OFFSET: u64 = 0xFFFF_FFFF; // MaxMultiXactOffset
     const BUFFERS_15: u64 = 16; // NUM_MULTIXACTMEMBER_BUFFERS
-    const BUFFERS_17: u64 = 32; // multixact_member_buffers' default, 17 to 19
+    const BUFFERS_17: u64 = 32; // multixact_member_buffers' default, 17 and 18
     assert_eq!(GROUP_BYTES, 20);
     let members_per_page = BLCKSZ / GROUP_BYTES * MEMBERS_PER_GROUP;
     assert_eq!(members_per_page, 1_636);
+    // The worker is forced once the live span is above the threshold,
+    // so at its least the span is one more.
+    let threshold = MAX_OFFSET / 2; // MULTIXACT_MEMBER_SAFE_THRESHOLD
+    assert_eq!(threshold, 2_147_483_647);
+    let pages = (threshold + 1).div_ceil(members_per_page);
+    assert_eq!(pages, 1_312_643);
+    assert_eq!(pages * BLCKSZ, 10_753_171_456);
     // Pages still in the server's buffers need no file.
     let slack = BUFFERS_15.max(BUFFERS_17) * BLCKSZ;
     assert_eq!(slack, 262_144);
-    // The worker is forced once the live span is above the threshold,
-    // so at its least the span is one more.
-    let least_tmp = |threshold: u64| {
-        let pages = (threshold + 1).div_ceil(members_per_page);
-        (pages, pages * BLCKSZ - slack)
-    };
-    let safe_15 = MAX_OFFSET_15 / 2; // MULTIXACT_MEMBER_SAFE_THRESHOLD
-    assert_eq!(safe_15, 2_147_483_647);
-    assert_eq!(least_tmp(safe_15), (1_312_643, 10_752_909_312));
-    assert_eq!(least_tmp(LOW_THRESHOLD_19), (1_222_494, 10_014_408_704));
+    let least_tmp = pages * BLCKSZ - slack;
+    assert_eq!(least_tmp, 10_752_909_312);
     assert_eq!(MAX_SERVER_TMP_BYTES, 9 * 1024 * 1024 * 1024);
-    let least = least_tmp(LOW_THRESHOLD_19).1.min(least_tmp(safe_15).1);
-    assert!(MAX_SERVER_TMP_BYTES < least);
-    assert_eq!(least - MAX_SERVER_TMP_BYTES, 350_732_288);
-    // 10 GiB, the bound before 19 was read, sits above 19's least.
-    assert!(10 * 1024 * 1024 * 1024 > least);
+    assert!(MAX_SERVER_TMP_BYTES < least_tmp);
+    assert_eq!(least_tmp - MAX_SERVER_TMP_BYTES, 1_089_232_896);
+    // 10 GiB, the bound first planned, would keep only 15,491,072 bytes
+    // (0.14 %) of margin (ADR-103, D2).
+    assert_eq!(least_tmp - 10 * 1024 * 1024 * 1024, 15_491_072);
 }
 
 /// A declared server with the run pod's `/tmp` exactly at the bound
