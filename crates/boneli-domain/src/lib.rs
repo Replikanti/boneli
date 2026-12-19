@@ -21,6 +21,10 @@
 //! [`build_judge`] holds the judge's rules for a configuration an agent
 //! wrote (D7).
 //!
+//! [`case`] holds a benchmark case, split into what the debugger may see
+//! and what it may not, and [`case_text`] the leakage rules over the
+//! visible text (ADR-100, D2 to D4).
+//!
 //! [`patch_policy`] judges a fix diff before it is verified: size,
 //! forbidden paths, binaries, symlinks and disabled tests (ADR-013), and
 //! the suppression directives a fix adds or ends (ADR-081). The
@@ -46,6 +50,8 @@ pub mod budget;
 pub mod build;
 pub mod build_event;
 pub mod build_judge;
+pub mod case;
+pub mod case_text;
 pub mod command;
 pub mod error;
 pub mod event;
@@ -71,6 +77,13 @@ pub use build_judge::{
     CheckVerdict, CodeCheck, CodeCheckOutcome, DeclaredCheck, JudgeRule, PlantCase,
     PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome, ProbeObservation,
     ProbePod, ProbeRule, ProbeRun, Unsound, adopted_minimum, judge, judge_checks,
+};
+pub use case::{
+    CaseError, CaseId, CaseKind, CaseSet, Category, CommitText, Date, Hidden, MAX_BODY,
+    MAX_CASE_ID, MAX_TITLE, Probe, TruthSpan, Visible,
+};
+pub use case_text::{
+    Allowance, Canaries, Field, Finding, LeakClass, LeakRefusal, VisibleText, findings, leakage,
 };
 pub use command::RunCommand;
 pub use error::DomainError;

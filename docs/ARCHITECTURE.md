@@ -161,7 +161,7 @@ Every bug gets a clean copy via `CREATE DATABASE <copy> TEMPLATE <snapshot>`, th
 
 The benchmark measures debugging, not whether the model remembers the fix or finds it somewhere. With popular repositories this is a real problem: OpenAI stopped reporting SWE-bench Verified in February 2026 because of contamination ([CodeSOTA](https://codesota.com/news/swe-bench-contamination-debate)).
 
-**Leakage through the environment:**
+**Leakage through the environment** (ADR-100: D1 for the repository, D2 for what the debugger may see, D3 and D4 for the mechanical scan of the ticket and commit text):
 
 - the repository is rebuilt only from the base commit and its tree (`git init` and a depth-1 `git fetch` of the base SHA, ADR-010), with no history, future commits, branches or tags,
 - the issue only as it was before the fix, without links to pull requests or commits, passed through an LLM and checked by hand,
