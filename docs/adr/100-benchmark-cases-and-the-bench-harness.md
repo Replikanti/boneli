@@ -1022,13 +1022,20 @@ authors.
   `write_built`, ids in the order written, and a refusal that echoes a
   truth path, a probe path or a fix line. Nothing calls the
   port yet: `BuildCase` (part 4)
-  reads and writes through it. Every rule, cap, refusal and check order
-  of the port's description rules, the memory adapter and the file
-  adapter was switched off by hand, one at a time, and the pull request
-  of part 3 lists each break with the tests that failed. One break
-  changes nothing observable and is kept: dropping the presence byte of
-  an absent part from `MemoryCase`'s stamp, since a present part's marker
-  byte (1) never equals a part's tag letter, so no two cases collide.
+  reads and writes through it. The rules, caps, refusals and check
+  orders of the port's description rules, the contract's fixtures and
+  guards, the memory adapter and the file adapter were switched off by
+  hand, one at a time, in 162 breaks (the pull request's own and those
+  QA's review named), and the pull request of part 3 lists each break
+  with the tests that failed. Two stay green. Dropping the presence byte
+  of an absent part from `MemoryCase`'s stamp changes nothing
+  observable, since a present part's marker byte (1) never equals a
+  part's tag letter, so no two cases collide. Moving the symbolic link case of the
+  case directory's open to `Storage` changes nothing either: a
+  one-component open with `O_DIRECTORY` meets a link as ENOTDIR, never
+  ELOOP, and ENOTDIR is refused as `Invalid` with the same key. QA's review judged 12 more of its own breaks
+  equivalent or unreachable without a second file system, a crash or a
+  fault injection; the pull request names them with their reasons.
 - `Hidden::new` refuses an oracle path with a run of two or more spaces
   inside a component (D2), so every oracle path has its ordinary
   spelling with single spaces. A ticket that writes a run of spaces
