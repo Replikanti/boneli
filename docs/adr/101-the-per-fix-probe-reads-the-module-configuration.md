@@ -169,34 +169,62 @@ for every fix.
   link to a file the probe does not read and the fix may edit; the probe
   does not follow links), a `tsconfig` field that names nothing of the
   tree, an `extends` the probe cannot resolve to a tracked file as `tsc`
-  does (review run 2 of PR #367; only a bare name outside the tree is an
-  external base, below): an absolute path (the checkout is `/workspace`
-  in a pod, so it may name a tracked file), a drive or a scheme, `.` and
-  `..` (a relative module to `tsc`, the folder's own or the parent's
-  `tsconfig.json`), an empty name, a name with an empty, `.` or `..`
+  does (review run 2 of PR #367; only a bare name declared with a
+  registry range is an external base, below): an absolute path (the
+  checkout is `/workspace` in a pod, so it may name a tracked file), a
+  drive or a scheme, `.` and `..` (a relative module to `tsc`, the
+  folder's own or the parent's `tsconfig.json`), `#` (a subpath import
+  `tsc` resolves through the nearest manifest's `imports`, review run 3
+  of PR #367), an empty name, a name with an empty, `.` or `..`
   component, a relative path that names no tracked file, a name a
-  manifest holds that gives no tracked candidate, a package subpath of a
-  package with `typesVersions` and no `exports` (`tsc` applies it first),
-  a `package.json` at a candidate folder (`tsc` would follow its
-  `tsconfig` field), an `exports` key with two `*` or a `*` key whose
-  head and tail overlap in the subpath, any package name while a tracked
-  `package.json` could not be read (it may hold that name), and a package
-  name that a tracked file, a link or a path the fix changes holds at
-  `node_modules/<name>` in the configuration's folder or above it (`tsc`
-  looks there before any link setup makes), and an unreadable
+  manifest holds that gives no tracked candidate, a package step the
+  probe does not model exactly (review run 3: a package with
+  `typesVersions`, which `tsc` applies to the bare name's lookup too;
+  an `exports` target, of a key that matches, that does not start with
+  `./`, holds a `.`, `..` or `node_modules` component or does not end in
+  `.json`, since `tsc` reads `<stem>.json` for a `.js`, `.ts` or `.d.ts`
+  target; a `tsconfig` field or a subpath whose last component has an
+  extension other than `.json`, since `tsc` replaces `.js` and `.ts`,
+  strips `.d.ts` whole and cuts an unknown one at its last `.` before it
+  tries `.json`), a `package.json` at a candidate folder (`tsc` would
+  follow its `tsconfig` field), an `exports` key with two `*` or a `*`
+  key whose head and tail overlap in the subpath, any package name while
+  a tracked `package.json` could not be read (it may hold that name), a
+  package name that a tracked file, a link or a path the fix changes
+  holds at `node_modules/<name>` in the configuration's folder or above
+  it (`tsc` looks there before any link setup makes), a package name an
+  install may link to a folder of the tree (review run 3: a manifest
+  declares it `file:`, `link:`, `portal:`, as a `workspace:` or `npm:`
+  alias, as a git or tarball URL, a path or a value that is no string;
+  a key of `overrides`, nested ones included, `resolutions`,
+  `pnpm.overrides` or `pnpm.patchedDependencies` names it, that is holds
+  it with no package-name character beside it; or the tree holds a
+  `pnpm-workspace.yaml` or a `.pnpmfile.cjs`, where pnpm takes overrides
+  and rewrite hooks the probe does not read), and an unreadable
   configuration:
   a file missing, over the size bound, not parsable, not an object,
   reached again by a cycle, an option (`include` and `files` among
   them) of the wrong type, a `paths` key or target with two `*`, or a
   configuration name the base holds as a link, a gitlink or an
   uncitable path. The first such gap ends the reading.
-- **An external base** (STOP 2): an `extends` that is a bare package
-  name no tracked manifest holds, where every tracked manifest was read
-  and no `node_modules` copy above holds it (review run 2 of PR #367: a
-  missing path and an absolute path were external bases before, and are
-  now unreadable configurations above, as is a workspace name that gives
-  no tracked file; the scoping rests on the base being out of the fix's
-  reach, and a workspace package never is). `tsc` takes `include` and `files` from the child when
+- **An external base** (STOP 2; the positive rule of review run 3 of PR
+  #367): an `extends` that is a bare package name no tracked manifest
+  holds and that a tracked manifest in the configuration's folder or a
+  folder above it declares with a registry range, a semver range or a
+  dist-tag (only the characters ranges and tags are written in, no `:`,
+  `/`, `\` or `@`, no leading `.`, no tarball end), while no manifest
+  declares it in another form or `workspace:`, no override key names it,
+  every tracked manifest was read, no `node_modules` copy above holds it
+  and the tree holds no pnpm workspace file or hook (all of these
+  unreadable above). Then an install takes it from the registry, the
+  file `tsc` reads is the registry's copy, and no fix can change it; the
+  scoping rests on that alone. Every other form is an unreadable
+  configuration (review run 2: a missing path and an absolute path were
+  external bases before; review run 3: a name declared nowhere at or
+  above the configuration, or one an install may link to a folder, was
+  external too, so a fix that edited that folder's file passed). Cal.diy's
+  `companion/package.json` declares `expo` as `55.0.0-canary-20251230-fc48ddc`,
+  an exact registry version, so its gap stays scoped. `tsc` takes `include` and `files` from the child when
   the child sets them, each apart, and every other option from the
   base when the child does not set it; a child's `paths` replaces the
   base's whole, and so does its `baseUrl`. An `extends` array is applied
@@ -335,8 +363,9 @@ folders, where even a `TS2307` line would say nothing.
   (5.0 %, from 14 on `main`). 122 of the 300 parents hold
   `companion/tsconfig.json` (an Expo app Cal.diy carried from
   2025-12-03 to 2026-02-16), which extends `expo/tsconfig.base`, a file
-  of an npm package that no tracked file holds, and sets its own
-  `include`: a gap scoped to `companion/` and its `include` roots. 5 of
+  of an npm package that no tracked file holds and that
+  `companion/package.json` declares with a registry version, and sets
+  its own `include`: a gap scoped to `companion/` and its `include` roots. 5 of
   those 122 fixes change files there; 2 add a script there and are
   `Unknown` (both already inconclusive without the gap), 3 edit files
   there and drop no import there and are judged on their evidence. With
@@ -349,7 +378,14 @@ folders, where even a `TS2307` line would say nothing.
   with that file unseen. A repository whose configuration extends a
   package and sets no `include` or `files` of its own (the base may
   supply them), or that holds a broken fixture `tsconfig.json`, still
-  makes every gated fix inconclusive.
+  makes every gated fix inconclusive. So does one whose package-name
+  `extends` takes a step the probe does not model (review run 3 of PR
+  #367): a package with `typesVersions`, a subpath or `tsconfig` field
+  with an extension other than `.json`, an external name declared only
+  in a sibling package (hoisted there by the install), or any package
+  name in a pnpm workspace (`pnpm-workspace.yaml`) or under a
+  `.pnpmfile.cjs`. None of Cal.diy's 300 parents has one; no pnpm
+  repository was measured.
 - A configuration the probe models over-approximates what one program
   resolves (the union, decision 1): an honest fix can get a pod for a
   file no program reads through that import, which costs a slot and
@@ -358,11 +394,11 @@ folders, where even a `TS2307` line would say nothing.
   1. Every fix on a base with `rootDirs`, a `moduleSuffixes` entry, an
      unreadable configuration, an `extends` through a linked folder, an
      `extends` the probe cannot resolve to a tracked file as `tsc` does
-     (review run 2 of PR #367) or an external `extends` where no read
-     file gives the configuration its `include` or `files` is
-     inconclusive (decision 2), wherever in the tree that configuration
-     sits. On Cal.diy's history that is none of
-     the 300 parents.
+     (review run 2 of PR #367) or by steps it models exactly (review run
+     3), or an external `extends` where no read file gives the
+     configuration its `include` or `files` is inconclusive (decision
+     2), wherever in the tree that configuration sits. On Cal.diy's
+     history that is none of the 300 parents.
   2. A scoped gap trusts that the configuration compiles nothing outside
      its scope under the base's options, and that the base adds no
      folder to its module rules. It can: a file outside that a file
@@ -391,6 +427,19 @@ folders, where even a `TS2307` line would say nothing.
   6. The `allowJs` walk sees what `import_specifiers` sees: a `require`
      of a computed string names nothing, and the walk reaches through it
      no more than the scan does.
+  7. The external-base rule reads what the manifests declare, not what
+     the install did (review run 3 of PR #367). A lockfile that resolves
+     a registry-declared name to a folder, an `.npmrc` that names another
+     pnpm hook file, and Yarn's `packageExtensions` or plugins in
+     `.yarnrc.yml` can still link such a name into the tree; the probe
+     reads none of them (it has no lockfile or YAML reader; whether a
+     frozen install accepts a lockfile that links a name its manifest
+     declares with a range was not measured). Likewise a name a workspace
+     manifest holds is read from that package even where a manifest
+     declares it with a range the package's version does not meet and
+     the install takes the registry's copy instead: a fix that edits the
+     package's file is still `Unknown` (a closure file), but the options
+     of the registry's copy are not read.
 
 ## Alternatives considered
 
@@ -420,7 +469,8 @@ folders, where even a `TS2307` line would say nothing.
 
 Accepted at STOP 2 of #347 (2026-12-18): the operator scoped the gap of
 an external base, on condition that the 300-commit measurement stays at
-or under 17; it gave 15 (Record).
+or under 17; it gave 15 (Record), and 15 again after review run 3 of PR
+#367 narrowed the external base to registry dependencies.
 
 ## Record
 
@@ -591,3 +641,58 @@ counted, the addition there not counted, any change there counted, a
 dropped target there not counted (`scoped_gap_table`,
 `external_base_gap_ignores_an_edit_that_drops_nothing_there`); the
 walk's check removed (`allow_js_walk_into_a_scoped_gap_is_unknown`).
+
+**Review run 3 of PR #367.** Five `extends` forms that `tsc` 5.9.3
+resolves to a tracked file the probe did not read: a `#` subpath import,
+a name a manifest declares `file:` (the folder's manifest has another
+name), `typesVersions` on the bare name, an `exports` array whose first
+target ends in `.js`, and a `tsconfig` field ending in `.d.ts`. The first
+two came from calling any name no manifest holds external, the last three
+from following `tsc`'s lookup case by case. Instead of a sixth case, the
+rule is now positive (D1): the only external base is a bare name a
+manifest at or above the configuration declares with a registry range
+and nothing redirects, and a package base resolves only through steps the
+probe models exactly; every other form is unreadable. Three gate-level
+tests were written first: `extends_read_through_an_unmodelled_step_is_unknown`
+(the five shapes, each with and without the edit; on the reviewed head
+the edited shapes passed), `extends_one_spelling_away_is_read` (the
+reviewer's controls, one spelling away and read as `tsc` does: edited
+`Unknown`, unedited passing on their evidence; a pin, they passed on the
+reviewed head) and `only_a_registry_dependency_is_external` (four
+registry forms stay scoped and pass, also when the fix edits the decoy
+folder; sixteen other ways of declaring or overriding the name, a pnpm
+workspace file and a pnpm hook file are tree-wide `Unknown`; on the reviewed head the first of them, declared
+nowhere, passed). Unit tables `registry_range_table`,
+`manifest_declarations_and_overrides`, `key_names_table`,
+`modelled_table`, and rows in `package_name_table`,
+`export_targets_table`, `package_extends_table` and
+`extends_candidates_changed_table`; the tables that use an external base
+now declare it. `tsc` 5.9.3 checks on scratch fixtures with the links an
+install makes (`--showConfig`, every candidate naming itself, 10 of 10
+inside the probe's candidates): a `.json` subpath beside `.json.json`,
+an extensionless subpath (its `.json`, then its folder's
+`tsconfig.json`), a `.json` and an extensionless `tsconfig` field, the
+default `tsconfig.json` when the field's file is missing and with no
+field, an `exports` array of `.json` targets (the first), conditions
+(`types` first), and a registry copy in `node_modules` read over a
+tracked folder of the same file name. Mutants, 24 of 24 killed: `#` read
+as a name (`package_name_table`, `package_extends_table`); aliased
+declarations, override keys, pnpm files, `workspace:` declarations
+elsewhere ignored, a declaration anywhere counted, no declaration needed
+(`only_a_registry_dependency_is_external`, the `workspace:` one after a
+row was added); `typesVersions`, a field's or a subpath's extension, and
+unmodelled `exports` targets ignored or filtered
+(`extends_read_through_an_unmodelled_step_is_unknown` and the unit
+tables); any extension modelled (`modelled_table`); a leading `.`, a
+tarball, a `/`, `:` or `@` taken as a range, `workspace:` taken as a
+range, a `workspace:` alias taken as a workspace link
+(`registry_range_table`, `manifest_declarations_and_overrides`); nested
+`overrides` keys, a table that is no object and `pnpm.overrides` dropped
+(`manifest_declarations_and_overrides`); override keys matched without a
+boundary or the empty key naming nothing (`key_names_table`); the pnpm
+hook file not seen; the exact `.json` candidate dropped
+(`extends_one_spelling_away_is_read`). The 300-commit harness on this
+round's code, rebased on `main` at `d92c9c40`: 15 / 300, every column of
+its output equal to the run before; the 122 parents with `companion/`
+keep their scoped gap, as `companion/package.json` declares `expo` with
+an exact registry version.

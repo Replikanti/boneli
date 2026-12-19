@@ -79,7 +79,7 @@ pub(crate) fn manifest(folder: &str, bytes: Option<&[u8]>) -> Manifest {
             strings(target, key, &mut imports);
         }
     }
-    let declares = [
+    let tables: Vec<&boneli_json::Object> = [
         "dependencies",
         "devDependencies",
         "peerDependencies",
@@ -87,8 +87,36 @@ pub(crate) fn manifest(folder: &str, bytes: Option<&[u8]>) -> Manifest {
     ]
     .iter()
     .filter_map(|table| root.get(table)?.as_object())
-    .flat_map(|table| table.keys().map(String::from))
     .collect();
+    let declares = tables
+        .iter()
+        .flat_map(|table| table.keys().map(String::from))
+        .collect();
+    // How each name is declared (review run 3 of PR #367).
+    let (mut registry, mut workspace, mut aliased) = (Vec::new(), Vec::new(), Vec::new());
+    for (name, spec) in tables.iter().flat_map(|table| table.iter()) {
+        let list = match spec.as_str() {
+            Some(spec) if registry_range(spec) => &mut registry,
+            Some(spec) if spec.strip_prefix("workspace:").is_some_and(registry_range) => {
+                &mut workspace
+            }
+            _ => &mut aliased,
+        };
+        list.push(String::from(name));
+    }
+    let mut overrides = Vec::new();
+    let pnpm = root.get("pnpm");
+    for field in [
+        root.get("overrides"),
+        root.get("resolutions"),
+        pnpm.and_then(|p| p.get("overrides")),
+        pnpm.and_then(|p| p.get("patchedDependencies")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        override_keys(field, &mut overrides);
+    }
     Manifest {
         name: root.get("name").and_then(Value::as_str).map(String::from),
         maps,
@@ -100,8 +128,48 @@ pub(crate) fn manifest(folder: &str, bytes: Option<&[u8]>) -> Manifest {
             .map(String::from),
         exports: config_exports,
         types_versions: root.get("typesVersions").is_some(),
+        registry,
+        workspace,
+        aliased,
+        overrides,
         readable: true,
         ..unreadable
+    }
+}
+
+/// Whether `spec`, the value a dependency table gives a name, takes the
+/// package from the registry (review run 3 of PR #367): a semver range or
+/// a dist-tag, the only forms npm (`npm-package-arg`), Yarn and pnpm read
+/// as a registry package. So it holds only the characters ranges and tags
+/// are written in (ASCII letters and digits, blanks and `.-+_*^~<>=|`),
+/// which leaves out every protocol (a `:`: `file:`, `link:`, `portal:`,
+/// `workspace:`, `npm:`, `patch:`, `catalog:`, git and URLs), a path or a
+/// host shorthand (a `/` or a `\`) and a `@`; does not start with `.`
+/// (a path to `npm-package-arg`); and does not end in `.tgz`, `.tar` or
+/// `.tar.gz`, which it reads as a tarball file. Empty is `*`.
+pub(crate) fn registry_range(spec: &str) -> bool {
+    let lower = spec.to_ascii_lowercase();
+    spec.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" .-+_*^~<>=|".contains(&b))
+        && !spec.starts_with('.')
+        && ![".tgz", ".tar", ".tar.gz"]
+            .iter()
+            .any(|end| lower.ends_with(end))
+}
+
+/// Adds every key of the override table `field` to `keys`, the keys of
+/// nested objects too (npm's `overrides` nests them under a parent). A
+/// table that is no object adds an empty key, which names every package.
+fn override_keys(field: &Value, keys: &mut Vec<String>) {
+    let Some(table) = field.as_object() else {
+        keys.push(String::new());
+        return;
+    };
+    for (key, value) in table.iter() {
+        keys.push(String::from(key));
+        if value.as_object().is_some() {
+            override_keys(value, keys);
+        }
     }
 }
 
@@ -244,6 +312,84 @@ mod tests {
         ] {
             assert_eq!(imports(text), pairs(want), "{text}");
         }
+    }
+
+    /// Review run 3 of PR #367: the values a registry install takes, and
+    /// every form `npm-package-arg`, Yarn or pnpm reads as another source.
+    #[test]
+    fn registry_range_table() {
+        for spec in [
+            "",
+            "*",
+            "1",
+            "^1.2.0",
+            "~5.0",
+            "1.x",
+            ">=1 <3 || 4.x",
+            "1.0.0 - 2.0.0",
+            "55.0.0-canary-20251230-fc48ddc",
+            "1.0.0+build.1",
+            "latest",
+            "next_tag",
+        ] {
+            assert!(registry_range(spec), "{spec:?}");
+        }
+        for spec in [
+            "file:./tooling",
+            "link:../b",
+            "portal:./b",
+            "workspace:*",
+            "npm:b@1",
+            "patch:b@1#./p.patch",
+            "catalog:",
+            "git+https://example.invalid/b.git",
+            "https://example.invalid/b.tgz",
+            "github:acme/b",
+            "acme/b",
+            "./tooling",
+            "../b",
+            "/abs",
+            "~/b",
+            ".5",
+            "b-1.0.0.tgz",
+            "b.TAR",
+            "b.tar.gz",
+            "C:\\b",
+            "b@1",
+            "1\t2",
+        ] {
+            assert!(!registry_range(spec), "{spec:?}");
+        }
+    }
+
+    /// Review run 3 of PR #367: each declared name by its form, and the
+    /// override keys of every table, nested `overrides` keys included; a
+    /// table that is no object gives the empty key.
+    #[test]
+    fn manifest_declarations_and_overrides() {
+        let m = manifest(
+            "",
+            Some(
+                br#"{"dependencies": {"a": "^1", "b": "file:./b", "c": 1},
+                     "devDependencies": {"d": "workspace:*", "e": "workspace:f@*", "g": "latest"},
+                     "overrides": {"h": {"i": "1", ".": "2"}, "j@1": "2"},
+                     "resolutions": {"**/k": "portal:./k"},
+                     "pnpm": {"overrides": {"l>m": "1"}, "patchedDependencies": {"n@1.0.0": "p.patch"}}}"#,
+            ),
+        );
+        assert_eq!(m.registry, ["a", "g"]);
+        assert_eq!(m.workspace, ["d"]);
+        assert_eq!(m.aliased, ["b", "c", "e"]);
+        assert_eq!(
+            m.overrides,
+            ["h", "i", ".", "j@1", "**/k", "l>m", "n@1.0.0"]
+        );
+        let odd = manifest(
+            "",
+            Some(br#"{"overrides": "x", "pnpm": {"overrides": []}}"#),
+        );
+        assert_eq!(odd.overrides, ["", ""]);
+        assert_eq!(manifest("", Some(b"{}")).overrides, Vec::<String>::new());
     }
 
     /// The name and every dependency table; what is no manifest is not

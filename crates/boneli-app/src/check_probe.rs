@@ -1467,6 +1467,24 @@ pub struct Manifest {
     /// It has a `typesVersions` field, which `tsc` applies to a package
     /// subpath without `exports`.
     pub types_versions: bool,
+    /// The names its dependency tables declare with a registry range (a
+    /// semver range or a dist-tag), which an install takes from the
+    /// registry (review run 3 of PR #367): the only names a configuration
+    /// `extends` may take from outside the tree.
+    pub registry: Vec<String>,
+    /// The names its dependency tables declare `workspace:` with a range
+    /// alone, which an install links to the workspace package of that
+    /// name.
+    pub workspace: Vec<String>,
+    /// The names its dependency tables declare in any other form (`file:`,
+    /// `link:`, `portal:`, a `workspace:` alias, an `npm:` alias, a git or
+    /// tarball URL, a path, a value that is no string): an install may
+    /// link such a name to a folder of the tree.
+    pub aliased: Vec<String>,
+    /// The keys of its `overrides` (nested keys included), `resolutions`,
+    /// `pnpm.overrides` and `pnpm.patchedDependencies`, as written: an
+    /// install may give a name they hold another source.
+    pub overrides: Vec<String>,
     /// It was read whole. One that was not may name any package, so no
     /// package counts as external then.
     pub readable: bool,
@@ -1522,7 +1540,10 @@ pub enum ConfigGap {
     /// names nothing of the tree (review run 1 of PR #367).
     Unreadable,
     /// An `extends` that names no tracked file (an external base, #347
-    /// STOP 2): its options are not what the probe read. Tree-wide unless
+    /// STOP 2): a bare package name a tracked manifest at or above the
+    /// configuration declares with a registry range and nothing links to
+    /// the tree (review run 3 of PR #367). Its options are not what the
+    /// probe read. Tree-wide unless
     /// the configuration's own closure bounds what it compiles
     /// ([`ModuleConfig::gap_scopes`]).
     ExternalBase,

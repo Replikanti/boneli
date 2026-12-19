@@ -13,9 +13,11 @@
 //! file is not the one that resolves it. What it does not model is a
 //! [`ConfigGap`]: `rootDirs` with two or more folders, `moduleSuffixes`
 //! with an entry other than `""`, a file it cannot read, an `extends` it
-//! cannot resolve to a tracked file as `tsc` does, a bare package name
-//! outside the tree (an external base, the only `extends` that may name no
-//! tracked file), a closure file the fix changes, a file the fix adds or changes at an `extends` candidate
+//! cannot resolve to a tracked file as `tsc` does or through steps it
+//! models exactly, a bare package name a manifest at or above declares
+//! with a registry range and nothing links to the tree (an external base,
+//! the only `extends` that may name no tracked file, review run 3 of PR
+//! #367), a closure file the fix changes, a file the fix adds or changes at an `extends` candidate
 //! `tsc` looks at, an `extends` candidate beneath a link. Each is
 //! tree-wide but one: an external base under a configuration that a file
 //! the probe read gives its `include` or `files` (`tsc`'s merge, array
@@ -261,12 +263,14 @@ fn scope_root(value: &str, dir: &str, leaf: &str) -> Option<String> {
 /// The package name and the subpath of a bare `extends` (after
 /// `normalizeSlashes`), as `tsc`'s `parsePackageName` splits it: the
 /// first component, or the first two when it starts with `@`. `None` for
-/// any other form: starting with `.`, with a `:` in the first component
+/// any other form: starting with `.`, starting with `#` (a subpath import
+/// `tsc` resolves through the `imports` of the nearest manifest, review
+/// run 3 of PR #367, finding 1), with a `:` in the first component
 /// (a drive or a scheme), with an empty component (an empty name, an
 /// absolute path, a doubled or a trailing `/`), or a `.` or `..` one
 /// (which `tsc` would normalise into another path).
 fn package_name(spec: &str) -> Option<(&str, &str)> {
-    if spec.starts_with('.') {
+    if spec.starts_with('.') || spec.starts_with('#') {
         return None;
     }
     let components: Vec<&str> = spec.split('/').collect();
@@ -282,23 +286,46 @@ fn package_name(spec: &str) -> Option<(&str, &str)> {
     Some((&spec[..length], spec[length..].trim_start_matches('/')))
 }
 
+/// Whether `tsc` 5.9.3's configuration lookup of the path `path` in a
+/// package is one the probe models exactly (review run 3 of PR #367,
+/// findings 4 and 5): its last component ends in `.json`, or has no `.`.
+/// Any other extension `tsc` replaces or strips before it tries `.json`
+/// (`loadModuleFromFileNoImplicitExtensions`: `.js` and `.ts` by their
+/// own, `.d.ts` whole, an unknown one by its last `.`), so the probe
+/// refuses it rather than follow each rule.
+fn modelled(path: &str) -> bool {
+    let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+    name.ends_with(".json") || !name.contains('.')
+}
+
 /// The files, from the root, `tsc` 5.9.3 may read in a configuration
-/// lookup of the path `at` in a package (`loadModuleFromFile`, then
-/// `loadNodeModuleFromDirectoryWorker`), pushed to `candidates`: `at`
-/// and the same with its last extension replaced by `.json` when its
-/// name has a `.`, `at.json` and `at/tsconfig.json`; and `at/package.json`, whose
-/// `tsconfig` field `tsc` would follow, pushed to `nested`. A superset:
-/// the union counts every one.
+/// lookup of the [`modelled`] path `at` in a package
+/// (`loadModuleFromFile`, then `loadNodeModuleFromDirectoryWorker`),
+/// pushed to `candidates`: `at` when it ends in `.json`, `at.json` and
+/// `at/tsconfig.json`; and `at/package.json`, whose `tsconfig` field
+/// `tsc` would follow, pushed to `nested`. A superset: the union counts
+/// every one.
 fn file_candidates(at: &str, candidates: &mut Vec<String>, nested: &mut Vec<String>) {
-    let name = at.rsplit_once('/').map_or(at, |(_, name)| name);
-    if let Some((stem, _)) = name.rsplit_once('.') {
+    if at.ends_with(".json") {
         candidates.push(String::from(at));
-        let folder = &at[..at.len() - name.len()];
-        candidates.push(format!("{folder}{stem}.json"));
     }
     candidates.push(format!("{at}.json"));
     candidates.push(format!("{at}/tsconfig.json"));
     nested.push(format!("{at}/package.json"));
+}
+
+/// Whether the override key `key` (a [`Manifest::overrides`] entry) may
+/// name the package `name`: empty (a table that is no object), or `name`
+/// in it with no character of a package name (an ASCII letter or digit,
+/// `-`, `.`, `_`, `~`) right before or after it, so `**/b`, `a>b@1` and
+/// `b@1.0.0` name `b`, and `b-x` does not. A superset: a parent's name in
+/// a path counts too.
+fn key_names(key: &str, name: &str) -> bool {
+    let part = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric() || "-._~".contains(c));
+    key.is_empty()
+        || key.match_indices(name).any(|(at, _)| {
+            !part(key[..at].chars().next_back()) && !part(key[at + name.len()..].chars().next())
+        })
 }
 
 /// The targets, in the package, `exports` (a [`Manifest::exports`]) gives
@@ -308,11 +335,13 @@ fn file_candidates(at: &str, candidates: &mut Vec<String>, nested: &mut Vec<Stri
 /// matches (its `*` in the target replaced by what the `*` matched) and
 /// every key ending in `/` it starts with (the rest appended to a target
 /// that ends in `/`); `tsc` takes the most specific of these, the probe
-/// all of them. A target must start with `./`, hold no `.`, `..` or
-/// `node_modules` component after that and end in `.json`, else `tsc`
-/// reads no file from it. `None` for a shape the probe does not model: a
-/// key with two `*`, or a `*` key whose head and tail overlap in the
-/// subpath.
+/// all of them. `None` for a shape the probe does not model: a key with
+/// two `*`, a `*` key whose head and tail overlap in the subpath, or a
+/// target that does not start with `./`, holds a `.`, `..` or
+/// `node_modules` component after that, or does not end in `.json`
+/// (review run 3 of PR #367, finding 4: `tsc` reads `<stem>.json` for a
+/// `.js`, `.ts` or `.d.ts` target, and may take it ahead of a later
+/// alternative).
 fn export_targets(exports: &[(String, String)], subpath: &str) -> Option<Vec<String>> {
     let plain = |k: &str| !k.contains('*') && !k.ends_with('/');
     let exact: Vec<&str> = exports
@@ -345,14 +374,14 @@ fn export_targets(exports: &[(String, String)], subpath: &str) -> Option<Vec<Str
             }
         }
     }
-    targets.retain(|t| {
+    let clean = |t: &String| {
         t.strip_prefix("./").is_some_and(|after| {
             after
                 .split('/')
                 .all(|c| !matches!(c, "" | "." | ".." | "node_modules"))
         }) && t.ends_with(".json")
-    });
-    Some(targets)
+    };
+    targets.iter().all(clean).then_some(targets)
 }
 
 /// The base's tree, the fix's changes and the manifests the closure's
@@ -414,17 +443,25 @@ impl Closure<'_> {
     /// finding 1): a path starting with `./` or `../` as written, then with
     /// `.json` appended when it has no such end; a package name through the
     /// workspace manifests of that name ([`Closure::package`]). None only
-    /// for an external base: a bare package name ([`package_name`]) that no
-    /// tracked manifest holds, while every tracked manifest was read and no
-    /// tracked `node_modules` folder above `dir` holds that name. Every
-    /// other form the probe cannot resolve to a tracked file as `tsc` does
-    /// is [`ConfigGap::Unreadable`]: an absolute path (the checkout is
-    /// `/workspace` in a pod), a drive or a scheme, `.`, `..` (a relative
-    /// module to `tsc`), an empty name, a relative path that names no
-    /// tracked file, a name a manifest holds that gives no tracked file
-    /// (review run 2, the broader rule). The gaps of [`Closure::checked`]:
-    /// a candidate beneath a link, or one the fix changes, of a relative
-    /// path up to the one taken, of a package name any.
+    /// for an external base (review run 3 of PR #367, the positive rule): a
+    /// bare package name ([`package_name`]) that no tracked manifest holds
+    /// and that a tracked manifest in `dir` or a folder above it declares
+    /// with a registry range ([`Manifest::registry`]), so an install takes
+    /// it from the registry and no fix can change what `tsc` reads. Every
+    /// other form is [`ConfigGap::Unreadable`]: an absolute path (the
+    /// checkout is `/workspace` in a pod), a drive or a scheme, `.`, `..`
+    /// (a relative module to `tsc`), `#` (a subpath import), an empty name,
+    /// a relative path that names no tracked file, a name a manifest holds
+    /// that gives no tracked file (review run 2, the broader rule), a name
+    /// declared nowhere at or above `dir`; and any package name while a
+    /// tracked manifest is unreadable, a tracked `node_modules` folder
+    /// above `dir` holds it, a manifest declares it in a form that may link
+    /// a folder ([`Manifest::aliased`], or `workspace:` with no manifest
+    /// holding it) or an override key names it ([`key_names`]), or the tree
+    /// holds a pnpm workspace file or hook ([`Closure::pnpm_files`]). The
+    /// gaps of [`Closure::checked`]: a candidate beneath a link, or one the
+    /// fix changes, of a relative path up to the one taken, of a package
+    /// name any.
     fn extends(&self, dir: &str, spec: &str) -> Result<Vec<String>, ConfigGap> {
         let spec = spec.replace('\\', "/");
         if spec.starts_with("./") || spec.starts_with("../") {
@@ -444,7 +481,13 @@ impl Closure<'_> {
             return Ok(vec![candidates[at].clone()]);
         }
         let (name, rest) = package_name(&spec).ok_or(ConfigGap::Unreadable)?;
-        if self.manifests.iter().any(|m| !m.readable) || self.node_modules_holds(dir, name) {
+        let redirected = |m: &Manifest| {
+            m.aliased.iter().any(|a| a == name) || m.overrides.iter().any(|k| key_names(k, name))
+        };
+        if self.manifests.iter().any(|m| !m.readable || redirected(m))
+            || self.node_modules_holds(dir, name)
+            || self.pnpm_files()
+        {
             return Err(ConfigGap::Unreadable);
         }
         let holders: Vec<&Manifest> = self
@@ -453,7 +496,21 @@ impl Closure<'_> {
             .filter(|m| m.name.as_deref() == Some(name))
             .collect();
         if holders.is_empty() {
-            return Ok(Vec::new());
+            let at_or_above =
+                |f: &str| f.is_empty() || dir == f || dir.starts_with(&format!("{f}/"));
+            let registry = self
+                .manifests
+                .iter()
+                .any(|m| at_or_above(&m.folder) && m.registry.iter().any(|r| r == name));
+            let linked = self
+                .manifests
+                .iter()
+                .any(|m| m.workspace.iter().any(|w| w == name));
+            return if registry && !linked {
+                Ok(Vec::new())
+            } else {
+                Err(ConfigGap::Unreadable)
+            };
         }
         let mut candidates = Vec::new();
         let mut nested = Vec::new();
@@ -487,16 +544,21 @@ impl Closure<'_> {
     /// what `exports` names ([`export_targets`], review run 2 of PR #367,
     /// finding 2). Without, for the bare name the file its `tsconfig`
     /// field names ([`file_candidates`]) and `tsconfig.json`; for a subpath
-    /// [`file_candidates`] of `<folder>/<rest>`. A `tsconfig` field that
-    /// names nothing of the tree, or a subpath of a package with
-    /// `typesVersions` (which `tsc` applies first), is
-    /// [`ConfigGap::Unreadable`].
+    /// [`file_candidates`] of `<folder>/<rest>`. [`ConfigGap::Unreadable`]
+    /// for every step the probe does not model exactly (review run 3 of PR
+    /// #367): a package with `typesVersions` (which `tsc` applies to the
+    /// bare name's lookup too, finding 3), a `tsconfig` field or a subpath
+    /// that is not [`modelled`] (finding 5), a field that names nothing of
+    /// the tree.
     fn package(
         m: &Manifest,
         rest: &str,
         candidates: &mut Vec<String>,
         nested: &mut Vec<String>,
     ) -> Result<(), ConfigGap> {
+        if m.types_versions {
+            return Err(ConfigGap::Unreadable);
+        }
         if let Some(exports) = &m.exports {
             let subpath = if rest.is_empty() {
                 String::from(".")
@@ -513,19 +575,35 @@ impl Closure<'_> {
             // finding 3).
             if let Some(field) = &m.tsconfig {
                 let at = joined(&m.folder, field)
-                    .filter(|_| !outside(field) && !field.contains('\\'))
+                    .filter(|_| !outside(field) && !field.contains('\\') && modelled(field))
                     .ok_or(ConfigGap::Unreadable)?;
                 file_candidates(&at, candidates, nested);
             }
             candidates.extend(joined(&m.folder, "tsconfig.json"));
             return Ok(());
         }
-        if m.types_versions {
-            return Err(ConfigGap::Unreadable);
-        }
-        let at = joined(&m.folder, rest).ok_or(ConfigGap::Unreadable)?;
+        let at = joined(&m.folder, rest)
+            .filter(|_| modelled(rest))
+            .ok_or(ConfigGap::Unreadable)?;
         file_candidates(&at, candidates, nested);
         Ok(())
+    }
+
+    /// Whether the base holds, or the fix changes, a `pnpm-workspace.yaml`
+    /// or a `.pnpmfile.cjs` outside any `node_modules` folder (review run 3
+    /// of PR #367): pnpm takes overrides from the first and lets the second
+    /// rewrite any dependency, so either may link a package name to a
+    /// folder of the tree, and the probe reads neither.
+    fn pnpm_files(&self) -> bool {
+        let pnpm = |path: &[u8]| {
+            let mut parts = path.split(|b| *b == b'/');
+            let last = parts.next_back().unwrap_or(path);
+            (last == b"pnpm-workspace.yaml" || last == b".pnpmfile.cjs")
+                && !path.split(|b| *b == b'/').any(|c| c == b"node_modules")
+        };
+        self.tree.files.iter().any(|f| pnpm(f.as_str().as_bytes()))
+            || self.tree.others.iter().any(|o| pnpm(o.as_bytes()))
+            || self.changes.iter().any(|c| pnpm(c.path.as_bytes()))
     }
 
     /// Whether a tracked file, a link or another path the base holds, or a
@@ -976,8 +1054,23 @@ mod tests {
         (got, log)
     }
 
+    /// The root manifest declaring `names` with a registry range, the
+    /// only way a bare name is an external base (review run 3 of PR #367).
+    fn registry(names: &[&str]) -> Manifest {
+        Manifest {
+            registry: names.iter().map(|n| String::from(*n)).collect(),
+            readable: true,
+            ..Manifest::default()
+        }
+    }
+
+    /// The external names the tables use, declared at the root.
+    fn declared() -> Manifest {
+        registry(&["expo", "@tsconfig/node20", "extbase", "@x/cfg"])
+    }
+
     fn config(files: &[(&str, &str)]) -> ModuleConfig {
-        read_config(files, &[], &[], usize::MAX)
+        read_config(files, &[], &[declared()], usize::MAX)
             .0
             .expect("in budget")
             .0
@@ -1591,6 +1684,34 @@ mod tests {
                 "x",
                 Some(ConfigGap::Unreadable),
             ),
+            // Review run 3 of PR #367, finding 5: `tsc` strips `.d.ts`
+            // whole and replaces `.js`, so it reads `base.json` here; the
+            // probe refuses every extension but `.json`.
+            (
+                "field .d.ts",
+                vec![
+                    ("tsconfig.json", pkg),
+                    ("packages/cfg/tsconfig.json", "{}"),
+                    ("packages/cfg/base.json", "{}"),
+                ],
+                Some("./base.d.ts"),
+                "x",
+                Some(ConfigGap::Unreadable),
+            ),
+            (
+                "field .js",
+                vec![("tsconfig.json", pkg), ("packages/cfg/tsconfig.json", "{}")],
+                Some("./base.js"),
+                "x",
+                Some(ConfigGap::Unreadable),
+            ),
+            (
+                "field with another extension",
+                vec![("tsconfig.json", pkg), ("packages/cfg/tsconfig.json", "{}")],
+                Some("./base.v2"),
+                "x",
+                Some(ConfigGap::Unreadable),
+            ),
         ];
         for (name, files, field, changed, want) in rows {
             let (got, _) = read_config(&files, &[changed], &[cfg(field)], usize::MAX);
@@ -1770,16 +1891,19 @@ mod tests {
         }
         // Package candidates that disagree: `@x/cfg` may be either file
         // (two conditions of `exports`).
-        let manifests = [Manifest {
-            folder: String::from("packages/cfg"),
-            name: Some(String::from("@x/cfg")),
-            exports: Some(vec![
-                (String::from("."), String::from("./main.json")),
-                (String::from("."), String::from("./tsconfig.json")),
-            ]),
-            readable: true,
-            ..Manifest::default()
-        }];
+        let manifests = [
+            Manifest {
+                folder: String::from("packages/cfg"),
+                name: Some(String::from("@x/cfg")),
+                exports: Some(vec![
+                    (String::from("."), String::from("./main.json")),
+                    (String::from("."), String::from("./tsconfig.json")),
+                ]),
+                readable: true,
+                ..Manifest::default()
+            },
+            declared(),
+        ];
         for (main, want) in [
             (r#"{"include": ["a"]}"#, None),
             ("{}", Some(ConfigGap::ExternalBase)),
@@ -1794,6 +1918,49 @@ mod tests {
             ];
             let (got, _) = read_config(&files, &[], &manifests, usize::MAX);
             assert_eq!(got.expect("in budget").0.gap, want, "{main}");
+        }
+    }
+
+    /// Review run 3 of PR #367: an override key names a package where the
+    /// name stands with no package-name character beside it.
+    #[test]
+    fn key_names_table() {
+        for (key, name, want) in [
+            ("b", "b", true),
+            ("**/b", "b", true),
+            ("a>b@1", "b", true),
+            ("b@1.0.0", "b", true),
+            ("a/b", "a", true),
+            ("@x/cfg@1", "@x/cfg", true),
+            ("@x/cfg", "cfg", true),
+            ("", "b", true),
+            ("b-x", "b", false),
+            ("xb", "b", false),
+            ("b.js", "b", false),
+            ("b_2", "b", false),
+            ("~b", "b", false),
+            ("a", "b", false),
+        ] {
+            assert_eq!(key_names(key, name), want, "{key} {name}");
+        }
+    }
+
+    /// Review run 3 of PR #367, findings 4 and 5: the lookups the probe
+    /// models, `.json` or no extension.
+    #[test]
+    fn modelled_table() {
+        for (path, want) in [
+            ("a/base.json", true),
+            ("a/base", true),
+            ("base.json.json", true),
+            ("a.b/base", true),
+            ("a/base.d.ts", false),
+            ("a/base.js", false),
+            ("a/base.ts", false),
+            ("a/tsconfig.base", false),
+            ("a/base.jsonc", false),
+        ] {
+            assert_eq!(modelled(path), want, "{path}");
         }
     }
 
@@ -1820,6 +1987,8 @@ mod tests {
             ("a/../b", None),
             ("a/", None),
             ("@x/", None),
+            ("#cfg", None),
+            ("#cfg/a.json", None),
         ] {
             assert_eq!(package_name(spec), want, "{spec}");
         }
@@ -1866,13 +2035,24 @@ mod tests {
             (e(&[("./", "./c")]), "./b.json", Some(vec![])),
             (e(&[("./a*a", "./c/*.json")]), "./a", None),
             (e(&[("./*/*", "./c/*.json")]), "./a/b", None),
-            (e(&[("./*", "./c/*")]), "./base", Some(vec![])),
-            (e(&[("./*", "c/*.json")]), "./base", Some(vec![])),
-            (e(&[("./*", "./c/../*.json")]), "./base", Some(vec![])),
+            // Review run 3 of PR #367, finding 4: a target `tsc` reads no
+            // file from, or another file than written, is unmodelled.
+            (e(&[("./*", "./c/*")]), "./base", None),
+            (e(&[("./*", "c/*.json")]), "./base", None),
+            (e(&[("./*", "./c/../*.json")]), "./base", None),
+            (e(&[("./*", "./node_modules/*.json")]), "./base", None),
+            (e(&[("./base", "./c/base.js")]), "./base", None),
+            (e(&[("./base", "./c/base.d.ts")]), "./base", None),
             (
-                e(&[("./*", "./node_modules/*.json")]),
+                e(&[("./base", "./c/base.js"), ("./base", "./c/other.json")]),
                 "./base",
-                Some(vec![]),
+                None,
+            ),
+            // Only the targets of a key that matches count.
+            (
+                e(&[("./base", "./c/base.json"), ("./other", "./c/o.js")]),
+                "./base",
+                Some(vec!["./c/base.json"]),
             ),
             (
                 e(&[("./a*b", "./c/*.json")]),
@@ -1916,7 +2096,7 @@ mod tests {
         ] {
             let files = [("app/tsconfig.json", leaf), (held, "{}")];
             assert_eq!(gap_of(&files), gap, "{held}");
-            let (got, _) = read_config(&files[..1], &[held], &[], usize::MAX);
+            let (got, _) = read_config(&files[..1], &[held], &[declared()], usize::MAX);
             assert_eq!(got.expect("in budget").0.gap, gap, "{held} changed");
         }
     }
@@ -1972,13 +2152,31 @@ mod tests {
                 None,
                 "packages/cfg/base.json.json",
             ),
+            // Review run 3 of PR #367, finding 5: an extension `tsc`
+            // replaces or strips is unmodelled.
             (
-                "subpath extension replaced",
+                "subpath with another extension",
                 leaf("@x/cfg/base.v2"),
+                vec!["packages/cfg/base.json", "packages/cfg/base.v2.json"],
+                vec![cfg(None, false)],
+                Some(ConfigGap::Unreadable),
+                "",
+            ),
+            (
+                "subpath .d.ts",
+                leaf("@x/cfg/base.d.ts"),
                 vec!["packages/cfg/base.json"],
                 vec![cfg(None, false)],
-                None,
-                "packages/cfg/base.json",
+                Some(ConfigGap::Unreadable),
+                "",
+            ),
+            (
+                "subpath .js",
+                leaf("@x/cfg/base.js"),
+                vec!["packages/cfg/base.json"],
+                vec![cfg(None, false)],
+                Some(ConfigGap::Unreadable),
+                "",
             ),
             (
                 "subpath folder",
@@ -2015,19 +2213,30 @@ mod tests {
                 Some(ConfigGap::Unreadable),
                 "",
             ),
+            // Review run 3 of PR #367, finding 3: `tsc` maps the bare
+            // name's `tsconfig` through `typesVersions` too, so any
+            // package with it is unmodelled, `exports` or not.
             (
                 "typesVersions, bare",
                 leaf("@x/cfg"),
                 vec!["packages/cfg/tsconfig.json"],
                 vec![cfg(None, true)],
-                None,
-                "packages/cfg/tsconfig.json",
+                Some(ConfigGap::Unreadable),
+                "",
             ),
             (
-                "exports beat typesVersions",
+                "typesVersions beside exports",
                 leaf("@x/cfg/base"),
                 vec!["packages/cfg/c/base.json"],
                 vec![cfg(Some(&[("./*", "./c/*.json")]), true)],
+                Some(ConfigGap::Unreadable),
+                "",
+            ),
+            (
+                "exports beside nothing else",
+                leaf("@x/cfg/base"),
+                vec!["packages/cfg/c/base.json"],
+                vec![cfg(Some(&[("./*", "./c/*.json")]), false)],
                 None,
                 "packages/cfg/c/base.json",
             ),
@@ -2103,8 +2312,24 @@ mod tests {
                 "external name",
                 leaf("expo/tsconfig.base"),
                 vec![],
-                vec![cfg(None, false)],
+                vec![cfg(None, false), registry(&["expo"])],
                 None,
+                "",
+            ),
+            (
+                "external name declared nowhere",
+                leaf("expo/tsconfig.base"),
+                vec![],
+                vec![cfg(None, false)],
+                Some(ConfigGap::Unreadable),
+                "",
+            ),
+            (
+                "a subpath import",
+                leaf("#cfg"),
+                vec!["cfg.json"],
+                vec![cfg(None, false), registry(&["#cfg"])],
+                Some(ConfigGap::Unreadable),
                 "",
             ),
         ];

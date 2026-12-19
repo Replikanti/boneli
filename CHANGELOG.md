@@ -3278,8 +3278,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `tsc` does, an external `extends` where no read file gives the
   configuration its `include` or `files` under `tsc`'s merge, array
   order included). Only a bare package name that no tracked manifest
-  holds is an external `extends`, while every tracked manifest was read
-  and no `node_modules` copy above holds it; it is scoped to the
+  holds and that a manifest at or above the configuration declares
+  with a registry range (`Manifest::registry`) is an external `extends`,
+  while every tracked manifest was read, no `node_modules` copy above
+  holds it, no manifest declares it in a form that may link a folder
+  (`Manifest::aliased`, `Manifest::workspace`) or names it in an
+  override (`Manifest::overrides`) and the tree holds no pnpm workspace
+  file or hook; it is scoped to the
   configuration's folder and those values' roots
   (`ModuleConfig::gap_scopes`): only a fix that drops an import in a
   file there, adds a script or a link there or stops importing a file
@@ -3287,7 +3292,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   package `extends` goes through `exports` alone when the package has it
   (`Manifest::exports`, wildcard and folder keys, every condition), else
   through the manifest's `tsconfig` field (`Manifest::tsconfig`) and the
-  files `tsc`'s configuration lookup tries. A `paths` or `baseUrl` hit
+  files `tsc`'s configuration lookup tries; a `#` name, a package with
+  `typesVersions`, an `exports` target not ending in `.json` and a field
+  or subpath with another extension are unreadable. A `paths` or `baseUrl` hit
   names nothing the rules leave unnamed. A
   dropped target setup changed is `Unknown(DroppedUnplantable)` for a
   check after setup (judge row 2b), and in a TypeScript-only tree with

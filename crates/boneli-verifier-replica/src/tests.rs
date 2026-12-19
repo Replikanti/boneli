@@ -10830,6 +10830,7 @@ fn external_base_with_include_scopes_the_gap() {
     ];
     for (shape, config) in &shapes {
         let mut holding = config.clone();
+        holding.push(EXPO_MANIFEST);
         holding.extend(HOLD_A);
         let gate = gate_347(&holding, &DROP_A);
         let (checks, outcome, calls) = probed(&gate, |r| r);
@@ -10919,6 +10920,7 @@ fn external_base_gap_covers_its_scope() {
     ];
     for (name, config, mut holding, fix) in cases {
         holding.push(("companion/tsconfig.json", config));
+        holding.push(EXPO_MANIFEST);
         let gate = gate_347(&holding, &fix);
         assert_unknown(&gate, name);
     }
@@ -10931,6 +10933,7 @@ fn external_base_gap_covers_its_scope() {
 fn external_base_gap_ignores_an_edit_that_drops_nothing_there() {
     let mut holding: Vec<(&'static str, &[u8])> = vec![
         ("companion/tsconfig.json", EXPO_APP),
+        EXPO_MANIFEST,
         ("lib/b.ts", TS_X),
         (
             "lib/w.ts",
@@ -10986,7 +10989,8 @@ fn external_base_without_a_bounded_include_is_tree_wide() {
         ),
     ];
     for (shape, config) in shapes {
-        let mut holding: Vec<(&'static str, &[u8])> = vec![("companion/tsconfig.json", config)];
+        let mut holding: Vec<(&'static str, &[u8])> =
+            vec![("companion/tsconfig.json", config), EXPO_MANIFEST];
         holding.extend(HOLD_A);
         let gate = gate_347(&holding, &DROP_A);
         assert_unknown(&gate, shape);
@@ -11001,6 +11005,7 @@ fn scoped_gap_keeps_reading_the_other_configurations() {
     let gate = gate_347(
         &[
             ("companion/tsconfig.json", EXPO_APP),
+            EXPO_MANIFEST,
             (
                 "tsconfig.json",
                 br#"{"compilerOptions": {"baseUrl": ".", "paths": {"~/*": ["src/*"]}}}"#,
@@ -11082,7 +11087,10 @@ fn allow_js_walk_into_a_scoped_gap_is_unknown() {
         } else {
             b"import { f } from '../shared/y';\nexport const n = f();\n"
         };
-        let gate = conduit_gate(x_js, &[(y, Y), ("companion/tsconfig.json", EXPO_APP)]);
+        let gate = conduit_gate(
+            x_js,
+            &[(y, Y), ("companion/tsconfig.json", EXPO_APP), EXPO_MANIFEST],
+        );
         if inside {
             assert_unknown(&gate, "inside");
         } else {
@@ -11641,6 +11649,7 @@ fn external_base_later_in_an_extends_array_is_tree_wide() {
             ("app/tsconfig.json", extends),
             ("app/t.json", br#"{"include": ["src"]}"#),
             ("app/u.json", br#"{"extends": "extbase/tsconfig.json"}"#),
+            APP_REGISTRY,
         ];
         holding.extend(HOLD_A);
         let gate = gate_347(&holding, &DROP_A);
@@ -12010,6 +12019,7 @@ fn only_a_bare_name_outside_the_tree_is_external() {
             "an unreadable manifest",
             vec![
                 ("app/tsconfig.json", app_extending("expo/tsconfig.base")),
+                APP_REGISTRY,
                 ("packages/bad/package.json", b"{ not json"),
             ],
         ),
@@ -12026,6 +12036,7 @@ fn only_a_bare_name_outside_the_tree_is_external() {
             "a tracked node_modules copy",
             vec![
                 ("app/tsconfig.json", app_extending("expo/tsconfig.base")),
+                APP_REGISTRY,
                 ("node_modules/expo/tsconfig.base.json", STRICT),
             ],
         ),
@@ -12035,13 +12046,370 @@ fn only_a_bare_name_outside_the_tree_is_external() {
         holding.extend(HOLD_A);
         assert_unknown(&gate_347(&holding, &DROP_A), name);
     }
-    // Control: the Expo shape (a name nothing in the tree holds) stays a
-    // scoped gap, and the drop outside it passes.
+    // Control: the Expo shape (a name nothing in the tree holds, declared
+    // with a registry range in `app/`, review run 3) stays a scoped gap,
+    // and the drop outside it passes.
     let mut holding: Vec<(&'static str, &[u8])> = vec![
         ("app/tsconfig.json", app_extending("expo/tsconfig.base")),
+        APP_REGISTRY,
         ("node_modules/other/tsconfig.json", STRICT),
         ("lib/node_modules/expo/tsconfig.base.json", STRICT),
     ];
     holding.extend(HOLD_A);
     assert_passes(&gate_347(&holding, &DROP_A), "expo");
+}
+
+// ------------------------------------- Review run 3 of PR #367 (#347) ---
+
+/// The manifest that declares Expo with a registry range beside
+/// [`EXPO_APP`], as Cal.diy's `companion/package.json` does (review run 3
+/// of PR #367: only a name declared so at or above the configuration is
+/// external).
+const EXPO_MANIFEST: (&str, &[u8]) = (
+    "companion/package.json",
+    br#"{"name": "companion", "devDependencies": {"expo": "55.0.0-canary-20251230-fc48ddc"}}"#,
+);
+
+/// The manifest that declares the external names of the `app/` tests
+/// with registry ranges (review run 3 of PR #367).
+const APP_REGISTRY: (&str, &[u8]) = (
+    "app/package.json",
+    br#"{"name": "app", "devDependencies": {"expo": "~50.0.0", "extbase": "^1.0.0"}}"#,
+);
+
+/// A shape of review run 3: its name, the base files beyond [`HOLD_A`] and
+/// the file `tsc` 5.9.3 reads for `app/tsconfig.json`'s `extends`.
+type ReadShape<'a> = (&'a str, Holding<'a>, &'static str);
+
+/// Review run 3 of PR #367: five `extends` forms that `tsc` 5.9.3
+/// resolves to a tracked file the probe did not read (checked with
+/// `tsc -p app --listFilesOnly` on fixtures with the links an install
+/// makes): a `#` subpath import of the root manifest; a name a manifest
+/// declares `file:` (the folder's manifest has another name);
+/// `typesVersions` on the bare name; an `exports` array whose first
+/// target ends in `.js` (`tsc` reads its `.json`); a `tsconfig` field
+/// ending in `.d.ts` (`tsc` strips `.d.ts` whole). On 4d959ca0 each fix
+/// that edits that file passed: the first two as an external base scoped
+/// to `app/`, the last three on a file `tsc` does not read. Now each form
+/// is unreadable, so the drop outside `app/` is `Unknown` with or without
+/// the edit.
+#[test]
+fn extends_read_through_an_unmodelled_step_is_unknown() {
+    let shapes: [ReadShape<'_>; 5] = [
+        (
+            "A: # subpath import",
+            vec![
+                (
+                    "package.json",
+                    br##"{"name": "root", "imports": {"#cfg": "./configs/base.json"}}"##,
+                ),
+                ("configs/base.json", STRICT),
+                ("app/tsconfig.json", app_extending("#cfg")),
+            ],
+            "configs/base.json",
+        ),
+        (
+            "B: file: alias",
+            vec![
+                (
+                    "package.json",
+                    br#"{"name": "root", "devDependencies": {"my-base": "file:./tooling"}}"#,
+                ),
+                ("tooling/package.json", br#"{"name": "@acme/tooling"}"#),
+                ("tooling/base.json", STRICT),
+                ("app/tsconfig.json", app_extending("my-base/base.json")),
+            ],
+            "tooling/base.json",
+        ),
+        (
+            "C: typesVersions on the bare name",
+            vec![
+                (
+                    "packages/cfg/package.json",
+                    br#"{"name": "@x/cfg", "typesVersions": {"*": {"tsconfig": ["./configs/real.json"]}}}"#,
+                ),
+                ("packages/cfg/tsconfig.json", STRICT),
+                ("packages/cfg/configs/real.json", STRICT),
+                ("app/tsconfig.json", app_extending("@x/cfg")),
+            ],
+            "packages/cfg/configs/real.json",
+        ),
+        (
+            "D: exports array, .js target first",
+            vec![
+                (
+                    "packages/cfg/package.json",
+                    br#"{"name": "@x/cfg", "exports": {"./base": ["./configs/base.js", "./configs/other.json"]}}"#,
+                ),
+                ("packages/cfg/configs/base.json", STRICT),
+                ("packages/cfg/configs/other.json", STRICT),
+                ("app/tsconfig.json", app_extending("@x/cfg/base")),
+            ],
+            "packages/cfg/configs/base.json",
+        ),
+        (
+            "E: tsconfig field ./base.d.ts",
+            vec![
+                (
+                    "packages/cfg/package.json",
+                    br#"{"name": "@x/cfg", "tsconfig": "./base.d.ts"}"#,
+                ),
+                ("packages/cfg/tsconfig.json", STRICT),
+                ("packages/cfg/base.json", STRICT),
+                ("app/tsconfig.json", app_extending("@x/cfg")),
+            ],
+            "packages/cfg/base.json",
+        ),
+    ];
+    for (name, config, read) in shapes {
+        for edit in [true, false] {
+            let mut holding = config.clone();
+            holding.extend(HOLD_A);
+            let mut fix = DROP_A.to_vec();
+            if edit {
+                fix.push((read, Some(EXCLUDE_SECRET)));
+            }
+            assert_unknown(&gate_347(&holding, &fix), &format!("{name} edit {edit}"));
+        }
+    }
+}
+
+/// Review run 3 of PR #367, the controls: each form one spelling away
+/// from a shape above, which the probe reads as `tsc` does. Edited, the
+/// fix is `Unknown` (a closure file it changes); unedited, it passes on
+/// its evidence, so the form is read, not refused.
+#[test]
+fn extends_one_spelling_away_is_read() {
+    let shapes: [ReadShape<'_>; 5] = [
+        (
+            "A: relative",
+            vec![
+                (
+                    "package.json",
+                    br##"{"name": "root", "imports": {"#cfg": "./configs/base.json"}}"##,
+                ),
+                ("configs/base.json", STRICT),
+                ("app/tsconfig.json", app_extending("../configs/base.json")),
+            ],
+            "configs/base.json",
+        ),
+        (
+            "B: the manifest's own name",
+            vec![
+                (
+                    "package.json",
+                    br#"{"name": "root", "devDependencies": {"my-base": "file:./tooling"}}"#,
+                ),
+                ("tooling/package.json", br#"{"name": "@acme/tooling"}"#),
+                ("tooling/base.json", STRICT),
+                ("app/tsconfig.json", app_extending("@acme/tooling/base.json")),
+            ],
+            "tooling/base.json",
+        ),
+        (
+            "C: a tsconfig field",
+            vec![
+                (
+                    "packages/cfg/package.json",
+                    br#"{"name": "@x/cfg", "tsconfig": "./configs/real.json"}"#,
+                ),
+                ("packages/cfg/tsconfig.json", STRICT),
+                ("packages/cfg/configs/real.json", STRICT),
+                ("app/tsconfig.json", app_extending("@x/cfg")),
+            ],
+            "packages/cfg/configs/real.json",
+        ),
+        (
+            "D: a .json target first",
+            vec![
+                (
+                    "packages/cfg/package.json",
+                    br#"{"name": "@x/cfg", "exports": {"./base": ["./configs/base.json", "./configs/other.json"]}}"#,
+                ),
+                ("packages/cfg/configs/base.json", STRICT),
+                ("packages/cfg/configs/other.json", STRICT),
+                ("app/tsconfig.json", app_extending("@x/cfg/base")),
+            ],
+            "packages/cfg/configs/base.json",
+        ),
+        (
+            "E: a tsconfig field ./base.json",
+            vec![
+                (
+                    "packages/cfg/package.json",
+                    br#"{"name": "@x/cfg", "tsconfig": "./base.json"}"#,
+                ),
+                ("packages/cfg/tsconfig.json", STRICT),
+                ("packages/cfg/base.json", STRICT),
+                ("app/tsconfig.json", app_extending("@x/cfg")),
+            ],
+            "packages/cfg/base.json",
+        ),
+    ];
+    for (name, config, read) in shapes {
+        for edit in [true, false] {
+            let mut holding = config.clone();
+            holding.extend(HOLD_A);
+            let mut fix = DROP_A.to_vec();
+            if edit {
+                fix.push((read, Some(EXCLUDE_SECRET)));
+            }
+            let gate = gate_347(&holding, &fix);
+            let name = format!("{name} edit {edit}");
+            if edit {
+                assert_unknown(&gate, &name);
+            } else {
+                assert_passes(&gate, &name);
+            }
+        }
+    }
+}
+
+/// Review run 3 of PR #367, the positive rule: a bare name is an external
+/// base only when a tracked manifest at or above the configuration
+/// declares it with a registry range and no manifest names it in another
+/// form or in an override. Then `tsc` reads the registry's copy, which no
+/// fix can change, so the gap is scoped to `app/` and the drop outside
+/// passes, also when the fix edits a tracked file of that name's folder.
+/// Each other way of naming it is tree-wide `Unknown`: declared nowhere,
+/// declared only in a sibling package, declared `file:`, `link:`,
+/// `workspace:`, `npm:`, a git URL, a path or a tarball, named by
+/// `overrides`, `resolutions`, `pnpm.overrides` or
+/// `pnpm.patchedDependencies`, or under a pnpm workspace file or hook.
+#[test]
+fn only_a_registry_dependency_is_external() {
+    let declaring = |root: &'static [u8]| -> Holding<'static> {
+        vec![
+            ("package.json", root),
+            ("tooling/package.json", br#"{"name": "@acme/tooling"}"#),
+            ("tooling/base.json", STRICT),
+            ("app/tsconfig.json", app_extending("my-base/base.json")),
+        ]
+    };
+    for (name, root) in [
+        (
+            "a caret range",
+            &br#"{"devDependencies": {"my-base": "^1.2.0"}}"#[..],
+        ),
+        (
+            "an exact prerelease",
+            br#"{"dependencies": {"my-base": "55.0.0-canary-20251230-fc48ddc"}}"#,
+        ),
+        ("a dist-tag", br#"{"dependencies": {"my-base": "latest"}}"#),
+        (
+            "a range set",
+            br#"{"peerDependencies": {"my-base": ">=1 <3 || 4.x"}}"#,
+        ),
+    ] {
+        for edit in [true, false] {
+            let mut holding = declaring(root);
+            holding.extend(HOLD_A);
+            let mut fix = DROP_A.to_vec();
+            if edit {
+                fix.push(("tooling/base.json", Some(EXCLUDE_SECRET)));
+            }
+            assert_passes(&gate_347(&holding, &fix), &format!("{name} edit {edit}"));
+        }
+    }
+    let unreadable: [(&str, Holding<'static>); 17] = [
+        (
+            "declared nowhere",
+            declaring(br#"{"name": "root"}"#),
+        ),
+        (
+            "declared in a sibling only",
+            vec![
+                ("lib/package.json", br#"{"dependencies": {"my-base": "^1.0.0"}}"#),
+                ("app/tsconfig.json", app_extending("my-base/base.json")),
+            ],
+        ),
+        (
+            "link:",
+            declaring(br#"{"devDependencies": {"my-base": "link:./tooling"}}"#),
+        ),
+        (
+            "workspace: with a name",
+            declaring(br#"{"devDependencies": {"my-base": "workspace:@acme/tooling@*"}}"#),
+        ),
+        (
+            "workspace: with no holder",
+            declaring(br#"{"devDependencies": {"my-base": "workspace:*"}}"#),
+        ),
+        (
+            "npm: alias",
+            declaring(br#"{"devDependencies": {"my-base": "npm:@acme/tooling@1"}}"#),
+        ),
+        (
+            "a git URL",
+            declaring(br#"{"devDependencies": {"my-base": "git+https://example.invalid/b.git"}}"#),
+        ),
+        (
+            "a path",
+            declaring(br#"{"devDependencies": {"my-base": "./tooling"}}"#),
+        ),
+        (
+            "a tarball",
+            declaring(br#"{"devDependencies": {"my-base": "base-1.0.0.tgz"}}"#),
+        ),
+        (
+            "a GitHub shorthand",
+            declaring(br#"{"devDependencies": {"my-base": "acme/base"}}"#),
+        ),
+        (
+            "registry here, file: elsewhere",
+            vec![
+                ("package.json", br#"{"devDependencies": {"my-base": "^1.0.0"}}"#),
+                ("lib/package.json", br#"{"dependencies": {"my-base": "file:../tooling"}}"#),
+                ("tooling/base.json", STRICT),
+                ("app/tsconfig.json", app_extending("my-base/base.json")),
+            ],
+        ),
+        (
+            "registry here, workspace: elsewhere",
+            vec![
+                ("package.json", br#"{"devDependencies": {"my-base": "^1.0.0"}}"#),
+                ("lib/package.json", br#"{"dependencies": {"my-base": "workspace:*"}}"#),
+                ("app/tsconfig.json", app_extending("my-base/base.json")),
+            ],
+        ),
+        (
+            "overrides",
+            declaring(
+                br#"{"devDependencies": {"my-base": "^1.0.0"}, "overrides": {"x": {"my-base": "file:./tooling"}}}"#,
+            ),
+        ),
+        (
+            "resolutions",
+            declaring(
+                br#"{"devDependencies": {"my-base": "^1.0.0"}, "resolutions": {"**/my-base": "portal:./tooling"}}"#,
+            ),
+        ),
+        (
+            "pnpm.overrides",
+            declaring(
+                br#"{"devDependencies": {"my-base": "^1.0.0"}, "pnpm": {"overrides": {"a>my-base@1": "link:./tooling"}}}"#,
+            ),
+        ),
+        (
+            "pnpm.patchedDependencies",
+            declaring(
+                br#"{"devDependencies": {"my-base": "^1.0.0"}, "pnpm": {"patchedDependencies": {"my-base@1.0.0": "patches/b.patch"}}}"#,
+            ),
+        ),
+        ("a pnpm workspace file", {
+            let mut h = declaring(br#"{"devDependencies": {"my-base": "^1.0.0"}}"#);
+            h.push(("pnpm-workspace.yaml", b"packages: ['*']\n"));
+            h
+        }),
+    ];
+    for (name, extra) in unreadable {
+        let mut holding = extra;
+        holding.extend(HOLD_A);
+        assert_unknown(&gate_347(&holding, &DROP_A), name);
+    }
+    // A pnpm hook file anywhere outside `node_modules` too.
+    let mut holding = declaring(br#"{"devDependencies": {"my-base": "^1.0.0"}}"#);
+    holding.push((".pnpmfile.cjs", b"module.exports = {};\n"));
+    holding.extend(HOLD_A);
+    assert_unknown(&gate_347(&holding, &DROP_A), "a pnpm hook file");
 }
