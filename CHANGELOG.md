@@ -3358,8 +3358,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   999). The ticket file takes `source`, `key`, `title` and `body`. Run
   ids come from a secret no pod sees. An agent pod gets the replica's
   `[limits.run]` plus 335,544,320 bytes and 68 processes (`AgentExtra`,
-  ADR-102 D6: T11's largest job pod peaks over two `oci-acceptance`
-  runs, 182,484,992 bytes × 1.5 rounded up to 64 MiB, and 2 × 34
+  ADR-102 D6: T11's largest job pod peaks over three `oci-acceptance`
+  runs, 197,795,840 bytes × 1.5 rounded up to 64 MiB, and 2 × 34
   processes). `docs/cli.md` has the stages and
   the M0 demo's operator steps, bounded at 1 USD.
 - `boneli_private_dir::read_secret_file` (ADR-102 D4): the one copy of

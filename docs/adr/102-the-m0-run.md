@@ -152,12 +152,17 @@ whose T11 code is the same), job pods triage, fix and environment:
 | 50419224597 | arm64 | 137,781,248 / 144,744,448 / 137,883,648 | 19 / 19 / 14 |
 | 50434766751 | x86_64 | 132,300,800 / 139,780,096 / 133,074,944 | 34 / 19 / 28 |
 | 50434766751 | arm64 | 137,162,752 / 146,071,552 / 182,484,992 | 19 / 18 / 14 |
+| 50477191565 | x86_64 | 132,288,512 / 140,197,888 / 132,874,240 | 28 / 34 / 13 |
+| 50477191565 | arm64 | 137,719,808 / 179,404,800 / 197,795,840 | 19 / 19 / 15 |
 
 The same scripted jobs vary between runs (the triage pod's processes 19
 and 34 on x86_64, the environment pod's memory 137,883,648 and
 182,484,992 bytes on arm64), so the rule takes the larger of each over
 both runs. Memory: 182,484,992 × 1.5 = 273,727,488, rounded up to
-5 × 64 MiB = 335,544,320 bytes. Processes: 2 × 34 = 68. An agent pod of
+5 × 64 MiB = 335,544,320 bytes. Processes: 2 × 34 = 68. A third run,
+50477191565 on the PR's fix round (5d253b5, T11 unchanged), peaked at
+197,795,840 bytes and 34 processes: 197,795,840 × 1.5 = 296,693,760
+rounds up to the same 5 × 64 MiB, so the share stands. An agent pod of
 Documenso then gets 4,294,967,296 + 335,544,320 = 4,630,511,616 bytes
 and 1,024 + 68 = 1,092 processes; one of Cal.diy 8,589,934,592 +
 335,544,320 = 8,925,478,912 bytes and 1,092 processes. The live M0 run prints its

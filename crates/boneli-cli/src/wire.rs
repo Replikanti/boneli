@@ -61,7 +61,7 @@ pub const DATA_PREFIX: &str = "boneli";
 
 /// The agent's share of its pod beyond `[limits.run]`: claude, its shim
 /// and their tasks (ADR-102, D6): T11's largest job pod `memory.peak` over
-/// two `oci-acceptance` runs, 182,484,992 bytes, × 1.5 rounded up to
+/// three `oci-acceptance` runs, 197,795,840 bytes, × 1.5 rounded up to
 /// 64 MiB, and 2 × its largest `pids.peak`, 34.
 pub const AGENT_EXTRA: AgentExtra = AgentExtra {
     memory_bytes: 335_544_320,
