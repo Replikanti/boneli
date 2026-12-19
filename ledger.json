@@ -3877,16 +3877,16 @@
    "title": "Git contract: the snapshot clause compares base metadata itself instead of trusting the hook's file list",
    "epic": 25,
    "order": 152,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "27d3b594",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "",
-   "updated_at": "2026-12-19T01:37:58+00:00",
+   "pr": 378,
+   "note": "PR #378 open",
+   "updated_at": "2026-12-19T05:06:02+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -3996,14 +3996,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T15:02:06+00:00",
-   "issue": 355,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #362 open"
-  },
   {
    "at": "2026-12-18T15:02:06+00:00",
    "issue": 11,
@@ -4395,6 +4387,14 @@
    "to": "pr-review",
    "by": "92dc0d66",
    "note": null
+  },
+  {
+   "at": "2026-12-19T05:06:02+00:00",
+   "issue": 368,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #378 open"
   }
  ],
  "open": [
@@ -4430,7 +4430,7 @@
   375
  ],
  "xopen": [],
- "updated_at": "2026-12-19T04:25:19+00:00",
+ "updated_at": "2026-12-19T05:06:02+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
