@@ -60,10 +60,12 @@ pub const GIT_BINARY: &str = "/usr/bin/git";
 pub const DATA_PREFIX: &str = "boneli";
 
 /// The agent's share of its pod beyond `[limits.run]`: claude, its shim
-/// and their tasks (ADR-102, D6, where the numbers come from).
+/// and their tasks (ADR-102, D6): T11's largest job pod `memory.peak`,
+/// 144,744,448 bytes, × 1.5 rounded up to 64 MiB, and 2 × its largest
+/// `pids.peak`, 19.
 pub const AGENT_EXTRA: AgentExtra = AgentExtra {
-    memory_bytes: 1_073_741_824,
-    processes: 512,
+    memory_bytes: 268_435_456,
+    processes: 38,
 };
 
 /// Each command of a data adapter: the limits of the acceptance tests'
