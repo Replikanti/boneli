@@ -673,7 +673,9 @@ runs the pod adapter of `boneli-replica-toml` on the fixture project
 the real `boneli-egress` named by `BONELI_EGRESS_BINARY` (`cargo build
 --release --locked -p boneli-egress`; it fails, naming the variable, when
 it is unset) and the static shim, then an offline `Verify` pod with
-PostgreSQL, a database copy per run and Node's `junit` reporter; it
+PostgreSQL, a database copy per run and Node's `junit` reporter (its
+scratch files include two missing-fixture shapes the gate's map must
+read `Errored`, ADR-105); it
 prints every step's wall time, the egress records and the pod's Node
 version. Its `replica::artifact_placement` places an operator artifact
 of 200,000 bytes, served by an in-test fake origin, into a real `node:22`
@@ -781,8 +783,10 @@ custom snapshot resolver, counts only (#354, ADR-104), and on a vitest
 replica its scratch pod also runs twenty snapshot shapes
 (`snapshot_shapes.rs`), each judged by the gate's own map and its first
 failure's raw form pinned (a snapshot vitest does not have and one that
-differs, ADR-104 D1); the driver fails on them after the replica's gate
-calls, so one run shows both. It runs the gates' base-link rule on the
+differs, ADR-104 D1) and eighteen file-system error shapes
+(`system_error_shapes.rs`, #374, ADR-105 D1), each judged the same way;
+the driver fails on them after the replica's gate calls, so one run
+shows both. It runs the gates' base-link rule on the
 replica's base links with no change, which must pass
 (`Judge::base_links`, ADR-088), and
 judges what each open wrote into the workspace as
@@ -821,7 +825,12 @@ of every `open`; then the snapshot gates of #354 (ADR-104) through
 snapshot vitest does not have and a fix that adds its `.snap` with the
 current output, and G2, the same with `toMatchFileSnapshot` and the file,
 must each fail the fix gate with `reproduction_test` `Unknown`, and C1,
-an inline snapshot that differs, must reproduce; `oci-acceptance` runs it
+an inline snapshot that differs, must reproduce; then the fixture gates
+of #374 (ADR-105): G3, a test reading a fixture beside it the base lacks
+and a fix that adds the fixture with the current output, must fail the
+fix gate with `reproduction_test` `Unknown`, R3, that test alone, must
+be `Errored` in the reproduction gate, and C2, a test reading a file the
+base has and failing a `toBe`, must reproduce; `oci-acceptance` runs it
 too (6.1 and 8.7 minutes on x86_64 and arm64 with the snapshot gates,
 which take 3.0 and 3.8 of them). Its
 `replica::jest_fixture_end_to_end` runs jest 29.7.0 with jest-junit
@@ -830,7 +839,8 @@ the reporter and the guard reporter installed by a prepare step of the
 configuration's own through the egress, then in `Verify` pods with no
 service and no data the report layout, single tests, the selections
 that are not green, whole files, the File shapes (jest's failure shapes
-of #290 among them, each report judged by the gate's own map, ADR-096),
+of #290 among them and the missing fixture of #374, each report judged
+by the gate's own map, ADR-096, ADR-105),
 todos, a worker that exits, a worker force-exited at the end, which
 fails the run, a case name with control characters, jest-worker's
 memory restarts, each judged
@@ -879,8 +889,8 @@ for the failing cases of marked files, which its own marked probe
 checks (`marked_probe_prints_a_count_only`);
 `redact::tests::driver_prints_only_through_out` keeps `driver.rs`,
 `twenty.rs`, `twenty_checks.rs`, `redact.rs`, `open_check.rs`,
-`code_checks.rs` and `snapshot_shapes.rs` from printing or failing
-another way; on a redacted replica a code check's run
+`code_checks.rs`, `snapshot_shapes.rs` and `system_error_shapes.rs` from
+printing or failing another way; on a redacted replica a code check's run
 prints its figures and counts of the marked and the planted files its
 tail names, never the tail (#291). A red
 run is read again by hand on a prepared host with 16 GB or more and
