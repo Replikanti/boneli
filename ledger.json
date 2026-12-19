@@ -3975,16 +3975,16 @@
    "title": "fix(gates): a vitest reproduction failing on a missing fixture (ENOENT) must not read as an assertion",
    "epic": null,
    "order": 156,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "0a9a1d21",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
-   "note": "implementing on main after #383",
-   "updated_at": "2026-12-19T16:36:19+00:00",
+   "pr": 384,
+   "note": "PR #384 open",
+   "updated_at": "2026-12-19T17:25:37+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [],
@@ -4042,14 +4042,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T00:41:47+00:00",
-   "issue": 329,
-   "from": "pr-review",
-   "to": "done",
-   "by": "167df155",
-   "note": null
-  },
   {
    "at": "2026-12-19T00:41:51+00:00",
    "issue": 357,
@@ -4441,6 +4433,14 @@
    "to": "plan-review",
    "by": "a33e5866",
    "note": null
+  },
+  {
+   "at": "2026-12-19T17:25:37+00:00",
+   "issue": 374,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "sync",
+   "note": "PR #384 open"
   }
  ],
  "open": [
@@ -4474,7 +4474,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T16:58:01+00:00",
+ "updated_at": "2026-12-19T17:25:37+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
