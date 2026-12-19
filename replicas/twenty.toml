@@ -54,7 +54,12 @@ shm_bytes = 67108864
 # 10 and at 12 GiB alike. So tsgolint runs under GOMEMLIMIT=2GiB (see
 # [checks.lint]), and the pod gets 13 GiB = 13,958,643,712 B, the Prepare
 # pod's, which holds an unreclaimable peak up to 13,958,643,712 / 1.4 =
-# 9,970,459,794 B; MEASURED_MEMORY.
+# 9,970,459,794 B. Measured with the final commands (#291, 6 runs per
+# leg, ADR-102's Record; each check run once more in the main pod with the pod's memory
+# sampled every 50 ms): the lint 8,792,129,536-9,166,753,792 B on x86_64
+# and 9,658,400,768-9,967,439,872 B on arm64, the typecheck
+# 8,234,860,544-8,757,866,496 B; the arm64 lint's largest times 1.4 is
+# 13,954,415,820 B, 4,227,892 B under the limit.
 [limits.run]
 memory_bytes = 13958643712
 processes = 1024
@@ -447,13 +452,48 @@ environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", TZ = 
 environment = { TZ = "UTC" }
 
 # The code checks of the fix gate (#291, ADR-102): the server's lint and
-# typecheck as upstream's `lint` and `typecheck` targets run them.
-# Provisional limits until the measurements replace them.
+# typecheck as upstream's `lint` and `typecheck` targets run them, after
+# setup (the typecheck reads setup's declarations).
+#
+# The lint: oxlint from the server's package, as upstream runs it (from
+# the root the configuration's relative ignore patterns and overrides do
+# not apply: 9,079 errors on the base), in its one-line `unix` format into
+# a file, printed with `packages/twenty-server/` before every line that
+# starts with `src/` or `test/`, so the file names are workspace paths
+# (ADR-091 D2); `--quiet` drops the base's 24 warnings, which set no exit;
+# then oxfmt with the root configuration named. `-c` on both, so neither
+# reads a configuration a fix adds in a folder. Exit 0 of both is clean,
+# 1 of either findings; any other code of oxlint ends the script before
+# oxfmt, and any other code of oxfmt ends it, so the gate reads `Broken`.
+# Measured: oxlint exits 1 for findings and for a broken configuration
+# and 0 on a missing path, oxfmt 1 for an issue and a broken
+# configuration and 2 for a missing path, so a broken configuration
+# reads as findings and fails a clean base. tsgolint comes from its own
+# folder (`OXLINT_TSGOLINT_PATH`; without it the lint exits 1) and runs
+# under `GOMEMLIMIT=2GiB` (see the run pods' limits). The configuration
+# paths: the server's oxlint configuration, the root oxfmt
+# configuration, the server's `.prettierignore` (oxfmt reads the one in
+# its working folder), the sealed plugin bundle and tsgolint's folder.
+#
+# The typecheck: tsgo on the server's project from the root; it exits 2
+# for findings and for a missing project, 1 for a broken project file.
+# Its configuration is the tsconfig chain, refused by name at any depth.
+#
+# The limits, by rules fixed before the measurement: `wall_ms` = 6.2 x
+# the slowest clean run, rounded up to a whole minute (6.2 as ADR-075
+# D5): the lint took 47.6-78.3 s and the typecheck 25.2-53.6 s in 6 runs
+# per leg, so 6.2 x 78.3 s = 485.5 s -> 540,000 ms and 6.2 x 53.6 s =
+# 332.3 s -> 360,000 ms. `output_bytes` stays 8,388,608 while a clean
+# run prints at most 1/8 of it, 1,048,576 B: the lint 116 B, the
+# typecheck 0 B. oxlint prints every finding (2,000 in one file of ours,
+# 239,024 B, the longest line b = 120 B with its end), so a red base's
+# whole output fits for N = floor(1,048,576 / 120) = 8,738 findings;
+# past the output bound the exec fails and the gate fails closed.
 [checks.lint]
 run = ["/bin/sh", "-c", "cd packages/twenty-server || exit $?; f=0; /usr/local/bin/node /workspace/node_modules/oxlint/bin/oxlint --type-aware --quiet --format=unix -c .oxlintrc.json src test >/tmp/boneli-lint-output 2>&1; s=$?; /bin/sed -e 's|^src/|packages/twenty-server/src/|' -e 's|^test/|packages/twenty-server/test/|' /tmp/boneli-lint-output; case $s in 0) ;; 1) f=1 ;; *) exit $s ;; esac; /usr/local/bin/node /workspace/node_modules/oxfmt/bin/oxfmt -c ../../.oxfmtrc.jsonc --check src/ test/; s=$?; case $s in 0) ;; 1) f=1 ;; *) exit $s ;; esac; exit $f"]
 failure_exit = 1
 after_setup = true
-wall_ms = 1800000
+wall_ms = 540000
 output_bytes = 8388608
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin", OXLINT_TSGOLINT_PATH = "/workspace/boneli-lint/node_modules/oxlint-tsgolint/bin/tsgolint.js", GOMEMLIMIT = "2GiB" }
 config_paths = ["packages/twenty-server/.oxlintrc.json", ".oxfmtrc.jsonc", "packages/twenty-server/.prettierignore", "packages/twenty-oxlint-rules/dist", "boneli-lint"]
@@ -462,7 +502,7 @@ config_paths = ["packages/twenty-server/.oxlintrc.json", ".oxfmtrc.jsonc", "pack
 run = ["/usr/local/bin/node", "/workspace/node_modules/@typescript/native-preview/bin/tsgo.js", "-p", "packages/twenty-server/tsconfig.json", "--noEmit", "--pretty", "false", "--incremental", "false"]
 failure_exit = 2
 after_setup = true
-wall_ms = 1800000
+wall_ms = 360000
 output_bytes = 8388608
 environment = { HOME = "/tmp/home", PATH = "/usr/local/bin:/usr/bin:/bin" }
 config_paths = []

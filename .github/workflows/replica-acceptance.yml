@@ -110,8 +110,11 @@ jobs:
     # Cal.diy took 46.5 to 86.3 minutes with the per-fix probe's cases
     # of ADR-091 (#314); `twenty (x86_64)` took 54 min 24 s in run
     # 50140349946, 2,148.0 s of it ADR-089's M3 (618 cells, a FIFO and
-    # an empty folder at each absent runner path) (ADR-077, D6).
-    timeout-minutes: 180
+    # an empty folder at each absent runner path) (ADR-077, D6), and
+    # 61.8 to 94.3 minutes (arm64 75.8 to 77.1) with its code checks
+    # (#291, ADR-102 D7, runs 50421784637, 50421787627 and 50421790860),
+    # so 2 x 94.3 = 188.6 -> 190.
+    timeout-minutes: 190
     strategy:
       fail-fast: false
       matrix:
