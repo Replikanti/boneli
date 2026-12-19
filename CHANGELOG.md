@@ -3312,12 +3312,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   once per process, the replica's `[repository]` fetched at its commit
   (a replica without it is refused, naming the key), the prepare through
   an egress session on the replica's allowlist, an agent pod whose
-  baseline must be green and whose network is probed with three `curl`
-  commands (a direct one to the address literal `1.1.1.1` must fail to
-  connect, exit 7 and nothing else, so no name lookup can stand in for
-  a refusal; one through the egress to `example.com` must get the
-  egress's refusal, exit 56, and the egress log must record it; a tunnel
-  to `api.anthropic.com` must open), then the triage job through
+  baseline must be green and whose network is probed (its network
+  namespace, read in the pod, must not be the runner's and must hold
+  `lo` alone; direct `curl` to the address literals `1.1.1.1` and
+  `[2606:4700:4700::1111]` must fail to connect, exit 7; one through the
+  egress to `example.com` must get the egress's refusal, exit 56, and
+  the egress log must record it; a tunnel to `api.anthropic.com` must
+  open), then the triage job through
   `ReplicaJobPods` in a pod and session of its own. A job pod whose open
   fails after it was made (a database copy the workload broke) is closed
   at once and fails the run with the open's origin; every job pod the
@@ -3334,8 +3335,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   999). The ticket file takes `source`, `key`, `title` and `body`. Run
   ids come from a secret no pod sees. An agent pod gets the replica's
   `[limits.run]` plus 335,544,320 bytes and 68 processes (`AgentExtra`,
-  ADR-102 D6: T11's largest job pod peaks over three `oci-acceptance`
-  runs, 197,795,840 bytes × 1.5 rounded up to 64 MiB, and 2 × 34
+  ADR-102 D6: T11's largest job pod peaks over four `oci-acceptance`
+  runs, 198,483,968 bytes × 1.5 rounded up to 64 MiB, and 2 × 34
   processes). `docs/cli.md` has the stages and
   the M0 demo's operator steps, bounded at 1 USD.
 - `boneli_private_dir::read_secret_file` (ADR-102 D4): the one copy of
@@ -3348,9 +3349,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   root's and writable by neither group nor others, symlinks and their
   targets included; a playbook directory or file with an ACL is refused
   (`boneli_sys::fs::acl_names`: the two POSIX names, `system.nfs4_acl`
-  and `system.cifs_acl`), and so is one on a network or FUSE file
-  system (NFS, SMB/CIFS, FUSE, 9p, Ceph, AFS, Coda, Lustre, GPFS, NCP),
-  whose server or daemon decides who reads it.
+  and `system.cifs_acl`), and so is one on any file system of
+  `boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS` (network, FUSE, cluster,
+  hypervisor shared folders, stacking), the 27 types
+  `boneli-data-postgres` refuses a dump on, now one list in
+  `boneli-sys` that both read.
 - `boneli-cli` host test `run::run_end_to_end_on_the_fake_api` (ADR-102
   D10): `boneli run` through every stage on the fixture replica, the real
   egress, a fake proxy for the probe and the pinned claude on a fake

@@ -145,71 +145,12 @@ pub(crate) fn argv_exposure(mounts: &[Mount]) -> Option<String> {
 }
 
 /// The file systems a registered dump may not be on (ADR-056, D2; ADR-059,
-/// D5), by `statfs` `f_type` and by the type names mountinfo shows for
-/// them, and whether the type stacks. Network file systems wait on a
-/// server, FUSE (with fuseblk, virtiofs, sshfs, glusterfs and every
-/// `fuse.<subtype>` and `fuseblk.<subtype>`) on a userspace daemon,
-/// cluster and parallel file systems on a lock manager or servers over
-/// the network, a hypervisor's shared folders on the host behind it: a
-/// lookup through one can wait as well as a read. A stacking file system
-/// reports its own type and hides its lower one, which may be any of
-/// those, so the dump may not sit on one; a walk through one above the
+/// D5): the runner's one list, `boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS`,
+/// which the playbook loader refuses too (ADR-102, D9). A lookup through
+/// one can wait as well as a read; a walk through a stacking one above the
 /// dump's own file system is not refused (an overlay at `/` on ostree and
 /// composefs hosts).
-///
-/// The first 15 come from uapi `linux/magic.h` and `linux/gfs2_ondisk.h`
-/// (ADR-056, D2). The 12 added by ADR-059 D5 are the types coreutils'
-/// `src/stat.c` marks remote that hold files and are not refused yet
-/// (11), and OrangeFS (fs/orangefs/protocol.h), which coreutils lacks. A
-/// name is listed only where its source was read: `lustre` (Lustre's
-/// llite/super25.c), `beegfs` (the BeeGFS client's common/Common.h, its
-/// magic in filesystem/FhgfsOpsSuper.h), `pvfs2` (fs/orangefs/
-/// orangefs-mod.c), `aufs` (aufs' include/uapi/linux/aufs_type.h) and
-/// `vboxsf` (fs/vboxsf/super.c); the others are refused by magic only.
-pub(crate) const REFUSED: [(u64, &[&str], &str, bool); 27] = [
-    (0x6969, &["nfs", "nfs4"], "NFS", false),
-    (0x517b, &["smbfs"], "SMB", false),
-    (0xff53_4d42, &["cifs"], "CIFS", false),
-    (0xfe53_4d42, &["smb3"], "SMB2/3", false),
-    (0x564c, &["ncpfs"], "NCP", false),
-    (0x6573_5546, &["fuse", "fuseblk", "virtiofs"], "FUSE", false),
-    (0x0102_1997, &["9p"], "9p", false),
-    (0x00c3_6400, &["ceph"], "Ceph", false),
-    (0x5346_414f, &["afs"], "AFS", false),
-    (0x6b41_4653, &[], "kAFS", false),
-    (0x7375_7245, &["coda"], "Coda", false),
-    (0x7461_636f, &["ocfs2"], "OCFS2", false),
-    (0x0116_1970, &["gfs2", "gfs2meta"], "GFS2", false),
-    (
-        0x794c_7630,
-        &["overlay"],
-        "overlayfs, a stacking file system",
-        true,
-    ),
-    (
-        0xf15f,
-        &["ecryptfs"],
-        "eCryptfs, a stacking file system",
-        true,
-    ),
-    (0x6163_6673, &[], "ACFS", false),
-    (0x6175_6673, &["aufs"], "aufs, a stacking file system", true),
-    (0x1983_0326, &["beegfs"], "BeeGFS", false),
-    (0x4750_4653, &[], "GPFS", false),
-    (0x0131_11a8, &[], "IBRIX", false),
-    (0x0bd0_0bd0, &["lustre"], "Lustre", false),
-    (0xaad7_aaea, &[], "PanFS", false),
-    (0x7c7c_6673, &[], "Parallels shared folders (prl_fs)", false),
-    (0xbeef_dead, &[], "StorNext", false),
-    (
-        0x786f_4256,
-        &["vboxsf"],
-        "VirtualBox shared folders (vboxsf)",
-        false,
-    ),
-    (0xbacb_acbc, &[], "VMware shared folders (vmhgfs)", false),
-    (0x2003_0528, &["pvfs2"], "OrangeFS", false),
-];
+pub(crate) const REFUSED: [(u64, &[&str], &str, bool); 27] = boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS;
 
 /// Which refused file system the `f_type` `magic` is, if any.
 pub(crate) fn refused_magic(magic: u64) -> Option<&'static str> {

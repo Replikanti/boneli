@@ -505,29 +505,6 @@ fn root_path_on_disk(path: &Path) -> Result<(), String> {
     })
 }
 
-/// The file systems on which a server or a daemon decides who reads a
-/// file, by an ACL the mode bits do not show (NFSv4, SMB, AFS, GPFS) or by
-/// rules of its own (FUSE without `default_permissions`, 9p, Ceph, Coda,
-/// Lustre, NCP): `f_type` magic numbers of uapi `linux/magic.h` and the
-/// clients' sources, as `boneli-data-postgres` refuses a dump on them
-/// (ADR-056, D2). A playbook there is refused whatever its mode (ADR-102,
-/// D9).
-const NOT_LOCAL: [(u64, &str); 13] = [
-    (0x6969, "NFS"),
-    (0x517b, "SMB"),
-    (0xff53_4d42, "CIFS"),
-    (0xfe53_4d42, "SMB2/3"),
-    (0x564c, "NCP"),
-    (0x6573_5546, "FUSE"),
-    (0x0102_1997, "9p"),
-    (0x00c3_6400, "Ceph"),
-    (0x5346_414f, "AFS"),
-    (0x6b41_4653, "kAFS"),
-    (0x7375_7245, "Coda"),
-    (0x0bd0_0bd0, "Lustre"),
-    (0x4750_4653, "GPFS"),
-];
-
 /// Whether `opened` is the entry `meta` described: a directory swapped
 /// between the checks and the open is refused.
 fn same_file(opened: &fs::File, meta: &fs::Metadata) -> Result<(), String> {
@@ -559,10 +536,18 @@ fn acl_verdict(
     match file_system {
         Err(e) => return Some(format!("its file system cannot be told: {e}")),
         Ok(kind) => {
-            if let Some((_, name)) = NOT_LOCAL.iter().find(|(magic, _)| *magic == kind) {
+            // The runner's one list of file systems that are not the host's
+            // own (ADR-102, D9), the one `boneli-data-postgres` refuses a
+            // dump on: a server, a daemon or a hidden lower file system
+            // decides who reads a file there.
+            let not_local = boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS
+                .iter()
+                .find(|(magic, ..)| *magic == kind);
+            if let Some((_, _, name, _)) = not_local {
                 return Some(format!(
-                    "it is on {name}, where a server or a daemon decides who reads it by rules \
-                     the mode bits do not show; keep the playbooks on a local file system"
+                    "it is on {name}, where a server, a daemon or a hidden lower file system \
+                     decides who reads it by rules the mode bits do not show; keep the \
+                     playbooks on a local file system"
                 ));
             }
         }

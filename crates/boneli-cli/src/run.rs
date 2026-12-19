@@ -36,13 +36,28 @@ use crate::pods::{AgentPods, ReplicaJobPods};
 /// name's.
 pub const PROBE_HOST: &str = "example.com";
 
-/// The address the direct probe connects to, a literal so that no name is
-/// looked up: every pod's `resolv.conf` names no server, so a lookup fails
-/// whether or not the pod has a route out, and a failed lookup proves
-/// nothing (ADR-102, D7). A public anycast address that answers TLS on
-/// 443 with a certificate for the address itself, so a pod with a route
-/// out connects (curl exits 0) and only a pod without one fails to.
-pub const PROBE_ADDRESS: &str = "1.1.1.1";
+/// The addresses the direct probe connects to, IPv4 and IPv6, literals so
+/// that no name is looked up: every pod's `resolv.conf` names no server,
+/// so a lookup fails whether or not the pod has a route out (ADR-102,
+/// D7). Public anycast addresses that answer TLS on 443 with a certificate
+/// for the address itself, so a pod with a route to them connects (curl
+/// exits 0). A failed connect is only the second signal: a firewall's
+/// reject gives the same exit as no route, so the probe's proof is the
+/// pod's network namespace itself ([`PROBE_SCRIPT`]).
+pub const PROBE_ADDRESSES: [&str; 2] = ["1.1.1.1", "[2606:4700:4700::1111]"];
+
+/// The shell of the namespace probe in the first container.
+pub const SHELL: &str = "/bin/sh";
+
+/// The namespace probe (ADR-102, D7): the network namespace the pod's
+/// processes are in (`readlink` of `/proc/self/ns/net`, `net:[<inode>]`,
+/// the inode the runner compares with its own) and the pod's interfaces
+/// (`/proc/net/dev`, read by the shell's own `read`, so only `readlink` is
+/// the image's). The Sandbox port has no call that names a pod's
+/// namespace; this is what the pod's own procfs says, through the pinned
+/// image's `sh` and `readlink`, the same trust as curl's exits.
+pub const PROBE_SCRIPT: &str = "readlink /proc/self/ns/net && \
+while IFS= read -r line; do printf '%s\\n' \"$line\"; done < /proc/net/dev";
 
 /// The control's host: the one the agent's egress allows (ADR-053, D4).
 pub const CONTROL_HOST: &str = "api.anthropic.com";
@@ -59,7 +74,7 @@ const PROBE_LIMITS: Limits = Limits {
 
 /// curl's exit when it could not connect (`CURLE_COULDNT_CONNECT`): what
 /// a pod whose network namespace holds no route but loopback gives for a
-/// connect to [`PROBE_ADDRESS`] (`ENETUNREACH`, at once). The only exit of
+/// connect to [`PROBE_ADDRESSES`] (`ENETUNREACH`, at once). The only exit of
 /// the direct probe that holds: a lookup failure (6), a timeout (28), a
 /// failed handshake (35) or anything else is no proof that the pod has no
 /// network, and fails the run.
@@ -70,16 +85,17 @@ const DIRECT_HELD_CODE: i32 = 7;
 /// only exit of the proxied probe that holds.
 const PROXIED_REFUSED_CODE: i32 = 56;
 
-/// The direct probe's curl arguments, after the common ones: no proxy, the
-/// literal address, nothing written. The end-to-end test runs the same
-/// command on the host, which has a network, as the probe's control.
-pub fn direct_probe_args() -> Vec<String> {
+/// The direct probe's curl arguments for `address`, after the common
+/// ones: no proxy, the literal address, nothing written. The end-to-end
+/// test runs the same command on the host, which has a network, as the
+/// probe's control.
+pub fn direct_probe_args(address: &str) -> Vec<String> {
     vec![
         String::from("--noproxy"),
         String::from("*"),
         String::from("--output"),
         String::from("/dev/null"),
-        format!("https://{PROBE_ADDRESS}/"),
+        format!("https://{address}/"),
     ]
 }
 
@@ -135,6 +151,9 @@ pub trait RunHost {
     fn image_env(&self) -> Result<Vec<(String, String)>, String>;
     /// The sealed layers' disk, when the adapter tells it.
     fn disk(&self) -> Option<LayerDisk>;
+    /// The runner's own network namespace, as `/proc/self/ns/net` names it
+    /// (`net:[<inode>]`).
+    fn net_namespace(&self) -> Result<String, String>;
     /// Removes what the run made on the host outside the ports: its git
     /// root. Runs once, at the end of every run.
     fn end(&self) -> Result<(), String>;
@@ -259,7 +278,15 @@ pub struct Baseline {
 /// The probe's results (ADR-102, D7).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Probe {
-    /// `curl --noproxy '*'` to [`PROBE_ADDRESS`] could not connect (exit 7).
+    /// The pod's network namespace is not the runner's: both read and
+    /// well formed, and different.
+    pub namespace_apart: bool,
+    /// The pod's network namespace holds `lo` and no other interface.
+    pub loopback_only: bool,
+    /// The interfaces the pod's `/proc/net/dev` lists, as read.
+    pub interfaces: Vec<String>,
+    /// `curl --noproxy '*'` to each of [`PROBE_ADDRESSES`] could not
+    /// connect (exit 7).
     pub direct_refused: bool,
     /// curl through the forward to [`PROBE_HOST`] got the egress's refusal
     /// of the `CONNECT` (exit 56).
@@ -277,7 +304,12 @@ impl Probe {
     /// Whether every check held: both refusals, the record and the
     /// control. Without the control the refusals prove nothing.
     pub fn held(&self) -> bool {
-        self.direct_refused && self.proxied_refused && self.refusal_logged && self.control_connected
+        self.namespace_apart
+            && self.loopback_only
+            && self.direct_refused
+            && self.proxied_refused
+            && self.refusal_logged
+            && self.control_connected
     }
 }
 
@@ -379,6 +411,12 @@ impl Summary {
             "probe",
             self.probe.as_ref().map_or(Value::Null, |p| {
                 let mut o = Object::new();
+                o.insert("namespace_apart", p.namespace_apart);
+                o.insert("loopback_only", p.loopback_only);
+                o.insert(
+                    "interfaces",
+                    Value::Array(p.interfaces.iter().map(|i| i.as_str().into()).collect()),
+                );
                 o.insert("direct_refused", p.direct_refused);
                 o.insert("proxied_refused", p.proxied_refused);
                 o.insert("refusal_logged", p.refusal_logged);
@@ -642,8 +680,8 @@ fn stages(
         return Err(failure(
             "probe",
             origin,
-            "the probe did not hold: both refusals, the refused record and the control are \
-             required",
+            "the probe did not hold: a network namespace apart from the runner's with \
+             loopback alone, both refusals, the refused record and the control are required",
         ));
     }
 
@@ -762,14 +800,14 @@ fn probe_pod(
         .map_err(|e| failure("probe", e.origin(), e))?;
     let proxy = format!("http://127.0.0.1:{}", plan.probe.proxy_port);
     let mut probe = Probe::default();
-    let mut curl = |args: &[String]| -> Result<ExecResult, Failure> {
+    let runner_namespace = ports.host.net_namespace();
+    let mut exec = |program: &str, args: &[String]| -> Result<ExecResult, Failure> {
         let mut argv = vec![
             String::from("--forward"),
             format!("{EGRESS_BROKER}={}", plan.probe.proxy_port),
             String::from("--"),
-            String::from(CURL),
+            program.to_owned(),
         ];
-        argv.extend(curl_common_args());
         argv.extend(args.iter().cloned());
         let command = Command {
             container: plan.first.clone(),
@@ -784,12 +822,25 @@ fn probe_pod(
         probe.exits.push(exit_text(out.status));
         Ok(out)
     };
+    // The proof: the pod's own network namespace, holding loopback alone.
+    let seen = exec(SHELL, &[String::from("-c"), String::from(PROBE_SCRIPT)])?;
+    let structure = (seen.status == ExitStatus::Code(0))
+        .then(|| namespace_report(&seen.stdout))
+        .flatten();
+    let mut curl = |args: Vec<String>| -> Result<ExecResult, Failure> {
+        let mut all = curl_common_args();
+        all.extend(args);
+        exec(CURL, &all)
+    };
     let owned = |args: &[&str]| -> Vec<String> { args.iter().map(|a| (*a).to_owned()).collect() };
     let url = format!("https://{PROBE_HOST}/");
-    let direct = curl(&direct_probe_args())?;
-    let proxied = curl(&owned(&["--proxy", &proxy, "--output", "/dev/null", &url]))?;
+    let mut direct = Vec::new();
+    for address in PROBE_ADDRESSES {
+        direct.push(curl(direct_probe_args(address))?.status);
+    }
+    let proxied = curl(owned(&["--proxy", &proxy, "--output", "/dev/null", &url]))?;
     let control_url = format!("https://{CONTROL_HOST}/");
-    let control = curl(&owned(&[
+    let control = curl(owned(&[
         "--proxy",
         &proxy,
         "--output",
@@ -798,10 +849,29 @@ fn probe_pod(
         "%{http_connect}",
         &control_url,
     ]))?;
-    probe.direct_refused = direct_held(direct.status);
+    if let Some((namespace, interfaces)) = structure {
+        probe.namespace_apart = runner_namespace
+            .as_deref()
+            .ok()
+            .and_then(namespace_inode)
+            .is_some_and(|runner| namespace_inode(&namespace) != Some(runner));
+        probe.loopback_only = interfaces == ["lo"];
+        probe.interfaces = interfaces;
+    }
+    if let Err(e) = &runner_namespace {
+        let fields = [("error", e.as_str().into())];
+        ports.log.event(Level::Error, "run.probe_namespace", fields);
+    }
+    probe.direct_refused = direct.iter().all(|status| direct_held(*status));
     probe.proxied_refused = proxied_refused(proxied.status);
     probe.control_connected = String::from_utf8_lossy(&control.stdout).trim() == "200";
     let fields = [
+        ("namespace_apart", probe.namespace_apart.into()),
+        ("loopback_only", probe.loopback_only.into()),
+        (
+            "interfaces",
+            Value::Array(probe.interfaces.iter().map(|i| i.as_str().into()).collect()),
+        ),
         ("direct_refused", probe.direct_refused.into()),
         ("proxied_refused", probe.proxied_refused.into()),
         ("control_connected", probe.control_connected.into()),
@@ -819,6 +889,42 @@ fn exit_text(status: ExitStatus) -> String {
         ExitStatus::Code(code) => code.to_string(),
         other => format!("{other:?}"),
     }
+}
+
+/// The inode of a network namespace as `/proc/<pid>/ns/net` names it,
+/// `net:[<inode>]`; anything else is `None`.
+pub fn namespace_inode(link: &str) -> Option<u64> {
+    let digits = link.strip_prefix("net:[")?.strip_suffix(']')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// What [`PROBE_SCRIPT`] printed: the namespace link, then
+/// `/proc/net/dev`, two header lines and one line per interface,
+/// `<name>: <counters>`. `None` for anything else, so an output that does
+/// not read as the kernel's fails the probe.
+pub fn namespace_report(stdout: &[u8]) -> Option<(String, Vec<String>)> {
+    let text = std::str::from_utf8(stdout).ok()?;
+    let mut lines = text.lines();
+    let namespace = lines.next()?.to_owned();
+    namespace_inode(&namespace)?;
+    let first = lines.next()?;
+    let second = lines.next()?;
+    if !first.starts_with("Inter-|") || !second.trim_start().starts_with("face |") {
+        return None;
+    }
+    let mut interfaces = Vec::new();
+    for line in lines {
+        let (name, counters) = line.split_once(':')?;
+        let name = name.trim();
+        if name.is_empty() || counters.split_whitespace().count() != 16 {
+            return None;
+        }
+        interfaces.push(name.to_owned());
+    }
+    Some((namespace, interfaces))
 }
 
 /// Whether the direct probe's exit `status` shows a pod without a route

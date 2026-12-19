@@ -288,16 +288,18 @@ Then, in this order (ADR-102, D1):
    artifact is fetched by `boneli` itself, pinned by size and SHA-256.
 4. **open**, **baseline**: an agent pod of the prepared replica, with the
    agent's egress, runs the baseline, which must be green.
-5. **probe**: three `curl` commands in that pod's first container, under
-   the shim's forward to the egress, as claude's own commands run: one
-   with no proxy to the address `1.1.1.1` must fail to connect (curl's
-   exit 7; a literal, since the pod's `resolv.conf` names no server and a
-   failed lookup would prove nothing); one through the egress to
-   `example.com` must get the egress's refusal (exit 56), and the egress
-   log must hold its `refused` record; one through the egress to
-   `api.anthropic.com` must open a tunnel (the control). Any other exit
-   fails the run. The first container needs `/usr/bin/curl`; without it
-   the probe fails as the replica's.
+5. **probe**: in that pod's first container, under the shim's forward
+   to the egress, as claude's own commands run: the pod's network
+   namespace (`readlink /proc/self/ns/net`) must not be the runner's and
+   its `/proc/net/dev` must list `lo` alone; with no proxy, `curl` to the
+   addresses `1.1.1.1` and `[2606:4700:4700::1111]` must fail to connect
+   (exit 7; literals, since the pod's `resolv.conf` names no server); one
+   through the egress to `example.com` must get the egress's refusal
+   (exit 56), and the egress log must hold its `refused` record; one
+   through the egress to `api.anthropic.com` must open a tunnel (the
+   control). Any other result fails the run. The first container needs
+   `/bin/sh`, `readlink` and `/usr/bin/curl`; without them the probe
+   fails as the replica's.
 6. **job**: the triage job in a pod of its own, through its own egress
    session. A job pod whose open fails after it was made (a database copy
    that fails) is closed at once and fails the run with that failure's

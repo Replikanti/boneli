@@ -393,9 +393,10 @@ the real egress (registry.npmjs.org), probes through a fake `CONNECT`
 proxy, and runs triage with the pinned claude, named by
 `BONELI_CLAUDE_CODE_BINARY`, on a copy of the acceptance fake Messages
 API; it checks the summary, the store, the sessions' host lists, that
-the probe's direct command could not connect in the pod but does not
-hold when run on the host, and that nothing is left in `work` (about
-90 s on the dev host).
+the probe pod's network namespace is not the runner's and holds `lo`
+alone, that the probe's direct commands could not connect in the pod
+while the IPv4 one does not hold when run on the host, and that nothing
+is left in `work` (about 90 s on the dev host).
 `boneli-egress-process` has one ignored test, the `Egress` contract suite on
 the real proxy. They need the host and the `BONELI_SYS_TEST_CGROUP` of
 boneli-sys's, and fail, naming the variable, when a binary is not named.
