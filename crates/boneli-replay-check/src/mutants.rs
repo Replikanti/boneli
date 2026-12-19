@@ -3929,6 +3929,8 @@ fn git_repository_with(
         // `MemoryGit`'s snapshot is the tree alone; the mutants add
         // metadata to snapshots of the base only.
         snapshots_hold_metadata: false,
+        // Where the mutants put the objects `MutantHistory` reads.
+        object_stores: vec![tpath(b".git/objects")],
     }
 }
 

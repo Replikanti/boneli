@@ -78,9 +78,19 @@ adapter is bound to it:
     the fix; this sub-check is what refuses it. An index entry or index
     extension (a resolve-undo record, a cache tree) that names the later
     commit's blobs or trees is refused here by the clause itself: the
-    index is no object container, so it is part of the compared rest
-    whatever the hook reads of it (#368). The sub-check states D1 as a
-    difference: what the hook reads in the base snapshot is what it reads
+    index lies outside the fixture's object stores, so no hook can name
+    it a container (G6), and it is part of the compared rest whatever
+    the hook reads of it (#368). This puts a requirement on every
+    adapter: each metadata entry outside the containers must be byte for
+    byte the same in a snapshot of the base fetched from `repo` and in
+    one fetched from `base_only`, so nothing in it may depend on the
+    source, the time or the place of the fetch. An adapter that writes
+    stat data (ctime, mtime, inode) into its index, records the source
+    URL (`remote.origin.url`) in its config, or names a ref, a log or a
+    lock after the fetch fails `same-as-base-only` with every hook, and
+    must leave such data out of the snapshot; `GitCli` writes its index
+    with `read-tree`, without stat data, and no remote at all. The
+    sub-check states D1 as a difference: what the hook reads in the base snapshot is what it reads
     from a repository without the later commit, no more. It does not
     compare the names of container entries (pack and loose-object
     files), which may differ between two honest fetches of the same
@@ -95,7 +105,8 @@ adapter is bound to it:
   hold one), `base_only`, and `snapshots_hold_metadata`, whether the
   adapter's snapshots hold repository metadata at all, which each
   adapter's test pins on a real snapshot (`GitCli`: a generated `.git`;
-  `MemoryGit`: none). A shorter text, a word or a number, can
+  `MemoryGit`: none), and, since #368, `object_stores` (see Hook). A
+  shorter text, a word or a number, can
   occur in a snapshot that holds nothing of the later commit (inside a
   base file, or in a pack's compressed bytes) and fail an adapter that is
   right; a 32-byte text written for the fixture does not occur there by
@@ -128,21 +139,32 @@ adapter is bound to it:
   but data about those objects (a pack and its index, a loose object
   alone), with the uncompressed content of every object they hold. The
   hook hands no other entry over; the clause compares every entry it
-  does not name itself (#368). Five container guards, each a `fixture:`
-  violation, hold the answer for both base snapshots to the snapshot, so
-  a hook cannot take an entry out of the comparison by naming it a
-  container: every container has at least one entry and one object, and
-  every entry is repository metadata (G1); every removal of an entry
-  changes the snapshot's bytes, so an entry the snapshot lacks or one
-  named twice is refused (G2); no object content is listed twice, in one
-  container or in two (G3: the index named as a container of the blobs
-  its stage listing names lists blobs the pack holds); for a container
-  of two or more entries, the hook cannot read the snapshot without any
-  one of them (G4: an entry the hook reads the container without, such as
-  the index counted into a pack's container, is not part of it); and the
-  containers name no more entries than the count (G5a), and the hook
-  reads the snapshot without them as the count minus those entries with
-  no container (G5b), which holds `edit`'s removals to the count. Both
+  does not name itself (#368). The fixture declares `object_stores`,
+  the metadata directories that hold object containers and nothing else
+  (`GitCli`: `.git/objects`; `MemoryGit`: none), each pinned by the
+  adapter's own test on a real snapshot (the hook names exactly the
+  entries beneath them); a store that is not inside repository metadata,
+  or is a `.git` directory itself, is a `fixture:` violation. Six
+  container guards, each a `fixture:` violation, hold the answer for
+  both base snapshots to the snapshot and the declaration: every
+  container has at least one entry and one object, and every entry is
+  repository metadata (G1); every removal of an entry changes the
+  snapshot's bytes, so an entry the snapshot lacks or one named twice is
+  refused (G2); no object content is listed twice, in one container or
+  in two (G3); for a container of two or more entries, the hook cannot
+  read the snapshot without any one of them (G4: an entry the hook reads
+  the container without, such as a loose object counted into a pack's
+  container, is not part of it); the containers name no more entries
+  than the count (G5a), and the hook reads the snapshot without them as
+  the count minus those entries with no container (G5b), which holds
+  `edit`'s removals to the count; and every entry lies beneath a
+  declared object store (G6). G6 is what keeps the index, the config
+  and the refs in the comparison: whatever objects a hook reports for
+  the index, it cannot name it a container. G3 alone refuses only the
+  rendering whose objects repeat objects of the pack (the blobs a stage
+  listing names), not one whose objects are the listing's lines, which
+  passed the whole suite with a resolve-undo record of the later commit
+  in the index before G6 (review run 1 of #378). Both
   rests start from `edit`'s removal of the absent `missing` path, so the
   two pass through the same encoder. Details quote container, entry and
   object indexes and counts, never paths or bytes (ADR-004, D10). Only an
@@ -220,16 +242,19 @@ operator writes, never for a ticket's repository: ADR-010 D5 keeps
   each a `fixture:` violation.
 - Since #368 the clause compares every metadata entry outside the hook's
   containers itself, so the completeness of a file list is no longer
-  taken on trust: there is no list. What is still taken on trust is that
-  the hook reports each container it names truly: that the objects it
-  lists are what the container's entries hold, and that those entries
-  hold nothing else beyond data about the same objects (an index, a name
-  after the pack's own trailer). A hook that lists the wrong objects for
-  a container, or that counts into a container an entry holding more and
-  also refuses to read the container without that entry, is not caught.
-  Everything else is checked: the count against the planted later
-  snapshot and the declaration, the commits and objects against the
-  later commit's ids and texts, the container shape by G1 to G5, and
+  taken on trust: there is no list. What is still taken on trust is
+  that the fixture's `object_stores` hold object containers and nothing
+  else (pinned by the adapter's test on a real snapshot, not by the
+  clause), and that the hook reports each container it names truly: that
+  the objects it lists are what the container's entries hold, and that
+  those entries hold nothing else beyond data about the same objects (a
+  pack's index, a name after the pack's own trailer). A hook that lists
+  the wrong objects for a container inside a store, or that counts into
+  a container a store entry holding more and also refuses to read the
+  container without that entry, is not caught. Everything else is
+  checked: the count against the planted later snapshot and the
+  declaration, the commits and objects against the later commit's ids
+  and texts, the container shape and place by G1 to G6, and
   every other byte of both base snapshots by the comparison. The suite's
   `edit` is trusted as in every clause; G5b holds its removals to the
   count. A hook that reads nothing or checks names only, and so reports
@@ -244,13 +269,17 @@ operator writes, never for a ticket's repository: ADR-010 D5 keeps
   `resolve_undo_extension_differs_from_base_only` (the index under
   `PackHistory`, which hands nothing of it over); the guards with
   `index_as_its_stage_listing_is_a_fixture_violation` (G3),
-  `index_counted_into_the_pack_is_a_fixture_violation` (G4),
+  `index_as_its_stage_lines_is_a_fixture_violation` and
+  `index_counted_into_the_pack_is_a_fixture_violation` (G6),
+  `loose_object_counted_into_the_pack_is_a_fixture_violation` (G4),
   `index_as_an_empty_container_is_a_fixture_violation` (G1),
   `entry_named_twice_is_a_fixture_violation` (G2),
   `edit_that_removes_more_is_a_fixture_violation` (G5b) and
   `rest_the_hook_cannot_read_is_a_violation`, and `MemoryGit`'s
-  `history_container_guards` (G1, G2, G3 and G5a edges, look-alike
-  entries included); `PackHistory`'s own container answer by
+  `history_container_guards` (G1, G2, G3, G5a and G6 edges, look-alike
+  entries and stores that could hold anything included); the declared
+  store by `git_cli_snapshots_hold_metadata`; `PackHistory`'s own
+  container answer by
   `pack_history_names_the_pack_and_its_index_as_one_container` and
   `pack_without_its_index_is_an_error`, and its readers by
   `unread_metadata_is_an_error` and `pack_outside_objects_is_a_violation`
@@ -303,10 +332,19 @@ operator writes, never for a ticket's repository: ADR-010 D5 keeps
   rest itself.
 - **A flat list of container paths** (the direction #368 first
   sketched): the hook names the paths of its object containers and the
-  clause compares the rest. An honest hook that lists `.git/index` among
-  its containers hides the index again with nothing untrue reported, the
-  lossy probe above in a new form. Rejected; containers carry their
-  objects so G3 and G4 can hold them to the snapshot.
+  clause compares the rest. On its own, an honest hook that lists
+  `.git/index` among its containers hides the index again with nothing
+  untrue reported, the lossy probe above in a new form. Carrying the
+  objects in the containers does not close that by itself either: G3
+  refuses only an index rendered as the pack's blobs, and the index
+  rendered as its listing's lines passed until G6 (review run 1 of
+  #378). The declared object stores (G6) are what close it, and they
+  would close it for a flat list too. Rejected all the same, because
+  the clause needs the objects anyway (`no-later-bytes` and
+  `same-as-base-only` compare decompressed content), and tying them to
+  the entries that hold them is what lets G3, G4 and G5b check the
+  hook's grouping; next to a free list of objects a list of paths gives
+  those guards nothing to hold.
 - **Strip the parent id from the pushed base** (a root commit per case).
   The agent would see a repository with no parent at all, unlike a real
   run's base, and `push` commits on the checkout's own base commit

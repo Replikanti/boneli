@@ -3232,10 +3232,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `snapshot-holds-only-the-base` removes the container entries from both
   base snapshots through `edit` and requires the rest to be equal byte
   for byte, so a hook that leaves an entry out or reads the index lossily
-  hides nothing. Container guards G1 to G5 (entries and objects present,
-  entries are metadata and in the snapshot once, no object twice, no
-  entry the hook reads the container without, the rest read as the count
-  minus the entries) are `fixture:` violations. `boneli-git-cli`'s test
+  hides nothing. The fixture declares `object_stores` (`GitCli`:
+  `.git/objects`). Container guards G1 to G6 (entries and objects
+  present, entries are metadata and in the snapshot once, no object
+  twice, no entry the hook reads the container without, the rest read
+  as the count minus the entries, every entry beneath a declared object
+  store) are `fixture:` violations, so no hook can name the index a
+  container. `boneli-git-cli`'s test
   reader names a pack with its index as one container and refuses a
   pack without its index. New regression mutant
   `SnapshotIndexNamesLater` (an index no hook reports) dies at

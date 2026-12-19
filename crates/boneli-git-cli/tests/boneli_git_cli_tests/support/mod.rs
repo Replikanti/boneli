@@ -626,6 +626,9 @@ pub fn repository<G>(
         // A generated `.git` (ADR-010, D6); pinned by
         // `history::git_cli_snapshots_hold_metadata`.
         snapshots_hold_metadata: true,
+        // Packs with their indexes and loose objects; pinned by
+        // `history::git_cli_snapshots_hold_metadata`.
+        object_stores: vec![tpath(".git/objects")],
     }
 }
 

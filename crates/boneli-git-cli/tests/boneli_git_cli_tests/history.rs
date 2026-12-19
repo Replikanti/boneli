@@ -552,6 +552,24 @@ fn git_cli_snapshots_hold_metadata() {
             .filter(|(p, _, _)| p.is_repository_metadata())
             .count();
         assert!(metadata >= 5, "{metadata} metadata entries");
+        // The declared object store holds containers and nothing else: the
+        // hook names exactly the entries beneath it.
+        assert_eq!(r.object_stores, vec![tpath(".git/objects")]);
+        let mut stored: Vec<TreePath> = decode(&snapshot)
+            .iter()
+            .map(|(p, _, _)| p.clone())
+            .filter(|p| p.as_bytes().starts_with(b".git/objects/"))
+            .collect();
+        stored.sort();
+        let held = History::<()>::held(&PackHistory::new(&tmp), &(), &snapshot).expect("held");
+        let mut named: Vec<TreePath> = held
+            .containers
+            .into_iter()
+            .flat_map(|c| c.entries)
+            .collect();
+        named.sort();
+        assert!(!named.is_empty());
+        assert_eq!(named, stored);
     }
 }
 
@@ -1114,8 +1132,8 @@ fn index_as_its_stage_listing_is_a_fixture_violation() {
     );
 }
 
-/// The index counted into the pack's container is an entry the hook reads
-/// the container without, so G4 refuses it.
+/// The index counted into the pack's container lies outside the object
+/// store, so G6 refuses it before G4 would.
 #[test]
 fn index_counted_into_the_pack_is_a_fixture_violation() {
     let tmp = TempDir::new("history-index-in-pack");
@@ -1124,6 +1142,68 @@ fn index_counted_into_the_pack_is_a_fixture_violation() {
         Vec::new(),
         None,
         &IndexInPack(PackHistory::new(&tmp)),
+    ));
+    assert!(
+        detail.starts_with(
+            "fixture: entry 2 of container 0 of the base snapshot lies outside the fixture's \
+             object stores"
+        ),
+        "{detail}"
+    );
+}
+
+/// `PackHistory` that counts every loose object into the container of the
+/// pack.
+struct LooseInPack(PackHistory);
+
+impl<G> History<G> for LooseInPack {
+    fn held(&self, adapter: &G, snapshot: &[u8]) -> Result<Held, String> {
+        let held = self.0.held(adapter, snapshot)?;
+        let (mut packs, loose): (Vec<Container>, Vec<Container>) = held
+            .containers
+            .into_iter()
+            .partition(|c| c.entries.iter().any(|e| e.as_bytes().ends_with(b".pack")));
+        if let Some(pack) = packs.first_mut() {
+            for c in loose {
+                pack.entries.extend(c.entries);
+                pack.objects.extend(c.objects);
+            }
+        }
+        Ok(Held {
+            containers: packs,
+            ..held
+        })
+    }
+}
+
+/// A loose object counted into the pack's container is an entry inside
+/// the object store that the hook reads the container without, so G4
+/// refuses it.
+#[test]
+fn loose_object_counted_into_the_pack_is_a_fixture_violation() {
+    let tmp = TempDir::new("history-loose-in-pack");
+    let (source, _) = contract_source(&tmp);
+    let id = String::from_utf8(piped(
+        &source.dir,
+        &["hash-object", "-w", "--stdin"],
+        b"a loose object counted into the pack\n",
+        &[],
+    ))
+    .expect("an id");
+    let id = id.trim();
+    let file = std::fs::read(
+        source
+            .dir
+            .join(".git/objects")
+            .join(&id[..2])
+            .join(&id[2..]),
+    )
+    .expect("the loose object");
+    let detail = history_detail(suite(
+        &TempDir::new("history-loose-in-pack-run"),
+        vec![(format!(".git/objects/{}/{}", &id[..2], &id[2..]), file)],
+        None,
+        &LooseInPack(PackHistory::new(&tmp)),
     ));
     assert!(
         detail.starts_with(
@@ -1317,4 +1397,85 @@ fn pack_history_names_the_pack_and_its_index_as_one_container() {
         .find(|c| c.entries == vec![tpath(&at)])
         .expect("the loose object's container");
     assert_eq!(loose.objects, vec![b"a loose object of its own\n".to_vec()]);
+}
+
+/// `PackHistory` that also names `.git/index` as a container whose objects
+/// are its `ls-files --stage` lines: probe (b) of review run 3 of #366 as
+/// review run 1 of #378 ported it, objects that repeat no pack object, so
+/// G3 does not see it.
+struct IndexAsLines {
+    inner: PackHistory,
+    /// A repository of the snapshot's object format to run `ls-files` in.
+    repo: PathBuf,
+}
+
+impl<G> History<G> for IndexAsLines {
+    fn held(&self, adapter: &G, snapshot: &[u8]) -> Result<Held, String> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let mut held = self.inner.held(adapter, snapshot)?;
+        let Some((_, index)) = decode(snapshot)
+            .get(&tpath(".git/index"))
+            .map(|(kind, data)| (kind, data.to_vec()))
+        else {
+            return Ok(held);
+        };
+        std::fs::create_dir_all(&self.inner.scratch).map_err(|e| e.to_string())?;
+        let file = self.inner.scratch.join(format!(
+            "lines-index-{}",
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&file, index).map_err(|e| e.to_string())?;
+        let listing = piped(
+            &self.repo,
+            &["ls-files", "--stage"],
+            b"",
+            &[("GIT_INDEX_FILE", &file)],
+        );
+        let _ = std::fs::remove_file(&file);
+        let objects: Vec<Vec<u8>> = listing
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| l.to_vec())
+            .collect();
+        held.containers.push(Container {
+            entries: vec![tpath(".git/index")],
+            objects,
+        });
+        Ok(held)
+    }
+}
+
+/// The index named as a container of its stage listing's lines lies
+/// outside the object store, so G6 refuses it, on the plain suite and with
+/// the resolve-undo plant, which passed the whole suite before G6 (review
+/// run 1 of #378, finding 1).
+#[test]
+fn index_as_its_stage_lines_is_a_fixture_violation() {
+    let tmp = TempDir::new("history-lines");
+    let (source, _) = contract_source(&tmp);
+    let hook = || IndexAsLines {
+        inner: PackHistory::new(&tmp),
+        repo: source.dir.clone(),
+    };
+    for (name, index) in [
+        ("plain", None),
+        (
+            "resolve-undo",
+            Some(resolve_undo_plant(&TempDir::new("history-lines-plant"))),
+        ),
+    ] {
+        let detail = history_detail(suite(
+            &TempDir::new("history-lines-run"),
+            Vec::new(),
+            index,
+            &hook(),
+        ));
+        assert!(
+            detail.starts_with(
+                "fixture: entry 0 of container 1 of the base snapshot lies outside the \
+                 fixture's object stores"
+            ),
+            "{name}: {detail}"
+        );
+    }
 }

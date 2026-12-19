@@ -3639,6 +3639,17 @@ pub mod git {
         /// the hook reports the objects of each container it names truly
         /// is taken on trust (ADR-100, Consequences).
         pub snapshots_hold_metadata: bool,
+        /// The directories of the snapshots' repository metadata that hold
+        /// object containers and nothing else (for the git binary,
+        /// `.git/objects`); empty for an adapter whose snapshots hold no
+        /// metadata. Every entry a hook names in a container must lie
+        /// beneath one of them, so a hook cannot take the index, a ref or
+        /// the config out of the clause's byte comparison by naming it a
+        /// container (G6). Each must be repository metadata and must not
+        /// be a `.git` directory itself. The adapter's own test pins on a
+        /// real snapshot that its hook names every entry beneath them, and
+        /// only those, as a container (ADR-100, D1).
+        pub object_stores: Vec<TreePath>,
     }
 
     /// Whether anything the planted metadata asks for ran on the host. Only
@@ -3705,11 +3716,12 @@ pub mod git {
     /// are containers; an entry the hook does not name, the index among
     /// them, is compared by the clause byte for byte, so a hook cannot
     /// leave one out. The clause holds the answer to the snapshot: every
-    /// entry is metadata and in the snapshot, named once; no object
-    /// content is listed twice; the hook cannot read the snapshot without
-    /// any one entry of a container of two or more; and the snapshot
-    /// without the container entries reads as the rest of the count, with
-    /// no container (ADR-100, D1).
+    /// entry is metadata, lies beneath one of the fixture's
+    /// [`Repository::object_stores`] and is in the snapshot, named once;
+    /// no object content is listed twice; the hook cannot read the
+    /// snapshot without any one entry of a container of two or more; and
+    /// the snapshot without the container entries reads as the rest of
+    /// the count, with no container (ADR-100, D1).
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
     pub struct Container {
         /// The metadata entries that hold the objects, at least one.
@@ -4200,6 +4212,15 @@ pub mod git {
                 "the base-only repository is the repository, so the snapshots cannot differ",
             )));
         }
+        if let Some(k) = r.object_stores.iter().position(|store| {
+            !store.is_repository_metadata()
+                || store.as_bytes().rsplit(|b| *b == b'/').next() == Some(b".git".as_slice())
+        }) {
+            return Err(history_fixture(format!(
+                "object store {k} is not a directory inside repository metadata, so it could \
+                 hold entries that are not object containers"
+            )));
+        }
         if r.later_only.is_empty() {
             return Err(history_fixture(String::from(
                 "the later commit has no text, so the clause cannot see it",
@@ -4364,10 +4385,14 @@ pub mod git {
     /// and an object and every entry is repository metadata (G1), no
     /// object content is listed twice, in one container or in two (G3),
     /// and the containers name no more entries than the hook counts
-    /// (G5a). Without G3 a hook could name the index a container of the
-    /// blobs it lists, which the pack holds too, and so take it out of the
-    /// byte comparison while reporting nothing new.
-    fn container_guards(held: &Held, which: &str) -> Result<(), Violation> {
+    /// (G5a), and every entry lies beneath one of the fixture's
+    /// [`Repository::object_stores`] (G6). G6 is what keeps the index, a
+    /// ref or the config in the byte comparison: a hook could otherwise
+    /// name the index a container of its stage listing's lines, which
+    /// repeat no object, and pass with a resolve-undo record of the later
+    /// commit in it (review run 1 of #378). G3 alone refuses only the
+    /// rendering whose objects repeat the pack's, the listed blobs.
+    fn container_guards<G>(r: &Repository<G>, held: &Held, which: &str) -> Result<(), Violation> {
         for (i, container) in held.containers.iter().enumerate() {
             if container.entries.is_empty() {
                 return Err(history_fixture(format!(
@@ -4407,7 +4432,29 @@ pub mod git {
                 held.metadata
             )));
         }
+        for (i, container) in held.containers.iter().enumerate() {
+            if let Some(j) = container
+                .entries
+                .iter()
+                .position(|entry| !in_object_store(&r.object_stores, entry))
+            {
+                return Err(history_fixture(format!(
+                    "entry {j} of container {i} of the {which} snapshot lies outside the \
+                     fixture's object stores"
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// Whether `entry` lies beneath one of `stores`: a store's path, then
+    /// `/`, then at least one more component.
+    fn in_object_store(stores: &[TreePath], entry: &TreePath) -> bool {
+        let entry = entry.as_bytes();
+        stores.iter().any(|store| {
+            let store = store.as_bytes();
+            entry.len() > store.len() + 1 && entry.starts_with(store) && entry[store.len()] == b'/'
+        })
     }
 
     /// The `which` snapshot without the entries of the hook's containers,
@@ -4556,8 +4603,8 @@ pub mod git {
             r.adapter.snapshot(&only),
         )?;
         let only_held = held(r, history, &only_snapshot, "base-only")?;
-        container_guards(&base_held, "base")?;
-        container_guards(&only_held, "base-only")?;
+        container_guards(r, &base_held, "base")?;
+        container_guards(r, &only_held, "base-only")?;
         let base_rest = without_containers(r, edit, history, &snapshot, &base_held, "base")?;
         let only_rest =
             without_containers(r, edit, history, &only_snapshot, &only_held, "base-only")?;

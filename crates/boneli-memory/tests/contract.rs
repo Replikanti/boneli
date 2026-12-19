@@ -925,6 +925,8 @@ pub fn repository() -> contract::git::Repository<MemoryGit> {
         base_only,
         // The tree alone; pinned by `memory_git_snapshots_hold_no_metadata`.
         snapshots_hold_metadata: false,
+        // No metadata, so no object store either.
+        object_stores: Vec::new(),
     }
 }
 
@@ -1697,17 +1699,21 @@ fn history_fixture_guards() {
 /// answer whose containers cannot hold what they claim (ADR-100, D1; #368):
 /// a container with no entry or no object, an entry that is not
 /// repository metadata (look-alikes included), an entry the snapshot does
-/// not hold (nested or not), the same object content twice in one
-/// container or in two, and more container entries than the count.
+/// not hold, the same object content twice in one container or in two,
+/// more container entries than the count, and an entry outside the
+/// fixture's object stores (G6: the index, nested metadata, the store
+/// itself, a name that only starts like it), and a declared store that
+/// could hold anything.
 #[test]
 fn history_container_guards() {
     let container = |entries: &[&[u8]], objects: &[&[u8]]| contract::git::Container {
         entries: entries.iter().map(|e| tpath(e)).collect(),
         objects: objects.iter().map(|o| o.to_vec()).collect(),
     };
-    let hooked = |metadata: usize, containers: Vec<contract::git::Container>| {
+    let stored = |stores: &[&[u8]], metadata: usize, containers: Vec<contract::git::Container>| {
         let make = || contract::git::Repository {
             snapshots_hold_metadata: true,
+            object_stores: stores.iter().map(|s| tpath(s)).collect(),
             ..repository()
         };
         contract::git::run(
@@ -1718,10 +1724,16 @@ fn history_container_guards() {
             &MemoryRemote,
             &BaseContainers {
                 metadata,
-                containers,
+                containers: containers.clone(),
             },
         )
     };
+    let hooked = |metadata: usize, containers: Vec<contract::git::Container>| {
+        stored(&[b".git/objects"], metadata, containers)
+    };
+    let outside = "fixture: entry 0 of container 0 of the base snapshot lies outside the \
+                   fixture's object stores";
+    let wide = "fixture: object store 0 is not a directory inside repository metadata";
     let not_metadata = "fixture: entry 0 of container 0 of the base snapshot is not repository \
                         metadata";
     let unchanged = "fixture: removing entry 0 of container 0 leaves the base snapshot unchanged";
@@ -1774,13 +1786,48 @@ fn history_container_guards() {
             not_metadata,
         ),
         (
-            "nested entry absent",
+            "nested entry",
             hooked(
                 1,
                 vec![container(&[b"sub/.git/objects/x"], &[b"an object"])],
             ),
-            unchanged,
+            outside,
         ),
+        (
+            "the index",
+            hooked(1, vec![container(&[b".git/index"], &[b"an object"])]),
+            outside,
+        ),
+        (
+            "the store itself",
+            hooked(1, vec![container(&[b".git/objects"], &[b"an object"])]),
+            outside,
+        ),
+        (
+            "a name that starts like the store",
+            hooked(1, vec![container(&[b".git/objectsx/y"], &[b"an object"])]),
+            outside,
+        ),
+        (
+            "no store declared",
+            stored(
+                &[],
+                1,
+                vec![container(&[b".git/objects/x"], &[b"an object"])],
+            ),
+            outside,
+        ),
+        (
+            "store is the repository",
+            stored(&[b".git"], 1, Vec::new()),
+            wide,
+        ),
+        (
+            "store is a nested repository",
+            stored(&[b"sub/.git"], 1, Vec::new()),
+            wide,
+        ),
+        ("store is content", stored(&[b"src"], 1, Vec::new()), wide),
         (
             "absent entry",
             hooked(1, vec![container(&[b".git/objects/x"], &[b"an object"])]),
