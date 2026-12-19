@@ -38,7 +38,7 @@
 //! configuration's own start command gave (`server_settings_match_main`):
 //! the non-default `pg_settings` rows the locked data role reads, the data
 //! directory from the lock's own output and the `postgres` database's
-//! locale.
+//! locale, plus the `autovacuum` the lock turns off (ADR-094, D6).
 //!
 //! Every outcome is printed before any is compared.
 
@@ -186,6 +186,10 @@ const MAIN_SETTINGS: &[&str] = &[
     "transaction_read_only=off (override)",
     "datcollate=C datctype=C datlocprovider=c",
 ];
+
+/// What the lock adds to [`MAIN_SETTINGS`] in a locked pod: autovacuum off
+/// for the server's life, written by `ALTER SYSTEM` (#329, ADR-094 D6).
+const LOCK_SETTINGS: &[&str] = &["autovacuum=off (configuration file)"];
 
 /// The shipped server start the rigged ones end in, as in the fixture
 /// before ADR-097.
@@ -482,12 +486,13 @@ fn start_command_lock() {
         ),
         settings.ok() && locale.ok() && !directory.is_empty(),
     );
+    let expected: Vec<&str> = MAIN_SETTINGS.iter().chain(LOCK_SETTINGS).copied().collect();
     let differ: Vec<String> = list
         .iter()
-        .filter(|l| !MAIN_SETTINGS.contains(&l.as_str()))
+        .filter(|l| !expected.contains(&l.as_str()))
         .cloned()
         .chain(
-            MAIN_SETTINGS
+            expected
                 .iter()
                 .filter(|l| !list.iter().any(|m| m == *l))
                 .map(|l| format!("missing: {l}")),
@@ -496,7 +501,7 @@ fn start_command_lock() {
     outcomes.check(
         "server_settings_match_main",
         format!("{} line(s), differing {differ:?}", list.len()),
-        differ.is_empty() && list.len() == MAIN_SETTINGS.len(),
+        differ.is_empty() && list.len() == expected.len(),
     );
 
     drop(held);
