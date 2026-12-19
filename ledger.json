@@ -3919,17 +3919,33 @@
     "sandbox"
    ],
    "manual": false
+  },
+  {
+   "issue": 373,
+   "title": "Flaky acceptance test agent::replica_pod::no_process_reaches_the_writers: plant (a) never ran (arm64)",
+   "epic": null,
+   "order": 154,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-19T01:53:43+00:00",
+   "priority": "P2",
+   "size": "?",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T13:30:10+00:00",
-   "issue": 357,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
   {
    "at": "2026-12-18T13:30:10+00:00",
    "issue": 354,
@@ -4321,6 +4337,14 @@
    "to": "implementing",
    "by": "92dc0d66",
    "note": null
+  },
+  {
+   "at": "2026-12-19T01:53:43+00:00",
+   "issue": 373,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -4352,10 +4376,11 @@
   359,
   360,
   368,
-  370
+  370,
+  373
  ],
  "xopen": [],
- "updated_at": "2026-12-19T01:38:02+00:00",
+ "updated_at": "2026-12-19T01:53:43+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -4365,7 +4390,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797622853,
+  "at": 1797645223,
   "private": false
  },
  "schema": 2,
