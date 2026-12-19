@@ -64,8 +64,15 @@ pub enum CaseError {
     /// character outside ASCII, which no text that passes
     /// [`LeakClass::Character`] holds.
     OracleNotPrintable,
+    /// A component of the oracle's path starts or ends with a space: L9
+    /// matches the path and its file name as written, so a space there
+    /// would keep both from matching ordinary text.
+    OracleSpaceAtEdge,
     /// A real case names no fix commit.
     NoFixCommit,
+    /// A real case lists no canary. It always has at least its upstream
+    /// repository's `owner/name` to list.
+    NoListedCanary,
     /// A listed canary is blank.
     BlankCanary {
         /// Its index in the list.
@@ -86,6 +93,9 @@ pub enum CaseError {
         /// Its index in the list.
         index: usize,
     },
+    /// [`Canaries::new`](crate::case_text::Canaries::new) got no injection
+    /// patch for an injected case, or one for a real case.
+    InjectionForKind,
     /// An allowance names a class that cannot be acknowledged.
     HardClassAllowed(LeakClass),
     /// An allowance's text is empty.
@@ -103,7 +113,9 @@ pub enum CaseError {
 
 /// The id of a case: 1 to [`MAX_CASE_ID`] bytes of `[a-z0-9-]`, starting
 /// and ending with `[a-z0-9]` (ADR-100, D2). It is also the ticket's key,
-/// so the debugger never sees the upstream issue number.
+/// so the debugger never sees the upstream issue number but reads the id;
+/// nothing checks what it says, so it must name nothing of the bug, its
+/// set, its category or its kind.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CaseId(String);
 
@@ -469,10 +481,12 @@ pub struct Hidden {
 
 impl Hidden {
     /// The hidden part, or the first rule it fails, in this order: a real
-    /// case names at least one fix commit; the oracle's path passes
-    /// [`path_problem`]; the oracle's path is printable ASCII
-    /// (`0x20`-`0x7E`); then each listed canary in turn is not blank, is
-    /// printable ASCII and neither starts nor ends with a space. Truth
+    /// case names at least one fix commit and lists at least one canary;
+    /// the oracle's path passes [`path_problem`], is printable ASCII
+    /// (`0x20`-`0x7E`) and has no component that starts or ends with a
+    /// space; then each listed canary in turn is not blank, is printable
+    /// ASCII and neither starts nor ends with a space. An injected case
+    /// may list none. Truth
     /// spans, allowances and probe records carry their own rules from
     /// their constructors. Whether `truth` is empty is not checked here
     /// (`BuildCase`, #16 part 4, refuses a case without a span).
@@ -494,11 +508,20 @@ impl Hidden {
         {
             return Err(CaseError::NoFixCommit);
         }
+        if matches!(kind, CaseKind::Real { .. }) && canaries.is_empty() {
+            return Err(CaseError::NoListedCanary);
+        }
         if let Some(problem) = path_problem(oracle_path) {
             return Err(CaseError::OraclePath(problem));
         }
         if !oracle_path.bytes().all(printable) {
             return Err(CaseError::OracleNotPrintable);
+        }
+        if oracle_path
+            .split('/')
+            .any(|part| part.starts_with(' ') || part.ends_with(' '))
+        {
+            return Err(CaseError::OracleSpaceAtEdge);
         }
         for (index, text) in canaries.iter().enumerate() {
             if is_blank(text) {
@@ -811,13 +834,28 @@ mod tests {
             )
             .map(|_| ())
         };
+        let listed = |texts: &[&str]| texts.iter().map(|t| t.to_string()).collect::<Vec<_>>();
         assert_eq!(
-            hidden(real(vec![sha("abc")]), "test/sum.test.js", Vec::new()),
+            hidden(
+                real(vec![sha("abc")]),
+                "test/sum.test.js",
+                listed(&["acme/widgets"])
+            ),
             Ok(())
         );
         assert_eq!(
-            hidden(real(Vec::new()), "test/sum.test.js", Vec::new()),
+            hidden(
+                real(Vec::new()),
+                "test/sum.test.js",
+                listed(&["acme/widgets"])
+            ),
             Err(CaseError::NoFixCommit)
+        );
+        // A real case lists at least one canary; an injected one may list
+        // none.
+        assert_eq!(
+            hidden(real(vec![sha("abc")]), "test/sum.test.js", Vec::new()),
+            Err(CaseError::NoListedCanary)
         );
         assert_eq!(
             hidden(CaseKind::Injected, "test/sum.test.js", Vec::new()),
@@ -852,7 +890,14 @@ mod tests {
                 "{bad:?}"
             );
         }
-        let listed = |texts: &[&str]| texts.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+        // No component of the oracle's path starts or ends with a space.
+        for bad in ["test/x.js ", " test/x.js", "test /x.js", "test/ x.js"] {
+            assert_eq!(
+                hidden(CaseKind::Injected, bad, Vec::new()),
+                Err(CaseError::OracleSpaceAtEdge),
+                "{bad:?}"
+            );
+        }
         // Listed canaries are printable ASCII, both edges included, with
         // spaces between words.
         for good in ["acme/widgets", "Handle empty cart total", "a~b", "!"] {
@@ -882,16 +927,24 @@ mod tests {
         }
         // The first rule that fails, in the documented order.
         assert_eq!(
-            hidden(real(Vec::new()), "", listed(&[" "])),
+            hidden(real(Vec::new()), "", Vec::new()),
             Err(CaseError::NoFixCommit)
+        );
+        assert_eq!(
+            hidden(real(vec![sha("abc")]), "", Vec::new()),
+            Err(CaseError::NoListedCanary)
         );
         assert_eq!(
             hidden(CaseKind::Injected, "/test/na\u{ef}ve.js", Vec::new()),
             Err(CaseError::OraclePath(CitationProblem::AbsolutePath))
         );
         assert_eq!(
-            hidden(CaseKind::Injected, "na\u{ef}ve.js", listed(&[" "])),
+            hidden(CaseKind::Injected, "na\u{ef}ve.js ", listed(&[" "])),
             Err(CaseError::OracleNotPrintable)
+        );
+        assert_eq!(
+            hidden(CaseKind::Injected, "t.js ", listed(&[" "])),
+            Err(CaseError::OracleSpaceAtEdge)
         );
         assert_eq!(
             hidden(CaseKind::Injected, "t.js", listed(&["\t"])),

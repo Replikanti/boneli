@@ -3236,24 +3236,26 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   starting and ending with `[a-z0-9]`), `CaseSet`, `Category`, `Date`
   (`YYYY-MM-DD`, proleptic Gregorian), `CaseKind`, `TruthSpan`,
   `CommitText`, `Visible` (the case id, the ticket and the base commit's
-  text; the ticket's key is the case id; title at most 256 bytes and not
-  blank, body at most 65,536 bytes), `Probe` and `Hidden` (the set, the
-  category, the kind, the oracle's path, which must be printable ASCII,
-  the truth, the listed canaries, which must be printable ASCII with no
-  space at either end, the allowances and the probe records), and
-  `boneli_domain::case_text` with the rules L1 to L10 over the ticket's
-  key, title and body and the base commit's name, email and message
-  (`findings`, `leakage`, `Allowance`, `Canaries`, built from a `Hidden`
-  and the patches): characters outside printable ASCII, `\n` and `\t`;
-  URLs, also JSON-escaped; forge hosts, GitHub's file, editor and pages
-  hosts among them, and host-like tokens; issue, pull and commit
-  references; entity and percent encodings; HTML comments; hex runs of 7
-  or more and the fix commits' short ids; lines of the fix, the injection
-  and the oracle of 16 bytes or more; the oracle's path and file name;
-  the author's listed canaries, matched across any run of space, tab and
-  line end between their words. Allowances acknowledge findings of the
-  five allowable classes by exact text, and an allowance that
-  acknowledges nothing is refused.
+  text; the ticket's key is the case id, which must name nothing of the
+  bug; title at most 256 bytes and not blank, body at most 65,536 bytes),
+  `Probe` and `Hidden` (the set, the category, the kind, the oracle's
+  path, which must be printable ASCII with no component starting or ending
+  with a space, the truth, the listed canaries, at least one for a real
+  case, each printable ASCII with no space at either end, the allowances
+  and the probe records), and `boneli_domain::case_text` with the rules L1
+  to L10 over the ticket's key, title and body and the base commit's name,
+  email and message (`findings`, `leakage`, `Allowance`, `Canaries`, built
+  from a `Hidden` and the fix's, the injection's and the oracle's
+  patches): characters outside printable ASCII, `\n` and `\t`; URLs, also
+  JSON-escaped; forge hosts, GitHub's file, editor and pages hosts among
+  them, and host-like tokens; issue, pull and commit references; entity
+  and percent encodings; HTML comments; hex runs of 7 or more and the fix
+  commits' short ids; lines of the fix, the injection and the oracle of 16
+  bytes or more; the oracle's path and file name; the author's listed
+  canaries, matched across any run of space, tab and line end between
+  their words. Allowances acknowledge findings of the five allowable
+  classes by exact text, and an allowance that acknowledges nothing is
+  refused.
 
 ### Changed
 
