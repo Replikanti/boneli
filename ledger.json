@@ -3797,7 +3797,7 @@
    "title": "Gates: bound the storage of locked pods below the multixact member threshold",
    "epic": null,
    "order": 149,
-   "state": "claimed",
+   "state": "plan-review",
    "owner": "92dc0d66",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3806,7 +3806,7 @@
    "parked": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-12-19T00:42:01+00:00",
+   "updated_at": "2026-12-19T00:46:46+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -3922,14 +3922,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T10:18:26+00:00",
-   "issue": 291,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "f614616c",
-   "note": null
-  },
   {
    "at": "2026-12-18T11:22:17+00:00",
    "issue": 290,
@@ -4321,6 +4313,14 @@
    "to": "claimed",
    "by": "27d3b594",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-19T00:46:46+00:00",
+   "issue": 357,
+   "from": "claimed",
+   "to": "plan-review",
+   "by": "92dc0d66",
+   "note": null
   }
  ],
  "open": [
@@ -4355,7 +4355,7 @@
   370
  ],
  "xopen": [],
- "updated_at": "2026-12-19T00:45:56+00:00",
+ "updated_at": "2026-12-19T00:46:46+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
