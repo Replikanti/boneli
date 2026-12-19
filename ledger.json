@@ -3471,16 +3471,16 @@
    "title": "Gates: cluster-level SQL state a fix's seed leaves outside the template reaches the runs",
    "epic": null,
    "order": 136,
-   "state": "pr-review",
-   "owner": "167df155",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 345,
    "note": "PR #345 open",
-   "updated_at": "2026-12-17T22:47:39+00:00",
+   "updated_at": "2026-12-19T00:41:47+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [
@@ -3797,7 +3797,7 @@
    "title": "Gates: bound the storage of locked pods below the multixact member threshold",
    "epic": null,
    "order": 149,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3806,7 +3806,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-18T13:30:10+00:00",
+   "updated_at": "2026-12-19T00:41:51+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [
@@ -3922,22 +3922,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T09:56:11+00:00",
-   "issue": 356,
-   "from": "ready",
-   "to": "claimed",
-   "by": "0bad74a3",
-   "note": "dispatched"
-  },
-  {
-   "at": "2026-12-18T09:56:11+00:00",
-   "issue": 355,
-   "from": "ready",
-   "to": "claimed",
-   "by": "2442ceef",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-18T10:00:48+00:00",
    "issue": 356,
@@ -4321,6 +4305,22 @@
    "to": "implementing",
    "by": "80bf9b4c",
    "note": null
+  },
+  {
+   "at": "2026-12-19T00:41:47+00:00",
+   "issue": 329,
+   "from": "pr-review",
+   "to": "done",
+   "by": "167df155",
+   "note": null
+  },
+  {
+   "at": "2026-12-19T00:41:51+00:00",
+   "issue": 357,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4343,7 +4343,6 @@
   321,
   325,
   326,
-  329,
   338,
   339,
   347,
@@ -4356,7 +4355,7 @@
   370
  ],
  "xopen": [],
- "updated_at": "2026-12-18T23:46:18+00:00",
+ "updated_at": "2026-12-19T00:41:51+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
