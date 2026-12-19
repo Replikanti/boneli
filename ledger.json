@@ -3999,16 +3999,16 @@
    "title": "Per-fix probe: resolve external tsconfig bases by the lockfile, not the manifest alone",
    "epic": null,
    "order": 157,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "0a12ed2f",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-19T12:54:51+00:00",
+   "note": "",
+   "updated_at": "2026-12-19T18:37:14+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [],
@@ -4042,14 +4042,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T01:18:43+00:00",
-   "issue": 370,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "80bf9b4c",
-   "note": null
-  },
   {
    "at": "2026-12-19T01:31:04+00:00",
    "issue": 16,
@@ -4441,6 +4433,14 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-19T18:37:14+00:00",
+   "issue": 382,
+   "from": "ready",
+   "to": "claimed",
+   "by": "0a12ed2f",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4473,7 +4473,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T18:36:51+00:00",
+ "updated_at": "2026-12-19T18:37:14+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
