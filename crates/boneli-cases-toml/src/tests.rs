@@ -1467,12 +1467,39 @@ fn names_in_errors_are_escaped_and_bounded() {
     assert_eq!(shown(b"\x1b[2J"), "\"\\x1b[2J\"");
     assert_eq!(shown("caf\u{e9}".as_bytes()), "\"caf\\xc3\\xa9\"");
     assert_eq!(shown(b"\"\\"), "\"\\\"\\\\\"");
+    assert_eq!(shown(b"'"), "\"\\'\"");
+    // A name that needs quoting is whole at 16 bytes and cut at 17.
+    assert_eq!(shown(b"abcdefghijklmn\n."), "\"abcdefghijklmn\\n.\"");
+    assert_eq!(
+        shown(b"abcdefghijklmn\n.z"),
+        "\"abcdefghijklmn\\n.\"... (17 bytes)"
+    );
     assert_eq!(shown(b"\xff"), "\"\\xff\"");
     let long = format!("x\n{}", "y".repeat(40));
     assert_eq!(
         shown(long.as_bytes()),
         "\"x\\nyyyyyyyyyyyyyy\"... (42 bytes)"
     );
+}
+
+/// The temporary name `write_built` creates outside the test seam: the
+/// prefix and 16 random bytes as 32 lowercase hex digits, a new one each
+/// time.
+#[test]
+fn the_temporary_name_holds_16_random_bytes() {
+    let first = crate::temp_name().expect("random bytes");
+    let second = crate::temp_name().expect("random bytes");
+    assert_ne!(first, second);
+    for name in [first, second] {
+        let digits = name.strip_prefix(crate::TEMP_PREFIX).expect("prefix");
+        assert_eq!(digits.len(), 32, "{name}");
+        assert!(
+            digits
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "{name}"
+        );
+    }
 }
 
 /// An unknown key with a line break, an escape or many bytes reaches no
@@ -1797,9 +1824,28 @@ fn every_table_of_a_record_is_strict() {
             r#"{ status = "failed", failure = "findings", missed = 1 }"#,
             "missed",
         ),
+        // A key of another status beside each status.
+        (
+            r#"{ status = "passed", places = 1, cause = "outcomes" }"#,
+            "cause",
+        ),
+        (
+            r#"{ status = "unknown", cause = "outcomes", places = 1 }"#,
+            "places",
+        ),
+        (
+            r#"{ status = "failed", failure = "switched-off", missed = 1, basis = "exit", places = 1 }"#,
+            "places",
+        ),
     ] {
         assert_eq!(record_with_lint(value), unknown(key), "{value}");
     }
+    // Two unknown keys: the first in the document is named, not the
+    // first in sorted order.
+    assert_eq!(
+        record_with_lint(r#"{ status = "passed", places = 1, zz = 1, aa = 1 }"#),
+        unknown("zz")
+    );
     assert_eq!(
         record_with(|t| {
             let at = t.rfind("[[fix_gate]]\n").expect("gate") + "[[fix_gate]]\n".len();

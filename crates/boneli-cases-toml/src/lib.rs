@@ -92,8 +92,8 @@ pub const MAX_SHOWN_BYTES: usize = 16;
 
 /// An author's name as an error shows it: as it is when it is at most
 /// [`MAX_SHOWN_BYTES`] bytes of ASCII letters, digits, `-` and `_`; else
-/// in quotes with every byte that is no printable ASCII, a quote and a
-/// backslash escaped (`\n`, `\x1b`, `\xc3`), cut to its first
+/// in quotes with every byte that is no printable ASCII, both quote
+/// marks (`"` and `'`) and a backslash escaped (`\n`, `\x1b`, `\xc3`), cut to its first
 /// [`MAX_SHOWN_BYTES`] bytes and followed by its length when longer. So
 /// no name an error carries holds a line break, an escape sequence or
 /// more than 16 of its bytes (ADR-100, D5).

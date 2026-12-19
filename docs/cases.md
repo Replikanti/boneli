@@ -110,8 +110,8 @@ from 0 (`truth[1].lines`, `leakage.canaries[1]`), a key of a table by its
 dotted name (`ticket.title`). A name you chose that an error does carry,
 an unknown key or an entry of the root that is no case id, is shown as it
 is when it is at most 16 bytes of ASCII letters, digits, `-` and `_`;
-any other is shown in quotes with every byte outside printable ASCII, a
-quote and a backslash escaped (`"a\nb"`, `"\x1b[2J"`), and cut after 16
+any other is shown in quotes with every byte outside printable ASCII,
+both quote marks (`"` and `'`) and a backslash escaped (`"a\nb"`, `"\x1b[2J"`), and cut after 16
 bytes with its length (`"abcdefghijklmnop"... (17 bytes)`), so an error
 never carries a line break or an escape sequence of yours. A case id is
 shown whole in every error, up to its 64 bytes: it holds only `a` to

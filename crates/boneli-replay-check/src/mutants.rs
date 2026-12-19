@@ -39,8 +39,9 @@ use boneli_app::{
 };
 use boneli_domain::{
     Budget, BuildBudget, BuildEvent, BuildId, CaseId, Change, Citation, CitationStatus,
-    CodeCheckStatus, CommitSha, Entry, EntryKind, EvidenceRef, FixChecks, Hidden, Patch, Proposal,
-    RunEvent, RunId, TestStatus, Ticket, Transcript, TriageVerdict, UnreadablePath,
+    CodeCheckStatus, CommitSha, Entry, EntryKind, EvidenceRef, FixChecks, Hidden,
+    NotConfiguredReason, Patch, Proposal, RunEvent, RunId, Sample, TestStatus, Ticket, Transcript,
+    TriageVerdict, UnreadablePath,
 };
 use boneli_memory::{
     AgentScript, ForgeScript, GitCommit, MEMORY_FAILURE_EXIT, MemoryAgent, MemoryBuildStore,
@@ -391,6 +392,9 @@ enum CasesBug {
     /// A passing code check's place count is stored clipped below
     /// 4,294,967,295.
     ClipsCounts,
+    /// A code check's `too-many-places` counts are stored clipped: places
+    /// below 4,294,967,295 and the probed count below that.
+    ClipsSampleCounts,
     /// `write_built` of an unknown id refuses it but leaves a directory, so
     /// a later read of that id is `Invalid`, not unknown.
     PhantomAfterWrite,
@@ -788,6 +792,24 @@ impl Cases for CasesMutant {
                 if let CodeCheckStatus::Passed { places } = check {
                     *places =
                         (*places).min(NonZeroU32::new(u32::MAX - 1).unwrap_or(NonZeroU32::MIN));
+                }
+            };
+            for gate in &mut record.validation.fix_gates {
+                clip(&mut gate.lint);
+                clip(&mut gate.typecheck);
+            }
+        }
+        if self.bug == CasesBug::ClipsSampleCounts {
+            let clip = |check: &mut CodeCheckStatus| {
+                if let CodeCheckStatus::NotConfigured(NotConfiguredReason::TooManyPlaces(sample)) =
+                    check
+                {
+                    let below = |n: u32| NonZeroU32::new(n).unwrap_or(NonZeroU32::MIN);
+                    let places = sample.places().min(below(u32::MAX - 1));
+                    let probed = sample.probed().min(below(u32::MAX - 2));
+                    if let Some(clipped) = Sample::new(places, probed) {
+                        *sample = clipped;
+                    }
                 }
             };
             for gate in &mut record.validation.fix_gates {
@@ -8552,6 +8574,7 @@ pub fn regression_mutants() -> Vec<Mutant> {
         ("read-round-trip", CasesBug::ClipsLines),
         ("read-round-trip", CasesBug::ClipsTruthEnd),
         ("built-round-trip", CasesBug::ClipsCounts),
+        ("built-round-trip", CasesBug::ClipsSampleCounts),
         ("unknown-id", CasesBug::PhantomAfterWrite),
         ("ids-ascending", CasesBug::InsertionOrder),
         ("refusal-names-the-key", CasesBug::EchoesTruthPath),

@@ -808,7 +808,8 @@ D10).
   unknown key (of `case.toml` or `built.toml`) and an entry of the root
   that is no case id. Each is shown as it is when it is at most 16 bytes
   of ASCII letters, digits, `-` and `_`; any other in quotes with every
-  byte outside printable ASCII, a quote and a backslash escaped
+  byte outside printable ASCII, both quote marks (`"` and `'`) and a
+  backslash escaped
   (`escape_ascii`: `\n`, `\x1b`, `\xc3`), cut after 16 bytes with its
   length. The bound and the bare form are the playbook loader's for an
   unknown key (ADR-099, D7); unlike the loader, which keeps a printable
@@ -1029,34 +1030,45 @@ authors.
   give the same text.
 - Part 3 adds the `Cases` port, its contract of nine clauses,
   `MemoryCases` and `boneli-cases-toml`; over all ports, 193 clauses and
-  264 mutant cases, plus 53 regression mutants of the port: 11 for the
+  264 mutant cases, plus 54 regression mutants of the port: 11 for the
   later checks inside the clauses, 25 stamps that each leave out one
   part of the sources other than the oracle (the clause's own mutant),
   a stamp of each file's length instead of its bytes, a stamp of the
   visible description alone (review run 1), an adapter that shows the
   stamp of a case's first read, stamps that cover only the first 2 or
   the first 3 entries of each list or only how many entries each holds
-  (review run 2), and 11 from QA: oracle and change bytes
+  (review run 2), and 12 from QA: oracle and change bytes
   read back as lossy UTF-8, a dropped probe hit, a truth span clipped to
   its first line or below 4,294,967,295, a place count clipped below
-  it, an unknown id that reads `Invalid` after a refused
+  it, `too-many-places` counts clipped below it, an unknown id that reads `Invalid` after a refused
   `write_built`, ids in the order written, and a refusal that echoes a
   truth path, a probe path or a fix line. Nothing calls the
   port yet: `BuildCase` (part 4)
   reads and writes through it. The rules, caps, refusals and check
   orders of the port's description rules, the contract's fixtures and
   guards, the memory adapter and the file adapter were switched off by
-  hand, one at a time, in 179 breaks (the pull request's own and those
-  QA's review named), and the pull request of part 3 lists each break
-  with the tests that failed. Two stay green. Dropping the presence byte
-  of an absent part from `MemoryCase`'s stamp changes nothing
-  observable, since a present part's marker byte (1) never equals a
-  part's tag letter, so no two cases collide. Moving the symbolic link case of the
-  case directory's open to `Storage` changes nothing either: a
-  one-component open with `O_DIRECTORY` meets a link as ENOTDIR, never
-  ELOOP, and ENOTDIR is refused as `Invalid` with the same key. QA's review judged 12 more of its own breaks
-  equivalent or unreachable without a second file system, a crash or a
-  fault injection; the pull request names them with their reasons.
+  hand, one at a time. The pull request's own 179 breaks (162 on the
+  code of the QA round, 17 on that of review run 2) went 177 red, 2
+  green. QA's recheck ran 127 breaks of its own: 105 red, 22 green; the
+  8 of those that were gaps (B09-B11, C27, K13, N10, N11, N26) went red
+  once their pins were added, and the pull request of part 3 lists each
+  break with the tests that failed. The 15 that stay green are
+  equivalent, unreachable or need a crash or fault injection.
+  Equivalent: dropping the presence byte of an absent part from
+  `MemoryCase`'s stamp (M06), since a present part's marker byte (1)
+  never equals a part's tag letter, so no two cases collide; two checks
+  redundant behind the ancestor walk and the same-inode check (Q07,
+  Q10); `Denied` read as absent (Q43); a lossy name in `ids`, which
+  still fails `CaseId::parse` (Q44); a no-op (M18); and E-ReplicaSL,
+  which QA's recheck judged equivalent. Unreachable: moving
+  the symbolic link case of the case directory's open to `Storage`
+  (Q12), since a one-component open with `O_DIRECTORY` meets a link as
+  ENOTDIR, never ELOOP, and ENOTDIR is refused as `Invalid` with the
+  same key. Untestable here: two `dev` compares that need a second file
+  system (Q06, Q09); the two `sync_all` calls of `write_built` (Q28,
+  Q29, a crash only); no removal after a failed write or sync (Q35, N07,
+  a fault injection only); a `fill_random` error ignored (N09), since
+  the test seam replaces the whole name.
 - `Hidden::new` refuses an oracle path with a run of two or more spaces
   inside a component (D2), so every oracle path has its ordinary
   spelling with single spaces. A ticket that writes a run of spaces

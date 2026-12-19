@@ -3394,7 +3394,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `read-round-trip`, `unknown-id`, `id-matches-directory`,
   `unbuilt-reads-unbuilt`, `built-round-trip`, `built-is-create-only`,
   `edited-source-is-stale`, `refusal-names-the-key`), each with its
-  mutant, 53 regression mutants for their later checks (31 of them a
+  mutant, 54 regression mutants for their later checks (31 of them a
   stamp that misses an edit: one leaving out each key of the
   description, visible and hidden, or each source file but the oracle,
   whose stamp mutant is the clause's own, one by length,
