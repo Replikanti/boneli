@@ -4496,11 +4496,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   blocks follows the message attribute in its text, byte for byte;
   jest-snapshot's `New snapshot was not written.` is read for every
   runner; and both gates refuse a reproduction test whose default
-  snapshot file (`<parent>/__snapshots__/<name>.snap`) is already on the
-  base, before any pod. The scratch pods of `replica::cal_diy` and
+  snapshot file (`<parent>/__snapshots__/<name>.snap`, or Node's
+  `<file>.snapshot`) is already on the base, or one of whose ancestors is
+  a symlink, a gitlink or an uncitable file there, before any pod. The scratch pods of `replica::cal_diy` and
   `replica::documenso` run twenty snapshot shapes judged by the gate's
   map with their raw forms pinned, `replica::documenso` runs the snapshot
   gates G1, G2 and C1, and every replica prints its snapshot files and
   resolver lines at the pin. A reproduction that reads a fixture the base
-  lacks (#374) and an expectation read from a base file the fix rewrites
-  (#375) stay open.
+  lacks (#374), an expectation read from a base file the fix rewrites
+  (#375) and a reproduction that writes its own expectation file when it
+  is absent, so a fix of only that file passes (also #375), stay open.

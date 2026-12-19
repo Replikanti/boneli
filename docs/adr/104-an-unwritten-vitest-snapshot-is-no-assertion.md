@@ -62,7 +62,13 @@ removed test (an orphan) holds the expected values of a test of that
 name at that path. A reproduction test written at that path with that
 name reads its expectation from the orphan, and a fix can then rewrite
 the orphan. vitest's and jest's default resolver put a test's snapshot
-file at `<parent>/__snapshots__/<name>.snap`.
+file at `<parent>/__snapshots__/<name>.snap`, and Node's test runner
+(`t.assert.snapshot`) at `<file>.snapshot` beside the test
+(`defaultResolveSnapshotPath` returns `` `${testPath}.snapshot` ``, read
+from Node 22.23.4's built-in module). Node reads an orphan's differing
+value as `AssertionError [ERR_ASSERTION]`, the cause row of ADR-065 D6
+(review run 1, Node 22.22.2); a missing one is `ERR_INVALID_STATE`,
+already "other".
 
 ## Decision
 
@@ -150,26 +156,43 @@ assertion. jest's own reading is unchanged
 
 ### D4. A snapshot file on the base at the test's default path
 
-Both gates refuse a reproduction test whose default snapshot path,
-`<parent>/__snapshots__/<name>.snap` (and `__snapshots__/<name>.snap` for
-a test at the root), holds an entry in the listing of the checkout they
+Both gates refuse a reproduction test when one of its two default
+snapshot paths, vitest's and jest's `<parent>/__snapshots__/<name>.snap`
+(and `__snapshots__/<name>.snap` for a test at the root) and Node's
+`<file>.snapshot`, holds an entry in the listing of the checkout they
 already take: a file in `files` or anything in `others` (a symlink, a
-gitlink, a file at an uncitable path). The reproduction gate checks the
+gitlink, a file at an uncitable path). They also refuse it when any
+ancestor of either path (each prefix that ends before a `/`,
+`__snapshots__` included) is an entry of `others`: git lists a symlink
+under its own path and not what lies behind it, so an orphan read
+through a symlinked `__snapshots__` (review run 1) sits in the listing
+only under its target's path. Any such entry is refused, not only a
+symlink that resolves to an orphan: the listing cannot say what a
+gitlink or a link outside the tree holds, so the rule fails closed. A
+regular file at an ancestor is not refused, since nothing can lie
+beneath it. The reproduction gate checks the
 listing of the base with the test before it opens its pod, and the fix
 gate the listing of the base right after it takes it, before pod B opens;
 the base with the test differs from the base only by the test file,
 which can never be at that path. The refusal is a `JobFailure` that
 names the rule, never the path (the shape module's own rule). Paths
 compare as written: vitest and jest read exactly `__snapshots__`, so
-`__Snapshots__` and another test's file are not refused.
+`__Snapshots__` and another test's file are not refused, and an ancestor
+matches only at a `/` (a link `__snapshots__x` is no ancestor).
 
 Why a refusal and not a known limit: the check costs one path lookup
 over a listing both gates already take, and an honest test is refused
 only when its path and name land on an orphan file. Every replica's
 acceptance prints the count of snapshot files at a default path at its
 pin and of those with no test file beside their folder: Cal.diy 0 and
-0, Documenso 0 and 0, Twenty 316 and 0 (Record), so no shipped replica
-has an orphan, and no honest test on them is refused by D4.
+0, Documenso 0 and 0, Twenty 316 and 0 (Record). The GitHub tree API
+listing of each pinned commit (`git/trees/<sha>?recursive=1`, Twenty's
+walked per top-level folder since its whole listing is truncated) holds
+no `.snapshot` file and no symlink or gitlink named `__snapshots__` or
+at a path ending in `.snapshot` (Cal.diy 7 symlinks, Documenso 0,
+Twenty 1, none an ancestor of a test file's default paths), so no
+shipped replica has an orphan, and no honest test on them is refused by
+D4.
 
 ### D5. Known limits
 
@@ -201,6 +224,24 @@ has an orphan, and no honest test on them is refused by D4.
    raw-form checks of D1 fail the pinned replicas' runs on any change of
    words; a new replica with another vitest version needs these shapes
    measured, as ADR-096 D4 item 5 asks for jest.
+6. **A reproduction that writes its own expectation file.** A comparison
+   block shows that some expected value existed when the test ran, not
+   that the base held it. A test whose top level writes its own `.snap`
+   at its default path when none is there (run at collection, before
+   vitest's snapshot client reads the file), or writes a marker file it
+   then asserts on, fails on the base with a real comparison block (or a
+   plain assertion), which D2 reads as an assertion; a fix that adds only
+   that file with the base's output then passes the fix gate. Shown in
+   review run 1 on vitest 4.1.12 (`CI=true`, junit reporter, rootless
+   `node:24-slim`, no network): exit 1 with ``Snapshot `value 1`
+   mismatched`` and an `Expected:`/`Received:` block twice on the base,
+   exit 0 with the fix's `.snap`, which the run left byte-identical. D4
+   does not fire, since the file is not on the base, and the open-time
+   check does not see writes made by a test run. Follow-up: #375, to be
+   widened from an expectation read from a base file the fix rewrites to
+   one a non-code file the fix adds or rewrites supplies; its candidate
+   mechanism, judging a fix that changes no code outside the test as a
+   test-only fix, covers this form and the marker-file form too.
 
 ## Record
 
@@ -235,6 +276,14 @@ has an orphan, and no honest test on them is refused by D4.
   phrase read for jest only, the default path without `__snapshots__/`
   or without `.snap`, D4 out of the fix gate, D4 out of the reproduction
   gate, D4 over `files` only (11 mutants).
+- Fix round after review run 1 and QA, hand mutants each killed by the
+  unit tests: Node's `<file>.snapshot` path dropped, the ancestor check
+  dropped, the top ancestor skipped, ancestors checked for Node's path
+  only, an ancestor matched without a `/` boundary, the exact path
+  dropped from the `others` check, jest-snapshot's words read in the text
+  only (QA X3), and the ``Snapshot ` `` start check dropped (QA X5)
+  (8 mutants). Ancestors checked for vitest's path only is equivalent:
+  every ancestor of Node's path is one of vitest's too.
 
 ## Consequences
 
@@ -242,9 +291,12 @@ has an orphan, and no honest test on them is refused by D4.
   have, in any of the measured shapes, fails the reproduction gate, and
   a fix that ships the snapshot no longer passes the fix gate:
   `reproduction_test` is `Unknown`, since R and C are not
-  `FailedOnAssertion`.
-- A reproduction test whose default snapshot file is on the base fails
-  the job before any pod in both gates.
+  `FailedOnAssertion`. A reproduction that writes its own snapshot when
+  none is there is not covered (D5, item 6).
+- A reproduction test whose default snapshot file (vitest's, jest's or
+  Node's) is on the base, or one of whose ancestors is a symlink, a
+  gitlink or an uncitable file there, fails the job before any pod in
+  both gates.
 - A snapshot that differs is still an assertion, so a test that pins a
   snapshot the base disagrees with still reproduces.
 - The rows read vitest 4.1.8 and 4.1.12 (D5, item 5).

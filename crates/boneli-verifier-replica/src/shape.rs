@@ -9,10 +9,11 @@
 //! agent's bytes or path.
 //!
 //! [`snapshot_file_on_base`] refuses a test whose default snapshot file
-//! is already on the base (ADR-104, D4): a `.snap` left by a removed test
-//! that a new test of the same name would read its expectation from.
+//! is already on the base (ADR-104, D4): a `.snap` or a Node `.snapshot`
+//! left by a removed test that a new test of the same name would read its
+//! expectation from, also through a symlinked ancestor.
 
-use boneli_app::{JobFailure, RelativePath, TreeFiles};
+use boneli_app::{JobFailure, RelativePath, TreeFiles, TreePath};
 use boneli_domain::{EntryKind, Patch, UnreadablePath};
 
 use crate::failure;
@@ -60,28 +61,43 @@ pub(crate) fn new_test_file(
     Ok((patch, file))
 }
 
-/// The default path of `file`'s snapshot file under vitest's and jest's
-/// resolver: `<parent>/__snapshots__/<name>.snap`, and
-/// `__snapshots__/<name>.snap` for a file at the root.
-fn default_snapshot_path(file: &RelativePath) -> String {
-    match file.as_str().rsplit_once('/') {
+/// The default paths of `file`'s snapshot file: vitest's and jest's
+/// resolver, `<parent>/__snapshots__/<name>.snap` (and
+/// `__snapshots__/<name>.snap` for a file at the root), and Node's test
+/// runner, `<file>.snapshot` beside it (`defaultResolveSnapshotPath`,
+/// Node 22.23.4).
+fn default_snapshot_paths(file: &RelativePath) -> [String; 2] {
+    let snap = match file.as_str().rsplit_once('/') {
         Some((parent, name)) => format!("{parent}/__snapshots__/{name}.snap"),
         None => format!("__snapshots__/{}.snap", file.as_str()),
-    }
+    };
+    [snap, format!("{}.snapshot", file.as_str())]
+}
+
+/// Whether `path` or one of its ancestors (each prefix that ends before a
+/// `/`) is an entry of `others`: a symlink, a gitlink or a file at an
+/// uncitable path. A runner reads through a symlinked ancestor to a file
+/// the listing names only by its target's path (ADR-104, D4).
+fn reached_through_others(path: &str, others: &[TreePath]) -> bool {
+    let ancestors = path.match_indices('/').map(|(at, _)| &path[..at]);
+    ancestors
+        .chain([path])
+        .any(|prefix| others.iter().any(|o| o.as_bytes() == prefix.as_bytes()))
 }
 
 /// Refuses the test `file` when the listing `base` (the base, or the base
-/// with the test, which adds only `file`) holds an entry at its default
-/// snapshot path, a file in `files` or anything in `others` (ADR-104,
-/// D4). Paths compare as written: vitest and jest read exactly
-/// `__snapshots__`. The refusal names the rule, never the path.
+/// with the test, which adds only `file`) holds an entry at one of its
+/// default snapshot paths, a file in `files` or anything in `others`, or
+/// anything in `others` at an ancestor of one (ADR-104, D4). Paths
+/// compare as written: vitest and jest read exactly `__snapshots__`. The
+/// refusal names the rule, never the path.
 pub(crate) fn snapshot_file_on_base(
     file: &RelativePath,
     base: &TreeFiles,
 ) -> Result<(), JobFailure> {
-    let path = default_snapshot_path(file);
-    let held = base.files.iter().any(|f| f.as_str() == path)
-        || base.others.iter().any(|o| o.as_bytes() == path.as_bytes());
+    let held = default_snapshot_paths(file).iter().any(|path| {
+        base.files.iter().any(|f| f.as_str() == path) || reached_through_others(path, &base.others)
+    });
     if held {
         Err(failure(
             "the reproduction test",

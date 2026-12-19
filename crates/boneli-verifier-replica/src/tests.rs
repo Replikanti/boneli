@@ -4147,6 +4147,10 @@ fn vitest_snapshot_block_is_read_after_the_message_only() {
     for (what, message) in [
         ("the start without the end", "Snapshot `x` mismatched!"),
         ("property matchers", "Snapshot properties mismatched"),
+        (
+            "the end without the start",
+            "expected `a` and `b` mismatched",
+        ),
     ] {
         let plain = with_text(message, format!("\nError: {message}{frame}"));
         assert_eq!(failure_ended(&plain), Ended::Assertion, "{what}");
@@ -4232,6 +4236,15 @@ fn snapshot_not_written_phrase_for_every_runner() {
         );
         assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
     }
+    // In the message attribute alone, with a text that lacks them, the
+    // words still make a vitest `AssertionError` "other" (QA X3).
+    let message_only = failure(
+        Some("AssertionError"),
+        Some(words),
+        "\nAssertionError: expected 1 to be 2\n \u{276f} t/x.test.ts:3:24\n            ",
+    );
+    assert!(!message_only.text.contains(JEST_SNAPSHOT_NOT_WRITTEN));
+    assert_eq!(failure_ended(&message_only), Ended::Other);
     // Without the words each is an assertion.
     assert_eq!(failure_ended(&vitest_assertion()), Ended::Assertion);
     assert_eq!(failure_ended(&node_assertion()), Ended::Assertion);
@@ -4307,11 +4320,14 @@ fn fix_gate_refuses_a_test_whose_snapshot_file_is_on_the_base() {
 }
 
 /// #354: the forms of the default-path rule. A test in a folder and one
-/// at the root are refused over a file at their default path, and so is a
-/// symlink there (an entry of the listing's `others`); a file in another
-/// folder, of another test or under a case look-alike of `__snapshots__`
-/// is not (paths compare as written; vitest and jest read exactly
-/// `__snapshots__`).
+/// at the root are refused over a file at their default path, vitest's
+/// and jest's `__snapshots__/<name>.snap` or Node's `<file>.snapshot`, and
+/// so is a symlink there or at any ancestor of either path (an entry of
+/// the listing's `others`, which a runner reads through); a file in
+/// another folder, of another test, under a case look-alike of
+/// `__snapshots__` or at an ancestor, and a link that is no ancestor, are
+/// not (paths compare as written; vitest and jest read exactly
+/// `__snapshots__`, ADR-104 D4).
 #[test]
 fn snapshot_path_rule_forms() {
     for (what, test, extra, links) in [
@@ -4333,6 +4349,38 @@ fn snapshot_path_rule_forms() {
             &[],
             &["a/b/__snapshots__/x.test.ts.snap"],
         ),
+        (
+            "Node's snapshot beside a test in a folder",
+            "a/b/x.test.mjs",
+            &["a/b/x.test.mjs.snapshot"],
+            &[],
+        ),
+        (
+            "Node's snapshot beside a root test",
+            "x.test.mjs",
+            &["x.test.mjs.snapshot"],
+            &[],
+        ),
+        (
+            "a symlink at Node's path",
+            "a/b/x.test.mjs",
+            &[],
+            &["a/b/x.test.mjs.snapshot"],
+        ),
+        (
+            "a symlinked __snapshots__",
+            "a/b/x.test.ts",
+            &["legacy/x.test.ts.snap"],
+            &["a/b/__snapshots__"],
+        ),
+        (
+            "a symlinked __snapshots__ at the root",
+            "x.test.ts",
+            &[],
+            &["__snapshots__"],
+        ),
+        ("a symlinked parent", "a/b/x.test.ts", &[], &["a/b"]),
+        ("a symlinked top folder", "a/b/x.test.ts", &[], &["a"]),
     ] {
         let (got, opens) = snapshot_rule(test, extra, links);
         assert!(got.is_err(), "{what}: {got:?}");
@@ -4343,11 +4391,74 @@ fn snapshot_path_rule_forms() {
         ("another test's file", "a/b/__snapshots__/y.test.ts.snap"),
         ("a case look-alike", "a/b/__Snapshots__/x.test.ts.snap"),
         ("no .snap suffix", "a/b/__snapshots__/x.test.ts"),
+        ("Node's suffix on another test", "a/b/y.test.ts.snapshot"),
+        ("Node's suffix without the extension", "a/b/x.test.snapshot"),
+        ("a file at an ancestor", "a/b/__snapshots__"),
     ] {
         let (got, opens) = snapshot_rule("a/b/x.test.ts", &[extra], &[]);
         assert!(got.is_ok(), "{what}: {got:?}");
         assert_eq!(opens, 1, "{what}");
     }
+    for (what, link) in [
+        ("a link named like a prefix", "a/b/__snapshots_"),
+        ("a link longer than the folder", "a/b/__snapshots__x"),
+        ("a link in another folder", "a/c"),
+        (
+            "a link beneath the path",
+            "a/b/__snapshots__/x.test.ts.snap/y",
+        ),
+    ] {
+        let (got, opens) = snapshot_rule("a/b/x.test.ts", &[], &[link]);
+        assert!(got.is_ok(), "{what}: {got:?}");
+        assert_eq!(opens, 1, "{what}");
+    }
+}
+
+/// #354: an entry of `others` that is no link (a file at a path the
+/// citation rule refuses, or a gitlink) at an ancestor of the default
+/// path is refused too, fail closed (ADR-104 D4).
+#[test]
+fn snapshot_rule_reads_every_entry_of_others() {
+    let file = rel("a/b/x.test.ts");
+    for at in ["a/b/__snapshots__", "a/b/x.test.ts.snapshot", "a"] {
+        let listing = boneli_app::TreeFiles {
+            files: vec![file.clone()],
+            others: vec![tree_path(at)],
+            links: Vec::new(),
+        };
+        let got = crate::shape::snapshot_file_on_base(&file, &listing);
+        assert!(got.is_err(), "{at}");
+    }
+    let clean = boneli_app::TreeFiles {
+        files: vec![file.clone()],
+        ..boneli_app::TreeFiles::default()
+    };
+    assert!(crate::shape::snapshot_file_on_base(&file, &clean).is_ok());
+}
+
+/// #354: the fix gate refuses a test over Node's snapshot beside it and
+/// over a symlinked `__snapshots__`, before pod B opens.
+#[test]
+fn fix_gate_refuses_node_snapshot_and_linked_snapshot_folder() {
+    let mut gate = Gate::new();
+    gate.base.push((
+        "test/repro.test.js.snapshot",
+        b"exports[`x 1`] = `2`;\n".to_vec(),
+    ));
+    let (got, v) = gate.verify(gate.replica());
+    let detail = got.expect_err("Node's snapshot refused");
+    assert!(detail.contains("snapshot"), "{detail}");
+    assert!(!detail.contains("repro.test.js"), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
+
+    let gate = Gate::new();
+    let mut git = gate.git();
+    git.faults.others = vec![tree_path("test/__snapshots__")];
+    let (got, v) = gate.verify_on(git, gate.replica());
+    let detail = got.expect_err("linked folder refused");
+    assert!(detail.contains("snapshot"), "{detail}");
+    assert!(!detail.contains("__snapshots__"), "{detail}");
+    assert_eq!(v.replica.opens(), 0);
 }
 
 /// The fix gate's agreement reads jest's failures by how they ended
