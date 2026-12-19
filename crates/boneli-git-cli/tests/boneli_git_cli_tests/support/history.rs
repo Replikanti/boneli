@@ -1,8 +1,9 @@
 //! What a snapshot's generated `.git` holds, read with the test's own git
 //! (ADR-100, D1): every object of its packs and loose objects, with type
-//! and uncompressed content, every id its other metadata names, and every
-//! other entry byte for byte. An entry it has no reader for is an error,
-//! so nothing it does not understand passes.
+//! and uncompressed content, grouped by the entries that hold them (a pack
+//! with its index, a loose object alone), and every id its other metadata
+//! names. An entry it has no reader for is an error, so nothing it does
+//! not understand passes.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
@@ -29,9 +30,10 @@ pub struct SnapshotGit {
     pub files: Vec<String>,
     /// How many repository metadata entries the snapshot holds.
     pub entries: usize,
-    /// Every metadata entry outside `.git/objects/`, path and content,
-    /// byte for byte, the index with its extensions included.
-    pub normal: Vec<(String, Vec<u8>)>,
+    /// The object containers: the paths of the entries that hold a set of
+    /// objects (a pack's index and the pack, or a loose object alone) and
+    /// the ids of those objects.
+    pub containers: Vec<(Vec<String>, Vec<String>)>,
 }
 
 impl SnapshotGit {
@@ -159,7 +161,8 @@ enum Entry {
     PackIndex,
     /// A loose object.
     Loose,
-    /// The index, kept byte for byte with its extensions.
+    /// The index, which the clause compares byte for byte, its
+    /// extensions included.
     Index,
     /// A ref, `HEAD`, `config`, `shallow` or `packed-refs`: text whose ids
     /// are every run of hex digits of the format's length.
@@ -170,12 +173,16 @@ enum Entry {
 /// the test's own git in a fresh bare repository under `scratch`, which
 /// it removes again. Packs are copied without their index and indexed
 /// anew by `index-pack`, so an index that leaves an object out hides
-/// nothing, a pack must be named after the hash in its own trailer and a
-/// given index must be the one `index-pack` writes; a loose object must
-/// lie at the path of its own id. Ids in other metadata are every run of
-/// hex digits of the object format's length; the index is kept byte for
-/// byte, its extensions included. Any other metadata entry, one that is
-/// not a file, and metadata outside `.git/` are errors.
+/// nothing, a pack must be named after the hash in its own trailer and
+/// come with its index, and a given index must be the one `index-pack`
+/// writes; a pack and its index are one container of the objects
+/// `verify-pack` lists. A loose object must pass `git fsck` (no bytes
+/// after its stream, no file under another id's path), must lie at the
+/// path of its own id and is a container alone. Ids in other metadata
+/// are every run of hex digits of the object format's length; the index
+/// and the other entries are left to the clause, which compares them byte
+/// for byte. Any other metadata entry, one that is not a file, and
+/// metadata outside `.git/` are errors.
 pub fn read_snapshot_git(scratch: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -224,9 +231,9 @@ fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
         b"",
     )?;
     let objects = repo.join("objects");
-    let mut packs: Vec<PathBuf> = Vec::new();
-    let mut indexes: Vec<(PathBuf, &[u8])> = Vec::new();
-    let mut loose: Vec<String> = Vec::new();
+    let mut packs: Vec<(PathBuf, &String)> = Vec::new();
+    let mut indexes: Vec<(PathBuf, &String, &[u8])> = Vec::new();
+    let mut loose: Vec<(String, &String)> = Vec::new();
     let mut found = SnapshotGit {
         entries: metadata.len(),
         ..SnapshotGit::default()
@@ -239,17 +246,15 @@ fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
             Entry::Text => {
                 found.named.extend(hex_ids(data, len));
                 found.files.push(path.clone());
-                found.normal.push((path.clone(), data.clone()));
                 continue;
             }
             Entry::Index => {
                 found.files.push(path.clone());
-                found.normal.push((path.clone(), data.clone()));
                 continue;
             }
             Entry::PackIndex => {
                 let name = &rest["objects/pack/".len()..];
-                indexes.push((objects.join("pack").join(name), data));
+                indexes.push((objects.join("pack").join(name), path, data));
                 continue;
             }
             Entry::Pack | Entry::Loose => {}
@@ -265,19 +270,51 @@ fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
             if hex.as_deref() != Some(id) {
                 return Err(format!("a pack not named after its trailer, {path:?}"));
             }
-            packs.push(target.clone());
+            packs.push((target.clone(), path));
         } else {
             let id = rest["objects/".len()..].replace('/', "");
-            loose.push(id);
+            loose.push((id, path));
         }
         fs::create_dir_all(target.parent().ok_or("an object path without a parent")?)
             .map_err(|e| format!("cannot create the object directory: {e}"))?;
         fs::write(&target, data).map_err(|e| format!("cannot copy {path}: {e}"))?;
     }
-    for pack in &packs {
+    // Git reads a loose object up to the end of its zlib stream and ignores
+    // what follows, so a loose file could carry any bytes past it (a pack
+    // of a later commit, say) that no object shows. `fsck` refuses trailing
+    // bytes, a file under another id's path and any object it cannot
+    // unpack; it runs before the packs are indexed, so it judges the loose
+    // objects alone (review run 2 of #378). Not `--strict`, which would
+    // also refuse honest old objects such as a tree with zero-padded modes
+    // (review run 3). What a file hides inside its stream is not seen
+    // (ADR-100, Consequences).
+    if !loose.is_empty() {
+        git(
+            &repo,
+            &[
+                OsStr::new("fsck"),
+                OsStr::new("--no-dangling"),
+                OsStr::new("--no-progress"),
+            ],
+            b"",
+        )
+        .map_err(|e| format!("a malformed loose object: {e}"))?;
+    }
+    // `GitCli` writes every pack with its index, and the two are one
+    // container, so a pack without one is refused: the clause then sees
+    // that the hook cannot read the pack without the index (G4).
+    for (pack, path) in &packs {
+        if !indexes
+            .iter()
+            .any(|(index, _, _)| *index == pack.with_extension("idx"))
+        {
+            return Err(format!("a pack without its index, {path:?}"));
+        }
+    }
+    for (pack, _) in &packs {
         git(&repo, &[OsStr::new("index-pack"), pack.as_os_str()], b"")?;
     }
-    for (index, given) in &indexes {
+    for (index, _, given) in &indexes {
         let written = fs::read(index)
             .map_err(|e| format!("a pack index without its pack, {}: {e}", index.display()))?;
         if written != *given {
@@ -297,9 +334,35 @@ fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
         b"",
     )?;
     found.objects = batch(&out)?;
+    // A pack and its index hold the objects `verify-pack` lists: every line
+    // that starts with an id of the format's length.
+    for (index, path, _) in &indexes {
+        let pack_path = format!("{}.pack", path.trim_end_matches(".idx"));
+        let listed = git(
+            &repo,
+            &[
+                OsStr::new("verify-pack"),
+                OsStr::new("-v"),
+                index.as_os_str(),
+            ],
+            b"",
+        )?;
+        let ids: Vec<String> = String::from_utf8_lossy(&listed)
+            .lines()
+            .filter_map(|line| line.split(' ').next())
+            .filter(|id| is_hex(id, len))
+            .map(str::to_owned)
+            .collect();
+        found
+            .containers
+            .push((vec![(*path).clone(), pack_path], ids));
+    }
     // A loose object's path is the hash of its content: one stored under
     // another id is refused.
-    for id in &loose {
+    for (id, path) in &loose {
+        found
+            .containers
+            .push((vec![(*path).clone()], vec![id.clone()]));
         let (kind, content) = found
             .objects
             .get(id)
@@ -307,7 +370,10 @@ fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
         let hashed = git(
             &repo,
             &[
+                // `--literally`: the id only, without the object checks
+                // that refuse honest old objects (review run 3 of #378).
                 OsStr::new("hash-object"),
+                OsStr::new("--literally"),
                 OsStr::new("-t"),
                 OsStr::new(kind),
                 OsStr::new("--stdin"),

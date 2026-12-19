@@ -3159,6 +3159,12 @@ enum GitBug {
     /// commit's content by a digest, with no commit id and no text of it,
     /// as a tree of the later commit names its blob ids (ADR-100, D1).
     SnapshotCarriesLaterIds,
+    /// `snapshot` of the base adds a `.git/index` that names the later
+    /// commit's content by a digest, as an index entry or a resolve-undo
+    /// record of it would: no hook reports the index, so only the clause's
+    /// own comparison of the entries outside the containers sees it
+    /// (ADR-100, D1; #368).
+    SnapshotIndexNamesLater,
 }
 
 const HEADER: &[u8] = b"diff\n";
@@ -3281,8 +3287,10 @@ impl contract::git::Tripwire<GitMutant> for MutantTripwire {
 
 /// Reads the metadata the mutants add to `MemoryGit`'s snapshot, which
 /// holds none of its own: a `.git/refs/` entry names one commit, a file
-/// under `.git/objects/` is one object, kept uncompressed; any other
-/// metadata entry has no reader here and is an error, as in every hook.
+/// under `.git/objects/` is a container of one object, kept uncompressed,
+/// and `.git/index` is counted and left to the clause, which compares it
+/// byte for byte; any other metadata entry has no reader here and is an
+/// error, as in every hook.
 struct MutantHistory;
 
 impl contract::git::History<GitMutant> for MutantHistory {
@@ -3299,10 +3307,12 @@ impl contract::git::History<GitMutant> for MutantHistory {
                 let text = String::from_utf8_lossy(content);
                 held.commits
                     .push(CommitSha::parse(text.trim_end()).map_err(|e| format!("a ref: {e}"))?);
-                held.files.push((path.clone(), content.clone()));
             } else if path.as_bytes().starts_with(b".git/objects/") {
-                held.contents.push(content.clone());
-            } else {
+                held.containers.push(contract::git::Container {
+                    entries: vec![path.clone()],
+                    objects: vec![content.clone()],
+                });
+            } else if path.as_bytes() != b".git/index" {
                 return Err(format!("no reader for metadata entry {k}"));
             }
         }
@@ -3310,8 +3320,8 @@ impl contract::git::History<GitMutant> for MutantHistory {
     }
 }
 
-/// FNV-1a of `data`: the digest by which `SnapshotCarriesLaterIds` names
-/// content without holding it.
+/// FNV-1a of `data`: the digest by which `SnapshotCarriesLaterIds` and
+/// `SnapshotIndexNamesLater` name content without holding it.
 fn fnv1a(data: &[u8]) -> u64 {
     data.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| {
         (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3)
@@ -3470,6 +3480,24 @@ impl Git for GitMutant {
                         format!("{digest}\n").into_bytes(),
                     );
                 }
+                pack_tree(&tree)
+            }
+            GitBug::SnapshotIndexNamesLater if self.of_base(checkout) => {
+                // Every base snapshot gets an index, so the two differ only
+                // in its bytes: the digest of the later commit's snapshot
+                // where the repository holds that commit, else of its own.
+                let mut tree = tree();
+                let later = CommitSha::parse(LATER).expect("valid SHA");
+                let repo = self.origin(checkout).map(|(repo, _)| repo);
+                let fetched = repo.and_then(|repo| self.inner.fetch_base(&repo, &later).ok());
+                let named = match fetched {
+                    Some(c) => self.inner.snapshot(&c)?,
+                    None => packed.clone(),
+                };
+                tree.insert(
+                    tpath(b".git/index"),
+                    format!("{}\n", fnv1a(&named)).into_bytes(),
+                );
                 pack_tree(&tree)
             }
             _ => packed,
@@ -3901,6 +3929,8 @@ fn git_repository_with(
         // `MemoryGit`'s snapshot is the tree alone; the mutants add
         // metadata to snapshots of the base only.
         snapshots_hold_metadata: false,
+        // Where the mutants put the objects `MutantHistory` reads.
+        object_stores: vec![tpath(b".git/objects")],
     }
 }
 
@@ -7439,6 +7469,11 @@ pub fn regression_mutants() -> Vec<Mutant> {
             git_suite(bug)
         })
     };
+    let git_history = |sub, bug| {
+        sub_mutant("Git", "snapshot-holds-only-the-base", sub, move || {
+            git_suite(bug)
+        })
+    };
     let mut all = vec![
         // ADR-089 D4: a listing of the wrong kinds, in byte order, with the
         // directories that hold listed nodes, or with the mount points.
@@ -7518,6 +7553,10 @@ pub fn regression_mutants() -> Vec<Mutant> {
         mutant("Git", "changes-agree-with-patch", || {
             git_suite(GitBug::ChangesKeepRemovedMetadata)
         }),
+        // #368: an index that names the later commit, which no hook
+        // reports, so only the clause's own comparison of the entries
+        // outside the containers sees it.
+        git_history("same-as-base-only", GitBug::SnapshotIndexNamesLater),
         // Review run 1 of #147: broken adapters that passed the 18 clauses.
         sandbox("unknown-container", SandboxBug::KnownInFirst),
         sandbox("limits-checked", SandboxBug::LimitsOnly),

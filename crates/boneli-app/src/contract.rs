@@ -3520,6 +3520,7 @@ pub mod git {
         BranchName, CheckoutId, CommitInfo, Git, GitError, RepoUrl, WorkspaceChanges,
     };
     use crate::path::{RelativePath, TreePath, Uncitable};
+    use alloc::collections::BTreeMap;
     use boneli_domain::{Change, CitationProblem, Entry, EntryKind, Patch, UnreadablePath};
 
     const PORT: &str = "Git";
@@ -3633,11 +3634,22 @@ pub mod git {
         /// snapshot is the tree alone). The adapter's own test pins it on
         /// a real snapshot; the clause holds the hook's metadata count to
         /// it, so a hook that reads nothing gets through only by
-        /// misreporting its count. The clause holds the hook's `metadata`,
-        /// `commits` and `contents` to the snapshot, not its `files`: that
-        /// `files` carries every other entry in full is taken on trust
-        /// (ADR-100, Consequences).
+        /// misreporting its count. The clause compares every entry the
+        /// hook does not name as a container itself, byte for byte; that
+        /// the hook reports the objects of each container it names truly
+        /// is taken on trust (ADR-100, Consequences).
         pub snapshots_hold_metadata: bool,
+        /// The directories of the snapshots' repository metadata that hold
+        /// object containers and nothing else (for the git binary,
+        /// `.git/objects`); empty for an adapter whose snapshots hold no
+        /// metadata. Every entry a hook names in a container must lie
+        /// beneath one of them, so a hook cannot take the index, a ref or
+        /// the config out of the clause's byte comparison by naming it a
+        /// container (G6). Each must be repository metadata and must not
+        /// be a `.git` directory itself. The adapter's own test pins on a
+        /// real snapshot that its hook names every entry beneath them, and
+        /// only those, as a container (ADR-100, D1).
+        pub object_stores: Vec<TreePath>,
     }
 
     /// Whether anything the planted metadata asks for ran on the host. Only
@@ -3692,12 +3704,31 @@ pub mod git {
         /// Every commit id the metadata names: the commit objects it holds,
         /// the ids its refs and its shallow list name.
         pub commits: Vec<CommitSha>,
-        /// The uncompressed content of every object it holds.
-        pub contents: Vec<Vec<u8>>,
-        /// Every other metadata entry, path and content, in a form that
-        /// two snapshots of the same commit share: for the git binary,
-        /// byte for byte, the index with its extensions included.
-        pub files: Vec<(TreePath, Vec<u8>)>,
+        /// Every object container the metadata holds. The clause removes
+        /// their entries from the snapshot and compares the rest itself,
+        /// byte for byte; nothing else is handed over (ADR-100, D1).
+        pub containers: Vec<Container>,
+    }
+
+    /// One or more metadata entries that together hold a set of objects
+    /// and nothing but data about those objects: for the git binary, a
+    /// pack and its index, or a loose object alone. Only object stores
+    /// are containers; an entry the hook does not name, the index among
+    /// them, is compared by the clause byte for byte, so a hook cannot
+    /// leave one out. The clause holds the answer to the snapshot: every
+    /// entry is metadata, lies beneath one of the fixture's
+    /// [`Repository::object_stores`] and is in the snapshot, named once;
+    /// no object content is listed twice; the hook cannot read the
+    /// snapshot without any one entry of a container of two or more; and
+    /// the snapshot without the container entries reads as the rest of
+    /// the count, with no container (ADR-100, D1).
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub struct Container {
+        /// The metadata entries that hold the objects, at least one.
+        pub entries: Vec<TreePath>,
+        /// The uncompressed content of every object they hold, at least
+        /// one.
+        pub objects: Vec<Vec<u8>>,
     }
 
     /// What a snapshot's repository metadata holds, as only the adapter's
@@ -3706,7 +3737,11 @@ pub mod git {
     /// bytes prove nothing; for an adapter whose snapshot holds no
     /// metadata, nothing (ADR-100, D1). A hook fails on any metadata entry
     /// it has no reader for, so what it does not understand is never
-    /// passed.
+    /// passed. It names the object containers it reads with their objects
+    /// and hands nothing else over: the clause compares every other entry
+    /// itself, so a hook that reads an entry lossily or not at all hides
+    /// nothing. What stays on trust is that each container's objects are
+    /// what its entries hold (ADR-100, Consequences).
     pub trait History<G> {
         /// What `snapshot`, a workspace in the adapter's format, holds. An
         /// error is reported as the clause's detail.
@@ -4120,14 +4155,19 @@ pub mod git {
                 format!("the history hook cannot read the {which} snapshot: {error}"),
             )
         })?;
-        let listed = held.commits.len() + held.contents.len() + held.files.len();
+        let listed = held.commits.len() + held.containers.len();
         if held.metadata == 0 && listed > 0 {
             return Err(history_fixture(format!(
                 "the history hook reports no metadata in the {which} snapshot and still lists \
-                 {listed} commits, objects and entries"
+                 {listed} commits and containers"
             )));
         }
         Ok(held)
+    }
+
+    /// The objects of every container of `held`, in container order.
+    fn objects(held: &Held) -> impl Iterator<Item = &Vec<u8>> {
+        held.containers.iter().flat_map(|c| c.objects.iter())
     }
 
     /// The first text of `later_only` that occurs in a snapshot, by index,
@@ -4142,8 +4182,7 @@ pub mod git {
             if occurs(snapshot, text) {
                 return Some((k, String::from("the snapshot's bytes")));
             }
-            held.contents
-                .iter()
+            objects(held)
                 .position(|content| occurs(content, text))
                 .map(|i| (k, format!("held object {i}")))
         })
@@ -4171,6 +4210,15 @@ pub mod git {
         if r.base_only == r.repo {
             return Err(history_fixture(String::from(
                 "the base-only repository is the repository, so the snapshots cannot differ",
+            )));
+        }
+        if let Some(k) = r.object_stores.iter().position(|store| {
+            !store.is_repository_metadata()
+                || store.as_bytes().rsplit(|b| *b == b'/').next() == Some(b".git".as_slice())
+        }) {
+            return Err(history_fixture(format!(
+                "object store {k} is not a directory inside repository metadata, so it could \
+                 hold entries that are not object containers"
             )));
         }
         if r.later_only.is_empty() {
@@ -4250,14 +4298,14 @@ pub mod git {
         if let Some(k) = r
             .later_only
             .iter()
-            .position(|text| !later_held.contents.iter().any(|c| occurs(c, text)))
+            .position(|text| !objects(&later_held).any(|c| occurs(c, text)))
         {
             return Err(history_fixture(format!(
                 "the history hook reads {} metadata entries and {} objects in the later \
                  commit's snapshot, none of them holding its text {k}, so it cannot see the \
                  later commit's objects",
                 later_held.metadata,
-                later_held.contents.len()
+                objects(&later_held).count()
             )));
         }
         if !later_held.commits.contains(&r.later) {
@@ -4287,12 +4335,201 @@ pub mod git {
         }
     }
 
-    /// `held` in an order that does not depend on how the hook lists it.
-    fn sorted(mut held: Held) -> Held {
-        held.commits.sort();
-        held.contents.sort();
-        held.files.sort();
-        held
+    /// What `same-as-base-only` compares of one base snapshot: the
+    /// metadata count, the commits named and the objects held, sorted, so
+    /// the order in which the hook lists them (and how it groups and
+    /// names its containers, which two honest fetches may do differently)
+    /// does not count, and the snapshot without its container entries.
+    struct Compared {
+        metadata: usize,
+        commits: Vec<CommitSha>,
+        objects: Vec<Vec<u8>>,
+        entries: usize,
+        rest: Vec<u8>,
+    }
+
+    impl Compared {
+        fn new(held: &Held, rest: Vec<u8>) -> Compared {
+            let mut commits = held.commits.clone();
+            commits.sort();
+            let mut held_objects: Vec<Vec<u8>> = objects(held).cloned().collect();
+            held_objects.sort();
+            Compared {
+                metadata: held.metadata,
+                commits,
+                objects: held_objects,
+                entries: entries(held),
+                rest,
+            }
+        }
+
+        /// Equal count, commits, objects and rest. The number of container
+        /// entries is reported, not compared: with equal counts and equal
+        /// rests, which the hook reads as the count minus the entries
+        /// (G5b), it is equal too.
+        fn same(&self, other: &Compared) -> bool {
+            self.metadata == other.metadata
+                && self.commits == other.commits
+                && self.objects == other.objects
+                && self.rest == other.rest
+        }
+    }
+
+    /// How many entries the containers of `held` name together.
+    fn entries(held: &Held) -> usize {
+        held.containers.iter().map(|c| c.entries.len()).sum()
+    }
+
+    /// The guards that hold a hook's containers to themselves and to its
+    /// count, each a `fixture:` violation: every container has an entry
+    /// and an object and every entry is repository metadata (G1), no
+    /// object content is listed twice, in one container or in two (G3),
+    /// and the containers name no more entries than the hook counts
+    /// (G5a), and every entry lies beneath one of the fixture's
+    /// [`Repository::object_stores`] (G6). G6 is what keeps the index, a
+    /// ref or the config in the byte comparison: a hook could otherwise
+    /// name the index a container of its stage listing's lines, which
+    /// repeat no object, and pass with a resolve-undo record of the later
+    /// commit in it (review run 1 of #378). G3 alone refuses only the
+    /// rendering whose objects repeat the pack's, the listed blobs.
+    fn container_guards<G>(r: &Repository<G>, held: &Held, which: &str) -> Result<(), Violation> {
+        for (i, container) in held.containers.iter().enumerate() {
+            if container.entries.is_empty() {
+                return Err(history_fixture(format!(
+                    "container {i} of the {which} snapshot names no entry"
+                )));
+            }
+            if container.objects.is_empty() {
+                return Err(history_fixture(format!(
+                    "container {i} of the {which} snapshot holds no object"
+                )));
+            }
+            if let Some(j) = container
+                .entries
+                .iter()
+                .position(|entry| !entry.is_repository_metadata())
+            {
+                return Err(history_fixture(format!(
+                    "entry {j} of container {i} of the {which} snapshot is not repository \
+                     metadata"
+                )));
+            }
+        }
+        let mut seen: BTreeMap<&[u8], usize> = BTreeMap::new();
+        for (k, object) in objects(held).enumerate() {
+            if let Some(first) = seen.insert(object.as_slice(), k) {
+                return Err(history_fixture(format!(
+                    "the history hook lists the same object content twice in the {which} \
+                     snapshot, as held objects {first} and {k}"
+                )));
+            }
+        }
+        let named = entries(held);
+        if held.metadata.checked_sub(named).is_none() {
+            return Err(history_fixture(format!(
+                "the history hook's containers name {named} entries in the {which} snapshot, \
+                 and it counts {} metadata entries",
+                held.metadata
+            )));
+        }
+        for (i, container) in held.containers.iter().enumerate() {
+            if let Some(j) = container
+                .entries
+                .iter()
+                .position(|entry| !in_object_store(&r.object_stores, entry))
+            {
+                return Err(history_fixture(format!(
+                    "entry {j} of container {i} of the {which} snapshot lies outside the \
+                     fixture's object stores"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `entry` lies beneath one of `stores`: a store's path, then
+    /// `/`, then at least one more component.
+    fn in_object_store(stores: &[TreePath], entry: &TreePath) -> bool {
+        let entry = entry.as_bytes();
+        stores.iter().any(|store| {
+            let store = store.as_bytes();
+            entry.len() > store.len() + 1 && entry.starts_with(store) && entry[store.len()] == b'/'
+        })
+    }
+
+    /// The `which` snapshot without the entries of the hook's containers,
+    /// as the fixture's `edit` writes it; both base snapshots start from a
+    /// removal of the absent [`Repository::missing`], so they pass through
+    /// the same encoder (`uncitable-paths-carried` requires that it leaves
+    /// a snapshot unchanged). The guards, each a `fixture:` violation:
+    /// every removal changes the bytes, so an entry absent from the
+    /// snapshot or named twice is refused (G2); for a container of two or
+    /// more entries, the hook cannot read the snapshot without any one of
+    /// them, so an entry it reads the container without is not part of it
+    /// (G4); and the hook reads the rest as the count minus the container
+    /// entries, with no container, which holds `edit`'s removals to the
+    /// count (G5b). Details quote indexes and counts only.
+    fn without_containers<G>(
+        r: &Repository<G>,
+        edit: &impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
+        history: &impl History<G>,
+        snapshot: &[u8],
+        held: &Held,
+        which: &str,
+    ) -> Result<Vec<u8>, Violation> {
+        let mut rest = edit(snapshot, &tree(&r.missing), None);
+        let mut removed = 0usize;
+        for (i, container) in held.containers.iter().enumerate() {
+            for (j, entry) in container.entries.iter().enumerate() {
+                let next = edit(&rest, entry, None);
+                if next == rest {
+                    return Err(history_fixture(format!(
+                        "removing entry {j} of container {i} leaves the {which} snapshot \
+                         unchanged, so the entry is not in it or is named twice"
+                    )));
+                }
+                rest = next;
+                removed += 1;
+            }
+            if container.entries.len() < 2 {
+                continue;
+            }
+            for (j, entry) in container.entries.iter().enumerate() {
+                if history
+                    .held(&r.adapter, &edit(snapshot, entry, None))
+                    .is_ok()
+                {
+                    return Err(history_fixture(format!(
+                        "the history hook reads the {which} snapshot without entry {j} of \
+                         container {i}, so the entry is not part of the container"
+                    )));
+                }
+            }
+        }
+        if removed > 0 {
+            let read = history.held(&r.adapter, &rest).map_err(|error| {
+                violation(
+                    PORT,
+                    HISTORY,
+                    format!(
+                        "the history hook cannot read the {which} snapshot without its \
+                         containers: {error}"
+                    ),
+                )
+            })?;
+            // `container_guards` ran first, so the count holds the entries.
+            let want = held.metadata.saturating_sub(removed);
+            if read.metadata != want || !read.containers.is_empty() {
+                return Err(history_fixture(format!(
+                    "the history hook reads {} metadata entries and {} containers in the \
+                     {which} snapshot without its {removed} container entries, not {want} \
+                     entries and no container",
+                    read.metadata,
+                    read.containers.len()
+                )));
+            }
+        }
+        Ok(rest)
     }
 
     /// How many entries of `a` are not in `b`, and of `b` not in `a`.
@@ -4313,14 +4550,18 @@ pub mod git {
     ///   holds. A pack is compressed, so the bytes alone prove nothing for
     ///   an adapter that writes one; the hook decompresses;
     /// - `same-as-base-only`: what the hook reads from the base snapshot
-    ///   (the metadata entry count, the commits named, the object contents
-    ///   and every other entry) is what it reads from the base snapshot of
+    ///   (the metadata entry count, the commits named and the object
+    ///   contents) is what it reads from the base snapshot of
     ///   [`Repository::base_only`], which holds the base and nothing after
-    ///   it. A tree, a blob id or an index of the later commit carries no
-    ///   commit id and need not carry a text; it differs here.
+    ///   it, and the two snapshots without the entries of the hook's
+    ///   containers are equal byte for byte. A tree, a blob id or an index
+    ///   of the later commit carries no commit id and need not carry a
+    ///   text; it differs here.
     ///
-    /// The guards of [`history_guards`] come first; after the sub-checks
-    /// the hook's answers for both base snapshots must agree with
+    /// The guards of [`history_guards`] come first, those of
+    /// [`container_guards`] and [`without_containers`] before
+    /// `same-as-base-only`; after the sub-checks the hook's answers for
+    /// both base snapshots must agree with
     /// [`Repository::snapshots_hold_metadata`] too. Details quote counts
     /// and indexes, never ids or bytes (ADR-004, D10).
     fn snapshot_holds_only_the_base<G: Git>(
@@ -4361,23 +4602,36 @@ pub mod git {
             "snapshot from the base-only repository",
             r.adapter.snapshot(&only),
         )?;
-        let only_held = sorted(held(r, history, &only_snapshot, "base-only")?);
-        let base_held = sorted(base_held);
-        ensure(base_held == only_held, PORT, HISTORY, || {
+        let only_held = held(r, history, &only_snapshot, "base-only")?;
+        container_guards(r, &base_held, "base")?;
+        container_guards(r, &only_held, "base-only")?;
+        let base_rest = without_containers(r, edit, history, &snapshot, &base_held, "base")?;
+        let only_rest =
+            without_containers(r, edit, history, &only_snapshot, &only_held, "base-only")?;
+        let base = Compared::new(&base_held, base_rest);
+        let only = Compared::new(&only_held, only_rest);
+        ensure(base.same(&only), PORT, HISTORY, || {
             format!(
                 "same-as-base-only: the base snapshot's metadata is not what a repository with \
                  the base alone gives: {} vs {} entries, {} vs {} commits named, {} vs {} \
-                 objects ({} in one only), {} vs {} other entries ({} in one only)",
-                base_held.metadata,
-                only_held.metadata,
-                base_held.commits.len(),
-                only_held.commits.len(),
-                base_held.contents.len(),
-                only_held.contents.len(),
-                one_side_only(&base_held.contents, &only_held.contents),
-                base_held.files.len(),
-                only_held.files.len(),
-                one_side_only(&base_held.files, &only_held.files),
+                 objects ({} in one only), the rest without {} vs {} container entries {} vs \
+                 {} bytes, {}",
+                base.metadata,
+                only.metadata,
+                base.commits.len(),
+                only.commits.len(),
+                base.objects.len(),
+                only.objects.len(),
+                one_side_only(&base.objects, &only.objects),
+                base.entries,
+                only.entries,
+                base.rest.len(),
+                only.rest.len(),
+                if base.rest == only.rest {
+                    "equal"
+                } else {
+                    "different"
+                },
             )
         })?;
         // Last, so a mutant that leaks metadata into a snapshot the fixture

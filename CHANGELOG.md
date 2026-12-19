@@ -3261,6 +3261,27 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `contract::git::run` takes a sixth argument, the `History` hook
   (ADR-100 D1).
+- The `History` hook names object containers instead of handing over
+  metadata entries (ADR-100 D1, #368): `Held` is `{ metadata, commits,
+  containers }`, each `Container` a set of metadata entries (a pack and
+  its index, a loose object) with the objects they hold, and
+  `snapshot-holds-only-the-base` removes the container entries from both
+  base snapshots through `edit` and requires the rest to be equal byte
+  for byte, so a hook that leaves an entry out or reads the index lossily
+  hides nothing. The fixture declares `object_stores` (`GitCli`:
+  `.git/objects`). Container guards G1 to G6 (entries and objects
+  present, entries are metadata and in the snapshot once, no object
+  twice, no entry the hook reads the container without, the rest read
+  as the count minus the entries, every entry beneath a declared object
+  store) are `fixture:` violations, so no hook can name the index a
+  container. `boneli-git-cli`'s test reader names a pack with its index
+  as one container, refuses a pack without its index, and refuses a
+  loose object that fails `git fsck` (bytes after its zlib stream, a
+  file under another id's path); what a container holds inside its
+  compressed streams stays on trust (ADR-100, Consequences). New regression mutant
+  `SnapshotIndexNamesLater` (an index no hook reports) dies at
+  `same-as-base-only`; the table stays at 184 clauses and 255 mutant
+  cases.
 - `ClaudeCodeConfig.environment` is `pods: Pods` (ADR-098 D1):
   `Pods::Own(Environment)` keeps the adapter's own pods as before;
   `BuilderConfig` is unchanged.

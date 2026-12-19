@@ -1,18 +1,21 @@
 //! `snapshot-holds-only-the-base` (ADR-100, D1) on real git: wrappers
 //! around `GitCli` that plant what a wrong fetch or pack would leave in the
 //! base's snapshot, each of which the clause must refuse, hooks that read
-//! less than the snapshot holds, which its guards must refuse, and the
-//! entries `PackHistory` has no reader for.
+//! less than the snapshot holds, which its guards must refuse or its own
+//! comparison of the entries outside the hook's containers must still
+//! catch, and the entries `PackHistory` has no reader for.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use boneli_app::contract::git::{Held, History, run};
+use boneli_app::contract::git::{Container, Held, History, run};
 use boneli_app::contract::{self};
 use boneli_app::{
-    BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl, WorkspaceChanges,
+    BranchName, CheckoutId, CommitInfo, Git, GitError, RelativePath, RepoUrl, TreePath,
+    WorkspaceChanges,
 };
 use boneli_domain::{CommitSha, Patch, UnreadablePath};
 use boneli_git_cli::{GitCli, Kind};
@@ -193,6 +196,28 @@ fn suite_renaming(
     extra: Vec<(String, Vec<u8>)>,
     index: Option<Vec<u8>>,
     rename_pack: Option<String>,
+    history: &impl History<Leaky>,
+) -> Result<(), contract::Violation> {
+    suite_with(tmp, extra, index, rename_pack, edit, history)
+}
+
+/// [`suite`] with `edit` as the suite's `edit` hook.
+fn suite_editing(
+    tmp: &TempDir,
+    extra: Vec<(String, Vec<u8>)>,
+    index: Option<Vec<u8>>,
+    edit: impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
+    history: &impl History<Leaky>,
+) -> Result<(), contract::Violation> {
+    suite_with(tmp, extra, index, None, edit, history)
+}
+
+fn suite_with(
+    tmp: &TempDir,
+    extra: Vec<(String, Vec<u8>)>,
+    index: Option<Vec<u8>>,
+    rename_pack: Option<String>,
+    edit: impl Fn(&[u8], &TreePath, Option<&[u8]>) -> Vec<u8>,
     history: &impl History<Leaky>,
 ) -> Result<(), contract::Violation> {
     let (source, base) = contract_source(tmp);
@@ -527,6 +552,24 @@ fn git_cli_snapshots_hold_metadata() {
             .filter(|(p, _, _)| p.is_repository_metadata())
             .count();
         assert!(metadata >= 5, "{metadata} metadata entries");
+        // The declared object store holds containers and nothing else: the
+        // hook names exactly the entries beneath it.
+        assert_eq!(r.object_stores, vec![tpath(".git/objects")]);
+        let mut stored: Vec<TreePath> = decode(&snapshot)
+            .iter()
+            .map(|(p, _, _)| p.clone())
+            .filter(|p| p.as_bytes().starts_with(b".git/objects/"))
+            .collect();
+        stored.sort();
+        let held = History::<()>::held(&PackHistory::new(&tmp), &(), &snapshot).expect("held");
+        let mut named: Vec<TreePath> = held
+            .containers
+            .into_iter()
+            .flat_map(|c| c.entries)
+            .collect();
+        named.sort();
+        assert!(!named.is_empty());
+        assert_eq!(named, stored);
     }
 }
 
@@ -628,57 +671,27 @@ fn blob_at(dir: &Path, rev: &str, path: &str) -> String {
     fgit(dir, &["rev-parse", &format!("{rev}:{path}")])
 }
 
-/// The index is compared byte for byte, so the base's own index rewritten
-/// with no change passes, and one whose `README` entry names the later
-/// blob, with no text and no commit of the later commit, differs from the
-/// base-only repository's (review of PR #366, run 2, finding 3).
-#[test]
-fn later_index_entry_differs_from_base_only() {
-    let tmp = TempDir::new("history-index-entry");
-    let (source, base) = contract_source(&tmp);
+/// The base's own index whose `README` entry names the later blob, with no
+/// text and no commit of the later commit (review of PR #366, run 2,
+/// finding 3): the stage-0 plant.
+fn stage_zero_plant(tmp: &TempDir) -> Vec<u8> {
+    let (source, base) = contract_source(tmp);
     let later = later_of(&source);
-    let (old, new) = (
-        blob_at(&source.dir, &base, "README"),
-        blob_at(&source.dir, &later, "README"),
-    );
-    let same = base_index_with(
-        &tmp,
-        &source.dir,
-        &base,
-        &[format!("100644 {old} 0\tREADME\n")],
-    );
-    assert_eq!(
-        suite(
-            &TempDir::new("history-index-same"),
-            Vec::new(),
-            Some(same),
-            &PackHistory::new(&tmp)
-        ),
-        Ok(())
-    );
-    let planted = base_index_with(
-        &tmp,
+    let new = blob_at(&source.dir, &later, "README");
+    base_index_with(
+        tmp,
         &source.dir,
         &base,
         &[format!("100644 {new} 0\tREADME\n")],
-    );
-    let detail = history_detail(suite(
-        &TempDir::new("history-index-entry-run"),
-        Vec::new(),
-        Some(planted),
-        &PackHistory::new(&tmp),
-    ));
-    assert!(detail.starts_with("same-as-base-only: "), "{detail}");
+    )
 }
 
-/// An index extension is compared too: a resolve-undo (`REUC`) record
-/// that names the later `README` blob, beside stage-0 entries that are
-/// the base's own, differs from the base-only repository's (review of PR
-/// #366, run 2, finding 2).
-#[test]
-fn resolve_undo_extension_differs_from_base_only() {
-    let tmp = TempDir::new("history-reuc");
-    let (source, base) = contract_source(&tmp);
+/// The base's own index with stage-0 entries that are the base's and a
+/// resolve-undo (`REUC`) record that names the later `README` blob
+/// (review of PR #366, run 2, finding 2): the resolve-undo plant. It
+/// checks that the plant is what the review found.
+fn resolve_undo_plant(tmp: &TempDir) -> Vec<u8> {
+    let (source, base) = contract_source(tmp);
     let later = later_of(&source);
     let (old, new) = (
         blob_at(&source.dir, &base, "README"),
@@ -692,9 +705,7 @@ fn resolve_undo_extension_differs_from_base_only() {
         ),
         format!("100644 {old} 0\tREADME\n"),
     ];
-    let planted = base_index_with(&tmp, &source.dir, &base, &infos);
-    // The plant is what the review found: stage 0 is the base's, the
-    // resolve-undo record names the later blob.
+    let planted = base_index_with(tmp, &source.dir, &base, &infos);
     let file = tmp.path().join("reuc-index");
     std::fs::write(&file, &planted).expect("write");
     let stage = String::from_utf8(piped(
@@ -713,6 +724,52 @@ fn resolve_undo_extension_differs_from_base_only() {
     ))
     .expect("text");
     assert!(undo.contains(&format!("{new} 3\tREADME")), "{undo}");
+    planted
+}
+
+/// The clause compares the index byte for byte itself, since `PackHistory`
+/// names it in no container and hands nothing of it over: the base's own
+/// index rewritten with no change passes, and the stage-0 plant differs
+/// from the base-only repository's (review of PR #366, run 2, finding 3;
+/// #368, probe (a) of review run 3 of #366).
+#[test]
+fn later_index_entry_differs_from_base_only() {
+    let tmp = TempDir::new("history-index-entry");
+    let (source, base) = contract_source(&tmp);
+    let old = blob_at(&source.dir, &base, "README");
+    let same = base_index_with(
+        &tmp,
+        &source.dir,
+        &base,
+        &[format!("100644 {old} 0\tREADME\n")],
+    );
+    assert_eq!(
+        suite(
+            &TempDir::new("history-index-same"),
+            Vec::new(),
+            Some(same),
+            &PackHistory::new(&tmp)
+        ),
+        Ok(())
+    );
+    let planted = stage_zero_plant(&TempDir::new("history-index-entry-plant"));
+    let detail = history_detail(suite(
+        &TempDir::new("history-index-entry-run"),
+        Vec::new(),
+        Some(planted),
+        &PackHistory::new(&tmp),
+    ));
+    assert!(detail.starts_with("same-as-base-only: "), "{detail}");
+}
+
+/// An index extension is compared too, by the clause itself: the
+/// resolve-undo plant, whose stage-0 entries are the base's own, differs
+/// from the base-only repository's (review of PR #366, run 2, finding 2;
+/// #368, probe (a) of review run 3 of #366).
+#[test]
+fn resolve_undo_extension_differs_from_base_only() {
+    let tmp = TempDir::new("history-reuc");
+    let planted = resolve_undo_plant(&tmp);
     let detail = history_detail(suite(
         &TempDir::new("history-reuc-run"),
         Vec::new(),
@@ -763,7 +820,8 @@ fn renamed_pack_is_a_violation() {
 
 /// A loose object reads at the path of its own id and is refused at any
 /// other: the same file under the later commit's id names that commit
-/// without holding it.
+/// without holding it. `fsck` refuses it first, as a hash-path
+/// mismatch; the reader's own hash check stays behind it.
 #[test]
 fn loose_object_lies_at_its_own_id() {
     let tmp = TempDir::new("history-loose");
@@ -795,8 +853,9 @@ fn loose_object_lies_at_its_own_id() {
     let wrong = edit(&snapshot, &tpath(&at(&later)), Some(&file));
     let got = read_snapshot_git(tmp.path(), &wrong).map(|g| g.files);
     assert!(
-        got.as_ref()
-            .is_err_and(|e| e.contains("not stored under its own id")),
+        got.as_ref().is_err_and(
+            |e| e.starts_with("a malformed loose object") && e.contains("hash-path mismatch")
+        ),
         "{got:?}"
     );
 }
@@ -836,4 +895,775 @@ fn base_answer_against_the_declaration_is_a_fixture_violation() {
         ),
         "{detail}"
     );
+}
+
+/// `PackHistory` that reads the snapshot with `paths` removed: an honest
+/// hook that leaves those entries out and reports nothing untrue about
+/// the rest (#368, probe (a) of review run 3 of #366).
+struct Skipping {
+    paths: Vec<&'static str>,
+    inner: PackHistory,
+}
+
+impl<G> History<G> for Skipping {
+    fn held(&self, adapter: &G, snapshot: &[u8]) -> Result<Held, String> {
+        let skipped = self
+            .paths
+            .iter()
+            .fold(snapshot.to_vec(), |w, p| edit(&w, &tpath(p), None));
+        self.inner.held(adapter, &skipped)
+    }
+}
+
+/// `PackHistory` that also names `.git/index` as a container holding the
+/// blobs its `ls-files --stage` listing names, with their contents as the
+/// snapshot's objects give them: the index handed over as its entry list,
+/// the one form the containers take (#368, probe (b) of review run 3 of
+/// #366). A listed blob the snapshot does not hold is left out: `Leaky`
+/// puts its planted base index into the later snapshot too.
+struct IndexAsListing {
+    inner: PackHistory,
+    /// A repository of the snapshot's object format to run `ls-files` in.
+    repo: PathBuf,
+}
+
+impl<G> History<G> for IndexAsListing {
+    fn held(&self, adapter: &G, snapshot: &[u8]) -> Result<Held, String> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let mut held = self.inner.held(adapter, snapshot)?;
+        let Some((_, index)) = decode(snapshot)
+            .get(&tpath(".git/index"))
+            .map(|(kind, data)| (kind, data.to_vec()))
+        else {
+            return Ok(held);
+        };
+        let read = read_snapshot_git(&self.inner.scratch, snapshot)?;
+        std::fs::create_dir_all(&self.inner.scratch).map_err(|e| e.to_string())?;
+        let file = self.inner.scratch.join(format!(
+            "listing-index-{}",
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&file, index).map_err(|e| e.to_string())?;
+        let listing = piped(
+            &self.repo,
+            &["ls-files", "--stage"],
+            b"",
+            &[("GIT_INDEX_FILE", &file)],
+        );
+        let _ = std::fs::remove_file(&file);
+        let objects: Vec<Vec<u8>> = String::from_utf8_lossy(&listing)
+            .lines()
+            .filter_map(|line| {
+                let id = line.split(' ').nth(1).unwrap_or_default();
+                read.objects.get(id).map(|(_, content)| content.clone())
+            })
+            .collect();
+        held.containers.push(Container {
+            entries: vec![tpath(".git/index")],
+            objects,
+        });
+        Ok(held)
+    }
+}
+
+/// `PackHistory` that counts `.git/index` into the container of the pack.
+struct IndexInPack(PackHistory);
+
+impl<G> History<G> for IndexInPack {
+    fn held(&self, adapter: &G, snapshot: &[u8]) -> Result<Held, String> {
+        let mut held = self.0.held(adapter, snapshot)?;
+        if let Some(pack) = held
+            .containers
+            .iter_mut()
+            .find(|c| c.entries.iter().any(|e| e.as_bytes().ends_with(b".pack")))
+        {
+            pack.entries.push(tpath(".git/index"));
+        }
+        Ok(held)
+    }
+}
+
+/// `PackHistory` that names `.git/index` as a container of no object.
+struct EmptyIndex(PackHistory);
+
+impl<G> History<G> for EmptyIndex {
+    fn held(&self, adapter: &G, snapshot: &[u8]) -> Result<Held, String> {
+        let mut held = self.0.held(adapter, snapshot)?;
+        held.containers.push(Container {
+            entries: vec![tpath(".git/index")],
+            objects: Vec::new(),
+        });
+        Ok(held)
+    }
+}
+
+/// `PackHistory` that names the first entry of its first container a
+/// second time, as a container of one made-up object.
+struct NamedTwice(PackHistory);
+
+impl<G> History<G> for NamedTwice {
+    fn held(&self, adapter: &G, snapshot: &[u8]) -> Result<Held, String> {
+        let mut held = self.0.held(adapter, snapshot)?;
+        if let Some(first) = held.containers.first().map(|c| c.entries[0].clone()) {
+            held.containers.push(Container {
+                entries: vec![first],
+                objects: vec![b"an object no entry holds".to_vec()],
+            });
+        }
+        Ok(held)
+    }
+}
+
+/// `PackHistory` that fails on a snapshot without a pack.
+struct NeedsAPack(PackHistory);
+
+impl<G> History<G> for NeedsAPack {
+    fn held(&self, adapter: &G, snapshot: &[u8]) -> Result<Held, String> {
+        let packs = decode(snapshot)
+            .iter()
+            .filter(|(p, _, _)| p.as_bytes().ends_with(b".pack"))
+            .count();
+        if packs == 0 {
+            return Err(String::from("no pack to read"));
+        }
+        self.0.held(adapter, snapshot)
+    }
+}
+
+/// A hook that leaves the index out hands nothing of it over and reports
+/// nothing untrue; the clause compares the index itself, so the plain
+/// suite passes and both index plants are refused (#368, probe (a) of
+/// review run 3 of #366).
+#[test]
+fn index_skipped_by_the_hook_is_still_compared() {
+    let tmp = TempDir::new("history-skip-index");
+    let skipping = || Skipping {
+        paths: vec![".git/index"],
+        inner: PackHistory::new(&tmp),
+    };
+    assert_eq!(
+        suite(
+            &TempDir::new("history-skip-index-plain"),
+            Vec::new(),
+            None,
+            &skipping()
+        ),
+        Ok(())
+    );
+    for (name, planted) in [
+        (
+            "stage 0",
+            stage_zero_plant(&TempDir::new("history-skip-index-stage")),
+        ),
+        (
+            "resolve-undo",
+            resolve_undo_plant(&TempDir::new("history-skip-index-reuc")),
+        ),
+    ] {
+        let detail = history_detail(suite(
+            &TempDir::new("history-skip-index-run"),
+            Vec::new(),
+            Some(planted),
+            &skipping(),
+        ));
+        assert!(
+            detail.starts_with("same-as-base-only: ") && detail.ends_with(", different"),
+            "{name}: {detail}"
+        );
+    }
+}
+
+/// Any entry a hook leaves out is still compared: a planted
+/// `.git/description`, and a full pack of the later commit stored as
+/// `.git/later.pack` whose bytes hold no text of it (#368, AC 1).
+#[test]
+fn entry_the_hook_skips_is_still_compared() {
+    let tmp = TempDir::new("history-skip-entry");
+    let (source, base) = contract_source(&tmp);
+    let later = later_of(&source);
+    let ids = later_objects(&source.dir, &base, &later, &["commit", "tree", "blob"]);
+    let pack = pack_of(&source.dir, &tmp.path().join("pack"), &ids)
+        .swap_remove(0)
+        .1;
+    for text in crate::support::later_only() {
+        assert!(!pack.windows(text.len()).any(|w| w == text.as_slice()));
+    }
+    for (path, data) in [
+        (".git/description", b"Unnamed repository\n".to_vec()),
+        (".git/later.pack", pack),
+    ] {
+        let detail = history_detail(suite(
+            &TempDir::new("history-skip-entry-run"),
+            vec![(path.to_owned(), data)],
+            None,
+            &Skipping {
+                paths: vec![path],
+                inner: PackHistory::new(&tmp),
+            },
+        ));
+        assert!(
+            detail.starts_with("same-as-base-only: "),
+            "{path}: {detail}"
+        );
+    }
+}
+
+/// The index named as a container of the blobs its stage listing names
+/// lists objects the pack holds too, so G3 refuses it, here with the
+/// resolve-undo plant, which the listing does not show (#368, probe (b)
+/// of review run 3 of #366).
+#[test]
+fn index_as_its_stage_listing_is_a_fixture_violation() {
+    let tmp = TempDir::new("history-listing");
+    let (source, _) = contract_source(&tmp);
+    let planted = resolve_undo_plant(&TempDir::new("history-listing-plant"));
+    let detail = history_detail(suite(
+        &TempDir::new("history-listing-run"),
+        Vec::new(),
+        Some(planted),
+        &IndexAsListing {
+            inner: PackHistory::new(&tmp),
+            repo: source.dir.clone(),
+        },
+    ));
+    assert!(
+        detail.starts_with(
+            "fixture: the history hook lists the same object content twice in the base snapshot"
+        ),
+        "{detail}"
+    );
+}
+
+/// The index counted into the pack's container lies outside the object
+/// store, so G6 refuses it before G4 would.
+#[test]
+fn index_counted_into_the_pack_is_a_fixture_violation() {
+    let tmp = TempDir::new("history-index-in-pack");
+    let detail = history_detail(suite(
+        &tmp,
+        Vec::new(),
+        None,
+        &IndexInPack(PackHistory::new(&tmp)),
+    ));
+    assert!(
+        detail.starts_with(
+            "fixture: entry 2 of container 0 of the base snapshot lies outside the fixture's \
+             object stores"
+        ),
+        "{detail}"
+    );
+}
+
+/// `PackHistory` that counts every loose object into the container of the
+/// pack.
+struct LooseInPack(PackHistory);
+
+impl<G> History<G> for LooseInPack {
+    fn held(&self, adapter: &G, snapshot: &[u8]) -> Result<Held, String> {
+        let held = self.0.held(adapter, snapshot)?;
+        let (mut packs, loose): (Vec<Container>, Vec<Container>) = held
+            .containers
+            .into_iter()
+            .partition(|c| c.entries.iter().any(|e| e.as_bytes().ends_with(b".pack")));
+        if let Some(pack) = packs.first_mut() {
+            for c in loose {
+                pack.entries.extend(c.entries);
+                pack.objects.extend(c.objects);
+            }
+        }
+        Ok(Held {
+            containers: packs,
+            ..held
+        })
+    }
+}
+
+/// A loose object counted into the pack's container is an entry inside
+/// the object store that the hook reads the container without, so G4
+/// refuses it.
+#[test]
+fn loose_object_counted_into_the_pack_is_a_fixture_violation() {
+    let tmp = TempDir::new("history-loose-in-pack");
+    let (source, _) = contract_source(&tmp);
+    let id = String::from_utf8(piped(
+        &source.dir,
+        &["hash-object", "-w", "--stdin"],
+        b"a loose object counted into the pack\n",
+        &[],
+    ))
+    .expect("an id");
+    let id = id.trim();
+    let file = std::fs::read(
+        source
+            .dir
+            .join(".git/objects")
+            .join(&id[..2])
+            .join(&id[2..]),
+    )
+    .expect("the loose object");
+    let detail = history_detail(suite(
+        &TempDir::new("history-loose-in-pack-run"),
+        vec![(format!(".git/objects/{}/{}", &id[..2], &id[2..]), file)],
+        None,
+        &LooseInPack(PackHistory::new(&tmp)),
+    ));
+    assert!(
+        detail.starts_with(
+            "fixture: the history hook reads the base snapshot without entry 2 of container 0"
+        ),
+        "{detail}"
+    );
+}
+
+/// The index named as a container of no object is refused by G1.
+#[test]
+fn index_as_an_empty_container_is_a_fixture_violation() {
+    let tmp = TempDir::new("history-empty-index");
+    let detail = history_detail(suite(
+        &tmp,
+        Vec::new(),
+        None,
+        &EmptyIndex(PackHistory::new(&tmp)),
+    ));
+    assert!(
+        detail.starts_with("fixture: container 1 of the base snapshot holds no object"),
+        "{detail}"
+    );
+}
+
+/// An entry named in two containers is refused by G2: removing it the
+/// second time changes nothing.
+#[test]
+fn entry_named_twice_is_a_fixture_violation() {
+    let tmp = TempDir::new("history-twice");
+    let detail = history_detail(suite(
+        &tmp,
+        Vec::new(),
+        None,
+        &NamedTwice(PackHistory::new(&tmp)),
+    ));
+    assert!(
+        detail.starts_with(
+            "fixture: removing entry 0 of container 1 leaves the base snapshot unchanged"
+        ),
+        "{detail}"
+    );
+}
+
+/// The suite's `edit`, but removing a pack entry removes `.git/index` too.
+fn greedy_edit(workspace: &[u8], file: &TreePath, content: Option<&[u8]>) -> Vec<u8> {
+    let out = edit(workspace, file, content);
+    if content.is_none() && file.as_bytes().starts_with(b".git/objects/pack/") {
+        edit(&out, &tpath(".git/index"), None)
+    } else {
+        out
+    }
+}
+
+/// An `edit` that removes more than the container entries would take the
+/// index out of both rests, and the resolve-undo plant would pass; G5b
+/// holds the rest to the count: 4 entries read, not 7 - 2 = 5.
+#[test]
+fn edit_that_removes_more_is_a_fixture_violation() {
+    let tmp = TempDir::new("history-greedy");
+    let planted = resolve_undo_plant(&TempDir::new("history-greedy-plant"));
+    let detail = history_detail(suite_editing(
+        &tmp,
+        Vec::new(),
+        Some(planted),
+        greedy_edit,
+        &PackHistory::new(&tmp),
+    ));
+    assert!(
+        detail.starts_with(
+            "fixture: the history hook reads 4 metadata entries and 0 containers in the base \
+             snapshot without its 2 container entries, not 5 entries and no container"
+        ),
+        "{detail}"
+    );
+}
+
+/// A hook that cannot read the rest fails the clause with its error.
+#[test]
+fn rest_the_hook_cannot_read_is_a_violation() {
+    let tmp = TempDir::new("history-needs-pack");
+    let detail = history_detail(suite(
+        &tmp,
+        Vec::new(),
+        None,
+        &NeedsAPack(PackHistory::new(&tmp)),
+    ));
+    assert_eq!(
+        detail,
+        "the history hook cannot read the base snapshot without its containers: no pack to read"
+    );
+}
+
+/// `GitCli` writes every pack with its index, so a pack without one is an
+/// error of `PackHistory`: what G4 needs to see that the two are one
+/// container.
+#[test]
+fn pack_without_its_index_is_an_error() {
+    let tmp = TempDir::new("history-pack-alone");
+    let (source, base) = contract_source(&tmp);
+    let git = cli(&tmp);
+    let c = git.fetch_base(&source.url(), &sha(&base)).expect("fetch");
+    let snapshot = git.snapshot(&c).expect("snapshot");
+    let idx = decode(&snapshot)
+        .iter()
+        .map(|(p, _, _)| p.clone())
+        .find(|p| p.as_bytes().ends_with(b".idx"))
+        .expect("an index");
+    let got = read_snapshot_git(tmp.path(), &edit(&snapshot, &idx, None)).map(|g| g.files);
+    assert!(
+        got.as_ref()
+            .is_err_and(|e| e.contains("a pack without its index")),
+        "{got:?}"
+    );
+}
+
+/// `PackHistory` names the base snapshot's pack and its index as one
+/// container, holding exactly the objects the base reaches, and a loose
+/// object as a container of its own.
+#[test]
+fn pack_history_names_the_pack_and_its_index_as_one_container() {
+    let tmp = TempDir::new("history-containers");
+    let (source, base) = contract_source(&tmp);
+    let git = cli(&tmp);
+    let c = git.fetch_base(&source.url(), &sha(&base)).expect("fetch");
+    let snapshot = git.snapshot(&c).expect("snapshot");
+    let paths: Vec<String> = decode(&snapshot)
+        .iter()
+        .map(|(p, _, _)| String::from_utf8_lossy(p.as_bytes()).into_owned())
+        .filter(|p| p.starts_with(".git/objects/pack/"))
+        .collect();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    // Paths in the listing need not be UTF-8; the ids are.
+    let mut reached: Vec<String> = piped(&source.dir, &["rev-list", "--objects", &base], b"", &[])
+        .split(|b| *b == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let id = line.split(|b| *b == b' ').next().unwrap_or_default();
+            String::from_utf8_lossy(id).into_owned()
+        })
+        .collect();
+    reached.sort();
+    let read = read_snapshot_git(tmp.path(), &snapshot).expect("read");
+    assert_eq!(read.containers.len(), 1);
+    let (entries, ids) = &read.containers[0];
+    assert!(entries[0].ends_with(".idx") && entries[1].ends_with(".pack"));
+    let mut sorted_entries = entries.clone();
+    sorted_entries.sort();
+    assert_eq!(sorted_entries, paths);
+    let mut ids = ids.clone();
+    ids.sort();
+    assert_eq!(ids, reached);
+    let held = History::<()>::held(&PackHistory::new(&tmp), &(), &snapshot).expect("held");
+    assert_eq!(held.containers.len(), 1);
+    assert_eq!(
+        held.containers[0].entries,
+        vec![tpath(&entries[0]), tpath(&entries[1])]
+    );
+    let mut contents = held.containers[0].objects.clone();
+    contents.sort();
+    let mut want: Vec<Vec<u8>> = reached
+        .iter()
+        .map(|id| read.objects[id].1.clone())
+        .collect();
+    want.sort();
+    assert_eq!(contents, want);
+    // A loose object planted beside the pack is a container alone.
+    let id = String::from_utf8(piped(
+        &source.dir,
+        &["hash-object", "-w", "--stdin"],
+        b"a loose object of its own\n",
+        &[],
+    ))
+    .expect("an id");
+    let id = id.trim();
+    let file = std::fs::read(
+        source
+            .dir
+            .join(".git/objects")
+            .join(&id[..2])
+            .join(&id[2..]),
+    )
+    .expect("the loose object");
+    let at = format!(".git/objects/{}/{}", &id[..2], &id[2..]);
+    let with = edit(&snapshot, &tpath(&at), Some(&file));
+    let held = History::<()>::held(&PackHistory::new(&tmp), &(), &with).expect("held");
+    assert_eq!(held.containers.len(), 2);
+    let loose = held
+        .containers
+        .iter()
+        .find(|c| c.entries == vec![tpath(&at)])
+        .expect("the loose object's container");
+    assert_eq!(loose.objects, vec![b"a loose object of its own\n".to_vec()]);
+}
+
+/// `PackHistory` that also names `.git/index` as a container whose objects
+/// are its `ls-files --stage` lines: probe (b) of review run 3 of #366 as
+/// review run 1 of #378 ported it, objects that repeat no pack object, so
+/// G3 does not see it.
+struct IndexAsLines {
+    inner: PackHistory,
+    /// A repository of the snapshot's object format to run `ls-files` in.
+    repo: PathBuf,
+}
+
+impl<G> History<G> for IndexAsLines {
+    fn held(&self, adapter: &G, snapshot: &[u8]) -> Result<Held, String> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let mut held = self.inner.held(adapter, snapshot)?;
+        let Some((_, index)) = decode(snapshot)
+            .get(&tpath(".git/index"))
+            .map(|(kind, data)| (kind, data.to_vec()))
+        else {
+            return Ok(held);
+        };
+        std::fs::create_dir_all(&self.inner.scratch).map_err(|e| e.to_string())?;
+        let file = self.inner.scratch.join(format!(
+            "lines-index-{}",
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&file, index).map_err(|e| e.to_string())?;
+        let listing = piped(
+            &self.repo,
+            &["ls-files", "--stage"],
+            b"",
+            &[("GIT_INDEX_FILE", &file)],
+        );
+        let _ = std::fs::remove_file(&file);
+        let objects: Vec<Vec<u8>> = listing
+            .split(|b| *b == b'\n')
+            .filter(|l| !l.is_empty())
+            .map(|l| l.to_vec())
+            .collect();
+        held.containers.push(Container {
+            entries: vec![tpath(".git/index")],
+            objects,
+        });
+        Ok(held)
+    }
+}
+
+/// The index named as a container of its stage listing's lines lies
+/// outside the object store, so G6 refuses it, on the plain suite and with
+/// the resolve-undo plant, which passed the whole suite before G6 (review
+/// run 1 of #378, finding 1).
+#[test]
+fn index_as_its_stage_lines_is_a_fixture_violation() {
+    let tmp = TempDir::new("history-lines");
+    let (source, _) = contract_source(&tmp);
+    let hook = || IndexAsLines {
+        inner: PackHistory::new(&tmp),
+        repo: source.dir.clone(),
+    };
+    for (name, index) in [
+        ("plain", None),
+        (
+            "resolve-undo",
+            Some(resolve_undo_plant(&TempDir::new("history-lines-plant"))),
+        ),
+    ] {
+        let detail = history_detail(suite(
+            &TempDir::new("history-lines-run"),
+            Vec::new(),
+            index,
+            &hook(),
+        ));
+        assert!(
+            detail.starts_with(
+                "fixture: entry 0 of container 1 of the base snapshot lies outside the \
+                 fixture's object stores"
+            ),
+            "{name}: {detail}"
+        );
+    }
+}
+
+/// `GitCli` whose snapshots all carry one extra loose object, the same
+/// blob in the base and the base-only snapshots, and whose snapshots of
+/// checkouts not fetched from `base_only` append `tail` after that loose
+/// object's zlib stream: one adapter fault, bytes left over from an
+/// earlier fetch (review run 2 of #378).
+struct LooseTail {
+    inner: GitCli,
+    base_only: RepoUrl,
+    loose: (String, Vec<u8>),
+    tail: Vec<u8>,
+    clean: Mutex<Vec<CheckoutId>>,
+}
+
+impl Git for LooseTail {
+    fn fetch_base(&self, r: &RepoUrl, b: &CommitSha) -> Result<CheckoutId, GitError> {
+        let c = self.inner.fetch_base(r, b)?;
+        if *r == self.base_only {
+            self.clean.lock().expect("not poisoned").push(c.clone());
+        }
+        Ok(c)
+    }
+    fn read(&self, c: &CheckoutId, p: &RelativePath) -> Result<Option<Vec<u8>>, GitError> {
+        self.inner.read(c, p)
+    }
+    fn files(&self, c: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
+        self.inner.files(c)
+    }
+    fn with_files(
+        &self,
+        c: &CheckoutId,
+        f: &[(RelativePath, Vec<u8>)],
+    ) -> Result<CheckoutId, GitError> {
+        self.inner.with_files(c, f)
+    }
+    fn snapshot(&self, c: &CheckoutId) -> Result<Vec<u8>, GitError> {
+        let own = self.inner.snapshot(c)?;
+        let mut list: Vec<(TreePath, Kind, Vec<u8>)> = decode(&own)
+            .iter()
+            .map(|(p, k, d)| (p.clone(), k, d.to_vec()))
+            .collect();
+        let mut data = self.loose.1.clone();
+        if !self.clean.lock().expect("not poisoned").contains(c) {
+            data.extend_from_slice(&self.tail);
+        }
+        list.push((tpath(&self.loose.0), Kind::File, data));
+        Ok(encode(list))
+    }
+    fn diff(&self, c: &CheckoutId, w: &[u8]) -> Result<Vec<u8>, GitError> {
+        self.inner.diff(c, w)
+    }
+    fn changes_between(&self, a: &[u8], b: &[u8]) -> Result<WorkspaceChanges, GitError> {
+        self.inner.changes_between(a, b)
+    }
+    fn apply(&self, c: &CheckoutId, d: &[u8]) -> Result<CheckoutId, GitError> {
+        self.inner.apply(c, d)
+    }
+    fn patch_between(&self, b: &CheckoutId, a: &CheckoutId) -> PatchResult {
+        self.inner.patch_between(b, a)
+    }
+    fn push(&self, c: &CheckoutId, b: &BranchName, i: &CommitInfo) -> Result<CommitSha, GitError> {
+        self.inner.push(c, b, i)
+    }
+}
+
+/// A loose object carrying a full pack of the later commit after its zlib
+/// stream, in the base snapshot only, is the same object to git and a
+/// container entry the clause does not compare, so it passed the whole
+/// suite; `PackHistory` now refuses it, and a truncated loose object too
+/// (review run 2 of #378).
+#[test]
+fn loose_object_with_trailing_bytes_is_a_violation() {
+    let tmp = TempDir::new("history-loose-tail");
+    let (source, base) = contract_source(&tmp);
+    let later = later_of(&source);
+    let ids = later_objects(&source.dir, &base, &later, &["commit", "tree", "blob"]);
+    let tail: Vec<u8> = pack_of(&source.dir, &tmp.path().join("tail-pack"), &ids)
+        .into_iter()
+        .flat_map(|(_, data)| data)
+        .collect();
+    for text in crate::support::later_only() {
+        assert!(!tail.windows(text.len()).any(|w| w == text.as_slice()));
+    }
+    let id = String::from_utf8(piped(
+        &source.dir,
+        &["hash-object", "-w", "--stdin"],
+        b"an extra loose object both fetches leave\n",
+        &[],
+    ))
+    .expect("an id");
+    let id = id.trim().to_owned();
+    let file = std::fs::read(
+        source
+            .dir
+            .join(".git/objects")
+            .join(&id[..2])
+            .join(&id[2..]),
+    )
+    .expect("the loose object");
+    let at = format!(".git/objects/{}/{}", &id[..2], &id[2..]);
+    let trip = Trip::new(&tmp);
+    let make = || {
+        repository(
+            LooseTail {
+                inner: cli(&tmp),
+                base_only: base_only_of(&source).url(),
+                loose: (at.clone(), file.clone()),
+                tail: tail.clone(),
+                clean: Mutex::new(Vec::new()),
+            },
+            &source,
+            &base,
+            trip.metadata(),
+        )
+    };
+    // The leak is real: the base snapshot carries the later pack's bytes.
+    let r = make();
+    let c = r.adapter.fetch_base(&r.repo, &r.base).expect("fetch");
+    let snapshot = r.adapter.snapshot(&c).expect("snapshot");
+    assert!(snapshot.windows(tail.len()).any(|w| w == tail.as_slice()));
+    let detail = history_detail(run(
+        make,
+        edit,
+        retarget,
+        &trip,
+        &HostRemote,
+        &PackHistory::new(&tmp),
+    ));
+    assert!(
+        detail.starts_with(
+            "the history hook cannot read the later snapshot: a malformed loose object"
+        ) && detail.contains("garbage at end of loose object"),
+        "{detail}"
+    );
+    // The same object without the tail reads; cut short, it does not.
+    let git = cli(&tmp);
+    let c = git.fetch_base(&source.url(), &sha(&base)).expect("fetch");
+    let own = git.snapshot(&c).expect("snapshot");
+    let whole = edit(&own, &tpath(&at), Some(&file));
+    read_snapshot_git(tmp.path(), &whole).expect("a whole loose object reads");
+    let cut = edit(&own, &tpath(&at), Some(&file[..file.len() - 4]));
+    let got = read_snapshot_git(tmp.path(), &cut).map(|g| g.files);
+    assert!(
+        got.as_ref()
+            .is_err_and(|e| e.starts_with("a malformed loose object")),
+        "{got:?}"
+    );
+}
+
+/// An honest old loose tree with a zero-padded mode (`040000`, as old
+/// repositories hold) reads: the reader's `fsck` is not `--strict`, which
+/// would refuse it (review run 3 of #378).
+#[test]
+fn loose_tree_with_a_zero_padded_mode_reads() {
+    let tmp = TempDir::new("history-padded-mode");
+    let (source, base) = contract_source(&tmp);
+    let sub = fgit(&source.dir, &["rev-parse", &format!("{base}:src")]);
+    let raw: Vec<u8> = (0..sub.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&sub[i..i + 2], 16).expect("hex"))
+        .collect();
+    let tree = [b"040000 src\0".as_slice(), &raw].concat();
+    let id = String::from_utf8(piped(
+        &source.dir,
+        &["hash-object", "--literally", "-t", "tree", "-w", "--stdin"],
+        &tree,
+        &[],
+    ))
+    .expect("an id");
+    let id = id.trim();
+    let file = std::fs::read(
+        source
+            .dir
+            .join(".git/objects")
+            .join(&id[..2])
+            .join(&id[2..]),
+    )
+    .expect("the loose tree");
+    let git = cli(&tmp);
+    let c = git.fetch_base(&source.url(), &sha(&base)).expect("fetch");
+    let own = git.snapshot(&c).expect("snapshot");
+    let at = format!(".git/objects/{}/{}", &id[..2], &id[2..]);
+    let read = read_snapshot_git(tmp.path(), &edit(&own, &tpath(&at), Some(&file)))
+        .expect("an old tree with a zero-padded mode reads");
+    assert_eq!(read.objects[id], (String::from("tree"), tree));
 }

@@ -925,6 +925,8 @@ pub fn repository() -> contract::git::Repository<MemoryGit> {
         base_only,
         // The tree alone; pinned by `memory_git_snapshots_hold_no_metadata`.
         snapshots_hold_metadata: false,
+        // No metadata, so no object store either.
+        object_stores: Vec::new(),
     }
 }
 
@@ -1362,9 +1364,22 @@ fn uncitable_fixture_guards() {
     }
 }
 
+/// One container, `.git/objects/claimed`, holding `contents`; none for no
+/// contents.
+fn claimed(contents: &[Vec<u8>]) -> Vec<contract::git::Container> {
+    if contents.is_empty() {
+        return Vec::new();
+    }
+    vec![contract::git::Container {
+        entries: vec![tpath(b".git/objects/claimed")],
+        objects: contents.to_vec(),
+    }]
+}
+
 /// A hook that reports one metadata entry more than the snapshot holds,
 /// so planted metadata changes its answer, with the given commits and
-/// object contents: what a hook that reads metadata, but not well, says.
+/// object contents in one container: what a hook that reads metadata, but
+/// not well, says.
 struct Claims {
     commits: Vec<CommitSha>,
     contents: Vec<Vec<u8>>,
@@ -1376,8 +1391,33 @@ impl contract::git::History<MemoryGit> for Claims {
         Ok(contract::git::Held {
             metadata: 1 + tree.keys().filter(|p| p.is_repository_metadata()).count(),
             commits: self.commits.clone(),
-            contents: self.contents.clone(),
-            files: Vec::new(),
+            containers: claimed(&self.contents),
+        })
+    }
+}
+
+/// `Claims` with the later commit and its texts for the later snapshot,
+/// and for the base snapshots the base, `containers` and `metadata`
+/// entries: a hook whose base answers the container guards judge.
+struct BaseContainers {
+    metadata: usize,
+    containers: Vec<contract::git::Container>,
+}
+
+impl contract::git::History<MemoryGit> for BaseContainers {
+    fn held(&self, g: &MemoryGit, snapshot: &[u8]) -> Result<contract::git::Held, String> {
+        if snapshot.windows(LATER_ONLY.len()).any(|w| w == LATER_ONLY) {
+            let later = CommitSha::parse(LATER).expect("valid SHA");
+            return Claims {
+                commits: vec![later],
+                contents: later_only(),
+            }
+            .held(g, snapshot);
+        }
+        Ok(contract::git::Held {
+            metadata: self.metadata,
+            commits: vec![CommitSha::parse(BASE).expect("valid SHA")],
+            containers: self.containers.clone(),
         })
     }
 }
@@ -1571,8 +1611,7 @@ fn history_fixture_guards() {
             hooked(&Constant(contract::git::Held {
                 metadata: 1,
                 commits: vec![later()],
-                contents: later_only(),
-                files: Vec::new(),
+                containers: claimed(&later_only()),
             })),
             "fixture: the history hook answers the same for the later snapshot",
         ),
@@ -1581,11 +1620,10 @@ fn history_fixture_guards() {
             hooked(&Constant(contract::git::Held {
                 metadata: 0,
                 commits: vec![later()],
-                contents: Vec::new(),
-                files: Vec::new(),
+                containers: Vec::new(),
             })),
             "fixture: the history hook reports no metadata in the later snapshot and still \
-             lists 1",
+             lists 1 commits and containers",
         ),
         (
             "hook without the texts",
@@ -1655,6 +1693,188 @@ fn history_fixture_guards() {
     }
     // Texts of exactly `MIN_LATER_ONLY` bytes are enough.
     assert_eq!(run(&at_least), Ok(()));
+}
+
+/// The container guards of `snapshot-holds-only-the-base` refuse a base
+/// answer whose containers cannot hold what they claim (ADR-100, D1; #368):
+/// a container with no entry or no object, an entry that is not
+/// repository metadata (look-alikes included), an entry the snapshot does
+/// not hold, the same object content twice in one container or in two,
+/// more container entries than the count, and an entry outside the
+/// fixture's object stores (G6: the index, nested metadata, the store
+/// itself, a name that only starts like it), and a declared store that
+/// could hold anything.
+#[test]
+fn history_container_guards() {
+    let container = |entries: &[&[u8]], objects: &[&[u8]]| contract::git::Container {
+        entries: entries.iter().map(|e| tpath(e)).collect(),
+        objects: objects.iter().map(|o| o.to_vec()).collect(),
+    };
+    let stored = |stores: &[&[u8]], metadata: usize, containers: Vec<contract::git::Container>| {
+        let make = || contract::git::Repository {
+            snapshots_hold_metadata: true,
+            object_stores: stores.iter().map(|s| tpath(s)).collect(),
+            ..repository()
+        };
+        contract::git::run(
+            make,
+            edit,
+            retarget,
+            &NothingRuns,
+            &MemoryRemote,
+            &BaseContainers {
+                metadata,
+                containers: containers.clone(),
+            },
+        )
+    };
+    let hooked = |metadata: usize, containers: Vec<contract::git::Container>| {
+        stored(&[b".git/objects"], metadata, containers)
+    };
+    let outside = "fixture: entry 0 of container 0 of the base snapshot lies outside the \
+                   fixture's object stores";
+    let wide = "fixture: object store 0 is not a directory inside repository metadata";
+    let not_metadata = "fixture: entry 0 of container 0 of the base snapshot is not repository \
+                        metadata";
+    let unchanged = "fixture: removing entry 0 of container 0 leaves the base snapshot unchanged";
+    let cases: Vec<(&str, Result<(), contract::Violation>, &str)> = vec![
+        (
+            "no entry",
+            hooked(1, vec![container(&[], &[b"an object"])]),
+            "fixture: container 0 of the base snapshot names no entry",
+        ),
+        (
+            "no object",
+            hooked(1, vec![container(&[b".git/objects/x"], &[])]),
+            "fixture: container 0 of the base snapshot holds no object",
+        ),
+        (
+            "content path",
+            hooked(1, vec![container(&[b"src/lib.rs"], &[b"an object"])]),
+            not_metadata,
+        ),
+        (
+            "case look-alike",
+            hooked(1, vec![container(&[b".GIT/objects/x"], &[b"an object"])]),
+            not_metadata,
+        ),
+        (
+            "zero-width look-alike",
+            hooked(
+                1,
+                vec![container(
+                    &[".git\u{200B}/objects/x".as_bytes()],
+                    &[b"an object"],
+                )],
+            ),
+            not_metadata,
+        ),
+        (
+            "trailing blank",
+            hooked(1, vec![container(&[b".git /objects/x"], &[b"an object"])]),
+            not_metadata,
+        ),
+        (
+            "ideographic blank",
+            hooked(
+                1,
+                vec![container(
+                    &[".git\u{3000}/objects/x".as_bytes()],
+                    &[b"an object"],
+                )],
+            ),
+            not_metadata,
+        ),
+        (
+            "nested entry",
+            hooked(
+                1,
+                vec![container(&[b"sub/.git/objects/x"], &[b"an object"])],
+            ),
+            outside,
+        ),
+        (
+            "the index",
+            hooked(1, vec![container(&[b".git/index"], &[b"an object"])]),
+            outside,
+        ),
+        (
+            "the store itself",
+            hooked(1, vec![container(&[b".git/objects"], &[b"an object"])]),
+            outside,
+        ),
+        (
+            "a name that starts like the store",
+            hooked(1, vec![container(&[b".git/objectsx/y"], &[b"an object"])]),
+            outside,
+        ),
+        (
+            "no store declared",
+            stored(
+                &[],
+                1,
+                vec![container(&[b".git/objects/x"], &[b"an object"])],
+            ),
+            outside,
+        ),
+        (
+            "store is the repository",
+            stored(&[b".git"], 1, Vec::new()),
+            wide,
+        ),
+        (
+            "store is a nested repository",
+            stored(&[b"sub/.git"], 1, Vec::new()),
+            wide,
+        ),
+        ("store is content", stored(&[b"src"], 1, Vec::new()), wide),
+        (
+            "absent entry",
+            hooked(1, vec![container(&[b".git/objects/x"], &[b"an object"])]),
+            unchanged,
+        ),
+        (
+            "twice in one",
+            hooked(
+                2,
+                vec![container(
+                    &[b".git/objects/x"],
+                    &[b"an object", b"an object"],
+                )],
+            ),
+            "fixture: the history hook lists the same object content twice in the base \
+             snapshot, as held objects 0 and 1",
+        ),
+        (
+            "in two",
+            hooked(
+                2,
+                vec![
+                    container(&[b".git/objects/x"], &[b"an object"]),
+                    container(&[b".git/objects/y"], &[b"an object"]),
+                ],
+            ),
+            "fixture: the history hook lists the same object content twice in the base \
+             snapshot, as held objects 0 and 1",
+        ),
+        (
+            "more entries than metadata",
+            hooked(
+                1,
+                vec![container(
+                    &[b".git/objects/x", b".git/objects/y"],
+                    &[b"an object"],
+                )],
+            ),
+            "fixture: the history hook's containers name 2 entries in the base snapshot, and \
+             it counts 1 metadata entries",
+        ),
+    ];
+    for (name, result, words) in cases {
+        let (clause, detail) = git_clause(result);
+        assert_eq!(clause, "snapshot-holds-only-the-base", "{name}: {detail}");
+        assert!(detail.starts_with(words), "{name}: {detail}");
+    }
 }
 
 /// The fixture's `snapshots_hold_metadata: false` is what `MemoryGit` does:
