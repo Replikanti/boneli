@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use std::sync::Arc;
 
-use boneli_app::contract::git::{Held, History, Remote, Repository, Tripwire};
+use boneli_app::contract::git::{Container, Held, History, Remote, Repository, Tripwire};
 use boneli_app::{BranchName, GitError, RelativePath, RepoUrl, TreePath};
 use boneli_domain::CommitSha;
 use boneli_git_cli::{
@@ -630,7 +630,9 @@ pub fn repository<G>(
 }
 
 /// The suite's `History` hook: the snapshot's `.git` read with the test's
-/// own git in a scratch directory of the test's own (ADR-100, D1).
+/// own git in a scratch directory of the test's own (ADR-100, D1). It
+/// names each pack with its index, and each loose object, as a container
+/// with the objects it holds, and hands no other entry over.
 pub struct PackHistory {
     pub scratch: PathBuf,
 }
@@ -655,15 +657,26 @@ impl<G> History<G> for PackHistory {
         for id in &read.named {
             commits.push(parse(id)?);
         }
+        let mut containers = Vec::new();
+        for (entries, ids) in read.containers {
+            let objects = ids
+                .iter()
+                .map(|id| {
+                    read.objects
+                        .get(id)
+                        .map(|(_, content)| content.clone())
+                        .ok_or_else(|| format!("a contained object git does not list, {id}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            containers.push(Container {
+                entries: entries.iter().map(|p| tpath(p)).collect(),
+                objects,
+            });
+        }
         Ok(Held {
             metadata: read.entries,
             commits,
-            contents: read.objects.into_values().map(|(_, c)| c).collect(),
-            files: read
-                .normal
-                .into_iter()
-                .map(|(p, data)| (tpath(&p), data))
-                .collect(),
+            containers,
         })
     }
 }
