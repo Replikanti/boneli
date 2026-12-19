@@ -30,8 +30,8 @@ use crate::build::{
 };
 use crate::build_event::{BuildCommand, BuildEvent, BuildEventKind, Proposal};
 use crate::build_judge::{
-    CodeCheck, CodeCheckOutcome, DeclaredCheck, PlantCase, PlantObservation, PlantPod, PlantRun,
-    PlantSelection, PlantedOutcome, ProbeObservation, ProbePod, ProbeRun,
+    CodeCheck, CodeCheckOutcome, DeclaredCheck, GuardArm, PlantCase, PlantObservation, PlantPod,
+    PlantRun, PlantSelection, PlantedOutcome, ProbeObservation, ProbePod, ProbeRun,
 };
 use crate::command::RunCommand;
 use crate::error::DomainError;
@@ -1365,6 +1365,7 @@ fn b_plants(broken: (PlantCase, PlantedOutcome), usage: Usage) -> BuildEvent {
         .map(|&(c, o)| if c == broken.0 { (c, broken.1) } else { (c, o) })
         .collect();
     BuildEvent::PlantsFinished {
+        guarded: Vec::new(),
         observations: vec![
             obs(PassFail, Suite, ran(false, baseline)),
             obs(PassFail, Single(Pass), ran(true, vec![(Pass, Passed)])),
@@ -1384,6 +1385,55 @@ fn b_plants(broken: (PlantCase, PlantedOutcome), usage: Usage) -> BuildEvent {
             ),
             obs(P2, File, ran(false, vec![(Unhandled, Passed)])),
         ],
+        usage,
+    }
+}
+
+/// The planted runs of a sound configuration whose suite `unit` is
+/// guarded (ADR-105): its nine P1 and P2 runs and its eight P3 runs, the
+/// restart run (R7) green when `restart_green`, which J11 refuses.
+fn b_guarded_plants(restart_green: bool) -> BuildEvent {
+    use PlantCase::{Crash, Crawler, Todo, Worker};
+    use PlantSelection::{File, Suite};
+    use PlantedOutcome::{Passed, Skipped};
+    let BuildEvent::PlantsFinished {
+        mut observations,
+        usage,
+        ..
+    } = b_sound_plants(JOB)
+    else {
+        return b_sound_plants(JOB);
+    };
+    let guard_file = vec![(Todo, Skipped), (Worker, Passed), (Crawler, Passed)];
+    let mut whole = guard_file.clone();
+    whole.push((Crash, Passed));
+    let ran = |green: bool, cases: Vec<(PlantCase, PlantedOutcome)>| PlantRun::Ran {
+        green,
+        suites: vec![String::from("unit")],
+        cases,
+    };
+    let runs = [
+        (GuardArm::None, Suite, ran(true, whole.clone())),
+        (GuardArm::None, File, ran(false, guard_file.clone())),
+        (GuardArm::Crash, File, ran(false, Vec::new())),
+        (GuardArm::Idle, File, ran(false, Vec::new())),
+        (GuardArm::Late, File, PlantRun::NoReport),
+        (GuardArm::Crash, Suite, ran(false, guard_file)),
+        (GuardArm::Restart, Suite, ran(restart_green, whole.clone())),
+        (GuardArm::Late, Suite, ran(false, whole)),
+    ];
+    observations.extend(
+        runs.into_iter()
+            .map(|(arm, selection, run)| PlantObservation {
+                suite: String::from("unit"),
+                pod: PlantPod::Guard(arm),
+                selection,
+                run,
+            }),
+    );
+    BuildEvent::PlantsFinished {
+        observations,
+        guarded: vec![String::from("unit")],
         usage,
     }
 }
@@ -1546,6 +1596,12 @@ pub fn builds() -> Vec<BuildScenario> {
     probe_drops.extend([blank, b_probed(2, 2), b_sound_plants(JOB), b_adopted()]);
     let mut probe_silent = b_confirmed_path();
     probe_silent.extend([b_probed(0, 0), b_sound_plants(JOB), b_adopted()]);
+    // J11 (ADR-105): a guarded suite whose eight P3 runs give their known
+    // answers is adopted; one whose armed restart run is green goes back.
+    let mut guarded_path = b_confirmed_path();
+    guarded_path.extend([b_sound_probe(), b_guarded_plants(false), b_adopted()]);
+    let mut guard_unsound = b_confirmed_path();
+    guard_unsound.extend([b_sound_probe(), b_guarded_plants(true)]);
     let mut done_rejects = adopted_path.clone();
     done_rejects.extend(BuildEventKind::ALL.into_iter().map(b_sample));
     vec![
@@ -1593,6 +1649,8 @@ pub fn builds() -> Vec<BuildScenario> {
         ),
         b_scenario("build-flaky-then-question", flaky),
         b_scenario("build-unsound-plants", unsound_plants),
+        b_scenario("build-guarded-ready", guarded_path),
+        b_scenario("build-guard-unsound", guard_unsound),
         b_scenario("build-retried-plants", retried),
         b_scenario("build-wrong-run", wrong_run),
         // J7 (ADR-072, D13): the trial's planted cases, then a
@@ -3244,6 +3302,8 @@ mod tests {
             ("build-exhausted", "exhausted"),
             ("build-flaky-then-question", "question"),
             ("build-unsound-plants", "propose"),
+            ("build-guarded-ready", "ready"),
+            ("build-guard-unsound", "propose"),
             ("build-retried-plants", "propose"),
             ("build-wrong-run", "propose"),
             ("build-counted-unsound", "propose"),
@@ -3394,5 +3454,17 @@ mod tests {
             .expect("in the corpus");
         let trace = fold_build(&scenario).expect("valid limits");
         assert_eq!(end_of(&trace.build.stage()), "propose");
+    }
+    /// J11 (ADR-105): the guarded scenario goes back to the agent with the
+    /// restart rule named.
+    #[test]
+    fn build_guard_unsound_names_the_restart_rule() {
+        let scenario = builds()
+            .into_iter()
+            .find(|s| s.name == "build-guard-unsound")
+            .expect("in the corpus");
+        let trace = fold_build(&scenario).expect("valid limits");
+        let text = alloc::format!("{:?}", trace.build);
+        assert!(text.contains("Guard(Restart)"), "{text}");
     }
 }

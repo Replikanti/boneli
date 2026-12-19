@@ -11,7 +11,8 @@ use core::fmt;
 use core::fmt::Write as _;
 
 use boneli_domain::build_judge::{
-    PLANT_FAIL, PLANT_FLAKY, PLANT_PASS, PLANT_SNAPSHOT, PLANT_UNHANDLED,
+    GuardArm, PLANT_CRASH, PLANT_CRAWLER, PLANT_FAIL, PLANT_FLAKY, PLANT_PASS, PLANT_SNAPSHOT,
+    PLANT_TODO, PLANT_UNHANDLED, PLANT_WORKER, REQUIRED_GUARD,
 };
 use boneli_domain::values::is_blank;
 use boneli_domain::{
@@ -34,12 +35,12 @@ use crate::clock::Clock;
 use crate::egress::{Egress, EgressSession};
 use crate::environment::{
     COUNTED_CASES, COUNTED_DEPTHS, COUNTED_IMPORTED, COUNTED_LOAD, COUNTED_SUITES,
-    EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, PLANT_TOKEN_MARK, PlantTemplates,
-    ReportNames, counted_mark, counted_word, finds_by_default, haste_lists, plant_token,
-    test_name_problem,
+    EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, GUARD_FILES, GUARD_LINK,
+    GuardTemplates, PLANT_TOKEN_MARK, PlantTemplates, ReportNames, counted_mark, counted_word,
+    finds_by_default, haste_lists, padded_restart, plant_token, test_name_problem,
 };
 use crate::evidence::{Evidence, EvidenceError};
-use crate::git::{CheckoutId, Git, RepoUrl};
+use crate::git::{CheckoutId, Git, RepoUrl, TreeFiles};
 use crate::ids::Ids;
 use crate::image::ImageOrigin;
 use crate::job::{cap_detail, cap_text};
@@ -102,6 +103,35 @@ pub struct RunnerPlants {
     pub haste: bool,
     /// How the runner's report names a case (ADR-096, D6).
     pub names: ReportNames,
+    /// The files of pod P3, for a runner whose configurations must prove
+    /// a guard by known answers (ADR-105); `None` opens no P3.
+    pub guard: Option<GuardPlants>,
+}
+
+/// The six files of pod P3 (ADR-105), in the order of [`GUARD_FILES`]:
+/// the guard file, the crash, idle, late and restart plants, and the
+/// keeper.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GuardPlants {
+    /// Each file's text.
+    pub files: [String; 6],
+}
+
+impl From<GuardTemplates> for GuardPlants {
+    /// The templates as P3 plants them, the restart plant padded
+    /// ([`padded_restart`]).
+    fn from(t: GuardTemplates) -> GuardPlants {
+        GuardPlants {
+            files: [
+                String::from(t.guard),
+                String::from(t.crash),
+                String::from(t.idle),
+                String::from(t.late),
+                padded_restart(t.restart),
+                String::from(t.keeper),
+            ],
+        }
+    }
 }
 
 impl RunnerPlants {
@@ -131,6 +161,7 @@ impl From<PlantTemplates> for RunnerPlants {
             links: templates.links,
             haste: templates.haste,
             names: templates.names,
+            guard: templates.guard.map(GuardPlants::from),
         }
     }
 }
@@ -877,7 +908,8 @@ enum Produced {
         skipped_t: Vec<String>,
         observations: Vec<ProbeObservation>,
     },
-    Plants(Vec<PlantObservation>),
+    /// The observations and the suites P3 was opened for (ADR-105).
+    Plants(Vec<PlantObservation>, Vec<String>),
     Adopted(EvidenceRef),
 }
 
@@ -916,8 +948,9 @@ impl Produced {
                 observations,
                 usage,
             },
-            Produced::Plants(observations) => BuildEvent::PlantsFinished {
+            Produced::Plants(observations, guarded) => BuildEvent::PlantsFinished {
                 observations,
+                guarded,
                 usage,
             },
             Produced::Adopted(config) => BuildEvent::Adopted { config, usage },
@@ -1241,6 +1274,30 @@ fn request_problem(request: &BuildRequest) -> Option<String> {
                     "the {pod} template of the runner {:?} cannot be planted: {problem}",
                     runner.name
                 ));
+            }
+        }
+        // P3's files hold the guard cases, each plantable (ADR-105).
+        if let Some(guard) = &runner.guard {
+            let holds = [
+                (0, &[PLANT_TODO, PLANT_WORKER, PLANT_CRAWLER][..]),
+                (1, &[PLANT_CRASH][..]),
+            ];
+            for (k, names) in holds {
+                if let Some(name) = names.iter().find(|name| !guard.files[k].contains(*name)) {
+                    return Some(format!(
+                        "the guard file {:?} of the runner {:?} does not hold the case {name:?}",
+                        GUARD_FILES[k], runner.name
+                    ));
+                }
+            }
+            for (stem, text) in GUARD_FILES.iter().zip(&guard.files) {
+                let file = [(placeholder.clone(), text.as_bytes().to_vec())];
+                if let Some(problem) = plant_problem(&file) {
+                    return Some(format!(
+                        "the guard file {stem:?} of the runner {:?} cannot be planted: {problem}",
+                        runner.name
+                    ));
+                }
             }
         }
         // `*` alone would put the cases into every file (D13).
@@ -2491,12 +2548,13 @@ impl BuildEnvironment<'_> {
             for pod_kind in [PlantPod::PassFail, PlantPod::Unhandled] {
                 let selections: &[PlantSelection] = match pod_kind {
                     PlantPod::PassFail => &P1_RUNS,
-                    PlantPod::Unhandled => &P2_RUNS,
+                    // The loop takes P1 and P2 only; P3 is `guard_pod`.
+                    PlantPod::Unhandled | PlantPod::Guard(_) => &P2_RUNS,
                 };
                 let start = observations.len();
                 let kind = match pod_kind {
                     PlantPod::PassFail => "p1",
-                    PlantPod::Unhandled => "p2",
+                    PlantPod::Unhandled | PlantPod::Guard(_) => "p2",
                 };
                 // The first group's pods keep the names they had before groups
                 // (#303); a later group's carry its number.
@@ -2515,7 +2573,7 @@ impl BuildEnvironment<'_> {
                             .open()
                             .map_err(|e| format!("opening the tally failed: {e}"))?,
                     ),
-                    PlantPod::Unhandled => None,
+                    PlantPod::Unhandled | PlantPod::Guard(_) => None,
                 };
                 let (phase, brokers) = match &tally {
                     Some(t) => (Phase::Agent, vec![t.broker.clone()]),
@@ -2552,7 +2610,7 @@ impl BuildEnvironment<'_> {
                     .map(|spot| {
                         let text = match pod_kind {
                             PlantPod::PassFail => &spot.runner.pass_fail,
-                            PlantPod::Unhandled => &spot.runner.unhandled,
+                            PlantPod::Unhandled | PlantPod::Guard(_) => &spot.runner.unhandled,
                         };
                         (spot.file.clone(), text.as_bytes().to_vec())
                     })
@@ -2652,6 +2710,30 @@ impl BuildEnvironment<'_> {
                 }
             }
         }
+        // P3 (ADR-105): one pod per spot whose runner has guard plants,
+        // after P1 and P2, so a guard pod never shares a pod with them.
+        let mut guarded = Vec::new();
+        let guard_spots: Vec<&PlantSpot<'_>> =
+            spots.iter().filter(|s| s.runner.guard.is_some()).collect();
+        if !guard_spots.is_empty() {
+            let listing = self
+                .git
+                .files(&base)
+                .map_err(|e| format!("listing the commit's files failed: {e}"))?;
+            for spot in guard_spots {
+                guarded.push(spot.suite.clone());
+                self.guard_pod(
+                    session,
+                    attempt,
+                    &layer,
+                    &workspace,
+                    &suites,
+                    &listing,
+                    spot,
+                    &mut observations,
+                )?;
+            }
+        }
         session.layer = None;
         if let Err(error) = self.replica.release(&layer) {
             session.cleanup.push(format!(
@@ -2667,7 +2749,139 @@ impl BuildEnvironment<'_> {
         for o in &mut observations {
             o.run = logged_plant_run(core::mem::replace(&mut o.run, PlantRun::NoReport));
         }
-        Ok(Produced::Plants(observations))
+        Ok(Produced::Plants(observations, guarded))
+    }
+
+    /// P3 for one spot (ADR-105): a `Verify` pod without a broker, the six
+    /// guard files planted once beside the spot's plant file under its
+    /// suffix, then the eight runs of [`REQUIRED_GUARD`] in order, each
+    /// armed run after the token of its armed file. Every run's
+    /// observation is recorded; a place the files cannot take, a pod that
+    /// does not open, files or a token that cannot be planted refuse the
+    /// runs they keep from running, and a pod that does not close voids
+    /// them. Only a failure of the runner's own (none here) is an `Err`.
+    #[allow(clippy::too_many_arguments)]
+    fn guard_pod(
+        &self,
+        session: &Session,
+        attempt: u32,
+        layer: &PreparedId,
+        workspace: &[u8],
+        suites: &Result<Vec<SuiteInfo>, ReplicaError>,
+        listing: &TreeFiles,
+        spot: &PlantSpot<'_>,
+        observations: &mut Vec<PlantObservation>,
+    ) -> Result<(), String> {
+        let refuse_from = |observations: &mut Vec<PlantObservation>, from: usize, detail: &str| {
+            for (pod, selection) in REQUIRED_GUARD.iter().skip(from) {
+                observations.push(PlantObservation {
+                    suite: spot.suite.clone(),
+                    pod: *pod,
+                    selection: *selection,
+                    run: PlantRun::Refused {
+                        detail: plant_detail(String::from(detail)),
+                    },
+                });
+            }
+        };
+        let Some(guard) = &spot.runner.guard else {
+            return Ok(());
+        };
+        let files = match guard_places(spot, suites, listing) {
+            Ok(files) => files,
+            Err(detail) => {
+                refuse_from(observations, 0, &detail);
+                return Ok(());
+            }
+        };
+        let tag = format!("p3-{}", spot.suite);
+        let pod = match self.replica.open(
+            layer,
+            Phase::Verify,
+            &WorkspaceBytes::new(workspace.to_vec()),
+            Vec::new(),
+        ) {
+            Ok(pod) => pod,
+            Err(error) => {
+                refuse_from(
+                    observations,
+                    0,
+                    &format!("opening the guard pod failed: {error}"),
+                );
+                return Ok(());
+            }
+        };
+        let start = observations.len();
+        let planted: Vec<(RelativePath, Vec<u8>)> = files
+            .iter()
+            .zip(&guard.files)
+            .map(|(path, text)| (path.clone(), text.as_bytes().to_vec()))
+            .collect();
+        if let Err(error) = self.replica.plant(&pod, &planted) {
+            refuse_from(
+                observations,
+                0,
+                &format!("planting the guard files failed: {error}"),
+            );
+        } else {
+            let run = RunId::new(format!("{}-a{attempt}-{tag}", session.build));
+            for (k, (pod_kind, selection)) in REQUIRED_GUARD.into_iter().enumerate() {
+                let PlantPod::Guard(arm) = pod_kind else {
+                    continue;
+                };
+                let armed = guard_file_of(arm);
+                if let Some(at) = armed {
+                    let n = u32::try_from(k).unwrap_or(u32::MAX).saturating_add(1);
+                    let unique = hex(self.ids.run_id().as_str().as_bytes());
+                    if let Err(detail) = self.guard_token(&pod, &files[at], n, &unique, suites) {
+                        refuse_from(observations, k, &detail);
+                        break;
+                    }
+                }
+                let chosen = match selection {
+                    PlantSelection::File => Selection::File {
+                        file: files[armed.unwrap_or(0)].clone(),
+                    },
+                    PlantSelection::Suite | PlantSelection::Single(_) => Selection::Suite {
+                        suite: spot.suite.clone(),
+                    },
+                };
+                let observed = plant_run(
+                    self.replica.test(&pod, &run, &chosen),
+                    spot.runner.names,
+                    &chosen,
+                );
+                observations.push(PlantObservation {
+                    suite: spot.suite.clone(),
+                    pod: pod_kind,
+                    selection,
+                    run: observed,
+                });
+            }
+        }
+        if let Err(error) = self.replica.close(&pod) {
+            void(
+                &mut observations[start..],
+                &format!("closing the {tag} pod failed: {error}"),
+            );
+        }
+        Ok(())
+    }
+
+    /// Plants the token of run `n` beside the guard file `file`
+    /// ([`guard_token_path`]), empty.
+    fn guard_token(
+        &self,
+        pod: &ReplicaPodId,
+        file: &RelativePath,
+        n: u32,
+        unique: &str,
+        suites: &Result<Vec<SuiteInfo>, ReplicaError>,
+    ) -> Result<(), String> {
+        let path = guard_token_path(file, n, unique, suites.as_deref().unwrap_or_default())?;
+        self.replica
+            .plant(pod, &[(path.clone(), Vec::new())])
+            .map_err(|e| format!("planting the guard token {:?} failed: {e}", path.as_str()))
     }
 
     /// The plant groups of `spots` (#303, ADR-082 D3), as indices into
@@ -3456,6 +3670,94 @@ fn passed_problem(passed: &[(String, u64)]) -> Option<String> {
 
 /// Turns every run of `observations` into one that satisfies no rule: a
 /// close or release that failed after them leaves them unproven.
+/// The token of run `n` beside the guard file `file` (ADR-105):
+/// `<file name>-run-NN-<unique>`, which must route to no suite, so no
+/// runner takes it for a test file; else no place for it, which refuses
+/// that run and the ones after it.
+fn guard_token_path(
+    file: &RelativePath,
+    n: u32,
+    unique: &str,
+    suites: &[SuiteInfo],
+) -> Result<RelativePath, String> {
+    let path = file.as_str();
+    let (dir, name) = match path.rfind('/') {
+        Some(at) => (&path[..at], &path[at + 1..]),
+        None => ("", path),
+    };
+    let token =
+        plant_token(name, n, unique).ok_or_else(|| format!("no token name for guard run {n}"))?;
+    if route(&token, suites).is_some() {
+        return Err(format!(
+            "the guard token {token:?} has no place: it would route to a suite, which would run \
+             it as a test file"
+        ));
+    }
+    let at = joined(dir, &token);
+    RelativePath::parse(&at)
+        .map_err(|e| format!("the guard token {at:?} is no workspace path: {e:?}"))
+}
+
+/// The index into [`GUARD_FILES`] of the file a P3 run arms (ADR-105):
+/// none for the unarmed runs.
+fn guard_file_of(arm: GuardArm) -> Option<usize> {
+    match arm {
+        GuardArm::None => None,
+        GuardArm::Crash => Some(1),
+        GuardArm::Idle => Some(2),
+        GuardArm::Late => Some(3),
+        GuardArm::Restart => Some(4),
+    }
+}
+
+/// The paths of P3's six files beside the spot's plant file under its
+/// suffix (ADR-105), in [`GUARD_FILES`] order, after checking that each
+/// of them and the guard file's link, [`GUARD_LINK`] with the suffix, is
+/// no entry of the commit, routes to the spot's suite and is listed by
+/// its runner: else no place for them, which refuses every P3 run.
+fn guard_places(
+    spot: &PlantSpot<'_>,
+    suites: &Result<Vec<SuiteInfo>, ReplicaError>,
+    listing: &TreeFiles,
+) -> Result<Vec<RelativePath>, String> {
+    let suites = suites
+        .as_ref()
+        .map_err(|e| format!("the configuration's suites: {e}"))?;
+    let k = suites.iter().position(|s| s.name == spot.suite);
+    let suffix = spot.name.strip_prefix("boneli-plant").unwrap_or_default();
+    let no_place = |name: &str, why: &str| {
+        format!(
+            "the suite {:?} has no place for its guard files: {:?} in {:?} {why}",
+            spot.suite, name, spot.dir
+        )
+    };
+    let mut paths = Vec::new();
+    for stem in GUARD_FILES.iter().chain(&[GUARD_LINK]) {
+        let name = format!("{stem}{suffix}");
+        let at = joined(&spot.dir, &name);
+        let tracked = listing
+            .files
+            .binary_search_by(|f| f.as_str().as_bytes().cmp(at.as_bytes()))
+            .is_ok()
+            || listing.others.iter().any(|o| o.as_bytes() == at.as_bytes());
+        if tracked {
+            return Err(no_place(&name, "is an entry of the commit"));
+        }
+        if route(&name, suites).map(|(other, _)| other) != k {
+            return Err(no_place(&name, "would not route to the suite"));
+        }
+        if !spot.runner.lists(&at) {
+            return Err(no_place(&name, "is not listed by the suite's runner"));
+        }
+        let path = RelativePath::parse(&at)
+            .map_err(|e| format!("the guard file {at:?} is no workspace path: {e:?}"))?;
+        paths.push(path);
+    }
+    // The link is planted by the guard file itself, not by the runner.
+    paths.pop();
+    Ok(paths)
+}
+
 fn void(observations: &mut [PlantObservation], detail: &str) {
     for o in observations {
         let was = match &o.run {
@@ -3519,7 +3821,125 @@ mod tests {
             links: true,
             haste: false,
             names: ReportNames::Joined,
+            guard: None,
         }
+    }
+
+    /// P3's places (ADR-105): the six guard files and the link beside
+    /// the spot's plant file under its suffix, each no entry of the
+    /// commit (a file or a link), routed to the spot's suite and listed by
+    /// its runner; else no place, naming the first name that fails.
+    #[test]
+    fn guard_places_follow_the_plant_file() {
+        let jest = RunnerPlants {
+            haste: true,
+            ..runner("jest", &["*.test.ts"])
+        };
+        let spot = PlantSpot {
+            suite: String::from("unit"),
+            file: rel("src/boneli-plant.test.ts"),
+            dir: String::from("src"),
+            name: String::from("boneli-plant.test.ts"),
+            runner: &jest,
+        };
+        let suites = Ok(vec![info("unit", &[".test.ts"], 1)]);
+        let listing = |files: &[&str], links: &[&str]| TreeFiles {
+            files: files.iter().map(|f| rel(f)).collect(),
+            others: links.iter().map(|f| TreePath::from(&rel(f))).collect(),
+            links: links.iter().map(|f| TreePath::from(&rel(f))).collect(),
+        };
+        let got = guard_places(&spot, &suites, &listing(&["src/a.test.ts"], &[])).expect("a place");
+        let names: Vec<&str> = got.iter().map(RelativePath::as_str).collect();
+        assert_eq!(
+            names,
+            [
+                "src/boneli-plant-guard.test.ts",
+                "src/boneli-plant-guard-crash.test.ts",
+                "src/boneli-plant-guard-idle.test.ts",
+                "src/boneli-plant-guard-late.test.ts",
+                "src/boneli-plant-guard-restart.test.ts",
+                "src/boneli-plant-guard-keeper.test.ts",
+            ]
+        );
+        // A tracked guard file, and the link's name as a tracked link.
+        let tracked = guard_places(
+            &spot,
+            &suites,
+            &listing(&["src/boneli-plant-guard-idle.test.ts"], &[]),
+        );
+        assert!(
+            tracked.as_ref().is_err_and(|e| e.contains(
+                "\"boneli-plant-guard-idle.test.ts\" in \"src\" is an entry of the commit"
+            )),
+            "{tracked:?}"
+        );
+        let linked = guard_places(
+            &spot,
+            &suites,
+            &listing(&[], &["src/boneli-plant-link.test.ts"]),
+        );
+        assert!(
+            linked
+                .as_ref()
+                .is_err_and(|e| e.contains("\"boneli-plant-link.test.ts\" in \"src\" is an entry")),
+            "{linked:?}"
+        );
+        // A name an earlier suite's suffix takes.
+        let earlier = Ok(vec![
+            info("guard", &["-guard-late.test.ts"], 1),
+            info("unit", &[".test.ts"], 1),
+        ]);
+        let routed = guard_places(&spot, &earlier, &listing(&[], &[]));
+        assert!(
+            routed.as_ref().is_err_and(|e| e.contains(
+                "\"boneli-plant-guard-late.test.ts\" in \"src\" would not route to the suite"
+            )),
+            "{routed:?}"
+        );
+        // A name jest's crawl does not list (below a `.git` directory).
+        let hidden = PlantSpot {
+            dir: String::from("x/.git/t"),
+            ..spot
+        };
+        let unlisted = guard_places(&hidden, &suites, &listing(&[], &[]));
+        assert!(
+            unlisted
+                .as_ref()
+                .is_err_and(|e| e.contains("is not listed by the suite's runner")),
+            "{unlisted:?}"
+        );
+    }
+
+    /// A P3 token routes to no suite (ADR-105): a token a suite's suffix
+    /// would take, and so run as a test file, has no place.
+    #[test]
+    fn routed_guard_token_has_no_place() {
+        let file = rel("src/boneli-plant-guard-crash.test.ts");
+        let suites = [info("unit", &[".test.ts"], 1)];
+        let token = guard_token_path(&file, 3, "ab12", &suites).expect("a place");
+        assert_eq!(
+            token.as_str(),
+            "src/boneli-plant-guard-crash.test.ts-run-03-ab12"
+        );
+        let greedy = [info("unit", &[".test.ts", "12"], 1)];
+        let refused = guard_token_path(&file, 3, "ab12", &greedy);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("would route to a suite")),
+            "{refused:?}"
+        );
+        assert_eq!(guard_file_of(GuardArm::None), None);
+        assert_eq!(
+            [
+                GuardArm::Crash,
+                GuardArm::Idle,
+                GuardArm::Late,
+                GuardArm::Restart
+            ]
+            .map(guard_file_of),
+            [Some(1), Some(2), Some(3), Some(4)]
+        );
     }
 
     /// The test files of a counted run (ADR-072, D13): a file the

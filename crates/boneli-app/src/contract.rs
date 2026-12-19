@@ -10755,9 +10755,9 @@ pub mod build_store {
     use crate::build_store::{BuildLog, BuildStart, BuildStore};
     use crate::store::StoreError;
     use boneli_domain::{
-        BuildBudget, BuildEvent, BuildId, BuildSource, EgressSummary, ExemptionRecord, PlantCase,
-        PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome, Proposal, SuitePlan,
-        Transcript, TrialResult, TrialStep, Usage,
+        BuildBudget, BuildEvent, BuildId, BuildSource, EgressSummary, ExemptionRecord, GuardArm,
+        PlantCase, PlantObservation, PlantPod, PlantRun, PlantSelection, PlantedOutcome, Proposal,
+        SuitePlan, Transcript, TrialResult, TrialStep, Usage,
     };
 
     const PORT: &str = "BuildStore";
@@ -11115,13 +11115,42 @@ pub mod build_store {
                 run: PlantRun::NoReport,
             },
         ];
+        // P3 (ADR-105): every arm and every guard case.
+        let mut observations = observations;
+        observations.extend(
+            [
+                GuardArm::None,
+                GuardArm::Crash,
+                GuardArm::Idle,
+                GuardArm::Late,
+                GuardArm::Restart,
+            ]
+            .into_iter()
+            .map(|arm| PlantObservation {
+                suite: text(5),
+                pod: PlantPod::Guard(arm),
+                selection: PlantSelection::Suite,
+                run: PlantRun::Ran {
+                    green: arm == GuardArm::None,
+                    suites: vec![text(5)],
+                    cases: vec![
+                        (PlantCase::Todo, PlantedOutcome::Skipped),
+                        (PlantCase::Worker, PlantedOutcome::Passed),
+                        (PlantCase::Crawler, PlantedOutcome::Failed),
+                        (PlantCase::Crash, PlantedOutcome::Errored),
+                    ],
+                },
+            }),
+        );
         events.extend([
             BuildEvent::PlantsFinished {
                 observations,
+                guarded: vec![text(5), all.clone()],
                 usage: max,
             },
             BuildEvent::PlantsFinished {
                 observations: vec![],
+                guarded: vec![],
                 usage: zero,
             },
             // The probe (ADR-080, D8): every check, pod, outcome and exit
