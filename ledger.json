@@ -3975,7 +3975,7 @@
    "title": "fix(gates): a vitest reproduction failing on a missing fixture (ENOENT) must not read as an assertion",
    "epic": null,
    "order": 156,
-   "state": "plan-review",
+   "state": "implementing",
    "owner": "0a9a1d21",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3983,8 +3983,8 @@
    "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "plan approved; waits for PR #376 (#354) to merge before implementing",
-   "updated_at": "2026-12-19T13:19:44+00:00",
+   "note": "plan approved at STOP 1; implementation starts once PR #376 (#354) merges (same lines)",
+   "updated_at": "2026-12-19T13:31:47+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [],
@@ -4042,14 +4042,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T19:49:33+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 4 of 7 (#361): fix round 2 (root-owned playbook layout) after review run 2; QA ship-it on 246e4171"
-  },
   {
    "at": "2026-12-18T21:23:55+00:00",
    "issue": 32,
@@ -4441,6 +4433,14 @@
    "to": "plan-review",
    "by": "0a9a1d21",
    "note": "plan approved; waits for PR #376 (#354) to merge before implementing"
+  },
+  {
+   "at": "2026-12-19T13:31:47+00:00",
+   "issue": 374,
+   "from": "plan-review",
+   "to": "implementing",
+   "by": "0a9a1d21",
+   "note": "plan approved at STOP 1; implementation starts once PR #376 (#354) merges (same lines)"
   }
  ],
  "open": [
@@ -4476,7 +4476,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T13:19:44+00:00",
+ "updated_at": "2026-12-19T13:31:47+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
