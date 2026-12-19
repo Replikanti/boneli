@@ -25,8 +25,10 @@ boneli-toml.workspace = true
 # The store roots' ancestor rule for the case set's root
 # (`check_ancestor_dirs`, ADR-021 D2). A std-only support crate.
 boneli-private-dir.workspace = true
-# `Sha256`, ring's SHA-256, the repository's one content hash (ADR-009,
-# D6), for the source stamp, as boneli-store-fs uses it. A support crate.
+# Two items of ring through it: `Sha256`, ring's SHA-256, the
+# repository's one content hash (ADR-009, D6), for the source stamp, as
+# boneli-store-fs uses it; and `fill_random`, ring's system random, for
+# the temporary name `write_built` creates (ADR-100, D5). A support crate.
 boneli-https.workspace = true
 # Every file of a case is opened in the case's directory with `openat2`,
 # `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV` and

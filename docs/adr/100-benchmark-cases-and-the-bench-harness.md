@@ -726,7 +726,7 @@ written),
 `unknown-id`, `id-matches-directory`, `unbuilt-reads-unbuilt`,
 `built-round-trip` (every status of every field of a build record, the
 bounds of every count included), `built-is-create-only`,
-`edited-source-is-stale` (30 edits, each made alone, on a real and on
+`edited-source-is-stale` (42 edits, each made alone, on a real and on
 an injected case where the case has the value: every key of the
 description, visible and hidden, set, category, ticket source and
 title, repository, commit, the base commit's name, email and message,
@@ -734,7 +734,14 @@ the last fix commit, the fix date, the oracle's path, the last truth
 span's path, lines and label, the last listed canary, the last
 allowance's class and text, the last probe record's model, day, paths
 and hit, and each of the body, the oracle, the change and the replica
-once with bytes added and once with its length kept; each changes the
+once with bytes added and once with its length kept; then every list
+(truth spans, canaries, allowances, probe records, fix commits and the
+last probe record's paths) once with an entry added and once with its
+last entry removed, a removal only from a list of two or more. The
+real case's lists hold 3, 4, 5, 3 and 3 entries (fix commits,
+canaries, truth spans, allowances, probe records; the last record's
+paths 3), so a stamp that covers the first entries of each list, or
+only how many there are, misses an edit; each changes the
 stamp, a record written for the old one is refused as `Stale`, and a
 built case edited afterwards reads `Stale`. The id has no edit, since an
 edited id is refused, and the kind none of its own, since it follows
@@ -743,7 +750,8 @@ from the fix commits and the fix date) and `refusal-names-the-key`
 hidden value in the error's text). An adapter's `Author` writes cases in
 its own format; its guards (a write or an edit that fails, an edit that
 changes nothing or changes the length of a file it must keep, an empty
-list of edits, two broken
+list of edits, a real case whose lists are all of one length or none
+longer than 2, two broken
 values under one key, a blank key) are `fixture:` violations, and every clause fails on an adapter that
 answers with defaults. An author that keeps a case as `CaseText` breaks
 and edits it through the suite's `break_text` and `edit_sources`, as
@@ -807,8 +815,12 @@ D10).
   character outside ASCII, this escapes every byte outside ASCII, since
   `ids` meets names that are not UTF-8 at all. So no name holds a line break or an escape
   sequence that could forge a log line, and none is longer than 16 of
-  its bytes. Every other key and detail is a fixed text or an index.
-- *The stamp* is `sha256:` and the SHA-256 in lowercase hex of
+  its bytes. A name that passed the case-id grammar (`[a-z0-9-]`, at
+  most 64 bytes) is shown whole in every error, `ids`'s included: it
+  holds nothing to escape. Every other key and detail is a fixed text
+  or an index.
+- *The stamp* is `sha256:` and the SHA-256 (`boneli-https`'s `Sha256`,
+  ring's, as `boneli-store-fs` takes it) in lowercase hex of
   `boneli-case-stamp-1`, a NUL, and for each of `case.toml`,
   `ticket.md`, `oracle/<file>`, the change file and the replica
   configuration, in that order, its path in the case directory, a NUL,
@@ -834,8 +846,15 @@ D10).
   share a pid in separate PID namespaces, never draw the same name. The
   writer syncs its file and links it to `built.toml`, which fails when
   that name exists, so of two writers exactly one links and the other
-  gets `AlreadyBuilt`; each removes its own temporary name, the one it
-  created, also when its write or sync failed, and syncs the directory.
+  gets `AlreadyBuilt`. Every writer tries to remove its own temporary
+  name, the one it created, also when its write or sync failed or it got
+  `AlreadyBuilt`; a failed removal is reported (as `Storage`) only by the
+  writer that linked. Only that writer, once its link and its removal
+  succeeded, syncs the directory; every other writer returns before any
+  directory sync. A crash before that sync leaves either no `built.toml`
+  (the case reads as not built and is built again) or a whole one (its
+  bytes were synced before the link), and may bring back a removed
+  temporary name, a leftover no read opens; nothing else.
   Rejected: `O_TMPFILE` with `linkat` of the descriptor, which leaves no
   name at all but needs two new `unsafe` wrappers in `boneli-sys` (as
   ADR-009 D8 and ADR-012 note for the same choice); the random name needs
@@ -1010,12 +1029,14 @@ authors.
   give the same text.
 - Part 3 adds the `Cases` port, its contract of nine clauses,
   `MemoryCases` and `boneli-cases-toml`; over all ports, 193 clauses and
-  264 mutant cases, plus 50 regression mutants of the port: 11 for the
+  264 mutant cases, plus 53 regression mutants of the port: 11 for the
   later checks inside the clauses, 25 stamps that each leave out one
   part of the sources other than the oracle (the clause's own mutant),
   a stamp of each file's length instead of its bytes, a stamp of the
   visible description alone (review run 1), an adapter that shows the
-  stamp of a case's first read, and 11 from QA: oracle and change bytes
+  stamp of a case's first read, stamps that cover only the first 2 or
+  the first 3 entries of each list or only how many entries each holds
+  (review run 2), and 11 from QA: oracle and change bytes
   read back as lossy UTF-8, a dropped probe hit, a truth span clipped to
   its first line or below 4,294,967,295, a place count clipped below
   it, an unknown id that reads `Invalid` after a refused
@@ -1025,7 +1046,7 @@ authors.
   reads and writes through it. The rules, caps, refusals and check
   orders of the port's description rules, the contract's fixtures and
   guards, the memory adapter and the file adapter were switched off by
-  hand, one at a time, in 162 breaks (the pull request's own and those
+  hand, one at a time, in 179 breaks (the pull request's own and those
   QA's review named), and the pull request of part 3 lists each break
   with the tests that failed. Two stay green. Dropping the presence byte
   of an absent part from `MemoryCase`'s stamp changes nothing

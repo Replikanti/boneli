@@ -389,9 +389,6 @@ fn group(n: usize) -> String {
     out
 }
 
-/// The path of `name` in the directory `dir` through `/proc/self/fd`, for
-/// the calls std has only by path: the directory is the one opened, not
-/// one found by name again.
 /// A temporary name for `write_built`: the prefix and 16 random bytes
 /// in hex.
 fn temp_name() -> Option<String> {
@@ -431,6 +428,9 @@ fn create_temp(dir: BorrowedFd<'_>, case: &str) -> Result<(PathBuf, File), Cases
     ))
 }
 
+/// The path of `name` in the directory `dir` through `/proc/self/fd`, for
+/// the calls std has only by path: the directory is the one opened, not
+/// one found by name again.
 fn in_dir(dir: BorrowedFd<'_>, name: &str) -> PathBuf {
     PathBuf::from(format!("/proc/self/fd/{}/{name}", dir.as_raw_fd()))
 }
@@ -451,23 +451,25 @@ impl Cases for TomlCases {
             if raw.first() == Some(&b'.') {
                 continue;
             }
-            let shown = shown(&raw);
+            // A name that is no case id is shown escaped and cut; a case id
+            // ([a-z0-9-], at most 64 bytes) is shown whole.
             let id = std::str::from_utf8(&raw)
                 .ok()
                 .and_then(|name| CaseId::parse(name).ok())
-                .ok_or_else(|| invalid(&shown, "directory", "not a case id"))?;
+                .ok_or_else(|| invalid(&shown(&raw), "directory", "not a case id"))?;
+            let shown = id.as_str();
             let node =
                 open_beneath(self.root.as_fd(), &raw, Open::Path).map_err(|e| {
                     match Met::of(&e) {
-                        Met::MountPoint => invalid(&shown, "directory", "crosses a mount point"),
-                        _ => storage(&shown, "directory", e.to_string()),
+                        Met::MountPoint => invalid(shown, "directory", "crosses a mount point"),
+                        _ => storage(shown, "directory", e.to_string()),
                     }
                 })?;
             let meta = File::from(node)
                 .metadata()
-                .map_err(|e| storage(&shown, "directory", io_detail(&e)))?;
+                .map_err(|e| storage(shown, "directory", io_detail(&e)))?;
             if !meta.is_dir() {
-                return Err(invalid(&shown, "directory", "not a directory"));
+                return Err(invalid(shown, "directory", "not a directory"));
             }
             ids.push(id);
         }
@@ -485,9 +487,14 @@ impl Cases for TomlCases {
     /// (which no read opens), created only where no name exists, synced,
     /// then linked to `built.toml`, which fails when that name exists, so
     /// of two writers exactly one links. A taken temporary name is left as
-    /// it is and another tried, at most [`TEMP_TRIES`] in all; the
-    /// temporary name this call created is removed either way and the
-    /// directory synced.
+    /// it is and another tried, at most [`TEMP_TRIES`] in all. The
+    /// temporary name this call created is removed on every path; a failed
+    /// removal is an error only after this call linked. Only a call whose
+    /// link and removal succeeded syncs the directory: one that gets
+    /// [`CasesError::AlreadyBuilt`] or whose write, sync, link or removal
+    /// fails returns before it. A crash before that sync leaves no
+    /// `built.toml` or a whole one (synced before the link), and may bring
+    /// a removed temporary name back, which no read opens.
     fn write_built(
         &self,
         id: &CaseId,

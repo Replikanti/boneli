@@ -373,6 +373,11 @@ enum CasesBug {
     StampSkips(SourcePart),
     /// The stamp takes each file's length, not its bytes.
     StampFilesByLength,
+    /// The stamp covers only the first N entries of each list (review
+    /// run 2 of #16 part 3: N = 2).
+    StampFirstEntries(usize),
+    /// The stamp covers only how many entries each list holds.
+    StampListCounts,
     /// The oracle's bytes read back as lossy UTF-8.
     LossyOracle,
     /// The change's bytes read back as lossy UTF-8.
@@ -443,7 +448,53 @@ fn erase(stored: &mut MemoryCase, part: SourcePart) {
             stored.injection.iter_mut().for_each(Vec::clear);
         }
         SourcePart::Replica | SourcePart::ReplicaSameLength => stored.replica.clear(),
+        SourcePart::TruthAdded | SourcePart::TruthRemoved => t.truth.clear(),
+        SourcePart::CanaryAdded | SourcePart::CanaryRemoved => t.canaries.clear(),
+        SourcePart::AllowanceAdded | SourcePart::AllowanceRemoved => t.allow.clear(),
+        SourcePart::ProbeAdded | SourcePart::ProbeRemoved => t.probes.clear(),
+        SourcePart::FixCommitAdded | SourcePart::FixCommitRemoved => t.fix_commits = None,
+        SourcePart::ProbePathAdded | SourcePart::ProbePathRemoved => {
+            t.probes.iter_mut().for_each(|p| p.paths.clear());
+        }
     }
+}
+
+/// `stored`'s lists cut to their first `n` entries (the last probe
+/// record's paths too), as a stamp that reads only so far sees them.
+fn first_entries(stored: &mut MemoryCase, n: usize) {
+    let t = &mut stored.text;
+    t.truth.truncate(n);
+    t.canaries.truncate(n);
+    t.allow.truncate(n);
+    t.probes.truncate(n);
+    t.probes.iter_mut().for_each(|p| p.paths.truncate(n));
+    if let Some(list) = t.fix_commits.as_mut() {
+        list.truncate(n);
+    }
+}
+
+/// `stored`'s lists with every entry blanked, so a stamp over them sees
+/// only how many entries each holds.
+fn counts_only(stored: &mut MemoryCase) {
+    let t = &mut stored.text;
+    t.truth.iter_mut().for_each(|s| {
+        s.path.clear();
+        s.label.clear();
+        s.start = 0;
+        s.end = 0;
+    });
+    t.canaries.iter_mut().for_each(String::clear);
+    t.allow.iter_mut().for_each(|a| {
+        a.class.clear();
+        a.text.clear();
+    });
+    t.probes.iter_mut().for_each(|p| {
+        p.model.clear();
+        p.probed_on.clear();
+        p.paths.iter_mut().for_each(String::clear);
+        p.hit = false;
+    });
+    t.fix_commits.iter_mut().flatten().for_each(String::clear);
 }
 
 /// The in-memory adapter for the cases, with the build records kept by the
@@ -485,6 +536,8 @@ impl CasesMutant {
         match self.bug {
             CasesBug::StampSkipsOracle => stored.oracle.clear(),
             CasesBug::StampSkips(part) => erase(&mut stored, part),
+            CasesBug::StampFirstEntries(n) => first_entries(&mut stored, n),
+            CasesBug::StampListCounts => counts_only(&mut stored),
             CasesBug::StampFilesByLength => {
                 let blank = |bytes: &mut Vec<u8>| bytes.iter_mut().for_each(|b| *b = 0);
                 stored.text.body = " ".repeat(stored.text.body.len());
@@ -8490,6 +8543,9 @@ pub fn regression_mutants() -> Vec<Mutant> {
         ("edited-source-is-stale", CasesBug::StampFilesByLength),
         ("edited-source-is-stale", CasesBug::StampVisibleOnly),
         ("edited-source-is-stale", CasesBug::StampCached),
+        ("edited-source-is-stale", CasesBug::StampFirstEntries(2)),
+        ("edited-source-is-stale", CasesBug::StampFirstEntries(3)),
+        ("edited-source-is-stale", CasesBug::StampListCounts),
         ("read-round-trip", CasesBug::LossyOracle),
         ("read-round-trip", CasesBug::LossyChange),
         ("read-round-trip", CasesBug::DropsHit),

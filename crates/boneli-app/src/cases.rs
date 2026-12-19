@@ -182,10 +182,14 @@ impl fmt::Display for CasesError {
 pub trait Cases {
     /// Every case id in the set, in ascending byte order. Which stored
     /// names are the set's is the adapter's format: a name of the set
-    /// that is no case id, or one that holds no case, is
-    /// [`CasesError::Invalid`], so nothing of the set is skipped. An
-    /// adapter may keep names outside the set (the file adapter: a root
-    /// entry whose name starts with `.`), which `ids` never lists.
+    /// that is no case id is [`CasesError::Invalid`], so nothing of the
+    /// set is skipped (the file adapter: also a root entry that is no
+    /// directory). A case id is listed without its case being read: a
+    /// name whose case is broken (the file adapter: or missing) is listed,
+    /// and [`Cases::read`] of it is the error, [`CasesError::Invalid`] (the
+    /// file adapter: `case.toml` missing for an empty directory). An adapter may keep
+    /// names outside the set (the file adapter: a root entry whose name
+    /// starts with `.`), which `ids` never lists.
     fn ids(&self) -> Result<Vec<CaseId>, CasesError>;
 
     /// The case stored under `id`, read whole: every source, its stamp

@@ -12,7 +12,9 @@ A case set is one directory, its root. Every entry of the root whose name
 does not start with `.` is a case: a directory named by the case's id.
 Entries starting with `.` (a `.git` of a checkout, hidden files) are
 skipped and never read. Anything else in the root, a file or a name that
-is no case id, is refused when the set is listed.
+is no case id, is refused when the set is listed. A directory named by a
+case id is listed whatever it holds; a case missing from it is refused
+when that case is read (an empty one: `case.toml` missing).
 
 ```
 <root>/
@@ -111,7 +113,9 @@ is when it is at most 16 bytes of ASCII letters, digits, `-` and `_`;
 any other is shown in quotes with every byte outside printable ASCII, a
 quote and a backslash escaped (`"a\nb"`, `"\x1b[2J"`), and cut after 16
 bytes with its length (`"abcdefghijklmnop"... (17 bytes)`), so an error
-never carries a line break or an escape sequence of yours. The checks run
+never carries a line break or an escape sequence of yours. A case id is
+shown whole in every error, up to its 64 bytes: it holds only `a` to
+`z`, `0` to `9` and `-`. The checks run
 in this order, and the first that fails is the error:
 
 1. the case directory: a missing one is an unknown id, anything but a
@@ -153,8 +157,11 @@ Then it writes the record to a temporary file in the case directory
 (`.built.toml.tmp-` and 32 random hex digits, a name no read opens),
 created only where no file of that name exists, syncs it, links it to
 `built.toml`, which fails when that name exists, so of two writers one
-links and the other gets "already built", removes its own temporary
-file and syncs the directory. A temporary file a crashed writer left
+links and the other gets "already built". Every writer tries to remove
+its own temporary file; only the one that linked, once that removal
+succeeded, syncs the directory, so a crash before that sync leaves no
+`built.toml` or a whole one, and perhaps a temporary file back. A
+temporary file a crashed writer left
 behind stays where it is: no read opens it and no write opens, removes
 or is stopped by it, since a writer that meets a taken name draws
 another (at most 4 names, then a storage error). Remove such a file by

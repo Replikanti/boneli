@@ -283,6 +283,22 @@ mod tests {
         );
     }
 
+    /// `ids` lists a name whose case is broken; `read` of it is the error.
+    #[test]
+    fn a_broken_case_is_listed_and_refused_by_read() {
+        let cases = MemoryCases::new();
+        cases.put("case-2", MemoryCase::of(&case("case-1", true)));
+        assert_eq!(cases.ids(), Ok(vec![id("case-2")]));
+        assert_eq!(
+            cases.read(&id("case-2")),
+            Err(CasesError::Invalid {
+                case: String::from("case-2"),
+                key: String::from("id"),
+                detail: String::from("differs from the name the case is stored under"),
+            })
+        );
+    }
+
     #[test]
     fn the_change_must_match_the_kind() {
         let cases = MemoryCases::new();
@@ -327,7 +343,15 @@ mod tests {
     fn every_part_edit_changes_the_stamp() {
         for real in [true, false] {
             for part in PARTS {
-                let real_only = [SourcePart::FixCommit, SourcePart::FixedOn];
+                // What the injected sample does not hold: fix commits, a fix
+                // date and a probe record with a path.
+                let real_only = [
+                    SourcePart::FixCommit,
+                    SourcePart::FixedOn,
+                    SourcePart::FixCommitAdded,
+                    SourcePart::FixCommitRemoved,
+                    SourcePart::ProbePathRemoved,
+                ];
                 if !real && real_only.contains(&part) {
                     continue;
                 }
@@ -352,8 +376,6 @@ mod tests {
         assert_ne!(first.stamp(), second.stamp());
     }
 
-    /// `write_built` checks in its documented order: unknown, read
-    /// errors, already built, stale.
     /// `put` keeps a build record: the same case put again reads built,
     /// another case under the name reads stale.
     #[test]
@@ -379,6 +401,8 @@ mod tests {
         );
     }
 
+    /// `write_built` checks in its documented order: unknown, read
+    /// errors, already built, stale.
     #[test]
     fn write_built_checks_in_order() {
         let cases = MemoryCases::new();

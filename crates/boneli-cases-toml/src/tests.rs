@@ -1670,6 +1670,64 @@ fn root_entries_are_shown_escaped() {
     }
 }
 
+/// A root entry whose name is a case id is named whole in `ids`'s
+/// errors, at 17 bytes and at the most, 64; a name that is no case id is
+/// cut past 16 bytes, also one of the grammar's bytes that is too long.
+#[test]
+fn case_ids_in_root_errors_are_shown_whole() {
+    let id_17 = "case-000000000017";
+    let id_64 = format!("case-{}", "0".repeat(59));
+    assert_eq!((id_17.len(), id_64.len()), (17, boneli_domain::MAX_CASE_ID));
+    for id in [id_17, id_64.as_str()] {
+        let (f, _) = one(true);
+        fs::write(f.root.join(id), b"").expect("file");
+        assert_eq!(
+            f.ids(),
+            Err(CasesError::Invalid {
+                case: String::from(id),
+                key: String::from("directory"),
+                detail: String::from("not a directory"),
+            })
+        );
+    }
+    let id_65 = format!("case-{}", "0".repeat(60));
+    for (name, want) in [
+        ("Case-000000000017", "\"Case-00000000001\"... (17 bytes)"),
+        (id_65.as_str(), "\"case-00000000000\"... (65 bytes)"),
+    ] {
+        let (f, _) = one(true);
+        fs::write(f.root.join(name), b"").expect("file");
+        assert_eq!(
+            f.ids(),
+            Err(CasesError::Invalid {
+                case: String::from(want),
+                key: String::from("directory"),
+                detail: String::from("not a case id"),
+            })
+        );
+    }
+}
+
+/// `ids` lists a directory that is a case id whether it holds a case or
+/// not; `read` of it is the error, `case.toml` missing, with the id whole.
+#[test]
+fn a_case_directory_without_a_case_is_listed_and_refused_by_read() {
+    let (f, _) = one(true);
+    let id = format!("case-{}", "1".repeat(59));
+    fs::create_dir(f.root.join(&id)).expect("dir");
+    let listed = f.ids().expect("ids");
+    let empty = CaseId::parse(&id).expect("id");
+    assert!(listed.contains(&empty), "{listed:?}");
+    assert_eq!(
+        f.read(&empty),
+        Err(CasesError::Invalid {
+            case: id,
+            key: String::from("case.toml"),
+            detail: String::from("missing"),
+        })
+    );
+}
+
 /// The record with the second gate's `lint` line replaced by `value`.
 fn record_with_lint(value: &str) -> Option<(String, String)> {
     let value = String::from(value);
