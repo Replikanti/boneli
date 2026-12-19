@@ -667,8 +667,8 @@
    "state": "pr-review",
    "owner": "cd2ea30c",
    "pr": 369,
-   "note": "PR 5 #369 review run 3 (last) + QA recheck 2",
-   "updated_at": "2026-12-19T18:06:09+00:00",
+   "note": "PR 5 #369 fix round 3 (last); then QA check, merge, ask for live M0",
+   "updated_at": "2026-12-19T21:13:33+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -4043,14 +4043,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T01:53:43+00:00",
-   "issue": 373,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
    "at": "2026-12-19T02:02:47+00:00",
    "issue": 290,
    "from": "pr-review",
@@ -4441,6 +4433,14 @@
    "to": "implementing",
    "by": "0a12ed2f",
    "note": null
+  },
+  {
+   "at": "2026-12-19T21:13:33+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 5 #369 fix round 3 (last); then QA check, merge, ask for live M0"
   }
  ],
  "open": [
@@ -4473,7 +4473,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T20:33:47+00:00",
+ "updated_at": "2026-12-19T21:13:33+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
