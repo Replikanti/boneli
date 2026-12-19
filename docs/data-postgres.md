@@ -159,7 +159,8 @@ stop-gap until the sandbox can pass an input to a command (#13).
   hung transport.
 - **`limits.wall_ms`** bounds every command, the restore included, which
   is the slowest at size: the same rule over the restore's time.
-- **`tmp_bytes`** of the database container must hold, at once:
+- **`tmp_bytes`** of the database container (at most 9 GiB in
+  `[limits.run]` next to a declared server, ADR-103) must hold, at once:
   - for a directory dump, the tar and its extraction (2 x the dump), then
     for both formats
   - the restored snapshot, a copy per live run, and the WAL near
@@ -190,11 +191,14 @@ healthy, the pod adapter runs one fixed SQL lock as your `[data]` role:
 - autovacuum is turned off for the server's life (`ALTER SYSTEM SET
   autovacuum = off`), so no autovacuum worker runs your role's code, an
   index expression for example, after a check (ADR-094, D6); the runs'
-  copies have no autovacuum either. One path stays (ADR-094 known
-  limit 5): past 2^31 multixact members, about 10.75 GB of member files,
-  the server starts a vacuum worker anyway; the shipped replicas cap the
-  run pods' `/tmp`, where the data lives, at 1 GiB, and a bound for
-  every configuration is follow-up #357;
+  copies have no autovacuum either. Past a number of multixact members
+  (2^31 on PostgreSQL 15 to 18, 2,000,000,000 on 19) the server forces a
+  vacuum worker anyway (ADR-094 known limit 5), and the member files that
+  takes need more than 9.3 GiB of `/tmp`, where the data lives. So a
+  configuration with a declared server is refused at load when its
+  `[limits.run] tmp_bytes` is above 9 GiB (9,663,676,416 bytes,
+  inclusive; ADR-103); `[limits.prepare]` is not bounded, since the
+  prepare pod starts no service. The shipped replicas use 1 GiB;
 - after setup and after the data steps the role must have left nothing on
   the server outside the seed (ADR-094): no setting of its own (`ALTER
   ROLE ... SET`, also `IN DATABASE`), no database but the seed (none

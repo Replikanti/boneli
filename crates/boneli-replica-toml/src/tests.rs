@@ -5294,6 +5294,230 @@ fn agent_steps_in_the_data_container() {
     }
 }
 
+// ----------------------- the multixact member bound (#357, ADR-103)
+
+/// `text` with `[limits.run]`'s `tmp_bytes` at `tmp` and its
+/// `memory_bytes` at `memory`. [`VALID`]'s run pod has two containers,
+/// so the memory must hold `1 GiB + 2 x (tmp + 64 MiB)` for the bound,
+/// not `PodLimits::check`, to be what decides.
+fn with_run_tmp(text: &str, tmp: u64, memory: u64) -> String {
+    let text = edit(
+        text,
+        "memory_bytes = 8589934592",
+        &format!("memory_bytes = {memory}"),
+    );
+    edit(
+        &text,
+        "tmp_bytes = 1073741824",
+        &format!("tmp_bytes = {tmp}"),
+    )
+}
+
+/// A memory that holds [`VALID`]'s run pod at any `tmp_bytes` this
+/// section tries short of the format's cap: 64 GiB.
+const ROOMY: u64 = 68_719_476_736;
+
+/// The derivation of ADR-103, from the constants of PostgreSQL 15.20,
+/// 17.12, 18 and 19.0: the least `/tmp` that can hold enough multixact
+/// member files to force an anti-wraparound worker, and the bound below
+/// the lower of the two.
+#[test]
+fn member_space_bound_derivation() {
+    use crate::config::MAX_SERVER_TMP_BYTES;
+    const BLCKSZ: u64 = 8192;
+    const XID_BYTES: u64 = 4; // sizeof(TransactionId)
+    const FLAG_BYTES_PER_GROUP: u64 = 4; // MULTIXACT_FLAGBYTES_PER_GROUP
+    const MEMBERS_PER_GROUP: u64 = FLAG_BYTES_PER_GROUP; // one flag byte each
+    const GROUP_BYTES: u64 = XID_BYTES * MEMBERS_PER_GROUP + FLAG_BYTES_PER_GROUP;
+    const MAX_OFFSET_15: u64 = 0xFFFF_FFFF; // MaxMultiXactOffset, 15 to 18
+    const LOW_THRESHOLD_19: u64 = 2_000_000_000; // MULTIXACT_MEMBER_LOW_THRESHOLD
+    const BUFFERS_15: u64 = 16; // NUM_MULTIXACTMEMBER_BUFFERS
+    const BUFFERS_17: u64 = 32; // multixact_member_buffers' default, 17 to 19
+    assert_eq!(GROUP_BYTES, 20);
+    let members_per_page = BLCKSZ / GROUP_BYTES * MEMBERS_PER_GROUP;
+    assert_eq!(members_per_page, 1_636);
+    // Pages still in the server's buffers need no file.
+    let slack = BUFFERS_15.max(BUFFERS_17) * BLCKSZ;
+    assert_eq!(slack, 262_144);
+    // The worker is forced once the live span is above the threshold,
+    // so at its least the span is one more.
+    let least_tmp = |threshold: u64| {
+        let pages = (threshold + 1).div_ceil(members_per_page);
+        (pages, pages * BLCKSZ - slack)
+    };
+    let safe_15 = MAX_OFFSET_15 / 2; // MULTIXACT_MEMBER_SAFE_THRESHOLD
+    assert_eq!(safe_15, 2_147_483_647);
+    assert_eq!(least_tmp(safe_15), (1_312_643, 10_752_909_312));
+    assert_eq!(least_tmp(LOW_THRESHOLD_19), (1_222_494, 10_014_408_704));
+    assert_eq!(MAX_SERVER_TMP_BYTES, 9 * 1024 * 1024 * 1024);
+    let least = least_tmp(LOW_THRESHOLD_19).1.min(least_tmp(safe_15).1);
+    assert!(MAX_SERVER_TMP_BYTES < least);
+    assert_eq!(least - MAX_SERVER_TMP_BYTES, 350_732_288);
+    // 10 GiB, the bound before 19 was read, sits above 19's least.
+    assert!(10 * 1024 * 1024 * 1024 > least);
+}
+
+/// A declared server with the run pod's `/tmp` exactly at the bound
+/// loads: the bound is inclusive.
+#[test]
+fn declared_server_tmp_at_bound_loads() {
+    use crate::config::MAX_SERVER_TMP_BYTES;
+    let text = with_run_tmp(&declared(VALID), MAX_SERVER_TMP_BYTES, ROOMY);
+    assert_eq!(accepted(&text).run_limits.tmp_bytes, MAX_SERVER_TMP_BYTES);
+}
+
+/// One byte over the bound is `Config` at `limits.run.tmp_bytes`, and
+/// the text names the value, the bound and the ADR; the same for the
+/// largest `tmp_bytes` the memory check lets through.
+#[test]
+fn declared_server_tmp_over_bound_refused() {
+    use crate::config::MAX_SERVER_TMP_BYTES;
+    let over = MAX_SERVER_TMP_BYTES + 1;
+    let detail = refused_at(
+        &with_run_tmp(&declared(VALID), over, ROOMY),
+        "limits.run.tmp_bytes: ",
+    );
+    for part in [
+        &over.to_string(),
+        &MAX_SERVER_TMP_BYTES.to_string(),
+        "/tmp",
+        "ADR-103",
+    ] {
+        assert!(detail.contains(part), "{part:?} in {detail}");
+    }
+    // The two containers share the one value: the largest that still
+    // fits a memory at the format's cap.
+    let cap = u64::try_from(i64::MAX).expect("fits");
+    let largest = (cap - 1_073_741_824) / 2 - 67_108_864;
+    refused_at(
+        &with_run_tmp(&declared(VALID), largest, cap),
+        "limits.run.tmp_bytes: ",
+    );
+}
+
+/// The format's cap with a memory at the cap is refused, by the memory
+/// check, and nothing overflows.
+#[test]
+fn declared_server_tmp_i64_max_refused() {
+    let cap = u64::try_from(i64::MAX).expect("fits");
+    refused_at(&with_run_tmp(&declared(VALID), cap, cap), "limits.run");
+}
+
+/// Over the bound with too little memory: the memory check refuses
+/// first, at `limits.run`, as without a server.
+#[test]
+fn declared_server_tmp_over_bound_without_memory_refused() {
+    use crate::config::MAX_SERVER_TMP_BYTES;
+    let text = with_run_tmp(&declared(VALID), MAX_SERVER_TMP_BYTES + 1, 8_589_934_592);
+    let detail = refused_at(&text, "limits.run: ");
+    assert!(!detail.contains("ADR-103"), "{detail}");
+}
+
+/// Small values load: 1 byte and the shipped 1 GiB.
+#[test]
+fn declared_server_tmp_small_loads() {
+    for tmp in [1, 1_073_741_824] {
+        let text = with_run_tmp(&declared(VALID), tmp, 8_589_934_592);
+        assert_eq!(accepted(&text).run_limits.tmp_bytes, tmp);
+    }
+}
+
+/// The prepare pod starts no service, so its `/tmp` is not bounded:
+/// Cal.diy's 5 GiB and 20 GiB load next to a declared server.
+#[test]
+fn declared_server_prepare_tmp_not_bounded() {
+    for tmp in [5_368_709_120_u64, 21_474_836_480] {
+        let text = edit(
+            &declared(VALID),
+            "memory_bytes = 10737418240",
+            &format!("memory_bytes = {ROOMY}"),
+        );
+        let text = edit(
+            &text,
+            "tmp_bytes = 2147483648",
+            &format!("tmp_bytes = {tmp}"),
+        );
+        assert_eq!(accepted(&text).prepare_limits.tmp_bytes, tmp);
+    }
+}
+
+/// Without a declared server the run pod's `/tmp` is not bounded: a
+/// free-form service (refused in locked pods by ADR-097 D3) and no
+/// service at all.
+#[test]
+fn no_declared_server_tmp_unbounded() {
+    let tmp = 21_474_836_480;
+    assert!(matches!(
+        accepted(&with_run_tmp(VALID, tmp, ROOMY)).services[0].run,
+        crate::config::ServiceRun::Command { .. }
+    ));
+    let start = VALID.find("[[service]]").expect("the service");
+    let end = start + VALID[start..].find("[prepare]").expect("[prepare]");
+    let none = format!("{}{}", &VALID[..start], &VALID[end..]);
+    assert!(
+        accepted(&with_run_tmp(&none, tmp, ROOMY))
+            .services
+            .is_empty()
+    );
+}
+
+/// An agent's configuration meets the bound too, ahead of the
+/// operator's `max_pod`; under a policy that allows any pod the bound
+/// alone refuses it.
+#[test]
+fn agent_declared_server_tmp_over_bound_refused() {
+    use crate::config::MAX_SERVER_TMP_BYTES;
+    let over = with_run_tmp(&agent_valid(), MAX_SERVER_TMP_BYTES + 1, ROOMY);
+    let detail = agent_refused_at(&over, &valid_policy(), "limits.run.tmp_bytes: ");
+    assert!(detail.contains("ADR-103"), "{detail}");
+    let cap = u64::try_from(i64::MAX).expect("fits");
+    let wide = LoadPolicy::new(
+        &["registry.npmjs.org:443"],
+        &valid_images(),
+        PodLimits {
+            memory_bytes: cap,
+            processes: u32::MAX,
+            cpu_millis: u32::MAX,
+            workspace_bytes: cap,
+            workspace_inodes: cap,
+            tmp_bytes: cap,
+            shm_bytes: cap,
+        },
+        valid_max_command(),
+    )
+    .expect("a valid policy");
+    let detail = agent_refused_at(&over, &wide, "limits.run.tmp_bytes: ");
+    assert!(detail.contains("ADR-103"), "{detail}");
+    let at = with_run_tmp(&agent_valid(), MAX_SERVER_TMP_BYTES, ROOMY);
+    assert!(load(&agent(&at), &wide).is_ok());
+}
+
+/// Every shipped replica loads, and every one with a declared server
+/// keeps its run pods' `/tmp` within the bound (Cal.diy and Documenso
+/// at 1 GiB; Twenty declares none).
+#[test]
+fn shipped_declared_servers_within_the_bound() {
+    use crate::config::{MAX_SERVER_TMP_BYTES, ServiceRun};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../replicas");
+    let mut declared = Vec::new();
+    for name in ["cal-diy.toml", "documenso.toml", "twenty.toml"] {
+        let c = accepted(&std::fs::read_to_string(dir.join(name)).expect("a shipped replica"));
+        if c.services
+            .iter()
+            .any(|s| matches!(s.run, ServiceRun::Postgresql(_)))
+        {
+            assert!(
+                c.run_limits.tmp_bytes <= MAX_SERVER_TMP_BYTES,
+                "{name}: {}",
+                c.run_limits.tmp_bytes
+            );
+            assert_eq!(c.run_limits.tmp_bytes, 1_073_741_824, "{name}");
+            declared.push(name);
+        }
+    }
+    assert_eq!(declared, ["cal-diy.toml", "documenso.toml"]);
+}
+
 // ------------------------------------------------ [agent] (ADR-098, D4)
 
 /// [`VALID`] with `[agent] environment` set to `table`.

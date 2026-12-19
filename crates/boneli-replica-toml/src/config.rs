@@ -1509,6 +1509,14 @@ pub const MAX_ROLE_BYTES: usize = 63;
 /// `boneli-data-postgres` documents for libpq.
 pub const LOCKED_DATA_ENVIRONMENT: [&str; 4] = ["PGHOST", "PGPORT", "PGUSER", "PGPASSWORD"];
 
+/// The largest `[limits.run] tmp_bytes` next to a declared server: 9
+/// GiB, inclusive (ADR-103). The server keeps its data under `/tmp`
+/// (ADR-097, D1), and the least `/tmp` that holds enough multixact
+/// member files to start an anti-wraparound worker with autovacuum off
+/// is 10,014,408,704 bytes on PostgreSQL 19 and 10,752,909,312 on 15 to
+/// 18, so below the bound that worker never starts.
+pub const MAX_SERVER_TMP_BYTES: u64 = 9_663_676_416;
+
 /// The literal value of `key` in `[data] environment`, if it has one.
 fn data_literal(data: &Data, key: &str) -> Option<Option<String>> {
     data.environment
@@ -1523,8 +1531,9 @@ fn data_literal(data: &Data, key: &str) -> Option<Option<String>> {
 /// environment` names the data role in `PGUSER` as a literal the server
 /// keeps whole and the lock does not reserve, and with `scram-sha-256` a
 /// literal, non-empty `PGPASSWORD` of visible ASCII, which `initdb` reads
-/// as one line.
-fn declared_servers(services: &[Service], data: Option<&Data>) -> Res<()> {
+/// as one line; and the run pods' `/tmp`, where it keeps its data, at
+/// most [`MAX_SERVER_TMP_BYTES`] (ADR-103).
+fn declared_servers(services: &[Service], data: Option<&Data>, run: &PodLimits) -> Res<()> {
     let mut seen = false;
     for (n, service) in services.iter().enumerate() {
         let ServiceRun::Postgresql(server) = &service.run else {
@@ -1587,6 +1596,17 @@ fn declared_servers(services: &[Service], data: Option<&Data>) -> Res<()> {
                     ));
                 }
             }
+        }
+        if run.tmp_bytes > MAX_SERVER_TMP_BYTES {
+            return Err(refuse(
+                "limits.run.tmp_bytes",
+                format!(
+                    "{} is above {MAX_SERVER_TMP_BYTES}: a declared server keeps its data under \
+                     /tmp, and that much room holds enough multixact members to start a \
+                     vacuum worker with autovacuum off (ADR-103)",
+                    run.tmp_bytes
+                ),
+            ));
         }
     }
     Ok(())
@@ -2639,7 +2659,7 @@ pub fn load(config: &ReplicaConfig, policy: &LoadPolicy) -> Res<Config> {
         .map(checks)
         .transpose()?
         .unwrap_or_default();
-    declared_servers(&services, data.as_ref())?;
+    declared_servers(&services, data.as_ref(), &run_limits)?;
     let loaded = Config {
         origin: config.origin,
         name,

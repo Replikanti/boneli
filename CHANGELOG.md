@@ -3016,6 +3016,16 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   exec as `server check` and prints the main pod's three server execs
   against the 1.28 s line.
 
+- The run pods' `/tmp` is bounded next to a declared database server
+  (#357, ADR-103, accepted): a replica configuration with `postgresql =
+  { ... }` and a `[limits.run] tmp_bytes` above 9 GiB (9,663,676,416
+  bytes, inclusive) is refused at load as `Config`, for operator and
+  agent configurations alike; `[limits.prepare]` is not bounded. The
+  server keeps its data under `/tmp`, so below the bound its multixact
+  member files can never reach the count at which PostgreSQL forces an
+  anti-wraparound worker with autovacuum off (2^31 on 15 to 18, needing
+  10,752,909,312 bytes; 2,000,000,000 on 19, needing 10,014,408,704),
+  which closes ADR-094 known limit 5. The shipped replicas use 1 GiB.
 - `boneli-cli` with the binary `boneli` (ADR-093, #32 part 1) and its
   first command, `boneli check --config <file>`: it reads the
   configuration, removes what dead processes left, opens the image store,

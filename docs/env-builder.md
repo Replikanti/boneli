@@ -57,7 +57,8 @@ starts itself (ADR-097): a configuration declares its PostgreSQL as
 `postgresql = { bin, max_wal_size, auth }` in a `[[service]]` in the
 `[data]` container, `[data] environment` holds only `PGHOST`, `PGPORT`,
 `PGUSER` and `PGPASSWORD`, and no setup or data step runs in the `[data]`
-container (a seed client runs in the first container). An agent's
+container (a seed client runs in the first container); `[limits.run]
+tmp_bytes` is at most 9 GiB next to a declared server (ADR-103). An agent's
 configuration that breaks one of these is refused when it loads, so its
 trial ends at `Check` with the rule's detail; the operator's opens only
 as an `Agent` pod without the tally's broker. `docs/data-postgres.md`,

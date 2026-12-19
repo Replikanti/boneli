@@ -184,7 +184,8 @@ between main's start and the runner's. The expected difference is about
 
 It amends ADR-058's `[[service]]` keys, ADR-072 D2 (D4 here) and
 ADR-092 D5 (D3 here); those files keep their text but for one pointer
-sentence each in ADR-092 known limits 2 and 5.
+sentence each in ADR-092 known limits 2 and 5. ADR-103 adds a load rule
+for the declared form: the run pods' `tmp_bytes` at most 9 GiB.
 
 ## Known limits
 
