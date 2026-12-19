@@ -264,13 +264,13 @@ fn wrong_binary_is_refused_first() {
 }
 
 /// `AGENT_EXTRA` is ADR-102 D6's rule on T11's peaks, the larger of each
-/// over every job pod on both `oci-acceptance` legs of runs 50419224597
-/// and 50434766751: `memory.peak` × 1.5 rounded up to 64 MiB, 2 ×
-/// `pids.peak`.
+/// over every job pod on both `oci-acceptance` legs of runs 50419224597,
+/// 50434766751 and 50477191565: `memory.peak` × 1.5 rounded up to 64 MiB,
+/// 2 × `pids.peak`.
 #[test]
 fn agent_extra_follows_the_measured_peaks() {
     // Per run, leg and job pod (triage, fix, environment).
-    const MEMORY_PEAKS: [u64; 12] = [
+    const MEMORY_PEAKS: [u64; 18] = [
         132_702_208,
         139_972_608,
         133_398_528,
@@ -283,8 +283,16 @@ fn agent_extra_follows_the_measured_peaks() {
         137_162_752,
         146_071_552,
         182_484_992,
+        132_288_512,
+        140_197_888,
+        132_874_240,
+        137_719_808,
+        179_404_800,
+        197_795_840,
     ];
-    const PIDS_PEAKS: [u32; 12] = [19, 18, 13, 19, 19, 14, 34, 19, 28, 19, 18, 14];
+    const PIDS_PEAKS: [u32; 18] = [
+        19, 18, 13, 19, 19, 14, 34, 19, 28, 19, 18, 14, 28, 34, 13, 19, 19, 15,
+    ];
     const STEP: u64 = 64 << 20;
     let memory_peak = MEMORY_PEAKS.into_iter().max().expect("peaks");
     let pids_peak = PIDS_PEAKS.into_iter().max().expect("peaks");
