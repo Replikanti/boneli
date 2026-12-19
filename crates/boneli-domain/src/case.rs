@@ -68,6 +68,12 @@ pub enum CaseError {
     /// matches the path and its file name as written, so a space there
     /// would keep both from matching ordinary text.
     OracleSpaceAtEdge,
+    /// A component of the oracle's path holds a run of two or more spaces.
+    /// L9 matches the path and its file name as written, so such a path
+    /// would miss its spelling with one space (`lib/my file.js` for
+    /// `lib/my  file.js`); it is refused rather than matched in a way an
+    /// author does not see.
+    OracleSpaceRun,
     /// A real case names no fix commit.
     NoFixCommit,
     /// A real case lists no canary. It always has at least its upstream
@@ -483,11 +489,11 @@ impl Hidden {
     /// The hidden part, or the first rule it fails, in this order: a real
     /// case names at least one fix commit and lists at least one canary;
     /// the oracle's path passes [`path_problem`], is printable ASCII
-    /// (`0x20`-`0x7E`) and has no component that starts or ends with a
-    /// space; then each listed canary in turn is not blank, is printable
-    /// ASCII and neither starts nor ends with a space. An injected case
-    /// may list none. A run of spaces inside an oracle path component is
-    /// accepted, and L9 then matches only that spelling. Truth spans,
+    /// (`0x20`-`0x7E`), has no component that starts or ends with a space
+    /// and no component that holds a run of two or more spaces; then each
+    /// listed canary in turn is not blank, is printable ASCII and neither
+    /// starts nor ends with a space. An injected case may list none. Truth
+    /// spans,
     /// allowances and probe records carry their own rules from their
     /// constructors. Whether `truth` is empty is not checked here
     /// (`BuildCase`, #16 part 4, refuses a case without a span).
@@ -523,6 +529,9 @@ impl Hidden {
             .any(|part| part.starts_with(' ') || part.ends_with(' '))
         {
             return Err(CaseError::OracleSpaceAtEdge);
+        }
+        if oracle_path.contains("  ") {
+            return Err(CaseError::OracleSpaceRun);
         }
         for (index, text) in canaries.iter().enumerate() {
             if is_blank(text) {
@@ -899,6 +908,22 @@ mod tests {
                 "{bad:?}"
             );
         }
+        // No component of the oracle's path holds a run of two or more
+        // spaces; one space between two characters passes.
+        for bad in ["lib/my  file.js", "a   b/x.js", "x/a  b/c.js"] {
+            assert_eq!(
+                hidden(CaseKind::Injected, bad, Vec::new()),
+                Err(CaseError::OracleSpaceRun),
+                "{bad:?}"
+            );
+        }
+        for good in ["lib/my file.js", "a b/c d.js", "x/a b c/y.js"] {
+            assert_eq!(
+                hidden(CaseKind::Injected, good, Vec::new()),
+                Ok(()),
+                "{good:?}"
+            );
+        }
         // Listed canaries are printable ASCII, both edges included, with
         // spaces between words.
         for good in ["acme/widgets", "Handle empty cart total", "a~b", "!"] {
@@ -946,6 +971,15 @@ mod tests {
         assert_eq!(
             hidden(CaseKind::Injected, "t.js ", listed(&[" "])),
             Err(CaseError::OracleSpaceAtEdge)
+        );
+        // An edge space is reported before a run: `a  /x.js` has both.
+        assert_eq!(
+            hidden(CaseKind::Injected, "a  /x.js", listed(&[" "])),
+            Err(CaseError::OracleSpaceAtEdge)
+        );
+        assert_eq!(
+            hidden(CaseKind::Injected, "a  b/x.js", listed(&[" "])),
+            Err(CaseError::OracleSpaceRun)
         );
         assert_eq!(
             hidden(CaseKind::Injected, "t.js", listed(&["\t"])),

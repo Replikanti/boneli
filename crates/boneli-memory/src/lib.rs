@@ -13,7 +13,9 @@
 //! fixed set of images, and [`MemoryDataSnapshot`] databases as lists of
 //! rows; [`MemoryReplica`] serves scripted test reports and keeps one copy
 //! of the data per run; [`MemoryEgress`] counts the connections a test
-//! makes through a session and [`MemoryBuildStore`] keeps build logs.
+//! makes through a session and [`MemoryBuildStore`] keeps build logs;
+//! [`MemoryCases`] keeps benchmark cases as their authors wrote them and
+//! applies the case rules on every read (ADR-100, D5).
 //! Each adapter passes its port's contract suite in
 //! `boneli_app::contract` (`tests/contract.rs`; the `Evidence` suite in the
 //! unit tests of `src/evidence.rs`), and the mutant table of
@@ -26,6 +28,7 @@
 #![doc(test(attr(forbid(unsafe_code))))]
 
 mod agent;
+mod cases;
 mod clock;
 mod data;
 mod egress;
@@ -46,6 +49,7 @@ use boneli_app::JobFailure;
 use boneli_domain::Transcript;
 
 pub use agent::{AgentRequest, AgentScript, MemoryAgent};
+pub use cases::{MemoryCase, MemoryCases};
 pub use clock::{SequentialIds, StepClock};
 pub use data::MemoryDataSnapshot;
 pub use egress::MemoryEgress;
