@@ -820,7 +820,7 @@ fn renamed_pack_is_a_violation() {
 
 /// A loose object reads at the path of its own id and is refused at any
 /// other: the same file under the later commit's id names that commit
-/// without holding it. `fsck --strict` refuses it first, as a hash-path
+/// without holding it. `fsck` refuses it first, as a hash-path
 /// mismatch; the reader's own hash check stays behind it.
 #[test]
 fn loose_object_lies_at_its_own_id() {
@@ -1628,4 +1628,42 @@ fn loose_object_with_trailing_bytes_is_a_violation() {
             .is_err_and(|e| e.starts_with("a malformed loose object")),
         "{got:?}"
     );
+}
+
+/// An honest old loose tree with a zero-padded mode (`040000`, as old
+/// repositories hold) reads: the reader's `fsck` is not `--strict`, which
+/// would refuse it (review run 3 of #378).
+#[test]
+fn loose_tree_with_a_zero_padded_mode_reads() {
+    let tmp = TempDir::new("history-padded-mode");
+    let (source, base) = contract_source(&tmp);
+    let sub = fgit(&source.dir, &["rev-parse", &format!("{base}:src")]);
+    let raw: Vec<u8> = (0..sub.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&sub[i..i + 2], 16).expect("hex"))
+        .collect();
+    let tree = [b"040000 src\0".as_slice(), &raw].concat();
+    let id = String::from_utf8(piped(
+        &source.dir,
+        &["hash-object", "--literally", "-t", "tree", "-w", "--stdin"],
+        &tree,
+        &[],
+    ))
+    .expect("an id");
+    let id = id.trim();
+    let file = std::fs::read(
+        source
+            .dir
+            .join(".git/objects")
+            .join(&id[..2])
+            .join(&id[2..]),
+    )
+    .expect("the loose tree");
+    let git = cli(&tmp);
+    let c = git.fetch_base(&source.url(), &sha(&base)).expect("fetch");
+    let own = git.snapshot(&c).expect("snapshot");
+    let at = format!(".git/objects/{}/{}", &id[..2], &id[2..]);
+    let read = read_snapshot_git(tmp.path(), &edit(&own, &tpath(&at), Some(&file)))
+        .expect("an old tree with a zero-padded mode reads");
+    assert_eq!(read.objects[id], (String::from("tree"), tree));
 }

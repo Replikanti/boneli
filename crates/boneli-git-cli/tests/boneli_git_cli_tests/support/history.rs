@@ -176,9 +176,9 @@ enum Entry {
 /// nothing, a pack must be named after the hash in its own trailer and
 /// come with its index, and a given index must be the one `index-pack`
 /// writes; a pack and its index are one container of the objects
-/// `verify-pack` lists. A loose object must pass `git fsck --strict` (no
-/// bytes after its stream, a header that fits its content), must lie at
-/// the path of its own id and is a container alone. Ids in other metadata
+/// `verify-pack` lists. A loose object must pass `git fsck` (no bytes
+/// after its stream, no file under another id's path), must lie at the
+/// path of its own id and is a container alone. Ids in other metadata
 /// are every run of hex digits of the object format's length; the index
 /// and the other entries are left to the clause, which compares them byte
 /// for byte. Any other metadata entry, one that is not a file, and
@@ -281,17 +281,18 @@ fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
     }
     // Git reads a loose object up to the end of its zlib stream and ignores
     // what follows, so a loose file could carry any bytes past it (a pack
-    // of a later commit, say) that no object shows. `fsck --strict` refuses
-    // trailing bytes, a header whose type or size disagrees with the
-    // content, and any object it cannot unpack; it runs before the packs
-    // are indexed, so it judges the loose objects alone (review run 2 of
-    // #378).
+    // of a later commit, say) that no object shows. `fsck` refuses trailing
+    // bytes, a file under another id's path and any object it cannot
+    // unpack; it runs before the packs are indexed, so it judges the loose
+    // objects alone (review run 2 of #378). Not `--strict`, which would
+    // also refuse honest old objects such as a tree with zero-padded modes
+    // (review run 3). What a file hides inside its stream is not seen
+    // (ADR-100, Consequences).
     if !loose.is_empty() {
         git(
             &repo,
             &[
                 OsStr::new("fsck"),
-                OsStr::new("--strict"),
                 OsStr::new("--no-dangling"),
                 OsStr::new("--no-progress"),
             ],
@@ -369,7 +370,10 @@ fn read_into(dir: &Path, snapshot: &[u8]) -> Result<SnapshotGit, String> {
         let hashed = git(
             &repo,
             &[
+                // `--literally`: the id only, without the object checks
+                // that refuse honest old objects (review run 3 of #378).
                 OsStr::new("hash-object"),
+                OsStr::new("--literally"),
                 OsStr::new("-t"),
                 OsStr::new(kind),
                 OsStr::new("--stdin"),

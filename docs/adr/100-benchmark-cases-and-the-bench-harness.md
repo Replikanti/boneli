@@ -190,14 +190,20 @@ adapter is bound to it:
   a given index must be byte for byte the one `index-pack` writes under
   the same name; a pack and its index are one container of the objects
   `verify-pack -v` lists; a loose object is copied, must pass `git fsck
-  --strict` before any pack is indexed (git reads a loose object up to
-  the end of its zlib stream and ignores what follows, so without the
+  --no-dangling` before any pack is indexed (git reads a loose object up
+  to the end of its zlib stream and ignores what follows, so without the
   check a loose file could carry a later commit's pack after its stream
-  that no object shows; fsck refuses trailing bytes, a header whose type
-  or size disagrees with the content and a file under another id's
-  path), must lie at the path of its own id and is a container alone; a
-  pack cannot carry such bytes, because `index-pack` refuses junk after
-  its trailer; every object is read with
+  that no object shows; fsck refuses bytes after the stream and a file
+  under another id's path), must lie at the path of its own id and is a
+  container alone; `index-pack` likewise refuses bytes after a pack's
+  trailer. Not `fsck --strict`, which also refuses honest old objects
+  such as a tree with zero-padded modes, which plain fsck accepts with a
+  warning (`loose_tree_with_a_zero_padded_mode_reads`). These checks see
+  only bytes outside the compressed streams: what a stream carries
+  inside, such as the padding bits of empty stored deflate blocks, which
+  inflate skips, passes `fsck`, `index-pack --strict` and `cat-file`
+  alike (review run 3 of #378), and stays on trust (Consequences);
+  every object is read with
   `cat-file --batch-all-objects --batch`; every run of hex digits of the
   format's length in `HEAD`, `config`, `shallow`, `packed-refs` and refs
   counts as a named id; these entries and the index are left to the
@@ -700,11 +706,19 @@ peak of 265 to 266 MiB.
   clause), and that the hook reports each container it names truly: that
   the objects it lists are what the container's entries hold, and that
   those entries hold nothing else beyond data about the same objects (a
-  pack's index, a name after the pack's own trailer). `GitCli`'s hook
-  holds the second part for what it reads: a pack with bytes after its
+  pack's index, a name after the pack's own trailer). In particular,
+  what a container entry holds inside its compressed streams is taken on
+  trust: a pack or a loose object whose deflate stream carries extra
+  bytes that inflate skips (the padding bits of empty stored blocks)
+  holds the same objects to git, and neither the clause nor `GitCli`'s
+  hook sees those bytes. Writing them takes a deliberate encoder, an
+  adversarial adapter or a remote whose pack a fetch keeps verbatim; no
+  leftover of an earlier fetch produces them, and `GitCli`'s packs come
+  from git's own writer and it writes no loose objects. `GitCli`'s hook
+  catches only bytes outside the streams: a pack with bytes after its
   trailer fails `index-pack`, an index must be the one `index-pack`
-  writes, and a loose object must pass `git fsck --strict`, which
-  refuses bytes after its stream (review run 2 of #378). A hook that lists
+  writes, and a loose object with bytes after its stream fails `git
+  fsck` (review runs 2 and 3 of #378). A hook that lists
   the wrong objects for a container inside a store, or that counts into
   a container a store entry holding more and also refuses to read the
   container without that entry, is not caught. Everything else is
@@ -743,7 +757,9 @@ peak of 265 to 266 MiB.
   `loose_object_lies_at_its_own_id` (object file names), and
   `loose_object_with_trailing_bytes_is_a_violation` (a later commit's
   pack after a loose object's stream, in the base snapshot only, and a
-  truncated loose object, both refused). The regression
+  truncated loose object, both refused) and
+  `loose_tree_with_a_zero_padded_mode_reads` (an honest old object is
+  not refused). The regression
   mutant `SnapshotIndexNamesLater` (an index naming the later commit,
   which no hook reports) dies at `same-as-base-only`. The hook is the
   adapter's own test code, as `Tripwire` and `Remote` are.

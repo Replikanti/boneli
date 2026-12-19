@@ -3276,8 +3276,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   store) are `fixture:` violations, so no hook can name the index a
   container. `boneli-git-cli`'s test reader names a pack with its index
   as one container, refuses a pack without its index, and refuses a
-  loose object that fails `git fsck --strict` (bytes after its zlib
-  stream, a header that does not fit). New regression mutant
+  loose object that fails `git fsck` (bytes after its zlib stream, a
+  file under another id's path); what a container holds inside its
+  compressed streams stays on trust (ADR-100, Consequences). New regression mutant
   `SnapshotIndexNamesLater` (an index no hook reports) dies at
   `same-as-base-only`; the table stays at 184 clauses and 255 mutant
   cases.
