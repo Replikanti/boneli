@@ -3877,16 +3877,16 @@
    "title": "Git contract: the snapshot clause compares base metadata itself instead of trusting the hook's file list",
    "epic": 25,
    "order": 152,
-   "state": "pr-review",
-   "owner": "27d3b594",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 378,
    "note": "PR #378 open",
-   "updated_at": "2026-12-19T05:06:02+00:00",
+   "updated_at": "2026-12-19T12:54:44+00:00",
    "priority": "P3",
    "size": "medium",
    "deps": [],
@@ -3993,33 +3993,55 @@
     "debugger"
    ],
    "manual": false
+  },
+  {
+   "issue": 382,
+   "title": "Per-fix probe: resolve external tsconfig bases by the lockfile, not the manifest alone",
+   "epic": null,
+   "order": 157,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-19T12:54:51+00:00",
+   "priority": "P2",
+   "size": "medium",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "debugger"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 381,
+   "title": "Git contract: refuse hidden bits inside container streams",
+   "epic": null,
+   "order": 158,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-19T12:54:51+00:00",
+   "priority": "P?",
+   "size": "?",
+   "deps": [],
+   "xdeps": [],
+   "areas": [],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-18T16:05:49+00:00",
-   "issue": 356,
-   "from": "pr-review",
-   "to": "done",
-   "by": "0bad74a3",
-   "note": null
-  },
-  {
-   "at": "2026-12-18T16:06:54+00:00",
-   "issue": 347,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "eaaa69cc",
-   "note": null
-  },
-  {
-   "at": "2026-12-18T16:26:23+00:00",
-   "issue": 16,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "aaca5fc2",
-   "note": null
-  },
   {
    "at": "2026-12-18T16:38:18+00:00",
    "issue": 32,
@@ -4395,6 +4417,30 @@
    "to": "pr-review",
    "by": "cd2ea30c",
    "note": "PR 5 #369 review run 2 + QA recheck"
+  },
+  {
+   "at": "2026-12-19T12:54:44+00:00",
+   "issue": 368,
+   "from": "pr-review",
+   "to": "done",
+   "by": "27d3b594",
+   "note": null
+  },
+  {
+   "at": "2026-12-19T12:54:51+00:00",
+   "issue": 382,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-19T12:54:51+00:00",
+   "issue": 381,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -4423,13 +4469,14 @@
   354,
   359,
   360,
-  368,
   373,
   374,
-  375
+  375,
+  381,
+  382
  ],
  "xopen": [],
- "updated_at": "2026-12-19T12:18:50+00:00",
+ "updated_at": "2026-12-19T12:54:51+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
