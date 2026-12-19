@@ -458,10 +458,12 @@ finding at all:
   an editor shows it: D4 keeps the line with the mark written `U+FEFF`
   at its start, so only a quote that writes the mark that way matches
   it.
-- A line of a UTF-16 file: text of ASCII in UTF-16 is valid UTF-8, each
-  character followed by a NUL byte, so D4 keeps the line with its NUL
+- A line of a UTF-16 file: text of ASCII in UTF-16 is valid UTF-8 with a
+  NUL byte beside each character, so D4 keeps the line with its NUL
   bytes, and only a text that holds them, which L1 refuses, could match
-  it.
+  it. The first line of a file that starts with a UTF-16 byte-order mark
+  holds bytes that are not valid UTF-8 and is dropped, like the Latin-1
+  line above.
 - A fix commit's id written with fewer than 7 characters (`abc123`; git
   takes 4 or more where they are unique) or split so that no piece is a
   run of 7 hex digits (`abc12 34def`).
