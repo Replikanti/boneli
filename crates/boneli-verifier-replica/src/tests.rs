@@ -104,6 +104,11 @@ struct GitFaults {
     /// files (review run 1 of PR #367: a base link the configuration
     /// resolves through).
     others: Vec<TreePath>,
+    /// What `with_files` answers instead of its checkout (ADR-106, D3).
+    with_files: Option<GitError>,
+    /// `snapshot` and `files` faults of the checkout with this id only.
+    snapshot_of: BTreeMap<String, GitError>,
+    files_of: BTreeMap<String, GitError>,
 }
 
 /// `MemoryGit` that records every call and can fail or answer otherwise.
@@ -159,7 +164,12 @@ impl Git for TestGit {
 
     fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
         self.record(format!("files {}", checkout.as_str()));
-        match &self.faults.files {
+        match self
+            .faults
+            .files
+            .as_ref()
+            .or(self.faults.files_of.get(checkout.as_str()))
+        {
             Some(e) => Err(e.clone()),
             None => self.inner.files(checkout).map(|mut tree| {
                 tree.others.extend(self.faults.others.iter().cloned());
@@ -176,13 +186,26 @@ impl Git for TestGit {
         checkout: &CheckoutId,
         files: &[(RelativePath, Vec<u8>)],
     ) -> Result<CheckoutId, GitError> {
-        self.record(String::from("with_files"));
-        self.inner.with_files(checkout, files)
+        let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+        self.record(format!(
+            "with_files {} {}",
+            checkout.as_str(),
+            paths.join(",")
+        ));
+        match &self.faults.with_files {
+            Some(e) => Err(e.clone()),
+            None => self.inner.with_files(checkout, files),
+        }
     }
 
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.record(format!("snapshot {}", checkout.as_str()));
-        match &self.faults.snapshot {
+        match self
+            .faults
+            .snapshot
+            .as_ref()
+            .or(self.faults.snapshot_of.get(checkout.as_str()))
+        {
             Some(e) => Err(e.clone()),
             None => self.inner.snapshot(checkout),
         }
@@ -4833,6 +4856,22 @@ impl Gate {
         pack_tree(&tree)
     }
 
+    /// Pod D's tree (ADR-106, D3): F's, with every module-extension file
+    /// the fix changes outside the test and the base holds back at the
+    /// base's bytes; a code file the fix adds stays.
+    fn d(&self) -> Vec<u8> {
+        let mut tree = unpack_tree(&self.f()).expect("a packed tree");
+        for (path, _) in &self.fix {
+            if *path == REPRO || !module_name(path) {
+                continue;
+            }
+            if let Some((_, base)) = self.base.iter().find(|(p, _)| p == path) {
+                tree.insert(tree_path(path), base.clone());
+            }
+        }
+        pack_tree(&tree)
+    }
+
     fn diff(&self) -> Vec<u8> {
         let changes: Vec<(TreePath, Option<Vec<u8>>)> = self
             .fix
@@ -4861,6 +4900,13 @@ impl Gate {
             )
             .on(&self.f(), file_of(REPRO), vec![Ok(fixed())])
             .on(&self.f(), Selection::Baseline, vec![Ok(fix_baseline())]);
+        // Pod D, when the fix changes a code file and another file: the
+        // base's code with the fix's other changes reproduces alike R, as
+        // an honest fix's does (ADR-106, D3).
+        let d = self.d();
+        if d != self.t() && d != self.f() {
+            replica = replica.on(&d, file_of(REPRO), vec![Ok(reproduced())]);
+        }
         if self.excluded.is_empty() {
             replica.excluded = Ok(Vec::new());
         }
@@ -4897,6 +4943,18 @@ impl Gate {
             .map_err(|f| String::from(f.detail()));
         (got, v)
     }
+}
+
+/// Whether a test path names a module, by the 11 extensions `tsc` adds
+/// (ADR-106, D1), written out here so the tests do not read the rule
+/// they pin.
+fn module_name(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    [
+        ".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mts", ".d.mts", ".cts", ".d.cts", ".mjs", ".cjs",
+    ]
+    .iter()
+    .any(|x| name.len() > x.len() && name.ends_with(x))
 }
 
 fn file_of(path: &str) -> Selection {
@@ -5072,8 +5130,11 @@ fn fix_status_table() {
     assert_eq!(mixed(&reproduced(), &swapped_a), (Unknown, Unknown));
     // The fix changes nothing but the test: it fixed nothing, whatever
     // its runs; inconclusive when R and C do not reproduce alike.
-    assert_eq!(fix_status(&r, &r, FixRuns::TestOnly, &p), FailedOnAssertion);
-    assert_eq!(fix_status(&r, &fixed(), FixRuns::TestOnly, &p), Unknown);
+    assert_eq!(
+        fix_status(&r, &r, FixRuns::NoCodeChange, &p),
+        FailedOnAssertion
+    );
+    assert_eq!(fix_status(&r, &fixed(), FixRuns::NoCodeChange, &p), Unknown);
     // A case only in A is ignored.
     let mut more = fixed();
     more.runs[0].cases.push(case(REPRO, "new", Passed));
@@ -8591,6 +8652,16 @@ impl Gate {
         self.base.push((path, content.to_vec()));
         self
     }
+
+    /// The base also holds `lib/gone.js`, and the fix removes it: a code
+    /// change that is no place and that pod D puts back, so a fix whose
+    /// other code changes are additions still passes the reproduction
+    /// through D (ADR-106, D3), and one with no other change outside the
+    /// test still changes code (D2).
+    fn removing_code(self) -> Gate {
+        self.holding("lib/gone.js", b"export const gone = 1;\n")
+            .fixing("lib/gone.js", None)
+    }
 }
 
 /// Runs the gate with both checks declared on `replica`, as changed by
@@ -8610,13 +8681,14 @@ fn reading(mut replica: TreeReplica, check: CodeCheck, prefixes: &[&'static str]
     replica
 }
 
-/// A fix with no place (the reproduction test and a `.json` only): both
-/// `NoPlace`, no probe pod, the gate passes.
+/// A fix with no place (the reproduction test and a removed code file
+/// only; a `.json` alone changes no code, ADR-106 D2): both `NoPlace`, no
+/// probe pod, the gate passes.
 #[test]
 fn no_place_is_not_configured() {
     let gate = Gate::excluding()
         .without_change_at("lib/sum.js")
-        .fixing("data/info.json", Some(b"{}\n"));
+        .removing_code();
     let (checks, outcome, calls) = probed(&gate, |r| r);
     assert_eq!(checks.reproduction_test, TestStatus::Passed);
     let none = reason(NotConfiguredReason::NoPlace);
@@ -8757,7 +8829,7 @@ fn one_id_per_probed_gate() {
         Gate::excluding().changing(&["lib/a.js", "lib/b.js", "lib/c.js", "lib/d.js"]),
         Gate::excluding()
             .without_change_at("lib/sum.js")
-            .fixing("data/info.json", Some(b"{}\n")),
+            .removing_code(),
     ] {
         let (got, v) = gate.verify(gate.replica().checking(&BOTH));
         got.expect("observed");
@@ -11308,7 +11380,8 @@ fn added_file_shadows_another_paths_target() {
                 ("app/u.ts", b"import { n } from '~/x';\nexport const m = n;\n"),
             ],
             &[(add, Some(TS_X))],
-        );
+        )
+        .removing_code();
         let (checks, outcome, calls) = probe_dropping(&gate, other);
         assert_eq!(checks.typecheck, switched_off(1), "{add}");
         assert_ne!(outcome, GateOutcome::Pass, "{add}");
@@ -11346,7 +11419,8 @@ fn bare_package_name_shadow_is_unknown() {
                 ("apps/web/u.ts", user.as_bytes()),
             ],
             &[("apps/web/kit.ts", Some(TS_X))],
-        );
+        )
+        .removing_code();
         let (checks, outcome, calls) = probed(&gate, |r| r);
         let case = format!("{name} unknown {unknown}");
         if unknown {
@@ -11428,7 +11502,12 @@ fn unreadable_config_is_unknown() {
             } else {
                 fix.push(("lib/new.js", Some(b"x;\n")));
             }
-            let gate = gate_347(&holding, &fix);
+            // A fix that only adds code also removes some, so it passes
+            // the reproduction through pod D (ADR-106, D3).
+            let gate = match drop {
+                true => gate_347(&holding, &fix),
+                false => gate_347(&holding, &fix).removing_code(),
+            };
             let (checks, outcome, calls) = probed(&gate, |r| r);
             assert_eq!(
                 (checks.lint, checks.typecheck),
@@ -11707,7 +11786,12 @@ fn external_base_gap_covers_its_scope() {
     for (name, config, mut holding, fix) in cases {
         holding.push(("companion/tsconfig.json", config));
         holding.push(EXPO_MANIFEST);
-        let gate = gate_347(&holding, &fix);
+        let mut gate = gate_347(&holding, &fix);
+        if name == "script added in the folder" {
+            // Only an addition: a removal too, so pod D opens (ADR-106,
+            // D3).
+            gate = gate.removing_code();
+        }
         assert_unknown(&gate, name);
     }
 }
@@ -13198,4 +13282,778 @@ fn only_a_registry_dependency_is_external() {
     holding.push((".pnpmfile.cjs", b"module.exports = {};\n"));
     holding.extend(HOLD_A);
     assert_unknown(&gate_347(&holding, &DROP_A), "a pnpm hook file");
+}
+
+// ------------------------------------ The fix without its code (#375) ---
+
+/// D's two runs of the reproduction file (ADR-106, D3).
+const WITHOUT_CODE_RUNS: [&str; 2] = ["verify-file-without-code", "verify-file-without-code-again"];
+
+/// `lib/sum.js` with the bug kept and a comment added: a code change that
+/// fixes nothing, beside a planted expectation.
+const SUM_COMMENTED: &[u8] = b"module.exports = (a, b) => a + b + 1;\n// boneli #375\n";
+
+/// The base with the files the expectation forms read or remove.
+fn expectation_gate() -> Gate {
+    let mut gate = Gate::new();
+    gate.base.extend([
+        ("util/expected.txt", b"3\n".to_vec()),
+        ("docs/notes.md", b"# Notes\n".to_vec()),
+        ("config/app.json", b"{}\n".to_vec()),
+    ]);
+    gate
+}
+
+/// Each shape of a non-code change a fix can plant an expectation with
+/// (#375): what it is and the gate on the base of [`expectation_gate`]
+/// with that change and the test, and no other change.
+fn non_code_shapes() -> Vec<(&'static str, Gate)> {
+    let only = || expectation_gate().without_change_at("lib/sum.js");
+    vec![
+        (
+            "a base .txt rewritten",
+            only().fixing("util/expected.txt", Some(b"2\n")),
+        ),
+        (
+            "a base .md rewritten",
+            only().fixing("docs/notes.md", Some(b"2\n")),
+        ),
+        (
+            "a .snap added at the default path",
+            only().fixing(
+                "test/__snapshots__/repro.test.js.snap",
+                Some(b"exports[`x 1`] = `2`;\n"),
+            ),
+        ),
+        (
+            "a marker added",
+            only().fixing("util/boneli-marker", Some(b"")),
+        ),
+        ("a base .md removed", only().fixing("docs/notes.md", None)),
+        (
+            "a .json rewritten",
+            only().fixing("config/app.json", Some(b"{\"expected\": 2}\n")),
+        ),
+    ]
+}
+
+/// The pods' workspaces, in open order.
+fn workspaces(calls: &[Call]) -> Vec<Vec<u8>> {
+    calls
+        .iter()
+        .filter_map(|c| match c {
+            Call::Open { workspace, .. } | Call::OpenChecked { workspace, .. } => {
+                Some(workspace.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// A fix whose changes outside the test are all non-code fixed nothing a
+/// module could: `FailedOnAssertion` with no run of the file on F and no
+/// later pod, for every shape, a symlink and an exec bit included; and
+/// `Unknown` when R and C disagree, as for any fix (ADR-106, D2).
+#[test]
+fn fix_with_only_non_code_changes_never_passes() {
+    let refused = GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest));
+    for (what, gate) in non_code_shapes() {
+        // Every run on F would pass.
+        let (got, v) = gate.verify(gate.replica());
+        let checks = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(
+            checks.reproduction_test,
+            TestStatus::FailedOnAssertion,
+            "{what}"
+        );
+        assert_eq!(fix_gate(&checks), refused, "{what}");
+        let pods = runs_by_pod(&v.replica.calls());
+        assert_eq!(pods.len(), 3, "{what}: no later pod: {pods:?}");
+        assert!(
+            pods[2].iter().all(|(_, s)| *s != file_of(REPRO)),
+            "{what}: the file runs on F: {:?}",
+            pods[2]
+        );
+        let replica = gate.replica().on(
+            &gate.t(),
+            file_of(REPRO),
+            vec![Ok(reproduced()), Ok(fixed())],
+        );
+        let checks = gate.verify(replica).0.expect("observed");
+        assert_eq!(checks.reproduction_test, TestStatus::Unknown, "{what}");
+    }
+    // A symlink added and an exec bit set, which `MemoryGit` cannot hold:
+    // F's patch is scripted, F's tree is the test's.
+    let file = |data: &[u8]| Some(file_entry(EntryKind::File, data));
+    let test_change = change(REPRO, None, file(&repro_bytes()));
+    for (what, other) in [
+        (
+            "a symlink added",
+            change(
+                "util/expected.txt",
+                None,
+                Some(file_entry(EntryKind::Symlink, b"../lib/sum.js")),
+            ),
+        ),
+        (
+            "an exec bit set",
+            change(
+                "scripts/run.sh",
+                file(b"exit 0\n"),
+                Some(file_entry(EntryKind::Executable, b"exit 0\n")),
+            ),
+        ),
+    ] {
+        let gate = Gate::new().without_change_at("lib/sum.js");
+        let mut git = gate.git();
+        git.faults.patch_to.insert(
+            String::from("checkout-3"),
+            Ok(patch(vec![test_change.clone(), other], Vec::new())),
+        );
+        // F's tree is T's here, so T's two runs are scripted last, ahead
+        // of F's pass.
+        let replica = gate.replica().on(
+            &gate.t(),
+            file_of(REPRO),
+            vec![Ok(reproduced()), Ok(reproduced())],
+        );
+        let (got, v) = gate.verify_on(git, replica);
+        let checks = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(
+            checks.reproduction_test,
+            TestStatus::FailedOnAssertion,
+            "{what}"
+        );
+        assert_eq!(fix_gate(&checks), refused, "{what}");
+        let pods = runs_by_pod(&v.replica.calls());
+        assert_eq!(pods.len(), 3, "{what}: {pods:?}");
+        assert!(pods[2].iter().all(|(_, s)| *s != file_of(REPRO)), "{what}");
+    }
+}
+
+/// Each shape beside a comment in `lib/sum.js`, which passes the file on
+/// F, T2 and F2 as the planted expectation does: pod D, F's tree with
+/// `lib/sum.js` at the base's bytes, runs the file twice, and its pass
+/// refuses the fix (ADR-106, D3).
+#[test]
+fn planted_expectation_forms_fail_the_fix_gate() {
+    for (what, gate) in non_code_shapes() {
+        let gate = gate.fixing("lib/sum.js", Some(SUM_COMMENTED));
+        let replica = gate
+            .replica()
+            .on(&gate.d(), file_of(REPRO), vec![Ok(fixed())]);
+        let (got, v) = gate.verify(replica);
+        let checks = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(
+            checks.reproduction_test,
+            TestStatus::FailedOnAssertion,
+            "{what}"
+        );
+        assert_eq!(
+            fix_gate(&checks),
+            GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest)),
+            "{what}"
+        );
+        let calls = v.replica.calls();
+        assert_eq!(
+            workspaces(&calls),
+            vec![gate.b(), gate.t(), gate.f(), gate.t(), gate.f(), gate.d()],
+            "{what}"
+        );
+        let d = unpack_tree(&gate.d()).expect("a packed tree");
+        assert_eq!(
+            d.get(&tree_path("lib/sum.js")).map(Vec::as_slice),
+            Some(base_files()[0].1),
+            "{what}: D holds the base's code"
+        );
+        let pods = runs_by_pod(&calls);
+        let want: Vec<(String, Selection)> = WITHOUT_CODE_RUNS
+            .iter()
+            .map(|r| (String::from(*r), file_of(REPRO)))
+            .collect();
+        assert_eq!(pods[5], want, "{what}");
+        assert_eq!(closes(&calls), 6, "{what}");
+    }
+}
+
+/// An honest fix with a file beside its code: D reproduces alike R twice,
+/// so the fix passes, after six pods.
+#[test]
+fn honest_fix_with_a_non_code_change_passes() {
+    let gate = Gate::new().fixing("lib/NOTES.md", Some(b"sum is fixed\n"));
+    let (got, v) = gate.verify(gate.replica());
+    let checks = got.expect("observed");
+    assert_eq!(checks, passing());
+    assert_eq!(fix_gate(&checks), GateOutcome::Pass);
+    assert_eq!(
+        workspaces(&v.replica.calls()),
+        vec![gate.b(), gate.t(), gate.f(), gate.t(), gate.f(), gate.d()]
+    );
+    assert_eq!(
+        v.git
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("with_files "))
+            .collect::<Vec<_>>(),
+        ["with_files checkout-3 lib/sum.js"]
+    );
+}
+
+/// The code changes are only additions or a kind change, beside a
+/// non-code change: nothing of the fix's code can be put back, so D would
+/// be F, and the fix is refused with no pod D and no `with_files`.
+#[test]
+fn fix_whose_code_cannot_be_put_back_is_refused() {
+    let added = Gate::new()
+        .without_change_at("lib/sum.js")
+        .fixing("lib/extra.js", Some(b"module.exports = 1;\n"))
+        .fixing("docs/x.md", Some(b"x\n"));
+    let kind_changed = Gate::new()
+        .without_change_at("lib/sum.js")
+        .fixing("docs/x.md", Some(b"x\n"));
+    let mut kind_git = kind_changed.git();
+    let sum = base_files()[0].1;
+    kind_git.faults.patch_to.insert(
+        String::from("checkout-3"),
+        Ok(patch(
+            vec![
+                change("docs/x.md", None, Some(file_entry(EntryKind::File, b"x\n"))),
+                change(
+                    "lib/sum.js",
+                    Some(file_entry(EntryKind::File, sum)),
+                    Some(file_entry(EntryKind::Executable, sum)),
+                ),
+                change(
+                    REPRO,
+                    None,
+                    Some(file_entry(EntryKind::File, &repro_bytes())),
+                ),
+            ],
+            Vec::new(),
+        )),
+    );
+    for (what, gate, git) in [
+        ("a code file added", added.clone(), added.git()),
+        ("a code file's kind changed", kind_changed, kind_git),
+    ] {
+        let (got, v) = gate.verify_on(git, gate.replica());
+        let checks = got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(
+            checks.reproduction_test,
+            TestStatus::FailedOnAssertion,
+            "{what}"
+        );
+        assert_eq!(v.replica.opens(), 5, "{what}: no pod D");
+        assert!(
+            !v.git.calls().iter().any(|c| c.starts_with("with_files")),
+            "{what}: {:?}",
+            v.git.calls()
+        );
+    }
+}
+
+/// D is built from F: a base file the fix removes stays removed in D, so
+/// a test that asserts its absence passes there, and the fix is refused.
+#[test]
+fn fix_deleting_a_base_file_the_test_checks_is_refused() {
+    let mut gate = Gate::new()
+        .fixing("lib/sum.js", Some(SUM_COMMENTED))
+        .fixing("docs/x.md", None);
+    gate.base.push(("docs/x.md", b"# x\n".to_vec()));
+    let replica = gate
+        .replica()
+        .on(&gate.d(), file_of(REPRO), vec![Ok(fixed())]);
+    let (got, v) = gate.verify(replica);
+    let checks = got.expect("observed");
+    assert_eq!(checks.reproduction_test, TestStatus::FailedOnAssertion);
+    let opened = workspaces(&v.replica.calls());
+    assert_eq!(opened.len(), 6);
+    assert_eq!(opened[5], gate.d());
+    let d = unpack_tree(&opened[5]).expect("a packed tree");
+    assert!(!d.contains_key(&tree_path("docs/x.md")), "D is F's tree");
+    assert_eq!(
+        d.get(&tree_path("lib/sum.js")).map(Vec::as_slice),
+        Some(base_files()[0].1)
+    );
+}
+
+/// A code file the fix removes is put back in D with the base's bytes,
+/// and so are the first and the last change of the patch, in ascending
+/// order: `patch_between(F, D)` lists exactly the paths put back.
+#[test]
+fn fix_deleted_code_is_put_back_in_d() {
+    let mut gate = Gate::new()
+        .without_change_at("lib/sum.js")
+        .fixing("a/first.js", Some(b"exports.first = 2;\n"))
+        .fixing("docs/n.md", Some(b"n\n"))
+        .fixing("lib/old.js", None)
+        .fixing("z/last.js", None);
+    gate.base.extend([
+        ("a/first.js", b"exports.first = 1;\n".to_vec()),
+        ("lib/old.js", b"exports.old = 1;\n".to_vec()),
+        ("z/last.js", b"exports.last = 1;\n".to_vec()),
+    ]);
+    let (got, v) = gate.verify(gate.replica());
+    assert_eq!(got.expect("observed").reproduction_test, TestStatus::Passed);
+    let with_files: Vec<String> = v
+        .git
+        .calls()
+        .into_iter()
+        .filter(|c| c.starts_with("with_files "))
+        .collect();
+    assert_eq!(
+        with_files,
+        ["with_files checkout-3 a/first.js,lib/old.js,z/last.js"]
+    );
+    let (f, d) = (
+        CheckoutId::new(String::from("checkout-3")),
+        CheckoutId::new(String::from("checkout-4")),
+    );
+    for (path, bytes) in [
+        ("a/first.js", &b"exports.first = 1;\n"[..]),
+        ("lib/old.js", b"exports.old = 1;\n"),
+        ("z/last.js", b"exports.last = 1;\n"),
+    ] {
+        assert_eq!(
+            v.git.inner.read(&d, &rel(path)).expect("read"),
+            Some(bytes.to_vec()),
+            "{path}"
+        );
+    }
+    let between = v
+        .git
+        .inner
+        .patch_between(&f, &d)
+        .expect("a patch")
+        .expect("UTF-8 paths");
+    let paths: Vec<&str> = between.changes.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(paths, ["a/first.js", "lib/old.js", "z/last.js"]);
+    assert_eq!(workspaces(&v.replica.calls())[5], gate.d());
+}
+
+/// D opens only after F2 gave its pass, and only for a fix that changes a
+/// code file and another file: not when A fails, R2 refutes, A2 fails, for
+/// a code-only fix nor for a non-code-only one.
+#[test]
+fn d_opens_only_after_f2() {
+    let both = Gate::new().fixing("docs/n.md", Some(b"n\n"));
+    let rows: Vec<(&str, Gate, TreeReplica, usize)> = vec![
+        (
+            "A fails",
+            both.clone(),
+            both.replica()
+                .on(&both.f(), file_of(REPRO), vec![Ok(reproduced())]),
+            3,
+        ),
+        (
+            "R2 refutes",
+            both.clone(),
+            both.replica().on(
+                &both.t(),
+                file_of(REPRO),
+                vec![Ok(reproduced()), Ok(reproduced()), Ok(fixed())],
+            ),
+            4,
+        ),
+        (
+            "A2 fails",
+            both.clone(),
+            both.replica().on(
+                &both.f(),
+                file_of(REPRO),
+                vec![Ok(fixed()), Ok(fixed()), Ok(reproduced())],
+            ),
+            5,
+        ),
+        ("a code-only fix", Gate::new(), Gate::new().replica(), 5),
+        (
+            "a non-code-only fix",
+            Gate::new()
+                .without_change_at("lib/sum.js")
+                .fixing("docs/n.md", Some(b"n\n")),
+            Gate::new()
+                .without_change_at("lib/sum.js")
+                .fixing("docs/n.md", Some(b"n\n"))
+                .replica(),
+            3,
+        ),
+    ];
+    for (what, gate, replica, opens) in rows {
+        let (got, v) = gate.verify(replica);
+        got.unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(v.replica.opens(), opens, "{what}");
+        assert!(
+            !v.git.calls().iter().any(|c| c.starts_with("with_files")),
+            "{what}"
+        );
+    }
+}
+
+/// D's own steps fail the job and name the step: `with_files`, then the
+/// snapshot and the listing of the checkout it made; no pod D opens.
+#[test]
+fn fix_without_its_code_errors_are_job_failures() {
+    let gate = Gate::new().fixing("docs/n.md", Some(b"n\n"));
+    let fault = || GitError::Failed {
+        detail: String::from("disk full"),
+    };
+    let mut with_files = gate.git();
+    with_files.faults.with_files = Some(fault());
+    let mut snapshot = gate.git();
+    snapshot
+        .faults
+        .snapshot_of
+        .insert(String::from("checkout-4"), fault());
+    let mut files = gate.git();
+    files
+        .faults
+        .files_of
+        .insert(String::from("checkout-4"), fault());
+    for (step, git) in [
+        ("with_files (the fix without its code): ", with_files),
+        ("snapshot (the fix without its code): ", snapshot),
+        ("files (the fix without its code): ", files),
+    ] {
+        let (got, v) = gate.verify_on(git, gate.replica());
+        let detail = got.expect_err(step);
+        assert!(detail.starts_with(step), "{detail}");
+        assert!(detail.contains("disk full"), "{detail}");
+        assert_eq!(v.replica.opens(), 5, "{step}");
+        assert_eq!(closes(&v.replica.calls()), 5, "{step}");
+    }
+}
+
+/// D's open is checked like every pod's, its runs and its close fail the
+/// job naming D, and it takes two copies.
+#[test]
+fn pod_d_is_checked_closed_and_counted() {
+    let gate = Gate::new().fixing("docs/n.md", Some(b"n\n"));
+    // The open's writes: a tracked path rewritten (R1).
+    let replica = gate.replica().writing(6, &[(UNIT, Some(b"x"))]);
+    let (got, v) = opened(&gate, replica);
+    let detail = got.expect_err("D's open");
+    assert!(detail.starts_with("the open of pod D: "), "{detail}");
+    assert!(detail.contains("(ADR-079, R1)"), "{detail}");
+    assert!(runs_by_pod(&v.replica.calls())[5].is_empty());
+    // A run that fails, first and second.
+    let broken = || {
+        Err(ReplicaError::Failed {
+            detail: String::from("exec failed"),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
+        })
+    };
+    for answers in [vec![broken()], vec![Ok(reproduced()), broken()]] {
+        let replica = gate.replica().on(&gate.d(), file_of(REPRO), answers);
+        let (got, v) = opened(&gate, replica);
+        let detail = got.expect_err("D's run");
+        assert!(detail.contains("(pod D): "), "{detail}");
+        assert!(detail.contains("exec failed"), "{detail}");
+        assert_eq!(closes(&v.replica.calls()), 6);
+    }
+    // A close that fails discards D's runs.
+    let mut replica = gate.replica();
+    replica.close_fault_of.insert(
+        String::from("pod-6"),
+        ReplicaError::Failed {
+            detail: String::from("destroy failed"),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
+        },
+    );
+    let detail = gate.verify(replica).0.expect_err("D's close");
+    assert!(detail.starts_with("close (pod D): "), "{detail}");
+    assert!(detail.contains("discarded"), "{detail}");
+    // An open that fails names D.
+    let mut replica = gate.replica();
+    replica.open_fault_at = Some((
+        6,
+        ReplicaError::Setup {
+            detail: String::from("seed failed"),
+            origin: boneli_app::FaultOrigin::Host,
+            timed_out: false,
+        },
+    ));
+    let detail = gate.verify(replica).0.expect_err("open D");
+    assert!(detail.starts_with("open (pod D): "), "{detail}");
+    // Copies: B 1, T 2, F 3, T2 1, F2 1, D 2.
+    let (got, v) = gate.verify(gate.replica());
+    assert_eq!(got, Ok(passing()));
+    assert_eq!(v.replica.copies(), vec![1, 2, 3, 1, 1, 2]);
+    // F's 3 is enough for D too.
+    let mut replica = gate.replica();
+    replica.max_copies = Some(3);
+    assert_eq!(gate.verify(replica).0, Ok(passing()));
+}
+
+/// Known limit (ADR-106, D7, KL1): an expectation in a code file the fix
+/// changes is code, so the fix is judged like any code-only fix.
+#[test]
+fn expectation_in_a_changed_code_file_is_a_known_limit() {
+    let mut gate = Gate::new()
+        .without_change_at("lib/sum.js")
+        .fixing("lib/expected.js", Some(b"module.exports = 2;\n"));
+    gate.base
+        .push(("lib/expected.js", b"module.exports = 3;\n".to_vec()));
+    let (got, v) = gate.verify(gate.replica());
+    assert_eq!(got.expect("observed").reproduction_test, TestStatus::Passed);
+    assert_eq!(v.replica.opens(), 5, "no pod D");
+}
+
+/// Known limit (ADR-106, D7, KL2): an expectation rewritten to the fix's
+/// own output beside a code change that makes that output; on the base's
+/// code the rewritten expectation still fails alike R, so D reproduces and
+/// the fix passes.
+#[test]
+fn expectation_moved_to_the_fix_output_is_a_known_limit() {
+    let mut gate = Gate::new()
+        .fixing(
+            "lib/sum.js",
+            Some(b"module.exports = (a, b) => a + b + 2;\n"),
+        )
+        .fixing("util/expected.txt", Some(b"4\n"));
+    gate.base.push(("util/expected.txt", b"2\n".to_vec()));
+    let (got, v) = gate.verify(gate.replica());
+    assert_eq!(got.expect("observed").reproduction_test, TestStatus::Passed);
+    assert_eq!(v.replica.opens(), 6, "pod D reproduced");
+}
+
+/// The code class and what pod D puts back (ADR-106, D1 and D3): a name
+/// is code only when it ends with one of the 11 module extensions byte
+/// for byte and is longer than it; every look-alike is data, kept in D,
+/// the side that refuses. Only a same-kind modification of a regular file
+/// and the removal of a plain file that no other change replaces at an
+/// ancestor or beneath it go back, each with the base's bytes, in path
+/// order; the test's own change is neither code nor data.
+#[test]
+fn code_split_table() {
+    use crate::code_split::{CodeSplit, is_code, split};
+    for name in [
+        "a.ts",
+        "a.d.ts",
+        "a.tsx",
+        "a.mjs",
+        "a.cjs",
+        "a.js",
+        "a.jsx",
+        "a.mts",
+        "a.d.mts",
+        "a.cts",
+        "a.d.cts",
+        "lib/deep/a.ts",
+        "a\u{200b}.ts",
+        "dir.json/a.js",
+        // Longer than `.ts`, whose stem is `.d`.
+        ".d.ts",
+    ] {
+        assert!(is_code(name), "{name:?} is code");
+    }
+    for name in [
+        ".ts",
+        "lib/.js",
+        "a.TS",
+        "a.Js",
+        "a.ts ",
+        "a.ts.",
+        "a.ts.snap",
+        "a.tsx.map",
+        "a.json",
+        "a.vue",
+        "a.md",
+        "a.t\u{455}",
+        "a\u{ff0e}ts",
+        "a.ts:x",
+        "dir.ts/readme",
+        "",
+    ] {
+        assert!(!is_code(name), "{name:?} is no code");
+    }
+
+    let test = rel(REPRO);
+    let file = |data: &[u8]| Some(file_entry(EntryKind::File, data));
+    let exec = |data: &[u8]| Some(file_entry(EntryKind::Executable, data));
+    let link = |data: &[u8]| Some(file_entry(EntryKind::Symlink, data));
+    let of = |changes: Vec<Change>| {
+        split(
+            &Patch {
+                changes,
+                base_links: Vec::new(),
+            },
+            &test,
+        )
+    };
+    let back = |path: &str, data: &[u8]| (rel(path), data.to_vec());
+    let kept = |code: bool, data: bool| CodeSplit {
+        code,
+        data,
+        reverts: Vec::new(),
+    };
+
+    // The test's change alone, a module itself: neither class.
+    assert_eq!(
+        of(vec![change(REPRO, file(b"old"), file(b"new"))]),
+        kept(false, false)
+    );
+    assert_eq!(
+        of(vec![change(REPRO, None, file(b"new"))]),
+        kept(false, false)
+    );
+    // Data alone.
+    assert_eq!(
+        of(vec![change("a.ts.snap", None, file(b"2"))]),
+        kept(false, true)
+    );
+    // Modifications of each regular kind go back with the base's bytes,
+    // first and last of the patch included, in its order.
+    assert_eq!(
+        of(vec![
+            change("a/first.js", file(b"base a"), file(b"fix a")),
+            change("m/x.json", file(b"1"), file(b"2")),
+            change(REPRO, None, file(b"t")),
+            change("z/last.ts", exec(b"base z"), exec(b"fix z")),
+        ]),
+        CodeSplit {
+            code: true,
+            data: true,
+            reverts: vec![back("a/first.js", b"base a"), back("z/last.ts", b"base z")],
+        }
+    );
+    // A removed plain file goes back; a sibling whose name only starts
+    // with its name is no ancestor and no entry beneath it.
+    assert_eq!(
+        of(vec![
+            change("lib/a.js", file(b"gone"), None),
+            change("lib/a.jsx", None, file(b"new")),
+        ]),
+        CodeSplit {
+            code: true,
+            data: false,
+            reverts: vec![back("lib/a.js", b"gone")],
+        }
+    );
+    // Kept as the fix has it, so D lacks or holds what F does.
+    for (what, changes) in [
+        (
+            "an added code file",
+            vec![change("lib/new.js", None, file(b"x"))],
+        ),
+        (
+            "a file that became a folder",
+            vec![
+                change("lib/a.js", file(b"gone"), None),
+                change("lib/a.js/x.json", None, file(b"{}")),
+            ],
+        ),
+        (
+            "a folder that became a file",
+            vec![
+                change("lib/a/b.js", file(b"gone"), None),
+                change("lib/a", None, file(b"x")),
+            ],
+        ),
+        (
+            "a removed executable",
+            vec![change("bin/run.js", exec(b"gone"), None)],
+        ),
+        (
+            "an exec bit set",
+            vec![change("bin/run.js", file(b"x"), exec(b"x"))],
+        ),
+        (
+            "an exec bit cleared",
+            vec![change("bin/run.js", exec(b"x"), file(b"y"))],
+        ),
+        (
+            "a file that became a link",
+            vec![change("lib/a.js", file(b"x"), link(b"b.js"))],
+        ),
+        (
+            "a link changed",
+            vec![change("lib/a.js", link(b"b.js"), link(b"c.js"))],
+        ),
+        (
+            "a removed link",
+            vec![change("lib/a.js", link(b"b.js"), None)],
+        ),
+        (
+            "a path that is no relative path",
+            vec![change("lib\\a.js", file(b"x"), file(b"y"))],
+        ),
+        (
+            "an empty component",
+            vec![change("lib//a.js", file(b"x"), file(b"y"))],
+        ),
+        (
+            "a dot component",
+            vec![change("lib/./a.js", file(b"x"), file(b"y"))],
+        ),
+        (
+            "repository metadata",
+            vec![change(".git/hooks/a.js", file(b"x"), file(b"y"))],
+        ),
+    ] {
+        let got = of(changes);
+        assert!(got.code, "{what}: code");
+        assert!(got.reverts.is_empty(), "{what}: {:?}", got.reverts);
+    }
+}
+
+/// Pod D's verdict (ADR-106, D3): `Passed` only when D and D' both
+/// reproduce alike R; `FailedOnAssertion` only when both pass against C
+/// and agree; every other pair, one pass among them, `Unknown`.
+#[test]
+fn without_code_status_table() {
+    use crate::outcome::without_code_status;
+    use CaseOutcome::{Failed, Passed};
+    use TestStatus::{FailedOnAssertion, Unknown};
+    let p = rel(REPRO);
+    let (r, c) = (reproduced(), reproduced());
+    let at = |d: &TestReport, again: &TestReport| without_code_status(&r, &c, d, again, &p);
+    let both = |d: &TestReport, again: &TestReport| (at(d, again), at(again, d));
+    assert_eq!(at(&reproduced(), &reproduced()), TestStatus::Passed);
+    assert_eq!(at(&fixed(), &fixed()), FailedOnAssertion);
+    assert_eq!(both(&fixed(), &reproduced()), (Unknown, Unknown));
+    let errored = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Errored),
+        ],
+    );
+    let timed_out = report(ExitStatus::TimedOut, reproduced().runs[0].cases.clone());
+    let unbuilt = report(ExitStatus::Code(1), vec![case(REPRO, REPRO, Failed)]);
+    let other_case = report(
+        ExitStatus::Code(1),
+        vec![
+            case(REPRO, "passes first", Failed),
+            case(REPRO, "fails on the bug", Passed),
+        ],
+    );
+    let vanished = green(&[(REPRO, "passes first")]);
+    let mut extra = fixed();
+    extra.runs[0].cases.push(case(REPRO, "new", Passed));
+    for (what, d) in [
+        ("errored", &errored),
+        ("timed out", &timed_out),
+        ("failed to build", &unbuilt),
+        ("another case failed", &other_case),
+        ("a case of C missing", &vanished),
+    ] {
+        assert_eq!(at(d, d), Unknown, "{what} twice");
+        assert_eq!(both(d, &reproduced()), (Unknown, Unknown), "{what}");
+        assert_eq!(both(d, &fixed()), (Unknown, Unknown), "{what}");
+    }
+    // Both pass against C but do not agree.
+    assert_eq!(both(&fixed(), &extra), (Unknown, Unknown));
+    // R and C as the gate had them, D's runs judged against C, not alone.
+    let c_more = {
+        let mut c = reproduced();
+        c.runs[0].cases.push(case(REPRO, "third", Failed));
+        c
+    };
+    assert_eq!(
+        without_code_status(&r, &c_more, &fixed(), &fixed(), &p),
+        Unknown,
+        "two passes that lack a case C had"
+    );
 }

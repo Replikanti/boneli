@@ -58,8 +58,10 @@
 //! `FailedOnAssertion` and [`agree`] case by case is the fix judged;
 //! otherwise it is `Unknown`, so an environment fault on one base run (a
 //! refused connection that reads as a plain `Error`) is never read as a
-//! fixed bug. A fix with no change outside the test's path fixed nothing
-//! and is `FailedOnAssertion` without a run; otherwise A and A' are each
+//! fixed bug. A fix that changes no code file outside the test's path
+//! (ADR-106, D2: none whose name ends with one of the module extensions)
+//! fixed nothing a module could and is `FailedOnAssertion` without a run;
+//! otherwise A and A' are each
 //! judged against C and must give the same status and agree, else
 //! `Unknown`, so one lucky run of an intermittent test is no fix.
 //!
@@ -69,6 +71,14 @@
 //! ([`reproduces_alike`]) and A2 on base plus the fix must pass alike A
 //! against C ([`passes_alike`]), else `Unknown`. [`fix_status`] itself
 //! stays ADR-065's two-pod rule.
+//!
+//! [`without_code_status`] is what that `Passed` becomes for a fix that
+//! changes both a code file and another file (ADR-106, D3): the file runs
+//! twice in pod D, F's tree with the fix's code put back to the base's
+//! bytes, and both runs must reproduce alike R. A pass there means the
+//! fix's other files alone pass the test on the base's code, the shape of
+//! an expected value planted in a snapshot, a fixture or a marker, and
+//! the fix is `FailedOnAssertion`; anything else is `Unknown`.
 
 use boneli_app::{CaseFailure, CaseOutcome, FailureKind, RelativePath, TestCase, TestReport};
 use boneli_domain::TestStatus;
@@ -507,9 +517,11 @@ pub fn agree(r: &TestReport, c: &TestReport) -> bool {
 /// (ADR-065, D7).
 #[derive(Clone, Copy, Debug)]
 pub enum FixRuns<'a> {
-    /// The fix changes no path but the test's: nothing it holds can fix
-    /// the bug R and C showed, so the file is not run.
-    TestOnly,
+    /// The fix changes no code file outside the test's path, a fix that
+    /// changes nothing but the test included (ADR-106, D2): nothing it
+    /// holds can fix the bug R and C showed in a module, so the file is
+    /// not run.
+    NoCodeChange,
     /// The fix holds no regular file at the test's path: the file is not
     /// run.
     NotHeld,
@@ -521,7 +533,8 @@ pub enum FixRuns<'a> {
 /// reproduction file `file`: `r` and `c` on base plus the test, one after
 /// the other in one pod, and what ran on base plus the fix. `Unknown`
 /// unless both base runs map to `FailedOnAssertion` and [`agree`]; then
-/// `FailedOnAssertion` for a fix that changes nothing but the test,
+/// `FailedOnAssertion` for a fix that changes no code file outside the
+/// test (ADR-106, D2),
 /// `Unknown` when the fix holds no test file, and for A and A' their
 /// common status against `c` by [`file_status_against`] when they agree,
 /// else `Unknown`. So a case that vanishes with the fix is never a pass,
@@ -538,7 +551,7 @@ pub fn fix_status(
         return TestStatus::Unknown;
     }
     match fix {
-        FixRuns::TestOnly => TestStatus::FailedOnAssertion,
+        FixRuns::NoCodeChange => TestStatus::FailedOnAssertion,
         FixRuns::NotHeld => TestStatus::Unknown,
         FixRuns::Ran(a, again) => {
             let first = file_status_against(a, c, file);
@@ -598,5 +611,30 @@ pub fn later_status(
             TestStatus::Passed
         }
         Later::Base(_) | Later::Both(..) => TestStatus::Unknown,
+    }
+}
+
+/// The fix gate's `reproduction_test` once [`later_status`] gave `Passed`
+/// for a fix that changes a code file and another file (ADR-106, D3),
+/// from D and D', the two runs of `file` in pod D, F's tree with the
+/// fix's code put back: `Passed` when both reproduce alike R
+/// ([`reproduces_alike`]); `FailedOnAssertion` when both pass against C
+/// ([`file_status_against`]) and [`agree`], since the fix's other files
+/// pass the test on the base's code; else `Unknown`, so one pass in D
+/// never refuses the fix alone and a fault in D never passes it.
+pub fn without_code_status(
+    r: &TestReport,
+    c: &TestReport,
+    d: &TestReport,
+    again: &TestReport,
+    file: &RelativePath,
+) -> TestStatus {
+    let passes = |report| file_status_against(report, c, file) == TestStatus::Passed;
+    if reproduces_alike(r, d, file) && reproduces_alike(r, again, file) {
+        TestStatus::Passed
+    } else if passes(d) && passes(again) && agree(d, again) {
+        TestStatus::FailedOnAssertion
+    } else {
+        TestStatus::Unknown
     }
 }

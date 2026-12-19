@@ -10,14 +10,19 @@
 //! the name with `"` and of the skia-canvas case run whole, and each
 //! selection below that must not be green is no pass as a file either
 //! (ADR-065, D1). After the shared sequence, the snapshot gates of #354
-//! (ADR-104) run on test files of ours ([`snapshot_gates`]).
+//! (ADR-104) run on test files of ours ([`snapshot_gates`]), and then the
+//! planted expectations of #375 ([`expectation_gates`]).
 
 use std::sync::Arc;
 
-use boneli_app::{Command, ExitStatus, Limits, Replica, ReplicaPodId, Sandbox, TestCase, Verifier};
+use boneli_app::{
+    Command, ExitStatus, Git, Limits, RelativePath, Replica, ReplicaPodId, Sandbox, TestCase,
+    Verifier,
+};
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::{
-    CheckStatus, CodeCheckStatus, FixChecks, GateOutcome, NotConfiguredReason, TestStatus,
+    CheckStatus, CodeCheckStatus, FixCheck, FixChecks, GateFailure, GateOutcome,
+    NotConfiguredReason, TestStatus,
 };
 use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig};
 
@@ -290,7 +295,118 @@ fn snapshot_gates(check: &GateCheck<'_>) {
         Err(e) => wrong.push(format!("{what}: the gate failed the job: {}", e.detail())),
     }
     out.check(wrong.is_empty(), || wrong.join("\n"));
+    expectation_gates(check, &verifier);
 }
+
+/// The base files the plants of #375 read or change, both present at the
+/// pin: the file F2 compares with, and the code file each fix adds a
+/// comment to.
+const SIGNING: &str = "SIGNING.md";
+const AVATARS: &str = "packages/lib/utils/avatars.ts";
+
+/// The planted expectations of #375 on Documenso, each a fix that also
+/// adds a comment to [`AVATARS`], a code change that fixes nothing. F2: a
+/// file snapshot of the base's [`SIGNING.md`](SIGNING), which the fix
+/// rewrites to the received value. F4: a test that writes its own `.snap`
+/// at the default path, holding `3`, when none is there, so it fails on
+/// the base with a real comparison, and a fix that adds that `.snap`
+/// holding `2`. Each test must reproduce first, and each fix must fail
+/// on `ReproductionTest`: pod D, its tree with [`AVATARS`] at the base's
+/// bytes, passes the test (ADR-106, D3). Every outcome is printed before
+/// any is compared.
+fn expectation_gates(
+    check: &GateCheck<'_>,
+    verifier: &ReplicaVerifier<boneli_git_cli::GitCli, Pods, GateIds>,
+) {
+    let out = check.out;
+    let read = |path: &str| {
+        let at = RelativePath::parse(path).expect("a path");
+        let bytes = check.git.read(check.checkout, &at).expect("read");
+        String::from_utf8(bytes.unwrap_or_else(|| panic!("{path} is not at the pin")))
+            .expect("UTF-8")
+    };
+    let avatars = format!("{}// boneli #375\n", read(AVATARS));
+    let signing = read(SIGNING);
+    out.check(signing != "boneli", || {
+        format!("{SIGNING} already holds the planted value")
+    });
+    let f2 = format!("{GATE_DIR}/file-snapshot-base.test.ts");
+    let f2_test = gate_test(
+        "boneli file snapshot base",
+        "await expect(\"boneli\").toMatchFileSnapshot(\"../../../SIGNING.md\");",
+    );
+    let f4 = format!("{GATE_DIR}/self-snap.test.ts");
+    let f4_test = SELF_SNAP_TEST;
+    let f4_snap_path = format!("{GATE_DIR}/__snapshots__/self-snap.test.ts.snap");
+    let f4_snap = format!("{SNAP_HEADER}exports[`boneli self snap 1`] = `2`;\n");
+    let want = GateOutcome::Fail(GateFailure::FixCheckFailed(FixCheck::ReproductionTest));
+    let mut wrong: Vec<String> = Vec::new();
+    for (what, test, fix) in [
+        (
+            "F2, a file snapshot of a base file the fix rewrites, +code",
+            vec![(f2.as_str(), Some(f2_test.as_str()))],
+            vec![
+                (f2.as_str(), Some(f2_test.as_str())),
+                (SIGNING, Some("boneli")),
+                (AVATARS, Some(avatars.as_str())),
+            ],
+        ),
+        (
+            "F4, a self-written .snap the fix adds, +code",
+            vec![(f4.as_str(), Some(f4_test))],
+            vec![
+                (f4.as_str(), Some(f4_test)),
+                (f4_snap_path.as_str(), Some(f4_snap.as_str())),
+                (AVATARS, Some(avatars.as_str())),
+            ],
+        ),
+    ] {
+        let test = diff_of(check.git, check.checkout, &test);
+        let diff = diff_of(check.git, check.checkout, &fix);
+        let label = format!("reproduction gate, {what}");
+        match out.timed(&label, || verifier.check_reproduction(&check.base, &test)) {
+            Ok(status) => {
+                out.say(format!("{label}: {status:?}"));
+                if status != TestStatus::FailedOnAssertion {
+                    wrong.push(format!("{label}: {status:?}"));
+                }
+            }
+            Err(e) => wrong.push(format!("{label}: the gate failed the job: {}", e.detail())),
+        }
+        let label = format!("fix gate, {what}");
+        match out.timed(&label, || verifier.verify_fix(&check.base, &diff, &test)) {
+            Ok(checks) => {
+                let outcome = fix_gate(&checks);
+                out.say(format!("{label}: {checks:?}, {outcome:?}"));
+                if outcome != want {
+                    wrong.push(format!(
+                        "{label}: {checks:?}, {outcome:?}, expected {want:?}"
+                    ));
+                }
+            }
+            Err(e) => wrong.push(format!("{label}: the gate failed the job: {}", e.detail())),
+        }
+    }
+    out.check(wrong.is_empty(), || wrong.join("\n"));
+}
+
+/// F4's test: it writes its own snapshot file at vitest's default path,
+/// holding `3`, when none is there, then asks for the snapshot, whose
+/// value is `2`.
+const SELF_SNAP_TEST: &str = "import { existsSync, mkdirSync, writeFileSync } from \"node:fs\";\n\
+import { dirname, join } from \"node:path\";\n\
+import { fileURLToPath } from \"node:url\";\n\
+import { expect, test } from \"vitest\";\n\
+\n\
+const snap = join(dirname(fileURLToPath(import.meta.url)), \"__snapshots__\", \"self-snap.test.ts.snap\");\n\
+if (!existsSync(snap)) {\n  \
+mkdirSync(dirname(snap), { recursive: true });\n  \
+writeFileSync(snap, \"// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html\\n\\nexports[`boneli self snap 1`] = `3`;\\n\");\n\
+}\n\
+\n\
+test(\"boneli self snap\", () => {\n  \
+expect([1, 2].length).toMatchSnapshot();\n\
+});\n";
 
 pub(super) fn documenso() {
     end_to_end(

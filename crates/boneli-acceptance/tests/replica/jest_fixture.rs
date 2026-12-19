@@ -54,12 +54,15 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use boneli_app::{
-    CaseOutcome, ExitStatus, Phase, RelativePath, Replica, ReplicaError, ReplicaPodId, Selection,
-    TestReport, WorkspaceBytes,
+    CaseOutcome, ExitStatus, Git, Phase, PreparedId, RelativePath, Replica, ReplicaError,
+    ReplicaPodId, RepoUrl, Selection, TestReport, Verifier, WorkspaceBytes,
 };
-use boneli_domain::TestStatus;
+use boneli_domain::gate::fix_gate;
+use boneli_domain::{CommitSha, FixCheck, GateFailure, GateOutcome, TestStatus};
+use boneli_git_cli::{DEFAULT_MAX_NODES, GitCli, GitCliConfig, Transports};
 use boneli_replica_toml::{LoadPolicy, ReplicaPods, load};
 use boneli_verifier_replica::outcome::file_status;
+use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig};
 
 use super::driver::sealed;
 use super::{
@@ -67,6 +70,8 @@ use super::{
     pull_images, run, shim_copy, shown, single, timed, workspace_of_dir,
 };
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
+use crate::support::{fixture_git, host_git};
+use crate::verifier::{GateIds, diff_of};
 use crate::{NODE, Scratch, workspace_plus};
 
 fn fixture_dir() -> PathBuf {
@@ -119,6 +124,26 @@ const BASELINE: [(&str, &str, CaseOutcome); 12] = [
         CaseOutcome::Skipped,
     ),
 ];
+
+/// F1 of #375, a project's own snapshot resolver: the fixture's maps a
+/// test directly in `resolved/` onto `<name>.expected.txt` beside it, and
+/// the base holds that file for [`RESOLVER_TEST`] with the value `"3"`.
+const RESOLVER_TEST: &str = "resolved/boneli-resolver.test.js";
+
+/// The file the resolver maps [`RESOLVER_TEST`] onto.
+const RESOLVER_EXPECTED: &str = "resolved/boneli-resolver.expected.txt";
+
+const RESOLVER_TEST_TEXT: &str = "// A snapshot the fixture's resolver keeps in a file of the\n\
+// repository (#375, F1).\n\
+describe(\"boneli resolver\", () => {\n  \
+test(\"fix\", () => {\n    \
+expect(String([1, 2].length)).toMatchSnapshot();\n  \
+});\n});\n";
+
+/// [`RESOLVER_EXPECTED`] holding the unfixed output: what the fix of F1
+/// writes.
+const RESOLVER_REWRITTEN: &str =
+    "// Jest Snapshot v1, https://goo.gl/fbAQLP\n\nexports[`boneli resolver fix 1`] = `\"2\"`;\n";
 
 /// Single tests that must be green, each with exactly its case passed and
 /// every other case of the file skipped: the deepest case, a top-level
@@ -698,6 +723,92 @@ fn green_single(pods: &Pods, pod: &ReplicaPodId, file: &str, name: &str) {
 
 /// The egress records of the prepares so far, printed; every connection
 /// went to the registry and none was refused.
+/// F1 of #375 through the fix gate: `ReplicaVerifier` over the real
+/// `boneli-git-cli` on a `file://` repository of the fixture (every file
+/// but `replica.toml`) and these pods. The test asks for the snapshot its
+/// resolver keeps in [`RESOLVER_EXPECTED`], which the base holds as `"3"`:
+/// it must reproduce. The fix rewrites that file to the unfixed output,
+/// `"2"`, and adds a comment to `test/unit.test.js`, a code change that
+/// fixes nothing: pod D, the fix's tree with that file at the base's
+/// bytes, passes the test, so the fix fails on `ReproductionTest`
+/// (ADR-106, D3). Both outcomes are printed before either is compared.
+fn resolver_gate(pods: &Arc<Pods>, prepared: &PreparedId, scratch: &Scratch) {
+    let source = scratch.path("resolver-repo");
+    fs::create_dir(&source).expect("mkdir the repository");
+    fn copy(from: &Path, to: &Path) {
+        for entry in fs::read_dir(from).expect("read the fixture") {
+            let entry = entry.expect("an entry");
+            let (src, dst) = (entry.path(), to.join(entry.file_name()));
+            if src.is_dir() {
+                fs::create_dir(&dst).expect("mkdir");
+                copy(&src, &dst);
+            } else if entry.file_name() != "replica.toml" {
+                fs::copy(&src, &dst).expect("copy a fixture file");
+            }
+        }
+    }
+    copy(&fixture_dir(), &source);
+    fixture_git(&source, &["init", "-q", "-b", "main", "."]);
+    fixture_git(&source, &["add", "-A"]);
+    fixture_git(&source, &["commit", "-q", "--no-verify", "-m", "base"]);
+    let base = CommitSha::parse(&fixture_git(&source, &["rev-parse", "HEAD"])).expect("sha");
+    let git = Arc::new(
+        GitCli::open(GitCliConfig {
+            git: host_git(),
+            root: scratch.path("resolver-git"),
+            transports: Transports::HttpsAndFile,
+            max_workspace_nodes: DEFAULT_MAX_NODES,
+            credentials: None,
+        })
+        .unwrap_or_else(|e| panic!("open git: {e}")),
+    );
+    let repo = RepoUrl::new(format!("file://{}", source.display()));
+    let checkout = git.fetch_base(&repo, &base).expect("fetch the base");
+    let verifier = ReplicaVerifier::new(
+        Arc::clone(&git),
+        Arc::clone(pods),
+        Arc::new(GateIds::new()),
+        VerifierConfig {
+            repo,
+            prepared: prepared.clone(),
+        },
+    );
+    let test = diff_of(
+        &git,
+        &checkout,
+        &[(RESOLVER_TEST, Some(RESOLVER_TEST_TEXT))],
+    );
+    let unit = fs::read_to_string(fixture_dir().join("test/unit.test.js")).expect("unit");
+    let commented = format!("{unit}// boneli #375\n");
+    let fix = diff_of(
+        &git,
+        &checkout,
+        &[
+            (RESOLVER_TEST, Some(RESOLVER_TEST_TEXT)),
+            (RESOLVER_EXPECTED, Some(RESOLVER_REWRITTEN)),
+            ("test/unit.test.js", Some(commented.as_str())),
+        ],
+    );
+    let reproduced = timed("reproduction gate, F1", || {
+        verifier.check_reproduction(&base, &test)
+    })
+    .map_err(|e| e.detail().to_owned());
+    println!("replica acceptance: #375 F1, the reproduction: {reproduced:?}");
+    let fixed = timed("fix gate, F1 (+code)", || {
+        verifier.verify_fix(&base, &fix, &test)
+    })
+    .map_err(|e| e.detail().to_owned());
+    let outcome = fixed.as_ref().map(fix_gate);
+    println!("replica acceptance: #375 F1, the fix (+code): {fixed:?}, {outcome:?}");
+    assert_eq!(reproduced, Ok(TestStatus::FailedOnAssertion));
+    assert_eq!(
+        outcome,
+        Ok(GateOutcome::Fail(GateFailure::FixCheckFailed(
+            FixCheck::ReproductionTest
+        )))
+    );
+}
+
 fn egress_checked(egress: &Egress) {
     let allowed = egress.records("allowed");
     let refused = egress.records("refused");
@@ -749,6 +860,7 @@ fn jest_fixture_config_loads() {
         runner,
         [
             "jest.config.js",
+            "snapshot-resolver.js",
             "boneli-tools",
             "node_modules/jest/bin/jest.js",
             "boneli-tools/node_modules/boneli-jest-guard.js",
@@ -826,10 +938,15 @@ pub(super) fn end_to_end() {
     let store = image_store(&scratch);
     pull_images(&store, [("library/node", NODE)]);
     let sandbox = linux_sandbox(&scratch, &store, shim);
-    let pods: Pods =
-        ReplicaPods::new(parts(Arc::clone(&sandbox), &sandbox, &store)).expect("the parts");
+    // In an `Arc` for the verifier of [`resolver_gate`], which holds its
+    // ports so; the pod adapter is not `Sync` (its data factory is a boxed
+    // closure), and this test runs on one thread.
+    #[allow(clippy::arc_with_non_send_sync)]
+    let pods: Arc<Pods> = Arc::new(
+        ReplicaPods::new(parts(Arc::clone(&sandbox), &sandbox, &store)).expect("the parts"),
+    );
     let mut held = Held {
-        pods: &pods,
+        pods: &*pods,
         out: None,
         open: Vec::new(),
         prepared: Vec::new(),
@@ -1086,6 +1203,7 @@ pub(super) fn end_to_end() {
     todo_shapes(&pods, &prepared, &report);
     worker_exits(&pods, &prepared, &workspace);
     cache_plant(&pods, &prepared);
+    resolver_gate(&pods, &prepared, &scratch);
 
     // A pod of its own for the File shapes, beside the fixture's tests.
     let opened = workspace_plus(

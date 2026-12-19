@@ -64,6 +64,7 @@
 
 mod citations;
 mod code_checks;
+mod code_split;
 mod fix;
 pub mod fix_probe;
 mod manifest;

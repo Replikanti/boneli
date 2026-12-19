@@ -92,9 +92,10 @@ environment = {}
 junit = "/tmp/junit.xml"
 report_bytes = 1048576
 failure_exit = 1
-# jest's configuration and the reporter's tree (ADR-065, D2); the
-# commands name jest's entry and the reporter's directory themselves.
-runner_paths = ["jest.config.js", "boneli-tools"]
+# jest's configuration, the snapshot resolver it loads (#375) and the
+# reporter's tree (ADR-065, D2); the commands name jest's entry and the
+# reporter's directory themselves.
+runner_paths = ["jest.config.js", "snapshot-resolver.js", "boneli-tools"]
 
 # Two reporters, in this order and nothing after them but an option:
 # `--reporters` takes every following argument that is no option. The
