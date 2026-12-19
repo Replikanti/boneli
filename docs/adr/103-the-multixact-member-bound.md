@@ -167,7 +167,8 @@ and ADR-097's "Relation to other ADRs".
 2. **Default buffers.** The slack assumes the runner's server options
    (ADR-097 D2: `max_wal_size` only). A runner that ever sets
    `multixact_member_buffers` revisits D2; at the 1 GiB maximum
-   (`SLRU_MAX_ALLOWED_BUFFERS`) the slack alone would exceed the margin.
+   (`SLRU_MAX_ALLOWED_BUFFERS`) the bound still holds, by 15,753,216 B
+   (0.16 %).
 3. **`BLCKSZ` 8192.** A server built with another block size changes the
    pages and the slack together; members per byte stay about the same
    (20 bytes per 4 members), so the files for a span barely move, but
