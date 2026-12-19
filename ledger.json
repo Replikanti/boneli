@@ -667,8 +667,8 @@
    "state": "pr-review",
    "owner": "711cd172",
    "pr": 369,
-   "note": "PR 5 #369 fix round 1 running (3 review + 3 QA findings)",
-   "updated_at": "2026-12-19T07:53:00+00:00",
+   "note": "PR 5 #369 review run 2 + QA recheck",
+   "updated_at": "2026-12-19T12:18:50+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -3997,14 +3997,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-18T16:00:24+00:00",
-   "issue": 291,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "f614616c",
-   "note": null
-  },
-  {
    "at": "2026-12-18T16:05:49+00:00",
    "issue": 356,
    "from": "pr-review",
@@ -4395,6 +4387,14 @@
    "to": "implementing",
    "by": "aaca5fc2",
    "note": "PR 2 of 6 merged (#372: case model + leakage rules); PR 3 next (Cases port, boneli-cases-toml)"
+  },
+  {
+   "at": "2026-12-19T12:18:50+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 5 #369 review run 2 + QA recheck"
   }
  ],
  "open": [
@@ -4429,7 +4429,7 @@
   375
  ],
  "xopen": [],
- "updated_at": "2026-12-19T09:40:53+00:00",
+ "updated_at": "2026-12-19T12:18:50+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
