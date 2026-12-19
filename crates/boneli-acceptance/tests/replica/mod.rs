@@ -60,8 +60,8 @@ use boneli_app::{
     ServiceRefusals, TestReport, WorkspaceBytes,
 };
 use boneli_data_postgres::{PostgresConfig, PostgresData};
-use boneli_domain::RunId;
 use boneli_domain::build_judge::PLANT_UNHANDLED;
+use boneli_domain::{RunId, TestStatus};
 use boneli_https::{Dial, Sha256, Stream};
 use boneli_oci::{OciImageStore, SignaturePolicy, StoreConfig};
 use boneli_replica_toml::artifact::ArtifactTimeouts;
@@ -72,6 +72,7 @@ use boneli_sandbox_linux::{
     DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides, LinuxSandbox,
     LinuxSandboxConfig, SHIM_PATH,
 };
+use boneli_verifier_replica::outcome::file_status;
 
 mod cal;
 mod check_probe;
@@ -85,6 +86,7 @@ mod server_lock;
 mod server_state;
 mod snapshot_shapes;
 mod start_command;
+mod system_error_shapes;
 mod twenty;
 mod twenty_checks;
 mod unhandled;
@@ -254,8 +256,11 @@ fn file(file: &str) -> Selection {
 /// after a passing case, a thrown `TypeError`, a syntax error and a
 /// missing `require`, each in a file of its own; and two that end with
 /// exit 0 and no test reported: one that registers no test and one that
-/// calls `process.exit(0)` inside its second test.
-const NODE_SCRATCH: [(&str, &str); 6] = [
+/// calls `process.exit(0)` inside its second test. Last the shapes of
+/// #374: a fixture the base does not have, read inside the case and inside
+/// `assert.doesNotThrow`, which the gate's map must read as `Errored`
+/// ([`NODE_ENOENT`]).
+const NODE_SCRATCH: [(&str, &str); 8] = [
     (
         "scratch/assert.test.js",
         "const test = require('node:test');\nconst assert = require('node:assert');\n\n\
@@ -284,6 +289,28 @@ const NODE_SCRATCH: [(&str, &str); 6] = [
          test('exits', () => {\n  process.exit(0);\n  assert.equal(1, 2);\n});\n\n\
          test('never reported', () => {\n  assert.equal(1, 2);\n});\n",
     ),
+    (
+        "scratch/enoent.test.js",
+        "const test = require('node:test');\nconst assert = require('node:assert');\n\
+         const { readFileSync } = require('node:fs');\nconst { join } = require('node:path');\n\n\
+         test('reads a fixture the base lacks', () => {\n  \
+         assert.strictEqual(readFileSync(join(__dirname, 'boneli-absent.txt'), 'utf8'), '2');\n});\n",
+    ),
+    (
+        "scratch/enoent-does-not-throw.test.js",
+        "const test = require('node:test');\nconst assert = require('node:assert');\n\
+         const { readFileSync } = require('node:fs');\nconst { join } = require('node:path');\n\n\
+         test('reads a fixture the base lacks inside doesNotThrow', () => {\n  \
+         assert.doesNotThrow(() => readFileSync(join(__dirname, 'boneli-absent.txt'), 'utf8'));\n});\n",
+    ),
+];
+
+/// The scratch files of #374, the gate's map's status of each one's report
+/// (`file_status`; on main the second read `FailedOnAssertion`), and Node's
+/// words for the missing fixture its raw report must hold.
+const NODE_ENOENT: [(&str, TestStatus); 2] = [
+    ("scratch/enoent.test.js", TestStatus::Errored),
+    ("scratch/enoent-does-not-throw.test.js", TestStatus::Errored),
 ];
 
 pub(crate) fn shown(report: &TestReport) -> String {
@@ -1537,9 +1564,25 @@ fn node_fixture_end_to_end() {
                 ("fails an assert", CaseOutcome::Failed),
             ],
             "scratch/typeerror.test.js" => &[("throws a TypeError", CaseOutcome::Failed)],
+            "scratch/enoent.test.js" => &[("reads a fixture the base lacks", CaseOutcome::Failed)],
+            "scratch/enoent-does-not-throw.test.js" => &[(
+                "reads a fixture the base lacks inside doesNotThrow",
+                CaseOutcome::Failed,
+            )],
             other => &[(other, CaseOutcome::Failed)],
         };
         assert_eq!(cases, expected, "{path}: {}", shown(&report));
+        // The shapes of #374, judged by the gate's own map on the pod's
+        // report (ADR-065, D6): the code in the raw report reads "other".
+        if let Some((_, want)) = NODE_ENOENT.iter().find(|(p, _)| *p == path) {
+            let status = file_status(&report, &RelativePath::parse(path).expect("a path"));
+            println!("replica acceptance: file {path}: the gate's map reads {status:?}");
+            assert!(
+                xml.contains("ENOENT: no such file or directory, open "),
+                "{path}: {xml}"
+            );
+            assert_eq!(status, *want, "{path}: {}", shown(&report));
+        }
         assert!(
             report.runs.iter().all(|r| r.status == ExitStatus::Code(1)),
             "{path}: {}",

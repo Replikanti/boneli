@@ -293,13 +293,25 @@ pub(super) fn support(dir: &str, suffix: &str) -> Vec<(String, Vec<u8>)> {
 /// its status by the gate's map, its exit and its first failure's form.
 /// The status is printed either way.
 pub(super) fn judge(out: &Out, path: &str, shape: &Shape, report: &TestReport) -> Option<String> {
+    judge_as(out, "snapshot shape", path, shape, report)
+}
+
+/// [`judge`] for a shape of another family, printed under `label` (the
+/// file-system error shapes of #374 reuse it).
+pub(super) fn judge_as(
+    out: &Out,
+    label: &str,
+    path: &str,
+    shape: &Shape,
+    report: &TestReport,
+) -> Option<String> {
     let file = out.must(
         RelativePath::parse(path).map_err(|e| format!("{e:?}")),
         path,
     );
     let status = file_status(report, &file);
     out.say(format!(
-        "snapshot shape {}: {status:?} by the gate's map (want {:?})",
+        "{label} {}: {status:?} by the gate's map (want {:?})",
         shape.stem, shape.status
     ));
     let mut wrong = Vec::new();

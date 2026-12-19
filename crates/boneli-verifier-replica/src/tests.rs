@@ -4510,6 +4510,622 @@ fn fix_gate_refuses_node_snapshot_and_linked_snapshot_folder() {
     assert_eq!(v.replica.opens(), 0);
 }
 
+// #374: Node's file-system errors in a failure. The vectors are real ones,
+// as the reader gives them from the reports of vitest 4.1.8 and 4.1.12
+// (the same words in both; frames and serialized properties written alike),
+// jest 29.7.0 under jest-junit 17.0.0, and Node's runner 22.23.4 and
+// 24.23.0, each run on a shape file in a container with no network (M1 of
+// #374's plan). Paths are rewritten to Documenso's scratch folder in the pod
+// (vitest) and the fixtures' `scratch/` (jest, Node); jest's stacks are cut
+// after the test file's frames, Node's after its first frames, and a
+// spawned error's serialized `error` property after its stack's first line.
+
+/// The pod path of the vitest shapes' folder, and that path from the
+/// workspace root as vitest's frames write it.
+const FS_SCRATCH: (&str, &str) = (
+    "/workspace/packages/lib/boneli-scratch/",
+    "packages/lib/boneli-scratch/",
+);
+
+/// The rule vitest 4 writes between a failure's frames and its serialized
+/// properties.
+fn vitest_rule() -> String {
+    "\u{23af}".repeat(30)
+}
+
+/// vitest: an error thrown inside the case with `message`, its frame in
+/// the shape file `at` and the properties vitest serializes after the rule.
+fn vitest_thrown(message: &str, at: &str, properties: &str) -> CaseFailure {
+    let (_, frame) = FS_SCRATCH;
+    failure(
+        Some("Error"),
+        Some(message),
+        &format!(
+            "\nError: {message}\n \u{276f} {frame}{at}\n\n{}\nSerialized Error: {{ {properties} }}\n            ",
+            vitest_rule()
+        ),
+    )
+}
+
+/// vitest: an `AssertionError` with `message`, the matcher's `body` and
+/// its frame in the shape file `at`.
+fn vitest_caught(message: &str, body: &str, at: &str) -> CaseFailure {
+    let (_, frame) = FS_SCRATCH;
+    failure(
+        Some("AssertionError"),
+        Some(message),
+        &format!("\nAssertionError: {message}{body}\n \u{276f} {frame}{at}\n            "),
+    )
+}
+
+/// vitest's message for a missing fixture beside the shapes.
+fn vitest_enoent() -> String {
+    let (dir, _) = FS_SCRATCH;
+    format!("ENOENT: no such file or directory, open '{dir}boneli-absent.txt'")
+}
+
+/// vitest's serialized properties of a missing fixture.
+fn vitest_enoent_properties() -> String {
+    let (dir, _) = FS_SCRATCH;
+    format!("errno: -2, code: 'ENOENT', syscall: 'open', path: '{dir}boneli-absent.txt'")
+}
+
+/// vitest: the shapes a test reading a fixture the base lacks takes, by
+/// the code each holds: `readFileSync` and an awaited `readFile` thrown
+/// inside the case, the same error caught by `.not.toThrow()` (its message
+/// cut short by vitest, the code still in it), by `.resolves` and by
+/// `toThrow("Invalid")`.
+fn vitest_missing_fixture() -> Vec<(&'static str, CaseFailure)> {
+    let (dir, _) = FS_SCRATCH;
+    let enoent = vitest_enoent();
+    let properties = vitest_enoent_properties();
+    vec![
+        (
+            "readFileSync of a missing fixture",
+            vitest_thrown(&enoent, "fs-missing-sync.test.ts:14:10", &properties),
+        ),
+        (
+            "an awaited readFile of a missing fixture",
+            vitest_thrown(&enoent, "fs-missing-promise.test.ts:14:10", &properties),
+        ),
+        (
+            "not.toThrow around a missing fixture",
+            vitest_caught(
+                "expected [Function] to not throw an error but 'Error: ENOENT: no such file or \
+                 direct\u{2026}' was thrown",
+                &format!("\n\n- Expected:\nundefined\n\n+ Received:\n\"Error: {enoent}\"\n"),
+                "fs-missing-not-to-throw.test.ts:14:75",
+            ),
+        ),
+        (
+            "resolves around a missing fixture",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "promise rejected \"Error: ENOENT: no such file or directory,\u{2026} { \
+                     \u{2026}(4) }\" instead of resolving",
+                ),
+                &format!(
+                    "\nAssertionError: promise rejected \"Error: ENOENT: no such file or \
+                     directory,\u{2026} {{ \u{2026}(4) }}\" instead of resolving\n \u{276f} \
+                     packages/lib/boneli-scratch/fs-missing-resolves.test.ts:14:66\n\nCaused by: \
+                     Error: {enoent}\n \u{276f} packages/lib/boneli-scratch/\
+                     fs-missing-resolves.test.ts:14:3\n\n{}\nSerialized Error: {{ {properties} \
+                     }}\n            ",
+                    vitest_rule()
+                ),
+            ),
+        ),
+        (
+            "toThrow(\"Invalid\") around a missing fixture",
+            vitest_caught(
+                "expected [Function] to throw error including 'Invalid' but got 'ENOENT: no \
+                 such file or directory, op\u{2026}'",
+                &format!("\n\nExpected: \"Invalid\"\nReceived: \"{enoent}\"\n"),
+                "fs-missing-to-throw.test.ts:14:83",
+            ),
+        ),
+        (
+            "spawnSync of a missing tool",
+            vitest_thrown(
+                &format!("spawnSync {dir}boneli-absent-tool ENOENT"),
+                "exec-missing.test.ts:14:10",
+                &format!(
+                    "errno: -2, code: 'ENOENT', syscall: 'spawnSync {dir}boneli-absent-tool', \
+                     path: '{dir}boneli-absent-tool', spawnargs: [], error: {{ stack: 'Error: \
+                     spawnSync {dir}boneli-absent-tool ENOENT\\n    at Object.spawnSync \
+                     (node:internal/child_process:1191:20)' }}, status: null, signal: null, \
+                     output: null, pid: +0, stdout: undefined, stderr: undefined"
+                ),
+            ),
+        ),
+    ]
+}
+
+/// vitest: one shape per other code of the rule, each a tree difference
+/// in a pod: a file listed as a folder (`ENOTDIR`), a folder read as a
+/// file (`EISDIR`), a folder made where one is (`EEXIST`), a folder that
+/// is not empty removed (`ENOTEMPTY`), a link loop (`ELOOP`), a file
+/// without its exec bit run (`EACCES`) and a folder linked (`EPERM`).
+fn vitest_other_codes() -> Vec<(&'static str, CaseFailure)> {
+    let (dir, _) = FS_SCRATCH;
+    let tool = "/tmp/boneli-HHLIQe/tool";
+    vec![
+        (
+            "ENOTDIR",
+            vitest_thrown(
+                &format!("ENOTDIR: not a directory, scandir '{dir}fs-not-dir.test.ts'"),
+                "fs-not-dir.test.ts:14:10",
+                &format!(
+                    "errno: -20, code: 'ENOTDIR', syscall: 'scandir', path: \
+                     '{dir}fs-not-dir.test.ts'"
+                ),
+            ),
+        ),
+        (
+            "EISDIR",
+            vitest_thrown(
+                "EISDIR: illegal operation on a directory, read",
+                "fs-is-dir.test.ts:14:10",
+                "errno: -21, code: 'EISDIR', syscall: 'read'",
+            ),
+        ),
+        (
+            "EEXIST",
+            vitest_thrown(
+                &format!("EEXIST: file already exists, mkdir '{dir}'"),
+                "fs-exists.test.ts:14:3",
+                &format!("errno: -17, code: 'EEXIST', syscall: 'mkdir', path: '{dir}'"),
+            ),
+        ),
+        (
+            "ENOTEMPTY",
+            vitest_thrown(
+                "ENOTEMPTY: directory not empty, rmdir '/tmp/boneli-NocKmy'",
+                "fs-not-empty.test.ts:16:3",
+                "errno: -39, code: 'ENOTEMPTY', syscall: 'rmdir', path: '/tmp/boneli-NocKmy'",
+            ),
+        ),
+        (
+            "ELOOP",
+            vitest_thrown(
+                "ELOOP: too many symbolic links encountered, open '/tmp/boneli-zipLRN/a'",
+                "fs-loop.test.ts:17:10",
+                "errno: -40, code: 'ELOOP', syscall: 'open', path: '/tmp/boneli-zipLRN/a'",
+            ),
+        ),
+        (
+            "EACCES",
+            vitest_thrown(
+                &format!("spawnSync {tool} EACCES"),
+                "exec-not-executable.test.ts:16:10",
+                &format!(
+                    "errno: -13, code: 'EACCES', syscall: 'spawnSync {tool}', path: '{tool}', \
+                     spawnargs: [], error: {{ stack: 'Error: spawnSync {tool} EACCES\\n    at \
+                     Object.spawnSync (node:internal/child_process:1191:20)' }}, status: null, \
+                     signal: null, output: null, pid: +0, stdout: undefined, stderr: undefined"
+                ),
+            ),
+        ),
+        (
+            "EPERM",
+            vitest_thrown(
+                &format!("EPERM: operation not permitted, link '{dir}' -> '{dir}boneli-link'"),
+                "link-dir.test.ts:14:3",
+                &format!(
+                    "errno: -1, code: 'EPERM', syscall: 'link', path: '{dir}', dest: \
+                     '{dir}boneli-link'"
+                ),
+            ),
+        ),
+    ]
+}
+
+/// jest: a missing fixture read inside the case (`scratch/enoent-thrown`),
+/// inside `.not.toThrow()`, inside `.resolves` and inside
+/// `toThrow("Invalid")`.
+fn jest_missing_fixture() -> Vec<(&'static str, CaseFailure)> {
+    let enoent = "ENOENT: no such file or directory, open '/workspace/scratch/boneli-absent.txt'";
+    vec![
+        (
+            "jest: thrown inside the case",
+            jest_failure(&format!(
+                "Error: {enoent}\n    at readFileSync (node:fs:440:20)\n    at \
+                 Object.<anonymous> (/workspace/scratch/enoent-thrown.test.js:7:12)"
+            )),
+        ),
+        (
+            "jest: not.toThrow",
+            jest_failure(&format!(
+                "Error: expect(received).not.toThrow()\n\nError name:    \"Error\"\nError \
+                 message: \"{enoent}\"\n\n       5 | describe(\"shape\", () => {{\n       6 |   \
+                 test(\"reads a fixture the base lacks inside not.toThrow\", () => {{\n    >  7 \
+                 |     expect(() => readFileSync(join(__dirname, \"boneli-absent.txt\"), \
+                 \"utf8\")).not.toThrow();\n         |                  ^\n       8 |   \
+                 }});\n       9 | }});\n      10 |\n\n      at \
+                 scratch/enoent-not-to-throw.test.js:7:18\n      at Object.<anonymous> \
+                 (node_modules/expect/build/toThrowMatchers.js:74:11)\n      at \
+                 Object.throwingMatcher [as toThrow] \
+                 (node_modules/expect/build/index.js:320:21)\n      at Object.<anonymous> \
+                 (scratch/enoent-not-to-throw.test.js:7:82)\n    at Object.<anonymous> \
+                 (/workspace/scratch/enoent-not-to-throw.test.js:7:82)"
+            )),
+        ),
+        (
+            "jest: resolves",
+            jest_failure(&format!(
+                "Error: expect(received).resolves.toBe()\n\nReceived promise rejected instead \
+                 of resolved\nRejected to value: [Error: {enoent}]\n    at expect \
+                 (/workspace/node_modules/expect/build/index.js:113:15)\n    at \
+                 Object.<anonymous> (/workspace/scratch/enoent-resolves.test.js:7:11)"
+            )),
+        ),
+        (
+            "jest: toThrow(\"Invalid\")",
+            jest_failure(&format!(
+                "Error: expect(received).toThrow(expected)\n\nExpected substring: \
+                 \"Invalid\"\nReceived message:   \"{enoent}\"\n\n      at \
+                 scratch/enoent-to-throw.test.js:7:29\n    at Object.<anonymous> \
+                 (/workspace/scratch/enoent-to-throw.test.js:7:90)"
+            )),
+        ),
+    ]
+}
+
+/// Node 24.23.0: a missing fixture read inside the case
+/// (`scratch/enoent.test.js`), and inside `assert.doesNotThrow`
+/// (`scratch/enoent-does-not-throw.test.js`).
+fn node_missing_fixture() -> Vec<(&'static str, CaseFailure)> {
+    let enoent = "ENOENT: no such file or directory, open '/workspace/scratch/boneli-absent.txt'";
+    let unwanted = format!("Got unwanted exception.\nActual message: \"{enoent}\"");
+    vec![
+        (
+            "Node: thrown inside the case",
+            failure(
+                Some("testCodeFailure"),
+                Some(enoent),
+                &format!(
+                    "\n[Error [ERR_TEST_FAILURE]: {enoent}] {{\n  code: 'ERR_TEST_FAILURE',\n  \
+                     failureType: 'testCodeFailure',\n  cause: Error: {enoent}\n      at \
+                     readFileSync (node:fs:487:20)\n      at TestContext.<anonymous> \
+                     (/workspace/scratch/enoent.test.js:7:22) {{\n    errno: -2,\n    code: \
+                     'ENOENT',\n    syscall: 'open',\n    path: \
+                     '/workspace/scratch/boneli-absent.txt'\n  }}\n}}\n\t\t"
+                ),
+            ),
+        ),
+        (
+            "Node: assert.doesNotThrow",
+            failure(
+                Some("testCodeFailure"),
+                Some(&unwanted),
+                &format!(
+                    "\n[Error [ERR_TEST_FAILURE]: {unwanted}] {{\n  code: 'ERR_TEST_FAILURE',\n  \
+                     failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: \
+                     Got unwanted exception.\n  Actual message: \"{enoent}\"\n      at \
+                     TestContext.<anonymous> \
+                     (/workspace/scratch/enoent-does-not-throw.test.js:7:10) {{\n    \
+                     generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: Error: \
+                     {enoent}\n        at readFileSync (node:fs:487:20),\n    expected: \
+                     undefined,\n    operator: 'doesNotThrow',\n    diff: 'simple'\n  \
+                     }}\n}}\n\t\t"
+                ),
+            ),
+        ),
+    ]
+}
+
+/// Node 24.23.0: `assert.throws(() => readFileSync(own file), /ENOENT/)`,
+/// which finds the file: no error was thrown, and the expected one is
+/// written as `expected: /ENOENT/`.
+fn node_expected_enoent() -> CaseFailure {
+    failure(
+        Some("testCodeFailure"),
+        Some("Missing expected exception."),
+        "\n[Error [ERR_TEST_FAILURE]: Missing expected exception.] {\n  code: \
+         'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: AssertionError \
+         [ERR_ASSERTION]: Missing expected exception.\n      at TestContext.<anonymous> \
+         (/workspace/scratch/enoent-throws-present.test.js:7:10) {\n    generatedMessage: \
+         false,\n    code: 'ERR_ASSERTION',\n    actual: undefined,\n    expected: /ENOENT/,\n    \
+         operator: 'throws',\n    diff: 'simple'\n  }\n}\n\t\t",
+    )
+}
+
+/// #374: every measured vitest shape of a Node file-system error reads
+/// "other", the error thrown and the error a matcher caught, for each code
+/// of the rule, so its file is `Errored`. The path the error names never
+/// matters: relative to the shape, absolute under the workspace, through
+/// `new URL(…, import.meta.url)`, under `/tmp`, or none (`EISDIR`).
+#[test]
+fn system_error_is_no_assertion() {
+    let file = rel(REPRO);
+    for (what, failure) in vitest_missing_fixture()
+        .into_iter()
+        .chain(vitest_other_codes())
+    {
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        assert_eq!(
+            file_status(&one_failure(failure), &file),
+            TestStatus::Errored,
+            "{what}"
+        );
+    }
+}
+
+/// #374: the rule is the same for every runner. jest's `.not.toThrow()`,
+/// `.resolves` and `toThrow(...)` start with jest's matcher hint and were
+/// assertions; Node's `assert.doesNotThrow` and an `assert.throws` that
+/// expected `/ENOENT/` were `node:assert` assertions; all now read
+/// "other", with no message attribute (jest) as with one (Node). The
+/// thrown forms were "other" already and stay so.
+#[test]
+fn system_error_for_every_runner() {
+    let file = rel(REPRO);
+    let runners = jest_missing_fixture()
+        .into_iter()
+        .chain(node_missing_fixture())
+        .chain([(
+            "Node: assert.throws expected /ENOENT/",
+            node_expected_enoent(),
+        )]);
+    for (what, failure) in runners {
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        assert_eq!(
+            file_status(&one_failure(failure), &file),
+            TestStatus::Errored,
+            "{what}"
+        );
+    }
+}
+
+/// #374: the code counts in the message or in the text. vitest cuts a
+/// matcher's message short, so a code past the cut is in the text only;
+/// a code only in the message attribute (no such text measured) reads
+/// "other" as well.
+#[test]
+fn system_error_reads_message_and_text() {
+    let body = format!(
+        "\n\n- Expected:\nundefined\n\n+ Received:\n\"Error: {}\"\n",
+        vitest_enoent()
+    );
+    let in_text = vitest_caught(
+        "expected [Function] to not throw an error but 'Error: a long prefix before the \
+         \u{2026}' was thrown",
+        &body,
+        "fs-missing-not-to-throw.test.ts:14:75",
+    );
+    assert_eq!(failure_ended(&in_text), Ended::Other, "the text only");
+    let in_message = failure(
+        Some("AssertionError"),
+        Some("expected [Function] to not throw an error but 'Error: ENOENT' was thrown"),
+        "\nAssertionError: expected [Function] to not throw an error\n \u{276f} t/x.test.ts:3:9\n",
+    );
+    assert_eq!(failure_ended(&in_message), Ended::Other, "the message only");
+}
+
+/// #374: the code counts only as a whole word, ASCII letters, ASCII digits
+/// and `_` being word bytes. At the text's first byte, as its last bytes,
+/// or next to `:`, `'`, `"`, a space, a line break, `)`, `/`, `.` or a
+/// byte that is not ASCII (`é`, a no-break space) it counts, which fails
+/// closed. Inside a word it does not, and neither do forms Node never
+/// writes (lower case, a Cyrillic `Е`, fullwidth letters, a zero-width
+/// space inside), which only a test that rewrote the error produces.
+#[test]
+fn system_error_code_is_a_whole_word() {
+    let with = |text: &str| failure(Some("AssertionError"), Some("expected 1 to be 2"), text);
+    for text in [
+        "ENOENT: no such file or directory",
+        "spawnSync ./x ENOENT",
+        "a ENOENT: b",
+        "a 'ENOENT' b",
+        "a \"ENOENT\" b",
+        "a ENOENT b",
+        "a\nENOENT\nb",
+        "a (ENOENT) b",
+        "a/ENOENT/b",
+        "a ENOENT. b",
+        "\u{e9}ENOENT",
+        "ENOENT\u{e9}",
+        "a\u{a0}ENOENT b",
+        "a ENOTDIR b",
+        "a EISDIR b",
+        "a EEXIST b",
+        "a ENOTEMPTY b",
+        "a ELOOP b",
+        "a EACCES b",
+        "a EPERM b",
+    ] {
+        assert_eq!(failure_ended(&with(text)), Ended::Other, "{text:?}");
+    }
+    for text in [
+        "XENOENT",
+        "ENOENTX",
+        "ENOENT_X",
+        "_ENOENT",
+        "ENOENT9",
+        "9ENOENT",
+        "expected 'XENOENT_' to be 'y'",
+        "enoent: no such file",
+        "\u{415}NOENT: no such file",
+        "\u{ff25}\u{ff2e}\u{ff2f}\u{ff25}\u{ff2e}\u{ff34}: no such file",
+        "ENO\u{200b}ENT: no such file",
+        "EACCESS",
+        "EPERMS",
+        "ELOOPS",
+    ] {
+        assert_eq!(failure_ended(&with(text)), Ended::Assertion, "{text:?}");
+    }
+}
+
+/// #374: a test reading a fixture the base lacks fails the reproduction
+/// gate, R and C that both hold such an error judge no fix even when A and
+/// A' pass, and R with that error against C with an assertion disagree.
+#[test]
+fn fixture_the_base_lacks_is_no_reproduction() {
+    let p = rel(REPRO);
+    let passed = report(
+        ExitStatus::Code(0),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+        ],
+    );
+    for (what, failure) in vitest_missing_fixture() {
+        let v = verifier(
+            TestGit::new(&base_files()),
+            TreeReplica::new(&[]).serving(Ok(one_failure(failure.clone()))),
+        );
+        let status = v.check_reproduction(&sha(BASE), &repro_test());
+        assert_eq!(status, Ok(TestStatus::Errored), "{what}");
+        assert!(
+            matches!(reproduction_gate(TestStatus::Errored), GateOutcome::Fail(_)),
+            "{what}"
+        );
+        let r = one_failure(failure);
+        assert_eq!(
+            fix_status(&r, &r, FixRuns::Ran(&passed, &passed), &p),
+            TestStatus::Unknown,
+            "{what}"
+        );
+        let c = one_failure(vitest_assertion());
+        assert!(!agree(&r, &c), "{what}");
+        assert_eq!(
+            fix_status(&r, &c, FixRuns::Ran(&passed, &passed), &p),
+            TestStatus::Unknown,
+            "{what}"
+        );
+    }
+}
+
+/// #374: a file-system error beside an assertion fails the file: in one
+/// case (`expect.soft`, then the error), or in a second failed case. A
+/// per-test timeout beside it in one case stays `TimedOut` (row 8 first).
+#[test]
+fn system_error_beside_an_assertion_fails_the_file() {
+    let file = rel(REPRO);
+    let thrown = vitest_missing_fixture().swap_remove(0).1;
+    let soft = report(
+        ExitStatus::Code(1),
+        vec![failed_with(
+            "a soft assertion, then a missing fixture",
+            vec![vitest_assertion(), thrown.clone()],
+        )],
+    );
+    assert_eq!(file_status(&soft, &file), TestStatus::Errored);
+    let two = report(
+        ExitStatus::Code(1),
+        vec![
+            failed_with("fails on the bug", vec![vitest_assertion()]),
+            failed_with("reads a fixture the base lacks", vec![thrown.clone()]),
+        ],
+    );
+    assert_eq!(file_status(&two, &file), TestStatus::Errored);
+    let timed_out = report(
+        ExitStatus::Code(1),
+        vec![failed_with(
+            "a missing fixture, then past its timeout",
+            vec![thrown, vitest_timeout()],
+        )],
+    );
+    assert_eq!(file_status(&timed_out, &file), TestStatus::TimedOut);
+}
+
+/// #374: false refusals the rule accepts, which fail closed: a code in a
+/// test name that vitest's snapshot message carries, and a code as a value
+/// a failed `toBe` compares (`expect(err.code).toBe("ENOENT")` with the
+/// product's `EACCES`).
+#[test]
+fn system_error_word_in_a_name_or_value_is_refused() {
+    let (_, frame) = FS_SCRATCH;
+    let name = failure(
+        Some("Error"),
+        Some("Snapshot `handles ENOENT from the store 1` mismatched"),
+        &format!(
+            "\nError: Snapshot `handles ENOENT from the store 1` mismatched\n\nExpected: \
+             \"\"another output\"\"\nReceived: \"\"the output\"\"\n\n \u{276f} \
+             {frame}name-code-snapshot.test.ts:3:24\n            "
+        ),
+    );
+    let value = vitest_caught(
+        "expected 'EACCES' to be 'ENOENT' // Object.is equality",
+        "\n\nExpected: \"ENOENT\"\nReceived: \"EACCES\"\n",
+        "code-value.test.ts:15:18",
+    );
+    for (what, failure) in [("a name", name), ("a value", value)] {
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        assert_eq!(
+            file_status(&one_failure(failure), &rel(REPRO)),
+            TestStatus::Errored,
+            "{what}"
+        );
+    }
+}
+
+/// #374's known limit, pinned (#375): a test that checks the tree without
+/// letting the error through (`expect(existsSync(p)).toBe(true)`) puts no
+/// code in its report and stays an assertion.
+#[test]
+fn fixture_checked_without_its_error_stays_an_assertion() {
+    let exists = vitest_caught(
+        "expected false to be true // Object.is equality",
+        "\n\n- Expected\n+ Received\n\n- true\n+ false\n",
+        "exists-false.test.ts:14:55",
+    );
+    assert_eq!(failure_ended(&exists), Ended::Assertion);
+    let inside = vitest_caught(
+        "expected 'XENOENT_' to be 'y' // Object.is equality",
+        "\n\nExpected: \"y\"\nReceived: \"XENOENT_\"\n",
+        "code-word-inside.test.ts:14:22",
+    );
+    assert_eq!(failure_ended(&inside), Ended::Assertion);
+    let present = vitest_caught(
+        "expected true to be false // Object.is equality",
+        "\n\n- Expected\n+ Received\n\n- false\n+ true\n",
+        "fs-present.test.ts:14:49",
+    );
+    assert_eq!(failure_ended(&present), Ended::Assertion);
+}
+
+/// #374: a dynamic `import()` of a JSON fixture the base lacks reads
+/// "other" through the loader's words (`Cannot find module `), which the
+/// map read before this rule; vitest serializes `ERR_MODULE_NOT_FOUND`,
+/// which is no code of the rule.
+#[test]
+fn missing_json_fixture_import_is_no_assertion() {
+    let (dir, _) = FS_SCRATCH;
+    let message = format!(
+        "Cannot find module '/packages/lib/boneli-scratch/boneli-absent.json' imported from \
+         {dir}import-missing-json.test.ts"
+    );
+    let import = vitest_thrown(
+        &message,
+        "import-missing-json.test.ts:14:13",
+        "code: 'ERR_MODULE_NOT_FOUND'",
+    );
+    assert_eq!(failure_ended(&import), Ended::Other);
+    assert_eq!(
+        file_status(&one_failure(import), &rel(REPRO)),
+        TestStatus::Errored
+    );
+}
+
+/// #374, decision 2 at STOP 1: a refused connection is no code of the rule
+/// and stays row 10 alone (vitest's plain `Error`), with `ECONNREFUSED` in
+/// its message and its serialized properties.
+#[test]
+fn refused_connection_stays_row_10() {
+    let refused = failure(
+        Some("Error"),
+        Some("connect ECONNREFUSED 127.0.0.1:1"),
+        &format!(
+            "\nError: connect ECONNREFUSED 127.0.0.1:1\n{}\nSerialized Error: {{ errno: -111, \
+             code: 'ECONNREFUSED', syscall: 'connect', address: '127.0.0.1', port: 1 }}\n            ",
+            vitest_rule()
+        ),
+    );
+    assert_eq!(failure_ended(&refused), Ended::Assertion);
+}
+
 /// The fix gate's agreement reads jest's failures by how they ended
 /// (ADR-065, D7): R and C that both fail on a jest assertion agree and
 /// judge the fix, one that ended on a timeout instead does not, and A and
