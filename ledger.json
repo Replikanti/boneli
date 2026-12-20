@@ -636,11 +636,11 @@
    "title": "boneli-runner: long-running runner that takes jobs over an outbound connection",
    "epic": null,
    "order": 34,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "pr": null,
    "note": "",
-   "updated_at": "2026-11-12T07:37:39+00:00",
+   "updated_at": "2026-12-20T23:47:12+00:00",
    "priority": "P3",
    "size": "large",
    "deps": [
@@ -664,11 +664,11 @@
    "title": "boneli-cli: composition root for local runs and the M0 demo",
    "epic": 23,
    "order": 14,
-   "state": "pr-review",
-   "owner": "cd2ea30c",
+   "state": "done",
+   "owner": null,
    "pr": 402,
-   "note": "PR 7 #402 fix round 1 (doc fixes, rebase); then merge closes #32",
-   "updated_at": "2026-12-20T23:19:07+00:00",
+   "note": "7 PRs merged (#341 #346 #353 #361 #369 #400 #402) + docs #399; live M0 held",
+   "updated_at": "2026-12-20T23:47:08+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -681,10 +681,10 @@
     "runner"
    ],
    "manual": false,
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null
   },
   {
@@ -3569,7 +3569,7 @@
    "title": "boneli debug: wire DebugTicket, the gates and the GitHub forge into the CLI",
    "epic": 25,
    "order": 140,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3578,7 +3578,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-17T11:40:12+00:00",
+   "updated_at": "2026-12-20T23:47:12+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -3596,7 +3596,7 @@
    "title": "boneli onboard: run the env builder from the CLI and keep its result",
    "epic": 24,
    "order": 141,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -3605,7 +3605,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-17T11:49:06+00:00",
+   "updated_at": "2026-12-20T23:47:12+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -4232,38 +4232,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T19:40:52+00:00",
-   "issue": 375,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #386 open"
-  },
-  {
-   "at": "2026-12-19T20:33:47+00:00",
-   "issue": 382,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "0a12ed2f",
-   "note": null
-  },
-  {
-   "at": "2026-12-19T21:13:33+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 5 #369 fix round 3 (last); then QA check, merge, ask for live M0"
-  },
-  {
-   "at": "2026-12-19T22:52:06+00:00",
-   "issue": 382,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "0a12ed2f",
-   "note": null
-  },
-  {
    "at": "2026-12-19T23:51:35+00:00",
    "issue": 32,
    "from": "pr-review",
@@ -4630,6 +4598,38 @@
    "to": "pr-review",
    "by": "cd2ea30c",
    "note": "PR 7 #402 fix round 1 (doc fixes, rebase); then merge closes #32"
+  },
+  {
+   "at": "2026-12-20T23:47:08+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "done",
+   "by": "cd2ea30c",
+   "note": "7 PRs merged (#341 #346 #353 #361 #369 #400 #402) + docs #399; live M0 held"
+  },
+  {
+   "at": "2026-12-20T23:47:12+00:00",
+   "issue": 33,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-20T23:47:12+00:00",
+   "issue": 338,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
+  },
+  {
+   "at": "2026-12-20T23:47:12+00:00",
+   "issue": 339,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4641,7 +4641,6 @@
   24,
   25,
   26,
-  32,
   33,
   69,
   251,
@@ -4667,7 +4666,7 @@
   403
  ],
  "xopen": [],
- "updated_at": "2026-12-20T23:19:07+00:00",
+ "updated_at": "2026-12-20T23:47:12+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
