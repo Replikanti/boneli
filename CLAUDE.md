@@ -1143,7 +1143,8 @@ the first must end `Ready` on attempt 1 with two plant groups and every
 counted case of that file failing by its kind in both suites, the second,
 whose first suite runs the file twice, refused by J7 at the trial; and so
 does `agent::env_builder::jest_fixture` (#290, ADR-096 D6 to D8) on
-`fixtures/replica-jest` with jest's templates: the sound configuration
+`fixtures/replica-jest` with jest's templates, which are not offered to
+the agent yet (ADR-105 known limit 3, #397): the sound configuration
 must end `Ready` on attempt 1 with every counted run's failures read by
 the gate's map exactly (2 assertions, 1 timeout, 3 others per
 execution) and P2's single run refused for the file's own failure
@@ -1153,7 +1154,11 @@ rule, and so must the guard proof's rows (#349, ADR-105): the
 configuration without the guard, five guard mutants each by its J11
 rule, `--detectOpenHandles` (J11 `Worker`), `haste.enableSymlinks`
 (J11 `Link`), single commands guarded for whole files only (J11
-`Todo`) and for top-level names only (J11 `Crash`), and an in-band
+`Todo`) and for top-level names only (J11 `Crash`), the guard that hands
+a crashed file back behind an `exit` handler that rewrites the exit code
+(J11 `Crash`, STOP 2 of #349) or behind a `reallyExit` replaced from a
+global `beforeAll` to `afterAll` (J11 `Crash`, review run 1 of #389),
+and an in-band
 single command and a preload that disarms the guard (J5 first), while
 the sound configuration on a repository with slow global hooks and a
 slow environment teardown must end `Ready`; every row prints P3's time; next to the
