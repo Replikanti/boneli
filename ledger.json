@@ -175,11 +175,11 @@
    "title": "Case format and case builder: rebuild from the base SHA, sanitized issue, hidden oracle",
    "epic": 25,
    "order": 23,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "aaca5fc2",
-   "pr": 380,
-   "note": "PR 3 of 6 merged (#380: case format, Cases port, boneli-cases-toml); PR 4 next (BuildCase, validation, CaseRigs)",
-   "updated_at": "2026-12-20T03:16:23+00:00",
+   "pr": 388,
+   "note": "PR 4 of 6 open (#388: BuildCase, CaseRigs seam, replay corpus); QA and review run 1 next",
+   "updated_at": "2026-12-20T05:33:52+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -4043,14 +4043,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T02:03:05+00:00",
-   "issue": 354,
-   "from": "ready",
-   "to": "claimed",
-   "by": "8cc1f5d0",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-19T02:27:53+00:00",
    "issue": 370,
    "from": "pr-review",
@@ -4441,6 +4433,14 @@
    "to": "implementing",
    "by": "aaca5fc2",
    "note": "PR 3 of 6 merged (#380: case format, Cases port, boneli-cases-toml); PR 4 next (BuildCase, validation, CaseRigs)"
+  },
+  {
+   "at": "2026-12-20T05:33:52+00:00",
+   "issue": 16,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "aaca5fc2",
+   "note": "PR 4 of 6 open (#388: BuildCase, CaseRigs seam, replay corpus); QA and review run 1 next"
   }
  ],
  "open": [
@@ -4473,7 +4473,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-20T03:16:23+00:00",
+ "updated_at": "2026-12-20T05:33:52+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
