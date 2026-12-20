@@ -667,8 +667,8 @@
    "state": "pr-review",
    "owner": "cd2ea30c",
    "pr": 402,
-   "note": "PR 7 #402 (release packaging, ADR-111, Closes #32) review run 1 + QA",
-   "updated_at": "2026-12-20T23:04:55+00:00",
+   "note": "PR 7 #402 fix round 1 (doc fixes, rebase); then merge closes #32",
+   "updated_at": "2026-12-20T23:19:07+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -4232,14 +4232,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T19:08:39+00:00",
-   "issue": 382,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "0a12ed2f",
-   "note": null
-  },
-  {
    "at": "2026-12-19T19:40:52+00:00",
    "issue": 375,
    "from": "implementing",
@@ -4630,6 +4622,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-20T23:19:07+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 7 #402 fix round 1 (doc fixes, rebase); then merge closes #32"
   }
  ],
  "open": [
@@ -4667,7 +4667,7 @@
   403
  ],
  "xopen": [],
- "updated_at": "2026-12-20T23:15:21+00:00",
+ "updated_at": "2026-12-20T23:19:07+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
