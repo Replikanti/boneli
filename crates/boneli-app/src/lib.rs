@@ -71,7 +71,7 @@ pub use build_bounds::{
 };
 pub use build_case::{
     BuildCase, BuildCaseError, BuildOutcome, CaseRefusal, GitCall, OracleShape, Part, RigCall,
-    Side, TruthProblem, VerifierCall, Withheld, branch_names, owner_name,
+    Side, TruthProblem, VerifierCall, Withheld, branch_names,
 };
 pub use build_environment::{
     AgentCheck, BuildEnvironment, BuildEnvironmentError, BuildReport, BuildRequest, GuardPlants,

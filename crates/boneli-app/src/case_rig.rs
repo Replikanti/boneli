@@ -12,6 +12,7 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use core::fmt;
 
 use boneli_domain::Visible;
 
@@ -71,8 +72,9 @@ pub struct ControlAnswers {
 
 /// Why the root could not check a replica configuration or open a rig.
 /// The origin is the replica port's (ADR-087): `Workload` for what the
-/// case's configuration or repository caused, `Host` for the runner.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// case's configuration or repository caused, `Host` for the runner. Its
+/// `Debug` prints the origin alone, never the detail.
+#[derive(Clone, PartialEq, Eq)]
 pub struct RigFailure {
     /// What failed, as the root reported it. It may hold output of the
     /// replica's prepare, which runs on the base tree, so for an injected
@@ -80,6 +82,15 @@ pub struct RigFailure {
     pub detail: String,
     /// Whose failure it is.
     pub origin: FaultOrigin,
+}
+
+impl fmt::Debug for RigFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RigFailure")
+            .field("detail", &"withheld")
+            .field("origin", &self.origin)
+            .finish()
+    }
 }
 
 /// The rigs of a case set.

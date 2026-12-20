@@ -21,7 +21,7 @@ use boneli_app::{
 use boneli_domain::{RunId, TestStatus};
 
 use crate::open_writes::{self, Opened};
-use crate::{failure, git_failure, outcome, replica_failure, runner_paths, shape};
+use crate::{failure, git_failure, input_refused, outcome, replica_failure, runner_paths, shape};
 
 /// The run id of every `File` selection the gates run (ADR-065, D6).
 pub(crate) const FILE_RUN: &str = "verify-file";
@@ -39,11 +39,11 @@ pub(crate) fn check<G: Git + ?Sized, R: Replica + ?Sized>(
     let patch = git
         .patch_between(base, &with_test)
         .map_err(|e| git_failure("patch_between", &e))?;
-    let (patch, file) = shape::new_test_file(patch)?;
+    let (patch, file) = shape::new_test_file(patch).map_err(input_refused)?;
     let runner = replica
         .runner_paths(prepared)
         .map_err(|e| replica_failure("runner_paths", &e))?;
-    runner_paths::check("the reproduction test", &patch, &runner)?;
+    runner_paths::check("the reproduction test", &patch, &runner).map_err(input_refused)?;
     let workspace = git
         .snapshot(&with_test)
         .map_err(|e| git_failure("snapshot", &e))?;
@@ -51,7 +51,7 @@ pub(crate) fn check<G: Git + ?Sized, R: Replica + ?Sized>(
     let tree = git
         .files(&with_test)
         .map_err(|e| git_failure("files", &e))?;
-    shape::snapshot_file_on_base(&file, &tree)?;
+    shape::snapshot_file_on_base(&file, &tree).map_err(input_refused)?;
     let pod = replica
         .open(prepared, Phase::Verify, &workspace, Vec::new())
         .map_err(|e| replica_failure("open", &e))?;

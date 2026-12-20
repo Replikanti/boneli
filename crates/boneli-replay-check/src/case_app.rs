@@ -161,8 +161,10 @@ pub enum CaseFaultKind {
     Git(GitError),
     /// A rig call fails with this origin.
     Rig(FaultOrigin),
-    /// A verifier call fails with [`injected_failure`].
-    Fails,
+    /// A verifier call fails with [`injected_failure`] of this origin:
+    /// `Workload` is a rule of the gate refusing the case's inputs before
+    /// any pod, as `ReplicaVerifier` marks one.
+    Fails(Option<FaultOrigin>),
     /// The clock reads 1 ms below its previous reading.
     Backwards,
 }
@@ -174,7 +176,8 @@ impl CaseFaultKind {
             CaseFaultKind::Cases(e) => format!("cases-{e:?}"),
             CaseFaultKind::Git(e) => format!("git-{e:?}"),
             CaseFaultKind::Rig(origin) => format!("rig-{origin:?}"),
-            CaseFaultKind::Fails => String::from("fails"),
+            CaseFaultKind::Fails(None) => String::from("fails"),
+            CaseFaultKind::Fails(Some(origin)) => format!("fails-{origin:?}"),
             CaseFaultKind::Backwards => String::from("backwards"),
         };
         debug
@@ -197,9 +200,11 @@ impl CaseCall {
                 CaseFaultKind::Rig(FaultOrigin::Host),
                 CaseFaultKind::Rig(FaultOrigin::Workload),
             ],
-            CaseCall::CheckReproduction | CaseCall::VerifyCitations | CaseCall::VerifyFix => {
-                vec![CaseFaultKind::Fails]
-            }
+            CaseCall::CheckReproduction | CaseCall::VerifyCitations | CaseCall::VerifyFix => vec![
+                CaseFaultKind::Fails(None),
+                CaseFaultKind::Fails(Some(FaultOrigin::Workload)),
+                CaseFaultKind::Fails(Some(FaultOrigin::Host)),
+            ],
             CaseCall::FetchBase
             | CaseCall::GitRead
             | CaseCall::Files
@@ -231,9 +236,74 @@ pub struct CaseFault {
     pub kind: CaseFaultKind,
 }
 
-/// The failure an injected `Fails` fault returns.
-pub fn injected_failure() -> JobFailure {
-    JobFailure::new("injected failure", "exit status 70", 0)
+/// The failure an injected `Fails` fault returns, with `origin` where it
+/// has one.
+pub fn injected_failure(origin: Option<FaultOrigin>) -> JobFailure {
+    let failure = JobFailure::new("injected failure", "exit status 70", 0);
+    match origin {
+        Some(origin) => failure.with_origin(origin),
+        None => failure,
+    }
+}
+
+/// One change of a diff: a path and its new content, `None` for a removal.
+pub type DiffChange = (Vec<u8>, Option<Vec<u8>>);
+
+/// The changes of a diff in the memory adapter's format: each path with
+/// its new content, or `None` for a removal; `None` for bytes that are no
+/// such diff.
+pub fn diff_changes(diff: &[u8]) -> Option<Vec<DiffChange>> {
+    fn field<'d>(rest: &mut &'d [u8]) -> Option<&'d [u8]> {
+        let (len, after) = rest.split_first_chunk::<8>()?;
+        let len = usize::try_from(u64::from_be_bytes(*len)).ok()?;
+        let (value, after) = (after.get(..len)?, after.get(len..)?);
+        *rest = after;
+        Some(value)
+    }
+    let mut rest = diff;
+    let mut changes = Vec::new();
+    while !rest.is_empty() {
+        let path = field(&mut rest)?.to_vec();
+        let (tag, after) = rest.split_first()?;
+        rest = after;
+        let content = match tag {
+            1 => Some(field(&mut rest)?.to_vec()),
+            0 => None,
+            _ => return None,
+        };
+        changes.push((path, content));
+    }
+    Some(changes)
+}
+
+/// Whether `diff` holds every change of `test` as it is: what
+/// `ReplicaVerifier` requires of a fix before it passes
+/// `reproduction_test_unchanged` and runs the test with the fix
+/// (`boneli-verifier-replica`'s fix gate).
+pub fn holds_test(diff: &[u8], test: &[u8]) -> bool {
+    match (diff_changes(diff), diff_changes(test)) {
+        (Some(diff), Some(test)) => !test.is_empty() && test.iter().all(|c| diff.contains(c)),
+        _ => false,
+    }
+}
+
+/// What `ReplicaVerifier` observes of a fix whose diff does not hold the
+/// test: the test is not run with the fix, and it is not unchanged
+/// (`boneli-verifier-replica`'s `fix_without_the_test_file`).
+pub fn without_the_test(mut checks: FixChecks) -> FixChecks {
+    checks.reproduction_test = TestStatus::Unknown;
+    checks.reproduction_test_unchanged = boneli_domain::CheckStatus::Failed;
+    checks
+}
+
+/// What the corpus's verifier answers for `diff` and `test`: the scripted
+/// `checks` for a diff that holds the test, else [`without_the_test`].
+pub fn judged(diff: &[u8], test: &[u8], checks: FixChecks) -> FixChecks {
+    if holds_test(diff, test) {
+        checks
+    } else {
+        without_the_test(checks)
+    }
 }
 
 /// One named scenario.
@@ -281,6 +351,9 @@ pub struct CasePlayed {
     /// For each run's case, both branches as the repository shows them:
     /// tip and parents, or `None`.
     pub branches: Vec<(String, Option<Tip>)>,
+    /// For each of those branches that exists, whether its tip holds a
+    /// file at the case's oracle path ([`ORACLE_PATH`]).
+    pub oracle_on: Vec<(String, bool)>,
     /// Each stored case read again after the last run: its build record.
     pub records: Vec<(String, Result<Option<Built>, CasesError>)>,
     /// The bases rigs were opened on, with their views' repositories.
@@ -346,7 +419,8 @@ impl<P> Recording<'_, P> {
     ) -> Result<T, JobFailure> {
         let result = run();
         match self.recorder.record(call) {
-            Some(_) => Err(injected_failure()),
+            Some(CaseFaultKind::Fails(origin)) => Err(injected_failure(origin)),
+            Some(_) => Err(injected_failure(None)),
             None => result,
         }
     }
@@ -521,8 +595,12 @@ impl Verifier for Recording<'_, MemoryVerifier> {
         diff: &[u8],
         test: &[u8],
     ) -> Result<FixChecks, JobFailure> {
+        // The script answers for a fix that holds the test; one that
+        // does not is judged as the real verifier judges it.
         self.job(CaseCall::VerifyFix, || {
-            self.inner.verify_fix(base, diff, test)
+            self.inner
+                .verify_fix(base, diff, test)
+                .map(|checks| judged(diff, test, checks))
         })
     }
 }
@@ -718,6 +796,17 @@ pub fn play(scenario: &CaseScenario) -> CasePlayed {
             }
         }
     }
+    let oracle = RelativePath::parse(ORACLE_PATH)
+        .unwrap_or_else(|e| panic!("the oracle path {ORACLE_PATH:?}: {e:?}"));
+    let oracle_on = branches
+        .iter()
+        .filter_map(|(name, tip)| {
+            let (tip, _) = tip.as_ref()?;
+            let checkout = git.inner.inner.fetch_base(&repo, tip).ok()?;
+            let held = git.inner.inner.read(&checkout, &oracle).ok()?.is_some();
+            Some((name.clone(), held))
+        })
+        .collect();
     let names: Vec<String> = match &scenario.stub {
         Some(case) => vec![String::from(case.visible.id().as_str())],
         None => scenario
@@ -744,6 +833,7 @@ pub fn play(scenario: &CaseScenario) -> CasePlayed {
             .unwrap_or_else(PoisonError::into_inner)
             .clone(),
         branches,
+        oracle_on,
         records,
         opened: rigs
             .opened
@@ -834,9 +924,7 @@ pub fn every_case_refusal() -> Vec<CaseRefusal> {
     while let Some(refusal) = next {
         next = match &refusal {
             CaseRefusal::CommitText { .. } => Some(CaseRefusal::BranchName),
-            CaseRefusal::BranchName => Some(CaseRefusal::RepositoryName),
-            CaseRefusal::RepositoryName => Some(CaseRefusal::OwnerNameNotListed),
-            CaseRefusal::OwnerNameNotListed => Some(CaseRefusal::ChangeFileForKind(Part::Fix)),
+            CaseRefusal::BranchName => Some(CaseRefusal::ChangeFileForKind(Part::Fix)),
             CaseRefusal::ChangeFileForKind(_) => Some(CaseRefusal::UnknownCommit),
             CaseRefusal::UnknownCommit => Some(CaseRefusal::DoesNotApply(Part::Injection)),
             CaseRefusal::DoesNotApply(_) => Some(CaseRefusal::OracleNotPlaced),
@@ -892,13 +980,10 @@ pub fn every_build_case_error() -> Vec<BuildCaseError> {
     };
     let hidden_detail = HIDDEN.join(" ");
     let mut all = Vec::new();
-    let mut next = Some(BuildCaseError::ClockBackwards);
+    all.extend(every_cases_error().into_iter().map(BuildCaseError::Cases));
+    let mut next = Some(BuildCaseError::Leak(Withheld::new(leak.clone())));
     while let Some(error) = next {
         next = match &error {
-            BuildCaseError::ClockBackwards => {
-                all.extend(every_cases_error().into_iter().map(BuildCaseError::Cases));
-                Some(BuildCaseError::Leak(Withheld::new(leak.clone())))
-            }
             BuildCaseError::Cases(_) => None,
             BuildCaseError::Leak(_) => {
                 all.extend(
@@ -935,10 +1020,20 @@ pub fn every_build_case_error() -> Vec<BuildCaseError> {
                 })
             }
             BuildCaseError::Git { .. } => None,
-            BuildCaseError::Rig { .. } => Some(BuildCaseError::Verifier {
-                call: VerifierCall::SecondFix,
-                failure: Withheld::new(JobFailure::new(&hidden_detail, "exit status 1", 0)),
-            }),
+            BuildCaseError::Rig { .. } => {
+                for origin in [FaultOrigin::Workload, FaultOrigin::Host] {
+                    all.push(BuildCaseError::Verifier {
+                        call: VerifierCall::FirstFix,
+                        failure: Withheld::new(
+                            JobFailure::new(&hidden_detail, "exit status 1", 0).with_origin(origin),
+                        ),
+                    });
+                }
+                Some(BuildCaseError::Verifier {
+                    call: VerifierCall::SecondFix,
+                    failure: Withheld::new(JobFailure::new(&hidden_detail, "exit status 1", 0)),
+                })
+            }
             BuildCaseError::Verifier { .. } => None,
         };
         all.push(error);
@@ -997,6 +1092,9 @@ pub fn write_diff(path: &str, content: &str) -> Vec<u8> {
     pack_diff(&[(tree_path(path), Some(content.as_bytes().to_vec()))])
 }
 
+/// The real case's upstream repository (`base.upstream`), a canary.
+pub const UPSTREAM: &str = "acme/widgets";
+
 /// The real case's description: a valid case whose fix is [`CORRECT`].
 pub fn real_text() -> CaseText {
     CaseText {
@@ -1008,6 +1106,7 @@ pub fn real_text() -> CaseText {
         title: String::from("Cart total is not a number"),
         body: String::from("Adding two items to the cart shows NaN as the total."),
         repository: String::from(REPO),
+        upstream: Some(String::from(UPSTREAM)),
         commit: String::from(REAL_SOURCE),
         name: String::from("Case Author"),
         email: String::from("author@cases.test"),
@@ -1021,7 +1120,7 @@ pub fn real_text() -> CaseText {
             end: 4,
             label: String::from("loop bound"),
         }],
-        canaries: vec![String::from("acme/widgets")],
+        canaries: vec![String::from("widget cart service")],
         allow: Vec::new(),
         probes: Vec::new(),
     }
@@ -1047,6 +1146,7 @@ pub fn injected_case() -> MemoryCase {
     text.commit = String::from(INJECTED_SOURCE);
     text.fix_commits = None;
     text.fixed_on = None;
+    text.upstream = None;
     text.canaries = Vec::new();
     MemoryCase {
         text,
@@ -1111,11 +1211,23 @@ pub fn hand_written() -> Vec<CaseScenario> {
         Response::Answer(TestStatus::Passed),
         Response::Answer(TestStatus::FailedOnAssertion),
     ];
+    // A rule of the verifier that needs no pod refuses the case after
+    // both pushes (a runner path the fix touches, say): the author's
+    // failure, both branches stay, and the next run stops at the base
+    // push.
+    let mut refused_by_the_verifier =
+        scenario("refused-by-the-verifier", validating(), &[REAL, REAL]);
+    refused_by_the_verifier.fault = Some(CaseFault {
+        call: CaseCall::VerifyFix,
+        occurrence: 1,
+        kind: CaseFaultKind::Fails(Some(FaultOrigin::Workload)),
+    });
     vec![
         scenario("real-built", validating(), &[REAL, REAL]),
         scenario("injected-built", validating(), &[INJECTED]),
         scenario("refused-in-pods", no_reproduction, &[REAL, REAL]),
         leak,
+        refused_by_the_verifier,
     ]
 }
 

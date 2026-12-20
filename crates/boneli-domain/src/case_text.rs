@@ -16,6 +16,7 @@
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::fmt;
 
 use crate::case::{CaseError, CaseKind, Hidden};
 use crate::patch::Patch;
@@ -311,8 +312,10 @@ pub struct LeakRefusal {
     pub complete: bool,
 }
 
-/// What one [`findings`] scan kept.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What one [`findings`] scan kept. Its findings hold hidden values (a
+/// canary, a line of the fix), so its `Debug` prints their number and
+/// classes, never their text; the author reads them through `leakage`.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Scan {
     /// The findings kept, in the order [`findings`] documents.
     pub findings: Vec<Finding>,
@@ -321,6 +324,15 @@ pub struct Scan {
     /// bytes of text. The findings kept are then the first ones the rules
     /// gave, field by field and rule by rule, not the first by offset.
     pub complete: bool,
+}
+
+impl fmt::Debug for Scan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Scan")
+            .field("findings", &self.findings.len())
+            .field("complete", &self.complete)
+            .finish()
+    }
 }
 
 /// The hidden values the visible text must not hold (ADR-100, D4).
@@ -2154,5 +2166,22 @@ mod tests {
     #[test]
     fn finding_is_40_bytes() {
         assert_eq!(core::mem::size_of::<Finding>(), 40);
+    }
+
+    /// A scan's `Debug` names how many findings it kept and whether it is
+    /// complete, never what they matched (QA of #16 part 4).
+    #[test]
+    fn scan_debug_holds_no_finding_text() {
+        let found = findings(&text("see sum.test.js"), &canaries());
+        assert!(!found.findings.is_empty());
+        let shown = alloc::format!("{found:?}");
+        assert_eq!(
+            shown,
+            alloc::format!(
+                "Scan {{ findings: {}, complete: true }}",
+                found.findings.len()
+            )
+        );
+        assert!(!shown.contains("sum.test.js"), "{shown}");
     }
 }

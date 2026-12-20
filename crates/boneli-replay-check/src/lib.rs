@@ -111,6 +111,17 @@ pub fn render_scenarios(scenarios: &[Scenario]) -> Result<String, DomainError> {
     for check in boneli_domain::CodeCheck::ALL {
         let _ = writeln!(out, "display check: {check}\n{check:?}");
     }
+    // A leakage scan's `Debug`, which names counts only (ADR-100, D4).
+    let scan = boneli_domain::Scan {
+        findings: vec![boneli_domain::Finding {
+            class: boneli_domain::LeakClass::Canary,
+            field: boneli_domain::Field::Body,
+            offset: 3,
+            text: String::from("hidden canary"),
+        }],
+        complete: false,
+    };
+    let _ = writeln!(out, "debug scan: {scan:?}");
     Ok(out)
 }
 
@@ -175,6 +186,7 @@ fn constructor_errors() -> Vec<DomainError> {
 /// file and the `impl` line above it.
 pub const RENDERED_FMT_IMPLS: &[&str] = &[
     "build_judge.rs: impl fmt::Display for CodeCheck {",
+    "case_text.rs: impl fmt::Debug for Scan {",
     "error.rs: impl fmt::Display for DomainError {",
 ];
 
@@ -185,6 +197,7 @@ pub const RENDERED_APP_FMT_IMPLS: &[&str] = &[
     "build_case.rs: impl<T> fmt::Debug for Withheld<T> {",
     "build_case.rs: impl fmt::Display for BuildCaseError {",
     "build_environment.rs: impl fmt::Display for BuildEnvironmentError {",
+    "case_rig.rs: impl fmt::Debug for RigFailure {",
     "cases.rs: impl fmt::Display for CasesError {",
     "data.rs: impl fmt::Display for DataError {",
     "debug_ticket.rs: impl fmt::Display for DebugTicketError {",

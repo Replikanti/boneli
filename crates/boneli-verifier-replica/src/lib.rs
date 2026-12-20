@@ -80,8 +80,8 @@ mod tsconfig;
 use std::sync::Arc;
 
 use boneli_app::{
-    CheckoutId, Git, GitError, Ids, JobFailure, PreparedId, Replica, ReplicaError, RepoUrl,
-    Verifier,
+    CheckoutId, FaultOrigin, Git, GitError, Ids, JobFailure, PreparedId, Replica, ReplicaError,
+    RepoUrl, Verifier,
 };
 use boneli_domain::{Citation, CitationStatus, CommitSha, FixChecks, TestStatus};
 
@@ -145,6 +145,12 @@ impl<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized> ReplicaVerifier<G, R
 /// detail is never blank: the step's name is not.
 pub(crate) fn failure(step: &str, error: &str) -> JobFailure {
     JobFailure::new(&format!("{step}: {error}"), "", 0)
+}
+
+/// `failure` as a refusal of the gate's inputs by a rule that needs no
+/// pod: what the test or the fix caused (ADR-087; ADR-100, D6).
+pub(crate) fn input_refused(failure: JobFailure) -> JobFailure {
+    failure.with_origin(FaultOrigin::Workload)
 }
 
 pub(crate) fn git_failure(step: &str, error: &GitError) -> JobFailure {

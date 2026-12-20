@@ -944,6 +944,40 @@ mod tests {
             t("a\nb\nc\nd\ne\n", "a\nX\nc\nY\ne\n"),
             Some(vec![(2, 2), (4, 4)])
         );
+        // By structure (QA of #16 part 4): one hunk and several, pure
+        // insertions, pure deletions, mixed hunks, the first and the last
+        // line, a last line without a line end; the lines are written out.
+        type Row<'a> = (&'a str, &'a str, &'a [(usize, usize)]);
+        let rows: [Row<'_>; 14] = [
+            // A replacement, then a pure insertion in a later hunk: the
+            // first hunk's deletion does not hide the insertion's lines.
+            ("a\nb\nc\nd\ne\n", "a\nX\nc\nd\nY\ne\n", &[(2, 2), (4, 5)]),
+            // An insertion at the top and a later deletion: sorted.
+            ("a\nb\nc\n", "X\na\nc\n", &[(1, 1), (2, 2)]),
+            // Insertions at the top and the end of a one-line file: once.
+            ("a\n", "X\na\nY\n", &[(1, 1)]),
+            // Insertions in three hunks: top, after line 1, the end.
+            ("a\nb\nc\n", "X\na\nY\nb\nc\nZ\n", &[(1, 1), (1, 2), (3, 3)]),
+            // Pure deletions: the first line, the last, two hunks, all but
+            // one.
+            ("a\nb\nc\n", "b\nc\n", &[(1, 1)]),
+            ("a\nb\nc\n", "a\nb\n", &[(3, 3)]),
+            ("a\nb\nc\nd\ne\n", "a\nc\ne\n", &[(2, 2), (4, 4)]),
+            ("a\nb\nc\n", "b\n", &[(1, 1), (3, 3)]),
+            // Replacements: the first line, the last, the last without a
+            // line end, a deletion beside a replacement.
+            ("a\nb\nc\n", "X\nb\nc\n", &[(1, 1)]),
+            ("a\nb\nc\n", "a\nb\nZ\n", &[(3, 3)]),
+            ("a\nb", "a\nB", &[(2, 2)]),
+            ("a\nb\nc\n", "b\nZ\n", &[(1, 1), (3, 3)]),
+            // A line added after a last line without a line end replaces
+            // it; one added before it is an insertion after line 1.
+            ("a\nb", "a\nb\nc", &[(2, 2)]),
+            ("a\nb", "a\nX\nb", &[(1, 2)]),
+        ];
+        for (a, b, lines) in rows {
+            assert_eq!(t(a, b), Some(lines.to_vec()), "{a:?} -> {b:?}");
+        }
         // The budget: a replacement of one line costs 2.
         assert_eq!(touched_lines(b"a\n", b"b\n", 1), None);
         assert_eq!(touched_lines(b"a\n", b"b\n", 2), Some(vec![(1, 1)]));

@@ -237,9 +237,20 @@ fn fields(doc: &Table) -> Result<CaseFile, KeyProblem> {
     known(
         base,
         "base",
-        &["repository", "commit", "name", "email", "message"],
+        &[
+            "repository",
+            "upstream",
+            "commit",
+            "name",
+            "email",
+            "message",
+        ],
     )?;
     let repository = text(base, "base", "repository")?;
+    let upstream = match base.get("upstream") {
+        Some(value) => Some(string(value, String::from("base.upstream"))?),
+        None => None,
+    };
     let commit = text(base, "base", "commit")?;
     let name = text(base, "base", "name")?;
     let email = text(base, "base", "email")?;
@@ -342,6 +353,7 @@ fn fields(doc: &Table) -> Result<CaseFile, KeyProblem> {
             title,
             body: String::new(),
             repository,
+            upstream,
             commit,
             name,
             email,
@@ -426,6 +438,9 @@ pub fn render(text: &CaseText, replica_file: &str, oracle_file: &str) -> String 
     let _ = writeln!(out, "title = {}", quote(&text.title));
     let _ = writeln!(out, "\n[base]");
     let _ = writeln!(out, "repository = {}", quote(&text.repository));
+    if let Some(upstream) = &text.upstream {
+        let _ = writeln!(out, "upstream = {}", quote(upstream));
+    }
     let _ = writeln!(out, "commit = {}", quote(&text.commit));
     let _ = writeln!(out, "name = {}", quote(&text.name));
     let _ = writeln!(out, "email = {}", quote(&text.email));

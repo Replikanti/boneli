@@ -8,10 +8,11 @@
 //!    [`BuildOutcome::AlreadyBuilt`] and nothing else runs.
 //! 2. The rules that need no tree: the base commit's name, email and
 //!    message under [`CommitInfo`]'s rules (`base.name`, `base.email`,
-//!    `base.message`, the first that fails), the branch names, the case
-//!    repository's `owner/name` among the listed canaries of a real case,
-//!    the change file the kind needs, and the replica configuration under
-//!    every rule of its format that needs no pod ([`CaseRigs::check`]).
+//!    `base.message`, the first that fails), the branch names, the change
+//!    file the kind needs, and the replica configuration under every rule
+//!    of its format that needs no pod ([`CaseRigs::check`]). A real case's
+//!    upstream name (`base.upstream`) is required by [`Cases::read`] and
+//!    is one of the canaries step 6 scans for.
 //!    The ids, the bounds, the truth spans' form and the allowances' classes
 //!    passed [`Cases::read`], whose types hold them.
 //! 3. `fetch_base(repo, commit)`; for an injected case `apply(injection)`.
@@ -21,30 +22,41 @@
 //!    exactly one added regular file.
 //! 5. The original fix on `B0`: `fix.diff` for a real case, and for an
 //!    injected case the diff from `B0` back to the source commit's
-//!    snapshot, the injection reversed. `apply`, `patch_between`, and the
-//!    patch policy at [`PatchLimits::DEFAULT`] must pass; the fix must not
-//!    touch the oracle's path.
+//!    snapshot, the injection reversed. `apply` and `patch_between` must
+//!    pass, and the fix must not touch the oracle's path. Then the
+//!    validation patch, the fix with the oracle added at its path, the
+//!    diff the fix gates of step 9 take (`with_files`, `snapshot`, `diff`,
+//!    `patch_between` on the fixed tree): the patch policy at
+//!    [`PatchLimits::DEFAULT`] judges exactly that patch, as `DebugTicket`
+//!    judges a debugger's fix with its test, so a case whose fix and
+//!    oracle together a debugger could not deliver is refused here.
 //! 6. Leakage over the visible text ([`findings`], [`leakage`]).
 //! 7. Truth on `B0`: every span in a file `B0` holds, ending at or before
 //!    its last line, starting on a line that is not blank, overlapping a
 //!    line the fix touches ([`touched_lines`]); no two spans alike, and at
 //!    least one span.
 //! 8. The pushes, the first write anywhere: `B0` to
-//!    `boneli/case-<id>-base`, then the fix on that base to
+//!    `boneli/case-<id>-base`, then the original fix alone on that base to
 //!    `boneli/case-<id>-fixed`.
 //! 9. Validation in the case's rig: the oracle must fail on an assertion on
-//!    the base, then pass two fix gates with the original fix. Only
+//!    the base, then pass two fix gates with the validation patch. Only
 //!    [`CaseRig::verifier`] is called, and the rig is closed on every path
 //!    once it opened.
 //! 10. [`Cases::write_built`].
 //!
-//! Every rule that needs no pod runs before the first push, so a case
-//! refused by one leaves nothing behind and builds on the next run once it
-//! is corrected. A failure from step 8 on leaves what was pushed: the base
-//! branch alone when the base push succeeded and a later call of step 8
-//! failed, both branches from the fixed push on, and no build record. Its
-//! next run ends at the base push with [`BuildCaseError::AlreadyPushed`]
-//! until the operator removes the branches (`docs/cases.md`).
+//! The rules of steps 1 to 7 run before the first push: the core's own and
+//! the rig's check of the replica configuration. A case refused by one
+//! leaves nothing behind and builds on the next run once it is corrected.
+//! The verifier's own rules that need no pod (ADR-100, D6: the runner
+//! paths and the configuration names a fix may not touch, the base-link
+//! rule, the test's shape and the snapshot-file rule) run only in step 9,
+//! after both pushes and before any pod; their refusal is the author's
+//! ([`JobFailure::origin`] is `Workload`). A failure from step 8 on leaves
+//! what was pushed: the base branch alone when the base push succeeded and
+//! a later call of step 8 failed, both branches from the fixed push on,
+//! and no build record. Its next run ends at the base push with
+//! [`BuildCaseError::AlreadyPushed`] until the author takes a new id or the
+//! operator removes the branches (`docs/cases.md`).
 //!
 //! An error names what failed and whose it is ([`BuildCaseError::side`]),
 //! and never shows a hidden value in its `Display` or `Debug`: a value that
@@ -70,7 +82,7 @@ use boneli_domain::{
 use crate::case_rig::{CaseRig, CaseRigs, CaseView};
 use crate::cases::{Built, Case, Cases, CasesError, Validation};
 use crate::clock::Clock;
-use crate::git::{BranchName, CheckoutId, CommitInfo, Git, GitError, RepoUrl};
+use crate::git::{BranchName, CheckoutId, CommitInfo, Git, GitError};
 use crate::job::JobFailure;
 use crate::path::RelativePath;
 use crate::sandbox::FaultOrigin;
@@ -96,7 +108,9 @@ pub enum BuildOutcome {
         built: Built,
         /// Milliseconds from just before the rig opened to just after it
         /// closed: the replica's prepare, the pre-check and both fix gates.
-        rig_ms: u64,
+        /// `None` when the clock read lower after the rig than before it:
+        /// a clock that went back never fails a build.
+        rig_ms: Option<u64>,
     },
     /// The case already had a build record; nothing ran but the read.
     AlreadyBuilt(Built),
@@ -111,7 +125,7 @@ pub enum Side {
     Operator,
     /// The runner's host or an adapter.
     Host,
-    /// Either: a verifier failure carries no origin.
+    /// Either: a verifier failure whose [`JobFailure::origin`] is `None`.
     Unknown,
 }
 
@@ -168,6 +182,14 @@ pub enum GitCall {
     PatchFix,
     /// `read` of a truth span's file on `B0` (step 7).
     ReadTruth,
+    /// `with_files` of the oracle on the fixed tree (step 5).
+    PlaceOracleOnFix,
+    /// `snapshot` of the fixed tree with the oracle (step 5).
+    SnapshotValidation,
+    /// `diff` of `B0` and that snapshot, the validation patch (step 5).
+    DiffValidation,
+    /// `patch_between` `B0` and the fixed tree with the oracle (step 5).
+    PatchValidation,
     /// `push` of `B0` to the base branch (step 8).
     PushBase,
     /// `fetch_base` of the pushed base (step 8).
@@ -265,12 +287,6 @@ pub enum CaseRefusal {
     /// an id of the case-id grammar: `case-<id>-fixed` is at most 75 bytes
     /// of `[a-z0-9-]`, and the port takes 100 after `boneli/`.
     BranchName,
-    /// A real case's repository location has no `owner/name`: fewer than
-    /// two components.
-    RepositoryName,
-    /// A real case does not list its repository's `owner/name` as a
-    /// canary (ADR-100, D4).
-    OwnerNameNotListed,
     /// The change file for the kind is missing, or the other one is there:
     /// `fix.diff` for a real case, `injection.diff` for an injected one.
     ChangeFileForKind(Part),
@@ -278,7 +294,8 @@ pub enum CaseRefusal {
     UnknownCommit,
     /// The Git port could not apply the fix or the injection on `B0`.
     DoesNotApply(Part),
-    /// The Git port could not add the oracle at its path.
+    /// The Git port could not add the oracle at its path, on `B0` or on
+    /// the fixed tree.
     OracleNotPlaced,
     /// A path of the patch is not UTF-8.
     UnreadablePath {
@@ -298,7 +315,10 @@ pub enum CaseRefusal {
     },
     /// The oracle's patch is not one added regular file.
     OracleShape(OracleShape),
-    /// The patch policy refuses the original fix.
+    /// The patch policy refuses the validation patch: the original fix
+    /// with the oracle added, which the fix gates take. The key is the
+    /// fix's; the oracle counts towards every limit too (one file, its
+    /// lines and bytes).
     FixPolicy(GateFailure),
     /// The fix's change `index` is at the oracle's path, above or beneath it.
     FixTouchesOracle {
@@ -331,8 +351,6 @@ impl CaseRefusal {
         match self {
             CaseRefusal::CommitText { key } => key,
             CaseRefusal::BranchName => "id",
-            CaseRefusal::RepositoryName => "base.repository",
-            CaseRefusal::OwnerNameNotListed => "leakage.canaries",
             CaseRefusal::ChangeFileForKind(part)
             | CaseRefusal::DoesNotApply(part)
             | CaseRefusal::UnreadablePath { part, .. }
@@ -386,15 +404,15 @@ pub enum BuildCaseError {
         /// The root's detail.
         detail: Withheld<String>,
     },
-    /// A verifier call failed (step 9).
+    /// A verifier call failed (step 9). Its side comes from
+    /// [`JobFailure::origin`]: `Workload` is a rule of the gate refusing
+    /// the case's inputs before any pod, the author's.
     Verifier {
         /// Which.
         call: VerifierCall,
         /// The failure; its detail may hold the oracle's output.
         failure: Withheld<JobFailure>,
     },
-    /// The clock read lower after the rig than before it.
-    ClockBackwards,
 }
 
 impl BuildCaseError {
@@ -406,8 +424,7 @@ impl BuildCaseError {
             | BuildCaseError::Rig {
                 origin: FaultOrigin::Host,
                 ..
-            }
-            | BuildCaseError::ClockBackwards => Side::Host,
+            } => Side::Host,
             BuildCaseError::Cases(_)
             | BuildCaseError::Refused(_)
             | BuildCaseError::Leak(_)
@@ -418,7 +435,11 @@ impl BuildCaseError {
             BuildCaseError::AlreadyPushed { .. } | BuildCaseError::FixedPushed { .. } => {
                 Side::Operator
             }
-            BuildCaseError::Verifier { .. } => Side::Unknown,
+            BuildCaseError::Verifier { failure, .. } => match failure.get().origin() {
+                Some(FaultOrigin::Workload) => Side::Author,
+                Some(FaultOrigin::Host) => Side::Host,
+                None => Side::Unknown,
+            },
         }
     }
 }
@@ -474,12 +495,10 @@ impl fmt::Display for BuildCaseError {
                 origin,
                 ..
             } => write!(f, "the rig failed to open ({origin:?})"),
-            BuildCaseError::Verifier { call, .. } => {
-                write!(f, "the verifier's {call:?} failed")
-            }
-            BuildCaseError::ClockBackwards => {
-                f.write_str("the clock read lower after the rig than before it")
-            }
+            BuildCaseError::Verifier { call, failure } => match failure.get().origin() {
+                Some(origin) => write!(f, "the verifier's {call:?} failed ({origin:?})"),
+                None => write!(f, "the verifier's {call:?} failed"),
+            },
         }
     }
 }
@@ -490,27 +509,6 @@ pub fn branch_names(id: &CaseId) -> Option<(BranchName, BranchName)> {
     let base = BranchName::parse(&format!("boneli/case-{}-base", id.as_str()))?;
     let fixed = BranchName::parse(&format!("boneli/case-{}-fixed", id.as_str()))?;
     Some((base, fixed))
-}
-
-/// The `owner/name` of a case repository's location: its last two
-/// components split at `/` and `:`, empty ones skipped, with one trailing
-/// `.git` dropped (`https://forge.test/acme/widgets.git`,
-/// `git@forge.test:acme/widgets`, `file:///srv/cases/acme/widgets.git`
-/// all give `acme/widgets`). `None` with fewer than two components.
-pub fn owner_name(repo: &RepoUrl) -> Option<String> {
-    let parts: Vec<&str> = repo
-        .as_str()
-        .split(['/', ':'])
-        .filter(|part| !part.is_empty())
-        .collect();
-    let [.., owner, name] = parts.as_slice() else {
-        return None;
-    };
-    let name = name.strip_suffix(".git").unwrap_or(name);
-    if name.is_empty() {
-        return None;
-    }
-    Some(format!("{owner}/{name}"))
 }
 
 /// The first change whose after side is not UTF-8 or holds a NUL byte.
@@ -533,11 +531,13 @@ fn overlaps(a: &str, b: &str) -> bool {
 }
 
 /// What steps 3 to 5 made: `B0`, the test the verifier takes, the fix as
-/// a diff, and the three patches.
+/// a diff, the validation patch as a diff (the fix with the oracle), and
+/// the three patches.
 struct Trees {
     b0: CheckoutId,
     oracle_diff: Vec<u8>,
     fix_diff: Vec<u8>,
+    validation_diff: Vec<u8>,
     fix: Patch,
     injection: Option<Patch>,
     oracle: Patch,
@@ -618,10 +618,7 @@ impl BuildCase<'_> {
         let validation = validate(&*rig, &base, &trees);
         rig.close();
         let validation = validation?;
-        let after = self.clock.now_ms();
-        let rig_ms = after
-            .checked_sub(before)
-            .ok_or(BuildCaseError::ClockBackwards)?;
+        let rig_ms = self.clock.now_ms().checked_sub(before);
         // 10.
         let built = Built {
             base,
@@ -659,18 +656,6 @@ impl BuildCase<'_> {
         })?;
         let (base, fixed) =
             branch_names(case.visible.id()).ok_or_else(|| refused(CaseRefusal::BranchName))?;
-        if matches!(case.hidden.kind(), CaseKind::Real { .. }) {
-            let owner_name = owner_name(&case.source.repo)
-                .ok_or_else(|| refused(CaseRefusal::RepositoryName))?;
-            if !case
-                .hidden
-                .canaries()
-                .iter()
-                .any(|listed| listed.eq_ignore_ascii_case(&owner_name))
-            {
-                return Err(refused(CaseRefusal::OwnerNameNotListed));
-            }
-        }
         let injected = matches!(case.hidden.kind(), CaseKind::Injected);
         let source = &case.source;
         if injected != source.injection.is_some() || injected == source.fix.is_some() {
@@ -734,11 +719,8 @@ impl BuildCase<'_> {
         // 4.
         let path = RelativePath::parse(case.hidden.oracle_path())
             .map_err(|_| refused(CaseRefusal::OracleNotPlaced))?;
-        let with_oracle = match self.git.with_files(&b0, &[(path, source.oracle.clone())]) {
-            Ok(with_oracle) => with_oracle,
-            Err(GitError::Failed { .. }) => return Err(refused(CaseRefusal::OracleNotPlaced)),
-            Err(error) => return Err(git(GitCall::PlaceOracle)(error)),
-        };
+        let oracle_file = [(path, source.oracle.clone())];
+        let with_oracle = place(self.git, &b0, &oracle_file, GitCall::PlaceOracle)?;
         let snapshot = self
             .git
             .snapshot(&with_oracle)
@@ -774,12 +756,6 @@ impl BuildCase<'_> {
         };
         let fixed = apply(self.git, &b0, &fix_diff, GitCall::ApplyFix, Part::Fix)?;
         let fix = self.patch(&b0, &fixed, GitCall::PatchFix, Part::Fix)?;
-        if let GateOutcome::Fail(failure) = patch_gate(&PatchCheck::Judged {
-            limits: PatchLimits::DEFAULT,
-            verdict: patch_policy(&fix, &PatchLimits::DEFAULT),
-        }) {
-            return Err(refused(CaseRefusal::FixPolicy(failure)));
-        }
         let oracle_path = case.hidden.oracle_path();
         if let Some(index) = fix
             .changes
@@ -788,10 +764,29 @@ impl BuildCase<'_> {
         {
             return Err(refused(CaseRefusal::FixTouchesOracle { index }));
         }
+        // The validation patch: what the fix gates take and the patch
+        // policy judges, as a debugger's fix holds its test.
+        let validation = place(self.git, &fixed, &oracle_file, GitCall::PlaceOracleOnFix)?;
+        let snapshot = self
+            .git
+            .snapshot(&validation)
+            .map_err(git(GitCall::SnapshotValidation))?;
+        let validation_diff = self
+            .git
+            .diff(&b0, &snapshot)
+            .map_err(git(GitCall::DiffValidation))?;
+        let judged = self.patch(&b0, &validation, GitCall::PatchValidation, Part::Fix)?;
+        if let GateOutcome::Fail(failure) = patch_gate(&PatchCheck::Judged {
+            limits: PatchLimits::DEFAULT,
+            verdict: patch_policy(&judged, &PatchLimits::DEFAULT),
+        }) {
+            return Err(refused(CaseRefusal::FixPolicy(failure)));
+        }
         Ok(Trees {
             b0,
             oracle_diff,
             fix_diff,
+            validation_diff,
             fix,
             injection,
             oracle,
@@ -871,6 +866,21 @@ fn kind_part(hidden: &Hidden) -> Part {
     }
 }
 
+/// `with_files` of the oracle, whose `Failed` is the author's oracle that
+/// cannot be placed at its path.
+fn place(
+    git_port: &dyn Git,
+    on: &CheckoutId,
+    files: &[(RelativePath, Vec<u8>)],
+    call: GitCall,
+) -> Result<CheckoutId, BuildCaseError> {
+    match git_port.with_files(on, files) {
+        Ok(placed) => Ok(placed),
+        Err(GitError::Failed { .. }) => Err(refused(CaseRefusal::OracleNotPlaced)),
+        Err(error) => Err(git(call)(error)),
+    }
+}
+
 /// `apply`, whose `Failed` is the author's diff that does not apply.
 fn apply(
     git_port: &dyn Git,
@@ -907,7 +917,7 @@ fn validate(
     }
     let gate = |round: u8, call: VerifierCall| -> Result<FixChecks, BuildCaseError> {
         let checks = verifier
-            .verify_fix(base, &trees.fix_diff, &trees.oracle_diff)
+            .verify_fix(base, &trees.validation_diff, &trees.oracle_diff)
             .map_err(failed(call))?;
         match fix_gate(&checks) {
             GateOutcome::Pass => Ok(checks),

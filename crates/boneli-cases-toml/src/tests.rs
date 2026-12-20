@@ -203,6 +203,7 @@ fn text_of(case: &Case) -> CaseText {
         &case.visible,
         &case.hidden,
         &case.source.repo,
+        case.source.upstream.as_deref(),
         &case.source.commit,
     )
 }
@@ -752,7 +753,7 @@ fn types_and_format_are_checked_with_the_key() {
             "{key}"
         );
     }
-    let edits: [(&str, &str, &str, &str); 6] = [
+    let edits: [(&str, &str, &str, &str); 8] = [
         (
             "lines = [1, 1]",
             "lines = [1]",
@@ -788,6 +789,19 @@ fn types_and_format_are_checked_with_the_key() {
             "canaries = [1, ",
             "leakage.canaries[0]",
             "not a string",
+        ),
+        (
+            "upstream = ",
+            "upstream = 7\n# ",
+            "base.upstream",
+            "not a string",
+        ),
+        // A real case without the upstream's name.
+        (
+            "upstream = ",
+            "# upstream = ",
+            "base.upstream",
+            "missing for a real case",
         ),
     ];
     for (from, to, key, detail) in edits {
@@ -861,6 +875,11 @@ fn checks_run_in_the_documented_order() {
     let f = with_case_toml(|t| t.replacen("id = \"case-1\"", "id = \"Bad_Id\"", 1));
     fs::remove_file(f.dir("case-1").join("fix.diff")).expect("rm");
     assert_eq!(read_key(&f, "case-1").as_deref(), Some("id"));
+    // `base.upstream` (a rule) before the change files: a real case without
+    // it that also has both change files names the upstream.
+    let f = with_case_toml(|t| t.replacen("upstream = ", "# upstream = ", 1));
+    fs::write(f.dir("case-1").join("injection.diff"), b"x").expect("write");
+    assert_eq!(read_key(&f, "case-1").as_deref(), Some("base.upstream"));
     // The change files before the oracle, the oracle before the replica.
     let (f, _) = one(true);
     let dir = f.dir("case-1");

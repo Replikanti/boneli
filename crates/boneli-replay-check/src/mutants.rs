@@ -431,6 +431,7 @@ fn erase(stored: &mut MemoryCase, part: SourcePart) {
         SourcePart::TicketSource => t.ticket_source.clear(),
         SourcePart::Title => t.title.clear(),
         SourcePart::Repository => t.repository.clear(),
+        SourcePart::Upstream => t.upstream.iter_mut().for_each(String::clear),
         SourcePart::Commit => t.commit.clear(),
         SourcePart::AuthorName => t.name.clear(),
         SourcePart::AuthorEmail => t.email.clear(),

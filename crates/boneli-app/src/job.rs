@@ -12,11 +12,21 @@
 //! `Verifier` and `Forge` failure and for an agent failure before the model
 //! started; an agent adapter whose model ran, or may have run, adds the
 //! transcript with [`JobFailure::with_transcript`].
+//!
+//! A failure may also say whose it is ([`JobFailure::origin`], ADR-087):
+//! [`JobFailure::new`] says nothing (`None`), and a verifier that refuses
+//! its inputs by a rule of the gate before any pod (a runner path, the
+//! test's shape) sets [`FaultOrigin::Workload`] with
+//! [`JobFailure::with_origin`], so a caller that knows who wrote the
+//! inputs (`BuildCase`, ADR-100 D6) names that side without reading the
+//! detail.
 
 use alloc::format;
 use alloc::string::String;
 
 use boneli_domain::Transcript;
+
+use crate::sandbox::FaultOrigin;
 use boneli_domain::values::is_blank;
 
 /// The detail of a failure that left neither error output nor a status.
@@ -68,6 +78,7 @@ pub struct JobFailure {
     detail: String,
     cost_micro_usd: u64,
     transcript: Transcript,
+    origin: Option<FaultOrigin>,
 }
 
 impl JobFailure {
@@ -95,6 +106,7 @@ impl JobFailure {
             detail,
             cost_micro_usd,
             transcript: Transcript::NotRun,
+            origin: None,
         }
     }
 
@@ -102,6 +114,20 @@ impl JobFailure {
     /// have run (ADR-069, D3).
     pub fn with_transcript(self, transcript: Transcript) -> JobFailure {
         JobFailure { transcript, ..self }
+    }
+
+    /// The same failure naming whose it is (ADR-087).
+    pub fn with_origin(self, origin: FaultOrigin) -> JobFailure {
+        JobFailure {
+            origin: Some(origin),
+            ..self
+        }
+    }
+
+    /// Whose the failure is: `None` unless [`JobFailure::with_origin`]
+    /// named it. `Workload` is what the job's inputs caused.
+    pub fn origin(&self) -> Option<FaultOrigin> {
+        self.origin
     }
 
     /// What went wrong; never blank.

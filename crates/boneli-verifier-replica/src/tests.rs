@@ -15,10 +15,10 @@ use boneli_app::contract::{SilentFailure, verifier as suite};
 use boneli_app::{
     Adoption, AgentPolicy, BranchName, Broker, CaseFailure, CaseOutcome, CheckCommand, CheckoutId,
     CodeCheck, CodeCheckOutcome, CodeCheckRun, CommitInfo, ExcludedFiles, ExitStatus, FailureKind,
-    Git, GitError, Ids, Limits, NamedFiles, Phase, PodLimits, PrepareReport, PreparedId, ProbeFile,
-    ProbedChecks, Refusals, RelativePath, Replica, ReplicaConfig, ReplicaError, ReplicaPodId,
-    RepoUrl, RunData, SandboxId, Selection, SkippedKind, SkippedNode, SuiteInfo, SuiteRun,
-    TestCase, TestReport, TreePath, Verifier, WorkspaceBytes, WorkspaceExport,
+    FaultOrigin, Git, GitError, Ids, Limits, NamedFiles, Phase, PodLimits, PrepareReport,
+    PreparedId, ProbeFile, ProbedChecks, Refusals, RelativePath, Replica, ReplicaConfig,
+    ReplicaError, ReplicaPodId, RepoUrl, RunData, SandboxId, Selection, SkippedKind, SkippedNode,
+    SuiteInfo, SuiteRun, TestCase, TestReport, TreePath, Verifier, WorkspaceBytes, WorkspaceExport,
 };
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::patch::patch_policy;
@@ -13198,4 +13198,341 @@ fn only_a_registry_dependency_is_external() {
     holding.push((".pnpmfile.cjs", b"module.exports = {};\n"));
     holding.extend(HOLD_A);
     assert_unknown(&gate_347(&holding, &DROP_A), "a pnpm hook file");
+}
+
+// ----------------------------------------------------- Input refusals ---
+
+/// A refusal of the gate's inputs by a rule that needs no pod says it is
+/// what the inputs caused (`FaultOrigin::Workload`), so a caller that
+/// knows who wrote them names that side without reading the detail
+/// (ADR-087; ADR-100, D6). A failure of the operator's list or of a port
+/// says nothing.
+#[test]
+fn input_refusals_are_the_workloads() {
+    let fix_origin = |gate: &Gate, git: TestGit, replica: TreeReplica| {
+        let v = verifier_from(git, replica, gate.first_id);
+        let failure = v
+            .verify_fix(&sha(BASE), &gate.diff(), &repro_test())
+            .expect_err("refused");
+        assert_eq!(v.replica.opens(), 0, "{}", failure.detail());
+        failure.origin()
+    };
+    let gate = |g: Gate| {
+        let git = g.git();
+        let replica = g.replica();
+        fix_origin(&g, git, replica)
+    };
+    let workload = Some(FaultOrigin::Workload);
+    // A runner path, a TypeScript configuration name, a snapshot file of
+    // the test on the base.
+    assert_eq!(
+        gate(Gate::new().fixing("setup/vitest.ts", Some(b"export const x = 1;\n"))),
+        workload
+    );
+    assert_eq!(
+        gate(Gate::new().fixing("lib/tsconfig.json", Some(b"{}\n"))),
+        workload
+    );
+    let mut snap = Gate::new();
+    snap.base.push((
+        "test/__snapshots__/repro.test.js.snap",
+        b"exports[`x 1`] = `2`;\n".to_vec(),
+    ));
+    assert_eq!(gate(snap), workload);
+    // A base link that may come back.
+    let linked = Gate::new();
+    let mut git = linked.git();
+    git.faults.patch_to.insert(
+        String::from("checkout-3"),
+        Ok(patch(
+            vec![change(
+                "lib/sum.js",
+                Some(file_entry(EntryKind::File, b"x")),
+                Some(file_entry(EntryKind::File, FIXED_SUM)),
+            )],
+            links_back_through_proc(),
+        )),
+    );
+    let replica = linked.replica();
+    assert_eq!(fix_origin(&linked, git, replica), workload);
+    // The test's patch in the fix gate, on a base link that may come back.
+    let test_linked = Gate::new();
+    let mut git = test_linked.git();
+    git.faults.patch_to.insert(
+        String::from("checkout-2"),
+        Ok(patch(
+            vec![change(
+                REPRO,
+                None,
+                Some(file_entry(EntryKind::File, &repro_bytes())),
+            )],
+            links_back_through_proc(),
+        )),
+    );
+    let replica = test_linked.replica();
+    assert_eq!(fix_origin(&test_linked, git, replica), workload);
+    // A fix whose patch names a path that is not UTF-8.
+    let unreadable = Gate::new();
+    let mut git = unreadable.git();
+    git.faults.patch_to.insert(
+        String::from("checkout-3"),
+        Ok(Err(UnreadablePath::Change { index: 0 })),
+    );
+    let replica = unreadable.replica();
+    assert_eq!(fix_origin(&unreadable, git, replica), workload);
+    // A code check's configuration name, on a replica that declares one.
+    let config = Gate::new().fixing("apps/web/biome.json", Some(b"{\"root\": false}\n"));
+    let replica = config.replica().checking(&[CodeCheck::Lint]);
+    assert_eq!(fix_origin(&config, config.git(), replica), workload);
+    // The fix gate's test of two files.
+    let shape = Gate::new();
+    let v = verifier_from(shape.git(), shape.replica(), shape.first_id);
+    let two = pack_diff(&[
+        (tree_path(REPRO), Some(repro_bytes())),
+        (tree_path("test/two.test.js"), Some(repro_bytes())),
+    ]);
+    let failure = v
+        .verify_fix(&sha(BASE), &shape.diff(), &two)
+        .expect_err("refused");
+    assert_eq!(v.replica.opens(), 0, "{}", failure.detail());
+    assert_eq!(failure.origin(), workload);
+    // The operator's excluded file missing, and a port error: no origin.
+    let excluded = Gate::excluding();
+    let replica = excluded
+        .replica()
+        .excluding(&[("unit", &["test/absent.test.js"])]);
+    assert_eq!(fix_origin(&excluded, excluded.git(), replica), None);
+    let excluding = Gate::excluding();
+    let mut git = excluding.git();
+    git.faults.read = Some(GitError::Failed {
+        detail: String::from("exit status 128"),
+    });
+    let replica = excluding.replica();
+    assert_eq!(fix_origin(&excluding, git, replica), None);
+
+    // The reproduction gate: the test's shape, a base link, a snapshot
+    // file on the base.
+    let repro = |git: TestGit, test: &[u8]| {
+        let v = verifier(
+            git,
+            TreeReplica::new(&["setup/vitest.ts"]).serving(Ok(reproduced())),
+        );
+        let failure = v.check_reproduction(&sha(BASE), test).expect_err("refused");
+        assert_eq!(v.replica.opens(), 0, "{}", failure.detail());
+        failure.origin()
+    };
+    let mut git = TestGit::new(&base_files());
+    git.faults.patch = Some(Ok(patch(vec![], vec![])));
+    assert_eq!(repro(git, &repro_test()), workload);
+    let mut git = TestGit::new(&base_files());
+    git.faults.patch = Some(Ok(patch(
+        vec![change(REPRO, None, Some(file_entry(EntryKind::File, b"x")))],
+        links_back_through_proc(),
+    )));
+    assert_eq!(repro(git, &repro_test()), workload);
+    let files = on_base_with(&["test/__snapshots__/repro.test.js.snap"]);
+    let files: Vec<(&str, &[u8])> = files.iter().map(|(p, d)| (*p, d.as_slice())).collect();
+    assert_eq!(
+        repro(TestGit::new(&files), &add(REPRO, repro_bytes().as_slice())),
+        workload
+    );
+    // A port error: no origin.
+    let mut git = TestGit::new(&base_files());
+    git.faults.patch = Some(Err(GitError::Failed {
+        detail: String::from("exit status 128"),
+    }));
+    assert_eq!(repro(git, &repro_test()), None);
+}
+
+// ------------------------------------------------- BuildCase's inputs ---
+
+/// `BuildCase`'s step 9 inputs on the real verifier (ADR-100, D6; #16
+/// part 4, review run 1): `BuildCase` runs on in-memory adapters over a
+/// case made of this harness's base, fix and test, with a rig whose
+/// verifier records what it is handed; then the recorded test and diff go
+/// through `ReplicaVerifier` on the pod-less harness. The validation patch
+/// (the fix with the oracle) passes the fix gate; the case's fix alone,
+/// which the fixed branch carries, does not.
+#[test]
+fn build_case_inputs_pass_the_real_fix_gate() {
+    use boneli_app::{
+        BuildCase, BuildOutcome, CaseRig, CaseRigs, CaseText, CaseView, ControlAnswers, JobFailure,
+        RigFailure, TruthText,
+    };
+    use boneli_memory::{MemoryCase, MemoryCases, StepClock};
+
+    /// Records every input and answers as a case that validates.
+    #[derive(Default)]
+    struct Recorded {
+        reproduction: Mutex<Vec<Vec<u8>>>,
+        fixes: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
+    }
+    impl Verifier for Recorded {
+        fn check_reproduction(
+            &self,
+            _base: &CommitSha,
+            test: &[u8],
+        ) -> Result<TestStatus, JobFailure> {
+            Mutex::lock(&self.reproduction)
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(test.to_vec());
+            Ok(TestStatus::FailedOnAssertion)
+        }
+        fn verify_citations(
+            &self,
+            _base: &CommitSha,
+            _citations: &[Citation],
+        ) -> Result<Vec<CitationStatus>, JobFailure> {
+            panic!("BuildCase verifies no citation")
+        }
+        fn verify_fix(
+            &self,
+            _base: &CommitSha,
+            diff: &[u8],
+            test: &[u8],
+        ) -> Result<FixChecks, JobFailure> {
+            Mutex::lock(&self.fixes)
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((diff.to_vec(), test.to_vec()));
+            Ok(FixChecks {
+                reproduction_test: TestStatus::Passed,
+                reproduction_test_unchanged: CheckStatus::Passed,
+                previously_green_tests: CheckStatus::Passed,
+                lint: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared),
+                typecheck: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared),
+            })
+        }
+    }
+    struct Rigs(Recorded);
+    struct Rig<'a>(&'a Recorded);
+    impl CaseRig for Rig<'_> {
+        fn verifier(&self) -> &dyn Verifier {
+            self.0
+        }
+        fn agent(&self) -> &dyn boneli_app::Agent {
+            panic!("BuildCase asks no agent")
+        }
+        fn forge(&self) -> &dyn boneli_app::Forge {
+            panic!("BuildCase asks no forge")
+        }
+        fn close(self: Box<Self>) {}
+    }
+    impl CaseRigs for Rigs {
+        fn check(&self, _view: &CaseView) -> Result<(), RigFailure> {
+            Ok(())
+        }
+        fn open(
+            &self,
+            _view: &CaseView,
+            _base: &CommitSha,
+            _control: Option<ControlAnswers>,
+        ) -> Result<Box<dyn CaseRig + '_>, RigFailure> {
+            Ok(Box::new(Rig(&self.0)))
+        }
+    }
+
+    // The case: this harness's base at `BASE`, its fix of `lib/sum.js`
+    // alone as `fix.diff`, its reproduction test as the oracle.
+    let gate = Gate::new();
+    let git = MemoryGit::new(vec![GitCommit {
+        repo: RepoUrl::new(String::from(REPO)),
+        sha: sha(BASE),
+        files: gate.base_tree(),
+    }]);
+    let fix_alone = pack_diff(&[(tree_path("lib/sum.js"), Some(FIXED_SUM.to_vec()))]);
+    let cases = MemoryCases::new();
+    cases.put(
+        "case-0001",
+        MemoryCase {
+            text: CaseText {
+                id: String::from("case-0001"),
+                set: String::from("a"),
+                category: String::from("code"),
+                kind: String::from("real"),
+                ticket_source: String::from("github"),
+                title: String::from("Two plus two is five"),
+                body: String::from("Adding two numbers gives one too many."),
+                repository: String::from(REPO),
+                upstream: Some(String::from("acme/sums")),
+                commit: String::from(BASE),
+                name: String::from("Case Author"),
+                email: String::from("author@cases.test"),
+                message: String::from("Base of the case"),
+                fix_commits: Some(vec![String::from(OTHER)]),
+                fixed_on: Some(String::from("2027-01-02")),
+                oracle_path: String::from(REPRO),
+                truth: vec![TruthText {
+                    path: String::from("lib/sum.js"),
+                    start: 1,
+                    end: 1,
+                    label: String::from("sum"),
+                }],
+                canaries: Vec::new(),
+                allow: Vec::new(),
+                probes: Vec::new(),
+            },
+            fix: Some(fix_alone.clone()),
+            injection: None,
+            oracle: repro_bytes(),
+            replica: b"replica".to_vec(),
+        },
+    );
+    let rigs = Rigs(Recorded::default());
+    let clock = StepClock::new(1_000, 10);
+    let outcome = BuildCase {
+        cases: &cases,
+        git: &git,
+        rigs: &rigs,
+        clock: &clock,
+    }
+    .run(&boneli_domain::CaseId::parse("case-0001").expect("id"))
+    .expect("built on the recording rig");
+    assert!(matches!(outcome, BuildOutcome::Built { .. }), "{outcome:?}");
+    let reproduction = Mutex::lock(&rigs.0.reproduction)
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let fixes = Mutex::lock(&rigs.0.fixes)
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    assert_eq!(reproduction, vec![repro_test()]);
+    assert_eq!(fixes.len(), 2);
+    assert_eq!(fixes[0], fixes[1]);
+    let (validation, test) = fixes[0].clone();
+    assert_eq!(test, repro_test());
+
+    // The pre-check's input reproduces on the real verifier.
+    let v = verifier(
+        TestGit::new(&base_files()),
+        TreeReplica::new(&["setup/vitest.ts"]).serving(Ok(reproduced())),
+    );
+    let status = v
+        .check_reproduction(&sha(BASE), &reproduction[0])
+        .unwrap_or_else(|f| panic!("{}", f.detail()));
+    assert_eq!(reproduction_gate(status), GateOutcome::Pass);
+
+    // The validation patch passes the fix gate.
+    let v = verifier_from(gate.git(), gate.replica(), gate.first_id);
+    let checks = v
+        .verify_fix(&sha(BASE), &validation, &test)
+        .unwrap_or_else(|f| panic!("{}", f.detail()));
+    assert_eq!(fix_gate(&checks), GateOutcome::Pass, "{checks:?}");
+
+    // The fix alone does not: the test is not in the diff.
+    let alone = Gate::new().without_change_at(REPRO);
+    let replica = alone.replica().on(
+        &alone.f(),
+        Selection::Baseline,
+        vec![Ok(green(&[(UNIT, "top level")]))],
+    );
+    let v = verifier_from(alone.git(), replica, alone.first_id);
+    let checks = v
+        .verify_fix(&sha(BASE), &fix_alone, &test)
+        .unwrap_or_else(|f| panic!("{}", f.detail()));
+    assert_eq!(
+        fix_gate(&checks),
+        GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+            FixCheck::ReproductionTest
+        )),
+        "{checks:?}"
+    );
 }

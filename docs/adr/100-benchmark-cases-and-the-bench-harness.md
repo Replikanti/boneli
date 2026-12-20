@@ -232,8 +232,14 @@ Every case's base is a commit that `BuildCase` (part 4) pushes,
 `boneli/case-<id>-base`, with the case's own identity and message, so the
 agent's `.git` carries that commit's text, which the leakage rules (part
 2) check, and never the source commit's message. The parent's id is
-visible in the commit object; it names a commit from before the fix, and
-the agent has no network to fetch it (ARCHITECTURE "Isolation").
+visible in the commit object: `push` commits on the checkout's base, so
+the base's parent is the source commit. For a real case that commit is
+from before the fix; for an injected case it holds the fixed tree, the
+injection's undoing. Neither is a leak: the snapshot the agent gets
+holds the pushed commit and its tree only and names the parent only as
+the `parent` line inside the commit object (the test above), and the
+agent has no network to fetch it (ARCHITECTURE "Isolation"), so it sees
+an id and no content.
 
 The case repository is the operator's. A root that runs cases from a
 local repository enables `file://` for case repositories only, which the
@@ -300,11 +306,19 @@ error:
   the original fix changes, and whether a case has a span at all, needs
   the base tree and is `BuildCase`'s (part 4).
 - `Hidden::new`: a real case names at least one fix commit (L7 compares
-  the text against them) and lists at least one canary (a real case always
-  has its upstream repository's `owner/name` to list, and L10 on it is
-  what catches a link to that repository on a host L3 does not list); an
-  injected case may list none, and then L10 has nothing to check and its
-  texts are scanned by L1 to L9 alone; the oracle's path passes the
+  the text against them) and has at least one canary. A real case always
+  has its upstream repository's `owner/name`, which the format holds as
+  its own key, `[base] upstream` (review run 1 of part 4): required for a
+  real case, optional for an injected one, held to the listed canaries'
+  rules, and given to `Hidden::new` as the last of its canaries by
+  `CaseText::assemble`, so L10 scans for it whether or not the author
+  listed it, and L10 on it is what catches a link to that repository on
+  a host L3 does not list. `Hidden` and `Canaries` are unchanged: the
+  upstream is one more entry of the list `Hidden` gets, and requiring it
+  among `leakage.canaries` instead would leave the author to write it
+  twice. An injected case without an upstream may have no canary, and
+  then L10 has nothing to check and its texts are scanned by L1 to L9
+  alone; the oracle's path passes the
   citation path rule; the oracle's path is only printable ASCII
   (`0x20`-`0x7E`), so no control character, no line end and no character
   outside ASCII: a path that no text passing L1 can hold would leave L9
@@ -483,8 +497,9 @@ the raw text), and no match spans a line end except L10's.
   as written, white space included, and its offset is theirs in the text
   as written. What only the author knows points at the fix (the upstream
   repository's `owner/name`, the fix's title, the tracker's key); the rule
-  cannot know those texts, so the format asks for them (part 3's
-  `docs/cases.md` says which to list).
+  cannot know those texts, so the format asks for them: the upstream as
+  `[base] upstream`, which is always a canary, the rest as listed
+  canaries (part 3's `docs/cases.md` says which to list).
 
 Allowable are exactly `HostLike`, `Encoded`, `HexRun`, `FixLine` and
 `OracleName`: forms with frequent honest uses whose leak depends on the
@@ -800,9 +815,11 @@ D10).
   65,536 (`MAX_BODY`, D3). The oracle file 42,000, a chosen bound on
   the cost of L8, which compares every text with the oracle's lines (D4);
   it is the patch policy's number of changed bytes (ADR-013), so an
-  oracle costs L8 no more than a fix the policy admits, but the patch
-  policy never applies to the oracle, and an author trims an upstream
-  test file over the cap to the tests the case needs. A change file 1,048,576: 42,000 changed bytes, 25 file
+  oracle costs L8 no more than a fix the policy admits. `BuildCase` holds
+  the fix and the oracle together to that policy (D6, step 5), as a
+  debugger's fix holds its test, so an oracle at the cap leaves no room
+  for the fix; an author trims an upstream test file to the tests the
+  case needs. A change file 1,048,576: 42,000 changed bytes, 25 file
   headers of 400 bytes and 6 context lines of 160 bytes around each of
   1,000 changed lines is 1,012,000, rounded up; the patch policy holds a
   fix to its own limits in part 4, and the file cap only bounds what is
@@ -927,7 +944,9 @@ authors.
 `BuildCase { cases, git, rigs, clock }` turns one case's sources into a
 built case through ports only. `run(id)` takes ten steps, each only after
 the one before it passed. The order is: cheap and local first, the first
-write anywhere only after every rule that needs no pod, pods last.
+write anywhere only after the core's rules and the rig's check of the
+replica configuration, pods last. The verifier's own rules that need no
+pod run after the pushes (below, "What a failure leaves").
 
 1. `Cases::read`. A case with a build record ends here as
    `AlreadyBuilt`; nothing else runs. A `CasesError` ends here too, with
@@ -939,11 +958,12 @@ write anywhere only after every rule that needs no pod, pods last.
    `base.name`, `base.email`, `base.message` that fails (amendments after
    part 3, items 10 and 11). The branch names `boneli/case-<id>-base` and
    `boneli/case-<id>-fixed`, which every id of D2 makes (the longest,
-   64 bytes, gives 82 bytes, within the port's 100). For a real case, the
-   case repository's `owner/name` among the listed canaries, compared in
-   ASCII case (amendments after part 2, item 8): the last two components
-   of the location split at `/` and `:`, one trailing `.git` dropped; a
-   location with fewer than two is refused. The change file the kind
+   64 bytes, gives 82 bytes, within the port's 100). (A real case's
+   upstream name is no rule here: `Cases::read` requires `[base]
+   upstream`, and step 6 scans for it as a canary. The rule this part had
+   before its first review, the case repository's location as
+   `owner/name` among the listed canaries, judged the operator's mirror,
+   whose location need not name the upstream, and is gone.) The change file the kind
    needs (`fix.diff` for a real case, `injection.diff` for an injected
    one), which the adapter already requires and which is checked again
    here. And the replica configuration under every rule of its format
@@ -962,10 +982,23 @@ write anywhere only after every rule that needs no pod, pods last.
    `.git/...`).
 5. The original fix on `B0`: `fix.diff`, and for an injected case the
    diff from `B0` back to the source commit's snapshot, the injection
-   reversed. It must apply; its patch must pass the patch policy at
-   `PatchLimits::DEFAULT` (ADR-013, 1,000 lines, 25 files, 42,000 bytes,
-   the same policy a run's fix meets), and none of its changes may be
-   the oracle's path, above it or beneath it by whole components. In
+   reversed. It must apply, and none of its changes may be the oracle's
+   path, above it or beneath it by whole components. Then the validation
+   patch: the oracle added at its path to the fixed tree (`with_files`),
+   its `snapshot` and `diff(B0, ...)`, the diff both fix gates of step 9
+   take. `ReplicaVerifier` passes `reproduction_test_unchanged` only when
+   the diff holds the test's change and runs the test with the fix only
+   when the fixed tree holds it (ADR-065), as a debugger's fix holds its
+   test in `DebugTicket`; the fix alone would fail every gate
+   inconclusive on the reproduction test (review run 1 of part 4). The
+   patch policy at `PatchLimits::DEFAULT` (ADR-013, 1,000 lines, 25
+   files, 42,000 bytes) judges exactly that patch, as `DebugTicket`
+   judges the same diff it hands the gate, so a case whose fix and
+   oracle together a debugger could not deliver is refused here, named
+   `fix.diff`; the oracle counts towards every limit. The fixed branch
+   stays the base with the original fix alone: the verifier takes the
+   base commit and a diff, never the fixed branch, which is the case's
+   record of the original fix. In
    steps 3 to 5 the after side of every change of the injection, the
    oracle and the fix must be UTF-8 and hold no NUL byte: a UTF-16 file
    is refused, and so is a Latin-1 one, which closes D3's misses for
@@ -994,26 +1027,48 @@ write anywhere only after every rule that needs no pod, pods last.
    model and no forge (`build_case_asks_no_agent_or_forge`). The rig is
    closed once on every path after it opened. The clock is read before
    `open` and after `close`; the difference is `rig_ms` in the outcome,
-   and a clock that went back fails the build as the host's.
+   absent when the clock went back: a value that is only reported never
+   throws away a validated build (review run 1 of part 4).
 10. `Cases::write_built` with both commits and the validation.
 
-**What a failure leaves.** Every refusal of steps 1 to 7 leaves nothing:
+**What a failure leaves.** Every refusal of steps 1 to 7, the core's
+rules and the rig's check of the replica configuration, leaves nothing:
 no branch, no rig, no record, so a corrected case builds on the next run.
-From step 8 on a failure leaves what was pushed: the base branch alone
-when the base push succeeded and a later call of step 8 failed, both
-branches once the fixed push succeeded, and in no case a record. The
-next run ends at the base push with `AlreadyPushed` until the operator
-deletes both branches (`docs/cases.md`). A failed `write_built` leaves
-both branches and no record, the same. Each is pinned by a test
+The verifier's own rules that need no pod run in step 9, after both
+pushes and before any pod: the runner paths and the configuration names
+a fix may not touch (`tsconfig.json` and the other names of ADR-077 D6,
+the macro names, the code checks' configuration names, ADR-075), the
+base-link rule (ADR-079 D4, ADR-088), the oracle's shape and its runner
+paths, and the snapshot-file rule (ADR-104 D4). From step 8 on a failure
+leaves what was pushed: the base branch alone when the base push
+succeeded and a later call of step 8 failed, both branches once the
+fixed push succeeded, and in no case a record; a refusal by one of those
+verifier rules leaves both branches and no record. The next run reads
+the case, runs steps 2 to 7 again and ends at the base push with
+`AlreadyPushed`, calling nothing after the push attempt, until the
+author gives the corrected case a new id or the operator deletes the
+branches that exist, each with its own `git push <case repository>
+--delete <branch>` after a `git ls-remote` lists them, for a `file://`
+case repository too (`docs/cases.md`): one push naming both fails
+when only the base exists, the state a failed fixed push leaves, and
+deletes nothing (QA of part 4, checked on a scratch bare repository
+in both states). A failed `write_built` leaves both
+branches and no record, the same. Each is pinned by a test
 (`every_fault_fails_closed`, `push_collisions`,
-`a_failed_record_write_leaves_both_branches`).
+`a_failed_record_write_leaves_both_branches`, the scenario
+`refused-by-the-verifier` in `hand_written_outcomes`).
 
-**Whose a failure is** comes from the variant alone (`side()`): a
-refusal, a leak, `UnknownId`, `Invalid`, `Stale`, `AlreadyBuilt` and a
-rig failure with the origin `Workload` are the author's;
+**Whose a failure is** comes from the variant and typed origins alone
+(`side()`): a refusal, a leak, `UnknownId`, `Invalid`, `Stale`,
+`AlreadyBuilt`, a rig failure with the origin `Workload` and a verifier
+failure whose `JobFailure::origin` is `Workload` are the author's;
 `AlreadyPushed` and `FixedPushed` the operator's; `Storage`, a Git
-error, a rig failure with the origin `Host` and a clock that went back
-the host's; a verifier failure carries no origin and is `Unknown`.
+error, and a rig or verifier failure with the origin `Host` the host's;
+a verifier failure without an origin is `Unknown`. `JobFailure` carries
+an optional origin (ADR-087): `ReplicaVerifier` sets `Workload` on a
+refusal by each rule above that needs no pod, since only the test and
+the fix it was handed cause one (`input_refusals_are_the_workloads`),
+and no other failure carries one yet.
 `apply` and `with_files` answer an author's diff that does not apply and
 a host fault with the same `GitError::Failed`, so both are taken as the
 author's (`DoesNotApply`, `OracleNotPlaced`): a host fault there is
@@ -1029,27 +1084,37 @@ index and counts, never a value. The author reads the value through
 `Withheld::get`; nothing in this part logs, stores or posts it, and the
 build record holds commits and statuses only. `errors_hold_no_hidden_value`
 renders every variant with hidden text planted in each withheld value.
+The two other new types that hold one print it in no `Debug` either
+(QA of part 4): `RigFailure` prints its origin alone, `Scan` the number
+of its findings and whether it is complete (`a_rig_failure_shows_no_detail`,
+`scan_debug_holds_no_finding_text`).
 
 **Costs.** A real case reads the case once, fetches twice (the source
-and the pushed base), applies twice, places one file, snapshots and
-diffs once, compares twice, reads each distinct truth file once and
-pushes twice; an injected case applies three times, snapshots and diffs
-twice and compares three times. It holds the case (D5's caps), the three
-patches as the Git port gives them (the fix's is held to the policy's
-42,000 bytes only after it is computed), each distinct truth file whole,
+and the pushed base), applies twice, places the oracle twice (on `B0`
+and on the fixed tree), snapshots and diffs twice, compares three times,
+reads each distinct truth file once and pushes twice; an injected case
+applies three times, snapshots and diffs three times and compares four
+times. It holds the case (D5's caps), the four patches as the Git port
+gives them (the validation patch is held to the policy's 42,000 bytes
+only after it is computed), each distinct truth file whole,
 and one leakage scan (D4, at most 1 MiB of text). It opens one rig, so
 one prepare of the replica, then one pre-check and two fix gates. On a
 Cal.diy-sized replica a fix gate takes up to 2,425.5 s (642.3 to
 1,248.9 s for the gate, ADR-075 D5, plus at most 1,176.6 s of per-fix
-probe, the estimate of ADR-084 D3 that ADR-091 D5 keeps), so a build
-takes about 82 minutes beyond the prepare (derived, not measured; part 6
-measures a fixture case). No step has a deadline of its own: every pod
+probe, the estimate of ADR-084 D3 that ADR-091 D5 keeps), so the two
+fix gates take up to 2 × 2,425.5 s = 4,851 s, 80.85 minutes, beyond the
+prepare, plus the pre-check, one pod with one run of the oracle, for
+which no Cal.diy figure exists (ADR-065 D8 times the reproduction gate on
+its fixture only, 1.50 to 2.61 s); derived, not measured, and part 6
+measures a fixture case. No step has a deadline of its own: every pod
 command is bounded by its configuration's limits.
 
 **Kinds of case.** An injected bug is the same format with
-`injection.diff` in place of `fix.diff`. A data bug is an injection into
-a data file the tree holds and the replica's data steps load, so the bad
-record is citable and its truth is a span of that file.
+`injection.diff` in place of `fix.diff`. A data bug is written as an
+injection into a data file the tree holds and the replica's data steps
+load, so the bad record is citable and its truth is a span of that file.
+That is how an author writes such a case; nothing checks that the
+injection touches a file a data step loads.
 
 **What the rules do not catch.** A case whose visible text leaks in a way
 D3 lists as a miss; an oracle that tests the fix's form or another bug
@@ -1061,15 +1126,16 @@ Each lowers what a case measures, none makes a broken case build.
 A case builds only when, on its base, the oracle fails on an assertion
 (`check_reproduction` gives `FailedOnAssertion`; `Passed`,
 `FailedToBuild`, `Errored`, `TimedOut` and `Unknown` are each refused by
-the reproduction gate), and then the original fix passes the fix gate
-twice (`verify_fix`, each judged by `fix_gate`: the reproduction test
+the reproduction gate), and then the original fix with the oracle (the
+validation patch of D6, step 5) passes the fix gate twice (`verify_fix`,
+each judged by `fix_gate`: the reproduction test
 passes, the test file is unchanged, previously green tests stay green,
 and lint and typecheck pass or are not configured). With the replica
 verifier (ADR-065, ADR-074) that is: the oracle fails on an assertion in
 the pre-check's pod, in pod T on both runs and in pod T2 of each gate,
 passes in pod F on both runs and in F2, keeps every previously green case
 green, and the code checks pass, all twice; and the patch policy admitted
-the fix in step 5. The record keeps the pre-check's status and both
+the validation patch in step 5. The record keeps the pre-check's status and both
 gates' checks.
 
 **Repetition bounds**, for an oracle whose outcome is a coin that fails
@@ -1272,23 +1338,35 @@ on the base, so validation refuses the case.
     their guard, which the generated edits replaced.
 - Part 4 adds `BuildCase`, the `CaseRigs` seam (no port: no adapter and
   no contract of its own, so the clause and mutant counts above stand)
-  and the replay corpus `case_app` with `tests/build_case.rs`: four
+  and the replay corpus `case_app` with `tests/build_case.rs`: five
   hand-written scenarios and every fault kind at every port call two of
-  them make, 153 fault scenarios, rendered in the two-process replay.
-  `findings` now returns a `Scan` and `leakage` takes it, so the cap of
-  D4 reaches every caller. Every rule, bound, step order and failure
-  path of `BuildCase`, of the scan's cap and of `touched_lines` was
-  switched off by hand, one at a time, 76 breaks; the pull request of
-  part 4 lists each with the tests that failed. 75 went red, 1 stays
-  green: checking `base.message` alone (the commit text built after the
-  three single-key checks fails on the same message and names the same
-  key). Of the nine orders between a step and the one before it, five
+  them make, 197 fault scenarios, rendered in the two-process replay;
+  its verifier judges whether the diff holds the test as
+  `ReplicaVerifier` does, and `build_case_inputs_pass_the_real_fix_gate`
+  in `boneli-verifier-replica` runs what `BuildCase` hands the gates
+  through the real verifier. `findings` now returns a `Scan` and
+  `leakage` takes it, so the cap of D4 reaches every caller. Every rule,
+  bound, key, step order and failure path of `BuildCase`, of the scan's
+  cap, of `touched_lines`, of `[base] upstream`, of the verifier's
+  `Workload` marks and of the corpus's verifier was switched off by
+  hand, one at a time, 117 breaks after the first review and QA of part
+  4 (the author's, the review's and QA's); the pull request of part 4
+  lists each with the tests that failed. 114 went red, 3 stay green,
+  each equivalent: checking `base.message` alone (the commit text built
+  after the three single-key checks fails on the same message and names
+  the same key), `Canaries::new` with the fix and the oracle swapped (it
+  takes the three patches as one set of lines) and a truth path that
+  `RelativePath` refuses (unreachable: `TruthSpan::new` shares its
+  rule). Of the nine orders between a step and the one before it, five
   cannot be broken, since the step takes what the one before it made
   (the rules of step 2 need the case read, the oracle needs `B0`,
   leakage needs the patches, the rig needs the pushed base, the record
   needs the validation); the other four (3 before 2, 5 before 4, 7
-  before 6, 8 before 7) and the fix gates before the pre-check were
-  moved and went red.
+  before 6, 8 before 7), the fix gates before the pre-check and the
+  orders inside a step that `docs/cases.md` gives (the rig's check
+  last in step 2, the oracle's overlap before the policy, the truth
+  rules of a span and the spans in their order) were moved and went
+  red.
 - `Hidden::new` refuses an oracle path with a run of two or more spaces
   inside a component (D2), so every oracle path has its ordinary
   spelling with single spaces. A ticket that writes a run of spaces
