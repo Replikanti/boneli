@@ -4157,16 +4157,16 @@
    "title": "replica(twenty): build-front-component-shared-dependencies flakes on arm64 (one sighting)",
    "epic": null,
    "order": 164,
-   "state": "ready",
-   "owner": null,
-   "user": null,
-   "machine": null,
-   "session": null,
-   "dispatched": null,
+   "state": "claimed",
+   "owner": "9d5873ef",
+   "user": "ylohnitram",
+   "machine": "df82df",
+   "session": true,
+   "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "added by sync — run reorder",
-   "updated_at": "2026-12-20T18:20:15+00:00",
+   "note": "",
+   "updated_at": "2026-12-20T18:20:24+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4204,14 +4204,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T13:36:35+00:00",
-   "issue": 347,
-   "from": "pr-review",
-   "to": "done",
-   "by": "eaaa69cc",
-   "note": null
-  },
   {
    "at": "2026-12-19T13:36:52+00:00",
    "issue": 349,
@@ -4603,6 +4595,14 @@
    "to": "ready",
    "by": "sync",
    "note": "added"
+  },
+  {
+   "at": "2026-12-20T18:20:24+00:00",
+   "issue": 398,
+   "from": "ready",
+   "to": "claimed",
+   "by": "9d5873ef",
+   "note": "dispatched"
   }
  ],
  "open": [
@@ -4640,7 +4640,7 @@
   398
  ],
  "xopen": [],
- "updated_at": "2026-12-20T18:20:15+00:00",
+ "updated_at": "2026-12-20T18:20:24+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
