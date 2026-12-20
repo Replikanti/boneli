@@ -667,8 +667,8 @@
    "state": "implementing",
    "owner": "cd2ea30c",
    "pr": 369,
-   "note": "PR 5 #369 merged; live M0 run 1 held up to triage, agent hit max_turns 10 (12,355 uUSD); run 2 with 30 turns running; then doc fix + ADR-106, PR 6",
-   "updated_at": "2026-12-20T17:29:36+00:00",
+   "note": "PR 5 #369 merged; live M0 held (2 of 3 runs, 29,637 uUSD total); docs PR #399 accepts ADR-106; PR 6 image policy next",
+   "updated_at": "2026-12-20T18:28:01+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -4206,14 +4206,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T15:14:47+00:00",
-   "issue": 349,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "e12f4496",
-   "note": null
-  },
-  {
    "at": "2026-12-19T16:32:34+00:00",
    "issue": 354,
    "from": "pr-review",
@@ -4604,6 +4596,14 @@
    "to": "pr-review",
    "by": "0080c58f",
    "note": "PR C #395: review run 2 (5 new findings) in fix round 2. Then review run 3 (last), QA on the final head, merge. Then rows 1-2 (laptop, performance mode)."
+  },
+  {
+   "at": "2026-12-20T18:28:01+00:00",
+   "issue": 32,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "cd2ea30c",
+   "note": "PR 5 #369 merged; live M0 held (2 of 3 runs, 29,637 uUSD total); docs PR #399 accepts ADR-106; PR 6 image policy next"
   }
  ],
  "open": [
@@ -4641,7 +4641,7 @@
   398
  ],
  "xopen": [],
- "updated_at": "2026-12-20T18:26:03+00:00",
+ "updated_at": "2026-12-20T18:28:01+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
