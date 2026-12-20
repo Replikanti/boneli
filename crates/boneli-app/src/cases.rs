@@ -391,6 +391,43 @@ fn value_of<T: Copy>(table: &[(T, &'static str)], name: &str) -> Option<T> {
     table.iter().find(|(_, n)| *n == name).map(|(v, _)| *v)
 }
 
+/// The longest component of `base.upstream`, in bytes: `NAME_MAX`, the
+/// longest file name Linux takes; a forge that keeps a repository in a
+/// directory of its owner's and its own name has none longer.
+pub const MAX_UPSTREAM_PART: usize = 255;
+
+/// The fixed detail of a `base.upstream` refusal, which never shows the
+/// value.
+const UPSTREAM_FORM: &str = "not `owner/name`: two components, the owner of ASCII \
+                             letters, digits, `-` and `_`, the name of those and `.`, \
+                             not `.` or `..` and not ending in `.git`, each 1 to 255 bytes; \
+                             no scheme, host or slash at either end";
+
+/// Whether `value` is an upstream's name as the ticket writes it (ADR-100,
+/// D4): exactly `owner/name`, the owner of ASCII letters, digits, `-` and
+/// `_`, the name of those and `.`, the name not `.` or `..` and not ending
+/// in `.git` in any ASCII case (L10 matches in any), each component 1 to [`MAX_UPSTREAM_PART`] bytes. So no
+/// scheme, no host, no leading or trailing slash: L10 scans for the value
+/// as written, and a URL or a `.git` suffix would never match a ticket
+/// that names `owner/name`. A forge with more levels in a path is named by
+/// its last two components.
+pub fn upstream_form(value: &str) -> bool {
+    let Some((owner, name)) = value.split_once('/') else {
+        return false;
+    };
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let sized = |part: &str| (1..=MAX_UPSTREAM_PART).contains(&part.len());
+    sized(owner)
+        && sized(name)
+        && owner.bytes().all(word)
+        && name.bytes().all(|b| word(b) || b == b'.')
+        && name != "."
+        && name != ".."
+        && !name
+            .get(name.len().saturating_sub(4)..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(".git"))
+}
+
 fn problem(key: impl Into<String>, detail: &'static str) -> KeyProblem {
     KeyProblem {
         key: key.into(),
@@ -542,9 +579,10 @@ impl CaseText {
     /// then [`Probe::new`]: `model`, then each of `paths`); last
     /// [`Hidden::new`] (`fix_commits` not empty, `oracle.path`, then each
     /// listed canary in order, `base.upstream` last, which a real case
-    /// always has, so its canaries are never empty). `base.upstream` is
-    /// held to the listed canaries' rules: not blank, printable ASCII, no
-    /// space at either end. A list's entries are named by their index from 0
+    /// always has, so its canaries are never empty), and after all of these
+    /// `base.upstream` of [`upstream_form`] where present. `base.upstream`
+    /// is held to the listed canaries' rules first, which its form keeps
+    /// too. A list's entries are named by their index from 0
     /// (`truth[1].lines`). The base commit's name, email and message have
     /// no rule here (`BuildCase` holds them to `CommitInfo`'s).
     pub fn assemble(&self) -> Result<Assembled, KeyProblem> {
@@ -720,6 +758,9 @@ impl CaseText {
             };
             problem(key, describe(&e))
         })?;
+        if self.upstream.as_deref().is_some_and(|u| !upstream_form(u)) {
+            return Err(problem("base.upstream", UPSTREAM_FORM));
+        }
         Ok(Assembled {
             visible,
             hidden,
@@ -961,6 +1002,76 @@ mod tests {
             t.upstream = Some(bad.to_string());
             assert_eq!(key_of(&t).as_deref(), Some("base.upstream"), "{bad:?}");
         }
+    }
+
+    /// `base.upstream` is exactly `owner/name` (#16 part 4, review run 2):
+    /// each refusal by a value an author could take for a right one, with
+    /// the fixed detail and never the value; both ends of each length.
+    #[test]
+    fn upstream_is_owner_and_name() {
+        let refused = |value: &str| {
+            let mut t = text();
+            t.upstream = Some(value.to_string());
+            let problem = t.assemble().expect_err(value);
+            assert_eq!(problem.key, "base.upstream", "{value:?}");
+            assert_eq!(problem.detail, UPSTREAM_FORM, "{value:?}");
+            assert!(!problem.detail.contains("widgets"));
+        };
+        for bad in [
+            "https://github.com/acme/widgets",
+            "github.com/acme/widgets",
+            "git@github.com:acme/widgets",
+            "acme/widgets.git",
+            "acme/widgets.GIT",
+            "/acme/widgets",
+            "acme/widgets/",
+            "acme//widgets",
+            "group/acme/widgets",
+            "widgets",
+            "acme/",
+            "/widgets",
+            "acme/.",
+            "acme/..",
+            "ac.me/widgets",
+            "acme/wid gets",
+            "acme/wid:gets",
+            "acme/wid~gets",
+            "acme/.git",
+        ] {
+            refused(bad);
+        }
+        // An injected case's upstream is held to the same form.
+        let mut injected = text();
+        injected.kind = "injected".to_string();
+        injected.fix_commits = None;
+        injected.fixed_on = None;
+        injected.upstream = Some("acme/widgets.git".to_string());
+        assert_eq!(key_of(&injected).as_deref(), Some("base.upstream"));
+        // What passes.
+        for good in [
+            "acme/widgets",
+            "a/b",
+            "A-c_9/w.i-d_g.e.t.s",
+            "acme/...",
+            "acme/.github",
+            "acme/widgets.gi",
+            "acme/git",
+        ] {
+            assert!(upstream_form(good), "{good:?}");
+            let mut t = text();
+            t.upstream = Some(good.to_string());
+            assert!(t.assemble().is_ok(), "{good:?}");
+        }
+        // Each component from 1 to `MAX_UPSTREAM_PART` bytes.
+        let long = "w".repeat(MAX_UPSTREAM_PART);
+        assert!(upstream_form(&format!("{long}/{long}")));
+        refused(&format!("{long}w/widgets"));
+        refused(&format!("acme/{long}w"));
+        refused("/");
+    }
+
+    #[test]
+    fn of_leaves_out_only_the_upstream() {
         // `of` leaves out the last canary only when it is the upstream.
         let parts = text().assemble().expect("assembles");
         let other = CaseText::of(
@@ -973,6 +1084,26 @@ mod tests {
         assert_eq!(
             other.canaries,
             ["Widget cart", "Handle the total", "acme/widgets"]
+        );
+        // A last canary that only starts with the upstream stays (QA of #16
+        // part 4, U4): exact text, not a prefix.
+        let mut t = text();
+        t.upstream = None;
+        t.canaries.push("acme/widgets-extra".to_string());
+        t.kind = "injected".to_string();
+        t.fix_commits = None;
+        t.fixed_on = None;
+        let parts = t.assemble().expect("assembles");
+        let back = CaseText::of(
+            &parts.visible,
+            &parts.hidden,
+            &parts.repo,
+            Some("acme/widgets"),
+            &parts.commit,
+        );
+        assert_eq!(
+            back.canaries,
+            ["Widget cart", "Handle the total", "acme/widgets-extra"]
         );
     }
 

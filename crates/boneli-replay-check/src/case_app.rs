@@ -334,6 +334,9 @@ pub struct CaseScenario {
     pub existing: Vec<String>,
     /// The `n`-th `patch_between` (from 1) gives this instead.
     pub patch_override: Option<(usize, Result<Patch, UnreadablePath>)>,
+    /// What the clock advances by per reading: 10 ms, or 0 for a clock
+    /// that reads the same value twice.
+    pub clock_step: u64,
 }
 
 /// A branch's tip and the tip's parents.
@@ -762,7 +765,7 @@ pub fn play(scenario: &CaseScenario) -> CasePlayed {
         closed: Mutex::new(0),
     };
     let clock = RecordingClock {
-        inner: StepClock::new(1_000, 10),
+        inner: StepClock::new(1_000, scenario.clock_step),
         recorder: &recorder,
         last: Mutex::new(None),
     };
@@ -942,7 +945,16 @@ pub fn every_case_refusal() -> Vec<CaseRefusal> {
                     boneli_domain::PatchViolation::Empty,
                 ])))
             }
-            CaseRefusal::FixPolicy(_) => Some(CaseRefusal::FixTouchesOracle { index: 0 }),
+            CaseRefusal::FixPolicy(_) => Some(CaseRefusal::OverLimitsWithOracle {
+                violations: vec![boneli_domain::PatchViolation::TooManyLines { limit: 1000 }],
+                fix_files: 1,
+                fix_lines: 999,
+                oracle_lines: 2,
+                oracle_bytes: 64,
+            }),
+            CaseRefusal::OverLimitsWithOracle { .. } => {
+                Some(CaseRefusal::FixTouchesOracle { index: 0 })
+            }
             CaseRefusal::FixTouchesOracle { .. } => Some(CaseRefusal::NoTruth),
             CaseRefusal::NoTruth => Some(CaseRefusal::Truth {
                 index: 1,
@@ -1198,6 +1210,7 @@ pub fn scenario(name: &str, verifier: VerifierScript, runs: &[&str]) -> CaseScen
         stub: None,
         existing: Vec::new(),
         patch_override: None,
+        clock_step: 10,
     }
 }
 

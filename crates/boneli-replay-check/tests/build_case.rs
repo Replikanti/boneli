@@ -780,6 +780,106 @@ fn commit_text_is_held_to_the_git_rules() {
     );
 }
 
+/// Step 2's rules in the order `docs/cases.md` lists them (QA of #16 part
+/// 4, R27): for each adjacent pair, a case that breaks both is refused by
+/// the earlier one, and each refuses alone. A rule added to the table
+/// takes a place in the walk, and its place must be the documents'.
+#[test]
+fn step_two_rules_in_their_documented_order() {
+    // Each rule breaks the stored text, the case as read (both change
+    // files, which no reader hands over) or the scenario (the rig).
+    type Break = (fn(&mut MemoryCase), fn(&mut Case), fn(&mut CaseScenario));
+    let rules: [(&str, &str, Break); 5] = [
+        (
+            "`base.name`",
+            "base.name",
+            (|c| c.text.name = String::from(" "), |_| {}, |_| {}),
+        ),
+        (
+            "`base.email`",
+            "base.email",
+            (|c| c.text.email = String::from("no-at"), |_| {}, |_| {}),
+        ),
+        (
+            "`base.message`",
+            "base.message",
+            (|c| c.text.message = String::from("a\0b"), |_| {}, |_| {}),
+        ),
+        (
+            "a change file the kind does not take",
+            "fix.diff",
+            (
+                |_| {},
+                |c| c.source.injection = Some(write_diff("lib/sum.js", BUGGY)),
+                |_| {},
+            ),
+        ),
+        (
+            "(`replica.file`)",
+            "replica.file",
+            (
+                |_| {},
+                |_| {},
+                |s| {
+                    s.fault = Some(case_app::CaseFault {
+                        call: CaseCall::RigCheck,
+                        occurrence: 1,
+                        kind: CaseFaultKind::Rig(FaultOrigin::Workload),
+                    });
+                },
+            ),
+        ),
+    ];
+    let broken = |breaks: &[&Break]| {
+        let mut stored = real_case();
+        for b in breaks {
+            (b.0)(&mut stored);
+        }
+        let mut case = case_of(stored);
+        for b in breaks {
+            (b.1)(&mut case);
+        }
+        let mut s = one(case, validating());
+        for b in breaks {
+            (b.2)(&mut s);
+        }
+        play(&s)
+    };
+    // The table's order is the documents'.
+    let docs = include_str!("../../../docs/cases.md");
+    let section = &docs[docs.find("## Building a case").expect("the section")..];
+    let mut last = 0;
+    for (phrase, _, _) in &rules {
+        let at = section
+            .find(phrase)
+            .unwrap_or_else(|| panic!("{phrase} not in docs/cases.md"));
+        assert!(at > last, "{phrase} out of the documents' order");
+        last = at;
+    }
+    let key_of = |played: &CasePlayed| match &played.results[0] {
+        Err(BuildCaseError::Refused(refusal)) => String::from(refusal.key()),
+        Err(BuildCaseError::Rig {
+            call: RigCall::Check,
+            ..
+        }) => String::from("replica.file"),
+        other => panic!("not a step-2 refusal: {other:?}"),
+    };
+    for (_, key, b) in &rules {
+        assert_eq!(key_of(&broken(&[b])), *key, "alone");
+    }
+    for pair in rules.windows(2) {
+        let played = broken(&[&pair[0].2, &pair[1].2]);
+        assert_eq!(
+            key_of(&played),
+            pair[0].1,
+            "{} and {}",
+            pair[0].1,
+            pair[1].1
+        );
+        assert_eq!(made(&played, CaseCall::FetchBase), 0);
+    }
+}
+
 /// `base.upstream` (#16 part 4, review run 1): a real case must name its
 /// upstream, which L10 scans for whether or not the author listed it, and
 /// the case repository's location plays no part.
@@ -798,6 +898,26 @@ fn a_real_case_names_its_upstream() {
         }))
     );
     assert_eq!(played.calls, vec![(0, CaseCall::Read)]);
+    // Not `owner/name` (review run 2): the forms that built while the
+    // ticket names `acme/widgets`, refused by the read with a detail that
+    // never holds the value.
+    for written in [
+        "https://github.com/acme/widgets",
+        "github.com/acme/widgets",
+        "acme/widgets.git",
+    ] {
+        let mut s = scenario("upstream-form", validating(), &[REAL]);
+        s.cases[0].1.text.upstream = Some(String::from(written));
+        let played = play(&s);
+        let Err(BuildCaseError::Cases(CasesError::Invalid { key, detail, .. })) =
+            &played.results[0]
+        else {
+            panic!("{written}: {:?}", played.results);
+        };
+        assert_eq!(key, "base.upstream", "{written}");
+        assert!(!detail.contains("widgets"), "{detail}");
+        assert_eq!(played.calls, vec![(0, CaseCall::Read)], "{written}");
+    }
     // A ticket that names the upstream leaks, though no canary lists it,
     // in either ASCII case.
     for named in [UPSTREAM, "ACME/Widgets"] {
@@ -1138,10 +1258,10 @@ fn diffs_that_do_not_apply_are_the_authors() {
 
 #[test]
 fn fix_policy_before_any_pod() {
-    // The policy judges the fix with the oracle, the patch the fix gates
-    // take: 25 new files and the oracle are 26, over the policy's 25,
-    // although the fix alone is within it.
-    let many: Vec<(boneli_app::TreePath, Option<Vec<u8>>)> = (0..25)
+    // The fix alone is held to every rule of the policy; the fix with the
+    // oracle, the patch the fix gates take, to its three size limits only
+    // (review run 2 of #16 part 4).
+    let many: Vec<(boneli_app::TreePath, Option<Vec<u8>>)> = (0..26)
         .map(|n| {
             (
                 case_app::tree_path(&format!("lib/f{n:02}.js")),
@@ -1149,6 +1269,9 @@ fn fix_policy_before_any_pod() {
             )
         })
         .collect();
+    let oracle_lines = 2;
+    let oracle_bytes = ORACLE.len();
+    // Files: 26 in the fix alone, the fix's own refusal.
     let mut case = case_of(real_case());
     case.source.fix = Some(boneli_memory::pack_diff(&many));
     let played = play(&one(case, validating()));
@@ -1161,7 +1284,27 @@ fn fix_policy_before_any_pod() {
             }
         ]))
     );
+    assert_eq!(refusal(&played).key(), "fix.diff");
     assert_local(&played, "policy");
+    // 25 and the oracle are 26: named after both, with the counts.
+    let mut case = case_of(real_case());
+    case.source.fix = Some(boneli_memory::pack_diff(&many[..25]));
+    let played = play(&one(case, validating()));
+    assert_eq!(
+        refusal(&played),
+        CaseRefusal::OverLimitsWithOracle {
+            violations: vec![PatchViolation::TooManyFiles {
+                files: 26,
+                limit: 25
+            }],
+            fix_files: 25,
+            fix_lines: 25,
+            oracle_lines,
+            oracle_bytes,
+        }
+    );
+    assert_eq!(refusal(&played).key(), "fix.diff and oracle.file");
+    assert_local(&played, "joint files");
     // 24 and the oracle are within it (the span still overlaps nothing it
     // changes, so the case stops at step 7, past the policy).
     let mut case = case_of(real_case());
@@ -1173,6 +1316,148 @@ fn fix_policy_before_any_pod() {
             problem: TruthProblem::Untouched
         }
     );
+    // Lines: 499 replaced (998 changed) and the oracle's 2 are the
+    // policy's 1,000 and build; 500 replaced are the fix's 1,000, within
+    // it alone and over it with the oracle; 501 are over it alone. The
+    // truth rule traces all of them (its budget is the same 1,000).
+    for (replaced, expected) in [
+        (499usize, None),
+        (
+            500,
+            Some(CaseRefusal::OverLimitsWithOracle {
+                violations: vec![PatchViolation::TooManyLines { limit: 1000 }],
+                fix_files: 1,
+                fix_lines: 1000,
+                oracle_lines,
+                oracle_bytes,
+            }),
+        ),
+        (
+            501,
+            Some(CaseRefusal::FixPolicy(GateFailure::PatchRefused(vec![
+                PatchViolation::TooManyLines { limit: 1000 },
+            ]))),
+        ),
+    ] {
+        let base: String = (1..=replaced + 2).map(|n| format!("b{n}\n")).collect();
+        let fixed: String = (1..=replaced + 2)
+            .map(|n| {
+                if n <= replaced {
+                    format!("F{n}\n")
+                } else {
+                    format!("b{n}\n")
+                }
+            })
+            .collect();
+        let mut case = real_with(|c| {
+            c.text.truth = vec![TruthText {
+                path: String::from("lib/sum.js"),
+                start: 250,
+                end: 250,
+                label: String::from("cause"),
+            }];
+        });
+        case.source.fix = Some(write_diff("lib/sum.js", &fixed));
+        let s = with_tree(
+            one(case, validating()),
+            &[("lib/sum.js", &base), ("package.json", PACKAGE)],
+        );
+        let played = play(&s);
+        match expected {
+            None => {
+                built(&played, 0);
+            }
+            Some(expected) => assert_eq!(refusal(&played), expected, "{replaced}"),
+        }
+    }
+    // Bytes: the fix's line and a padding file, with the oracle, at
+    // 42,000 build; one byte more is over with the oracle.
+    let line = boneli_domain::line_diff::cost(BUGGY.as_bytes(), CORRECT.as_bytes(), 1000, 42_000)
+        .expect("within")
+        .bytes;
+    for (extra, refused) in [(0usize, false), (1, true)] {
+        let pad = 42_000 - line - oracle_bytes + extra;
+        let mut padding = format!("{}\n", "x".repeat(99)).repeat(pad / 100);
+        if !pad.is_multiple_of(100) {
+            padding.push_str(&"y".repeat(pad % 100 - 1));
+            padding.push('\n');
+        }
+        assert_eq!(padding.len(), pad);
+        let mut case = case_of(real_case());
+        case.source.fix = Some(boneli_memory::pack_diff(&[
+            (
+                case_app::tree_path("lib/pad.txt"),
+                Some(padding.clone().into_bytes()),
+            ),
+            (
+                case_app::tree_path("lib/sum.js"),
+                Some(CORRECT.as_bytes().to_vec()),
+            ),
+        ]));
+        let played = play(&one(case, validating()));
+        if refused {
+            assert!(
+                matches!(
+                    refusal(&played),
+                    CaseRefusal::OverLimitsWithOracle { ref violations, .. }
+                        if violations == &[PatchViolation::TooManyBytes { limit: 42_000 }]
+                ),
+                "{:?}",
+                played.results
+            );
+        } else {
+            built(&played, 0);
+        }
+    }
+    // The content rules judge the fix alone (review run 2; QA's five
+    // forms): an oracle with a skipped, pending or todo test or a check
+    // suppression builds, and the same line in the fix is refused as the
+    // fix's.
+    let forms = [
+        "it.skip(\"later\", () => {});\n",
+        "xit(\"later\", () => {});\n",
+        "it.todo(\"later\");\n",
+        "// @ts-expect-error\n",
+        "// eslint-disable-next-line\n",
+    ];
+    for form in forms {
+        let mut case = case_of(real_case());
+        case.source.oracle = format!("{form}{ORACLE}").into_bytes();
+        built(&play(&one(case, validating())), 0);
+    }
+    for form in forms {
+        let test_form = !form.starts_with("//");
+        let mut changes = vec![(
+            case_app::tree_path("lib/sum.js"),
+            Some(if test_form {
+                CORRECT.as_bytes().to_vec()
+            } else {
+                format!("{form}{CORRECT}").into_bytes()
+            }),
+        )];
+        if test_form {
+            changes.push((
+                case_app::tree_path("test/extra.test.js"),
+                Some(form.as_bytes().to_vec()),
+            ));
+        }
+        let mut case = case_of(real_case());
+        case.source.fix = Some(boneli_memory::pack_diff(&changes));
+        let played = play(&one(case, validating()));
+        let CaseRefusal::FixPolicy(GateFailure::PatchRefused(violations)) = refusal(&played) else {
+            panic!("{form:?}: {:?}", played.results);
+        };
+        assert!(
+            !violations.is_empty()
+                && violations.iter().all(|v| matches!(
+                    v,
+                    PatchViolation::SuppressesChecks { .. } | PatchViolation::DisablesTests { .. }
+                )),
+            "{form:?}: {violations:?}"
+        );
+        assert_eq!(refusal(&played).key(), "fix.diff");
+        assert_local(&played, form);
+    }
     // The fix touches the oracle's path: at it, above it.
     for (path, index) in [("test/sum.test.js", 1), ("test", 1)] {
         let mut case = case_of(real_case());
@@ -1220,45 +1505,6 @@ fn fix_policy_before_any_pod() {
         refusal(&play(&one(case, validating()))),
         CaseRefusal::FixTouchesOracle { index: 1 }
     );
-    // The line limit: a fix of 499 replaced lines (998 changed) and the
-    // oracle's 2 are the policy's 1,000, and the truth rule traces all of
-    // them (its budget is the same 1,000); one more replaced line is over.
-    for (replaced, refused) in [(499usize, false), (500, true)] {
-        let base: String = (1..=replaced + 2).map(|n| format!("b{n}\n")).collect();
-        let fixed: String = (1..=replaced + 2)
-            .map(|n| {
-                if n <= replaced {
-                    format!("F{n}\n")
-                } else {
-                    format!("b{n}\n")
-                }
-            })
-            .collect();
-        let mut case = real_with(|c| {
-            c.text.truth = vec![TruthText {
-                path: String::from("lib/sum.js"),
-                start: 250,
-                end: 250,
-                label: String::from("cause"),
-            }];
-        });
-        case.source.fix = Some(write_diff("lib/sum.js", &fixed));
-        let s = with_tree(
-            one(case, validating()),
-            &[("lib/sum.js", &base), ("package.json", PACKAGE)],
-        );
-        let played = play(&s);
-        if refused {
-            assert_eq!(
-                refusal(&played),
-                CaseRefusal::FixPolicy(GateFailure::PatchRefused(vec![
-                    PatchViolation::TooManyLines { limit: 1000 }
-                ]))
-            );
-        } else {
-            built(&played, 0);
-        }
-    }
     // A neighbour by name only is no overlap: the case builds.
     let mut case = case_of(real_case());
     case.source.fix = Some(boneli_memory::pack_diff(&[
@@ -1346,6 +1592,7 @@ fn every_refusal_names_its_key() {
             CaseRefusal::NotText { part: p, .. } => part(*p),
             CaseRefusal::OracleShape(_) => "oracle.file",
             CaseRefusal::FixPolicy(_) => "fix.diff",
+            CaseRefusal::OverLimitsWithOracle { .. } => "fix.diff and oracle.file",
             CaseRefusal::FixTouchesOracle { .. } => "fix.diff",
             CaseRefusal::NoTruth => "truth",
             CaseRefusal::Truth { .. } => "truth",
@@ -1361,7 +1608,7 @@ fn every_refusal_names_its_key() {
             kinds.push(kind);
         }
     }
-    assert_eq!(kinds.len(), 15, "the corpus lists every variant");
+    assert_eq!(kinds.len(), 16, "the corpus lists every variant");
     // Every part in every variant that names one, and every commit key.
     for p in [Part::Fix, Part::Injection, Part::Oracle] {
         all.extend([
@@ -2097,6 +2344,40 @@ fn rig_failures_take_the_origin() {
 /// written, and the next run reads the case as built.
 #[test]
 fn a_clock_that_goes_back_never_fails_a_build() {
+    // The same reading before and after the rig: 0 ms, not absent (QA of
+    // #16 part 4, C1).
+    let mut s = scenario("still", validating(), &[REAL]);
+    s.clock_step = 0;
+    let played = play(&s);
+    let Ok(BuildOutcome::Built { rig_ms, .. }) = &played.results[0] else {
+        panic!("not built: {:?}", played.results);
+    };
+    assert_eq!(*rig_ms, Some(0));
+    // The rig's time spans its open and its close: the first reading
+    // before `RigOpen`, the second after `RigClose`, nothing between (C3).
+    let played = play(&scenario("timed", validating(), &[REAL]));
+    let at = |call: CaseCall| {
+        played
+            .calls
+            .iter()
+            .position(|(_, c)| *c == call)
+            .unwrap_or_else(|| panic!("no {call:?}"))
+    };
+    let nows: Vec<usize> = played
+        .calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, c))| *c == CaseCall::Now)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(nows.len(), 2, "{:?}", played.calls);
+    assert_eq!(nows[0] + 1, at(CaseCall::RigOpen), "{:?}", played.calls);
+    assert_eq!(nows[1], at(CaseCall::RigClose) + 1, "{:?}", played.calls);
+    let Ok(BuildOutcome::Built { rig_ms, .. }) = &played.results[0] else {
+        panic!("not built: {:?}", played.results);
+    };
+    assert_eq!(*rig_ms, Some(10));
+    // A clock that goes back: absent, and the build stands.
     let mut s = scenario("backwards", validating(), &[REAL, REAL]);
     s.fault = Some(case_app::CaseFault {
         call: CaseCall::Now,

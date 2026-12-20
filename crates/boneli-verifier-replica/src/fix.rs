@@ -371,14 +371,17 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
             .read(base, excluded)
             .map_err(|e| git_failure("read (an excluded file)", &e))?;
         if read.is_none() {
-            return Err(failure(
+            // The configuration asked for it: the workload's (ADR-087), so
+            // `BuildCase` names the case's author, whose configuration and
+            // base it is (ADR-100, D6).
+            return Err(input_refused(failure(
                 "excluded_files",
                 &format!(
                     "the suite {suite:?} excludes {:?}, which is no regular file at the base; \
-                     the replica configuration lists it, so the operator corrects the list",
+                     the replica configuration lists it, so its author corrects the list",
                     excluded.as_str()
                 ),
-            ));
+            )));
         }
     }
     // The code checks the configuration declares (ADR-075, D2).

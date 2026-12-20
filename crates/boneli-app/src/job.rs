@@ -15,8 +15,8 @@
 //!
 //! A failure may also say whose it is ([`JobFailure::origin`], ADR-087):
 //! [`JobFailure::new`] says nothing (`None`), and a verifier that refuses
-//! its inputs by a rule of the gate before any pod (a runner path, the
-//! test's shape) sets [`FaultOrigin::Workload`] with
+//! its inputs by a rule of the gate before any pod of the call (a runner
+//! path, the test's shape, an excluded file its configuration lists) sets [`FaultOrigin::Workload`] with
 //! [`JobFailure::with_origin`], so a caller that knows who wrote the
 //! inputs (`BuildCase`, ADR-100 D6) names that side without reading the
 //! detail.

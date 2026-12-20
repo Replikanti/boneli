@@ -23,13 +23,16 @@
 //! 5. The original fix on `B0`: `fix.diff` for a real case, and for an
 //!    injected case the diff from `B0` back to the source commit's
 //!    snapshot, the injection reversed. `apply` and `patch_between` must
-//!    pass, and the fix must not touch the oracle's path. Then the
-//!    validation patch, the fix with the oracle added at its path, the
-//!    diff the fix gates of step 9 take (`with_files`, `snapshot`, `diff`,
-//!    `patch_between` on the fixed tree): the patch policy at
-//!    [`PatchLimits::DEFAULT`] judges exactly that patch, as `DebugTicket`
-//!    judges a debugger's fix with its test, so a case whose fix and
-//!    oracle together a debugger could not deliver is refused here.
+//!    pass, the fix must not touch the oracle's path, and the patch policy
+//!    at [`PatchLimits::DEFAULT`] must pass the fix alone, every rule of
+//!    it. Then the validation patch, the fix with the oracle added at its
+//!    path, the diff the fix gates of step 9 take (`with_files`,
+//!    `snapshot`, `diff`, `patch_between` on the fixed tree), is held to
+//!    the policy's three size limits only: a debugger's fix and its test
+//!    are judged together, so a fix that leaves its test no room cannot be
+//!    delivered, while the oracle's own content (a directive, a skipped
+//!    test, as upstream test files hold) is the pre-check's and the
+//!    gates' to judge.
 //! 6. Leakage over the visible text ([`findings`], [`leakage`]).
 //! 7. Truth on `B0`: every span in a file `B0` holds, ending at or before
 //!    its last line, starting on a line that is not blank, overlapping a
@@ -47,10 +50,14 @@
 //! The rules of steps 1 to 7 run before the first push: the core's own and
 //! the rig's check of the replica configuration. A case refused by one
 //! leaves nothing behind and builds on the next run once it is corrected.
-//! The verifier's own rules that need no pod (ADR-100, D6: the runner
-//! paths and the configuration names a fix may not touch, the base-link
-//! rule, the test's shape and the snapshot-file rule) run only in step 9,
-//! after both pushes and before any pod; their refusal is the author's
+//! The verifier's own rules that need no pod (ADR-100, D6) run only in
+//! step 9, each in the first call that holds what it judges: the oracle's
+//! shape, its runner paths, the base-link rule and the snapshot-file rule
+//! in `check_reproduction`, after both pushes and before any pod; a fix
+//! path that is not UTF-8, the fix's runner paths, the configuration's
+//! excluded files and, with code checks declared, the configuration
+//! names a fix may not touch in the first `verify_fix`, after the
+//! pre-check's one pod. Their refusal is the author's
 //! ([`JobFailure::origin`] is `Workload`). A failure from step 8 on leaves
 //! what was pushed: the base branch alone when the base push succeeded and
 //! a later call of step 8 failed, both branches from the fixed push on,
@@ -75,8 +82,8 @@ use boneli_domain::line_diff::{line_count, touched_lines};
 use boneli_domain::values::is_blank;
 use boneli_domain::{
     Canaries, CaseId, CaseKind, CommitSha, EntryKind, FixChecks, GateFailure, GateOutcome, Hidden,
-    LeakRefusal, Patch, PatchCheck, PatchLimits, TestStatus, UnreadablePath, findings, leakage,
-    patch_policy,
+    LeakRefusal, Patch, PatchCheck, PatchLimits, PatchVerdict, PatchViolation, TestStatus,
+    UnreadablePath, findings, leakage, patch_policy,
 };
 
 use crate::case_rig::{CaseRig, CaseRigs, CaseView};
@@ -315,11 +322,29 @@ pub enum CaseRefusal {
     },
     /// The oracle's patch is not one added regular file.
     OracleShape(OracleShape),
-    /// The patch policy refuses the validation patch: the original fix
-    /// with the oracle added, which the fix gates take. The key is the
-    /// fix's; the oracle counts towards every limit too (one file, its
-    /// lines and bytes).
+    /// The patch policy refuses the original fix alone, by any of its
+    /// rules (ADR-013, ADR-081, ADR-083).
     FixPolicy(GateFailure),
+    /// The fix passes the policy alone, but the validation patch, the fix
+    /// with the oracle added, is over one of the policy's size limits
+    /// (`TooManyFiles`, `TooManyLines` or `TooManyBytes`, as the policy
+    /// gives them; the policy stops counting at a limit, so a violation
+    /// names the limit). Named after both files, with the counts each
+    /// takes: the fix's files and lines from its own verdict, the oracle's
+    /// lines and bytes (an added file costs its lines and its bytes, and
+    /// one file).
+    OverLimitsWithOracle {
+        /// The policy's size violations of the validation patch.
+        violations: Vec<PatchViolation>,
+        /// The fix's changed files.
+        fix_files: u32,
+        /// The fix's changed lines.
+        fix_lines: u32,
+        /// The oracle's lines.
+        oracle_lines: usize,
+        /// The oracle's bytes.
+        oracle_bytes: usize,
+    },
     /// The fix's change `index` is at the oracle's path, above or beneath it.
     FixTouchesOracle {
         /// The change's index.
@@ -361,6 +386,7 @@ impl CaseRefusal {
             | CaseRefusal::Reproduction(_)
             | CaseRefusal::FixGate { .. } => "oracle.file",
             CaseRefusal::FixPolicy(_) | CaseRefusal::FixTouchesOracle { .. } => "fix.diff",
+            CaseRefusal::OverLimitsWithOracle { .. } => "fix.diff and oracle.file",
             CaseRefusal::NoTruth | CaseRefusal::Truth { .. } => "truth",
         }
     }
@@ -406,7 +432,7 @@ pub enum BuildCaseError {
     },
     /// A verifier call failed (step 9). Its side comes from
     /// [`JobFailure::origin`]: `Workload` is a rule of the gate refusing
-    /// the case's inputs before any pod, the author's.
+    /// the case's inputs before any pod of that call, the author's.
     Verifier {
         /// Which.
         call: VerifierCall,
@@ -764,8 +790,20 @@ impl BuildCase<'_> {
         {
             return Err(refused(CaseRefusal::FixTouchesOracle { index }));
         }
-        // The validation patch: what the fix gates take and the patch
-        // policy judges, as a debugger's fix holds its test.
+        // The policy on the fix alone, every rule.
+        let verdict = patch_policy(&fix, &PatchLimits::DEFAULT);
+        let (fix_files, fix_lines) = match &verdict {
+            PatchVerdict::Pass { files, lines } => (*files, *lines),
+            PatchVerdict::Reject(_) => (0, 0),
+        };
+        if let GateOutcome::Fail(failure) = patch_gate(&PatchCheck::Judged {
+            limits: PatchLimits::DEFAULT,
+            verdict,
+        }) {
+            return Err(refused(CaseRefusal::FixPolicy(failure)));
+        }
+        // The validation patch: what the fix gates take, held to the
+        // policy's size limits, as a debugger's fix holds its test.
         let validation = place(self.git, &fixed, &oracle_file, GitCall::PlaceOracleOnFix)?;
         let snapshot = self
             .git
@@ -776,11 +814,27 @@ impl BuildCase<'_> {
             .diff(&b0, &snapshot)
             .map_err(git(GitCall::DiffValidation))?;
         let judged = self.patch(&b0, &validation, GitCall::PatchValidation, Part::Fix)?;
-        if let GateOutcome::Fail(failure) = patch_gate(&PatchCheck::Judged {
-            limits: PatchLimits::DEFAULT,
-            verdict: patch_policy(&judged, &PatchLimits::DEFAULT),
-        }) {
-            return Err(refused(CaseRefusal::FixPolicy(failure)));
+        if let PatchVerdict::Reject(violations) = patch_policy(&judged, &PatchLimits::DEFAULT) {
+            let over: Vec<PatchViolation> = violations
+                .into_iter()
+                .filter(|v| {
+                    matches!(
+                        v,
+                        PatchViolation::TooManyFiles { .. }
+                            | PatchViolation::TooManyLines { .. }
+                            | PatchViolation::TooManyBytes { .. }
+                    )
+                })
+                .collect();
+            if !over.is_empty() {
+                return Err(refused(CaseRefusal::OverLimitsWithOracle {
+                    violations: over,
+                    fix_files,
+                    fix_lines,
+                    oracle_lines: line_count(&source.oracle),
+                    oracle_bytes: source.oracle.len(),
+                }));
+            }
         }
         Ok(Trees {
             b0,

@@ -104,6 +104,10 @@ struct GitFaults {
     /// files (review run 1 of PR #367: a base link the configuration
     /// resolves through).
     others: Vec<TreePath>,
+    /// The `n`-th call of any method, counted from 1, fails with a
+    /// `Failed` error of the detail `injected` (#16 part 4: a port fault at
+    /// each call before the first pod).
+    fail_call: Option<usize>,
 }
 
 /// `MemoryGit` that records every call and can fail or answer otherwise.
@@ -130,6 +134,14 @@ impl TestGit {
         lock(&self.calls).push(call);
     }
 
+    /// The injected fault of [`GitFaults::fail_call`], once the call is
+    /// recorded.
+    fn injected(&self) -> Option<GitError> {
+        (self.faults.fail_call == Some(lock(&self.calls).len())).then(|| GitError::Failed {
+            detail: String::from("injected"),
+        })
+    }
+
     fn calls(&self) -> Vec<String> {
         lock(&self.calls).clone()
     }
@@ -138,6 +150,9 @@ impl TestGit {
 impl Git for TestGit {
     fn fetch_base(&self, repo: &RepoUrl, base: &CommitSha) -> Result<CheckoutId, GitError> {
         self.record(String::from("fetch_base"));
+        if let Some(e) = self.injected() {
+            return Err(e);
+        }
         match &self.faults.fetch {
             Some(e) => Err(e.clone()),
             None => self.inner.fetch_base(repo, base),
@@ -150,6 +165,9 @@ impl Git for TestGit {
         path: &RelativePath,
     ) -> Result<Option<Vec<u8>>, GitError> {
         self.record(format!("read {}", path.as_str()));
+        if let Some(e) = self.injected() {
+            return Err(e);
+        }
         match (&self.faults.read, &self.faults.read_bytes) {
             (Some(e), _) => Err(e.clone()),
             (None, Some((at, bytes))) if at == path => Ok(Some(bytes.clone())),
@@ -159,6 +177,9 @@ impl Git for TestGit {
 
     fn files(&self, checkout: &CheckoutId) -> Result<boneli_app::TreeFiles, GitError> {
         self.record(format!("files {}", checkout.as_str()));
+        if let Some(e) = self.injected() {
+            return Err(e);
+        }
         match &self.faults.files {
             Some(e) => Err(e.clone()),
             None => self.inner.files(checkout).map(|mut tree| {
@@ -177,11 +198,17 @@ impl Git for TestGit {
         files: &[(RelativePath, Vec<u8>)],
     ) -> Result<CheckoutId, GitError> {
         self.record(String::from("with_files"));
+        if let Some(e) = self.injected() {
+            return Err(e);
+        }
         self.inner.with_files(checkout, files)
     }
 
     fn snapshot(&self, checkout: &CheckoutId) -> Result<Vec<u8>, GitError> {
         self.record(format!("snapshot {}", checkout.as_str()));
+        if let Some(e) = self.injected() {
+            return Err(e);
+        }
         match &self.faults.snapshot {
             Some(e) => Err(e.clone()),
             None => self.inner.snapshot(checkout),
@@ -190,6 +217,9 @@ impl Git for TestGit {
 
     fn diff(&self, checkout: &CheckoutId, workspace: &[u8]) -> Result<Vec<u8>, GitError> {
         self.record(String::from("diff"));
+        if let Some(e) = self.injected() {
+            return Err(e);
+        }
         self.inner.diff(checkout, workspace)
     }
 
@@ -199,11 +229,17 @@ impl Git for TestGit {
         to: &[u8],
     ) -> Result<boneli_app::WorkspaceChanges, GitError> {
         self.record(String::from("changes_between"));
+        if let Some(e) = self.injected() {
+            return Err(e);
+        }
         self.inner.changes_between(from, to)
     }
 
     fn apply(&self, checkout: &CheckoutId, diff: &[u8]) -> Result<CheckoutId, GitError> {
         self.record(format!("apply {}", checkout.as_str()));
+        if let Some(e) = self.injected() {
+            return Err(e);
+        }
         match &self.faults.apply {
             Some(e) => Err(e.clone()),
             None => self.inner.apply(checkout, diff),
@@ -220,6 +256,9 @@ impl Git for TestGit {
             base.as_str(),
             after.as_str()
         ));
+        if let Some(e) = self.injected() {
+            return Err(e);
+        }
         match (self.faults.patch_to.get(after.as_str()), &self.faults.patch) {
             (Some(answer), _) | (None, Some(answer)) => answer.clone(),
             (None, None) => self.inner.patch_between(base, after),
@@ -233,6 +272,9 @@ impl Git for TestGit {
         _commit: &CommitInfo,
     ) -> Result<CommitSha, GitError> {
         self.record(String::from("push"));
+        if let Some(e) = self.injected() {
+            return Err(e);
+        }
         Err(GitError::Failed {
             detail: String::from("the verifier never pushes"),
         })
@@ -13296,12 +13338,14 @@ fn input_refusals_are_the_workloads() {
         .expect_err("refused");
     assert_eq!(v.replica.opens(), 0, "{}", failure.detail());
     assert_eq!(failure.origin(), workload);
-    // The operator's excluded file missing, and a port error: no origin.
+    // An excluded file the configuration lists that is no regular file at
+    // the base: what the configuration asked, the workload's (review run 2
+    // of #16 part 4). A port error: no origin.
     let excluded = Gate::excluding();
     let replica = excluded
         .replica()
         .excluding(&[("unit", &["test/absent.test.js"])]);
-    assert_eq!(fix_origin(&excluded, excluded.git(), replica), None);
+    assert_eq!(fix_origin(&excluded, excluded.git(), replica), workload);
     let excluding = Gate::excluding();
     let mut git = excluding.git();
     git.faults.read = Some(GitError::Failed {
@@ -13342,6 +13386,420 @@ fn input_refusals_are_the_workloads() {
         detail: String::from("exit status 128"),
     }));
     assert_eq!(repro(git, &repro_test()), None);
+
+    // A port fault at every port call before the first pod, the calls
+    // generated from a run that stops at the first open (QA of #16 part 4,
+    // X1-X5): no rule of the gate is behind one, so no origin, and no pod.
+    let open_fails = || ReplicaError::Failed {
+        detail: String::from("stop at the first pod"),
+        origin: FaultOrigin::Host,
+        timed_out: false,
+    };
+    let mut walked: BTreeSet<String> = BTreeSet::new();
+    let step = |failure: &boneli_app::JobFailure| {
+        let detail = failure.detail();
+        String::from(detail.split(": ").next().unwrap_or(detail))
+    };
+    // `verify_fix` with an excluded file and a declared check, so every
+    // call before pod B is made.
+    let full = Gate::excluding();
+    let fix_replica = || full.replica().checking(&[CodeCheck::Lint]);
+    let fix_with = |git: TestGit, replica: TreeReplica| {
+        let v = verifier_from(git, replica, full.first_id);
+        let failure = v
+            .verify_fix(&sha(BASE), &full.diff(), &repro_test())
+            .expect_err("refused");
+        (v, failure)
+    };
+    let mut stopped = fix_replica();
+    stopped.open_fault = Some(open_fails());
+    let (v, failure) = fix_with(full.git(), stopped);
+    assert!(
+        failure.detail().starts_with("open_checked (pod B)"),
+        "{}",
+        failure.detail()
+    );
+    let fix_calls = v.git.calls().len();
+    assert!(fix_calls >= 8, "{:?}", v.git.calls());
+    for k in 1..=fix_calls {
+        let mut git = full.git();
+        git.faults.fail_call = Some(k);
+        let (v, failure) = fix_with(git, fix_replica());
+        assert!(
+            failure.detail().ends_with("injected"),
+            "{k}: {}",
+            failure.detail()
+        );
+        assert_eq!(failure.origin(), None, "{k}: {}", failure.detail());
+        assert_eq!(v.replica.opens(), 0, "{k}");
+        walked.insert(step(&failure));
+    }
+    let port = || ReplicaError::Failed {
+        detail: String::from("injected"),
+        origin: FaultOrigin::Workload,
+        timed_out: false,
+    };
+    let edits: [fn(&mut TreeReplica, ReplicaError); 4] = [
+        |r, e| r.runner_paths = Err(e),
+        |r, e| r.excluded = Err(e),
+        |r, e| r.checks = Err(e),
+        |r, e| r.commands_override = Some(Err(e)),
+    ];
+    for edit in edits {
+        let mut replica = fix_replica();
+        edit(&mut replica, port());
+        let (v, failure) = fix_with(full.git(), replica);
+        assert_eq!(failure.origin(), None, "{}", failure.detail());
+        assert_eq!(v.replica.opens(), 0);
+        walked.insert(step(&failure));
+    }
+    // The adapter breaking its own contract: a check listed twice,
+    // commands that are not the declared checks'. No input's fault.
+    let mut twice = fix_replica();
+    twice.checks = Ok(vec![CodeCheck::Lint, CodeCheck::Lint]);
+    let mut other = fix_replica();
+    other.commands_override = Some(Ok(Vec::new()));
+    for replica in [twice, other] {
+        let (v, failure) = fix_with(full.git(), replica);
+        assert_eq!(failure.origin(), None, "{}", failure.detail());
+        assert_eq!(v.replica.opens(), 0);
+    }
+    // `check_reproduction`, the same way.
+    let repro_replica = || TreeReplica::new(&["setup/vitest.ts"]).serving(Ok(reproduced()));
+    let repro_with = |git: TestGit, replica: TreeReplica| {
+        let v = verifier(git, replica);
+        let failure = v
+            .check_reproduction(&sha(BASE), &repro_test())
+            .expect_err("refused");
+        (v, failure)
+    };
+    let mut stopped = repro_replica();
+    stopped.open_fault = Some(open_fails());
+    let (v, failure) = repro_with(TestGit::new(&base_files()), stopped);
+    assert!(failure.detail().starts_with("open"), "{}", failure.detail());
+    let repro_calls = v.git.calls().len();
+    assert!(repro_calls >= 5, "{:?}", v.git.calls());
+    let mut walked_repro: BTreeSet<String> = BTreeSet::new();
+    for k in 1..=repro_calls {
+        let mut git = TestGit::new(&base_files());
+        git.faults.fail_call = Some(k);
+        let (v, failure) = repro_with(git, repro_replica());
+        assert!(
+            failure.detail().ends_with("injected"),
+            "{k}: {}",
+            failure.detail()
+        );
+        assert_eq!(failure.origin(), None, "{k}: {}", failure.detail());
+        assert_eq!(v.replica.opens(), 0, "{k}");
+        walked_repro.insert(step(&failure));
+    }
+    let mut replica = repro_replica();
+    replica.runner_paths = Err(port());
+    let (v, failure) = repro_with(TestGit::new(&base_files()), replica);
+    assert_eq!(failure.origin(), None, "{}", failure.detail());
+    assert_eq!(v.replica.opens(), 0);
+    walked_repro.insert(step(&failure));
+
+    // Every early return before the first pod, read from the source, with
+    // its decision (review run 2 of #16 part 4, finding 5): `W` when the
+    // refusal is the workload's, by a rule on what the test, the fix or
+    // the configuration hold ([`crate::input_refused`]); `-` unmarked,
+    // with the reason. A new early return, a removed one or a changed
+    // mark fails here until the table decides it; every port error site
+    // the source names is one the walk above reached.
+    const GIT: &str = "a Git port error: no rule of the gate, the side unknown";
+    const PORT: &str = "a Replica port error: no rule of the gate, the side unknown";
+    const ADAPTER: &str = "the adapter broke its own contract: no input's fault";
+    const RULE: &str = "a pod-less rule on the test, the fix or the configuration";
+    let table: &[(&str, &str, char, &str)] = &[
+        ("lib.rs", "let checkout = self.fetch(base)?;", '-', GIT),
+        (
+            "reproduction.rs",
+            ".map_err(|e| git_failure(\"apply\", &e))?;",
+            '-',
+            GIT,
+        ),
+        (
+            "reproduction.rs",
+            ".map_err(|e| git_failure(\"patch_between\", &e))?;",
+            '-',
+            GIT,
+        ),
+        (
+            "reproduction.rs",
+            "let (patch, file) = shape::new_test_file(patch).map_err(input_refused)?;",
+            'W',
+            RULE,
+        ),
+        (
+            "reproduction.rs",
+            ".map_err(|e| replica_failure(\"runner_paths\", &e))?;",
+            '-',
+            PORT,
+        ),
+        (
+            "reproduction.rs",
+            "runner_paths::check(\"the reproduction test\", &patch, &runner).map_err(input_refused)?;",
+            'W',
+            RULE,
+        ),
+        (
+            "reproduction.rs",
+            ".map_err(|e| git_failure(\"snapshot\", &e))?;",
+            '-',
+            GIT,
+        ),
+        (
+            "reproduction.rs",
+            ".map_err(|e| git_failure(\"files\", &e))?;",
+            '-',
+            GIT,
+        ),
+        (
+            "reproduction.rs",
+            "shape::snapshot_file_on_base(&file, &tree).map_err(input_refused)?;",
+            'W',
+            RULE,
+        ),
+        ("lib.rs", "let checkout = self.fetch(base)?;", '-', GIT),
+        (
+            "fix.rs",
+            ".map_err(|e| git_failure(\"apply (the test)\", &e))?;",
+            '-',
+            GIT,
+        ),
+        (
+            "fix.rs",
+            ".map_err(|e| git_failure(\"patch_between (the test)\", &e))?;",
+            '-',
+            GIT,
+        ),
+        (
+            "fix.rs",
+            "let (test_patch, file) = shape::new_test_file(test_patch).map_err(input_refused)?;",
+            'W',
+            RULE,
+        ),
+        (
+            "fix.rs",
+            ".map_err(|e| git_failure(\"apply (the fix)\", &e))?;",
+            '-',
+            GIT,
+        ),
+        (
+            "fix.rs",
+            ".map_err(|e| git_failure(\"patch_between (the fix)\", &e))?",
+            '-',
+            GIT,
+        ),
+        ("fix.rs", "return Err(input_refused(failure(", 'W', RULE),
+        (
+            "fix.rs",
+            ".map_err(|e| replica_failure(\"runner_paths\", &e))?;",
+            '-',
+            PORT,
+        ),
+        (
+            "fix.rs",
+            "runner_paths::check(\"the reproduction test\", &test_patch, &runner).map_err(input_refused)?;",
+            'W',
+            RULE,
+        ),
+        (
+            "fix.rs",
+            "runner_paths::check(\"the fix\", &fix_patch, &runner).map_err(input_refused)?;",
+            'W',
+            RULE,
+        ),
+        (
+            "fix.rs",
+            ".map_err(|e| replica_failure(\"excluded_files\", &e))?",
+            '-',
+            PORT,
+        ),
+        (
+            "fix.rs",
+            ".map_err(|e| git_failure(\"read (an excluded file)\", &e))?;",
+            '-',
+            GIT,
+        ),
+        ("fix.rs", "return Err(input_refused(failure(", 'W', RULE),
+        (
+            "fix.rs",
+            "let checks = declared(replica, prepared)?;",
+            '-',
+            "decided in `declared` below",
+        ),
+        (
+            "fix.rs",
+            ".map_err(|e| replica_failure(\"code_checks\", &e))?;",
+            '-',
+            PORT,
+        ),
+        ("fix.rs", "return Err(failure(", '-', ADAPTER),
+        (
+            "fix.rs",
+            "runner_paths::check_config_names(\"the fix\", &fix_patch).map_err(input_refused)?;",
+            'W',
+            RULE,
+        ),
+        (
+            "fix.rs",
+            "commands(replica, prepared, &checks)?",
+            '-',
+            "decided in `commands` below",
+        ),
+        (
+            "fix.rs",
+            ".map_err(|e| replica_failure(\"check_commands\", &e))?;",
+            '-',
+            PORT,
+        ),
+        ("fix.rs", "return Err(failure(", '-', ADAPTER),
+        (
+            "fix.rs",
+            ")?);",
+            '-',
+            "inside `excluded_runs`, which only pods B and later call",
+        ),
+        (
+            "fix.rs",
+            ".map_err(|e| git_failure(\"snapshot (the base)\", &e))?;",
+            '-',
+            GIT,
+        ),
+        (
+            "fix.rs",
+            ".map_err(|e| git_failure(\"files (the base)\", &e))?;",
+            '-',
+            GIT,
+        ),
+        (
+            "fix.rs",
+            "shape::snapshot_file_on_base(&file, &base_tree).map_err(input_refused)?;",
+            'W',
+            RULE,
+        ),
+    ];
+    let lib = include_str!("lib.rs");
+    let reproduction = include_str!("reproduction.rs");
+    let fix = include_str!("fix.rs");
+    let between = |file: &'static str, src: &'static str, from: &str, to: &str| {
+        let start = src.find(from).unwrap_or_else(|| panic!("{file}: {from}"));
+        let end = start
+            + src[start..]
+                .find(to)
+                .unwrap_or_else(|| panic!("{file}: {to}"));
+        (file, &src[start..end])
+    };
+    // In call order: the fetch, the body up to the first pod, and in
+    // `verify_fix` the two helpers it calls before pod B.
+    let bodies = [
+        between(
+            "lib.rs",
+            lib,
+            "fn check_reproduction(&self",
+            "reproduction::check(",
+        ),
+        between(
+            "reproduction.rs",
+            reproduction,
+            "pub(crate) fn check<",
+            "let pod = replica",
+        ),
+        between("lib.rs", lib, "fn verify_fix(", "fix::verify("),
+        between(
+            "fix.rs",
+            fix,
+            "pub(crate) fn verify<",
+            "let checks = declared(",
+        ),
+        between("fix.rs", fix, "let checks = declared(", "let commands = if"),
+        between("fix.rs", fix, "fn declared<", "\n}\n"),
+        between(
+            "fix.rs",
+            fix,
+            "let commands = if",
+            "commands(replica, prepared, &checks)?",
+        ),
+        between(
+            "fix.rs",
+            fix,
+            "commands(replica, prepared, &checks)?",
+            "    };\n",
+        ),
+        between("fix.rs", fix, "fn commands<", "\n}\n"),
+        between(
+            "fix.rs",
+            fix,
+            "\n    };\n    // A fix that changes",
+            "let ((b_checks",
+        ),
+    ];
+    let mut found: Vec<(&str, &str)> = Vec::new();
+    for (file, body) in bodies {
+        for line in body.lines().map(str::trim) {
+            if line.starts_with("//")
+                || line.starts_with("fn ")
+                || line.starts_with("pub(crate) fn ")
+            {
+                continue;
+            }
+            if line.ends_with('?')
+                || line.contains("?;")
+                || line.contains("?)")
+                || line.starts_with("return Err(")
+            {
+                found.push((file, line));
+            }
+        }
+    }
+    let expected: Vec<(&str, &str)> = table.iter().map(|(f, l, _, _)| (*f, *l)).collect();
+    assert_eq!(
+        found, expected,
+        "an early return before the first pod is not decided"
+    );
+    for (file, line, mark, reason) in table {
+        assert!(!reason.is_empty());
+        assert_eq!(
+            line.contains("input_refused"),
+            *mark == 'W',
+            "{file}: {line}: marked otherwise than decided"
+        );
+    }
+    let named = |file: &str, from: &str, to: &str| -> BTreeSet<String> {
+        let src = match file {
+            "lib.rs" => lib,
+            "reproduction.rs" => reproduction,
+            _ => fix,
+        };
+        let start = src.find(from).expect(from);
+        let end = start + src[start..].find(to).expect(to);
+        let mut out = BTreeSet::new();
+        for marker in ["git_failure(\"", "replica_failure(\""] {
+            for (at, _) in src[start..end].match_indices(marker) {
+                let rest = &src[start + at + marker.len()..];
+                out.insert(String::from(&rest[..rest.find('"').expect("a name")]));
+            }
+        }
+        out
+    };
+    let fetch = named("lib.rs", "fn fetch(&self", "/// A failure of one step");
+    let mut fix_sites = named("fix.rs", "pub(crate) fn verify<", "let ((b_checks");
+    fix_sites.extend(named("fix.rs", "fn declared<", "\n}\n"));
+    fix_sites.extend(named("fix.rs", "fn commands<", "\n}\n"));
+    fix_sites.extend(fetch.iter().cloned());
+    let mut repro_sites = named(
+        "reproduction.rs",
+        "pub(crate) fn check<",
+        "let pod = replica",
+    );
+    repro_sites.extend(fetch);
+    assert_eq!(walked, fix_sites, "the fix gate's port calls before pod B");
+    assert_eq!(
+        walked_repro, repro_sites,
+        "the pre-check's port calls before its pod"
+    );
 }
 
 // ------------------------------------------------- BuildCase's inputs ---
@@ -13535,4 +13993,21 @@ fn build_case_inputs_pass_the_real_fix_gate() {
         )),
         "{checks:?}"
     );
+}
+
+/// The fix's pod-less rules run only in `verify_fix`, which `BuildCase`
+/// calls after the pre-check (ADR-100, D6; #16 part 4, review run 2): a
+/// refusal by one of them comes after exactly one pod, the pre-check's,
+/// and is the workload's.
+#[test]
+fn a_fix_rule_refuses_after_the_pre_checks_pod() {
+    let gate = Gate::new().fixing("setup/vitest.ts", Some(b"export const x = 1;\n"));
+    let v = verifier_from(gate.git(), gate.replica(), gate.first_id);
+    let _ = v.check_reproduction(&sha(BASE), &repro_test());
+    assert_eq!(v.replica.opens(), 1);
+    let failure = v
+        .verify_fix(&sha(BASE), &gate.diff(), &repro_test())
+        .expect_err("a runner path");
+    assert_eq!(v.replica.opens(), 1, "{}", failure.detail());
+    assert_eq!(failure.origin(), Some(FaultOrigin::Workload));
 }

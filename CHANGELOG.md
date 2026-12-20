@@ -3466,8 +3466,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the branch names, the change file, the replica configuration through
   `CaseRigs::check`, the oracle as one added regular file, fix,
   injection and oracle text UTF-8 without NUL, a fix away from the
-  oracle's path, the patch policy on the validation patch (the fix with
-  the oracle, the diff the fix gates take), leakage with the upstream
+  oracle's path, the patch policy on the fix alone (every rule), the
+  policy's three size limits on the validation patch (the fix with the
+  oracle, the diff the fix gates take; `OverLimitsWithOracle`, named
+  after both files), leakage with the upstream
   among the canaries, and the truth spans against `B0` and the lines the
   fix touches), then `boneli/case-<id>-base` and `boneli/case-<id>-fixed`
   (the base with the fix alone), then a pre-check and two fix gates
@@ -3488,15 +3490,18 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `boneli-verifier-replica`. `docs/cases.md` says what a build refuses
   and leaves behind.
 - `[base] upstream` in `case.toml` (ADR-100 D4, D5): the upstream
-  repository's `owner/name`, required for a real case, optional for an
-  injected one, held to the canaries' rules and scanned for by L10 as the
+  repository's `owner/name` (exactly two components, no scheme, host or
+  `.git`; `boneli_app::upstream_form`), required for a real case, optional
+  for an injected one, held to the canaries' rules and scanned for by L10 as the
   last canary `CaseText::assemble` gives `Hidden`; `CaseSource::upstream`,
   `CaseText::upstream`, and `CaseText::of` takes it. A real case no
   longer needs a listed canary.
 - `JobFailure::with_origin` and `JobFailure::origin` (ADR-087):
   `ReplicaVerifier` marks a refusal of its inputs by a rule that needs no
   pod (runner paths and names, base links, the test's shape, the
-  snapshot-file rule) as `Workload`.
+  snapshot-file rule, an excluded file the configuration lists that is no
+  regular file at the base) as `Workload`; a port error before the first
+  pod stays unmarked.
 
 ### Changed
 

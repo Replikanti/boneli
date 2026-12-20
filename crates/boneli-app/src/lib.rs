@@ -81,8 +81,8 @@ pub use build_store::{BuildLog, BuildStart, BuildStore, replay_build};
 pub use case_rig::{CaseRig, CaseRigs, CaseView, ControlAnswers, RigFailure};
 pub use cases::{
     AllowText, Assembled, Built, CLASS_NAMES, Case, CaseSource, CaseText, Cases, CasesError,
-    KeyProblem, MAX_TRUTH_PATHS, MAX_TRUTH_SPANS, ProbeText, SourceStamp, TruthText, Validation,
-    change_problem, class_name,
+    KeyProblem, MAX_TRUTH_PATHS, MAX_TRUTH_SPANS, MAX_UPSTREAM_PART, ProbeText, SourceStamp,
+    TruthText, Validation, change_problem, class_name, upstream_form,
 };
 pub use check_probe::{
     Candidates, Family, FixPlace, FixPlaces, PER_FIX_PLACES, PROBE_PLACES, PROBE_READS, Place,

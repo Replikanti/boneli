@@ -310,7 +310,18 @@ error:
   has its upstream repository's `owner/name`, which the format holds as
   its own key, `[base] upstream` (review run 1 of part 4): required for a
   real case, optional for an injected one, held to the listed canaries'
-  rules, and given to `Hidden::new` as the last of its canaries by
+  rules and to the form `owner/name` (review run 2 of part 4: the owner
+  of ASCII letters, digits, `-` and `_`, the name of those and `.`, not
+  `.` or `..` and not ending in `.git` in any ASCII case, each component
+  1 to 255 bytes, `NAME_MAX`, since a forge that keeps a repository in a
+  directory of its name has none longer; no scheme, host or slash at
+  either end). L10 scans for the value as written, so a URL or a `.git`
+  suffix would never match a ticket that names `owner/name`; the refusal
+  names `base.upstream` with a fixed detail, never the value. A limit of
+  the rule: a forge whose paths have more levels (`group/subgroup/name`)
+  is named by its last two components, so a ticket that names only the
+  group's part of the path is not caught by it. The upstream is given to
+  `Hidden::new` as the last of its canaries by
   `CaseText::assemble`, so L10 scans for it whether or not the author
   listed it, and L10 on it is what catches a link to that repository on
   a host L3 does not list. `Hidden` and `Canaries` are unchanged: the
@@ -816,9 +827,9 @@ D10).
   the cost of L8, which compares every text with the oracle's lines (D4);
   it is the patch policy's number of changed bytes (ADR-013), so an
   oracle costs L8 no more than a fix the policy admits. `BuildCase` holds
-  the fix and the oracle together to that policy (D6, step 5), as a
-  debugger's fix holds its test, so an oracle at the cap leaves no room
-  for the fix; an author trims an upstream test file to the tests the
+  the fix and the oracle together to that policy's three size limits (D6,
+  step 5), as a debugger's fix and its test are judged together, so an
+  oracle at the cap leaves no room for the fix; an author trims an upstream test file to the tests the
   case needs. A change file 1,048,576: 42,000 changed bytes, 25 file
   headers of 400 bytes and 6 context lines of 160 bytes around each of
   1,000 changed lines is 1,012,000, rounded up; the patch policy holds a
@@ -992,10 +1003,25 @@ pod run after the pushes (below, "What a failure leaves").
    test in `DebugTicket`; the fix alone would fail every gate
    inconclusive on the reproduction test (review run 1 of part 4). The
    patch policy at `PatchLimits::DEFAULT` (ADR-013, 1,000 lines, 25
-   files, 42,000 bytes) judges exactly that patch, as `DebugTicket`
-   judges the same diff it hands the gate, so a case whose fix and
-   oracle together a debugger could not deliver is refused here, named
-   `fix.diff`; the oracle counts towards every limit. The fixed branch
+   files, 42,000 bytes) judges the original fix alone by every rule
+   (size, dependency files, ADR-081/083 directives, disabled tests and
+   the rest), refused as `FixPolicy`, named `fix.diff`, before the
+   validation patch is made. The validation patch is held to the three
+   size limits alone (review run 2 of part 4): a debugger's fix and its
+   test are judged together, so a fix that leaves no room for a test of
+   the oracle's size could not be delivered, and that refusal,
+   `OverLimitsWithOracle`, is named `fix.diff and oracle.file` with the
+   policy's size violation (the limit; the policy stops counting there,
+   and gives the count only for files), the fix's files and lines and
+   the oracle's lines and bytes. The oracle's content is not the
+   policy's: upstream test files hold `it.skip`, `xit`, `it.todo`,
+   `// @ts-expect-error` and `// eslint-disable-next-line` and must stay
+   usable as oracles, so such an oracle builds while the same line in the
+   fix is refused as `fix.diff` (QA of part 4 asked for the opposite
+   sentence on round 1's code, which judged the oracle's lines too), and
+   an oracle that tests nothing fails the pre-check (no assertion
+   failure on the base) or the fix gates (`fix_policy_before_any_pod`
+   pins both directions and each limit at both ends). The fixed branch
    stays the base with the original fix alone: the verifier takes the
    base commit and a diff, never the fixed branch, which is the case's
    record of the original fix. In
@@ -1034,12 +1060,20 @@ pod run after the pushes (below, "What a failure leaves").
 **What a failure leaves.** Every refusal of steps 1 to 7, the core's
 rules and the rig's check of the replica configuration, leaves nothing:
 no branch, no rig, no record, so a corrected case builds on the next run.
-The verifier's own rules that need no pod run in step 9, after both
-pushes and before any pod: the runner paths and the configuration names
-a fix may not touch (`tsconfig.json` and the other names of ADR-077 D6,
-the macro names, the code checks' configuration names, ADR-075), the
-base-link rule (ADR-079 D4, ADR-088), the oracle's shape and its runner
-paths, and the snapshot-file rule (ADR-104 D4). From step 8 on a failure
+The verifier's own rules that need no pod run in step 9, each in the
+first call that holds what it judges (review run 2 of part 4 measured
+the place). In `check_reproduction`, after both pushes and before any
+pod: the oracle's shape, its runner paths, the base-link rule (ADR-079
+D4, ADR-088) and the snapshot-file rule (ADR-104 D4). In the first
+`verify_fix`, after the pre-check's one pod and before the gate's
+first: a fix path that is not UTF-8, the fix's runner paths, the
+replica configuration's excluded files (each a regular file at the
+base, ADR-065), and when the configuration declares code checks the
+configuration names a fix may not touch (`tsconfig.json` and the other
+names of ADR-077 D6, the macro names, the code checks' configuration
+names, ADR-075); the gate repeats the oracle's rules, which passed in
+the pre-check. So a refusal by a fix's rule comes after one pod
+(`a_fix_rule_refuses_after_the_pre_checks_pod`). From step 8 on a failure
 leaves what was pushed: the base branch alone when the base push
 succeeded and a later call of step 8 failed, both branches once the
 fixed push succeeded, and in no case a record; a refusal by one of those
@@ -1048,11 +1082,14 @@ the case, runs steps 2 to 7 again and ends at the base push with
 `AlreadyPushed`, calling nothing after the push attempt, until the
 author gives the corrected case a new id or the operator deletes the
 branches that exist, each with its own `git push <case repository>
---delete <branch>` after a `git ls-remote` lists them, for a `file://`
-case repository too (`docs/cases.md`): one push naming both fails
-when only the base exists, the state a failed fixed push leaves, and
-deletes nothing (QA of part 4, checked on a scratch bare repository
-in both states). A failed `write_built` leaves both
+--delete <branch>` after `git ls-remote --heads` lists the two by their
+exact refs, for a `file://` case repository too (`docs/cases.md`): a
+pattern such as `case-<id>-*` would also list another case whose id
+starts with this one (`case-0001-2` or `case-0001-v2` for `case-0001`, review run 2 of
+part 4), and one push naming both fails when only the base exists, the
+state a failed fixed push leaves, and deletes nothing (QA and review
+run 2 of part 4, checked on a scratch bare repository holding such a
+pair of ids, in both states). A failed `write_built` leaves both
 branches and no record, the same. Each is pinned by a test
 (`every_fault_fails_closed`, `push_collisions`,
 `a_failed_record_write_leaves_both_branches`, the scenario
@@ -1066,9 +1103,21 @@ failure whose `JobFailure::origin` is `Workload` are the author's;
 error, and a rig or verifier failure with the origin `Host` the host's;
 a verifier failure without an origin is `Unknown`. `JobFailure` carries
 an optional origin (ADR-087): `ReplicaVerifier` sets `Workload` on a
-refusal by each rule above that needs no pod, since only the test and
-the fix it was handed cause one (`input_refusals_are_the_workloads`),
-and no other failure carries one yet.
+refusal by each rule above that needs no pod, since only the test, the
+fix and the configuration it was handed cause one: ADR-087's `Workload`
+is what ran or what was asked, and an excluded file the configuration
+lists that the base does not hold is what was asked
+(`input_refusals_are_the_workloads`). No other failure before the first
+pod carries one: a Git or Replica port error has no rule of the gate
+behind it and its side is not known here, and an adapter that breaks
+its own contract (a check listed twice, commands that do not match the
+declared checks) is no input's fault. The same test injects a port
+fault at every port call each of the two makes before its first pod,
+the calls taken from a run that stops at that pod, and requires no
+origin and no pod; the port sites it reached must be every one the
+source names there, and each early return of the source before the
+first pod is in a table with its decision and reason, so a new call or
+a new return fails until it is decided (review run 2 and QA of part 4).
 `apply` and `with_files` answer an author's diff that does not apply and
 a host fault with the same `GitError::Failed`, so both are taken as the
 author's (`DoesNotApply`, `OracleNotPlaced`): a host fault there is
@@ -1349,15 +1398,22 @@ on the base, so validation refuses the case.
   bound, key, step order and failure path of `BuildCase`, of the scan's
   cap, of `touched_lines`, of `[base] upstream`, of the verifier's
   `Workload` marks and of the corpus's verifier was switched off by
-  hand, one at a time, 117 breaks after the first review and QA of part
-  4 (the author's, the review's and QA's); the pull request of part 4
-  lists each with the tests that failed. 114 went red, 3 stay green,
-  each equivalent: checking `base.message` alone (the commit text built
-  after the three single-key checks fails on the same message and names
-  the same key), `Canaries::new` with the fix and the oracle swapped (it
-  takes the three patches as one set of lines) and a truth path that
-  `RelativePath` refuses (unreachable: `TruthSpan::new` shares its
-  rule). Of the nine orders between a step and the one before it, five
+  hand, one at a time, 153 breaks after the second review and QA of
+  part 4 (the author's, the reviews' and QA's); the pull request of part
+  4 lists each with the tests that failed. 145 went red, 8 stay green,
+  each equivalent, unreachable or no finding: checking `base.message`
+  alone (the commit text built after the three single-key checks fails
+  on the same message and names the same key), `Canaries::new` with the
+  fix and the oracle swapped (it takes the three patches as one set of
+  lines), a truth path that `RelativePath` refuses (unreachable:
+  `TruthSpan::new` shares its rule), the validation patch's text
+  refusals keyed to the oracle (unreachable: its paths and bytes come
+  from the fix and the oracle, checked first), `NoListedCanary` keyed
+  elsewhere (unreachable: a real case without an upstream is refused
+  first), the corpus verifier's `any` for `all` and its unchanged status
+  kept (the oracle is one change; the gate fails on the test first), and
+  the change-file rule before the branch-name rule, which no id of the
+  grammar reaches. Of the nine orders between a step and the one before it, five
   cannot be broken, since the step takes what the one before it made
   (the rules of step 2 need the case read, the oracle needs `B0`,
   leakage needs the patches, the rig needs the pushed base, the record
