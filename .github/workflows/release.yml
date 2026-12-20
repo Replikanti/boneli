@@ -1,17 +1,18 @@
 name: Release
 
 # A pushed `vX.Y.Z` tag tests the workspace, builds the packages listed in
-# tools/release-packages for Linux x86_64 and aarch64 and publishes one
-# archive per architecture (binaries, LICENSE, THIRD-PARTY-NOTICES.txt) with
-# a SHA-256 sidecar as a GitHub Release, the CHANGELOG.md section as its
-# notes (recipe: docs/release.md, decisions: ADR-019). A tag with `-` is a
-# prerelease. `workflow_dispatch` and pull requests are dry runs: they build
-# and upload the archives as artifacts and never publish; a dispatch on
-# `main` also rehearses the publish path with a draft release that it
-# deletes. `pull_request` is limited to the release files: GitHub
-# dispatches `workflow_dispatch` only for workflows already on the default
-# branch, so a PR that edits them runs the build before merge. Not a
-# required check.
+# tools/release-packages for Linux x86_64 and aarch64 (glibc) and those in
+# tools/release-packages-musl as static musl binaries, and publishes four
+# archives, one per architecture and libc (binaries, LICENSE,
+# THIRD-PARTY-NOTICES.txt), each with a SHA-256 sidecar, as a GitHub
+# Release, the CHANGELOG.md section as its notes (recipe: docs/release.md,
+# decisions: ADR-019, ADR-111). A tag with `-` is a prerelease.
+# `workflow_dispatch` and pull requests are dry runs: they build and upload
+# the archives as artifacts and never publish; a dispatch on a branch also
+# rehearses the publish path with a draft release that it deletes.
+# `pull_request` is limited to the release files: GitHub dispatches
+# `workflow_dispatch` only for workflows already on the default branch, so
+# a PR that edits them runs the build before merge. Not a required check.
 on:
   push:
     tags: ['v*']
@@ -20,6 +21,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - tools/release-*
+      - tools/licenses/**
       - tools/third-party-notices.sh
 
 concurrency:
@@ -39,10 +41,8 @@ jobs:
   build:
     name: build (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    # 3 x the slower leg of the dry run of #22 (aarch64, 2 min 17 s, cold:
-    # no build cache), rounded up (ADR-019, D7). Re-measure on the dry run
-    # of a PR that adds a package to tools/release-packages.
-    timeout-minutes: 7
+    # Provisional for the dry run of #32, which measures it (ADR-111, D5).
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -125,13 +125,119 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # The static musl archives (ADR-111): the packages of
+  # tools/release-packages-musl, today the shim, which runs inside the
+  # sandboxes where no host glibc is (ADR-050, D8). Built natively on the
+  # same runners as the glibc legs, with the target's self-contained musl
+  # objects and no C toolchain of its own. Every binary must pass the static
+  # check before anything is packaged; the build job's `cargo test
+  # --workspace` on the same architecture covers the rest of the suite, and
+  # publish needs both jobs. A separate archive, so each notices file covers
+  # exactly the set its binaries link.
+  build-musl:
+    name: build (${{ matrix.arch }}, musl)
+    runs-on: ${{ matrix.runner }}
+    # Provisional for the dry run of #32, which measures it (ADR-111, D5).
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-musl
+          - arch: aarch64
+            runner: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-musl
+    env:
+      RUSTUP_TOOLCHAIN: stable
+      TARGET: ${{ matrix.target }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The ancestry guard needs main's history.
+          fetch-depth: 0
+          persist-credentials: false
+      # The pin of the build job (ADR-019, D6).
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      # rustc -Vv names the toolchain whose self-contained musl is linked
+      # in; the notices step checks its version against the vendored
+      # COPYRIGHT (ADR-111, D3).
+      - name: Tools
+        run: |
+          cargo --version
+          rustc -Vv
+          jq --version
+          tar --version
+          ar --version
+      - name: Guard the tag
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: tools/release-check.sh "$TAG" "$GITHUB_SHA"
+      - name: Build
+        run: |
+          pkgs=$(tools/release-check.sh --musl-packages)
+          set --
+          for p in $pkgs; do
+            set -- "$@" -p "$p"
+          done
+          cargo build --release --locked --target "$TARGET" "$@"
+      # Every binary of a musl archive: no program interpreter, no
+      # DT_NEEDED entry, this runner's machine (ADR-050, D8). The test's
+      # own report is asserted, so a test that did not run fails here.
+      - name: Static check
+        run: |
+          bins=$(tools/release-check.sh --musl-bins)
+          out="$RUNNER_TEMP/static.out"
+          for b in $bins; do
+            code=0
+            BONELI_SHIM_BINARY="target/$TARGET/release/$b" cargo test --locked -p boneli-shim \
+              --test boneli_shim_tests -- --ignored --exact binary::shim_binary_is_static > "$out" 2>&1 || code=$?
+            cat "$out"
+            test "$code" = 0
+            grep -q '^test result: ok\. 1 passed; 0 failed; 0 ignored; ' "$out"
+            grep -q "^boneli-shim test: shim binary from BONELI_SHIM_BINARY: .*/$b, static\$" "$out"
+          done
+      # musl's COPYRIGHT joins the notices; the step fails when the
+      # vendored file is not the pinned one or the toolchain's musl is
+      # another version (ADR-111, D3).
+      - name: Third-party notices
+        run: |
+          pkgs=$(tools/release-check.sh --musl-packages)
+          # shellcheck disable=SC2086 # package names, checked by release-check
+          tools/third-party-notices.sh "$TARGET" $pkgs > "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+          sed -n '/^Target: /,/^Third-party crates: /p' "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+          grep -x 'musl [0-9.]*' "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt"
+      - name: Package
+        env:
+          NAME: ${{ github.event_name == 'push' && github.ref_type == 'tag' && github.ref_name || format('dev-{0}', github.sha) }}
+        run: |
+          bins=$(tools/release-check.sh --musl-bins)
+          set --
+          for b in $bins; do
+            set -- "$@" "target/$TARGET/release/$b"
+          done
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) tools/release-package.sh \
+            "boneli-$NAME-linux-$ARCH-musl" dist LICENSE "$RUNNER_TEMP/THIRD-PARTY-NOTICES.txt" "$@"
+          tar -tvzf dist/*.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.arch }}-musl
+          path: dist/*
+          if-no-files-found: error
+
   # Tag pushes only: a dispatch never publishes, also on a tag ref (a
   # failed release run is re-run with `gh run rerun`, docs/release.md).
   # The one job with a write token; it runs GitHub's own actions and gh,
   # nothing third-party (ADR-019, D6). A few API calls and uploads of a
   # few MiB: 10 minutes is a hang bound, not a measurement.
   publish:
-    needs: build
+    needs: [build, build-musl]
     if: github.event_name == 'push' && github.ref_type == 'tag'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -166,9 +272,11 @@ jobs:
             exit 1
           fi
           (cd dist && LC_ALL=C ls) > "$RUNNER_TEMP/have"
+          # Both architectures, glibc and musl (ADR-111, D4).
           for arch in aarch64 x86_64; do
+            printf 'boneli-%s-linux-%s-musl.tar.gz\nboneli-%s-linux-%s-musl.tar.gz.sha256\n' "$TAG" "$arch" "$TAG" "$arch"
             printf 'boneli-%s-linux-%s.tar.gz\nboneli-%s-linux-%s.tar.gz.sha256\n' "$TAG" "$arch" "$TAG" "$arch"
-          done > "$RUNNER_TEMP/want"
+          done | LC_ALL=C sort > "$RUNNER_TEMP/want"
           diff "$RUNNER_TEMP/want" "$RUNNER_TEMP/have"
           (cd dist && sha256sum -c ./*.sha256)
           tools/release-notes.sh "${TAG#v}" > "$RUNNER_TEMP/notes.md"
@@ -189,13 +297,15 @@ jobs:
           fi
           echo "OK: released $TAG at $GITHUB_SHA"
 
-  # A dispatch on main exercises the publish path with the real token and
-  # the real assets, without a tag: a draft release (GitHub creates a
-  # draft's tag only when it is published), its asset list and checksums
-  # checked, then deleted, also when a step before failed.
+  # A dispatch on a branch exercises the publish path with the real token
+  # and the real assets, without a tag: a draft release (GitHub creates a
+  # draft's tag only when it is published), its asset list held to the one
+  # publish requires and its checksums checked, then deleted, also when a
+  # step before failed. Any branch, so a PR that changes what ships can
+  # rehearse before it merges (ADR-111, D6).
   rehearsal:
-    needs: build
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: [build, build-musl]
+    if: github.event_name == 'workflow_dispatch' && github.ref_type == 'branch'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -204,6 +314,8 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
       DRAFT: rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+      # The archive name of a dry run, as the build jobs set it.
+      NAME: dev-${{ github.sha }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -217,6 +329,12 @@ jobs:
       - name: Check the draft
         run: |
           test "$(gh release view "$DRAFT" --json isDraft -q .isDraft)" = true
+          # The list publish requires, under the dry run's name.
+          for arch in aarch64 x86_64; do
+            printf 'boneli-%s-linux-%s-musl.tar.gz\nboneli-%s-linux-%s-musl.tar.gz.sha256\n' "$NAME" "$arch" "$NAME" "$arch"
+            printf 'boneli-%s-linux-%s.tar.gz\nboneli-%s-linux-%s.tar.gz.sha256\n' "$NAME" "$arch" "$NAME" "$arch"
+          done | LC_ALL=C sort > "$RUNNER_TEMP/expected"
+          (cd dist && LC_ALL=C ls) | diff "$RUNNER_TEMP/expected" -
           (cd dist && LC_ALL=C ls) > "$RUNNER_TEMP/want"
           gh release view "$DRAFT" --json assets -q '.assets[].name' | LC_ALL=C sort > "$RUNNER_TEMP/have"
           diff "$RUNNER_TEMP/want" "$RUNNER_TEMP/have"

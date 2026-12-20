@@ -476,7 +476,9 @@ The demo runs triage on the shipped Documenso replica and costs at most
    rather than taking the override).
 2. `cargo build --release --locked -p boneli-cli -p boneli-egress` and
    `cargo build --release --locked -p boneli-shim --target
-   x86_64-unknown-linux-musl`; the shim where nobody else can replace it.
+   x86_64-unknown-linux-musl`, or the binaries of a release's glibc and
+   musl archives ([`release.md`](release.md)); the shim where nobody else
+   can replace it.
 3. The pinned Claude Code 2.1.332 of the platform, from the address of
    [`agent-claude-code.md`](agent-claude-code.md).
 4. The token file of [`agent-claude-code.md`](agent-claude-code.md), "The
