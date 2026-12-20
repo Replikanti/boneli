@@ -206,8 +206,8 @@
    "state": "implementing",
    "owner": "e187ff77",
    "pr": 311,
-   "note": "PR A #297, port #317, PR B #311 merged. Benchmark on the dev laptop only (operator 12-18). 8-CPU qualification also missed (counted 426-567 s, spam-booking 5 s timeout); host runs on power profile balanced (EPP balance_power). Waiting for the operator to switch to Performance for one rerun. Then PR C.",
-   "updated_at": "2026-12-18T22:06:37+00:00",
+   "note": "PR A #297, port #317, PR B #311 merged. Laptop qualification passed 12-20 in performance mode (counted 258-284 s, Ready attempt 1). Benchmark runs need EPP performance + dispatcher paused. Next PR C.",
+   "updated_at": "2026-12-20T14:36:53+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4131,14 +4131,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T05:25:53+00:00",
-   "issue": 291,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "f614616c",
-   "note": null
-  },
-  {
    "at": "2026-12-19T07:53:00+00:00",
    "issue": 32,
    "from": "pr-review",
@@ -4529,6 +4521,14 @@
    "to": "ready",
    "by": "sync",
    "note": "added"
+  },
+  {
+   "at": "2026-12-20T14:36:53+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "e187ff77",
+   "note": "PR A #297, port #317, PR B #311 merged. Laptop qualification passed 12-20 in performance mode (counted 258-284 s, Ready attempt 1). Benchmark runs need EPP performance + dispatcher paused. Next PR C."
   }
  ],
  "open": [
@@ -4564,7 +4564,7 @@
   393
  ],
  "xopen": [],
- "updated_at": "2026-12-20T13:54:22+00:00",
+ "updated_at": "2026-12-20T14:36:53+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
