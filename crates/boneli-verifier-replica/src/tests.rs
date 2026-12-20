@@ -5131,7 +5131,7 @@ fn refused_connection_stays_row_10() {
 // Node's `execSync` and `execFileSync` throw `Command failed: <command>`
 // followed by what the child wrote on its standard error, and no Node
 // code; the child writes the C library's or its own words for the error
-// (ADR-105, D3). The vectors are real ones, as the reader gives them
+// (ADR-109, D3). The vectors are real ones, as the reader gives them
 // (a line break in the message attribute read as a space), from the
 // reports of vitest 4.1.8 on node:22 and 4.1.12 on node:24 (the replica
 // images by digest; the same words in both), jest 29.7.0 and Node
@@ -5597,7 +5597,7 @@ fn shell_word_is_a_whole_word() {
 /// #374, review run 1: a false refusal the words accept, which fails
 /// closed: a product message holding one, compared by a failed matcher
 /// (`expect(message).toBe("Permission denied")`), reads "other". 0 such
-/// tests in ADR-105 D4's corpus.
+/// tests in ADR-109 D4's corpus.
 #[test]
 fn shell_word_in_a_value_is_refused() {
     let value = vitest_caught(
@@ -5617,7 +5617,7 @@ fn shell_word_in_a_value_is_refused() {
 // stream, with `2>&1` and no `encoding` its words are in a `stdout` that
 // vitest writes as `'<Buffer(44) ...>'`, and with standard error ignored
 // they are gone, so Node's `Command failed: <command>` is all the report
-// holds (ADR-105, D3). The vectors are real ones, as the reader gives
+// holds (ADR-109, D3). The vectors are real ones, as the reader gives
 // them, from the reports of vitest 4.1.8 on node:22 and 4.1.12 on node:24
 // (the same in both), jest 29.7.0 and Node 22.23.4's runner on node:22,
 // each run on a shape file in a container with no network; paths are
@@ -5920,7 +5920,7 @@ fn child_failed_reads_message_and_text() {
 /// reviewer's run 2 vectors aside (`Deploy Command failed: x` as a value,
 /// a product's `Command failed for 2 workspace(s)` that `toThrow`
 /// expected with another count, and a thrown error in execa's form, whose
-/// prefix is not read: ADR-105 D5). A value that starts with the prefix
+/// prefix is not read: ADR-109 D5). A value that starts with the prefix
 /// reads "other", failing closed: 0 such tests in D4's corpus.
 #[test]
 fn child_failed_controls() {

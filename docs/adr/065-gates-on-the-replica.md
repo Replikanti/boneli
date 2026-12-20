@@ -754,7 +754,7 @@ What follows from the table:
   one that happens every time also fails on base plus the fix, which
   D1's comparison refuses, as for a hook above (operator decision on
   review run 3 of part 2).
-  ADR-105 reads `ENOENT` from `fs` and the other file-system codes a
+  ADR-109 reads `ENOENT` from `fs` and the other file-system codes a
   change to the tree can cause as no assertion; a refused connection
   still is one.
 - **An unmet `expect.assertions` and a snapshot mismatch are row 10**:

@@ -17,7 +17,7 @@
 //! run 1): `execSync` of `cat`, `sh`, a missing tool, a file without its
 //! exec bit and the other commands of [`shell_shapes`], whose error holds
 //! only the words dash, bash and GNU coreutils of the replica's image
-//! write (ADR-105, D3), each pinned by the child's own line; and a
+//! write (ADR-109, D3), each pinned by the child's own line; and a
 //! product's `not found` without the shell's colon, which stays an
 //! assertion.
 //!
@@ -25,7 +25,7 @@
 //! review run 2): inherited, merged into a `stdout` vitest prints as a
 //! buffer, or ignored, thrown or caught by a matcher ([`child_shapes`]),
 //! whose failure holds only Node's `Command failed: <command>` and no code
-//! or word of the rule (ADR-105, D3); and two products' sentences that
+//! or word of the rule (ADR-109, D3); and two products' sentences that
 //! hold the words without Node's form, which stay assertions.
 
 use boneli_domain::TestStatus;

@@ -46,7 +46,7 @@ pub(super) enum Form {
     /// A message or a text that holds this.
     Holds(String),
     /// A message or a text that holds this, and neither holds a code or a
-    /// word of ADR-105's rule (`SYSTEM_ERROR_CODES`,
+    /// word of ADR-109's rule (`SYSTEM_ERROR_CODES`,
     /// `SYSTEM_ERROR_PHRASES`): only Node's prefix for a child that failed
     /// can read it "other" (#374, review run 2).
     Alone(String),

@@ -675,7 +675,7 @@ the real `boneli-egress` named by `BONELI_EGRESS_BINARY` (`cargo build
 it is unset) and the static shim, then an offline `Verify` pod with
 PostgreSQL, a database copy per run and Node's `junit` reporter (its
 scratch files include four missing-fixture shapes the gate's map must
-read `Errored`, two through a child process, ADR-105); it
+read `Errored`, two through a child process, ADR-109); it
 prints every step's wall time, the egress records and the pod's Node
 version. Its `replica::artifact_placement` places an operator artifact
 of 200,000 bytes, served by an in-test fake origin, into a real `node:22`
@@ -784,7 +784,7 @@ replica its scratch pod also runs twenty snapshot shapes
 (`snapshot_shapes.rs`), each judged by the gate's own map and its first
 failure's raw form pinned (a snapshot vitest does not have and one that
 differs, ADR-104 D1) and forty-two file-system error shapes
-(`system_error_shapes.rs`, #374, ADR-105 D1, twenty-four of them about a
+(`system_error_shapes.rs`, #374, ADR-109 D1, twenty-four of them about a
 child process), each judged the same way;
 the driver fails on them after the replica's gate calls, so one run
 shows both. It runs the gates' base-link rule on the
@@ -827,7 +827,7 @@ snapshot vitest does not have and a fix that adds its `.snap` with the
 current output, and G2, the same with `toMatchFileSnapshot` and the file,
 must each fail the fix gate with `reproduction_test` `Unknown`, and C1,
 an inline snapshot that differs, must reproduce; then the fixture gates
-of #374 (ADR-105): G3, a test reading a fixture beside it the base lacks
+of #374 (ADR-109): G3, a test reading a fixture beside it the base lacks
 and a fix that adds the fixture with the current output, must fail the
 fix gate with `reproduction_test` `Unknown`, R3, that test alone, must
 be `Errored` in the reproduction gate, and C2, a test reading a file the
@@ -843,7 +843,7 @@ that are not green, whole files, the File shapes (jest's failure shapes
 of #290 among them and the missing fixture of #374, read and run
 through `cat` with the child's errors captured and inherited, each
 report judged
-by the gate's own map, ADR-096, ADR-105),
+by the gate's own map, ADR-096, ADR-109),
 todos, a worker that exits, a worker force-exited at the end, which
 fails the run, a case name with control characters, jest-worker's
 memory restarts, each judged

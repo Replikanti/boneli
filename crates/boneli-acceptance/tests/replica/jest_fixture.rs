@@ -1343,7 +1343,7 @@ const ENOENT_WORDS: &str = "ENOENT: no such file or directory, open ";
 /// The scratch file of #374's review run 1, how its raw report must start
 /// its failure (jest's matcher hint), and the child's line its text must
 /// hold: GNU `cat`'s words for the missing fixture, no Node code, the one
-/// thing that reads it "other" (ADR-105, D3).
+/// thing that reads it "other" (ADR-109, D3).
 const SHELL_SHAPE: (&str, &str, &str) = (
     "scratch/shell-not-to-throw.test.js",
     "<failure>Error: expect(received).not.toThrow()",
@@ -1354,7 +1354,7 @@ const SHELL_SHAPE: (&str, &str, &str) = (
 /// its failure (jest's matcher hint), and what its text must hold: Node's
 /// prefix and the command, the child's own words gone to the runner's
 /// standard error, so the prefix is the one thing that reads it "other"
-/// (ADR-105, D3); the report must hold no code or word of the rule.
+/// (ADR-109, D3); the report must hold no code or word of the rule.
 const CHILD_SHAPE: (&str, &str, &str) = (
     "scratch/child-not-to-throw.test.js",
     "<failure>Error: expect(received).not.toThrow()",

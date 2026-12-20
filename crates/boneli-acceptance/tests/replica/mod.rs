@@ -353,7 +353,7 @@ const NODE_ENOENT: [(&str, TestStatus, &str); 4] = [
 ];
 
 /// The scratch file of #374's review run 2, whose raw report must hold no
-/// code or word of ADR-105's rule: Node's prefix is the one thing that
+/// code or word of ADR-109's rule: Node's prefix is the one thing that
 /// reads it "other".
 const NODE_CHILD_ALONE: &str = "scratch/child-does-not-throw.test.js";
 

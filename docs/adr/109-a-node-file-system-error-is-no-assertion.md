@@ -1,4 +1,4 @@
-# ADR-105: A Node file-system error is no assertion
+# ADR-109: A Node file-system error is no assertion
 
 - Status: accepted
 - Date: 2026-12-19
