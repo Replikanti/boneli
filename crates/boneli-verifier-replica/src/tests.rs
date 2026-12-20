@@ -14485,6 +14485,161 @@ fn member_bun_lockb_is_not_counted() {
     );
 }
 
+/// Review run 1 of PR #387, finding 1: bun's walk up from a member folder
+/// (bun 1.3.14 and 1.1.45, ADR-107 Record). `tools/sub` matches the
+/// root's `pkgs/*`, `tools/sub` workspaces and holds a bun lockfile that
+/// takes the held `@acme/cfg` from the registry. bun reads that lockfile
+/// when the first manifest above `tools/sub` with a `workspaces` key
+/// matches nothing (an array of other folders, an object without
+/// `packages`), or when a folder its patterns match has no name (the
+/// member itself, another member): then the lockfile counts and the drop
+/// is `Unknown`, as a `bun.lock` with a registry copy of a held name and
+/// as a `bun.lockb` the probe does not read. On the PR head before this
+/// fix every row passed. Control: a `tools/package.json` without the key
+/// and every member named, where bun installs from the root and the drop
+/// passes. `tools/sub` declares the name `workspace:*`, so that only the
+/// lockfile decides (finding 3 refuses a plain range on its own).
+#[test]
+fn bun_walk_from_a_member_table() {
+    let root: &[u8] = br#"{"name": "root", "workspaces": ["pkgs/*", "tools/sub"]}"#;
+    let sub: &[u8] = br#"{"name": "sub", "devDependencies": {"@acme/cfg": "workspace:*"}}"#;
+    let tools: &[u8] = br#"{"name": "tools"}"#;
+    let registry = leaked(String::from(
+        r#"{
+  "lockfileVersion": 1,
+  "workspaces": {"": {"name": "sub", "devDependencies": {"@acme/cfg": "^1.0.0"}}},
+  "packages": {
+    "@acme/cfg": ["@acme/cfg@1.0.0", "", {}, "sha512-AAAA"],
+  }
+}"#,
+    ));
+    let base = |record: (&'static str, &'static [u8]), layout: &[(&'static str, &'static [u8])]| {
+        let mut holding: Holding<'static> = vec![
+            ("package.json", root),
+            (
+                "pkgs/cfg/package.json",
+                br#"{"name": "@acme/cfg", "version": "1.0.0"}"#,
+            ),
+            ("pkgs/cfg/base.json", STRICT),
+            ("tools/package.json", tools),
+            ("tools/sub/package.json", sub),
+            (
+                "tools/sub/tsconfig.json",
+                br#"{"extends": "@acme/cfg/base.json", "include": ["src"]}"#,
+            ),
+            record,
+            (
+                "yarn.lock",
+                yarn_lock(&[
+                    CFG_ENTRY,
+                    ("root@workspace:.", "root@workspace:.", "soft"),
+                    ("sub@workspace:tools/sub", "sub@workspace:tools/sub", "soft"),
+                ]),
+            ),
+            NODE_MODULES_RC,
+        ];
+        for (path, bytes) in layout {
+            holding.retain(|(p, _)| p != path);
+            holding.push((path, bytes));
+        }
+        holding.extend(HOLD_A);
+        holding
+    };
+    let layouts: [(&str, Holding<'static>); 4] = [
+        (
+            "the nearest key matches nothing",
+            vec![(
+                "tools/package.json",
+                br#"{"name": "tools", "workspaces": ["other"]}"#,
+            )],
+        ),
+        (
+            "the nearest key is an object without packages",
+            vec![(
+                "tools/package.json",
+                br#"{"name": "tools", "workspaces": {"nohoist": ["x"]}}"#,
+            )],
+        ),
+        (
+            "the member has no name",
+            vec![(
+                "tools/sub/package.json",
+                br#"{"devDependencies": {"@acme/cfg": "workspace:*"}}"#,
+            )],
+        ),
+        (
+            "another member has no name",
+            vec![("pkgs/x/package.json", br#"{"version": "1.0.0"}"#)],
+        ),
+    ];
+    for record in [
+        ("tools/sub/bun.lock", registry),
+        ("tools/sub/bun.lockb", BUN_LOCKB),
+    ] {
+        assert_passes(
+            &gate_347(&base(record, &[]), &DROP_A),
+            &format!("{}, a member", record.0),
+        );
+        for (name, layout) in &layouts {
+            assert_unknown(
+                &gate_347(&base(record, layout), &DROP_A),
+                &format!("{}, {name}", record.0),
+            );
+        }
+    }
+}
+
+/// Review run 1 of PR #387, finding 2: Yarn 4 splits a `yarn.lock` key
+/// at `/ *, */` and keeps the last entry of a descriptor two keys hold
+/// (`setupResolutions` in Cal.diy's `yarn-4.12.0.cjs`). A second key
+/// `foo@npm:^1,my-base@npm:^1.0.0` (no space, or spaces on both sides)
+/// that links `my-base` to `vendor/my-base` makes the edit of that folder
+/// `Unknown`. On the PR head before this fix both passed: the reader split
+/// at `, ` only and saw one descriptor of `foo`.
+#[test]
+fn yarn_key_split_as_yarn_splits() {
+    let portal = "my-base@portal:vendor/my-base::locator=app%40workspace%3Aapp";
+    for key in [
+        "foo@npm:^1,my-base@npm:^1.0.0",
+        "foo@npm:^1 , my-base@npm:^1.0.0",
+    ] {
+        let install: Holding<'static> = vec![
+            (
+                "yarn.lock",
+                yarn_lock(&[
+                    APP_ENTRY,
+                    ("my-base@npm:^1.0.0", "my-base@npm:1.0.0", "hard"),
+                    (key, portal, "soft"),
+                ]),
+            ),
+            NODE_MODULES_RC,
+        ];
+        assert_unknown(
+            &gate_347(&my_base(&install), &drop_a_and_edit_vendor()),
+            key,
+        );
+    }
+}
+
+/// Review run 1 of PR #387, finding 3: `app/package.json` declares the
+/// workspace package `@acme/cfg` (version 1.0.0) with a plain range and
+/// the lockfile holds only the workspace link. An install that does not
+/// follow the lockfile resolves the range on its own (from the registry
+/// for `^2.0.0`; for `1.0.0` as the manager and its settings decide), so
+/// the drop is tree-wide `Unknown`. On the PR head before this fix the
+/// `^2.0.0` row passed. Control: `workspace:^1.0.0` passes.
+#[test]
+fn held_name_plain_range_is_unknown() {
+    let linked = yarn_lock(&[APP_ENTRY, CFG_ENTRY]);
+    for range in ["^2.0.0", "1.0.0"] {
+        assert_unknown(&gate_347(&held_cfg(range, linked), &DROP_A), range);
+    }
+    assert_passes(
+        &gate_347(&held_cfg("workspace:^1.0.0", linked), &DROP_A),
+        "workspace:^1.0.0",
+    );
+}
+
 /// Decision 1 and rule 4 of #382: install settings the probe does not
 /// model make the base tree-wide `Unknown` beside a registry `yarn.lock`:
 /// a Yarn plugin, a package extension, Plug'n'Play, Yarn's default

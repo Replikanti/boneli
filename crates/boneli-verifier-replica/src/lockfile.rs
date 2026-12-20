@@ -258,6 +258,31 @@ fn yarn_resolution(name: &str, resolution: Option<&str>, link: Option<&str>) -> 
     Resolution::Other
 }
 
+/// The descriptors of a `yarn.lock` key, split as Yarn 4 splits it: at
+/// every match of `/ *, */g`, a comma with the spaces around it
+/// (`setupResolutions` of Yarn 4.12.0, review run 1 of PR #387). Spaces
+/// at the key's ends stay.
+fn yarn_key_descriptors(key: &str) -> Vec<&str> {
+    let pieces: Vec<&str> = key.split(',').collect();
+    let last = pieces.len() - 1;
+    pieces
+        .iter()
+        .enumerate()
+        .map(|(k, piece)| {
+            let piece = if k > 0 {
+                piece.trim_start_matches(' ')
+            } else {
+                piece
+            };
+            if k < last {
+                piece.trim_end_matches(' ')
+            } else {
+                piece
+            }
+        })
+        .collect()
+}
+
 /// Yarn berry's `yarn.lock`, read line by line as a fixed format: UTF-8,
 /// line feeds only (no carriage return, tab or byte order mark); blank
 /// lines and comment lines (`#` after the indentation) skipped; the
@@ -265,8 +290,10 @@ fn yarn_resolution(name: &str, resolution: Option<&str>, link: Option<&str>) -> 
 /// no value; at indentation 0 `__metadata:` or a double-quoted key and
 /// nothing after its `:`; every line a [`key_value`]; no duplicate key at
 /// indentation 0, nor at 2 inside one entry; `__metadata.version` 8. An
-/// entry's key is split at `, ` into descriptors, each naming a package
-/// ([`split_ident`]); `resolution` and `linkType` are read at indentation
+/// entry's key is split as Yarn 4 splits it ([`yarn_key_descriptors`])
+/// into descriptors, each naming a package ([`split_ident`]) and none in
+/// the file twice (Yarn keeps the last entry of a repeated descriptor;
+/// the reader refuses the file); `resolution` and `linkType` are read at indentation
 /// 2 and must be ASCII. Yarn classic's `# yarn lockfile v1` is refused.
 fn yarn_berry(bytes: &[u8]) -> Result<Lockfile, Refused> {
     let text = core::str::from_utf8(bytes).map_err(|_| Refused)?;
@@ -278,6 +305,7 @@ fn yarn_berry(bytes: &[u8]) -> Result<Lockfile, Refused> {
     }
     let mut out = Lockfile::default();
     let mut top: BTreeSet<String> = BTreeSet::new();
+    let mut descriptors: BTreeSet<String> = BTreeSet::new();
     let mut metadata: Option<Entry> = None;
     let mut entry: Option<Entry> = None;
     let mut in_metadata = false;
@@ -319,9 +347,9 @@ fn yarn_berry(bytes: &[u8]) -> Result<Lockfile, Refused> {
                     continue;
                 }
                 let mut idents: Vec<String> = Vec::new();
-                for descriptor in key.text.split(", ") {
+                for descriptor in yarn_key_descriptors(key.text) {
                     let (ident, range) = split_ident(descriptor).ok_or(Refused)?;
-                    if range.is_empty() {
+                    if range.is_empty() || !descriptors.insert(String::from(descriptor)) {
                         return Err(Refused);
                     }
                     if !idents.iter().any(|i| i == ident) {
@@ -714,35 +742,77 @@ fn pattern_matches(pattern: &str, relative: &str) -> Option<bool> {
 
 /// Whether the folder `folder` is a workspace member, so that bun installs
 /// it from its workspace root and never reads a lockfile of its own
-/// (decision 2 of #382, checked with bun 1.3.14 and 1.1.45): it holds a
-/// tracked `package.json`, and a readable manifest in a folder strictly
-/// above it has `workspaces` patterns that the probe can all tell
-/// ([`pattern_matches`]), one of which matches it. A pattern it cannot
-/// tell, a negation among them, makes that manifest's answer no.
+/// (decision 2 of #382), as bun 1.3.14 and 1.1.45 walk (review run 1 of
+/// PR #387, ADR-107 D1 and Record): it holds a tracked `package.json`;
+/// the first manifest strictly above it that has a `workspaces` key,
+/// whatever its value, decides alone. Its patterns must be ones the probe
+/// can all tell ([`pattern_matches`]), one of them must match the folder,
+/// and every folder they match that holds a tracked `package.json` must
+/// have a readable manifest with a non-empty string `name` (bun gives the
+/// root up otherwise). A manifest the probe did not read whole, on the way
+/// up or among the matched ones, makes the answer no.
 pub(crate) fn workspace_member(manifests: &[Manifest], tree: &TreeFiles, folder: &str) -> bool {
-    if folder.is_empty() {
-        return false;
-    }
-    let own = format!("{folder}/package.json");
-    if !tree.files.iter().any(|f| f.as_str() == own) {
-        return false;
-    }
-    manifests.iter().any(|m| {
-        let relative = if m.folder.is_empty() {
-            Some(folder)
+    let manifest_file = |dir: &str| {
+        if dir.is_empty() {
+            String::from("package.json")
         } else {
-            folder
-                .strip_prefix(m.folder.as_str())
-                .and_then(|r| r.strip_prefix('/'))
-        };
-        let (Some(relative), Some(patterns), true) = (relative, &m.workspaces, m.readable) else {
+            format!("{dir}/package.json")
+        }
+    };
+    let tracked = |path: &str| tree.files.iter().any(|f| f.as_str() == path);
+    let manifest_at = |dir: &str| manifests.iter().find(|m| m.folder == dir);
+    if folder.is_empty() || !tracked(&manifest_file(folder)) {
+        return false;
+    }
+    let mut above = folder;
+    let root = loop {
+        if above.is_empty() {
             return false;
-        };
+        }
+        above = above.rsplit_once('/').map_or("", |(parent, _)| parent);
+        match manifest_at(above) {
+            Some(m) if !m.readable => return false,
+            Some(m) if m.has_workspaces => break m,
+            Some(_) => {}
+            None if tracked(&manifest_file(above)) => return false,
+            None => {}
+        }
+    };
+    let below = |dir: &str| -> Option<String> {
+        if root.folder.is_empty() {
+            Some(String::from(dir))
+        } else {
+            dir.strip_prefix(root.folder.as_str())
+                .and_then(|r| r.strip_prefix('/'))
+                .map(String::from)
+        }
+    };
+    let Some(patterns) = &root.workspaces else {
+        return false;
+    };
+    let Some(relative) = below(folder) else {
+        return false;
+    };
+    let matched = |relative: &str| -> Option<bool> {
         let told: Option<Vec<bool>> = patterns
             .iter()
             .map(|p| pattern_matches(p, relative))
             .collect();
-        told.is_some_and(|all| all.contains(&true))
+        told.map(|all| all.contains(&true))
+    };
+    if matched(&relative) != Some(true) {
+        return false;
+    }
+    tree.files.iter().all(|path| {
+        let Some(dir) = path.as_str().strip_suffix("/package.json") else {
+            return true;
+        };
+        match below(dir).map(|r| matched(&r)) {
+            None | Some(Some(false)) => true,
+            Some(None) => false,
+            Some(Some(true)) => manifest_at(dir)
+                .is_some_and(|m| m.readable && m.name.as_deref().is_some_and(|n| !n.is_empty())),
+        }
     })
 }
 
@@ -872,6 +942,24 @@ mod tests {
             // Every descriptor of a key, scoped idents split at their
             // second `@`, and look-alike names that are not the name.
             ("x@npm:1, n@npm:2", "x@npm:1.0.0", "hard", "n", vec![Other]),
+            // Yarn 4 splits a key at `/ *, */` (review run 1 of PR #387):
+            // a comma with any spaces around it, or none.
+            ("x@npm:1,n@npm:2", "x@npm:1.0.0", "hard", "n", vec![Other]),
+            ("x@npm:1 , n@npm:2", "x@npm:1.0.0", "hard", "n", vec![Other]),
+            (
+                "x@npm:1,   n@npm:2",
+                "x@npm:1.0.0",
+                "hard",
+                "n",
+                vec![Other],
+            ),
+            (
+                "@s/n@npm:^1  ,@s/n@npm:^1.1",
+                "@s/n@npm:1.1.0",
+                "hard",
+                "@s/n",
+                vec![Registry],
+            ),
             (
                 "@s/n@npm:^1, @s/n@npm:^1.1",
                 "@s/n@npm:1.1.0",
@@ -1015,6 +1103,27 @@ mod tests {
                 ok.replace("\"n@npm:^1\":", "n@npm:^1:"),
             ),
             ("a duplicate top-level key", format!("{ok}{ok}")),
+            // Yarn keeps the last entry of a descriptor two keys hold
+            // (review run 1 of PR #387); the reader refuses the file.
+            (
+                "a descriptor in two keys",
+                format!("{ok}{}", entry("x@npm:^1, n@npm:^1", "n@npm:1.0.0", "hard")),
+            ),
+            (
+                "a descriptor in two keys after Yarn's split",
+                format!(
+                    "{ok}{}",
+                    entry(
+                        "x@npm:^1,n@npm:^1",
+                        "n@portal:v::locator=a%40workspace%3A.",
+                        "soft"
+                    )
+                ),
+            ),
+            (
+                "a descriptor twice in one key",
+                entry("n@npm:^1, n@npm:^1", "n@npm:1.0.0", "hard"),
+            ),
             (
                 "a duplicate resolution",
                 ok.replace("  linkType", "  resolution: \"n@npm:2.0.0\"\n  linkType"),
@@ -1474,60 +1583,240 @@ mod tests {
         }
     }
 
-    fn root_with(folder: &str, patterns: &[&str], readable: bool) -> Manifest {
+    /// A manifest with a `workspaces` key: `patterns` as the probe reads
+    /// them, `None` for a value it does not (an object without `packages`).
+    fn root_with(folder: &str, patterns: Option<&[&str]>, readable: bool) -> Manifest {
         Manifest {
             folder: String::from(folder),
             readable,
-            workspaces: Some(patterns.iter().map(|p| String::from(*p)).collect()),
+            workspaces: patterns.map(|p| p.iter().map(|p| String::from(*p)).collect()),
+            has_workspaces: true,
             ..Manifest::default()
         }
     }
 
-    /// Decision 2 of #382: which folders are workspace members, so that a
-    /// bun lockfile there is not counted.
+    /// A readable manifest named `name` (`None`: no string `name`) with no
+    /// `workspaces` key.
+    fn named(folder: &str, name: Option<&str>) -> Manifest {
+        Manifest {
+            folder: String::from(folder),
+            name: name.map(String::from),
+            readable: true,
+            ..Manifest::default()
+        }
+    }
+
+    /// Decision 2 of #382, as bun 1.3.14 and 1.1.45 walk (review run 1 of
+    /// PR #387, ADR-107 Record): which folders are workspace members, so
+    /// that a bun lockfile there is not counted. The first manifest
+    /// strictly above the folder with a `workspaces` key decides; its
+    /// patterns must all be told, one must match the folder, and every
+    /// folder they match that holds a `package.json` must have a
+    /// non-empty string `name`.
     #[test]
     fn member_bun_lockfile_table() {
         let tree = tree_of(&[
             "package.json",
             "pkgs/a/package.json",
+            "pkgs/b/package.json",
             "pkgs/a/b/package.json",
             "pkgs/.a/package.json",
+            "pkgs/empty/README",
             "tools/package.json",
+            "tools/sub/package.json",
             "tools/x/package.json",
         ]);
-        let root = root_with("", &["pkgs/*"], true);
-        for (manifests, folder, want) in [
-            (vec![root.clone()], "pkgs/a", true),
-            (vec![root.clone()], "pkgs/a/b", false),
-            (vec![root.clone()], "pkgs/.a", false),
-            (vec![root.clone()], "pkgs/c", false),
-            (vec![root.clone()], "tools", false),
-            (vec![root.clone()], "", false),
+        let root = root_with("", Some(&["pkgs/*", "tools/sub"]), true);
+        let members = vec![
+            named("pkgs/a", Some("a")),
+            named("pkgs/b", Some("b")),
+            named("pkgs/a/b", Some("ab")),
+            named("pkgs/.a", Some("dot")),
+            named("tools", Some("t")),
+            named("tools/sub", Some("sub")),
+            named("tools/x", Some("x")),
+        ];
+        // `members` with each manifest of `replace` put in its folder's
+        // place (or added), and `root`.
+        let with = |root: &Manifest, replace: Vec<Manifest>| -> Vec<Manifest> {
+            let mut all = vec![root.clone()];
+            for m in &members {
+                if !replace.iter().any(|r| r.folder == m.folder) {
+                    all.push(m.clone());
+                }
+            }
+            all.extend(replace);
+            all
+        };
+        let without = |folder: &str| -> Vec<Manifest> {
+            with(&root, Vec::new())
+                .into_iter()
+                .filter(|m| m.folder != folder)
+                .collect()
+        };
+        let unreadable = |folder: &str| Manifest {
+            folder: String::from(folder),
+            ..Manifest::default()
+        };
+        let own_key = Manifest {
+            has_workspaces: true,
+            workspaces: Some(Vec::new()),
+            ..named("tools/sub", Some("sub"))
+        };
+        let rows: Vec<(&str, Vec<Manifest>, &str, bool)> = vec![
+            ("a member", with(&root, vec![]), "pkgs/a", true),
+            // bun goes on past a manifest without the key.
             (
-                vec![root_with("", &["pkgs/*", "!pkgs/a"], true)],
+                "a member below a manifest without the key",
+                with(&root, vec![]),
+                "tools/sub",
+                true,
+            ),
+            // bun's walk starts above the folder: its own key is no root.
+            (
+                "a member with a key of its own",
+                with(&root, vec![own_key]),
+                "tools/sub",
+                true,
+            ),
+            (
+                "two segments under *",
+                with(&root, vec![]),
+                "pkgs/a/b",
+                false,
+            ),
+            (
+                "a dot segment under *",
+                with(&root, vec![]),
+                "pkgs/.a",
+                false,
+            ),
+            ("no package.json", with(&root, vec![]), "pkgs/c", false),
+            ("matched by no pattern", with(&root, vec![]), "tools", false),
+            ("the root", with(&root, vec![]), "", false),
+            (
+                "a negation among the patterns",
+                with(
+                    &root_with("", Some(&["pkgs/*", "!pkgs/a", "tools/sub"]), true),
+                    vec![],
+                ),
                 "pkgs/a",
                 false,
             ),
-            (vec![root_with("", &["pkgs/*"], false)], "pkgs/a", false),
-            (vec![root_with("tools", &["x"], true)], "tools/x", true),
-            (vec![root_with("tools", &["*"], true)], "tools", false),
-            (vec![root_with("pkgs/a", &["*"], true)], "pkgs/a", false),
-            (vec![root_with("pkg", &["s/a"], true)], "pkgs/a", false),
             (
-                vec![Manifest {
-                    readable: true,
-                    ..Manifest::default()
-                }],
+                "the root unreadable",
+                with(
+                    &root_with("", Some(&["pkgs/*", "tools/sub"]), false),
+                    vec![],
+                ),
                 "pkgs/a",
                 false,
             ),
-        ] {
-            assert_eq!(
-                workspace_member(&manifests, &tree, folder),
-                want,
-                "{folder} {:?}",
-                manifests[0].workspaces
-            );
+            // Review run 1 of PR #387: the nearest key decides.
+            (
+                "the nearest key matches nothing",
+                with(&root, vec![root_with("tools", Some(&["other"]), true)]),
+                "tools/sub",
+                false,
+            ),
+            (
+                "the nearest key is an object without packages",
+                with(&root, vec![root_with("tools", None, true)]),
+                "tools/sub",
+                false,
+            ),
+            (
+                "the nearest key is empty",
+                with(&root, vec![root_with("tools", Some(&[]), true)]),
+                "tools/sub",
+                false,
+            ),
+            (
+                "the nearest key matches",
+                with(&root, vec![root_with("tools", Some(&["sub", "x"]), true)]),
+                "tools/sub",
+                true,
+            ),
+            (
+                "the nearest key matches, a sibling under it unnamed",
+                with(
+                    &root,
+                    vec![
+                        root_with("tools", Some(&["sub", "x"]), true),
+                        named("tools/x", None),
+                    ],
+                ),
+                "tools/sub",
+                false,
+            ),
+            // Review run 1 of PR #387: every member named.
+            (
+                "the member unnamed",
+                with(&root, vec![named("tools/sub", None)]),
+                "tools/sub",
+                false,
+            ),
+            (
+                "the member's name empty",
+                with(&root, vec![named("tools/sub", Some(""))]),
+                "tools/sub",
+                false,
+            ),
+            (
+                "another member unnamed",
+                with(&root, vec![named("pkgs/b", None)]),
+                "tools/sub",
+                false,
+            ),
+            (
+                "another member unreadable",
+                with(&root, vec![unreadable("pkgs/b")]),
+                "pkgs/a",
+                false,
+            ),
+            (
+                "another member not read",
+                without("pkgs/b"),
+                "pkgs/a",
+                false,
+            ),
+            // An unnamed folder the patterns do not match is no member.
+            (
+                "an unnamed non-member",
+                with(&root, vec![named("pkgs/a/b", None)]),
+                "pkgs/a",
+                true,
+            ),
+            (
+                "a manifest in between unreadable",
+                with(&root, vec![unreadable("tools")]),
+                "tools/sub",
+                false,
+            ),
+            (
+                "a manifest in between not read",
+                without("tools"),
+                "tools/sub",
+                false,
+            ),
+            (
+                "no key above",
+                with(&named("", Some("r")), vec![]),
+                "pkgs/a",
+                false,
+            ),
+            (
+                "a folder name that is a prefix",
+                with(
+                    &named("", Some("r")),
+                    vec![root_with("pkg", Some(&["s/a"]), true)],
+                ),
+                "pkgs/a",
+                false,
+            ),
+        ];
+        for (name, manifests, folder, want) in rows {
+            assert_eq!(workspace_member(&manifests, &tree, folder), want, "{name}");
         }
     }
 

@@ -1566,6 +1566,11 @@ pub struct Manifest {
     /// or none. A bun lockfile in a member folder they match is not
     /// counted, since bun installs a member from its workspace root.
     pub workspaces: Option<Vec<String>>,
+    /// It has a `workspaces` key, whatever its value (#382 review run 1 of
+    /// PR #387): bun's walk up from a member folder stops at the first
+    /// manifest above it with that key, which then decides alone whether
+    /// the folder is a member.
+    pub has_workspaces: bool,
 }
 
 impl Manifest {

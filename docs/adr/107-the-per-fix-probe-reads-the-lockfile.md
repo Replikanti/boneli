@@ -82,18 +82,31 @@ sibling folder creates nothing on that path, and a lockfile inside a
 are exact bytes: `Yarn.lock` is no lockfile to any manager.
 
 **Except** (decision 2) a `bun.lock` or `bun.lockb` in a folder P that is
-a workspace member: P holds a tracked `package.json`, and a tracked,
-readable manifest in a folder strictly above P has a `workspaces` array
-(or the array under `workspaces.packages`) with a pattern that matches P
-relative to its folder. bun installs a member from its workspace root
-and never opens the member's own lockfile (Record). A pattern is matched
-only when it is made of literal segments and whole-segment `*`, which
-matches exactly one segment not starting with `.`; any other syntax
-(`**`, `?`, `[`, `{`, `!`, a `*` inside a segment, a `\`, an empty, `.`
-or `..` segment, so a leading `./` or a trailing `/`) cannot be told,
-and then that manifest excludes nothing. A Yarn or npm lockfile in a
-member counts: Yarn berry makes a folder with its own `yarn.lock` a
-project of its own.
+a workspace member as bun finds one (Record): P holds a tracked
+`package.json`, and the walk up from P's parent stops at the first
+tracked manifest that has a `workspaces` key, whatever its value; that
+manifest alone decides. P is a member only when that value is an array
+of strings (or such an array under `workspaces.packages`), every pattern
+in it can be told, one matches P relative to the manifest's folder, and
+every folder the patterns match that holds a tracked `package.json` has
+a readable manifest with a non-empty string `name`. bun then installs P
+from that workspace root and never opens P's own lockfile. In every
+other case bun reads P's lockfile, so it counts: the nearest key matches
+nothing (`["other"]`, `[]`), is an object without `packages` or `null`,
+or a matched folder has no name, an empty one or one that is no string
+(bun gives the root up), and a manifest on the way up or among the
+matched ones that the probe did not read whole counts it too. A manifest
+without the key does not stop the walk, and P's own key is never
+looked at, since bun starts above it. The first version of this rule
+took any matching manifest above P and checked no name; review run 1 of
+PR #387 showed four layouts where bun reads the lockfile it dropped.
+A pattern is matched only when it is made of literal segments and
+whole-segment `*`, which matches exactly one segment not starting with
+`.`; any other syntax (`**`, `?`, `[`, `{`, `!`, a `*` inside a segment,
+a `\`, an empty, `.` or `..` segment, so a leading `./` or a trailing
+`/`) cannot be told, and then P's lockfile counts. A Yarn or npm
+lockfile in a member counts: Yarn berry makes a folder with its own
+`yarn.lock` a project of its own.
 
 A lockfile or settings name (D4) the base holds as a link, a gitlink or
 an uncitable path in C or above is `Unreadable`.
@@ -110,10 +123,20 @@ an uncitable path in C or above is `Unreadable`.
   never starting with a YAML indicator (`[ { ] } | > & * ! % @ \` ? ' " #
   , :`, `-` followed by a blank) and holding no `"`, `\`, ` #` or `: `;
   a duplicate key at indentation 0, or at 2 inside one entry, is refused.
-  An entry's key is split at `, ` into descriptors `<ident>@<range>`
-  (a scoped ident runs to its second `@`). `resolution` (double-quoted)
-  and `linkType` at indentation 2 are read and must be ASCII. Yarn
-  classic (`# yarn lockfile v1`) is refused.
+  An entry's key is split into descriptors `<ident>@<range>` (a scoped
+  ident runs to its second `@`) as Yarn 4 splits it: at every match of
+  `/ *, */g`, so at a comma with any spaces around it or none
+  (`Project.setupResolutions`, read in the `yarn-4.12.0.cjs` that
+  Cal.diy ships: `f.split(uat)` with `uat=/ *, */g`). A split at `, `
+  alone read `foo@npm:^1,my-base@npm:^1.0.0` as one descriptor of `foo`
+  and missed a link of `my-base` (review run 1 of PR #387). Yarn stores
+  each descriptor by its hash in a map, so a descriptor two keys hold
+  resolves to the last entry; the reader refuses a file in which any
+  descriptor appears twice, in one key or in two, instead of modelling
+  that order. On Cal.diy's 300 parents, whose root lockfiles Yarn wrote,
+  it changes no row of the count (Consequences).
+  `resolution` (double-quoted) and `linkType` at indentation 2 are read
+  and must be ASCII. Yarn classic (`# yarn lockfile v1`) is refused.
 - **npm** `package-lock.json` and `npm-shrinkwrap.json`,
   `lockfileVersion` 2 or 3, through `boneli-json` (which refuses a byte
   order mark and a duplicate key): a `packages` key's part after its last
@@ -164,6 +187,37 @@ passes only when every entry is a workspace link to one of its holders'
 folders and there is at least one: a registry copy of a held name, the
 second half of #382, is `Unreadable`. No counted lockfile, or none with
 an entry for the name, is `Unreadable`.
+
+A held name must also be declared `workspace:` in every tracked manifest
+that declares it (any of the four dependency tables): one plain range
+anywhere is `Unreadable`, whatever the lockfile says. The lockfile check
+alone assumes a frozen install. An install without `--immutable`,
+`npm ci` or `--frozen-lockfile` resolves a range the lockfile no longer
+matches on its own, so a manifest asking `^2.0.0` of a workspace package
+at 1.0.0 beside a stale lockfile that holds only the workspace link
+takes the registry's copy, which the probe never reads (review run 1 of
+PR #387). Checking that the holder's version meets the range was
+weighed and not taken: whether a met plain range links the workspace
+depends on the manager and its settings (Yarn's
+`enableTransparentWorkspaces`, which the `.yarnrc.yml` reader does not
+read; npm's own placement of a package whose range the root link may
+not meet, not checked here; each manager's prerelease rule), so it
+would need a semver reader per manager and more settings.
+`workspace:` with a range (the only `workspace:` form the manifest
+reader keeps apart, ADR-101) decides by name: Yarn 4.12.0 resolves it
+only to the workspace package of that name whose version the range
+accepts, else throws `Workspace not found`
+(`getWorkspaceByDescriptor` in Cal.diy's `yarn-4.12.0.cjs`; its
+`accepts` reads `enableTransparentWorkspaces` for a plain range only),
+and bun 1.3.14 and 1.1.45 fail the install (`app failed to resolve`)
+on `workspace:^2.0.0` of a package at 1.0.0 (Record). npm was not
+checked: what an npm install does with the protocol is known limit 4.
+The cost is
+nil where it was measured: on Cal.diy's 300 parents no row of the count
+changes (Consequences), and at the pin its 6 declarations of
+`@calcom/tsconfig` are `workspace:*`; an npm
+workspace that declares its own packages by range gets every fix whose
+configuration extends one of them inconclusive.
 
 ### D4. Install settings and the fix's change
 
@@ -286,7 +340,14 @@ layer is the follow-up of decision 4.
   2. The workspace pattern matcher reads only literal segments and
      whole-segment `*`; a member under another pattern keeps its bun
      lockfile counted, which can only make a fix inconclusive.
-  3. The bun member exception rests on bun 1.3.14 and 1.1.45 (Record).
+  3. The bun member exception models bun's walk as bun 1.3.14 and 1.1.45
+     behave on the 17 layouts of the Record; a bun version that walks
+     otherwise is not covered. Where the probe errs on the side of
+     counting (an unreadable manifest above, which bun skips), a fix can
+     only become inconclusive.
+  4. A held name declared `workspace:<range>` under npm: npm was not
+     checked (D3); a lockfile that holds only the workspace link and a
+     frozen `npm ci` keep it sound.
 
 ## Alternatives considered
 
@@ -328,6 +389,28 @@ same 15) and that Yarn berry `__metadata.version` 10 (Twenty's) and a
   `bun install --frozen-lockfile` there exit 0 with no parse error and
   leave it unchanged. The control without a workspace root fails with
   `EACCES` and `failed to parse lockfile`. Both versions alike.
+  **The walk** (review run 1 of PR #387), same images, `--network none`:
+  a root `package.json` with `workspaces: ["pkgs/*", "tools/sub"]`,
+  members `pkgs/cfg` and `tools/sub` (a `file:` dependency), garbage
+  written to `tools/sub/bun.lock` (1.3.14) or `tools/sub/bun.lockb`
+  (1.1.45), `bun install` run in `tools/sub`. bun read the member's file
+  (`error: Unexpected GARBAGE` / `InvalidLockfile: failed to parse
+  lockfile`, no root lockfile written) when `tools/package.json` had
+  `workspaces` `["other"]`, `[]`, `{"nohoist": ["x"]}` or `null`; when
+  `tools/sub` had no `name` or `""`; and when another matched member had
+  no `name` or a number. It ignored the file (installed from the root,
+  root lockfile written) in the control, with `tools/package.json`
+  without the key, with `{"packages": [...]}` at the root, with a root
+  manifest without `name`, with a matched folder holding no
+  `package.json`, with `tools/sub` holding a `workspaces` key of its own,
+  and with a non-object `tools/package.json` (`[]`); with
+  `tools/package.json` `workspaces: ["sub"]` it installed from `tools`.
+  Two members of one name made both versions fail (`Workspace name ...
+  already exists`). Both versions alike in all 17 layouts.
+  **`workspace:` with an unmet range** (D3): a root with workspaces
+  `pkgs/cfg` (`@acme/cfg` 1.0.0) and `app` declaring `workspace:^2.0.0`;
+  `bun install` exits 1 with `app failed to resolve` and links nothing,
+  in both versions.
 - **tsc**: `tsc --showConfig` on a fixture whose `app/tsconfig.json`
   extends `my-base/base.json`, with no `app/node_modules` and a root
   `node_modules/my-base` linked to `vendor/my-base`, shows that folder's
@@ -343,7 +426,10 @@ same 15) and that Yarn berry `__metadata.version` 10 (Twenty's) and a
   failure. The 15 shapes that must still pass passed on both.
 - **The 300 Cal.diy commits**: ADR-101's harness on `main` reproduces its
   last run byte for byte (15 / 300); with this change see Consequences.
-  Peak RSS of the whole run 23 MB.
+  Peak RSS of the whole run 23 MB. After the fixes of review run 1 of
+  PR #387 (the bun walk, the Yarn split, the held-name declarations)
+  the harness gives the same 300 rows byte for byte (29 / 300; 15 / 285
+  on the commits that change no dependency file).
 - **D5**: as above; a synthetic Yarn berry file of exactly 6 MiB (23,651
   entries) read and parsed in 86.6 to 132.5 ms outside the shared slice,
   peak RSS 22.7 MB. Inside `heavy.slice`, shared with other work at a
@@ -372,3 +458,14 @@ same 15) and that Yarn berry `__metadata.version` 10 (Twenty's) and a
   first round (only the nearest lockfile counted; `bunfig.toml` read
   instead of refused by its name) and the table gained the row and the
   assertion that kill them.
+  After review run 1 of PR #387, 7 more, each killed: names of matched
+  folders unchecked and the walk going on past a key the probe cannot
+  read (`member_bun_lockfile_table`, `bun_walk_from_a_member_table`), an
+  empty name taken, an unread manifest on the way up skipped
+  (`member_bun_lockfile_table`), the split at `, ` alone
+  (`yarn_berry_entries_table`, `yarn_key_split_as_yarn_splits`), a
+  repeated descriptor accepted (`yarn_berry_refusals_table`), the plain
+  range of a held name accepted (`held_name_declarations_table`,
+  `held_name_plain_range_is_unknown`). An untellable pattern among the
+  matched folders read as a member is equivalent: it already fails P's
+  own match.

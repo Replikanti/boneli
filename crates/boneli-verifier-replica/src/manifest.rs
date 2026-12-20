@@ -134,6 +134,7 @@ pub(crate) fn manifest(folder: &str, bytes: Option<&[u8]>) -> Manifest {
         overrides,
         readable: true,
         workspaces: workspaces(&root),
+        has_workspaces: root.get("workspaces").is_some(),
         ..unreadable
     }
 }
@@ -467,5 +468,20 @@ mod tests {
             assert_eq!(got(text), want, "{text}");
         }
         assert_eq!(manifest("p", Some(b"{")).workspaces, None);
+        // #382 review run 1 of PR #387: the key whatever its value, which
+        // stops bun's walk from a member folder.
+        let key = |text: &str| manifest("p", Some(text.as_bytes())).has_workspaces;
+        for (text, want) in [
+            ("{}", false),
+            (r#"{"name": "workspaces"}"#, false),
+            (r#"{"workspaces": ["pkgs/*"]}"#, true),
+            (r#"{"workspaces": []}"#, true),
+            (r#"{"workspaces": {"nohoist": ["x"]}}"#, true),
+            (r#"{"workspaces": null}"#, true),
+            (r#"{"workspaces": 1}"#, true),
+        ] {
+            assert_eq!(key(text), want, "{text}");
+        }
+        assert!(!manifest("p", Some(b"{")).has_workspaces);
     }
 }

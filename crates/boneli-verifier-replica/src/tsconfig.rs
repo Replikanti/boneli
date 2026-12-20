@@ -601,7 +601,16 @@ impl Closure<'_> {
                 out.push(c);
             }
         }
-        if out.is_empty() {
+        // A held name declared with a plain range anywhere: an install
+        // that does not follow the lockfile resolves that range itself,
+        // and whether it links the workspace package depends on the
+        // manager and its settings (review run 1 of PR #387, finding 3,
+        // ADR-107 D3). `workspace:` links it by name or fails.
+        let plain = self
+            .manifests
+            .iter()
+            .any(|m| m.registry.iter().any(|r| r == name));
+        if out.is_empty() || plain {
             return Err(ConfigGap::Unreadable);
         }
         Ok((out, Some(package)))
@@ -2219,7 +2228,9 @@ mod tests {
                 readable: true,
                 ..Manifest::default()
             },
-            declared(),
+            // `@x/cfg` is held here, so declared `workspace:` only (review
+            // run 1 of PR #387, finding 3).
+            registry(&["extbase"]),
         ];
         for (main, want) in [
             (r#"{"include": ["a"]}"#, None),
@@ -2749,7 +2760,16 @@ mod tests {
         let bad = Some(ConfigGap::Unreadable);
         let members = Manifest {
             workspaces: Some(vec![String::from("apps/*")]),
+            has_workspaces: true,
             ..declared()
+        };
+        // bun gives the root up when a member has no name (review run 1
+        // of PR #387).
+        let app = Manifest {
+            folder: String::from("apps/app"),
+            name: Some(String::from("app")),
+            readable: true,
+            ..Manifest::default()
         };
         let member_app = (
             "apps/app/tsconfig.json",
@@ -3029,12 +3049,18 @@ mod tests {
             let files = [
                 member_app,
                 ("package.json", "{}"),
-                ("apps/app/package.json", "{}"),
+                ("apps/app/package.json", r#"{"name": "app"}"#),
                 ("yarn.lock", reg.as_str()),
                 (".yarnrc.yml", RC),
                 (extra.0, extra.1.as_str()),
             ];
-            let (got, _) = read_tree(&files, &[], &[], std::slice::from_ref(&members), usize::MAX);
+            let (got, _) = read_tree(
+                &files,
+                &[],
+                &[],
+                &[members.clone(), app.clone()],
+                usize::MAX,
+            );
             assert_eq!(got.expect("in budget").0.gap, want, "{name}");
         }
         // A lockfile inside `node_modules` is a package's own, never an
@@ -3075,7 +3101,7 @@ mod tests {
             (".yarnrc.yml", RC),
             ("apps/app/bun.lockb", "\0"),
         ];
-        let (got, _) = read_tree(&files, &[], &[], &[members], usize::MAX);
+        let (got, _) = read_tree(&files, &[], &[], &[members, app], usize::MAX);
         assert_eq!(got.expect("in budget").0.gap, bad);
     }
 
@@ -3230,6 +3256,65 @@ mod tests {
         ];
         let (got, _) = read_tree(&files, &[], &[], &[holder], usize::MAX);
         assert_eq!(got.expect("in budget").0.gap, None);
+    }
+
+    /// A name workspace manifests hold must be declared `workspace:`
+    /// everywhere (review run 1 of PR #387, finding 3, ADR-107 D3): a
+    /// plain range in any manifest lets an install that does not follow
+    /// the lockfile take a registry copy, whatever the lockfile says.
+    #[test]
+    fn held_name_declarations_table() {
+        let holder = Manifest {
+            folder: String::from("packages/tsconfig"),
+            name: Some(String::from("@c/tsconfig")),
+            readable: true,
+            ..Manifest::default()
+        };
+        let lock = ylock(&[(
+            "@c/tsconfig@workspace:*",
+            "@c/tsconfig@workspace:packages/tsconfig",
+            "soft",
+        )]);
+        let files = [
+            ("packages/tsconfig/nextjs.json", "{}"),
+            (
+                "web/tsconfig.json",
+                r#"{"extends": "@c/tsconfig/nextjs.json"}"#,
+            ),
+            ("yarn.lock", lock.as_str()),
+            (".yarnrc.yml", RC),
+        ];
+        let declaring = |folder: &str, registry: &[&str], workspace: &[&str]| Manifest {
+            folder: String::from(folder),
+            readable: true,
+            registry: registry.iter().map(|n| String::from(*n)).collect(),
+            workspace: workspace.iter().map(|n| String::from(*n)).collect(),
+            ..Manifest::default()
+        };
+        let bad = Some(ConfigGap::Unreadable);
+        for (name, manifest, want) in [
+            ("workspace:", declaring("web", &[], &["@c/tsconfig"]), None),
+            (
+                "a plain range",
+                declaring("web", &["@c/tsconfig"], &[]),
+                bad,
+            ),
+            (
+                "both",
+                declaring("web", &["@c/tsconfig"], &["@c/tsconfig"]),
+                bad,
+            ),
+            (
+                "a plain range in another folder",
+                declaring("other", &["@c/tsconfig"], &[]),
+                bad,
+            ),
+            ("another name", declaring("web", &["@c/other"], &[]), None),
+        ] {
+            let manifests = [holder.clone(), manifest];
+            let (got, _) = read_tree(&files, &[], &[], &manifests, usize::MAX);
+            assert_eq!(got.expect("in budget").0.gap, want, "{name}");
+        }
     }
 
     /// The fix's own change to a lockfile or a settings file at or above

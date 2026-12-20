@@ -3508,11 +3508,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   by a strict line reader, npm `package-lock.json` and
   `npm-shrinkwrap.json` version 2 and 3, bun's text `bun.lock` version
   1; `lockfile.rs`), but a bun lockfile in a workspace member's folder
-  (`Manifest::workspaces`), and the install settings there
+  as bun finds one (the first manifest above with a `workspaces` key
+  decides, every matched member named; `Manifest::workspaces`,
+  `Manifest::has_workspaces`), and the install settings there
   (`.yarnrc.yml`, `.npmrc`, `bunfig.toml`). An external name must
   resolve only to registry copies and a name a workspace manifest holds
   only to workspace links to a holder's folder, at least one entry
-  either way; a link, a folder, an alias, a missing or unread lockfile,
+  either way, and a held name must be declared `workspace:` everywhere;
+  Yarn keys are split at `/ *, */` and a repeated descriptor is
+  refused; a link, a folder, an alias, a missing or unread lockfile,
   Yarn plugins, package extensions or another linker than
   `node-modules`, a pnpm hook in `.npmrc` or a `bunfig.toml` is
   `ConfigGap::Unreadable`, and a fix that changes such a file there
