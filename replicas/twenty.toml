@@ -441,6 +441,23 @@ runner_paths = ["packages/twenty-server/jest.config.mjs", "packages/twenty-serve
 # 15,927 passed, 0 failed, 15 skipped in every run, 219-423 s with 3
 # workers, its output at most 69 kB; no exclusion. `min_passed` is that
 # count, exact (Documenso's rule: equal in at least 3 runs per leg).
+#
+# Not excluded (#398): the two cases of
+# `build-front-component-shared-dependencies.util.spec.ts` (in
+# `packages/twenty-server/src/engine/metadata-modules/ai/ai-front-component/utils/__tests__/`)
+# failed together once in a baseline (replica-acceptance run 50630941208,
+# attempt 1, arm64: 15,925 passed, 2 failed); attempt 2 was green. That is
+# 1 of 82 full unit runs on arm64 and 0 of 83 on x86_64 (every attempt
+# from 2026-12-18 to 2026-12-20). The likely cause, derived and not read
+# from that run (the log holds no failure text, ADR-077 D7): both cases
+# need one `beforeAll`, whose esbuild bundles the server's own code
+# cancels after 10 s of wall clock ("Component build exceeded the 10
+# second time limit."). This file failed with that message on a slow host,
+# also alone (ADR-077, Context), so a host slower than the CI runners can
+# fail it in every run. Not an effect of the architecture by that cause,
+# and one failure is no evidence for an exclusion on one. Re-open #398 at
+# a second baseline that fails this file on either leg: get the failure's
+# message first, then decide between an exclusion and a fix here.
 [[tests.suite]]
 name = "unit"
 suffixes = [".spec.ts"]
