@@ -46,6 +46,7 @@
 
 extern crate alloc;
 
+pub mod bench;
 pub mod budget;
 pub mod build;
 pub mod build_event;
@@ -66,6 +67,10 @@ pub mod run;
 pub mod scenarios;
 pub mod values;
 
+pub use bench::{
+    CaseScore, Contamination, Exclusion, Localization, Mark, Metric, Probed, Rate, RoundAggregate,
+    RoundNames, RunEnd, Spread, Unscorable, fix_mark, localization, reproduction_mark,
+};
 pub use budget::{Budget, BudgetDimension, Overrun, Usage};
 pub use build::{
     AttemptFeedback, AttemptRefusal, Build, BuildBudget, BuildId, BuildOutcome, BuildSource,

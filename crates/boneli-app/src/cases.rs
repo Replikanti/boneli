@@ -22,6 +22,7 @@ use core::fmt;
 use alloc::collections::BTreeSet;
 use alloc::format;
 
+use boneli_domain::case_text::FORGE_HOSTS;
 use boneli_domain::values::is_blank;
 use boneli_domain::{
     Allowance, CaseError, CaseId, CaseKind, CaseSet, Category, CommitSha, CommitText, Date,
@@ -398,29 +399,46 @@ pub const MAX_UPSTREAM_PART: usize = 255;
 
 /// The fixed detail of a `base.upstream` refusal, which never shows the
 /// value.
-const UPSTREAM_FORM: &str = "not `owner/name`: two components, the owner of ASCII \
-                             letters, digits, `-` and `_`, the name of those and `.`, \
-                             not `.` or `..` and not ending in `.git`, each 1 to 255 bytes; \
-                             no scheme, host or slash at either end";
+const UPSTREAM_FORM: &str = "not `owner/name`: two components of ASCII letters, digits, \
+                             `-`, `_` and `.`, each 1 to 255 bytes; the owner not starting \
+                             or ending with `.` and not holding a forge host name, the name \
+                             not `.` or `..` and not ending in `.git`; no scheme, host or \
+                             slash at either end";
 
 /// Whether `value` is an upstream's name as the ticket writes it (ADR-100,
-/// D4): exactly `owner/name`, the owner of ASCII letters, digits, `-` and
-/// `_`, the name of those and `.`, the name not `.` or `..` and not ending
-/// in `.git` in any ASCII case (L10 matches in any), each component 1 to [`MAX_UPSTREAM_PART`] bytes. So no
-/// scheme, no host, no leading or trailing slash: L10 scans for the value
-/// as written, and a URL or a `.git` suffix would never match a ticket
-/// that names `owner/name`. A forge with more levels in a path is named by
-/// its last two components.
+/// D2): exactly `owner/name`, each component of ASCII letters, digits,
+/// `-`, `_` and `.` and 1 to [`MAX_UPSTREAM_PART`] bytes; the owner
+/// neither starts nor ends with `.` (so it is not `.` or `..` either) and
+/// holds none of the leak scan's forge host names
+/// ([`FORGE_HOSTS`](boneli_domain::case_text::FORGE_HOSTS)) in any ASCII
+/// case, wherever in the owner it stands: at the start
+/// (`github.com.example`) and as the whole owner it is a host written
+/// where the owner goes, at the end (`acme.github.io`) a name under one,
+/// and in the middle it cannot be told from either; the scan finds a host
+/// at all three too (L3), so a ticket that names such an owner is refused
+/// whatever this value is. The name is not `.` or `..` and does not end in
+/// `.git` in any ASCII case (L10 matches in any). So no scheme, no host the scan knows,
+/// no leading or trailing slash: L10 scans for the value as written, and a
+/// URL or a `.git` suffix would never match a ticket that names
+/// `owner/name`. A forge with more levels in a path is named by its last
+/// two components; a GitLab group, a Gitea or a Forgejo owner may hold a
+/// `.`. A host the scan does not know (a self-hosted forge's) written as
+/// the owner passes: L10 then scans for `host/owner`, and a ticket that
+/// names the real `owner/name` is not caught by it.
 pub fn upstream_form(value: &str) -> bool {
     let Some((owner, name)) = value.split_once('/') else {
         return false;
     };
-    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'-' || b == b'_';
+    let allowed = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
     let sized = |part: &str| (1..=MAX_UPSTREAM_PART).contains(&part.len());
+    let lower = owner.to_ascii_lowercase();
     sized(owner)
         && sized(name)
-        && owner.bytes().all(word)
-        && name.bytes().all(|b| word(b) || b == b'.')
+        && owner.bytes().all(allowed)
+        && !owner.starts_with('.')
+        && !owner.ends_with('.')
+        && !FORGE_HOSTS.iter().any(|host| lower.contains(host))
+        && name.bytes().all(allowed)
         && name != "."
         && name != ".."
         && !name
@@ -1032,13 +1050,35 @@ mod tests {
             "/widgets",
             "acme/.",
             "acme/..",
-            "ac.me/widgets",
+            ".acme/widgets",
+            "acme./widgets",
+            "./widgets",
+            "../widgets",
+            "github.com/widgets",
+            "GitLab.COM/widgets",
+            "pages.github.io/widgets",
+            "codeberg.org/widgets",
             "acme/wid gets",
             "acme/wid:gets",
             "acme/wid~gets",
             "acme/.git",
         ] {
             refused(bad);
+        }
+        // Every forge host of the scan, as written, in upper case and at
+        // the end of the owner; the second-level name alone passes.
+        for host in FORGE_HOSTS {
+            refused(&format!("{host}/widgets"));
+            refused(&format!("{}/widgets", host.to_ascii_uppercase()));
+            refused(&format!("acme.{host}/widgets"));
+            // At the start and in the middle of the owner too, whatever
+            // follows it.
+            refused(&format!("{host}.evil/widgets"));
+            refused(&format!("{host}munity/widgets"));
+            refused(&format!("acme.{host}.evil/widgets"));
+            refused(&format!("acme-{}-x/widgets", host.to_ascii_uppercase()));
+            let (second, _) = host.split_once('.').unwrap_or((host, ""));
+            assert!(upstream_form(&format!("{second}/widgets")), "{host}");
         }
         // An injected case's upstream is held to the same form.
         let mut injected = text();
@@ -1056,6 +1096,11 @@ mod tests {
             "acme/.github",
             "acme/widgets.gi",
             "acme/git",
+            "ac.me/widgets",
+            "a.b.c/widgets",
+            "a..b/widgets",
+            "git.example.org/widgets",
+            "github/widgets",
         ] {
             assert!(upstream_form(good), "{good:?}");
             let mut t = text();
@@ -1069,6 +1114,8 @@ mod tests {
         let over = "w".repeat(256);
         assert!(upstream_form(&format!("{at}/{at}")));
         refused(&format!("{over}/widgets"));
+        assert!(upstream_form(&format!("a{}a/w", ".".repeat(253))));
+        refused(&format!("a{}a/w", ".".repeat(254)));
         refused(&format!("acme/{over}"));
         refused("/");
     }

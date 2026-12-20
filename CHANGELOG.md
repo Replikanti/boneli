@@ -3547,9 +3547,50 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   logs it as `images.policy`.
 - `boneli-oci`: `Registry::shares_a_host`, whether an image name could mean
   either of two registries (ADR-110 D3).
+- `RunBench` (ADR-100 D8 to D10, #16 part 5): `boneli_app::RunBench {
+  cases, git, rigs, events, evidence, clock, ids }` runs one `Round`
+  (agent, model, cutoff, budget, patch limits, calibration) over every
+  case in id order: `Cases::read` (a stale case excluded, nothing of it
+  runs), the measured round's cutoff, probe and calibration filters, the
+  base and fixed commits fetched and the visible text scanned again
+  against canaries made from them (a finding ends the round,
+  `Withheld`), the original fix by every rule of the round's limits and
+  the fix with the oracle by their size limits (`OverLimits`), the rig
+  (`Workload` broken, `Host` tried once more after the last case, then
+  void), `DebugTicket` on `debug_request(&Visible, ...)` with the key
+  `CASE-<n>` (`neutral_key`), and scoring from the stored run log:
+  the agent's test on the fixed commit and its fix with the oracle
+  through the fix gate, the run's own test replaced by the oracle when
+  it sits at the oracle's path (any other file there, above or beneath
+  is `oracle-path`), a test git refuses on the fixed commit named
+  `test-path` when the original fix leaves a file at, above or beneath
+  its path (compared on the base, by paths) and `apply` otherwise.
+  Control agents oracle, decoy and questions
+  (`oracle_answers`, `decoy_answers`, `questions_answers`, the only
+  makers of `ControlAnswers`, whose `Debug` prints counts);
+  `RoundReport` with private fields read through `aggregate()` and
+  `cases()`, and `RoundReport::calibration`, so only an oracle round's
+  own report gives a calibration; `RunBenchError` sided by variant.
+  `boneli_domain::bench`: `Exclusion`, `Mark`, `Unscorable`, `RunEnd`,
+  `Metric`, `reproduction_mark`, `localization`, `fix_mark`,
+  `CaseScore`, nearest-rank `Spread`, `Contamination` and
+  `RoundAggregate` with `render`, the round's only publishable text (no
+  case id, path, commit id or case text). The replay corpus
+  `boneli_replay_check::bench_app` (10 scenarios, 1,604 fault scenarios
+  over one round of each round agent, in the two-process replay), its
+  tests `tests/run_bench.rs`, and
+  `run_bench_scoring_inputs_pass_the_real_verifier` in
+  `boneli-verifier-replica`. `docs/bench.md` says what a round does,
+  counts and prints.
 
 ### Changed
 
+- `[base] upstream` (ADR-100 D2, #16 part 5): the owner may hold `.`
+  (not at either end), as GitLab groups and Gitea or Forgejo owners may,
+  and an owner holding one of the leak scan's forge hosts in any ASCII
+  case, at its start, in its middle or at its end, is refused. The
+  debugger's ticket key is `CASE-<n>` instead of the case id; the id rule
+  for authors stays (`docs/cases.md`).
 - `findings` returns a `Scan` and `leakage` takes it (ADR-100 D4): a
   scan keeps at most 4,096 findings holding at most 1,048,576 bytes of
   text, and an incomplete scan is refused whatever the allowances say

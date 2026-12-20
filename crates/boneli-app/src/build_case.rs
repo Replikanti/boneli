@@ -547,7 +547,7 @@ fn not_text(patch: &Patch) -> Option<usize> {
 }
 
 /// Whether `a` is `b`, above it or beneath it, by whole components.
-fn overlaps(a: &str, b: &str) -> bool {
+pub(crate) fn overlaps(a: &str, b: &str) -> bool {
     let under = |inner: &str, outer: &str| {
         inner
             .strip_prefix(outer)
