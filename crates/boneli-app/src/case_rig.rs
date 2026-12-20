@@ -12,9 +12,10 @@
 
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt;
 
-use boneli_domain::Visible;
+use boneli_domain::{Citation, Visible};
 
 use crate::agent::Agent;
 use crate::cases::Case;
@@ -60,14 +61,59 @@ impl CaseView {
     }
 }
 
-/// The answers a control agent gives in a calibration round (ADR-100, D9).
-/// Opaque: its constructors land with `RunBench` (#16 part 5) and take a
-/// [`Case`], so the measured agent can never be handed the hidden part
-/// through this seam. Until then no value of it exists, and `BuildCase`
-/// opens every rig with `None`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The answers a control agent gives in a control round (ADR-100, D9):
+/// the questions triage asks (none when it proceeds), the reproduction
+/// test, the root-cause analysis with its citations and the fix, each in
+/// the Git port's diff format where it is one. The root builds the control agent
+/// from them; a measured round opens every rig with `None`. Made only by
+/// `RunBench`'s `oracle_answers`, `decoy_answers` and `questions_answers`,
+/// which read the hidden part of a [`Case`], so the measured agent is
+/// never handed the hidden part through this seam. It holds hidden values
+/// (the oracle, the truth's lines, the fix), so its `Debug` prints none of
+/// them.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ControlAnswers {
-    _sealed: (),
+    pub(crate) questions: Vec<String>,
+    pub(crate) test: Vec<u8>,
+    pub(crate) analysis: Vec<u8>,
+    pub(crate) citations: Vec<Citation>,
+    pub(crate) fix: Vec<u8>,
+}
+
+impl ControlAnswers {
+    /// The questions triage asks; empty when it proceeds.
+    pub fn questions(&self) -> &[String] {
+        &self.questions
+    }
+
+    /// The reproduction test, as a diff against the base.
+    pub fn test(&self) -> &[u8] {
+        &self.test
+    }
+
+    /// The root-cause analysis.
+    pub fn analysis(&self) -> &[u8] {
+        &self.analysis
+    }
+
+    /// The citations of the analysis.
+    pub fn citations(&self) -> &[Citation] {
+        &self.citations
+    }
+
+    /// The fix with the test, as a diff against the base.
+    pub fn fix(&self) -> &[u8] {
+        &self.fix
+    }
+}
+
+impl fmt::Debug for ControlAnswers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ControlAnswers")
+            .field("questions", &self.questions.len())
+            .field("citations", &self.citations.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// Why the root could not check a replica configuration or open a rig.
@@ -102,7 +148,9 @@ pub trait CaseRigs {
 
     /// Opens the rig of one case on `base`: prepares the replica from the
     /// base's snapshot and builds the verifier, the agent and the forge.
-    /// `control` is `None` but in a calibration round.
+    /// `control` is `None` but in a control round, where the agent answers
+    /// with it. The view names the case (its id); a root must not hand the
+    /// id to the agent it builds (ADR-100, D2).
     fn open(
         &self,
         view: &CaseView,

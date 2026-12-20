@@ -54,6 +54,7 @@ pub mod job;
 pub mod onboard_repo;
 pub mod path;
 pub mod replica;
+pub mod run_bench;
 pub mod sandbox;
 pub mod store;
 pub mod tally;
@@ -120,6 +121,10 @@ pub use replica::{
     PrepareReport, PreparedId, ProbeFile, ProbedChecks, PulledExemption, Replica, ReplicaConfig,
     ReplicaError, ReplicaPodId, RunData, Selection, SuiteInfo, SuiteRun, TestCase, TestReport,
     adopted_values, plant_problem,
+};
+pub use run_bench::{
+    BenchGitCall, Calibration, CaseResult, Round, RoundAgent, RoundReport, RunBench, RunBenchError,
+    debug_request, decoy_answers, neutral_key, oracle_answers, questions_answers,
 };
 pub use sandbox::{
     BROKER_DIR, Broker, BrokerName, Command, ContainerName, ContainerSpec, ExecResult, ExitStatus,

@@ -3,7 +3,7 @@
 - Status: proposed
 - Date: 2026-12-18
 
-#16, parts 1 to 4 of 6. The benchmark (ARCHITECTURE "Benchmark") runs
+#16, parts 1 to 5 of 6. The benchmark (ARCHITECTURE "Benchmark") runs
 the debugger over cases and scores it against a hidden part of each case.
 A case is a directory with a visible part (ticket, base commit,
 repository, replica configuration) and a hidden part (one new test file
@@ -14,9 +14,9 @@ guarantee every later part rests on, that the agent's repository holds
 nothing from after the base commit; part 2 decides the case model and the
 leakage rules over the visible text (D2 to D4); part 3 decides the format
 on disk and the `Cases` port (D5); part 4 decides `BuildCase` and its
-validation (D6, D7). `RunBench`, its metrics, rounds and roots (D8 to
-D11) follow in parts 5 and 6, each in the pull request that implements
-it.
+validation (D6, D7); part 5 decides `RunBench`, its metrics, rounds and
+the aggregate (D8 to D10). The roots that run a round on real adapters
+(D11) follow in part 6, in the pull request that implements them.
 
 ## Context
 
@@ -258,17 +258,18 @@ take the one for the other:
   (`Category`: code, data, configuration, runtime), the kind
   (`CaseKind::Real` with the day the fix landed and its commits, or
   `CaseKind::Injected`), the oracle's path, the truth spans, the canaries
-  the author lists, the allowances (D3) and the probe records (D8, part
-  5). Everything it may not see.
+  the author lists, the allowances (D3) and the probe records (D8).
+  Everything it may not see.
 
 The set and the category are hidden because each is part of the answer:
 the category names the kind of root cause, and the set tells a fresh real
 bug (A) from an injected one (B) and a customer's golden case (C). A
 production ticket carries neither, so a run that saw them would measure a
-hinted debugger. The debugger's request is to be built from `&Visible`
-only (part 5); the hidden part is to reach only `BuildCase` and the
-scoring side of `RunBench` (parts 4 and 5), which also reports by set,
-and the scorer runs after the run log is stored. The replica
+hinted debugger. The debugger's request is built from `&Visible` only
+(`debug_request`, whose signature takes no `Hidden`, D9); the hidden
+part reaches only `BuildCase`, the control answers and the scoring side
+of `RunBench` (D8, D9), which also reports by set, and the scorer runs
+after the run log is stored. The replica
 configuration is in neither part: the root reads it to prepare, and no
 agent job gets it. In part 2 nothing uses the types yet.
 
@@ -280,13 +281,19 @@ error:
   `BuildCase` pushes must fit the Git port's branch suffix of 100 bytes
   (`MAX_BRANCH_SUFFIX`, ADR-014 D2): `case-` (5) + 64 + `-fixed` (6) is 75
   bytes, which leaves 25 for a longer suffix later. Part 4 pins that sum
-  against the port's constant; the domain cannot read it (ADR-001). The id
-  is the ticket's key: `Visible::new` sets the key from it, so the
-  debugger never sees the upstream issue number; it reads the id instead.
-  Nothing checks what an id says beyond L1 to L10, so an id must name
-  nothing of the bug, its set, its category or its kind: `case-0042`, not
-  an id that names the fault, its file or that the bug was injected. A
-  later part (5) has the harness assign the key the debugger sees.
+  against the port's constant; the domain cannot read it (ADR-001).
+  `Visible::new` sets the ticket's key from the id, so the leakage rules
+  read the id and the upstream issue number reaches nobody. The debugger
+  does not see the id: `RunBench` gives the request the key `CASE-<n>`,
+  the case's position in the round (D9), and no request a scripted agent
+  receives and no run log holds the id (`measured_agent_sees_only_visible`
+  in `boneli-replay-check`). The id still reaches the root that opens the
+  case's rig (`CaseView`) and names the case repository's branches
+  (`boneli/case-<id>-base`), and no root of a real rig exists before
+  part 6, so the rule stays: nothing checks what an id says beyond L1 to
+  L10, so an id must name nothing of the bug, its set, its category or
+  its kind: `case-0042`, not an id that names the fault, its file or that
+  the bug was injected.
 - `Date::parse`: exactly `YYYY-MM-DD`, four digits, two, two, a month of
   1 to 12 and a day that month has in the proleptic Gregorian calendar
   (February 29 in a year divisible by 4 and not by 100, or by 400; the
@@ -310,21 +317,31 @@ error:
   has its upstream repository's `owner/name`, which the format holds as
   its own key, `[base] upstream` (review run 1 of part 4): required for a
   real case, optional for an injected one, held to the listed canaries'
-  rules and to the form `owner/name` (review run 2 of part 4: the owner
-  of ASCII letters, digits, `-` and `_`, the name of those and `.`, not
-  `.` or `..` and not ending in `.git` in any ASCII case, each component
+  rules and to the form `owner/name` (review run 2 of part 4, relaxed in
+  part 5): each component of ASCII letters, digits, `-`, `_` and `.` and
   1 to 255 bytes, `NAME_MAX`, since a forge that keeps a repository in a
-  directory of its name has none longer; no scheme, host or slash at
-  either end). L10 scans for the value as written, so a URL or a `.git`
-  suffix would never match a ticket that names `owner/name`; the refusal
-  names `base.upstream` with a fixed detail, never the value. A limit of
-  the rule: a forge whose paths have more levels (`group/subgroup/name`)
-  is named by its last two components, so a ticket that names only the
-  group's part of the path is not caught by it. A second limit: the
-  owner may not hold a `.`, which GitLab groups and Gitea or Forgejo
-  owners may, so a real case whose upstream owner (or last subgroup)
-  holds a dot cannot be written yet; the rule fails closed (review run 3
-  of part 4; part 5 relaxes it). The upstream is given to
+  directory of its name has none longer; the owner neither starts nor
+  ends with `.` (so it is not `.` or `..` either), so a GitLab group or
+  a Gitea or Forgejo owner with a `.` inside passes and an owner with one
+  at either end, if a forge allows it, is refused, failing closed; and it
+  holds none of L3's forge hosts
+  (`FORGE_HOSTS`) anywhere, in any ASCII case, as L3 matches them, since
+  such an owner (`github.com/acme`, `acme.github.io/widgets`) is a host
+  written where the owner goes; the name is not `.` or `..` and does not
+  end in `.git` in any ASCII case; no scheme or slash at either end. L10
+  scans for the value as written, so a URL or a `.git` suffix would never
+  match a ticket that names `owner/name`; the refusal names
+  `base.upstream` with a fixed detail, never the value. A limit of the
+  rule: a forge whose paths have more levels (`group/subgroup/name`) is
+  named by its last two components, so a ticket that names only the
+  group's part of the path is not caught by it. A second limit: a host
+  L3 does not list, a self-hosted forge's, written as the owner
+  (`git.example.org/widgets`) passes, and then L10 scans for that text,
+  so a ticket that names the real `owner/name` is not caught by it; L3
+  does not catch such a host either (D3, "What the rules do not catch").
+  `docs/cases.md` tells authors to write the owner. Until part 5 the
+  owner could not hold a `.` at all, which kept real cases from such
+  owners out (review run 3 of part 4). The upstream is given to
   `Hidden::new` as the last of its canaries by
   `CaseText::assemble`, so L10 scans for it whether or not the author
   listed it, and L10 on it is what catches a link to that repository on
@@ -369,9 +386,9 @@ error:
 
 The leakage rules (`case_text.rs`) read six texts, `VisibleText`: the
 ticket's key, title and body and the base commit's name, email and
-message. In this part the key is the case id, which the author chooses
-(part 5 has the harness assign the key the debugger sees, D2), and the
-agent reads it like the rest, so it is scanned too (`pr-1234` as an id is a
+message. The key is the case id, which the author chooses. The debugger
+sees `CASE-<n>` in its place (D2, D9), but the id reaches the root that
+opens the case's rig, so it is scanned too (`pr-1234` as an id is a
 finding). `findings` gives every finding with its class, the text it is
 in, its byte offset there and the bytes it matched, ordered by text, then
 by offset; findings at one offset keep the order of the rules.
@@ -388,7 +405,12 @@ line of the fix, the injection or the oracle, for L9 the oracle's path or
 file name and for L10 a listed text, and `LeakRefusal` carries such
 findings. It is for the case's author only. That `BuildCase` and
 `RunBench` show a refusal to the author and never write it to a run log
-or a published report is a requirement on parts 4 and 5.
+or a published report is a requirement on parts 4 and 5. `RunBench`
+first carries one in `RunBenchError::Leak`, which ends the round: the
+refusal is `Withheld`, whose `Debug` prints `Withheld` and nothing else,
+the error's `Display` names only the case and that its findings are the
+author's, no event is appended for it, and the aggregate holds no text of
+a case (D9, D10; `leak_at_read_ends_the_round_for_the_author`).
 
 The rules read bytes. Letters compare in ASCII case only where a rule
 says so, nothing is decoded, Markdown and HTML are not parsed (a code
@@ -592,15 +614,16 @@ acknowledges its text:
 
 These are the hand check's, which stays the author's private process
 (ARCHITECTURE "Benchmark"); the mechanical scan is the public floor every
-case passes, at build (part 4) and at every read (part 5). For a silent
+case passes, at build (part 4) and again before every run (D9, step 3:
+a case excluded before that step runs nothing and is not scanned). For a silent
 miss that points at the place of the fix, the planned check from outside
 is the probe record (D8): a model given only the visible side names the
-paths it would change, and a hit counts as contamination. This part holds
+paths it would change, and a hit counts as contamination. Part 2 holds
 only the record (`Probe`); the hit rule and what a hit does to a round
-come with part 5, and the job that writes records is a follow-up issue,
+are D8's and D9's, and the job that writes records is a follow-up issue,
 so until then a case holds only the records its author writes. The
-calibration round of part 5 runs the oracle agent, not a model, so it
-sees no leak.
+calibration round (D9) runs the oracle agent, not a model, so it sees no
+leak.
 
 ### D4. Canaries
 
@@ -938,7 +961,12 @@ errors:
 - `built.toml` is not authenticated: a record written by hand with the
   current stamp in `source` reads as a build. The root rule limits who
   can write one to the caller's user; the record is a cache of
-  `BuildCase`'s result, which part 4 can run again.
+  `BuildCase`'s result, which part 4 can run again. `RunBench` (part 5)
+  trusts the record's commits as well: it makes the canaries and judges
+  the fix by the patch policy again from them (D9, steps 3 and 4), so a
+  record edited to name a fix the policy refuses is excluded
+  (`over_limits_split`, a fixed commit that also changes `package.json`),
+  but one that names other commits these rules pass runs as written.
 - The replica configuration and the diffs are read as bytes and the base
   commit's name, email and message only as strings; their own formats
   and rules are `BuildCase`'s (D6), so a broken one reads without a
@@ -1225,6 +1253,226 @@ an assertion (R and C must fail on an assertion and agree case by case,
 ADR-065 D7). A dependency that carried the fix would let the oracle pass
 on the base, so validation refuses the case.
 
+### D8. Metrics and scoring
+
+A run is scored by four marks (`boneli_domain::bench`), each `Hit`,
+`Miss` or `Unscorable` with its kind, after its run log is stored and
+from that log alone (D9, step 7):
+
+- **Reproduction** (`reproduction_mark`): a miss unless the run's
+  reproduction gate passed on the base (the run's `ReproductionChecked`
+  status, `reproduction_gate`); then the agent's test is checked once on
+  the fixed commit (the base with the original fix), a hit when it gives
+  `Passed`, a miss for any other status. It is the metric ARCHITECTURE
+  names: the test fails on the base and passes with the original fix.
+- **Localization** (`localization`): from the run's last
+  `RootCauseProposed` citations and `CitationsChecked` results, in
+  order. Only a `Verified` citation counts, so a citation without a
+  result counts for nothing. `localization-file` is a hit when a counted
+  citation's path equals a truth span's path byte for byte;
+  `localization-span` when its line is also from the span's start to its
+  end, both included. The number of verified citations is kept for the
+  aggregate's median. ARCHITECTURE asks for file and function; a span is
+  the function's lines or, for a data bug, the record's (D6, "Kinds of
+  case").
+- **Fix** (`fix_mark`): a miss unless the run delivered; then the agent's
+  fix with the oracle added is judged by the fix gate with the oracle as
+  the test, once, and `fix_gate` decides: hidden tests pass, previously
+  green tests stay green, the code checks pass or are not configured.
+
+`Unscorable` has three kinds. `call`: a scoring call failed (an evidence
+read, a git call, the verifier) or the store did not give the run log
+back, which makes all four marks unscorable. `test-path`: the agent's
+test is not one new regular file on the fixed commit, because the
+original fix has a file at or around its path; the verifier requires
+exactly one new file of a test, so the check cannot be made.
+`oracle-path`: the agent's fix changes something at, above or beneath the
+oracle's path other than writing the oracle itself; the oracle added on
+top would replace or refuse it, so the fix the agent wrote cannot be
+judged with the oracle. A fix that writes exactly the oracle there (the
+oracle control's) is judged. Each kind is printed per metric (D10) and
+none is a hit, so it lowers its rate.
+
+**What a mark can only lower.** A run is scored on what it reached. A job
+failure (`RunEnd::JobFailed` with the event the run awaited) or an output
+the domain refused ends the run before later events, so the marks those
+events would have given are misses; a hit needs the events of a step
+that succeeded and a verifier check of what it wrote, and a failure
+appends neither, so a failure can never make a hit. `JobFailure` carries
+an origin only for the verifier's refusals of its inputs (ADR-087), so a
+failure on the runner's side (an agent API that is down) and the agent's
+own cannot be told apart from the run's end; both count as misses of the
+agent, so a rate is a lower bound when such ends occur, and the
+aggregate counts every end by kind so a reader sees how many there were.
+An `Unscorable` mark and an oracle that tests the fix's form (D7) lower a
+rate the same way. Nothing raises one but a hit.
+
+**Contamination.** A probe record (`Probe`, D2) names a model, the day it
+was probed, the paths the model guessed and whether that was a hit; the
+author or the probe job (follow-up) judges the hit. In a measured round
+a case is contaminated when a record whose model equals the round's
+model byte for byte has `hit` true; records of other models are not
+read, and neither are the day and the paths. Per set the aggregate
+counts the built cases a measured round read, those with a record of its
+model and those with a hit; a set with no record of the model is `not
+measured`, and a control round measures none (it runs no model).
+
+**Cutoff.** In a measured round a set-A case counts only when it is real
+and its fix landed after the round's cutoff, strictly: on the cutoff day
+a model may have seen the fix, so the day itself is excluded. An
+injected set-A case has no landing day and a round without a cutoff
+cannot tell, so both are excluded (fail closed). Sets B and C are not
+held to a cutoff: their fixes are not public before the case.
+
+**Statistics.** Rates are `hits of scored`, per metric, per set and per
+category. Medians and p90s of cost, duration and verified citations are
+nearest ranks over the scored cases (`nearest_rank`): the value at rank
+⌈n/2⌉ and ⌈9n/10⌉ of the ascending list, at least 1, so one case gives
+that case's value for both, two give the lower and the higher, and ten
+the 5th and the 9th. A nearest rank is a value that occurred, which an
+interpolated one is not. Sums saturate at `u64::MAX`. With no scored case
+there is no rank and the line says `none` (D10).
+
+### D9. Rounds, controls and exclusions
+
+A round (`Round`) runs one agent (`RoundAgent`) with one model name, one
+budget and one set of patch limits over every case id of the set, in
+ascending order, each case through the steps of `run_bench.rs`: read,
+the measured round's filters, prepare and scan, the patch limits, the
+rig, the run, the score. `RunBench { cases, git, rigs, events, evidence,
+clock, ids }` takes the ports and nothing else.
+
+**Controls.** Three control agents check the harness, not a model. The
+oracle answers with the case's own test (the oracle), one citation of
+each truth span's start line as the base holds it, and the original fix
+with the oracle; on a sound case and harness it scores a hit on every
+mark. The decoy answers like the oracle but with a fix that only appends
+a line end to the first truth span's file, so its fix must miss: a decoy
+hit would show a gate that passes what it should not. The questions
+control asks one question at triage, so every mark must miss and the
+run ends `NeedsInformation`. Their answers (`ControlAnswers`) are made
+only by `oracle_answers`, `decoy_answers` and `questions_answers`,
+which read the hidden part; a measured round opens every rig with
+`None`, and `ControlAnswers`'s `Debug` prints only counts.
+
+**Calibration.** An oracle round's report gives a `Calibration`
+(`RoundReport::calibration`): every case it scored a hit on all four
+marks, each with the stamp it was read with. A measured round counts a
+case only when its calibration holds that case at the stamp read now,
+so a case that changed since, or one the oracle round did not score a
+hit on every mark (a flaky oracle, a case it excluded), is
+`Uncalibrated`. A `Calibration` has no public
+constructor, so a measured round cannot be handed one made by hand; a
+measured round without one counts no case.
+
+**Exclusions**, in the order a case is judged:
+
+1. `NotBuilt`, `Stale` (step 1): the case has no build record, or a
+   source changed since it. `Cases::read` checks the stamp; a stale case
+   runs nothing.
+2. `BeforeCutoff`, `Contaminated`, `Uncalibrated` (step 2, measured
+   rounds only), before any git call.
+3. `OverLimits` (step 4): the original fix alone fails a rule of the
+   round's patch limits (every rule, the dependency files and the
+   disabled tests included), or the fix with the oracle exceeds one of
+   the three size limits. The split is `BuildCase`'s (D6, step 5): the
+   oracle's own content is not the policy's, so an oracle with
+   `it.skip(` does not exclude a case.
+4. `Broken`, `Void` (step 5): the rig failed to open with origin
+   `Workload`; or with origin `Host`, then once more after the last case,
+   and again with `Host`. A second failure with `Workload` is `Broken`. A
+   rig is opened before any agent job, so these two can never depend on
+   what an agent did.
+
+An excluded case is in no rate. `NotBuilt`, `Stale`, `OverLimits`,
+`Broken` and `Void` remove cases for reasons of the case or the runner;
+`BeforeCutoff` and `Contaminated` remove cases a model may have seen;
+`Uncalibrated` removes cases the harness cannot score fully. Every count
+is printed (D10).
+
+**Sides.** Whose a failure is comes from types alone (ADR-087). A rig
+failure carries its `FaultOrigin`. `RunBenchError` is sided by variant
+(`side`): `Cases` (but `Storage`, the host's), `Leak`, `Unreadable`,
+`Truth` and `NotBuilt` are the author's, `Git` and `Run` the host's.
+`JobFailure`'s origin is optional and set only on the verifier's input
+refusals, so a run's `JobFailed` is not sided: it is a miss (D8).
+
+**The request.** `debug_request(&Visible, key, base, repo, budget,
+patch_limits)` makes the debugger's request; it takes no `Hidden`, so
+the set and the category cannot reach it. The key is `neutral_key`, the
+case's position in the round from 1 (`CASE-1`, `CASE-2`, ...), valid
+under the ticket rules and the same for a case on its second try. On the
+corpus no request a scripted agent receives holds a case id, the
+oracle's path or text, a truth label or a canary
+(`measured_agent_sees_only_visible`).
+
+**The scoring inputs.** The verifier's preconditions decide what scoring
+hands it. `check_reproduction(fixed, test)` requires one new regular
+file; scoring applies the test on the fixed commit first and asks only
+when the change is exactly that (else `test-path`). `verify_fix(base,
+diff, test)` requires the test in the diff, unchanged, and a change
+outside it; scoring adds the oracle to the agent's fix and hands the
+oracle's own diff as the test, so the first holds, and a fix that changes
+nothing outside the oracle fails the gate, a miss. The test
+`run_bench_scoring_inputs_pass_the_real_verifier` in
+`boneli-verifier-replica` runs both calls `RunBench` made through
+`ReplicaVerifier`: the test passes on the fixed commit and the fix with
+the oracle passes the fix gate.
+
+**Leakage before every run.** `Cases::read` does not scan the visible
+text; `RunBench` scans it again in step 3, against canaries made from the
+build record's commits, before any rig opens, so a case whose text was
+edited to leak and whose record is current still never runs
+(`LeakyBody` in the corpus). A finding ends the round (D3).
+
+**Costs.** Per case that runs: 9 git calls to prepare it, 10 for an
+injected case; the oracle's answers 2 more plus one read per distinct
+truth file, the decoy's 3 more plus those reads; scoring up to 7 git
+calls, 2 evidence reads, 1 run log load and 2 verifier calls (the
+reproduction check only after the run's reproduction gate passed, the
+fix gate only after the run delivered). On the replica verifier that is
+one rig (one prepare of the replica), the run's own pods, and for
+scoring at most one more pod and one more fix gate, up to 2,425.5 s on a
+Cal.diy-sized replica (D6), derived, not measured. A case retried after
+a `Host` failure keeps its preparation and opens a second rig, whose
+root prepares the replica again. Measured on the corpus (two cases, in
+memory): 154 port calls for a measured round, 160 for an oracle round.
+
+**What a failure leaves behind.** A round ends with an error only on a
+read error other than `Stale`, a leakage finding, a git failure while
+preparing or answering, an unreadable diff, a truth span the base cannot
+quote, or a `DebugTicket` error; a rig opened for that case is closed
+first, and run logs already stored stay. A rig is closed exactly once on
+every path that opened it (`every_opened_rig_is_closed_once`, over the
+998 fault scenarios). A case is scored at most once: a retried case has
+no result until its second try. Nothing `RunBench` makes is appended to
+a run log.
+
+### D10. The aggregate and who runs a round
+
+`RoundAggregate::of` counts the scored and excluded cases, and
+`render` is the only text of a round that may be published: the round's
+label, agent and model, each at most 64 bytes (`MAX_ROUND_NAME`), every
+byte of printable ASCII other than `\` as it is, every other as `\xHH`, `...`
+when cut; then counts only: cases, every exclusion, the four rates, the
+rates per set and per category, every unscorable kind per metric, the
+ends that occurred, the verified citations' median, cost and duration
+(median, p90, sum) and contamination per set. It holds no case id, path,
+commit id or case text; `aggregate_names_no_case` checks every report of
+the corpus and its fault matrix for the corpus's ids, paths, texts and
+runs of 7 or more hex digits. `RoundReport::cases` lists each id with
+its result and run id for the operator; it is not published.
+
+In this part a round runs only in test roots: the replay corpus
+`boneli_replay_check::bench_app` (8 scenarios and 998 fault scenarios in
+the two-process replay, with `RunBenchError`'s `Display` and
+`ControlAnswers`'s `Debug` rendered and listed in
+`RENDERED_APP_FMT_IMPLS`),
+its tests in `tests/run_bench.rs`, and
+`run_bench_scoring_inputs_pass_the_real_verifier`. The real rigs
+(`PodCaseRigs`), the root that runs a round on them and the acceptance
+case are part 6's (D11).
+
 ## Consequences
 
 - Every `Git` adapter now proves on its own fixture that its hook reads
@@ -1451,7 +1699,40 @@ on the base, so validation refuses the case.
   ASCII. How often honest tickets hit them is not measured. It is
   accepted because each form points at the fix or hides text.
 
+- Part 5 adds `RunBench` and the scoring of D8 to D10. Each rule,
+  bound and order of `run_bench.rs`, `bench.rs` and the relaxed
+  `upstream_form` was switched off by hand, one at a time (37 breaks:
+  the cutoff tie, a round without a cutoff, the probe's model, the
+  calibration's stamp and its four marks, the patch-limit split both
+  ways, the retry and the void rule, the rig's close, the neutral key,
+  the key's replacement, scoring from the stored log, the test-path and
+  oracle-path rules, the oracle's own file, the span bounds, the verified
+  filter, the reproduction and fix marks, the nearest rank, the order of
+  the exclusions, the name escape and its bound, the leakage scan before
+  a run, a stale case, the oracle's, the decoy's and the questions
+  control's answers, the fixed and the oracle inputs of scoring, the
+  error sides, the measured round's filters and probe counts in control
+  rounds, and the three upstream owner rules), and every
+  break failed at least one test; the pull request lists each.
+- Scoring costs, per case, at most one more pod (the reproduction check
+  on the fixed commit) and one more fix gate than the run's own, a fix
+  gate taking up to 2,425.5 s on a Cal.diy-sized replica (D6, D9,
+  derived).
+
 ## Alternatives considered
+
+- **Score from the run in memory.** `DebugTicket` returns the run, so
+  scoring could read it without the store. A run the store lost would
+  then be scored though no record of it exists. Rejected: scoring loads
+  the stored log, and a log the store does not give back is unscorable.
+- **The case id as the ticket key** (parts 2 to 4). The key reached the
+  agent, so the id had to name nothing; `CASE-<n>` takes the id out of
+  every request. Rejected for the request; the id rule stays while the
+  root sees the id (D2).
+- **Retry a rig at once.** A failure on the runner's side that lasts a
+  minute would fail the retry too. Rejected: the retry waits for the
+  last case, and a second failure on the runner's side voids the case
+  rather than counting a miss.
 
 - **Search the snapshot's bytes only.** Works for `MemoryGit`, whose
   snapshot is the tree, but proves nothing for a compressed pack: the
