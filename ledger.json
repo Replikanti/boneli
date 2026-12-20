@@ -4157,7 +4157,7 @@
    "title": "replica(twenty): build-front-component-shared-dependencies flakes on arm64 (one sighting)",
    "epic": null,
    "order": 164,
-   "state": "stopped",
+   "state": "implementing",
    "owner": "9d5873ef",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4166,7 +4166,7 @@
    "parked": null,
    "pr": null,
    "note": "scout NO-GO: one sighting (1/82 arm64, 0/83 x86_64); likely cause Twenty's 10 s esbuild limit; decision: note in twenty.toml and close, or wait",
-   "updated_at": "2026-12-20T18:33:23+00:00",
+   "updated_at": "2026-12-20T19:41:02+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4205,14 +4205,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T16:36:19+00:00",
-   "issue": 374,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "0a9a1d21",
-   "note": "implementing on main after #383"
-  },
   {
    "at": "2026-12-19T16:44:44+00:00",
    "issue": 15,
@@ -4604,6 +4596,14 @@
    "to": "pr-review",
    "by": "0080c58f",
    "note": "PR C #395: fix round 2 pushed (618f0a6d). Review run 3 (last) and final QA running, then merge on green CI. Then rows 1-2 (laptop, performance mode)."
+  },
+  {
+   "at": "2026-12-20T19:41:02+00:00",
+   "issue": 398,
+   "from": "stopped",
+   "to": "implementing",
+   "by": "9d5873ef",
+   "note": null
   }
  ],
  "open": [
@@ -4641,7 +4641,7 @@
   398
  ],
  "xopen": [],
- "updated_at": "2026-12-20T19:30:42+00:00",
+ "updated_at": "2026-12-20T19:41:02+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
