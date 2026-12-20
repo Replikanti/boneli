@@ -32,8 +32,13 @@
 //! anything it does not name, a type this map does not know included, is
 //! no assertion, and neither is one whose message shows a missing symbol,
 //! the error a matcher or an `assert` caught included, nor one that holds
-//! jest-snapshot's words for a snapshot it did not write, under any runner
-//! (ADR-096 D2, ADR-104 D3). Under vitest the missing symbol is a
+//! jest-snapshot's words for a snapshot it did not write, nor one that
+//! holds the code of a Node file-system error a change to the workspace
+//! tree can cause or end ([`SYSTEM_ERROR_CODES`]) or the words a C library
+//! or a shell writes for one ([`SYSTEM_ERROR_PHRASES`]), nor one that holds
+//! Node's prefix for a child process that failed ([`NODE_CHILD_FAILED`])
+//! where Node's message starts, under any runner (ADR-096 D2, ADR-104 D3,
+//! ADR-109 D2 and D3). Under vitest the missing symbol is a
 //! heuristic over message text (ADR-065 D6), and a plain `Error` with
 //! vitest's snapshot message is an assertion only when one of vitest's two
 //! comparison blocks follows the message in its text; without one, vitest
@@ -83,10 +88,14 @@ pub const VITEST_ASSERTION: &str = "AssertionError";
 /// vitest's `type` for a plain `Error`: the name of what an
 /// `expect.extend` matcher, `toSatisfy`, `toHaveBeenCalledWith`, an unmet
 /// `expect.assertions` and a snapshot mismatch throw, and of vitest's
-/// timeouts. An assertion unless its message starts with one of
+/// timeouts and of every error Node's `fs` and `child_process` throw. An
+/// assertion unless its message starts with one of
 /// [`VITEST_TIMEOUT`] or [`VITEST_HOOK_TIMEOUT`] (ADR-065 D6, operator
 /// decision on review run 2 of part 2), or it is vitest's snapshot message
-/// with no comparison after it ([`VITEST_SNAPSHOT`], ADR-104 D2).
+/// with no comparison after it ([`VITEST_SNAPSHOT`], ADR-104 D2); a failure
+/// that holds one of [`SYSTEM_ERROR_CODES`] or [`SYSTEM_ERROR_PHRASES`],
+/// or [`NODE_CHILD_FAILED`] where Node's message starts, never gets here
+/// (ADR-109 D2 and D3).
 pub const VITEST_ERROR: &str = "Error";
 
 /// The start and the end of vitest's message for a snapshot that did not
@@ -184,6 +193,116 @@ pub const MISSING_SYMBOL: [&str; 7] = [
     "Could not locate module ",
 ];
 
+/// The codes of Node's file-system errors that a change to the workspace
+/// tree can cause or end in a pod (ADR-109, D3), each with the difference
+/// that does it (measured under vitest 4.1.8 and 4.1.12, jest 29.7.0 and
+/// Node 22 and 24's runner, M1 of #374, and in the vitest replicas' pods):
+///
+/// - `ENOENT`: a file, a folder or a program the base lacks (`open`,
+///   `scandir`, `spawnSync <path>`);
+/// - `ENOTDIR`: a file where a folder is expected (`scandir`, a path
+///   through a file);
+/// - `EISDIR`: a folder where a file is expected (`read`);
+/// - `EEXIST`: a file or a folder already where one is made (`mkdir`);
+/// - `ENOTEMPTY`: a folder that holds files where an empty one is removed
+///   (`rmdir`);
+/// - `ELOOP`: symbolic links that lead to each other (`open`);
+/// - `EACCES`: a file without its exec bit run (`spawnSync`), the one mode
+///   bit git keeps;
+/// - `EPERM`: a folder where a file is linked (`link`).
+///
+/// A failure whose message or text holds one as a whole word is no
+/// assertion (ADR-109, D2): a fix that only adds, removes or replaces the
+/// file would make it pass. Network and DNS codes are not here (ADR-109,
+/// D3): a fix cannot add a service or a name.
+pub const SYSTEM_ERROR_CODES: [&str; 8] = [
+    "ENOENT",
+    "ENOTDIR",
+    "EISDIR",
+    "EEXIST",
+    "ENOTEMPTY",
+    "ELOOP",
+    "EACCES",
+    "EPERM",
+];
+
+/// The words a C library or a shell writes for the codes of
+/// [`SYSTEM_ERROR_CODES`] when a child process meets the tree difference
+/// (ADR-109, D3): a program run through `execSync`, `execFileSync` or
+/// `spawnSync` prints them on its standard error, Node puts that output in
+/// the error's message, and no Node code goes with it. Measured in the
+/// three replica images (Debian's glibc, dash 0.5, bash 5 and GNU
+/// coreutils) and in Alpine (musl, busybox), #374's review round:
+///
+/// - `ENOENT`: `No such file` (glibc and musl's `No such file or
+///   directory`, and dash's own word for a script it cannot open), `no
+///   such file` (busybox's redirect), `: not found` (dash and busybox
+///   running a program the tree lacks), `command not found` (bash),
+///   `Directory nonexistent` (dash's redirect into a folder the tree
+///   lacks), `nonexistent directory` (busybox's) and `can't cd to` (dash's
+///   and busybox's `cd`, which dash writes with no reason);
+/// - `ENOTDIR`: `Not a directory`;
+/// - `EISDIR`: `Is a directory`;
+/// - `EEXIST`: `File exists`, and `cannot overwrite existing file` (bash
+///   under `set -C`);
+/// - `ENOTEMPTY`: `Directory not empty`;
+/// - `ELOOP`: `Too many levels of symbolic links` (glibc) and `Symbolic
+///   link loop` (musl);
+/// - `EACCES`: `Permission denied`;
+/// - `EPERM`: `Operation not permitted` (musl's `ln`), and `hard link not
+///   allowed for directory` (GNU `ln`, which refuses a folder before it
+///   calls `link`).
+///
+/// Each counts as a whole word as a code does, case and all, but only at
+/// an edge that is a word byte: `: not found` may follow any byte.
+pub const SYSTEM_ERROR_PHRASES: [&str; 17] = [
+    "No such file",
+    "no such file",
+    ": not found",
+    "command not found",
+    "Directory nonexistent",
+    "nonexistent directory",
+    "can't cd to",
+    "Not a directory",
+    "Is a directory",
+    "File exists",
+    "cannot overwrite existing file",
+    "Directory not empty",
+    "Too many levels of symbolic links",
+    "Symbolic link loop",
+    "Permission denied",
+    "Operation not permitted",
+    "hard link not allowed for directory",
+];
+
+/// Node's prefix for a child process that failed: `execSync`,
+/// `execFileSync`, `exec` and `execFile` throw an `Error` whose message is
+/// `Command failed: <command>`, followed by the child's standard error only
+/// when Node captured some (ADR-109, D3). With the child's standard error
+/// inherited, ignored or merged into a `stdout` the runner prints as a
+/// buffer, the prefix is all the report holds of a fixture, a script or an
+/// exec bit the base lacks (#374, review run 2), so a failure that holds
+/// it where Node's message starts ([`NODE_CHILD_FAILED_AFTER`]) is no
+/// assertion. A reproduction that runs the product's own program to a
+/// non-zero exit through these calls reads "other" too, failing closed
+/// (ADR-109, D5).
+pub const NODE_CHILD_FAILED: &str = "Command failed: ";
+
+/// Where a runner writes the start of a Node error's message, measured
+/// under vitest 4.1.8 and 4.1.12, jest 29.7.0 and Node 22's and 24's
+/// runner (ADR-109, D3): besides the start of the message attribute or
+/// the text, after the error's name `Error: ` (vitest's text, `Caused by:
+/// Error: `, jest's `[Error: `, Node's `cause: Error: ` and `actual:
+/// Error: `), after the quote that opens a matcher's or an `assert`'s
+/// value (`'Error: `, `but got 'Command failed: `, `Received: "`, jest's
+/// `Error message: "` and `Received message:   "`, Node's `Actual message:
+/// "`), and after `: ` or a line break, where a test's own helper puts
+/// Node's message inside a sentence of its own (`fixture step failed:
+/// Command failed: `, `setup\nCommand failed: `; #374, review run 3). None
+/// counts right after another error's name: `Error: ` with a word byte
+/// before `Error` ([`child_failed`]).
+pub const NODE_CHILD_FAILED_AFTER: [&str; 5] = ["Error: ", "'", "\"", ": ", "\n"];
+
 /// How the runner says a failure inside a case ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ended {
@@ -205,7 +324,14 @@ pub enum Ended {
 /// whose message or text holds [`JEST_SNAPSHOT_NOT_WRITTEN`], under any
 /// runner (ADR-104 D3), and a vitest snapshot failure with no comparison
 /// after its message ([`vitest_snapshot_unwritten`], ADR-104 D2): the fix
-/// would only have to ship the snapshot. A failure with neither a type
+/// would only have to ship the snapshot. So is one whose message or text
+/// holds one of [`SYSTEM_ERROR_CODES`] or [`SYSTEM_ERROR_PHRASES`] as a
+/// whole word ([`system_error`], ADR-109 D2 and D3), or Node's prefix for
+/// a child that failed where Node's message starts ([`child_failed`], D3),
+/// under any runner and before its type is read, the error a matcher or an
+/// `assert` caught included: the fix would only have to add, remove or
+/// replace a file. A
+/// failure with neither a type
 /// nor a message is jest-junit's, read by jest's text ([`jest_ended`],
 /// ADR-096 D2).
 pub fn failure_ended(failure: &CaseFailure) -> Ended {
@@ -218,6 +344,12 @@ pub fn failure_ended(failure: &CaseFailure) -> Ended {
         return Ended::Other;
     }
     if message.contains(JEST_SNAPSHOT_NOT_WRITTEN) || text.contains(JEST_SNAPSHOT_NOT_WRITTEN) {
+        return Ended::Other;
+    }
+    if system_error(message) || system_error(text) {
+        return Ended::Other;
+    }
+    if child_failed(message) || child_failed(text) {
         return Ended::Other;
     }
     match failure.type_name.as_deref() {
@@ -306,6 +438,62 @@ fn vitest_snapshot_compared(message: &str, text: &str) -> bool {
             .strip_prefix(single)
             .and_then(|r| r.split_once('\n'))
             .is_some_and(|(_, next)| next.starts_with(VITEST_SNAPSHOT_RECEIVED))
+}
+
+/// Whether a text holds one of [`SYSTEM_ERROR_CODES`] or
+/// [`SYSTEM_ERROR_PHRASES`] as a whole word (ADR-109, D2 and D3).
+fn system_error(text: &str) -> bool {
+    SYSTEM_ERROR_CODES
+        .iter()
+        .chain(SYSTEM_ERROR_PHRASES.iter())
+        .any(|word| holds_word(text, word))
+}
+
+/// Whether a text holds [`NODE_CHILD_FAILED`] where Node's message starts
+/// (ADR-109, D3): at the text's start, or right after one of
+/// [`NODE_CHILD_FAILED_AFTER`], but never right after another error's
+/// name (`AssertionError: `, `TypeError: `: `Error: ` with a word byte
+/// before `Error`), which `: ` alone would admit. Case and spacing as Node
+/// writes them; bytes are read through `get`, so no text can make it
+/// panic.
+fn child_failed(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let ends_with = |at: usize, after: &str| {
+        at.checked_sub(after.len())
+            .is_some_and(|start| bytes.get(start..at) == Some(after.as_bytes()))
+    };
+    let named = format!("{VITEST_ERROR}: ");
+    text.match_indices(NODE_CHILD_FAILED).any(|(at, _)| {
+        let other_name = ends_with(at, &named)
+            && (at - named.len())
+                .checked_sub(1)
+                .and_then(|i| bytes.get(i))
+                .is_some_and(is_word);
+        (at == 0
+            || NODE_CHILD_FAILED_AFTER
+                .iter()
+                .any(|after| ends_with(at, after)))
+            && !other_name
+    })
+}
+
+/// Whether `text` holds `word` as a whole word: at some occurrence, the
+/// byte after it is no word byte (an ASCII letter, an ASCII digit or `_`),
+/// and neither is the byte before it when the word starts with a word
+/// byte. Any other byte beside it (punctuation, white space, a byte of a
+/// character that is not ASCII) or the text's own start or end counts as a
+/// boundary, which fails closed; a word that starts with no word byte (the
+/// `:` of `: not found`) needs none before it. Every word ends with a word
+/// byte (pinned by `every_shell_word_is_measured`). Bytes are read through
+/// `get`, so no text can make it panic.
+fn holds_word(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let glued = |at: Option<usize>| at.and_then(|i| bytes.get(i)).is_some_and(is_word);
+    let starts = word.as_bytes().first().is_some_and(is_word);
+    text.match_indices(word)
+        .any(|(at, _)| !(starts && glued(at.checked_sub(1))) && !glued(Some(at + word.len())))
 }
 
 /// Whether a text shows one of [`MISSING_SYMBOL`].

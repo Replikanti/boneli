@@ -31,8 +31,9 @@ use boneli_domain::{
 use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, unpack_tree};
 
 use crate::outcome::{
-    Ended, FixRuns, JEST_SNAPSHOT_NOT_WRITTEN, Later, agree, failure_ended, file_status,
-    file_status_against, fix_status, later_status, passes_alike, reproduces_alike,
+    Ended, FixRuns, JEST_SNAPSHOT_NOT_WRITTEN, Later, SYSTEM_ERROR_CODES, SYSTEM_ERROR_PHRASES,
+    agree, failure_ended, file_status, file_status_against, fix_status, later_status, passes_alike,
+    reproduces_alike,
 };
 use crate::previously_green::{Side, clean, previously_green};
 use crate::{ReplicaVerifier, VerifierConfig};
@@ -4508,6 +4509,1578 @@ fn fix_gate_refuses_node_snapshot_and_linked_snapshot_folder() {
     assert!(detail.contains("snapshot"), "{detail}");
     assert!(!detail.contains("__snapshots__"), "{detail}");
     assert_eq!(v.replica.opens(), 0);
+}
+
+// #374: Node's file-system errors in a failure. The vectors are real ones,
+// as the reader gives them from the reports of vitest 4.1.8 and 4.1.12
+// (the same words in both; frames and serialized properties written alike),
+// jest 29.7.0 under jest-junit 17.0.0, and Node's runner 22.23.4 and
+// 24.23.0, each run on a shape file in a container with no network (M1 of
+// #374's plan). Paths are rewritten to Documenso's scratch folder in the pod
+// (vitest) and the fixtures' `scratch/` (jest, Node); jest's stacks are cut
+// after the test file's frames, Node's after its first frames, and a
+// spawned error's serialized `error` property after its stack's first line.
+
+/// The pod path of the vitest shapes' folder, and that path from the
+/// workspace root as vitest's frames write it.
+const FS_SCRATCH: (&str, &str) = (
+    "/workspace/packages/lib/boneli-scratch/",
+    "packages/lib/boneli-scratch/",
+);
+
+/// The rule vitest 4 writes between a failure's frames and its serialized
+/// properties.
+fn vitest_rule() -> String {
+    "\u{23af}".repeat(30)
+}
+
+/// vitest: an error thrown inside the case with `message`, its frame in
+/// the shape file `at` and the properties vitest serializes after the rule.
+fn vitest_thrown(message: &str, at: &str, properties: &str) -> CaseFailure {
+    let (_, frame) = FS_SCRATCH;
+    failure(
+        Some("Error"),
+        Some(message),
+        &format!(
+            "\nError: {message}\n \u{276f} {frame}{at}\n\n{}\nSerialized Error: {{ {properties} }}\n            ",
+            vitest_rule()
+        ),
+    )
+}
+
+/// vitest: an `AssertionError` with `message`, the matcher's `body` and
+/// its frame in the shape file `at`.
+fn vitest_caught(message: &str, body: &str, at: &str) -> CaseFailure {
+    let (_, frame) = FS_SCRATCH;
+    failure(
+        Some("AssertionError"),
+        Some(message),
+        &format!("\nAssertionError: {message}{body}\n \u{276f} {frame}{at}\n            "),
+    )
+}
+
+/// vitest's message for a missing fixture beside the shapes.
+fn vitest_enoent() -> String {
+    let (dir, _) = FS_SCRATCH;
+    format!("ENOENT: no such file or directory, open '{dir}boneli-absent.txt'")
+}
+
+/// vitest's serialized properties of a missing fixture.
+fn vitest_enoent_properties() -> String {
+    let (dir, _) = FS_SCRATCH;
+    format!("errno: -2, code: 'ENOENT', syscall: 'open', path: '{dir}boneli-absent.txt'")
+}
+
+/// vitest: the shapes a test reading a fixture the base lacks takes, by
+/// the code each holds: `readFileSync` and an awaited `readFile` thrown
+/// inside the case, the same error caught by `.not.toThrow()` (its message
+/// cut short by vitest, the code still in it), by `.resolves` and by
+/// `toThrow("Invalid")`.
+fn vitest_missing_fixture() -> Vec<(&'static str, CaseFailure)> {
+    let (dir, _) = FS_SCRATCH;
+    let enoent = vitest_enoent();
+    let properties = vitest_enoent_properties();
+    vec![
+        (
+            "readFileSync of a missing fixture",
+            vitest_thrown(&enoent, "fs-missing-sync.test.ts:14:10", &properties),
+        ),
+        (
+            "an awaited readFile of a missing fixture",
+            vitest_thrown(&enoent, "fs-missing-promise.test.ts:14:10", &properties),
+        ),
+        (
+            "not.toThrow around a missing fixture",
+            vitest_caught(
+                "expected [Function] to not throw an error but 'Error: ENOENT: no such file or \
+                 direct\u{2026}' was thrown",
+                &format!("\n\n- Expected:\nundefined\n\n+ Received:\n\"Error: {enoent}\"\n"),
+                "fs-missing-not-to-throw.test.ts:14:75",
+            ),
+        ),
+        (
+            "resolves around a missing fixture",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "promise rejected \"Error: ENOENT: no such file or directory,\u{2026} { \
+                     \u{2026}(4) }\" instead of resolving",
+                ),
+                &format!(
+                    "\nAssertionError: promise rejected \"Error: ENOENT: no such file or \
+                     directory,\u{2026} {{ \u{2026}(4) }}\" instead of resolving\n \u{276f} \
+                     packages/lib/boneli-scratch/fs-missing-resolves.test.ts:14:66\n\nCaused by: \
+                     Error: {enoent}\n \u{276f} packages/lib/boneli-scratch/\
+                     fs-missing-resolves.test.ts:14:3\n\n{}\nSerialized Error: {{ {properties} \
+                     }}\n            ",
+                    vitest_rule()
+                ),
+            ),
+        ),
+        (
+            "toThrow(\"Invalid\") around a missing fixture",
+            vitest_caught(
+                "expected [Function] to throw error including 'Invalid' but got 'ENOENT: no \
+                 such file or directory, op\u{2026}'",
+                &format!("\n\nExpected: \"Invalid\"\nReceived: \"{enoent}\"\n"),
+                "fs-missing-to-throw.test.ts:14:83",
+            ),
+        ),
+        (
+            "spawnSync of a missing tool",
+            vitest_thrown(
+                &format!("spawnSync {dir}boneli-absent-tool ENOENT"),
+                "exec-missing.test.ts:14:10",
+                &format!(
+                    "errno: -2, code: 'ENOENT', syscall: 'spawnSync {dir}boneli-absent-tool', \
+                     path: '{dir}boneli-absent-tool', spawnargs: [], error: {{ stack: 'Error: \
+                     spawnSync {dir}boneli-absent-tool ENOENT\\n    at Object.spawnSync \
+                     (node:internal/child_process:1191:20)' }}, status: null, signal: null, \
+                     output: null, pid: +0, stdout: undefined, stderr: undefined"
+                ),
+            ),
+        ),
+    ]
+}
+
+/// vitest: one shape per other code of the rule, each a tree difference
+/// in a pod: a file listed as a folder (`ENOTDIR`), a folder read as a
+/// file (`EISDIR`), a folder made where one is (`EEXIST`), a folder that
+/// is not empty removed (`ENOTEMPTY`), a link loop (`ELOOP`), a file
+/// without its exec bit run (`EACCES`) and a folder linked (`EPERM`).
+fn vitest_other_codes() -> Vec<(&'static str, CaseFailure)> {
+    let (dir, _) = FS_SCRATCH;
+    let tool = "/tmp/boneli-HHLIQe/tool";
+    vec![
+        (
+            "ENOTDIR",
+            vitest_thrown(
+                &format!("ENOTDIR: not a directory, scandir '{dir}fs-not-dir.test.ts'"),
+                "fs-not-dir.test.ts:14:10",
+                &format!(
+                    "errno: -20, code: 'ENOTDIR', syscall: 'scandir', path: \
+                     '{dir}fs-not-dir.test.ts'"
+                ),
+            ),
+        ),
+        (
+            "EISDIR",
+            vitest_thrown(
+                "EISDIR: illegal operation on a directory, read",
+                "fs-is-dir.test.ts:14:10",
+                "errno: -21, code: 'EISDIR', syscall: 'read'",
+            ),
+        ),
+        (
+            "EEXIST",
+            vitest_thrown(
+                &format!("EEXIST: file already exists, mkdir '{dir}'"),
+                "fs-exists.test.ts:14:3",
+                &format!("errno: -17, code: 'EEXIST', syscall: 'mkdir', path: '{dir}'"),
+            ),
+        ),
+        (
+            "ENOTEMPTY",
+            vitest_thrown(
+                "ENOTEMPTY: directory not empty, rmdir '/tmp/boneli-NocKmy'",
+                "fs-not-empty.test.ts:16:3",
+                "errno: -39, code: 'ENOTEMPTY', syscall: 'rmdir', path: '/tmp/boneli-NocKmy'",
+            ),
+        ),
+        (
+            "ELOOP",
+            vitest_thrown(
+                "ELOOP: too many symbolic links encountered, open '/tmp/boneli-zipLRN/a'",
+                "fs-loop.test.ts:17:10",
+                "errno: -40, code: 'ELOOP', syscall: 'open', path: '/tmp/boneli-zipLRN/a'",
+            ),
+        ),
+        (
+            "EACCES",
+            vitest_thrown(
+                &format!("spawnSync {tool} EACCES"),
+                "exec-not-executable.test.ts:16:10",
+                &format!(
+                    "errno: -13, code: 'EACCES', syscall: 'spawnSync {tool}', path: '{tool}', \
+                     spawnargs: [], error: {{ stack: 'Error: spawnSync {tool} EACCES\\n    at \
+                     Object.spawnSync (node:internal/child_process:1191:20)' }}, status: null, \
+                     signal: null, output: null, pid: +0, stdout: undefined, stderr: undefined"
+                ),
+            ),
+        ),
+        (
+            "EPERM",
+            vitest_thrown(
+                &format!("EPERM: operation not permitted, link '{dir}' -> '{dir}boneli-link'"),
+                "link-dir.test.ts:14:3",
+                &format!(
+                    "errno: -1, code: 'EPERM', syscall: 'link', path: '{dir}', dest: \
+                     '{dir}boneli-link'"
+                ),
+            ),
+        ),
+    ]
+}
+
+/// jest: a missing fixture read inside the case (`scratch/enoent-thrown`),
+/// inside `.not.toThrow()`, inside `.resolves` and inside
+/// `toThrow("Invalid")`.
+fn jest_missing_fixture() -> Vec<(&'static str, CaseFailure)> {
+    let enoent = "ENOENT: no such file or directory, open '/workspace/scratch/boneli-absent.txt'";
+    vec![
+        (
+            "jest: thrown inside the case",
+            jest_failure(&format!(
+                "Error: {enoent}\n    at readFileSync (node:fs:440:20)\n    at \
+                 Object.<anonymous> (/workspace/scratch/enoent-thrown.test.js:7:12)"
+            )),
+        ),
+        (
+            "jest: not.toThrow",
+            jest_failure(&format!(
+                "Error: expect(received).not.toThrow()\n\nError name:    \"Error\"\nError \
+                 message: \"{enoent}\"\n\n       5 | describe(\"shape\", () => {{\n       6 |   \
+                 test(\"reads a fixture the base lacks inside not.toThrow\", () => {{\n    >  7 \
+                 |     expect(() => readFileSync(join(__dirname, \"boneli-absent.txt\"), \
+                 \"utf8\")).not.toThrow();\n         |                  ^\n       8 |   \
+                 }});\n       9 | }});\n      10 |\n\n      at \
+                 scratch/enoent-not-to-throw.test.js:7:18\n      at Object.<anonymous> \
+                 (node_modules/expect/build/toThrowMatchers.js:74:11)\n      at \
+                 Object.throwingMatcher [as toThrow] \
+                 (node_modules/expect/build/index.js:320:21)\n      at Object.<anonymous> \
+                 (scratch/enoent-not-to-throw.test.js:7:82)\n    at Object.<anonymous> \
+                 (/workspace/scratch/enoent-not-to-throw.test.js:7:82)"
+            )),
+        ),
+        (
+            "jest: resolves",
+            jest_failure(&format!(
+                "Error: expect(received).resolves.toBe()\n\nReceived promise rejected instead \
+                 of resolved\nRejected to value: [Error: {enoent}]\n    at expect \
+                 (/workspace/node_modules/expect/build/index.js:113:15)\n    at \
+                 Object.<anonymous> (/workspace/scratch/enoent-resolves.test.js:7:11)"
+            )),
+        ),
+        (
+            "jest: toThrow(\"Invalid\")",
+            jest_failure(&format!(
+                "Error: expect(received).toThrow(expected)\n\nExpected substring: \
+                 \"Invalid\"\nReceived message:   \"{enoent}\"\n\n      at \
+                 scratch/enoent-to-throw.test.js:7:29\n    at Object.<anonymous> \
+                 (/workspace/scratch/enoent-to-throw.test.js:7:90)"
+            )),
+        ),
+    ]
+}
+
+/// Node 24.23.0: a missing fixture read inside the case
+/// (`scratch/enoent.test.js`), and inside `assert.doesNotThrow`
+/// (`scratch/enoent-does-not-throw.test.js`).
+fn node_missing_fixture() -> Vec<(&'static str, CaseFailure)> {
+    let enoent = "ENOENT: no such file or directory, open '/workspace/scratch/boneli-absent.txt'";
+    let unwanted = format!("Got unwanted exception.\nActual message: \"{enoent}\"");
+    vec![
+        (
+            "Node: thrown inside the case",
+            failure(
+                Some("testCodeFailure"),
+                Some(enoent),
+                &format!(
+                    "\n[Error [ERR_TEST_FAILURE]: {enoent}] {{\n  code: 'ERR_TEST_FAILURE',\n  \
+                     failureType: 'testCodeFailure',\n  cause: Error: {enoent}\n      at \
+                     readFileSync (node:fs:487:20)\n      at TestContext.<anonymous> \
+                     (/workspace/scratch/enoent.test.js:7:22) {{\n    errno: -2,\n    code: \
+                     'ENOENT',\n    syscall: 'open',\n    path: \
+                     '/workspace/scratch/boneli-absent.txt'\n  }}\n}}\n\t\t"
+                ),
+            ),
+        ),
+        (
+            "Node: assert.doesNotThrow",
+            failure(
+                Some("testCodeFailure"),
+                Some(&unwanted),
+                &format!(
+                    "\n[Error [ERR_TEST_FAILURE]: {unwanted}] {{\n  code: 'ERR_TEST_FAILURE',\n  \
+                     failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: \
+                     Got unwanted exception.\n  Actual message: \"{enoent}\"\n      at \
+                     TestContext.<anonymous> \
+                     (/workspace/scratch/enoent-does-not-throw.test.js:7:10) {{\n    \
+                     generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: Error: \
+                     {enoent}\n        at readFileSync (node:fs:487:20),\n    expected: \
+                     undefined,\n    operator: 'doesNotThrow',\n    diff: 'simple'\n  \
+                     }}\n}}\n\t\t"
+                ),
+            ),
+        ),
+    ]
+}
+
+/// Node 24.23.0: `assert.throws(() => readFileSync(own file), /ENOENT/)`,
+/// which finds the file: no error was thrown, and the expected one is
+/// written as `expected: /ENOENT/`.
+fn node_expected_enoent() -> CaseFailure {
+    failure(
+        Some("testCodeFailure"),
+        Some("Missing expected exception."),
+        "\n[Error [ERR_TEST_FAILURE]: Missing expected exception.] {\n  code: \
+         'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: AssertionError \
+         [ERR_ASSERTION]: Missing expected exception.\n      at TestContext.<anonymous> \
+         (/workspace/scratch/enoent-throws-present.test.js:7:10) {\n    generatedMessage: \
+         false,\n    code: 'ERR_ASSERTION',\n    actual: undefined,\n    expected: /ENOENT/,\n    \
+         operator: 'throws',\n    diff: 'simple'\n  }\n}\n\t\t",
+    )
+}
+
+/// #374: every measured vitest shape of a Node file-system error reads
+/// "other", the error thrown and the error a matcher caught, for each code
+/// of the rule, so its file is `Errored`. The path the error names never
+/// matters: relative to the shape, absolute under the workspace, through
+/// `new URL(…, import.meta.url)`, under `/tmp`, or none (`EISDIR`).
+#[test]
+fn system_error_is_no_assertion() {
+    let file = rel(REPRO);
+    for (what, failure) in vitest_missing_fixture()
+        .into_iter()
+        .chain(vitest_other_codes())
+    {
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        assert_eq!(
+            file_status(&one_failure(failure), &file),
+            TestStatus::Errored,
+            "{what}"
+        );
+    }
+}
+
+/// #374: the rule is the same for every runner. jest's `.not.toThrow()`,
+/// `.resolves` and `toThrow(...)` start with jest's matcher hint and were
+/// assertions; Node's `assert.doesNotThrow` and an `assert.throws` that
+/// expected `/ENOENT/` were `node:assert` assertions; all now read
+/// "other", with no message attribute (jest) as with one (Node). The
+/// thrown forms were "other" already and stay so.
+#[test]
+fn system_error_for_every_runner() {
+    let file = rel(REPRO);
+    let runners = jest_missing_fixture()
+        .into_iter()
+        .chain(node_missing_fixture())
+        .chain([(
+            "Node: assert.throws expected /ENOENT/",
+            node_expected_enoent(),
+        )]);
+    for (what, failure) in runners {
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        assert_eq!(
+            file_status(&one_failure(failure), &file),
+            TestStatus::Errored,
+            "{what}"
+        );
+    }
+}
+
+/// #374: the code counts in the message or in the text. vitest cuts a
+/// matcher's message short, so a code past the cut is in the text only;
+/// a code only in the message attribute (no such text measured) reads
+/// "other" as well.
+#[test]
+fn system_error_reads_message_and_text() {
+    let body = format!(
+        "\n\n- Expected:\nundefined\n\n+ Received:\n\"Error: {}\"\n",
+        vitest_enoent()
+    );
+    let in_text = vitest_caught(
+        "expected [Function] to not throw an error but 'Error: a long prefix before the \
+         \u{2026}' was thrown",
+        &body,
+        "fs-missing-not-to-throw.test.ts:14:75",
+    );
+    assert_eq!(failure_ended(&in_text), Ended::Other, "the text only");
+    let in_message = failure(
+        Some("AssertionError"),
+        Some("expected [Function] to not throw an error but 'Error: ENOENT' was thrown"),
+        "\nAssertionError: expected [Function] to not throw an error\n \u{276f} t/x.test.ts:3:9\n",
+    );
+    assert_eq!(failure_ended(&in_message), Ended::Other, "the message only");
+}
+
+/// #374: the code counts only as a whole word, ASCII letters, ASCII digits
+/// and `_` being word bytes. At the text's first byte, as its last bytes,
+/// or next to `:`, `'`, `"`, a space, a line break, `)`, `/`, `.` or a
+/// byte that is not ASCII (`é`, a no-break space) it counts, which fails
+/// closed. Inside a word it does not, and neither do forms Node never
+/// writes (lower case, a Cyrillic `Е`, fullwidth letters, a zero-width
+/// space inside), which only a test that rewrote the error produces.
+#[test]
+fn system_error_code_is_a_whole_word() {
+    let with = |text: &str| failure(Some("AssertionError"), Some("expected 1 to be 2"), text);
+    for text in [
+        "ENOENT: no such file or directory",
+        "spawnSync ./x ENOENT",
+        "a ENOENT: b",
+        "a 'ENOENT' b",
+        "a \"ENOENT\" b",
+        "a ENOENT b",
+        "a\nENOENT\nb",
+        "a (ENOENT) b",
+        "a/ENOENT/b",
+        "a ENOENT. b",
+        "\u{e9}ENOENT",
+        "ENOENT\u{e9}",
+        "a\u{a0}ENOENT b",
+        "a ENOTDIR b",
+        "a EISDIR b",
+        "a EEXIST b",
+        "a ENOTEMPTY b",
+        "a ELOOP b",
+        "a EACCES b",
+        "a EPERM b",
+    ] {
+        assert_eq!(failure_ended(&with(text)), Ended::Other, "{text:?}");
+    }
+    for text in [
+        "XENOENT",
+        "ENOENTX",
+        "ENOENT_X",
+        "_ENOENT",
+        "ENOENT9",
+        "9ENOENT",
+        "expected 'XENOENT_' to be 'y'",
+        "enoent: the file is missing",
+        "\u{415}NOENT: the file is missing",
+        "\u{ff25}\u{ff2e}\u{ff2f}\u{ff25}\u{ff2e}\u{ff34}: the file is missing",
+        "ENO\u{200b}ENT: the file is missing",
+        "EACCESS",
+        "EPERMS",
+        "ELOOPS",
+    ] {
+        assert_eq!(failure_ended(&with(text)), Ended::Assertion, "{text:?}");
+    }
+}
+
+/// #374: a test reading a fixture the base lacks fails the reproduction
+/// gate, R and C that both hold such an error judge no fix even when A and
+/// A' pass, and R with that error against C with an assertion disagree.
+#[test]
+fn fixture_the_base_lacks_is_no_reproduction() {
+    let p = rel(REPRO);
+    let passed = report(
+        ExitStatus::Code(0),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+        ],
+    );
+    for (what, failure) in vitest_missing_fixture() {
+        let v = verifier(
+            TestGit::new(&base_files()),
+            TreeReplica::new(&[]).serving(Ok(one_failure(failure.clone()))),
+        );
+        let status = v.check_reproduction(&sha(BASE), &repro_test());
+        assert_eq!(status, Ok(TestStatus::Errored), "{what}");
+        assert!(
+            matches!(reproduction_gate(TestStatus::Errored), GateOutcome::Fail(_)),
+            "{what}"
+        );
+        let r = one_failure(failure);
+        assert_eq!(
+            fix_status(&r, &r, FixRuns::Ran(&passed, &passed), &p),
+            TestStatus::Unknown,
+            "{what}"
+        );
+        let c = one_failure(vitest_assertion());
+        assert!(!agree(&r, &c), "{what}");
+        assert_eq!(
+            fix_status(&r, &c, FixRuns::Ran(&passed, &passed), &p),
+            TestStatus::Unknown,
+            "{what}"
+        );
+    }
+}
+
+/// #374: a file-system error beside an assertion fails the file: in one
+/// case (`expect.soft`, then the error), or in a second failed case. A
+/// per-test timeout beside it in one case stays `TimedOut` (row 8 first).
+#[test]
+fn system_error_beside_an_assertion_fails_the_file() {
+    let file = rel(REPRO);
+    let thrown = vitest_missing_fixture().swap_remove(0).1;
+    let soft = report(
+        ExitStatus::Code(1),
+        vec![failed_with(
+            "a soft assertion, then a missing fixture",
+            vec![vitest_assertion(), thrown.clone()],
+        )],
+    );
+    assert_eq!(file_status(&soft, &file), TestStatus::Errored);
+    let two = report(
+        ExitStatus::Code(1),
+        vec![
+            failed_with("fails on the bug", vec![vitest_assertion()]),
+            failed_with("reads a fixture the base lacks", vec![thrown.clone()]),
+        ],
+    );
+    assert_eq!(file_status(&two, &file), TestStatus::Errored);
+    let timed_out = report(
+        ExitStatus::Code(1),
+        vec![failed_with(
+            "a missing fixture, then past its timeout",
+            vec![thrown, vitest_timeout()],
+        )],
+    );
+    assert_eq!(file_status(&timed_out, &file), TestStatus::TimedOut);
+}
+
+/// #374: false refusals the rule accepts, which fail closed: a code in a
+/// test name that vitest's snapshot message carries, and a code as a value
+/// a failed `toBe` compares (`expect(err.code).toBe("ENOENT")` with the
+/// product's `EACCES`).
+#[test]
+fn system_error_word_in_a_name_or_value_is_refused() {
+    let (_, frame) = FS_SCRATCH;
+    let name = failure(
+        Some("Error"),
+        Some("Snapshot `handles ENOENT from the store 1` mismatched"),
+        &format!(
+            "\nError: Snapshot `handles ENOENT from the store 1` mismatched\n\nExpected: \
+             \"\"another output\"\"\nReceived: \"\"the output\"\"\n\n \u{276f} \
+             {frame}name-code-snapshot.test.ts:3:24\n            "
+        ),
+    );
+    let value = vitest_caught(
+        "expected 'EACCES' to be 'ENOENT' // Object.is equality",
+        "\n\nExpected: \"ENOENT\"\nReceived: \"EACCES\"\n",
+        "code-value.test.ts:15:18",
+    );
+    for (what, failure) in [("a name", name), ("a value", value)] {
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        assert_eq!(
+            file_status(&one_failure(failure), &rel(REPRO)),
+            TestStatus::Errored,
+            "{what}"
+        );
+    }
+}
+
+/// #374's known limit, pinned (#375): a test that checks the tree without
+/// letting the error through (`expect(existsSync(p)).toBe(true)`) puts no
+/// code in its report and stays an assertion.
+#[test]
+fn fixture_checked_without_its_error_stays_an_assertion() {
+    let exists = vitest_caught(
+        "expected false to be true // Object.is equality",
+        "\n\n- Expected\n+ Received\n\n- true\n+ false\n",
+        "exists-false.test.ts:14:55",
+    );
+    assert_eq!(failure_ended(&exists), Ended::Assertion);
+    let inside = vitest_caught(
+        "expected 'XENOENT_' to be 'y' // Object.is equality",
+        "\n\nExpected: \"y\"\nReceived: \"XENOENT_\"\n",
+        "code-word-inside.test.ts:14:22",
+    );
+    assert_eq!(failure_ended(&inside), Ended::Assertion);
+    let present = vitest_caught(
+        "expected true to be false // Object.is equality",
+        "\n\n- Expected\n+ Received\n\n- false\n+ true\n",
+        "fs-present.test.ts:14:49",
+    );
+    assert_eq!(failure_ended(&present), Ended::Assertion);
+}
+
+/// #374: a dynamic `import()` of a JSON fixture the base lacks reads
+/// "other" through the loader's words (`Cannot find module `), which the
+/// map read before this rule; vitest serializes `ERR_MODULE_NOT_FOUND`,
+/// which is no code of the rule.
+#[test]
+fn missing_json_fixture_import_is_no_assertion() {
+    let (dir, _) = FS_SCRATCH;
+    let message = format!(
+        "Cannot find module '/packages/lib/boneli-scratch/boneli-absent.json' imported from \
+         {dir}import-missing-json.test.ts"
+    );
+    let import = vitest_thrown(
+        &message,
+        "import-missing-json.test.ts:14:13",
+        "code: 'ERR_MODULE_NOT_FOUND'",
+    );
+    assert_eq!(failure_ended(&import), Ended::Other);
+    assert_eq!(
+        file_status(&one_failure(import), &rel(REPRO)),
+        TestStatus::Errored
+    );
+}
+
+/// #374, decision 2 at STOP 1: a refused connection is no code of the rule
+/// and stays row 10 alone (vitest's plain `Error`), with `ECONNREFUSED` in
+/// its message and its serialized properties.
+#[test]
+fn refused_connection_stays_row_10() {
+    let refused = failure(
+        Some("Error"),
+        Some("connect ECONNREFUSED 127.0.0.1:1"),
+        &format!(
+            "\nError: connect ECONNREFUSED 127.0.0.1:1\n{}\nSerialized Error: {{ errno: -111, \
+             code: 'ECONNREFUSED', syscall: 'connect', address: '127.0.0.1', port: 1 }}\n            ",
+            vitest_rule()
+        ),
+    );
+    assert_eq!(failure_ended(&refused), Ended::Assertion);
+}
+
+// #374, review run 1: the same tree differences met by a child process.
+// Node's `execSync` and `execFileSync` throw `Command failed: <command>`
+// followed by what the child wrote on its standard error, and no Node
+// code; the child writes the C library's or its own words for the error
+// (ADR-109, D3). The vectors are real ones, as the reader gives them
+// (a line break in the message attribute read as a space), from the
+// reports of vitest 4.1.8 on node:22 and 4.1.12 on node:24 (the replica
+// images by digest; the same words in both), jest 29.7.0 and Node
+// 22.23.5's runner on node:22, each run on a shape file in a container
+// with no network. Paths are rewritten to Documenso's scratch folder in
+// the pod. The busybox and musl lines were measured in Alpine 3.23 and
+// are put in vitest's form for a child's error.
+
+/// vitest: `execSync(command)` that failed with `stderr` (one line) and
+/// `status`, thrown inside the case. The frames are the shape's `sh`
+/// helper `helper` and the case's line `at`.
+fn vitest_shell(command: &str, stderr: &str, status: u8, helper: &str, at: &str) -> CaseFailure {
+    let (_, frame) = FS_SCRATCH;
+    let len = stderr.len() + 1;
+    failure(
+        Some("Error"),
+        Some(&format!("Command failed: {command} {stderr} ")),
+        &format!(
+            "\nError: Command failed: {command}\n{stderr}\n\n \u{276f} sh {frame}{helper}\n \
+             \u{276f} {frame}{at}\n\n{}\nSerialized Error: {{ status: {status}, signal: null, \
+             output: [ null, '<Buffer(0) ...>', '<Buffer({len}) ...>' ], pid: 136, stdout: \
+             '<Buffer(0) ...>', stderr: '<Buffer({len}) ...>' }}\n            ",
+            vitest_rule()
+        ),
+    )
+}
+
+/// vitest: one shape per word of [`SYSTEM_ERROR_PHRASES`], each the only
+/// word of the rule in its failure, as the replica images' dash, bash and
+/// GNU coreutils write them, then busybox's and musl's.
+fn vitest_shell_errors() -> Vec<(&'static str, CaseFailure)> {
+    let (dir, _) = FS_SCRATCH;
+    let here = dir.trim_end_matches('/');
+    let shell = |stem: &str, command: &str, stderr: &str, status: u8, line: u32| {
+        vitest_shell(
+            command,
+            stderr,
+            status,
+            &format!("{stem}.test.ts:10:41"),
+            &format!("{stem}.test.ts:{line}:10"),
+        )
+    };
+    vec![
+        (
+            "GNU cat of a missing fixture: No such file",
+            shell(
+                "shell-cat-missing",
+                "cat boneli-absent.txt",
+                "cat: boneli-absent.txt: No such file or directory",
+                1,
+                14,
+            ),
+        ),
+        (
+            "dash running a missing script: No such file",
+            shell(
+                "shell-sh-missing",
+                "sh ./boneli-absent.sh",
+                "sh: 0: cannot open ./boneli-absent.sh: No such file",
+                2,
+                14,
+            ),
+        ),
+        (
+            "dash running a missing tool: : not found",
+            shell(
+                "shell-exec-missing",
+                "./boneli-absent-tool",
+                "/bin/sh: 1: ./boneli-absent-tool: not found",
+                127,
+                14,
+            ),
+        ),
+        (
+            "bash running a missing tool: command not found",
+            shell(
+                "shell-bash-missing",
+                "bash -c boneli-absent-tool",
+                "bash: line 1: boneli-absent-tool: command not found",
+                127,
+                14,
+            ),
+        ),
+        (
+            "dash writing into a missing folder: Directory nonexistent",
+            shell(
+                "shell-redirect-missing",
+                "echo 2 > boneli-absent/out && echo 2",
+                "/bin/sh: 1: cannot create boneli-absent/out: Directory nonexistent",
+                2,
+                14,
+            ),
+        ),
+        (
+            "dash entering a missing folder: can't cd to",
+            shell(
+                "shell-cd-missing",
+                "cd boneli-absent && echo 2",
+                "/bin/sh: 1: cd: can't cd to boneli-absent",
+                2,
+                14,
+            ),
+        ),
+        (
+            "GNU ls of a file as a folder: Not a directory",
+            shell(
+                "shell-not-dir",
+                &format!("ls {dir}shell-not-dir.test.ts/"),
+                &format!("ls: cannot access '{dir}shell-not-dir.test.ts/': Not a directory"),
+                2,
+                14,
+            ),
+        ),
+        (
+            "GNU cat of a folder: Is a directory",
+            shell(
+                "shell-is-dir",
+                &format!("cat {here}"),
+                &format!("cat: {here}: Is a directory"),
+                1,
+                14,
+            ),
+        ),
+        (
+            "GNU mkdir of a folder that is there: File exists",
+            shell(
+                "shell-exists",
+                &format!("mkdir {here}"),
+                &format!("mkdir: cannot create directory '{here}': File exists"),
+                1,
+                14,
+            ),
+        ),
+        (
+            "bash under set -C: cannot overwrite existing file",
+            shell(
+                "shell-bash-noclobber",
+                &format!("bash -c \"set -C; echo 2 > {dir}shell-bash-noclobber.test.ts\""),
+                &format!(
+                    "bash: line 1: {dir}shell-bash-noclobber.test.ts: cannot overwrite existing \
+                     file"
+                ),
+                1,
+                14,
+            ),
+        ),
+        (
+            "GNU rmdir of a folder that is not empty: Directory not empty",
+            shell(
+                "shell-not-empty",
+                "rmdir /tmp/boneli-Yz9i4t",
+                "rmdir: failed to remove '/tmp/boneli-Yz9i4t': Directory not empty",
+                1,
+                16,
+            ),
+        ),
+        (
+            "GNU cat through a link loop: Too many levels of symbolic links",
+            shell(
+                "shell-loop",
+                "cat /tmp/boneli-oyVlV3/a",
+                "cat: /tmp/boneli-oyVlV3/a: Too many levels of symbolic links",
+                1,
+                17,
+            ),
+        ),
+        (
+            "dash running a file without its exec bit: Permission denied",
+            shell(
+                "shell-not-executable",
+                "/tmp/boneli-OoHkdB/tool",
+                "/bin/sh: 1: /tmp/boneli-OoHkdB/tool: Permission denied",
+                126,
+                16,
+            ),
+        ),
+        (
+            "GNU ln of a folder: hard link not allowed for directory",
+            shell(
+                "shell-link-dir",
+                &format!("ln {here} {dir}boneli-link"),
+                &format!("ln: {here}: hard link not allowed for directory"),
+                1,
+                14,
+            ),
+        ),
+        (
+            "busybox reading a missing fixture: no such file",
+            shell(
+                "shell-busybox-missing",
+                "cat < boneli-absent.txt",
+                "sh: can't open boneli-absent.txt: no such file",
+                1,
+                14,
+            ),
+        ),
+        (
+            "busybox writing into a missing folder: nonexistent directory",
+            shell(
+                "shell-busybox-redirect",
+                "echo 2 > boneli-absent/out",
+                "sh: can't create boneli-absent/out: nonexistent directory",
+                1,
+                14,
+            ),
+        ),
+        (
+            "musl cat through a link loop: Symbolic link loop",
+            shell(
+                "shell-musl-loop",
+                "cat /tmp/boneli-oyVlV3/a",
+                "cat: can't open '/tmp/boneli-oyVlV3/a': Symbolic link loop",
+                1,
+                17,
+            ),
+        ),
+        (
+            "busybox ln of a folder: Operation not permitted",
+            shell(
+                "shell-busybox-link-dir",
+                &format!("ln {here} {dir}boneli-link"),
+                &format!("ln: {dir}boneli-link: Operation not permitted"),
+                1,
+                14,
+            ),
+        ),
+    ]
+}
+
+/// The child's error of a missing fixture caught by a matcher or an
+/// `assert`: vitest's `.not.toThrow()` (its message cut short before the
+/// child's words), jest's `.not.toThrow()` and Node's
+/// `assert.doesNotThrow`, then the error thrown under jest and Node.
+fn shell_error_other_runners() -> Vec<(&'static str, CaseFailure)> {
+    let (_, frame) = FS_SCRATCH;
+    let child = "Command failed: cat boneli-absent.txt\ncat: boneli-absent.txt: No such file or \
+                 directory\n";
+    let unwanted = format!("Got unwanted exception.\nActual message: \"{child}\"");
+    vec![
+        (
+            "vitest: not.toThrow",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected [Function] to not throw an error but 'Error: Command failed: cat \
+                     boneli-abs\u{2026}' was thrown",
+                ),
+                &format!(
+                    "\nAssertionError: expected [Function] to not throw an error but 'Error: \
+                     Command failed: cat boneli-abs\u{2026}' was thrown\n\n- \
+                     Expected:\nundefined\n\n+ Received:\n\"Error: {child}\"\n\n \u{276f} \
+                     {frame}shell-not-to-throw.test.ts:14:49\n            "
+                ),
+            ),
+        ),
+        (
+            "jest: not.toThrow",
+            jest_failure(&format!(
+                "Error: expect(received).not.toThrow()\n\nError name:    \"Error\"\nError \
+                 message: \"{child}\"\n\n      3 | describe(\"shape\", () => {{\n      4 |   \
+                 test(\"cats a fixture the base lacks inside not.toThrow\", () => {{\n    > 5 \
+                 |     expect(() => execSync(\"cat boneli-absent.txt\", {{ cwd: __dirname, \
+                 stdio: \"pipe\" }})).not.toThrow();\n        |                  ^\n      6 |   \
+                 }});\n      7 | }});\n      8 |\n\n      at \
+                 scratch/shell-not-to-throw.test.js:5:18"
+            )),
+        ),
+        (
+            "Node: assert.doesNotThrow",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Got unwanted exception.Actual message: &quot;Command failed: cat \
+                     boneli-absent.txtcat: boneli-absent.txt: No such file or directory&quot;",
+                ),
+                &format!(
+                    "\n[Error [ERR_TEST_FAILURE]: {unwanted}] {{\n  code: 'ERR_TEST_FAILURE',\n  \
+                     failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: \
+                     Got unwanted exception.\n  Actual message: \"{child}\"\n      at \
+                     TestContext.<anonymous> \
+                     (/workspace/scratch/shell-does-not-throw.test.js:6:10) {{\n    \
+                     generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: Error: \
+                     {child}\n        at genericNodeError (node:internal/errors:983:15)\n  \
+                     }}\n}}\n\t\t"
+                ),
+            ),
+        ),
+        (
+            "jest: thrown inside the case",
+            jest_failure(&format!(
+                "Error: {child}\n    at genericNodeError (node:internal/errors:983:15)\n    at \
+                 Object.<anonymous> (/workspace/scratch/shell-thrown.test.js:5:12)"
+            )),
+        ),
+        (
+            "Node: thrown inside the case",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Command failed: cat boneli-absent.txtcat: boneli-absent.txt: No such file \
+                     or directory",
+                ),
+                &format!(
+                    "\n[Error [ERR_TEST_FAILURE]: {child}] {{\n  code: 'ERR_TEST_FAILURE',\n  \
+                     failureType: 'testCodeFailure',\n  cause: Error: {child}\n      at \
+                     genericNodeError (node:internal/errors:983:15)\n      at \
+                     TestContext.<anonymous> (/workspace/scratch/shell-thrown.test.js:6:22) \
+                     {{\n    status: 1,\n    signal: null\n  }}\n}}\n\t\t"
+                ),
+            ),
+        ),
+    ]
+}
+
+/// #374, review run 1: a missing fixture, a missing script or tool, a
+/// file without its exec bit and every other tree difference of the rule,
+/// met by a child process, reads "other" by the child's words alone, so
+/// its file is `Errored`, and R and C that hold it judge no fix even when
+/// A and A' pass: a fix made of the test and the file no longer passes.
+#[test]
+fn shell_error_is_no_assertion() {
+    let p = rel(REPRO);
+    let passed = report(
+        ExitStatus::Code(0),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+        ],
+    );
+    for (what, failure) in vitest_shell_errors() {
+        assert!(
+            !SYSTEM_ERROR_CODES
+                .iter()
+                .any(|code| failure.text.contains(code)),
+            "{what}: holds a code"
+        );
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        let r = one_failure(failure);
+        assert_eq!(file_status(&r, &p), TestStatus::Errored, "{what}");
+        assert_eq!(
+            fix_status(&r, &r, FixRuns::Ran(&passed, &passed), &p),
+            TestStatus::Unknown,
+            "{what}"
+        );
+    }
+}
+
+/// #374, review run 1: each word of [`SYSTEM_ERROR_PHRASES`] reads "other"
+/// on its own: every vector of [`vitest_shell_errors`] holds exactly one,
+/// and every word is held by one of them, in its message and its text.
+/// Every word ends with a word byte, which the whole-word check assumes.
+#[test]
+fn every_shell_word_is_measured() {
+    let vectors = vitest_shell_errors();
+    for word in SYSTEM_ERROR_PHRASES {
+        assert!(
+            word.bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "{word:?}: ends with no word byte"
+        );
+        assert!(
+            vectors.iter().any(|(_, f)| f.text.contains(word)
+                && f.message.as_deref().is_some_and(|m| m.contains(word))),
+            "{word:?}: no vector"
+        );
+    }
+    for (what, failure) in &vectors {
+        let held: Vec<&str> = SYSTEM_ERROR_PHRASES
+            .into_iter()
+            .filter(|w| failure.text.contains(w))
+            .collect();
+        assert_eq!(held.len(), 1, "{what}: {held:?}");
+    }
+}
+
+/// #374, review run 1: the child's words count for every runner and when
+/// a matcher or an `assert` caught the error: vitest's `.not.toThrow()`
+/// (the words in the text only, past vitest's cut), jest's `.not.toThrow()`
+/// (no message attribute) and Node's `assert.doesNotThrow` (its message
+/// attribute with the line breaks gone) were assertions; the thrown forms
+/// under jest and Node were "other" already and stay so.
+#[test]
+fn shell_error_for_every_runner() {
+    let file = rel(REPRO);
+    for (what, failure) in shell_error_other_runners() {
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        assert_eq!(
+            file_status(&one_failure(failure), &file),
+            TestStatus::Errored,
+            "{what}"
+        );
+    }
+}
+
+/// #374, review run 1: the child's words count in the message or in the
+/// text, as a code does: past vitest's cut they are in the text only, and
+/// a word only in the message attribute (no such report measured) reads
+/// "other" as well.
+#[test]
+fn shell_word_reads_message_and_text() {
+    let in_message = failure(
+        Some("Error"),
+        Some("Command failed: ./tool.sh /bin/sh: 1: ./tool.sh: Permission denied "),
+        "\nError: Command failed: ./tool.sh\n \u{276f} t/x.test.ts:3:9\n",
+    );
+    assert_eq!(failure_ended(&in_message), Ended::Other, "the message only");
+    let in_text = failure(
+        Some("AssertionError"),
+        Some(
+            "expected [Function] to not throw an error but 'Error: Command failed: ./to\u{2026}' was thrown",
+        ),
+        "\nAssertionError: expected [Function] to not throw an error\n\n+ Received:\n\"Error: \
+         Command failed: ./tool.sh\n/bin/sh: 1: ./tool.sh: Permission denied\n\"\n",
+    );
+    assert_eq!(failure_ended(&in_text), Ended::Other, "the text only");
+}
+
+/// #374, review run 1: a word of [`SYSTEM_ERROR_PHRASES`] counts as a
+/// whole word, case and all, as a code does: not glued to a word byte at
+/// an edge that is a word byte. `: not found` starts with `:`, so any byte
+/// may come before it (dash's `./tool: not found`). A product's own `not
+/// found` without the colon stays an assertion (the measured control).
+#[test]
+fn shell_word_is_a_whole_word() {
+    let with = |text: &str| failure(Some("AssertionError"), Some("expected 1 to be 2"), text);
+    for text in [
+        "No such file",
+        "x: No such file or directory",
+        "sh: 1: ./tool.sh: not found",
+        "tool.sh: not found\n",
+        "x\u{e9}Permission denied",
+        "(File exists)",
+        "'Is a directory'",
+        "can't cd to dir",
+    ] {
+        assert_eq!(failure_ended(&with(text)), Ended::Other, "{text:?}");
+    }
+    for text in [
+        "XNo such file",
+        "No such filesystem",
+        "No_such file",
+        "NO SUCH FILE",
+        "tool.sh: not founder",
+        "tool.sh:not found",
+        "Booking not found",
+        "Permission denied_x",
+        "permission denied",
+        "Filexists",
+        "commandnot found",
+        "can't cd tour",
+    ] {
+        assert_eq!(failure_ended(&with(text)), Ended::Assertion, "{text:?}");
+    }
+    let product = vitest_caught(
+        "expected 'Booking not found' to be 'y' // Object.is equality",
+        "\n\nExpected: \"y\"\nReceived: \"Booking not found\"\n",
+        "not-found-word.test.ts:14:31",
+    );
+    assert_eq!(failure_ended(&product), Ended::Assertion, "the control");
+}
+
+/// #374, review run 1: a false refusal the words accept, which fails
+/// closed: a product message holding one, compared by a failed matcher
+/// (`expect(message).toBe("Permission denied")`), reads "other". 0 such
+/// tests in ADR-109 D4's corpus.
+#[test]
+fn shell_word_in_a_value_is_refused() {
+    let value = vitest_caught(
+        "expected 'Forbidden' to be 'Permission denied' // Object.is equality",
+        "\n\nExpected: \"Permission denied\"\nReceived: \"Forbidden\"\n",
+        "word-value.test.ts:14:22",
+    );
+    assert_eq!(failure_ended(&value), Ended::Other);
+    assert_eq!(
+        file_status(&one_failure(value), &rel(REPRO)),
+        TestStatus::Errored
+    );
+}
+
+// #374, review run 2: a child whose standard error never reaches the
+// error. With `stdio: "inherit"` the child writes to the runner's own
+// stream, with `2>&1` and no `encoding` its words are in a `stdout` that
+// vitest writes as `'<Buffer(44) ...>'`, and with standard error ignored
+// they are gone, so Node's `Command failed: <command>` is all the report
+// holds (ADR-109, D3). The vectors are real ones, as the reader gives
+// them, from the reports of vitest 4.1.8 on node:22 and 4.1.12 on node:24
+// (the same in both), jest 29.7.0 and Node 22.23.4's runner on node:22,
+// each run on a shape file in a container with no network; paths are
+// rewritten to Documenso's scratch folder in the pod and the fixtures'
+// `scratch/`, stacks are cut as above.
+
+/// vitest: a child that failed with `status` and with its standard error
+/// kept out of the error, thrown inside the case; `output` is what vitest
+/// serializes for the child's three streams.
+fn vitest_child(command: &str, status: u8, output: [&str; 3], at: &str) -> CaseFailure {
+    let [stdin, stdout, stderr] = output;
+    vitest_thrown(
+        &format!("Command failed: {command}"),
+        at,
+        &format!(
+            "status: {status}, signal: null, output: [ {stdin}, {stdout}, {stderr} ], pid: 34, \
+             stdout: {stdout}, stderr: {stderr}"
+        ),
+    )
+}
+
+/// The child failures of review run 2 under every runner, none holding a
+/// code or a word of the rule: vitest's thrown forms (standard error
+/// inherited, merged into `stdout`, ignored, and a script run by `sh`
+/// with it inherited), the same caught by `.not.toThrow()` (merged and
+/// inherited), by `toThrow("Invalid")` and by `.resolves` around `exec`;
+/// jest's `.not.toThrow()`, `toThrow` and `.resolves`; Node's
+/// `assert.doesNotThrow` and `assert.throws`.
+fn child_failed_errors() -> Vec<(&'static str, CaseFailure)> {
+    let (_, frame) = FS_SCRATCH;
+    let merged = "cat boneli-absent.txt 2>&1";
+    let unwanted = |command: &str| {
+        let actual =
+            format!("Got unwanted exception.\nActual message: \"Command failed: {command}\"");
+        failure(
+            Some("testCodeFailure"),
+            Some(&format!(
+                "Got unwanted exception.Actual message: &quot;Command failed: {command}&quot;"
+            )),
+            &format!(
+                "\n[Error [ERR_TEST_FAILURE]: {actual}] {{\n  code: 'ERR_TEST_FAILURE',\n  \
+                 failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: Got \
+                 unwanted exception.\n  Actual message: \"Command failed: {command}\"\n      at \
+                 TestContext.<anonymous> (/workspace/scratch/child-does-not-throw.test.js:6:10) \
+                 {{\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: Error: \
+                 Command failed: {command}\n        at genericNodeError \
+                 (node:internal/errors:983:15)\n  }}\n}}\n\t\t"
+            ),
+        )
+    };
+    vec![
+        (
+            "vitest: standard error inherited",
+            vitest_child(
+                "cat boneli-absent.txt",
+                1,
+                ["null", "null", "null"],
+                "child-inherit.test.ts:14:10",
+            ),
+        ),
+        (
+            "vitest: standard error merged into stdout, no encoding",
+            vitest_child(
+                merged,
+                1,
+                ["null", "'<Buffer(44) ...>'", "'<Buffer(0) ...>'"],
+                "child-merged.test.ts:14:10",
+            ),
+        ),
+        (
+            "vitest: standard error ignored",
+            vitest_child(
+                "cat boneli-absent.txt",
+                1,
+                ["null", "'<Buffer(0) ...>'", "null"],
+                "child-ignored.test.ts:14:10",
+            ),
+        ),
+        (
+            "vitest: a script run by sh, standard error inherited",
+            vitest_child(
+                "sh ./boneli-absent.sh",
+                2,
+                ["null", "null", "null"],
+                "child-sh-inherit.test.ts:14:3",
+            ),
+        ),
+        (
+            "vitest: not.toThrow, merged",
+            vitest_caught(
+                "expected [Function] to not throw an error but 'Error: Command failed: cat \
+                 boneli-abs\u{2026}' was thrown",
+                &format!(
+                    "\n\n- Expected:\nundefined\n\n+ Received:\n\"Error: Command failed: \
+                     {merged}\"\n"
+                ),
+                "child-not-to-throw.test.ts:14:49",
+            ),
+        ),
+        (
+            "vitest: not.toThrow, inherited",
+            vitest_caught(
+                "expected [Function] to not throw an error but 'Error: Command failed: cat \
+                 boneli-abs\u{2026}' was thrown",
+                "\n\n- Expected:\nundefined\n\n+ Received:\n\"Error: Command failed: cat \
+                 boneli-absent.txt\"\n",
+                "child-not-to-throw-inherit.test.ts:14:49",
+            ),
+        ),
+        (
+            "vitest: toThrow(\"Invalid\"), inherited",
+            vitest_caught(
+                "expected [Function] to throw error including 'Invalid' but got 'Command \
+                 failed: cat boneli-absent.txt'",
+                "\n\nExpected: \"Invalid\"\nReceived: \"Command failed: cat \
+                 boneli-absent.txt\"\n",
+                "child-to-throw.test.ts:14:49",
+            ),
+        ),
+        (
+            "vitest: resolves around exec, merged",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "promise rejected \"Error: Command failed: cat boneli-absent.txt 2>\u{2026} \
+                     { \u{2026}(6) }\" instead of resolving",
+                ),
+                &format!(
+                    "\nAssertionError: promise rejected \"Error: Command failed: cat \
+                     boneli-absent.txt 2>\u{2026} {{ \u{2026}(6) }}\" instead of resolving\n \
+                     \u{276f} {frame}child-resolves.test.ts:14:49\n\nCaused by: Error: Command \
+                     failed: {merged}\n\n{}\nSerialized Error: {{ code: 1, killed: false, \
+                     signal: null, cmd: '{merged}' }}\n            ",
+                    vitest_rule()
+                ),
+            ),
+        ),
+        (
+            "jest: not.toThrow, inherited",
+            jest_failure(
+                "Error: expect(received).not.toThrow()\n\nError name:    \"Error\"\nError \
+                 message: \"Command failed: cat boneli-absent.txt\"\n\n      4 |   test(\"cats \
+                 a fixture the base lacks inside not.toThrow\", () => {\n    > 5 |     \
+                 expect(() => execSync(\"cat boneli-absent.txt\", { cwd: __dirname, stdio: \
+                 \"inherit\" })).not.toThrow();\n        |                  ^\n\n      at \
+                 scratch/child-not-to-throw.test.js:5:18",
+            ),
+        ),
+        (
+            "jest: toThrow, inherited",
+            jest_failure(
+                "Error: expect(received).toThrow(expected)\n\nExpected substring: \
+                 \"Invalid\"\nReceived message:   \"Command failed: cat boneli-absent.txt\"\n\n \
+                 at scratch/child-to-throw.test.js:5:18",
+            ),
+        ),
+        (
+            "jest: resolves around exec, merged",
+            jest_failure(&format!(
+                "Error: expect(received).resolves.toBeDefined()\n\nReceived promise rejected \
+                 instead of resolved\nRejected to value: [Error: Command failed: {merged}\n]\n\n \
+                 at scratch/child-resolves.test.js:5:18"
+            )),
+        ),
+        (
+            "Node: assert.doesNotThrow, inherited",
+            unwanted("cat boneli-absent.txt"),
+        ),
+        ("Node: assert.doesNotThrow, merged", unwanted(merged)),
+        (
+            "Node: assert.throws, inherited",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "The input did not match the regular expression /Invalid/. Input:'Error: \
+                     Command failed: cat boneli-absent.txt'",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: The input did not match the regular expression \
+                 /Invalid/. Input:\n\n'Error: Command failed: cat boneli-absent.txt'\n] {\n  \
+                 code: 'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: \
+                 AssertionError [ERR_ASSERTION]: The input did not match the regular expression \
+                 /Invalid/. Input:\n  \n  'Error: Command failed: cat boneli-absent.txt'\n  \n    \
+                 generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: Error: Command \
+                 failed: cat boneli-absent.txt\n    expected: /Invalid/,\n    operator: \
+                 'throws'\n  }\n}\n\t\t",
+            ),
+        ),
+    ]
+}
+
+/// #374, review run 2: a child's error whose standard error never reached
+/// it holds no code and no word of the rule, only Node's prefix; it reads
+/// "other" under every runner, thrown or caught, so its file is `Errored`,
+/// and R and C that hold it judge no fix even when A and A' pass: a fix
+/// made of the test and the fixture or the script no longer passes.
+#[test]
+fn child_failed_without_its_words_is_no_assertion() {
+    let p = rel(REPRO);
+    let passed = report(
+        ExitStatus::Code(0),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+        ],
+    );
+    for (what, failure) in child_failed_errors() {
+        let held = |s: &str| {
+            failure.text.contains(s) || failure.message.as_deref().is_some_and(|m| m.contains(s))
+        };
+        assert!(
+            !SYSTEM_ERROR_CODES
+                .iter()
+                .chain(SYSTEM_ERROR_PHRASES.iter())
+                .any(|w| held(w)),
+            "{what}: holds a code or a word"
+        );
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        let r = one_failure(failure);
+        assert_eq!(file_status(&r, &p), TestStatus::Errored, "{what}");
+        assert_eq!(
+            fix_status(&r, &r, FixRuns::Ran(&passed, &passed), &p),
+            TestStatus::Unknown,
+            "{what}"
+        );
+    }
+}
+
+/// #374, review runs 2 and 3: Node's prefix counts where Node's message
+/// starts: at the start of the message or the text, after `Error: ` (the
+/// error's name, also inside `[Error: ` and `cause: Error: `), after a
+/// quote that opens a matcher's or an `assert`'s value, whatever comes
+/// before the quote, and after `: ` or a line break, where a test's own
+/// helper puts it (review run 3). Anywhere else, inside a sentence with no
+/// colon before it, after another error's name, in another case or
+/// without its colon and space it stays an assertion: a product's
+/// `Command failed for 2 workspace(s)` and execa's `Command failed with
+/// exit code 1: ` are not Node's prefix.
+#[test]
+fn child_failed_prefix_is_anchored() {
+    let with = |text: &str| failure(Some("AssertionError"), Some("expected 1 to be 2"), text);
+    for text in [
+        "Command failed: cat x",
+        "\nError: Command failed: cat x",
+        "x Error: Command failed: cat x",
+        "[Error: Command failed: cat x\n]",
+        "cause: Error: Command failed: cat x",
+        "'Command failed: cat x'",
+        "Received: \"Command failed: cat x\"",
+        "Input:'Error: Command failed: cat x'",
+        "got'Command failed: cat x'",
+        "got\"Command failed: cat x\"",
+        "\nCommand failed: cat x",
+        "setup\nCommand failed: cat x",
+        "\r\nCommand failed: cat x",
+        "x: Command failed: cat x",
+        "fixture step failed: Command failed: cat x",
+        "'fixture step failed: Command failed: cat x'",
+        "error: Command failed: cat x",
+        "ERROR: Command failed: cat x",
+        "Error: x: Command failed: cat x",
+        "AssertionError: x: Command failed: cat x",
+        "x : Command failed: cat x",
+    ] {
+        assert_eq!(failure_ended(&with(text)), Ended::Other, "{text:?}");
+    }
+    for text in [
+        "Deploy Command failed: cat x",
+        "XCommand failed: cat x",
+        "AssertionError: Command failed: cat x",
+        "TypeError: Command failed: cat x",
+        "\nAssertionError: Command failed: cat x",
+        "x: AssertionError: Command failed: cat x",
+        "xError: Command failed: cat x",
+        "_Error: Command failed: cat x",
+        "x:Command failed: cat x",
+        "x;Command failed: cat x",
+        "Error:Command failed: cat x",
+        "Error:  Command failed: cat x",
+        "`Command failed: cat x`",
+        "(Command failed: cat x)",
+        "command failed: cat x",
+        "COMMAND FAILED: cat x",
+        "'Command failed:cat x'",
+        "'Command failed : cat x'",
+        "'Command failed for 2 workspace(s)'",
+        "Command failed for 2 workspace(s). See the workspace errors above.",
+        "Command failed with exit code 1: cat x",
+        "'Command failed'",
+        "Command failed",
+    ] {
+        assert_eq!(failure_ended(&with(text)), Ended::Assertion, "{text:?}");
+    }
+}
+
+/// #374, review run 2: the prefix counts in the message or in the text:
+/// past vitest's cut only the text may keep it, and jest has no message.
+#[test]
+fn child_failed_reads_message_and_text() {
+    let in_message = failure(
+        Some("Error"),
+        Some("Command failed: cat boneli-absent.txt"),
+        "\n \u{276f} t/x.test.ts:3:9\n",
+    );
+    assert_eq!(failure_ended(&in_message), Ended::Other, "the message only");
+    let in_text = failure(
+        Some("AssertionError"),
+        Some("expected [Function] to not throw an error"),
+        "\n\n+ Received:\n\"Error: Command failed: cat boneli-absent.txt\"\n",
+    );
+    assert_eq!(failure_ended(&in_text), Ended::Other, "the text only");
+}
+
+// #374, review run 3: a test's own helper that puts Node's message inside
+// a sentence of its own, the ordinary rethrow with context
+// (`` throw new Error(`fixture step failed: ${e.message}`) ``) or a header
+// line before it (`` `setup\n${e.message}` ``), with the child's standard
+// error inherited. The prefix then follows `: ` or a line break. The
+// vectors are real ones, as the reader gives them, from the report of
+// vitest 4.1.12 on node:24 (no network, `CI=true`); stacks as vitest
+// writes them.
+
+/// The four wrapped forms of review run 3: thrown, inside
+/// `.not.toThrow()` (a script the base lacks), as a header line, and
+/// inside Node's `assert.doesNotThrow`.
+fn child_wrapped_errors() -> Vec<(&'static str, CaseFailure)> {
+    vec![
+        (
+            "a wrapped rethrow, thrown",
+            failure(
+                Some("Error"),
+                Some("fixture step failed: Command failed: cat fixture.txt"),
+                "\nError: fixture step failed: Command failed: cat fixture.txt\n \u{276f} run \
+                 t/wrap.test.js:9:21\n \u{276f} t/wrap.test.js:15:36\n            ",
+            ),
+        ),
+        (
+            "a wrapped rethrow inside not.toThrow",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected [Function] to not throw an error but 'Error: fixture step failed: \
+                     Command f\u{2026}' was thrown",
+                ),
+                "\nAssertionError: expected [Function] to not throw an error but 'Error: fixture \
+                 step failed: Command f\u{2026}' was thrown\n\n- Expected:\nundefined\n\n+ \
+                 Received:\n\"Error: fixture step failed: Command failed: sh ./gen.sh\"\n\n \
+                 \u{276f} t/wrap.test.js:34:80\n            ",
+            ),
+        ),
+        (
+            "a header line before Node's message, thrown",
+            failure(
+                Some("Error"),
+                Some("setup Command failed: cat fixture.txt"),
+                "\nError: setup\nCommand failed: cat fixture.txt\n \u{276f} \
+                 t/wrap.test.js:48:21\n            ",
+            ),
+        ),
+        (
+            "a wrapped rethrow inside assert.doesNotThrow",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "Got unwanted exception. Actual message: \"fixture step failed: Command \
+                     failed: cat fixture.txt\"",
+                ),
+                "\nAssertionError: Got unwanted exception.\nActual message: \"fixture step \
+                 failed: Command failed: cat fixture.txt\"\n\nsimple\n\n \u{276f} \
+                 t/wrap.test.js:55:49\n            ",
+            ),
+        ),
+    ]
+}
+
+/// #374, review run 3: Node's message inside a helper's own sentence holds
+/// no code and no word of the rule, only the prefix after `: ` or a line
+/// break; it reads "other", so its file is `Errored`, and R and C that hold
+/// it judge no fix even when A and A' pass: a fix of the test plus the
+/// fixture or the script no longer passes.
+#[test]
+fn child_failed_inside_a_sentence_is_no_assertion() {
+    let p = rel(REPRO);
+    let passed = report(
+        ExitStatus::Code(0),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+        ],
+    );
+    for (what, failure) in child_wrapped_errors() {
+        let held = |s: &str| {
+            failure.text.contains(s) || failure.message.as_deref().is_some_and(|m| m.contains(s))
+        };
+        assert!(
+            !SYSTEM_ERROR_CODES
+                .iter()
+                .chain(SYSTEM_ERROR_PHRASES.iter())
+                .any(|w| held(w)),
+            "{what}: holds a code or a word"
+        );
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        let r = one_failure(failure);
+        assert_eq!(file_status(&r, &p), TestStatus::Errored, "{what}");
+        assert_eq!(
+            fix_status(&r, &r, FixRuns::Ran(&passed, &passed), &p),
+            TestStatus::Unknown,
+            "{what}"
+        );
+    }
+}
+
+/// #374, review run 2, measured controls: a product's sentences that hold
+/// the words without Node's form stay assertions under vitest, the
+/// reviewer's run 2 vectors aside (`Deploy Command failed: x` as a value,
+/// a product's `Command failed for 2 workspace(s)` that `toThrow`
+/// expected with another count, and a thrown error in execa's form, whose
+/// prefix is not read: ADR-109 D5). A value that starts with the prefix
+/// reads "other", failing closed: 0 such tests in D4's corpus.
+#[test]
+fn child_failed_controls() {
+    let file = rel(REPRO);
+    for (what, control) in [
+        (
+            "a value with the words inside it",
+            vitest_caught(
+                "expected 'Deploy Command failed: x' to be 'y' // Object.is equality",
+                "\n\nExpected: \"y\"\nReceived: \"Deploy Command failed: x\"\n",
+                "prefix-mid-value.test.ts:14:62",
+            ),
+        ),
+        (
+            "a product's count of failed workspaces",
+            vitest_caught(
+                "expected [Function] to throw error including 'Command failed for 3' but got \
+                 'Command failed for 2 workspace(s)'",
+                "\n\nExpected: \"Command failed for 3\"\nReceived: \"Command failed for 2 \
+                 workspace(s)\"\n",
+                "prefix-for.test.ts:14:105",
+            ),
+        ),
+        (
+            "execa's form, thrown",
+            failure(
+                Some("Error"),
+                Some("Command failed with exit code 1: cat fixture.txt"),
+                "\nError: Command failed with exit code 1: cat fixture.txt\n \u{276f} \
+                 child.test.js:20:38\n            ",
+            ),
+        ),
+    ] {
+        assert_eq!(failure_ended(&control), Ended::Assertion, "{what}");
+        assert_eq!(
+            file_status(&one_failure(control), &file),
+            TestStatus::FailedOnAssertion,
+            "{what}"
+        );
+    }
+    let value = vitest_caught(
+        "expected 'Command failed: x' to be 'y' // Object.is equality",
+        "\n\nExpected: \"y\"\nReceived: \"Command failed: x\"\n",
+        "prefix-value.test.ts:14:62",
+    );
+    assert_eq!(failure_ended(&value), Ended::Other);
 }
 
 /// The fix gate's agreement reads jest's failures by how they ended
