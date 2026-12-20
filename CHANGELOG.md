@@ -3362,7 +3362,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   ADR-106 D6: T11's largest job pod peaks over four `oci-acceptance`
   runs, 198,483,968 bytes × 1.5 rounded up to 64 MiB, and 2 × 34
   processes). `docs/cli.md` has the stages and
-  the M0 demo's operator steps, bounded at 1 USD.
+  the M0 demo's operator steps, bounded at 1 USD. Accepted after the
+  operator's live runs on Documenso; the documented configuration takes
+  `max_turns` 30, since the triage took 9 to 11 turns there.
 - `boneli_private_dir::read_secret_file` (ADR-106 D4): the one copy of
   the secret file rules (absolute, no symlink, regular, the runner's
   uid, 0600 or 0400, `lstat`/`fstat` agreeing, size bounds, one trailing
