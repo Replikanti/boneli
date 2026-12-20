@@ -206,8 +206,8 @@
    "state": "pr-review",
    "owner": "0080c58f",
    "pr": 311,
-   "note": "PR C #395: review run 2 (5 new findings) in fix round 2. Then review run 3 (last), QA on the final head, merge. Then rows 1-2 (laptop, performance mode).",
-   "updated_at": "2026-12-20T18:26:03+00:00",
+   "note": "PR C #395: fix round 2 pushed (618f0a6d). Review run 3 (last) and final QA running, then merge on green CI. Then rows 1-2 (laptop, performance mode).",
+   "updated_at": "2026-12-20T19:30:42+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4206,14 +4206,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T16:32:46+00:00",
-   "issue": 375,
-   "from": "ready",
-   "to": "claimed",
-   "by": "a33e5866",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-19T16:36:19+00:00",
    "issue": 374,
    "from": "implementing",
@@ -4604,6 +4596,14 @@
    "to": "implementing",
    "by": "cd2ea30c",
    "note": "PR 5 #369 + docs #399 merged, ADR-106 accepted; PR 6 image policy in implementation; then PR 7 release"
+  },
+  {
+   "at": "2026-12-20T19:30:42+00:00",
+   "issue": 15,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "0080c58f",
+   "note": "PR C #395: fix round 2 pushed (618f0a6d). Review run 3 (last) and final QA running, then merge on green CI. Then rows 1-2 (laptop, performance mode)."
   }
  ],
  "open": [
@@ -4641,7 +4641,7 @@
   398
  ],
  "xopen": [],
- "updated_at": "2026-12-20T18:51:42+00:00",
+ "updated_at": "2026-12-20T19:30:42+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
