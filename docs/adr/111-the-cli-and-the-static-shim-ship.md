@@ -1,6 +1,7 @@
 # ADR-111: The CLI and the static shim ship
 
-- Status: proposed
+- Status: accepted (2026-12-20, after the draft-release rehearsal of
+  #32 part 7, run 50690038041)
 - Date: 2026-12-20
 
 Amends ADR-019: D3 (musl, rejected there, now ships the shim), D4 (the
@@ -177,8 +178,23 @@ on a sandbox host takes one small file.
 
 ### D5. Timeouts
 
-To be measured on the dry run of this PR (ADR-019 D7: three times the
-slower leg, rounded up).
+ADR-019 D7's rule, three times the slower leg of the dry run, rounded up
+to whole minutes, measured again on the dispatch of this PR (run
+50690038041, Record), cold, from the job's start to its end:
+
+- `build`: x86_64 8 min 45 s, aarch64 7 min 30 s, so **27 minutes**. The
+  growth is the workspace, not the CLI: `cargo test --workspace --locked`
+  alone took 7 min 38 s on x86_64 (10,320 tests passed over both legs),
+  already more than ADR-019's 7 minutes, which `main` would have hit on
+  its next tag; the release build of the CLI and the egress took 57 s.
+- `build-musl`: x86_64 31 s, aarch64 40 s, so **2 minutes**: the shim's
+  graph is `boneli-sys`, `boneli-app` and `libc` (build 11 and 16 s), and
+  the static check compiles one test target (6 and 9 s).
+
+A too-tight bound costs a re-run before `publish`, as in ADR-019 D7; a
+PR that adds a package to either list runs the dry run and gives the new
+measurement. `publish` and `rehearsal` keep their 10-minute hang bound;
+the rehearsal took 17 s with eight assets.
 
 ### D6. The rehearsal on any branch
 
@@ -237,4 +253,46 @@ assets with them, so the eight-file rule of D4 runs before any tag does.
 
 ## Record
 
-To be filled from the dry run of this PR.
+The dispatch of `release.yml` on this PR's branch at `f1bf7dcb`, run
+[50690038041](https://github.com/Replikanti/boneli/actions/runs/50690038041),
+2026-12-20, green: both `build` legs, both `build-musl` legs and the
+`rehearsal`; `publish` skipped. Afterwards the repository had no release
+and no `rehearsal-*` tag.
+
+| Job | Start to end | Steps |
+|---|---|---|
+| build (x86_64) | 8 min 45 s | test 458 s, build 57 s, notices 1 s, package 1 s |
+| build (aarch64) | 7 min 30 s | test 410 s, build 27 s, notices 1 s, package 1 s |
+| build (x86_64, musl) | 31 s | build 11 s, static check 6 s, notices 1 s |
+| build (aarch64, musl) | 40 s | build 16 s, static check 9 s, notices 1 s |
+| rehearsal | 17 s | eight assets listed, downloaded, `sha256sum -c` OK |
+
+- Toolchain on every leg: `rustc 1.100.1 (20ddd0171 2026-11-25)`,
+  commit-hash `20ddd01716a87c0fcf06ae4752d85a4abc15bcdf`, LLVM 23.1.5; the
+  notices step found musl `1.2.5` in the self-contained `libc.a` of both
+  musl targets.
+
+The archives hold one directory `boneli-dev-f1bf7dcb…-linux-<arch>[-musl]/`,
+every entry owner 0/0, the binaries 0755 and the rest 0644, each with
+`LICENSE` (11,358 B):
+
+| Archive | Binaries (bytes) | `THIRD-PARTY-NOTICES.txt` | Crates |
+|---|---|---|---|
+| x86_64 | `boneli` 8,547,832, `boneli-egress` 753,248 | 1,866,190 B | 31 |
+| aarch64 | `boneli` 7,865,840, `boneli-egress` 763,840 | 1,878,423 B | 32 |
+| x86_64-musl | `boneli-shim` 788,176 | 1,547,801 B | 1 (`libc`) and musl 1.2.5 |
+| aarch64-musl | `boneli-shim` 801,736 | 1,547,803 B | 1 (`libc`) and musl 1.2.5 |
+
+- The highest glibc symbol version of `boneli` and `boneli-egress` is
+  `GLIBC_2.34` on both architectures, under the 2.35 floor of ADR-019 D3.
+- The static check reported `1 passed` and named each leg's
+  `boneli-shim` static (no program interpreter, no `DT_NEEDED`).
+- On the development host (Fedora, Rust 1.98.0): the x86_64 shim built in
+  52 s, `binary::shim_binary_is_static` passed on it, and its symbol table
+  holds `__libc_start_main` from musl and 22 libunwind symbols (D3).
+  `sh tools/test-release.sh`: 43 cases passed. Each new case failed on
+  `main`'s scripts before the change (7 of 43 failed there), except
+  `gnu_notices_never_carry_it`, which pins what `main` already did. Four
+  hand-applied mutants (the hash check removed, the version check
+  removed, the musl list unchecked, `continue-on-error` on the static
+  check) each failed exactly the case written for it.

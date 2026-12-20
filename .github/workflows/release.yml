@@ -41,8 +41,11 @@ jobs:
   build:
     name: build (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
-    # Provisional for the dry run of #32, which measures it (ADR-111, D5).
-    timeout-minutes: 30
+    # 3 x the slower leg of the dry run of #32 (x86_64, 8 min 45 s, cold:
+    # no build cache; the workspace tests alone 7 min 38 s), rounded up
+    # (ADR-019 D7, ADR-111 D5). Re-measure on the dry run of a PR that adds
+    # a package to a release list.
+    timeout-minutes: 27
     strategy:
       fail-fast: false
       matrix:
@@ -137,8 +140,9 @@ jobs:
   build-musl:
     name: build (${{ matrix.arch }}, musl)
     runs-on: ${{ matrix.runner }}
-    # Provisional for the dry run of #32, which measures it (ADR-111, D5).
-    timeout-minutes: 30
+    # 3 x the slower leg of the dry run of #32 (aarch64, 40 s, cold),
+    # rounded up (ADR-111, D5).
+    timeout-minutes: 2
     strategy:
       fail-fast: false
       matrix:
