@@ -1,21 +1,24 @@
 //! The fix gate's observations (ADR-065, D7; ADR-074; ADR-002 D2;
 //! `docs/ARCHITECTURE.md`, "Debugging line", step 5): every field of
-//! [`FixChecks`], measured in up to five `Verify` pods with no broker,
-//! opened one after another, each from exactly one of three trees, and
+//! [`FixChecks`], measured in up to six `Verify` pods with no broker,
+//! opened one after another, each from exactly one of four trees, and
 //! the per-fix probe's pods after them ([`fix_probe`], ADR-084, ADR-091):
 //!
 //! - B, the base;
 //! - T, the base with the test;
 //! - F, the base with the fix diff, which holds the test (the agent adapter
-//!   returns the fix against the base).
+//!   returns the fix against the base);
+//! - D, F's tree with each code change of the fix that can be put back at
+//!   the base's bytes ([`code_split`], ADR-108).
 //!
 //! | Pod | Opens | Runs, in order | Copies |
 //! |---|---|---|---|
 //! | B | always | each declared code check (in `open_checked`), then the baseline, then each excluded file alone | 1 + n |
 //! | T | always | the test file twice: R (`verify-file`), then C (`verify-file-again`) | 2 |
-//! | F | always | each declared code check as in B, then the test file twice (A, `verify-file`, then A', `verify-file-again`) unless the fix changes nothing outside the test's path or F holds no regular file there, the baseline, then each excluded file F still holds | 3 + n (1 + n without A and A') |
+//! | F | always | each declared code check as in B, then the test file twice (A, `verify-file`, then A', `verify-file-again`) unless the fix changes no code file outside the test's path or F holds no regular file there, the baseline, then each excluded file F still holds | 3 + n (1 + n without A and A') |
 //! | T2, T's tree | when R, C, A and A' give `Passed` | the test file once: R2 (`verify-file-later`) | 1 |
 //! | F2, F's tree | when R2 reproduces alike R | the test file once: A2 (`verify-file-later`) | 1 |
+//! | D | when R, C, A, A', R2 and A2 give `Passed`, the fix changes a code file and another file, and some code change can be put back | the test file twice: D (`verify-file-without-code`), then D' (`verify-file-without-code-again`) | 2 |
 //! | P1 to P4, F's tree | when the three test fields pass and a check is clean on F: one per place, above 4 one per place of a sample of 4 drawn by the gate's id | the declared checks in `probe_checks`, the place planted around them | 0 |
 //! | U1 to U4, F's tree | in the slots the P pods leave under 4: an unchanged file a changed file stopped importing, then one unchanged importer of a changed file | the declared checks in `probe_checks`, the file planted around them | 0 |
 //! | PB, the base | for a check clean on F that missed a place or U file the base can carry, whatever B gave | the declared checks in `probe_checks`, its missed files planted, an added place as a new file of its plants | 0 |
@@ -48,13 +51,24 @@
 //! check needs, is taken with the checkout's first snapshot.
 //!
 //! - `reproduction_test`: [`outcome::fix_status`] of R, C and what ran on
-//!   F: nothing for a fix with no change outside the test's path (it fixed
-//!   nothing), else A and A' when F holds the test file. A `Passed` there
-//!   is then [`outcome::later_status`] of R2 and A2 (ADR-074, D1): the base
-//!   and the fix observed again after F, so a cause that holds over a whole
+//!   F: nothing for a fix that changes no code file outside the test's
+//!   path (ADR-108, D2: it fixed nothing a module could), else A and A'
+//!   when F holds the test file. A `Passed` there is then
+//!   [`outcome::later_status`] of R2 and A2 (ADR-074, D1): the base and
+//!   the fix observed again after F, so a cause that holds over a whole
 //!   pod and ended between T and F (or came back for F2) is `Unknown`.
-//!   T2 and F2 depend on this field's own runs only, so they open whatever
-//!   the other fields give.
+//!   A `Passed` from that, for a fix that changes a code file and another
+//!   file, is then [`outcome::without_code_status`] of D and D' (ADR-108,
+//!   D3): the fix's other files on the base's code must not pass any of
+//!   the reproduction's cases, those R failed, counted per name against
+//!   R, and the file's other cases do not count; an open or a run of D
+//!   that fails on the workload's own terms (ADR-087) is `Unknown`, since
+//!   D's tree, the base's code beside the fix's data, is one no commit
+//!   holds; a fix none of whose code changes
+//!   can be put back is `FailedOnAssertion` with no pod D, since D would
+//!   be F. T2, F2 and D
+//!   depend on this field's own runs only, so they open whatever the other
+//!   fields give.
 //! - `reproduction_test_unchanged`: `Passed` when F's patch has a change at
 //!   the test's path equal to T's change there (kind and bytes), else
 //!   `Failed`.
@@ -70,20 +84,22 @@
 //!
 //! No field short-circuits another, so the gate reports the first field
 //! that does not pass in field order. Every port error is a [`JobFailure`]
-//! that names its step. Each pod is closed on every path once it is open,
+//! that names its step, but the workload's failure to open pod D or to
+//! run in it, which is `reproduction_test`'s. Each pod is closed on every path once it is open,
 //! and a close that fails discards that pod's observations: no status is
 //! returned past a pod that may still hold a run. Data copies live until
-//! the pod closes (ADR-058), so the pods take 1 + n, 2, 3 + n, 1 and 1
+//! the pod closes (ADR-058), so the pods take 1 + n, 2, 3 + n, 1, 1 and 2
 //! copies for n excluded files, F 1 + n when the file does not run there
-//! (D8); T2 and F2 leave the bound 3 + n as it was, and a code check
+//! (D8); T2, F2 and D leave the bound 3 + n as it was, and a code check
 //! takes none (ADR-075, D2). T2 and F2 are opened from a second
-//! `Git::snapshot` of T's and F's checkouts, so no snapshot is held
+//! `Git::snapshot` of T's and F's checkouts, and D from the snapshot of
+//! the checkout `Git::with_files` makes from F's, so no snapshot is held
 //! across pods.
 
 use boneli_app::{
-    CheckCommand, CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, Git, Ids, JobFailure,
-    Phase, PreparedId, RelativePath, Replica, ReplicaPodId, Selection, TestReport, TreeFiles,
-    WorkspaceBytes,
+    CheckCommand, CheckoutId, CodeCheck, CodeCheckOutcome, CodeCheckRun, FaultOrigin, Git, Ids,
+    JobFailure, Phase, PreparedId, RelativePath, Replica, ReplicaError, ReplicaPodId, Selection,
+    TestReport, TreeFiles, WorkspaceBytes,
 };
 use boneli_domain::{
     CheckStatus, CodeCheckStatus, EntryKind, FixChecks, NotConfiguredReason, Patch, RunId,
@@ -96,8 +112,16 @@ use crate::outcome::{FixRuns, Later};
 use crate::previously_green::{Side, previously_green};
 use crate::reproduction::FILE_RUN;
 use crate::{
-    code_checks, failure, git_failure, input_refused, outcome, replica_failure, runner_paths, shape,
+    code_checks, code_split, failure, git_failure, input_refused, outcome, replica_failure,
+    runner_paths, shape,
 };
+
+/// The first run of the test file in pod D, the fix without its code
+/// (ADR-108, D3).
+pub(crate) const WITHOUT_CODE_RUN: &str = "verify-file-without-code";
+
+/// The second run of the test file in pod D (ADR-108, D3).
+pub(crate) const WITHOUT_CODE_AGAIN_RUN: &str = "verify-file-without-code-again";
 
 /// The run of each baseline.
 pub(crate) const BASELINE_RUN: &str = "verify-baseline";
@@ -256,6 +280,24 @@ fn in_pod<G: Git + ?Sized, R: Replica + ?Sized, T>(
     pod: Pod<'_>,
     observe: impl FnOnce(&ReplicaPodId, &[CodeCheckRun]) -> Result<T, JobFailure>,
 ) -> Result<(T, OpenAdded), JobFailure> {
+    in_pod_or_open_error(git, replica, prepared, runner, pod, observe)?
+        .map_err(|(step, e)| replica_failure(&step, &e))
+}
+
+/// An open the adapter failed: the step's name and its error.
+type OpenFailed = (String, ReplicaError);
+
+/// [`in_pod`], with an open the adapter failed given back as the step's
+/// name and the error, for the caller to judge (ADR-108, D3); every other
+/// failure is the job's, as in [`in_pod`].
+fn in_pod_or_open_error<G: Git + ?Sized, R: Replica + ?Sized, T>(
+    git: &G,
+    replica: &R,
+    prepared: &PreparedId,
+    runner: &[RelativePath],
+    pod: Pod<'_>,
+    observe: impl FnOnce(&ReplicaPodId, &[CodeCheckRun]) -> Result<T, JobFailure>,
+) -> Result<Result<(T, OpenAdded), OpenFailed>, JobFailure> {
     let Pod {
         name,
         workspace,
@@ -264,15 +306,19 @@ fn in_pod<G: Git + ?Sized, R: Replica + ?Sized, T>(
         checks_first,
     } = pod;
     let workspace = WorkspaceBytes::new(workspace);
-    let (pod, first) = if checks_first {
+    let opening = if checks_first {
         replica
             .open_checked(prepared, &workspace)
-            .map_err(|e| replica_failure(&format!("open_checked (pod {name})"), &e))?
+            .map_err(|e| (format!("open_checked (pod {name})"), e))
     } else {
-        let pod = replica
+        replica
             .open(prepared, Phase::Verify, &workspace, Vec::new())
-            .map_err(|e| replica_failure(&format!("open (pod {name})"), &e))?;
-        (pod, Vec::new())
+            .map(|pod| (pod, Vec::new()))
+            .map_err(|e| (format!("open (pod {name})"), e))
+    };
+    let (pod, first) = match opening {
+        Ok(opened) => opened,
+        Err(failed) => return Ok(Err(failed)),
     };
     let opened = Opened {
         name,
@@ -285,7 +331,7 @@ fn in_pod<G: Git + ?Sized, R: Replica + ?Sized, T>(
         .and_then(|added| Ok((observe(&pod, &first)?, added)));
     let closed = replica.close(&pod);
     match (observed, closed) {
-        (Ok(observed), Ok(())) => Ok(observed),
+        (Ok(observed), Ok(())) => Ok(Ok(observed)),
         (Ok(_), Err(close)) => Err(failure(
             &format!("close (pod {name})"),
             &format!("{close}; the pod's observations are discarded"),
@@ -392,10 +438,12 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
         runner_paths::check_config_names("the fix", &fix_patch).map_err(input_refused)?;
         commands(replica, prepared, &checks)?
     };
-    // A fix that changes nothing outside the test's path cannot have
-    // fixed anything: the file is not run on F (ADR-065, D7).
-    let test_only = fix_patch.changes.iter().all(|c| c.path == file.as_str());
-    let fix_runs_test = !test_only && holds(&fix_patch, &file, false);
+    // A fix that changes no code file outside the test's path cannot
+    // have fixed anything a module could: the file is not run on F
+    // (ADR-065, D7; ADR-108, D2).
+    let split = code_split::split(&fix_patch, &file);
+    let no_code_change = !split.code;
+    let fix_runs_test = !no_code_change && holds(&fix_patch, &file, false);
     let fix_holds: Vec<bool> = excluded
         .iter()
         .map(|(_, e)| holds(&fix_patch, e, true))
@@ -514,7 +562,7 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
         .collect();
 
     let fix_runs = match &a {
-        _ if test_only => FixRuns::TestOnly,
+        _ if no_code_change => FixRuns::NoCodeChange,
         Some((a, again)) => FixRuns::Ran(a, again),
         None => FixRuns::NotHeld,
     };
@@ -556,6 +604,61 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
             outcome::later_status(&r, &c, a, later, &file)
         }
         (first, _) => first,
+    };
+    // Pod D (ADR-108, D3): only after a pass on F2, for a fix that keeps
+    // a change outside the code. F's tree with the fix's code put back
+    // must not pass the test.
+    let reproduction_test = match reproduction_test {
+        TestStatus::Passed if split.code && split.data => {
+            if split.reverts.is_empty() {
+                TestStatus::FailedOnAssertion
+            } else {
+                let without_code = git
+                    .with_files(&with_fix, &split.reverts)
+                    .map_err(|e| git_failure("with_files (the fix without its code)", &e))?;
+                let workspace = git
+                    .snapshot(&without_code)
+                    .map_err(|e| git_failure("snapshot (the fix without its code)", &e))?;
+                let tree = git
+                    .files(&without_code)
+                    .map_err(|e| git_failure("files (the fix without its code)", &e))?;
+                let observed = in_pod_or_open_error(
+                    git,
+                    replica,
+                    prepared,
+                    &runner,
+                    after_b("D", workspace, &tree, false),
+                    |pod, _| {
+                        // A run that fails on the workload's own terms in
+                        // D's tree is `None`, as its open is below.
+                        let test = |run: &str| match replica.test(
+                            pod,
+                            &RunId::new(String::from(run)),
+                            &selection,
+                        ) {
+                            Ok(report) => Ok(Some(report)),
+                            Err(e) if e.origin() == FaultOrigin::Workload => Ok(None),
+                            Err(e) => Err(replica_failure(&format!("test {run} (pod D)"), &e)),
+                        };
+                        let Some(d) = test(WITHOUT_CODE_RUN)? else {
+                            return Ok(None);
+                        };
+                        Ok(test(WITHOUT_CODE_AGAIN_RUN)?.map(|again| (d, again)))
+                    },
+                )?;
+                match observed {
+                    Ok((Some((d, again)), _)) => outcome::without_code_status(&r, &d, &again),
+                    // D's tree is one no commit holds, the base's code
+                    // beside the fix's data: an open or a run that fails
+                    // on the workload's own terms there refuses the fix
+                    // (ADR-108, D3; ADR-087).
+                    Ok((None, _)) => TestStatus::Unknown,
+                    Err((_, e)) if e.origin() == FaultOrigin::Workload => TestStatus::Unknown,
+                    Err((step, e)) => return Err(replica_failure(&step, &e)),
+                }
+            }
+        }
+        status => status,
     };
     let previously_green_tests = previously_green(
         &Side {

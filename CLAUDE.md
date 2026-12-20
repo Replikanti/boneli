@@ -831,7 +831,13 @@ of #374 (ADR-109): G3, a test reading a fixture beside it the base lacks
 and a fix that adds the fixture with the current output, must fail the
 fix gate with `reproduction_test` `Unknown`, R3, that test alone, must
 be `Errored` in the reproduction gate, and C2, a test reading a file the
-base has and failing a `toBe`, must reproduce; `oci-acceptance` runs it
+base has and failing a `toBe`, must reproduce; then the planted
+expectations of #375 (ADR-108): F2, a file snapshot of the base's
+`SIGNING.md` and a fix that rewrites it, and F4, a test that writes its
+own `.snap` when none is there and a fix that adds it with the received
+value, each fix also adding a comment to a code file, must reproduce and
+then fail the fix gate on `ReproductionTest` through pod D, the fix's
+tree with that code file at the base's bytes; `oci-acceptance` runs it
 too (6.1 and 8.7 minutes on x86_64 and arm64 with the snapshot gates,
 which take 3.0 and 3.8 of them). Its
 `replica::jest_fixture_end_to_end` runs jest 29.7.0 with jest-junit
@@ -850,7 +856,12 @@ memory restarts, each judged
 as the end of a run, a late rejection behind one, which fails the run, a
 worker that ran no file and outlives the end, which does not, and the
 checkout's jest-junit
-settings and properties files, which take no effect; `oci-acceptance`
+settings and properties files, which take no effect; then F1 of #375
+(ADR-108) through `ReplicaVerifier` on a `file://` repository of the
+fixture: the fixture's own `snapshotResolver` (a runner path) maps a
+test in `resolved/` onto a base file beside it, the test must reproduce,
+and a fix that rewrites that file and adds a comment to a test file must
+fail the fix gate on `ReproductionTest`; `oci-acceptance`
 runs it too. Its `replica::twenty` runs the shipped
 `replicas/twenty.toml` (Twenty at a pinned commit, ADR-077) on the same
 driver: node:26.13.1 alone, a `yarn workspaces focus` on the eight
@@ -943,12 +954,18 @@ such a preload on a loopback port the suite reads, each of which fails
 on the reproduction because the server refuses the program to the data
 role of a locked pod, ADR-092; and two whose setup or a data step sets
 the data role's own `application_name` default to such a preload, each
-of which fails the job at pod F's open with no run, ADR-094), 175
-`Verify` pods in all (a fix that passes on the fix's pod also opens T2
-and F2, ADR-074, then its probe pods, ADR-084 and ADR-091), each checked to be
-`Verify`, without a
-broker and from the base, the base with the test or the base with the
-fix. It needs `BONELI_SHIM_BINARY` and `BONELI_EGRESS_BINARY` and prints
+of which fails the job at pod F's open with no run, ADR-094), 181
+`Verify` pods before the gates of #375 (a fix that passes on the fix's
+pod also opens T2 and F2, ADR-074, then pod D when it keeps a file that
+is no code, ADR-108, then its probe pods, ADR-084 and ADR-091); then the
+planted expectations of #375 (ADR-108): a test that reads
+`util/expected.txt` and one that asserts a marker file exists, each
+reproducing, and a fix that writes that file, alone (no code, refused
+with no run on F) and beside a comment in a code file (refused by pod
+D), and two controls, the real fix beside a file its test does not read,
+which pass with pod D reproducing; each pod checked to be `Verify`,
+without a broker and from the base, the base with the test, the base
+with the fix or pod D's tree. It needs `BONELI_SHIM_BINARY` and `BONELI_EGRESS_BINARY` and prints
 every open, export, run, close and probe pod with its time and report,
 each gate's total and the ranges ADR-065 D8, ADR-074 D4 and ADR-084 take. Its `pod_order::*`
 tests (#285, ADR-076) measure whether a pod's outcome depends on the
