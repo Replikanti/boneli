@@ -203,11 +203,11 @@
    "title": "Onboarding benchmark: 20 open-source TypeScript repositories",
    "epic": 24,
    "order": 21,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "e187ff77",
    "pr": 311,
-   "note": "PR A #297, port #317, PR B #311 merged. Laptop qualification passed 12-20 in performance mode (counted 258-284 s, Ready attempt 1). Benchmark runs need EPP performance + dispatcher paused. Next PR C.",
-   "updated_at": "2026-12-20T14:36:53+00:00",
+   "note": "PR C #395 open (screen tool), QA + review running. Laptop qualification passed 12-20 (performance mode). Then rows 1-2.",
+   "updated_at": "2026-12-20T15:34:51+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4131,14 +4131,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T09:40:53+00:00",
-   "issue": 16,
-   "from": "pr-review",
-   "to": "implementing",
-   "by": "aaca5fc2",
-   "note": "PR 2 of 6 merged (#372: case model + leakage rules); PR 3 next (Cases port, boneli-cases-toml)"
-  },
-  {
    "at": "2026-12-19T12:18:50+00:00",
    "issue": 32,
    "from": "pr-review",
@@ -4529,6 +4521,14 @@
    "to": "stopped",
    "by": "0a9a1d21",
    "note": "STOP 2 on PR #384: execa follow-up decision"
+  },
+  {
+   "at": "2026-12-20T15:34:51+00:00",
+   "issue": 15,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "e187ff77",
+   "note": "PR C #395 open (screen tool), QA + review running. Laptop qualification passed 12-20 (performance mode). Then rows 1-2."
   }
  ],
  "open": [
@@ -4564,7 +4564,7 @@
   393
  ],
  "xopen": [],
- "updated_at": "2026-12-20T15:32:20+00:00",
+ "updated_at": "2026-12-20T15:34:51+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
