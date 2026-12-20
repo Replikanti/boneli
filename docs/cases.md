@@ -167,7 +167,8 @@ or is stopped by it, since a writer that meets a taken name draws
 another (at most 4 names, then a storage error). Remove such a file by
 hand. A record whose `source` is not the case's current stamp makes
 the case stale: `read` refuses it, and so does `write_built`; the author
-removes `built.toml` and the case is built again.
+removes `built.toml` and the case's two branches (below) and the case is
+built again.
 
 ```toml
 # Written by write_built (ADR-100, D5); never edited by hand.
@@ -201,6 +202,48 @@ Exactly two `[[fix_gate]]` entries. Test statuses are `passed`,
 `places` and `probed`). Counts are integers from 1 to 4,294,967,295,
 `missed` at most `places` and `probed` fewer. Unknown keys, a wrong
 `format` and every other break are refused as `built.<key>`.
+
+## Building a case
+
+`BuildCase` (ADR-100, D6 and D7) builds a case that has no
+`built.toml`. Before it writes anything it refuses, in this order, each
+naming the key or the index and never a hidden value:
+
+1. the base commit's `base.name`, `base.email` or `base.message`, the
+   first that git would refuse;
+2. a real case whose `[base] repository` has no `owner/name` (its last
+   two components, split at `/` and `:`, without a trailing `.git`), or
+   whose `[leakage] canaries` do not list it (in any ASCII case);
+3. a change file the kind does not take;
+4. a replica configuration the rig's check refuses (`replica.file`);
+5. in the order the files are used: a source commit the repository does
+   not hold; an injection that does not apply or is not text
+   (`injection.diff`); an oracle that cannot be placed, is not text or is
+   not one new regular file (`oracle.file`); a fix that does not apply,
+   is not text (`fix.diff`), is refused by the patch policy (1,000
+   changed lines, 25 files, 42,000 bytes, ADR-013) or touches the
+   oracle's path. Text means UTF-8 without a NUL byte, so UTF-16 and
+   Latin-1 files are refused; a leading UTF-8 byte-order mark is fine.
+   A change that is not text is named by its index;
+6. visible text that leaks (ADR-100, D3 and D4); the details are for the
+   author alone;
+7. truth spans: none, two alike, a file the base does not hold, an end
+   past the file's last line, a first line that is blank or not UTF-8,
+   or a span on no line the fix touches. A fix that only adds files
+   touches none.
+
+Then it pushes `boneli/case-<id>-base` and `boneli/case-<id>-fixed` to
+the case repository, opens the case's rig and runs the oracle on the
+base, which must fail on an assertion, and the fix gate twice, which must
+pass both times, and writes `built.toml`. A refusal before the pushes
+leaves nothing behind; correct the case and build it again. Any failure
+after the base push leaves the branches pushed so far and no record, and
+every later build of the case stops at the base push until both
+branches are deleted:
+
+```sh
+git push <case repository> --delete boneli/case-<id>-base boneli/case-<id>-fixed
+```
 
 ## Example
 

@@ -3459,9 +3459,34 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   repository with a global `afterEach` and `afterAll` and an environment
   `teardown` of 500 ms each, which must end `Ready`, with P3's time
   printed.
+- `BuildCase` (ADR-100 D6 and D7, #16 part 4): `boneli_app::BuildCase {
+  cases, git, rigs, clock }` turns a case's sources into a built case in
+  ten steps, every rule that needs no pod before the first push (the
+  base commit's text per key, the branch names, a real case's
+  `owner/name` among its canaries, the change file, the replica
+  configuration through `CaseRigs::check`, the oracle as one added
+  regular file, fix, injection and oracle text UTF-8 without NUL, the
+  patch policy on the fix, a fix away from the oracle's path, leakage,
+  and the truth spans against `B0` and the lines the fix touches), then
+  `boneli/case-<id>-base` and `boneli/case-<id>-fixed`, then a pre-check
+  and two fix gates through the rig's verifier alone, then the record.
+  `BuildCaseError` names the step, key or index and its side, and wraps
+  every value that may hold hidden text in `Withheld`. The seam
+  `CaseRigs` / `CaseRig` with `CaseView` (no hidden part), `RigFailure`
+  with a `FaultOrigin` and the opaque `ControlAnswers`;
+  `boneli_domain::line_diff::touched_lines`; the replay corpus
+  `boneli_replay_check::case_app` (four scenarios, 153 fault scenarios,
+  in the two-process replay) and its tests, including
+  `build_case_asks_no_agent_or_forge` on a rig whose agent and forge
+  panic. `docs/cases.md` says what a build refuses and leaves behind.
 
 ### Changed
 
+- `findings` returns a `Scan` and `leakage` takes it (ADR-100 D4): a
+  scan keeps at most 4,096 findings holding at most 1,048,576 bytes of
+  text, and an incomplete scan is refused whatever the allowances say
+  (`LeakRefusal::complete`). `Canaries::new` strips a leading UTF-8
+  byte-order mark before it splits a file into lines.
 - `Hidden::new` refuses an oracle path with a run of two or more spaces
   inside a component (`CaseError::OracleSpaceRun`, ADR-100 D2), which L9
   would match only as written.

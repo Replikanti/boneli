@@ -338,6 +338,93 @@ fn myers(
     None
 }
 
+/// The lines of `a` that turning `a` into `b` touches, for the truth rule
+/// of `BuildCase` (ADR-100, D6, step 7): 1-based, inclusive ranges,
+/// sorted and without repeats. A deleted or replaced line `i` gives
+/// `(i, i)`. Lines inserted after line `k` in a hunk (the edits between
+/// two common lines) that deletes nothing give `(k, k + 1)` cut to `1..=n`
+/// for the `n` lines of `a`, so an insertion at the top touches line 1 and
+/// one at the end line `n`; beside a deletion an insertion is part of a
+/// replacement and touches the deleted lines alone; an `a` without lines
+/// is touched nowhere. The edit script is the one [`cost`] counts: common
+/// leading and trailing lines are kept, the middles go through the same
+/// search, here comparing lines byte for byte. `None` when the middles
+/// differ by more than `max_lines` lines or `max_lines` is above the
+/// traced bound (4,096).
+pub fn touched_lines(a: &[u8], b: &[u8], max_lines: usize) -> Option<Vec<(usize, usize)>> {
+    if max_lines > MAX_TRACED {
+        return None;
+    }
+    let la: Vec<&[u8]> = lines(a).collect();
+    let lb: Vec<&[u8]> = lines(b).collect();
+    let mut head = 0;
+    while head < la.len() && head < lb.len() && la[head] == lb[head] {
+        head += 1;
+    }
+    let mut tail = 0;
+    while tail < la.len() - head
+        && tail < lb.len() - head
+        && la[la.len() - 1 - tail] == lb[lb.len() - 1 - tail]
+    {
+        tail += 1;
+    }
+    let ma = &la[head..la.len() - tail];
+    let mb = &lb[head..lb.len() - tail];
+    let limit = max_lines.min(ma.len().saturating_add(mb.len()));
+    let same = |x: usize, y: usize| ma.get(x) == mb.get(y);
+    let (mut cells, mut probes) = (0, 0);
+    let script = myers(
+        ma.len(),
+        mb.len(),
+        limit,
+        true,
+        &same,
+        &mut cells,
+        &mut probes,
+    )?;
+    let n = la.len();
+    let mut touched = Vec::new();
+    for x in &script.deleted {
+        touched.push((head + x + 1, head + x + 1));
+    }
+    let mut deleted = script.deleted.iter().peekable();
+    let mut inserted = script.inserted.iter().peekable();
+    let (mut x, mut y) = (0, 0);
+    let (mut hunk_deletes, mut insert_after) = (false, None);
+    loop {
+        let common = if deleted.peek() == Some(&&x) {
+            deleted.next();
+            x += 1;
+            hunk_deletes = true;
+            false
+        } else if inserted.peek() == Some(&&y) {
+            inserted.next();
+            y += 1;
+            insert_after = insert_after.or(Some(head + x));
+            false
+        } else {
+            true
+        };
+        if common {
+            if let (false, Some(k)) = (hunk_deletes, insert_after)
+                && n > 0
+            {
+                touched.push((k.max(1), (k + 1).min(n)));
+            }
+            (hunk_deletes, insert_after) = (false, None);
+            if x < ma.len() && y < mb.len() {
+                x += 1;
+                y += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    touched.sort_unstable();
+    touched.dedup();
+    Some(touched)
+}
+
 /// The x of diagonal `k` at step `d` in the trace.
 fn traced_x(trace: &[Vec<Option<usize>>], d: usize, k: isize) -> Option<usize> {
     let d_i = isize::try_from(d).ok()?;
@@ -823,5 +910,44 @@ mod tests {
         };
         assert_eq!(verified_bytes(b"x\nk\n", b"k\nyy\n", &script), Some(5));
         assert_eq!(verified_bytes(b"x\nk\n", b"j\nyy\n", &script), None);
+    }
+
+    #[test]
+    fn touched_lines_cases() {
+        let t = |a: &str, b: &str| touched_lines(a.as_bytes(), b.as_bytes(), 1000);
+        // A replaced line, a deleted one, two replaced in a row.
+        assert_eq!(t("a\nb\nc\n", "a\nX\nc\n"), Some(vec![(2, 2)]));
+        assert_eq!(t("a\nb\nc\n", "a\nc\n"), Some(vec![(2, 2)]));
+        assert_eq!(
+            t("a\nb\nc\nd\n", "a\nX\nY\nd\n"),
+            Some(vec![(2, 2), (3, 3)])
+        );
+        // A replacement by more lines than it deletes stays on its lines.
+        assert_eq!(t("a\nb\nc\n", "a\nX\nY\nZ\nc\n"), Some(vec![(2, 2)]));
+        // Insertions: after line 1, at the top (line 1), at the end (line n).
+        assert_eq!(t("a\nb\n", "a\nX\nb\n"), Some(vec![(1, 2)]));
+        assert_eq!(t("a\nb\n", "X\na\nb\n"), Some(vec![(1, 1)]));
+        assert_eq!(t("a\nb\n", "a\nb\nX\n"), Some(vec![(2, 2)]));
+        // Two insertions in two hunks.
+        assert_eq!(
+            t("a\nb\nc\nd\n", "a\nX\nb\nc\nY\nd\n"),
+            Some(vec![(1, 2), (3, 4)])
+        );
+        // A last line without a newline is a line; adding one changes it.
+        assert_eq!(t("a\nb", "a\nb\n"), Some(vec![(2, 2)]));
+        // Nothing changed, an empty base, a base emptied.
+        assert_eq!(t("a\nb\n", "a\nb\n"), Some(vec![]));
+        assert_eq!(t("", "X\n"), Some(vec![]));
+        assert_eq!(t("a\nb\n", ""), Some(vec![(1, 1), (2, 2)]));
+        // Common lines inside the middle are not touched.
+        assert_eq!(
+            t("a\nb\nc\nd\ne\n", "a\nX\nc\nY\ne\n"),
+            Some(vec![(2, 2), (4, 4)])
+        );
+        // The budget: a replacement of one line costs 2.
+        assert_eq!(touched_lines(b"a\n", b"b\n", 1), None);
+        assert_eq!(touched_lines(b"a\n", b"b\n", 2), Some(vec![(1, 1)]));
+        assert_eq!(touched_lines(b"a\n", b"a\n", 4096), Some(vec![]));
+        assert_eq!(touched_lines(b"a\n", b"a\n", 4097), None);
     }
 }

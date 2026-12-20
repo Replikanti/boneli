@@ -26,6 +26,7 @@ use std::fmt::Write as _;
 
 pub mod app;
 pub mod build_app;
+pub mod case_app;
 pub mod isolation;
 pub mod mutants;
 
@@ -181,6 +182,8 @@ pub const RENDERED_FMT_IMPLS: &[&str] = &[
 /// [`app::render_app_errors`] renders, in the same form as
 /// [`RENDERED_FMT_IMPLS`].
 pub const RENDERED_APP_FMT_IMPLS: &[&str] = &[
+    "build_case.rs: impl<T> fmt::Debug for Withheld<T> {",
+    "build_case.rs: impl fmt::Display for BuildCaseError {",
     "build_environment.rs: impl fmt::Display for BuildEnvironmentError {",
     "cases.rs: impl fmt::Display for CasesError {",
     "data.rs: impl fmt::Display for DataError {",
@@ -228,6 +231,7 @@ pub fn render() -> Result<String, DomainError> {
     out.push_str(&app::render_app(&app::scenarios()));
     out.push_str(&app::render_app_errors());
     out.push_str(&build_app::render(&build_app::scenarios()));
+    out.push_str(&case_app::render(&case_app::scenarios()));
     out.push_str(&mutants::render_violations());
     Ok(out)
 }

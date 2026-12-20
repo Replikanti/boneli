@@ -33,8 +33,10 @@ extern crate alloc;
 
 pub mod agent;
 pub mod build_bounds;
+pub mod build_case;
 pub mod build_environment;
 pub mod build_store;
+pub mod case_rig;
 pub mod cases;
 pub mod check_probe;
 pub mod clock;
@@ -67,11 +69,16 @@ pub use build_bounds::{
     MAX_PLANT_DETAIL_BYTES, MAX_PLANT_SUITES, MAX_PLANTED_PAIRS, MAX_PROBE_TEXT_BYTES,
     MAX_REFUSED_HOSTS,
 };
+pub use build_case::{
+    BuildCase, BuildCaseError, BuildOutcome, CaseRefusal, GitCall, OracleShape, Part, RigCall,
+    Side, TruthProblem, VerifierCall, Withheld, branch_names, owner_name,
+};
 pub use build_environment::{
     AgentCheck, BuildEnvironment, BuildEnvironmentError, BuildReport, BuildRequest, GuardPlants,
     RunnerPlants, Source, single_refusal_of_file_failure,
 };
 pub use build_store::{BuildLog, BuildStart, BuildStore, replay_build};
+pub use case_rig::{CaseRig, CaseRigs, CaseView, ControlAnswers, RigFailure};
 pub use cases::{
     AllowText, Assembled, Built, CLASS_NAMES, Case, CaseSource, CaseText, Cases, CasesError,
     KeyProblem, MAX_TRUTH_PATHS, MAX_TRUTH_SPANS, ProbeText, SourceStamp, TruthText, Validation,

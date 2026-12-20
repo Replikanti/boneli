@@ -29,6 +29,22 @@ pub const MIN_FIX_LINE: usize = 16;
 /// and GitHub use for a short commit id.
 pub const MIN_HEX_RUN: usize = 7;
 
+/// The most findings one [`findings`] scan keeps (ADR-100, D4, "Memory").
+/// A scan that would keep more stops keeping and is incomplete, and
+/// [`leakage`] refuses an incomplete scan, so the cap can only refuse a
+/// case, never pass one. Chosen, not derived from what a case needs: one
+/// allowance acknowledges every finding of its class and text, and the
+/// author of a refused case reads its findings one by one.
+pub const MAX_FINDINGS: usize = 4096;
+
+/// The most bytes of finding text one [`findings`] scan keeps, summed over
+/// its findings (ADR-100, D4, "Memory"); past it the scan is incomplete,
+/// as past [`MAX_FINDINGS`]. Chosen, not derived: 1 MiB holds the most
+/// text the six fields hold together (title 256, body 65,536, key 64,
+/// name 128, email 254, message 65,536: 131,774 bytes) seven whole times
+/// (1,048,576 / 131,774 = 7.96).
+pub const MAX_FINDING_BYTES: usize = 1_048_576;
+
 /// The forge host names of L3 (ADR-100, D3): the forges, and the names
 /// under which GitHub serves a repository's files (`githubusercontent.com`),
 /// its web editor (`github.dev`) and its pages (`github.io`).
@@ -286,8 +302,25 @@ impl Allowance {
 pub struct LeakRefusal {
     /// The findings left, in the order [`findings`] gave them.
     pub findings: Vec<Finding>,
-    /// The allowances that matched nothing, in their given order.
+    /// The allowances that matched nothing, in their given order; empty
+    /// when the scan was incomplete, since an allowance may acknowledge a
+    /// finding the scan did not keep.
     pub stale: Vec<Allowance>,
+    /// Whether the scan kept every finding; `false` past [`MAX_FINDINGS`]
+    /// or [`MAX_FINDING_BYTES`], which refuses whatever the allowances say.
+    pub complete: bool,
+}
+
+/// What one [`findings`] scan kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scan {
+    /// The findings kept, in the order [`findings`] documents.
+    pub findings: Vec<Finding>,
+    /// `false` when a rule found more than the scan could keep: at most
+    /// [`MAX_FINDINGS`] findings holding at most [`MAX_FINDING_BYTES`]
+    /// bytes of text. The findings kept are then the first ones the rules
+    /// gave, field by field and rule by rule, not the first by offset.
+    pub complete: bool,
 }
 
 /// The hidden values the visible text must not hold (ADR-100, D4).
@@ -397,11 +430,15 @@ impl Canaries {
 
 /// Every finding of rules L1 to L10 in the six texts, ordered by field (as
 /// in [`Field`]), then by offset; findings at one offset keep the order of
-/// the rules, L1 to L10 as [`LeakClass`] lists them.
-pub fn findings(text: &VisibleText<'_>, canaries: &Canaries) -> Vec<Finding> {
+/// the rules, L1 to L10 as [`LeakClass`] lists them. A scan keeps at most
+/// [`MAX_FINDINGS`] findings holding at most [`MAX_FINDING_BYTES`] bytes of
+/// text; a finding past either is not kept and the scan is incomplete
+/// ([`Scan::complete`]), so what a scan holds is bounded whatever the texts
+/// and canaries are (ADR-100, D4).
+pub fn findings(text: &VisibleText<'_>, canaries: &Canaries) -> Scan {
     let mut all = Vec::new();
+    let mut found = Found::default();
     for (field, s) in text.fields() {
-        let mut found = Vec::new();
         character(s, &mut found);
         url(s, &mut found);
         let forge = forge_host(s, &mut found);
@@ -413,22 +450,28 @@ pub fn findings(text: &VisibleText<'_>, canaries: &Canaries) -> Vec<Finding> {
         fix_line(s, canaries, &mut found);
         oracle(s, canaries, &mut found);
         listed(s, canaries, &mut found);
-        found.sort_by_key(|f| f.0);
-        all.extend(found.into_iter().map(|(offset, class, text)| Finding {
+        found.items.sort_by_key(|f| f.0);
+        all.extend(found.items.drain(..).map(|(offset, class, text)| Finding {
             class,
             field,
             offset,
             text,
         }));
     }
-    all
+    Scan {
+        findings: all,
+        complete: !found.incomplete,
+    }
 }
 
-/// Passes when every finding is acknowledged and every allowance
-/// acknowledges at least one finding. An allowance acknowledges a finding
-/// when their classes are equal and its text equals the finding's text
-/// byte for byte.
-pub fn leakage(findings: &[Finding], allow: &[Allowance]) -> Result<(), LeakRefusal> {
+/// Passes when the scan is complete, every finding is acknowledged and
+/// every allowance acknowledges at least one finding. An allowance
+/// acknowledges a finding when their classes are equal and its text equals
+/// the finding's text byte for byte. An incomplete scan is refused with
+/// the findings it kept that no allowance acknowledges and no stale
+/// allowance.
+pub fn leakage(scan: &Scan, allow: &[Allowance]) -> Result<(), LeakRefusal> {
+    let findings = &scan.findings;
     let acknowledges =
         |a: &Allowance, f: &Finding| a.class == f.class && a.text.as_str() == f.text.as_str();
     let left: Vec<Finding> = findings
@@ -436,25 +479,58 @@ pub fn leakage(findings: &[Finding], allow: &[Allowance]) -> Result<(), LeakRefu
         .filter(|f| !allow.iter().any(|a| acknowledges(a, f)))
         .cloned()
         .collect();
-    let stale: Vec<Allowance> = allow
-        .iter()
-        .filter(|a| !findings.iter().any(|f| acknowledges(a, f)))
-        .cloned()
-        .collect();
-    if left.is_empty() && stale.is_empty() {
+    let stale: Vec<Allowance> = if scan.complete {
+        allow
+            .iter()
+            .filter(|a| !findings.iter().any(|f| acknowledges(a, f)))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if scan.complete && left.is_empty() && stale.is_empty() {
         Ok(())
     } else {
         Err(LeakRefusal {
             findings: left,
             stale,
+            complete: scan.complete,
         })
     }
 }
 
-type Found = Vec<(usize, LeakClass, String)>;
+/// The findings of one field so far, with what the whole scan kept.
+#[derive(Debug, Default)]
+struct Found {
+    /// This field's findings: offset, class, text.
+    items: Vec<(usize, LeakClass, String)>,
+    /// Findings kept by the whole scan, this field's included.
+    kept: usize,
+    /// Their bytes of text.
+    bytes: usize,
+    /// Set once a finding was not kept.
+    incomplete: bool,
+}
+
+impl Found {
+    /// Keeps a finding when the scan has room for it, before its text is
+    /// copied; otherwise marks the scan incomplete.
+    fn add(&mut self, offset: usize, class: LeakClass, text: &str) {
+        let bytes = self.bytes.saturating_add(text.len());
+        // Once one finding was not kept, none after it is: the kept ones
+        // stay a prefix of what the rules gave.
+        if self.incomplete || self.kept >= MAX_FINDINGS || bytes > MAX_FINDING_BYTES {
+            self.incomplete = true;
+            return;
+        }
+        self.kept += 1;
+        self.bytes = bytes;
+        self.items.push((offset, class, String::from(text)));
+    }
+}
 
 fn push(found: &mut Found, offset: usize, class: LeakClass, s: &str, end: usize) {
-    found.push((offset, class, String::from(&s[offset..end])));
+    found.add(offset, class, &s[offset..end]);
 }
 
 /// Start offsets of every occurrence of `needle` in `hay` in ASCII case,
@@ -715,7 +791,7 @@ fn fix_line(s: &str, canaries: &Canaries, found: &mut Found) {
         };
         for line in lines {
             if norm[n..].starts_with(line.as_bytes()) {
-                found.push((at[n], LeakClass::FixLine, line.clone()));
+                found.add(at[n], LeakClass::FixLine, line);
             }
         }
     }
@@ -759,6 +835,7 @@ fn listed(s: &str, canaries: &Canaries, found: &mut Found) {
 /// The lines of `data` as [`Canaries::new`] normalizes them; a line that is
 /// not UTF-8 is dropped.
 fn normalized_lines(data: &[u8]) -> impl Iterator<Item = String> + '_ {
+    let data = data.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(data);
     data.split(|&b| b == b'\n')
         .filter_map(|line| core::str::from_utf8(line).ok())
         .map(normalize_line)
@@ -849,6 +926,7 @@ mod tests {
     /// The findings of a body under `c`, as (class, offset, text).
     fn scan_with(body: &str, c: &Canaries) -> Vec<(LeakClass, usize, String)> {
         findings(&text(body), c)
+            .findings
             .into_iter()
             .map(|f| {
                 assert_eq!(f.field, Field::Body, "{f:?}");
@@ -1155,7 +1233,7 @@ mod tests {
             assert_eq!(scan(body), vec![], "{body:?}");
         }
         let found = findings(&text("printf(\"%2d\")"), &canaries());
-        assert_eq!(found.len(), 1);
+        assert_eq!(found.findings.len(), 1);
         assert!(leakage(&found, &[]).is_err());
         let allow = Allowance::new(LeakClass::Encoded, "%2d").expect("allowable");
         assert_eq!(leakage(&found, &[allow]), Ok(()));
@@ -1453,7 +1531,7 @@ mod tests {
             .collect();
         let c = canaries_of(&patch(Vec::new()), commits, ORACLE, &["acme/widgets"]);
         for s in strings(b"abAx", 8) {
-            let mut fast = Vec::new();
+            let mut fast = Found::default();
             hex_run(&s, &c, &mut fast);
             let b = s.as_bytes();
             let mut plain = Vec::new();
@@ -1476,7 +1554,7 @@ mod tests {
                 }
                 i = i.max(start + 1);
             }
-            assert_eq!(fast, plain, "{s:?}");
+            assert_eq!(fast.items, plain, "{s:?}");
         }
     }
 
@@ -1490,11 +1568,11 @@ mod tests {
             let c = canaries_of(&patch(Vec::new()), Vec::new(), oracle, &[]);
             let name = oracle.rsplit('/').next().expect("a name");
             for s in strings(b"abA/", 7) {
-                let mut fast = Vec::new();
+                let mut fast = Found::default();
                 super::oracle(&s, &c, &mut fast);
                 let b = s.as_bytes();
                 let paths = find_ascii_case(b, oracle.as_bytes());
-                let mut plain: Found = paths
+                let mut plain: Vec<(usize, LeakClass, String)> = paths
                     .iter()
                     .map(|&p| (p, LeakClass::OraclePath, s[p..p + oracle.len()].to_string()))
                     .collect();
@@ -1506,8 +1584,16 @@ mod tests {
                         plain.push((i, LeakClass::OracleName, s[i..i + name.len()].to_string()));
                     }
                 }
-                assert_eq!(fast, plain, "{oracle:?} in {s:?}");
+                assert_eq!(fast.items, plain, "{oracle:?} in {s:?}");
             }
+        }
+    }
+
+    /// A complete scan that found nothing.
+    fn no_findings() -> Scan {
+        Scan {
+            findings: Vec::new(),
+            complete: true,
         }
     }
 
@@ -1573,10 +1659,11 @@ mod tests {
     fn stale_allowance_is_refused() {
         let stale = Allowance::new(LeakClass::HexRun, "deadbeef0").expect("allowable");
         assert_eq!(
-            leakage(&[], core::slice::from_ref(&stale)),
+            leakage(&no_findings(), core::slice::from_ref(&stale)),
             Err(LeakRefusal {
                 findings: Vec::new(),
                 stale: vec![stale],
+                complete: true,
             })
         );
         // The right text under another class acknowledges nothing.
@@ -1585,8 +1672,9 @@ mod tests {
         assert_eq!(
             leakage(&found, core::slice::from_ref(&wrong)),
             Err(LeakRefusal {
-                findings: found.clone(),
+                findings: found.findings.clone(),
                 stale: vec![wrong],
+                complete: true,
             })
         );
         // The same class with another text acknowledges nothing either.
@@ -1594,8 +1682,9 @@ mod tests {
         assert_eq!(
             leakage(&found, core::slice::from_ref(&other)),
             Err(LeakRefusal {
-                findings: found.clone(),
+                findings: found.findings.clone(),
                 stale: vec![other],
+                complete: true,
             })
         );
         assert_eq!(
@@ -1702,10 +1791,10 @@ mod tests {
     }
 
     #[test]
-    fn fix_line_after_a_byte_order_mark_keeps_the_mark() {
-        // Kept and matchable with the mark in `U+` form only (ADR-100, D3
-        // and D4): a quote as an editor shows the line, without the mark,
-        // gets no finding at all.
+    fn leading_byte_order_mark_is_stripped() {
+        // A UTF-8 byte-order mark at the start of a side is dropped before
+        // the lines are split (ADR-100, D4), so a quote of the first line
+        // as an editor shows it is a finding.
         let fix = patch(vec![(
             "test/sum.test.js",
             None,
@@ -1714,16 +1803,37 @@ mod tests {
         assert_eq!(
             lines_of(&fix),
             vec![
-                "U+FEFFimport { sum } from \"../lib/sum\";".to_string(),
                 "expect(sum(2, 3)).toBe(5);".to_string(),
+                "import { sum } from \"../lib/sum\";".to_string(),
             ]
         );
         let c = canaries_of(&fix, Vec::new(), ORACLE, &[]);
-        assert_eq!(scan_with("import { sum } from \"../lib/sum\";", &c), vec![]);
         assert_eq!(
-            classes_with("U+FEFFimport { sum } from \"../lib/sum\";", &c),
+            classes_with("import { sum } from \"../lib/sum\";", &c),
             vec![LeakClass::FixLine]
         );
+        // Only the leading mark: one at the start of a later line, or a
+        // second one, stays in its `U+` form.
+        let later = patch(vec![(
+            "test/sum.test.js",
+            None,
+            file("\u{feff}\u{feff}const first = sum(1, 2);\n\u{feff}const second = sum(3, 4);\n"),
+        )]);
+        assert_eq!(
+            lines_of(&later),
+            vec![
+                "U+FEFFconst first = sum(1, 2);".to_string(),
+                "U+FEFFconst second = sum(3, 4);".to_string(),
+            ]
+        );
+        // The same mark before the side's base: a line the base holds is
+        // no canary whether or not either side starts with the mark.
+        let unchanged = patch(vec![(
+            "lib/sum.js",
+            file("export const sum = (a, b) => a + b;\n"),
+            file("\u{feff}export const sum = (a, b) => a + b;\n"),
+        )]);
+        assert_eq!(lines_of(&unchanged), Vec::<String>::new());
     }
 
     #[test]
@@ -1731,7 +1841,8 @@ mod tests {
         // UTF-16LE text of ASCII is valid UTF-8: each character followed by
         // a NUL byte. The line is kept with its NUL bytes (ADR-100, D4), so
         // only a text holding them, which L1 refuses, could match it, and
-        // the quote as an editor shows it gets no finding (D3).
+        // the quote as an editor shows it gets no finding here. `BuildCase`
+        // refuses such a file before any scan (D6), which closes the miss.
         let data: Vec<u8> = "const total = sum(items);\n"
             .bytes()
             .flat_map(|b| [b, 0])
@@ -1822,7 +1933,7 @@ mod tests {
     fn every_visible_text_is_scanned() {
         let c = canaries();
         let clean = text("");
-        assert_eq!(findings(&clean, &c), vec![]);
+        assert_eq!(findings(&clean, &c).findings, vec![]);
         let cases: [(Field, VisibleText<'_>); 6] = [
             (
                 Field::Key,
@@ -1869,7 +1980,7 @@ mod tests {
         ];
         for (field, t) in cases {
             assert_eq!(
-                findings(&t, &c),
+                findings(&t, &c).findings,
                 vec![Finding {
                     class: LeakClass::Reference,
                     field,
@@ -1905,6 +2016,7 @@ mod tests {
             ..text("")
         };
         let fields: Vec<Field> = findings(&t, &canaries())
+            .findings
             .into_iter()
             .map(|f| f.field)
             .collect();
@@ -1925,6 +2037,122 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![(LeakClass::Reference, "#3")]
         );
-        assert_eq!(leakage(&[], &[]), Ok(()));
+        assert_eq!(leakage(&no_findings(), &[]), Ok(()));
+    }
+
+    #[test]
+    fn scan_keeps_at_most_4096_findings() {
+        // One listed `q` matches every byte of a run of `q`, one finding
+        // each; the count is over the whole scan, so the title's count.
+        let c = canaries_of(&patch(Vec::new()), Vec::new(), ORACLE, &["q"]);
+        let at = |title: usize, body: usize| {
+            let title = "q".repeat(title);
+            let body = "q".repeat(body);
+            let t = VisibleText {
+                title: &title,
+                body: &body,
+                ..text("")
+            };
+            let scan = findings(&t, &c);
+            (scan.findings.len(), scan.complete)
+        };
+        assert_eq!(at(0, 4096), (4096, true));
+        assert_eq!(at(0, 4097), (4096, false));
+        assert_eq!(at(4, 4092), (4096, true));
+        assert_eq!(at(4, 4093), (4096, false));
+        let title = "q".repeat(4);
+        let body = "q".repeat(4093);
+        let t = VisibleText {
+            title: &title,
+            body: &body,
+            ..text("")
+        };
+        let kept: Vec<Field> = findings(&t, &c).findings.iter().map(|f| f.field).collect();
+        assert_eq!(kept.iter().filter(|f| **f == Field::Title).count(), 4);
+    }
+
+    #[test]
+    fn scan_keeps_at_most_one_mib_of_text() {
+        // A listed text of 512 `q` matches a run of 2,559 at 2,048 offsets,
+        // 512 bytes each: 1,048,576 bytes. One `q` more is one finding
+        // more, 512 bytes over.
+        let listed = "q".repeat(512);
+        let c = canaries_of(&patch(Vec::new()), Vec::new(), ORACLE, &[&listed]);
+        let at = |n: usize| {
+            let body = "q".repeat(n);
+            let scan = findings(&text(&body), &c);
+            let bytes: usize = scan.findings.iter().map(|f| f.text.len()).sum();
+            (scan.findings.len(), bytes, scan.complete)
+        };
+        assert_eq!(at(2559), (2048, 1_048_576, true));
+        assert_eq!(at(2560), (2048, 1_048_576, false));
+        // The byte bound's own edge: 2,047 findings of 512 bytes and one
+        // of `r`s. 512 of them reach 1,048,576 bytes and are kept; 513
+        // would make 1,048,577, so that finding is not kept.
+        let edge = |r: usize| {
+            let r = "r".repeat(r);
+            let c = canaries_of(&patch(Vec::new()), Vec::new(), ORACLE, &[&listed, &r]);
+            let body = alloc::format!("{} {r}", "q".repeat(2558));
+            let scan = findings(&text(&body), &c);
+            let bytes: usize = scan.findings.iter().map(|f| f.text.len()).sum();
+            (scan.findings.len(), bytes, scan.complete)
+        };
+        assert_eq!(edge(512), (2048, 1_048_576, true));
+        assert_eq!(edge(513), (2047, 1_048_064, false));
+        // After a finding that did not fit, a smaller one that would fit is
+        // not kept either: three `r`s after the 513 fit by bytes.
+        let r = "r".repeat(513);
+        let c = canaries_of(
+            &patch(Vec::new()),
+            Vec::new(),
+            ORACLE,
+            &[&listed, &r, "sss"],
+        );
+        let body = alloc::format!("{} {r} sss", "q".repeat(2558));
+        let scan = findings(&text(&body), &c);
+        assert_eq!((scan.findings.len(), scan.complete), (2047, false));
+    }
+
+    #[test]
+    fn incomplete_scan_is_refused_whatever_is_acknowledged() {
+        // 4,097 hex runs of one text, each acknowledged by one allowance:
+        // a complete scan of 4,096 passes, the incomplete one is refused
+        // with nothing left, no stale allowance, and `complete` false.
+        let allow = Allowance::new(LeakClass::HexRun, "abcdef1").expect("allowable");
+        let at = |n: usize| {
+            let body = "abcdef1 ".repeat(n);
+            leakage(
+                &findings(&text(&body), &canaries()),
+                core::slice::from_ref(&allow),
+            )
+        };
+        assert_eq!(at(4096), Ok(()));
+        assert_eq!(
+            at(4097),
+            Err(LeakRefusal {
+                findings: Vec::new(),
+                stale: Vec::new(),
+                complete: false,
+            })
+        );
+        // An incomplete scan that kept nothing of the allowance's text
+        // still names no stale allowance.
+        let other = Allowance::new(LeakClass::HexRun, "1234567").expect("allowable");
+        let body = "abcdef1 ".repeat(4097);
+        let refusal = leakage(
+            &findings(&text(&body), &canaries()),
+            core::slice::from_ref(&other),
+        )
+        .expect_err("refused");
+        assert_eq!((refusal.stale.len(), refusal.complete), (0, false));
+        assert_eq!(refusal.findings.len(), 4096);
+    }
+
+    /// What a kept finding costs beside its text (ADR-100, D4): the
+    /// figure the memory bound is stated with, on 64-bit targets.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn finding_is_40_bytes() {
+        assert_eq!(core::mem::size_of::<Finding>(), 40);
     }
 }
