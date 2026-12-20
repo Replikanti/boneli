@@ -1354,4 +1354,75 @@ mod tests {
         let a = own_start_time().expect("start time");
         assert_eq!(own_start_time().expect("start time"), a);
     }
+
+    /// No removal of the store crosses a mount (ADR-110, D7): outside the
+    /// one function `remove_tree` above, nothing in `src/` names a tree
+    /// removal of `boneli-private-dir`, so the sweep, an eviction's
+    /// `Doomed::remove`, `remove_all` and both removals of a staged layer
+    /// cannot call the crossing one. The use of `boneli-private-dir` is
+    /// read from the source as an allow list of what follows its name, so
+    /// an import, a glob or a rename of the crate fails too. The two other
+    /// removals are known: `ScratchDir`'s drop (a module only tests build,
+    /// checked in `lib.rs`), and the unpacker's removal of a directory a
+    /// whiteout or a later entry replaces, inside the tree it is writing.
+    /// The needles are built at run time so that this test does not find
+    /// itself.
+    #[test]
+    fn no_tree_removal_but_the_one_that_stays_on_its_mount() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let krate = ["boneli", "_private_dir"].concat();
+        let std_removal = ["remove", "_dir_all"].concat();
+        let tree = ["::remove", "_tree("].concat();
+        let tree_where = ["::remove", "_tree_where("].concat();
+        let lib = std::fs::read_to_string(src.join("lib.rs")).expect("lib.rs");
+        assert!(
+            lib.contains("#[cfg(test)]\nmod scratch;"),
+            "scratch is test-only"
+        );
+        let mut files = vec![src];
+        let mut uses: Vec<(String, String)> = Vec::new();
+        while let Some(at) = files.pop() {
+            if at.is_dir() {
+                for e in std::fs::read_dir(&at).expect("src") {
+                    files.push(e.expect("entry").path());
+                }
+                continue;
+            }
+            if at.extension().is_none_or(|x| x != "rs") {
+                continue;
+            }
+            let name = at.file_name().expect("name").to_string_lossy().into_owned();
+            let text = std::fs::read_to_string(&at).expect("source");
+            for line in text.lines().filter(|l| !l.trim_start().starts_with("//")) {
+                for (i, _) in line.match_indices(&krate) {
+                    let rest = &line[i + krate.len()..];
+                    let named = if rest.starts_with(&tree) {
+                        Some("tree")
+                    } else if rest.starts_with(&tree_where) {
+                        Some("tree_where")
+                    } else {
+                        ["::lock::", "::create(", "::prepare_root(", "::Error"]
+                            .iter()
+                            .any(|ok| rest.starts_with(ok))
+                            .then_some("other")
+                    };
+                    let named = named.unwrap_or_else(|| panic!("{name}: {line}"));
+                    if named != "other" {
+                        uses.push((name.clone(), named.to_owned()));
+                    }
+                }
+                for _ in line.match_indices(&std_removal) {
+                    uses.push((name.clone(), "std".to_owned()));
+                }
+            }
+        }
+        uses.sort();
+        let expected = [
+            ("layers.rs", "tree_where"),
+            ("scratch.rs", "tree"),
+            ("unpack.rs", "std"),
+        ]
+        .map(|(f, k)| (f.to_owned(), k.to_owned()));
+        assert_eq!(uses, expected);
+    }
 }

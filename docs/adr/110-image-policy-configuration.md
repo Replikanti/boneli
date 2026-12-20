@@ -58,6 +58,17 @@ too lax is the one that matters.
 - A trust has a name and rules refer to it, because the same signer is
   usually asked of several repositories, and a copied trust is one that is
   not changed with the other.
+- `predicate_types` keeps the library's meaning, and `docs/cli.md` states
+  it: a trust enforces who signed, and what was signed only under
+  `claims`. Without `claims`, a plain cosign signature (the `.sig` tag)
+  by the trust's signer counts whatever the list says; the list chooses
+  only which in-toto bundles count beside it, and `[]` loads and means
+  plain cosign signatures alone (`Trust::new`). An operator who wants
+  provenance gives the trust a `claims` table: `with_claims` then limits
+  the list to the SLSA provenance types, and `verify` refuses a cosign
+  layer before any other check (ADR-031). Refusing `[]` or a list without
+  `claims` in the reader would be the rule of its own this decision
+  avoids, and would still not make the list mean "provenance only".
 
 **D2: The file is read in two steps, the load and the start.** The load
 checks everything that needs only the file. The public keys and trusted
@@ -143,6 +154,14 @@ so one that is there was made by somebody else, and what it shows is not
 the store's. The mount id is compared and not `st_dev`, because a bind
 mount of a directory on the same file system has the same `st_dev`.
 
+The unit test `no_tree_removal_but_the_one_that_stays_on_its_mount` pins
+the one function: it reads `boneli-oci`'s sources and allows a tree
+removal of `boneli-private-dir` only there and in `ScratchDir`, a module
+only tests build, and `std::fs::remove_dir_all` only where the unpacker
+removes a directory a later entry replaces, inside the tree it is
+writing. Putting the crossing removal back at any of the call sites
+fails it.
+
 The removal was best effort before and still is: what lies before the
 mount is removed, the rest stays under its owned name, and the next start
 tries again. A file bound over a file is not entered, only its name is
@@ -190,7 +209,8 @@ read the list:
 - A rule for a repository that does not exist is not noticed (D3).
 - D7's check looks before it enters. A mount made in between, by root, in
   the store's own private directory is crossed, as ADR-095 states for
-  `work`.
+  `work`. The unpacker's own removal inside a layer it is writing does not
+  look at all, for the same reason: only such a mount could be below it.
 - A type of the list without a known mountinfo name (GPFS, ACFS, IBRIX,
   PanFS, StorNext, VMware and Parallels folders) is still recognised by
   its number alone.

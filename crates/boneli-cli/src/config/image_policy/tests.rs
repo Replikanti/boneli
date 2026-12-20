@@ -1091,5 +1091,16 @@ fn documented_policy_builds() {
     assert!(decide("docker.io", "librarian/node"));
     assert!(decide("ghcr.io", "acme/app"));
     assert!(decide("ghcr.io", "acme/internal/app"));
+    // The example's provenance-only trust is one: plain cosign signatures
+    // count under `acme-release` and not under `acme-internal`.
+    let claims = |repository: &str| {
+        let repository = Repository::parse(repository).expect("a repository");
+        match built.decide("ghcr.io", &repository, ImageOrigin::Operator) {
+            Decision::Required(trust) => trust.claims().is_some(),
+            _ => panic!("required"),
+        }
+    };
+    assert!(!claims("acme/app"));
+    assert!(claims("acme/internal/app"));
     assert_eq!(policy.counts(), (1, 1));
 }

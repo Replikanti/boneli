@@ -277,7 +277,8 @@ root = "sigstore"
 issuer = "https://token.actions.githubusercontent.com"
 uri = "https://github.com/acme/app/.github/workflows/release.yml@refs/heads/main"
 
-# GitHub's own attestations of a private repository.
+# GitHub's own provenance of a private repository, and nothing else:
+# `claims` makes the trust count SLSA provenance only.
 [[images.signatures.trusts]]
 name = "acme-internal"
 root = "github"
@@ -288,10 +289,28 @@ predicate_types = ["https://slsa.dev/provenance/v1"]
 issuer = "https://token.actions.githubusercontent.com"
 uri_prefix = "https://github.com/acme/internal/"
 
+[images.signatures.trusts.claims]
+repository = "https://github.com/acme/internal"
+
 [images.signatures.trusts.certificate_claims]
 repository_id = "123456789"
 triggers = ["push"]
 ```
+
+**A trust says who signed; what was signed counts only under `claims`.**
+On a trust without `claims`, a plain cosign signature (`cosign sign`, the
+`.sig` tag) by one of its identities or keys counts, whatever
+`predicate_types` lists: that list only chooses which signed in-toto
+statements (bundles) count beside it, and `[]` means plain cosign
+signatures alone. So `acme-release` above admits any image its workflow
+signed, and says nothing about how the image was built. (Under `no_log`
+a keyless plain cosign signature fails anyway, since nothing can time
+it, but a bundle of a listed type still counts with whatever its
+statement says.) To require
+provenance, give the trust a `claims` table, even with one key: then a
+plain cosign signature no longer counts, `predicate_types` may list only
+the SLSA provenance types, and a statement counts only when it says what
+the table asks (ADR-031, ADR-036, ADR-110 D6).
 
 **Prefer `default = "required"`** with `off` rules for what is known to be
 unsigned. A rule with a misspelled repository is a valid rule for an image
@@ -322,13 +341,13 @@ not `library/node`.
 | `images.signatures.trusts[].name` | name | required | Letters, digits, `-` and `_`. Every trust is named by a rule or by `default_trust` |
 | `images.signatures.trusts[].keys` | array of paths | none | Public key files, one PEM key each, at most 8,192 bytes. A trust has keys, a root, or both |
 | `images.signatures.trusts[].root` | `"sigstore"`, `"github"` | none | Keyless signatures under `<trust.base>/<root>/trusted_root.json`, which `boneli trust refresh` keeps current. Needs `[trust]` and an identity |
-| `images.signatures.trusts[].predicate_types` | array of types | `["https://sigstore.dev/cosign/sign/v1"]` | The in-toto statements that count as a signature. For provenance: `https://slsa.dev/provenance/v1`, `https://slsa.dev/provenance/v0.2` |
+| `images.signatures.trusts[].predicate_types` | array of types | `["https://sigstore.dev/cosign/sign/v1"]` | The in-toto statements (bundles) that count as a signature. Without `claims`, a plain cosign signature by the trust's signer counts besides them, whatever the list says, and `[]` means plain cosign signatures only; with `claims`, only the provenance types `https://slsa.dev/provenance/v1` and `https://slsa.dev/provenance/v0.2` |
 | `images.signatures.trusts[].no_log` | boolean | `false` | Admits bundles without a transparency log entry (ADR-040), under GitHub's root only ([`sigstore-trust.md`](sigstore-trust.md)) |
 | `images.signatures.trusts[].identities[].issuer` | text | required | The OIDC issuer, exactly |
 | `images.signatures.trusts[].identities[].email` | text | one of three | The signer's email address, exactly |
 | `images.signatures.trusts[].identities[].uri` | text | one of three | The signer's URI, exactly: for GitHub Actions the workflow file and its ref |
 | `images.signatures.trusts[].identities[].uri_prefix` | prefix | one of three | Every URI below it; it ends in `/` |
-| `images.signatures.trusts[].claims.builder_id` | text | none | What an SLSA provenance must say (ADR-031, ADR-036): its builder. With `claims`, `predicate_types` lists the provenance types and nothing else |
+| `images.signatures.trusts[].claims.builder_id` | text | none | What an SLSA provenance must say (ADR-031, ADR-036): its builder. A `claims` table, even with one key, is how a trust requires provenance: plain cosign signatures no longer count, and `predicate_types` lists the provenance types and nothing else |
 | `images.signatures.trusts[].claims.repository` | text | none | Its source repository, or `repository_prefix` |
 | `images.signatures.trusts[].claims.ref` | text | none | Its ref, or `ref_prefix` |
 | `images.signatures.trusts[].claims.materials` | array of tables | none | Dependencies it lists, each with `uri`, `algorithm` and `digest` (lower-case hex) |
