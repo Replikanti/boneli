@@ -3949,16 +3949,16 @@
    "title": "fix(gates): a reproduction whose expectation comes from a non-code file the fix adds or rewrites",
    "epic": null,
    "order": 155,
-   "state": "pr-review",
-   "owner": "a33e5866",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 386,
    "note": "PR #386 open",
-   "updated_at": "2026-12-19T19:40:52+00:00",
+   "updated_at": "2026-12-20T20:44:31+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [
@@ -4205,14 +4205,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T16:58:01+00:00",
-   "issue": 375,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "a33e5866",
-   "note": null
-  },
   {
    "at": "2026-12-19T17:25:37+00:00",
    "issue": 374,
@@ -4604,6 +4596,14 @@
    "to": "pr-review",
    "by": "cd2ea30c",
    "note": "PR 6 #400 (image policy, ADR-110) review run 1 + QA; then PR 7 release"
+  },
+  {
+   "at": "2026-12-20T20:44:31+00:00",
+   "issue": 375,
+   "from": "pr-review",
+   "to": "done",
+   "by": "a33e5866",
+   "note": null
   }
  ],
  "open": [
@@ -4630,7 +4630,6 @@
   359,
   360,
   373,
-  375,
   381,
   390,
   391,
@@ -4641,7 +4640,7 @@
   398
  ],
  "xopen": [],
- "updated_at": "2026-12-20T20:07:58+00:00",
+ "updated_at": "2026-12-20T20:44:35+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
