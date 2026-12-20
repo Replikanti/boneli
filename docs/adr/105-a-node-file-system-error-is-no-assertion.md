@@ -414,6 +414,27 @@ denied` in a Documenso documentation page, no code.
   rule under vitest's `Error` only, the boundary before dropped, the
   boundary after dropped, the rule read after the type's rows (14
   mutants).
+- Review run 1 (CONFIRMED): a missing fixture, script or exec bit met by
+  a child process read as an assertion, so a fixture-only fix still
+  passed. Fixed by D3's second table (commit 0316ec46, rebased on main),
+  measured as D3 says; the 36 measured vitest, jest and Node reports
+  read through the JUnit reader and the gate's map: every shell shape
+  `Other`, the `not found` control `Assertion`. CI run 50573096115,
+  `oci-acceptance` run 50573096165 and `pod-order` run 50573096143 (each
+  first attempt red only on Docker Hub answering 502 and 504 at
+  03:00Z, green on the rerun of the failed jobs), `replica-acceptance`
+  run 50573096212 (its x86_64 jobs the same), all green on x86_64 and
+  arm64:
+  - Cal.diy (jsdom) and Documenso: the sixteen shell shapes at their
+    status in D1's second table, with each child's line in the pod's
+    report, next to the eighteen shapes of the first.
+  - jest and Node fixtures: `shell-not-to-throw` and
+    `shell-does-not-throw` `Errored`, with GNU `cat`'s line.
+- Hand mutants of the words, each killed by the unit tests: the words
+  not read, each of the seventeen dropped (17 mutants), the boundary
+  before checked for every word, for none, the words in the message
+  only, in the text only (22 mutants; the last survived its first run,
+  and `shell_word_reads_message_and_text` was added for it).
 
 ## Consequences
 
