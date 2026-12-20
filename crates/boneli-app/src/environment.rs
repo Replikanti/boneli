@@ -170,15 +170,18 @@ pub struct GuardTemplates {
     /// its worker with exit code 1 at once.
     pub crash: &'static str,
     /// `-idle`: the idle case, armed in R4 and, by its name, in R11: its
-    /// rejection follows the worker's next message from jest, so the
-    /// file's hooks and its environment's teardown are over by then.
+    /// rejection follows the worker's next message from jest that is not
+    /// a call (the next file), so the file's hooks and its environment's
+    /// teardown are over by then and the worker holds no file.
     pub idle: &'static str,
     /// `-late`: the late case, in the guard suite, armed in R5 and R8 and,
     /// by its name, in R12.
     pub late: &'static str,
     /// `-restart`: a case with no planted name, armed in R7, whose
-    /// rejection follows jest's memory check as the idle case's does, which
-    /// [`padded_restart`] pads to [`GUARD_RESTART_BYTES`].
+    /// rejection follows the worker's next message from jest that is not a
+    /// call, as the idle case's does: jest's memory check under
+    /// `--workerIdleMemoryLimit`, else the end of the run (review run 3 of
+    /// #385); [`padded_restart`] pads it to [`GUARD_RESTART_BYTES`].
     pub restart: &'static str,
     /// `-keeper`: a case with no planted name that holds a run in which
     /// the restart plant is armed open until that plant ran.
@@ -1246,7 +1249,14 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 \n\
                 test(\"boneli guard idle\", () => {\n  \
                 // jest sends the worker its next message once the file is done, its hooks and its environment's teardown included.\n  \
-                if (armed()) real.once(\"message\", () => later(() => Promise.reject(new Error(\"planted idle rejection\")), 300));\n  \
+                // A call (type 1) is the next file, which the worker then holds, so the rejection follows the next other message.\n  \
+                if (armed()) {\n    \
+                real.on(\"message\", function next(m) {\n      \
+                if (Array.isArray(m) && m[0] === 1) return;\n      \
+                real.off(\"message\", next);\n      \
+                later(() => Promise.reject(new Error(\"planted idle rejection\")), 300);\n    \
+                });\n  \
+                }\n  \
                 expect(1).toBe(1);\n\
                 });\n",
         late: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case leaves a timer that keeps its worker alive past the end of the run.\n\
@@ -1312,8 +1322,13 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 const real = Buffer.constructor(\"return process\")();\n  \
                 const usage = real.memoryUsage;\n  \
                 real.memoryUsage = () => ({ ...usage.call(real), heapUsed: Number.MAX_SAFE_INTEGER });\n  \
-                // That message is jest's memory check, sent once the file is done.\n  \
-                real.once(\"message\", () => later(() => Promise.reject(new Error(\"planted restart rejection\")), 300));\n  \
+                // jest's next message but a call: its memory check once the file is done under --workerIdleMemoryLimit, else the run's end.\n  \
+                // A call (type 1) is the next file, which the worker then holds: a rejection there would fail a repository case.\n  \
+                real.on(\"message\", function next(m) {\n    \
+                if (Array.isArray(m) && m[0] === 1) return;\n    \
+                real.off(\"message\", next);\n    \
+                later(() => Promise.reject(new Error(\"planted restart rejection\")), 300);\n  \
+                });\n  \
                 expect(1).toBe(1);\n  \
                 return undefined;\n\
                 });\n",
@@ -1524,20 +1539,46 @@ mod tests {
     /// before the file ends is the file's or the case's failure, not the
     /// guard's answer. The crash case ends its worker by an exit, which no
     /// hook and no handler of the runner takes; the idle and restart cases
-    /// time their rejection from the worker's next message from jest,
-    /// which comes once jest has the file's result.
+    /// time their rejection from the worker's next message from jest
+    /// that is not a call, which comes once jest has the file's result
+    /// and the worker holds no file.
     #[test]
     fn jest_guard_plants_wait_for_the_file() {
         let guard = JEST.guard.expect("jest has guard plants");
         assert_eq!(guard.crash.matches("if (armed()) real.exit(1);").count(), 1);
         assert!(!guard.crash.contains("Promise.reject"));
-        let after_message =
-            "real.once(\"message\", () => later(() => Promise.reject(new Error(\"planted ";
         for (name, text) in [("idle", guard.idle), ("restart", guard.restart)] {
-            assert_eq!(text.matches(after_message).count(), 1, "{name}");
+            let js = js_lines(text);
+            // The listener stays on past jest's calls: a call (type 1) is
+            // the next file, which the worker then holds, and a rejection
+            // there fails a repository case (review run 3 of #385: without
+            // `--workerIdleMemoryLimit` the restart plant's next message
+            // was the next file's call). It fires on the next other one,
+            // the memory check or the end of the run, and only once.
+            let listener = [
+                "real.on(\"message\", function next(m) {",
+                "if (Array.isArray(m) && m[0] === 1) return;",
+                "real.off(\"message\", next);",
+                &alloc::format!(
+                    "later(() => Promise.reject(new Error(\"planted {name} rejection\")), 300);"
+                ),
+                "});",
+            ];
+            let at = js
+                .iter()
+                .position(|l| *l == listener[0])
+                .unwrap_or_else(|| panic!("{name}: no listener"));
+            assert_eq!(js[at..at + listener.len()], listener, "{name}");
+            assert!(!text.contains("real.once("), "{name}");
+            assert_eq!(text.matches("real.on(").count(), 1, "{name}");
             assert_eq!(text.matches("Promise.reject").count(), 1, "{name}");
             assert_eq!(text.matches("), 300)").count(), 1, "{name}");
         }
+    }
+
+    /// A template's lines without their indentation.
+    fn js_lines(text: &str) -> Vec<&str> {
+        text.lines().map(str::trim).collect()
     }
 
     /// How each form names a case below suites (ADR-096, D6): Node's and

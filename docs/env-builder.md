@@ -233,8 +233,11 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
   each with one plant armed by a token; R10 and R12 select their case
   below a suite, R9 and R11 at the top level, so a single command must
   keep the guard for both name forms. The plants act once their file is
-  done, so a slow `afterEach`, `afterAll` or environment `teardown` of
-  the repository does not change an answer. The unarmed runs must report the
+  done and the worker holds no file (the idle and restart plants wait
+  for jest's next message that is not the next file), so a slow
+  `afterEach`, `afterAll` or environment `teardown` of the repository,
+  or a baseline without `--workerIdleMemoryLimit`, does not change an
+  answer. The unarmed runs must report the
   todo case skipped and the worker and crawler cases passed (and the
   first, a suite run, green); the todo by its name must be skipped; an
   armed crash case must not pass; the idle, late and restart runs must

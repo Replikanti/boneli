@@ -75,9 +75,10 @@ pub const PLANT_CRAWLER: &str = "boneli plant crawler";
 pub const PLANT_CRASH: &str = "boneli plant crash";
 
 /// The name of P3's idle case (ADR-105): armed, it passes and leaves a
-/// rejection 300 ms after its worker got the next message from jest, which
-/// comes once the file is done, its hooks and its environment's teardown
-/// included; the worker then holds no file. It is planted so that P3's
+/// rejection 300 ms after its worker got the next message from jest that
+/// is not a call (the next file), which comes once the file is done, its
+/// hooks and its environment's teardown included; the worker then holds
+/// no file. It is planted so that P3's
 /// single-test run can select it by name.
 pub const PLANT_IDLE: &str = "boneli guard idle";
 
@@ -208,14 +209,15 @@ pub enum GuardArm {
     /// The crash plant: its case ends its worker with exit code 1.
     Crash,
     /// The idle plant: a rejection 300 ms after its worker got the next
-    /// message from jest, when the worker holds no file.
+    /// message from jest that is not a call, when the worker holds no file.
     Idle,
     /// The late plant: a timer that keeps its worker alive past the end
     /// of the run.
     Late,
     /// The restart plant: its worker reports a heap over any limit, so
     /// jest restarts it after the file, and a rejection 300 ms after the
-    /// worker got jest's memory check.
+    /// worker got jest's next message that is not a call: the memory
+    /// check, or without a memory limit the end of the run.
     Restart,
 }
 

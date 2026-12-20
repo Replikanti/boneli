@@ -3437,8 +3437,9 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   is refused too), each armed plant by a token routed to no suite; the
   plants act once their file is done (the crash case by an exit, the
   idle and restart rejections 300 ms after the worker's next message
-  from jest), so a repository's slow hooks or environment teardown
-  never refuse a sound guard; a guard
+  from jest that is not a call, the next file), so a repository's slow
+  hooks or environment teardown, or a baseline without
+  `--workerIdleMemoryLimit`, never refuse a sound guard; a guard
   name that is tracked, routes elsewhere or is not listed gives the
   suite no place. Judge rule J11 (`JudgeRule::Guard(GuardRule)`:
   `Control`, `Todo`, `Worker`, `Crawler`, `Crash`, `Idle`, `Late`,

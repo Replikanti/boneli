@@ -78,14 +78,21 @@ every attempt (`Idle`, `Restart` or `Crash`). Now:
   process, which no hook of the file and no handler of the runner can
   take for the case's own failure;
 - the idle case, armed, waits for the worker's next IPC message from
-  jest (a `once("message")` on the real process), which jest-worker 29.7.0
+  jest that is not a call (a `message` listener on the real process
+  that passes over type 1, jest-worker's `CHILD_MESSAGE_CALL`, and
+  removes itself at the first other one), which jest-worker 29.7.0
   sends only after it has the file's result: the memory check of
-  `--workerIdleMemoryLimit`, the end of the run or the next file; its
-  rejection comes 300 ms after that message, when the worker holds no
-  file, and before jest-worker's force exit 500 ms after the end of the
-  run, since the end comes after that message;
-- the restart case's rejection follows its own memory check the same
-  way, which is the message after the file.
+  `--workerIdleMemoryLimit` (type 3) or the end of the run (type 2); a
+  call is the next file, which the worker then holds, so a rejection
+  after it would land in that file; its rejection comes 300 ms after
+  that message, when the worker holds no file, and before jest-worker's
+  force exit 500 ms after the end of the run, since the end comes after
+  that message;
+- the restart case's rejection follows the same message the same way:
+  its own memory check when the baseline sets `--workerIdleMemoryLimit`,
+  otherwise the end of the run (review run 3 of #385, below). Without
+  the limit no memory restart can happen, so R7 is then answered by
+  the idle rule, and rule (5) is moot.
 
 Measured 2026-12-20 in `node:22-slim`, no network, jest 29.7.0 and
 jest-junit 17.0.0 with the fixture's guard, on the review's repository
@@ -349,6 +356,32 @@ the full guard R1 and R2 exit 0 and R3 to R8 exit 1 in all 10; with
 `guard_without_restart`'s guard R7 exits 0 in all 10, the rest as with
 the full guard. No miss.
 
+A baseline without `--workerIdleMemoryLimit` (review run 3 of #385) has
+no row: the fixture has fewer than 21 test files, all fast, so jest
+29.7.0's `shouldRunInBand` would run such a baseline in band once its
+timings are cached, where the guard fails it closed (derived from
+jest's source, not run), and the case needs a file queued after the
+restart plant on the same worker, which the fixture does not control. It is pinned instead by `jest_guard_plants_wait_for_the_file`
+(the listener's lines in both templates) and by a check by hand on
+2026-12-20 in `node:22-slim`, no network, jest 29.7.0 and jest-junit
+17.0.0 with the fixture's guard, on the review's repository of 30 test
+files of 400 ms each beside the six guard files, R1, R6 and R7 at
+`--maxWorkers=2`:
+
+| plants | baseline | guard | R7 |
+|---|---|---|---|
+| before the fix | no limit | full | exit 1 with a repository case failed by the planted restart rejection, 3/3 |
+| these | no limit | full | exit 1, no failed case, the idle rule's message, 6/6 |
+| these | `--workerIdleMemoryLimit=1G` | full | exit 1, no failed case, 6/6 |
+| these | `--workerIdleMemoryLimit=1G` | without rule (5) | exit 0, 3/3 |
+| these | no limit | without rule (5) | exit 1, no failed case, the idle rule's message, 3/3 (no restart can happen) |
+
+R1 exited 0 and R6 1 in all 21 sequences. The
+twelve-run sequence with these plants on D1's repository (one test file
+of its own) gave every answer with the full guard in 4 of 4 sequences
+(2 with no hook, 2 with a global `afterAll` of 500 ms; 48 runs), and the
+guard without rule (3b) exit 0 in R4 and R11 in both shapes.
+
 ### D7. The build log v4 and its bounds (operator, STOP 1, decision 5)
 
 The guard runs go into the existing `PlantsFinished` event, which gains
@@ -404,6 +437,17 @@ a host.
   plants act once the file is done (D1), and R10 and R12 select names
   below the guard suite (D1, D2). The detail bound is unchanged: no run
   and no observation was added.
+- Review run 3 of #385: the restart plant took the worker's next
+  message from jest for its memory check, which jest-worker sends only
+  when the command sets `--workerIdleMemoryLimit`; without it the next
+  message was the next file's call, the rejection failed a repository
+  case and J11 refused a complete guard as `Restart` (latent until part
+  2 offers `JEST`: nothing requires the limit on an agent's baseline,
+  and with more than 20 files jest does not run it in band). Closed in
+  the same PR: both the idle and the restart plant pass over calls
+  (type 1) and act on the next other message, the memory check or the
+  end of the run (D1), measured in D6. No run, observation or bound
+  changed.
 
 ## Consequences
 
