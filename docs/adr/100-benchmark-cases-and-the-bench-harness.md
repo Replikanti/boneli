@@ -1324,11 +1324,14 @@ path of the one new file it makes there with every file the original fix
 adds or changes, equal, above or beneath by whole components: a collision
 is `test-path`, any other `Failed` stays `apply`, and a test that cannot
 be placed on the base either, or is no one new file there, keeps the first
-failure's `apply`. A git that overwrote the file instead would apply the
-test, and the change it made there, no new file, gives `test-path` too.
-The kind comes from paths and the error's variant, never from its text;
-the lookup costs 2 git calls and changes no rate, since both kinds are
-unscorable.
+failure's `apply`. A git that overwrote files instead would apply the
+test where the original fix holds a file at exactly its path, and the
+change it made there, no new file, gives `test-path` too; above or
+beneath such a file it would land the test as one new file, which is then
+checked. The git adapter refuses all three. The kind comes from paths and
+the error's variant, never from its text; the lookup costs 2 git calls,
+1 more than a test that applies (it replaces the reading of the change on
+the fixed commit), and changes no rate, since both kinds are unscorable.
 `oracle-path`: the agent's fix changes something at, above or beneath the
 oracle's path that is not the run's own test at exactly that path
 (another file there, the oracle's own bytes included, or a file above or
@@ -1534,10 +1537,13 @@ calls, 3 evidence reads, 1 run log load and 2 verifier calls (the
 reproduction check only after the run's reproduction gate passed, the
 fix gate only after the run delivered; 2 of the git calls and 1 of the
 reads only when the fix holds a file at the oracle's path, to place the
-logged test on the base; 2 more git calls when git refuses the test on
-the fixed commit, to place it on the base, and then no reproduction
-check: the two never meet, since a case whose fix touches the oracle's
-path is not built). On the replica verifier that is
+logged test on the base; 1 more git call when git refuses the test on
+the fixed commit, which places it on the base and reads its change there
+instead of reading the change on the fixed commit, and then no
+reproduction check). A refusal the original fix causes never meets a
+test at the oracle's path, since a case whose fix touches the oracle's
+path is not built, so a round in normal operation stays within 9; a host
+failure of that apply can meet it, and that case takes 10 git calls. On the replica verifier that is
 one rig (one prepare of the replica), the run's own pods, and for
 scoring at most one more pod and one more fix gate, up to 2,425.5 s on a
 Cal.diy-sized replica (D6), derived, not measured. A case retried after

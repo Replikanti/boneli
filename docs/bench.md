@@ -230,9 +230,12 @@ injected case), 2 more plus one read per distinct truth file for the
 oracle's answers (3 more for the decoy's), and up to 9 git calls, 3
 evidence reads, 1 run log load and 2 verifier calls to score it, on top
 of the run itself (2 of the git calls and 1 read only when the fix holds
-a file at the oracle's path, to place the logged test on the base; 2 more
-git calls and no reproduction check when git refuses the test on the
-fixed commit, to place it on the base; the two never meet in one case).
+a file at the oracle's path, to place the logged test on the base; 1 more
+git call and no reproduction check when git refuses the test on the
+fixed commit, which places it on the base and reads its change there
+instead of on the fixed commit). The two extras meet only when a host
+failure refuses a test at the oracle's path, since a case whose fix
+touches that path is not built; that case takes 10 git calls.
 The two verifier calls are one reproduction check on
 the fixed commit, made only when the run's reproduction gate passed, and
 one fix gate, made only when the run delivered: on the replica verifier
