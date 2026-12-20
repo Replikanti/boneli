@@ -130,14 +130,39 @@ runs the notices over the musl list on both musl targets on every PR
 `docs/release.md` ("A new musl").
 
 The rest of what a static musl binary links from the toolchain needs no
-notice of its own. The start files `crt1.o`, `rcrt1.o`, `Scrt1.o`, `crti.o`
-and `crtn.o` are musl's, under its `COPYRIGHT`. `crtbegin*.o` and
-`crtend*.o` are GCC's libgcc, whose GCC Runtime Library Exception lets the
-binary built with them go out under any terms. `libunwind.a` is LLVM's
-libunwind (22 of its `_Unwind_`/`__unw_` symbols are in the shim built on
-the development host), under Apache-2.0 WITH LLVM-exception, whose
-exception lifts sections 4(a), 4(b) and 4(d), the notice and licence-copy
-conditions, for portions embedded in object form.
+notice of its own. Checked on the release toolchain, Rust 1.100.1: its
+`rust-std` components for both musl targets (downloaded from
+`static.rust-lang.org`, SHA-256 checked against their `.sha256` files,
+read with `nm`, `strings` and `readelf`, nothing run), its bootstrap
+source at the tag `1.100.1` (`src/bootstrap/src/core/build_steps/`
+`compile.rs`, which copies the self-contained objects, and `llvm.rs`,
+which builds two of them), and the x86_64 shim of the dry run (Record):
+
+- `crt1.o`, `rcrt1.o`, `Scrt1.o`, `crti.o`, `crtn.o` and `libc.a` are
+  musl's (`crt1.o` names `../src_musl/crt/crt1.c`), under its
+  `COPYRIGHT`.
+- `crtbegin.o`, `crtbeginS.o`, `crtend.o` and `crtendS.o` are LLVM
+  compiler-rt's `lib/builtins/crtbegin.c` and `crtend.c` (bootstrap's
+  `CrtBeginEnd` step). They define `__do_init`, `__do_fini` and
+  `__EH_FRAME_LIST__`; GCC's own `crtstuff.c` would define `frame_dummy`,
+  which none of them has, and the dry run's shim holds `__do_init`,
+  `__do_fini` and `__EH_FRAME_LIST__` and no `frame_dummy`.
+- `libunwind.a` is LLVM's libunwind (bootstrap's `Libunwind` step, from
+  `src/llvm-project/libunwind`; 21 `__unw_` functions defined on each
+  target; 22 `_Unwind_`/`__unw_` symbols in the dry run's shim).
+
+Both LLVM parts are under Apache-2.0 WITH LLVM-exception, whose exception
+lifts sections 4(a), 4(b) and 4(d), the notice and licence-copy
+conditions, for portions embedded in object form. No object of the link
+comes from GCC's sources. The string `GCC: (GNU) 9.4.0` in these objects'
+and the shim's `.comment` names the compiler Rust's builders compiled them
+with (musl-cross-make's GCC), not code of GCC's: the link line has
+`-nostartfiles -nodefaultlibs` and names `rcrt1.o`, `crti.o`,
+`crtbeginS.o`, `crtendS.o`, `crtn.o`, `-lunwind` and `-lc`, and no libgcc
+(`--print link-args` of the shim's x86_64 musl build, read on the
+development host with Rust 1.98.0, whose objects carry the same symbols).
+A first version of this paragraph called `crtbegin*.o` and `crtend*.o`
+GCC's libgcc; review of the PR found that wrong.
 
 ### D4. The musl job
 
@@ -187,9 +212,15 @@ to whole minutes, measured again on the dispatch of this PR (run
   alone took 7 min 38 s on x86_64 (10,320 tests passed over both legs),
   already more than ADR-019's 7 minutes, which `main` would have hit on
   its next tag; the release build of the CLI and the egress took 57 s.
-- `build-musl`: x86_64 31 s, aarch64 40 s, so **2 minutes**: the shim's
-  graph is `boneli-sys`, `boneli-app` and `libc` (build 11 and 16 s), and
-  the static check compiles one test target (6 and 9 s).
+- `build-musl`: x86_64 31 s, aarch64 40 s (the PR's own run: 36 and 39 s):
+  the shim's graph is `boneli-sys`, `boneli-app` and `libc` (build 11 and
+  16 s), and the static check compiles one test target (6 and 9 s). The
+  rule gives 2 minutes, which a leg only three times slower than the
+  slowest measured one would already reach, and the steps outside the
+  build (checkout, the toolchain's install, the crate download) depend on
+  the runner and the network, not on our code. The bound is therefore
+  **5 minutes**: it costs nothing on a run that ends in time, and it still
+  ends a hung leg long before the glibc legs' 27 minutes do.
 
 A too-tight bound costs a re-run before `publish`, as in ADR-019 D7; a
 PR that adds a package to either list runs the dry run and gives the new
@@ -227,7 +258,7 @@ assets with them, so the eight-file rule of D4 runs before any tag does.
 - The static check is the shim's test, so a second musl package would be
   checked by a test named for the shim. It reads only the ELF file it is
   given, so the check holds; a rename waits for a second package.
-- The reading of the GCC and LLVM exceptions in D3 is ours. If either
+- The reading of the LLVM exception in D3 is ours. If it
   turned out to need a notice, it would go in as a vendored, pinned file
   like musl's.
 

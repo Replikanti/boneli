@@ -140,9 +140,10 @@ jobs:
   build-musl:
     name: build (${{ matrix.arch }}, musl)
     runs-on: ${{ matrix.runner }}
-    # 3 x the slower leg of the dry run of #32 (aarch64, 40 s, cold),
-    # rounded up (ADR-111, D5).
-    timeout-minutes: 2
+    # The slower leg of the dry run of #32 took 40 s (aarch64, cold); 3 x
+    # that would be 2 minutes, raised to 5 for slow runners and networks,
+    # since an unused bound costs nothing (ADR-111, D5).
+    timeout-minutes: 5
     strategy:
       fail-fast: false
       matrix:
