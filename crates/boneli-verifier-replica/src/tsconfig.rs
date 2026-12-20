@@ -519,7 +519,10 @@ impl Closure<'_> {
     /// above `dir` holds it, a manifest declares it in a form that may link
     /// a folder ([`Manifest::aliased`], or `workspace:` with no manifest
     /// holding it) or an override key names it ([`key_names`]), or the tree
-    /// holds a pnpm workspace file or hook ([`Closure::pnpm_files`]). The
+    /// holds a pnpm workspace file or hook ([`Closure::pnpm_files`]); and a
+    /// name a manifest holds while a manifest declares it with a plain
+    /// range or the tree holds a `package.json` as a link, a gitlink or an
+    /// uncitable path (ADR-107 D3). The
     /// gaps of [`Closure::checked`]: a candidate beneath a link, or one the
     /// fix changes, of a relative path up to the one taken, of a package
     /// name any. For a package name it also gives the name and its
@@ -605,12 +608,20 @@ impl Closure<'_> {
         // that does not follow the lockfile resolves that range itself,
         // and whether it links the workspace package depends on the
         // manager and its settings (review run 1 of PR #387, finding 3,
-        // ADR-107 D3). `workspace:` links it by name or fails.
+        // ADR-107 D3). `workspace:` links it by name or fails. A
+        // `package.json` the tree holds as a link, a gitlink or an
+        // uncitable path is a manifest the probe did not read, so it may
+        // declare one (review run 2 of PR #387).
         let plain = self
             .manifests
             .iter()
             .any(|m| m.registry.iter().any(|r| r == name));
-        if out.is_empty() || plain {
+        let unread = self
+            .tree
+            .others
+            .iter()
+            .any(|o| last_of(&String::from_utf8_lossy(o.as_bytes())) == "package.json");
+        if out.is_empty() || plain || unread {
             return Err(ConfigGap::Unreadable);
         }
         Ok((out, Some(package)))

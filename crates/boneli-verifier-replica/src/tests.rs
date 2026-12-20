@@ -14589,6 +14589,149 @@ fn bun_walk_from_a_member_table() {
     }
 }
 
+/// Review run 2 of PR #387, finding 1: four more layouts in which bun
+/// 1.3.14 and 1.1.45 give the workspace root up and read the member's
+/// own lockfile, which takes `@acme/cfg` from the registry through `foo`:
+/// a literal pattern `docs` whose folder holds no `package.json` or is
+/// missing, a matched `pkgs/x/package.json` that is a link, and a
+/// `tools/package.json` that is a link. Each must make the drop `Unknown`,
+/// with `bun.lock` and with `bun.lockb`; on the PR head before this fix
+/// all eight passed. Control: the member as modelled passes, and the same
+/// lockfile counted (`tools/sub` no member) is `Unknown`.
+#[test]
+fn bun_member_fails_closed_table() {
+    let sub: &[u8] = br#"{"name": "sub", "dependencies": {"foo": "^1.0.0"}}"#;
+    let registry = leaked(String::from(
+        r#"{
+  "lockfileVersion": 1,
+  "workspaces": {"": {"name": "sub", "dependencies": {"foo": "^1.0.0"}}},
+  "packages": {
+    "foo": ["foo@1.0.0", "", {"dependencies": {"@acme/cfg": "^1.0.0"}}, "sha512-BBBB"],
+    "@acme/cfg": ["@acme/cfg@1.0.0", "", {}, "sha512-AAAA"],
+  }
+}"#,
+    ));
+    let docs: &[u8] = br#"{"name": "root", "workspaces": ["pkgs/*", "tools/sub", "docs"]}"#;
+    let base = |record: (&'static str, &'static [u8]),
+                root: &'static [u8],
+                layout: &[(&'static str, &'static [u8])],
+                linked: &[&str]| {
+        let mut holding: Holding<'static> = vec![
+            ("package.json", root),
+            (
+                "pkgs/cfg/package.json",
+                br#"{"name": "@acme/cfg", "version": "1.0.0"}"#,
+            ),
+            ("pkgs/cfg/base.json", STRICT),
+            ("tools/package.json", br#"{"name": "tools"}"#),
+            ("tools/sub/package.json", sub),
+            (
+                "tools/sub/tsconfig.json",
+                br#"{"extends": "@acme/cfg/base.json", "include": ["src"]}"#,
+            ),
+            record,
+            (
+                "yarn.lock",
+                yarn_lock(&[
+                    CFG_ENTRY,
+                    ("root@workspace:.", "root@workspace:.", "soft"),
+                    ("sub@workspace:tools/sub", "sub@workspace:tools/sub", "soft"),
+                ]),
+            ),
+            NODE_MODULES_RC,
+        ];
+        holding.extend(layout);
+        holding.retain(|(p, _)| !linked.contains(p));
+        holding.extend(HOLD_A);
+        holding
+    };
+    // The checks of a gate whose base also holds `linked` as links.
+    let checks = |holding: &Holding<'static>, linked: &[&str]| {
+        let gate = gate_347(holding, &DROP_A);
+        let mut git = gate.git();
+        git.faults.others = linked.iter().map(|l| tree_path(l)).collect();
+        let (got, v) = gate.verify_on(git, gate.replica().checking(&BOTH));
+        let checks = got.unwrap_or_else(|e| panic!("observed: {e}"));
+        (checks, v.replica.calls())
+    };
+    let root: &[u8] = br#"{"name": "root", "workspaces": ["pkgs/*", "tools/sub"]}"#;
+    let not_member: &[u8] = br#"{"name": "root", "workspaces": ["pkgs/*"]}"#;
+    type Row = (
+        &'static str,
+        &'static [u8],
+        Vec<(&'static str, &'static [u8])>,
+        Vec<&'static str>,
+    );
+    let layouts: [Row; 4] = [
+        (
+            "a literal pattern, folder without package.json",
+            docs,
+            vec![("docs/README.md", b"docs\n")],
+            vec![],
+        ),
+        ("a literal pattern, folder missing", docs, vec![], vec![]),
+        (
+            "a matched package.json that is a link",
+            root,
+            vec![],
+            vec!["pkgs/x/package.json"],
+        ),
+        (
+            "tools/package.json a link",
+            root,
+            vec![],
+            vec!["tools/package.json"],
+        ),
+    ];
+    for record in [
+        ("tools/sub/bun.lock", registry),
+        ("tools/sub/bun.lockb", BUN_LOCKB),
+    ] {
+        assert_passes(
+            &gate_347(&base(record, root, &[], &[]), &DROP_A),
+            &format!("{}, a member", record.0),
+        );
+        assert_unknown(
+            &gate_347(&base(record, not_member, &[], &[]), &DROP_A),
+            &format!("{}, no member", record.0),
+        );
+        for (name, root, layout, linked) in &layouts {
+            let (got, calls) = checks(&base(record, root, layout, linked), linked);
+            let name = format!("{}, {name}", record.0);
+            assert_eq!(
+                (got.lint, got.typecheck),
+                (DROPPED_UNPLANTABLE, DROPPED_UNPLANTABLE),
+                "{name}"
+            );
+            assert_ne!(fix_gate(&got), GateOutcome::Pass, "{name}");
+            assert!(probe_paths(&calls).is_empty(), "{name}");
+        }
+    }
+}
+
+/// Review run 2 of PR #387, finding 1 (its wider gap): a `package.json`
+/// the base holds as a link is a manifest the probe does not read, so it
+/// may declare the held name `@acme/cfg` with a plain range. The drop is
+/// tree-wide `Unknown`; on the PR head before this fix it passed. Control:
+/// without the link it passes.
+#[test]
+fn held_name_beside_a_linked_manifest_is_unknown() {
+    let linked = yarn_lock(&[APP_ENTRY, CFG_ENTRY]);
+    let holding = held_cfg("workspace:*", linked);
+    assert_passes(&gate_347(&holding, &DROP_A), "no link");
+    let gate = gate_347(&holding, &DROP_A);
+    let mut git = gate.git();
+    git.faults.others = vec![tree_path("other/package.json")];
+    let (got, v) = gate.verify_on(git, gate.replica().checking(&BOTH));
+    let checks = got.unwrap_or_else(|e| panic!("observed: {e}"));
+    assert_eq!(
+        (checks.lint, checks.typecheck),
+        (DROPPED_UNPLANTABLE, DROPPED_UNPLANTABLE)
+    );
+    assert_ne!(fix_gate(&checks), GateOutcome::Pass);
+    assert!(probe_paths(&v.replica.calls()).is_empty());
+}
+
 /// Review run 1 of PR #387, finding 2: Yarn 4 splits a `yarn.lock` key
 /// at `/ *, */` and keeps the last entry of a descriptor two keys hold
 /// (`setupResolutions` in Cal.diy's `yarn-4.12.0.cjs`). A second key

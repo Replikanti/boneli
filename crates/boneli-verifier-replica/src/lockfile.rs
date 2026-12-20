@@ -747,10 +747,14 @@ fn pattern_matches(pattern: &str, relative: &str) -> Option<bool> {
 /// the first manifest strictly above it that has a `workspaces` key,
 /// whatever its value, decides alone. Its patterns must be ones the probe
 /// can all tell ([`pattern_matches`]), one of them must match the folder,
-/// and every folder they match that holds a tracked `package.json` must
-/// have a readable manifest with a non-empty string `name` (bun gives the
-/// root up otherwise). A manifest the probe did not read whole, on the way
-/// up or among the matched ones, makes the answer no.
+/// every pattern of literal segments only must name a folder that holds a
+/// tracked `package.json` (bun gives the root up when it is missing; review
+/// run 2 of PR #387), and every folder they match that holds a tracked
+/// `package.json` must have a readable manifest with a non-empty string
+/// `name` (bun gives the root up otherwise). A manifest the probe did not
+/// read whole, on the way up or among the matched ones, and a
+/// `package.json` the tree holds as a link, a gitlink or an uncitable path
+/// there (bun follows a link, the probe does not), make the answer no.
 pub(crate) fn workspace_member(manifests: &[Manifest], tree: &TreeFiles, folder: &str) -> bool {
     let manifest_file = |dir: &str| {
         if dir.is_empty() {
@@ -760,6 +764,7 @@ pub(crate) fn workspace_member(manifests: &[Manifest], tree: &TreeFiles, folder:
         }
     };
     let tracked = |path: &str| tree.files.iter().any(|f| f.as_str() == path);
+    let other = |path: &str| tree.others.iter().any(|o| o.as_bytes() == path.as_bytes());
     let manifest_at = |dir: &str| manifests.iter().find(|m| m.folder == dir);
     if folder.is_empty() || !tracked(&manifest_file(folder)) {
         return false;
@@ -770,6 +775,9 @@ pub(crate) fn workspace_member(manifests: &[Manifest], tree: &TreeFiles, folder:
             return false;
         }
         above = above.rsplit_once('/').map_or("", |(parent, _)| parent);
+        if other(&manifest_file(above)) {
+            return false;
+        }
         match manifest_at(above) {
             Some(m) if !m.readable => return false,
             Some(m) if m.has_workspaces => break m,
@@ -801,6 +809,32 @@ pub(crate) fn workspace_member(manifests: &[Manifest], tree: &TreeFiles, folder:
         told.map(|all| all.contains(&true))
     };
     if matched(&relative) != Some(true) {
+        return false;
+    }
+    // Every pattern is told here. One of literal segments only names one
+    // folder, which must hold a tracked `package.json`; under `*` a
+    // missing or empty folder matches nothing and bun keeps the root.
+    let literal_without_manifest = patterns.iter().any(|p| {
+        if p.split('/').any(|s| s == "*") {
+            return false;
+        }
+        let dir = if root.folder.is_empty() {
+            p.clone()
+        } else {
+            format!("{}/{p}", root.folder)
+        };
+        !tracked(&manifest_file(&dir))
+    });
+    if literal_without_manifest {
+        return false;
+    }
+    let linked_member = tree.others.iter().any(|o| {
+        let path = String::from_utf8_lossy(o.as_bytes());
+        path.strip_suffix("/package.json")
+            .and_then(below)
+            .is_some_and(|r| matched(&r) != Some(false))
+    });
+    if linked_member {
         return false;
     }
     tree.files.iter().all(|path| {
@@ -1817,6 +1851,100 @@ mod tests {
         ];
         for (name, manifests, folder, want) in rows {
             assert_eq!(workspace_member(&manifests, &tree, folder), want, "{name}");
+        }
+    }
+
+    /// Review run 2 of PR #387: bun 1.3.14 and 1.1.45 give the root up
+    /// when a pattern of literal segments names a folder without a
+    /// `package.json` (missing or not), and follow a `package.json` that is
+    /// a link, which the probe does not read. Each makes `tools/sub` no
+    /// member; under `*` a folder without one stays harmless.
+    #[test]
+    fn member_fails_closed_table() {
+        let files = [
+            "package.json",
+            "pkgs/a/package.json",
+            "tools/package.json",
+            "tools/sub/package.json",
+        ];
+        let manifests = |patterns: &[&str]| {
+            vec![
+                root_with("", Some(patterns), true),
+                named("pkgs/a", Some("a")),
+                named("tools", Some("t")),
+                named("tools/sub", Some("sub")),
+            ]
+        };
+        let base: &[&str] = &["pkgs/*", "tools/sub"];
+        // Name, the root's patterns, files beyond `files`, links, member.
+        type Row<'a> = (&'a str, &'a [&'a str], &'a [&'a str], &'a [&'a str], bool);
+        let rows: Vec<Row> = vec![
+            ("control", base, &[], &[], true),
+            (
+                "a literal folder without a package.json",
+                &["pkgs/*", "tools/sub", "docs"],
+                &["docs/README.md"],
+                &[],
+                false,
+            ),
+            (
+                "a literal folder missing",
+                &["pkgs/*", "tools/sub", "docs"],
+                &[],
+                &[],
+                false,
+            ),
+            (
+                "a literal folder whose package.json is a link",
+                &["pkgs/*", "tools/sub", "docs"],
+                &[],
+                &["docs/package.json"],
+                false,
+            ),
+            (
+                "a matched package.json that is a link",
+                base,
+                &[],
+                &["pkgs/x/package.json"],
+                false,
+            ),
+            (
+                "a package.json on the walk that is a link",
+                base,
+                &[],
+                &["tools/package.json"],
+                false,
+            ),
+            (
+                "a folder under * without a package.json",
+                base,
+                &["pkgs/empty/README.md"],
+                &[],
+                true,
+            ),
+            (
+                "a link no pattern matches",
+                base,
+                &[],
+                &["other/package.json"],
+                true,
+            ),
+        ];
+        for (name, patterns, extra, links, want) in rows {
+            let mut paths: Vec<&str> = files
+                .iter()
+                .copied()
+                .filter(|f| !links.contains(f))
+                .collect();
+            paths.extend(extra);
+            let mut tree = tree_of(&paths);
+            tree.others = links
+                .iter()
+                .map(|l| boneli_app::TreePath::parse(l.as_bytes()).expect("tree path"))
+                .collect();
+            let mut read = manifests(patterns);
+            read.retain(|m| !links.contains(&format!("{}/package.json", m.folder).as_str()));
+            assert_eq!(workspace_member(&read, &tree, "tools/sub"), want, "{name}");
         }
     }
 

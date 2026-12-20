@@ -87,19 +87,31 @@ a workspace member as bun finds one (Record): P holds a tracked
 tracked manifest that has a `workspaces` key, whatever its value; that
 manifest alone decides. P is a member only when that value is an array
 of strings (or such an array under `workspaces.packages`), every pattern
-in it can be told, one matches P relative to the manifest's folder, and
-every folder the patterns match that holds a tracked `package.json` has
-a readable manifest with a non-empty string `name`. bun then installs P
-from that workspace root and never opens P's own lockfile. In every
-other case bun reads P's lockfile, so it counts: the nearest key matches
-nothing (`["other"]`, `[]`), is an object without `packages` or `null`,
-or a matched folder has no name, an empty one or one that is no string
-(bun gives the root up), and a manifest on the way up or among the
-matched ones that the probe did not read whole counts it too. A manifest
-without the key does not stop the walk, and P's own key is never
-looked at, since bun starts above it. The first version of this rule
-took any matching manifest above P and checked no name; review run 1 of
-PR #387 showed four layouts where bun reads the lockfile it dropped.
+in it can be told, one matches P relative to the manifest's folder,
+every pattern made of literal segments only names a folder that holds a
+tracked regular `package.json`, and every folder the patterns match
+that holds a tracked `package.json` has a readable manifest with a
+non-empty string `name`. bun then installs P from that workspace root
+and never opens P's own lockfile. In every other case bun reads P's
+lockfile, so it counts: the nearest key matches nothing (`["other"]`,
+`[]`), is an object without `packages` or `null`, a matched folder has
+no name, an empty one or one that is no string, or a literal pattern
+names a folder that is missing or holds no `package.json` (bun gives the
+root up in each), and a manifest on the way up or among the matched
+ones that the probe did not read whole counts it too. So does a
+`package.json` the tree holds as a link, a gitlink or an uncitable path
+on the way up or in a folder the patterns match: bun follows a link and
+reads the manifest it leads to, which the probe does not, so it cannot
+tell whether bun keeps the root (it does for a named target or one
+without the key, and gives it up for an unnamed member or a `workspaces`
+key above P). A manifest without the key does not stop the walk, and P's
+own key is never looked at, since bun starts above it. A folder without a
+`package.json` is harmless only under `*`, which then matches nothing
+there. The first version of this rule took any matching manifest above P
+and checked no name; review run 1 of PR #387 showed four layouts where
+bun reads the lockfile it dropped, and review run 2 four more (a literal
+pattern's folder empty or missing, a matched `package.json` that is a
+link, a link on the way up).
 A pattern is matched only when it is made of literal segments and
 whole-segment `*`, which matches exactly one segment not starting with
 `.`; any other syntax (`**`, `?`, `[`, `{`, `!`, a `*` inside a segment,
@@ -190,7 +202,10 @@ an entry for the name, is `Unreadable`.
 
 A held name must also be declared `workspace:` in every tracked manifest
 that declares it (any of the four dependency tables): one plain range
-anywhere is `Unreadable`, whatever the lockfile says. The lockfile check
+anywhere is `Unreadable`, whatever the lockfile says, and so is a
+`package.json` the tree holds as a link, a gitlink or an uncitable path,
+anywhere: the probe does not read it, so it may declare one (review run
+2 of PR #387). The lockfile check
 alone assumes a frozen install. An install without `--immutable`,
 `npm ci` or `--frozen-lockfile` resolves a range the lockfile no longer
 matches on its own, so a manifest asking `^2.0.0` of a workspace package
@@ -215,9 +230,18 @@ checked: what an npm install does with the protocol is known limit 4.
 The cost is
 nil where it was measured: on Cal.diy's 300 parents no row of the count
 changes (Consequences), and at the pin its 6 declarations of
-`@calcom/tsconfig` are `workspace:*`; an npm
-workspace that declares its own packages by range gets every fix whose
-configuration extends one of them inconclusive.
+`@calcom/tsconfig` are `workspace:*`. Elsewhere it is not small. Every
+repository that declares one of its own workspace packages by a plain
+range (`*`, `^1.0.0`), in any of the four tables (`peerDependencies` and
+`devDependencies` included) and in any manifest of the tree, a workspace
+member or not, gets every fix whose configuration extends that package
+inconclusive, however honest the fix: an npm workspace, a Yarn berry
+repository with `nodeLinker: node-modules` whose transparent
+workspaces link the range (the `"*"` that repositories migrated from Yarn
+1 keep), and a bun workspace alike, even when their lockfile holds only
+the workspace link. So does any tree that holds a `package.json` as a
+link. The rule is deliberate: it trades those fixes for not modelling
+each manager's range rule (above).
 
 ### D4. Install settings and the fix's change
 
@@ -341,10 +365,12 @@ layer is the follow-up of decision 4.
      whole-segment `*`; a member under another pattern keeps its bun
      lockfile counted, which can only make a fix inconclusive.
   3. The bun member exception models bun's walk as bun 1.3.14 and 1.1.45
-     behave on the 17 layouts of the Record; a bun version that walks
+     behave on the layouts of the Record; a bun version that walks
      otherwise is not covered. Where the probe errs on the side of
-     counting (an unreadable manifest above, which bun skips), a fix can
-     only become inconclusive.
+     counting (an unreadable manifest above, which bun skips; a
+     `package.json` link whose target is named or has no `workspaces`
+     key, which bun follows and keeps the root), a fix can only become
+     inconclusive.
   4. A held name declared `workspace:<range>` under npm: npm was not
      checked (D3); a lockfile that holds only the workspace link and a
      frozen `npm ci` keep it sound.
@@ -401,12 +427,23 @@ same 15) and that Yarn berry `__metadata.version` 10 (Twenty's) and a
   no `name` or a number. It ignored the file (installed from the root,
   root lockfile written) in the control, with `tools/package.json`
   without the key, with `{"packages": [...]}` at the root, with a root
-  manifest without `name`, with a matched folder holding no
+  manifest without `name`, with a folder under `pkgs/*` holding no
   `package.json`, with `tools/sub` holding a `workspaces` key of its own,
   and with a non-object `tools/package.json` (`[]`); with
   `tools/package.json` `workspaces: ["sub"]` it installed from `tools`.
   Two members of one name made both versions fail (`Workspace name ...
   already exists`). Both versions alike in all 17 layouts.
+  **Literal patterns and links** (review run 2 of PR #387), same images
+  and method: bun read the member's file when a literal pattern of the
+  root (`docs`, `vendor/zzz`, `vendor/(x)`, `vendor/+(x)`, `vendor/@x`,
+  `vendor/a|b`) named a folder that is missing or holds no
+  `package.json` (bun has no extglob: `vendor/+(x)` beside a named
+  `vendor/x` fails too), when a `package.json` under `pkgs/*` was a link
+  to an unnamed manifest, and when `tools/package.json` was a link to a
+  manifest with a `workspaces` key (`["other"]`, and also `["sub"]`). It
+  installed from the root when the literal folder held a named manifest,
+  under `*` over a missing or empty folder, when the linked member was
+  named and when the linked `tools/package.json` had no key.
   **`workspace:` with an unmet range** (D3): a root with workspaces
   `pkgs/cfg` (`@acme/cfg` 1.0.0) and `app` declaring `workspace:^2.0.0`;
   `bun install` exits 1 with `app failed to resolve` and links nothing,
@@ -429,7 +466,8 @@ same 15) and that Yarn berry `__metadata.version` 10 (Twenty's) and a
   Peak RSS of the whole run 23 MB. After the fixes of review run 1 of
   PR #387 (the bun walk, the Yarn split, the held-name declarations)
   the harness gives the same 300 rows byte for byte (29 / 300; 15 / 285
-  on the commits that change no dependency file).
+  on the commits that change no dependency file), and so it does after
+  those of review run 2 (literal patterns, `package.json` links).
 - **D5**: as above; a synthetic Yarn berry file of exactly 6 MiB (23,651
   entries) read and parsed in 86.6 to 132.5 ms outside the shared slice,
   peak RSS 22.7 MB. Inside `heavy.slice`, shared with other work at a
@@ -469,3 +507,12 @@ same 15) and that Yarn berry `__metadata.version` 10 (Twenty's) and a
   `held_name_plain_range_is_unknown`). An untellable pattern among the
   matched folders read as a member is equivalent: it already fails P's
   own match.
+  After review run 2 of PR #387, 5 more, each killed: a `package.json`
+  link on the way up skipped, a literal pattern's folder unchecked, a
+  matched `package.json` link skipped, a literal check that also takes
+  `*` patterns (`member_fails_closed_table`; the literal one also
+  `bun_member_fails_closed_table`), a `package.json` link ignored by the
+  held-name rule (`held_name_beside_a_linked_manifest_is_unknown`). The
+  eight layouts of `bun_member_fails_closed_table` (four, with `bun.lock`
+  and with `bun.lockb`) and the linked manifest all passed on the PR head
+  before that fix.
