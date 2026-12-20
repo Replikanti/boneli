@@ -3697,7 +3697,7 @@
    "title": "feat(env-builder): prove an agent's jest configuration carries the ADR-077 D4 guard before offering jest",
    "epic": null,
    "order": 145,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "e12f4496",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3705,8 +3705,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 385,
-   "note": "",
-   "updated_at": "2026-12-19T18:22:10+00:00",
+   "note": "PR 1 #385 merged; PR 2 next (JEST offer + exitCode-handler known answer)",
+   "updated_at": "2026-12-20T09:25:34+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4042,14 +4042,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T02:39:34+00:00",
-   "issue": 354,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "8cc1f5d0",
-   "note": null
-  },
   {
    "at": "2026-12-19T02:44:09+00:00",
    "issue": 375,
@@ -4441,6 +4433,14 @@
    "to": "pr-review",
    "by": "0a9a1d21",
    "note": "fix round 2: Command failed prefix (operator at STOP 2)"
+  },
+  {
+   "at": "2026-12-20T09:25:34+00:00",
+   "issue": 349,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "e12f4496",
+   "note": "PR 1 #385 merged; PR 2 next (JEST offer + exitCode-handler known answer)"
   }
  ],
  "open": [
@@ -4473,7 +4473,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-20T09:25:11+00:00",
+ "updated_at": "2026-12-20T09:25:34+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
