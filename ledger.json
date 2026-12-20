@@ -667,8 +667,8 @@
    "state": "pr-review",
    "owner": "cd2ea30c",
    "pr": 400,
-   "note": "PR 6 #400 (image policy, ADR-110) review run 1 + QA; then PR 7 release",
-   "updated_at": "2026-12-20T20:07:58+00:00",
+   "note": "PR 6 #400 fix round 1 (review run 1 doc finding + QA D7 tests); then review run 2 + QA recheck",
+   "updated_at": "2026-12-20T21:08:52+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -4206,14 +4206,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T17:25:37+00:00",
-   "issue": 374,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "sync",
-   "note": "PR #384 open"
-  },
-  {
    "at": "2026-12-19T18:06:09+00:00",
    "issue": 32,
    "from": "pr-review",
@@ -4604,6 +4596,14 @@
    "to": "done",
    "by": "a33e5866",
    "note": null
+  },
+  {
+   "at": "2026-12-20T21:08:52+00:00",
+   "issue": 32,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "cd2ea30c",
+   "note": "PR 6 #400 fix round 1 (review run 1 doc finding + QA D7 tests); then review run 2 + QA recheck"
   }
  ],
  "open": [
@@ -4640,7 +4640,7 @@
   398
  ],
  "xopen": [],
- "updated_at": "2026-12-20T20:44:35+00:00",
+ "updated_at": "2026-12-20T21:08:52+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
