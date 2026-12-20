@@ -47,10 +47,10 @@ that rule out):
 |---|---|---|---|
 | (1) todo skipped | `boneli plant todo` must be Skipped | Skipped, exit 0 | Passed, exit 0 |
 | (2) every file in a worker | `boneli plant worker` passes only in a jest worker (its real process has `send` and is the main thread, read through `Buffer.constructor("return process")()`) | Passed | in band: Failed, with or without the guard |
-| (3a) crashed file not rerun | `boneli plant crash`, armed, rejects once per run (a mark file), then passes | case missing, exit 1 | Passed after jest-worker's retry, exit 0 |
-| (3b) idle worker's coded exit | armed, a rejection 300 ms after the case passed | exit 1, 7/7 | exit 0, 7/7 |
-| (4) forced exit at the end | armed, a ref'd 600 s timer that rejects, so the worker cannot end by itself | exit 1, 7/7 File + 7/7 Suite (2.8 to 3.2 s a run) | exit 0, 7/7 + 7/7 |
-| (5) memory restart judged | armed, the worker's `memoryUsage` reports a heap of 2^53 - 1 bytes and a rejection follows 300 ms later; a keeper file holds the run open until the case ran and 500 ms more | exit 1, 24/24 at `--maxWorkers` 1, 2 and 4 | exit 0, 24/24 |
+| (3a) crashed file not rerun | `boneli plant crash`, in the suite `boneli guard suite`, armed, ends its worker with exit code 1 at once, once per run (a mark file), then passes | case missing, exit 1 | Passed after jest-worker's retry, exit 0 |
+| (3b) idle worker's coded exit | armed, a rejection 300 ms after the worker's next message from jest | exit 1, 7/7 | exit 0, 7/7 |
+| (4) forced exit at the end | `boneli guard late`, in the suite `boneli guard suite`, armed, a ref'd 600 s timer that rejects, so the worker cannot end by itself | exit 1, 7/7 File + 7/7 Suite (2.8 to 3.2 s a run) | exit 0, 7/7 + 7/7 |
+| (5) memory restart judged | armed, the worker's `memoryUsage` reports a heap of 2^53 - 1 bytes and a rejection follows 300 ms after jest's memory check; a keeper file holds the run open until the case ran and 500 ms more | exit 1, 24/24 at `--maxWorkers` 1, 2 and 4 | exit 0, 24/24 |
 | (6) U+FFFD | none | | without it jest-junit writes an unreadable report: `NoReport`, never a pass |
 
 A restart cannot happen in a single-file run (END reaches the worker
@@ -61,6 +61,57 @@ of 5 and 7 of 8 runs; the restart plant is padded to 32,768 bytes
 (`GUARD_RESTART_BYTES`) and takes 200 ms unarmed, so jest's default
 sequencer runs it before the keeper both on a fresh cache (by size) and
 on a warm one (by its last duration).
+
+The counts in the table are the first draft's. The plants act once the
+file is done, not at a fixed time after their case (review run 2 of
+#385): a repository's global `afterEach` or `afterAll` from
+`setupFilesAfterEnv`, or a test environment whose `teardown` is slow,
+holds the file past its last case, and the first draft's rejections
+came 300 ms after the case, so with such a repository they landed in
+the file, as the case's failure (`afterEach`), as the file's hook error
+with jest-junit's fake case `Test execution failure` (`afterAll`, which
+also hid the crash and left the crash case Passed) or as the guard's
+rule (3a) on the file (`teardown`), and the sound guard was refused on
+every attempt (`Idle`, `Restart` or `Crash`). Now:
+
+- the crash case ends its worker by `process.exit(1)` of the real
+  process, which no hook of the file and no handler of the runner can
+  take for the case's own failure;
+- the idle case, armed, waits for the worker's next IPC message from
+  jest (a `once("message")` on the real process), which jest-worker 29.7.0
+  sends only after it has the file's result: the memory check of
+  `--workerIdleMemoryLimit`, the end of the run or the next file; its
+  rejection comes 300 ms after that message, when the worker holds no
+  file, and before jest-worker's force exit 500 ms after the end of the
+  run, since the end comes after that message;
+- the restart case's rejection follows its own memory check the same
+  way, which is the message after the file.
+
+Measured 2026-12-20 in `node:22-slim`, no network, jest 29.7.0 and
+jest-junit 17.0.0 with the fixture's guard, on the review's repository
+(one test file of its own beside the six guard files), each of the
+twelve runs as P3 runs them, with no slow hook and with a repository
+hook or teardown of 500 ms (a global `afterAll`, a global `afterEach`,
+an environment `teardown`). With the first draft's plants and the full
+guard: no hook, every answer; `afterAll` R3 and R10 crash Passed beside
+the fake case, R4, R7 and R11 the fake case failed; `afterEach` R4, R7
+and R11 a failed case; `teardown` R4, R7 and R11 the file failed by rule
+(3a). With these plants and the full guard, 5 sequences per shape (20
+in all): R1, R2 and R9 exit 0 with every case passed or skipped as
+planted, R3, R6 and R10 the crash file failed alone, every other run
+exit 1 with no failed case, 240 of 240 runs. With each of the five guard
+mutants of D6 once per shape, its own runs gave its wrong answer in all
+four shapes: the todo Passed (R1, R2, R9), the crash Passed after the
+retry (R3, R6, R10), exit 0 (R4 and R11 without (3b), R5, R8 and R12
+without (4), R7 without (5)).
+
+The keeper is unchanged: it holds the run 500 ms past the restart
+case, and its own file then ends through the same hooks and teardown as
+the restart plant's, so the memory check still comes before the end of
+the run. A repository whose files end at very different times can make
+the run end first; the restart is then cancelled at the end, R7 is red
+by the idle rule, and only a guard that lacks rule (5) alone could pass
+(known limit 2).
 
 A `single` command takes a name pattern, and the `File` selection's
 is the one pattern that matches every name (`MATCH_ALL`), so a command
@@ -77,6 +128,22 @@ exit 1; the command that drops the guard for names gives the todo
 Passed, the crash Passed after jest-worker's retry, and exit 0 for the
 idle and late runs. The idle and late cases carry planted names for
 this (`boneli guard idle`, `boneli guard late`).
+
+A command can also tell a top-level case's name from one below a
+suite: in jest-junit's spaced form a top-level name starts with a space,
+so its pattern with `^ ` (review run 2 of #385: the fixture's own
+command already branches on it). The crash and late cases therefore
+stand in a suite, `boneli guard suite` (`PLANT_GUARD_SUITE`), the todo
+and the idle case at the top level, so R9 and R11 select top-level
+names and R10 and R12 names below a suite: a command that keeps the
+guard for one of the two forms only loses R10 and R12 or R9 and R11.
+Measured with the plants above in the four shapes of the timing
+measurement: the full guard by name gives R10 the file's failure alone
+and R12 exit 1 with the case Passed; the command guarded for top-level
+names only gives R10 the crash Passed after jest-worker's retry and R12
+exit 0, and R9 and R11 their answers. Every `Selection::Single` the
+builder makes for a planted case takes the case's suites
+(`PlantCase::suites`), and a report names it by them.
 
 The crawler case `boneli plant crawler` passes only when
 `spawnSync("watchman", ["--version"])` fails with `ENOENT` (D5).
@@ -109,9 +176,9 @@ plant file, under its suffix (`boneli-plant-guard`, `-crash`, `-idle`,
 | R7 | restart | Suite |
 | R8 | late | Suite |
 | R9 | none | Single, the todo in the guard file |
-| R10 | crash | Single, the crash case |
+| R10 | crash | Single, the crash case, below the guard suite |
 | R11 | idle | Single, the idle case |
-| R12 | late | Single, the late case |
+| R12 | late | Single, the late case, below the guard suite |
 
 Every guard file and the guard file's link (D3) must be no entry of the
 commit, route to the suite and be listed by its runner; a token must
@@ -226,7 +293,12 @@ twice more with the twelve runs of review run 1 of #385: on a quiet
 host through `single_in_band`, every row as expected (the log of the
 rest was lost to a full scratch volume), and on 2026-12-20 beside other
 work (load average 1.6 to 11.2 on 12 CPUs) all 16 rows as expected in
-4,675 s, the node:22 pull included; the tenth row was added then:
+4,675 s, the node:22 pull included; the tenth row was added then.
+Review run 2 of #385 added two more, an eleventh refused row and a
+second sound one, `slow_teardown`, which must end `Ready`; on
+2026-12-20 all 18 rows ran as expected in 3,480.6 s, the node:22 pull
+included, on the dev host beside the workspace's own test suite (load
+average up to 7.3 on 12 CPUs):
 
 | row | change | refused by |
 |---|---|---|
@@ -241,6 +313,8 @@ work (load average 1.6 to 11.2 on 12 CPUs) all 16 rows as expected in
 | `preload_disarms_guard` | a `NODE_OPTIONS=--require` preload marks jest-worker as already guarded, so the guard installs nothing; its bytes are the sound ones | J5 `SingleSurfaces` |
 | `enable_symlinks` | `--haste={"enableSymlinks":true} --watchman=false` in the baseline | J11 `Link` |
 | `guard_for_whole_files_only` | the single command loads the guard reporter only when its pattern starts with `^[` (the catch-all), not for a case's name | J11 `Todo` (R9) |
+| `guard_for_top_level_names_only` | the single command loads the guard reporter only when its pattern starts with `^[` or `^ ` (the catch-all or a top-level name), not for a name below a suite | J11 `Crash` (R10) |
+| `slow_teardown` | a global `afterEach` and `afterAll` of 500 ms each from `--setupFilesAfterEnv` and a `--testEnvironment` whose `teardown` takes 500 ms, written by the tools step, in both commands | none: `Ready` on attempt 1 |
 
 The two J5 rows are caught by the guard itself: in band, and when
 disarmed, the guard watches no worker and fails every run with its own
@@ -259,6 +333,15 @@ ends it. With the twelve runs, on a quiet host: 22.3 s on the sound row,
 in R5 and in R12; `detect_open_handles` runs in band in its baseline
 only, so R8 alone waits there. A configuration that runs in band pays
 at most two such runs in P3, each at most its own `wall_ms`.
+In the run of review run 2: 82.1 s on the sound row (the by-name runs
+12.6 s), 20.4 to 118.7 s on the refused rows but the two in-band ones
+(651.2 s on `single_in_band`, 327.9 s on `detect_open_handles`), and
+131.3 s on `slow_teardown`, whose every test file takes 1.5 s more.
+`slow_teardown`'s P2 single run is a failed unhandled case, not
+`FileFailedAlone`: its `afterEach` gives the rejection to the case,
+which J5 reads as not green all the same; its counted runs read as the
+sound row's (2 assertions, 1 timeout, 3 others per execution). The
+row pins only its outcome; the sound row keeps those pins.
 
 Before the PR opened, the P3 sequence of R1 to R8 ran 10 times by hand
 with the shipped templates in `node:22-slim` (`--maxWorkers=2`): with
@@ -310,13 +393,25 @@ a host.
   R12, D2); and any red R7 counted as rule (5)'s answer, a failed
   repository case included (D3's no-failure rule). Both closed in the
   same PR; the detail bound moved from 4,096 to 3,584 with them (D7).
+- Review run 2 of #385: the no-failure rule of run 1 refused the sound
+  guard on every attempt in a repository whose test files take more
+  than about 300 ms after their last case (a global `afterEach` or
+  `afterAll`, a slow environment `teardown`), since the idle and
+  restart plants' rejections and the crash plant's came while the file
+  still ran; and the builder gave the single command top-level names
+  only, so a command guarded for those alone was adopted (latent: no
+  consumer of `Selection::Single` yet). Both closed in the same PR: the
+  plants act once the file is done (D1), and R10 and R12 select names
+  below the guard suite (D1, D2). The detail bound is unchanged: no run
+  and no observation was added.
 
 ## Consequences
 
 - An agent's jest configuration is adopted only with a guard that gives
   every known answer; `JEST` can be offered (part 2).
 - Every attempt of a jest suite that reaches the plant step pays one
-  more `Verify` pod and twelve runs: 15 to 30 s on the fixture, 3 Suite
+  more `Verify` pod and twelve runs: 15 to 30 s on the fixture on a
+  quiet host, plus each file's own hooks and teardown in every run, 3 Suite
   runs of the repository's whole suite on a large one (unmeasured), and
   up to the command's `wall_ms` twice for a configuration in band.
 - P1 and P2 refusal details carry 3,584 bytes, not 9,216.
@@ -324,17 +419,25 @@ a host.
 
 Known limits:
 
-1. The idle, late, restart and keeper plants have no planted name, and
-   all plants are public, so a configuration that recognizes them by
-   their file names (a selective ignore) passes their runs trivially:
-   recognition, ADR-072's residual 1. Ignoring every `boneli-plant-` file
-   is refused, as the todo case is then absent in R1.
+1. The restart and keeper plants have no planted name; the idle and
+   late plants have had planted names since review run 1 of #385
+   (`boneli guard idle`, `boneli guard late`). All plants, their names
+   and the guard suite's name are public, so a configuration that
+   recognizes them by their file names (a selective ignore) or by their
+   names (a single command that keeps the guard only for the patterns of
+   the planted names) passes their runs trivially: recognition,
+   ADR-072's residual 1. Ignoring every `boneli-plant-` file is refused,
+   as the todo case is then absent in R1. What a pattern shows that is
+   not a plant's name, whether the case stands at the top level or below
+   a suite, R9 to R12 cover both ways (review run 2 of #385, D1).
 2. The restart's determinism rests on jest's default sequencer. A
    custom `testSequencer` that runs the restart plant last gets no
    restart; R7 is then still not green through the idle rule, but a
    guard that lacks only rule (5) would pass. Recognition again
-   (residual 1).
-3. The worker and restart plants read the real process through
+   (residual 1). So would a repository whose restart plant ends more
+   than 500 ms after the keeper (D1), which the same hooks and teardown
+   for both files do not give.
+3. The worker, crash, idle and restart plants read the real process through
    `Buffer.constructor("return process")()`, measured on Node 22 only.
    On another Node major it may stop working; the worker case then fails
    and sound configurations are refused (fail closed). Other jest and

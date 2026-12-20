@@ -105,7 +105,7 @@ pub enum BuildEvent {
         /// One observation per selection the judge ran.
         observations: Vec<PlantObservation>,
         /// The suites the runner opened the guard pod P3 for, in plan
-        /// order (ADR-105): J11 needs their eight runs, so a P3 that did
+        /// order (ADR-105): J11 needs their twelve runs, so a P3 that did
         /// not run fails closed instead of passing unread.
         guarded: Vec<String>,
         /// What they consumed.

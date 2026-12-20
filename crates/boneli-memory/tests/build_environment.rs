@@ -4756,7 +4756,9 @@ fn a_single_suite_counted_run_plants_nothing_between_suites() {
 // ------------------------------------------------- The guard pod (ADR-105)
 
 /// The memory runner with guard plants in its line form: P3 opens for its
-/// suites.
+/// suites. The crash and late cases carry the names of cases below the
+/// guard suite in the runner's joined form, as jest's templates nest them
+/// (review run 2 of #385).
 fn guarded_runner() -> RunnerPlants {
     RunnerPlants {
         guard: Some(GuardPlants {
@@ -4764,9 +4766,9 @@ fn guarded_runner() -> RunnerPlants {
                 s("todo boneli plant todo\n\
                    worker boneli plant worker\n\
                    crawler boneli plant crawler\n"),
-                s("crash boneli plant crash\n"),
+                s("crash boneli guard suite > boneli plant crash\n"),
                 s("idle boneli guard idle\n"),
-                s("late boneli guard late\n"),
+                s("late boneli guard suite > boneli guard late\n"),
                 s("restart boneli guard restart\n"),
                 s("keeper boneli guard keeper\n"),
             ],
@@ -4868,6 +4870,40 @@ fn guard_pod_runs_in_required_order() {
     assert!(matches!(r10, PlantRun::FileFailedAlone { .. }), "{r10:?}");
 }
 
+/// R9 and R11 select a top-level name, R10 and R12 one below the guard
+/// suite (review run 2 of #385), so a single command that keeps the guard
+/// for one form only is refused either way.
+#[test]
+fn guard_runs_by_name_take_both_forms() {
+    let h = harness(
+        vec![(b"cfg".to_vec(), sound())],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    let recording = Faulty::on(&h.replica);
+    let report = h
+        .builder_on(&recording)
+        .run(guarded_request())
+        .expect("a finished build");
+    assert!(matches!(outcome(&report), BuildOutcome::Ready { .. }));
+    let names: Vec<String> = recording
+        .tests_of("-p3-unit")
+        .into_iter()
+        .filter_map(|s| match s {
+            Selection::Single { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "boneli plant todo",
+            "boneli guard suite > boneli plant crash",
+            "boneli guard idle",
+            "boneli guard suite > boneli guard late",
+        ]
+    );
+}
+
 /// A runner without guard plants opens no P3: the plant step names no
 /// suite guarded and holds no P3 run (node:test and vitest, ADR-105).
 #[test]
@@ -4885,11 +4921,14 @@ fn unguarded_runner_opens_no_guard_pod() {
 /// One configuration per gap of the guard, each refused by its own rule
 /// (ADR-105): the known answer the gap changes. A single-test command
 /// that keeps the guard for whole files only gives R1 to R8 their answers
-/// and is refused by R9, the todo by its name (review of #385).
+/// and is refused by R9, the todo by its name (review of #385); one that
+/// keeps it for top-level names only gives R1 to R9 theirs and is refused
+/// by R10, the crash case by its name below the guard suite (review run 2
+/// of #385).
 #[test]
 fn each_guard_gap_is_refused_by_its_rule() {
     type Gap = fn(&mut GuardGaps);
-    let gaps: [(&str, Gap, GuardRule); 9] = [
+    let gaps: [(&str, Gap, GuardRule); 10] = [
         ("todo", |g| g.todo = true, GuardRule::Todo),
         ("in band", |g| g.in_band = true, GuardRule::Worker),
         ("watchman", |g| g.watchman = true, GuardRule::Crawler),
@@ -4902,6 +4941,11 @@ fn each_guard_gap_is_refused_by_its_rule() {
             "whole files only",
             |g| g.whole_files_only = true,
             GuardRule::Todo,
+        ),
+        (
+            "top-level names only",
+            |g| g.top_level_names_only = true,
+            GuardRule::Crash,
         ),
     ];
     for (name, gap, rule) in gaps {

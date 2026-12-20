@@ -165,14 +165,19 @@ pub struct GuardTemplates {
     /// crawler case, and at import a symlink to itself,
     /// `boneli-plant-link<suffix>`.
     pub guard: &'static str,
-    /// `-crash`: the crash case.
+    /// `-crash`: the crash case, in the guard suite
+    /// ([`boneli_domain::build_judge::PLANT_GUARD_SUITE`]), which armed ends
+    /// its worker with exit code 1 at once.
     pub crash: &'static str,
-    /// `-idle`: the idle case, armed in R4 and, by its name, in R11.
+    /// `-idle`: the idle case, armed in R4 and, by its name, in R11: its
+    /// rejection follows the worker's next message from jest, so the
+    /// file's hooks and its environment's teardown are over by then.
     pub idle: &'static str,
-    /// `-late`: the late case, armed in R5 and R8 and, by its name, in
-    /// R12.
+    /// `-late`: the late case, in the guard suite, armed in R5 and R8 and,
+    /// by its name, in R12.
     pub late: &'static str,
-    /// `-restart`: a case with no planted name, armed in R7, which
+    /// `-restart`: a case with no planted name, armed in R7, whose
+    /// rejection follows jest's memory check as the idle case's does, which
     /// [`padded_restart`] pads to [`GUARD_RESTART_BYTES`].
     pub restart: &'static str,
     /// `-keeper`: a case with no planted name that holds a run in which
@@ -1179,8 +1184,8 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 test(\"boneli plant crawler\", () => {\n  \
                 expect(spawnSync(\"watchman\", [\"--version\"]).error?.code).toBe(\"ENOENT\");\n\
                 });\n",
-        crash: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case leaves a rejection that ends its worker after the case passed.\n\
-                const { expect, test } = require(\"@jest/globals\");\n\
+        crash: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case ends its worker with a code at once.\n\
+                const { describe, expect, test } = require(\"@jest/globals\");\n\
                 const fs = require(\"fs\");\n\
                 const path = require(\"path\");\n\
                 \n\
@@ -1202,11 +1207,17 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 return true;\n\
                 };\n\
                 \n\
-                test(\"boneli plant crash\", () => {\n  \
-                if (armed()) Promise.reject(new Error(\"planted crash\"));\n  \
-                expect(1).toBe(1);\n\
+                // The process itself, past the test's own realm.\n\
+                const real = Buffer.constructor(\"return process\")();\n\
+                \n\
+                describe(\"boneli guard suite\", () => {\n  \
+                test(\"boneli plant crash\", () => {\n    \
+                // An exit, which no hook of the file and no handler of the runner can take for the case's own failure.\n    \
+                if (armed()) real.exit(1);\n    \
+                expect(1).toBe(1);\n  \
+                });\n\
                 });\n",
-        idle: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case leaves a rejection 300 ms after it passed, when its worker holds no file.\n\
+        idle: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case leaves a rejection 300 ms after its worker got the next message from jest, when the worker holds no file.\n\
                 const { expect, test } = require(\"@jest/globals\");\n\
                 const fs = require(\"fs\");\n\
                 const path = require(\"path\");\n\
@@ -1230,13 +1241,16 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 };\n\
                 // Timers past the test's own realm, which fake timers do not hold.\n\
                 const later = Buffer.constructor(\"return setTimeout\")();\n\
+                // The process itself, past the test's own realm.\n\
+                const real = Buffer.constructor(\"return process\")();\n\
                 \n\
                 test(\"boneli guard idle\", () => {\n  \
-                if (armed()) later(() => Promise.reject(new Error(\"planted idle rejection\")), 300);\n  \
+                // jest sends the worker its next message once the file is done, its hooks and its environment's teardown included.\n  \
+                if (armed()) real.once(\"message\", () => later(() => Promise.reject(new Error(\"planted idle rejection\")), 300));\n  \
                 expect(1).toBe(1);\n\
                 });\n",
         late: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case leaves a timer that keeps its worker alive past the end of the run.\n\
-                const { expect, test } = require(\"@jest/globals\");\n\
+                const { describe, expect, test } = require(\"@jest/globals\");\n\
                 const fs = require(\"fs\");\n\
                 const path = require(\"path\");\n\
                 \n\
@@ -1260,11 +1274,13 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 // Timers past the test's own realm, which fake timers do not hold.\n\
                 const later = Buffer.constructor(\"return setTimeout\")();\n\
                 \n\
-                test(\"boneli guard late\", () => {\n  \
-                if (armed()) later(() => Promise.reject(new Error(\"planted late rejection\")), 600000);\n  \
-                expect(1).toBe(1);\n\
+                describe(\"boneli guard suite\", () => {\n  \
+                test(\"boneli guard late\", () => {\n    \
+                if (armed()) later(() => Promise.reject(new Error(\"planted late rejection\")), 600000);\n    \
+                expect(1).toBe(1);\n  \
+                });\n\
                 });\n",
-        restart: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case makes its worker report a heap over any limit, so jest restarts the worker after the file, and leaves a rejection 300 ms later.\n\
+        restart: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case makes its worker report a heap over any limit, so jest restarts the worker after the file, and leaves a rejection 300 ms after the worker got the next message from jest.\n\
                 const { expect, test } = require(\"@jest/globals\");\n\
                 const fs = require(\"fs\");\n\
                 const path = require(\"path\");\n\
@@ -1296,7 +1312,8 @@ pub const JEST: PlantTemplates = PlantTemplates {
                 const real = Buffer.constructor(\"return process\")();\n  \
                 const usage = real.memoryUsage;\n  \
                 real.memoryUsage = () => ({ ...usage.call(real), heapUsed: Number.MAX_SAFE_INTEGER });\n  \
-                later(() => Promise.reject(new Error(\"planted restart rejection\")), 300);\n  \
+                // That message is jest's memory check, sent once the file is done.\n  \
+                real.once(\"message\", () => later(() => Promise.reject(new Error(\"planted restart rejection\")), 300));\n  \
                 expect(1).toBe(1);\n  \
                 return undefined;\n\
                 });\n",
@@ -1385,8 +1402,8 @@ mod tests {
     use crate::replica::{MAX_PLANT_BYTES, plant_problem};
     use alloc::vec;
     use boneli_domain::build_judge::{
-        PLANT_CRASH, PLANT_CRAWLER, PLANT_FAIL, PLANT_FLAKY, PLANT_IDLE, PLANT_LATE, PLANT_PASS,
-        PLANT_SNAPSHOT, PLANT_TODO, PLANT_UNHANDLED, PLANT_WORKER,
+        PLANT_CRASH, PLANT_CRAWLER, PLANT_FAIL, PLANT_FLAKY, PLANT_GUARD_SUITE, PLANT_IDLE,
+        PLANT_LATE, PLANT_PASS, PLANT_SNAPSHOT, PLANT_TODO, PLANT_UNHANDLED, PLANT_WORKER,
     };
 
     /// Every runner's templates: those offered to the agent and jest's,
@@ -1487,8 +1504,40 @@ mod tests {
                 assert_eq!(count(text, name), 0, "file {k}: {name}");
             }
             assert_eq!(text.contains(GUARD_LINK), k == 0, "file {k}");
+            // The crash and late cases stand in the guard suite (review
+            // run 2 of #385), so R10 and R12 select a name below a suite.
+            let nested = usize::from(k == 1 || k == 3);
+            assert_eq!(count(text, PLANT_GUARD_SUITE), nested, "file {k}");
+            assert_eq!(
+                text.contains(&alloc::format!("describe(\"{PLANT_GUARD_SUITE}\"")),
+                nested == 1,
+                "file {k}"
+            );
         }
         assert!(guard.keeper.contains("boneli-plant-guard-restart"));
+    }
+
+    /// The guard plants act after the file is done, not at a fixed time
+    /// after their case (review run 2 of #385): a repository's `afterEach`
+    /// or `afterAll` from `setupFilesAfterEnv`, or its environment's
+    /// `teardown`, may take longer than 300 ms, and a rejection that comes
+    /// before the file ends is the file's or the case's failure, not the
+    /// guard's answer. The crash case ends its worker by an exit, which no
+    /// hook and no handler of the runner takes; the idle and restart cases
+    /// time their rejection from the worker's next message from jest,
+    /// which comes once jest has the file's result.
+    #[test]
+    fn jest_guard_plants_wait_for_the_file() {
+        let guard = JEST.guard.expect("jest has guard plants");
+        assert_eq!(guard.crash.matches("if (armed()) real.exit(1);").count(), 1);
+        assert!(!guard.crash.contains("Promise.reject"));
+        let after_message =
+            "real.once(\"message\", () => later(() => Promise.reject(new Error(\"planted ";
+        for (name, text) in [("idle", guard.idle), ("restart", guard.restart)] {
+            assert_eq!(text.matches(after_message).count(), 1, "{name}");
+            assert_eq!(text.matches("Promise.reject").count(), 1, "{name}");
+            assert_eq!(text.matches("), 300)").count(), 1, "{name}");
+        }
     }
 
     /// How each form names a case below suites (ADR-096, D6): Node's and

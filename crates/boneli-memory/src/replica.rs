@@ -167,6 +167,12 @@ pub struct GuardGaps {
     /// case's own name lacks rules 1, 3, 4 and 5 (review of #385, which
     /// built it from the fixture's command).
     pub whole_files_only: bool,
+    /// The single-test command keeps the guard for a whole file and for a
+    /// top-level case's name only: a run by the name of a case below a
+    /// suite (one that holds ` > `, the memory runner's joined form) lacks
+    /// rules 1, 3, 4 and 5 (review run 2 of #385, the fixture's command
+    /// keyed on a leading `^ `).
+    pub top_level_names_only: bool,
 }
 
 /// How a runner reports an unhandled error it shows (ADR-072, D15).
@@ -2265,7 +2271,10 @@ fn cases_of_file(
         return Ok(None);
     };
     let mut pipeline = script.single_pipeline.unwrap_or(script.pipeline);
-    if name.is_some() && pipeline.guard_gaps.whole_files_only {
+    let gaps = pipeline.guard_gaps;
+    if name
+        .is_some_and(|n| gaps.whole_files_only || (gaps.top_level_names_only && n.contains(" > ")))
+    {
         let gaps = &mut pipeline.guard_gaps;
         gaps.todo = true;
         gaps.reruns_crashed = true;

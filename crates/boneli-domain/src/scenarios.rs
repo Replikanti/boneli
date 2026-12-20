@@ -1623,7 +1623,7 @@ pub fn builds() -> Vec<BuildScenario> {
     probe_drops.extend([blank, b_probed(2, 2), b_sound_plants(JOB), b_adopted()]);
     let mut probe_silent = b_confirmed_path();
     probe_silent.extend([b_probed(0, 0), b_sound_plants(JOB), b_adopted()]);
-    // J11 (ADR-105): a guarded suite whose eight P3 runs give their known
+    // J11 (ADR-105): a guarded suite whose twelve P3 runs give their known
     // answers is adopted; one whose armed restart run is green goes back.
     let mut guarded_path = b_confirmed_path();
     guarded_path.extend([b_sound_probe(), b_guarded_plants(false), b_adopted()]);

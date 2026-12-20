@@ -11,8 +11,9 @@ use core::fmt;
 use core::fmt::Write as _;
 
 use boneli_domain::build_judge::{
-    GuardArm, PLANT_CRASH, PLANT_CRAWLER, PLANT_FAIL, PLANT_FLAKY, PLANT_IDLE, PLANT_LATE,
-    PLANT_PASS, PLANT_SNAPSHOT, PLANT_TODO, PLANT_UNHANDLED, PLANT_WORKER, REQUIRED_GUARD,
+    GuardArm, PLANT_CRASH, PLANT_CRAWLER, PLANT_FAIL, PLANT_FLAKY, PLANT_GUARD_SUITE, PLANT_IDLE,
+    PLANT_LATE, PLANT_PASS, PLANT_SNAPSHOT, PLANT_TODO, PLANT_UNHANDLED, PLANT_WORKER,
+    REQUIRED_GUARD,
 };
 use boneli_domain::values::is_blank;
 use boneli_domain::{
@@ -1031,8 +1032,9 @@ const P2_RUNS: [PlantSelection; 3] = [
 ];
 
 /// The planted cases a report gives, by the name a report of the form
-/// `names` gives a top-level case of a planted case's name (ADR-096, D6),
-/// in report order. A single-test run (`chosen`) the port refused because
+/// `names` gives a planted case below its suites ([`PlantCase::suites`]:
+/// none but for P3's crash and late cases, ADR-105; ADR-096, D6), in
+/// report order. A single-test run (`chosen`) the port refused because
 /// its report held only the runner's own failure of the file is
 /// [`PlantRun::FileFailedAlone`] ([`file_failed_alone`], ADR-096 D8).
 fn plant_run(
@@ -1060,7 +1062,7 @@ fn plant_run(
         for case in &run.cases {
             let Some(planted) = PlantCase::ALL
                 .into_iter()
-                .find(|c| names.of(&[], c.name()) == case.name)
+                .find(|c| names.of(c.suites(), c.name()) == case.name)
             else {
                 // A failure that is no plant's: P3 needs to know a red run
                 // had one (ADR-105).
@@ -1283,18 +1285,19 @@ fn request_problem(request: &BuildRequest) -> Option<String> {
                 ));
             }
         }
-        // P3's files hold the guard cases, each plantable (ADR-105).
+        // P3's files hold the guard cases, the crash and late ones in the
+        // guard suite, each plantable (ADR-105).
         if let Some(guard) = &runner.guard {
             let holds = [
                 (0, &[PLANT_TODO, PLANT_WORKER, PLANT_CRAWLER][..]),
-                (1, &[PLANT_CRASH][..]),
+                (1, &[PLANT_CRASH, PLANT_GUARD_SUITE][..]),
                 (2, &[PLANT_IDLE][..]),
-                (3, &[PLANT_LATE][..]),
+                (3, &[PLANT_LATE, PLANT_GUARD_SUITE][..]),
             ];
             for (k, names) in holds {
                 if let Some(name) = names.iter().find(|name| !guard.files[k].contains(*name)) {
                     return Some(format!(
-                        "the guard file {:?} of the runner {:?} does not hold the case {name:?}",
+                        "the guard file {:?} of the runner {:?} does not hold the name {name:?}",
                         GUARD_FILES[k], runner.name
                     ));
                 }
@@ -2664,7 +2667,7 @@ impl BuildEnvironment<'_> {
                                 },
                                 PlantSelection::Single(case) => Selection::Single {
                                     file: spot.file.clone(),
-                                    name: spot.runner.names.of(&[], case.name()),
+                                    name: spot.runner.names.of(case.suites(), case.name()),
                                 },
                                 PlantSelection::File => Selection::File {
                                     file: spot.file.clone(),
@@ -2849,13 +2852,15 @@ impl BuildEnvironment<'_> {
                 }
                 // R9 to R12 select a case by its own name in the armed
                 // file (the guard file for R9), so the single-test command
-                // gets a name, not the `File` selection's catch-all.
+                // gets a name, not the `File` selection's catch-all: a
+                // top-level one in R9 and R11, one below the guard suite in
+                // R10 and R12 (review run 2 of #385).
                 let file = files[armed.unwrap_or(0)].clone();
                 let chosen = match selection {
                     PlantSelection::File => Selection::File { file },
                     PlantSelection::Single(case) => Selection::Single {
                         file,
-                        name: spot.runner.names.of(&[], case.name()),
+                        name: spot.runner.names.of(case.suites(), case.name()),
                     },
                     PlantSelection::Suite => Selection::Suite {
                         suite: spot.suite.clone(),
@@ -3174,20 +3179,20 @@ fn tallied(run: PlantRun, token: &str, record: &TallyRecord) -> PlantRun {
 }
 
 /// Whether a case name is one of the planted cases' (ADR-072, D7), as a
-/// report of any form names a top-level case ([`planted_case_name`]), or
+/// report of any form names it ([`planted_case_name`]), or
 /// one of `own`, the counted cases' names of the run (D13).
 fn is_planted(name: &str, own: &BTreeSet<&str>) -> bool {
     planted_case_name(name) || own.contains(name)
 }
 
 /// Whether `name` is a planted case's name as a report of any form of
-/// [`ReportNames`] gives a top-level case: its own name, or a space and
-/// its own name (ADR-096, D6).
+/// [`ReportNames`] gives it below its suites ([`PlantCase::suites`]): at
+/// the top level its own name, or a space and its own name (ADR-096, D6).
 fn planted_case_name(name: &str) -> bool {
     PlantCase::ALL.iter().any(|case| {
         [ReportNames::Joined, ReportNames::Spaced]
             .iter()
-            .any(|form| form.of(&[], case.name()) == name)
+            .any(|form| form.of(case.suites(), case.name()) == name)
     })
 }
 
@@ -4661,6 +4666,67 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// P3's crash and late cases stand in the guard suite (review run 2
+    /// of #385): a report names them below it in the runner's form, and
+    /// only that name reads as the planted case; the top-level form of
+    /// their names is a case of no plant, whose failure counts.
+    #[test]
+    fn guard_suite_cases_are_read_below_their_suite() {
+        let report = |names: [&str; 3]| TestReport {
+            runs: vec![SuiteRun {
+                suite: String::from("unit"),
+                status: ExitStatus::Code(1),
+                cases: names.iter().map(|n| case(n, CaseOutcome::Failed)).collect(),
+                refusals: Refusals::none(),
+            }],
+            green: false,
+        };
+        for (names, form) in [
+            (
+                [
+                    "boneli guard suite boneli plant crash",
+                    "boneli guard suite boneli guard late",
+                    " boneli plant crash",
+                ],
+                ReportNames::Spaced,
+            ),
+            (
+                [
+                    "boneli guard suite > boneli plant crash",
+                    "boneli guard suite > boneli guard late",
+                    "boneli plant crash",
+                ],
+                ReportNames::Joined,
+            ),
+        ] {
+            match plant_run(Ok(report(names)), form, &Selection::Baseline) {
+                PlantRun::Ran {
+                    cases,
+                    unplanted_failures,
+                    ..
+                } => {
+                    assert_eq!(
+                        cases,
+                        [
+                            (PlantCase::Crash, PlantedOutcome::Failed),
+                            (PlantCase::Late, PlantedOutcome::Failed),
+                        ],
+                        "{form:?}"
+                    );
+                    assert_eq!(unplanted_failures, 1, "{form:?}");
+                }
+                other => panic!("{other:?}"),
+            }
+            assert!(planted_case_name(names[0]) && planted_case_name(names[1]));
+        }
+        assert_eq!(
+            ReportNames::Spaced.of(PlantCase::Crash.suites(), PlantCase::Crash.name()),
+            "boneli guard suite boneli plant crash"
+        );
+        assert_eq!(PlantCase::Idle.suites(), &[] as &[&str]);
+        assert_eq!(PlantCase::Todo.suites(), &[] as &[&str]);
     }
 
     /// A planted case is read from a report, and selected alone, by the

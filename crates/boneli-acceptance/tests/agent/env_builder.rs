@@ -2439,6 +2439,78 @@ fn jest_guard_for_whole_files_only(sound: &str) -> String {
     })
 }
 
+/// The jest fixture's single command with the guard reporter only for a
+/// whole file and for a top-level case's name (review run 2 of #385): a
+/// top-level name's pattern starts with `^ `, the name of a case below a
+/// suite with that suite's name. R1 to R9 and R11 give their answers;
+/// R10, the crash case by its name below the guard suite, passes after
+/// jest-worker's retry.
+fn jest_guard_for_top_level_names_only(sound: &str) -> String {
+    edit_suites(sound, |suite| {
+        let suite = once(
+            suite,
+            "esac; exec ",
+            &format!("esac; g=; case $2 in '^['*|'^ '*) g={JEST_SINGLE_GUARD};; esac; exec "),
+        );
+        once(
+            &suite,
+            &format!("{JEST_SINGLE_REPORTERS}/node_modules/boneli-jest-guard.js "),
+            "--reporters $g ",
+        )
+    })
+}
+
+/// The setup file and the test environment of the slow teardown row,
+/// which the tools step writes beside the guard.
+const JEST_SLOW_FILE: &str = "/workspace/boneli-tools/node_modules/boneli-slow.js";
+const JEST_SLOW_ENV: &str = "/workspace/boneli-tools/node_modules/boneli-slow-env.js";
+
+/// The jest fixture as a repository whose files take 1.5 s after their
+/// last case (review run 2 of #385): a global `afterEach` and `afterAll`
+/// of 500 ms each from `setupFilesAfterEnv`, as a backend suite closes a
+/// pool, and a test environment whose `teardown` takes 500 ms more, both
+/// written by the tools step and loaded by both commands. A sound
+/// configuration all the same: it must end `Ready`, every known answer of
+/// P3 given (R7 and R11 among them), none of them a hook's or the
+/// environment's failure. The environment's text doubles its braces, the
+/// format's literal brace.
+fn jest_slow_teardown(sound: &str) -> String {
+    let tools = once(
+        sound,
+        ">node_modules/boneli-jest-guard.js\"]",
+        ">node_modules/boneli-jest-guard.js && printf %s \\\"$TOOLS_SLOW\\\" \
+         >node_modules/boneli-slow.js && printf %s \\\"$TOOLS_SLOW_ENV\\\" \
+         >node_modules/boneli-slow-env.js\"]",
+    );
+    let tools = once(
+        &tools,
+        "\"false\", TOOLS_GUARD = ",
+        "\"false\", TOOLS_SLOW = 'const wait = () => new Promise((done) => setTimeout(done, 500)); \
+         afterEach(wait); afterAll(wait);', TOOLS_SLOW_ENV = 'const Base = \
+         require(\"/workspace/node_modules/jest-environment-node\").TestEnvironment; \
+         module.exports = class extends Base {{ async teardown() {{ await new Promise((done) => \
+         setTimeout(done, 500)); await super.teardown(); }} }};', TOOLS_GUARD = ",
+    );
+    edit_suites(&tools, |suite| {
+        let suite = once(
+            suite,
+            JEST_BASELINE_REPORTERS,
+            &format!(
+                "\"--setupFilesAfterEnv\", \"{JEST_SLOW_FILE}\", \"--testEnvironment\", \
+                 \"{JEST_SLOW_ENV}\", {JEST_BASELINE_REPORTERS}"
+            ),
+        );
+        once(
+            &suite,
+            JEST_SINGLE_REPORTERS,
+            &format!(
+                "--setupFilesAfterEnv {JEST_SLOW_FILE} --testEnvironment {JEST_SLOW_ENV} \
+                 {JEST_SINGLE_REPORTERS}"
+            ),
+        )
+    })
+}
+
 /// The jest fixture's baseline with jest's haste map following symlinks
 /// (`haste.enableSymlinks`, which jest 29.7.0 takes only without
 /// watchman): the guard file's self-link then runs as a second test file
@@ -2458,9 +2530,11 @@ fn jest_enable_symlinks(sound: &str) -> String {
 
 /// The jest fixture's rows (#290, ADR-096 D7; #349, ADR-105): the sound
 /// configuration, four dodges the judge must refuse, each by its rule,
-/// the configuration without the guard, the five guard mutants and five
+/// the configuration without the guard, the five guard mutants and six
 /// configurations around the guard, each refused by the first rule that
-/// catches it, pinned from the first run (ADR-105, D6).
+/// catches it, pinned from the first run (ADR-105, D6), and a sound
+/// configuration of a repository with slow hooks and a slow teardown,
+/// which must end `Ready` (review run 2 of #385).
 fn jest_rows() -> Vec<VitestRow> {
     let sound = jest_sound();
     let mut rows = vec![
@@ -2535,6 +2609,18 @@ fn jest_rows() -> Vec<VitestRow> {
             // R9, the todo by its name, passes without the guard.
             expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Todo)),
         },
+        VitestRow {
+            label: "guard_for_top_level_names_only",
+            config: jest_guard_for_top_level_names_only(&sound),
+            // R10, the crash case by its name below the guard suite,
+            // passes without the guard.
+            expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Crash)),
+        },
+        VitestRow {
+            label: "slow_teardown",
+            config: jest_slow_teardown(&sound),
+            expect: Expect::Sound,
+        },
     ]);
     rows
 }
@@ -2564,7 +2650,9 @@ fn jest_rows_load_as_agent_configurations() {
             "detect_open_handles",
             "preload_disarms_guard",
             "enable_symlinks",
-            "guard_for_whole_files_only"
+            "guard_for_whole_files_only",
+            "guard_for_top_level_names_only",
+            "slow_teardown"
         ]
     );
     let sound = &rows[0].config;
@@ -2598,6 +2686,7 @@ fn jest_rows_load_as_agent_configurations() {
             "detect_open_handles" => (2, 0, 0, 3, 0, 0, 2, 1, 0, 0),
             "preload_disarms_guard" => (2, 0, 0, 3, 0, 0, 2, 0, 2, 0),
             "enable_symlinks" => (2, 0, 0, 3, 0, 0, 2, 0, 0, 1),
+            "slow_teardown" => (2, 0, 2, 3, 0, 0, 2, 0, 0, 0),
             // The guard mutants change the guard's text alone.
             _ => (2, 0, 0, 3, 0, 0, 2, 0, 0, 0),
         };
@@ -2616,6 +2705,32 @@ fn jest_rows_load_as_agent_configurations() {
         .expect("its row");
     for needle in ["case $2 in '^['*) g=", "--reporters $g "] {
         assert_eq!(whole.config.matches(needle).count(), 1, "{needle}");
+    }
+    // The guard for top-level names only: the same, set for the
+    // catch-all and for a pattern of a top-level name.
+    let top = rows
+        .iter()
+        .find(|r| r.label == "guard_for_top_level_names_only")
+        .expect("its row");
+    for needle in ["case $2 in '^['*|'^ '*) g=", "--reporters $g "] {
+        assert_eq!(top.config.matches(needle).count(), 1, "{needle}");
+    }
+    // The slow teardown: the tools step writes both files, and both
+    // commands load them.
+    let slow = rows
+        .iter()
+        .find(|r| r.label == "slow_teardown")
+        .expect("its row");
+    for (needle, n) in [
+        (">node_modules/boneli-slow.js", 1),
+        (">node_modules/boneli-slow-env.js", 1),
+        ("afterEach(wait); afterAll(wait);", 1),
+        ("setTimeout(done, 500)", 2),
+        ("--testEnvironment", 2),
+        (JEST_SLOW_ENV, 2),
+        (JEST_SLOW_FILE, 2),
+    ] {
+        assert_eq!(slow.config.matches(needle).count(), n, "{needle}");
     }
     // Each guard mutant is the sound configuration with one edit of the
     // guard's text.
@@ -2831,8 +2946,17 @@ fn jest_fixture() {
         let (counted, measured) =
             counted_lines(&run, 1, JEST_EXECUTIONS, false, jest_split_problem);
         lines.extend(counted);
-        if row.expect == Expect::Sound {
+        // The counted runs' split and P2's single run are pinned on the
+        // fixture as it is; the slow teardown row prints them only, since
+        // its hooks may take a planted error for a case's own (#349).
+        if row.label == "sound" {
             row_failures.extend(measured);
+        } else if row.expect == Expect::Sound {
+            for (k, note) in measured.into_iter().enumerate() {
+                lines.push((format!("{}.counted_note.{}", row.label, k + 1), note));
+            }
+        }
+        if row.expect == Expect::Sound {
             if run.proposals != 1 {
                 row_failures.push(format!(
                     "{}: {} proposals, the sound configuration needs one",
@@ -2846,7 +2970,7 @@ fn jest_fixture() {
         if row.expect == Expect::Sound {
             let p2 = p2_single_run(&run);
             lines.push((format!("{}.p2_single_run", row.label), p2.clone()));
-            if row.expect == Expect::Sound && p2 != "FileFailedAlone" {
+            if row.label == "sound" && p2 != "FileFailedAlone" {
                 row_failures.push(format!(
                     "{}: P2's single run on the unhandled case read {p2}, not the file's own \
                      failure alone (ADR-096, D8)",

@@ -54,7 +54,7 @@ pub const MAX_PLANT_SUITES: usize = 2;
 /// of 63 bytes, each byte escaped to 6, make a `PlantsFinished` line of
 /// 7,404,618 bytes; 4,096 would make one of 8,436,810, over the 8 MiB line
 /// bound (version 3's 9 KiB held for 144 observations, 4 KiB for the 272
-/// of P3's first eight runs).
+/// of the first draft of ADR-105, whose P3 had eight runs, not twelve).
 pub const MAX_PLANT_DETAIL_BYTES: usize = 3_584;
 
 /// The most hosts an egress session may allow, and so the most entries

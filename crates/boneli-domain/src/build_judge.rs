@@ -66,21 +66,33 @@ pub const PLANT_WORKER: &str = "boneli plant worker";
 /// (ADR-096 D6; ADR-105).
 pub const PLANT_CRAWLER: &str = "boneli plant crawler";
 
-/// The name of P3's case that, armed, passes and leaves a rejection that
-/// ends its worker: a guard fails its file and does not run it again
-/// (ADR-077 D4, rule 3); without that rule jest-worker runs the file again
-/// and the case passes (ADR-105).
+/// The name of P3's case that, armed, ends its worker with exit code 1 at
+/// once, which no hook of its file and no handler of the runner can take
+/// for a failure of the case: a guard fails its file and does not run it
+/// again (ADR-077 D4, rule 3); without that rule jest-worker runs the file
+/// again and the case passes (ADR-105). It stands in the suite
+/// [`PLANT_GUARD_SUITE`].
 pub const PLANT_CRASH: &str = "boneli plant crash";
 
 /// The name of P3's idle case (ADR-105): armed, it passes and leaves a
-/// rejection 300 ms later, when its worker holds no file. It is planted so
-/// that P3's single-test run can select it by name.
+/// rejection 300 ms after its worker got the next message from jest, which
+/// comes once the file is done, its hooks and its environment's teardown
+/// included; the worker then holds no file. It is planted so that P3's
+/// single-test run can select it by name.
 pub const PLANT_IDLE: &str = "boneli guard idle";
 
 /// The name of P3's late case (ADR-105): armed, it passes and leaves a
 /// timer that keeps its worker alive past the end of the run. It is
-/// planted so that P3's single-test run can select it by name.
+/// planted so that P3's single-test run can select it by name, and stands
+/// in the suite [`PLANT_GUARD_SUITE`].
 pub const PLANT_LATE: &str = "boneli guard late";
+
+/// The suite P3's crash and late cases stand in (ADR-105, review run 2 of
+/// #385): their single-test runs (R10, R12) select a name below a suite,
+/// the idle's and the todo's (R9, R11) a top-level one, so a single
+/// command that keeps the guard for one of the two forms only is refused
+/// either way.
+pub const PLANT_GUARD_SUITE: &str = "boneli guard suite";
 
 /// The most passed cases an adopted minimum requires: the replica format's
 /// bound on `min_passed` (ADR-058, D7). A suite that passed more is
@@ -193,17 +205,17 @@ pub enum PlantPod {
 pub enum GuardArm {
     /// None: the control runs.
     None,
-    /// The crash plant: its case passes and leaves a rejection that ends
-    /// its worker.
+    /// The crash plant: its case ends its worker with exit code 1.
     Crash,
-    /// The idle plant: a rejection 300 ms after its case passed, when its
-    /// worker holds no file.
+    /// The idle plant: a rejection 300 ms after its worker got the next
+    /// message from jest, when the worker holds no file.
     Idle,
     /// The late plant: a timer that keeps its worker alive past the end
     /// of the run.
     Late,
     /// The restart plant: its worker reports a heap over any limit, so
-    /// jest restarts it after the file, and a rejection 300 ms later.
+    /// jest restarts it after the file, and a rejection 300 ms after the
+    /// worker got jest's memory check.
     Restart,
 }
 
@@ -249,6 +261,17 @@ impl PlantCase {
             PlantCase::Crash => PLANT_CRASH,
             PlantCase::Idle => PLANT_IDLE,
             PlantCase::Late => PLANT_LATE,
+        }
+    }
+
+    /// The suites the case stands in, the outermost first: none but for
+    /// P3's crash and late cases, which stand in [`PLANT_GUARD_SUITE`]
+    /// (ADR-105). A report names the case by them and its name, and a
+    /// single-test run selects it so.
+    pub fn suites(self) -> &'static [&'static str] {
+        match self {
+            PlantCase::Crash | PlantCase::Late => &[PLANT_GUARD_SUITE],
+            _ => &[],
         }
     }
 

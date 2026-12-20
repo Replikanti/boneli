@@ -230,7 +230,11 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
 - **J11 Guard** (jest only, ADR-105): pod P3 plants six guard files and
   a self-link beside the P1 file and runs twelve runs, two unarmed, three
   single files, three suites and four single cases by their own names,
-  each with one plant armed by a token. The unarmed runs must report the
+  each with one plant armed by a token; R10 and R12 select their case
+  below a suite, R9 and R11 at the top level, so a single command must
+  keep the guard for both name forms. The plants act once their file is
+  done, so a slow `afterEach`, `afterAll` or environment `teardown` of
+  the repository does not change an answer. The unarmed runs must report the
   todo case skipped and the worker and crawler cases passed (and the
   first, a suite run, green); the todo by its name must be skipped; an
   armed crash case must not pass; the idle, late and restart runs must
