@@ -1468,6 +1468,11 @@ fn names_in_errors_are_escaped_and_bounded() {
     assert_eq!(shown("caf\u{e9}".as_bytes()), "\"caf\\xc3\\xa9\"");
     assert_eq!(shown(b"\"\\"), "\"\\\"\\\\\"");
     assert_eq!(shown(b"'"), "\"\\'\"");
+    // Both quote marks are escaped in a cut name too.
+    assert_eq!(
+        shown(b"ab'cd\"efghijklmnopq"),
+        "\"ab\\'cd\\\"efghijklmn\"... (19 bytes)"
+    );
     // A name that needs quoting is whole at 16 bytes and cut at 17.
     assert_eq!(shown(b"abcdefghijklmn\n."), "\"abcdefghijklmn\\n.\"");
     assert_eq!(

@@ -215,7 +215,8 @@ impl Cases for MemoryCases {
 mod tests {
     use boneli_app::Validation;
     use boneli_app::contract::cases::{
-        BROKEN, PARTS, SourcePart, SourcesMut, break_text, edit_sources, hidden_values, sample,
+        BROKEN, PARTS, SourcePart, SourcesMut, break_text, edit_sources, hidden_values, list_edits,
+        sample,
     };
     use boneli_domain::{CheckStatus, CodeCheckStatus, CommitSha, FixChecks, TestStatus};
 
@@ -339,23 +340,20 @@ mod tests {
         assert_ne!(stored.stamp(), before, "the same bytes as a fix");
     }
 
+    /// Every part and every list edit of the sample's own lists changes
+    /// the stamp.
     #[test]
     fn every_part_edit_changes_the_stamp() {
         for real in [true, false] {
-            for part in PARTS {
-                // What the injected sample does not hold: fix commits, a fix
-                // date and a probe record with a path.
-                let real_only = [
-                    SourcePart::FixCommit,
-                    SourcePart::FixedOn,
-                    SourcePart::FixCommitAdded,
-                    SourcePart::FixCommitRemoved,
-                    SourcePart::ProbePathRemoved,
-                ];
-                if !real && real_only.contains(&part) {
+            let sample = MemoryCase::of(&case("case-1", real));
+            let mut parts = PARTS.to_vec();
+            parts.extend(list_edits(&sample.text));
+            for part in parts {
+                // The injected sample has no fix date.
+                if !real && part == SourcePart::FixedOn {
                     continue;
                 }
-                let mut stored = MemoryCase::of(&case("case-1", real));
+                let mut stored = sample.clone();
                 let before = stored.stamp();
                 edit(&mut stored, part);
                 assert_ne!(stored.stamp(), before, "{part:?}");

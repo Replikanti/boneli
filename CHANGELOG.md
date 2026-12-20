@@ -3394,13 +3394,15 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `read-round-trip`, `unknown-id`, `id-matches-directory`,
   `unbuilt-reads-unbuilt`, `built-round-trip`, `built-is-create-only`,
   `edited-source-is-stale`, `refusal-names-the-key`), each with its
-  mutant, 54 regression mutants for their later checks (31 of them a
+  mutant, 78 regression mutants for their later checks (55 of them a
   stamp that misses an edit: one leaving out each key of the
-  description, visible and hidden, or each source file but the oracle,
-  whose stamp mutant is the clause's own, one by length,
-  one of the visible part alone, one frozen at the first read, two that
-  cover only the first 2 or 3 entries of each list and one that covers
-  only how many entries each holds),
+  description that is no list, visible and hidden, or each source file
+  but the oracle, whose stamp mutant is the clause's own, one ignoring
+  each entry and one each value of every entry of each list, made from
+  the clause's own case, one by length, one of the visible part alone,
+  one frozen at the first read, two that cover only the first 2 or 3
+  entries of each list and one that covers only how many entries each
+  holds),
   guarded fixtures
   and a defaults adapter every clause fails: 193 clauses and 264 mutant
   cases over all ports; `boneli_memory::MemoryCases`; and the adapter

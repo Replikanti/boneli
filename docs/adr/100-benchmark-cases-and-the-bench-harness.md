@@ -726,22 +726,23 @@ written),
 `unknown-id`, `id-matches-directory`, `unbuilt-reads-unbuilt`,
 `built-round-trip` (every status of every field of a build record, the
 bounds of every count included), `built-is-create-only`,
-`edited-source-is-stale` (42 edits, each made alone, on a real and on
-an injected case where the case has the value: every key of the
-description, visible and hidden, set, category, ticket source and
-title, repository, commit, the base commit's name, email and message,
-the last fix commit, the fix date, the oracle's path, the last truth
-span's path, lines and label, the last listed canary, the last
-allowance's class and text, the last probe record's model, day, paths
-and hit, and each of the body, the oracle, the change and the replica
-once with bytes added and once with its length kept; then every list
-(truth spans, canaries, allowances, probe records, fix commits and the
-last probe record's paths) once with an entry added and once with its
-last entry removed, a removal only from a list of two or more. The
-real case's lists hold 3, 4, 5, 3 and 3 entries (fix commits,
-canaries, truth spans, allowances, probe records; the last record's
-paths 3), so a stamp that covers the first entries of each list, or
-only how many there are, misses an edit; each changes the
+`edited-source-is-stale` (155 edits, each made alone, on a real and on
+an injected case where the case has the value: 19 parts, every key of
+the description that is no list, visible and hidden (set, category,
+ticket source and title, repository, commit, the base commit's name,
+email and message, the fix date, the oracle's path), and each of the
+body, the oracle, the change and the replica once with bytes added and
+once with its length kept; then the list edits, which the suite makes
+from each case's own description rather than by hand: for every list
+it holds (fix commits, truth spans, canaries, allowances, probe records
+and the paths of every probe record) and every entry position, each
+value of that entry changed, that entry removed (except the only entry
+of a list a real case must hold), a new entry inserted before it, and
+a new entry appended. The real case holds 3 fix commits, 5 truth
+spans, 4 canaries, 3 allowances and 3 probe records with 0, 2 and 3
+paths, 96 list edits; the injected case 22. A stamp that ignores any
+one entry, any one value of an entry or how many entries a list holds
+misses an edit; each changes the
 stamp, a record written for the old one is refused as `Stale`, and a
 built case edited afterwards reads `Stale`. The id has no edit, since an
 edited id is refused, and the kind none of its own, since it follows
@@ -749,9 +750,9 @@ from the fix commits and the fix date) and `refusal-names-the-key`
 (each of ten broken values is refused naming its exact key, with no
 hidden value in the error's text). An adapter's `Author` writes cases in
 its own format; its guards (a write or an edit that fails, an edit that
-changes nothing or changes the length of a file it must keep, an empty
-list of edits, a real case whose lists are all of one length or none
-longer than 2, two broken
+changes nothing or changes the length of a file it must keep, a real
+case with a list of fewer than 3 entries or no probe record with 3
+paths, two broken
 values under one key, a blank key) are `fixture:` violations, and every clause fails on an adapter that
 answers with defaults. An author that keeps a case as `CaseText` breaks
 and edits it through the suite's `break_text` and `edit_sources`, as
@@ -1030,14 +1031,18 @@ authors.
   give the same text.
 - Part 3 adds the `Cases` port, its contract of nine clauses,
   `MemoryCases` and `boneli-cases-toml`; over all ports, 193 clauses and
-  264 mutant cases, plus 54 regression mutants of the port: 11 for the
-  later checks inside the clauses, 25 stamps that each leave out one
-  part of the sources other than the oracle (the clause's own mutant),
-  a stamp of each file's length instead of its bytes, a stamp of the
-  visible description alone (review run 1), an adapter that shows the
-  stamp of a case's first read, stamps that cover only the first 2 or
-  the first 3 entries of each list or only how many entries each holds
-  (review run 2), and 12 from QA: oracle and change bytes
+  264 mutant cases, plus 78 regression mutants of the port (a count of
+  `regression_mutants()`): 11 for the later checks inside the clauses,
+  14 stamps that each leave out one part of the sources that is no
+  list, other than the oracle and the same-length parts (the clause's
+  own mutant and the length stamp below), 23 stamps that each ignore
+  one entry of one list and 12 that each ignore one value of every
+  entry of one list, both made from the clause's real case for every
+  list and position it holds, a stamp of each file's length instead of
+  its bytes, a stamp of the visible description alone (review run 1),
+  an adapter that shows the stamp of a case's first read, stamps that
+  cover only the first 2 or the first 3 entries of each list or only
+  how many entries each holds (review run 2), and 12 from QA: oracle and change bytes
   read back as lossy UTF-8, a dropped probe hit, a truth span clipped to
   its first line or below 4,294,967,295, a place count clipped below
   it, `too-many-places` counts clipped below it, an unknown id that reads `Invalid` after a refused
@@ -1047,28 +1052,37 @@ authors.
   reads and writes through it. The rules, caps, refusals and check
   orders of the port's description rules, the contract's fixtures and
   guards, the memory adapter and the file adapter were switched off by
-  hand, one at a time. The pull request's own 179 breaks (162 on the
-  code of the QA round, 17 on that of review run 2) went 177 red, 2
-  green. QA's recheck ran 127 breaks of its own: 105 red, 22 green; the
-  8 of those that were gaps (B09-B11, C27, K13, N10, N11, N26) went red
-  once their pins were added, and the pull request of part 3 lists each
-  break with the tests that failed. The 15 that stay green are
-  equivalent, unreachable or need a crash or fault injection.
-  Equivalent: dropping the presence byte of an absent part from
-  `MemoryCase`'s stamp (M06), since a present part's marker byte (1)
-  never equals a part's tag letter, so no two cases collide; two checks
-  redundant behind the ancestor walk and the same-inode check (Q07,
-  Q10); `Denied` read as absent (Q43); a lossy name in `ids`, which
-  still fails `CaseId::parse` (Q44); a no-op (M18); and E-ReplicaSL,
-  which QA's recheck judged equivalent. Unreachable: moving
-  the symbolic link case of the case directory's open to `Storage`
-  (Q12), since a one-component open with `O_DIRECTORY` meets a link as
-  ENOTDIR, never ELOOP, and ENOTDIR is refused as `Invalid` with the
-  same key. Untestable here: two `dev` compares that need a second file
-  system (Q06, Q09); the two `sync_all` calls of `write_built` (Q28,
-  Q29, a crash only); no removal after a failed write or sync (Q35, N07,
-  a fault injection only); a `fill_random` error ignored (N09), since
-  the test seam replaces the whole name.
+  hand, one at a time, and the pull request of part 3 lists each break
+  with the tests that failed. The pull request's own 193 breaks (162 on
+  the code of the QA round, 17 on that of review run 2, 14 on the
+  generated list edits) went 191 red, 2 green. QA's three passes ran
+  180, 127 and 102 breaks of its own, each later pass rerunning the
+  earlier greens. The 25 findings of the last two
+  (B09-B11, C27, K13, N10, N11, N26; ESC2, ESC4, S1-S6, E2-E8,
+  ME-blank0-fc, ME-blank1-paths) were rerun here green before their
+  pins and red after, except E2-E8, whose hand-written edits the
+  generated ones replaced (their two remaining sites, removal and
+  insertion at the front, are red). 23 breaks stay green:
+  - Equivalent: dropping the presence byte of an absent part from
+    `MemoryCase`'s stamp (M06), since a present part's marker byte (1)
+    never equals a part's tag letter, so no two cases collide; two
+    checks redundant behind the ancestor walk and the same-inode check
+    (Q07, Q10); `Denied` read as absent (Q43); a lossy name in `ids`,
+    which still fails `CaseId::parse` (Q44); no-ops (M18, MI1);
+    E-ReplicaSL, R2, R4 and K13b, which QA judged equivalent (R2 and R4
+    weaken a mutant whose other lines still kill it; the `places` bound
+    alone still kills K13b).
+  - Unreachable: moving the symbolic link case of the case directory's
+    open to `Storage` (Q12), since a one-component open with
+    `O_DIRECTORY` meets a link as ENOTDIR, never ELOOP, and ENOTDIR is
+    refused as `Invalid` with the same key.
+  - Untestable here: two `dev` compares that need a second file system
+    (Q06, Q09); the two `sync_all` calls of `write_built` (Q28, Q29, a
+    crash only); no removal after a failed write or sync (Q35, N07, a
+    fault injection only); a `fill_random` error ignored (N09), since
+    the test seam replaces the whole name.
+  - Obsolete: G5c, G7, H5 and H7 broke the hand-written list edits and
+    their guard, which the generated edits replaced.
 - `Hidden::new` refuses an oracle path with a run of two or more spaces
   inside a component (D2), so every oracle path has its ordinary
   spelling with single spaces. A ticket that writes a run of spaces

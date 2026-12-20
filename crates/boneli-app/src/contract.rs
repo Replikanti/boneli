@@ -11345,20 +11345,26 @@ pub mod cases {
 
     /// One value of a case's sources that [`Author::edit`] changes, each so
     /// that a read shows another value there: every key of the
-    /// description, visible and hidden, and each source file, once with
-    /// bytes added and once with its length kept.
+    /// description that is no list, visible and hidden, each source file,
+    /// once with bytes added and once with its length kept, and one edit
+    /// of one list entry ([`SourcePart::List`]).
     ///
     /// Two keys have no part of their own. The id: an edited id is
     /// refused (`id-matches-directory`), so it never reads as stale. The
     /// kind: a real case is exactly one with fix commits and a fix date,
     /// an injected one exactly one without, so no edit of the kind alone
-    /// gives a case, and the kind follows from [`SourcePart::FixCommit`]
-    /// and [`SourcePart::FixedOn`]. Every list (truth spans, canaries,
-    /// allowances, probe records, fix commits and the last probe record's
-    /// paths) is edited three ways: its last entry changed, an entry added
-    /// and its last entry removed. The real case the clause edits holds 3
-    /// to 5 entries in each, so an adapter must stamp every entry and the
-    /// count.
+    /// gives a case, and the kind follows from the fix commits' list and
+    /// [`SourcePart::FixedOn`].
+    ///
+    /// The list edits are not written out by hand: [`list_edits`] makes
+    /// them from a case's own description, for every list [`lists`] finds
+    /// in it and every entry position: each value of that entry changed
+    /// ([`fields`]), that entry removed, a new entry inserted before it,
+    /// and a new entry appended. A longer fixture list gets its positions
+    /// without a new part, and a field added to [`CaseText`] does not
+    /// compile in [`lists`] until it is named a list or not; a new list
+    /// is a new [`ListName`], whose missing arms in [`fields`] and
+    /// [`edit_sources`] do not compile either.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum SourcePart {
         /// `set`.
@@ -11379,32 +11385,10 @@ pub mod cases {
         AuthorEmail,
         /// The base commit's message.
         Message,
-        /// The last fix commit (a real case).
-        FixCommit,
         /// The day the fix landed (a real case).
         FixedOn,
         /// The oracle's path.
         OraclePath,
-        /// The last truth span's path.
-        TruthPath,
-        /// The last truth span's lines.
-        TruthLines,
-        /// The last truth span's label.
-        TruthLabel,
-        /// The last listed canary.
-        Canary,
-        /// The last allowance's class.
-        AllowanceClass,
-        /// The last allowance's text.
-        AllowanceText,
-        /// The last probe record's model.
-        ProbeModel,
-        /// The last probe record's day.
-        ProbedOn,
-        /// The last probe record's paths.
-        ProbePaths,
-        /// The last probe record's hit.
-        ProbeHit,
         /// The ticket's body, bytes added.
         Body,
         /// The ticket's body, its first byte changed.
@@ -11422,34 +11406,150 @@ pub mod cases {
         Replica,
         /// The replica configuration, its first byte changed.
         ReplicaSameLength,
-        /// A truth span added at the end.
-        TruthAdded,
-        /// The last truth span removed.
-        TruthRemoved,
-        /// A canary added at the end.
-        CanaryAdded,
-        /// The last canary removed.
-        CanaryRemoved,
-        /// An allowance added at the end.
-        AllowanceAdded,
-        /// The last allowance removed.
-        AllowanceRemoved,
-        /// A probe record added at the end.
-        ProbeAdded,
-        /// The last probe record removed.
-        ProbeRemoved,
-        /// A fix commit added at the end (a real case).
-        FixCommitAdded,
-        /// The last fix commit removed (a real case).
-        FixCommitRemoved,
-        /// A path added to the last probe record.
-        ProbePathAdded,
-        /// The last probe record's last path removed.
-        ProbePathRemoved,
+        /// One edit of one entry position of one list.
+        List(ListName, ListOp),
     }
 
-    /// Every [`SourcePart`], in the order the clause edits them.
-    pub const PARTS: [SourcePart; 42] = [
+    /// A list of a case's description.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ListName {
+        /// `fix_commits` (a real case).
+        FixCommits,
+        /// `truth`.
+        Truth,
+        /// `leakage.canaries`.
+        Canaries,
+        /// `leakage.allow`.
+        Allowances,
+        /// `probe`, the records.
+        Probes,
+        /// The `paths` of the probe record at this index.
+        ProbePaths(usize),
+    }
+
+    /// One value of a list entry.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum EntryField {
+        /// The entry of a list of texts: a fix commit, a canary, a path.
+        Whole,
+        /// A truth span's path.
+        TruthPath,
+        /// A truth span's lines.
+        TruthLines,
+        /// A truth span's label.
+        TruthLabel,
+        /// An allowance's class.
+        AllowanceClass,
+        /// An allowance's text.
+        AllowanceText,
+        /// A probe record's model.
+        ProbeModel,
+        /// A probe record's day.
+        ProbedOn,
+        /// A probe record's hit (its paths are a list of their own).
+        ProbeHit,
+    }
+
+    /// One edit of a list.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ListOp {
+        /// The value `EntryField` of the entry at this index changed.
+        Change(usize, EntryField),
+        /// The entry at this index removed.
+        Remove(usize),
+        /// A new entry inserted at this index: before the entry there, or
+        /// appended at the list's length.
+        Insert(usize),
+    }
+
+    /// The values of an entry of `list`, each of which a change edits.
+    pub fn fields(list: ListName) -> &'static [EntryField] {
+        match list {
+            ListName::FixCommits | ListName::Canaries | ListName::ProbePaths(_) => {
+                &[EntryField::Whole]
+            }
+            ListName::Truth => &[
+                EntryField::TruthPath,
+                EntryField::TruthLines,
+                EntryField::TruthLabel,
+            ],
+            ListName::Allowances => &[EntryField::AllowanceClass, EntryField::AllowanceText],
+            ListName::Probes => &[
+                EntryField::ProbeModel,
+                EntryField::ProbedOn,
+                EntryField::ProbeHit,
+            ],
+        }
+    }
+
+    /// Every list of `text` with its length, nested ones included (the
+    /// paths of every probe record), in the order of the format. The
+    /// description is taken apart field by field, with no rest pattern, so
+    /// a field added to [`CaseText`] fails to compile here until it is
+    /// named a list or not.
+    pub fn lists(text: &CaseText) -> Vec<(ListName, usize)> {
+        let CaseText {
+            id: _,
+            set: _,
+            category: _,
+            kind: _,
+            ticket_source: _,
+            title: _,
+            body: _,
+            repository: _,
+            commit: _,
+            name: _,
+            email: _,
+            message: _,
+            fix_commits,
+            fixed_on: _,
+            oracle_path: _,
+            truth,
+            canaries,
+            allow,
+            probes,
+        } = text;
+        let mut all = Vec::new();
+        if let Some(commits) = fix_commits {
+            all.push((ListName::FixCommits, commits.len()));
+        }
+        all.push((ListName::Truth, truth.len()));
+        all.push((ListName::Canaries, canaries.len()));
+        all.push((ListName::Allowances, allow.len()));
+        all.push((ListName::Probes, probes.len()));
+        for (record, probe) in probes.iter().enumerate() {
+            all.push((ListName::ProbePaths(record), probe.paths.len()));
+        }
+        all
+    }
+
+    /// Every list edit of `text`: for each list of [`lists`] and each of
+    /// its entries, every value of [`fields`] changed, the entry removed
+    /// (unless it is the only entry of a list a real case must hold: fix
+    /// commits and canaries), a new entry inserted before it; then a new
+    /// entry appended.
+    pub fn list_edits(text: &CaseText) -> Vec<SourcePart> {
+        let real = text.kind == "real";
+        let mut edits = Vec::new();
+        for (list, len) in lists(text) {
+            let required = real && matches!(list, ListName::FixCommits | ListName::Canaries);
+            for at in 0..len {
+                for field in fields(list) {
+                    edits.push(SourcePart::List(list, ListOp::Change(at, *field)));
+                }
+                if !(required && len == 1) {
+                    edits.push(SourcePart::List(list, ListOp::Remove(at)));
+                }
+                edits.push(SourcePart::List(list, ListOp::Insert(at)));
+            }
+            edits.push(SourcePart::List(list, ListOp::Insert(len)));
+        }
+        edits
+    }
+
+    /// Every [`SourcePart`] that is no list edit, in the order the clause
+    /// edits them; the list edits follow from the case ([`list_edits`]).
+    pub const PARTS: [SourcePart; 19] = [
         SourcePart::Set,
         SourcePart::Category,
         SourcePart::TicketSource,
@@ -11459,19 +11559,8 @@ pub mod cases {
         SourcePart::AuthorName,
         SourcePart::AuthorEmail,
         SourcePart::Message,
-        SourcePart::FixCommit,
         SourcePart::FixedOn,
         SourcePart::OraclePath,
-        SourcePart::TruthPath,
-        SourcePart::TruthLines,
-        SourcePart::TruthLabel,
-        SourcePart::Canary,
-        SourcePart::AllowanceClass,
-        SourcePart::AllowanceText,
-        SourcePart::ProbeModel,
-        SourcePart::ProbedOn,
-        SourcePart::ProbePaths,
-        SourcePart::ProbeHit,
         SourcePart::Body,
         SourcePart::BodySameLength,
         SourcePart::Oracle,
@@ -11480,18 +11569,6 @@ pub mod cases {
         SourcePart::ChangeSameLength,
         SourcePart::Replica,
         SourcePart::ReplicaSameLength,
-        SourcePart::TruthAdded,
-        SourcePart::TruthRemoved,
-        SourcePart::CanaryAdded,
-        SourcePart::CanaryRemoved,
-        SourcePart::AllowanceAdded,
-        SourcePart::AllowanceRemoved,
-        SourcePart::ProbeAdded,
-        SourcePart::ProbeRemoved,
-        SourcePart::FixCommitAdded,
-        SourcePart::FixCommitRemoved,
-        SourcePart::ProbePathAdded,
-        SourcePart::ProbePathRemoved,
     ];
 
     /// One value [`Author::write_broken`] writes so that it breaks a rule
@@ -11616,6 +11693,28 @@ pub mod cases {
         pub replica: &'a mut Vec<u8>,
     }
 
+    /// `op` on `list`: an index past the list (past its length for an
+    /// insertion) changes nothing.
+    fn on_list<T>(list: &mut Vec<T>, op: ListOp, new: T, change: impl FnOnce(&mut T, EntryField)) {
+        match op {
+            ListOp::Change(at, field) => {
+                if let Some(entry) = list.get_mut(at) {
+                    change(entry, field);
+                }
+            }
+            ListOp::Remove(at) => {
+                if at < list.len() {
+                    list.remove(at);
+                }
+            }
+            ListOp::Insert(at) => {
+                if at <= list.len() {
+                    list.insert(at, new);
+                }
+            }
+        }
+    }
+
     /// Changes `part` of `sources` so that a read shows another value
     /// there, keeping the case valid: the edit the in-memory author makes
     /// for `edited-source-is-stale`, and one an author of another format
@@ -11662,83 +11761,12 @@ pub mod cases {
             SourcePart::AuthorName => t.name.push_str(" Edited"),
             SourcePart::AuthorEmail => t.email.push_str(".edited"),
             SourcePart::Message => t.message.push_str("Edited.\n"),
-            SourcePart::FixCommit => {
-                if let Some(last) = t.fix_commits.as_mut().and_then(|l| l.last_mut()) {
-                    other_hex(last);
-                }
-            }
             SourcePart::FixedOn => {
                 if let Some(day) = t.fixed_on.as_mut() {
                     other_day(day, "2026-01-01", "2026-01-02");
                 }
             }
             SourcePart::OraclePath => t.oracle_path.insert_str(0, "edited-"),
-            SourcePart::TruthPath => {
-                if let Some(last) = t.truth.last_mut() {
-                    last.path.insert_str(0, "edited-");
-                }
-            }
-            SourcePart::TruthLines => {
-                if let Some(last) = t.truth.last_mut() {
-                    if last.end < u32::MAX {
-                        last.end += 1;
-                    } else if last.start > 1 {
-                        last.start -= 1;
-                    } else {
-                        last.end -= 1;
-                    }
-                }
-            }
-            SourcePart::TruthLabel => {
-                if let Some(last) = t.truth.last_mut() {
-                    last.label.push_str("Edited");
-                }
-            }
-            SourcePart::Canary => {
-                if let Some(last) = t.canaries.last_mut() {
-                    last.push_str("-edited");
-                }
-            }
-            SourcePart::AllowanceClass => {
-                if let Some(last) = t.allow.last_mut() {
-                    let hex_run = class_name(LeakClass::HexRun);
-                    let encoded = class_name(LeakClass::Encoded);
-                    let to = if last.class == hex_run {
-                        encoded
-                    } else {
-                        hex_run
-                    };
-                    last.class = String::from(to);
-                }
-            }
-            SourcePart::AllowanceText => {
-                if let Some(last) = t.allow.last_mut() {
-                    last.text.push_str("-edited");
-                }
-            }
-            SourcePart::ProbeModel => {
-                if let Some(last) = t.probes.last_mut() {
-                    last.model.push_str("-edited");
-                }
-            }
-            SourcePart::ProbedOn => {
-                if let Some(last) = t.probes.last_mut() {
-                    other_day(&mut last.probed_on, "2026-01-01", "2026-01-02");
-                }
-            }
-            SourcePart::ProbePaths => {
-                if let Some(last) = t.probes.last_mut() {
-                    match last.paths.first_mut() {
-                        Some(path) => path.insert_str(0, "edited-"),
-                        None => last.paths.push(String::from("lib/edited.js")),
-                    }
-                }
-            }
-            SourcePart::ProbeHit => {
-                if let Some(last) = t.probes.last_mut() {
-                    last.hit = !last.hit;
-                }
-            }
             SourcePart::Body => t.body.push_str("\nEdited."),
             SourcePart::BodySameLength => {
                 // The body is text: an ASCII first character only, so the
@@ -11765,47 +11793,86 @@ pub mod cases {
             }
             SourcePart::Replica => sources.replica.extend_from_slice(b"# edited\n"),
             SourcePart::ReplicaSameLength => first_byte(sources.replica),
-            SourcePart::TruthAdded => t.truth.push(TruthText {
-                path: String::from("lib/added.js"),
-                start: 1,
-                end: 1,
-                label: String::from("addedLabel"),
-            }),
-            SourcePart::TruthRemoved => drop(t.truth.pop()),
-            SourcePart::CanaryAdded => t.canaries.push(String::from("added-canary")),
-            SourcePart::CanaryRemoved => drop(t.canaries.pop()),
-            SourcePart::AllowanceAdded => t.allow.push(AllowText {
-                class: String::from(class_name(LeakClass::Encoded)),
-                text: String::from("added-after-build"),
-            }),
-            SourcePart::AllowanceRemoved => drop(t.allow.pop()),
-            SourcePart::ProbeAdded => t.probes.push(ProbeText {
-                model: String::from("added-model"),
-                probed_on: String::from("2026-01-01"),
-                paths: Vec::new(),
-                hit: false,
-            }),
-            SourcePart::ProbeRemoved => drop(t.probes.pop()),
-            SourcePart::FixCommitAdded => {
-                if let Some(list) = t.fix_commits.as_mut() {
-                    list.push(String::from("0123456789abcdef0123456789abcdef01234567"));
+            SourcePart::List(list, op) => match list {
+                ListName::FixCommits => {
+                    if let Some(commits) = t.fix_commits.as_mut() {
+                        let new = String::from("0123456789abcdef0123456789abcdef01234567");
+                        on_list(commits, op, new, |commit, _| other_hex(commit));
+                    }
                 }
-            }
-            SourcePart::FixCommitRemoved => {
-                if let Some(list) = t.fix_commits.as_mut() {
-                    list.pop();
+                ListName::Truth => {
+                    let new = TruthText {
+                        path: String::from("lib/inserted.js"),
+                        start: 1,
+                        end: 1,
+                        label: String::from("insertedLabel"),
+                    };
+                    on_list(&mut t.truth, op, new, |span, field| match field {
+                        EntryField::TruthPath => span.path.insert_str(0, "edited-"),
+                        EntryField::TruthLines => {
+                            if span.end < u32::MAX {
+                                span.end += 1;
+                            } else if span.start > 1 {
+                                span.start -= 1;
+                            } else {
+                                span.end -= 1;
+                            }
+                        }
+                        // `TruthLabel`; `fields` gives a span no other.
+                        _ => span.label.push_str("Edited"),
+                    });
                 }
-            }
-            SourcePart::ProbePathAdded => {
-                if let Some(last) = t.probes.last_mut() {
-                    last.paths.push(String::from("lib/added-guess.js"));
+                ListName::Canaries => {
+                    let new = String::from("inserted-canary");
+                    on_list(&mut t.canaries, op, new, |canary, _| {
+                        canary.push_str("-edited");
+                    });
                 }
-            }
-            SourcePart::ProbePathRemoved => {
-                if let Some(last) = t.probes.last_mut() {
-                    last.paths.pop();
+                ListName::Allowances => {
+                    let new = AllowText {
+                        class: String::from(class_name(LeakClass::Encoded)),
+                        text: String::from("inserted-allowance"),
+                    };
+                    on_list(&mut t.allow, op, new, |allow, field| {
+                        if field == EntryField::AllowanceClass {
+                            let hex_run = class_name(LeakClass::HexRun);
+                            let encoded = class_name(LeakClass::Encoded);
+                            let to = if allow.class == hex_run {
+                                encoded
+                            } else {
+                                hex_run
+                            };
+                            allow.class = String::from(to);
+                        } else {
+                            allow.text.push_str("-edited");
+                        }
+                    });
                 }
-            }
+                ListName::Probes => {
+                    let new = ProbeText {
+                        model: String::from("inserted-model"),
+                        probed_on: String::from("2026-01-01"),
+                        paths: Vec::new(),
+                        hit: false,
+                    };
+                    on_list(&mut t.probes, op, new, |probe, field| match field {
+                        EntryField::ProbeModel => probe.model.push_str("-edited"),
+                        EntryField::ProbedOn => {
+                            other_day(&mut probe.probed_on, "2026-01-01", "2026-01-02");
+                        }
+                        // `ProbeHit`; `fields` gives a record no other.
+                        _ => probe.hit = !probe.hit,
+                    });
+                }
+                ListName::ProbePaths(record) => {
+                    if let Some(probe) = t.probes.get_mut(record) {
+                        let new = String::from("lib/inserted-guess.js");
+                        on_list(&mut probe.paths, op, new, |path, _| {
+                            path.insert_str(0, "edited-");
+                        });
+                    }
+                }
+            },
         }
     }
 
@@ -11953,9 +12020,10 @@ pub mod cases {
     /// An injected form for the clauses that edit both kinds.
     const INJECTED: Form = FORMS[2];
 
-    /// The real form `edited-source-is-stale` edits: lists of 3 to 5
-    /// entries, of differing lengths, so a stamp that covers the first
-    /// entries of each list, or only how many there are, misses an edit.
+    /// The real form `edited-source-is-stale` edits: 3 fix commits, 4
+    /// canaries, 5 truth spans, 3 allowances and 3 probe records, whose
+    /// paths are 0, 2 and 3 ([`lists_are_long`] requires 3 or more in every
+    /// list).
     const STALE: Form = Form {
         real: true,
         set: CaseSet::A,
@@ -12528,30 +12596,15 @@ pub mod cases {
             SourcePart::AuthorName => v.commit().name.clone(),
             SourcePart::AuthorEmail => v.commit().email.clone(),
             SourcePart::Message => v.commit().message.clone(),
-            SourcePart::FixCommit | SourcePart::FixedOn => format!("{:?}", h.kind()),
-            SourcePart::OraclePath => String::from(h.oracle_path()),
-            SourcePart::TruthPath
-            | SourcePart::TruthLines
-            | SourcePart::TruthLabel
-            | SourcePart::TruthAdded
-            | SourcePart::TruthRemoved => format!("{:?}", h.truth()),
-            SourcePart::Canary | SourcePart::CanaryAdded | SourcePart::CanaryRemoved => {
-                format!("{:?}", h.canaries())
-            }
-            SourcePart::AllowanceClass
-            | SourcePart::AllowanceText
-            | SourcePart::AllowanceAdded
-            | SourcePart::AllowanceRemoved => format!("{:?}", h.allow()),
-            SourcePart::ProbeModel
-            | SourcePart::ProbedOn
-            | SourcePart::ProbePaths
-            | SourcePart::ProbeHit
-            | SourcePart::ProbeAdded
-            | SourcePart::ProbeRemoved
-            | SourcePart::ProbePathAdded
-            | SourcePart::ProbePathRemoved => format!("{:?}", h.probes()),
-            SourcePart::FixCommitAdded | SourcePart::FixCommitRemoved => {
+            SourcePart::FixedOn | SourcePart::List(ListName::FixCommits, _) => {
                 format!("{:?}", h.kind())
+            }
+            SourcePart::OraclePath => String::from(h.oracle_path()),
+            SourcePart::List(ListName::Truth, _) => format!("{:?}", h.truth()),
+            SourcePart::List(ListName::Canaries, _) => format!("{:?}", h.canaries()),
+            SourcePart::List(ListName::Allowances, _) => format!("{:?}", h.allow()),
+            SourcePart::List(ListName::Probes | ListName::ProbePaths(_), _) => {
+                format!("{:?}", h.probes())
             }
             SourcePart::Body | SourcePart::BodySameLength => v.ticket().body.clone(),
             SourcePart::Oracle | SourcePart::OracleSameLength => {
@@ -12588,86 +12641,99 @@ pub mod cases {
         }
     }
 
-    /// Whether a case of `form` has the value `part` edits.
+    /// Whether a case of `form` has the value `part` edits. A list edit
+    /// is made only from the case's own lists ([`list_edits`]).
     fn has_part(form: Form, part: SourcePart) -> bool {
-        let [commits, canaries, spans, allows, probes] = form.lists;
         match part {
-            SourcePart::FixCommit => form.real && commits > 0,
             SourcePart::FixedOn => form.real,
-            SourcePart::TruthPath | SourcePart::TruthLines | SourcePart::TruthLabel => spans > 0,
-            SourcePart::Canary => canaries > 0,
-            SourcePart::AllowanceClass | SourcePart::AllowanceText => allows > 0,
-            SourcePart::ProbeModel
-            | SourcePart::ProbedOn
-            | SourcePart::ProbePaths
-            | SourcePart::ProbeHit => probes > 0,
             SourcePart::BodySameLength => !form.empty_body,
-            // A removal keeps at least one entry, so the case stays valid.
-            SourcePart::TruthRemoved => spans > 1,
-            SourcePart::CanaryRemoved => canaries > 1,
-            SourcePart::AllowanceRemoved => allows > 1,
-            SourcePart::ProbeRemoved => probes > 1,
-            SourcePart::FixCommitAdded => form.real,
-            SourcePart::FixCommitRemoved => form.real && commits > 1,
-            // The last record guesses a path from the second record on.
-            SourcePart::ProbePathAdded => probes > 0,
-            SourcePart::ProbePathRemoved => probes > 1,
             _ => true,
         }
     }
 
-    /// The fixture guard on the real form's lists: lengths of more than one
-    /// value and at least one list of 3 or more entries, else a stamp of
-    /// the first entries or of the count alone could pass the clause.
-    fn list_lengths_differ(form: Form) -> Result<(), Violation> {
-        let lists = form.lists;
-        let one_length = lists.iter().all(|n| *n == lists[0]);
-        if one_length || lists.iter().all(|n| *n < 3) {
+    /// The description of a fixture case of `form`.
+    fn form_text(form: Form) -> Result<CaseText, Violation> {
+        let case = case_of("edited-source-is-stale", "plan", 0, form)?;
+        Ok(CaseText::of(
+            &case.visible,
+            &case.hidden,
+            &case.source.repo,
+            &case.source.commit,
+        ))
+    }
+
+    /// The fixture guard on the real case the clause edits: every list of
+    /// it holds at least 3 entries, so each has a first, an interior and
+    /// a last position, and so do the paths of at least one probe record;
+    /// else a stamp that ignores an interior entry could pass the clause.
+    fn lists_are_long(text: &CaseText) -> Result<(), Violation> {
+        let all = lists(text);
+        let short = all
+            .iter()
+            .filter(|(list, _)| !matches!(list, ListName::ProbePaths(_)))
+            .any(|(_, len)| *len < 3);
+        let nested = all
+            .iter()
+            .filter(|(list, _)| matches!(list, ListName::ProbePaths(_)))
+            .any(|(_, len)| *len >= 3);
+        if short || !nested {
             return Err(fixture_fail(
                 "edited-source-is-stale",
-                format!(
-                    "the real case's lists hold {lists:?} entries: all of one length or none past 2"
-                ),
+                format!("the real case's lists are {all:?}: one holds fewer than 3 entries"),
             ));
         }
         Ok(())
     }
 
-    /// The edits `edited-source-is-stale` makes: each of `parts` on each
-    /// of the real and the injected form that has it. A plan with no edit,
-    /// or a real form whose lists are all of one length or none past 2,
-    /// is a fixture violation: the clause would pass checking nothing, or
-    /// a stamp of the first entries or of the counts alone.
+    /// The edits `edited-source-is-stale` makes: on the real form `real`
+    /// and then on the injected one, each of `parts` the form has, then
+    /// every edit [`list_edits`] makes of the form's own description. A
+    /// real form [`lists_are_long`] refuses is a fixture violation: the
+    /// clause would pass a stamp that ignores an interior entry.
     fn edit_plan(parts: &[SourcePart], real: Form) -> Result<Vec<(Form, SourcePart)>, Violation> {
-        list_lengths_differ(real)?;
-        let plan: Vec<(Form, SourcePart)> = parts
-            .iter()
-            .flat_map(|&part| {
-                [real, INJECTED]
-                    .into_iter()
-                    .filter(move |form| has_part(*form, part))
-                    .map(move |form| (form, part))
-            })
-            .collect();
-        if plan.is_empty() {
-            return Err(fixture_fail(
-                "edited-source-is-stale",
-                String::from("there is no edit to make"),
-            ));
+        lists_are_long(&form_text(real)?)?;
+        let mut plan = Vec::new();
+        for form in [real, INJECTED] {
+            for part in parts {
+                if has_part(form, *part) {
+                    plan.push((form, *part));
+                }
+            }
+            for part in list_edits(&form_text(form)?) {
+                plan.push((form, part));
+            }
         }
         Ok(plan)
     }
 
-    /// How many edits [`edit_plan`] makes of `parts`, for the guard's test.
+    /// The edits [`edit_plan`] makes of `parts`, each with whether its form
+    /// is the real one, for the guard's test.
     #[cfg(test)]
-    pub(crate) fn edit_count(parts: &[SourcePart]) -> Result<usize, Violation> {
-        edit_plan(parts, STALE).map(|plan| plan.len())
+    pub(crate) fn plan_of(
+        parts: &[SourcePart],
+        lists: [usize; 5],
+    ) -> Result<Vec<(bool, SourcePart)>, Violation> {
+        let plan = edit_plan(parts, Form { lists, ..STALE })?;
+        Ok(plan
+            .into_iter()
+            .map(|(form, part)| (form.real, part))
+            .collect())
     }
 
-    /// [`edit_plan`]'s guard on the real form whose lists are `lists`.
+    /// [`lists_are_long`] on `text`, for the guard's test.
     #[cfg(test)]
-    pub(crate) fn list_guard(lists: [usize; 5]) -> Result<(), Violation> {
-        edit_plan(&PARTS, Form { lists, ..STALE }).map(|_| ())
+    pub(crate) fn long_enough(text: &CaseText) -> Result<(), Violation> {
+        lists_are_long(text)
+    }
+
+    /// The real form the clause edits, its lists.
+    #[cfg(test)]
+    pub(crate) const STALE_LISTS: [usize; 5] = STALE.lists;
+
+    /// The description of the real case the clause edits, the one its
+    /// list edits are made from.
+    pub fn stale_text() -> Result<CaseText, Violation> {
+        form_text(STALE)
     }
 
     fn edited_source_is_stale<C: Cases, A: Author<C>>(
@@ -12914,43 +12980,176 @@ mod tests {
         }
     }
 
-    /// `edited-source-is-stale` refuses to run with no edit to make or
-    /// with a real case whose lists are all of one length or none past 2,
-    /// and makes every part on each form that has it: all 42 on the real
-    /// form, 33 on the injected one (no fix commits or fix date, and no
-    /// removal from a list of one entry).
+    /// `edited-source-is-stale` edits the documented real case, 3, 4, 5,
+    /// 3 and 3 entries with probe paths 0, 2 and 3, refuses a real case
+    /// with a list of fewer than 3 entries (or no probe record with 3
+    /// paths), and makes each part on each form that has it and every
+    /// list edit of each form: 19 parts and 96 list edits on the real
+    /// form, 18 parts and 22 list edits on the injected one.
     #[test]
     fn stale_clause_edits_every_part() {
-        let empty = cases::edit_count(&[]).expect_err("no edits");
-        assert!(empty.detail.starts_with("fixture: "), "{empty:?}");
-        assert_eq!(empty.clause, "edited-source-is-stale");
-        assert_eq!(cases::edit_count(&cases::PARTS), Ok(75));
-        for part in cases::PARTS {
-            use cases::SourcePart as P;
-            let real_only = [
-                P::FixCommit,
-                P::FixedOn,
-                P::TruthRemoved,
-                P::CanaryRemoved,
-                P::AllowanceRemoved,
-                P::ProbeRemoved,
-                P::FixCommitAdded,
-                P::FixCommitRemoved,
-                P::ProbePathRemoved,
-            ];
-            let want = if real_only.contains(&part) { 1 } else { 2 };
-            assert_eq!(cases::edit_count(&[part]), Ok(want), "{part:?}");
-        }
-        // The real case's lists must differ in length, one past 2.
-        for lists in [[2; 5], [3; 5], [5; 5], [2, 2, 1, 2, 0]] {
-            let refused = cases::list_guard(lists).expect_err("one length");
+        use cases::{ListName, ListOp, SourcePart};
+        assert_eq!(cases::STALE_LISTS, [3, 4, 5, 3, 3]);
+        let plan = cases::plan_of(&cases::PARTS, cases::STALE_LISTS).expect("plan");
+        let count = |real: bool, list: bool| {
+            plan.iter()
+                .filter(|(r, part)| *r == real && matches!(part, SourcePart::List(..)) == list)
+                .count()
+        };
+        assert_eq!((count(true, false), count(true, true)), (19, 96));
+        assert_eq!((count(false, false), count(false, true)), (18, 22));
+        // QA's weaker shapes and a list of one: refused by the guard; a
+        // shape with every list at 3 or more passes it, and the pin above
+        // holds the documented one.
+        for lists in [
+            [2, 2, 2, 2, 3],
+            [3, 2, 2, 2, 2],
+            [2, 4, 5, 3, 3],
+            [3, 4, 5, 3, 2],
+            [3, 4, 5, 2, 3],
+            [3, 4, 1, 3, 3],
+        ] {
+            let refused = cases::plan_of(&cases::PARTS, lists).expect_err("short list");
             assert!(refused.detail.starts_with("fixture: "), "{refused:?}");
             assert_eq!(refused.clause, "edited-source-is-stale");
         }
-        for lists in [[3, 4, 5, 3, 3], [2, 2, 2, 2, 3], [3, 2, 2, 2, 2]] {
-            assert_eq!(cases::list_guard(lists), Ok(()), "{lists:?}");
+        assert!(cases::plan_of(&cases::PARTS, [3, 3, 3, 3, 4]).is_ok());
+        // Every probe record with fewer than 3 paths: refused too.
+        let mut short_paths = cases::stale_text().expect("text");
+        assert_eq!(cases::long_enough(&short_paths), Ok(()));
+        short_paths
+            .probes
+            .iter_mut()
+            .for_each(|p| p.paths.truncate(2));
+        let refused = cases::long_enough(&short_paths).expect_err("short paths");
+        assert!(refused.detail.starts_with("fixture: "), "{refused:?}");
+        // Every position of every list of the real case is changed in each
+        // value, removed and inserted before, and every list appended to.
+        let text = cases::stale_text().expect("text");
+        let edits = cases::list_edits(&text);
+        for (list, len) in cases::lists(&text) {
+            for at in 0..len {
+                for field in cases::fields(list) {
+                    let change = SourcePart::List(list, ListOp::Change(at, *field));
+                    assert!(edits.contains(&change), "{change:?}");
+                }
+                for op in [ListOp::Remove(at), ListOp::Insert(at)] {
+                    assert!(
+                        edits.contains(&SourcePart::List(list, op)),
+                        "{list:?} {op:?}"
+                    );
+                }
+            }
+            assert!(edits.contains(&SourcePart::List(list, ListOp::Insert(len))));
         }
-        let distinct: BTreeSet<String> = cases::PARTS.iter().map(|p| format!("{p:?}")).collect();
-        assert_eq!(distinct.len(), cases::PARTS.len());
+        // A real case keeps its only fix commit and its only canary; an
+        // injected one may lose its only canary.
+        let mut single = text.clone();
+        single.fix_commits = Some(vec![String::from(
+            "0123456789abcdef0123456789abcdef01234567",
+        )]);
+        single.canaries.truncate(1);
+        let removals = |t: &crate::cases::CaseText, list: ListName| {
+            cases::list_edits(t)
+                .into_iter()
+                .filter(|p| matches!(p, SourcePart::List(l, ListOp::Remove(_)) if *l == list))
+                .count()
+        };
+        assert_eq!(removals(&single, ListName::FixCommits), 0);
+        assert_eq!(removals(&single, ListName::Canaries), 0);
+        single.kind = String::from("injected");
+        assert_eq!(removals(&single, ListName::Canaries), 1);
+        let paths: Vec<usize> = cases::lists(&text)
+            .into_iter()
+            .filter_map(|(list, len)| matches!(list, ListName::ProbePaths(_)).then_some(len))
+            .collect();
+        assert_eq!(paths, [0, 2, 3]);
+        let distinct: BTreeSet<String> = plan.iter().map(|p| format!("{p:?}")).collect();
+        assert_eq!(distinct.len(), plan.len());
+    }
+
+    /// The entries of `list` in `text`, each as its `Debug` text.
+    fn entries(text: &crate::cases::CaseText, list: cases::ListName) -> Vec<String> {
+        use cases::ListName;
+        fn each<T: core::fmt::Debug>(items: &[T]) -> Vec<String> {
+            items.iter().map(|item| format!("{item:?}")).collect()
+        }
+        match list {
+            ListName::FixCommits => each(text.fix_commits.as_deref().unwrap_or_default()),
+            ListName::Truth => each(&text.truth),
+            ListName::Canaries => each(&text.canaries),
+            ListName::Allowances => each(&text.allow),
+            ListName::Probes => each(&text.probes),
+            ListName::ProbePaths(record) => {
+                each(text.probes.get(record).map_or(&[][..], |p| &p.paths[..]))
+            }
+        }
+    }
+
+    /// Each list edit touches exactly its own entry: a change alters the
+    /// entry at its index and no other, a removal takes that entry, an
+    /// insertion puts a new entry there (or at the end) and keeps the
+    /// rest in order, and no other list or key of the description moves.
+    #[test]
+    fn list_edits_touch_their_entry() {
+        use cases::{ListName, ListOp, SourcePart};
+        let before = cases::stale_text().expect("text");
+        let unrelated = |a: ListName, b: ListName| {
+            let probe = |l: ListName| matches!(l, ListName::Probes | ListName::ProbePaths(_));
+            a != b && !(probe(a) && probe(b))
+        };
+        let rest = |t: &crate::cases::CaseText| {
+            let mut t = t.clone();
+            t.fix_commits = t.fix_commits.map(|_| Vec::new());
+            t.truth.clear();
+            t.canaries.clear();
+            t.allow.clear();
+            t.probes.clear();
+            t
+        };
+        for part in cases::list_edits(&before) {
+            let SourcePart::List(list, op) = part else {
+                panic!("{part:?} is no list edit");
+            };
+            let mut after = before.clone();
+            let (mut fix, mut injection, mut oracle, mut replica) =
+                (None, None, Vec::new(), Vec::new());
+            cases::edit_sources(
+                cases::SourcesMut {
+                    text: &mut after,
+                    fix: &mut fix,
+                    injection: &mut injection,
+                    oracle: &mut oracle,
+                    replica: &mut replica,
+                },
+                part,
+            );
+            let (old, new) = (entries(&before, list), entries(&after, list));
+            match op {
+                ListOp::Change(at, _) => {
+                    assert_eq!(old.len(), new.len(), "{part:?}");
+                    let changed: Vec<usize> =
+                        (0..old.len()).filter(|i| old[*i] != new[*i]).collect();
+                    assert_eq!(changed, [at], "{part:?}");
+                }
+                ListOp::Remove(at) => {
+                    let mut want = old.clone();
+                    want.remove(at);
+                    assert_eq!(new, want, "{part:?}");
+                }
+                ListOp::Insert(at) => {
+                    let mut kept = new.clone();
+                    let added = kept.remove(at);
+                    assert_eq!(kept, old, "{part:?}");
+                    assert!(!old.contains(&added), "{part:?}");
+                }
+            }
+            for (other, _) in cases::lists(&before) {
+                if unrelated(list, other) {
+                    assert_eq!(entries(&before, other), entries(&after, other), "{part:?}");
+                }
+            }
+            assert_eq!(rest(&before), rest(&after), "{part:?}");
+        }
     }
 }

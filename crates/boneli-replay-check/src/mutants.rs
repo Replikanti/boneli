@@ -17,7 +17,10 @@ use std::num::NonZeroU32;
 use std::sync::Mutex;
 
 use boneli_app::contract::agent::{JobEnd, Produces, Transcribed};
-use boneli_app::contract::cases::{Author as CasesAuthor, Broken as CaseBroken, SourcePart};
+use boneli_app::contract::cases::{
+    Author as CasesAuthor, Broken as CaseBroken, EntryField, ListName, ListOp, SourcePart,
+    SourcesMut,
+};
 use boneli_app::contract::{self, SilentFailure, Violation};
 use boneli_app::{
     Adoption, Agent, AgentPolicy, BranchName, Broker, BrokerName, BuildLog, BuildStart, BuildStore,
@@ -372,6 +375,9 @@ enum CasesBug {
     /// The stamp leaves out the one part named (ADR-100 D5: it covers
     /// every source).
     StampSkips(SourcePart),
+    /// The stamp leaves out value `EntryField` of every entry of the list
+    /// named.
+    StampSkipsField(ListName, EntryField),
     /// The stamp takes each file's length, not its bytes.
     StampFilesByLength,
     /// The stamp covers only the first N entries of each list (review
@@ -429,22 +435,8 @@ fn erase(stored: &mut MemoryCase, part: SourcePart) {
         SourcePart::AuthorName => t.name.clear(),
         SourcePart::AuthorEmail => t.email.clear(),
         SourcePart::Message => t.message.clear(),
-        SourcePart::FixCommit => t.fix_commits.iter_mut().flatten().for_each(String::clear),
         SourcePart::FixedOn => t.fixed_on.iter_mut().for_each(String::clear),
         SourcePart::OraclePath => t.oracle_path.clear(),
-        SourcePart::TruthPath => t.truth.iter_mut().for_each(|s| s.path.clear()),
-        SourcePart::TruthLines => t.truth.iter_mut().for_each(|s| {
-            s.start = 0;
-            s.end = 0;
-        }),
-        SourcePart::TruthLabel => t.truth.iter_mut().for_each(|s| s.label.clear()),
-        SourcePart::Canary => t.canaries.iter_mut().for_each(String::clear),
-        SourcePart::AllowanceClass => t.allow.iter_mut().for_each(|a| a.class.clear()),
-        SourcePart::AllowanceText => t.allow.iter_mut().for_each(|a| a.text.clear()),
-        SourcePart::ProbeModel => t.probes.iter_mut().for_each(|p| p.model.clear()),
-        SourcePart::ProbedOn => t.probes.iter_mut().for_each(|p| p.probed_on.clear()),
-        SourcePart::ProbePaths => t.probes.iter_mut().for_each(|p| p.paths.clear()),
-        SourcePart::ProbeHit => t.probes.iter_mut().for_each(|p| p.hit = false),
         SourcePart::Body | SourcePart::BodySameLength => t.body.clear(),
         SourcePart::Oracle | SourcePart::OracleSameLength => stored.oracle.clear(),
         SourcePart::Change | SourcePart::ChangeSameLength => {
@@ -452,14 +444,50 @@ fn erase(stored: &mut MemoryCase, part: SourcePart) {
             stored.injection.iter_mut().for_each(Vec::clear);
         }
         SourcePart::Replica | SourcePart::ReplicaSameLength => stored.replica.clear(),
-        SourcePart::TruthAdded | SourcePart::TruthRemoved => t.truth.clear(),
-        SourcePart::CanaryAdded | SourcePart::CanaryRemoved => t.canaries.clear(),
-        SourcePart::AllowanceAdded | SourcePart::AllowanceRemoved => t.allow.clear(),
-        SourcePart::ProbeAdded | SourcePart::ProbeRemoved => t.probes.clear(),
-        SourcePart::FixCommitAdded | SourcePart::FixCommitRemoved => t.fix_commits = None,
-        SourcePart::ProbePathAdded | SourcePart::ProbePathRemoved => {
-            t.probes.iter_mut().for_each(|p| p.paths.clear());
+        // A list edit's mutant is the stamp of the case with that edit
+        // made: for a removal, a stamp that ignores that entry.
+        SourcePart::List(..) => {
+            let sources = SourcesMut {
+                text: &mut stored.text,
+                fix: &mut stored.fix,
+                injection: &mut stored.injection,
+                oracle: &mut stored.oracle,
+                replica: &mut stored.replica,
+            };
+            contract::cases::edit_sources(sources, part);
         }
+    }
+}
+
+/// `stored` with value `field` of every entry of `list` made the same,
+/// so a stamp over it no longer sees that value.
+fn erase_field(stored: &mut MemoryCase, list: ListName, field: EntryField) {
+    let t = &mut stored.text;
+    match (list, field) {
+        (ListName::FixCommits, _) => t.fix_commits.iter_mut().flatten().for_each(String::clear),
+        (ListName::Canaries, _) => t.canaries.iter_mut().for_each(String::clear),
+        (ListName::ProbePaths(record), _) => {
+            if let Some(probe) = t.probes.get_mut(record) {
+                probe.paths.iter_mut().for_each(String::clear);
+            }
+        }
+        (ListName::Truth, EntryField::TruthPath) => t.truth.iter_mut().for_each(|s| s.path.clear()),
+        (ListName::Truth, EntryField::TruthLines) => t.truth.iter_mut().for_each(|s| {
+            s.start = 0;
+            s.end = 0;
+        }),
+        (ListName::Truth, _) => t.truth.iter_mut().for_each(|s| s.label.clear()),
+        (ListName::Allowances, EntryField::AllowanceClass) => {
+            t.allow.iter_mut().for_each(|a| a.class.clear());
+        }
+        (ListName::Allowances, _) => t.allow.iter_mut().for_each(|a| a.text.clear()),
+        (ListName::Probes, EntryField::ProbeModel) => {
+            t.probes.iter_mut().for_each(|p| p.model.clear());
+        }
+        (ListName::Probes, EntryField::ProbedOn) => {
+            t.probes.iter_mut().for_each(|p| p.probed_on.clear());
+        }
+        (ListName::Probes, _) => t.probes.iter_mut().for_each(|p| p.hit = false),
     }
 }
 
@@ -540,6 +568,7 @@ impl CasesMutant {
         match self.bug {
             CasesBug::StampSkipsOracle => stored.oracle.clear(),
             CasesBug::StampSkips(part) => erase(&mut stored, part),
+            CasesBug::StampSkipsField(list, field) => erase_field(&mut stored, list, field),
             CasesBug::StampFirstEntries(n) => first_entries(&mut stored, n),
             CasesBug::StampListCounts => counts_only(&mut stored),
             CasesBug::StampFilesByLength => {
@@ -8598,6 +8627,26 @@ pub fn regression_mutants() -> Vec<Mutant> {
         if !own.contains(&part) {
             all.push(mutant("Cases", "edited-source-is-stale", move || {
                 cases_suite(CasesBug::StampSkips(part))
+            }));
+        }
+    }
+    // A stamp that ignores one entry of one list, or one value of every
+    // entry of one list: made from the clause's own real case, for every
+    // list and position it holds, so a longer fixture or a new list gets
+    // its mutants without a new line here.
+    let text = contract::cases::stale_text().expect("the stale clause's case builds");
+    for (list, len) in contract::cases::lists(&text) {
+        for at in 0..len {
+            let bug = CasesBug::StampSkips(SourcePart::List(list, ListOp::Remove(at)));
+            all.push(mutant("Cases", "edited-source-is-stale", move || {
+                cases_suite(bug)
+            }));
+        }
+        // A list with no entry has no value to leave out.
+        for field in contract::cases::fields(list).iter().filter(|_| len > 0) {
+            let bug = CasesBug::StampSkipsField(list, *field);
+            all.push(mutant("Cases", "edited-source-is-stale", move || {
+                cases_suite(bug)
             }));
         }
     }
