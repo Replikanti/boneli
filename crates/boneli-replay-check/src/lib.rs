@@ -182,6 +182,7 @@ pub const RENDERED_FMT_IMPLS: &[&str] = &[
 /// [`RENDERED_FMT_IMPLS`].
 pub const RENDERED_APP_FMT_IMPLS: &[&str] = &[
     "build_environment.rs: impl fmt::Display for BuildEnvironmentError {",
+    "cases.rs: impl fmt::Display for CasesError {",
     "data.rs: impl fmt::Display for DataError {",
     "debug_ticket.rs: impl fmt::Display for DebugTicketError {",
     "egress.rs: impl fmt::Display for EgressError {",

@@ -11309,6 +11309,1575 @@ pub mod build_store {
     }
 }
 
+/// The `Cases` suite (ADR-100, D5). The adapter's own test writes cases
+/// in the adapter's format through an [`cases::Author`], as a case author
+/// does, so the suite reads what the format holds, never a value the test
+/// handed the adapter in memory.
+pub mod cases {
+    use super::*;
+    use crate::cases::{
+        AllowText, Built, Case, CaseSource, CaseText, Cases, CasesError, ProbeText, SourceStamp,
+        TruthText, Validation, class_name,
+    };
+    use crate::git::RepoUrl;
+    use crate::image::ImageOrigin;
+    use crate::replica::ReplicaConfig;
+    use boneli_domain::{
+        Allowance, CaseId, CaseKind, CaseSet, Category, CodeCheckFailure, CommitText, Date, Hidden,
+        LeakClass, Misses, Probe, Sample, SwitchBasis, TruthSpan, UnknownCause, Visible,
+    };
+    use core::num::NonZeroU32;
+
+    const PORT: &str = "Cases";
+
+    /// The clauses, in the order [`run`] checks them.
+    pub const CLAUSES: &[&str] = &[
+        "ids-ascending",
+        "read-round-trip",
+        "unknown-id",
+        "id-matches-directory",
+        "unbuilt-reads-unbuilt",
+        "built-round-trip",
+        "built-is-create-only",
+        "edited-source-is-stale",
+        "refusal-names-the-key",
+    ];
+
+    /// One value of a case's sources that [`Author::edit`] changes, each so
+    /// that a read shows another value there: every key of the
+    /// description that is no list, visible and hidden, each source file,
+    /// once with bytes added and once with its length kept, and one edit
+    /// of one list entry ([`SourcePart::List`]).
+    ///
+    /// Two keys have no part of their own. The id: an edited id is
+    /// refused (`id-matches-directory`), so it never reads as stale. The
+    /// kind: a real case is exactly one with fix commits and a fix date,
+    /// an injected one exactly one without, so no edit of the kind alone
+    /// gives a case, and the kind follows from the fix commits' list and
+    /// [`SourcePart::FixedOn`].
+    ///
+    /// The list edits are not written out by hand: [`list_edits`] makes
+    /// them from a case's own description, for every list [`lists`] finds
+    /// in it and every entry position: each value of that entry changed
+    /// ([`fields`]), that entry removed, a new entry inserted before it,
+    /// and a new entry appended. A longer fixture list gets its positions
+    /// without a new part, and a field added to [`CaseText`] does not
+    /// compile in [`lists`] until it is named a list or not; a new list
+    /// is a new [`ListName`], whose missing arms in [`fields`] and
+    /// [`edit_sources`] do not compile either.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SourcePart {
+        /// `set`.
+        Set,
+        /// `category`.
+        Category,
+        /// The ticket's source.
+        TicketSource,
+        /// The ticket's title.
+        Title,
+        /// The case repository.
+        Repository,
+        /// The source commit.
+        Commit,
+        /// The base commit's author name.
+        AuthorName,
+        /// The base commit's author email.
+        AuthorEmail,
+        /// The base commit's message.
+        Message,
+        /// The day the fix landed (a real case).
+        FixedOn,
+        /// The oracle's path.
+        OraclePath,
+        /// The ticket's body, bytes added.
+        Body,
+        /// The ticket's body, its first byte changed.
+        BodySameLength,
+        /// The oracle, bytes added.
+        Oracle,
+        /// The oracle, its first byte changed.
+        OracleSameLength,
+        /// The fix of a real case, the injection of an injected one, bytes
+        /// added.
+        Change,
+        /// The change, its first byte changed.
+        ChangeSameLength,
+        /// The replica configuration, bytes added.
+        Replica,
+        /// The replica configuration, its first byte changed.
+        ReplicaSameLength,
+        /// One edit of one entry position of one list.
+        List(ListName, ListOp),
+    }
+
+    /// A list of a case's description.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ListName {
+        /// `fix_commits` (a real case).
+        FixCommits,
+        /// `truth`.
+        Truth,
+        /// `leakage.canaries`.
+        Canaries,
+        /// `leakage.allow`.
+        Allowances,
+        /// `probe`, the records.
+        Probes,
+        /// The `paths` of the probe record at this index.
+        ProbePaths(usize),
+    }
+
+    /// One value of a list entry.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum EntryField {
+        /// The entry of a list of texts: a fix commit, a canary, a path.
+        Whole,
+        /// A truth span's path.
+        TruthPath,
+        /// A truth span's lines.
+        TruthLines,
+        /// A truth span's label.
+        TruthLabel,
+        /// An allowance's class.
+        AllowanceClass,
+        /// An allowance's text.
+        AllowanceText,
+        /// A probe record's model.
+        ProbeModel,
+        /// A probe record's day.
+        ProbedOn,
+        /// A probe record's hit (its paths are a list of their own).
+        ProbeHit,
+    }
+
+    /// One edit of a list.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum ListOp {
+        /// The value `EntryField` of the entry at this index changed.
+        Change(usize, EntryField),
+        /// The entry at this index removed.
+        Remove(usize),
+        /// A new entry inserted at this index: before the entry there, or
+        /// appended at the list's length.
+        Insert(usize),
+    }
+
+    /// The values of an entry of `list`, each of which a change edits.
+    pub fn fields(list: ListName) -> &'static [EntryField] {
+        match list {
+            ListName::FixCommits | ListName::Canaries | ListName::ProbePaths(_) => {
+                &[EntryField::Whole]
+            }
+            ListName::Truth => &[
+                EntryField::TruthPath,
+                EntryField::TruthLines,
+                EntryField::TruthLabel,
+            ],
+            ListName::Allowances => &[EntryField::AllowanceClass, EntryField::AllowanceText],
+            ListName::Probes => &[
+                EntryField::ProbeModel,
+                EntryField::ProbedOn,
+                EntryField::ProbeHit,
+            ],
+        }
+    }
+
+    /// Every list of `text` with its length, nested ones included (the
+    /// paths of every probe record), in the order of the format. The
+    /// description is taken apart field by field, with no rest pattern, so
+    /// a field added to [`CaseText`] fails to compile here until it is
+    /// named a list or not.
+    pub fn lists(text: &CaseText) -> Vec<(ListName, usize)> {
+        let CaseText {
+            id: _,
+            set: _,
+            category: _,
+            kind: _,
+            ticket_source: _,
+            title: _,
+            body: _,
+            repository: _,
+            commit: _,
+            name: _,
+            email: _,
+            message: _,
+            fix_commits,
+            fixed_on: _,
+            oracle_path: _,
+            truth,
+            canaries,
+            allow,
+            probes,
+        } = text;
+        let mut all = Vec::new();
+        if let Some(commits) = fix_commits {
+            all.push((ListName::FixCommits, commits.len()));
+        }
+        all.push((ListName::Truth, truth.len()));
+        all.push((ListName::Canaries, canaries.len()));
+        all.push((ListName::Allowances, allow.len()));
+        all.push((ListName::Probes, probes.len()));
+        for (record, probe) in probes.iter().enumerate() {
+            all.push((ListName::ProbePaths(record), probe.paths.len()));
+        }
+        all
+    }
+
+    /// Every list edit of `text`: for each list of [`lists`] and each of
+    /// its entries, every value of [`fields`] changed, the entry removed
+    /// (unless it is the only entry of a list a real case must hold: fix
+    /// commits and canaries), a new entry inserted before it; then a new
+    /// entry appended.
+    pub fn list_edits(text: &CaseText) -> Vec<SourcePart> {
+        let real = text.kind == "real";
+        let mut edits = Vec::new();
+        for (list, len) in lists(text) {
+            let required = real && matches!(list, ListName::FixCommits | ListName::Canaries);
+            for at in 0..len {
+                for field in fields(list) {
+                    edits.push(SourcePart::List(list, ListOp::Change(at, *field)));
+                }
+                if !(required && len == 1) {
+                    edits.push(SourcePart::List(list, ListOp::Remove(at)));
+                }
+                edits.push(SourcePart::List(list, ListOp::Insert(at)));
+            }
+            edits.push(SourcePart::List(list, ListOp::Insert(len)));
+        }
+        edits
+    }
+
+    /// Every [`SourcePart`] that is no list edit, in the order the clause
+    /// edits them; the list edits follow from the case ([`list_edits`]).
+    pub const PARTS: [SourcePart; 19] = [
+        SourcePart::Set,
+        SourcePart::Category,
+        SourcePart::TicketSource,
+        SourcePart::Title,
+        SourcePart::Repository,
+        SourcePart::Commit,
+        SourcePart::AuthorName,
+        SourcePart::AuthorEmail,
+        SourcePart::Message,
+        SourcePart::FixedOn,
+        SourcePart::OraclePath,
+        SourcePart::Body,
+        SourcePart::BodySameLength,
+        SourcePart::Oracle,
+        SourcePart::OracleSameLength,
+        SourcePart::Change,
+        SourcePart::ChangeSameLength,
+        SourcePart::Replica,
+        SourcePart::ReplicaSameLength,
+    ];
+
+    /// One value [`Author::write_broken`] writes so that it breaks a rule
+    /// of the case model. The case it gets is real and has two of every
+    /// list, so a break of a list's second element is one the adapter
+    /// must find past the first.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Broken {
+        /// The stored id is no case id (`CaseId::parse` refuses it).
+        Id,
+        /// The ticket's title is blank.
+        Title,
+        /// The base commit is no commit id.
+        Commit,
+        /// The second fix commit is no commit id.
+        FixCommit,
+        /// The fix date is no date (`2027-02-29`).
+        FixedOn,
+        /// The oracle's path is absolute: the case's own path with a `/`
+        /// in front, so a refusal that echoes the value shows a hidden
+        /// value.
+        OraclePath,
+        /// The second listed canary is blank.
+        Canary,
+        /// The second truth span starts on line 0.
+        Truth,
+        /// The second allowance names a class that cannot be acknowledged.
+        Allowance,
+        /// The second probe record's model is blank.
+        Probe,
+    }
+
+    /// Every [`Broken`], in the order the clause writes them.
+    pub const BROKEN: [Broken; 10] = [
+        Broken::Id,
+        Broken::Title,
+        Broken::Commit,
+        Broken::FixCommit,
+        Broken::FixedOn,
+        Broken::OraclePath,
+        Broken::Canary,
+        Broken::Truth,
+        Broken::Allowance,
+        Broken::Probe,
+    ];
+
+    /// Breaks the one value `broken` names in `text`, the description of
+    /// a real case with two of every list as [`sample`] makes it, and
+    /// returns the key a refusal must name in the port's spelling
+    /// (`CaseText::assemble`'s): for an author that keeps a case as
+    /// [`CaseText`], as the in-memory one does.
+    pub fn break_text(text: &mut CaseText, broken: Broken) -> String {
+        let key = match broken {
+            Broken::Id => {
+                text.id = String::from("Bad_Id");
+                "id"
+            }
+            Broken::Title => {
+                text.title = String::from(" \t ");
+                "ticket.title"
+            }
+            Broken::Commit => {
+                text.commit = String::from("not-a-commit");
+                "base.commit"
+            }
+            Broken::FixCommit => {
+                if let Some(list) = text.fix_commits.as_mut()
+                    && let Some(second) = list.get_mut(1)
+                {
+                    *second = String::from("not-a-commit");
+                }
+                "fix_commits[1]"
+            }
+            Broken::FixedOn => {
+                text.fixed_on = Some(String::from("2027-02-29"));
+                "fixed_on"
+            }
+            Broken::OraclePath => {
+                text.oracle_path.insert(0, '/');
+                "oracle.path"
+            }
+            Broken::Canary => {
+                if let Some(second) = text.canaries.get_mut(1) {
+                    second.clear();
+                }
+                "leakage.canaries[1]"
+            }
+            Broken::Truth => {
+                if let Some(second) = text.truth.get_mut(1) {
+                    second.start = 0;
+                }
+                "truth[1].lines"
+            }
+            Broken::Allowance => {
+                if let Some(second) = text.allow.get_mut(1) {
+                    second.class = String::from(class_name(LeakClass::Canary));
+                }
+                "leakage.allow[1].class"
+            }
+            Broken::Probe => {
+                if let Some(second) = text.probes.get_mut(1) {
+                    second.model.clear();
+                }
+                "probe[1].model"
+            }
+        };
+        String::from(key)
+    }
+
+    /// A case's sources as an author keeps them: the description and the
+    /// bytes of the change, the oracle and the replica configuration.
+    pub struct SourcesMut<'a> {
+        /// The description.
+        pub text: &'a mut CaseText,
+        /// The fix, where there is one.
+        pub fix: &'a mut Option<Vec<u8>>,
+        /// The injection, where there is one.
+        pub injection: &'a mut Option<Vec<u8>>,
+        /// The oracle.
+        pub oracle: &'a mut Vec<u8>,
+        /// The replica configuration.
+        pub replica: &'a mut Vec<u8>,
+    }
+
+    /// `op` on `list`: an index past the list (past its length for an
+    /// insertion) changes nothing.
+    fn on_list<T>(list: &mut Vec<T>, op: ListOp, new: T, change: impl FnOnce(&mut T, EntryField)) {
+        match op {
+            ListOp::Change(at, field) => {
+                if let Some(entry) = list.get_mut(at) {
+                    change(entry, field);
+                }
+            }
+            ListOp::Remove(at) => {
+                if at < list.len() {
+                    list.remove(at);
+                }
+            }
+            ListOp::Insert(at) => {
+                if at <= list.len() {
+                    list.insert(at, new);
+                }
+            }
+        }
+    }
+
+    /// Changes `part` of `sources` so that a read shows another value
+    /// there, keeping the case valid: the edit the in-memory author makes
+    /// for `edited-source-is-stale`, and one an author of another format
+    /// can make on the description it decoded. A part the case lacks (a
+    /// list without entries, the fix commits of an injected case, an empty
+    /// body for a same-length edit) is left as it is.
+    pub fn edit_sources(sources: SourcesMut<'_>, part: SourcePart) {
+        fn next(value: &mut String, cycle: &[&str]) {
+            let at = cycle.iter().position(|c| *c == value.as_str());
+            let to = at.map_or(0, |i| (i + 1) % cycle.len());
+            *value = String::from(cycle[to]);
+        }
+        fn other_hex(id: &mut String) {
+            if let Some(last) = id.pop() {
+                id.push(if last == '0' { '1' } else { '0' });
+            }
+        }
+        fn other_day(day: &mut String, a: &str, b: &str) {
+            *day = String::from(if day == a { b } else { a });
+        }
+        fn first_byte(bytes: &mut [u8]) {
+            if let Some(first) = bytes.first_mut() {
+                *first = if *first == b'a' { b'b' } else { b'a' };
+            }
+        }
+        let t = sources.text;
+        match part {
+            SourcePart::Set => next(&mut t.set, &["a", "b", "c"]),
+            SourcePart::Category => {
+                next(
+                    &mut t.category,
+                    &["code", "data", "configuration", "runtime"],
+                );
+            }
+            SourcePart::TicketSource => {
+                next(
+                    &mut t.ticket_source,
+                    &["github", "gitlab", "jira", "sentry"],
+                );
+            }
+            SourcePart::Title => t.title.push_str(" (edited)"),
+            SourcePart::Repository => t.repository.push_str("-edited"),
+            SourcePart::Commit => other_hex(&mut t.commit),
+            SourcePart::AuthorName => t.name.push_str(" Edited"),
+            SourcePart::AuthorEmail => t.email.push_str(".edited"),
+            SourcePart::Message => t.message.push_str("Edited.\n"),
+            SourcePart::FixedOn => {
+                if let Some(day) = t.fixed_on.as_mut() {
+                    other_day(day, "2026-01-01", "2026-01-02");
+                }
+            }
+            SourcePart::OraclePath => t.oracle_path.insert_str(0, "edited-"),
+            SourcePart::Body => t.body.push_str("\nEdited."),
+            SourcePart::BodySameLength => {
+                // The body is text: an ASCII first character only, so the
+                // edit keeps it UTF-8 and its length.
+                if t.body.chars().next().is_some_and(|c| c.is_ascii()) {
+                    let to = if t.body.starts_with('a') { "b" } else { "a" };
+                    t.body.replace_range(0..1, to);
+                }
+            }
+            SourcePart::Oracle => sources.oracle.extend_from_slice(b"// edited\n"),
+            SourcePart::OracleSameLength => first_byte(sources.oracle),
+            SourcePart::Change | SourcePart::ChangeSameLength => {
+                let change = match sources.fix.as_mut() {
+                    Some(fix) => Some(fix),
+                    None => sources.injection.as_mut(),
+                };
+                if let Some(bytes) = change {
+                    if part == SourcePart::Change {
+                        bytes.extend_from_slice(b" edited\n");
+                    } else {
+                        first_byte(bytes);
+                    }
+                }
+            }
+            SourcePart::Replica => sources.replica.extend_from_slice(b"# edited\n"),
+            SourcePart::ReplicaSameLength => first_byte(sources.replica),
+            SourcePart::List(list, op) => match list {
+                ListName::FixCommits => {
+                    if let Some(commits) = t.fix_commits.as_mut() {
+                        let new = String::from("0123456789abcdef0123456789abcdef01234567");
+                        on_list(commits, op, new, |commit, _| other_hex(commit));
+                    }
+                }
+                ListName::Truth => {
+                    let new = TruthText {
+                        path: String::from("lib/inserted.js"),
+                        start: 1,
+                        end: 1,
+                        label: String::from("insertedLabel"),
+                    };
+                    on_list(&mut t.truth, op, new, |span, field| match field {
+                        EntryField::TruthPath => span.path.insert_str(0, "edited-"),
+                        EntryField::TruthLines => {
+                            if span.end < u32::MAX {
+                                span.end += 1;
+                            } else if span.start > 1 {
+                                span.start -= 1;
+                            } else {
+                                span.end -= 1;
+                            }
+                        }
+                        // `TruthLabel`; `fields` gives a span no other.
+                        _ => span.label.push_str("Edited"),
+                    });
+                }
+                ListName::Canaries => {
+                    let new = String::from("inserted-canary");
+                    on_list(&mut t.canaries, op, new, |canary, _| {
+                        canary.push_str("-edited");
+                    });
+                }
+                ListName::Allowances => {
+                    let new = AllowText {
+                        class: String::from(class_name(LeakClass::Encoded)),
+                        text: String::from("inserted-allowance"),
+                    };
+                    on_list(&mut t.allow, op, new, |allow, field| {
+                        if field == EntryField::AllowanceClass {
+                            let hex_run = class_name(LeakClass::HexRun);
+                            let encoded = class_name(LeakClass::Encoded);
+                            let to = if allow.class == hex_run {
+                                encoded
+                            } else {
+                                hex_run
+                            };
+                            allow.class = String::from(to);
+                        } else {
+                            allow.text.push_str("-edited");
+                        }
+                    });
+                }
+                ListName::Probes => {
+                    let new = ProbeText {
+                        model: String::from("inserted-model"),
+                        probed_on: String::from("2026-01-01"),
+                        paths: Vec::new(),
+                        hit: false,
+                    };
+                    on_list(&mut t.probes, op, new, |probe, field| match field {
+                        EntryField::ProbeModel => probe.model.push_str("-edited"),
+                        EntryField::ProbedOn => {
+                            other_day(&mut probe.probed_on, "2026-01-01", "2026-01-02");
+                        }
+                        // `ProbeHit`; `fields` gives a record no other.
+                        _ => probe.hit = !probe.hit,
+                    });
+                }
+                ListName::ProbePaths(record) => {
+                    if let Some(probe) = t.probes.get_mut(record) {
+                        let new = String::from("lib/inserted-guess.js");
+                        on_list(&mut probe.paths, op, new, |path, _| {
+                            path.insert_str(0, "edited-");
+                        });
+                    }
+                }
+            },
+        }
+    }
+
+    /// What only the adapter's own test can do: make an adapter over an
+    /// empty set and write cases into it in the adapter's format.
+    pub trait Author<C> {
+        /// A fresh adapter over an empty case set; each clause gets one.
+        fn fresh(&self) -> C;
+
+        /// Writes `case` under the name `name` (its directory, its key) as
+        /// an author would: its visible part, hidden part and sources,
+        /// never its stamp or build record. The suite passes the case's own
+        /// id as the name except in `id-matches-directory`.
+        fn write(&self, adapter: &C, name: &str, case: &Case) -> Result<(), String>;
+
+        /// Writes `case` under its own id with the one value `broken`
+        /// names broken, and returns the key the adapter's refusal must
+        /// name, in the adapter's spelling.
+        fn write_broken(&self, adapter: &C, case: &Case, broken: Broken) -> Result<String, String>;
+
+        /// Changes `part` of the case stored under `name` so that a read
+        /// shows another value there.
+        fn edit(&self, adapter: &C, name: &str, part: SourcePart) -> Result<(), String>;
+    }
+
+    /// Checks every clause in order; each gets a fresh adapter.
+    pub fn run<C: Cases, A: Author<C>>(author: &A) -> Result<(), Violation> {
+        for &clause in CLAUSES {
+            check(clause, author)?;
+        }
+        Ok(())
+    }
+
+    /// Checks one clause on a fresh adapter. A name outside [`CLAUSES`] is
+    /// a violation of that name.
+    pub fn check<C: Cases, A: Author<C>>(
+        clause: &'static str,
+        author: &A,
+    ) -> Result<(), Violation> {
+        let adapter = author.fresh();
+        match clause {
+            "ids-ascending" => ids_ascending(author, &adapter),
+            "read-round-trip" => read_round_trip(author, &adapter),
+            "unknown-id" => unknown_id(author, &adapter),
+            "id-matches-directory" => id_matches_directory(author, &adapter),
+            "unbuilt-reads-unbuilt" => unbuilt_reads_unbuilt(author, &adapter),
+            "built-round-trip" => built_round_trip(author, &adapter),
+            "built-is-create-only" => built_is_create_only(author, &adapter),
+            "edited-source-is-stale" => edited_source_is_stale(author, &adapter),
+            "refusal-names-the-key" => refusal_names_the_key(author, &adapter),
+            _ => Err(violation(PORT, clause, String::from("no such clause"))),
+        }
+    }
+
+    fn fail(clause: &'static str, detail: String) -> Violation {
+        violation(PORT, clause, detail)
+    }
+
+    fn fixture_fail(clause: &'static str, detail: String) -> Violation {
+        violation(PORT, clause, format!("fixture: {detail}"))
+    }
+
+    fn case_id(clause: &'static str, text: &str) -> Result<CaseId, Violation> {
+        CaseId::parse(text)
+            .map_err(|e| fail(clause, format!("suite fixture id {text:?} rejected: {e:?}")))
+    }
+
+    /// The text of the fixture's commit id number `k`, 40 or 64 digits.
+    fn sha_text(k: usize, long: bool) -> String {
+        let digits = b"0123456789abcdef";
+        let len = if long { 64 } else { 40 };
+        (0..len)
+            .map(|i| char::from(digits[(k * 7 + i * 3 + 5) % 16]))
+            .collect()
+    }
+
+    fn sha(clause: &'static str, k: usize, long: bool) -> Result<CommitSha, Violation> {
+        fixed(PORT, clause, CommitSha::parse(&sha_text(k, long)))
+    }
+
+    /// The shape of one fixture case.
+    #[derive(Clone, Copy, Debug)]
+    struct Form {
+        real: bool,
+        set: CaseSet,
+        category: Category,
+        source: TicketSource,
+        /// Fix commits of a real case, listed canaries, truth spans,
+        /// allowances and probe records.
+        lists: [usize; 5],
+        /// The ticket body is empty.
+        empty_body: bool,
+    }
+
+    /// Every form `read-round-trip` writes: real and injected, sets A to
+    /// C, all four categories and ticket sources, with and without probe
+    /// records, allowances and listed canaries, one and two of every list,
+    /// and an empty body.
+    const FORMS: [Form; 5] = [
+        Form {
+            real: true,
+            set: CaseSet::A,
+            category: Category::Code,
+            source: TicketSource::GitHub,
+            lists: [2, 2, 2, 2, 2],
+            empty_body: false,
+        },
+        Form {
+            real: false,
+            set: CaseSet::B,
+            category: Category::Data,
+            source: TicketSource::GitLab,
+            lists: [0, 0, 1, 0, 0],
+            empty_body: true,
+        },
+        Form {
+            real: false,
+            set: CaseSet::C,
+            category: Category::Configuration,
+            source: TicketSource::Jira,
+            lists: [0, 1, 1, 1, 1],
+            empty_body: false,
+        },
+        Form {
+            real: true,
+            set: CaseSet::A,
+            category: Category::Runtime,
+            source: TicketSource::Sentry,
+            lists: [1, 1, 1, 0, 0],
+            empty_body: false,
+        },
+        Form {
+            real: true,
+            set: CaseSet::B,
+            category: Category::Code,
+            source: TicketSource::GitHub,
+            lists: [1, 1, 0, 0, 2],
+            empty_body: false,
+        },
+    ];
+
+    /// The form every other clause uses: real, two of every list.
+    const FULL: Form = FORMS[0];
+
+    /// An injected form for the clauses that edit both kinds.
+    const INJECTED: Form = FORMS[2];
+
+    /// The real form `edited-source-is-stale` edits: 3 fix commits, 4
+    /// canaries, 5 truth spans, 3 allowances and 3 probe records, whose
+    /// paths are 0, 2 and 3 ([`lists_are_long`] requires 3 or more in every
+    /// list).
+    const STALE: Form = Form {
+        real: true,
+        set: CaseSet::A,
+        category: Category::Code,
+        source: TicketSource::GitHub,
+        lists: [3, 4, 5, 3, 3],
+        empty_body: false,
+    };
+
+    /// The fixture's hidden values for case `k`: none of them may appear
+    /// in an error (`refusal-names-the-key`). Each is long and distinct, so
+    /// no key name or rule text holds one by chance.
+    fn canary(k: usize, i: usize) -> String {
+        format!("acme-widgets-hidden-canary-{k}-{i}")
+    }
+    fn oracle_path(k: usize) -> String {
+        format!("test/hidden-oracle-{k}.test.js")
+    }
+    fn oracle_bytes(k: usize) -> Vec<u8> {
+        let mut bytes = format!("assert(hiddenOracleBody{k}());\n").into_bytes();
+        // Bytes that are not text: an adapter must keep them as they are.
+        bytes.extend_from_slice(&[0, 0xFF, b'\r', b'\n']);
+        bytes
+    }
+    fn change_bytes(k: usize, real: bool) -> Vec<u8> {
+        let which = if real { "fix" } else { "injection" };
+        let mut bytes = format!("hidden-{which}-line-{k} = total + 1;\n").into_bytes();
+        bytes.extend_from_slice(&[0xC3, 0x28, b'\n']);
+        bytes
+    }
+    fn truth_path(k: usize, i: usize) -> String {
+        format!("lib/hidden-truth-{k}-{i}.js")
+    }
+    fn truth_label(k: usize, i: usize) -> String {
+        format!("hiddenTruthLabel{k}x{i}")
+    }
+    fn allowance_text(k: usize, i: usize) -> String {
+        format!("hidden-allowed-quote-{k}-{i}")
+    }
+    fn probe_path(k: usize, i: usize) -> String {
+        format!("lib/hidden-probe-guess-{k}-{i}.js")
+    }
+
+    /// The case of form `form` with id `id`; `k` makes its values its own.
+    fn case_of(clause: &'static str, id: &str, k: usize, form: Form) -> Result<Case, Violation> {
+        let [commits, canaries, spans, allows, probes] = form.lists;
+        let rejected = |what: &str, e: boneli_domain::CaseError| {
+            fail(clause, format!("suite fixture {what} rejected: {e:?}"))
+        };
+        let date = |text: &str| Date::parse(text).map_err(|e| rejected("date", e));
+        let kind = if form.real {
+            let mut list = Vec::new();
+            for i in 0..commits {
+                list.push(sha(clause, 100 + k * 10 + i, i % 2 == 1)?);
+            }
+            CaseKind::Real {
+                fixed_on: date(if k.is_multiple_of(2) {
+                    "2027-02-28"
+                } else {
+                    "2028-02-29"
+                })?,
+                commits: list,
+            }
+        } else {
+            CaseKind::Injected
+        };
+        let mut truth = Vec::new();
+        for i in 0..spans {
+            let start = u32::try_from(i * 10 + 1).unwrap_or(1);
+            let end = if i == 1 { u32::MAX } else { start };
+            truth.push(
+                TruthSpan::new(&truth_path(k, i), start, end, &truth_label(k, i))
+                    .map_err(|e| rejected("truth span", e))?,
+            );
+        }
+        let classes = [
+            LeakClass::HexRun,
+            LeakClass::FixLine,
+            LeakClass::Encoded,
+            LeakClass::HostLike,
+            LeakClass::OracleName,
+        ];
+        let mut allow = Vec::new();
+        for (i, class) in classes.iter().enumerate().take(allows) {
+            allow.push(
+                Allowance::new(*class, &allowance_text(k, i))
+                    .map_err(|e| rejected("allowance", e))?,
+            );
+        }
+        let mut probe_records = Vec::new();
+        for i in 0..probes {
+            // Record i guesses i + 1 paths, the first none.
+            let paths = if i == 0 {
+                Vec::new()
+            } else {
+                (0..=i).map(|j| probe_path(k, j)).collect()
+            };
+            probe_records.push(
+                Probe::new(
+                    &format!("model-{k}-{i}"),
+                    date("2027-03-01")?,
+                    paths,
+                    i == 1,
+                )
+                .map_err(|e| rejected("probe", e))?,
+            );
+        }
+        let hidden = Hidden::new(
+            form.set,
+            form.category,
+            kind,
+            &oracle_path(k),
+            truth,
+            (0..canaries).map(|i| canary(k, i)).collect(),
+            allow,
+            probe_records,
+        )
+        .map_err(|e| rejected("hidden part", e))?;
+        let body = if form.empty_body {
+            String::new()
+        } else {
+            format!("Total is short by one.\n\n\tSteps: sum [1, 2] gives \"2\", not 3 \\ {k}\n")
+        };
+        let visible = Visible::new(
+            case_id(clause, id)?,
+            form.source,
+            format!("Sum of {k} items is short \"by one\" \\ case {k}"),
+            body,
+            CommitText {
+                name: format!("Ada Author {k}"),
+                email: format!("ada-{k}@example.invalid"),
+                message: format!("Base of case {k}\n\nSecond paragraph, caf\u{e9} \"{k}\".\n"),
+            },
+        )
+        .map_err(|e| rejected("visible part", e))?;
+        let change = change_bytes(k, form.real);
+        let source = CaseSource {
+            repo: RepoUrl::new(format!("file:///srv/cases/repository-{k}.git")),
+            commit: sha(clause, k, k % 2 == 1)?,
+            fix: form.real.then(|| change.clone()),
+            injection: (!form.real).then_some(change),
+            oracle: oracle_bytes(k),
+            replica: ReplicaConfig {
+                bytes: format!("[replica]\nname = \"fixture-{k}\"\n").into_bytes(),
+                origin: ImageOrigin::Operator,
+            },
+        };
+        Ok(Case {
+            visible,
+            hidden,
+            source,
+            stamp: SourceStamp::new(Vec::new()),
+            built: None,
+        })
+    }
+
+    /// A valid case the suite writes, for an adapter's own tests: real
+    /// with two of every list, or injected; `k` makes its values its own.
+    /// [`hidden_values`] gives its hidden values.
+    pub fn sample(id: &str, k: usize, real: bool) -> Result<Case, Violation> {
+        case_of("sample", id, k, if real { FULL } else { INJECTED })
+    }
+
+    /// The hidden values of [`sample`] `k` that no error text may hold.
+    pub fn hidden_values(k: usize) -> Vec<String> {
+        hidden_texts(k)
+    }
+
+    /// Every hidden value of case `k` as the suite wrote it: no error text
+    /// may hold one.
+    fn hidden_texts(k: usize) -> Vec<String> {
+        let mut texts = Vec::new();
+        for i in 0..2 {
+            texts.extend([
+                canary(k, i),
+                truth_path(k, i),
+                truth_label(k, i),
+                allowance_text(k, i),
+                probe_path(k, i),
+            ]);
+        }
+        texts.push(oracle_path(k));
+        texts.push(format!("hiddenOracleBody{k}"));
+        texts.push(format!("hidden-fix-line-{k}"));
+        for i in 0..2 {
+            let id = sha_text(100 + k * 10 + i, i % 2 == 1);
+            texts.push(String::from(&id[..7]));
+            texts.push(id);
+        }
+        texts
+    }
+
+    fn write<C, A: Author<C>>(
+        clause: &'static str,
+        author: &A,
+        adapter: &C,
+        name: &str,
+        case: &Case,
+    ) -> Result<(), Violation> {
+        author
+            .write(adapter, name, case)
+            .map_err(|e| fixture_fail(clause, format!("writing {name:?} failed: {e}")))
+    }
+
+    fn read(clause: &'static str, adapter: &dyn Cases, id: &CaseId) -> Result<Case, Violation> {
+        adapter
+            .read(id)
+            .map_err(|e| fail(clause, format!("read {:?} failed: {e:?}", id.as_str())))
+    }
+
+    /// The parts a read must give back as written.
+    fn same_written(got: &Case, want: &Case) -> bool {
+        got.visible == want.visible && got.hidden == want.hidden && got.source == want.source
+    }
+
+    fn expect_written(clause: &'static str, got: &Case, want: &Case) -> Result<(), Violation> {
+        ensure(same_written(got, want), PORT, clause, || {
+            format!(
+                "{:?} read back as {:?} / {:?} / {:?}, written as {:?} / {:?} / {:?}",
+                want.visible.id().as_str(),
+                got.visible,
+                got.hidden,
+                got.source,
+                want.visible,
+                want.hidden,
+                want.source
+            )
+        })
+    }
+
+    fn ids_ascending<C: Cases, A: Author<C>>(author: &A, adapter: &C) -> Result<(), Violation> {
+        let clause = "ids-ascending";
+        // Written out of order; the byte order puts `case-10` before
+        // `case-a`, and `0` first.
+        let written = ["case-b", "case-10", "0", "case-a", "case-1"];
+        for (k, name) in written.iter().enumerate() {
+            let case = case_of(clause, name, k, INJECTED)?;
+            write(clause, author, adapter, name, &case)?;
+        }
+        let want = ["0", "case-1", "case-10", "case-a", "case-b"];
+        match adapter.ids() {
+            Ok(ids) => {
+                let got: Vec<&str> = ids.iter().map(CaseId::as_str).collect();
+                ensure(got == want, PORT, clause, || {
+                    format!("ids gave {got:?}, expected {want:?}")
+                })
+            }
+            Err(e) => Err(fail(clause, format!("ids failed: {e:?}"))),
+        }
+    }
+
+    fn read_round_trip<C: Cases, A: Author<C>>(author: &A, adapter: &C) -> Result<(), Violation> {
+        let clause = "read-round-trip";
+        let mut cases = Vec::new();
+        for (k, form) in FORMS.into_iter().enumerate() {
+            let case = case_of(clause, &format!("form-{k}"), k, form)?;
+            write(clause, author, adapter, &format!("form-{k}"), &case)?;
+            cases.push(case);
+        }
+        for want in &cases {
+            let got = read(clause, adapter, want.visible.id())?;
+            expect_written(clause, &got, want)?;
+            ensure(got.built.is_none(), PORT, clause, || {
+                format!(
+                    "{:?} was never built but read with {:?}",
+                    want.visible.id().as_str(),
+                    got.built
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A build record of the fixture: the commits differ, validation as a
+    /// passing build would record it.
+    fn passing_built(clause: &'static str, k: usize) -> Result<Built, Violation> {
+        let gate = FixChecks {
+            reproduction_test: TestStatus::Passed,
+            reproduction_test_unchanged: CheckStatus::Passed,
+            previously_green_tests: CheckStatus::Passed,
+            lint: CodeCheckStatus::Passed {
+                places: NonZeroU32::MIN,
+            },
+            typecheck: CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared),
+        };
+        Ok(Built {
+            base: sha(clause, 200 + k, false)?,
+            fixed: sha(clause, 300 + k, true)?,
+            validation: Validation {
+                reproduction: TestStatus::FailedOnAssertion,
+                fix_gates: [gate, gate],
+            },
+        })
+    }
+
+    fn unknown_id<C: Cases, A: Author<C>>(author: &A, adapter: &C) -> Result<(), Violation> {
+        let clause = "unknown-id";
+        let known = case_of(clause, "known-1", 0, FULL)?;
+        write(clause, author, adapter, "known-1", &known)?;
+        // The known case reads, so an adapter that refuses every id fails.
+        let stamp = read(clause, adapter, known.visible.id())?.stamp;
+        let unknown = case_id(clause, "unknown-1")?;
+        let got = adapter.read(&unknown);
+        ensure(
+            got == Err(CasesError::UnknownId(unknown.clone())),
+            PORT,
+            clause,
+            || format!("read of a case never written gave {got:?}, expected UnknownId"),
+        )?;
+        let built = passing_built(clause, 0)?;
+        let wrote = adapter.write_built(&unknown, &stamp, &built);
+        ensure(
+            wrote == Err(CasesError::UnknownId(unknown.clone())),
+            PORT,
+            clause,
+            || format!("write_built of a case never written gave {wrote:?}, expected UnknownId"),
+        )?;
+        let after = adapter.read(&unknown);
+        ensure(
+            after == Err(CasesError::UnknownId(unknown)),
+            PORT,
+            clause,
+            || format!("read after write_built of a case never written gave {after:?}"),
+        )
+    }
+
+    fn id_matches_directory<C: Cases, A: Author<C>>(
+        author: &A,
+        adapter: &C,
+    ) -> Result<(), Violation> {
+        let clause = "id-matches-directory";
+        let inner = case_of(clause, "case-inner", 0, FULL)?;
+        write(clause, author, adapter, "case-outer", &inner)?;
+        let outer = case_id(clause, "case-outer")?;
+        let mismatch = |what: &str, got: Result<(), CasesError>| {
+            let ok = matches!(
+                &got,
+                Err(CasesError::Invalid { case, key, .. })
+                    if case == "case-outer" && !is_blank(key)
+            );
+            ensure(ok, PORT, clause, || {
+                format!(
+                    "{what} of a case whose id is case-inner, stored as case-outer, gave \
+                     {got:?}, expected Invalid naming case-outer and a key"
+                )
+            })
+        };
+        mismatch("read", adapter.read(&outer).map(|_| ()))?;
+        let stamp = SourceStamp::new(Vec::new());
+        let built = passing_built(clause, 0)?;
+        mismatch("write_built", adapter.write_built(&outer, &stamp, &built))?;
+        let by_id = case_id(clause, "case-inner")?;
+        let got = adapter.read(&by_id);
+        ensure(
+            got == Err(CasesError::UnknownId(by_id.clone())),
+            PORT,
+            clause,
+            || format!("read case-inner, stored only as case-outer, gave {got:?}"),
+        )
+    }
+
+    fn unbuilt_reads_unbuilt<C: Cases, A: Author<C>>(
+        author: &A,
+        adapter: &C,
+    ) -> Result<(), Violation> {
+        let clause = "unbuilt-reads-unbuilt";
+        let a = case_of(clause, "case-a", 0, FULL)?;
+        let b = case_of(clause, "case-b", 1, FULL)?;
+        write(clause, author, adapter, "case-a", &a)?;
+        write(clause, author, adapter, "case-b", &b)?;
+        let unbuilt = |what: &str, got: &Case| {
+            ensure(got.built.is_none(), PORT, clause, || {
+                format!("{what} read with {:?}, expected no build record", got.built)
+            })
+        };
+        let first = read(clause, adapter, a.visible.id())?;
+        unbuilt("case-a, never built,", &first)?;
+        unbuilt(
+            "case-b, never built,",
+            &read(clause, adapter, b.visible.id())?,
+        )?;
+        let built = passing_built(clause, 0)?;
+        adapter
+            .write_built(a.visible.id(), &first.stamp, &built)
+            .map_err(|e| fail(clause, format!("write_built of case-a failed: {e:?}")))?;
+        unbuilt(
+            "case-b, after case-a was built,",
+            &read(clause, adapter, b.visible.id())?,
+        )?;
+        let got = read(clause, adapter, a.visible.id())?;
+        ensure(got.built.as_ref() == Some(&built), PORT, clause, || {
+            format!("case-a read with {:?} after its build", got.built)
+        })
+    }
+
+    /// Every code check status, with both ends of every count.
+    fn code_statuses() -> Vec<CodeCheckStatus> {
+        let one = NonZeroU32::MIN;
+        let max = NonZeroU32::MAX;
+        let mut all = vec![
+            CodeCheckStatus::Passed { places: one },
+            CodeCheckStatus::Passed { places: max },
+            CodeCheckStatus::Failed(CodeCheckFailure::Findings),
+            CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+                missed: one,
+                basis: SwitchBasis::Exit,
+            }),
+            CodeCheckStatus::Failed(CodeCheckFailure::SwitchedOff {
+                missed: max,
+                basis: SwitchBasis::Named,
+            }),
+            CodeCheckStatus::Unknown(UnknownCause::Outcomes),
+            CodeCheckStatus::Unknown(UnknownCause::ProbeBroken),
+            CodeCheckStatus::Unknown(UnknownCause::TooManyDropped),
+            CodeCheckStatus::Unknown(UnknownCause::DroppedUnplantable),
+            CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared),
+            CodeCheckStatus::NotConfigured(NotConfiguredReason::NotProbed),
+            CodeCheckStatus::NotConfigured(NotConfiguredReason::NoPlace),
+            CodeCheckStatus::NotConfigured(NotConfiguredReason::Unprobeable { files: one }),
+            CodeCheckStatus::NotConfigured(NotConfiguredReason::Unprobeable { files: max }),
+            CodeCheckStatus::NotConfigured(NotConfiguredReason::SetupChangedPlace { places: max }),
+        ];
+        if let Some(misses) = Misses::new(max, one) {
+            all.push(CodeCheckStatus::NotConfigured(
+                NotConfiguredReason::NotRead(misses),
+            ));
+        }
+        if let Some(misses) = Misses::new(one, one) {
+            all.push(CodeCheckStatus::NotConfigured(
+                NotConfiguredReason::NotRead(misses),
+            ));
+        }
+        let two = one.saturating_add(1);
+        if let Some(sample) = Sample::new(two, one) {
+            all.push(CodeCheckStatus::NotConfigured(
+                NotConfiguredReason::TooManyPlaces(sample),
+            ));
+        }
+        if let Some(below) = NonZeroU32::new(u32::MAX - 1)
+            && let Some(sample) = Sample::new(max, below)
+        {
+            all.push(CodeCheckStatus::NotConfigured(
+                NotConfiguredReason::TooManyPlaces(sample),
+            ));
+        }
+        all
+    }
+
+    const TEST_STATUSES: [TestStatus; 6] = [
+        TestStatus::Passed,
+        TestStatus::FailedOnAssertion,
+        TestStatus::FailedToBuild,
+        TestStatus::Errored,
+        TestStatus::TimedOut,
+        TestStatus::Unknown,
+    ];
+
+    const CHECK_STATUSES: [CheckStatus; 4] = [
+        CheckStatus::Passed,
+        CheckStatus::Failed,
+        CheckStatus::NotConfigured,
+        CheckStatus::Unknown,
+    ];
+
+    /// Build records that carry every status of every field in both fix
+    /// gates, the two gates of a record always different, and both commit
+    /// id lengths: what `built-round-trip` writes, for an adapter's own
+    /// codec tests.
+    pub fn every_built() -> Result<Vec<Built>, Violation> {
+        let clause = "built-round-trip";
+        let codes = code_statuses();
+        let n = codes.len();
+        let mut all = Vec::new();
+        for i in 0..n {
+            let gate = |shift: usize| FixChecks {
+                reproduction_test: TEST_STATUSES[(i + shift) % 6],
+                reproduction_test_unchanged: CHECK_STATUSES[(i + shift) % 4],
+                previously_green_tests: CHECK_STATUSES[(i + shift + 1) % 4],
+                lint: codes[(i + shift) % n],
+                typecheck: codes[(i + shift + 1) % n],
+            };
+            all.push(Built {
+                base: sha(clause, 400 + i, i % 2 == 0)?,
+                fixed: sha(clause, 500 + i, i % 2 == 1)?,
+                validation: Validation {
+                    reproduction: TEST_STATUSES[i % 6],
+                    fix_gates: [gate(0), gate(1)],
+                },
+            });
+        }
+        Ok(all)
+    }
+
+    fn built_round_trip<C: Cases, A: Author<C>>(author: &A, adapter: &C) -> Result<(), Violation> {
+        let clause = "built-round-trip";
+        let builts = every_built()?;
+        let mut written = Vec::new();
+        for (k, built) in builts.iter().enumerate() {
+            let name = format!("built-{k}");
+            let case = case_of(clause, &name, k, if k % 2 == 0 { FULL } else { INJECTED })?;
+            write(clause, author, adapter, &name, &case)?;
+            let first = read(clause, adapter, case.visible.id())?;
+            adapter
+                .write_built(case.visible.id(), &first.stamp, built)
+                .map_err(|e| fail(clause, format!("write_built of {name} failed: {e:?}")))?;
+            written.push((case, first.stamp, built));
+        }
+        for (case, stamp, built) in written {
+            let got = read(clause, adapter, case.visible.id())?;
+            ensure(got.built.as_ref() == Some(built), PORT, clause, || {
+                format!(
+                    "{:?} read with {:?}, written with {built:?}",
+                    case.visible.id().as_str(),
+                    got.built
+                )
+            })?;
+            ensure(got.stamp == stamp, PORT, clause, || {
+                format!(
+                    "{:?}: the stamp changed from {stamp:?} to {:?} with no source edited",
+                    case.visible.id().as_str(),
+                    got.stamp
+                )
+            })?;
+            expect_written(clause, &got, &case)?;
+        }
+        Ok(())
+    }
+
+    fn built_is_create_only<C: Cases, A: Author<C>>(
+        author: &A,
+        adapter: &C,
+    ) -> Result<(), Violation> {
+        let clause = "built-is-create-only";
+        let case = case_of(clause, "case-once", 0, FULL)?;
+        write(clause, author, adapter, "case-once", &case)?;
+        let id = case.visible.id();
+        let stamp = read(clause, adapter, id)?.stamp;
+        let first = passing_built(clause, 0)?;
+        let second = passing_built(clause, 1)?;
+        adapter
+            .write_built(id, &stamp, &first)
+            .map_err(|e| fail(clause, format!("the first write_built failed: {e:?}")))?;
+        let again = adapter.write_built(id, &stamp, &second);
+        ensure(
+            again == Err(CasesError::AlreadyBuilt(id.clone())),
+            PORT,
+            clause,
+            || format!("a second write_built gave {again:?}, expected AlreadyBuilt"),
+        )?;
+        let got = read(clause, adapter, id)?;
+        ensure(got.built.as_ref() == Some(&first), PORT, clause, || {
+            format!(
+                "after a refused second write_built the record is {:?}, expected the first",
+                got.built
+            )
+        })
+    }
+
+    /// What a read shows of `part`.
+    fn part_value(case: &Case, part: SourcePart) -> Vec<u8> {
+        let h = &case.hidden;
+        let v = &case.visible;
+        let shown = match part {
+            SourcePart::Set => format!("{:?}", h.set()),
+            SourcePart::Category => format!("{:?}", h.category()),
+            SourcePart::TicketSource => format!("{:?}", v.ticket().source),
+            SourcePart::Title => v.ticket().title.clone(),
+            SourcePart::Repository => String::from(case.source.repo.as_str()),
+            SourcePart::Commit => String::from(case.source.commit.as_str()),
+            SourcePart::AuthorName => v.commit().name.clone(),
+            SourcePart::AuthorEmail => v.commit().email.clone(),
+            SourcePart::Message => v.commit().message.clone(),
+            SourcePart::FixedOn | SourcePart::List(ListName::FixCommits, _) => {
+                format!("{:?}", h.kind())
+            }
+            SourcePart::OraclePath => String::from(h.oracle_path()),
+            SourcePart::List(ListName::Truth, _) => format!("{:?}", h.truth()),
+            SourcePart::List(ListName::Canaries, _) => format!("{:?}", h.canaries()),
+            SourcePart::List(ListName::Allowances, _) => format!("{:?}", h.allow()),
+            SourcePart::List(ListName::Probes | ListName::ProbePaths(_), _) => {
+                format!("{:?}", h.probes())
+            }
+            SourcePart::Body | SourcePart::BodySameLength => v.ticket().body.clone(),
+            SourcePart::Oracle | SourcePart::OracleSameLength => {
+                return case.source.oracle.clone();
+            }
+            SourcePart::Change | SourcePart::ChangeSameLength => {
+                let mut bytes = case.source.fix.clone().unwrap_or_default();
+                bytes.push(0xFE);
+                bytes.extend(case.source.injection.clone().unwrap_or_default());
+                return bytes;
+            }
+            SourcePart::Replica | SourcePart::ReplicaSameLength => {
+                return case.source.replica.bytes.clone();
+            }
+        };
+        shown.into_bytes()
+    }
+
+    /// The bytes a same-length edit must keep: the length of the file it
+    /// changes, or `None` for any other part.
+    fn part_length(case: &Case, part: SourcePart) -> Option<usize> {
+        match part {
+            SourcePart::BodySameLength => Some(case.visible.ticket().body.len()),
+            SourcePart::OracleSameLength => Some(case.source.oracle.len()),
+            SourcePart::ChangeSameLength => Some(
+                case.source
+                    .fix
+                    .as_ref()
+                    .or(case.source.injection.as_ref())
+                    .map_or(0, Vec::len),
+            ),
+            SourcePart::ReplicaSameLength => Some(case.source.replica.bytes.len()),
+            _ => None,
+        }
+    }
+
+    /// Whether a case of `form` has the value `part` edits. A list edit
+    /// is made only from the case's own lists ([`list_edits`]).
+    fn has_part(form: Form, part: SourcePart) -> bool {
+        match part {
+            SourcePart::FixedOn => form.real,
+            SourcePart::BodySameLength => !form.empty_body,
+            _ => true,
+        }
+    }
+
+    /// The description of a fixture case of `form`.
+    fn form_text(form: Form) -> Result<CaseText, Violation> {
+        let case = case_of("edited-source-is-stale", "plan", 0, form)?;
+        Ok(CaseText::of(
+            &case.visible,
+            &case.hidden,
+            &case.source.repo,
+            &case.source.commit,
+        ))
+    }
+
+    /// The fixture guard on the real case the clause edits: every list of
+    /// it holds at least 3 entries, so each has a first, an interior and
+    /// a last position, and so do the paths of at least one probe record;
+    /// else a stamp that ignores an interior entry could pass the clause.
+    fn lists_are_long(text: &CaseText) -> Result<(), Violation> {
+        let all = lists(text);
+        let short = all
+            .iter()
+            .filter(|(list, _)| !matches!(list, ListName::ProbePaths(_)))
+            .any(|(_, len)| *len < 3);
+        let nested = all
+            .iter()
+            .filter(|(list, _)| matches!(list, ListName::ProbePaths(_)))
+            .any(|(_, len)| *len >= 3);
+        if short || !nested {
+            return Err(fixture_fail(
+                "edited-source-is-stale",
+                format!("the real case's lists are {all:?}: one holds fewer than 3 entries"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The edits `edited-source-is-stale` makes: on the real form `real`
+    /// and then on the injected one, each of `parts` the form has, then
+    /// every edit [`list_edits`] makes of the form's own description. A
+    /// real form [`lists_are_long`] refuses is a fixture violation: the
+    /// clause would pass a stamp that ignores an interior entry.
+    fn edit_plan(parts: &[SourcePart], real: Form) -> Result<Vec<(Form, SourcePart)>, Violation> {
+        lists_are_long(&form_text(real)?)?;
+        let mut plan = Vec::new();
+        for form in [real, INJECTED] {
+            for part in parts {
+                if has_part(form, *part) {
+                    plan.push((form, *part));
+                }
+            }
+            for part in list_edits(&form_text(form)?) {
+                plan.push((form, part));
+            }
+        }
+        Ok(plan)
+    }
+
+    /// The edits [`edit_plan`] makes of `parts`, each with whether its form
+    /// is the real one, for the guard's test.
+    #[cfg(test)]
+    pub(crate) fn plan_of(
+        parts: &[SourcePart],
+        lists: [usize; 5],
+    ) -> Result<Vec<(bool, SourcePart)>, Violation> {
+        let plan = edit_plan(parts, Form { lists, ..STALE })?;
+        Ok(plan
+            .into_iter()
+            .map(|(form, part)| (form.real, part))
+            .collect())
+    }
+
+    /// [`lists_are_long`] on `text`, for the guard's test.
+    #[cfg(test)]
+    pub(crate) fn long_enough(text: &CaseText) -> Result<(), Violation> {
+        lists_are_long(text)
+    }
+
+    /// The real form the clause edits, its lists.
+    #[cfg(test)]
+    pub(crate) const STALE_LISTS: [usize; 5] = STALE.lists;
+
+    /// The description of the real case the clause edits, the one its
+    /// list edits are made from.
+    pub fn stale_text() -> Result<CaseText, Violation> {
+        form_text(STALE)
+    }
+
+    fn edited_source_is_stale<C: Cases, A: Author<C>>(
+        author: &A,
+        adapter: &C,
+    ) -> Result<(), Violation> {
+        let clause = "edited-source-is-stale";
+        let edit = |name: &str, part: SourcePart| {
+            author.edit(adapter, name, part).map_err(|e| {
+                fixture_fail(clause, format!("editing {part:?} of {name} failed: {e}"))
+            })
+        };
+        for (k, (form, part)) in edit_plan(&PARTS, STALE)?.into_iter().enumerate() {
+            // `open` stays unbuilt, `done` is built before its edit.
+            let open_name = format!("open-{k}");
+            let done_name = format!("done-{k}");
+            let open = case_of(clause, &open_name, k, form)?;
+            let done = case_of(clause, &done_name, k, form)?;
+            write(clause, author, adapter, &open_name, &open)?;
+            write(clause, author, adapter, &done_name, &done)?;
+            let before = read(clause, adapter, open.visible.id())?;
+            edit(&open_name, part)?;
+            let after = read(clause, adapter, open.visible.id())?;
+            if part_value(&after, part) == part_value(&before, part) {
+                return Err(fixture_fail(
+                    clause,
+                    format!("the edit of {part:?} of {open_name} changed nothing a read shows"),
+                ));
+            }
+            if part_length(&after, part) != part_length(&before, part) {
+                return Err(fixture_fail(
+                    clause,
+                    format!("the edit of {part:?} of {open_name} changed the file's length"),
+                ));
+            }
+            ensure(after.stamp != before.stamp, PORT, clause, || {
+                format!(
+                    "an edit of {part:?} of {open_name} left its stamp {:?}",
+                    after.stamp
+                )
+            })?;
+            let built = passing_built(clause, k)?;
+            let old = adapter.write_built(open.visible.id(), &before.stamp, &built);
+            ensure(
+                old == Err(CasesError::Stale(open.visible.id().clone())),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "write_built of {open_name} with its stamp from before an edit of \
+                         {part:?} gave {old:?}, expected Stale"
+                    )
+                },
+            )?;
+            let stamp = read(clause, adapter, done.visible.id())?.stamp;
+            adapter
+                .write_built(done.visible.id(), &stamp, &built)
+                .map_err(|e| fail(clause, format!("write_built of {done_name} failed: {e:?}")))?;
+            edit(&done_name, part)?;
+            let got = adapter.read(done.visible.id());
+            ensure(
+                got == Err(CasesError::Stale(done.visible.id().clone())),
+                PORT,
+                clause,
+                || {
+                    format!(
+                        "read of {done_name}, built and then its {part:?} edited, gave \
+                         {got:?}, expected Stale"
+                    )
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn refusal_names_the_key<C: Cases, A: Author<C>>(
+        author: &A,
+        adapter: &C,
+    ) -> Result<(), Violation> {
+        let clause = "refusal-names-the-key";
+        let mut written = Vec::new();
+        for (k, broken) in BROKEN.into_iter().enumerate() {
+            let name = format!("broken-{k}");
+            let case = case_of(clause, &name, k, FULL)?;
+            let key = author.write_broken(adapter, &case, broken).map_err(|e| {
+                fixture_fail(
+                    clause,
+                    format!("writing {name} with {broken:?} failed: {e}"),
+                )
+            })?;
+            if is_blank(&key) {
+                return Err(fixture_fail(
+                    clause,
+                    format!("the key for {broken:?} is blank, so the clause checks no name"),
+                ));
+            }
+            if let Some((_, other, _)) = written
+                .iter()
+                .find(|(_, _, k): &&(CaseId, Broken, String)| *k == key)
+            {
+                return Err(fixture_fail(
+                    clause,
+                    format!(
+                        "{broken:?} and {other:?} name the same key {key:?}, so an adapter that \
+                         names one key for every refusal would pass"
+                    ),
+                ));
+            }
+            written.push((case.visible.id().clone(), broken, key));
+        }
+        for (k, (id, broken, key)) in written.into_iter().enumerate() {
+            let got = adapter.read(&id);
+            let named = matches!(
+                &got,
+                Err(CasesError::Invalid { case, key: named, .. })
+                    if case == id.as_str() && *named == key
+            );
+            ensure(named, PORT, clause, || {
+                format!(
+                    "read of {:?} with {broken:?} gave {got:?}, expected Invalid naming the \
+                     case and {key:?}",
+                    id.as_str()
+                )
+            })?;
+            if let Err(error) = &got {
+                let shown = format!("{error:?}\n{error}");
+                if let Some(text) = hidden_texts(k)
+                    .into_iter()
+                    .find(|t| shown.contains(t.as_str()))
+                {
+                    return Err(fail(
+                        clause,
+                        format!(
+                            "the refusal of {:?} with {broken:?} holds the hidden value {text:?}",
+                            id.as_str()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11404,9 +12973,183 @@ mod tests {
             egress::CLAUSES,
             tally::CLAUSES,
             build_store::CLAUSES,
+            cases::CLAUSES,
         ] {
             let unique: BTreeSet<&str> = clauses.iter().copied().collect();
             assert_eq!(unique.len(), clauses.len(), "{clauses:?}");
+        }
+    }
+
+    /// `edited-source-is-stale` edits the documented real case, 3, 4, 5,
+    /// 3 and 3 entries with probe paths 0, 2 and 3, refuses a real case
+    /// with a list of fewer than 3 entries (or no probe record with 3
+    /// paths), and makes each part on each form that has it and every
+    /// list edit of each form: 19 parts and 96 list edits on the real
+    /// form, 18 parts and 22 list edits on the injected one.
+    #[test]
+    fn stale_clause_edits_every_part() {
+        use cases::{ListName, ListOp, SourcePart};
+        assert_eq!(cases::STALE_LISTS, [3, 4, 5, 3, 3]);
+        let plan = cases::plan_of(&cases::PARTS, cases::STALE_LISTS).expect("plan");
+        let count = |real: bool, list: bool| {
+            plan.iter()
+                .filter(|(r, part)| *r == real && matches!(part, SourcePart::List(..)) == list)
+                .count()
+        };
+        assert_eq!((count(true, false), count(true, true)), (19, 96));
+        assert_eq!((count(false, false), count(false, true)), (18, 22));
+        // QA's weaker shapes and a list of one: refused by the guard; a
+        // shape with every list at 3 or more passes it, and the pin above
+        // holds the documented one.
+        for lists in [
+            [2, 2, 2, 2, 3],
+            [3, 2, 2, 2, 2],
+            [2, 4, 5, 3, 3],
+            [3, 4, 5, 3, 2],
+            [3, 4, 5, 2, 3],
+            [3, 4, 1, 3, 3],
+        ] {
+            let refused = cases::plan_of(&cases::PARTS, lists).expect_err("short list");
+            assert!(refused.detail.starts_with("fixture: "), "{refused:?}");
+            assert_eq!(refused.clause, "edited-source-is-stale");
+        }
+        assert!(cases::plan_of(&cases::PARTS, [3, 3, 3, 3, 4]).is_ok());
+        // Every probe record with fewer than 3 paths: refused too.
+        let mut short_paths = cases::stale_text().expect("text");
+        assert_eq!(cases::long_enough(&short_paths), Ok(()));
+        short_paths
+            .probes
+            .iter_mut()
+            .for_each(|p| p.paths.truncate(2));
+        let refused = cases::long_enough(&short_paths).expect_err("short paths");
+        assert!(refused.detail.starts_with("fixture: "), "{refused:?}");
+        // Every position of every list of the real case is changed in each
+        // value, removed and inserted before, and every list appended to.
+        let text = cases::stale_text().expect("text");
+        let edits = cases::list_edits(&text);
+        for (list, len) in cases::lists(&text) {
+            for at in 0..len {
+                for field in cases::fields(list) {
+                    let change = SourcePart::List(list, ListOp::Change(at, *field));
+                    assert!(edits.contains(&change), "{change:?}");
+                }
+                for op in [ListOp::Remove(at), ListOp::Insert(at)] {
+                    assert!(
+                        edits.contains(&SourcePart::List(list, op)),
+                        "{list:?} {op:?}"
+                    );
+                }
+            }
+            assert!(edits.contains(&SourcePart::List(list, ListOp::Insert(len))));
+        }
+        // A real case keeps its only fix commit and its only canary; an
+        // injected one may lose its only canary.
+        let mut single = text.clone();
+        single.fix_commits = Some(vec![String::from(
+            "0123456789abcdef0123456789abcdef01234567",
+        )]);
+        single.canaries.truncate(1);
+        let removals = |t: &crate::cases::CaseText, list: ListName| {
+            cases::list_edits(t)
+                .into_iter()
+                .filter(|p| matches!(p, SourcePart::List(l, ListOp::Remove(_)) if *l == list))
+                .count()
+        };
+        assert_eq!(removals(&single, ListName::FixCommits), 0);
+        assert_eq!(removals(&single, ListName::Canaries), 0);
+        single.kind = String::from("injected");
+        assert_eq!(removals(&single, ListName::Canaries), 1);
+        let paths: Vec<usize> = cases::lists(&text)
+            .into_iter()
+            .filter_map(|(list, len)| matches!(list, ListName::ProbePaths(_)).then_some(len))
+            .collect();
+        assert_eq!(paths, [0, 2, 3]);
+        let distinct: BTreeSet<String> = plan.iter().map(|p| format!("{p:?}")).collect();
+        assert_eq!(distinct.len(), plan.len());
+    }
+
+    /// The entries of `list` in `text`, each as its `Debug` text.
+    fn entries(text: &crate::cases::CaseText, list: cases::ListName) -> Vec<String> {
+        use cases::ListName;
+        fn each<T: core::fmt::Debug>(items: &[T]) -> Vec<String> {
+            items.iter().map(|item| format!("{item:?}")).collect()
+        }
+        match list {
+            ListName::FixCommits => each(text.fix_commits.as_deref().unwrap_or_default()),
+            ListName::Truth => each(&text.truth),
+            ListName::Canaries => each(&text.canaries),
+            ListName::Allowances => each(&text.allow),
+            ListName::Probes => each(&text.probes),
+            ListName::ProbePaths(record) => {
+                each(text.probes.get(record).map_or(&[][..], |p| &p.paths[..]))
+            }
+        }
+    }
+
+    /// Each list edit touches exactly its own entry: a change alters the
+    /// entry at its index and no other, a removal takes that entry, an
+    /// insertion puts a new entry there (or at the end) and keeps the
+    /// rest in order, and no other list or key of the description moves.
+    #[test]
+    fn list_edits_touch_their_entry() {
+        use cases::{ListName, ListOp, SourcePart};
+        let before = cases::stale_text().expect("text");
+        let unrelated = |a: ListName, b: ListName| {
+            let probe = |l: ListName| matches!(l, ListName::Probes | ListName::ProbePaths(_));
+            a != b && !(probe(a) && probe(b))
+        };
+        let rest = |t: &crate::cases::CaseText| {
+            let mut t = t.clone();
+            t.fix_commits = t.fix_commits.map(|_| Vec::new());
+            t.truth.clear();
+            t.canaries.clear();
+            t.allow.clear();
+            t.probes.clear();
+            t
+        };
+        for part in cases::list_edits(&before) {
+            let SourcePart::List(list, op) = part else {
+                panic!("{part:?} is no list edit");
+            };
+            let mut after = before.clone();
+            let (mut fix, mut injection, mut oracle, mut replica) =
+                (None, None, Vec::new(), Vec::new());
+            cases::edit_sources(
+                cases::SourcesMut {
+                    text: &mut after,
+                    fix: &mut fix,
+                    injection: &mut injection,
+                    oracle: &mut oracle,
+                    replica: &mut replica,
+                },
+                part,
+            );
+            let (old, new) = (entries(&before, list), entries(&after, list));
+            match op {
+                ListOp::Change(at, _) => {
+                    assert_eq!(old.len(), new.len(), "{part:?}");
+                    let changed: Vec<usize> =
+                        (0..old.len()).filter(|i| old[*i] != new[*i]).collect();
+                    assert_eq!(changed, [at], "{part:?}");
+                }
+                ListOp::Remove(at) => {
+                    let mut want = old.clone();
+                    want.remove(at);
+                    assert_eq!(new, want, "{part:?}");
+                }
+                ListOp::Insert(at) => {
+                    let mut kept = new.clone();
+                    let added = kept.remove(at);
+                    assert_eq!(kept, old, "{part:?}");
+                    assert!(!old.contains(&added), "{part:?}");
+                }
+            }
+            for (other, _) in cases::lists(&before) {
+                if unrelated(list, other) {
+                    assert_eq!(entries(&before, other), entries(&after, other), "{part:?}");
+                }
+            }
+            assert_eq!(rest(&before), rest(&after), "{part:?}");
         }
     }
 }
