@@ -84,7 +84,8 @@ pub use case::{
     MAX_CASE_ID, MAX_TITLE, Probe, TruthSpan, Visible,
 };
 pub use case_text::{
-    Allowance, Canaries, Field, Finding, LeakClass, LeakRefusal, VisibleText, findings, leakage,
+    Allowance, Canaries, Field, Finding, LeakClass, LeakRefusal, MAX_FINDING_BYTES, MAX_FINDINGS,
+    Scan, VisibleText, findings, leakage,
 };
 pub use command::RunCommand;
 pub use error::DomainError;

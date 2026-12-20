@@ -76,8 +76,9 @@ pub enum CaseError {
     OracleSpaceRun,
     /// A real case names no fix commit.
     NoFixCommit,
-    /// A real case lists no canary. It always has at least its upstream
-    /// repository's `owner/name` to list.
+    /// A real case has no canary. It always has at least its upstream
+    /// repository's `owner/name`, which `CaseText::assemble` gives as
+    /// the last canary (`base.upstream`, ADR-100 D4).
     NoListedCanary,
     /// A listed canary is blank.
     BlankCanary {

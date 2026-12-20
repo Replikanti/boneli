@@ -36,6 +36,7 @@ impl MemoryCase {
                 &case.visible,
                 &case.hidden,
                 &case.source.repo,
+                case.source.upstream.as_deref(),
                 &case.source.commit,
             ),
             fix: case.source.fix.clone(),
@@ -146,6 +147,7 @@ impl MemoryCases {
             hidden: parts.hidden,
             source: CaseSource {
                 repo: parts.repo,
+                upstream: parts.upstream,
                 commit: parts.commit,
                 fix: stored.fix.clone(),
                 injection: stored.injection.clone(),

@@ -56,7 +56,7 @@ byte more is refused, naming its key:
 |------|------------------|-------------|-----|
 | `case.toml` | `case.toml` | 131,072 | the base commit's message, at most 65,536 bytes (the Git port's bound), plus 65,536 for the rest; a description whose lists are longer still (1,000 spans with long paths) is refused, never cut |
 | `ticket.md` | `ticket.md` | 65,536 | `MAX_BODY`, the ticket body's bound (ADR-100, D3); UTF-8 |
-| `oracle/<file>` | `oracle.file` | 42,000 | a chosen bound on the leakage scan's cost, which compares every text with each oracle line; the patch policy's number of changed bytes (ADR-013), though that policy never applies to the oracle. Trim an upstream test file over it to the tests the case needs |
+| `oracle/<file>` | `oracle.file` | 42,000 | a chosen bound on the leakage scan's cost, which compares every text with each oracle line; the patch policy's number of changed bytes (ADR-013). `BuildCase` holds the fix and the oracle together to that policy's three size limits, as a debugger's fix and its test are judged together, so an oracle at the cap leaves no room for the fix. Trim an upstream test file to the tests the case needs |
 | `fix.diff`, `injection.diff` | the file's name | 1,048,576 | 42,000 changed bytes, 25 file headers of 400 bytes and 6 context lines of 160 bytes for each of 1,000 changed lines, 1,012,000 in all, rounded up |
 | the replica configuration | `replica.file` | 262,144 | the replica format's own cap |
 | `built.toml` | `built.toml` | 16,384 | 8 times the longest record the program writes (under 2,048) |
@@ -78,6 +78,7 @@ A diff whose context lines are longer is regenerated with less context
 | `[ticket] source` | string | `github`, `gitlab`, `jira` or `sentry` |
 | `[ticket] title` | string | not blank, at most 256 bytes |
 | `[base] repository` | string | not blank: the case repository the source commit is fetched from |
+| `[base] upstream` | string | the upstream repository's name as a ticket writes it, exactly `owner/name`: the owner of ASCII letters, digits, `-` and `_`, the name of those and `.`, not `.` or `..` and not ending in `.git` (in any ASCII case), each 1 to 255 bytes; no scheme, no host, no slash at either end (`acme/widgets`, not `https://github.com/acme/widgets` or `acme/widgets.git`). For a forge whose paths have more levels (`group/subgroup/widgets`) write the last two components (`subgroup/widgets`). An owner that holds a `.` (a GitLab group, a Gitea or Forgejo owner may) is refused, so a real case from such an upstream cannot be written yet. A real case must have it, an injected one may. A hidden value: the visible text must not hold it, in any ASCII case, whether or not `[leakage] canaries` lists it; a refusal names `base.upstream` and never shows the value |
 | `[base] commit` | string | the source commit's id |
 | `[base] name`, `email`, `message` | strings | the base commit's author and message; `BuildCase` holds them to the Git port's commit rules |
 | `[replica] file` | string | one file name in the case directory: 1 to 255 bytes, no `/`, not starting with `.`, none of `case.toml`, `ticket.md`, `fix.diff`, `injection.diff`, `built.toml`, `oracle` |
@@ -86,7 +87,7 @@ A diff whose context lines are longer is regenerated with less context
 | `fix_commits` | array of strings | a real case only: at least one commit id (40 or 64 lowercase hex digits) |
 | `fixed_on` | string | a real case only: the day the fix landed, `YYYY-MM-DD` |
 | `[[truth]] path`, `lines`, `label` | string, `[start, end]`, string | the root cause's spans: the citation path rule, `1 <= start <= end` (integers up to 4,294,967,295), a label that is not blank; at most 1,000 spans and 25 distinct paths (the patch policy's line and file limits) |
-| `[leakage] canaries` | array of strings | texts the visible text must not hold (ADR-100, D4): not blank, printable ASCII, no space at either end; a real case lists at least one (its upstream repository's `owner/name`) |
+| `[leakage] canaries` | array of strings | texts the visible text must not hold (ADR-100, D4): not blank, printable ASCII, no space at either end; `[base] upstream` is one too, without being listed |
 | `[[leakage.allow]] class`, `text` | strings | an acknowledged finding (ADR-100, D3): a class that can be acknowledged (`host-like`, `encoded`, `hex-run`, `fix-line` or `oracle-name`) and a text that is not empty |
 | `[[probe]] model`, `probed_on`, `paths`, `hit` | string, date, array of strings, boolean | a probe record (ADR-100, D8, part 5): a model that is not blank, every path under the citation path rule |
 
@@ -130,10 +131,11 @@ in this order, and the first that fails is the error:
 4. the rules, in the order `CaseText::assemble` documents: `id` and that
    it equals the directory's name, `set`, `category`, `kind`,
    `ticket.source`, the title and the body, `base.repository`,
-   `base.commit`, the fix keys for the kind, `truth`'s two caps, each
-   span, each allowance, each probe record, then the hidden part's rules
-   (`fix_commits` not empty, `leakage.canaries` not empty for a real case,
-   `oracle.path`, each listed canary);
+   `base.upstream` present for a real case, `base.commit`, the fix keys
+   for the kind, `truth`'s two caps, each span, each allowance, each probe
+   record, then the hidden part's rules (`fix_commits` not empty,
+   `oracle.path`, each listed canary, then `base.upstream` under the
+   canaries' rules);
 5. the change files: the one the kind does not have must be absent, in
    any form, and is named first, then the one it has must be present;
    then its node and size;
@@ -167,7 +169,8 @@ or is stopped by it, since a writer that meets a taken name draws
 another (at most 4 names, then a storage error). Remove such a file by
 hand. A record whose `source` is not the case's current stamp makes
 the case stale: `read` refuses it, and so does `write_built`; the author
-removes `built.toml` and the case is built again.
+removes `built.toml` and the case's two branches (below) and the case is
+built again.
 
 ```toml
 # Written by write_built (ADR-100, D5); never edited by hand.
@@ -202,6 +205,100 @@ Exactly two `[[fix_gate]]` entries. Test statuses are `passed`,
 `missed` at most `places` and `probed` fewer. Unknown keys, a wrong
 `format` and every other break are refused as `built.<key>`.
 
+## Building a case
+
+`BuildCase` (ADR-100, D6 and D7) builds a case that has no
+`built.toml`. Before it writes anything it refuses, in this order, each
+naming the key or the index and never a hidden value:
+
+1. the base commit's `base.name`, `base.email` or `base.message`, the
+   first that git would refuse;
+2. a change file the kind does not take;
+3. a replica configuration the rig's check refuses (`replica.file`);
+4. in the order the files are used: a source commit the repository does
+   not hold; an injection that does not apply or is not text
+   (`injection.diff`); an oracle that cannot be placed at its path
+   (`oracle.path`), is not text or is not one new regular file
+   (`oracle.file`); a fix that does not apply,
+   is not text, touches the oracle's path or is refused by the patch
+   policy on its own, by any of its rules (ADR-013, ADR-081, ADR-083:
+   size, dependency files, suppression directives, disabled tests and
+   the rest; `fix.diff`); then the fix with the oracle added, the patch
+   the fix gate takes, over one of the policy's three size limits
+   (1,000 changed lines, 25 files, 42,000 bytes), named `fix.diff and
+   oracle.file`. The refusal names the limit crossed; for files it also
+   gives the count with the oracle, and for every limit the fix's own
+   files and lines and the oracle's lines and bytes, but no byte count
+   of the fix, since the policy stops counting at a limit: a debugger's
+   fix and its test are judged together, so a fix that leaves no room
+   for a test of the oracle's size cannot be delivered. The oracle's own
+   content is not held to the policy: an upstream test file with an
+   `it.skip`, an `xit`, an `it.todo`, a `// @ts-expect-error` or a
+   `// eslint-disable-next-line` is a usable oracle and builds, while the
+   same line in the fix is refused as `fix.diff`; an oracle that tests
+   nothing fails the pre-check or the fix gates. Text means UTF-8 without a NUL byte, so UTF-16
+   and Latin-1 files are refused; a leading UTF-8 byte-order mark is
+   fine. A change that is not text is named by its index;
+5. visible text that leaks (ADR-100, D3 and D4), the upstream's name
+   among the canaries; the details are for the author alone;
+6. truth spans, one after the other in their order, each by these rules
+   in this order: two alike, a file the base does not hold, an end past
+   the file's last line, a first line that is not UTF-8 or is blank, a
+   span on no line the fix touches; and no span at all. A fix that only
+   adds files touches none; one that deletes a file touches every line
+   of it.
+
+These are the core's rules and the rig's check of the replica
+configuration; a refusal by one of them leaves nothing behind, so
+correct the case and build it again. Then it pushes
+`boneli/case-<id>-base` (the base) and `boneli/case-<id>-fixed` (the
+base with the original fix alone) to the case repository and opens the
+case's rig. There the verifier's own rules that need no pod run, each
+in the first verifier call that holds what it judges:
+
+- in the pre-check, after both pushes and before any pod: the oracle's
+  shape, the runner paths the oracle may not touch, the base-link rule
+  and the snapshot-file rule;
+- in the first fix gate, after the pre-check's pod (one pod has run)
+  and before the gate's own: a fix path that is not UTF-8, the runner
+  paths the fix may not touch, the replica configuration's excluded
+  files (each must be a regular file at the base), and when the
+  configuration declares code checks the configuration names a fix may
+  not touch (a `tsconfig.json`, a macro name, a code check's
+  configuration). The first gate also repeats the pre-check's rules,
+  which passed there.
+
+A refusal by one of them is the author's. The oracle runs on the base
+in the pre-check, which must fail on an assertion, then the fix gate
+twice, on the fix with the oracle, which must pass both times, and
+`built.toml` is written.
+
+Any failure after the base push, a refusal by those verifier rules
+included, leaves the branches pushed so far and no record, and every
+later build of the case stops at the base push ("already pushed")
+until the author gives the corrected case a new id or the operator
+deletes the branches. A failure between the two pushes leaves the base
+branch alone, so delete each branch with a command of its own and only
+the ones that exist. List the case's two branches by their exact names,
+for a `file://` case repository too (`file:///srv/cases.git` or the
+like); a pattern such as `case-<id>-*` would also list another case
+whose id starts with this one (`case-0001` and `case-0001-2`):
+
+```sh
+git ls-remote --heads <case repository> \
+  refs/heads/boneli/case-<id>-base refs/heads/boneli/case-<id>-fixed
+```
+
+then, for each branch the list shows:
+
+```sh
+git push <case repository> --delete boneli/case-<id>-base
+git push <case repository> --delete boneli/case-<id>-fixed
+```
+
+One `git push` that names both fails when the fixed branch is missing
+and deletes nothing.
+
 ## Example
 
 A made-up project, `acme/ledger`, whose `sum` skips the last element of a
@@ -224,6 +321,7 @@ title = "Total of a list is one short"
 
 [base]
 repository = "https://git.example.org/acme/ledger.git"
+upstream = "acme/ledger"
 commit = "a41f0c7e9d26b358e1c4a07f92d6b8e3c5f17a90"
 name = "Ada Example"
 email = "ada@example.org"
@@ -242,7 +340,7 @@ lines = [3, 3]
 label = "sum"
 
 [leakage]
-canaries = ["acme/ledger"]
+canaries = ["drops the last amount"]
 ```
 
 ```markdown case-0001/ticket.md

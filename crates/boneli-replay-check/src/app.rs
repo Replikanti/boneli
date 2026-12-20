@@ -1051,6 +1051,22 @@ pub fn render_app_errors() -> String {
             let _ = writeln!(out, "debug app: {path:?}");
         }
     }
+    // `BuildCaseError`'s `Display` and `Debug`, `Withheld`'s `Debug`
+    // among them (ADR-100, D6).
+    for error in crate::case_app::every_build_case_error() {
+        let _ = writeln!(out, "display app: {error}\ndebug app: {error:?}");
+    }
+    // `RigFailure`'s `Debug`, which prints the origin alone.
+    for origin in [
+        boneli_app::FaultOrigin::Host,
+        boneli_app::FaultOrigin::Workload,
+    ] {
+        let failure = boneli_app::RigFailure {
+            detail: String::from("prepare output"),
+            origin,
+        };
+        let _ = writeln!(out, "debug app: {failure:?}");
+    }
     out
 }
 

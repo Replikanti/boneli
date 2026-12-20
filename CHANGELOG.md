@@ -3459,9 +3459,58 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   repository with a global `afterEach` and `afterAll` and an environment
   `teardown` of 500 ms each, which must end `Ready`, with P3's time
   printed.
+- `BuildCase` (ADR-100 D6 and D7, #16 part 4): `boneli_app::BuildCase {
+  cases, git, rigs, clock }` turns a case's sources into a built case in
+  ten steps, the core's rules and the rig's check of the replica
+  configuration before the first push (the base commit's text per key,
+  the branch names, the change file, the replica configuration through
+  `CaseRigs::check`, the oracle as one added regular file, fix,
+  injection and oracle text UTF-8 without NUL, a fix away from the
+  oracle's path, the patch policy on the fix alone (every rule), the
+  policy's three size limits on the validation patch (the fix with the
+  oracle, the diff the fix gates take; `OverLimitsWithOracle`, named
+  after both files), leakage with the upstream
+  among the canaries, and the truth spans against `B0` and the lines the
+  fix touches), then `boneli/case-<id>-base` and `boneli/case-<id>-fixed`
+  (the base with the fix alone), then a pre-check and two fix gates
+  through the rig's verifier alone, whose own rules that need no pod run
+  there, then the record; a clock that went back leaves `rig_ms` absent
+  and fails nothing. `BuildCaseError` names the step, key or index and
+  its side, a verifier failure's from its origin, and wraps
+  every value that may hold hidden text in `Withheld`. The seam
+  `CaseRigs` / `CaseRig` with `CaseView` (no hidden part), `RigFailure`
+  with a `FaultOrigin` (its `Debug` prints the origin, never the detail)
+  and the opaque `ControlAnswers`;
+  `boneli_domain::line_diff::touched_lines`; the replay corpus
+  `boneli_replay_check::case_app` (five scenarios, 197 fault scenarios,
+  in the two-process replay, on a verifier that judges whether the diff
+  holds the test as `ReplicaVerifier` does) and its tests, including
+  `build_case_asks_no_agent_or_forge` on a rig whose agent and forge
+  panic, and `build_case_inputs_pass_the_real_fix_gate` in
+  `boneli-verifier-replica`. `docs/cases.md` says what a build refuses
+  and leaves behind.
+- `[base] upstream` in `case.toml` (ADR-100 D4, D5): the upstream
+  repository's `owner/name` (exactly two components, no scheme, host or
+  `.git`; `boneli_app::upstream_form`), required for a real case, optional
+  for an injected one, held to the canaries' rules and scanned for by L10 as the
+  last canary `CaseText::assemble` gives `Hidden`; `CaseSource::upstream`,
+  `CaseText::upstream`, and `CaseText::of` takes it. A real case no
+  longer needs a listed canary.
+- `JobFailure::with_origin` and `JobFailure::origin` (ADR-087):
+  `ReplicaVerifier` marks a refusal of its inputs by a rule that needs no
+  pod (runner paths and names, base links, the test's shape, the
+  snapshot-file rule, an excluded file the configuration lists that is no
+  regular file at the base) as `Workload`; a port error before the first
+  pod stays unmarked.
 
 ### Changed
 
+- `findings` returns a `Scan` and `leakage` takes it (ADR-100 D4): a
+  scan keeps at most 4,096 findings holding at most 1,048,576 bytes of
+  text, and an incomplete scan is refused whatever the allowances say
+  (`LeakRefusal::complete`); a `Scan`'s `Debug` prints how many findings
+  it kept, never their text. `Canaries::new` strips a leading UTF-8
+  byte-order mark before it splits a file into lines.
 - `Hidden::new` refuses an oracle path with a run of two or more spaces
   inside a component (`CaseError::OracleSpaceRun`, ADR-100 D2), which L9
   would match only as written.

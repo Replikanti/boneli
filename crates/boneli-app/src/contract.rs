@@ -11415,6 +11415,9 @@ pub mod cases {
         Title,
         /// The case repository.
         Repository,
+        /// `base.upstream`, the upstream repository's name (a hidden
+        /// value): on a form that has one.
+        Upstream,
         /// The source commit.
         Commit,
         /// The base commit's author name.
@@ -11535,6 +11538,7 @@ pub mod cases {
             title: _,
             body: _,
             repository: _,
+            upstream: _,
             commit: _,
             name: _,
             email: _,
@@ -11564,13 +11568,13 @@ pub mod cases {
     /// Every list edit of `text`: for each list of [`lists`] and each of
     /// its entries, every value of [`fields`] changed, the entry removed
     /// (unless it is the only entry of a list a real case must hold: fix
-    /// commits and canaries), a new entry inserted before it; then a new
-    /// entry appended.
+    /// commits; its canaries may be empty, since `base.upstream` is one),
+    /// a new entry inserted before it; then a new entry appended.
     pub fn list_edits(text: &CaseText) -> Vec<SourcePart> {
         let real = text.kind == "real";
         let mut edits = Vec::new();
         for (list, len) in lists(text) {
-            let required = real && matches!(list, ListName::FixCommits | ListName::Canaries);
+            let required = real && list == ListName::FixCommits;
             for at in 0..len {
                 for field in fields(list) {
                     edits.push(SourcePart::List(list, ListOp::Change(at, *field)));
@@ -11587,12 +11591,13 @@ pub mod cases {
 
     /// Every [`SourcePart`] that is no list edit, in the order the clause
     /// edits them; the list edits follow from the case ([`list_edits`]).
-    pub const PARTS: [SourcePart; 19] = [
+    pub const PARTS: [SourcePart; 20] = [
         SourcePart::Set,
         SourcePart::Category,
         SourcePart::TicketSource,
         SourcePart::Title,
         SourcePart::Repository,
+        SourcePart::Upstream,
         SourcePart::Commit,
         SourcePart::AuthorName,
         SourcePart::AuthorEmail,
@@ -11795,6 +11800,11 @@ pub mod cases {
             }
             SourcePart::Title => t.title.push_str(" (edited)"),
             SourcePart::Repository => t.repository.push_str("-edited"),
+            SourcePart::Upstream => {
+                if let Some(upstream) = t.upstream.as_mut() {
+                    upstream.push_str("-edited");
+                }
+            }
             SourcePart::Commit => other_hex(&mut t.commit),
             SourcePart::AuthorName => t.name.push_str(" Edited"),
             SourcePart::AuthorEmail => t.email.push_str(".edited"),
@@ -12001,14 +12011,18 @@ pub mod cases {
         /// Fix commits of a real case, listed canaries, truth spans,
         /// allowances and probe records.
         lists: [usize; 5],
+        /// The case names its upstream repository (`base.upstream`):
+        /// every real form, and one of the two injected ones.
+        upstream: bool,
         /// The ticket body is empty.
         empty_body: bool,
     }
 
     /// Every form `read-round-trip` writes: real and injected, sets A to
     /// C, all four categories and ticket sources, with and without probe
-    /// records, allowances and listed canaries, one and two of every list,
-    /// and an empty body.
+    /// records, allowances and listed canaries (a real case with its
+    /// upstream as its only canary too), one and two of every list, an
+    /// injected case with and without an upstream, and an empty body.
     const FORMS: [Form; 5] = [
         Form {
             real: true,
@@ -12016,6 +12030,7 @@ pub mod cases {
             category: Category::Code,
             source: TicketSource::GitHub,
             lists: [2, 2, 2, 2, 2],
+            upstream: true,
             empty_body: false,
         },
         Form {
@@ -12024,6 +12039,7 @@ pub mod cases {
             category: Category::Data,
             source: TicketSource::GitLab,
             lists: [0, 0, 1, 0, 0],
+            upstream: false,
             empty_body: true,
         },
         Form {
@@ -12032,6 +12048,7 @@ pub mod cases {
             category: Category::Configuration,
             source: TicketSource::Jira,
             lists: [0, 1, 1, 1, 1],
+            upstream: true,
             empty_body: false,
         },
         Form {
@@ -12039,7 +12056,8 @@ pub mod cases {
             set: CaseSet::A,
             category: Category::Runtime,
             source: TicketSource::Sentry,
-            lists: [1, 1, 1, 0, 0],
+            lists: [1, 0, 1, 0, 0],
+            upstream: true,
             empty_body: false,
         },
         Form {
@@ -12048,6 +12066,7 @@ pub mod cases {
             category: Category::Code,
             source: TicketSource::GitHub,
             lists: [1, 1, 0, 0, 2],
+            upstream: true,
             empty_body: false,
         },
     ];
@@ -12068,6 +12087,7 @@ pub mod cases {
         category: Category::Code,
         source: TicketSource::GitHub,
         lists: [3, 4, 5, 3, 3],
+        upstream: true,
         empty_body: false,
     };
 
@@ -12076,6 +12096,9 @@ pub mod cases {
     /// no key name or rule text holds one by chance.
     fn canary(k: usize, i: usize) -> String {
         format!("acme-widgets-hidden-canary-{k}-{i}")
+    }
+    fn upstream(k: usize) -> String {
+        format!("acme/hidden-upstream-{k}")
     }
     fn oracle_path(k: usize) -> String {
         format!("test/hidden-oracle-{k}.test.js")
@@ -12175,7 +12198,10 @@ pub mod cases {
             kind,
             &oracle_path(k),
             truth,
-            (0..canaries).map(|i| canary(k, i)).collect(),
+            (0..canaries)
+                .map(|i| canary(k, i))
+                .chain(form.upstream.then(|| upstream(k)))
+                .collect(),
             allow,
             probe_records,
         )
@@ -12200,6 +12226,7 @@ pub mod cases {
         let change = change_bytes(k, form.real);
         let source = CaseSource {
             repo: RepoUrl::new(format!("file:///srv/cases/repository-{k}.git")),
+            upstream: form.upstream.then(|| upstream(k)),
             commit: sha(clause, k, k % 2 == 1)?,
             fix: form.real.then(|| change.clone()),
             injection: (!form.real).then_some(change),
@@ -12243,6 +12270,7 @@ pub mod cases {
                 probe_path(k, i),
             ]);
         }
+        texts.push(upstream(k));
         texts.push(oracle_path(k));
         texts.push(format!("hiddenOracleBody{k}"));
         texts.push(format!("hidden-fix-line-{k}"));
@@ -12630,6 +12658,7 @@ pub mod cases {
             SourcePart::TicketSource => format!("{:?}", v.ticket().source),
             SourcePart::Title => v.ticket().title.clone(),
             SourcePart::Repository => String::from(case.source.repo.as_str()),
+            SourcePart::Upstream => case.source.upstream.clone().unwrap_or_default(),
             SourcePart::Commit => String::from(case.source.commit.as_str()),
             SourcePart::AuthorName => v.commit().name.clone(),
             SourcePart::AuthorEmail => v.commit().email.clone(),
@@ -12684,6 +12713,7 @@ pub mod cases {
     fn has_part(form: Form, part: SourcePart) -> bool {
         match part {
             SourcePart::FixedOn => form.real,
+            SourcePart::Upstream => form.upstream,
             SourcePart::BodySameLength => !form.empty_body,
             _ => true,
         }
@@ -12696,6 +12726,7 @@ pub mod cases {
             &case.visible,
             &case.hidden,
             &case.source.repo,
+            case.source.upstream.as_deref(),
             &case.source.commit,
         ))
     }
@@ -13022,8 +13053,8 @@ mod tests {
     /// 3 and 3 entries with probe paths 0, 2 and 3, refuses a real case
     /// with a list of fewer than 3 entries (or no probe record with 3
     /// paths), and makes each part on each form that has it and every
-    /// list edit of each form: 19 parts and 96 list edits on the real
-    /// form, 18 parts and 22 list edits on the injected one.
+    /// list edit of each form: 20 parts and 96 list edits on the real
+    /// form, 19 parts and 22 list edits on the injected one.
     #[test]
     fn stale_clause_edits_every_part() {
         use cases::{ListName, ListOp, SourcePart};
@@ -13034,8 +13065,8 @@ mod tests {
                 .filter(|(r, part)| *r == real && matches!(part, SourcePart::List(..)) == list)
                 .count()
         };
-        assert_eq!((count(true, false), count(true, true)), (19, 96));
-        assert_eq!((count(false, false), count(false, true)), (18, 22));
+        assert_eq!((count(true, false), count(true, true)), (20, 96));
+        assert_eq!((count(false, false), count(false, true)), (19, 22));
         // QA's weaker shapes and a list of one: refused by the guard; a
         // shape with every list at 3 or more passes it, and the pin above
         // holds the documented one.
@@ -13080,8 +13111,8 @@ mod tests {
             }
             assert!(edits.contains(&SourcePart::List(list, ListOp::Insert(len))));
         }
-        // A real case keeps its only fix commit and its only canary; an
-        // injected one may lose its only canary.
+        // A real case keeps its only fix commit; either kind may lose its
+        // only listed canary, since a real one's upstream is a canary too.
         let mut single = text.clone();
         single.fix_commits = Some(vec![String::from(
             "0123456789abcdef0123456789abcdef01234567",
@@ -13094,7 +13125,7 @@ mod tests {
                 .count()
         };
         assert_eq!(removals(&single, ListName::FixCommits), 0);
-        assert_eq!(removals(&single, ListName::Canaries), 0);
+        assert_eq!(removals(&single, ListName::Canaries), 1);
         single.kind = String::from("injected");
         assert_eq!(removals(&single, ListName::Canaries), 1);
         let paths: Vec<usize> = cases::lists(&text)
@@ -13128,6 +13159,28 @@ mod tests {
     /// entry at its index and no other, a removal takes that entry, an
     /// insertion puts a new entry there (or at the end) and keeps the
     /// rest in order, and no other list or key of the description moves.
+    /// Every canary of a sample, the upstream included, is among the
+    /// hidden values no error text may hold.
+    #[test]
+    fn hidden_values_hold_every_canary() {
+        for k in 0..3 {
+            for real in [true, false] {
+                let case = cases::sample("case-0001", k, real).expect("sample");
+                let hidden = cases::hidden_values(k);
+                if real {
+                    let upstream = case.source.upstream.as_deref().expect("upstream");
+                    assert_eq!(
+                        case.hidden.canaries().last().map(String::as_str),
+                        Some(upstream)
+                    );
+                }
+                for canary in case.hidden.canaries() {
+                    assert!(hidden.contains(canary), "{k} {real} {canary:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn list_edits_touch_their_entry() {
         use cases::{ListName, ListOp, SourcePart};

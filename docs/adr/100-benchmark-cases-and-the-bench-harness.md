@@ -3,7 +3,7 @@
 - Status: proposed
 - Date: 2026-12-18
 
-#16, parts 1 to 3 of 6. The benchmark (ARCHITECTURE "Benchmark") runs
+#16, parts 1 to 4 of 6. The benchmark (ARCHITECTURE "Benchmark") runs
 the debugger over cases and scores it against a hidden part of each case.
 A case is a directory with a visible part (ticket, base commit,
 repository, replica configuration) and a hidden part (one new test file
@@ -13,9 +13,10 @@ against). This ADR is written over the six parts: part 1 decides D1, the
 guarantee every later part rests on, that the agent's repository holds
 nothing from after the base commit; part 2 decides the case model and the
 leakage rules over the visible text (D2 to D4); part 3 decides the format
-on disk and the `Cases` port (D5). `BuildCase` and its validation (D6,
-D7), and `RunBench`, its metrics, rounds and roots (D8 to D11) follow in
-parts 4 to 6, each in the pull request that implements it.
+on disk and the `Cases` port (D5); part 4 decides `BuildCase` and its
+validation (D6, D7). `RunBench`, its metrics, rounds and roots (D8 to
+D11) follow in parts 5 and 6, each in the pull request that implements
+it.
 
 ## Context
 
@@ -231,8 +232,14 @@ Every case's base is a commit that `BuildCase` (part 4) pushes,
 `boneli/case-<id>-base`, with the case's own identity and message, so the
 agent's `.git` carries that commit's text, which the leakage rules (part
 2) check, and never the source commit's message. The parent's id is
-visible in the commit object; it names a commit from before the fix, and
-the agent has no network to fetch it (ARCHITECTURE "Isolation").
+visible in the commit object: `push` commits on the checkout's base, so
+the base's parent is the source commit. For a real case that commit is
+from before the fix; for an injected case it holds the fixed tree, the
+injection's undoing. Neither is a leak: the snapshot the agent gets
+holds the pushed commit and its tree only and names the parent only as
+the `parent` line inside the commit object (the test above), and the
+agent has no network to fetch it (ARCHITECTURE "Isolation"), so it sees
+an id and no content.
 
 The case repository is the operator's. A root that runs cases from a
 local repository enables `file://` for case repositories only, which the
@@ -299,11 +306,34 @@ error:
   the original fix changes, and whether a case has a span at all, needs
   the base tree and is `BuildCase`'s (part 4).
 - `Hidden::new`: a real case names at least one fix commit (L7 compares
-  the text against them) and lists at least one canary (a real case always
-  has its upstream repository's `owner/name` to list, and L10 on it is
-  what catches a link to that repository on a host L3 does not list); an
-  injected case may list none, and then L10 has nothing to check and its
-  texts are scanned by L1 to L9 alone; the oracle's path passes the
+  the text against them) and has at least one canary. A real case always
+  has its upstream repository's `owner/name`, which the format holds as
+  its own key, `[base] upstream` (review run 1 of part 4): required for a
+  real case, optional for an injected one, held to the listed canaries'
+  rules and to the form `owner/name` (review run 2 of part 4: the owner
+  of ASCII letters, digits, `-` and `_`, the name of those and `.`, not
+  `.` or `..` and not ending in `.git` in any ASCII case, each component
+  1 to 255 bytes, `NAME_MAX`, since a forge that keeps a repository in a
+  directory of its name has none longer; no scheme, host or slash at
+  either end). L10 scans for the value as written, so a URL or a `.git`
+  suffix would never match a ticket that names `owner/name`; the refusal
+  names `base.upstream` with a fixed detail, never the value. A limit of
+  the rule: a forge whose paths have more levels (`group/subgroup/name`)
+  is named by its last two components, so a ticket that names only the
+  group's part of the path is not caught by it. A second limit: the
+  owner may not hold a `.`, which GitLab groups and Gitea or Forgejo
+  owners may, so a real case whose upstream owner (or last subgroup)
+  holds a dot cannot be written yet; the rule fails closed (review run 3
+  of part 4; part 5 relaxes it). The upstream is given to
+  `Hidden::new` as the last of its canaries by
+  `CaseText::assemble`, so L10 scans for it whether or not the author
+  listed it, and L10 on it is what catches a link to that repository on
+  a host L3 does not list. `Hidden` and `Canaries` are unchanged: the
+  upstream is one more entry of the list `Hidden` gets, and requiring it
+  among `leakage.canaries` instead would leave the author to write it
+  twice. An injected case without an upstream may have no canary, and
+  then L10 has nothing to check and its texts are scanned by L1 to L9
+  alone; the oracle's path passes the
   citation path rule; the oracle's path is only printable ASCII
   (`0x20`-`0x7E`), so no control character, no line end and no character
   outside ASCII: a path that no text passing L1 can hold would leave L9
@@ -482,8 +512,9 @@ the raw text), and no match spans a line end except L10's.
   as written, white space included, and its offset is theirs in the text
   as written. What only the author knows points at the fix (the upstream
   repository's `owner/name`, the fix's title, the tracker's key); the rule
-  cannot know those texts, so the format asks for them (part 3's
-  `docs/cases.md` says which to list).
+  cannot know those texts, so the format asks for them: the upstream as
+  `[base] upstream`, which is always a canary, the rest as listed
+  canaries (part 3's `docs/cases.md` says which to list).
 
 Allowable are exactly `HostLike`, `Encoded`, `HexRun`, `FixLine` and
 `OracleName`: forms with frequent honest uses whose leak depends on the
@@ -516,20 +547,11 @@ finding at all:
   (`items.length === 0 && options.allowEmpty !== true` out of a canary
   line that wraps it in `if (...) { return 0; }`), since L8 matches whole
   canary lines only.
-- A line of the fix that is not valid UTF-8 (a line of a Latin-1 file
-  holding `\xe9`), quoted in the `U+` form L1 asks for: D4 drops such a
-  line, because no text that passes L1 holds its raw bytes, so there is
-  no canary line to match the quote (`JosU+00E9` for `Jos\xe9`).
-- The first line of a file that starts with a byte-order mark, quoted as
-  an editor shows it: D4 keeps the line with the mark written `U+FEFF`
-  at its start, so only a quote that writes the mark that way matches
-  it.
-- A line of a UTF-16 file: text of ASCII in UTF-16 is valid UTF-8 with a
-  NUL byte beside each character, so D4 keeps the line with its NUL
-  bytes, and only a text that holds them, which L1 refuses, could match
-  it. The first line of a file that starts with a UTF-16 byte-order mark
-  holds bytes that are not valid UTF-8 and is dropped, like the Latin-1
-  line above.
+- Since part 4 three misses of part 2 are closed: `BuildCase` refuses a
+  fix, injection or oracle file that is not UTF-8 or holds a NUL byte
+  (D6, step 3 to 5), which a Latin-1 file and a UTF-16 file both are, and
+  D4 strips a leading UTF-8 byte-order mark before it splits a file into
+  lines, so the first line of such a file matches as an editor shows it.
 - A fix commit's id written with fewer than 7 characters (`abc123`; git
   takes 4 or more where they are unique) or split so that no piece is a
   run of 7 hex digits (`abc12 34def`).
@@ -665,22 +687,43 @@ not bound the time further.
 
 **Memory.** Every finding keeps its own copy of the text it matched: L8
 the canary line, L10 the matched bytes as written. Overlapping matches
-each give a finding, so L8 and L10 can hold the number of matches times
-the matched length. A canary line or a listed text of m bytes gives at
-most one finding per offset of the collapsed text, so at most n − m + 1 in
-a text of n bytes; each holds m bytes (a listed text's match as written is
-longer only by the white space it spans), so (n − m + 1) × m bytes per
-line or listed text and per text, which is largest at m = n/2: for a body
-of 65,536 bytes, 32,769 findings of 32,768 bytes, about 1.07 GB (computed,
-not run). Nothing in this part bounds that sum beyond the bounds above,
-and L10's listed texts are as many as `case.toml` holds; a bound on it is
-planned for a later part (4), which builds the case. Measured on the code
-of this part (release build, run as the cost arms above, peak resident
-memory by `/usr/bin/time`, three runs): two listed texts of 1,000 `a`
-against the six texts of `a` at their bounds give 258,154 findings holding
-258,279,774 bytes of text, at a peak of 268 to 269 MiB; two canary lines
-of 1,000 and 999 `a` give 258,156 findings holding 258,152,698 bytes, at a
-peak of 265 to 266 MiB.
+each give a finding, so without a bound L8 and L10 could hold the number
+of matches times the matched length: a canary line or a listed text of m
+bytes gives at most n − m + 1 findings of m bytes in a text of n bytes,
+largest at m = n/2, so for a body of 65,536 bytes 32,769 findings of
+32,768 bytes, about 1.07 GB (computed, not run). Part 2 measured 258,154
+findings holding 258,279,774 bytes at a peak of 268 to 269 MiB (two
+listed texts of 1,000 `a` against the six texts of `a` at their bounds).
+
+Since part 4 a scan keeps at most 4,096 findings (`MAX_FINDINGS`)
+holding at most 1,048,576 bytes of text (`MAX_FINDING_BYTES`), summed
+over its findings. The first finding past either bound is not kept, the
+scan is marked incomplete (`Scan::complete`), and no later finding is
+kept either, so the kept ones are a prefix of what the rules gave. An
+incomplete scan is refused whatever the allowances say: the refusal
+lists the kept findings no allowance acknowledges (none, when every kept
+one is acknowledged), names no stale allowance (an allowance may
+acknowledge a finding the scan did not keep), and has
+`LeakRefusal::complete` false; the author shortens or rewords the text.
+So the cap can refuse a case, never pass one. What a scan holds is the
+kept text, at most 1 MiB, and one record per kept finding, 40 bytes on a
+64-bit target (`finding_is_40_bytes`), so at most 163,840 bytes in use,
+plus the spare capacity of the growing arrays. Both numbers are chosen,
+not derived from what a case needs: one allowance acknowledges every
+finding of its class and text, so an honest case that needs more than
+4,096 findings to pass is not expected; 1 MiB holds the six texts at
+their bounds (131,774 bytes) seven whole times. The cap bounds memory,
+not time: every rule still runs to the end of every text, so the times
+above stand. Pinned by `scan_keeps_at_most_4096_findings`,
+`scan_keeps_at_most_one_mib_of_text` (each bound at its value and one
+past it, and a smaller finding after one that did not fit) and
+`incomplete_scan_is_refused_whatever_is_acknowledged`.
+
+**Byte-order mark.** `Canaries::new` strips one leading UTF-8 byte-order
+mark (`EF BB BF`) from a file before it splits the file into lines, so
+the first line of such a file is the line an editor shows; a mark later
+in the file, or a second one at the start, stays and is written `U+FEFF`
+as before (`leading_byte_order_mark_is_stripped`).
 
 ### D5. The format and the `Cases` port
 
@@ -787,9 +830,11 @@ D10).
   65,536 (`MAX_BODY`, D3). The oracle file 42,000, a chosen bound on
   the cost of L8, which compares every text with the oracle's lines (D4);
   it is the patch policy's number of changed bytes (ADR-013), so an
-  oracle costs L8 no more than a fix the policy admits, but the patch
-  policy never applies to the oracle, and an author trims an upstream
-  test file over the cap to the tests the case needs. A change file 1,048,576: 42,000 changed bytes, 25 file
+  oracle costs L8 no more than a fix the policy admits. `BuildCase` holds
+  the fix and the oracle together to that policy's three size limits (D6,
+  step 5), as a debugger's fix and its test are judged together, so an
+  oracle at the cap leaves no room for the fix; an author trims an upstream test file to the tests the
+  case needs. A change file 1,048,576: 42,000 changed bytes, 25 file
   headers of 400 bytes and 6 context lines of 160 bytes around each of
   1,000 changed lines is 1,012,000, rounded up; the patch policy holds a
   fix to its own limits in part 4, and the file cap only bounds what is
@@ -896,8 +941,8 @@ errors:
   `BuildCase`'s result, which part 4 can run again.
 - The replica configuration and the diffs are read as bytes and the base
   commit's name, email and message only as strings; their own formats
-  and rules are `BuildCase`'s (part 4), so a broken one reads without a
-  refusal until then. The example in `docs/cases.md` is held to the
+  and rules are `BuildCase`'s (D6), so a broken one reads without a
+  refusal and is refused when it is built. The example in `docs/cases.md` is held to the
   replica format by `boneli-cli`'s test `documented_case_replica_loads`,
   since the cases adapter takes no replica adapter.
 - An edit while a case is read may give bytes of two versions; the stamp
@@ -908,6 +953,277 @@ Real cases are kept in the private repository; this one holds the format,
 the synthetic example of `docs/cases.md` and synthetic fixtures only.
 An id names nothing of the bug (D2), which `docs/cases.md` states for
 authors.
+
+### D6. `BuildCase`
+
+`BuildCase { cases, git, rigs, clock }` turns one case's sources into a
+built case through ports only. `run(id)` takes ten steps, each only after
+the one before it passed. The order is: cheap and local first, the first
+write anywhere only after the core's rules and the rig's check of the
+replica configuration, pods last. The verifier's own rules that need no
+pod run after the pushes (below, "What a failure leaves").
+
+1. `Cases::read`. A case with a build record ends here as
+   `AlreadyBuilt`; nothing else runs. A `CasesError` ends here too, with
+   the side the port gives it (D5: `Storage` the host's, the rest the
+   author's).
+2. The rules that need no tree. The base commit's name, email and message
+   under `CommitInfo`'s rules, checked one key at a time with valid
+   placeholders for the other two, so the refusal names the first of
+   `base.name`, `base.email`, `base.message` that fails (amendments after
+   part 3, items 10 and 11). The branch names `boneli/case-<id>-base` and
+   `boneli/case-<id>-fixed`, which every id of D2 makes (the longest,
+   64 bytes, gives 82 bytes, within the port's 100). (A real case's
+   upstream name is no rule here: `Cases::read` requires `[base]
+   upstream`, and step 6 scans for it as a canary. The rule this part had
+   before its first review, the case repository's location as
+   `owner/name` among the listed canaries, judged the operator's mirror,
+   whose location need not name the upstream, and is gone.) The change file the kind
+   needs (`fix.diff` for a real case, `injection.diff` for an injected
+   one), which the adapter already requires and which is checked again
+   here. And the replica configuration under every rule of its format
+   that needs no pod, through `CaseRigs::check`, which the root answers
+   with `Replica::check`: a broken configuration is refused before the
+   first push, not after a push and a prepare (a departure from the plan,
+   whose seam had `open` only).
+3. `fetch_base(repo, commit)`: an unknown commit is the author's. For an
+   injected case, `apply(injection)`. The result, `B0`, is the tree the
+   base will carry.
+4. The oracle on `B0` (`with_files`), its `snapshot` and `diff(B0, ...)`,
+   which is the test the verifier takes. `patch_between` must give
+   exactly one change that adds a regular file: one that modifies a file
+   `B0` holds, a link, an executable, no change or two are refused, and
+   so is a path `with_files` refuses to place (the in-memory adapter's
+   `.git/...`).
+5. The original fix on `B0`: `fix.diff`, and for an injected case the
+   diff from `B0` back to the source commit's snapshot, the injection
+   reversed. It must apply, and none of its changes may be the oracle's
+   path, above it or beneath it by whole components. Then the validation
+   patch: the oracle added at its path to the fixed tree (`with_files`),
+   its `snapshot` and `diff(B0, ...)`, the diff both fix gates of step 9
+   take. `ReplicaVerifier` passes `reproduction_test_unchanged` only when
+   the diff holds the test's change and runs the test with the fix only
+   when the fixed tree holds it (ADR-065), as a debugger's fix holds its
+   test in `DebugTicket`; the fix alone would fail every gate
+   inconclusive on the reproduction test (review run 1 of part 4). The
+   patch policy at `PatchLimits::DEFAULT` (ADR-013, 1,000 lines, 25
+   files, 42,000 bytes) judges the original fix alone by every rule
+   (size, dependency files, ADR-081/083 directives, disabled tests and
+   the rest), refused as `FixPolicy`, named `fix.diff`, before the
+   validation patch is made. The validation patch is held to the three
+   size limits alone (review run 2 of part 4): a debugger's fix and its
+   test are judged together, so a fix that leaves no room for a test of
+   the oracle's size could not be delivered, and that refusal,
+   `OverLimitsWithOracle`, is named `fix.diff and oracle.file` with the
+   policy's size violation (the limit; the policy stops counting there,
+   and gives the count only for files), the fix's files and lines and
+   the oracle's lines and bytes. The oracle's content is not the
+   policy's: upstream test files hold `it.skip`, `xit`, `it.todo`,
+   `// @ts-expect-error` and `// eslint-disable-next-line` and must stay
+   usable as oracles, so such an oracle builds while the same line in the
+   fix is refused as `fix.diff` (QA of part 4 asked for the opposite
+   sentence on round 1's code, which judged the oracle's lines too), and
+   an oracle that tests nothing fails the pre-check (no assertion
+   failure on the base) or the fix gates (`fix_policy_before_any_pod`
+   pins both directions and each limit at both ends). The fixed branch
+   stays the base with the original fix alone: the verifier takes the
+   base commit and a diff, never the fixed branch, which is the case's
+   record of the original fix. In
+   steps 3 to 5 the after side of every change of the injection, the
+   oracle and the fix must be UTF-8 and hold no NUL byte: a UTF-16 file
+   is refused, and so is a Latin-1 one, which closes D3's misses for
+   both (amendments after part 2, item 8).
+6. Leakage over the visible text (D3, D4) with the canaries of the three
+   patches. A refusal is `Leak`, whose value holds hidden text (below).
+7. Truth on `B0`, each distinct path read once: at least one span; no two
+   spans with the same path, start and end (nested and overlapping ones
+   pass); each in a file `B0` holds, ending at or before its last line (a
+   last line without a line end counts), starting on a line that is
+   UTF-8 and not blank; and overlapping a line the fix touches. A line
+   is touched when the fix deletes or replaces it; an insertion that
+   deletes nothing touches the lines on both sides of it (line 1 at the
+   top, the last line at the end). A fix that only adds files touches no
+   line of `B0`, so such a case is refused: its truth cannot be a span of
+   the base.
+8. The pushes, the first write anywhere: `B0` to `boneli/case-<id>-base`
+   with the case's commit text, then the fix applied to a fresh fetch of
+   the pushed base, to `boneli/case-<id>-fixed`, so the fixed commit is a
+   child of the base. A base branch that exists is `AlreadyPushed`; a
+   fixed branch that exists is `FixedPushed`, and the base this run
+   pushed stays.
+9. Validation in the case's rig (D7): `CaseRigs::open` on the pushed base,
+   then the pre-check and two fix gates through `CaseRig::verifier`, the
+   only rig call `BuildCase` makes: building a case reaches no agent, no
+   model and no forge (`build_case_asks_no_agent_or_forge`). The rig is
+   closed once on every path after it opened. The clock is read before
+   `open` and after `close`; the difference is `rig_ms` in the outcome,
+   absent when the clock went back: a value that is only reported never
+   throws away a validated build (review run 1 of part 4).
+10. `Cases::write_built` with both commits and the validation.
+
+**What a failure leaves.** Every refusal of steps 1 to 7, the core's
+rules and the rig's check of the replica configuration, leaves nothing:
+no branch, no rig, no record, so a corrected case builds on the next run.
+The verifier's own rules that need no pod run in step 9, each in the
+first call that holds what it judges (review run 2 of part 4 measured
+the place). In `check_reproduction`, after both pushes and before any
+pod: the oracle's shape, its runner paths, the base-link rule (ADR-079
+D4, ADR-088) and the snapshot-file rule (ADR-104 D4). In the first
+`verify_fix`, after the pre-check's one pod and before the gate's
+first: a fix path that is not UTF-8, the fix's runner paths, the
+replica configuration's excluded files (each a regular file at the
+base, ADR-065), and when the configuration declares code checks the
+configuration names a fix may not touch (`tsconfig.json` and the other
+names of ADR-077 D6, the macro names, the code checks' configuration
+names, ADR-075); the gate repeats the oracle's rules, which passed in
+the pre-check. So a refusal by a fix's rule comes after one pod
+(`a_fix_rule_refuses_after_the_pre_checks_pod`). From step 8 on a failure
+leaves what was pushed: the base branch alone when the base push
+succeeded and a later call of step 8 failed, both branches once the
+fixed push succeeded, and in no case a record; a refusal by one of those
+verifier rules leaves both branches and no record. The next run reads
+the case, runs steps 2 to 7 again and ends at the base push with
+`AlreadyPushed`, calling nothing after the push attempt, until the
+author gives the corrected case a new id or the operator deletes the
+branches that exist, each with its own `git push <case repository>
+--delete <branch>` after `git ls-remote --heads` lists the two by their
+exact refs, for a `file://` case repository too (`docs/cases.md`): a
+pattern such as `case-<id>-*` would also list another case whose id
+starts with this one (`case-0001-2` or `case-0001-v2` for `case-0001`, review run 2 of
+part 4), and one push naming both fails when only the base exists, the
+state a failed fixed push leaves, and deletes nothing (QA and review
+run 2 of part 4, checked on a scratch bare repository holding such a
+pair of ids, in both states). A failed `write_built` leaves both
+branches and no record, the same. Each is pinned by a test
+(`every_fault_fails_closed`, `push_collisions`,
+`a_failed_record_write_leaves_both_branches`, the scenario
+`refused-by-the-verifier` in `hand_written_outcomes`).
+
+**Whose a failure is** comes from the variant and typed origins alone
+(`side()`): a refusal, a leak, `UnknownId`, `Invalid`, `Stale`,
+`AlreadyBuilt`, a rig failure with the origin `Workload` and a verifier
+failure whose `JobFailure::origin` is `Workload` are the author's;
+`AlreadyPushed` and `FixedPushed` the operator's; `Storage`, a Git
+error, and a rig or verifier failure with the origin `Host` the host's;
+a verifier failure without an origin is `Unknown`. `JobFailure` carries
+an optional origin (ADR-087): `ReplicaVerifier` sets `Workload` on a
+refusal by each rule above that needs no pod, since only the test, the
+fix and the configuration it was handed cause one: ADR-087's `Workload`
+is what ran or what was asked, and an excluded file the configuration
+lists that the base does not hold is what was asked
+(`input_refusals_are_the_workloads`). No other failure before the first
+pod carries one: a Git or Replica port error has no rule of the gate
+behind it and its side is not known here, and an adapter that breaks
+its own contract (a check listed twice, commands that do not match the
+declared checks) is no input's fault. The same test injects a port
+fault at every port call each of the two makes before its first pod,
+the calls taken from a run that stops at that pod, and requires no
+origin and no pod; the port sites it reached must be every one the
+source names there. It also reads the source of both calls up to their
+first pod (and of the helpers `declared` and `commands`) line by line,
+string contents removed, and takes as an exit every line that holds a
+`return`, an `Err(` that is not part of a method's name, or a `?`
+operator, and the last line of each helper, its tail; each such line
+is in a table with its decision and reason, a refusal marked `Workload`
+exactly when the table says so. A new port call or a new early return
+written in one of those forms fails until it is decided (review run 2,
+QA and review run 3 of part 4, whose one-line match arm `None => return
+Err(..)` the first scan missed). A return built another way, a macro
+that expands to one, say, is not seen.
+`apply` and `with_files` answer an author's diff that does not apply and
+a host fault with the same `GitError::Failed`, so both are taken as the
+author's (`DoesNotApply`, `OracleNotPlaced`): a host fault there is
+misnamed, never passed.
+
+**Hidden values stay out of errors** (amendments after part 2, item 9).
+Every value that may hold one, a leakage refusal (canary lines, listed
+texts, the oracle's name), a Git error's detail, a verifier failure, a
+rig's detail (a prepare on the injected base prints injected lines), is
+wrapped in `Withheld`, whose `Debug` prints `Withheld` and which has no
+`Display`; `BuildCaseError`'s `Display` names the step, the key or the
+index and counts, never a value. The author reads the value through
+`Withheld::get`; nothing in this part logs, stores or posts it, and the
+build record holds commits and statuses only. `errors_hold_no_hidden_value`
+renders every variant with hidden text planted in each withheld value.
+The two other new types that hold one print it in no `Debug` either
+(QA of part 4): `RigFailure` prints its origin alone, `Scan` the number
+of its findings and whether it is complete (`a_rig_failure_shows_no_detail`,
+`scan_debug_holds_no_finding_text`).
+
+**Costs.** A real case reads the case once, fetches twice (the source
+and the pushed base), applies twice, places the oracle twice (on `B0`
+and on the fixed tree), snapshots and diffs twice, compares three times,
+reads each distinct truth file once and pushes twice; an injected case
+applies three times, snapshots and diffs three times and compares four
+times. It holds the case (D5's caps), the four patches as the Git port
+gives them (the validation patch is held to the policy's 42,000 bytes
+only after it is computed), each distinct truth file whole,
+and one leakage scan (D4, at most 1 MiB of text). It opens one rig, so
+one prepare of the replica, then one pre-check and two fix gates. On a
+Cal.diy-sized replica a fix gate takes up to 2,425.5 s (642.3 to
+1,248.9 s for the gate, ADR-075 D5, plus at most 1,176.6 s of per-fix
+probe, the estimate of ADR-084 D3 that ADR-091 D5 keeps), so the two
+fix gates take up to 2 × 2,425.5 s = 4,851 s, 80.85 minutes, beyond the
+prepare, plus the pre-check, one pod with one run of the oracle, for
+which no Cal.diy figure exists (ADR-065 D8 times the reproduction gate on
+its fixture only, 1.50 to 2.61 s); derived, not measured, and part 6
+measures a fixture case. No step has a deadline of its own: every pod
+command is bounded by its configuration's limits.
+
+**Kinds of case.** An injected bug is the same format with
+`injection.diff` in place of `fix.diff`. A data bug is written as an
+injection into a data file the tree holds and the replica's data steps
+load, so the bad record is citable and its truth is a span of that file.
+That is how an author writes such a case; nothing checks that the
+injection touches a file a data step loads.
+
+**What the rules do not catch.** A case whose visible text leaks in a way
+D3 lists as a miss; an oracle that tests the fix's form or another bug
+(D7); a fix that passes the policy but changes more than the bug needs.
+Each lowers what a case measures, none makes a broken case build.
+
+### D7. Validation: what it proves, and where it proves less
+
+A case builds only when, on its base, the oracle fails on an assertion
+(`check_reproduction` gives `FailedOnAssertion`; `Passed`,
+`FailedToBuild`, `Errored`, `TimedOut` and `Unknown` are each refused by
+the reproduction gate), and then the original fix with the oracle (the
+validation patch of D6, step 5) passes the fix gate twice (`verify_fix`,
+each judged by `fix_gate`: the reproduction test
+passes, the test file is unchanged, previously green tests stay green,
+and lint and typecheck pass or are not configured). With the replica
+verifier (ADR-065, ADR-074) that is: the oracle fails on an assertion in
+the pre-check's pod, in pod T on both runs and in pod T2 of each gate,
+passes in pod F on both runs and in F2, keeps every previously green case
+green, and the code checks pass, all twice; and in step 5 the patch
+policy admitted the original fix by every rule and the validation patch
+is within its three size limits (D6, step 5); the oracle's own content
+is not the policy's. The record keeps the pre-check's status and both
+gates' checks.
+
+**Repetition bounds**, for an oracle whose outcome is a coin that fails
+with probability f, so a case that should not build:
+
+- A cause shared by a whole pod passes the pre-check and two fix gates
+  with probability f × (f²(1−f)²)² = f⁵(1−f)⁴, at most (5/9)⁵(4/9)⁴ ≈
+  0.21 % (1 in 484).
+- A cause per run passes with f × (f³(1−f)³)² = f⁷(1−f)⁶, at most
+  (7/13)⁷(6/13)⁶ ≈ 0.013 % (1 in 7,882).
+
+**Why two fix gates.** One would admit a pod-wide coin at f³(1−f)²,
+at most (3/5)³(2/5)² ≈ 3.5 % (1 in 29). A third would lower 0.21 % to
+f⁷(1−f)⁶ ≈ 0.013 % for one more fix gate, up to 2,425.5 s on a
+Cal.diy-sized replica (D6). Two keep a flaky oracle at about 1 in 500
+per case for a build that is run once per case.
+
+**Where it proves less.** An oracle that checks the fix's form instead of
+the behavior (an exact new message text) refuses correct fixes, so it can
+only lower Fix. An oracle that tests another bug than the ticket's cannot
+be detected mechanically and likewise only lowers Fix. A test that fails
+for a reason other than the bug is refused only when that reason is not
+an assertion (R and C must fail on an assertion and agree case by case,
+ADR-065 D7). A dependency that carried the fix would let the oracle pass
+on the base, so validation refuses the case.
 
 ## Consequences
 
@@ -1083,6 +1399,44 @@ authors.
     the test seam replaces the whole name.
   - Obsolete: G5c, G7, H5 and H7 broke the hand-written list edits and
     their guard, which the generated edits replaced.
+- Part 4 adds `BuildCase`, the `CaseRigs` seam (no port: no adapter and
+  no contract of its own, so the clause and mutant counts above stand)
+  and the replay corpus `case_app` with `tests/build_case.rs`: five
+  hand-written scenarios and every fault kind at every port call two of
+  them make, 197 fault scenarios, rendered in the two-process replay;
+  its verifier judges whether the diff holds the test as
+  `ReplicaVerifier` does, and `build_case_inputs_pass_the_real_fix_gate`
+  in `boneli-verifier-replica` runs what `BuildCase` hands the gates
+  through the real verifier. `findings` now returns a `Scan` and
+  `leakage` takes it, so the cap of D4 reaches every caller. Every rule,
+  bound, key, step order and failure path of `BuildCase`, of the scan's
+  cap, of `touched_lines`, of `[base] upstream`, of the verifier's
+  `Workload` marks and of the corpus's verifier was switched off by
+  hand, one at a time, 157 breaks after the third review and QA of
+  part 4 (the author's, the reviews' and QA's); the pull request of part
+  4 lists each with the tests that failed. 148 went red, 9 stay green,
+  each equivalent, unreachable or no finding: checking `base.message`
+  alone (the commit text built after the three single-key checks fails
+  on the same message and names the same key), `Canaries::new` with the
+  fix and the oracle swapped (it takes the three patches as one set of
+  lines), a truth path that `RelativePath` refuses (unreachable:
+  `TruthSpan::new` shares its rule), the validation patch's text
+  refusals keyed to the oracle (unreachable: its paths and bytes come
+  from the fix and the oracle, checked first), `NoListedCanary` keyed
+  elsewhere (unreachable: a real case without an upstream is refused
+  first), the corpus verifier's `any` for `all` and its unchanged status
+  kept (the oracle is one change; the gate fails on the test first), and
+  the change-file rule before the branch-name rule or the branch-name
+  rule before the commit text, which no id of the grammar reaches. Of the nine orders between a step and the one before it, five
+  cannot be broken, since the step takes what the one before it made
+  (the rules of step 2 need the case read, the oracle needs `B0`,
+  leakage needs the patches, the rig needs the pushed base, the record
+  needs the validation); the other four (3 before 2, 5 before 4, 7
+  before 6, 8 before 7), the fix gates before the pre-check and the
+  orders inside a step that `docs/cases.md` gives (the rig's check
+  last in step 2, the oracle's overlap before the policy, the truth
+  rules of a span and the spans in their order) were moved and went
+  red.
 - `Hidden::new` refuses an oracle path with a run of two or more spaces
   inside a component (D2), so every oracle path has its ordinary
   spelling with single spaces. A ticket that writes a run of spaces

@@ -52,9 +52,10 @@ pub const MAX_ENTRIES: usize = 10_000;
 /// compares with: every line of the oracle is a canary line, and L8's
 /// cost grows with their summed length (ADR-100, D4). 42,000 is the same
 /// number as the patch policy's bound on the bytes a fix changes
-/// (ADR-013), so an oracle costs L8 no more than a fix the policy admits;
-/// the patch policy itself never applies to the oracle. An upstream test
-/// file over the cap is trimmed by the case's author to the tests the
+/// (ADR-013), so an oracle costs L8 no more than a fix the policy admits.
+/// `BuildCase` holds the fix and the oracle together to that policy
+/// (ADR-100, D6), so an oracle at the cap leaves no room for the fix; an
+/// upstream test file is trimmed by the case's author to the tests the
 /// case needs.
 pub const MAX_ORACLE: usize = 42_000;
 
@@ -295,6 +296,7 @@ impl TomlCases {
             hidden: parts.hidden,
             source: CaseSource {
                 repo: parts.repo,
+                upstream: parts.upstream,
                 commit: parts.commit,
                 fix,
                 injection,

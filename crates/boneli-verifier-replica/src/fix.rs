@@ -95,7 +95,9 @@ use crate::open_writes::{self, OpenAdded, Opened};
 use crate::outcome::{FixRuns, Later};
 use crate::previously_green::{Side, previously_green};
 use crate::reproduction::FILE_RUN;
-use crate::{code_checks, failure, git_failure, outcome, replica_failure, runner_paths, shape};
+use crate::{
+    code_checks, failure, git_failure, input_refused, outcome, replica_failure, runner_paths, shape,
+};
 
 /// The run of each baseline.
 pub(crate) const BASELINE_RUN: &str = "verify-baseline";
@@ -313,7 +315,7 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
     let test_patch = git
         .patch_between(base, &with_test)
         .map_err(|e| git_failure("patch_between (the test)", &e))?;
-    let (test_patch, file) = shape::new_test_file(test_patch)?;
+    let (test_patch, file) = shape::new_test_file(test_patch).map_err(input_refused)?;
     // F and its patch.
     let with_fix = git
         .apply(base, diff)
@@ -324,13 +326,13 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
     {
         Ok(patch) => patch,
         Err(unreadable) => {
-            return Err(failure(
+            return Err(input_refused(failure(
                 "the fix",
                 &format!(
                     "a path of the tree is not UTF-8 ({unreadable:?}), so no rule of the gate \
                      can read the change"
                 ),
-            ));
+            )));
         }
     };
     // Unchanged: F's change at the test's path is T's change there.
@@ -352,8 +354,8 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
     let runner = replica
         .runner_paths(prepared)
         .map_err(|e| replica_failure("runner_paths", &e))?;
-    runner_paths::check("the reproduction test", &test_patch, &runner)?;
-    runner_paths::check("the fix", &fix_patch, &runner)?;
+    runner_paths::check("the reproduction test", &test_patch, &runner).map_err(input_refused)?;
+    runner_paths::check("the fix", &fix_patch, &runner).map_err(input_refused)?;
     // The excluded files, each a regular file at the base.
     let excluded: Vec<(String, RelativePath)> = replica
         .excluded_files(prepared)
@@ -369,14 +371,17 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
             .read(base, excluded)
             .map_err(|e| git_failure("read (an excluded file)", &e))?;
         if read.is_none() {
-            return Err(failure(
+            // The configuration asked for it: the workload's (ADR-087), so
+            // `BuildCase` names the case's author, whose configuration and
+            // base it is (ADR-100, D6).
+            return Err(input_refused(failure(
                 "excluded_files",
                 &format!(
                     "the suite {suite:?} excludes {:?}, which is no regular file at the base; \
-                     the replica configuration lists it, so the operator corrects the list",
+                     the replica configuration lists it, so its author corrects the list",
                     excluded.as_str()
                 ),
-            ));
+            )));
         }
     }
     // The code checks the configuration declares (ADR-075, D2).
@@ -384,7 +389,7 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
     let commands = if checks.is_empty() {
         Vec::new()
     } else {
-        runner_paths::check_config_names("the fix", &fix_patch)?;
+        runner_paths::check_config_names("the fix", &fix_patch).map_err(input_refused)?;
         commands(replica, prepared, &checks)?
     };
     // A fix that changes nothing outside the test's path cannot have
@@ -421,7 +426,7 @@ pub(crate) fn verify<G: Git + ?Sized, R: Replica + ?Sized, I: Ids + ?Sized>(
         .map_err(|e| git_failure("files (the base)", &e))?;
     // No snapshot file at the test's default path on the base (ADR-104,
     // D4), before any pod.
-    shape::snapshot_file_on_base(&file, &base_tree)?;
+    shape::snapshot_file_on_base(&file, &base_tree).map_err(input_refused)?;
     let checks_first = !checks.is_empty();
     let ((b_checks, b_baseline, b_files), base_added) = in_pod(
         git,
