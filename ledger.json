@@ -175,11 +175,11 @@
    "title": "Case format and case builder: rebuild from the base SHA, sanitized issue, hidden oracle",
    "epic": 25,
    "order": 23,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "aaca5fc2",
    "pr": 388,
-   "note": "PR 4 of 6 open (#388: BuildCase, CaseRigs seam, replay corpus); QA and review run 1 next",
-   "updated_at": "2026-12-20T05:33:52+00:00",
+   "note": "PR 4 of 6 merged (#388: BuildCase, CaseRigs seam, replay corpus); PR 5 next (RunBench, scoring, metrics)",
+   "updated_at": "2026-12-20T12:08:10+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -4044,14 +4044,6 @@
  "log": [
   {
    "at": "2026-12-19T02:44:09+00:00",
-   "issue": 374,
-   "from": null,
-   "to": "ready",
-   "by": "sync",
-   "note": "added"
-  },
-  {
-   "at": "2026-12-19T02:44:09+00:00",
    "issue": 375,
    "from": "ready",
    "to": "blocked",
@@ -4441,6 +4433,14 @@
    "to": "pr-review",
    "by": "sync",
    "note": "PR #389 open"
+  },
+  {
+   "at": "2026-12-20T12:08:10+00:00",
+   "issue": 16,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "aaca5fc2",
+   "note": "PR 4 of 6 merged (#388: BuildCase, CaseRigs seam, replay corpus); PR 5 next (RunBench, scoring, metrics)"
   }
  ],
  "open": [
@@ -4473,7 +4473,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-20T11:10:56+00:00",
+ "updated_at": "2026-12-20T12:08:10+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
