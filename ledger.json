@@ -667,8 +667,8 @@
    "state": "implementing",
    "owner": "cd2ea30c",
    "pr": 369,
-   "note": "PR 5 #369 merged; live M0 demo waits for operator go; then PR 6 image policy",
-   "updated_at": "2026-12-19T23:51:35+00:00",
+   "note": "PR 5 #369 merged; live M0 run 1 held up to triage, agent hit max_turns 10 (12,355 uUSD); run 2 with 30 turns running; then doc fix + ADR-106, PR 6",
+   "updated_at": "2026-12-20T17:29:36+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -4155,14 +4155,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T12:54:59+00:00",
-   "issue": 374,
-   "from": "ready",
-   "to": "claimed",
-   "by": "0a9a1d21",
-   "note": "dispatched"
-  },
-  {
    "at": "2026-12-19T13:05:20+00:00",
    "issue": 16,
    "from": "implementing",
@@ -4553,6 +4545,14 @@
    "to": "pr-review",
    "by": "dispatch",
    "note": "its flow went on in a branch of its conversation: e187ff77 → 0080c58f"
+  },
+  {
+   "at": "2026-12-20T17:29:36+00:00",
+   "issue": 32,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "cd2ea30c",
+   "note": "PR 5 #369 merged; live M0 run 1 held up to triage, agent hit max_turns 10 (12,355 uUSD); run 2 with 30 turns running; then doc fix + ADR-106, PR 6"
   }
  ],
  "open": [
@@ -4589,7 +4589,7 @@
   396
  ],
  "xopen": [],
- "updated_at": "2026-12-20T17:19:08+00:00",
+ "updated_at": "2026-12-20T17:29:36+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
