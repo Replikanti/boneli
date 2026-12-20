@@ -3975,16 +3975,16 @@
    "title": "fix(gates): a vitest reproduction failing on a missing fixture (ENOENT) must not read as an assertion",
    "epic": null,
    "order": 156,
-   "state": "pr-review",
-   "owner": "0a9a1d21",
-   "user": "ylohnitram",
-   "machine": "df82df",
-   "session": true,
-   "dispatched": true,
+   "state": "done",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
    "parked": null,
    "pr": 384,
    "note": "rebased, CI running; merge on green; follow-up #396",
-   "updated_at": "2026-12-20T16:10:59+00:00",
+   "updated_at": "2026-12-20T17:38:00+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [],
@@ -4133,7 +4133,7 @@
    "title": "fix(gates): a reproduction failing through an execa child on a missing file must not read as an assertion",
    "epic": null,
    "order": 163,
-   "state": "blocked",
+   "state": "ready",
    "owner": null,
    "user": null,
    "machine": null,
@@ -4142,7 +4142,7 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-20T16:08:43+00:00",
+   "updated_at": "2026-12-20T17:38:04+00:00",
    "priority": "P2",
    "size": "?",
    "deps": [
@@ -4154,22 +4154,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T13:05:20+00:00",
-   "issue": 16,
-   "from": "implementing",
-   "to": "pr-review",
-   "by": "aaca5fc2",
-   "note": "PR 3 of 6 open (#380: case format + Cases port + boneli-cases-toml); QA and review run 1 next"
-  },
-  {
-   "at": "2026-12-19T13:11:21+00:00",
-   "issue": 374,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "0a9a1d21",
-   "note": null
-  },
   {
    "at": "2026-12-19T13:19:44+00:00",
    "issue": 374,
@@ -4553,6 +4537,22 @@
    "to": "implementing",
    "by": "cd2ea30c",
    "note": "PR 5 #369 merged; live M0 run 1 held up to triage, agent hit max_turns 10 (12,355 uUSD); run 2 with 30 turns running; then doc fix + ADR-106, PR 6"
+  },
+  {
+   "at": "2026-12-20T17:38:00+00:00",
+   "issue": 374,
+   "from": "pr-review",
+   "to": "done",
+   "by": "0a9a1d21",
+   "note": null
+  },
+  {
+   "at": "2026-12-20T17:38:04+00:00",
+   "issue": 396,
+   "from": "blocked",
+   "to": "ready",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4579,7 +4579,6 @@
   359,
   360,
   373,
-  374,
   375,
   381,
   390,
@@ -4589,7 +4588,7 @@
   396
  ],
  "xopen": [],
- "updated_at": "2026-12-20T17:29:36+00:00",
+ "updated_at": "2026-12-20T17:38:04+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
