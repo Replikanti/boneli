@@ -4151,25 +4151,59 @@
    "xdeps": [],
    "areas": [],
    "manual": false
+  },
+  {
+   "issue": 398,
+   "title": "replica(twenty): build-front-component-shared-dependencies flakes on arm64 (one sighting)",
+   "epic": null,
+   "order": 164,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-20T18:20:15+00:00",
+   "priority": "P3",
+   "size": "small",
+   "deps": [],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
+  },
+  {
+   "issue": 397,
+   "title": "feat(env-builder): prove jest rule (2) from outside the test process before offering JEST",
+   "epic": null,
+   "order": 165,
+   "state": "ready",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-20T18:20:15+00:00",
+   "priority": "P2",
+   "size": "large",
+   "deps": [
+    389
+   ],
+   "xdeps": [],
+   "areas": [
+    "env-builder"
+   ],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T13:19:44+00:00",
-   "issue": 374,
-   "from": "plan-review",
-   "to": "plan-review",
-   "by": "0a9a1d21",
-   "note": "plan approved; waits for PR #376 (#354) to merge before implementing"
-  },
-  {
-   "at": "2026-12-19T13:31:47+00:00",
-   "issue": 374,
-   "from": "plan-review",
-   "to": "implementing",
-   "by": "0a9a1d21",
-   "note": "plan approved at STOP 1; implementation starts once PR #376 (#354) merges (same lines)"
-  },
   {
    "at": "2026-12-19T13:36:35+00:00",
    "issue": 347,
@@ -4553,6 +4587,22 @@
    "to": "ready",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-20T18:20:15+00:00",
+   "issue": 398,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-20T18:20:15+00:00",
+   "issue": 397,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
   }
  ],
  "open": [
@@ -4585,10 +4635,12 @@
   391,
   392,
   393,
-  396
+  396,
+  397,
+  398
  ],
  "xopen": [],
- "updated_at": "2026-12-20T17:38:04+00:00",
+ "updated_at": "2026-12-20T18:20:15+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
