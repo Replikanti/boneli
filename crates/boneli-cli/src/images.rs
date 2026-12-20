@@ -7,20 +7,36 @@ use std::sync::Arc;
 
 use boneli_app::RootfsRef;
 use boneli_oci::{
-    IO_TIMEOUT, MIN_RATE, OciImageStore, PROXIED_SETUP_TIMEOUT, SETUP_TIMEOUT, StoreConfig,
-    Timeouts,
+    Dial, IO_TIMEOUT, MIN_RATE, OciImageStore, PROXIED_SETUP_TIMEOUT, SETUP_TIMEOUT,
+    SignaturePolicy, StoreConfig, Timeouts,
 };
 use boneli_sandbox_linux::{LeasedRootfs, Rootfs, RootfsError};
 
 use crate::config::Config;
-use crate::tls::KexRouter;
 
-/// Opens the image store of `images.root`. Through a proxy a connection
-/// takes more round trips before its first byte, so its setup may take
-/// longer (ADR-039, D9).
-pub fn open(config: &Config, dial: KexRouter) -> Result<Arc<OciImageStore>, String> {
+/// Where the image store's connections go: the program's dial, or a test's
+/// registry.
+pub type ImageDial = Box<dyn Dial + Send + Sync>;
+
+/// Opens the image store of `images.root`, the one every pull of a command
+/// goes through, over the registries of the file and under `signatures`,
+/// built from it ([`crate::config::ImagePolicy::build`]). Through a proxy a
+/// connection takes more round trips before its first byte, so its setup
+/// may take longer (ADR-039, D9).
+pub fn open(
+    config: &Config,
+    signatures: SignaturePolicy,
+    dial: ImageDial,
+) -> Result<Arc<OciImageStore>, String> {
     let said = |e: boneli_oci::Error| format!("images: {e}");
-    let mut store = StoreConfig::new(Box::new(dial)).map_err(said)?;
+    let mut store = StoreConfig::new(dial).map_err(said)?;
+    store
+        .registries
+        .clone_from(&config.images.policy.registries);
+    store
+        .default_registry
+        .clone_from(&config.images.policy.default_registry);
+    store.signatures = signatures;
     let setup = if config.tls.proxy.is_some() {
         PROXIED_SETUP_TIMEOUT
     } else {
@@ -54,3 +70,6 @@ impl LeasedRootfs for OciLease {
         Ok(self.0.pin_descriptors()?)
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

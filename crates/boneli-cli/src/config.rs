@@ -32,6 +32,10 @@ use crate::log::escaped;
 use crate::places::{Mounts, Place};
 use crate::trust::{ROOTS, RootName};
 
+mod image_policy;
+
+pub use image_policy::{Asked, ImagePolicy, Rule, TrustKeys};
+
 /// The largest configuration file, 1 MiB: 1,000 image policy rules of about
 /// 400 bytes each are 400 KB (ADR-093, D4).
 pub const MAX_CONFIG_BYTES: usize = 1_048_576;
@@ -147,6 +151,8 @@ pub struct Images {
     pub root: PathBuf,
     /// `cache_budget`, in bytes (ADR-025, D8).
     pub cache_budget: u64,
+    /// `registries`, `default_registry` and `signatures` (ADR-110).
+    pub policy: ImagePolicy,
 }
 
 /// `[sandbox]`: which adapter, and the keys of each.
@@ -363,6 +369,7 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
     if cache_budget == Some(0) {
         images.problem("cache_budget", "must be larger than 0");
     }
+    let policy = image_policy::read(&mut images);
     images.done();
 
     let mut sandbox = top.section("sandbox");
@@ -405,6 +412,17 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
     for (key, why) in apart(&dirs) {
         top.problem(key, &why);
     }
+    // A keyless trust reads its root below `trust.base`.
+    if let (Some(policy), Some(None)) = (&policy, &trust) {
+        for (n, keys) in policy.trusts.iter().enumerate() {
+            if keys.keyless.is_some() {
+                top.problem(
+                    TRUST_BASE,
+                    &format!("is missing: images.signatures.trusts[{n}].root is read below it"),
+                );
+            }
+        }
+    }
     top.done();
 
     Some(Config {
@@ -413,6 +431,7 @@ fn read_keys(table: &Table, problems: &RefCell<Vec<String>>) -> Option<Config> {
         images: Images {
             root: images_root?,
             cache_budget: cache_budget.unwrap_or(CACHE_BUDGET_BYTES),
+            policy: policy?,
         },
         sandbox: SandboxChoice {
             adapter,
@@ -981,6 +1000,11 @@ impl<'a> Keys<'a> {
         self.problems.borrow_mut().push(text);
     }
 
+    /// Whether the table has `key`, of whatever type.
+    fn has(&self, key: &str) -> bool {
+        self.table.is_some_and(|t| t.get(key).is_some())
+    }
+
     pub(crate) fn get(&mut self, key: &'static str) -> Option<&'a Value> {
         self.known.push(key);
         self.table?.get(key)
@@ -1015,6 +1039,28 @@ impl<'a> Keys<'a> {
         keys.wrong = self.wrong || (value.is_some() && table.is_none());
         keys.echo = self.echo;
         keys
+    }
+
+    /// The tables of the array `key`, each under its place in the file;
+    /// empty where the key is not there, `None` where it or an entry of it
+    /// has another type.
+    fn tables(&mut self, key: &'static str) -> Option<Vec<Keys<'a>>> {
+        let Some(value) = self.get(key) else {
+            return Some(Vec::new());
+        };
+        let items = self.typed(key, value, "an array of tables", Value::as_array)?;
+        let tables: Vec<_> = items
+            .iter()
+            .enumerate()
+            .filter_map(|(n, item)| {
+                let at = format!("{key}[{n}]");
+                let table = self.typed(&at, item, "a table", Value::as_table)?;
+                let mut keys = Keys::new(self.at(&at), Some(table), self.problems);
+                keys.echo = self.echo;
+                Some(keys)
+            })
+            .collect();
+        (tables.len() == items.len()).then_some(tables)
     }
 
     pub(crate) fn required<T>(
@@ -1077,6 +1123,11 @@ impl<'a> Keys<'a> {
     /// An absolute path in plain form. Nothing is expanded.
     pub(crate) fn path(&mut self, key: &'static str) -> Option<PathBuf> {
         let text = self.text(key)?;
+        self.plain_path(key, text)
+    }
+
+    /// [`Keys::path`] of the text at `key`.
+    fn plain_path(&self, key: &str, text: &str) -> Option<PathBuf> {
         let why = if text.contains('\0') {
             "must not contain a NUL byte"
         } else if !text.starts_with('/') {

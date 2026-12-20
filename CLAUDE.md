@@ -430,7 +430,9 @@ list `tmpfs-casefold` in `BONELI_OCI_HOST_GAPS` where the kernel lacks it),
 a ramfs root through `unshare -Urm`, a store opened in a PID
 namespace without its own `/proc` through `unshare -Urpfm`, and that a
 second store's trim with a budget of 1 keeps the layers of a running
-sandbox (`mounted_layers_survive_trim`, ADR-025). `network::` pulls
+sandbox (`mounted_layers_survive_trim`, ADR-025), and that the sweep of
+a dead owner's names removes nothing behind a mount
+(`the_sweep_crosses_no_mount`, ADR-110 D7). `network::` pulls
 `node:22` and `postgres:17` from Docker Hub as references the agent chose,
 under the first-stack exemption `docker.io` + `library/` (ADR-032), and
 runs them, and checks

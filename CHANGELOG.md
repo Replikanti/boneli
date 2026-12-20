@@ -3557,9 +3557,65 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   300 recent Cal.diy fix commits: 29 inconclusive, from 15; the 14 new
   ones all change the root `yarn.lock`, which the patch policy refuses
   first, and the other 285 are unchanged.
+- The image policy of `boneli` (ADR-110, accepted, #32 part 6):
+  `[images]` takes the registries an image may come from with their token
+  and redirect hosts, `default_registry`, and `[images.signatures]` with a
+  default, rules per registry, repository or prefix, and named trusts of
+  public keys or of keyless identities under Sigstore's or GitHub's
+  trusted root, with SLSA claims, certificate claims and the no-log
+  opt-in. Every value goes through the constructors of `boneli-oci` and
+  `boneli-sigstore`, whose refusals name the key. A rule that cannot be
+  built, a trust nobody uses, a missing key file and a missing
+  `trusted_root.json` end the command with 2 before anything is made.
+  Without the keys `boneli` pulls as before. Every pull of `boneli run`
+  and the store `boneli check` opens are under the policy, and each start
+  logs it as `images.policy`.
+- `boneli-oci`: `Registry::shares_a_host`, whether an image name could mean
+  either of two registries (ADR-110 D3).
+- `RunBench` (ADR-100 D8 to D10, #16 part 5): `boneli_app::RunBench {
+  cases, git, rigs, events, evidence, clock, ids }` runs one `Round`
+  (agent, model, cutoff, budget, patch limits, calibration) over every
+  case in id order: `Cases::read` (a stale case excluded, nothing of it
+  runs), the measured round's cutoff, probe and calibration filters, the
+  base and fixed commits fetched and the visible text scanned again
+  against canaries made from them (a finding ends the round,
+  `Withheld`), the original fix by every rule of the round's limits and
+  the fix with the oracle by their size limits (`OverLimits`), the rig
+  (`Workload` broken, `Host` tried once more after the last case, then
+  void), `DebugTicket` on `debug_request(&Visible, ...)` with the key
+  `CASE-<n>` (`neutral_key`), and scoring from the stored run log:
+  the agent's test on the fixed commit and its fix with the oracle
+  through the fix gate, the run's own test replaced by the oracle when
+  it sits at the oracle's path (any other file there, above or beneath
+  is `oracle-path`), a test git refuses on the fixed commit named
+  `test-path` when the original fix leaves a file at, above or beneath
+  its path (compared on the base, by paths) and `apply` otherwise.
+  Control agents oracle, decoy and questions
+  (`oracle_answers`, `decoy_answers`, `questions_answers`, the only
+  makers of `ControlAnswers`, whose `Debug` prints counts);
+  `RoundReport` with private fields read through `aggregate()` and
+  `cases()`, and `RoundReport::calibration`, so only an oracle round's
+  own report gives a calibration; `RunBenchError` sided by variant.
+  `boneli_domain::bench`: `Exclusion`, `Mark`, `Unscorable`, `RunEnd`,
+  `Metric`, `reproduction_mark`, `localization`, `fix_mark`,
+  `CaseScore`, nearest-rank `Spread`, `Contamination` and
+  `RoundAggregate` with `render`, the round's only publishable text (no
+  case id, path, commit id or case text). The replay corpus
+  `boneli_replay_check::bench_app` (10 scenarios, 1,604 fault scenarios
+  over one round of each round agent, in the two-process replay), its
+  tests `tests/run_bench.rs`, and
+  `run_bench_scoring_inputs_pass_the_real_verifier` in
+  `boneli-verifier-replica`. `docs/bench.md` says what a round does,
+  counts and prints.
 
 ### Changed
 
+- `[base] upstream` (ADR-100 D2, #16 part 5): the owner may hold `.`
+  (not at either end), as GitLab groups and Gitea or Forgejo owners may,
+  and an owner holding one of the leak scan's forge hosts in any ASCII
+  case, at its start, in its middle or at its end, is refused. The
+  debugger's ticket key is `CASE-<n>` instead of the case id; the id rule
+  for authors stays (`docs/cases.md`).
 - `findings` returns a `Scan` and `leakage` takes it (ADR-100 D4): a
   scan keeps at most 4,096 findings holding at most 1,048,576 bytes of
   text, and an incomplete scan is refused whatever the allowances say
@@ -4216,6 +4272,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `UnhandledShape::FileCase`), and `node_fixture_end_to_end` runs the P2
   file's single command in the pinned `node:22`. The live acceptance is
   part 9 now.
+- `boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS` has `shiftfs`, its 28th type
+  (ADR-110 D8). Playbooks on it are refused, also where it shows the type
+  of the file system below it: the playbook check now compares the name
+  of the mount in `/proc/self/mountinfo` too. `boneli-data-postgres`
+  refuses a registered dump that lies on a shiftfs mount, such as the root
+  of an old LXD container; one on a local file system mounted below it
+  loads as before.
 
 ### Fixed
 
@@ -4838,3 +4901,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   their data, not run), and 1 is refused as data-only. An expectation in a code file
   the fix changes or adds, and one moved to the fix's own output, stay
   open (ADR-108 D7).
+- `boneli-oci` removes no tree across a mount (ADR-110 D7): the sweep of a
+  dead process's `.tmp-` names, the removal after an eviction and that of
+  a staged layer stop at a directory on another mount, so a directory
+  bound below such a tree keeps its files. The host test
+  `host::the_sweep_crosses_no_mount` lost them before.

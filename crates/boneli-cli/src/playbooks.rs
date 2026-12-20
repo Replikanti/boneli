@@ -523,26 +523,36 @@ fn acl_problem(file: &fs::File) -> Option<String> {
     use std::os::fd::AsFd;
     acl_verdict(
         boneli_sys::fs::file_system_type(file.as_fd()).map_err(|e| e.to_string()),
+        crate::places::mount_type(file),
         boneli_sys::fs::acl_names(file.as_fd()).map_err(|e| e.to_string()),
     )
 }
 
-/// [`acl_problem`] on what was read: the descriptor's file system type and
-/// the ACL names it carries. Either read failing is a refusal.
+/// [`acl_problem`] on what was read: the descriptor's file system type, by
+/// `fstatfs` and by the name its mount has in mountinfo, and the ACL names
+/// it carries. Any read failing is a refusal. The name is there for a
+/// stacking file system that answers `statfs` with its lower one's type
+/// (ADR-110, D8).
 fn acl_verdict(
     file_system: Result<u64, String>,
+    mount_type: Result<Vec<u8>, String>,
     names: Result<Vec<&str>, String>,
 ) -> Option<String> {
-    match file_system {
-        Err(e) => return Some(format!("its file system cannot be told: {e}")),
-        Ok(kind) => {
+    match (file_system, mount_type) {
+        (Err(e), _) | (_, Err(e)) => {
+            return Some(format!("its file system cannot be told: {e}"));
+        }
+        (Ok(kind), Ok(mounted)) => {
             // The runner's one list of file systems that are not the host's
             // own (ADR-106, D9), the one `boneli-data-postgres` refuses a
             // dump on: a server, a daemon or a hidden lower file system
             // decides who reads a file there.
-            let not_local = boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS
-                .iter()
-                .find(|(magic, ..)| *magic == kind);
+            let not_local =
+                boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS
+                    .iter()
+                    .find(|(magic, names, ..)| {
+                        *magic == kind || names.iter().any(|n| n.as_bytes() == mounted)
+                    });
             if let Some((_, _, name, _)) = not_local {
                 return Some(format!(
                     "it is on {name}, where a server, a daemon or a hidden lower file system \

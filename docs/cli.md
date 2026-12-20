@@ -6,8 +6,9 @@ and a host can carry a run, `run`, the M0 run of the agent's triage job on
 a replica (ADR-106), and `trust refresh`, which keeps the trusted roots of
 image signatures current (ADR-095). The reasons behind the rules are in
 `docs/adr/093-boneli-cli-and-its-configuration.md`,
-`docs/adr/106-the-m0-run.md` and
-`docs/adr/095-the-trust-refresh-command.md`.
+`docs/adr/106-the-m0-run.md`,
+`docs/adr/095-the-trust-refresh-command.md` and
+`docs/adr/110-image-policy-configuration.md`.
 
 ## Commands
 
@@ -20,7 +21,8 @@ boneli --help
 
 `check` reads the configuration, checks the root of the run store and the
 egress program, removes what dead processes left in `work`, opens the image
-store and builds the selected sandbox adapter, which checks the shim and
+store under the image policy, whose public keys and trusted roots it
+reads, and builds the selected sandbox adapter, which checks the shim and
 the host. It pulls nothing and starts no pod. Where the file configures
 them, it loads the playbooks first and logs each one's stage, id and
 version, never a text ([`playbooks.md`](playbooks.md), ADR-099).
@@ -183,6 +185,7 @@ user = 999
 | `store.root` | path | required | The run log and evidence store (ADR-012) |
 | `images.root` | path | required | The image store (ADR-009) |
 | `images.cache_budget` | bytes | 21488017408 | What a trim keeps the image store at or under (ADR-025) |
+| `images.registries` | array of tables | Docker Hub | Every registry an image may come from. This key, `images.default_registry` and `images.signatures` are in [The image policy](#the-image-policy) |
 | `sandbox.adapter` | name | `"linux"` | The sandbox adapter (ADR-054). One that is not compiled in, or that refuses the host, ends the program; no other is tried |
 | `sandbox.linux.shim` | path | required for `linux` | The static `boneli-shim` ([`sandbox-linux.md`](sandbox-linux.md), "The shim") |
 | `sandbox.linux.layer_disk_budget` | bytes | 12884901888 | The most disk one sealed layer may take (ADR-064) |
@@ -227,6 +230,144 @@ on, so upgrade the two between runs.
 budgets raised: a small file takes a whole block, and the defaults are
 derived for 4 KiB ones (ADR-064 D2).
 
+## The image policy
+
+`[images]` says which registries an image may come from and which images
+must carry a signature of whom before one of their layers is fetched
+(ADR-110). Every pull of `boneli run` is under it: the replica's images,
+the one the Claude Code binary is sealed on and the database's. Without
+these keys images come from Docker Hub alone and no signature is asked
+for, which the shipped replicas need: they run on Docker Official Images,
+and those carry none.
+
+```toml
+[images]
+root = "/var/lib/boneli/images"
+
+[[images.registries]]
+name = "docker.io"
+
+[[images.registries]]
+name = "ghcr.io"
+token_hosts = ["ghcr.io"]
+redirect_suffixes = [".githubusercontent.com"]
+
+[images.signatures]
+default = "required"
+default_trust = "acme-release"
+
+# Docker Official Images are not signed.
+[[images.signatures.rules]]
+registry = "docker.io"
+repository_prefix = "library/"
+requirement = "off"
+
+[[images.signatures.rules]]
+registry = "ghcr.io"
+repository_prefix = "acme/internal/"
+requirement = "required"
+trust = "acme-internal"
+
+# `cosign sign` in a GitHub workflow of a public repository.
+[[images.signatures.trusts]]
+name = "acme-release"
+root = "sigstore"
+
+[[images.signatures.trusts.identities]]
+issuer = "https://token.actions.githubusercontent.com"
+uri = "https://github.com/acme/app/.github/workflows/release.yml@refs/heads/main"
+
+# GitHub's own provenance of a private repository, and nothing else:
+# `claims` makes the trust count SLSA provenance only.
+[[images.signatures.trusts]]
+name = "acme-internal"
+root = "github"
+no_log = true
+predicate_types = ["https://slsa.dev/provenance/v1"]
+
+[[images.signatures.trusts.identities]]
+issuer = "https://token.actions.githubusercontent.com"
+uri_prefix = "https://github.com/acme/internal/"
+
+[images.signatures.trusts.claims]
+repository = "https://github.com/acme/internal"
+
+[images.signatures.trusts.certificate_claims]
+repository_id = "123456789"
+triggers = ["push"]
+```
+
+**A trust says who signed; what was signed counts only under `claims`.**
+On a trust without `claims`, a plain cosign signature (`cosign sign`, the
+`.sig` tag) by one of its identities or keys counts, whatever
+`predicate_types` lists: that list only chooses which signed in-toto
+statements (bundles) count beside it, and `[]` means plain cosign
+signatures alone. So `acme-release` above admits any image its workflow
+signed, and says nothing about how the image was built. (Under `no_log`
+a keyless plain cosign signature fails anyway, since nothing can time
+it, but a bundle of a listed type still counts with whatever its
+statement says.) To require
+provenance, give the trust a `claims` table, even with one key: then a
+plain cosign signature no longer counts, `predicate_types` may list only
+the SLSA provenance types, and a statement counts only when it says what
+the table asks (ADR-031, ADR-036, ADR-110 D6).
+
+**Prefer `default = "required"`** with `off` rules for what is known to be
+unsigned. A rule with a misspelled repository is a valid rule for an image
+that does not exist, and its images get the default: with `off` they run
+unchecked, with `required` they are refused and you see it.
+
+The most specific rule wins: one repository over any prefix, a longer
+prefix over a shorter one, and a prefix over a rule for the whole
+registry. A repository is compared as the replica writes it, so `node` is
+not `library/node`.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `images.default_registry` | name | `"docker.io"` | The registry of an image name without a host. It must be listed |
+| `images.registries[].name` | host | required | The host an image name uses, without a port. `docker.io` takes Docker Hub's own value for each key below that it leaves out |
+| `images.registries[].api` | host, with a port or without | the name | The host that serves `/v2/`. An image name may use it too, so no two registries share a name or an API host |
+| `images.registries[].token_hosts` | array of hosts | `[]` | The hosts a token may be asked of. Many registries issue their own: name the registry itself |
+| `images.registries[].redirect_suffixes` | array of suffixes | `[]` | Suffixes, with their leading `.`, of the hosts a layer may be redirected to (port 443) |
+| `images.registries[].redirect_hosts` | array of hosts | `[]` | The same as whole host names (ADR-035), for a host whose suffix others share, such as a bucket |
+| `images.signatures.default` | `"off"`, `"required"` | required in `[images.signatures]` | What holds for an image no rule covers |
+| `images.signatures.default_trust` | name | required with `"required"` | The trust of that default |
+| `images.signatures.agent_exemptions` | array of presets | `["docker-official-images"]` | Images an agent may name although no rule requires a signature of them (ADR-032): the one preset is Docker Hub's `library/`, `[]` is none. Nothing `run` does today pulls such an image |
+| `images.signatures.rules[].registry` | name | required | The registry, by its `name` |
+| `images.signatures.rules[].repository` | repository | the whole registry | One repository |
+| `images.signatures.rules[].repository_prefix` | prefix | the whole registry | Every repository below it; it ends in `/`. Not beside `repository` |
+| `images.signatures.rules[].requirement` | `"off"`, `"required"` | required | What the rule asks |
+| `images.signatures.rules[].trust` | name | required with `"required"` | Whose signature |
+| `images.signatures.trusts[].name` | name | required | Letters, digits, `-` and `_`. Every trust is named by a rule or by `default_trust` |
+| `images.signatures.trusts[].keys` | array of paths | none | Public key files, one PEM key each, at most 8,192 bytes. A trust has keys, a root, or both |
+| `images.signatures.trusts[].root` | `"sigstore"`, `"github"` | none | Keyless signatures under `<trust.base>/<root>/trusted_root.json`, which `boneli trust refresh` keeps current. Needs `[trust]` and an identity |
+| `images.signatures.trusts[].predicate_types` | array of types | `["https://sigstore.dev/cosign/sign/v1"]` | The in-toto statements (bundles) that count as a signature. Without `claims`, a plain cosign signature by the trust's signer counts besides them, whatever the list says, and `[]` means plain cosign signatures only; with `claims`, only the provenance types `https://slsa.dev/provenance/v1` and `https://slsa.dev/provenance/v0.2` |
+| `images.signatures.trusts[].no_log` | boolean | `false` | Admits bundles without a transparency log entry (ADR-040), under GitHub's root only ([`sigstore-trust.md`](sigstore-trust.md)) |
+| `images.signatures.trusts[].identities[].issuer` | text | required | The OIDC issuer, exactly |
+| `images.signatures.trusts[].identities[].email` | text | one of three | The signer's email address, exactly |
+| `images.signatures.trusts[].identities[].uri` | text | one of three | The signer's URI, exactly: for GitHub Actions the workflow file and its ref |
+| `images.signatures.trusts[].identities[].uri_prefix` | prefix | one of three | Every URI below it; it ends in `/` |
+| `images.signatures.trusts[].claims.builder_id` | text | none | What an SLSA provenance must say (ADR-031, ADR-036): its builder. A `claims` table, even with one key, is how a trust requires provenance: plain cosign signatures no longer count, and `predicate_types` lists the provenance types and nothing else |
+| `images.signatures.trusts[].claims.repository` | text | none | Its source repository, or `repository_prefix` |
+| `images.signatures.trusts[].claims.ref` | text | none | Its ref, or `ref_prefix` |
+| `images.signatures.trusts[].claims.materials` | array of tables | none | Dependencies it lists, each with `uri`, `algorithm` and `digest` (lower-case hex) |
+| `images.signatures.trusts[].certificate_claims.repository` | text | none | What the signing certificate of a GitHub workflow must say (ADR-034): the repository the run belongs to, or `repository_prefix` |
+| `images.signatures.trusts[].certificate_claims.ref` | text | none | The run's ref, or `ref_prefix` |
+| `images.signatures.trusts[].certificate_claims.repository_id` | digits | none | The repository's numeric ID, which a rename does not change |
+| `images.signatures.trusts[].certificate_claims.workflow_path` | path | none | The workflow file, relative to the repository |
+| `images.signatures.trusts[].certificate_claims.triggers` | array of events | required in `certificate_claims` | The events that may have started the run, such as `"push"` |
+| `images.signatures.trusts[].certificate_claims.statement_agreement` | boolean | `false` | The provenance and the certificate must name the same workflow, repository, commit and ref. Needs `claims` |
+
+The key files and the trusted roots are held to the rules of this file:
+owned by root or the user `boneli` runs as, writable by nobody else, no
+symlink, below directories nobody else can change. They are read at every
+start of `check` and `run`, before anything is made. One that is missing
+or does not read ends the program with 2, and so does a rule that cannot
+be built; `boneli` never goes on without the check. `trust refresh` does
+not read them, so it can make the trusted root the first time.
+
+There is no key for registry credentials yet.
+
 ## The log
 
 Standard error gets one JSON object per line; a command's result goes to
@@ -242,6 +383,7 @@ is not, and a backslash in a path as two.
 | `playbook.loaded` | `stage`, `id`, `version` | One per playbook loaded, never a text ([`playbooks.md`](playbooks.md)) |
 | `playbooks.error` | `dir`, `error` | One per problem of the playbook directory |
 | `sandbox.selected` | `adapter` | Before any work |
+| `images.policy` | `registries`, `default_registry`, `default` (`off`, `required`), `required_rules`, `off_rules`, `agent_exemptions` | The image policy this start pulls under, its keys and trusted roots read |
 | `sandbox.overridden` | `adapter`, `detail` | One per host check that did not hold and an override let through |
 | `sandbox.layer_disk` | `at` (`start`, `seal`, `end`), `bytes` (`budget`, `kept`, `sealing`, `removing`) | The disk of the sealed layers (ADR-073) |
 | `work.stale_removed` | `path` | A dead process's directory is gone, its pods ended first |

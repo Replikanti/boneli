@@ -72,11 +72,14 @@ carries an ACL (`system.posix_acl_access` or
 `system.nfs4_acl` or `system.cifs_acl`) is refused in either layout,
 since an ACL can let another user read the texts behind modes 0750 and
 0640, and so is one on a network, FUSE, cluster or stacking file system
-or a hypervisor's shared folder (the 27 types of
+or a hypervisor's shared folder (the 28 types of
 `boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS`, among them NFS, SMB/CIFS,
-FUSE, 9p, Ceph, OrangeFS, GFS2, vboxsf, overlayfs and eCryptfs), whose
-server, daemon or lower file system decides who reads it whatever the
-mode bits say: keep the playbooks on a local file system. The first entry that breaks a rule is named.
+FUSE, 9p, Ceph, OrangeFS, GFS2, vboxsf, overlayfs, eCryptfs and
+shiftfs), whose server, daemon or lower file system decides who reads it
+whatever the mode bits say: keep the playbooks on a local file system.
+The type is told by `fstatfs` and by the name the mount has in
+`/proc/self/mountinfo`, since shiftfs can show the type of the file system
+below it (ADR-110 D8). The first entry that breaks a rule is named.
 
 Or owned by the runner's user, here `boneli`, which may then edit them:
 

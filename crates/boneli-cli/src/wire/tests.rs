@@ -414,3 +414,124 @@ fn exit_is_zero_only_for_a_stored_run_that_held() {
     };
     assert_eq!(exit_code(&failed, Some(&stored)), EXIT_FAILED);
 }
+
+/// The pulls of a run beside the replica's own: the first container's
+/// image, the one the binary is sealed on, and the database's. Both go
+/// through the store the start opened, so the file's policy refuses an
+/// image nobody signed, and no layer is asked for.
+#[test]
+fn every_pull_of_a_run_is_under_the_policy() {
+    use crate::images::tests::{FakeRegistry, HUB, all_required, key, started};
+
+    const REPOSITORY: &str = "library/node";
+    for (required, pulls) in [(true, false), (false, true)] {
+        let scratch = Scratch::new();
+        let images = if required {
+            all_required(&key(&scratch))
+        } else {
+            String::new()
+        };
+        let registry = FakeRegistry::default();
+        let pushed = registry.unsigned(HUB, REPOSITORY, "linux/amd64");
+        let runtime = started(&scratch, &images, &registry);
+        let image = ImageRef {
+            name: String::from(REPOSITORY),
+            digest: pushed.digest,
+            platform: String::from("linux/amd64"),
+            origin: ImageOrigin::Operator,
+        };
+        let root = GitRoot::new(scratch.path().join("git"), &Lines::log().0);
+        let host = CliHost {
+            images: &runtime.images,
+            first: &image,
+            user: 999,
+            binary: Path::new("/no/binary"),
+            pin: pin_of(b""),
+            sealed: Cell::new(false),
+            rootfs: RefCell::new(None),
+            disk: &runtime.disk,
+            git_root: &root,
+        };
+        let first = host.first_rootfs();
+        assert_eq!(first.is_ok(), pulls, "{first:?}");
+        let plan = DataPlan {
+            container: ContainerName::parse("db").expect("a name"),
+            image: image.clone(),
+            environment: Vec::new(),
+            maintenance_database: String::from("postgres"),
+            prefix: String::from("boneli_c1"),
+        };
+        let sandbox: Arc<dyn Sandbox> = Arc::new(boneli_memory::MemorySandbox::new(Vec::new()));
+        let data = data_factory(sandbox, Arc::clone(&runtime.images))(&plan);
+        assert_eq!(data.is_ok(), pulls);
+        assert_eq!(registry.asked_for(&pushed.layer), pulls);
+        if let (Err(first), Err(data)) = (first, data) {
+            assert!(
+                first.starts_with("the first container's image: "),
+                "{first}"
+            );
+            assert!(data.starts_with("the database image: "), "{data}");
+            for why in [first, data] {
+                assert!(why.contains("signature"), "{why}");
+            }
+        }
+    }
+}
+
+/// The whole of `boneli run` from its files: a policy that asks everyone
+/// for a signature ends it at its first pull, with no layer asked for, no
+/// pod and no file of the base.
+#[test]
+fn run_refuses_an_unsigned_image() {
+    use crate::images::tests::{FakeRegistry, HUB, all_required, config_text, key, memory};
+
+    let scratch = Scratch::new();
+    let platform = host_platform().expect("a platform");
+    let registry = FakeRegistry::default();
+    let pushed = registry.unsigned(HUB, "library/node", platform);
+    let playbooks = crate::playbooks::tests::four();
+    let binary = write(&scratch, "claude", b"#!/bin/sh\n");
+    let token = write(&scratch, "token", &[b'a'; 128]);
+    let mut text = config_text(&scratch, &all_required(&key(&scratch)));
+    text += &format!(
+        "[agent.claude_code]\nbinary = \"{}\"\ntoken_file = \"{}\"\nplaybooks = \"{}\"\n\
+         model = \"haiku\"\nmax_turns = 1\nmax_job_cost_micro_usd = 1\n",
+        binary.display(),
+        token.display(),
+        playbooks.path().display()
+    );
+    for job in ["triage", "reproduction", "root_cause", "fix"] {
+        text += &format!("[agent.claude_code.limits.{job}]\nwall_ms = 1000\noutput_bytes = 1000\n");
+    }
+    let replica = String::from_utf8(documenso()).expect("UTF-8");
+    let node = replica_inputs(&write(&scratch, "r", replica.as_bytes()), platform)
+        .expect("the replica")
+        .3
+        .1;
+    let replica = replica.replace(&node.digest, &pushed.digest);
+    let files = Files {
+        config: &write(&scratch, "boneli.toml", text.as_bytes()),
+        replica: &write(&scratch, "replica.toml", replica.as_bytes()),
+        ticket: &write(
+            &scratch,
+            "ticket.toml",
+            b"source = \"github\"\nkey = \"o/r#1\"\ntitle = \"t\"\nbody = \"b\"\n",
+        ),
+    };
+    let seams = Seams {
+        pin: pin_of(b"#!/bin/sh\n"),
+        images_dial: Some(registry.dial()),
+        ..Seams::production().expect("a pin for this host")
+    };
+    let (log, lines) = Lines::log();
+    let mut out = Vec::new();
+    let code = with(&files, &[("linux", memory)], seams, &mut out, &log);
+    let said = format!("{:?}\n{}", lines.objects(), String::from_utf8_lossy(&out));
+    assert_eq!(code, EXIT_FAILED, "{said}");
+    assert!(said.contains("the first container's image: "), "{said}");
+    assert!(said.contains("signature"), "{said}");
+    assert!(!registry.seen().is_empty());
+    assert!(!registry.asked_for(&pushed.layer), "a layer request");
+    let stages = lines.events().iter().filter(|e| *e == "run.stage").count();
+    assert_eq!(stages, 1, "{said}");
+}
