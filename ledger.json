@@ -667,8 +667,8 @@
    "state": "implementing",
    "owner": "cd2ea30c",
    "pr": 369,
-   "note": "PR 5 #369 merged; live M0 held (2 of 3 runs, 29,637 uUSD total); docs PR #399 accepts ADR-106; PR 6 image policy next",
-   "updated_at": "2026-12-20T18:28:01+00:00",
+   "note": "PR 5 #369 + docs #399 merged, ADR-106 accepted; PR 6 image policy in implementation; then PR 7 release",
+   "updated_at": "2026-12-20T18:51:42+00:00",
    "priority": "P1",
    "size": "large",
    "deps": [
@@ -4206,14 +4206,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T16:32:38+00:00",
-   "issue": 375,
-   "from": "blocked",
-   "to": "ready",
-   "by": "sync",
-   "note": null
-  },
-  {
    "at": "2026-12-19T16:32:46+00:00",
    "issue": 375,
    "from": "ready",
@@ -4604,6 +4596,14 @@
    "to": "stopped",
    "by": "9d5873ef",
    "note": "scout NO-GO: one sighting (1/82 arm64, 0/83 x86_64); likely cause Twenty's 10 s esbuild limit; decision: note in twenty.toml and close, or wait"
+  },
+  {
+   "at": "2026-12-20T18:51:42+00:00",
+   "issue": 32,
+   "from": "implementing",
+   "to": "implementing",
+   "by": "cd2ea30c",
+   "note": "PR 5 #369 + docs #399 merged, ADR-106 accepted; PR 6 image policy in implementation; then PR 7 release"
   }
  ],
  "open": [
@@ -4641,7 +4641,7 @@
   398
  ],
  "xopen": [],
- "updated_at": "2026-12-20T18:33:23+00:00",
+ "updated_at": "2026-12-20T18:51:42+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
