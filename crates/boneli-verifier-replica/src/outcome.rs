@@ -63,8 +63,10 @@
 //! `FailedOnAssertion` and [`agree`] case by case is the fix judged;
 //! otherwise it is `Unknown`, so an environment fault on one base run (a
 //! refused connection that reads as a plain `Error`) is never read as a
-//! fixed bug. A fix with no change outside the test's path fixed nothing
-//! and is `FailedOnAssertion` without a run; otherwise A and A' are each
+//! fixed bug. A fix that changes no code file outside the test's path
+//! (ADR-108, D2: none whose name ends with one of the module extensions)
+//! fixed nothing a module could and is `FailedOnAssertion` without a run;
+//! otherwise A and A' are each
 //! judged against C and must give the same status and agree, else
 //! `Unknown`, so one lucky run of an intermittent test is no fix.
 //!
@@ -74,6 +76,17 @@
 //! ([`reproduces_alike`]) and A2 on base plus the fix must pass alike A
 //! against C ([`passes_alike`]), else `Unknown`. [`fix_status`] itself
 //! stays ADR-065's two-pod rule.
+//!
+//! [`without_code_status`] is what that `Passed` becomes for a fix that
+//! changes both a code file and another file (ADR-108, D3): the file runs
+//! twice in pod D, F's tree with the fix's code put back to the base's
+//! bytes, judged on the reproduction's cases alone, those R failed. Both
+//! runs must show each of them not passing, and alike. A pass of one
+//! there means the fix's other files alone pass it on the base's code,
+//! the shape of an expected value planted in a snapshot, a fixture or a
+//! marker, and the fix is `FailedOnAssertion`; anything else is
+//! `Unknown`. The file's other cases do not count: the base's code meets
+//! the fix's data in them, which an honest fix may change.
 
 use boneli_app::{CaseFailure, CaseOutcome, FailureKind, RelativePath, TestCase, TestReport};
 use boneli_domain::TestStatus;
@@ -695,9 +708,11 @@ pub fn agree(r: &TestReport, c: &TestReport) -> bool {
 /// (ADR-065, D7).
 #[derive(Clone, Copy, Debug)]
 pub enum FixRuns<'a> {
-    /// The fix changes no path but the test's: nothing it holds can fix
-    /// the bug R and C showed, so the file is not run.
-    TestOnly,
+    /// The fix changes no code file outside the test's path, a fix that
+    /// changes nothing but the test included (ADR-108, D2): nothing it
+    /// holds can fix the bug R and C showed in a module, so the file is
+    /// not run.
+    NoCodeChange,
     /// The fix holds no regular file at the test's path: the file is not
     /// run.
     NotHeld,
@@ -709,7 +724,8 @@ pub enum FixRuns<'a> {
 /// reproduction file `file`: `r` and `c` on base plus the test, one after
 /// the other in one pod, and what ran on base plus the fix. `Unknown`
 /// unless both base runs map to `FailedOnAssertion` and [`agree`]; then
-/// `FailedOnAssertion` for a fix that changes nothing but the test,
+/// `FailedOnAssertion` for a fix that changes no code file outside the
+/// test (ADR-108, D2),
 /// `Unknown` when the fix holds no test file, and for A and A' their
 /// common status against `c` by [`file_status_against`] when they agree,
 /// else `Unknown`. So a case that vanishes with the fix is never a pass,
@@ -726,7 +742,7 @@ pub fn fix_status(
         return TestStatus::Unknown;
     }
     match fix {
-        FixRuns::TestOnly => TestStatus::FailedOnAssertion,
+        FixRuns::NoCodeChange => TestStatus::FailedOnAssertion,
         FixRuns::NotHeld => TestStatus::Unknown,
         FixRuns::Ran(a, again) => {
             let first = file_status_against(a, c, file);
@@ -787,4 +803,89 @@ pub fn later_status(
         }
         Later::Base(_) | Later::Both(..) => TestStatus::Unknown,
     }
+}
+
+/// The fix gate's `reproduction_test` once [`later_status`] gave `Passed`
+/// for a fix that changes a code file and another file (ADR-108, D3),
+/// from D and D', the two runs of the reproduction file in pod D, F's tree
+/// with the fix's code put back, judged on the reproduction's cases alone:
+/// the names (suite, file, name) under which `r` failed a case, which A
+/// passed. The file's other names do not count, since the base's code may
+/// meet the fix's data in them as it likes. D and D' must show those names'
+/// cases alike (outcome and how a failure ended, as [`agree`] compares),
+/// else `Unknown`. A name may also hold cases `r` passed (`it.each`
+/// without a placeholder), so each name is counted against `r` (review
+/// run 2, finding 1): `FailedOnAssertion` when D passed more of its cases
+/// than `r` did, since the fix's other files pass one on the base's code;
+/// `Passed` when D reports each name as often as `r` does, at least as
+/// many of them failed (a failure of any kind or an `<error>`) as in `r`,
+/// and both runs ended with a non-zero exit code of their one suite; else
+/// `Unknown`, so a D whose runs do not show the reproduction's cases
+/// failing never passes the fix.
+pub fn without_code_status(r: &TestReport, d: &TestReport, again: &TestReport) -> TestStatus {
+    let base = classified(r);
+    let reproduction: Vec<(&str, &str, &str)> = base
+        .iter()
+        .filter(|case| matches!(case.3, Class::Failed(_)))
+        .map(|&(suite, file, name, _)| (suite, file, name))
+        .collect();
+    let (first, second) = (
+        reproduction_cases(d, &reproduction),
+        reproduction_cases(again, &reproduction),
+    );
+    if first != second {
+        return TestStatus::Unknown;
+    }
+    let counts: Vec<(Counts, Counts)> = reproduction
+        .iter()
+        .map(|key| (counts(&base, key), counts(&first, key)))
+        .collect();
+    if counts.iter().any(|(r, d)| d.passed > r.passed) {
+        return TestStatus::FailedOnAssertion;
+    }
+    let ended = |report: &TestReport| matches!(report.runs.as_slice(), [run] if matches!(run.status, ExitStatus::Code(code) if code != 0));
+    let shown = counts
+        .iter()
+        .all(|(r, d)| d.total == r.total && d.failed >= r.failed);
+    if !reproduction.is_empty() && shown && ended(d) && ended(again) {
+        TestStatus::Passed
+    } else {
+        TestStatus::Unknown
+    }
+}
+
+/// How many cases one name holds, how many of them passed and how many
+/// failed (`Failed` or `Errored`).
+struct Counts {
+    total: usize,
+    passed: usize,
+    failed: usize,
+}
+
+/// The [`Counts`] of `key` among `cases`.
+fn counts(cases: &[(&str, &str, &str, Class)], key: &(&str, &str, &str)) -> Counts {
+    let of_key = || {
+        cases
+            .iter()
+            .filter(move |&&(suite, file, name, _)| (suite, file, name) == *key)
+    };
+    Counts {
+        total: of_key().count(),
+        passed: of_key().filter(|case| case.3 == Class::Passed).count(),
+        failed: of_key()
+            .filter(|case| matches!(case.3, Class::Failed(_) | Class::Errored))
+            .count(),
+    }
+}
+
+/// The cases of `report` whose names are among `reproduction`, as
+/// [`classified`] gives them, in its order.
+fn reproduction_cases<'a>(
+    report: &'a TestReport,
+    reproduction: &[(&str, &str, &str)],
+) -> Vec<(&'a str, &'a str, &'a str, Class)> {
+    classified(report)
+        .into_iter()
+        .filter(|&(suite, file, name, _)| reproduction.contains(&(suite, file, name)))
+        .collect()
 }
