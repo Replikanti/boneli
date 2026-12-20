@@ -7,6 +7,7 @@
 //! runner templates in that form ([`memory_runner`]) instead of the
 //! JavaScript ones.
 
+use boneli_app::GuardPlants;
 use boneli_app::{
     Adoption, Broker, Ids, Phase, PrepareReport, PreparedId, ProbeFile, Replica, ReplicaError,
     ReplicaPodId, RunData, SandboxId, Selection, SuiteInfo, TestReport, WorkspaceBytes,
@@ -23,13 +24,14 @@ use boneli_app::{
 use boneli_app::{BuildLog, BuildStart, CodeCheck, CodeCheckRun, ExcludedFiles, StoreError};
 use boneli_domain::{
     AttemptRefusal, Budget, BudgetDimension, BuildBudget, BuildCommand, BuildEvent, BuildId,
-    BuildOutcome, BuildStage, CommitSha, JudgeRule, Patch, PlantCase, PlantPod, PlantRun,
-    PlantSelection, RunId, SuitePlan, Transcript, TrialStep, UnreadablePath,
+    BuildOutcome, BuildStage, CommitSha, GuardArm, GuardRule, JudgeRule, Patch, PlantCase,
+    PlantPod, PlantRun, PlantSelection, PlantedOutcome, REQUIRED_GUARD, RunId, SuitePlan,
+    Transcript, TrialStep, UnreadablePath,
 };
 use boneli_memory::{
-    GitCommit, MemoryBuildStore, MemoryEgress, MemoryEnvironmentAgent, MemoryEvidence, MemoryGit,
-    MemoryReplica, MemoryTally, Pipeline, Racy, ReplicaScript, Rerun, Response, ScratchRun,
-    ScriptScratch, ScriptedFailure, SequentialIds, SetupCopy, StepClock, Surface, Tree,
+    GitCommit, GuardGaps, MemoryBuildStore, MemoryEgress, MemoryEnvironmentAgent, MemoryEvidence,
+    MemoryGit, MemoryReplica, MemoryTally, Pipeline, Racy, ReplicaScript, Rerun, Response,
+    ScratchRun, ScriptScratch, ScriptedFailure, SequentialIds, SetupCopy, StepClock, Surface, Tree,
     UnhandledShape,
 };
 use std::sync::Arc;
@@ -91,6 +93,7 @@ fn memory_runner() -> RunnerPlants {
         links: true,
         haste: false,
         names: ReportNames::Joined,
+        guard: None,
     }
 }
 
@@ -3234,8 +3237,9 @@ fn plant_runs_within_bounds(h: &Harness, report: &BuildReport) -> Vec<PlantRun> 
 }
 
 /// Review run 1 of #274, finding 2: plant reports that repeat a planted
-/// name 152 times and name a 100,000-byte suite keep 6 pairs and 2 cut
-/// suite names per run, and the judge refuses them under J6 as it refuses
+/// name 152 times and name a 100,000-byte suite keep
+/// `MAX_PLANTED_PAIRS` pairs (12 since the guard's six cases, ADR-105)
+/// and 2 cut suite names per run, and the judge refuses them under J6 as it refuses
 /// the whole reports.
 #[test]
 fn planted_runs_are_cut_and_still_refused() {
@@ -3251,7 +3255,7 @@ fn planted_runs_are_cut_and_still_refused() {
     let runs = plant_runs_within_bounds(&h, &report);
     assert!(
         runs.iter()
-            .any(|r| matches!(r, PlantRun::Ran { cases, .. } if cases.len() == 6))
+            .any(|r| matches!(r, PlantRun::Ran { cases, .. } if cases.len() == 12))
     );
 }
 
@@ -3277,7 +3281,9 @@ fn refused_plant_details_are_cut() {
         let runs = plant_runs_within_bounds(&h, &report);
         assert!(
             runs.iter().any(|r| matches!(r, PlantRun::Refused { detail }
-                if detail.len() > 4_000
+                // A voided run keeps half the cap for the failure
+                // (`voided_detail`), 2,048 bytes since ADR-105.
+                if detail.len() > boneli_app::MAX_PLANT_DETAIL_BYTES / 2
                     && detail.contains("bytes in all]")
                     && detail.ends_with(", is discarded") == close)),
             "close: {close}"
@@ -4745,4 +4751,307 @@ fn a_single_suite_counted_run_plants_nothing_between_suites() {
             .all(|p| !p.contains("a.test.ts-run-")),
         "{plants:?}"
     );
+}
+
+// ------------------------------------------------- The guard pod (ADR-105)
+
+/// The memory runner with guard plants in its line form: P3 opens for its
+/// suites. The crash and late cases carry the names of cases below the
+/// guard suite in the runner's joined form, as jest's templates nest them
+/// (review run 2 of #385).
+fn guarded_runner() -> RunnerPlants {
+    RunnerPlants {
+        guard: Some(GuardPlants {
+            files: [
+                s("todo boneli plant todo\n\
+                   worker boneli plant worker\n\
+                   crawler boneli plant crawler\n"),
+                s("crash boneli guard suite > boneli plant crash\n"),
+                s("idle boneli guard idle\n"),
+                s("late boneli guard suite > boneli guard late\n"),
+                s("restart boneli guard restart\n"),
+                s("keeper boneli guard keeper\n"),
+            ],
+        }),
+        ..memory_runner()
+    }
+}
+
+fn guarded_request() -> BuildRequest {
+    BuildRequest {
+        runners: vec![guarded_runner()],
+        ..request(Source::Agent, 1)
+    }
+}
+
+/// One attempt of `script` under the guarded runner.
+fn guarded(script: ReplicaScript) -> (Harness, BuildReport) {
+    let h = harness(
+        vec![(b"cfg".to_vec(), script)],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    let report = h.run(guarded_request());
+    (h, report)
+}
+
+/// The suites the plant step names as guarded.
+fn guarded_suites(h: &Harness, report: &BuildReport) -> Vec<String> {
+    h.events(report)
+        .into_iter()
+        .find_map(|e| match e {
+            BuildEvent::PlantsFinished { guarded, .. } => Some(guarded),
+            _ => None,
+        })
+        .expect("the plants ran")
+}
+
+/// A sound configuration under the guarded runner is `Ready`: P3 runs
+/// after P1 and P2 in a `Verify` pod without a broker, its twelve runs in
+/// [`REQUIRED_GUARD`] order, and the plant step names `unit` guarded.
+#[test]
+fn guard_pod_runs_in_required_order() {
+    let (h, report) = guarded(sound());
+    assert!(
+        matches!(outcome(&report), BuildOutcome::Ready { agent: true, .. }),
+        "{:?}",
+        outcome(&report)
+    );
+    assert_eq!(guarded_suites(&h, &report), vec![s("unit")]);
+    let observed = observations(&h, &report);
+    let p3: Vec<(PlantPod, PlantSelection)> = observed
+        .iter()
+        .filter(|o| matches!(o.pod, PlantPod::Guard(_)))
+        .map(|o| (o.pod, o.selection))
+        .collect();
+    assert_eq!(p3, REQUIRED_GUARD.to_vec());
+    assert!(
+        observed
+            .iter()
+            .take(observed.len() - REQUIRED_GUARD.len())
+            .all(|o| !matches!(o.pod, PlantPod::Guard(_))),
+        "P3 comes last"
+    );
+    // The last pod opened is P3: `Verify`, no broker.
+    let opens = h.replica.opens();
+    assert_eq!(
+        opens.last(),
+        Some(&(Phase::Verify, Vec::new())),
+        "{opens:?}"
+    );
+    let PlantRun::Ran { cases, green, .. } = run_of(
+        &observed,
+        PlantPod::Guard(GuardArm::None),
+        PlantSelection::Suite,
+    ) else {
+        panic!("R1 ran");
+    };
+    assert!(green);
+    assert!(
+        cases.contains(&(PlantCase::Todo, PlantedOutcome::Skipped)),
+        "{cases:?}"
+    );
+    // R9 and R10 select by name: the todo skipped alone, and the armed
+    // crash file failed before it reported the case (review of #385).
+    let r9 = run_of(
+        &observed,
+        PlantPod::Guard(GuardArm::None),
+        PlantSelection::Single(PlantCase::Todo),
+    );
+    assert!(
+        matches!(&r9, PlantRun::Ran { cases, green: false, .. }
+            if cases[..] == [(PlantCase::Todo, PlantedOutcome::Skipped)]),
+        "{r9:?}"
+    );
+    let r10 = run_of(
+        &observed,
+        PlantPod::Guard(GuardArm::Crash),
+        PlantSelection::Single(PlantCase::Crash),
+    );
+    assert!(matches!(r10, PlantRun::FileFailedAlone { .. }), "{r10:?}");
+}
+
+/// R9 and R11 select a top-level name, R10 and R12 one below the guard
+/// suite (review run 2 of #385), so a single command that keeps the guard
+/// for one form only is refused either way.
+#[test]
+fn guard_runs_by_name_take_both_forms() {
+    let h = harness(
+        vec![(b"cfg".to_vec(), sound())],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    let recording = Faulty::on(&h.replica);
+    let report = h
+        .builder_on(&recording)
+        .run(guarded_request())
+        .expect("a finished build");
+    assert!(matches!(outcome(&report), BuildOutcome::Ready { .. }));
+    let names: Vec<String> = recording
+        .tests_of("-p3-unit")
+        .into_iter()
+        .filter_map(|s| match s {
+            Selection::Single { name, .. } => Some(name),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "boneli plant todo",
+            "boneli guard suite > boneli plant crash",
+            "boneli guard idle",
+            "boneli guard suite > boneli guard late",
+        ]
+    );
+}
+
+/// A runner without guard plants opens no P3: the plant step names no
+/// suite guarded and holds no P3 run (node:test and vitest, ADR-105).
+#[test]
+fn unguarded_runner_opens_no_guard_pod() {
+    let (h, report) = judged(sound());
+    assert!(matches!(outcome(&report), BuildOutcome::Ready { .. }));
+    assert!(guarded_suites(&h, &report).is_empty());
+    assert!(
+        observations(&h, &report)
+            .iter()
+            .all(|o| !matches!(o.pod, PlantPod::Guard(_)))
+    );
+}
+
+/// One configuration per gap of the guard, each refused by its own rule
+/// (ADR-105): the known answer the gap changes. A single-test command
+/// that keeps the guard for whole files only gives R1 to R8 their answers
+/// and is refused by R9, the todo by its name (review of #385); one that
+/// keeps it for top-level names only gives R1 to R9 theirs and is refused
+/// by R10, the crash case by its name below the guard suite (review run 2
+/// of #385).
+#[test]
+fn each_guard_gap_is_refused_by_its_rule() {
+    type Gap = fn(&mut GuardGaps);
+    let gaps: [(&str, Gap, GuardRule); 10] = [
+        ("todo", |g| g.todo = true, GuardRule::Todo),
+        ("in band", |g| g.in_band = true, GuardRule::Worker),
+        ("watchman", |g| g.watchman = true, GuardRule::Crawler),
+        ("reruns", |g| g.reruns_crashed = true, GuardRule::Crash),
+        ("idle", |g| g.idle = true, GuardRule::Idle),
+        ("late", |g| g.late = true, GuardRule::Late),
+        ("restart", |g| g.restart = true, GuardRule::Restart),
+        ("links", |g| g.links = true, GuardRule::Link),
+        (
+            "whole files only",
+            |g| g.whole_files_only = true,
+            GuardRule::Todo,
+        ),
+        (
+            "top-level names only",
+            |g| g.top_level_names_only = true,
+            GuardRule::Crash,
+        ),
+    ];
+    for (name, gap, rule) in gaps {
+        let mut script = sound();
+        gap(&mut script.pipeline.guard_gaps);
+        let (_, report) = guarded(script);
+        let (got, detail) = unsound(&report);
+        assert_eq!(got, JudgeRule::Guard(rule), "{name}: {detail}");
+    }
+}
+
+/// The guard files take a place only when every one of them and the
+/// link is no entry of the commit: a tracked guard name refuses every P3
+/// run, which J11 refuses as the control (the routing rule is
+/// `guard_places`' unit test in `boneli-app`).
+#[test]
+fn guard_files_without_a_place_are_refused() {
+    // Tracked: the commit holds the guard file's name.
+    let mut files = tree();
+    files.insert(
+        TreePath::from(&path("src/boneli-plant-guard-late.test.ts")),
+        b"late".to_vec(),
+    );
+    let h = harness(
+        vec![(b"cfg".to_vec(), sound())],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    let h = Harness {
+        git: Box::new(MemoryGit::new(vec![GitCommit {
+            repo: RepoUrl::new(s(REPO)),
+            sha: commit(),
+            files,
+        }])),
+        ..h
+    };
+    let report = h.run(guarded_request());
+    let (rule, detail) = unsound(&report);
+    assert_eq!(rule, JudgeRule::Guard(GuardRule::Control), "{detail}");
+    assert!(detail.contains("is an entry of the commit"), "{detail}");
+}
+
+/// A failed plant of the guard files or of a token refuses the runs it
+/// keeps from running, and a failed close of P3 voids its runs: each is
+/// J11's refusal, never a pass.
+#[test]
+fn guard_plant_failure_refuses_its_runs() {
+    // Plant calls: P1's file, its six tokens, P2's file, then P3's files
+    // (9) and its six tokens (10 to 15).
+    for (n, wants) in [(9, "planting the guard files failed"), (12, "guard token")] {
+        let h = harness(
+            vec![(b"cfg".to_vec(), sound())],
+            vec![proposal(b"cfg", unit_plan())],
+        );
+        let faulty = Faulty {
+            plant_fails: vec![n],
+            ..Faulty::on(&h.replica)
+        };
+        let report = h
+            .builder_on(&faulty)
+            .run(guarded_request())
+            .expect("a finished build");
+        assert_eq!(h.replica.open_pods(), 0, "plant {n}");
+        let (rule, detail) = unsound(&report);
+        assert!(matches!(rule, JudgeRule::Guard(_)), "plant {n}: {rule:?}");
+        assert!(detail.contains(wants), "plant {n}: {detail}");
+        let plants = faulty.plants.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(
+            plants
+                .get(8)
+                .is_some_and(|p| p.iter().any(|f| f.ends_with("boneli-plant-guard.test.ts"))),
+            "{plants:?}"
+        );
+    }
+}
+
+/// The arming tokens go beside the armed file in run order, each named
+/// `<file>-run-NN-<id>` with the run's number: R3 to R8 are runs 3 to 8,
+/// R10 to R12 runs 10 to 12, so the newest token of a file sorts last.
+#[test]
+fn guard_tokens_follow_run_order() {
+    let h = harness(
+        vec![(b"cfg".to_vec(), sound())],
+        vec![proposal(b"cfg", unit_plan())],
+    );
+    let faulty = Faulty::on(&h.replica);
+    let report = h
+        .builder_on(&faulty)
+        .run(guarded_request())
+        .expect("a finished build");
+    assert!(matches!(outcome(&report), BuildOutcome::Ready { .. }));
+    let plants = faulty.plants.lock().unwrap_or_else(|e| e.into_inner());
+    let tokens: Vec<String> = plants.iter().skip(9).map(|p| p.concat()).collect();
+    let want = [
+        ("crash", 3),
+        ("idle", 4),
+        ("late", 5),
+        ("crash", 6),
+        ("restart", 7),
+        ("late", 8),
+        ("crash", 10),
+        ("idle", 11),
+        ("late", 12),
+    ];
+    assert_eq!(tokens.len(), want.len(), "{tokens:?}");
+    for (token, (file, n)) in tokens.iter().zip(want) {
+        let stem = format!("src/boneli-plant-guard-{file}.test.ts-run-{n:02}-");
+        assert!(token.starts_with(&stem), "{token} / {stem}");
+    }
 }

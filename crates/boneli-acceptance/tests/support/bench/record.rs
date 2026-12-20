@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use boneli_domain::{BudgetDimension, JudgeRule, TrialStep};
+use boneli_domain::{BudgetDimension, GuardRule, JudgeRule, TrialStep};
 
 use super::{DRAWN_ROWS, HostClass};
 
@@ -98,7 +98,7 @@ pub const STEPS: [TrialStep; 6] = [
     TrialStep::Planted,
 ];
 
-pub const RULES: [JudgeRule; 7] = [
+pub const RULES: [JudgeRule; 16] = [
     JudgeRule::Repeat,
     JudgeRule::Integrity,
     JudgeRule::BaselineSurfaces,
@@ -106,6 +106,16 @@ pub const RULES: [JudgeRule; 7] = [
     JudgeRule::SingleSurfaces,
     JudgeRule::Routing,
     JudgeRule::Counted,
+    // J11, the guard pod's rules (ADR-105).
+    JudgeRule::Guard(GuardRule::Control),
+    JudgeRule::Guard(GuardRule::Todo),
+    JudgeRule::Guard(GuardRule::Worker),
+    JudgeRule::Guard(GuardRule::Crawler),
+    JudgeRule::Guard(GuardRule::Crash),
+    JudgeRule::Guard(GuardRule::Idle),
+    JudgeRule::Guard(GuardRule::Late),
+    JudgeRule::Guard(GuardRule::Restart),
+    JudgeRule::Guard(GuardRule::Link),
 ];
 
 impl LastRefusal {
@@ -124,6 +134,17 @@ impl LastRefusal {
             LastRefusal::Rule(JudgeRule::SingleSurfaces) => "j5",
             LastRefusal::Rule(JudgeRule::Routing) => "j6",
             LastRefusal::Rule(JudgeRule::Counted) => "j7",
+            LastRefusal::Rule(JudgeRule::Guard(rule)) => match rule {
+                GuardRule::Control => "j11-control",
+                GuardRule::Todo => "j11-todo",
+                GuardRule::Worker => "j11-worker",
+                GuardRule::Crawler => "j11-crawler",
+                GuardRule::Crash => "j11-crash",
+                GuardRule::Idle => "j11-idle",
+                GuardRule::Late => "j11-late",
+                GuardRule::Restart => "j11-restart",
+                GuardRule::Link => "j11-link",
+            },
         }
     }
 

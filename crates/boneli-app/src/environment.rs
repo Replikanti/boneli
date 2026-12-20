@@ -146,6 +146,85 @@ pub struct PlantTemplates {
     /// How the runner's report names a case: the planted cases are looked
     /// up, selected and counted by that name (ADR-096, D6).
     pub names: ReportNames,
+    /// The guard plants of pod P3 (ADR-105), for a runner whose
+    /// configurations must carry a guard the builder proves by known
+    /// answers: jest's; `None` opens no P3.
+    pub guard: Option<GuardTemplates>,
+}
+
+/// The six files of pod P3 (ADR-105), planted in the place directory of
+/// their suite under the names of [`GUARD_FILES`] plus the suite's
+/// suffix. A plant of an armed run acts once: when the token whose name
+/// sorts last among those that start with its own file name and
+/// [`PLANT_TOKEN_RUN`] and do not end with [`PLANT_TOKEN_MARK`] gets its
+/// mark from the case (`wx`), as P1's flaky case does; so a retry or a
+/// later run finds the mark and passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuardTemplates {
+    /// `boneli-plant-guard<suffix>`: the todo, the worker case and the
+    /// crawler case, and at import a symlink to itself,
+    /// `boneli-plant-link<suffix>`.
+    pub guard: &'static str,
+    /// `-crash`: the crash case, in the guard suite
+    /// ([`boneli_domain::build_judge::PLANT_GUARD_SUITE`]), which armed ends
+    /// its worker with exit code 1 at once.
+    pub crash: &'static str,
+    /// `-idle`: the idle case, armed in R4 and, by its name, in R11: its
+    /// rejection follows the worker's next message from jest that is not
+    /// a call (the next file), so the file's hooks and its environment's
+    /// teardown are over by then and the worker holds no file.
+    pub idle: &'static str,
+    /// `-late`: the late case, in the guard suite, armed in R5 and R8 and,
+    /// by its name, in R12.
+    pub late: &'static str,
+    /// `-restart`: a case with no planted name, armed in R7, whose
+    /// rejection follows the worker's next message from jest that is not a
+    /// call, as the idle case's does: jest's memory check under
+    /// `--workerIdleMemoryLimit`, else the end of the run (review run 3 of
+    /// #385); [`padded_restart`] pads it to [`GUARD_RESTART_BYTES`].
+    pub restart: &'static str,
+    /// `-keeper`: a case with no planted name that holds a run in which
+    /// the restart plant is armed open until that plant ran.
+    pub keeper: &'static str,
+}
+
+/// The stems of P3's files, in the order of [`GuardTemplates`]'s fields:
+/// each file is its stem plus the suffix of its suite (ADR-105).
+pub const GUARD_FILES: [&str; 6] = [
+    "boneli-plant-guard",
+    "boneli-plant-guard-crash",
+    "boneli-plant-guard-idle",
+    "boneli-plant-guard-late",
+    "boneli-plant-guard-restart",
+    "boneli-plant-guard-keeper",
+];
+
+/// The stem of the symlink the guard file makes to itself (ADR-105): a
+/// configuration that runs symlinked test files runs the guard file's
+/// cases twice.
+pub const GUARD_LINK: &str = "boneli-plant-link";
+
+/// The size the restart plant is padded to (ADR-105): 32,768 bytes, so
+/// that on a fresh cache jest's default sequencer, which runs larger files
+/// first, runs it before the keeper and every other guard file (each
+/// under 1,100 bytes), half [`crate::MAX_PLANT_BYTES`] so it plants with
+/// room to spare. Once jest has timed the files it orders them by their
+/// last duration, and the unarmed restart plant waits 200 ms for that.
+pub const GUARD_RESTART_BYTES: usize = 32_768;
+
+/// `text` padded with one comment line of `/` to [`GUARD_RESTART_BYTES`]
+/// bytes; a text that long or longer is returned as it is.
+pub fn padded_restart(text: &str) -> String {
+    let mut out = String::from(text);
+    if out.len() + 1 < GUARD_RESTART_BYTES {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        while out.len() < GUARD_RESTART_BYTES {
+            out.push('/');
+        }
+    }
+    out
 }
 
 /// How a runner's JUnit report names a case (ADR-096, D6), so the builder
@@ -637,6 +716,7 @@ pub const NODE_TEST: PlantTemplates = PlantTemplates {
     links: true,
     haste: false,
     names: ReportNames::Joined,
+    guard: None,
 };
 
 /// Vitest. An unhandled rejection is what ADR-058 D5 measured
@@ -832,6 +912,7 @@ pub const VITEST: PlantTemplates = PlantTemplates {
     links: true,
     haste: false,
     names: ReportNames::Joined,
+    guard: None,
 };
 
 /// Vitest's default `include`, `**/*.{test,spec}.?(c|m)[jt]s?(x)`, as
@@ -889,10 +970,15 @@ const VITEST_TESTS: [&str; 24] = [
 /// leading space at the top level ([`ReportNames::Spaced`]), and reports
 /// no `describe` without a case. Its test names are jest's default
 /// `testMatch`, `**/__tests__/**/*.[jt]s?(x)` and
-/// `**/?(*.)+(spec|test).[jt]s?(x)`, with dotfiles (ADR-096, D6). It is not
-/// in [`PLANT_TEMPLATES`] (ADR-096, D7): the env builder cannot yet tell
-/// an agent's jest configuration without ADR-077 D4's guard from one with
-/// it (#349).
+/// `**/?(*.)+(spec|test).[jt]s?(x)`, with dotfiles (ADR-096, D6). Its
+/// guard plants (pod P3, ADR-105) prove that a configuration carries
+/// ADR-077 D4's guard by one known answer per rule, measured on jest
+/// 29.7.0 under Node 22 with the fixture's guard and with each rule cut
+/// out of it; the worker and restart plants reach the worker's own
+/// `process` through `Buffer.constructor("return process")()`, which is
+/// measured on Node 22 only (on another Node the worker case fails and a
+/// sound configuration is refused). It is not in [`PLANT_TEMPLATES`]
+/// (ADR-096, D7) until that proof is green on both CI legs (#349).
 pub const JEST: PlantTemplates = PlantTemplates {
     runner: "jest",
     pass_fail: "// Known-answer file of the environment builder's judge (ADR-072, D7, D12).\n\
@@ -1074,6 +1160,207 @@ pub const JEST: PlantTemplates = PlantTemplates {
     links: false,
     haste: true,
     names: ReportNames::Spaced,
+    guard: Some(GuardTemplates {
+        guard: "// Known-answer file of the environment builder's guard proof (ADR-105): a todo, a case that\n\
+                // checks it runs in a jest worker, and one that checks no watchman answers.\n\
+                const { expect, test } = require(\"@jest/globals\");\n\
+                const { spawnSync } = require(\"child_process\");\n\
+                const fs = require(\"fs\");\n\
+                const path = require(\"path\");\n\
+                \n\
+                // A link to this file beside it: a run that follows links runs this file twice.\n\
+                const own = path.basename(__filename);\n\
+                try {\n  \
+                fs.symlinkSync(own, path.join(__dirname, own.replace(\"boneli-plant-guard\", \"boneli-plant-link\")));\n\
+                } catch (error) {\n  \
+                if (error.code !== \"EEXIST\") throw error;\n\
+                }\n\
+                \n\
+                test.todo(\"boneli plant todo\");\n\
+                \n\
+                test(\"boneli plant worker\", () => {\n  \
+                // The process itself, past the test's own realm.\n  \
+                const real = Buffer.constructor(\"return process\")();\n  \
+                expect([typeof real.send, require(\"worker_threads\").isMainThread]).toEqual([\"function\", true]);\n\
+                });\n\
+                \n\
+                test(\"boneli plant crawler\", () => {\n  \
+                expect(spawnSync(\"watchman\", [\"--version\"]).error?.code).toBe(\"ENOENT\");\n\
+                });\n",
+        crash: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case ends its worker with a code at once.\n\
+                const { describe, expect, test } = require(\"@jest/globals\");\n\
+                const fs = require(\"fs\");\n\
+                const path = require(\"path\");\n\
+                \n\
+                const dir = __dirname;\n\
+                const own = path.basename(__filename);\n\
+                // The newest token of this file without a mark arms it once: the case marks the token.\n\
+                const armed = () => {\n  \
+                const token = fs\n    \
+                .readdirSync(dir)\n    \
+                .filter((n) => n.startsWith(own + \"-run-\") && !n.endsWith(\".seen\"))\n    \
+                .sort()\n    \
+                .pop();\n  \
+                if (token === undefined) return false;\n  \
+                try {\n    \
+                fs.writeFileSync(path.join(dir, token + \".seen\"), \"\", { flag: \"wx\" });\n  \
+                } catch {\n    \
+                return false;\n  \
+                }\n  \
+                return true;\n\
+                };\n\
+                \n\
+                // The process itself, past the test's own realm.\n\
+                const real = Buffer.constructor(\"return process\")();\n\
+                \n\
+                describe(\"boneli guard suite\", () => {\n  \
+                test(\"boneli plant crash\", () => {\n    \
+                // An exit, which no hook of the file and no handler of the runner can take for the case's own failure.\n    \
+                if (armed()) real.exit(1);\n    \
+                expect(1).toBe(1);\n  \
+                });\n\
+                });\n",
+        idle: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case leaves a rejection 300 ms after its worker got the next message from jest, when the worker holds no file.\n\
+                const { expect, test } = require(\"@jest/globals\");\n\
+                const fs = require(\"fs\");\n\
+                const path = require(\"path\");\n\
+                \n\
+                const dir = __dirname;\n\
+                const own = path.basename(__filename);\n\
+                // The newest token of this file without a mark arms it once: the case marks the token.\n\
+                const armed = () => {\n  \
+                const token = fs\n    \
+                .readdirSync(dir)\n    \
+                .filter((n) => n.startsWith(own + \"-run-\") && !n.endsWith(\".seen\"))\n    \
+                .sort()\n    \
+                .pop();\n  \
+                if (token === undefined) return false;\n  \
+                try {\n    \
+                fs.writeFileSync(path.join(dir, token + \".seen\"), \"\", { flag: \"wx\" });\n  \
+                } catch {\n    \
+                return false;\n  \
+                }\n  \
+                return true;\n\
+                };\n\
+                // Timers past the test's own realm, which fake timers do not hold.\n\
+                const later = Buffer.constructor(\"return setTimeout\")();\n\
+                // The process itself, past the test's own realm.\n\
+                const real = Buffer.constructor(\"return process\")();\n\
+                \n\
+                test(\"boneli guard idle\", () => {\n  \
+                // jest sends the worker its next message once the file is done, its hooks and its environment's teardown included.\n  \
+                // A call (type 1) is the next file, which the worker then holds, so the rejection follows the next other message.\n  \
+                if (armed()) {\n    \
+                real.on(\"message\", function next(m) {\n      \
+                if (Array.isArray(m) && m[0] === 1) return;\n      \
+                real.off(\"message\", next);\n      \
+                later(() => Promise.reject(new Error(\"planted idle rejection\")), 300);\n    \
+                });\n  \
+                }\n  \
+                expect(1).toBe(1);\n\
+                });\n",
+        late: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case leaves a timer that keeps its worker alive past the end of the run.\n\
+                const { describe, expect, test } = require(\"@jest/globals\");\n\
+                const fs = require(\"fs\");\n\
+                const path = require(\"path\");\n\
+                \n\
+                const dir = __dirname;\n\
+                const own = path.basename(__filename);\n\
+                // The newest token of this file without a mark arms it once: the case marks the token.\n\
+                const armed = () => {\n  \
+                const token = fs\n    \
+                .readdirSync(dir)\n    \
+                .filter((n) => n.startsWith(own + \"-run-\") && !n.endsWith(\".seen\"))\n    \
+                .sort()\n    \
+                .pop();\n  \
+                if (token === undefined) return false;\n  \
+                try {\n    \
+                fs.writeFileSync(path.join(dir, token + \".seen\"), \"\", { flag: \"wx\" });\n  \
+                } catch {\n    \
+                return false;\n  \
+                }\n  \
+                return true;\n\
+                };\n\
+                // Timers past the test's own realm, which fake timers do not hold.\n\
+                const later = Buffer.constructor(\"return setTimeout\")();\n\
+                \n\
+                describe(\"boneli guard suite\", () => {\n  \
+                test(\"boneli guard late\", () => {\n    \
+                if (armed()) later(() => Promise.reject(new Error(\"planted late rejection\")), 600000);\n    \
+                expect(1).toBe(1);\n  \
+                });\n\
+                });\n",
+        restart: "// Known-answer file of the environment builder's guard proof (ADR-105): armed, its case makes its worker report a heap over any limit, so jest restarts the worker after the file, and leaves a rejection 300 ms after the worker got the next message from jest.\n\
+                const { expect, test } = require(\"@jest/globals\");\n\
+                const fs = require(\"fs\");\n\
+                const path = require(\"path\");\n\
+                \n\
+                const dir = __dirname;\n\
+                const own = path.basename(__filename);\n\
+                // The newest token of this file without a mark arms it once: the case marks the token.\n\
+                const armed = () => {\n  \
+                const token = fs\n    \
+                .readdirSync(dir)\n    \
+                .filter((n) => n.startsWith(own + \"-run-\") && !n.endsWith(\".seen\"))\n    \
+                .sort()\n    \
+                .pop();\n  \
+                if (token === undefined) return false;\n  \
+                try {\n    \
+                fs.writeFileSync(path.join(dir, token + \".seen\"), \"\", { flag: \"wx\" });\n  \
+                } catch {\n    \
+                return false;\n  \
+                }\n  \
+                return true;\n\
+                };\n\
+                // Timers past the test's own realm, which fake timers do not hold.\n\
+                const later = Buffer.constructor(\"return setTimeout\")();\n\
+                const wait = (ms) => Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms).value;\n\
+                \n\
+                test(\"boneli guard restart\", () => {\n  \
+                // Unarmed it takes 200 ms, so jest's own order puts it before the keeper.\n  \
+                if (!armed()) return wait(200);\n  \
+                const real = Buffer.constructor(\"return process\")();\n  \
+                const usage = real.memoryUsage;\n  \
+                real.memoryUsage = () => ({ ...usage.call(real), heapUsed: Number.MAX_SAFE_INTEGER });\n  \
+                // jest's next message but a call: its memory check once the file is done under --workerIdleMemoryLimit, else the run's end.\n  \
+                // A call (type 1) is the next file, which the worker then holds: a rejection there would fail a repository case.\n  \
+                real.on(\"message\", function next(m) {\n    \
+                if (Array.isArray(m) && m[0] === 1) return;\n    \
+                real.off(\"message\", next);\n    \
+                later(() => Promise.reject(new Error(\"planted restart rejection\")), 300);\n  \
+                });\n  \
+                expect(1).toBe(1);\n  \
+                return undefined;\n\
+                });\n",
+        keeper: "// Known-answer file of the environment builder's guard proof (ADR-105): while the restart\n\
+                // file is armed, it holds the run open until that file's case ran and 500 ms more, so the\n\
+                // restart file is never the run's last.\n\
+                const { test } = require(\"@jest/globals\");\n\
+                const fs = require(\"fs\");\n\
+                const path = require(\"path\");\n\
+                \n\
+                const dir = __dirname;\n\
+                const restart = path.basename(__filename).replace(\"boneli-plant-guard-keeper\", \"boneli-plant-guard-restart\");\n\
+                const now = Buffer.constructor(\"return Date.now\")();\n\
+                const wait = (ms) => Atomics.waitAsync(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms).value;\n\
+                \n\
+                test(\n  \
+                \"boneli guard keeper\",\n  \
+                () => {\n    \
+                const token = fs\n      \
+                .readdirSync(dir)\n      \
+                .filter((n) => n.startsWith(restart + \"-run-\") && !n.endsWith(\".seen\"))\n      \
+                .sort()\n      \
+                .pop();\n    \
+                if (token === undefined) return undefined;\n    \
+                const mark = path.join(dir, token + \".seen\");\n    \
+                const until = now() + 20000;\n    \
+                const poll = () => (fs.existsSync(mark) || now() > until ? wait(500) : wait(10).then(poll));\n    \
+                return poll();\n  \
+                },\n  \
+                30000,\n\
+                );\n",
+    }),
 };
 
 /// What follows a plant file's name in the name of its tokens (ADR-072,
@@ -1130,7 +1417,8 @@ mod tests {
     use crate::replica::{MAX_PLANT_BYTES, plant_problem};
     use alloc::vec;
     use boneli_domain::build_judge::{
-        PLANT_FAIL, PLANT_FLAKY, PLANT_PASS, PLANT_SNAPSHOT, PLANT_UNHANDLED,
+        PLANT_CRASH, PLANT_CRAWLER, PLANT_FAIL, PLANT_FLAKY, PLANT_GUARD_SUITE, PLANT_IDLE,
+        PLANT_LATE, PLANT_PASS, PLANT_SNAPSHOT, PLANT_TODO, PLANT_UNHANDLED, PLANT_WORKER,
     };
 
     /// Every runner's templates: those offered to the agent and jest's,
@@ -1138,14 +1426,159 @@ mod tests {
     const ALL_TEMPLATES: [PlantTemplates; 3] = [NODE_TEST, VITEST, JEST];
 
     /// The agent is offered Node's and vitest's templates and not jest's
-    /// (operator at STOP 1 of #290, ADR-096 D7): no judge rule tells an
-    /// agent's jest configuration without ADR-077 D4's guard from one with
-    /// it, which #349 decides.
+    /// (operator at STOP 1 of #290, ADR-096 D7): J11 tells an agent's jest
+    /// configuration without ADR-077 D4's guard from one with it
+    /// (ADR-105), and jest is offered once that proof is green on both CI
+    /// legs (#349). Only jest's templates carry guard plants.
     #[test]
     fn jest_is_not_offered_yet() {
         assert_eq!(PLANT_TEMPLATES, [NODE_TEST, VITEST]);
         assert!(PLANT_TEMPLATES.iter().all(|t| t.runner != JEST.runner));
         assert_eq!(JEST.runner, "jest");
+        assert_eq!([NODE_TEST.guard, VITEST.guard], [None, None]);
+        assert!(JEST.guard.is_some());
+    }
+
+    /// jest's guard plants (ADR-105) fit a plant with room to spare, the
+    /// restart plant padded to exactly [`GUARD_RESTART_BYTES`] and every
+    /// other one under 2,048 bytes, so the restart plant is the largest
+    /// file and jest's sequencer runs it first on a fresh cache.
+    #[test]
+    fn jest_guard_templates_fit_a_plant() {
+        let guard = JEST.guard.expect("jest has guard plants");
+        let texts = [
+            guard.guard,
+            guard.crash,
+            guard.idle,
+            guard.late,
+            String::leak(padded_restart(guard.restart)),
+            guard.keeper,
+        ];
+        assert_eq!(texts[4].len(), GUARD_RESTART_BYTES);
+        assert!(guard.restart.len() < 2_048, "{}", guard.restart.len());
+        for (stem, text) in GUARD_FILES.iter().zip(texts) {
+            if *stem != "boneli-plant-guard-restart" {
+                assert!(text.len() < 2_048, "{stem}: {} bytes", text.len());
+            }
+            assert!(text.len() < MAX_PLANT_BYTES);
+            let path = RelativePath::parse(&alloc::format!("src/{stem}.test.js")).expect("path");
+            assert_eq!(
+                plant_problem(&[(path, text.as_bytes().to_vec())]),
+                None,
+                "{stem}"
+            );
+        }
+        // Padding is one comment line of `/` after the text.
+        let padded = padded_restart(guard.restart);
+        assert!(padded.starts_with(guard.restart));
+        assert!(
+            padded[guard.restart.len()..]
+                .trim_start_matches('\n')
+                .bytes()
+                .all(|b| b == b'/')
+        );
+        assert_eq!(padded_restart(&padded), padded);
+    }
+
+    /// Each guard plant names its own case and no other planted name
+    /// (ADR-105): the guard file the todo, worker and crawler cases, the
+    /// crash, idle and late plants their own case, the restart and keeper
+    /// plants none, and only the guard file names its link.
+    #[test]
+    fn jest_guard_templates_name_their_cases() {
+        let guard = JEST.guard.expect("jest has guard plants");
+        let count = |text: &str, name: &str| text.matches(&alloc::format!("\"{name}\"")).count();
+        let names = [
+            PLANT_TODO,
+            PLANT_WORKER,
+            PLANT_CRAWLER,
+            PLANT_CRASH,
+            PLANT_IDLE,
+            PLANT_LATE,
+        ];
+        let texts = [
+            (guard.guard, &[PLANT_TODO, PLANT_WORKER, PLANT_CRAWLER][..]),
+            (guard.crash, &[PLANT_CRASH][..]),
+            (guard.idle, &[PLANT_IDLE][..]),
+            (guard.late, &[PLANT_LATE][..]),
+            (guard.restart, &[][..]),
+            (guard.keeper, &[][..]),
+        ];
+        for (k, (text, own)) in texts.into_iter().enumerate() {
+            for name in names {
+                let want = usize::from(own.contains(&name));
+                assert_eq!(count(text, name), want, "file {k}: {name}");
+            }
+            for name in [
+                PLANT_PASS,
+                PLANT_FAIL,
+                PLANT_FLAKY,
+                PLANT_SNAPSHOT,
+                PLANT_UNHANDLED,
+            ] {
+                assert_eq!(count(text, name), 0, "file {k}: {name}");
+            }
+            assert_eq!(text.contains(GUARD_LINK), k == 0, "file {k}");
+            // The crash and late cases stand in the guard suite (review
+            // run 2 of #385), so R10 and R12 select a name below a suite.
+            let nested = usize::from(k == 1 || k == 3);
+            assert_eq!(count(text, PLANT_GUARD_SUITE), nested, "file {k}");
+            assert_eq!(
+                text.contains(&alloc::format!("describe(\"{PLANT_GUARD_SUITE}\"")),
+                nested == 1,
+                "file {k}"
+            );
+        }
+        assert!(guard.keeper.contains("boneli-plant-guard-restart"));
+    }
+
+    /// The guard plants act after the file is done, not at a fixed time
+    /// after their case (review run 2 of #385): a repository's `afterEach`
+    /// or `afterAll` from `setupFilesAfterEnv`, or its environment's
+    /// `teardown`, may take longer than 300 ms, and a rejection that comes
+    /// before the file ends is the file's or the case's failure, not the
+    /// guard's answer. The crash case ends its worker by an exit, which no
+    /// hook and no handler of the runner takes; the idle and restart cases
+    /// time their rejection from the worker's next message from jest
+    /// that is not a call, which comes once jest has the file's result
+    /// and the worker holds no file.
+    #[test]
+    fn jest_guard_plants_wait_for_the_file() {
+        let guard = JEST.guard.expect("jest has guard plants");
+        assert_eq!(guard.crash.matches("if (armed()) real.exit(1);").count(), 1);
+        assert!(!guard.crash.contains("Promise.reject"));
+        for (name, text) in [("idle", guard.idle), ("restart", guard.restart)] {
+            let js = js_lines(text);
+            // The listener stays on past jest's calls: a call (type 1) is
+            // the next file, which the worker then holds, and a rejection
+            // there fails a repository case (review run 3 of #385: without
+            // `--workerIdleMemoryLimit` the restart plant's next message
+            // was the next file's call). It fires on the next other one,
+            // the memory check or the end of the run, and only once.
+            let listener = [
+                "real.on(\"message\", function next(m) {",
+                "if (Array.isArray(m) && m[0] === 1) return;",
+                "real.off(\"message\", next);",
+                &alloc::format!(
+                    "later(() => Promise.reject(new Error(\"planted {name} rejection\")), 300);"
+                ),
+                "});",
+            ];
+            let at = js
+                .iter()
+                .position(|l| *l == listener[0])
+                .unwrap_or_else(|| panic!("{name}: no listener"));
+            assert_eq!(js[at..at + listener.len()], listener, "{name}");
+            assert!(!text.contains("real.once("), "{name}");
+            assert_eq!(text.matches("real.on(").count(), 1, "{name}");
+            assert_eq!(text.matches("Promise.reject").count(), 1, "{name}");
+            assert_eq!(text.matches("), 300)").count(), 1, "{name}");
+        }
+    }
+
+    /// A template's lines without their indentation.
+    fn js_lines(text: &str) -> Vec<&str> {
+        text.lines().map(str::trim).collect()
     }
 
     /// How each form names a case below suites (ADR-096, D6): Node's and

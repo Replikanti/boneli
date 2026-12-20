@@ -1022,6 +1022,7 @@ mod judge_evidence {
             green,
             suites: vec!["node".to_owned()],
             cases: cases.to_vec(),
+            unplanted_failures: 0,
         };
         let p1 = [
             (PlantCase::Pass, PlantedOutcome::Passed),
@@ -1043,7 +1044,7 @@ mod judge_evidence {
                         ran(false, &[(case, PlantedOutcome::Failed)])
                     }
                     (PlantPod::PassFail, _) => ran(false, &p1),
-                    (PlantPod::Unhandled, _) => PlantRun::NoReport,
+                    (PlantPod::Unhandled | PlantPod::Guard(_), _) => PlantRun::NoReport,
                 },
             })
             .collect()
@@ -1056,6 +1057,7 @@ mod judge_evidence {
     fn plants_of(observations: Vec<PlantObservation>) -> BuildEvent {
         BuildEvent::PlantsFinished {
             observations,
+            guarded: Vec::new(),
             usage: Usage::default(),
         }
     }

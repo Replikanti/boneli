@@ -68,8 +68,8 @@ pub use build_bounds::{
     MAX_REFUSED_HOSTS,
 };
 pub use build_environment::{
-    AgentCheck, BuildEnvironment, BuildEnvironmentError, BuildReport, BuildRequest, RunnerPlants,
-    Source, single_refusal_of_file_failure,
+    AgentCheck, BuildEnvironment, BuildEnvironmentError, BuildReport, BuildRequest, GuardPlants,
+    RunnerPlants, Source, single_refusal_of_file_failure,
 };
 pub use build_store::{BuildLog, BuildStart, BuildStore, replay_build};
 pub use cases::{
@@ -90,10 +90,11 @@ pub use debug_ticket::{
 pub use egress::{Egress, EgressError, EgressRecord, EgressSession, EgressSessionId};
 pub use environment::{
     COUNTED_CASES, COUNTED_DEPTHS, COUNTED_IMPORTED, COUNTED_LOAD, COUNTED_SUITES,
-    EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, HASTE_VCS_DIRS, JEST, JEST_STEM,
-    NODE_TEST, PLANT_TEMPLATES, PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, PlantTemplates, ProposalReport,
-    ReportNames, VITEST, counted_mark, counted_word, finds_by_default, haste_lists, plant_token,
-    test_name_matches, test_name_problem,
+    EnvironmentAgent, EnvironmentProposal, EnvironmentRequest, GUARD_FILES, GUARD_LINK,
+    GUARD_RESTART_BYTES, GuardTemplates, HASTE_VCS_DIRS, JEST, JEST_STEM, NODE_TEST,
+    PLANT_TEMPLATES, PLANT_TOKEN_MARK, PLANT_TOKEN_RUN, PlantTemplates, ProposalReport,
+    ReportNames, VITEST, counted_mark, counted_word, finds_by_default, haste_lists, padded_restart,
+    plant_token, test_name_matches, test_name_problem,
 };
 pub use evidence::{Evidence, EvidenceError};
 pub use forge::{Attached, Forge, ForgeRef, PullRequest};

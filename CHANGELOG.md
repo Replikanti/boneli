@@ -3420,6 +3420,45 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   order of the refusals and a synthetic example, whose replica
   configuration `boneli-cli`'s test `documented_case_replica_loads`
   loads.
+- The environment builder proves an agent's jest guard, part 1 of #349
+  (ADR-105, proposed; amends ADR-072): `PlantTemplates::guard`
+  (`GuardTemplates`, jest only) holds six known-answer files, the guard
+  file (todo, worker and crawler cases and a self-link), the crash, idle,
+  late and restart plants (the restart one padded to
+  `GUARD_RESTART_BYTES`, 32,768) and a keeper; for each suite of such a
+  runner the builder opens pod P3 (`PlantPod::Guard(GuardArm)`), a
+  `Verify` pod without the tally broker, and runs `REQUIRED_GUARD`'s
+  twelve runs (R9 to R12 select the todo, crash, idle and late cases by
+  their own names, so a single command that keeps the guard only for the
+  `File` selection's catch-all pattern is refused, and R10 and R12 take
+  the crash and late cases below the suite `boneli guard suite`
+  (`PLANT_GUARD_SUITE`, `PlantCase::suites`), R9 and R11 the todo and
+  idle cases at the top level, so one guarded for top-level names only
+  is refused too), each armed plant by a token routed to no suite; the
+  plants act once their file is done (the crash case by an exit, the
+  idle and restart rejections 300 ms after the worker's next message
+  from jest that is not a call, the next file), so a repository's slow
+  hooks or environment teardown, or a baseline without
+  `--workerIdleMemoryLimit`, never refuse a sound guard; a guard
+  name that is tracked, routes elsewhere or is not listed gives the
+  suite no place. Judge rule J11 (`JudgeRule::Guard(GuardRule)`:
+  `Control`, `Todo`, `Worker`, `Crawler`, `Crash`, `Idle`, `Late`,
+  `Restart`, `Link`) reads P3's runs for every suite in
+  `PlantsFinished::guarded`; a run whose answer is its red must also hold
+  no failed or errored case, counted beside the planted ones in
+  `PlantRun::Ran::unplanted_failures`. Build log v4 (pods as objects, six
+  plant cases, `guarded`, `unplanted_failures`; v1 to v3 refused),
+  `MAX_PLANT_DETAIL_BYTES` 9,216 → 3,584, 336 observations at most. The
+  in-memory replica answers the guard plants (`GuardGaps`). `JEST` is still not in `PLANT_TEMPLATES`.
+  Acceptance: `agent::env_builder::jest_fixture`'s configuration without
+  the guard is now refused (J11 `Todo`), and ten rows join it, five
+  guard mutants, `--detectOpenHandles`, `haste.enableSymlinks`, an
+  in-band single command, a preload that disarms the guard and single
+  commands guarded for whole files only and for top-level names only,
+  each refused by its first rule, and a sound configuration on a
+  repository with a global `afterEach` and `afterAll` and an environment
+  `teardown` of 500 ms each, which must end `Ready`, with P3's time
+  printed.
 
 ### Changed
 

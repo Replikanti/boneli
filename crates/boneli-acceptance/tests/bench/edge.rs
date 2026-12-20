@@ -1254,7 +1254,7 @@ fn every_class() -> Vec<Class> {
 #[test]
 fn record_round_trips() {
     let classes = every_class();
-    assert_eq!(classes.len(), 4 + 4 + 14 * 2 + 5 + 2 + 4);
+    assert_eq!(classes.len(), 4 + 4 + 23 * 2 + 5 + 2 + 4);
     for class in classes {
         assert_eq!(
             Class::parse(&class.token()),

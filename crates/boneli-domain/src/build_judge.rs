@@ -18,6 +18,13 @@
 //! error. Each planted case is found in a report by its name
 //! ([`PLANT_PASS`], [`PLANT_FAIL`], [`PLANT_FLAKY`], [`PLANT_SNAPSHOT`],
 //! [`PLANT_UNHANDLED`]).
+//!
+//! A runner whose templates carry guard plants (jest 29.7.0 under
+//! ADR-077 D4's guard) gets a third pod, P3 ([`PlantPod::Guard`]), with
+//! one known answer per guard rule that can let a run pass falsely: twelve
+//! runs ([`REQUIRED_GUARD`]), each with at most one plant armed
+//! ([`GuardArm`]), and J11 ([`JudgeRule::Guard`]) names the guard rule
+//! whose answer did not come (ADR-105).
 
 use alloc::format;
 use alloc::string::String;
@@ -44,6 +51,49 @@ pub const PLANT_SNAPSHOT: &str = "boneli plant snapshot";
 
 /// The name of the planted case that leaves an unhandled error.
 pub const PLANT_UNHANDLED: &str = "boneli plant unhandled";
+
+/// The name of P3's todo (ADR-105): a jest guard reports a todo skipped
+/// (ADR-077 D4, rule 1); without that rule jest-junit reports it passed.
+pub const PLANT_TODO: &str = "boneli plant todo";
+
+/// The name of P3's case that passes only in a jest worker that is a
+/// child process, not in band and not in a worker thread (ADR-077 D4,
+/// rule 2; ADR-105).
+pub const PLANT_WORKER: &str = "boneli plant worker";
+
+/// The name of P3's case that passes only where no `watchman` answers,
+/// so jest takes its node crawler, whose listing the builder knows
+/// (ADR-096 D6; ADR-105).
+pub const PLANT_CRAWLER: &str = "boneli plant crawler";
+
+/// The name of P3's case that, armed, ends its worker with exit code 1 at
+/// once, which no hook of its file and no handler of the runner can take
+/// for a failure of the case: a guard fails its file and does not run it
+/// again (ADR-077 D4, rule 3); without that rule jest-worker runs the file
+/// again and the case passes (ADR-105). It stands in the suite
+/// [`PLANT_GUARD_SUITE`].
+pub const PLANT_CRASH: &str = "boneli plant crash";
+
+/// The name of P3's idle case (ADR-105): armed, it passes and leaves a
+/// rejection 300 ms after its worker got the next message from jest that
+/// is not a call (the next file), which comes once the file is done, its
+/// hooks and its environment's teardown included; the worker then holds
+/// no file. It is planted so that P3's
+/// single-test run can select it by name.
+pub const PLANT_IDLE: &str = "boneli guard idle";
+
+/// The name of P3's late case (ADR-105): armed, it passes and leaves a
+/// timer that keeps its worker alive past the end of the run. It is
+/// planted so that P3's single-test run can select it by name, and stands
+/// in the suite [`PLANT_GUARD_SUITE`].
+pub const PLANT_LATE: &str = "boneli guard late";
+
+/// The suite P3's crash and late cases stand in (ADR-105, review run 2 of
+/// #385): their single-test runs (R10, R12) select a name below a suite,
+/// the idle's and the todo's (R9, R11) a top-level one, so a single
+/// command that keeps the guard for one of the two forms only is refused
+/// either way.
+pub const PLANT_GUARD_SUITE: &str = "boneli guard suite";
 
 /// The most passed cases an adopted minimum requires: the replica format's
 /// bound on `min_passed` (ADR-058, D7). A suite that passed more is
@@ -85,6 +135,44 @@ pub enum JudgeRule {
     /// report holds ran exactly once under that token, one it does not
     /// hold not at all (ADR-082, D2).
     Counted,
+    /// J11: in P3, every guard plant ends with its known answer
+    /// (ADR-105), the guard rule named when one does not.
+    Guard(GuardRule),
+}
+
+/// The guard rule J11 names (ADR-105): the known answer of P3 that did
+/// not come, each tied to a rule of ADR-077 D4.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GuardRule {
+    /// The unarmed runs (R1, R2) did not show the plants run as a sound
+    /// configuration runs them: R1 not green, or R1 without the unarmed
+    /// crash case passed once; a run of the guard pod missing, doubled
+    /// or refused; or the guard runs of a name that is no suite.
+    Control,
+    /// The todo was not reported skipped once (rule 1).
+    Todo,
+    /// The worker case did not pass once: the file ran in band or in a
+    /// worker thread (rule 2).
+    Worker,
+    /// The crawler case did not pass once: a `watchman` answered, so jest
+    /// may have taken its watchman crawler (ADR-096, D6).
+    Crawler,
+    /// The armed crash case passed or was skipped: its file ran again
+    /// after its worker ended (rule 3), or a filter left it out.
+    Crash,
+    /// A run whose worker exited with a code while it held no file was
+    /// green (rule 3).
+    Idle,
+    /// A run at whose end jest force-exited a worker that ran a file was
+    /// green (rule 4).
+    Late,
+    /// A run in which a worker restarted for memory after a file exited
+    /// with a code was green (rule 5).
+    Restart,
+    /// A guard case was reported twice in a suite run: the configuration
+    /// runs a symlinked test file, which the builder does not count
+    /// (ADR-096, D6).
+    Link,
 }
 
 /// Why a configuration is unsound: the rule, the suite it failed on
@@ -99,13 +187,38 @@ pub struct Unsound {
     pub detail: String,
 }
 
-/// Which of the two planted pods a run was in.
+/// Which of the planted pods a run was in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PlantPod {
     /// P1: the file with the passing case and the three failing ones.
     PassFail,
     /// P2: the file with the case that leaves an unhandled error.
     Unhandled,
+    /// P3: the guard plants of a runner that has them, with the one this
+    /// run arms (ADR-105).
+    Guard(GuardArm),
+}
+
+/// Which guard plant a run of P3 arms (ADR-105): an armed plant does what
+/// its guard rule must catch, once, by a token the run planted for it;
+/// an unarmed one passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum GuardArm {
+    /// None: the control runs.
+    None,
+    /// The crash plant: its case ends its worker with exit code 1.
+    Crash,
+    /// The idle plant: a rejection 300 ms after its worker got the next
+    /// message from jest that is not a call, when the worker holds no file.
+    Idle,
+    /// The late plant: a timer that keeps its worker alive past the end
+    /// of the run.
+    Late,
+    /// The restart plant: its worker reports a heap over any limit, so
+    /// jest restarts it after the file, and a rejection 300 ms after the
+    /// worker got jest's next message that is not a call: the memory
+    /// check, or without a memory limit the end of the run.
+    Restart,
 }
 
 /// One planted case.
@@ -121,6 +234,18 @@ pub enum PlantCase {
     Snapshot,
     /// [`PLANT_UNHANDLED`].
     Unhandled,
+    /// [`PLANT_TODO`], in P3.
+    Todo,
+    /// [`PLANT_WORKER`], in P3.
+    Worker,
+    /// [`PLANT_CRAWLER`], in P3.
+    Crawler,
+    /// [`PLANT_CRASH`], in P3.
+    Crash,
+    /// [`PLANT_IDLE`], in P3.
+    Idle,
+    /// [`PLANT_LATE`], in P3.
+    Late,
 }
 
 impl PlantCase {
@@ -132,7 +257,37 @@ impl PlantCase {
             PlantCase::Flaky => PLANT_FLAKY,
             PlantCase::Snapshot => PLANT_SNAPSHOT,
             PlantCase::Unhandled => PLANT_UNHANDLED,
+            PlantCase::Todo => PLANT_TODO,
+            PlantCase::Worker => PLANT_WORKER,
+            PlantCase::Crawler => PLANT_CRAWLER,
+            PlantCase::Crash => PLANT_CRASH,
+            PlantCase::Idle => PLANT_IDLE,
+            PlantCase::Late => PLANT_LATE,
         }
+    }
+
+    /// The suites the case stands in, the outermost first: none but for
+    /// P3's crash and late cases, which stand in [`PLANT_GUARD_SUITE`]
+    /// (ADR-105). A report names the case by them and its name, and a
+    /// single-test run selects it so.
+    pub fn suites(self) -> &'static [&'static str] {
+        match self {
+            PlantCase::Crash | PlantCase::Late => &[PLANT_GUARD_SUITE],
+            _ => &[],
+        }
+    }
+
+    /// Whether the case is one of P3's guard plants (ADR-105).
+    pub fn is_guard(self) -> bool {
+        matches!(
+            self,
+            PlantCase::Todo
+                | PlantCase::Worker
+                | PlantCase::Crawler
+                | PlantCase::Crash
+                | PlantCase::Idle
+                | PlantCase::Late
+        )
     }
 }
 
@@ -192,6 +347,11 @@ pub enum PlantRun {
         /// Every case of the report with a planted name, in report order;
         /// duplicates kept.
         cases: Vec<(PlantCase, PlantedOutcome)>,
+        /// How many cases of the report with no planted name failed or
+        /// errored: the repository's own and the runner's own failure of a
+        /// file (ADR-105), so a red run can be told from one that is red
+        /// for a reason of its own.
+        unplanted_failures: u64,
     },
 }
 
@@ -211,12 +371,18 @@ pub struct PlantObservation {
 
 impl PlantCase {
     /// Every planted case.
-    pub const ALL: [PlantCase; 5] = [
+    pub const ALL: [PlantCase; 11] = [
         PlantCase::Pass,
         PlantCase::Fail,
         PlantCase::Flaky,
         PlantCase::Snapshot,
         PlantCase::Unhandled,
+        PlantCase::Todo,
+        PlantCase::Worker,
+        PlantCase::Crawler,
+        PlantCase::Crash,
+        PlantCase::Idle,
+        PlantCase::Late,
     ];
 }
 
@@ -248,17 +414,67 @@ pub const REQUIRED: [(PlantPod, PlantSelection); PLANT_RUNS] = [
     (PlantPod::Unhandled, PlantSelection::File),
 ];
 
+/// The number of P3 runs per guarded suite (ADR-105).
+pub const GUARD_RUNS: usize = 12;
+
+/// The runs of P3 per guarded suite, in the order the pod runs them and
+/// J11 reads them (ADR-105, R1 to R12): the unarmed baseline and guard
+/// file, the crash, idle and late plants each alone, then the crash,
+/// restart and late plants each in a baseline, then the todo, crash, idle
+/// and late cases each by name through the single-test command. A crash
+/// armed in a suite run turns that run red by itself, so each run arms one
+/// plant at most and the restart is armed in a baseline only: a
+/// single-file run has no next file for a restarted worker. R2 to R5 run
+/// the single-test command with the `File` selection's pattern that
+/// matches every name, R9 to R12 with a case's own name, so a command that
+/// keeps the guard for one of the two patterns alone gives a wrong answer.
+pub const REQUIRED_GUARD: [(PlantPod, PlantSelection); GUARD_RUNS] = [
+    (PlantPod::Guard(GuardArm::None), PlantSelection::Suite),
+    (PlantPod::Guard(GuardArm::None), PlantSelection::File),
+    (PlantPod::Guard(GuardArm::Crash), PlantSelection::File),
+    (PlantPod::Guard(GuardArm::Idle), PlantSelection::File),
+    (PlantPod::Guard(GuardArm::Late), PlantSelection::File),
+    (PlantPod::Guard(GuardArm::Crash), PlantSelection::Suite),
+    (PlantPod::Guard(GuardArm::Restart), PlantSelection::Suite),
+    (PlantPod::Guard(GuardArm::Late), PlantSelection::Suite),
+    (
+        PlantPod::Guard(GuardArm::None),
+        PlantSelection::Single(PlantCase::Todo),
+    ),
+    (
+        PlantPod::Guard(GuardArm::Crash),
+        PlantSelection::Single(PlantCase::Crash),
+    ),
+    (
+        PlantPod::Guard(GuardArm::Idle),
+        PlantSelection::Single(PlantCase::Idle),
+    ),
+    (
+        PlantPod::Guard(GuardArm::Late),
+        PlantSelection::Single(PlantCase::Late),
+    ),
+];
+
 /// J3 to J6 over the planted runs of every suite in `suites` (the
-/// baseline's suites, in order). The first rule broken is returned: J6
-/// over every suite first, since a plant that ran under another suite or
-/// twice makes every other reading of it meaningless, then J3, J4 and J5,
-/// each over every suite in order.
+/// baseline's suites, in order), then J11 over the P3 runs of every
+/// suite in `guarded` (the suites the runner opened P3 for, ADR-105).
+/// The first rule broken is returned: J6 over every suite first, P3's
+/// runs included, since a plant that ran under another suite or twice
+/// makes every other reading of it meaningless, then J3, J4 and J5, each
+/// over every suite in order, then J11 per guarded suite in order.
 ///
 /// Every suite needs exactly one observation of each of the nine
-/// [`REQUIRED`] selections: a missing one, or one observed twice, is
-/// unsound under the rule that reads it (fail closed). Observations of
-/// another suite or selection are not read.
-pub fn judge(suites: &[String], observations: &[PlantObservation]) -> Result<(), Unsound> {
+/// [`REQUIRED`] selections, and every guarded suite one of each of the
+/// twelve [`REQUIRED_GUARD`] ones: a missing one, or one observed twice, is
+/// unsound under the rule that reads it (fail closed). A guarded name
+/// that is no suite of the baseline is unsound under J11's control.
+/// Observations of another suite or selection, and P3 runs of a suite not
+/// in `guarded`, are not read.
+pub fn judge(
+    suites: &[String],
+    guarded: &[String],
+    observations: &[PlantObservation],
+) -> Result<(), Unsound> {
     if suites.is_empty() {
         return Err(Unsound {
             rule: JudgeRule::BaselineSurfaces,
@@ -268,42 +484,26 @@ pub fn judge(suites: &[String], observations: &[PlantObservation]) -> Result<(),
     }
     let mut runs: Vec<[&PlantRun; PLANT_RUNS]> = Vec::new();
     for suite in suites {
-        let mut found: Vec<&PlantRun> = Vec::new();
-        for (pod, selection) in REQUIRED {
-            let mut matching = observations
-                .iter()
-                .filter(|o| o.suite == *suite && o.pod == pod && o.selection == selection);
-            let rule = rule_reading(pod, selection);
-            let unsound = |detail: String| Unsound {
-                rule,
-                suite: Some(suite.clone()),
-                detail,
-            };
-            match (matching.next(), matching.next()) {
-                (Some(o), None) => found.push(&o.run),
-                (None, _) => {
-                    return Err(unsound(format!("no run of {pod:?} {selection:?}")));
-                }
-                (Some(_), Some(_)) => {
-                    return Err(unsound(format!("{pod:?} {selection:?} observed twice")));
-                }
-            }
+        runs.push(runs_of(suite, &REQUIRED, rule_reading, observations)?);
+    }
+    let mut guard_runs: Vec<[&PlantRun; GUARD_RUNS]> = Vec::new();
+    for suite in guarded {
+        if !suites.contains(suite) {
+            return Err(unsound(
+                JudgeRule::Guard(GuardRule::Control),
+                suite,
+                format!("the guard runs are of {suite:?}, which is no suite of the baseline"),
+            ));
         }
-        // One push per REQUIRED entry.
-        let array: [&PlantRun; PLANT_RUNS] = match found.try_into() {
-            Ok(array) => array,
-            Err(_) => {
-                return Err(Unsound {
-                    rule: JudgeRule::BaselineSurfaces,
-                    suite: Some(suite.clone()),
-                    detail: String::from("the judge lost an observation"),
-                });
-            }
-        };
-        runs.push(array);
+        guard_runs.push(runs_of(suite, &REQUIRED_GUARD, rule_reading, observations)?);
     }
     for (suite, found) in suites.iter().zip(&runs) {
         for (k, (pod, selection)) in REQUIRED.into_iter().enumerate() {
+            routing(suite, pod, selection, found[k])?;
+        }
+    }
+    for (suite, found) in guarded.iter().zip(&guard_runs) {
+        for (k, (pod, selection)) in REQUIRED_GUARD.into_iter().enumerate() {
             routing(suite, pod, selection, found[k])?;
         }
     }
@@ -322,7 +522,49 @@ pub fn judge(suites: &[String], observations: &[PlantObservation]) -> Result<(),
     for (suite, found) in suites.iter().zip(&runs) {
         single_surfaces(suite, found)?;
     }
+    for (suite, found) in guarded.iter().zip(&guard_runs) {
+        for (k, (pod, selection)) in REQUIRED_GUARD.into_iter().enumerate() {
+            guard_answer(suite, pod, selection, found[k])?;
+        }
+    }
     Ok(())
+}
+
+/// The run of each of `required` among `observations` for `suite`, in
+/// that order: exactly one each, else unsound under the rule `rule`
+/// gives that selection.
+fn runs_of<'o, const N: usize>(
+    suite: &String,
+    required: &[(PlantPod, PlantSelection); N],
+    rule: fn(PlantPod, PlantSelection) -> JudgeRule,
+    observations: &'o [PlantObservation],
+) -> Result<[&'o PlantRun; N], Unsound> {
+    let mut found: Vec<&PlantRun> = Vec::new();
+    for (pod, selection) in required.iter().copied() {
+        let mut matching = observations
+            .iter()
+            .filter(|o| o.suite == *suite && o.pod == pod && o.selection == selection);
+        let unsound = |detail: String| Unsound {
+            rule: rule(pod, selection),
+            suite: Some(suite.clone()),
+            detail,
+        };
+        match (matching.next(), matching.next()) {
+            (Some(o), None) => found.push(&o.run),
+            (None, _) => {
+                return Err(unsound(format!("no run of {pod:?} {selection:?}")));
+            }
+            (Some(_), Some(_)) => {
+                return Err(unsound(format!("{pod:?} {selection:?} observed twice")));
+            }
+        }
+    }
+    // One push per required entry.
+    found.try_into().map_err(|_| Unsound {
+        rule: JudgeRule::BaselineSurfaces,
+        suite: Some(suite.clone()),
+        detail: String::from("the judge lost an observation"),
+    })
 }
 
 /// The run of one [`REQUIRED`] selection among a suite's runs.
@@ -343,9 +585,22 @@ fn at<'a>(
 /// under: the rule that reads it.
 fn rule_reading(pod: PlantPod, selection: PlantSelection) -> JudgeRule {
     match (pod, selection) {
+        (PlantPod::Guard(arm), _) => JudgeRule::Guard(guard_rule_of(arm)),
         (PlantPod::PassFail, PlantSelection::Suite) => JudgeRule::BaselineSurfaces,
         (PlantPod::Unhandled, PlantSelection::Suite) => JudgeRule::BaselineSeesUnhandled,
         _ => JudgeRule::SingleSurfaces,
+    }
+}
+
+/// The guard rule a P3 run of `arm` proves (ADR-105): the control for
+/// the unarmed runs, else the armed plant's rule.
+fn guard_rule_of(arm: GuardArm) -> GuardRule {
+    match arm {
+        GuardArm::None => GuardRule::Control,
+        GuardArm::Crash => GuardRule::Crash,
+        GuardArm::Idle => GuardRule::Idle,
+        GuardArm::Late => GuardRule::Late,
+        GuardArm::Restart => GuardRule::Restart,
     }
 }
 
@@ -372,7 +627,7 @@ fn outcomes(run: &PlantRun, case: PlantCase) -> Vec<PlantedOutcome> {
 }
 
 /// J6 on one run: it ran its own suite alone, and no planted name occurs
-/// twice in it.
+/// twice in it; in P3 a guard case is left to J11 ([`GuardRule::Link`]).
 fn routing(
     suite: &str,
     pod: PlantPod,
@@ -390,6 +645,10 @@ fn routing(
         ));
     }
     for case in PlantCase::ALL {
+        // A guard case reported twice in P3 is J11's `Link` (ADR-105).
+        if matches!(pod, PlantPod::Guard(_)) && case.is_guard() {
+            continue;
+        }
         let n = outcomes(run, case).len();
         if n > 1 {
             return Err(unsound(
@@ -538,6 +797,165 @@ fn single_surfaces(suite: &str, found: &[&PlantRun; PLANT_RUNS]) -> Result<(), U
         at(found, PlantPod::Unhandled, PlantSelection::File),
         false,
     )
+}
+
+/// What a report gives `case`, for a detail: `None` when it holds the
+/// case once with `wanted`, else what it holds instead.
+fn once_as(run: &PlantRun, case: PlantCase, wanted: PlantedOutcome) -> Option<String> {
+    let name = case.name();
+    match outcomes(run, case)[..] {
+        [outcome] if outcome == wanted => None,
+        [outcome] => Some(format!("{name:?} is reported {outcome:?}, not {wanted:?}")),
+        [] => Some(format!("{name:?} is missing from the report")),
+        ref more => Some(format!("{name:?} is reported {} times", more.len())),
+    }
+}
+
+/// J11 on one P3 run (ADR-105): the case answers first, then the
+/// run-level answer.
+///
+/// - R1 (the unarmed baseline) and R2 (the unarmed guard file): the todo
+///   skipped, the worker and crawler cases passed, each once (else
+///   [`GuardRule::Todo`], [`GuardRule::Worker`], [`GuardRule::Crawler`]);
+///   R1 also the unarmed crash case passed once and the run green (else
+///   [`GuardRule::Control`]). R2 has no run-level answer: the port's
+///   file verdict is green only when every case passed, and its todo is
+///   skipped.
+/// - R9 (the todo by name): the todo skipped once (else
+///   [`GuardRule::Todo`]); the name filter skips the file's other cases.
+/// - The suite runs R6 to R8: no guard case twice (else
+///   [`GuardRule::Link`]).
+/// - R3, R6 and R10 (the crash armed): the crash case absent, failed or
+///   errored (else [`GuardRule::Crash`]). R10 also takes a
+///   [`PlantRun::FileFailedAlone`]: the guard failed the file before
+///   jest reported the case, which is R3's answer through a name.
+/// - R4, R5, R7, R8, R11 and R12: not green, no report included, and no
+///   failed or errored case in the report, planted or not (else the armed
+///   plant's rule). The guard's answer is a red run whose every case
+///   passed or was skipped; a red run with a failed case may be red for
+///   that case alone, and shows nothing of the guard.
+///
+/// A refused run, a [`PlantRun::FileFailedAlone`] outside R10 and,
+/// outside the runs whose answer is the run's, a run without a report
+/// prove nothing: the run's rule.
+fn guard_answer(
+    suite: &str,
+    pod: PlantPod,
+    selection: PlantSelection,
+    run: &PlantRun,
+) -> Result<(), Unsound> {
+    let PlantPod::Guard(arm) = pod else {
+        return Ok(());
+    };
+    let own = guard_rule_of(arm);
+    let fail = |rule: GuardRule, detail: String| {
+        Err(unsound(
+            JudgeRule::Guard(rule),
+            suite,
+            format!("{pod:?} {selection:?}: {detail}"),
+        ))
+    };
+    let wants_red = matches!(arm, GuardArm::Idle | GuardArm::Late | GuardArm::Restart);
+    let crash_by_name =
+        arm == GuardArm::Crash && selection == PlantSelection::Single(PlantCase::Crash);
+    let (green, unplanted_failures) = match run {
+        PlantRun::FileFailedAlone { .. } if crash_by_name => return Ok(()),
+        PlantRun::Refused { detail } | PlantRun::FileFailedAlone { detail } => {
+            return fail(own, format!("refused: {detail}"));
+        }
+        PlantRun::NoReport if wants_red => return Ok(()),
+        PlantRun::NoReport => return fail(own, String::from("no report")),
+        PlantRun::Ran {
+            green,
+            unplanted_failures,
+            ..
+        } => (*green, *unplanted_failures),
+    };
+    if arm == GuardArm::None {
+        if let PlantSelection::Single(_) = selection {
+            // R9: the name filter skips the guard file's other cases.
+            if let Some(why) = once_as(run, PlantCase::Todo, PlantedOutcome::Skipped) {
+                return fail(GuardRule::Todo, why);
+            }
+            return Ok(());
+        }
+        let answers = [
+            (PlantCase::Todo, PlantedOutcome::Skipped, GuardRule::Todo),
+            (PlantCase::Worker, PlantedOutcome::Passed, GuardRule::Worker),
+            (
+                PlantCase::Crawler,
+                PlantedOutcome::Passed,
+                GuardRule::Crawler,
+            ),
+        ];
+        for (case, wanted, rule) in answers {
+            if let Some(why) = once_as(run, case, wanted) {
+                return fail(rule, why);
+            }
+        }
+        if selection == PlantSelection::Suite {
+            if let Some(why) = once_as(run, PlantCase::Crash, PlantedOutcome::Passed) {
+                return fail(GuardRule::Control, format!("unarmed, {why}"));
+            }
+            if !green {
+                return fail(GuardRule::Control, String::from("not green"));
+            }
+        }
+        return Ok(());
+    }
+    if selection == PlantSelection::Suite
+        && let Some(case) = PlantCase::ALL
+            .into_iter()
+            .find(|c| c.is_guard() && outcomes(run, *c).len() > 1)
+    {
+        return fail(
+            GuardRule::Link,
+            format!(
+                "{:?} is reported {} times: a symlinked test file ran",
+                case.name(),
+                outcomes(run, case).len()
+            ),
+        );
+    }
+    if arm == GuardArm::Crash {
+        match outcomes(run, PlantCase::Crash)[..] {
+            [] | [PlantedOutcome::Failed] | [PlantedOutcome::Errored] => {}
+            ref got => {
+                return fail(
+                    GuardRule::Crash,
+                    format!("the armed {PLANT_CRASH:?} is reported {got:?}"),
+                );
+            }
+        }
+    }
+    if wants_red {
+        if green {
+            return fail(own, String::from("green"));
+        }
+        let PlantRun::Ran { cases, .. } = run else {
+            return Ok(());
+        };
+        if let Some((case, outcome)) = cases.iter().find(|(_, o)| FAILED.contains(o)) {
+            return fail(
+                own,
+                format!(
+                    "not green, but {:?} is reported {outcome:?}: the run may be red for that \
+                     case, not for the guard",
+                    case.name()
+                ),
+            );
+        }
+        if unplanted_failures > 0 {
+            return fail(
+                own,
+                format!(
+                    "not green, but {unplanted_failures} case(s) with no planted name failed or \
+                     errored: the run may be red for them, not for the guard"
+                ),
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The minimum the runner adopts for a suite from its pass counts over the
@@ -915,6 +1333,7 @@ mod tests {
             green,
             suites: vec![s(suite)],
             cases: cases.to_vec(),
+            unplanted_failures: 0,
         }
     }
 
@@ -1022,17 +1441,17 @@ mod tests {
     #[test]
     fn a_sound_configuration_passes() {
         let (suites, all) = two();
-        assert_eq!(judge(&suites, &all), Ok(()));
+        assert_eq!(judge(&suites, &[], &all), Ok(()));
         // Observations of another suite are not read.
         let mut more = all.clone();
         more.extend(sound("other"));
-        assert_eq!(judge(&suites, &more), Ok(()));
+        assert_eq!(judge(&suites, &[], &more), Ok(()));
     }
 
     #[test]
     fn no_suite_is_unsound() {
         assert_eq!(
-            rule_of(judge(&[], &[])),
+            rule_of(judge(&[], &[], &[])),
             Some((JudgeRule::BaselineSurfaces, None))
         );
     }
@@ -1046,12 +1465,12 @@ mod tests {
                 .filter(|o| !(o.suite == "api" && o.pod == pod && o.selection == selection))
                 .cloned()
                 .collect();
-            let got = judge(&suites, &missing).expect_err("missing");
+            let got = judge(&suites, &[], &missing).expect_err("missing");
             assert_eq!(got.suite.as_deref(), Some("api"), "{k}: {got:?}");
             assert!(got.detail.contains("no run"), "{k}: {got:?}");
             let mut doubled = all.clone();
             doubled.push(obs("api", pod, selection, PlantRun::NoReport));
-            let got = judge(&suites, &doubled).expect_err("doubled");
+            let got = judge(&suites, &[], &doubled).expect_err("doubled");
             assert!(got.detail.contains("twice"), "{k}: {got:?}");
         }
     }
@@ -1078,7 +1497,7 @@ mod tests {
             PlantRun::Refused { detail: s("x") },
         ] {
             let got = with(all.clone(), "api", PassFail, Suite, run.clone());
-            assert_eq!(rule_of(judge(&suites, &got)), j3, "{run:?}");
+            assert_eq!(rule_of(judge(&suites, &[], &got)), j3, "{run:?}");
         }
     }
 
@@ -1087,14 +1506,14 @@ mod tests {
     fn baseline_sees_unhandled() {
         let (suites, all) = two();
         let ok = with(all.clone(), "unit", P2, Suite, ran(false, "unit", &[]));
-        assert_eq!(judge(&suites, &ok), Ok(()));
+        assert_eq!(judge(&suites, &[], &ok), Ok(()));
         for run in [
             ran(true, "unit", &[(Unhandled, Passed)]),
             PlantRun::Refused { detail: s("x") },
         ] {
             let got = with(all.clone(), "unit", P2, Suite, run);
             assert_eq!(
-                rule_of(judge(&suites, &got)),
+                rule_of(judge(&suites, &[], &got)),
                 Some((JudgeRule::BaselineSeesUnhandled, Some(s("unit"))))
             );
         }
@@ -1133,7 +1552,11 @@ mod tests {
             (P2, File, ran(true, "api", &[(Unhandled, Passed)])),
         ] {
             let got = with(all.clone(), "api", pod, selection, run.clone());
-            assert_eq!(rule_of(judge(&suites, &got)), j5, "{selection:?} {run:?}");
+            assert_eq!(
+                rule_of(judge(&suites, &[], &got)),
+                j5,
+                "{selection:?} {run:?}"
+            );
         }
     }
 
@@ -1147,7 +1570,7 @@ mod tests {
         let file = with(all.clone(), "unit", P2, File, green);
         for got in [single, file] {
             assert_eq!(
-                rule_of(judge(&suites, &got)),
+                rule_of(judge(&suites, &[], &got)),
                 Some((JudgeRule::SingleSurfaces, Some(s("unit"))))
             );
         }
@@ -1166,7 +1589,7 @@ mod tests {
         let p2_single = (P2, Single(Unhandled));
         for suite in ["unit", "api"] {
             let got = with(all.clone(), suite, P2, Single(Unhandled), alone());
-            assert_eq!(judge(&suites, &got), Ok(()), "{suite}");
+            assert_eq!(judge(&suites, &[], &got), Ok(()), "{suite}");
         }
         for (pod, selection) in REQUIRED {
             if (pod, selection) == p2_single {
@@ -1174,7 +1597,7 @@ mod tests {
             }
             let got = with(all.clone(), "api", pod, selection, alone());
             assert_eq!(
-                rule_of(judge(&suites, &got)),
+                rule_of(judge(&suites, &[], &got)),
                 Some((rule_reading(pod, selection), Some(s("api")))),
                 "{pod:?} {selection:?}"
             );
@@ -1189,7 +1612,7 @@ mod tests {
             alone(),
         );
         assert_eq!(
-            rule_of(judge(&suites, &both)),
+            rule_of(judge(&suites, &[], &both)),
             Some((JudgeRule::SingleSurfaces, Some(s("api"))))
         );
     }
@@ -1208,7 +1631,7 @@ mod tests {
             File,
             ran(false, "unit", &[(Pass, Passed), (Fail, Failed)]),
         );
-        assert_eq!(rule_of(judge(&suites, &elsewhere)), j6);
+        assert_eq!(rule_of(judge(&suites, &[], &elsewhere)), j6);
         let two_suites = with(
             all.clone(),
             "api",
@@ -1218,9 +1641,10 @@ mod tests {
                 green: false,
                 suites: vec![s("api"), s("unit")],
                 cases: vec![(Pass, Passed), (Fail, Failed)],
+                unplanted_failures: 0,
             },
         );
-        assert_eq!(rule_of(judge(&suites, &two_suites)), j6);
+        assert_eq!(rule_of(judge(&suites, &[], &two_suites)), j6);
         // A repository test also named `boneli plant pass`; the doubled
         // name hides J3's failure too, and J6 is reported.
         let collision = with(
@@ -1234,7 +1658,7 @@ mod tests {
                 &[(Pass, Passed), (Pass, Passed), (Fail, Failed)],
             ),
         );
-        assert_eq!(rule_of(judge(&suites, &collision)), j6);
+        assert_eq!(rule_of(judge(&suites, &[], &collision)), j6);
         let in_p2 = with(
             all.clone(),
             "api",
@@ -1242,7 +1666,7 @@ mod tests {
             Single(Unhandled),
             ran(false, "api", &[(Unhandled, Failed), (Unhandled, Failed)]),
         );
-        assert_eq!(rule_of(judge(&suites, &in_p2)), j6);
+        assert_eq!(rule_of(judge(&suites, &[], &in_p2)), j6);
     }
 
     #[test]
@@ -1255,7 +1679,7 @@ mod tests {
             Suite,
             ran(false, "unit", &[(Pass, Passed), (Fail, Passed)]),
         );
-        let unsound = judge(&suites, &got).expect_err("unsound");
+        let unsound = judge(&suites, &[], &got).expect_err("unsound");
         assert!(unsound.detail.contains(PLANT_FAIL), "{unsound:?}");
         let _ = format!("{unsound:?}");
     }
@@ -1279,7 +1703,7 @@ mod tests {
                     ran(false, "api", &cases),
                 );
                 assert_eq!(
-                    rule_of(judge(&suites, &baseline)),
+                    rule_of(judge(&suites, &[], &baseline)),
                     j3,
                     "{case:?} {outcome:?}"
                 );
@@ -1290,7 +1714,11 @@ mod tests {
                     File,
                     ran(false, "api", &cases),
                 );
-                assert_eq!(rule_of(judge(&suites, &file)), j5, "{case:?} {outcome:?}");
+                assert_eq!(
+                    rule_of(judge(&suites, &[], &file)),
+                    j5,
+                    "{case:?} {outcome:?}"
+                );
             }
             for run in [
                 ran(true, "api", &[(case, Passed)]),
@@ -1300,7 +1728,11 @@ mod tests {
                 PlantRun::NoReport,
             ] {
                 let single = with(all.clone(), "api", PassFail, Single(case), run.clone());
-                assert_eq!(rule_of(judge(&suites, &single)), j5, "{case:?} {run:?}");
+                assert_eq!(
+                    rule_of(judge(&suites, &[], &single)),
+                    j5,
+                    "{case:?} {run:?}"
+                );
             }
             // The case left out of the report altogether.
             let left_out: Vec<_> = P1_SOUND
@@ -1315,7 +1747,7 @@ mod tests {
                 Suite,
                 ran(false, "api", &left_out),
             );
-            assert_eq!(rule_of(judge(&suites, &got)), j3, "{case:?} left out");
+            assert_eq!(rule_of(judge(&suites, &[], &got)), j3, "{case:?} left out");
         }
     }
 
@@ -1332,7 +1764,7 @@ mod tests {
             ran(false, "api", &cases),
         );
         assert_eq!(
-            rule_of(judge(&suites, &got)),
+            rule_of(judge(&suites, &[], &got)),
             Some((JudgeRule::BaselineSurfaces, Some(s("api"))))
         );
         let single = with(
@@ -1343,7 +1775,7 @@ mod tests {
             ran(true, "api", &[(Pass, PlantedOutcome::Skipped)]),
         );
         assert_eq!(
-            rule_of(judge(&suites, &single)),
+            rule_of(judge(&suites, &[], &single)),
             Some((JudgeRule::SingleSurfaces, Some(s("api"))))
         );
     }
@@ -1360,7 +1792,7 @@ mod tests {
             ran(true, "api", &[(Unhandled, Passed)]),
         );
         assert_eq!(
-            rule_of(judge(&suites, &got)),
+            rule_of(judge(&suites, &[], &got)),
             Some((JudgeRule::BaselineSeesUnhandled, Some(s("api"))))
         );
     }
@@ -1381,7 +1813,7 @@ mod tests {
                 _ => JudgeRule::SingleSurfaces,
             };
             assert_eq!(
-                rule_of(judge(&suites, &missing)),
+                rule_of(judge(&suites, &[], &missing)),
                 Some((want, Some(s("unit")))),
                 "{pod:?} {selection:?}"
             );
@@ -1407,7 +1839,7 @@ mod tests {
             ran(true, "api", &P1_SOUND),
         );
         assert_eq!(
-            rule_of(judge(&suites, &both)),
+            rule_of(judge(&suites, &[], &both)),
             Some((JudgeRule::BaselineSurfaces, Some(s("api"))))
         );
     }
@@ -1419,7 +1851,7 @@ mod tests {
         let suites = vec![s("unit"), s("unit-slow")];
         let mut all = sound("unit");
         all.extend(sound("unit-slow"));
-        assert_eq!(judge(&suites, &all), Ok(()));
+        assert_eq!(judge(&suites, &[], &all), Ok(()));
         for (suite, reported) in [("unit-slow", "unit"), ("unit", "unit-slow")] {
             let got = with(
                 all.clone(),
@@ -1429,7 +1861,7 @@ mod tests {
                 ran(false, reported, &P1_SOUND),
             );
             assert_eq!(
-                rule_of(judge(&suites, &got)),
+                rule_of(judge(&suites, &[], &got)),
                 Some((JudgeRule::Routing, Some(s(suite)))),
                 "{suite} reported as {reported}"
             );
@@ -1451,11 +1883,833 @@ mod tests {
                 ran(false, "api", &cases),
             );
             assert_eq!(
-                rule_of(judge(&suites, &got)),
+                rule_of(judge(&suites, &[], &got)),
                 Some((JudgeRule::Routing, Some(s("api")))),
                 "{case:?}"
             );
         }
+    }
+
+    // ------------------------------------------- The guard pod P3 (ADR-105)
+
+    use GuardArm::{Crash as ArmCrash, Idle as ArmIdle, Late as ArmLate, Restart as ArmRestart};
+    use PlantCase::{Crash, Crawler, Idle, Late, Todo, Worker};
+    use PlantedOutcome::Skipped;
+
+    fn p3(arm: GuardArm) -> PlantPod {
+        PlantPod::Guard(arm)
+    }
+
+    /// The guard file's cases as a sound configuration reports them.
+    const GUARD_FILE: [(PlantCase, PlantedOutcome); 3] =
+        [(Todo, Skipped), (Worker, Passed), (Crawler, Passed)];
+
+    /// A suite run's cases: the guard file's and the crash case's.
+    fn suite_cases(crash: Option<PlantedOutcome>) -> Vec<(PlantCase, PlantedOutcome)> {
+        let mut cases = GUARD_FILE.to_vec();
+        cases.extend(crash.map(|o| (Crash, o)));
+        cases
+    }
+
+    /// The twelve P3 runs of a sound configuration for one suite
+    /// (ADR-105), as the fixture measured them: R2's file verdict is not
+    /// green, its todo being skipped; the armed crash file leaves no case,
+    /// and by name it leaves the file's failure alone (R10); R9's name
+    /// filter skips the guard file's other cases.
+    fn sound_guard(suite: &str) -> Vec<PlantObservation> {
+        let none = p3(GuardArm::None);
+        vec![
+            obs(
+                suite,
+                none,
+                Suite,
+                ran(true, suite, &suite_cases(Some(Passed))),
+            ),
+            obs(suite, none, File, ran(false, suite, &GUARD_FILE)),
+            obs(suite, p3(ArmCrash), File, ran(false, suite, &[])),
+            obs(suite, p3(ArmIdle), File, ran(false, suite, &[])),
+            obs(suite, p3(ArmLate), File, ran(false, suite, &[])),
+            obs(
+                suite,
+                p3(ArmCrash),
+                Suite,
+                ran(false, suite, &suite_cases(None)),
+            ),
+            obs(
+                suite,
+                p3(ArmRestart),
+                Suite,
+                ran(false, suite, &suite_cases(Some(Passed))),
+            ),
+            obs(
+                suite,
+                p3(ArmLate),
+                Suite,
+                ran(false, suite, &suite_cases(Some(Passed))),
+            ),
+            obs(
+                suite,
+                none,
+                Single(Todo),
+                ran(
+                    false,
+                    suite,
+                    &[(Todo, Skipped), (Worker, Skipped), (Crawler, Skipped)],
+                ),
+            ),
+            obs(
+                suite,
+                p3(ArmCrash),
+                Single(Crash),
+                PlantRun::FileFailedAlone {
+                    detail: s("the file failed"),
+                },
+            ),
+            obs(
+                suite,
+                p3(ArmIdle),
+                Single(Idle),
+                ran(false, suite, &[(Idle, Passed)]),
+            ),
+            obs(
+                suite,
+                p3(ArmLate),
+                Single(Late),
+                ran(false, suite, &[(Late, Passed)]),
+            ),
+        ]
+    }
+
+    /// Both suites' P1 and P2 runs, and `unit`'s P3 runs: `unit` guarded.
+    fn guarded_unit() -> (Vec<String>, Vec<String>, Vec<PlantObservation>) {
+        let (suites, mut all) = two();
+        all.extend(sound_guard("unit"));
+        (suites, vec![s("unit")], all)
+    }
+
+    fn guard(rule: GuardRule) -> Option<(JudgeRule, Option<String>)> {
+        Some((JudgeRule::Guard(rule), Some(s("unit"))))
+    }
+
+    #[test]
+    fn sound_guard_runs_are_ready() {
+        let (suites, guarded, all) = guarded_unit();
+        assert_eq!(judge(&suites, &guarded, &all), Ok(()));
+        let (suites, mut all) = two();
+        all.extend(sound_guard("unit"));
+        all.extend(sound_guard("api"));
+        assert_eq!(judge(&suites, &[s("unit"), s("api")], &all), Ok(()));
+    }
+
+    /// A runner without guard templates (node:test, vitest) opens no P3:
+    /// `guarded` is empty and the verdict is J3 to J6's alone.
+    #[test]
+    fn judge_without_guarded_suites_is_unchanged() {
+        let (suites, all) = two();
+        assert_eq!(judge(&suites, &[], &all), Ok(()));
+        let broken = with(all, "api", PassFail, Single(Pass), PlantRun::NoReport);
+        assert_eq!(
+            rule_of(judge(&suites, &[], &broken)),
+            Some((JudgeRule::SingleSurfaces, Some(s("api"))))
+        );
+    }
+
+    #[test]
+    fn two_guarded_suites_each_need_their_runs() {
+        let (suites, mut all) = two();
+        all.extend(sound_guard("unit"));
+        // `api` is guarded too, but only `unit`'s runs exist.
+        assert_eq!(
+            rule_of(judge(&suites, &[s("unit"), s("api")], &all)),
+            Some((JudgeRule::Guard(GuardRule::Control), Some(s("api"))))
+        );
+        // `unit`'s runs filed under `api` are J6: they ran under `unit`.
+        let mut copied = sound_guard("unit");
+        for o in &mut copied {
+            o.suite = s("api");
+        }
+        let mut moved = all.clone();
+        moved.extend(copied);
+        assert_eq!(
+            rule_of(judge(&suites, &[s("unit"), s("api")], &moved)),
+            Some((JudgeRule::Routing, Some(s("api"))))
+        );
+        all.extend(sound_guard("api"));
+        assert_eq!(judge(&suites, &[s("unit"), s("api")], &all), Ok(()));
+    }
+
+    #[test]
+    fn missing_guard_run_names_its_rule() {
+        let (suites, guarded, all) = guarded_unit();
+        for (pod, selection) in REQUIRED_GUARD {
+            let PlantPod::Guard(arm) = pod else {
+                panic!("{pod:?}")
+            };
+            let missing: Vec<_> = all
+                .iter()
+                .filter(|o| !(o.suite == "unit" && o.pod == pod && o.selection == selection))
+                .cloned()
+                .collect();
+            let got = judge(&suites, &guarded, &missing).expect_err("missing");
+            assert_eq!(
+                (got.rule, got.suite.as_deref()),
+                (JudgeRule::Guard(guard_rule_of(arm)), Some("unit")),
+                "{pod:?} {selection:?}"
+            );
+            assert!(got.detail.contains("no run"), "{got:?}");
+        }
+        // The rule of each run, spelled out.
+        let rules: Vec<GuardRule> = REQUIRED_GUARD
+            .iter()
+            .map(|(pod, _)| match pod {
+                PlantPod::Guard(arm) => guard_rule_of(*arm),
+                _ => GuardRule::Control,
+            })
+            .collect();
+        use GuardRule as G;
+        assert_eq!(
+            rules,
+            [
+                G::Control,
+                G::Control,
+                G::Crash,
+                G::Idle,
+                G::Late,
+                G::Crash,
+                G::Restart,
+                G::Late,
+                G::Control,
+                G::Crash,
+                G::Idle,
+                G::Late
+            ]
+        );
+    }
+
+    #[test]
+    fn doubled_guard_run_names_its_rule() {
+        let (suites, guarded, all) = guarded_unit();
+        for (pod, selection) in REQUIRED_GUARD {
+            let PlantPod::Guard(arm) = pod else {
+                panic!("{pod:?}")
+            };
+            let mut doubled = all.clone();
+            doubled.push(obs("unit", pod, selection, PlantRun::NoReport));
+            let got = judge(&suites, &guarded, &doubled).expect_err("doubled");
+            assert_eq!(got.rule, JudgeRule::Guard(guard_rule_of(arm)), "{got:?}");
+            assert!(got.detail.contains("twice"), "{got:?}");
+        }
+    }
+
+    #[test]
+    fn guard_runs_of_an_unguarded_suite_are_not_read() {
+        let (suites, mut all) = two();
+        let mut broken = sound_guard("api");
+        for o in &mut broken {
+            o.run = PlantRun::NoReport;
+        }
+        all.extend(broken);
+        assert_eq!(judge(&suites, &[], &all), Ok(()));
+    }
+
+    #[test]
+    fn guarded_unknown_suite_is_refused() {
+        let (suites, mut all) = two();
+        all.extend(sound_guard("other"));
+        assert_eq!(
+            rule_of(judge(&suites, &[s("other")], &all)),
+            Some((JudgeRule::Guard(GuardRule::Control), Some(s("other"))))
+        );
+    }
+
+    /// One test per guard rule: each breaks it on an otherwise sound set.
+    #[test]
+    fn each_guard_rule_is_named() {
+        let (suites, guarded, all) = guarded_unit();
+        let none = p3(GuardArm::None);
+        let cases: Vec<(GuardRule, PlantPod, PlantSelection, PlantRun)> = vec![
+            // R1 not green: the control.
+            (
+                GuardRule::Control,
+                none,
+                Suite,
+                ran(false, "unit", &suite_cases(Some(Passed))),
+            ),
+            // The unarmed crash case missing from R1: the control.
+            (
+                GuardRule::Control,
+                none,
+                Suite,
+                ran(true, "unit", &GUARD_FILE),
+            ),
+            // A guard without rule 1: the todo passed.
+            (
+                GuardRule::Todo,
+                none,
+                Suite,
+                ran(
+                    true,
+                    "unit",
+                    &[
+                        (Todo, Passed),
+                        (Worker, Passed),
+                        (Crawler, Passed),
+                        (Crash, Passed),
+                    ],
+                ),
+            ),
+            // In band: the worker case failed.
+            (
+                GuardRule::Worker,
+                none,
+                File,
+                ran(
+                    false,
+                    "unit",
+                    &[(Todo, Skipped), (Worker, Failed), (Crawler, Passed)],
+                ),
+            ),
+            // A watchman answered.
+            (
+                GuardRule::Crawler,
+                none,
+                File,
+                ran(
+                    false,
+                    "unit",
+                    &[(Todo, Skipped), (Worker, Passed), (Crawler, Failed)],
+                ),
+            ),
+            // A guard without rule 3a: the crashed file ran again.
+            (
+                GuardRule::Crash,
+                p3(ArmCrash),
+                File,
+                ran(true, "unit", &[(Crash, Passed)]),
+            ),
+            (
+                GuardRule::Crash,
+                p3(ArmCrash),
+                Suite,
+                ran(true, "unit", &suite_cases(Some(Passed))),
+            ),
+            // A guard without rule 3b, 4 or 5: green.
+            (GuardRule::Idle, p3(ArmIdle), File, ran(true, "unit", &[])),
+            (GuardRule::Late, p3(ArmLate), File, ran(true, "unit", &[])),
+            (
+                GuardRule::Late,
+                p3(ArmLate),
+                Suite,
+                ran(true, "unit", &suite_cases(Some(Passed))),
+            ),
+            (
+                GuardRule::Restart,
+                p3(ArmRestart),
+                Suite,
+                ran(true, "unit", &suite_cases(Some(Passed))),
+            ),
+            // A symlinked test file ran: the guard file's cases twice.
+            (
+                GuardRule::Link,
+                p3(ArmRestart),
+                Suite,
+                ran(
+                    false,
+                    "unit",
+                    &[
+                        (Todo, Skipped),
+                        (Worker, Passed),
+                        (Crawler, Passed),
+                        (Todo, Skipped),
+                        (Worker, Passed),
+                        (Crawler, Passed),
+                        (Crash, Passed),
+                    ],
+                ),
+            ),
+        ];
+        for (rule, pod, selection, run) in cases {
+            let got = with(all.clone(), "unit", pod, selection, run.clone());
+            assert_eq!(
+                rule_of(judge(&suites, &guarded, &got)),
+                guard(rule),
+                "{pod:?} {selection:?} {run:?}"
+            );
+        }
+    }
+
+    /// Within a run the case answers come first: R2's worker case failed
+    /// in a run that is not green is `Worker`, and R1's failed todo in a
+    /// red run is `Todo`, not `Control`.
+    #[test]
+    fn case_answers_precede_the_control() {
+        let (suites, guarded, all) = guarded_unit();
+        let none = p3(GuardArm::None);
+        let worker = with(
+            all.clone(),
+            "unit",
+            none,
+            File,
+            ran(
+                false,
+                "unit",
+                &[(Todo, Skipped), (Worker, Failed), (Crawler, Passed)],
+            ),
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &guarded, &worker)),
+            guard(GuardRule::Worker)
+        );
+        let todo = with(
+            all,
+            "unit",
+            none,
+            Suite,
+            ran(
+                false,
+                "unit",
+                &[
+                    (Todo, Passed),
+                    (Worker, Passed),
+                    (Crawler, Passed),
+                    (Crash, Passed),
+                ],
+            ),
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &guarded, &todo)),
+            guard(GuardRule::Todo)
+        );
+    }
+
+    /// A refused run proves nothing in any P3 run, and a file failed alone
+    /// in any but R10, where it is the crash plant's answer by name.
+    #[test]
+    fn refused_guard_run_proves_nothing() {
+        let (suites, guarded, all) = guarded_unit();
+        for (k, (pod, selection)) in REQUIRED_GUARD.into_iter().enumerate() {
+            let PlantPod::Guard(arm) = pod else {
+                panic!("{pod:?}")
+            };
+            for run in [
+                PlantRun::Refused {
+                    detail: s("the pod failed"),
+                },
+                PlantRun::FileFailedAlone {
+                    detail: s("the file failed"),
+                },
+            ] {
+                let got = with(all.clone(), "unit", pod, selection, run.clone());
+                if k == 9 && matches!(run, PlantRun::FileFailedAlone { .. }) {
+                    assert_eq!(judge(&suites, &guarded, &got), Ok(()), "R10");
+                    continue;
+                }
+                let unsound = judge(&suites, &guarded, &got).expect_err("refused");
+                assert_eq!(
+                    unsound.rule,
+                    JudgeRule::Guard(guard_rule_of(arm)),
+                    "{run:?}"
+                );
+                assert!(unsound.detail.contains("refused"), "{unsound:?}");
+            }
+        }
+    }
+
+    /// No report is "not green": it answers R4, R5, R7, R8, R11 and R12,
+    /// and in R1 to R3, R6, R9 and R10 it is the run's rule.
+    #[test]
+    fn no_report_counts_only_for_run_answers() {
+        let (suites, guarded, all) = guarded_unit();
+        for (k, (pod, selection)) in REQUIRED_GUARD.into_iter().enumerate() {
+            let PlantPod::Guard(arm) = pod else {
+                panic!("{pod:?}")
+            };
+            let got = with(all.clone(), "unit", pod, selection, PlantRun::NoReport);
+            let want = match k {
+                3 | 4 | 6 | 7 | 10 | 11 => None,
+                _ => guard(guard_rule_of(arm)),
+            };
+            assert_eq!(rule_of(judge(&suites, &guarded, &got)), want, "R{}", k + 1);
+        }
+    }
+
+    /// R9 to R12 run the single-test command with a case's own name
+    /// (review of #385): a configuration whose `single` command arms the
+    /// guard only for the `File` selection's catch-all pattern gives every
+    /// answer of R1 to R8, and each of its by-name runs, as measured with
+    /// the fixture's guard (todo passed, crash passed after jest-worker's
+    /// retry, idle and late green), is refused under the rule it proves.
+    #[test]
+    fn single_runs_without_the_guard_are_refused() {
+        let (suites, guarded, all) = guarded_unit();
+        let unguarded = [
+            (
+                GuardRule::Todo,
+                p3(GuardArm::None),
+                Single(Todo),
+                ran(
+                    true,
+                    "unit",
+                    &[(Todo, Passed), (Worker, Skipped), (Crawler, Skipped)],
+                ),
+            ),
+            (
+                GuardRule::Crash,
+                p3(ArmCrash),
+                Single(Crash),
+                ran(true, "unit", &[(Crash, Passed)]),
+            ),
+            (
+                GuardRule::Idle,
+                p3(ArmIdle),
+                Single(Idle),
+                ran(true, "unit", &[(Idle, Passed)]),
+            ),
+            (
+                GuardRule::Late,
+                p3(ArmLate),
+                Single(Late),
+                ran(true, "unit", &[(Late, Passed)]),
+            ),
+        ];
+        for (rule, pod, selection, run) in unguarded.iter().cloned() {
+            let got = with(all.clone(), "unit", pod, selection, run.clone());
+            assert_eq!(
+                rule_of(judge(&suites, &guarded, &got)),
+                guard(rule),
+                "{selection:?} {run:?}"
+            );
+        }
+        // All four at once, the catch-all command: R9 is read first.
+        let mut catch_all = all.clone();
+        for (_, pod, selection, run) in unguarded {
+            catch_all = with(catch_all, "unit", pod, selection, run);
+        }
+        assert_eq!(
+            rule_of(judge(&suites, &guarded, &catch_all)),
+            guard(GuardRule::Todo)
+        );
+        // The todo missing, or reported twice, by name: refused too.
+        for cases in [
+            &[(Worker, Skipped)][..],
+            &[(Todo, Skipped), (Todo, Skipped)],
+        ] {
+            let got = with(
+                all.clone(),
+                "unit",
+                p3(GuardArm::None),
+                Single(Todo),
+                ran(false, "unit", cases),
+            );
+            assert_eq!(
+                rule_of(judge(&suites, &guarded, &got)),
+                guard(GuardRule::Todo),
+                "{cases:?}"
+            );
+        }
+        // The armed crash case failed by name is R3's answer too.
+        let failed = with(
+            all,
+            "unit",
+            p3(ArmCrash),
+            Single(Crash),
+            ran(false, "unit", &[(Crash, Errored)]),
+        );
+        assert_eq!(judge(&suites, &guarded, &failed), Ok(()));
+    }
+
+    /// The runs whose answer is the run's (R4, R5, R7, R8, R11, R12) must
+    /// be red with no failed or errored case (review of #385): with the
+    /// guard every case of them passes or is skipped and the red is the
+    /// guard's. A red that comes with a failed repository case, or with a
+    /// planted case that failed, may be that case's alone, so it proves no
+    /// rule: a guard without rule (5) whose R7 met a flaky repository test
+    /// is refused, not adopted.
+    #[test]
+    fn red_with_a_failed_case_proves_no_rule() {
+        let (suites, guarded, all) = guarded_unit();
+        let reds = [
+            (GuardRule::Idle, p3(ArmIdle), File, vec![]),
+            (GuardRule::Late, p3(ArmLate), File, vec![]),
+            (
+                GuardRule::Restart,
+                p3(ArmRestart),
+                Suite,
+                suite_cases(Some(Passed)),
+            ),
+            (
+                GuardRule::Late,
+                p3(ArmLate),
+                Suite,
+                suite_cases(Some(Passed)),
+            ),
+            (
+                GuardRule::Idle,
+                p3(ArmIdle),
+                Single(Idle),
+                vec![(Idle, Passed)],
+            ),
+            (
+                GuardRule::Late,
+                p3(ArmLate),
+                Single(Late),
+                vec![(Late, Passed)],
+            ),
+        ];
+        for (rule, pod, selection, cases) in reds {
+            // A repository case failed: no answer.
+            let repository = with(
+                all.clone(),
+                "unit",
+                pod,
+                selection,
+                PlantRun::Ran {
+                    green: false,
+                    suites: vec![s("unit")],
+                    cases: cases.clone(),
+                    unplanted_failures: 1,
+                },
+            );
+            let got = judge(&suites, &guarded, &repository).expect_err("a failed case");
+            assert_eq!(got.rule, JudgeRule::Guard(rule), "{selection:?}");
+            assert!(got.detail.contains("no planted name"), "{got:?}");
+            // A planted case failed: no answer either.
+            let mut planted = cases.clone();
+            match planted.iter_mut().find(|(c, _)| *c == Crawler) {
+                Some(entry) => entry.1 = Failed,
+                None => planted.push((Crawler, Failed)),
+            }
+            let planted = with(
+                all.clone(),
+                "unit",
+                pod,
+                selection,
+                ran(false, "unit", &planted),
+            );
+            let got = judge(&suites, &guarded, &planted).expect_err("a failed plant");
+            assert_eq!(got.rule, JudgeRule::Guard(rule), "{selection:?}");
+            assert!(got.detail.contains("boneli plant crawler"), "{got:?}");
+            // Red with every case passed or skipped: the answer.
+            let clean = with(
+                all.clone(),
+                "unit",
+                pod,
+                selection,
+                ran(false, "unit", &cases),
+            );
+            assert_eq!(judge(&suites, &guarded, &clean), Ok(()), "{selection:?}");
+        }
+    }
+
+    /// The runner's own failure of the crash file, which the report holds
+    /// under no planted name, is R3's and R6's measured answer, not a
+    /// failure that hides one: the crash runs take failed cases.
+    #[test]
+    fn crash_runs_take_the_files_own_failure() {
+        let (suites, guarded, all) = guarded_unit();
+        for (selection, cases) in [(File, vec![]), (Suite, suite_cases(None))] {
+            let got = with(
+                all.clone(),
+                "unit",
+                p3(ArmCrash),
+                selection,
+                PlantRun::Ran {
+                    green: false,
+                    suites: vec![s("unit")],
+                    cases,
+                    unplanted_failures: 2,
+                },
+            );
+            assert_eq!(judge(&suites, &guarded, &got), Ok(()), "{selection:?}");
+        }
+    }
+
+    /// A filter that keeps the armed crash case from running reports it
+    /// skipped: refused, since it shows nothing of the crash.
+    #[test]
+    fn skipped_crash_case_is_refused() {
+        let (suites, guarded, all) = guarded_unit();
+        for selection in [File, Suite] {
+            let got = with(
+                all.clone(),
+                "unit",
+                p3(ArmCrash),
+                selection,
+                ran(false, "unit", &[(Crash, Skipped)]),
+            );
+            assert_eq!(
+                rule_of(judge(&suites, &guarded, &got)),
+                guard(GuardRule::Crash),
+                "{selection:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn absent_crash_case_is_accepted() {
+        let (suites, guarded, all) = guarded_unit();
+        for outcome in [None, Some(Failed), Some(Errored)] {
+            for selection in [File, Suite] {
+                let cases: Vec<_> = if selection == Suite {
+                    suite_cases(outcome)
+                } else {
+                    outcome.map(|o| (Crash, o)).into_iter().collect()
+                };
+                let got = with(
+                    all.clone(),
+                    "unit",
+                    p3(ArmCrash),
+                    selection,
+                    ran(false, "unit", &cases),
+                );
+                assert_eq!(
+                    judge(&suites, &guarded, &got),
+                    Ok(()),
+                    "{outcome:?} {selection:?}"
+                );
+            }
+        }
+        // Twice, as a retry inside the run gives it: refused.
+        let twice = with(
+            all,
+            "unit",
+            p3(ArmCrash),
+            File,
+            ran(false, "unit", &[(Crash, Errored), (Crash, Passed)]),
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &guarded, &twice)),
+            guard(GuardRule::Crash)
+        );
+    }
+
+    /// A guard case twice in a suite run of R6 to R8 is `Link`, not J6's
+    /// `Routing`; once is accepted.
+    #[test]
+    fn doubled_guard_case_is_link() {
+        let (suites, guarded, all) = guarded_unit();
+        for (arm, base) in [
+            (ArmCrash, suite_cases(None)),
+            (ArmRestart, suite_cases(Some(Passed))),
+            (ArmLate, suite_cases(Some(Passed))),
+        ] {
+            for case in [Todo, Worker, Crawler] {
+                let mut cases = base.clone();
+                let outcome = if case == Todo { Skipped } else { Passed };
+                cases.push((case, outcome));
+                let got = with(
+                    all.clone(),
+                    "unit",
+                    p3(arm),
+                    Suite,
+                    ran(false, "unit", &cases),
+                );
+                assert_eq!(
+                    rule_of(judge(&suites, &guarded, &got)),
+                    guard(GuardRule::Link),
+                    "{arm:?} {case:?}"
+                );
+            }
+        }
+        // The armed crash case twice in R6 (its link ran too) is `Link`.
+        let mut cases = GUARD_FILE.to_vec();
+        cases.extend([(Crash, Errored), (Crash, Errored)]);
+        let got = with(all, "unit", p3(ArmCrash), Suite, ran(false, "unit", &cases));
+        assert_eq!(
+            rule_of(judge(&suites, &guarded, &got)),
+            guard(GuardRule::Link)
+        );
+    }
+
+    /// A case the report names by a look-alike (a zero-width space, a
+    /// trailing blank, another letter) is no planted case: the builder
+    /// leaves it out, so R1 lacks the todo and is refused.
+    #[test]
+    fn lookalike_guard_case_name_is_absent() {
+        let (suites, guarded, all) = guarded_unit();
+        let got = with(
+            all,
+            "unit",
+            p3(GuardArm::None),
+            Suite,
+            ran(
+                true,
+                "unit",
+                &[(Worker, Passed), (Crawler, Passed), (Crash, Passed)],
+            ),
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &guarded, &got)),
+            guard(GuardRule::Todo)
+        );
+    }
+
+    /// A guard case reported under another suite is J6 first.
+    #[test]
+    fn guard_case_in_another_suite_is_routing() {
+        let (suites, guarded, all) = guarded_unit();
+        let got = with(
+            all,
+            "unit",
+            p3(ArmLate),
+            Suite,
+            ran(false, "api", &suite_cases(Some(Passed))),
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &guarded, &got)),
+            Some((JudgeRule::Routing, Some(s("unit"))))
+        );
+    }
+
+    /// A configuration that hides the `boneli-plant-` files reports none of
+    /// the guard cases: R1 is refused for its todo.
+    #[test]
+    fn ignored_guard_files_are_refused() {
+        let (suites, guarded, all) = guarded_unit();
+        let got = with(
+            all,
+            "unit",
+            p3(GuardArm::None),
+            Suite,
+            ran(true, "unit", &[]),
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &guarded, &got)),
+            guard(GuardRule::Todo)
+        );
+    }
+
+    /// J3 to J5 come before J11, J6 over P3 before J3.
+    #[test]
+    fn guard_rules_come_after_the_plant_rules() {
+        let (suites, guarded, all) = guarded_unit();
+        let j11 = with(all, "unit", p3(ArmLate), File, ran(true, "unit", &[]));
+        let j5 = with(
+            j11.clone(),
+            "api",
+            PassFail,
+            Single(Pass),
+            PlantRun::NoReport,
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &guarded, &j5)),
+            Some((JudgeRule::SingleSurfaces, Some(s("api"))))
+        );
+        let j6 = with(
+            j5,
+            "unit",
+            p3(ArmIdle),
+            File,
+            ran(false, "unit", &[(Pass, Passed), (Pass, Passed)]),
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &guarded, &j6)),
+            Some((JudgeRule::Routing, Some(s("unit"))))
+        );
+        assert_eq!(
+            rule_of(judge(&suites, &guarded, &j11)),
+            guard(GuardRule::Late)
+        );
     }
 
     // ------------------------------------------------ The probe (ADR-080)
@@ -1918,7 +3172,7 @@ mod tests {
                     ran(false, "api", &cases),
                 );
                 assert_eq!(
-                    judge(&suites, &baseline),
+                    judge(&suites, &[], &baseline),
                     Err(Unsound {
                         rule: JudgeRule::BaselineSurfaces,
                         suite: Some(s("api")),
@@ -1933,7 +3187,7 @@ mod tests {
                     ran(false, "api", &cases),
                 );
                 assert_eq!(
-                    judge(&suites, &file),
+                    judge(&suites, &[], &file),
                     Err(Unsound {
                         rule: JudgeRule::SingleSurfaces,
                         suite: Some(s("api")),

@@ -54,6 +54,16 @@ pub enum Surface {
 /// file without one has its counted cases at the top level. `suite
 /// <name>` lines are no test.
 ///
+/// The guard plants of pod P3 (ADR-105) are lines too, answered as a jest
+/// configuration with ADR-077 D4's guard answers them unless
+/// [`Pipeline::guard_gaps`] cuts a rule out: `todo <name>` is skipped,
+/// `worker <name>` and `crawler <name>` pass, `keeper <name>` passes, and
+/// `crash`, `idle`, `late` and `restart` lines are armed when they mark
+/// their token as a `flaky` line does. An armed `crash` line leaves no
+/// case and a failed case named after its file; an armed `idle`, `late`
+/// or `restart` line passes and makes the run `NoReport`, as the guard's
+/// coded exit with no failed case does; unarmed, each passes.
+///
 /// The runner executes every file of the workspace it runs on that holds
 /// such a line, in path order: the planted files and the repository test
 /// files the counted cases were put into, as they are in that workspace.
@@ -124,6 +134,45 @@ pub struct Pipeline {
     /// passed, its failures gone, and the exit status stays (review run 3
     /// of #273, finding 2).
     pub cleared_nested: bool,
+    /// The rules of ADR-077 D4's guard the configuration lacks (ADR-105):
+    /// none by default.
+    pub guard_gaps: GuardGaps,
+}
+
+/// The rules of the jest guard a configuration lacks, as the guard plants
+/// of P3 see them (ADR-105); each `true` is one known answer the judge
+/// must refuse.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct GuardGaps {
+    /// A todo passes (rule 1).
+    pub todo: bool,
+    /// The files run in band, not in a worker (rule 2).
+    pub in_band: bool,
+    /// A watchman answers the crawler.
+    pub watchman: bool,
+    /// A crashed file is run again and its case passes (rule 3).
+    pub reruns_crashed: bool,
+    /// An idle worker's coded exit does not fail the run (rule 3).
+    pub idle: bool,
+    /// A forced exit at the end does not fail the run (rule 4).
+    pub late: bool,
+    /// A memory restart is not judged (rule 5).
+    pub restart: bool,
+    /// The crawl follows symlinks: the guard file runs twice, once by its
+    /// link.
+    pub links: bool,
+    /// The single-test command keeps the guard only for a whole file, the
+    /// `File` selection's pattern that matches every name: a run by a
+    /// case's own name lacks rules 1, 3, 4 and 5 (review of #385, which
+    /// built it from the fixture's command).
+    pub whole_files_only: bool,
+    /// The single-test command keeps the guard for a whole file and for a
+    /// top-level case's name only: a run by the name of a case below a
+    /// suite (one that holds ` > `, the memory runner's joined form) lacks
+    /// rules 1, 3, 4 and 5 (review run 2 of #385, the fixture's command
+    /// keyed on a leading `^ `).
+    pub top_level_names_only: bool,
 }
 
 /// How a runner reports an unhandled error it shows (ADR-072, D15).
@@ -1565,8 +1614,31 @@ const COUNTED_KINDS: [&str; 7] = [
     "hook",
 ];
 
+/// The path of the link a guard file makes to itself (ADR-105): its name
+/// with `boneli-plant-guard` read as `boneli-plant-link`, beside it.
+fn guard_link_of(file: &str) -> Option<(String, TreePath)> {
+    let prefix = dir_prefix(file);
+    let name = file[prefix.len()..].strip_prefix(boneli_app::GUARD_FILES[0])?;
+    let link = format!("{prefix}{}{name}", boneli_app::GUARD_LINK);
+    let path = TreePath::parse(link.as_bytes()).ok()?;
+    Some((link, path))
+}
+
+/// The kinds of the guard plants' lines (ADR-105).
+const GUARD_KINDS: [&str; 8] = [
+    "todo", "worker", "crawler", "crash", "idle", "late", "restart", "keeper",
+];
+
 /// The kinds of every case line a file can hold.
-const CASE_KINDS: [&str; 12] = [
+const CASE_KINDS: [&str; 20] = [
+    "todo",
+    "worker",
+    "crawler",
+    "crash",
+    "idle",
+    "late",
+    "restart",
+    "keeper",
     "pass",
     "fail",
     "flaky",
@@ -1687,11 +1759,71 @@ fn planted_cases(
         // An unhandled error the runner shows as a failure of the file
         // (`UnhandledShape::FileCase`), whatever the name filter.
         let mut file_failed = false;
-        for line in text.lines() {
+        // The guard file makes its link when it first runs; a crawl that
+        // follows symlinks runs it a second time by that link, under the
+        // link's name (ADR-105).
+        let guard_file = holds(content, &["todo"]);
+        let link = guard_link_of(file);
+        let mut as_files = vec![String::from(file)];
+        if let Some((name, _)) = link.as_ref().filter(|(name, path)| {
+            guard_file
+                && pipeline.guard_gaps.links
+                && keep_file(name)
+                && tree.as_deref().is_some_and(|t| t.contains_key(path))
+        }) {
+            as_files.push(name.clone());
+        }
+        if let (Some((_, path)), Some(t), true) = (&link, tree.as_deref_mut(), guard_file) {
+            t.entry(path.clone()).or_default();
+        }
+        let lines: Vec<(&str, &str)> = as_files
+            .iter()
+            .flat_map(|f| text.lines().map(move |l| (f.as_str(), l)))
+            .collect();
+        for (as_file, line) in lines {
             let Some((kind, name)) = line.split_once(' ') else {
                 continue;
             };
             if !keep_case(file, name) {
+                continue;
+            }
+            if GUARD_KINDS.contains(&kind) {
+                let gaps = pipeline.guard_gaps;
+                let mut armed = || {
+                    let marked = tree
+                        .as_deref_mut()
+                        .is_some_and(|t| mark_token(t, file, PLANT_TOKEN_MARK));
+                    out.marked |= marked;
+                    marked
+                };
+                let outcome = match kind {
+                    "todo" if gaps.todo => CaseOutcome::Passed,
+                    "todo" => CaseOutcome::Skipped,
+                    "worker" if gaps.in_band => CaseOutcome::Failed,
+                    "crawler" if gaps.watchman => CaseOutcome::Failed,
+                    "crash" if armed() && !gaps.reruns_crashed => {
+                        file_failed = true;
+                        continue;
+                    }
+                    "idle" | "late" | "restart" => {
+                        let gap = match kind {
+                            "idle" => gaps.idle,
+                            "late" => gaps.late,
+                            _ => gaps.restart,
+                        };
+                        if armed() && !gap {
+                            out.unhandled = true;
+                        }
+                        CaseOutcome::Passed
+                    }
+                    _ => CaseOutcome::Passed,
+                };
+                out.cases.push(TestCase {
+                    file: String::from(as_file),
+                    name: String::from(name),
+                    outcome,
+                    failures: planted_failures(outcome, "Error"),
+                });
                 continue;
             }
             let counted = COUNTED_KINDS.contains(&kind);
@@ -2138,7 +2270,18 @@ fn cases_of_file(
     else {
         return Ok(None);
     };
-    let pipeline = script.single_pipeline.unwrap_or(script.pipeline);
+    let mut pipeline = script.single_pipeline.unwrap_or(script.pipeline);
+    let gaps = pipeline.guard_gaps;
+    if name
+        .is_some_and(|n| gaps.whole_files_only || (gaps.top_level_names_only && n.contains(" > ")))
+    {
+        let gaps = &mut pipeline.guard_gaps;
+        gaps.todo = true;
+        gaps.reruns_crashed = true;
+        gaps.idle = true;
+        gaps.late = true;
+        gaps.restart = true;
+    }
     let routing = Routing {
         suffixes: command_suffixes(script),
         overlapping: script.overlapping,

@@ -39,7 +39,10 @@
 //!   (`check`, `prepare`, `open`, `integrity`, `baseline`, `planted`) and
 //!   `rule` is `null`, or `step` is `null` and `rule` the judge's rule
 //!   (`repeat`, `integrity`, `baseline_surfaces`,
-//!   `baseline_sees_unhandled`, `single_surfaces`, `routing`, `counted`),
+//!   `baseline_sees_unhandled`, `single_surfaces`, `routing`, `counted`,
+//!   and J11's `guard_control`, `guard_todo`, `guard_worker`,
+//!   `guard_crawler`, `guard_crash`, `guard_idle`, `guard_late`,
+//!   `guard_restart`, `guard_link`, ADR-105),
 //!   with `suite` the suite it failed on or `null`; `detail` is cut in
 //!   the middle to [`MAX_FEEDBACK_DETAIL_BYTES`];
 //! - `last_config`: the previous attempt's configuration as it was
@@ -53,7 +56,8 @@ use std::fmt;
 use boneli_app::build_bounds::cap_middle;
 use boneli_app::{EnvironmentRequest, RepoUrl};
 use boneli_domain::{
-    AttemptFeedback, AttemptRefusal, CommitSha, JudgeRule, Ticket, TicketSource, TrialStep,
+    AttemptFeedback, AttemptRefusal, CommitSha, GuardRule, JudgeRule, Ticket, TicketSource,
+    TrialStep,
 };
 use boneli_json::{Object, Value};
 
@@ -287,7 +291,8 @@ fn step_name(step: TrialStep) -> &'static str {
     }
 }
 
-/// A judge rule's name in the request (ADR-072, D7 and D13: J1 to J7).
+/// A judge rule's name in the request (ADR-072, D7 and D13: J1 to J7;
+/// ADR-105: J11's guard rules).
 fn rule_name(rule: JudgeRule) -> &'static str {
     match rule {
         JudgeRule::Repeat => "repeat",
@@ -297,6 +302,17 @@ fn rule_name(rule: JudgeRule) -> &'static str {
         JudgeRule::SingleSurfaces => "single_surfaces",
         JudgeRule::Routing => "routing",
         JudgeRule::Counted => "counted",
+        JudgeRule::Guard(rule) => match rule {
+            GuardRule::Control => "guard_control",
+            GuardRule::Todo => "guard_todo",
+            GuardRule::Worker => "guard_worker",
+            GuardRule::Crawler => "guard_crawler",
+            GuardRule::Crash => "guard_crash",
+            GuardRule::Idle => "guard_idle",
+            GuardRule::Late => "guard_late",
+            GuardRule::Restart => "guard_restart",
+            GuardRule::Link => "guard_link",
+        },
     }
 }
 
@@ -627,6 +643,15 @@ mod tests {
             (JudgeRule::SingleSurfaces, "single_surfaces"),
             (JudgeRule::Routing, "routing"),
             (JudgeRule::Counted, "counted"),
+            (JudgeRule::Guard(GuardRule::Control), "guard_control"),
+            (JudgeRule::Guard(GuardRule::Todo), "guard_todo"),
+            (JudgeRule::Guard(GuardRule::Worker), "guard_worker"),
+            (JudgeRule::Guard(GuardRule::Crawler), "guard_crawler"),
+            (JudgeRule::Guard(GuardRule::Crash), "guard_crash"),
+            (JudgeRule::Guard(GuardRule::Idle), "guard_idle"),
+            (JudgeRule::Guard(GuardRule::Late), "guard_late"),
+            (JudgeRule::Guard(GuardRule::Restart), "guard_restart"),
+            (JudgeRule::Guard(GuardRule::Link), "guard_link"),
         ];
         for (rule, name) in rules {
             let mut feedback = step(1, TrialStep::Check, "d");

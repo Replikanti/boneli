@@ -647,13 +647,20 @@ impl Build {
                 self.state = State::Waiting(Waiting::Plants(a));
                 vec![command]
             }
-            (Waiting::Plants(a), BuildEvent::PlantsFinished { observations, .. }) => {
+            (
+                Waiting::Plants(a),
+                BuildEvent::PlantsFinished {
+                    observations,
+                    guarded,
+                    ..
+                },
+            ) => {
                 let suites: Vec<String> = a
                     .runs
                     .first()
                     .map(|p| p.iter().map(|(name, _)| name.clone()).collect())
                     .unwrap_or_default();
-                if let Err(unsound) = judge(&suites, &observations) {
+                if let Err(unsound) = judge(&suites, &guarded, &observations) {
                     return self.refuse(a, AttemptRefusal::Unsound(unsound));
                 }
                 let minimums = suites
@@ -1005,6 +1012,7 @@ mod tests {
             green,
             suites: vec![s(suite)],
             cases: cases.to_vec(),
+            unplanted_failures: 0,
         };
         let obs = |pod, selection, run| PlantObservation {
             suite: s(suite),
@@ -1037,6 +1045,7 @@ mod tests {
     fn planted(observations: Vec<PlantObservation>, usage: Usage) -> BuildEvent {
         BuildEvent::PlantsFinished {
             observations,
+            guarded: Vec::new(),
             usage,
         }
     }
@@ -1512,6 +1521,7 @@ mod tests {
                 (PlantCase::Pass, PlantedOutcome::Passed),
                 (PlantCase::Fail, PlantedOutcome::Passed),
             ],
+            unplanted_failures: 0,
         };
         events.extend([probed(), planted(observations, JOB)]);
         let (b, commands) = feed(build(2), events);
