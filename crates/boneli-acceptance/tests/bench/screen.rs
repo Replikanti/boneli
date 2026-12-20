@@ -294,7 +294,8 @@ impl Api for HttpsApi {
 /// How the screen reads a status.
 enum Status {
     Ok,
-    /// The repository's state: gone, empty, blocked.
+    /// The repository's state: gone, empty, blocked (451; a 403 with a
+    /// `block` object is counted as one, [`blocked`]).
     State,
     /// GitHub's answer for a renamed repository.
     Moved,
@@ -317,6 +318,12 @@ fn status_kind(status: u16) -> Status {
 fn json(bytes: &[u8], max: usize) -> Result<Value, Stop> {
     let limits = boneli_json::Limits::new(max.max(1), 64, 4 << 20).expect("limits");
     boneli_json::parse(bytes, &limits).map_err(|e| failed(format!("an answer is no JSON: {e}")))
+}
+
+/// Whether a 403's body says that GitHub blocks the repository itself: it
+/// holds a `block` object (ADR-078 D10).
+fn blocked(body: &[u8]) -> bool {
+    json(body, body.len()).is_ok_and(|v| v.get("block").is_some_and(|b| b.as_object().is_some()))
 }
 
 fn rate_limited(value: &Value) -> bool {
@@ -399,7 +406,7 @@ impl<'a> Screener<'a> {
                 Bucket::Search => SEARCH_PACE_MS,
             };
             self.next[b] = self.clock.now_ms() + pace;
-            let reply = match self.api.call(call) {
+            let mut reply = match self.api.call(call) {
                 Ok(reply) => reply,
                 Err(Failure::TooLarge) => return Ok(Sent::Answered(Outcome::TooLarge)),
                 Err(Failure::Connection) if !repeated => {
@@ -410,6 +417,10 @@ impl<'a> Screener<'a> {
                     return Err(failed(format!("{} failed twice", call.bucket_name())));
                 }
             };
+            if reply.status == 403 && blocked(&reply.body) {
+                // The repository's own state, as the 451 of a takedown.
+                reply.status = 451;
+            }
             let limited_graphql = call.bucket == Bucket::Graphql
                 && reply.status == 200
                 && json(&reply.body, reply.body.len()).is_ok_and(|v| rate_limited(&v));
@@ -492,7 +503,7 @@ impl<'a> Screener<'a> {
         let (outcome, moved) = match self.send_or_moved(&call(&listed))? {
             Sent::Answered(outcome) => (outcome, false),
             Sent::Moved(location) => {
-                let path = location.as_deref().and_then(moved_commits).ok_or_else(|| {
+                let path = moved_to(location.as_deref(), "/commits").ok_or_else(|| {
                     failed("a renamed repository's redirect names no repository of api.github.com")
                 })?;
                 (self.send(&call(path))?, true)
@@ -531,6 +542,61 @@ impl<'a> Screener<'a> {
             commit: sha.to_ascii_lowercase(),
             renamed,
         }))
+    }
+
+    /// The owner and name GitHub has now for `owner/name`: the answer of
+    /// `/repos/<owner>/<name>`, behind one 301 if it was renamed. `None`
+    /// when the repository is gone or blocked; every other failure stops
+    /// the screen, naming no repository.
+    fn current_name(&mut self, owner: &str, name: &str) -> Result<Option<(String, String)>, Stop> {
+        let call = |path: &str| rest(path.to_owned(), 1 << 20);
+        let outcome = match self.send_or_moved(&call(&format!("/repos/{owner}/{name}")))? {
+            Sent::Answered(outcome) => outcome,
+            Sent::Moved(location) => {
+                let path = moved_to(location.as_deref(), "").ok_or_else(|| {
+                    failed("a renamed repository's redirect names no repository of api.github.com")
+                })?;
+                self.send(&call(path))?
+            }
+        };
+        let reply = match outcome {
+            Outcome::Reply(r) if matches!(r.status, 404 | 410 | 451) => return Ok(None),
+            Outcome::Reply(r) if matches!(status_kind(r.status), Status::Ok) => r,
+            Outcome::Reply(r) => return Err(failed(format!("a REST call answered {}", r.status))),
+            Outcome::TooLarge => return Err(failed("a repository answer is too large")),
+        };
+        let value = json(&reply.body, reply.body.len())?;
+        let owner = value.get("owner").and_then(|o| o.get("login"));
+        let name = value.get("name").and_then(Value::as_str);
+        let url = owner
+            .and_then(Value::as_str)
+            .zip(name)
+            .map(|(o, n)| format!("https://github.com/{o}/{n}"));
+        url.as_deref()
+            .and_then(github_repository)
+            .map(|(o, n)| Some((o.to_owned(), n.to_owned())))
+            .ok_or_else(|| failed("a repository answer names no repository"))
+    }
+
+    /// `names` and, for each one GitHub has under another name now, that
+    /// name too, so that a repository renamed before the pool was listed
+    /// stays excluded (ADR-078 D10). A name that is gone or blocked stays
+    /// as given.
+    pub fn with_current_names(
+        &mut self,
+        names: &[(String, String)],
+    ) -> Result<Vec<(String, String)>, Stop> {
+        let key = |(o, n): &(String, String)| format!("{o}/{n}").to_ascii_lowercase();
+        let mut out = names.to_vec();
+        for given in names {
+            if let Some(now) = self
+                .current_name(&given.0, &given.1)?
+                .filter(|now| key(now) != key(given))
+            {
+                out.push(now);
+            }
+        }
+        Ok(out)
     }
 
     /// The rule's judgement of `item` at `commit`, from `lockfile` on.
@@ -625,14 +691,14 @@ fn rest(target: String, max_body: u64) -> Call {
     }
 }
 
-/// The path of a 301's `location` for a commits call, without its query:
-/// `https://api.github.com/repositories/<id>/commits`, which GitHub
-/// answers, or `https://api.github.com/repos/<owner>/<name>/commits`;
+/// The path of a 301's `location` for a call that ends in `tail`, without
+/// its query: `https://api.github.com/repositories/<id><tail>`, which
+/// GitHub answers, or `https://api.github.com/repos/<owner>/<name><tail>`;
 /// `None` for anything else.
-fn moved_commits(location: &str) -> Option<&str> {
-    let path = location.strip_prefix("https://api.github.com")?;
+fn moved_to<'l>(location: Option<&'l str>, tail: &str) -> Option<&'l str> {
+    let path = location?.strip_prefix("https://api.github.com")?;
     let path = path.split('?').next()?;
-    let repository = path.strip_suffix("/commits")?;
+    let repository = path.strip_suffix(tail)?;
     let by_id = repository
         .strip_prefix("/repositories/")
         .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
@@ -780,7 +846,9 @@ impl ApiSource<'_, '_> {
                 return Ok(Err(Why::Bound));
             }
             if blob.get("isBinary").and_then(Value::as_bool) != Some(false) {
-                return Ok(Err(Why::Form));
+                // Git gives such a file's bytes, so the rule could read there
+                // what the API withholds: the source's bound, not the form.
+                return Ok(Err(Why::Bound));
             }
             match blob.get("text").and_then(Value::as_str) {
                 Some(text) => out.push(text.as_bytes().to_vec()),
@@ -1566,19 +1634,23 @@ impl ScreenDir {
     }
 }
 
-/// The screen log of a finished screen directory, whose three pool files
-/// and log must all be of the draw date `date`, the log without a torn
-/// line.
-pub fn finished_log(dir: &Path, date: &str) -> Result<Vec<ScreenLine>, String> {
-    for step in 0..=LAST_STEP {
-        read_pool(&dir.join(pool_file(step)), date, step)
-            .map_err(|e| format!("{}: {e}", pool_file(step)))?;
-    }
+/// The screen log of a finished screen directory, its pool files too of
+/// the draw date `date`, the log without a torn line and its lines the
+/// beginning of the walk over the pools under `salt`.
+pub fn finished_log(dir: &Path, date: &str, salt: &Salt) -> Result<Vec<ScreenLine>, String> {
+    let pools = (0..=LAST_STEP)
+        .map(|step| {
+            read_pool(&dir.join(pool_file(step)), date, step)
+                .map_err(|e| format!("{}: {e}", pool_file(step)))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let log = fs::read(dir.join(SCREEN_LOG)).map_err(|e| format!("screen.tsv: {}", e.kind()))?;
     let (lines, good) = parse_screen_log(&log, date)?;
     if good != log.len() {
         return Err("screen.tsv ends in a torn line".to_owned());
     }
+    let (steps, _) = walk_order(salt, &pools);
+    follows_walk(&lines, &walk_of(&steps))?;
     Ok(lines)
 }
 
@@ -1751,6 +1823,40 @@ pub fn walk_order(salt: &Salt, pools: &[Pool]) -> (Vec<Vec<PoolItem>>, Vec<u64>)
     (steps, unions)
 }
 
+/// The candidates of `steps` ([`walk_order`]) one after another, each with
+/// its step and its position in it, from 1.
+fn walk_of(steps: &[Vec<PoolItem>]) -> Vec<(u8, u64, &PoolItem)> {
+    steps
+        .iter()
+        .enumerate()
+        .flat_map(|(k, items)| {
+            items
+                .iter()
+                .enumerate()
+                .map(move |(p, i)| (k as u8, p as u64 + 1, i))
+        })
+        .collect()
+}
+
+/// Whether `lines` are the beginning of `walk`: each line at its
+/// candidate's step and position, under the name the pool lists.
+fn follows_walk(lines: &[ScreenLine], walk: &[(u8, u64, &PoolItem)]) -> Result<(), String> {
+    if lines.len() > walk.len() {
+        return Err("screen.tsv holds more lines than the walk".to_owned());
+    }
+    for (line, (step, position, item)) in lines.iter().zip(walk) {
+        if (line.step, line.position) != (*step, *position)
+            || line.listed_as() != (item.owner.as_str(), item.name.as_str())
+        {
+            return Err(format!(
+                "screen.tsv: the line at step {} position {} is not this walk's candidate",
+                line.step, line.position
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// What a screen run left: whether it drew 18, and the log.
 pub struct Drawn {
     pub lines: Vec<ScreenLine>,
@@ -1770,30 +1876,8 @@ pub fn screen_walk(
 ) -> Result<Drawn, Stop> {
     let (steps, unions) = walk_order(salt, pools);
     let mut lines = dir.resume(&s.date)?;
-    // The log must be this walk's prefix.
-    let walk: Vec<(u8, u64, &PoolItem)> = steps
-        .iter()
-        .enumerate()
-        .flat_map(|(k, items)| {
-            items
-                .iter()
-                .enumerate()
-                .map(move |(p, i)| (k as u8, p as u64 + 1, i))
-        })
-        .collect();
-    for (line, (step, position, item)) in lines.iter().zip(&walk) {
-        if (line.step, line.position) != (*step, *position)
-            || line.listed_as() != (item.owner.as_str(), item.name.as_str())
-        {
-            return Err(failed(format!(
-                "screen.tsv: the line at step {} position {} is not this walk's candidate",
-                line.step, line.position
-            )));
-        }
-    }
-    if lines.len() > walk.len() {
-        return Err(failed("screen.tsv holds more lines than the walk"));
-    }
+    let walk = walk_of(&steps);
+    follows_walk(&lines, &walk).map_err(failed)?;
     let line_key = |l: &ScreenLine| format!("{}/{}", l.owner, l.name).to_ascii_lowercase();
     let mut candidates: BTreeSet<String> = walk.iter().map(|(_, _, i)| i.key()).collect();
     candidates.extend(lines.iter().map(line_key));
@@ -1870,6 +1954,12 @@ pub fn sampled(line: &ScreenLine) -> bool {
 
 /// How many skipped candidates of each class preflight re-judges.
 pub const SAMPLES_PER_CLASS: usize = 2;
+
+/// How many sampled skips git could not fetch preflight replaces in one
+/// run, over all classes: one or two repositories deleted or made private
+/// since the screen. A third failed fetch is an outage and fails the run
+/// (derived in ADR-078 D10).
+pub const MAX_REPLACED: usize = 2;
 
 // ------------------------------------------------------------ known answers
 

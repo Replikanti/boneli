@@ -304,7 +304,16 @@ fn screen() {
         );
     }
     let public = public_repositories();
-    let drawn = screen::screen_walk(&mut s, &dir, &salt, &pools, &excluded, &public)
+    // A repository renamed before the listing is in the pool under its
+    // new name only: both names are barred.
+    let excluded_now = s.with_current_names(&excluded).unwrap_or_else(|e| stop(e));
+    let public_now = s.with_current_names(&public).unwrap_or_else(|e| stop(e));
+    println!(
+        "bench screen: {} excluded name(s), {} of them renamed since",
+        excluded.len() + public.len(),
+        excluded_now.len() + public_now.len() - excluded.len() - public.len()
+    );
+    let drawn = screen::screen_walk(&mut s, &dir, &salt, &pools, &excluded_now, &public_now)
         .unwrap_or_else(|e| stop(e));
     let text = screen::render_list(
         &salt,
@@ -319,8 +328,8 @@ fn screen() {
         .and_then(|list| list.drawn_on(&date).map(|()| list))
         .unwrap_or_else(|e| panic!("bench screen: the list it would write is refused: {e}"));
     // What is on disk is this draw date's, whole, and what was walked.
-    let log =
-        screen::finished_log(dir.path(), &date).unwrap_or_else(|e| panic!("{SCREEN_DIR_VAR}: {e}"));
+    let log = screen::finished_log(dir.path(), &date, &salt)
+        .unwrap_or_else(|e| panic!("{SCREEN_DIR_VAR}: {e}"));
     assert!(
         log == drawn.lines,
         "{SCREEN_DIR_VAR}: screen.tsv is not the walk's lines"
@@ -382,8 +391,10 @@ fn screen_known_answers() {
 /// holds the list's rows as its passes; every drawn row's commit is
 /// fetched by git and judged again by the rule over its git tree, which
 /// must pass with the screen's counts; and the first 2 skips of each class
-/// git can judge are judged again and must keep their class (ADR-078 D10).
-/// Any git failure fails it. Prints counts and row ids only.
+/// git can judge are judged again and must keep their class (ADR-078 D10);
+/// the log's lines are the walk's over the pools. A row git cannot fetch
+/// fails it; a sampled skip git cannot fetch is replaced, at most
+/// `MAX_REPLACED` times. Prints counts and row ids only.
 #[test]
 #[ignore = "network: fetches every drawn row's commit and the sampled skips' from GitHub; needs BONELI_BENCH_RUN, BONELI_BENCH_LIST, BONELI_BENCH_DRAW_DATE and BONELI_BENCH_SCREEN_DIR"]
 fn preflight() {
@@ -397,7 +408,7 @@ fn preflight() {
         })
     });
     let screen_dir = required(&env, SCREEN_DIR_VAR, "the private screen directory");
-    let lines = screen::finished_log(Path::new(&screen_dir), &date)
+    let lines = screen::finished_log(Path::new(&screen_dir), &date, &list.salt)
         .unwrap_or_else(|e| panic!("{SCREEN_DIR_VAR}: {e}"));
     let scratch = Scratch::new("bench-preflight");
     let git = GitCli::open(GitCliConfig {
@@ -419,9 +430,9 @@ fn preflight() {
     assert!(failures.is_empty(), "bench preflight: {failures:#?}");
 }
 
-/// What git says of one commit: its judgement, or why it has none. Only a
-/// `TooLarge` sample is replaced by the next one; `Fetch` and `Unknown`
-/// always fail preflight.
+/// What git says of one commit: its judgement, or why it has none. A row
+/// without one fails preflight; a sample is replaced by the next of its
+/// class, for `Fetch` and `Unknown` at most `MAX_REPLACED` times a run.
 pub enum GitJudged {
     Judged(Judgement),
     /// The tree holds more than `DEFAULT_MAX_NODES` entries, over what a
@@ -566,10 +577,11 @@ pub fn preflight_judgements(
             }
         }
     }
-    for skip in rule::SKIPS {
+    // Over all classes: the failed fetches of samples.
+    let mut lost = 0;
+    'classes: for skip in rule::SKIPS {
         let mut judged = 0;
-        let mut too_large = 0;
-        let before = failures.len();
+        let mut replaced = 0;
         for line in lines
             .iter()
             .filter(|l| l.verdict == rule::Verdict::Skip(skip) && screen::sampled(l))
@@ -587,28 +599,35 @@ pub fn preflight_judgements(
                     }
                 }
                 // Replaced by the next of its class.
-                GitJudged::TooLarge => too_large += 1,
-                GitJudged::Fetch => {
-                    failures.push(format!("{id}: the commit could not be fetched"));
-                    break;
-                }
-                GitJudged::Unknown => {
-                    failures.push(format!("{id}: the repository has no such commit"));
-                    break;
+                GitJudged::TooLarge => replaced += 1,
+                GitJudged::Fetch | GitJudged::Unknown => {
+                    lost += 1;
+                    replaced += 1;
+                    if lost > screen::MAX_REPLACED {
+                        failures.push(format!(
+                            "{id}: the commit could not be fetched, as {} samples before it: an \
+                             outage, run preflight again",
+                            screen::MAX_REPLACED
+                        ));
+                        break 'classes;
+                    }
                 }
             }
         }
-        if judged == 0 && too_large > 0 && failures.len() == before {
+        // The loop ends at 2 judged or at the class's last candidate, so
+        // every class has min(2, its candidates not replaced) judged.
+        if judged == 0 && replaced > 0 {
             failures.push(format!(
-                "no {} skip was judged again: all {too_large} are over the workspace's cap",
+                "no {} skip was judged again: all {replaced} of its candidates were replaced",
                 skip.name()
             ));
         }
         println!(
-            "bench preflight: {judged} skip(s) of {} judged again by git, {too_large} over the cap",
+            "bench preflight: {judged} skip(s) of {} judged again by git, {replaced} replaced",
             skip.name()
         );
     }
+    println!("bench preflight: {lost} sampled skip(s) could not be fetched");
     failures
 }
 

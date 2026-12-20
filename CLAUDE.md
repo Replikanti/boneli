@@ -1181,8 +1181,9 @@ text, and whether a clock ended it from its clock mark alone
 ADR-078 D10, `tests/support/bench/rule.rs`, through GitHub's API, into a
 private screen directory with the pools, a resumable screen log and the
 list), `bench::preflight` (the list, the run file, the draw date and the
-screen directory; fetches every drawn commit and judges it and a sample of the skips again
-by the same rule over the git tree) and `bench::aggregate` (no host; the
+screen directory; checks the log against the walk's order, fetches every
+drawn commit and judges it and a sample of the skips again by the same
+rule over the git tree) and `bench::aggregate` (no host; the
 list, the out directory, the token file and the playbook directory for
 its guard) complete it. All four are `#[ignore]`d, in no workflow and
 run by hand; `bench::screen_known_answers` runs the screen's client on

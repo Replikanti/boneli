@@ -538,7 +538,8 @@ draw date. It needs no prepared host and starts no pod. Its variables:
   `owner/name` per line (at most 65,536 bytes, the token file's rules):
   every repository the playbook's author configured by hand or looked
   at while writing the frozen version, and the public rows' mirrors
-  they know of.
+  they know of. The screen asks GitHub for each name's current one and
+  excludes both; a name that is gone stays excluded as given.
 - `BONELI_BENCH_DRAW_DATE`: `YYYY-MM-DD`; the pools are listed only on
   that UTC date, and a screen directory whose files carry another date
   is refused: a new draw date needs a new directory.
@@ -560,14 +561,16 @@ at the 18th pass. The screen directory, with the list, goes to the
 private repository.
 
 `bench::preflight` reads `BONELI_BENCH_SCREEN_DIR` too: the list, the
-pool files and `screen.tsv` must be of `BONELI_BENCH_DRAW_DATE`, the
+pool files and `screen.tsv` must be of `BONELI_BENCH_DRAW_DATE`,
+`screen.tsv` must follow the walk computed again from the pool files, the
 list's rows must be the log's passes, every drawn row is judged again by
 the same rule over its git tree and must pass with equal counts, and the
 first 2 skips of each class git can judge must keep their class. A
-commit git cannot fetch or read fails it, a sample's too, so a run the
-network broke is started again; only a sampled skip whose tree is over
-the workspace's cap of 200,000 entries is replaced by the next of its
-class, and a class left with none judged fails.
+drawn row's commit git cannot fetch fails it. A sampled skip is replaced
+by the next of its class when its tree is over the workspace's cap of
+200,000 entries, and at most twice per run when its commit cannot be
+fetched; a third failed fetch is taken for an outage and fails the run,
+so start it again, and so does a class left with none judged.
 
 `bench::screen_known_answers` runs the screen's client on the two
 public rows and checks ADR-078 D10's table; it needs only

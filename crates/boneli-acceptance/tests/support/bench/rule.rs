@@ -20,6 +20,7 @@
 //! holds candidates that passed every criterion before it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::RangeInclusive;
 
 use boneli_app::{PLANT_TEMPLATES, RelativePath, test_name_matches};
 
@@ -100,8 +101,8 @@ impl Skip {
 pub enum Why {
     /// A form the rule does not read: an image line it cannot decide, a
     /// file it needs that is no regular file, a `package.json` that is no
-    /// JSON object of string scripts, an npm lockfile of version 1, two
-    /// root lockfiles.
+    /// JSON object of string scripts, a lockfile of a form or version the
+    /// rule does not recognise, two root lockfiles.
     Form,
     /// A bound of the source: a truncated tree, a cap on a query or a
     /// lockfile, a truncated or binary blob.
@@ -357,7 +358,9 @@ fn flow_image_key(line: &str) -> bool {
                 return true;
             }
         }
-        if c == b'"' || c == b'\'' {
+        // A quote inside a plain scalar (`it's`) opens nothing.
+        let opens = previous.is_none_or(|p| matches!(p, b'{' | b'[' | b',' | b':'));
+        if opens && (c == b'"' || c == b'\'') {
             quote = Some(c);
         }
         if c != b' ' && c != b'\t' {
@@ -377,7 +380,7 @@ fn explicit_image_key(rest: &str) -> bool {
 }
 
 /// The line read by the rule: after its comment is removed, a line
-/// `<blanks>[- ]image: <value>` with its value on that line, a plain,
+/// `<blanks>[- ]...image: <value>` with its value on that line, a plain,
 /// `'…'` or `"…"` scalar and nothing after it. An empty value, a value
 /// that starts with `&`, `*`, `!`, `|`, `>`, `{` or `[`, a quoted scalar
 /// with an escape or a quote inside or anything after it, a plain scalar
@@ -388,7 +391,7 @@ pub fn image_line(line: &str) -> Line {
     let line = line.strip_suffix('\r').unwrap_or(line);
     let line = strip_comment(line).trim_end_matches(is_blank);
     let mut rest = line.trim_start_matches(is_blank);
-    if let Some(after) = rest.strip_prefix('-')
+    while let Some(after) = rest.strip_prefix('-')
         && (after.is_empty() || after.starts_with(is_blank))
     {
         rest = after.trim_start_matches(is_blank);
@@ -772,7 +775,9 @@ pub fn script_runner(package_json: &[u8]) -> Result<Option<Runner>, Why> {
 }
 
 /// Whether a root lockfile installs the `vitest` package: `None` when the
-/// rule cannot read its form (ADR-078 D10). Only a package entry counts,
+/// rule does not recognise the file as a lockfile of a form it reads
+/// (ADR-078 D10), so that neither answer rests on a Git LFS pointer, an
+/// empty file or a file laid out otherwise. Only a package entry counts,
 /// or a direct dependency of an importer; a `vitest` that another package
 /// names under `peerDependencies`, `peerDependenciesMeta`,
 /// `optionalDependencies` or `dependencies` never does, since a peer
@@ -786,34 +791,79 @@ pub fn script_runner(package_json: &[u8]) -> Result<Option<Runner>, Why> {
 ///   a file that is no such JSON are `None`.
 /// - Yarn (1 and berry): an unindented entry key one of whose
 ///   `, `-separated descriptors, quotes dropped, is the package `vitest`
-///   (`vitest@^1.0.0:`, `"vitest@npm:4.1.8":`).
+///   (`vitest@^1.0.0:`, `"vitest@npm:4.1.8":`). Recognised by the line
+///   `# yarn lockfile v1` or a `__metadata:` of version 4 to 10.
 /// - pnpm: a key indented by 2 under the top-level `packages:` or
-///   `snapshots:` whose name, quotes and a leading `/` dropped, is
-///   `vitest` (pnpm 5 `/vitest/0.34.6:`, pnpm 6 `/vitest@1.0.0:`, pnpm 9
-///   `vitest@1.2.3:` and `vitest@1.2.3(@types/node@20.1.0):`); or a key
-///   `vitest` of an importer's `dependencies` or `devDependencies` (pnpm
-///   6 and later under `importers:`, pnpm 5 at the top level).
+///   `snapshots:` that is an entry of `vitest` ([`pnpm_entry_name`]); or a
+///   key `vitest` of an importer's `dependencies` or `devDependencies`
+///   (under `importers:`, or at the top level). Recognised by a top-level
+///   `lockfileVersion` 5, 6 or 9 in every document of the file (pnpm 11
+///   writes two).
+///
+/// Both are read by [`lock_keys`], which refuses another layout than the
+/// tools write.
 ///
 /// A scoped name (`@vitest/…`) or a longer one (`vitest-environment-nuxt`)
 /// is not vitest.
 pub fn lockfile_names_vitest(lock: Lockfile, bytes: &[u8]) -> Option<bool> {
     match lock {
         Lockfile::Npm => npm_names_vitest(bytes),
-        Lockfile::Yarn => Some(yarn_names_vitest(&String::from_utf8_lossy(bytes))),
-        Lockfile::Pnpm => Some(pnpm_names_vitest(&String::from_utf8_lossy(bytes))),
+        Lockfile::Yarn => yarn_names_vitest(&String::from_utf8_lossy(bytes)),
+        Lockfile::Pnpm => pnpm_names_vitest(&String::from_utf8_lossy(bytes)),
     }
 }
 
-/// The package name of a lockfile descriptor: quotes and a leading `/`
-/// dropped, up to the first `@` or `/` after its first character; `None`
-/// for a scoped name.
-fn descriptor_name(descriptor: &str) -> Option<&str> {
-    let d = descriptor.trim().trim_matches(['"', '\'']);
-    let d = d.strip_prefix('/').unwrap_or(d);
-    if d.starts_with('@') {
+/// Whether a Yarn descriptor (`vitest@^1.0.0`, quotes dropped) is of the
+/// package `vitest`.
+fn is_vitest_descriptor(descriptor: &str) -> bool {
+    descriptor
+        .trim()
+        .trim_matches(['"', '\''])
+        .starts_with("vitest@")
+}
+
+/// Whether `text` begins as a version does: digits and a `.`.
+fn version_like(text: &str) -> bool {
+    text.split_once('.')
+        .is_some_and(|(major, _)| !major.is_empty() && major.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether `text` is a registry's host as pnpm writes it before a package
+/// of another registry than the default one: a name with a `.`, or a name
+/// with a port (`localhost:4873`, also written `localhost+4873`).
+fn registry_host(text: &str) -> bool {
+    let (name, port) = match text.split_once([':', '+']) {
+        Some((name, port)) => (name, Some(port)),
+        None => (text, None),
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && port.map_or(name.contains('.'), |p| {
+            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// The package name of a key of pnpm's `packages:` or `snapshots:`, `None`
+/// for a scoped one: pnpm 5 `/vitest/0.34.6`, pnpm 6 `/vitest@1.0.0`, both
+/// with another registry's host in front of the `/`
+/// (`registry.npmmirror.com/vitest@0.34.6`), pnpm 9 `vitest@1.2.3` and
+/// `vitest@1.2.3(@types/node@20.1.0)`. Behind a host the name must be
+/// followed by a version, since `github.com/<owner>/<repository>/<commit>`
+/// is a Git dependency.
+fn pnpm_entry_name(key: &str) -> Option<&str> {
+    let key = key.trim_matches(['"', '\'']);
+    let (entry, hosted) = match key.split_once('/') {
+        Some(("", rest)) => (rest, false),
+        Some((host, rest)) if registry_host(host) => (rest, true),
+        _ => (key, false),
+    };
+    if entry.starts_with('@') {
         return None;
     }
-    d.split(['@', '/', '(']).next()
+    let (name, version) = entry.split_once(['@', '/'])?;
+    (!hosted || version_like(version)).then_some(name)
 }
 
 fn npm_names_vitest(bytes: &[u8]) -> Option<bool> {
@@ -831,38 +881,159 @@ fn npm_names_vitest(bytes: &[u8]) -> Option<bool> {
     )
 }
 
-/// A YAML-ish line's indentation in spaces and its key, when the line is
-/// `<key>:` or `<key>: <value>` (a comment line and a list item are not).
-fn lock_key(line: &str) -> Option<(usize, &str)> {
-    let line = line.strip_suffix('\r').unwrap_or(line);
-    let text = line.trim_start_matches(' ');
-    let indent = line.len() - text.len();
-    if text.is_empty() || text.starts_with('#') || text.starts_with('-') {
+/// A key of a Yarn or pnpm lockfile.
+#[derive(Clone, Copy)]
+struct LockKey<'t> {
+    /// Its indentation in spaces.
+    indent: usize,
+    /// As written, quotes included; `---` for a document separator.
+    key: &'t str,
+    /// What follows it on its line.
+    value: &'t str,
+}
+
+/// The keys of a Yarn or pnpm lockfile, `None` when it is not laid out as
+/// the tools write it: every unindented line is a comment, a key or `---`
+/// (a Git LFS pointer's and a merge conflict's are not), no line is
+/// indented by a tab, and what is beneath a key is indented by 2 more than
+/// the key. The text of a block scalar and list items are passed over; a
+/// long key may be written `? <key>` with its value behind `: ` on the
+/// next line.
+fn lock_keys(text: &str) -> Option<Vec<LockKey<'_>>> {
+    let mut keys = Vec::new();
+    // The indentation of a key without a value on the line before, and of
+    // the key whose block scalar is being read.
+    let mut opened: Option<usize> = None;
+    let mut block: Option<usize> = None;
+    for line in text.lines() {
+        let line = line.trim_end_matches([' ', '\t', '\r']);
+        let mut content = line.trim_start_matches(' ');
+        let mut indent = line.len() - content.len();
+        if content.is_empty() {
+            continue;
+        }
+        if block.is_some_and(|at| indent > at) {
+            continue;
+        }
+        block = None;
+        if content.starts_with('\t') {
+            return None;
+        }
+        if content.starts_with('#') {
+            continue;
+        }
+        if opened
+            .take()
+            .is_some_and(|at| indent > at && indent != at + 2)
+        {
+            return None;
+        }
+        if indent == 0 && content == "---" {
+            keys.push(LockKey {
+                indent,
+                key: content,
+                value: "",
+            });
+            continue;
+        }
+        if content == "-" || content.starts_with("- ") {
+            if indent == 0 {
+                return None;
+            }
+            continue;
+        }
+        if let Some(key) = content.strip_prefix("? ") {
+            keys.push(LockKey {
+                indent,
+                key: key.trim(),
+                value: "",
+            });
+            continue;
+        }
+        if content == ":" {
+            opened = Some(indent);
+            continue;
+        }
+        if let Some(value) = content.strip_prefix(": ") {
+            indent += 2;
+            content = value.trim_start();
+        }
+        let (key, value) = match content.strip_suffix(':') {
+            Some(key) => (key, ""),
+            None => match content.split_once(": ") {
+                Some((key, value)) => (key, value.trim()),
+                None if indent == 0 => return None,
+                // Yarn 1's `version "1.0.0"`.
+                None => continue,
+            },
+        };
+        if value.is_empty() {
+            opened = Some(indent);
+        } else if value.starts_with(['|', '>']) {
+            block = Some(indent);
+        }
+        keys.push(LockKey { indent, key, value });
+    }
+    Some(keys)
+}
+
+/// The berry lockfile versions read: Yarn 2 wrote 4, Yarn 4.0 8, and the
+/// newest seen is 10 (2026-12-20); their entry keys have one form.
+const BERRY_VERSIONS: RangeInclusive<u64> = 4..=10;
+
+fn yarn_names_vitest(text: &str) -> Option<bool> {
+    let keys = lock_keys(text)?;
+    let classic = text.lines().any(|l| l.trim_end() == "# yarn lockfile v1");
+    let berry = keys.windows(2).any(|pair| {
+        (pair[0].indent, pair[0].key) == (0, "__metadata")
+            && (pair[1].indent, pair[1].key) == (2, "version")
+            && pair[1]
+                .value
+                .parse()
+                .is_ok_and(|v| BERRY_VERSIONS.contains(&v))
+    });
+    if !classic && !berry {
         return None;
     }
-    let key = match text.strip_suffix(':') {
-        Some(key) => key,
-        None => &text[..text.find(": ")?],
+    Some(
+        keys.iter()
+            .filter(|k| k.indent == 0)
+            .any(|k| k.key.split(", ").any(is_vitest_descriptor)),
+    )
+}
+
+/// Whether `value` is a pnpm `lockfileVersion` the rule reads: 5, 6 or 9
+/// with an optional minor one.
+fn pnpm_version(value: &str) -> bool {
+    let value = value.trim_matches(['"', '\'']);
+    let (major, minor) = value.split_once('.').unwrap_or((value, "0"));
+    matches!(major, "5" | "6" | "9")
+        && !minor.is_empty()
+        && minor.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn pnpm_names_vitest(text: &str) -> Option<bool> {
+    let keys = lock_keys(text)?;
+    let documents: Vec<&[LockKey<'_>]> = keys
+        .split(|k| k.indent == 0 && k.key == "---")
+        .filter(|d| !d.is_empty())
+        .collect();
+    let recognised = |d: &&[LockKey<'_>]| {
+        d.iter()
+            .any(|k| k.indent == 0 && k.key == "lockfileVersion" && pnpm_version(k.value))
     };
-    Some((indent, key))
+    if documents.is_empty() || !documents.iter().all(recognised) {
+        return None;
+    }
+    Some(documents.iter().any(|d| pnpm_document_names_vitest(d)))
 }
 
-fn yarn_names_vitest(text: &str) -> bool {
-    text.lines()
-        .filter_map(lock_key)
-        .filter(|(indent, _)| *indent == 0)
-        .any(|(_, key)| {
-            key.split(", ")
-                .any(|d| descriptor_name(d) == Some("vitest"))
-        })
-}
-
-fn pnpm_names_vitest(text: &str) -> bool {
+fn pnpm_document_names_vitest(keys: &[LockKey<'_>]) -> bool {
     // The top-level section, and inside `importers:` the importer's
     // dependency section.
     let mut section = "";
     let mut importer_section = "";
-    for (indent, key) in text.lines().filter_map(lock_key) {
+    for LockKey { indent, key, .. } in keys {
         let key_name = key.trim_matches(['"', '\'']);
         let names_vitest = match (indent, section) {
             (0, _) => {
@@ -870,7 +1041,7 @@ fn pnpm_names_vitest(text: &str) -> bool {
                 importer_section = "";
                 false
             }
-            (2, "packages" | "snapshots") => descriptor_name(key) == Some("vitest"),
+            (2, "packages" | "snapshots") => pnpm_entry_name(key) == Some("vitest"),
             (2, "dependencies" | "devDependencies") => key_name == "vitest",
             (2, "importers") => {
                 importer_section = "";

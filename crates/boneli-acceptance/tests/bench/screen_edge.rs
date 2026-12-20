@@ -23,7 +23,7 @@ use super::screen::{
     Api, Bucket, Call, Clock, Failure, GITHUB_TOKEN_BYTES, LOCKFILE_BYTES, Pool, PoolItem,
     QUERY_BYTES, QUERY_FILES, Reply, ScreenDir, ScreenLine, Screener, Stop, days_before,
     finished_log, list_pool, parse_exclusions, parse_screen_log, pool_query, read_pool, rejudge,
-    render_list, screen_candidate, screen_walk, walk_order, write_pool,
+    render_list, sampled, screen_candidate, screen_walk, walk_order, write_pool,
 };
 
 // ------------------------------------------------------------ fixtures
@@ -82,7 +82,10 @@ const VITEST_PACKAGE: &str = r#"{"scripts": {"test": "TZ=UTC vitest run"}}"#;
 /// postgres and a root script that runs vitest; `extra` added or replacing.
 fn candidate(extra: &[(&str, &str)], drop: &[&str]) -> Mem {
     let mut files: BTreeMap<String, String> = [
-        ("yarn.lock", "vitest@^1.0.0:\n  version \"1.0.0\"\n"),
+        (
+            "yarn.lock",
+            "# yarn lockfile v1\n\nvitest@^1.0.0:\n  version \"1.0.0\"\n",
+        ),
         ("package.json", VITEST_PACKAGE),
         ("src/a.test.ts", ""),
         (
@@ -264,6 +267,7 @@ fn screen_image_lines() {
         "image: postgres:${{ matrix.pg }}".to_owned(),
         "image: postgres:${PG:-16}".to_owned(),
         "image: postgres:16\r".to_owned(),
+        "- - image: postgres:16".to_owned(),
         "-\timage: postgres".to_owned(),
     ] {
         assert_eq!(image(&line), Some(ImageClass::Official), "{line:?}");
@@ -303,6 +307,7 @@ fn screen_image_lines() {
         "db: {'image' : mysql:8}",
         "db: {environment: {A: 'x, y'}, image: mysql:8}",
         "ports: [], image: mysql:8}",
+        "{name: it's, image: mysql:8}",
     ] {
         assert_eq!(image(line), Some(ImageClass::Undetermined), "{line:?}");
     }
@@ -546,6 +551,17 @@ fn screen_judgement() {
     );
 }
 
+/// `text` under its lockfile's header, if it has none.
+fn lockfile(lock: Lockfile, text: &str) -> String {
+    match lock {
+        Lockfile::Yarn if !text.contains("__metadata:") => format!("# yarn lockfile v1\n\n{text}"),
+        Lockfile::Pnpm if !text.contains("lockfileVersion:") => {
+            format!("lockfileVersion: '9.0'\n\n{text}")
+        }
+        _ => text.to_owned(),
+    }
+}
+
 #[test]
 fn screen_runner_signals() {
     for (lock, text) in [
@@ -567,6 +583,34 @@ fn screen_runner_signals() {
             "importers:\n  .:\n    devDependencies:\n      vitest:\n",
         ),
         (Lockfile::Pnpm, "packages:\n  '/vitest@1.0.0':\n"),
+        // Another registry's host before the name (pnpm 5 and 6).
+        (
+            Lockfile::Pnpm,
+            "lockfileVersion: '6.0'\npackages:\n  registry.npmmirror.com/vitest@0.34.6:\n",
+        ),
+        (
+            Lockfile::Pnpm,
+            "lockfileVersion: 5.4\npackages:\n  registry.npmmirror.com/vitest/0.34.6_jsdom@22.1.0:\n",
+        ),
+        (
+            Lockfile::Pnpm,
+            "lockfileVersion: 5.4\npackages:\n  localhost+4873/vitest/0.34.6:\n",
+        ),
+        // pnpm 11's two documents, the lockfile in the second.
+        (
+            Lockfile::Pnpm,
+            "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    configDependencies: {}\n\n---\nlockfileVersion: '9.0'\n\npackages:\n\n  vitest@1.0.0:\n    resolution: {integrity: x}\n",
+        ),
+        // A key too long for one line, and a message over several lines
+        // whose own layout means nothing.
+        (
+            Lockfile::Pnpm,
+            "snapshots:\n\n  ? a@1.0.0(b@1.0.0)\n  : dependencies:\n      b: 1.0.0\n\n  ? vitest@1.0.0(c@1.0.0)\n  : dependencies:\n      c: 1.0.0\n",
+        ),
+        (
+            Lockfile::Pnpm,
+            "packages:\n  a@1.0.0:\n    deprecated: |-\n      Use:\n            another\n    bundledDependencies:\n      - b\n  vitest@1.0.0:\n",
+        ),
         (
             Lockfile::Pnpm,
             "lockfileVersion: 5.4\ndevDependencies:\n  vitest: 0.34.6\n",
@@ -587,7 +631,7 @@ fn screen_runner_signals() {
         ),
     ] {
         assert_eq!(
-            lockfile_names_vitest(lock, text.as_bytes()),
+            lockfile_names_vitest(lock, lockfile(lock, text).as_bytes()),
             Some(true),
             "{text:?}"
         );
@@ -634,11 +678,86 @@ fn screen_runner_signals() {
         ),
     ] {
         assert_eq!(
-            lockfile_names_vitest(lock, text.as_bytes()),
+            lockfile_names_vitest(lock, lockfile(lock, text).as_bytes()),
             Some(false),
             "{text:?}"
         );
     }
+    // Git dependencies and other packages of a host that only look like it.
+    for key in [
+        "github.com/vitest/example/0123456789abcdef",
+        "github.com/vitest/2048/0123456789abcdef",
+        "registry.npmmirror.com/@vitest/ui@0.34.6",
+        "registry.npmmirror.com/vitest-mock@0.34.6",
+        "file:vendor/vitest@1.0.0",
+    ] {
+        let text = format!("lockfileVersion: '6.0'\npackages:\n  {key}:\n");
+        assert_eq!(
+            lockfile_names_vitest(Lockfile::Pnpm, text.as_bytes()),
+            Some(false),
+            "{key}"
+        );
+    }
+    // A file the rule does not recognise decides nothing, whether it names
+    // vitest or not (review run 2 of #395).
+    let lfs = "version https://git-lfs.github.com/spec/v1\noid sha256:0123\nsize 1498966\n";
+    let reindented = "lockfileVersion: '9.0'\n\nimporters:\n    .:\n        devDependencies:\n            vitest:\n                specifier: ^1\n                version: 1.0.0\n\npackages:\n    vitest@1.0.0:\n        resolution: {integrity: x}\n";
+    for (lock, text) in [
+        (Lockfile::Yarn, ""),
+        (Lockfile::Pnpm, ""),
+        (Lockfile::Npm, ""),
+        (Lockfile::Yarn, lfs),
+        (Lockfile::Pnpm, lfs),
+        (Lockfile::Npm, lfs),
+        (Lockfile::Yarn, "vitest@^1.0.0:\n  version \"1.0.0\"\n"),
+        (Lockfile::Yarn, "vite@^5.0.0:\n  version \"5.0.0\"\n"),
+        (Lockfile::Yarn, "# yarn lockfile v2\nvite@5:\n"),
+        (Lockfile::Yarn, "__metadata:\n  version: 3\n"),
+        (Lockfile::Yarn, "__metadata:\n  version: 11\n"),
+        (Lockfile::Yarn, "__metadata:\n  cacheKey: 10\n"),
+        (
+            Lockfile::Yarn,
+            "# yarn lockfile v1\nvite@5:\n    version \"5.0.0\"\n",
+        ),
+        (
+            Lockfile::Yarn,
+            "# yarn lockfile v1\nvite@5:\n  \tversion \"5.0.0\"\n",
+        ),
+        (
+            Lockfile::Yarn,
+            "# yarn lockfile v1\n<<<<<<< HEAD\nvite@5:\n  version \"5.0.0\"\n",
+        ),
+        (Lockfile::Pnpm, "packages:\n  vite@5.0.0:\n"),
+        (
+            Lockfile::Pnpm,
+            "lockfileVersion: '10.0'\npackages:\n  vite@5.0.0:\n",
+        ),
+        (Lockfile::Pnpm, "lockfileVersion: 5.4-inlineSpecifiers\n"),
+        (Lockfile::Pnpm, "packages:\n  lockfileVersion: '9.0'\n"),
+        (
+            Lockfile::Pnpm,
+            "lockfileVersion: '9.0'\n---\npackages:\n  vite@5.0.0:\n",
+        ),
+        (Lockfile::Pnpm, reindented),
+        (
+            Lockfile::Pnpm,
+            "lockfileVersion: '9.0'\npackages:\n- vite\n",
+        ),
+        (Lockfile::Pnpm, "{\"lockfileVersion\": \"9.0\"}\n"),
+    ] {
+        assert_eq!(
+            lockfile_names_vitest(lock, text.as_bytes()),
+            None,
+            "{text:?}"
+        );
+    }
+    // Through the judgement: undetermined, not `runner`.
+    let mut pointer = candidate(&[("package.json", "{}"), ("yarn.lock", lfs)], &[]);
+    let j = verdict(&mut pointer);
+    assert_eq!(
+        (j.verdict, j.why),
+        (Verdict::Skip(Skip::Undetermined), Some(Why::Form))
+    );
     // An npm lockfile of version 1 keys packages by bare name: undecided,
     // also on one line; and so is one the rule cannot read as JSON.
     for text in [
@@ -686,7 +805,13 @@ fn screen_runner_signals() {
     let mut locked = candidate(&[("package.json", "{}")], &[]);
     assert_eq!(verdict(&mut locked).verdict, Verdict::Pass);
     assert_eq!(locked.reads, [Stage::Files, Stage::Lockfile]);
-    let mut neither = candidate(&[("package.json", "{}"), ("yarn.lock", "vite@5:\n")], &[]);
+    let mut neither = candidate(
+        &[
+            ("package.json", "{}"),
+            ("yarn.lock", "# yarn lockfile v1\nvite@5:\n"),
+        ],
+        &[],
+    );
     assert_eq!(verdict(&mut neither).verdict, Verdict::Skip(Skip::Runner));
     // Extra: two root lockfiles and no deciding script.
     let mut two = candidate(&[("package.json", "{}"), ("package-lock.json", "{}")], &[]);
@@ -993,7 +1118,7 @@ fn screen_caps() {
             texts.push("{}");
             answers.push(blobs(&texts));
             if lock <= LOCKFILE_BYTES {
-                answers.push(ok("vitest@^1.0.0:\n"));
+                answers.push(ok("# yarn lockfile v1\nvitest@^1.0.0:\n"));
             }
         }
         let api = Fake::new(answers);
@@ -1027,6 +1152,16 @@ fn screen_caps() {
         (j.verdict, j.why),
         (Verdict::Skip(Skip::Undetermined), Some(Why::Bound))
     );
+    // A binary blob: the source's bound, which preflight does not sample,
+    // since git gives the bytes the API withholds.
+    let binary = ok(
+        "{\"data\": {\"rateLimit\": {\"cost\": 1}, \"repository\": {\"f0\": {\"byteSize\": 9, \"isBinary\": true, \"isTruncated\": false, \"text\": null}, \"f1\": {\"byteSize\": 2, \"isBinary\": false, \"isTruncated\": false, \"text\": \"{}\"}}}}",
+    );
+    let api = Fake::new(vec![commits(), passing_tree(), binary]);
+    let mut s = screener(&api, &clock);
+    let line = screened(&mut s, &item("a", "b")).expect("a line");
+    assert_eq!((line.verdict, line.why), bound);
+    assert!(!sampled(&line));
     // A truncated blob.
     let truncated = ok(
         "{\"data\": {\"rateLimit\": {\"cost\": 1}, \"repository\": {\"f0\": {\"byteSize\": 9, \"isBinary\": false, \"isTruncated\": true, \"text\": \"x\"}, \"f1\": {\"byteSize\": 2, \"isBinary\": false, \"isTruncated\": false, \"text\": \"{}\"}}}}",
@@ -1099,6 +1234,47 @@ fn screen_api_failures_never_skip() {
             (line.verdict, line.why),
             (Verdict::Skip(Skip::Undetermined), Some(Why::State))
         );
+    }
+    // A repository GitHub blocks, by a 451 or a 403 that holds the block:
+    // its state, also when the answer carries an exhausted rate limit. The
+    // next call goes on.
+    let block = r#"{"message": "Repository access blocked", "block": {"reason": "tos", "created_at": "2026-12-01T00:00:00Z", "html_url": null}}"#;
+    for code in [403, 451] {
+        let reply = ok(block).map(|r| Reply {
+            status: code,
+            remaining: Some(0),
+            reset: Some(1_600),
+            ..r
+        });
+        let api = Fake::new(vec![
+            reply,
+            commits(),
+            passing_tree(),
+            blobs(&[WORKFLOW, VITEST_PACKAGE]),
+        ]);
+        let mut s = screener(&api, &clock);
+        let before = clock.now_ms();
+        let line = screened(&mut s, &item("a", "b")).expect("a line");
+        assert_eq!(
+            (line.verdict, line.why),
+            (Verdict::Skip(Skip::Undetermined), Some(Why::State)),
+            "{code}"
+        );
+        assert!(clock.now_ms() < before + 10_000, "no wait for a limit");
+        let next = screened(&mut s, &item("c", "d")).expect("a line");
+        assert_eq!(next.verdict, Verdict::Pass);
+    }
+    // Any other 403 stops, whatever it says of a block.
+    for body in [
+        r#"{"message": "Resource not accessible by integration"}"#,
+        r#"{"message": "Repository access blocked"}"#,
+        r#"{"message": "x", "block": null}"#,
+        r#"{"message": "x", "block": "tos"}"#,
+        "Repository access blocked",
+    ] {
+        let api = Fake::new(vec![ok(body).map(|r| Reply { status: 403, ..r })]);
+        let mut s = screener(&api, &clock);
+        assert!(screened(&mut s, &item("a", "b")).is_err(), "{body}");
     }
     // No commit at the cut: its state.
     let api = Fake::new(vec![ok("[]")]);
@@ -1418,6 +1594,97 @@ fn screen_judges_a_renamed_repository_by_its_new_name() {
     assert!(parse(&text, &[(first, "r".to_owned())]).is_err());
 }
 
+/// The repository answer of `owner/name`, as GitHub names it now.
+fn repository(owner: &str, name: &str) -> Result<Reply, Failure> {
+    ok(&format!(
+        "{{\"name\": \"{name}\", \"owner\": {{\"login\": \"{owner}\"}}}}"
+    ))
+}
+
+#[test]
+fn screen_excludes_both_names_of_a_renamed_repository() {
+    let clock = FakeClock(Cell::new(0));
+    let names = |names: &[(&str, &str)]| -> Vec<(String, String)> {
+        names
+            .iter()
+            .map(|(o, n)| ((*o).to_owned(), (*n).to_owned()))
+            .collect()
+    };
+    let moved_repository = "https://api.github.com/repositories/42";
+    let given = names(&[
+        ("old-co", "old"),
+        ("same", "r"),
+        ("gone", "r"),
+        ("taken", "r"),
+    ]);
+    let api = Fake::new(vec![
+        moved(Some(moved_repository)),
+        repository("new-co", "new"),
+        // Its own name in another case is no second name.
+        repository("Same", "R"),
+        status(404),
+        status(451),
+    ]);
+    let mut s = screener(&api, &clock);
+    let current = s.with_current_names(&given).expect("resolved");
+    let mut expected = given.clone();
+    expected.extend(names(&[("new-co", "new")]));
+    assert_eq!(current, expected);
+    let calls: Vec<String> = api
+        .calls
+        .borrow()
+        .iter()
+        .map(|c| c.target.clone())
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "/repos/old-co/old",
+            "/repositories/42",
+            "/repos/same/r",
+            "/repos/gone/r",
+            "/repos/taken/r"
+        ]
+    );
+    // The pool lists the new name, with no 301 to follow: excluded with no
+    // call, the operator's name and a public row's alike; and so is the old.
+    for (owner, name) in [("New-Co", "new"), ("old-co", "old"), ("gone", "r")] {
+        for (excluded, public) in [(&current[..], &[][..]), (&[][..], &current[..])] {
+            let line = screen_candidate(
+                &mut s,
+                &item(owner, name),
+                excluded,
+                public,
+                &BTreeSet::new(),
+            )
+            .expect("screened");
+            assert_eq!(line.verdict, Verdict::Skip(Skip::Excluded), "{owner}");
+        }
+    }
+    assert_eq!(api.calls.borrow().len(), 5);
+    // Everything else stops the screen, and names no repository.
+    for answers in [
+        vec![status(500), status(500)],
+        vec![status(403)],
+        vec![status(409)],
+        vec![moved(None)],
+        vec![moved(Some("https://example.com/repositories/42"))],
+        vec![moved(Some(MOVED))],
+        vec![moved(Some(moved_repository)), moved(Some(moved_repository))],
+        vec![ok("{}")],
+        vec![ok("[]")],
+        vec![repository("new co", "x")],
+    ] {
+        let api = Fake::new(answers);
+        let mut s = screener(&api, &clock);
+        let stop = s
+            .with_current_names(&names(&[("hidden-owner", "hidden-name")]))
+            .expect_err("stopped");
+        assert!(!stop.to_string().contains("hidden"), "{stop}");
+        assert!(api.answers.borrow().is_empty());
+    }
+}
+
 #[test]
 fn screen_paces_its_calls() {
     // Three candidates' worth of REST calls take at least the pace.
@@ -1670,10 +1937,10 @@ fn screen_refuses_a_directory_of_another_date() {
     }
     dir.append(DATE, &a).expect("appended");
     assert_eq!(
-        finished_log(dir.path(), DATE).expect("read"),
+        finished_log(dir.path(), DATE, &salt()).expect("read"),
         vec![a.clone()]
     );
-    assert!(finished_log(dir.path(), other).is_err());
+    assert!(finished_log(dir.path(), other, &salt()).is_err());
     assert!(matches!(dir.resume(other), Err(Stop::Failed { .. })));
     // The walk of another date stops before it screens anything.
     let api = Fake::new(Vec::new());
@@ -1691,16 +1958,61 @@ fn screen_refuses_a_directory_of_another_date() {
     // beside three good pools, and a torn log: each refused.
     let pool1 = dir.path().join("pool-1.tsv");
     write_pool(&pool1, other, 1, &pools[1]).expect("written");
-    let err = finished_log(dir.path(), DATE).expect_err("refused");
+    let err = finished_log(dir.path(), DATE, &salt()).expect_err("refused");
     assert!(err.contains("pool-1.tsv"), "{err}");
     write_pool(&pool1, DATE, 1, &pools[1]).expect("written");
     let log = dir.path().join("screen.tsv");
     fs::write(&log, text.replace(DATE, other)).expect("write");
-    let err = finished_log(dir.path(), DATE).expect_err("refused");
+    let err = finished_log(dir.path(), DATE, &salt()).expect_err("refused");
     assert!(err.contains("screen.tsv"), "{err}");
     fs::write(&log, &text[..text.len() - 1]).expect("write");
-    let err = finished_log(dir.path(), DATE).expect_err("refused");
+    let err = finished_log(dir.path(), DATE, &salt()).expect_err("refused");
     assert!(err.contains("torn"), "{err}");
+    // A line that is not the pools' candidate at its place (a hand-edited
+    // log) is refused, also when the list would take it.
+    for wrong in [
+        ScreenLine {
+            owner: "someone-else".to_owned(),
+            ..a.clone()
+        },
+        ScreenLine {
+            listed: Some(("invented".to_owned(), "r".to_owned())),
+            ..a.clone()
+        },
+        ScreenLine {
+            position: 2,
+            ..a.clone()
+        },
+    ] {
+        fs::write(&log, format!("{}{}", header(), wrong.render())).expect("write");
+        let err = finished_log(dir.path(), DATE, &salt()).expect_err("refused");
+        assert!(err.contains("not this walk's candidate"), "{err}");
+        assert!(!err.contains("someone") && !err.contains("invented"));
+    }
+    let two = line(2, "b", Verdict::Pass);
+    fs::write(&log, format!("{text}{}", two.render())).expect("write");
+    let err = finished_log(dir.path(), DATE, &salt()).expect_err("refused");
+    assert!(err.contains("more lines"), "{err}");
+    // Two candidates in another order than their salted hashes'.
+    let pair = bare_pool(&["a", "b"]);
+    for step in 0..=2 {
+        let path = dir.path().join(format!("pool-{step}.tsv"));
+        write_pool(&path, DATE, step, &pair).expect("written");
+    }
+    let mut order = ["a", "b"];
+    order.sort_by_key(|o| salted_hash(&salt(), o, "r"));
+    let log_of = |owners: [&str; 2]| {
+        format!(
+            "{}{}{}",
+            header(),
+            line(1, owners[0], Verdict::Pass).render(),
+            line(2, owners[1], Verdict::Pass).render()
+        )
+    };
+    fs::write(&log, log_of(order)).expect("write");
+    assert!(finished_log(dir.path(), DATE, &salt()).is_ok());
+    fs::write(&log, log_of([order[1], order[0]])).expect("write");
+    assert!(finished_log(dir.path(), DATE, &salt()).is_err());
     // The list's own date.
     let (_, list) = drawn_log();
     assert!(list.drawn_on(DATE).is_ok());
@@ -2017,41 +2329,73 @@ fn preflight_judges_rows_and_samples_by_class() {
     });
     assert_eq!(failures, Vec::<String>::new());
     assert!(asked.contains(&lines[7].owner));
-    // Any other git failure of a sample fails preflight, also when a third
-    // candidate of its class could take its place.
-    for failure in [|| super::GitJudged::Fetch, || super::GitJudged::Unknown] {
+    // A sample git cannot fetch, or whose commit is gone, is replaced too
+    // (review run 2 of #395): one lost repository does not fail every run.
+    let by_owner = |owner: &str| {
+        let l = lines.iter().find(|l| l.owner == owner).expect("a line");
+        super::GitJudged::Judged(judged_as(l))
+    };
+    let failing = |owners: &[usize], failure: fn() -> super::GitJudged| {
+        let lost: Vec<&str> = owners.iter().map(|k| lines[*k].owner.as_str()).collect();
+        let mut samples = Vec::new();
         let failures = super::preflight_judgements(&list, &lines, &mut |owner, _, _| {
-            if owner == second {
+            if !list.rows.iter().any(|r| r.owner == owner) {
+                samples.push(owner.to_owned());
+            }
+            if lost.contains(&owner) {
                 return failure();
             }
-            let l = lines.iter().find(|l| l.owner == owner).expect("a line");
-            super::GitJudged::Judged(judged_as(l))
+            by_owner(owner)
         });
+        (failures, samples)
+    };
+    // The runner skips are lines 2, 5 and 7, the lockfile skip 11, the
+    // undetermined one of form 15.
+    for failure in [|| super::GitJudged::Fetch, || super::GitJudged::Unknown] {
+        let (failures, samples) = failing(&[5], failure);
+        assert_eq!(failures, Vec::<String>::new());
+        assert!(samples.contains(&lines[7].owner));
+        // MAX_REPLACED of them, the class's third judged alone: min(2, 3
+        // candidates less 2 replaced).
+        let (failures, samples) = failing(&[2, 5], failure);
+        assert_eq!(failures, Vec::<String>::new());
+        assert!(samples.contains(&lines[7].owner));
+        // One more is an outage: refused at once, with no further fetch
+        // (the lockfile skip was judged before them).
+        let (failures, samples) = failing(&[2, 5, 7], failure);
         assert_eq!(failures.len(), 1, "{failures:?}");
-        assert!(failures[0].contains("runner"), "{failures:?}");
+        assert!(failures[0].contains("outage"), "{failures:?}");
+        assert_eq!(samples.len(), 4, "{samples:?}");
+        // The network drops after the drawn rows: every sample fails, the
+        // only lockfile skip and two runner skips, and no more is asked.
+        let (failures, samples) = failing(&[2, 5, 7, 11, 15], failure);
+        assert_eq!(failures.len(), 2, "{failures:?}");
+        assert!(failures[1].contains("outage"), "{failures:?}");
+        assert_eq!(samples.len(), super::screen::MAX_REPLACED + 1);
+        // A class left with none judged is refused, by class.
+        let (failures, _) = failing(&[11], failure);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("no lockfile skip"), "{failures:?}");
     }
-    // The network drops after the drawn rows: every sampled class fails.
-    let rows: Vec<String> = list.rows.iter().map(|r| r.owner.clone()).collect();
-    let dropped = super::preflight_judgements(&list, &lines, &mut |owner, _, _| {
-        if !rows.iter().any(|r| r == owner) {
-            return super::GitJudged::Fetch;
-        }
-        let l = lines.iter().find(|l| l.owner == owner).expect("a line");
-        super::GitJudged::Judged(judged_as(l))
-    });
-    assert_eq!(dropped.len(), 3, "{dropped:?}");
-    // A class whose every candidate is over the cap was not judged again:
-    // refused, by class.
-    let lockfile = lines[11].owner.clone();
-    let none_left = super::preflight_judgements(&list, &lines, &mut |owner, _, _| {
-        if owner == lockfile {
+    // Trees over the cap are no outage: replaced without counting, also
+    // beside as many failed fetches as may be replaced.
+    let failures = super::preflight_judgements(&list, &lines, &mut |owner, _, _| {
+        if owner == lines[11].owner {
             return super::GitJudged::TooLarge;
         }
-        let l = lines.iter().find(|l| l.owner == owner).expect("a line");
-        super::GitJudged::Judged(judged_as(l))
+        if [2, 5].iter().any(|k| lines[*k].owner == owner) {
+            return super::GitJudged::Fetch;
+        }
+        by_owner(owner)
     });
-    assert_eq!(none_left.len(), 1, "{none_left:?}");
-    assert!(none_left[0].contains("no lockfile skip"), "{none_left:?}");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert!(failures[0].contains("no lockfile skip"), "{failures:?}");
+    let (failures, _) = failing(&[2, 5], || super::GitJudged::TooLarge);
+    assert_eq!(failures, Vec::<String>::new());
+    let (failures, samples) = failing(&[2, 5, 7, 11, 15], || super::GitJudged::TooLarge);
+    assert_eq!(failures.len(), 3, "{failures:?}");
+    assert_eq!(samples.len(), 5);
+    assert!(failures.iter().all(|f| !f.contains("acme")), "{failures:?}");
     // The cap is the workspace's, over files and other entries.
     let cap = boneli_workspace::DEFAULT_MAX_NODES;
     assert!(!super::over_node_cap(cap - 1, 1));

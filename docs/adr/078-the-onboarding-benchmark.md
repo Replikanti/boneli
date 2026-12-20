@@ -838,7 +838,10 @@ read fails closed (2026-12-20).
   `"vitest@npm:4.1.8":`); pnpm's by a key of `packages:` or `snapshots:`
   (pnpm 5 `/vitest/0.34.6:`, pnpm 6 `/vitest@1.0.0:`, pnpm 9
   `vitest@1.2.3:`) or a `vitest:` in an importer's `dependencies` or
-  `devDependencies`. A `vitest` another package names as a dependency, a
+  `devDependencies`. Another registry's host before a pnpm name
+  (`registry.npmmirror.com/vitest@0.34.6:`) is passed over when a
+  version follows the name, since `github.com/<owner>/<repository>/…` is
+  a Git dependency. A `vitest` another package names as a dependency, a
   peer or an optional peer installs nothing and does not count: a Jest
   project's lockfile holds one through `@testing-library/jest-dom` 6
   (peer `vitest: '>= 0.32'`) or `@vitest/eslint-plugin` (peer
@@ -848,7 +851,18 @@ read fails closed (2026-12-20).
   no string, two root lockfiles with no deciding script, an npm lockfile
   of version 1 (keys are bare names, so a nested `vitest` cannot be told
   from a top one) and one that is not JSON of version 2 or 3 with
-  `packages` are `undetermined`.
+  `packages` are `undetermined`. So is every `yarn.lock` and
+  `pnpm-lock.yaml` the rule does not recognise, since "no vitest" read
+  from a Git LFS pointer, an empty file or another layout would be a
+  wrong `runner` skip (review run 2 of PR #395). Recognised is a file
+  with the line `# yarn lockfile v1`, a `__metadata:` of version 4 to 10
+  (10 is the newest seen, 2026-12-20), or a top-level `lockfileVersion`
+  5, 6 or 9 in each of its YAML documents (pnpm 11 writes two), in which
+  every unindented line is a comment, a key or `---`, no line is indented
+  by a tab, and what stands beneath a key is indented by 2 more than the
+  key. On 21 lockfiles of public projects, of Yarn 1 and berry and of
+  pnpm 5, 6 and 9, the reader decided 20 (by hand, 2026-12-20); the one
+  left, whose second document is JSON, is `undetermined`.
 - `license`: the search item's `license.spdx_id` is one of 38 ids:
   GitHub detects only the 47 licenses of choosealicense.com, and these
   38 of them carry `isOsiApproved` in the SPDX license list (release of
@@ -858,8 +872,15 @@ read fails closed (2026-12-20).
 - `excluded`: the two public rows by owner and name from
   `replicas/*.toml` (ASCII case-insensitive), template repositories
   (`is_template`) and every `owner/name` line of the operator's
-  exclusion file. Mirrors of the public rows are not detected; the
-  operator lists the ones they know of.
+  exclusion file. Before the walk the screen asks GitHub once for each
+  of these names (`/repos/<owner>/<name>`, one 301 followed, only to
+  `https://api.github.com/repositories/<id>` or `/repos/<owner>/<name>`)
+  and excludes the name it has now beside the given one: a repository
+  renamed before the listing is in the pool under its new name only, so
+  no redirect would show it. A name that answers 404, 410 or as blocked
+  stays as given; any other failure stops the screen. Only counts are
+  printed. Mirrors of the public rows are not detected; the operator
+  lists the ones they know of.
 
 **What this form does not recognise** (against a job-based form that
 would read the workflow's jobs):
@@ -963,7 +984,9 @@ JSON goes through `boneli-json`.
   1 point), 64 MiB per lockfile (the public rows' are 1,498,966 and
   1,174,242 bytes, so the cap is over 40 times theirs and bounds only a
   hostile file), 32 MiB per tree answer. A truncated tree, a cap reached,
-  an `isTruncated` or binary blob → `undetermined` (`bound` or `form`).
+  an `isTruncated` or binary blob → `undetermined` (`bound`): git has the
+  bytes the API withholds, so these are the source's limits and not the
+  file's form, and preflight does not sample them.
 - **Pacing:** 4,500 REST calls and 4,500 GraphQL points per hour (one
   call per 800 ms; a query that cost n points waits n × 800 ms), of the
   token's 5,000 each, and 25 searches per minute (one per 2,400 ms), of
@@ -977,9 +1000,18 @@ JSON goes through `boneli-json`.
   then the run stops). A 5xx or a failed connection is repeated once on
   a new connection (ADR-066's rule); a second failure stops the run
   without a line for that candidate, so it is screened again on the
-  next run. A 401, 400, 422 or another 403 stops at once. A repository
-  that answers 404, 409, 410 or 451, or that has no commit at the cut,
-  is the candidate's state: `undetermined` (`state`).
+  next run. A repository that answers 404, 409, 410 or 451, or a 403
+  whose JSON body holds a `block` object, or that has no commit at the
+  cut, is the candidate's state: `undetermined` (`state`). A 401, 400,
+  422 or any other 403 stops at once. Why the `block` object: without it
+  one repository GitHub blocks with a 403 would stop every resume at the
+  same candidate. The 451 is measured (2026-12-20): 14 of 22
+  repositories named in GitHub's public takedown notices answered the
+  `commits` call with it and the body `{"message": "Repository access
+  blocked", "block": {"reason", "created_at", "html_url"}}`, and none
+  with a 403. The 403 with that object is from documentation only:
+  GitHub's OpenAPI description gives it for gists (`forbidden_gist`) and
+  names neither a 403 nor a 451 for `commits`.
 
 **Testing the screen before it decides anything.**
 - **Fixtures** (`bench::screen_edge::`, every `cargo test`): every line
@@ -992,7 +1024,11 @@ JSON goes through `boneli-json`.
   short slices, no cut of a torn line, no rate-limit wait, a listing on
   any date, a files cap one higher, no pacing) each fail a fixture, and
   so do 16 of the rules review run 1 of PR #395 added (the rename, the
-  dates, preflight's replacement, the lockfiles and the second engine).
+  dates, preflight's replacement, the lockfiles and the second engine)
+  and 33 of those review run 2 changed (the replacement's cap, the
+  current names of the exclusions, the blocked repositories, the walk's
+  order, the binary blob, the lockfiles' recognition and two image
+  lines).
 - **Known answers** (`bench::screen_known_answers`, in `oci-acceptance`,
   job `screen known answers`, with the workflow's token): both public
   rows at their `replicas/*.toml` commits through the real API, about
@@ -1013,19 +1049,35 @@ JSON goes through `boneli-json`.
 
 - **Preflight's re-judgement** (`bench::preflight`, needs
   `BONELI_BENCH_SCREEN_DIR` and `BONELI_BENCH_DRAW_DATE` too): the list,
-  the pool files and the screen log must be of that date; the log's
-  passes must be the list's rows in order; every drawn row is fetched by git (`GitCli`) and
+  the pool files and the screen log must be of that date; the log's lines
+  must be the beginning of the walk computed again from the pool files
+  and the list's salt, each at its candidate's step and position; the
+  log's passes must be the list's rows in order; every drawn row is fetched by git (`GitCli`) and
   judged again by the same rule over `Git::files` and `Git::read`, and
   must pass with the screen's test files and image counts; then the first
   2 skips of each class git can judge (`lockfile`, `test_files`,
   `no_postgres`, `postgres_image`, `other_database`, `runner` and
   `undetermined` of `form`; at most 14) are judged again and must keep
-  their class. Only a sample whose tree holds more than the workspace's
-  200,000 entries (`DEFAULT_MAX_NODES`, counted over git's listing) is
-  replaced by the next of its class. Any other git failure, of a row or
-  of a sample, fails preflight, and so does a class whose candidates were
-  all over the cap: a network that drops after the rows would otherwise
-  judge no skip again and pass.
+  their class. A drawn row git cannot fetch fails preflight. A sample is
+  replaced by the next of its class when its tree holds more than the
+  workspace's 200,000 entries (`DEFAULT_MAX_NODES`, counted over git's
+  listing), and when its commit cannot be fetched or is gone, at most 2
+  times per run over all classes (`MAX_REPLACED`); the third such failure
+  ends the run as an outage. So each class ends with 2 skips judged, or
+  with all of its candidates that were not replaced, and a class that has
+  candidates but none judged fails. The number of replacements is
+  printed, never a name.
+- **Why 2 replacements.** With none, one sampled repository deleted or
+  made private between the draw and preflight fails every run for ever.
+  Were each of the 14 samples lost with a chance of 1 % (an assumption,
+  no measurement), a run would lose at least one in 13.1 % of the draws,
+  more than one in 0.84 % and more than two in 0.034 %; at 5 % more than
+  two in 3.0 %. An outage fails every fetch from its start on, so it
+  meets the third failure within three samples, and a class it leaves
+  with none judged fails before that. What passes is an outage that
+  begins at the last one or two samples, in a class that has a judged
+  skip already and no further candidate. A cap that grew with the number
+  of samples would only let a longer outage through.
   `excluded` and `license` come from the search's fields, which git does
   not see, and an `undetermined` of `bound` or `state` depends on the
   API's own limits, so they are not sampled. A failure names the row id
