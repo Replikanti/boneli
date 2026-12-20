@@ -4743,3 +4743,38 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   lacks (#374), an expectation read from a base file the fix rewrites
   (#375) and a reproduction that writes its own expectation file when it
   is absent, so a fix of only that file passes (also #375), stay open.
+- `boneli-verifier-replica` (#374, ADR-109, accepted): a failure that holds
+  the code of a Node file-system error a change to the workspace tree can
+  cause or end (`ENOENT`, `ENOTDIR`, `EISDIR`, `EEXIST`, `ENOTEMPTY`,
+  `ELOOP`, `EACCES`, `EPERM`) as a whole word, in its message or its text,
+  is no assertion any more, under every runner and before its type is
+  read. A vitest reproduction that read a fixture the base lacks failed
+  with a plain `Error`, read as an assertion, and the same error caught by
+  `.not.toThrow()`, `.resolves`, `toThrow(...)` (vitest and jest) or
+  `assert.doesNotThrow` (Node) was one too, so a fix that only added the
+  fixture passed the fix gate. A refused connection stays an assertion.
+  The scratch pods of `replica::cal_diy` and `replica::documenso` run
+  eighteen file-system error shapes judged by the gate's map with their
+  words pinned, the jest and Node fixtures three and two, and
+  `replica::documenso` runs the fixture gates G3, R3 and C2. A test that
+  checks the tree without letting the error through stays open (#375).
+  The words a C library or a shell writes for the same eight codes count
+  too (seventeen, measured in the replica images and in Alpine, such as
+  `No such file`, dash's `: not found`, `Permission denied`), so the same
+  difference met by a child process (`execSync("cat fixture.txt")`, a
+  missing script or tool, a file without its exec bit), whose error holds
+  no Node code, is no assertion either; sixteen more shell shapes run in
+  the vitest scratch pods and one more in each of the jest and Node
+  fixtures. A child whose standard error never reaches the error
+  (inherited, ignored, or merged into an output the runner prints as a
+  buffer) leaves only Node's `Command failed: <command>`, so that prefix
+  counts too where Node's message starts (the start of the message or
+  the text, after `Error: `, after an opening quote); a product's
+  `Command failed for ...` and execa's `Command failed with exit code`
+  stay assertions. Eight more vitest shapes, six of them `Errored`, and
+  one more in each of the jest and Node fixtures. The prefix also counts
+  after `: ` and after a line break, where a test's own helper rethrows
+  Node's message inside a sentence of its own (`fixture step failed:
+  Command failed: ...`) or after a header line, but not right after
+  another error's name (`AssertionError: `); four more vitest shapes, all
+  `Errored`.

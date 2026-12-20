@@ -10,15 +10,18 @@
 //! the name with `"` and of the skia-canvas case run whole, and each
 //! selection below that must not be green is no pass as a file either
 //! (ADR-065, D1). After the shared sequence, the snapshot gates of #354
-//! (ADR-104) run on test files of ours ([`snapshot_gates`]).
+//! (ADR-104) and the fixture gates of #374 run on test files of ours
+//! ([`gates`]).
 
 use std::sync::Arc;
 
 use boneli_app::{Command, ExitStatus, Limits, Replica, ReplicaPodId, Sandbox, TestCase, Verifier};
 use boneli_domain::gate::{fix_gate, reproduction_gate};
 use boneli_domain::{
-    CheckStatus, CodeCheckStatus, FixChecks, GateOutcome, NotConfiguredReason, TestStatus,
+    CheckStatus, CodeCheckStatus, FixCheck, FixChecks, GateFailure, GateOutcome,
+    NotConfiguredReason, TestStatus,
 };
+use boneli_git_cli::GitCli;
 use boneli_verifier_replica::{ReplicaVerifier, VerifierConfig};
 
 use super::driver::{Checks, DataChecks, GateCheck, PodCheck, Pods, Runner, end_to_end};
@@ -192,6 +195,34 @@ fn gate_test(name: &str, body: &str) -> String {
     )
 }
 
+/// The verifier over the driver's git and pod adapters on the pinned
+/// base, as the gates of a run build it.
+fn verifier_of(check: &GateCheck<'_>) -> ReplicaVerifier<GitCli, Pods, GateIds> {
+    ReplicaVerifier::new(
+        Arc::clone(check.git),
+        Arc::clone(check.pods),
+        Arc::new(GateIds::new()),
+        VerifierConfig {
+            repo: check.repo.clone(),
+            prepared: check.prepared.clone(),
+        },
+    )
+}
+
+/// What the fix gate must observe for a fix that changes nothing a
+/// reproduction could show: `reproduction_test` `Unknown`, the rest passed,
+/// no code check declared.
+fn inconclusive() -> FixChecks {
+    let not_declared = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared);
+    FixChecks {
+        reproduction_test: TestStatus::Unknown,
+        reproduction_test_unchanged: CheckStatus::Passed,
+        previously_green_tests: CheckStatus::Passed,
+        lint: not_declared,
+        typecheck: not_declared,
+    }
+}
+
 /// The snapshot gates on Documenso (#354): `ReplicaVerifier` over the
 /// driver's git and pod adapters on the pinned base, with test files of
 /// ours and no Documenso code. G1: a test that asks for a snapshot vitest
@@ -200,27 +231,12 @@ fn gate_test(name: &str, body: &str) -> String {
 /// adds the file; each must fail the fix gate with `reproduction_test`
 /// `Unknown`, since a snapshot vitest does not have is no reproduction.
 /// C1, the control: an inline snapshot that differs reproduces. Every
-/// gate's status and time are printed, and what does not hold fails the
-/// test after all three ran.
-fn snapshot_gates(check: &GateCheck<'_>) {
+/// gate's status and time are printed, and what does not hold is
+/// returned, so [`gates`] fails the test after every gate ran.
+fn snapshot_gates(check: &GateCheck<'_>) -> Vec<String> {
     let out = check.out;
-    let verifier = ReplicaVerifier::new(
-        Arc::clone(check.git),
-        Arc::clone(check.pods),
-        Arc::new(GateIds::new()),
-        VerifierConfig {
-            repo: check.repo.clone(),
-            prepared: check.prepared.clone(),
-        },
-    );
-    let not_declared = CodeCheckStatus::NotConfigured(NotConfiguredReason::NotDeclared);
-    let refused = FixChecks {
-        reproduction_test: TestStatus::Unknown,
-        reproduction_test_unchanged: CheckStatus::Passed,
-        previously_green_tests: CheckStatus::Passed,
-        lint: not_declared,
-        typecheck: not_declared,
-    };
+    let verifier = verifier_of(check);
+    let refused = inconclusive();
     let mut wrong: Vec<String> = Vec::new();
     let g1 = format!("{GATE_DIR}/snapshot-fix.test.ts");
     let g1_test = gate_test(
@@ -289,7 +305,104 @@ fn snapshot_gates(check: &GateCheck<'_>) {
         }
         Err(e) => wrong.push(format!("{what}: the gate failed the job: {}", e.detail())),
     }
-    out.check(wrong.is_empty(), || wrong.join("\n"));
+    wrong
+}
+
+/// The fixture gates on Documenso (#374): G3, a test that reads a fixture
+/// beside it the base does not have, and a fix that is that test plus the
+/// fixture holding the current output, must fail the fix gate with
+/// `reproduction_test` `Unknown`, since a missing fixture is no
+/// reproduction; R3, the same test through the reproduction gate, must be
+/// `Errored`; C2, the control, a test that reads a file the base has and
+/// fails a `toBe`, must reproduce: reading a file is not what is refused.
+fn fixture_gates(check: &GateCheck<'_>) -> Vec<String> {
+    let out = check.out;
+    let verifier = verifier_of(check);
+    let mut wrong: Vec<String> = Vec::new();
+    let g3 = format!("{GATE_DIR}/fixture-fix.test.ts");
+    let g3_test = format!(
+        "import {{ readFileSync }} from \"node:fs\";\n{}",
+        gate_test(
+            "boneli fixture fix",
+            "expect(readFileSync(new URL(\"./boneli-fixture.txt\", import.meta.url), \
+             \"utf8\")).toBe(String([1, 2].length));",
+        )
+    );
+    let g3_fixture = format!("{GATE_DIR}/boneli-fixture.txt");
+    let test = diff_of(
+        check.git,
+        check.checkout,
+        &[(g3.as_str(), Some(g3_test.as_str()))],
+    );
+    let fix = diff_of(
+        check.git,
+        check.checkout,
+        &[
+            (g3.as_str(), Some(g3_test.as_str())),
+            (g3_fixture.as_str(), Some("2")),
+        ],
+    );
+    let what = "fix gate, G3, a fixture holding the current output";
+    match out.timed(what, || verifier.verify_fix(&check.base, &fix, &test)) {
+        Ok(checks) => {
+            let outcome = fix_gate(&checks);
+            out.say(format!("{what}: {checks:?}, {outcome:?}"));
+            let want = GateOutcome::Fail(GateFailure::FixCheckInconclusive(
+                FixCheck::ReproductionTest,
+            ));
+            if checks != inconclusive() || outcome != want {
+                wrong.push(format!("{what}: {checks:?}, {outcome:?}"));
+            }
+        }
+        Err(e) => wrong.push(format!("{what}: the gate failed the job: {}", e.detail())),
+    }
+    let what = "reproduction gate, R3, a fixture the base lacks";
+    match out.timed(what, || verifier.check_reproduction(&check.base, &test)) {
+        Ok(status) => {
+            let outcome = reproduction_gate(status);
+            out.say(format!("{what}: {status:?}, {outcome:?}"));
+            let want =
+                GateOutcome::Fail(GateFailure::ReproductionNotAnAssertion(TestStatus::Errored));
+            if status != TestStatus::Errored || outcome != want {
+                wrong.push(format!("{what}: {status:?}, {outcome:?}"));
+            }
+        }
+        Err(e) => wrong.push(format!("{what}: the gate failed the job: {}", e.detail())),
+    }
+    let c2 = format!("{GATE_DIR}/fixture-control.test.ts");
+    let c2_test = format!(
+        "import {{ readFileSync }} from \"node:fs\";\n{}",
+        gate_test(
+            "boneli fixture control",
+            "expect(JSON.parse(readFileSync(new URL(\"../package.json\", import.meta.url), \
+             \"utf8\")).name).toBe(\"boneli-not-the-name\");",
+        )
+    );
+    let test = diff_of(
+        check.git,
+        check.checkout,
+        &[(c2.as_str(), Some(c2_test.as_str()))],
+    );
+    let what = "reproduction gate, C2, a file the base has";
+    match out.timed(what, || verifier.check_reproduction(&check.base, &test)) {
+        Ok(status) => {
+            let outcome = reproduction_gate(status);
+            out.say(format!("{what}: {status:?}, {outcome:?}"));
+            if status != TestStatus::FailedOnAssertion || outcome != GateOutcome::Pass {
+                wrong.push(format!("{what}: {status:?}, {outcome:?}"));
+            }
+        }
+        Err(e) => wrong.push(format!("{what}: the gate failed the job: {}", e.detail())),
+    }
+    wrong
+}
+
+/// The gates on Documenso: the snapshot gates of #354, then the fixture
+/// gates of #374; what does not hold fails the test after all of them ran.
+fn gates(check: &GateCheck<'_>) {
+    let mut wrong = snapshot_gates(check);
+    wrong.extend(fixture_gates(check));
+    check.out.check(wrong.is_empty(), || wrong.join("\n"));
 }
 
 pub(super) fn documenso() {
@@ -337,8 +450,8 @@ pub(super) fn documenso() {
             frame_probe: None,
             // No code check declared: the driver asserts it.
             code_checks: None,
-            // The snapshot gates of #354.
-            gates: Some(snapshot_gates),
+            // The snapshot gates of #354 and the fixture gates of #374.
+            gates: Some(gates),
         },
     );
 }

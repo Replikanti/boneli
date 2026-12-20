@@ -213,7 +213,7 @@ D4.
    fixture file the fix adds fails on the base with `ENOENT` as a plain
    `Error` (measured while planning), which row 10 reads as an
    assertion, so a fix that only adds the fixture passes the same way.
-   Not this issue's scope: #374.
+   Not this issue's scope: #374. Closed by ADR-109.
 4. **False refusals, all failing closed.** An honest mismatch whose test
    name holds a line break reads "other" (and such a name cannot be
    selected singly anyway, ADR-065 D1); so does colour in the report

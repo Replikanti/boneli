@@ -320,9 +320,10 @@ fn hits(line: &str, word: &str) -> usize {
 /// R5: `driver.rs`, `twenty.rs`, `redact.rs`, `open_check.rs` (ADR-079's
 /// open check, which the driver runs on every replica), `code_checks.rs`
 /// (the code checks' pods, #291), `snapshot_shapes.rs` (the snapshot
-/// counts every replica prints, #354) and `twenty_checks.rs` (Twenty's own
-/// evidence of its checks, #291) print and fail only through `Out`, and
-/// only `redact.rs` writes to stdout. A word in a
+/// counts every replica prints, #354), `twenty_checks.rs` (Twenty's own
+/// evidence of its checks, #291) and `system_error_shapes.rs` (#374) print
+/// and fail only through `Out`, and only `redact.rs` writes to stdout. A
+/// word in a
 /// comment counts too, so the files spell none of them.
 #[test]
 fn driver_prints_only_through_out() {
@@ -335,6 +336,7 @@ fn driver_prints_only_through_out() {
         "code_checks.rs",
         "snapshot_shapes.rs",
         "twenty_checks.rs",
+        "system_error_shapes.rs",
     ] {
         let text = std::fs::read_to_string(dir.join(file)).expect("read a replica test file");
         for word in forbidden() {

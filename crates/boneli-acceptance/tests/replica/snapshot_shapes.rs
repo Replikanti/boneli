@@ -45,6 +45,11 @@ pub(super) enum Form {
     Differs(String),
     /// A message or a text that holds this.
     Holds(String),
+    /// A message or a text that holds this, and neither holds a code or a
+    /// word of ADR-109's rule (`SYSTEM_ERROR_CODES`,
+    /// `SYSTEM_ERROR_PHRASES`): only Node's prefix for a child that failed
+    /// can read it "other" (#374, review run 2).
+    Alone(String),
     /// Only the status is pinned.
     Status,
 }
@@ -293,13 +298,25 @@ pub(super) fn support(dir: &str, suffix: &str) -> Vec<(String, Vec<u8>)> {
 /// its status by the gate's map, its exit and its first failure's form.
 /// The status is printed either way.
 pub(super) fn judge(out: &Out, path: &str, shape: &Shape, report: &TestReport) -> Option<String> {
+    judge_as(out, "snapshot shape", path, shape, report)
+}
+
+/// [`judge`] for a shape of another family, printed under `label` (the
+/// file-system error shapes of #374 reuse it).
+pub(super) fn judge_as(
+    out: &Out,
+    label: &str,
+    path: &str,
+    shape: &Shape,
+    report: &TestReport,
+) -> Option<String> {
     let file = out.must(
         RelativePath::parse(path).map_err(|e| format!("{e:?}")),
         path,
     );
     let status = file_status(report, &file);
     out.say(format!(
-        "snapshot shape {}: {status:?} by the gate's map (want {:?})",
+        "{label} {}: {status:?} by the gate's map (want {:?})",
         shape.stem, shape.status
     ));
     let mut wrong = Vec::new();
@@ -332,6 +349,14 @@ pub(super) fn judge(out: &Out, path: &str, shape: &Shape, report: &TestReport) -
                     .any(|block| text.starts_with(&format!("{}{block}", lead(want))))
         }
         Form::Holds(want) => message.contains(want.as_str()) || text.contains(want.as_str()),
+        Form::Alone(want) => {
+            use boneli_verifier_replica::outcome::{SYSTEM_ERROR_CODES, SYSTEM_ERROR_PHRASES};
+            (message.contains(want.as_str()) || text.contains(want.as_str()))
+                && !SYSTEM_ERROR_CODES
+                    .iter()
+                    .chain(SYSTEM_ERROR_PHRASES.iter())
+                    .any(|w| message.contains(w) || text.contains(w))
+        }
         Form::Status => true,
     };
     if !held {

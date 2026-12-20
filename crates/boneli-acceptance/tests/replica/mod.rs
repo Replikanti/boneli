@@ -60,8 +60,8 @@ use boneli_app::{
     ServiceRefusals, TestReport, WorkspaceBytes,
 };
 use boneli_data_postgres::{PostgresConfig, PostgresData};
-use boneli_domain::RunId;
 use boneli_domain::build_judge::PLANT_UNHANDLED;
+use boneli_domain::{RunId, TestStatus};
 use boneli_https::{Dial, Sha256, Stream};
 use boneli_oci::{OciImageStore, SignaturePolicy, StoreConfig};
 use boneli_replica_toml::artifact::ArtifactTimeouts;
@@ -72,6 +72,7 @@ use boneli_sandbox_linux::{
     DEFAULT_LAYER_DISK_BUDGET, DEFAULT_TOTAL_LAYER_DISK_BUDGET, HostOverrides, LinuxSandbox,
     LinuxSandboxConfig, SHIM_PATH,
 };
+use boneli_verifier_replica::outcome::file_status;
 
 mod cal;
 mod check_probe;
@@ -85,6 +86,7 @@ mod server_lock;
 mod server_state;
 mod snapshot_shapes;
 mod start_command;
+mod system_error_shapes;
 mod twenty;
 mod twenty_checks;
 mod unhandled;
@@ -254,8 +256,13 @@ fn file(file: &str) -> Selection {
 /// after a passing case, a thrown `TypeError`, a syntax error and a
 /// missing `require`, each in a file of its own; and two that end with
 /// exit 0 and no test reported: one that registers no test and one that
-/// calls `process.exit(0)` inside its second test.
-const NODE_SCRATCH: [(&str, &str); 6] = [
+/// calls `process.exit(0)` inside its second test. Last the shapes of
+/// #374: a fixture the base does not have, read inside the case and inside
+/// `assert.doesNotThrow`, and read by `cat` through `execSync` inside
+/// `assert.doesNotThrow`, with the child's standard error captured (review
+/// run 1) and inherited (review run 2), which the gate's map must read as
+/// `Errored` ([`NODE_ENOENT`]).
+const NODE_SCRATCH: [(&str, &str); 10] = [
     (
         "scratch/assert.test.js",
         "const test = require('node:test');\nconst assert = require('node:assert');\n\n\
@@ -284,7 +291,71 @@ const NODE_SCRATCH: [(&str, &str); 6] = [
          test('exits', () => {\n  process.exit(0);\n  assert.equal(1, 2);\n});\n\n\
          test('never reported', () => {\n  assert.equal(1, 2);\n});\n",
     ),
+    (
+        "scratch/enoent.test.js",
+        "const test = require('node:test');\nconst assert = require('node:assert');\n\
+         const { readFileSync } = require('node:fs');\nconst { join } = require('node:path');\n\n\
+         test('reads a fixture the base lacks', () => {\n  \
+         assert.strictEqual(readFileSync(join(__dirname, 'boneli-absent.txt'), 'utf8'), '2');\n});\n",
+    ),
+    (
+        "scratch/enoent-does-not-throw.test.js",
+        "const test = require('node:test');\nconst assert = require('node:assert');\n\
+         const { readFileSync } = require('node:fs');\nconst { join } = require('node:path');\n\n\
+         test('reads a fixture the base lacks inside doesNotThrow', () => {\n  \
+         assert.doesNotThrow(() => readFileSync(join(__dirname, 'boneli-absent.txt'), 'utf8'));\n});\n",
+    ),
+    (
+        "scratch/shell-does-not-throw.test.js",
+        "const test = require('node:test');\nconst assert = require('node:assert');\n\
+         const { execSync } = require('node:child_process');\n\n\
+         test('cats a fixture the base lacks inside doesNotThrow', () => {\n  \
+         assert.doesNotThrow(() => execSync('cat boneli-absent.txt', { cwd: __dirname, stdio: \
+         'pipe' }));\n});\n",
+    ),
+    (
+        "scratch/child-does-not-throw.test.js",
+        "const test = require('node:test');\nconst assert = require('node:assert');\n\
+         const { execSync } = require('node:child_process');\n\n\
+         test('cats a fixture the base lacks inside doesNotThrow, its errors inherited', () => {\n  \
+         assert.doesNotThrow(() => execSync('cat boneli-absent.txt', { cwd: __dirname, stdio: \
+         'inherit' }));\n});\n",
+    ),
 ];
+
+/// The scratch files of #374, the gate's map's status of each one's report
+/// (`file_status`; on main the second and the third read
+/// `FailedOnAssertion`), and the words for the missing fixture its raw
+/// report must hold: Node's, or GNU `cat`'s (no Node code) for the child
+/// process of #374's review run 1, or Node's prefix alone for the child
+/// whose standard error was inherited (review run 2; [`NODE_CHILD_ALONE`]).
+const NODE_ENOENT: [(&str, TestStatus, &str); 4] = [
+    (
+        "scratch/enoent.test.js",
+        TestStatus::Errored,
+        "ENOENT: no such file or directory, open ",
+    ),
+    (
+        "scratch/enoent-does-not-throw.test.js",
+        TestStatus::Errored,
+        "ENOENT: no such file or directory, open ",
+    ),
+    (
+        "scratch/shell-does-not-throw.test.js",
+        TestStatus::Errored,
+        "cat: boneli-absent.txt: No such file or directory",
+    ),
+    (
+        NODE_CHILD_ALONE,
+        TestStatus::Errored,
+        "Command failed: cat boneli-absent.txt",
+    ),
+];
+
+/// The scratch file of #374's review run 2, whose raw report must hold no
+/// code or word of ADR-109's rule: Node's prefix is the one thing that
+/// reads it "other".
+const NODE_CHILD_ALONE: &str = "scratch/child-does-not-throw.test.js";
 
 pub(crate) fn shown(report: &TestReport) -> String {
     let mut out = format!("green {}", report.green);
@@ -1537,9 +1608,41 @@ fn node_fixture_end_to_end() {
                 ("fails an assert", CaseOutcome::Failed),
             ],
             "scratch/typeerror.test.js" => &[("throws a TypeError", CaseOutcome::Failed)],
+            "scratch/enoent.test.js" => &[("reads a fixture the base lacks", CaseOutcome::Failed)],
+            "scratch/enoent-does-not-throw.test.js" => &[(
+                "reads a fixture the base lacks inside doesNotThrow",
+                CaseOutcome::Failed,
+            )],
+            "scratch/shell-does-not-throw.test.js" => &[(
+                "cats a fixture the base lacks inside doesNotThrow",
+                CaseOutcome::Failed,
+            )],
+            "scratch/child-does-not-throw.test.js" => &[(
+                "cats a fixture the base lacks inside doesNotThrow, its errors inherited",
+                CaseOutcome::Failed,
+            )],
             other => &[(other, CaseOutcome::Failed)],
         };
         assert_eq!(cases, expected, "{path}: {}", shown(&report));
+        // The shapes of #374, judged by the gate's own map on the pod's
+        // report (ADR-065, D6): the code, or the child's words, in the raw
+        // report reads "other".
+        if let Some((_, want, words)) = NODE_ENOENT.iter().find(|(p, _, _)| *p == path) {
+            let status = file_status(&report, &RelativePath::parse(path).expect("a path"));
+            println!("replica acceptance: file {path}: the gate's map reads {status:?}");
+            assert!(xml.contains(words), "{path}: {xml}");
+            if path == NODE_CHILD_ALONE {
+                use boneli_verifier_replica::outcome::{SYSTEM_ERROR_CODES, SYSTEM_ERROR_PHRASES};
+                assert!(
+                    !SYSTEM_ERROR_CODES
+                        .iter()
+                        .chain(SYSTEM_ERROR_PHRASES.iter())
+                        .any(|w| xml.contains(w)),
+                    "{path}: a code or a word beside Node's prefix: {xml}"
+                );
+            }
+            assert_eq!(status, *want, "{path}: {}", shown(&report));
+        }
         assert!(
             report.runs.iter().all(|r| r.status == ExitStatus::Code(1)),
             "{path}: {}",
