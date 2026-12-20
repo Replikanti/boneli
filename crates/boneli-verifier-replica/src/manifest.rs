@@ -133,8 +133,23 @@ pub(crate) fn manifest(folder: &str, bytes: Option<&[u8]>) -> Manifest {
         aliased,
         overrides,
         readable: true,
+        workspaces: workspaces(&root),
+        has_workspaces: root.get("workspaces").is_some(),
         ..unreadable
     }
+}
+
+/// The `workspaces` patterns of a manifest (#382, ADR-107 D1): its
+/// `workspaces` array, or the array under `workspaces.packages` (Yarn
+/// classic's form, which bun reads too), when every element is a string;
+/// `None` for any other value or none.
+fn workspaces(root: &Value) -> Option<Vec<String>> {
+    let field = root.get("workspaces")?;
+    let list = match field.as_array() {
+        Some(list) => list,
+        None => field.as_object()?.get("packages")?.as_array()?,
+    };
+    list.iter().map(|p| p.as_str().map(String::from)).collect()
 }
 
 /// Whether `spec`, the value a dependency table gives a name, takes the
@@ -421,5 +436,52 @@ mod tests {
             assert_eq!((got.readable, &got.name), (false, &None));
             assert_eq!(got.folder, "p");
         }
+    }
+
+    /// #382: the `workspaces` patterns, as an array or under
+    /// `workspaces.packages`; any other value is none.
+    #[test]
+    fn manifest_workspaces_table() {
+        let got = |text: &str| manifest("p", Some(text.as_bytes())).workspaces;
+        let some = |want: &[&str]| Some(want.iter().map(|w| String::from(*w)).collect());
+        for (text, want) in [
+            ("{}", None),
+            (
+                r#"{"workspaces": ["pkgs/*", "apps/web"]}"#,
+                some(&["pkgs/*", "apps/web"]),
+            ),
+            (r#"{"workspaces": []}"#, some(&[])),
+            (
+                r#"{"workspaces": {"packages": ["pkgs/*"]}}"#,
+                some(&["pkgs/*"]),
+            ),
+            (
+                r#"{"workspaces": {"packages": ["pkgs/*"], "nohoist": ["x"]}}"#,
+                some(&["pkgs/*"]),
+            ),
+            (r#"{"workspaces": {"nohoist": ["x"]}}"#, None),
+            (r#"{"workspaces": "pkgs/*"}"#, None),
+            (r#"{"workspaces": 1}"#, None),
+            (r#"{"workspaces": ["pkgs/*", 1]}"#, None),
+            (r#"{"workspaces": {"packages": "pkgs/*"}}"#, None),
+        ] {
+            assert_eq!(got(text), want, "{text}");
+        }
+        assert_eq!(manifest("p", Some(b"{")).workspaces, None);
+        // #382 review run 1 of PR #387: the key whatever its value, which
+        // stops bun's walk from a member folder.
+        let key = |text: &str| manifest("p", Some(text.as_bytes())).has_workspaces;
+        for (text, want) in [
+            ("{}", false),
+            (r#"{"name": "workspaces"}"#, false),
+            (r#"{"workspaces": ["pkgs/*"]}"#, true),
+            (r#"{"workspaces": []}"#, true),
+            (r#"{"workspaces": {"nohoist": ["x"]}}"#, true),
+            (r#"{"workspaces": null}"#, true),
+            (r#"{"workspaces": 1}"#, true),
+        ] {
+            assert_eq!(key(text), want, "{text}");
+        }
+        assert!(!manifest("p", Some(b"{")).has_workspaces);
     }
 }

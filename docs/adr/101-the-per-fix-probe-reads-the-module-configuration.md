@@ -439,7 +439,10 @@ folders, where even a `TS2307` line would say nothing.
      declares it with a range the package's version does not meet and
      the install takes the registry's copy instead: a fix that edits the
      package's file is still `Unknown` (a closure file), but the options
-     of the registry's copy are not read.
+     of the registry's copy are not read. ADR-107 (#382) closes both: the
+     probe reads the counted lockfiles and install settings, and every
+     entry for the name must be a registry copy or a workspace link to a
+     holder's folder.
 
 ## Alternatives considered
 

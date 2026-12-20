@@ -18,7 +18,12 @@
 //! with a registry range and nothing links to the tree (an external base,
 //! the only `extends` that may name no tracked file, review run 3 of PR
 //! #367), a closure file the fix changes, a file the fix adds or changes at an `extends` candidate
-//! `tsc` looks at, an `extends` candidate beneath a link. Each is
+//! `tsc` looks at, an `extends` candidate beneath a link. A package-name
+//! `extends` also needs the install's record to agree (#382, ADR-107):
+//! every counted lockfile entry for the name a registry copy (an external
+//! base) or a workspace link to a holder's folder (a held name), and no
+//! install setting the probe does not model, else the configuration is
+//! unreadable ([`Closure::installs`], `lockfile.rs`). Each is
 //! tree-wide but one: an external base under a configuration that a file
 //! the probe read gives its `include` or `files` (`tsc`'s merge, array
 //! order included), with values it can bound, is scoped to what that
@@ -27,11 +32,17 @@
 
 use std::collections::BTreeMap;
 
-use boneli_app::check_probe::{ConfigGap, MAX_PLACE_BYTES, Manifest, ModuleConfig};
+use boneli_app::check_probe::{
+    ConfigGap, MAX_LOCKFILE_BYTES, MAX_PLACE_BYTES, Manifest, ModuleConfig, lockfile_charge,
+};
 use boneli_app::{RelativePath, TreeFiles};
 use boneli_domain::{Change, UnknownCause};
 use boneli_json::{Limits, MAX_DEPTH, Value, parse};
 
+use crate::lockfile::{
+    BUN_LOCKFILES, LOCKFILE_NAMES, Lockfile, Refused, Resolution, UNREAD_LOCKFILES, Yarnrc,
+    lockfile, npmrc_names_a_pnpmfile, workspace_member, yarnrc,
+};
 use crate::runner_paths::typescript_config_name;
 
 /// `bytes` as JSON: the `//` and `/* */` comments outside strings, each
@@ -180,6 +191,56 @@ enum Loaded {
     File(ConfigFile),
     Gap(ConfigGap),
     Over,
+}
+
+/// A package-name `extends` whose source the install's record must
+/// confirm (#382, ADR-107 D3): its name, and the folders of the workspace
+/// manifests that hold it (none for an external base).
+struct Package {
+    name: String,
+    holders: Vec<String>,
+}
+
+/// The file names of the install settings the probe reads or refuses at
+/// or above a configuration (#382, ADR-107 D4), beside the lockfiles.
+const SETTINGS_NAMES: [&str; 3] = [".yarnrc.yml", ".npmrc", "bunfig.toml"];
+
+/// One file of the install's record as read, once per probe (#382,
+/// ADR-107 D6).
+enum Recorded {
+    Lockfile(Result<Lockfile, Refused>),
+    Yarnrc(Result<Yarnrc, Refused>),
+    /// An `.npmrc`: whether it names a pnpm hook file.
+    Npmrc(bool),
+    /// Missing, over its size bound, or a name the probe does not read.
+    Unreadable,
+}
+
+/// The files of the install's record read so far, by path.
+type Records = BTreeMap<String, Recorded>;
+
+/// The last component of `path`.
+fn last_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// Whether the folder `folder` is `dir` or a folder above it.
+fn at_or_above(folder: &str, dir: &str) -> bool {
+    folder.is_empty() || dir == folder || dir.starts_with(&format!("{folder}/"))
+}
+
+/// The folder a workspace path of a lockfile in `lock_dir` names (#382,
+/// ADR-107 D3): `.` that folder, else the path joined to it; `None` for an
+/// empty or absolute path, one with a `\`, an empty component (a doubled or
+/// a trailing `/`) or a climb above the root.
+fn workspace_folder(lock_dir: &str, path: &str) -> Option<String> {
+    if path == "." {
+        return Some(String::from(lock_dir));
+    }
+    if path.is_empty() || path.contains('\\') || path.split('/').any(str::is_empty) {
+        return None;
+    }
+    joined(lock_dir, path)
 }
 
 /// The folder of `path`, empty at the root.
@@ -458,11 +519,16 @@ impl Closure<'_> {
     /// above `dir` holds it, a manifest declares it in a form that may link
     /// a folder ([`Manifest::aliased`], or `workspace:` with no manifest
     /// holding it) or an override key names it ([`key_names`]), or the tree
-    /// holds a pnpm workspace file or hook ([`Closure::pnpm_files`]). The
+    /// holds a pnpm workspace file or hook ([`Closure::pnpm_files`]); and a
+    /// name a manifest holds while a manifest declares it with a plain
+    /// range or the tree holds a `package.json` as a link, a gitlink or an
+    /// uncitable path (ADR-107 D3). The
     /// gaps of [`Closure::checked`]: a candidate beneath a link, or one the
     /// fix changes, of a relative path up to the one taken, of a package
-    /// name any.
-    fn extends(&self, dir: &str, spec: &str) -> Result<Vec<String>, ConfigGap> {
+    /// name any. For a package name it also gives the name and its
+    /// holders' folders (none for an external base), whose install record
+    /// the caller checks ([`Closure::installs`], #382).
+    fn extends(&self, dir: &str, spec: &str) -> Result<(Vec<String>, Option<Package>), ConfigGap> {
         let spec = spec.replace('\\', "/");
         if spec.starts_with("./") || spec.starts_with("../") {
             let path = joined(dir, &spec).ok_or(ConfigGap::Unreadable)?;
@@ -478,7 +544,7 @@ impl Closure<'_> {
             let looked = at.map_or(candidates.len(), |k| k + 1);
             self.checked(&candidates, &candidates[..looked])?;
             let at = at.ok_or(ConfigGap::Unreadable)?;
-            return Ok(vec![candidates[at].clone()]);
+            return Ok((vec![candidates[at].clone()], None));
         }
         let (name, rest) = package_name(&spec).ok_or(ConfigGap::Unreadable)?;
         let redirected = |m: &Manifest| {
@@ -506,12 +572,20 @@ impl Closure<'_> {
                 .manifests
                 .iter()
                 .any(|m| m.workspace.iter().any(|w| w == name));
+            let external = Package {
+                name: String::from(name),
+                holders: Vec::new(),
+            };
             return if registry && !linked {
-                Ok(Vec::new())
+                Ok((Vec::new(), Some(external)))
             } else {
                 Err(ConfigGap::Unreadable)
             };
         }
+        let package = Package {
+            name: String::from(name),
+            holders: holders.iter().map(|m| m.folder.clone()).collect(),
+        };
         let mut candidates = Vec::new();
         let mut nested = Vec::new();
         for m in holders {
@@ -530,10 +604,193 @@ impl Closure<'_> {
                 out.push(c);
             }
         }
-        if out.is_empty() {
+        // A held name declared with a plain range anywhere: an install
+        // that does not follow the lockfile resolves that range itself,
+        // and whether it links the workspace package depends on the
+        // manager and its settings (review run 1 of PR #387, finding 3,
+        // ADR-107 D3). `workspace:` links it by name or fails. A
+        // `package.json` the tree holds as a link, a gitlink or an
+        // uncitable path is a manifest the probe did not read, so it may
+        // declare one (review run 2 of PR #387).
+        let plain = self
+            .manifests
+            .iter()
+            .any(|m| m.registry.iter().any(|r| r == name));
+        let unread = self
+            .tree
+            .others
+            .iter()
+            .any(|o| last_of(&String::from_utf8_lossy(o.as_bytes())) == "package.json");
+        if out.is_empty() || plain || unread {
             return Err(ConfigGap::Unreadable);
         }
-        Ok(out)
+        Ok((out, Some(package)))
+    }
+
+    /// Whether the install's record confirms where the package-name
+    /// `extends` of a file in `dir` comes from (#382, ADR-107): `None`
+    /// when it does, else the [`Loaded`] that ends the reading, a gap or
+    /// `Over`. The lockfiles counted are every tracked one in `dir` or a
+    /// folder above it, outside `node_modules` (`tsc` looks for
+    /// `node_modules/<name>` there and nowhere else), but a bun lockfile in
+    /// a workspace member's folder, which bun never reads
+    /// ([`workspace_member`], decision 2 of #382). Every entry for the name
+    /// in them must be what the manifests say, and one at least must be
+    /// there: for an external base a registry copy, for a name workspace
+    /// manifests hold a workspace link to a holder's folder (the second
+    /// part of #382). [`ConfigGap::ChangedByFix`] when the fix adds,
+    /// changes or removes a lockfile or a settings file in `dir` or above;
+    /// [`ConfigGap::Unreadable`] when such a name is a link, a gitlink or an
+    /// uncitable path there, a `bunfig.toml` is there, an `.npmrc` there
+    /// names a pnpm hook file, a `.yarnrc.yml` there is refused or sets
+    /// what the probe does not model ([`Yarnrc::modelled`]), a counted Yarn
+    /// lockfile has no `.yarnrc.yml` at or above its folder that sets
+    /// `nodeLinker` (Yarn's default is Plug'n'Play), a counted lockfile is
+    /// of a format the probe does not read or refused, or the entries do
+    /// not confirm the source. Settings files first, then lockfiles, each in
+    /// ascending path order and read at most once per probe
+    /// ([`Closure::recorded`]).
+    fn installs<E>(
+        &self,
+        dir: &str,
+        package: &Package,
+        reads: &mut usize,
+        budget: usize,
+        read: &mut impl FnMut(&RelativePath) -> Result<Option<Vec<u8>>, E>,
+        records: &mut Records,
+    ) -> Result<Option<Loaded>, E> {
+        let unreadable = Ok(Some(Loaded::Gap(ConfigGap::Unreadable)));
+        let named = |path: &str| {
+            let last = last_of(path);
+            (LOCKFILE_NAMES.contains(&last) || SETTINGS_NAMES.contains(&last))
+                && at_or_above(folder_of(path), dir)
+        };
+        let in_modules = |path: &str| path.split('/').any(|c| c == "node_modules");
+        if self.changes.iter().any(|c| named(&c.path)) {
+            return Ok(Some(Loaded::Gap(ConfigGap::ChangedByFix)));
+        }
+        let linked = self.tree.others.iter().any(|o| {
+            let path = String::from_utf8_lossy(o.as_bytes());
+            named(&path) && !in_modules(&path)
+        });
+        if linked {
+            return unreadable;
+        }
+        let files: Vec<&str> = self
+            .tree
+            .files
+            .iter()
+            .map(RelativePath::as_str)
+            .filter(|p| named(p) && !in_modules(p))
+            .collect();
+        let counted: Vec<&str> = files
+            .iter()
+            .copied()
+            .filter(|p| LOCKFILE_NAMES.contains(&last_of(p)))
+            .filter(|p| {
+                !(BUN_LOCKFILES.contains(&last_of(p))
+                    && workspace_member(self.manifests, self.tree, folder_of(p)))
+            })
+            .collect();
+        let unread = counted
+            .iter()
+            .any(|p| UNREAD_LOCKFILES.contains(&last_of(p)));
+        if counted.is_empty() || unread || files.iter().any(|p| last_of(p) == "bunfig.toml") {
+            return unreadable;
+        }
+        // The folders of the `.yarnrc.yml` files that set `nodeLinker`.
+        let mut linkers: Vec<&str> = Vec::new();
+        for path in files
+            .iter()
+            .filter(|p| SETTINGS_NAMES.contains(&last_of(p)))
+        {
+            match self.recorded(path, reads, budget, read, records)? {
+                None => return Ok(Some(Loaded::Over)),
+                Some(Recorded::Npmrc(false)) => {}
+                Some(Recorded::Yarnrc(Ok(rc))) if rc.modelled() => {
+                    if rc.node_linker.is_some() {
+                        linkers.push(folder_of(path));
+                    }
+                }
+                Some(_) => return unreadable,
+            }
+        }
+        let mut found = false;
+        for path in &counted {
+            let lock_dir = folder_of(path);
+            let yarn = last_of(path) == "yarn.lock";
+            if yarn && !linkers.iter().any(|f| at_or_above(f, lock_dir)) {
+                return unreadable;
+            }
+            let entries = match self.recorded(path, reads, budget, read, records)? {
+                None => return Ok(Some(Loaded::Over)),
+                Some(Recorded::Lockfile(Ok(lock))) => lock.entries(&package.name),
+                Some(_) => return unreadable,
+            };
+            for entry in entries {
+                found = true;
+                let confirmed = match entry {
+                    Resolution::Registry => package.holders.is_empty(),
+                    Resolution::Workspace(at) => {
+                        workspace_folder(lock_dir, at).is_some_and(|f| package.holders.contains(&f))
+                    }
+                    Resolution::Other => false,
+                };
+                if !confirmed {
+                    return unreadable;
+                }
+            }
+        }
+        if found { Ok(None) } else { unreadable }
+    }
+
+    /// The file of the install's record at `path`, read once per probe
+    /// (#382, ADR-107 D6) and kept in `records`; `None` when the budget
+    /// does not hold it. A lockfile needs [`lockfile_charge`] of
+    /// [`MAX_LOCKFILE_BYTES`] reads left before it is read, and then costs
+    /// [`lockfile_charge`] of its size, at most that; a settings file one
+    /// read, and over [`MAX_PLACE_BYTES`] it is unreadable.
+    fn recorded<'r, E>(
+        &self,
+        path: &str,
+        reads: &mut usize,
+        budget: usize,
+        read: &mut impl FnMut(&RelativePath) -> Result<Option<Vec<u8>>, E>,
+        records: &'r mut Records,
+    ) -> Result<Option<&'r Recorded>, E> {
+        if !records.contains_key(path) {
+            let name = last_of(path);
+            let lock = LOCKFILE_NAMES.contains(&name);
+            let need = if lock {
+                lockfile_charge(MAX_LOCKFILE_BYTES)
+            } else {
+                1
+            };
+            if budget.checked_sub(*reads).is_none_or(|left| left < need) {
+                return Ok(None);
+            }
+            let record = match RelativePath::parse(path) {
+                Err(_) => Recorded::Unreadable,
+                Ok(rel) => {
+                    let bytes = read(&rel)?;
+                    let size = bytes.as_ref().map_or(0, Vec::len);
+                    *reads += if lock {
+                        lockfile_charge(size).min(need)
+                    } else {
+                        1
+                    };
+                    match (bytes, name) {
+                        (Some(b), _) if lock => Recorded::Lockfile(lockfile(name, &b)),
+                        (Some(b), _) if b.len() > MAX_PLACE_BYTES => Recorded::Unreadable,
+                        (Some(b), ".yarnrc.yml") => Recorded::Yarnrc(yarnrc(&b)),
+                        (Some(b), ".npmrc") => Recorded::Npmrc(npmrc_names_a_pnpmfile(&b)),
+                        _ => Recorded::Unreadable,
+                    }
+                }
+            };
+            records.insert(String::from(path), record);
+        }
+        Ok(records.get(path))
     }
 
     /// The files of the package of manifest `m` that `tsc` 5.9.3 may read
@@ -671,6 +928,7 @@ impl Closure<'_> {
         reads: &mut usize,
         budget: usize,
         read: &mut impl FnMut(&RelativePath) -> Result<Option<Vec<u8>>, E>,
+        records: &mut Records,
     ) -> Result<Loaded, E> {
         use ConfigGap::{ChangedByFix, ModuleSuffixes, RootDirs, Unreadable};
         if self.changes.iter().any(|c| c.path == path) {
@@ -709,10 +967,18 @@ impl Closure<'_> {
                 },
             };
             for spec in specs {
-                let found = match self.extends(folder, &spec) {
+                let (found, package) = match self.extends(folder, &spec) {
                     Ok(found) => found,
                     Err(gap) => return Ok(Loaded::Gap(gap)),
                 };
+                // A package name: the install's record must say the same
+                // (#382, ADR-107).
+                if let Some(package) = package
+                    && let Some(stop) =
+                        self.installs(folder, &package, reads, budget, read, records)?
+                {
+                    return Ok(stop);
+                }
                 // An external base: judged with the closure's own
                 // `include` and `files` (#347 STOP 2).
                 file.external |= found.is_empty();
@@ -862,6 +1128,7 @@ pub(crate) fn module_config<E>(
         .collect();
     let mut files: BTreeMap<String, ConfigFile> = BTreeMap::new();
     let mut reads = 0;
+    let mut records = Records::new();
     let mut config = ModuleConfig::default();
     let mut next = 0;
     while let Some(leaf) = leaves.get(next).cloned() {
@@ -872,7 +1139,7 @@ pub(crate) fn module_config<E>(
         let mut stack: Vec<(String, usize)> = vec![(leaf.clone(), 0)];
         while let Some((path, at)) = stack.last().cloned() {
             if at == 0 && !files.contains_key(&path) {
-                match closure.load(&path, &mut reads, budget, &mut read)? {
+                match closure.load(&path, &mut reads, budget, &mut read, &mut records)? {
                     Loaded::File(file) => {
                         files.insert(path.clone(), file);
                     }
@@ -1014,10 +1281,65 @@ mod tests {
         assert!(String::from_utf8(got).expect("UTF-8").contains("\"b\": 2"));
     }
 
+    /// The root `yarn.lock` and `.yarnrc.yml` `manifests` imply (#382): a
+    /// workspace entry for every name one holds, a registry entry for every
+    /// other name one declares with a registry range, Yarn's `node_modules`
+    /// linker; none when `files` brings a lockfile or a `.yarnrc.yml`.
+    fn implied(files: &[(&str, &str)], manifests: &[Manifest]) -> Vec<(String, String)> {
+        let install = |p: &str| LOCKFILE_NAMES.contains(&last_of(p)) || last_of(p) == ".yarnrc.yml";
+        if files.iter().any(|(p, _)| install(p)) {
+            return Vec::new();
+        }
+        let held: Vec<&str> = manifests.iter().filter_map(|m| m.name.as_deref()).collect();
+        let mut lock = String::from("__metadata:\n  version: 8\n");
+        for m in manifests {
+            if let Some(name) = &m.name {
+                let at = if m.folder.is_empty() { "." } else { &m.folder };
+                lock.push_str(&format!(
+                    "\n\"{name}@workspace:{at}\":\n  resolution: \"{name}@workspace:{at}\"\n  linkType: soft\n"
+                ));
+            }
+            for name in m.registry.iter().filter(|n| !held.contains(&n.as_str())) {
+                let key = format!("\n\"{name}@npm:^1\":");
+                if !lock.contains(&key) {
+                    lock.push_str(&format!(
+                        "{key}\n  resolution: \"{name}@npm:1.0.0\"\n  linkType: hard\n"
+                    ));
+                }
+            }
+        }
+        vec![
+            (String::from("yarn.lock"), lock),
+            (
+                String::from(".yarnrc.yml"),
+                String::from("nodeLinker: node-modules\n"),
+            ),
+        ]
+    }
+
     /// Runs [`module_config`] on `files` (path, bytes) as the base with
-    /// `changes` paths changed, no manifest but `manifests`, and `budget`.
+    /// `changes` paths changed, no manifest but `manifests`, and `budget`;
+    /// the base also holds the install's record [`implied`] gives.
     fn read_config(
         files: &[(&str, &str)],
+        changed: &[&str],
+        manifests: &[Manifest],
+        budget: usize,
+    ) -> (Result<(ModuleConfig, usize), UnknownCause>, Vec<String>) {
+        let implied = implied(files, manifests);
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .copied()
+            .chain(implied.iter().map(|(p, b)| (p.as_str(), b.as_str())))
+            .collect();
+        read_tree(&files, &[], changed, manifests, budget)
+    }
+
+    /// Runs [`module_config`] on `files` as the base, with `others` held
+    /// as links or gitlinks, and nothing [`implied`] added (#382).
+    fn read_tree(
+        files: &[(&str, &str)],
+        others: &[&str],
         changed: &[&str],
         manifests: &[Manifest],
         budget: usize,
@@ -1027,7 +1349,10 @@ mod tests {
                 .iter()
                 .map(|(p, _)| RelativePath::parse(p).expect("path"))
                 .collect(),
-            others: Vec::new(),
+            others: others
+                .iter()
+                .map(|p| boneli_app::TreePath::parse(p.as_bytes()).expect("path"))
+                .collect(),
             links: Vec::new(),
         };
         tree.files
@@ -1141,9 +1466,19 @@ mod tests {
             usize::MAX,
         );
         let (got, reads) = got.expect("in budget");
-        assert_eq!((got.gap, reads), (None, 2));
+        // The install's record [`implied`] gives is read before the base:
+        // the settings first, then the lockfile, one read each (#382).
+        assert_eq!((got.gap, reads), (None, 4));
         assert_eq!(got.base_urls, ["packages/tsconfig"]);
-        assert_eq!(log, ["web/tsconfig.json", "packages/tsconfig/nextjs.json"]);
+        assert_eq!(
+            log,
+            [
+                "web/tsconfig.json",
+                ".yarnrc.yml",
+                "yarn.lock",
+                "packages/tsconfig/nextjs.json"
+            ]
+        );
         // No `paths` target above the root, absolute or with a scheme.
         let got = config(&[(
             "tsconfig.json",
@@ -1740,6 +2075,8 @@ mod tests {
             [
                 "packages/cfg/tsconfig.json",
                 "tsconfig.json",
+                ".yarnrc.yml",
+                "yarn.lock",
                 "packages/cfg/base.json"
             ]
         );
@@ -1902,7 +2239,9 @@ mod tests {
                 readable: true,
                 ..Manifest::default()
             },
-            declared(),
+            // `@x/cfg` is held here, so declared `workspace:` only (review
+            // run 1 of PR #387, finding 3).
+            registry(&["extbase"]),
         ];
         for (main, want) in [
             (r#"{"include": ["a"]}"#, None),
@@ -2368,5 +2707,738 @@ mod tests {
             let (got, _) = read_config(&files, &[changed], &[cfg(None, false)], usize::MAX);
             assert_eq!(got.expect("in budget").0.gap, gap, "{changed}");
         }
+    }
+
+    // ------------------------------------- #382: the install's record ---
+
+    /// Yarn's `node_modules` linker, as Cal.diy sets it.
+    const RC: &str = "nodeLinker: node-modules\n";
+
+    /// A Yarn berry lockfile of `(key, resolution, linkType)` entries.
+    fn ylock(entries: &[(&str, &str, &str)]) -> String {
+        let mut out = String::from("__metadata:\n  version: 8\n  cacheKey: 10\n");
+        for (key, resolution, link) in entries {
+            out.push_str(&format!(
+                "\n\"{key}\":\n  version: 1.0.0\n  resolution: \"{resolution}\"\n  linkType: {link}\n"
+            ));
+        }
+        out
+    }
+
+    /// `expo` from the registry, and linked from a folder, in Yarn's form.
+    const EXPO_REG: (&str, &str, &str) = ("expo@npm:^55", "expo@npm:55.0.0", "hard");
+    const EXPO_LINK: (&str, &str, &str) = (
+        "expo@npm:^55",
+        "expo@portal:vendor/expo::locator=r%40workspace%3A.",
+        "soft",
+    );
+
+    /// A bun text lockfile with `expo` as `entry`.
+    fn bunlock(entry: &str) -> String {
+        format!(
+            "{{\n  \"lockfileVersion\": 1,\n  \"workspaces\": {{}},\n  \"packages\": {{\n    \"expo\": {entry},\n  }},\n}}\n"
+        )
+    }
+
+    const BUN_REG: &str = r#"["expo@55.0.0", "", {}, "sha512-A"]"#;
+    const BUN_FILE: &str = r#"["expo@file:../vendor/expo", {}]"#;
+
+    /// An npm `lockfileVersion` 3 file with `node_modules/expo` as `entry`.
+    fn npmlock(entry: &str) -> String {
+        format!(
+            r#"{{"lockfileVersion": 3, "packages": {{"": {{}}, "node_modules/expo": {entry}}}}}"#
+        )
+    }
+
+    const NPM_REG: &str = r#"{"version": "55.0.0", "resolved": "https://registry.npmjs.org/expo/-/expo-55.0.0.tgz", "integrity": "sha512-A"}"#;
+
+    /// The configuration with an external base and no `include`: a
+    /// confirmed base is ADR-101's tree-wide `ExternalBase`, anything
+    /// else `Unreadable`.
+    const APP: (&str, &str) = (
+        "app/tsconfig.json",
+        r#"{"extends": "expo/tsconfig.base", "compilerOptions": {}}"#,
+    );
+
+    /// Which lockfiles count for a configuration, and what makes them
+    /// unreadable (#382, ADR-107 D1 to D4).
+    #[test]
+    fn counted_lockfiles_table() {
+        let reg = ylock(&[EXPO_REG]);
+        let link = ylock(&[EXPO_LINK]);
+        let other = ylock(&[("x@npm:^1", "x@npm:1.0.0", "hard")]);
+        let ext = Some(ConfigGap::ExternalBase);
+        let bad = Some(ConfigGap::Unreadable);
+        let members = Manifest {
+            workspaces: Some(vec![String::from("apps/*")]),
+            has_workspaces: true,
+            ..declared()
+        };
+        // bun gives the root up when a member has no name (review run 1
+        // of PR #387).
+        let app = Manifest {
+            folder: String::from("apps/app"),
+            name: Some(String::from("app")),
+            readable: true,
+            ..Manifest::default()
+        };
+        let member_app = (
+            "apps/app/tsconfig.json",
+            r#"{"extends": "expo/tsconfig.base", "compilerOptions": {}}"#,
+        );
+        type Row<'a> = (
+            &'a str,
+            Vec<(&'a str, String)>,
+            Vec<&'a str>,
+            Option<ConfigGap>,
+        );
+        let rows: Vec<Row<'_>> = vec![
+            (
+                "root",
+                vec![("yarn.lock", reg.clone()), (".yarnrc.yml", RC.into())],
+                vec![],
+                ext,
+            ),
+            (
+                "in C",
+                vec![
+                    ("app/yarn.lock", reg.clone()),
+                    ("app/.yarnrc.yml", RC.into()),
+                ],
+                vec![],
+                ext,
+            ),
+            ("none", vec![], vec![], bad),
+            (
+                "below C only",
+                vec![
+                    ("app/sub/yarn.lock", reg.clone()),
+                    (".yarnrc.yml", RC.into()),
+                ],
+                vec![],
+                bad,
+            ),
+            (
+                "sibling only",
+                vec![("lib/yarn.lock", reg.clone()), (".yarnrc.yml", RC.into())],
+                vec![],
+                bad,
+            ),
+            (
+                "linked at the root, registry in C",
+                vec![
+                    ("yarn.lock", link.clone()),
+                    (".yarnrc.yml", RC.into()),
+                    ("app/bun.lock", bunlock(BUN_REG)),
+                ],
+                vec![],
+                bad,
+            ),
+            (
+                "registry in one, linked in another",
+                vec![
+                    ("yarn.lock", reg.clone()),
+                    (".yarnrc.yml", RC.into()),
+                    ("app/bun.lock", bunlock(BUN_FILE)),
+                ],
+                vec![],
+                bad,
+            ),
+            (
+                "the Expo shape: absent at the root, registry in C",
+                vec![
+                    ("yarn.lock", other.clone()),
+                    (".yarnrc.yml", RC.into()),
+                    ("app/bun.lock", bunlock(BUN_REG)),
+                ],
+                vec![],
+                ext,
+            ),
+            (
+                "absent from every one",
+                vec![("yarn.lock", other.clone()), (".yarnrc.yml", RC.into())],
+                vec![],
+                bad,
+            ),
+            (
+                "npm",
+                vec![("package-lock.json", npmlock(NPM_REG))],
+                vec![],
+                ext,
+            ),
+            (
+                "npm shrinkwrap linked",
+                vec![(
+                    "npm-shrinkwrap.json",
+                    npmlock(r#"{"link": true, "resolved": "vendor/expo"}"#),
+                )],
+                vec![],
+                bad,
+            ),
+            ("bun", vec![("bun.lock", bunlock(BUN_REG))], vec![], ext),
+            (
+                "pnpm",
+                vec![("pnpm-lock.yaml", String::from("lockfileVersion: '9.0'\n"))],
+                vec![],
+                bad,
+            ),
+            (
+                "bun binary",
+                vec![("bun.lockb", String::from("#!/usr/bin/env bun\n"))],
+                vec![],
+                bad,
+            ),
+            (
+                "look-alike names are no lockfiles",
+                vec![
+                    ("yarn.lock", reg.clone()),
+                    (".yarnrc.yml", RC.into()),
+                    ("Yarn.lock", link.clone()),
+                    ("app/yarn.lock.orig", link.clone()),
+                    ("app/bun.lock.json", bunlock(BUN_FILE)),
+                ],
+                vec![],
+                ext,
+            ),
+            (
+                "a lockfile name held as a link",
+                vec![("yarn.lock", reg.clone()), (".yarnrc.yml", RC.into())],
+                vec!["app/bun.lock"],
+                bad,
+            ),
+            (
+                "a settings name held as a link",
+                vec![("yarn.lock", reg.clone()), (".yarnrc.yml", RC.into())],
+                vec!["app/.npmrc"],
+                bad,
+            ),
+            (
+                "a link below C",
+                vec![("yarn.lock", reg.clone()), (".yarnrc.yml", RC.into())],
+                vec!["app/sub/bun.lock"],
+                ext,
+            ),
+            (
+                "a bunfig.toml above",
+                vec![
+                    ("yarn.lock", reg.clone()),
+                    (".yarnrc.yml", RC.into()),
+                    ("bunfig.toml", String::new()),
+                ],
+                vec![],
+                bad,
+            ),
+            (
+                "a bunfig.toml in C",
+                vec![
+                    ("bun.lock", bunlock(BUN_REG)),
+                    ("app/bunfig.toml", String::new()),
+                ],
+                vec![],
+                bad,
+            ),
+            (
+                "a bunfig.toml below C",
+                vec![
+                    ("yarn.lock", reg.clone()),
+                    (".yarnrc.yml", RC.into()),
+                    ("app/sub/bunfig.toml", String::new()),
+                ],
+                vec![],
+                ext,
+            ),
+            (
+                "Yarn without settings",
+                vec![("yarn.lock", reg.clone())],
+                vec![],
+                bad,
+            ),
+            (
+                "Yarn without nodeLinker",
+                vec![
+                    ("yarn.lock", reg.clone()),
+                    (".yarnrc.yml", String::from("enableGlobalCache: false\n")),
+                ],
+                vec![],
+                bad,
+            ),
+            (
+                "nodeLinker only below the lockfile",
+                vec![("yarn.lock", reg.clone()), ("app/.yarnrc.yml", RC.into())],
+                vec![],
+                bad,
+            ),
+            (
+                "plugins in C below the lockfile",
+                vec![
+                    ("yarn.lock", reg.clone()),
+                    (".yarnrc.yml", RC.into()),
+                    ("app/.yarnrc.yml", String::from("plugins:\n  - x.cjs\n")),
+                ],
+                vec![],
+                bad,
+            ),
+            (
+                "a refused .yarnrc.yml",
+                vec![
+                    ("yarn.lock", reg.clone()),
+                    (".yarnrc.yml", format!("{RC}{RC}")),
+                ],
+                vec![],
+                bad,
+            ),
+            (
+                "an .npmrc with a pnpmfile",
+                vec![
+                    ("package-lock.json", npmlock(NPM_REG)),
+                    (".npmrc", String::from("pnpmfile=x.cjs\n")),
+                ],
+                vec![],
+                bad,
+            ),
+            (
+                "an .npmrc without",
+                vec![
+                    ("package-lock.json", npmlock(NPM_REG)),
+                    ("app/.npmrc", String::from("engine-strict=true\n")),
+                ],
+                vec![],
+                ext,
+            ),
+            (
+                "settings below C are not read",
+                vec![
+                    ("package-lock.json", npmlock(NPM_REG)),
+                    ("app/sub/.npmrc", String::from("pnpmfile=x\n")),
+                ],
+                vec![],
+                ext,
+            ),
+            (
+                "a refused lockfile",
+                vec![
+                    ("yarn.lock", format!("{reg}{reg}")),
+                    (".yarnrc.yml", RC.into()),
+                ],
+                vec![],
+                bad,
+            ),
+        ];
+        for (name, files, others, want) in rows {
+            let mut all: Vec<(&str, &str)> = vec![APP];
+            all.extend(files.iter().map(|(p, b)| (*p, b.as_str())));
+            let (got, _) = read_tree(&all, &others, &[], &[declared()], usize::MAX);
+            assert_eq!(got.expect("in budget").0.gap, want, "{name}");
+        }
+        // A workspace member's own bun lockfile is not counted, its other
+        // lockfiles are (decision 2 of #382).
+        for (name, extra, want) in [
+            (
+                "member bun.lock",
+                ("apps/app/bun.lock", bunlock(BUN_FILE)),
+                ext,
+            ),
+            (
+                "member bun.lockb",
+                ("apps/app/bun.lockb", String::from("\0")),
+                ext,
+            ),
+            (
+                "member yarn.lock",
+                ("apps/app/yarn.lock", link.clone()),
+                bad,
+            ),
+            (
+                "member package-lock.json",
+                (
+                    "apps/app/package-lock.json",
+                    npmlock(r#"{"link": true, "resolved": "x"}"#),
+                ),
+                bad,
+            ),
+        ] {
+            let files = [
+                member_app,
+                ("package.json", "{}"),
+                ("apps/app/package.json", r#"{"name": "app"}"#),
+                ("yarn.lock", reg.as_str()),
+                (".yarnrc.yml", RC),
+                (extra.0, extra.1.as_str()),
+            ];
+            let (got, _) = read_tree(
+                &files,
+                &[],
+                &[],
+                &[members.clone(), app.clone()],
+                usize::MAX,
+            );
+            assert_eq!(got.expect("in budget").0.gap, want, "{name}");
+        }
+        // A lockfile inside `node_modules` is a package's own, never an
+        // install's: not counted even above a configuration read from
+        // there.
+        for (lock, want) in [("app/node_modules/yarn.lock", ext), ("app/yarn.lock", bad)] {
+            let files = [
+                (
+                    "app/tsconfig.json",
+                    r#"{"extends": "./node_modules/local/base.json"}"#,
+                ),
+                (
+                    "app/node_modules/local/base.json",
+                    r#"{"extends": "expo/tsconfig.base", "compilerOptions": {}}"#,
+                ),
+                ("yarn.lock", reg.as_str()),
+                (".yarnrc.yml", RC),
+                (lock, link.as_str()),
+            ];
+            let (got, _) = read_tree(&files, &[], &[], &[declared()], usize::MAX);
+            assert_eq!(got.expect("in budget").0.gap, want, "{lock}");
+        }
+        // A `bunfig.toml` is refused by its name, never read (ADR-107 D4).
+        let files = [
+            APP,
+            ("yarn.lock", reg.as_str()),
+            (".yarnrc.yml", RC),
+            ("bunfig.toml", "[install]\n"),
+        ];
+        let (got, log) = read_tree(&files, &[], &[], &[declared()], usize::MAX);
+        assert_eq!(got.expect("in budget").0.gap, bad);
+        assert_eq!(log, ["app/tsconfig.json"]);
+        // Without the member's package.json its bun lockfile counts.
+        let files = [
+            member_app,
+            ("package.json", "{}"),
+            ("yarn.lock", reg.as_str()),
+            (".yarnrc.yml", RC),
+            ("apps/app/bun.lockb", "\0"),
+        ];
+        let (got, _) = read_tree(&files, &[], &[], &[members, app], usize::MAX);
+        assert_eq!(got.expect("in budget").0.gap, bad);
+    }
+
+    /// A name workspace manifests hold: every counted entry must link it
+    /// to a holder's folder (#382 part 2, ADR-107 D3).
+    #[test]
+    fn held_name_lockfile_table() {
+        let holder = Manifest {
+            folder: String::from("packages/tsconfig"),
+            name: Some(String::from("@c/tsconfig")),
+            readable: true,
+            ..Manifest::default()
+        };
+        let base = ("packages/tsconfig/nextjs.json", "{}");
+        let web = (
+            "web/tsconfig.json",
+            r#"{"extends": "@c/tsconfig/nextjs.json"}"#,
+        );
+        let yarn = |resolution: &str| {
+            ylock(&[(
+                "@c/tsconfig@workspace:packages/tsconfig",
+                resolution,
+                "soft",
+            )])
+        };
+        let npm = |entry: &str| {
+            format!(
+                r#"{{"lockfileVersion": 3, "packages": {{"": {{}}, "node_modules/@c/tsconfig": {entry}}}}}"#
+            )
+        };
+        let bad = Some(ConfigGap::Unreadable);
+        let rows: Vec<(&str, &str, String, Option<ConfigGap>)> = vec![
+            (
+                "Cal.diy",
+                "yarn.lock",
+                yarn("@c/tsconfig@workspace:packages/tsconfig"),
+                None,
+            ),
+            (
+                "another folder",
+                "yarn.lock",
+                yarn("@c/tsconfig@workspace:other"),
+                bad,
+            ),
+            (
+                "a climb",
+                "yarn.lock",
+                yarn("@c/tsconfig@workspace:../packages/tsconfig"),
+                bad,
+            ),
+            // A `.` segment names the same folder.
+            (
+                "a dot segment",
+                "yarn.lock",
+                yarn("@c/tsconfig@workspace:./packages/tsconfig"),
+                None,
+            ),
+            (
+                "a doubled slash",
+                "yarn.lock",
+                yarn("@c/tsconfig@workspace:packages//tsconfig"),
+                bad,
+            ),
+            ("empty", "yarn.lock", yarn("@c/tsconfig@workspace:"), bad),
+            (
+                "a registry copy beside it",
+                "yarn.lock",
+                format!(
+                    "{}\n\"@c/tsconfig@npm:^2.0.0\":\n  resolution: \"@c/tsconfig@npm:2.0.0\"\n  linkType: hard\n",
+                    yarn("@c/tsconfig@workspace:packages/tsconfig")
+                ),
+                bad,
+            ),
+            (
+                "absent",
+                "yarn.lock",
+                ylock(&[("x@npm:^1", "x@npm:1.0.0", "hard")]),
+                bad,
+            ),
+            (
+                "npm link",
+                "package-lock.json",
+                npm(r#"{"link": true, "resolved": "packages/tsconfig"}"#),
+                None,
+            ),
+            (
+                "npm link above the root",
+                "package-lock.json",
+                npm(r#"{"link": true, "resolved": "../packages/tsconfig"}"#),
+                bad,
+            ),
+            (
+                "npm link absolute",
+                "package-lock.json",
+                npm(r#"{"link": true, "resolved": "/packages/tsconfig"}"#),
+                bad,
+            ),
+            (
+                "npm link with a backslash",
+                "package-lock.json",
+                npm(r#"{"link": true, "resolved": "packages\\tsconfig"}"#),
+                bad,
+            ),
+            (
+                "npm link with a trailing slash",
+                "package-lock.json",
+                npm(r#"{"link": true, "resolved": "packages/tsconfig/"}"#),
+                bad,
+            ),
+            ("npm registry", "package-lock.json", npm(NPM_REG), bad),
+            (
+                "npm 2's legacy tree",
+                "package-lock.json",
+                String::from(
+                    r#"{"lockfileVersion": 2, "packages": {"": {}, "node_modules/@c/tsconfig": {"link": true, "resolved": "packages/tsconfig"}}, "dependencies": {"@c/tsconfig": {"version": "file:packages/tsconfig"}}}"#,
+                ),
+                None,
+            ),
+            (
+                "npm 2's legacy tree elsewhere",
+                "package-lock.json",
+                String::from(
+                    r#"{"lockfileVersion": 2, "packages": {"": {}, "node_modules/@c/tsconfig": {"link": true, "resolved": "packages/tsconfig"}}, "dependencies": {"@c/tsconfig": {"version": "file:vendor/tsconfig"}}}"#,
+                ),
+                bad,
+            ),
+            (
+                "bun",
+                "bun.lock",
+                String::from(
+                    r#"{"lockfileVersion": 1, "workspaces": {}, "packages": {"@c/tsconfig": ["@c/tsconfig@workspace:packages/tsconfig"]}}"#,
+                ),
+                None,
+            ),
+        ];
+        for (name, lock, text, want) in rows {
+            let files = [base, web, (lock, text.as_str()), (".yarnrc.yml", RC)];
+            let (got, _) = read_tree(&files, &[], &[], std::slice::from_ref(&holder), usize::MAX);
+            assert_eq!(got.expect("in budget").0.gap, want, "{name}");
+        }
+        // `workspace:.` from a lockfile in the holder's own folder.
+        let inner = (
+            "packages/tsconfig/app/tsconfig.json",
+            r#"{"extends": "@c/tsconfig/nextjs.json"}"#,
+        );
+        let lock = ylock(&[("@c/tsconfig@workspace:.", "@c/tsconfig@workspace:.", "soft")]);
+        let files = [
+            base,
+            inner,
+            ("packages/tsconfig/yarn.lock", lock.as_str()),
+            (".yarnrc.yml", RC),
+        ];
+        let (got, _) = read_tree(&files, &[], &[], &[holder], usize::MAX);
+        assert_eq!(got.expect("in budget").0.gap, None);
+    }
+
+    /// A name workspace manifests hold must be declared `workspace:`
+    /// everywhere (review run 1 of PR #387, finding 3, ADR-107 D3): a
+    /// plain range in any manifest lets an install that does not follow
+    /// the lockfile take a registry copy, whatever the lockfile says.
+    #[test]
+    fn held_name_declarations_table() {
+        let holder = Manifest {
+            folder: String::from("packages/tsconfig"),
+            name: Some(String::from("@c/tsconfig")),
+            readable: true,
+            ..Manifest::default()
+        };
+        let lock = ylock(&[(
+            "@c/tsconfig@workspace:*",
+            "@c/tsconfig@workspace:packages/tsconfig",
+            "soft",
+        )]);
+        let files = [
+            ("packages/tsconfig/nextjs.json", "{}"),
+            (
+                "web/tsconfig.json",
+                r#"{"extends": "@c/tsconfig/nextjs.json"}"#,
+            ),
+            ("yarn.lock", lock.as_str()),
+            (".yarnrc.yml", RC),
+        ];
+        let declaring = |folder: &str, registry: &[&str], workspace: &[&str]| Manifest {
+            folder: String::from(folder),
+            readable: true,
+            registry: registry.iter().map(|n| String::from(*n)).collect(),
+            workspace: workspace.iter().map(|n| String::from(*n)).collect(),
+            ..Manifest::default()
+        };
+        let bad = Some(ConfigGap::Unreadable);
+        for (name, manifest, want) in [
+            ("workspace:", declaring("web", &[], &["@c/tsconfig"]), None),
+            (
+                "a plain range",
+                declaring("web", &["@c/tsconfig"], &[]),
+                bad,
+            ),
+            (
+                "both",
+                declaring("web", &["@c/tsconfig"], &["@c/tsconfig"]),
+                bad,
+            ),
+            (
+                "a plain range in another folder",
+                declaring("other", &["@c/tsconfig"], &[]),
+                bad,
+            ),
+            ("another name", declaring("web", &["@c/other"], &[]), None),
+        ] {
+            let manifests = [holder.clone(), manifest];
+            let (got, _) = read_tree(&files, &[], &[], &manifests, usize::MAX);
+            assert_eq!(got.expect("in budget").0.gap, want, "{name}");
+        }
+    }
+
+    /// The fix's own change to a lockfile or a settings file at or above
+    /// the configuration (#382, ADR-107 D4).
+    #[test]
+    fn install_files_changed_table() {
+        let reg = ylock(&[EXPO_REG]);
+        let files = [APP, ("yarn.lock", reg.as_str()), (".yarnrc.yml", RC)];
+        for (changed, want) in [
+            ("yarn.lock", Some(ConfigGap::ChangedByFix)),
+            (".yarnrc.yml", Some(ConfigGap::ChangedByFix)),
+            ("bunfig.toml", Some(ConfigGap::ChangedByFix)),
+            ("app/bunfig.toml", Some(ConfigGap::ChangedByFix)),
+            ("app/.npmrc", Some(ConfigGap::ChangedByFix)),
+            ("app/package-lock.json", Some(ConfigGap::ChangedByFix)),
+            ("app/bun.lockb", Some(ConfigGap::ChangedByFix)),
+            ("app/pnpm-lock.yaml", Some(ConfigGap::ChangedByFix)),
+            ("app/sub/yarn.lock", Some(ConfigGap::ExternalBase)),
+            ("lib/bunfig.toml", Some(ConfigGap::ExternalBase)),
+            ("app/Yarn.lock", Some(ConfigGap::ExternalBase)),
+        ] {
+            let (got, _) = read_tree(&files, &[], &[changed], &[declared()], usize::MAX);
+            assert_eq!(got.expect("in budget").0.gap, want, "{changed}");
+        }
+    }
+
+    /// `text` padded to `size` bytes with a comment line after its
+    /// `__metadata` block.
+    fn padded(text: &str, size: usize) -> String {
+        let (head, tail) = text.split_at(text.find("\n\n").expect("an entry"));
+        let pad = size - text.len();
+        assert!(pad >= 2, "room for a comment line");
+        format!("{head}\n#{}{tail}", "x".repeat(pad - 2))
+    }
+
+    /// A lockfile of exactly [`MAX_LOCKFILE_BYTES`] bytes is read, one
+    /// byte more is not (#382, ADR-107 D5).
+    #[test]
+    fn lockfile_size_bound() {
+        let reg = ylock(&[EXPO_REG]);
+        for (size, want) in [
+            (MAX_LOCKFILE_BYTES, ConfigGap::ExternalBase),
+            (MAX_LOCKFILE_BYTES + 1, ConfigGap::Unreadable),
+        ] {
+            let lock = padded(&reg, size);
+            assert_eq!(lock.len(), size);
+            let files = [APP, ("yarn.lock", lock.as_str()), (".yarnrc.yml", RC)];
+            let (got, _) = read_tree(&files, &[], &[], &[declared()], usize::MAX);
+            assert_eq!(got.expect("in budget").0.gap, Some(want), "{size}");
+        }
+    }
+
+    /// A lockfile needs the charge of the largest one left before it is
+    /// read and then costs the charge of its own size, out of the probe's
+    /// one budget (#382, ADR-107 D6).
+    #[test]
+    fn lockfile_reads_share_the_budget() {
+        use boneli_app::check_probe::LOCKFILE_BYTES_PER_READ as PER;
+        let reg = ylock(&[EXPO_REG]);
+        let reserve = lockfile_charge(MAX_LOCKFILE_BYTES);
+        // Before the lockfile: the configuration and `.yarnrc.yml`.
+        let before = 2;
+        for (size, charge) in [
+            (reg.len(), 1),
+            (PER, 1),
+            (PER + 1, 2),
+            (2 * PER, 2),
+            (2 * PER + 1, 3),
+            (MAX_LOCKFILE_BYTES, reserve),
+        ] {
+            let lock = if size == reg.len() {
+                reg.clone()
+            } else {
+                padded(&reg, size)
+            };
+            let files = [APP, ("yarn.lock", lock.as_str()), (".yarnrc.yml", RC)];
+            let budget = before + reserve;
+            let (got, log) = read_tree(&files, &[], &[], &[declared()], budget);
+            let (config, reads) = got.expect("in budget");
+            assert_eq!(
+                (config.gap, reads),
+                (Some(ConfigGap::ExternalBase), before + charge),
+                "{size}"
+            );
+            assert!(log.contains(&String::from("yarn.lock")));
+            // One read less than the reservation: no read, spent.
+            let (got, log) = read_tree(&files, &[], &[], &[declared()], budget - 1);
+            assert_eq!(got.err(), Some(UnknownCause::TooManyDropped), "{size}");
+            assert!(!log.contains(&String::from("yarn.lock")), "{size}");
+        }
+        assert_eq!(lockfile_charge(0), 1);
+        assert_eq!(lockfile_charge(1), 1);
+        assert_eq!(lockfile_charge(PER), 1);
+        assert_eq!(lockfile_charge(PER + 1), 2);
+    }
+
+    /// Two configurations under one lockfile: one read, one charge.
+    #[test]
+    fn lockfile_read_once() {
+        let reg = ylock(&[EXPO_REG]);
+        let scoped = r#"{"extends": "expo/tsconfig.base", "include": ["src"]}"#;
+        let files = [
+            ("app/tsconfig.json", scoped),
+            ("web/tsconfig.json", scoped),
+            ("yarn.lock", reg.as_str()),
+            (".yarnrc.yml", RC),
+        ];
+        let (got, log) = read_tree(&files, &[], &[], &[declared()], usize::MAX);
+        let (config, reads) = got.expect("in budget");
+        assert_eq!(config.gap, None);
+        assert_eq!(config.gap_scopes, ["app", "app/src", "web", "web/src"]);
+        assert_eq!(reads, 4, "{log:?}");
+        assert_eq!(log.iter().filter(|p| *p == "yarn.lock").count(), 1);
+        assert_eq!(log.iter().filter(|p| *p == ".yarnrc.yml").count(), 1);
     }
 }

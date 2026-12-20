@@ -3502,6 +3502,34 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   snapshot-file rule, an excluded file the configuration lists that is no
   regular file at the base) as `Workload`; a port error before the first
   pod stays unmarked.
+- The per-fix probe reads the lockfile (#382, ADR-107): for
+  every package-name `extends` it reads the lockfiles at or above the
+  configuration outside `node_modules` (Yarn berry `yarn.lock` version 8
+  by a strict line reader, npm `package-lock.json` and
+  `npm-shrinkwrap.json` version 2 and 3, bun's text `bun.lock` version
+  1; `lockfile.rs`), but a bun lockfile in a workspace member's folder
+  as bun finds one (the first manifest above with a `workspaces` key
+  decides, every matched member named, every literal pattern's folder
+  holding a `package.json`, no `package.json` there a link;
+  `Manifest::workspaces`, `Manifest::has_workspaces`), and the install
+  settings there (`.yarnrc.yml`, `.npmrc`, `bunfig.toml`). An external name must
+  resolve only to registry copies and a name a workspace manifest holds
+  only to workspace links to a holder's folder, at least one entry
+  either way, and a held name must be declared `workspace:` everywhere
+  (a `package.json` the tree holds as a link fails it);
+  Yarn keys are split at `/ *, */` and a repeated descriptor is
+  refused; a link, a folder, an alias, a missing or unread lockfile,
+  Yarn plugins, package extensions or another linker than
+  `node-modules`, a pnpm hook in `.npmrc` or a `bunfig.toml` is
+  `ConfigGap::Unreadable`, and a fix that changes such a file there
+  `ChangedByFix`. A lockfile costs `lockfile_charge` of its size
+  (`LOCKFILE_BYTES_PER_READ` 194,460 B) of the probe's one budget, needs
+  the charge of `MAX_LOCKFILE_BYTES` (6 MiB) left before it is read and
+  is read once per probe. The read step of a configuration file is
+  named "read (the base, a file of the module configuration)". On the
+  300 recent Cal.diy fix commits: 29 inconclusive, from 15; the 14 new
+  ones all change the root `yarn.lock`, which the patch policy refuses
+  first, and the other 285 are unchanged.
 
 ### Changed
 
