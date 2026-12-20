@@ -1,6 +1,6 @@
 # ADR-107: The per-fix probe reads the lockfile
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-19
 
 ## Context
@@ -404,6 +404,11 @@ The operator accepts at STOP 2 of #382 the 300-commit count (29 of 300
 against 15 on `main`; 15 of the 285 that change no dependency file, the
 same 15) and that Yarn berry `__metadata.version` 10 (Twenty's) and a
 `bun.lock` with `configVersion` (bun 1.3.14's) stay unreadable.
+
+Accepted at STOP 2 of #382 (2026-12-20): the count as stated; the
+unreadable Yarn berry version 10, `bun.lock` with `configVersion` and
+npm `workspace:` (known limit 4) are #391; known limit 1 (install
+scripts, prepare steps, the install's environment) is #390.
 
 ## Record
 

@@ -3502,7 +3502,7 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   snapshot-file rule, an excluded file the configuration lists that is no
   regular file at the base) as `Workload`; a port error before the first
   pod stays unmarked.
-- The per-fix probe reads the lockfile (#382, ADR-107, proposed): for
+- The per-fix probe reads the lockfile (#382, ADR-107): for
   every package-name `extends` it reads the lockfiles at or above the
   configuration outside `node_modules` (Yarn berry `yarn.lock` version 8
   by a strict line reader, npm `package-lock.json` and
