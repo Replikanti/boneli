@@ -1,6 +1,6 @@
 # ADR-106: The M0 run
 
-- Status: proposed
+- Status: accepted
 - Date: 2026-12-18
 
 #32, part 5 of 7. `boneli run --config <file> --replica <file> --ticket
@@ -167,9 +167,10 @@ gave the same share (182,484,992 × 1.5 = 273,727,488, also 5 × 64 MiB).
 An agent pod of Documenso then gets 4,294,967,296 + 335,544,320 =
 4,630,511,616 bytes and 1,024 + 68 = 1,092 processes; one of Cal.diy
 8,589,934,592 + 335,544,320 = 8,925,478,912 bytes and 1,092 processes.
-The live M0 run prints its
-job pod's peaks too (`docs/agent-claude-code.md`); a peak there above
-the share's margin means a new measurement, not a silent raise.
+`boneli run` does not print its job pod's peaks: for the live M0 run
+they were read from the pod's cgroup while it ran (Record, 2026-12-20).
+They are the whole pod's, setup and database included, so they show that
+the pod's limits hold, not the agent's share alone.
 
 ### D7. The network probe
 
@@ -332,11 +333,12 @@ runs it in the CLI step.
 
 - The M0 demo is one command on a prepared host (`docs/cli.md`, "The
   M0 demo by hand"). Its cost is bounded by the configuration: `haiku`,
-  10 turns, one triage job, which is one claude exec with no retry in
+  30 turns, one triage job, which is one claude exec with no retry in
   the run or the adapter, capped at 250,000 µUSD (`--max-budget-usd
   0.25`), so 250,000 µUSD plus what claude charges in the one turn in
-  which it passes the cap; each live triage so far charged 660 to 1,149
-  µUSD (ADR-053).
+  which it passes the cap. The three live runs on Documenso charged
+  8,366 to 12,355 µUSD (Record); a live triage of the acceptance's small
+  repository charged 660 to 1,149 µUSD (ADR-053).
 - A replica's first image must carry `/usr/bin/curl`, or the probe fails.
 - The run needs the first container's image twice (the seal and the
   prepare); the second pull is warm.
@@ -381,6 +383,29 @@ layers' disk after the release recorded on the PR.
 
 ## Record
 
+- 2026-12-20, the operator's live M0 run on Documenso, three times on
+  the dev host (x86_64, Yama scope 1, the overrides for module autoload
+  and supplementary groups) on the merged #369, `haiku`, the neutral
+  example playbooks and an invented ticket; 29,637 µUSD in all. Every
+  run: 586 baseline cases passed, probe exits 0, 7, 7, 56, 0, both
+  refusals and the control held, three egress logs and one transcript,
+  the job's egress `api.anthropic.com:443` alone, no layer kept after
+  the release.
+  1. `max_turns` 10: the run failed at the job as the agent's, with
+     `error_max_turns` (12,355 µUSD).
+  2. `max_turns` 30: held, exit 0, 9 turns, 8,916 µUSD, 254 s (seal
+     7.5 s, fetch 5.4 s, prepare 96.7 s, open 40.6 s, baseline 25.9 s,
+     probe 0.5 s, job and release 77.0 s).
+  3. `max_turns` 30 again, with the pods' cgroups read every 50 ms:
+     held, exit 0, 11 turns, 8,366 µUSD, 357 s (seal 5.8 s, fetch 5.5 s,
+     prepare 90.1 s, open 53.6 s, baseline 41.3 s, probe 0.7 s, job and
+     release 160.3 s). The job pod peaked at 1,187,373,056 of
+     4,630,511,616 bytes and 89 of 1,092 processes, with no OOM kill.
+
+  Both held verdicts ask for information, as an invented ticket should
+  end. The same job took 9 turns once and 11 the next time, so 10 was no
+  bound it can rely on; the documented demo takes 30, and the cost cap
+  stays the bound on the charge.
 - 2026-12-19, review run 1 of the PR: the direct probe's request by
   name failed its lookup (exit 6) in every pod, so it held with or
   without a network; now an address literal and exit 7 alone (D7). A job
