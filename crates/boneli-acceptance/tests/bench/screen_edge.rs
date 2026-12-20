@@ -6,7 +6,7 @@
 //! repository named here is invented.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 
@@ -21,9 +21,9 @@ use crate::support::bench::{DRAWN_ROWS, Salt, commitment_of, salted_hash};
 
 use super::screen::{
     Api, Bucket, Call, Clock, Failure, GITHUB_TOKEN_BYTES, LOCKFILE_BYTES, Pool, PoolItem,
-    QUERY_BYTES, QUERY_FILES, Reply, ScreenDir, ScreenLine, Screener, Stop, days_before, list_pool,
-    parse_exclusions, parse_screen_log, pool_query, read_pool, rejudge, render_list,
-    screen_candidate, screen_walk, walk_order, write_pool,
+    QUERY_BYTES, QUERY_FILES, Reply, ScreenDir, ScreenLine, Screener, Stop, days_before,
+    finished_log, list_pool, parse_exclusions, parse_screen_log, pool_query, read_pool, rejudge,
+    render_list, screen_candidate, screen_walk, walk_order, write_pool,
 };
 
 // ------------------------------------------------------------ fixtures
@@ -120,6 +120,139 @@ fn image(line: &str) -> Option<ImageClass> {
 
 // ------------------------------------------------------------ the rule
 
+/// A pnpm 9 lockfile of a Jest project with `@testing-library/jest-dom`
+/// 6.4.2, which names vitest as an optional peer.
+const JEST_DOM_PNPM: &str = "lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    devDependencies:
+      '@testing-library/jest-dom':
+        specifier: ^6.4.2
+        version: 6.4.2(jest@29.7.0)
+      jest:
+        specifier: ^29.7.0
+        version: 29.7.0
+
+packages:
+
+  '@testing-library/jest-dom@6.4.2':
+    resolution: {integrity: sha512-x}
+    engines: {node: '>=14', npm: '>=6', yarn: '>=1'}
+    peerDependencies:
+      '@jest/globals': '>= 28'
+      '@types/jest': '>= 28'
+      jest: '>= 28'
+      vitest: '>= 0.32'
+    peerDependenciesMeta:
+      '@jest/globals':
+        optional: true
+      vitest:
+        optional: true
+
+  jest@29.7.0:
+    resolution: {integrity: sha512-y}
+
+snapshots:
+
+  '@testing-library/jest-dom@6.4.2(jest@29.7.0)':
+    dependencies:
+      jest: 29.7.0
+    optionalDependencies:
+      vitest: 1.0.0
+
+  jest@29.7.0: {}
+";
+
+/// A pnpm 9 lockfile whose shared ESLint preset pulls in
+/// `@vitest/eslint-plugin`, peer `vitest: '*'`.
+const ESLINT_PLUGIN_PNPM: &str = "lockfileVersion: '9.0'
+
+importers:
+
+  .:
+    devDependencies:
+      eslint-config-shared:
+        specifier: ^1.0.0
+        version: 1.0.0
+
+packages:
+
+  '@vitest/eslint-plugin@1.1.0':
+    resolution: {integrity: sha512-z}
+    peerDependencies:
+      eslint: '>= 8.57.0'
+      typescript: '>= 5.0.0'
+      vitest: '*'
+    peerDependenciesMeta:
+      typescript:
+        optional: true
+      vitest:
+        optional: true
+
+  eslint-config-shared@1.0.0:
+    resolution: {integrity: sha512-w}
+
+snapshots:
+
+  '@vitest/eslint-plugin@1.1.0':
+    dependencies:
+      eslint: 9.0.0
+
+  eslint-config-shared@1.0.0:
+    dependencies:
+      '@vitest/eslint-plugin': 1.1.0
+";
+
+/// The same Jest project on Yarn berry.
+const JEST_DOM_BERRY: &str = "__metadata:
+  version: 8
+  cacheKey: 10c0
+
+\"@testing-library/jest-dom@npm:^6.4.2\":
+  version: 6.4.2
+  resolution: \"@testing-library/jest-dom@npm:6.4.2\"
+  peerDependencies:
+    \"@jest/globals\": \">= 28\"
+    jest: \">= 28\"
+    vitest: \">= 0.32\"
+  peerDependenciesMeta:
+    vitest:
+      optional: true
+  languageName: node
+  linkType: hard
+
+\"jest@npm:^29.7.0\":
+  version: 29.7.0
+  languageName: node
+  linkType: hard
+
+\"root-workspace-0b6124@workspace:.\":
+  version: 0.0.0-use.local
+  dependencies:
+    \"@testing-library/jest-dom\": \"npm:^6.4.2\"
+    jest: \"npm:^29.7.0\"
+  languageName: unknown
+  linkType: soft
+";
+
+/// The ESLint preset's plugin on Yarn berry.
+const ESLINT_PLUGIN_BERRY: &str = "__metadata:
+  version: 8
+
+\"@vitest/eslint-plugin@npm:^1.1.0\":
+  version: 1.1.0
+  peerDependencies:
+    eslint: \">= 8.57.0\"
+    vitest: \"*\"
+  peerDependenciesMeta:
+    vitest:
+      optional: true
+  languageName: node
+  linkType: hard
+";
+
 #[test]
 fn screen_image_lines() {
     let hex = "a".repeat(64);
@@ -158,6 +291,18 @@ fn screen_image_lines() {
         "\"image\": postgres:16",
         "'image': postgres:16",
         "image : postgres:16",
+        "? image",
+        "  - ? \"image\"",
+        // An `image` key in a flow mapping.
+        "db: {image: mysql:8}",
+        "    db: { image: \"mysql:8\" }",
+        "  - {image: mongo:7}",
+        "{image: postgres:16}",
+        "db: {ports: [\"1:1\"], image: mysql:8}",
+        "db: { \"image\": \"mysql:8\" }",
+        "db: {'image' : mysql:8}",
+        "db: {environment: {A: 'x, y'}, image: mysql:8}",
+        "ports: [], image: mysql:8}",
     ] {
         assert_eq!(image(line), Some(ImageClass::Undetermined), "{line:?}");
     }
@@ -168,6 +313,11 @@ fn screen_image_lines() {
         "image:mysql",
         "images: mysql:8",
         "run: echo image: mysql:8",
+        "db: {images: [a]}",
+        "db: {push-image: x}",
+        "db: {note: \"{image: x}\"}",
+        "db: {ports: [1]} # {image: mysql:8}",
+        "? imagery",
         "",
     ] {
         assert_eq!(image(line), None, "{line:?}");
@@ -231,6 +381,10 @@ fn screen_image_classes() {
         "mcr.microsoft.com/mssql/server:2022-latest",
         "clickhouse/clickhouse-server",
         "neo4j:5",
+        "percona:8",
+        "percona/percona-server:8.0",
+        "docker.io/library/percona",
+        "mcr.microsoft.com/azure-sql-edge:latest",
     ] {
         assert_eq!(
             image_class(reference),
@@ -264,6 +418,12 @@ fn screen_source_files() {
         "docker/testing/compose.yml",
         "compose.override.yml",
         "docker-compose.ci.yaml",
+        // The operator's patterns `docker-compose*.y{a,}ml`, `compose*.y{a,}ml`.
+        "docker-compose-test.yml",
+        "compose-dev.yaml",
+        "infra/docker-compose_e2e.yml",
+        "compose..yml",
+        "composer.yml",
     ] {
         assert!(is_workflow(path) || is_compose(path), "{path}");
     }
@@ -274,9 +434,9 @@ fn screen_source_files() {
         "docs/docker-compose.mdx",
         "node_modules/x/docker-compose.yml",
         "a/node_modules/compose.yml",
-        "compose..yml",
         "my-compose.yml",
-        "composer.yml",
+        "docker-compose.json",
+        "x-docker-compose.yml",
     ] {
         assert!(!is_workflow(path) && !is_compose(path), "{path}");
     }
@@ -330,6 +490,25 @@ fn screen_judgement() {
     let j = judged(&[("compose.yml", &open)]);
     assert_eq!(j.verdict, Verdict::Skip(Skip::Undetermined));
     assert_eq!(j.why, Some(Why::Form));
+    // A second engine in a flow mapping never passes (review run 1 of
+    // #395), nor one in a compose file of any name the patterns take.
+    let flow = "services:\n  a:\n    image: postgres:16\n  b: {image: mysql:8}\n";
+    let j = judged(&[("compose.yml", flow)]);
+    assert_eq!(
+        (j.verdict, j.why),
+        (Verdict::Skip(Skip::Undetermined), Some(Why::Form))
+    );
+    for name in ["docker-compose-test.yml", "compose-dev.yaml"] {
+        for image in ["percona:8", "mcr.microsoft.com/azure-sql-edge"] {
+            let second = compose(&[image]);
+            let official = compose(&["postgres:16"]);
+            assert_eq!(
+                judged(&[("compose.yml", &official), (name, &second)]).verdict,
+                Verdict::Skip(Skip::OtherDatabase),
+                "{name} {image}"
+            );
+        }
+    }
     let decided = compose(&["ghcr.io/acme/postgres:16", "${IMAGE}"]);
     assert_eq!(
         judged(&[("compose.yml", &decided)]).verdict,
@@ -387,14 +566,24 @@ fn screen_runner_signals() {
             Lockfile::Pnpm,
             "importers:\n  .:\n    devDependencies:\n      vitest:\n",
         ),
-        (Lockfile::Pnpm, "  '/vitest@1.0.0':\n"),
+        (Lockfile::Pnpm, "packages:\n  '/vitest@1.0.0':\n"),
         (
-            Lockfile::Npm,
-            "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"node_modules/vitest\": {\n",
+            Lockfile::Pnpm,
+            "lockfileVersion: 5.4\ndevDependencies:\n  vitest: 0.34.6\n",
         ),
         (
             Lockfile::Npm,
-            "    \"node_modules/a/node_modules/vitest\": {\n",
+            "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"node_modules/vitest\": {}\n  }\n}\n",
+        ),
+        (
+            Lockfile::Npm,
+            "{\"lockfileVersion\": 2, \"packages\": {\"node_modules/a/node_modules/vitest\": {}}}",
+        ),
+        // A one-line lockfile, as npm writes one for an unindented
+        // `package.json`.
+        (
+            Lockfile::Npm,
+            "{\"name\":\"x\",\"lockfileVersion\":3,\"packages\":{\"\":{},\"node_modules/vitest\":{\"version\":\"1.0.0\"}}}",
         ),
     ] {
         assert_eq!(
@@ -410,17 +599,39 @@ fn screen_runner_signals() {
             Lockfile::Yarn,
             "vite@5:\n  dependencies:\n    vitest \"^1\"\n",
         ),
-        (Lockfile::Pnpm, "  /@vitest/coverage-v8@1.0.0:\n"),
-        (Lockfile::Pnpm, "  resolution: vitest@1\n"),
+        (Lockfile::Pnpm, "packages:\n  /@vitest/coverage-v8@1.0.0:\n"),
         (
-            Lockfile::Npm,
-            "    \"node_modules/@vitest/coverage-v8\": {\n",
+            Lockfile::Pnpm,
+            "packages:\n  /x@1.0.0:\n    resolution: vitest@1\n",
+        ),
+        // A key outside `packages:` and `snapshots:` is no package entry.
+        (Lockfile::Pnpm, "  /vitest/0.34.6:\n"),
+        // Peer ranges install nothing (review run 1 on #395): jest-dom 6.x
+        // and @vitest/eslint-plugin name vitest as a peer.
+        (Lockfile::Pnpm, JEST_DOM_PNPM),
+        (Lockfile::Pnpm, ESLINT_PLUGIN_PNPM),
+        (Lockfile::Yarn, JEST_DOM_BERRY),
+        (Lockfile::Yarn, ESLINT_PLUGIN_BERRY),
+        (
+            Lockfile::Pnpm,
+            "importers:\n  .:\n    optionalDependencies:\n      vitest:\n        specifier: ^1\n",
+        ),
+        (
+            Lockfile::Pnpm,
+            "importers:\n  .:\n    peerDependencies:\n      vitest:\n        specifier: ^1\n",
         ),
         (
             Lockfile::Npm,
-            "    \"node_modules/vitest-environment-nuxt\": {\n",
+            "{\"lockfileVersion\": 3, \"packages\": {\"node_modules/@vitest/coverage-v8\": {}}}",
         ),
-        (Lockfile::Npm, "    \"node_modules/vite\": {\n"),
+        (
+            Lockfile::Npm,
+            "{\"lockfileVersion\": 3, \"packages\": {\"node_modules/vitest-environment-nuxt\": {}}}",
+        ),
+        (
+            Lockfile::Npm,
+            "{\"lockfileVersion\": 3, \"packages\": {\"node_modules/vite\": {\"peerDependencies\": {\"vitest\": \"*\"}}}}",
+        ),
     ] {
         assert_eq!(
             lockfile_names_vitest(lock, text.as_bytes()),
@@ -428,11 +639,22 @@ fn screen_runner_signals() {
             "{text:?}"
         );
     }
-    // An npm lockfile of version 1 keys packages by bare name: undecided.
-    assert_eq!(
-        lockfile_names_vitest(Lockfile::Npm, b"{\n  \"lockfileVersion\": 1,\n"),
-        None
-    );
+    // An npm lockfile of version 1 keys packages by bare name: undecided,
+    // also on one line; and so is one the rule cannot read as JSON.
+    for text in [
+        "{\n  \"lockfileVersion\": 1,\n  \"dependencies\": {\"vitest\": {}}\n}\n",
+        "{\"lockfileVersion\":1,\"dependencies\":{\"vitest\":{\"version\":\"1.0.0\"}}}",
+        "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"node_modules/vitest\": {\n",
+        "{\"lockfileVersion\": 4, \"packages\": {}}",
+        "{\"packages\": {\"node_modules/vitest\": {}}}",
+        "[]",
+    ] {
+        assert_eq!(
+            lockfile_names_vitest(Lockfile::Npm, text.as_bytes()),
+            None,
+            "{text:?}"
+        );
+    }
     assert_eq!(script_runs("node --test"), Some(Runner::NodeTest));
     assert_eq!(
         script_runs("node --test-reporter=spec --test test/"),
@@ -593,6 +815,7 @@ fn ok(body: &str) -> Result<Reply, Failure> {
         remaining: None,
         reset: None,
         retry_after: None,
+        location: None,
         body: body.as_bytes().to_vec(),
     })
 }
@@ -603,6 +826,7 @@ fn status(code: u16) -> Result<Reply, Failure> {
         remaining: None,
         reset: None,
         retry_after: None,
+        location: None,
         body: b"{}".to_vec(),
     })
 }
@@ -658,8 +882,16 @@ fn blobs(texts: &[&str]) -> Result<Reply, Failure> {
 
 const WORKFLOW: &str = "jobs:\n  t:\n    services:\n      db:\n        image: postgres:16\n";
 
+/// The draw date of every fixture.
+const DATE: &str = "2026-12-20";
+
+/// `item` screened with no exclusion and no other candidate.
+fn screened(s: &mut Screener<'_>, item: &PoolItem) -> Result<ScreenLine, Stop> {
+    screen_candidate(s, item, &[], &[], &BTreeSet::new())
+}
+
 fn screener<'a>(api: &'a Fake, clock: &'a FakeClock) -> Screener<'a> {
-    Screener::new(api, clock, "2026-12-20".to_owned())
+    Screener::new(api, clock, DATE.to_owned())
 }
 
 /// The standard passing candidate's tree.
@@ -684,7 +916,7 @@ fn screen_screens_a_candidate_through_the_api() {
     ]);
     let clock = FakeClock(Cell::new(1_000_000));
     let mut s = screener(&api, &clock);
-    let line = screen_candidate(&mut s, &item("acme", "app"), &[], &[]).expect("screened");
+    let line = screened(&mut s, &item("acme", "app")).expect("screened");
     assert_eq!(line.verdict, Verdict::Pass);
     assert_eq!(line.commit.as_deref(), Some(SHA));
     assert_eq!(line.test_files, Some(1));
@@ -717,23 +949,20 @@ fn screen_screens_a_candidate_through_the_api() {
         &item("Acme", "App"),
         &[("acme".into(), "app".into())],
         &[],
+        &BTreeSet::new(),
     )
     .expect("screened");
     assert_eq!(excluded.verdict, Verdict::Skip(Skip::Excluded));
     let mut template = item("x", "y");
     template.template = true;
     assert_eq!(
-        screen_candidate(&mut s, &template, &[], &[])
-            .expect("screened")
-            .verdict,
+        screened(&mut s, &template).expect("screened").verdict,
         Verdict::Skip(Skip::Excluded)
     );
     let mut unlicensed = item("x", "y");
     unlicensed.license = Some("NOASSERTION".to_owned());
     assert_eq!(
-        screen_candidate(&mut s, &unlicensed, &[], &[])
-            .expect("screened")
-            .verdict,
+        screened(&mut s, &unlicensed).expect("screened").verdict,
         Verdict::Skip(Skip::License)
     );
     assert_eq!(api.calls.borrow().len(), 3);
@@ -833,7 +1062,7 @@ fn screen_api_failures_never_skip() {
     ]);
     let clock = FakeClock(Cell::new(0));
     let mut s = screener(&api, &clock);
-    let line = screen_candidate(&mut s, &item("a", "b"), &[], &[]).expect("judged");
+    let line = screened(&mut s, &item("a", "b")).expect("judged");
     assert_eq!(line.verdict, Verdict::Pass);
     assert_eq!(line.rest, 3);
     // A connection failure, then 200: judged.
@@ -844,13 +1073,13 @@ fn screen_api_failures_never_skip() {
         blobs(&[WORKFLOW, VITEST_PACKAGE]),
     ]);
     let mut s = screener(&api, &clock);
-    assert!(screen_candidate(&mut s, &item("a", "b"), &[], &[]).is_ok());
+    assert!(screened(&mut s, &item("a", "b")).is_ok());
     // A 5xx twice: the screen stops, no line.
     for second in [status(500), Err(Failure::Connection)] {
         let api = Fake::new(vec![commits(), status(503), second]);
         let mut s = screener(&api, &clock);
         assert!(matches!(
-            screen_candidate(&mut s, &item("a", "b"), &[], &[]),
+            screened(&mut s, &item("a", "b")),
             Err(Stop::Failed { .. })
         ));
     }
@@ -858,17 +1087,14 @@ fn screen_api_failures_never_skip() {
     for code in [401, 403, 422] {
         let api = Fake::new(vec![status(code)]);
         let mut s = screener(&api, &clock);
-        assert!(
-            screen_candidate(&mut s, &item("a", "b"), &[], &[]).is_err(),
-            "{code}"
-        );
+        assert!(screened(&mut s, &item("a", "b")).is_err(), "{code}");
         assert_eq!(api.calls.borrow().len(), 1);
     }
     // A repository gone between the listing and its screen: its state.
     for code in [404, 409, 451] {
         let api = Fake::new(vec![status(code)]);
         let mut s = screener(&api, &clock);
-        let line = screen_candidate(&mut s, &item("a", "b"), &[], &[]).expect("a line");
+        let line = screened(&mut s, &item("a", "b")).expect("a line");
         assert_eq!(
             (line.verdict, line.why),
             (Verdict::Skip(Skip::Undetermined), Some(Why::State))
@@ -877,7 +1103,7 @@ fn screen_api_failures_never_skip() {
     // No commit at the cut: its state.
     let api = Fake::new(vec![ok("[]")]);
     let mut s = screener(&api, &clock);
-    let line = screen_candidate(&mut s, &item("a", "b"), &[], &[]).expect("a line");
+    let line = screened(&mut s, &item("a", "b")).expect("a line");
     assert_eq!(line.why, Some(Why::State));
     // A 403 with a reset waits on the clock until the reset, then goes on.
     let clock = FakeClock(Cell::new(1_000_000));
@@ -886,6 +1112,7 @@ fn screen_api_failures_never_skip() {
         remaining: Some(0),
         reset: Some(1_600),
         retry_after: None,
+        location: None,
         body: b"{}".to_vec(),
     });
     let api = Fake::new(vec![
@@ -895,7 +1122,7 @@ fn screen_api_failures_never_skip() {
         blobs(&[WORKFLOW, VITEST_PACKAGE]),
     ]);
     let mut s = screener(&api, &clock);
-    let line = screen_candidate(&mut s, &item("a", "b"), &[], &[]).expect("judged");
+    let line = screened(&mut s, &item("a", "b")).expect("judged");
     assert_eq!(line.verdict, Verdict::Pass);
     assert!(clock.now_ms() >= 1_601_000, "{}", clock.now_ms());
     // A 429 with retry-after waits that long.
@@ -906,6 +1133,7 @@ fn screen_api_failures_never_skip() {
             remaining: None,
             reset: None,
             retry_after: Some(60),
+            location: None,
             body: Vec::new(),
         }),
         commits(),
@@ -913,7 +1141,7 @@ fn screen_api_failures_never_skip() {
         blobs(&[WORKFLOW, VITEST_PACKAGE]),
     ]);
     let mut s = screener(&api, &clock);
-    assert!(screen_candidate(&mut s, &item("a", "b"), &[], &[]).is_ok());
+    assert!(screened(&mut s, &item("a", "b")).is_ok());
     assert!(clock.now_ms() >= 60_000);
     // GraphQL's rate limit answers 200 with an error.
     let clock = FakeClock(Cell::new(0));
@@ -925,18 +1153,269 @@ fn screen_api_failures_never_skip() {
             remaining: Some(0),
             reset: Some(100),
             retry_after: None,
+            location: None,
             body: br#"{"errors": [{"type": "RATE_LIMITED", "message": "x"}]}"#.to_vec(),
         }),
         blobs(&[WORKFLOW, VITEST_PACKAGE]),
     ]);
     let mut s = screener(&api, &clock);
     assert_eq!(
-        screen_candidate(&mut s, &item("a", "b"), &[], &[])
-            .expect("judged")
-            .verdict,
+        screened(&mut s, &item("a", "b")).expect("judged").verdict,
         Verdict::Pass
     );
     assert!(clock.now_ms() >= 101_000);
+}
+
+/// A 301 to `location`.
+fn moved(location: Option<&str>) -> Result<Reply, Failure> {
+    status(301).map(|r| Reply {
+        location: location.map(str::to_owned),
+        ..r
+    })
+}
+
+/// The commits answer of `owner/name`, as GitHub names it now.
+fn commits_of(repository: &str) -> Result<Reply, Failure> {
+    ok(&format!(
+        "[{{\"sha\": \"{SHA}\", \"url\": \"https://api.github.com/repos/{repository}/commits/{SHA}\"}}]"
+    ))
+}
+
+const MOVED: &str = "https://api.github.com/repositories/42/commits?sha=main&per_page=1";
+
+#[test]
+fn screen_follows_a_rename_once() {
+    let clock = FakeClock(Cell::new(0));
+    for location in [
+        MOVED,
+        "https://api.github.com/repos/new-co/app.js/commits?per_page=1",
+    ] {
+        let api = Fake::new(vec![
+            moved(Some(location)),
+            commits_of("new-co/app.js"),
+            passing_tree(),
+            blobs(&[WORKFLOW, VITEST_PACKAGE]),
+        ]);
+        let mut s = screener(&api, &clock);
+        let line = screened(&mut s, &item("acme", "app")).expect("screened");
+        assert_eq!(line.verdict, Verdict::Pass);
+        assert_eq!(
+            (line.owner.as_str(), line.name.as_str()),
+            ("new-co", "app.js")
+        );
+        assert_eq!(line.listed_as(), ("acme", "app"));
+        assert_eq!((line.rest, line.graphql), (3, 1));
+        let calls = api.calls.borrow();
+        // The location's path with the screen's own query, then every call
+        // under the new name.
+        let path = location
+            .strip_prefix("https://api.github.com")
+            .and_then(|l| l.split('?').next())
+            .expect("a path");
+        assert_eq!(
+            calls[1].target,
+            format!("{path}?sha=main&until={DATE}T00:00:00Z&per_page=1")
+        );
+        assert!(
+            calls[2]
+                .target
+                .starts_with("/repos/new-co/app.js/git/trees/")
+        );
+        let body = String::from_utf8(calls[3].body.clone().expect("a body")).expect("utf-8");
+        assert!(
+            body.contains("new-co") && !body.contains("acme"),
+            "the old name is asked for"
+        );
+        // The log keeps both names.
+        let mut numbered = line.clone();
+        numbered.position = 1;
+        let text = format!("{}{}", header(), numbered.render());
+        assert_eq!(
+            parse_screen_log(text.as_bytes(), DATE).expect("parsed").0,
+            vec![numbered]
+        );
+    }
+    // A repeated redirect, and a redirect of any later call, stop the
+    // screen: no line.
+    for answers in [
+        vec![moved(Some(MOVED)), moved(Some(MOVED))],
+        vec![
+            moved(Some(MOVED)),
+            commits_of("new-co/app"),
+            moved(Some(MOVED)),
+        ],
+        vec![commits(), moved(Some(MOVED))],
+        vec![commits(), passing_tree(), moved(Some(MOVED))],
+    ] {
+        let n = answers.len();
+        let api = Fake::new(answers);
+        let mut s = screener(&api, &clock);
+        assert!(matches!(
+            screened(&mut s, &item("acme", "app")),
+            Err(Stop::Failed { .. })
+        ));
+        assert_eq!(api.calls.borrow().len(), n);
+    }
+    // So does one that names anything but a repository of api.github.com,
+    // before another call is made, and every other redirect status.
+    for location in [
+        None,
+        Some("https://example.com/repositories/42/commits"),
+        Some("http://api.github.com/repositories/42/commits"),
+        Some("https://api.github.com.example.com/repositories/42/commits"),
+        Some("https://api.github.com@example.com/repositories/42/commits"),
+        Some("/repositories/42/commits"),
+        Some("https://api.github.com/repositories/42/pulls"),
+        Some("https://api.github.com/repositories/4x/commits"),
+        Some("https://api.github.com/repositories//commits"),
+        Some("https://api.github.com/repos/a/b/c/commits"),
+        Some("https://api.github.com/user/commits"),
+    ] {
+        let api = Fake::new(vec![moved(location)]);
+        let mut s = screener(&api, &clock);
+        assert!(
+            screened(&mut s, &item("acme", "app")).is_err(),
+            "{location:?}"
+        );
+        assert_eq!(api.calls.borrow().len(), 1, "{location:?}");
+    }
+    for code in [302, 303, 307, 308] {
+        let redirect = moved(Some(MOVED)).map(|r| Reply { status: code, ..r });
+        let api = Fake::new(vec![redirect]);
+        let mut s = screener(&api, &clock);
+        assert!(screened(&mut s, &item("acme", "app")).is_err(), "{code}");
+        assert_eq!(api.calls.borrow().len(), 1, "{code}");
+    }
+    // A search is never redirected.
+    let api = Fake::new(vec![moved(Some(MOVED))]);
+    assert!(list_pool(&mut screener(&api, &clock), 0).is_err());
+    // The new repository's commit must name it.
+    let api = Fake::new(vec![moved(Some(MOVED)), commits()]);
+    let mut s = screener(&api, &clock);
+    assert!(screened(&mut s, &item("acme", "app")).is_err());
+    // Gone, or without a commit at the cut, behind the redirect: its state.
+    for answer in [status(404), ok("[]")] {
+        let api = Fake::new(vec![moved(Some(MOVED)), answer]);
+        let mut s = screener(&api, &clock);
+        let line = screened(&mut s, &item("acme", "app")).expect("a line");
+        assert_eq!(line.why, Some(Why::State));
+        assert_eq!(line.owner, "acme");
+    }
+}
+
+#[test]
+fn screen_judges_a_renamed_repository_by_its_new_name() {
+    let clock = FakeClock(Cell::new(0));
+    let answers = || vec![moved(Some(MOVED)), commits_of("New-Co/App")];
+    // Renamed to an excluded repository, the operator's or a public row.
+    let new = [("new-co".to_owned(), "app".to_owned())];
+    for (excluded, public) in [(&new[..], &[][..]), (&[][..], &new[..])] {
+        let api = Fake::new(answers());
+        let mut s = screener(&api, &clock);
+        let line = screen_candidate(
+            &mut s,
+            &item("acme", "app"),
+            excluded,
+            public,
+            &BTreeSet::new(),
+        )
+        .expect("screened");
+        assert_eq!(line.verdict, Verdict::Skip(Skip::Excluded));
+        assert_eq!(api.calls.borrow().len(), 2);
+    }
+    // Renamed to a candidate the walk holds under its own name: it is
+    // screened there, not twice.
+    let api = Fake::new(answers());
+    let mut s = screener(&api, &clock);
+    let known = BTreeSet::from(["acme/app".to_owned(), "new-co/app".to_owned()]);
+    let line = screen_candidate(&mut s, &item("acme", "app"), &[], &[], &known).expect("screened");
+    assert_eq!(
+        (line.verdict, line.why),
+        (Verdict::Skip(Skip::Undetermined), Some(Why::State))
+    );
+    assert_eq!(api.calls.borrow().len(), 2);
+
+    // A whole draw in which every candidate was renamed, two of them to one
+    // repository: the second is no row, the list keeps the pool's order by
+    // the listed names, and the pool is not changed.
+    let salt = salt();
+    let owners: Vec<String> = (0..DRAWN_ROWS + 1).map(|k| format!("p{k}")).collect();
+    let names: Vec<&str> = owners.iter().map(String::as_str).collect();
+    let mut pools = vec![bare_pool(&names), bare_pool(&names), bare_pool(&names)];
+    for i in pools.iter_mut().flat_map(|p| &mut p.items) {
+        i.license = Some("MIT".to_owned());
+    }
+    let before = pools.clone();
+    let mut answers = Vec::new();
+    // New names in descending order of their hash, so that an order by the
+    // new names would break.
+    let mut new_names: Vec<String> = (0..DRAWN_ROWS).map(|k| format!("q{k}")).collect();
+    new_names.sort_by_key(|n| std::cmp::Reverse(salted_hash(&salt, n, "r")));
+    new_names.insert(1, new_names[0].clone());
+    for (k, name) in new_names.iter().enumerate() {
+        answers.push(moved(Some(MOVED)));
+        answers.push(commits_of(&format!("{name}/r")));
+        if k != 1 {
+            answers.push(passing_tree());
+            answers.push(blobs(&[WORKFLOW, VITEST_PACKAGE]));
+        }
+    }
+    let api = Fake::new(answers);
+    let mut s = screener(&api, &clock);
+    let scratch = Scratch::new("screen-renamed");
+    let dir = screen_dir(&scratch, "renamed");
+    let drawn = screen_walk(&mut s, &dir, &salt, &pools, &[], &[]).expect("walked");
+    assert_eq!(pools, before);
+    assert!(!drawn.exhausted);
+    assert_eq!(drawn.lines.len(), DRAWN_ROWS + 1);
+    assert_eq!(drawn.lines[1].why, Some(Why::State));
+    let text = render_list(
+        &salt,
+        1,
+        DATE,
+        "sha256-0123456789abcdef",
+        &drawn.lines,
+        &drawn.unions,
+        false,
+    );
+    let commitment = commitment_of(TEST_SALT);
+    let parse = |text: &str, public: &[(String, String)]| {
+        crate::support::bench::inputs::parse_list(text, public, &[commitment.as_str()])
+    };
+    let list = parse(&text, &[]).expect("the harness reads the list");
+    assert_eq!(list.rows.len(), DRAWN_ROWS);
+    for row in &list.rows {
+        assert!(row.owner.starts_with('q'), "the row has its new name");
+        assert!(row.drawn_as().0.starts_with('p'), "and the listed one");
+        assert!(row.url().contains("/q"));
+        let identity = crate::support::bench::aggregate::Identity::of(&list);
+        assert!(identity.named_in(&format!("x {}/r", row.drawn_as().0)));
+    }
+    // Preflight finds the rows in the log, and asks git for the new names.
+    let failures = super::preflight_judgements(&list, &drawn.lines, &mut |owner, _, _| {
+        let l = drawn.lines.iter().find(|l| l.owner == owner);
+        super::GitJudged::Judged(judged_as(l.expect("a line by its new name")))
+    });
+    assert_eq!(failures, Vec::<String>::new());
+    // The walk resumes over renamed lines by their listed names.
+    let again = screen_walk(&mut s, &dir, &salt, &pools, &[], &[]).expect("walked");
+    assert_eq!(again.lines, drawn.lines);
+    // The list's rules of `listed`: another name than the url's, by
+    // GitHub's name rules, no public row's, none twice, and in the order.
+    let first = list.rows[0].drawn_as().0.to_owned();
+    let second = list.rows[1].drawn_as().0.to_owned();
+    let listed = |owner: &str| format!("listed = \"{owner}/r\"\n");
+    for bad in [
+        text.replace(&listed(&first), &listed(&list.rows[0].owner)),
+        text.replace(&listed(&first), "listed = \"acme\"\n"),
+        text.replace(&listed(&first), "listed = 1\n"),
+        text.replace(&listed(&second), &listed(&first)),
+        text.replace(&listed(&first), ""),
+    ] {
+        assert_ne!(bad, text);
+        assert!(parse(&bad, &[]).is_err(), "{bad}");
+    }
+    assert!(parse(&text, &[(first, "r".to_owned())]).is_err());
 }
 
 #[test]
@@ -954,7 +1433,7 @@ fn screen_paces_its_calls() {
     let clock = FakeClock(Cell::new(0));
     let mut s = screener(&api, &clock);
     for _ in 0..3 {
-        screen_candidate(&mut s, &item("a", "b"), &[], &[]).expect("judged");
+        screened(&mut s, &item("a", "b")).expect("judged");
     }
     // 6 REST calls, 5 gaps of 800 ms at least.
     assert!(clock.now_ms() >= 5 * 800, "{}", clock.now_ms());
@@ -1061,7 +1540,7 @@ fn screen_lists_only_on_the_draw_date() {
         total: 2,
         items: vec![item("o", "a"), item("o", "b")],
     };
-    write_pool(&dir.join("pool-0.tsv"), &pool).expect("written");
+    write_pool(&dir.join("pool-0.tsv"), DATE, 0, &pool).expect("written");
     let mode = fs::metadata(dir.join("pool-0.tsv"))
         .expect("meta")
         .permissions()
@@ -1069,10 +1548,33 @@ fn screen_lists_only_on_the_draw_date() {
         & 0o777;
     assert_eq!(mode, 0o600);
     assert_eq!(screen.pool(&mut s, 0).expect("read").items, pool.items);
-    assert_eq!(read_pool(&dir.join("pool-0.tsv")).expect("read"), pool);
-    // A pool file whose lines are not its total is refused.
-    fs::write(dir.join("pool-1.tsv"), "total\t3\no\ta\tmain\tMIT\t0\n").expect("write");
-    assert!(read_pool(&dir.join("pool-1.tsv")).is_err());
+    let path = dir.join("pool-0.tsv");
+    assert_eq!(read_pool(&path, DATE, 0).expect("read"), pool);
+    // Another draw date and another step's query are refused, and a run
+    // of another date stops on the file.
+    let err = read_pool(&path, "2026-12-21", 0).expect_err("refused");
+    assert!(err.contains("BONELI_BENCH_DRAW_DATE"), "{err}");
+    let err = read_pool(&path, DATE, 1).expect_err("refused");
+    assert!(err.contains("query"), "{err}");
+    let mut next_day = Screener::new(&api, &clock, "2026-12-21".to_owned());
+    assert!(matches!(
+        screen.pool(&mut next_day, 0),
+        Err(Stop::Failed { .. })
+    ));
+    // A pool file whose lines are not its total, and one without a date,
+    // are refused.
+    let text = fs::read_to_string(&path).expect("read");
+    fs::write(&path, text.replace("total\t2", "total\t3")).expect("write");
+    let err = read_pool(&path, DATE, 0).expect_err("refused");
+    assert!(err.contains("total"), "{err}");
+    fs::write(&path, "total\t1\no\ta\tmain\tMIT\t0\n").expect("write");
+    let err = read_pool(&path, DATE, 0).expect_err("refused");
+    assert!(err.contains("no draw date"), "{err}");
+}
+
+/// The first line of a screen log drawn on [`DATE`].
+fn header() -> String {
+    format!("date\t{DATE}\n")
 }
 
 fn line(position: u64, owner: &str, verdict: Verdict) -> ScreenLine {
@@ -1081,6 +1583,7 @@ fn line(position: u64, owner: &str, verdict: Verdict) -> ScreenLine {
         position,
         owner: owner.to_owned(),
         name: "r".to_owned(),
+        listed: None,
         commit: Some(SHA.to_owned()),
         verdict,
         why: None,
@@ -1094,40 +1597,114 @@ fn line(position: u64, owner: &str, verdict: Verdict) -> ScreenLine {
 #[test]
 fn screen_resumes() {
     let a = line(1, "a", Verdict::Pass);
-    let b = line(2, "b", Verdict::Skip(Skip::Runner));
-    let text = format!("{}{}", a.render(), b.render());
+    let mut b = line(2, "b", Verdict::Skip(Skip::Runner));
+    b.listed = Some(("old".to_owned(), "r.old".to_owned()));
+    let head = header();
+    let text = format!("{head}{}{}", a.render(), b.render());
     assert_eq!(
-        parse_screen_log(text.as_bytes()).expect("parsed"),
+        parse_screen_log(text.as_bytes(), DATE).expect("parsed"),
         (vec![a.clone(), b.clone()], text.len())
     );
-    // A torn last line is dropped: the log is good up to the line before.
-    let torn = format!("{}{}", a.render(), &b.render()[..10]);
+    // A torn last line is dropped: the log is good up to the line before,
+    // and a torn header leaves nothing.
+    let torn = format!("{head}{}{}", a.render(), &b.render()[..10]);
     assert_eq!(
-        parse_screen_log(torn.as_bytes()).expect("parsed"),
-        (vec![a.clone()], a.render().len())
+        parse_screen_log(torn.as_bytes(), DATE).expect("parsed"),
+        (vec![a.clone()], head.len() + a.render().len())
+    );
+    assert_eq!(
+        parse_screen_log(&head.as_bytes()[..8], DATE).expect("parsed"),
+        (Vec::new(), 0)
     );
     // A bad complete line is refused, naming its number.
-    let bad = format!("{}x\ty\n", a.render());
+    let bad = format!("{head}{}x\ty\n", a.render());
     assert!(
-        parse_screen_log(bad.as_bytes())
+        parse_screen_log(bad.as_bytes(), DATE)
             .expect_err("refused")
-            .contains("line 2")
+            .contains("line 3")
     );
     // On disk: the torn tail is cut away and the candidate screened again.
     let scratch = Scratch::new("screen-resume");
-    let dir = scratch.path("screen");
-    fs::create_dir(&dir).expect("dir");
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("mode");
-    let screen = ScreenDir::at(&dir);
-    fs::write(dir.join("screen.tsv"), &torn).expect("write");
-    let lines = screen.resume().expect("resumed");
+    let screen = screen_dir(&scratch, "screen");
+    let log = screen.path().join("screen.tsv");
+    fs::write(&log, &torn).expect("write");
+    let lines = screen.resume(DATE).expect("resumed");
     assert_eq!(lines, vec![a.clone()]);
     assert_eq!(
-        fs::read(dir.join("screen.tsv")).expect("read"),
-        a.render().as_bytes()
+        fs::read(&log).expect("read"),
+        format!("{head}{}", a.render()).as_bytes()
     );
-    screen.append(&b).expect("appended");
-    assert_eq!(screen.resume().expect("resumed"), vec![a, b]);
+    screen.append(DATE, &b).expect("appended");
+    assert_eq!(
+        screen.resume(DATE).expect("resumed"),
+        vec![a.clone(), b.clone()]
+    );
+    // A torn header is cut away too, and the next line writes it whole.
+    fs::write(&log, &head[..8]).expect("write");
+    assert_eq!(screen.resume(DATE).expect("resumed"), Vec::new());
+    screen.append(DATE, &a).expect("appended");
+    assert_eq!(
+        fs::read(&log).expect("read"),
+        format!("{head}{}", a.render()).as_bytes()
+    );
+}
+
+/// A screen directory belongs to one draw date (finding 4 of review run 1
+/// on #395): a rerun on the next day would mix commits of two cuts.
+#[test]
+fn screen_refuses_a_directory_of_another_date() {
+    let other = "2026-12-21";
+    let a = line(1, "a", Verdict::Pass);
+    let text = format!("{}{}", header(), a.render());
+    let err = parse_screen_log(text.as_bytes(), other).expect_err("refused");
+    assert!(err.contains("BONELI_BENCH_DRAW_DATE"), "{err}");
+    let err = parse_screen_log(a.render().as_bytes(), DATE).expect_err("refused");
+    assert!(err.contains("no draw date"), "{err}");
+    // A whole directory, as the screen leaves it and preflight reads it.
+    let scratch = Scratch::new("screen-other-date");
+    let dir = screen_dir(&scratch, "screen");
+    let pools = [bare_pool(&["a"]), bare_pool(&["a"]), bare_pool(&["a"])];
+    for (step, pool) in pools.iter().enumerate() {
+        let path = dir.path().join(format!("pool-{step}.tsv"));
+        write_pool(&path, DATE, step as u8, pool).expect("written");
+    }
+    dir.append(DATE, &a).expect("appended");
+    assert_eq!(
+        finished_log(dir.path(), DATE).expect("read"),
+        vec![a.clone()]
+    );
+    assert!(finished_log(dir.path(), other).is_err());
+    assert!(matches!(dir.resume(other), Err(Stop::Failed { .. })));
+    // The walk of another date stops before it screens anything.
+    let api = Fake::new(Vec::new());
+    let clock = FakeClock(Cell::new(0));
+    let mut s = Screener::new(&api, &clock, other.to_owned());
+    assert!(matches!(
+        screen_walk(&mut s, &dir, &salt(), &pools, &[], &[]),
+        Err(Stop::Failed { .. })
+    ));
+    assert_eq!(
+        fs::read_to_string(dir.path().join("screen.tsv")).expect("read"),
+        text
+    );
+    // One pool file of another date among three, a log of another date
+    // beside three good pools, and a torn log: each refused.
+    let pool1 = dir.path().join("pool-1.tsv");
+    write_pool(&pool1, other, 1, &pools[1]).expect("written");
+    let err = finished_log(dir.path(), DATE).expect_err("refused");
+    assert!(err.contains("pool-1.tsv"), "{err}");
+    write_pool(&pool1, DATE, 1, &pools[1]).expect("written");
+    let log = dir.path().join("screen.tsv");
+    fs::write(&log, text.replace(DATE, other)).expect("write");
+    let err = finished_log(dir.path(), DATE).expect_err("refused");
+    assert!(err.contains("screen.tsv"), "{err}");
+    fs::write(&log, &text[..text.len() - 1]).expect("write");
+    let err = finished_log(dir.path(), DATE).expect_err("refused");
+    assert!(err.contains("torn"), "{err}");
+    // The list's own date.
+    let (_, list) = drawn_log();
+    assert!(list.drawn_on(DATE).is_ok());
+    assert!(list.drawn_on(other).is_err());
 }
 
 /// A pool of candidates the search lists with no license, so each is
@@ -1218,7 +1795,7 @@ fn screen_walks_the_steps_in_salted_order() {
     let other = screen_dir(&scratch, "other");
     let mut wrong = drawn.lines[0].clone();
     wrong.owner = "someone-else".to_owned();
-    other.append(&wrong).expect("appended");
+    other.append(DATE, &wrong).expect("appended");
     assert!(matches!(
         screen_walk(&mut s, &other, &salt, &pools, &[], &[]),
         Err(Stop::Failed { .. })
@@ -1258,7 +1835,7 @@ fn screen_stops_at_the_eighteenth_pass() {
     assert_eq!(api.calls.borrow().len(), 3 * DRAWN_ROWS);
     let log = fs::read(dir.path().join("screen.tsv")).expect("log");
     assert_eq!(
-        parse_screen_log(&log).expect("parsed").0,
+        parse_screen_log(&log, DATE).expect("parsed").0,
         drawn.lines,
         "every line is in the log"
     );
@@ -1286,7 +1863,7 @@ fn screen_writes_a_list_the_harness_reads() {
     let text = render_list(
         &salt,
         1,
-        "2026-12-20",
+        DATE,
         "sha256-0123456789abcdef",
         &lines,
         &[6_828, 11_887, 15_924],
@@ -1387,7 +1964,7 @@ fn drawn_log() -> (Vec<ScreenLine>, crate::support::bench::inputs::List) {
     let text = render_list(
         &salt,
         1,
-        "2026-12-20",
+        DATE,
         "sha256-0123456789abcdef",
         &lines,
         &[26],
@@ -1426,19 +2003,59 @@ fn preflight_judges_rows_and_samples_by_class() {
     for k in [7, 9, 13, 17] {
         assert!(!asked.contains(&lines[k].owner), "line {k} was sampled");
     }
-    // The second runner skip cannot be fetched: the third replaces it.
+    // The second runner skip's tree is over the workspace's cap: the third
+    // replaces it.
     let mut asked = Vec::new();
     let second = lines[5].owner.clone();
     let failures = super::preflight_judgements(&list, &lines, &mut |owner, _, _| {
         asked.push(owner.to_owned());
         if owner == second {
-            return super::GitJudged::Fetch;
+            return super::GitJudged::TooLarge;
         }
         let l = lines.iter().find(|l| l.owner == owner).expect("a line");
         super::GitJudged::Judged(judged_as(l))
     });
     assert_eq!(failures, Vec::<String>::new());
     assert!(asked.contains(&lines[7].owner));
+    // Any other git failure of a sample fails preflight, also when a third
+    // candidate of its class could take its place.
+    for failure in [|| super::GitJudged::Fetch, || super::GitJudged::Unknown] {
+        let failures = super::preflight_judgements(&list, &lines, &mut |owner, _, _| {
+            if owner == second {
+                return failure();
+            }
+            let l = lines.iter().find(|l| l.owner == owner).expect("a line");
+            super::GitJudged::Judged(judged_as(l))
+        });
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("runner"), "{failures:?}");
+    }
+    // The network drops after the drawn rows: every sampled class fails.
+    let rows: Vec<String> = list.rows.iter().map(|r| r.owner.clone()).collect();
+    let dropped = super::preflight_judgements(&list, &lines, &mut |owner, _, _| {
+        if !rows.iter().any(|r| r == owner) {
+            return super::GitJudged::Fetch;
+        }
+        let l = lines.iter().find(|l| l.owner == owner).expect("a line");
+        super::GitJudged::Judged(judged_as(l))
+    });
+    assert_eq!(dropped.len(), 3, "{dropped:?}");
+    // A class whose every candidate is over the cap was not judged again:
+    // refused, by class.
+    let lockfile = lines[11].owner.clone();
+    let none_left = super::preflight_judgements(&list, &lines, &mut |owner, _, _| {
+        if owner == lockfile {
+            return super::GitJudged::TooLarge;
+        }
+        let l = lines.iter().find(|l| l.owner == owner).expect("a line");
+        super::GitJudged::Judged(judged_as(l))
+    });
+    assert_eq!(none_left.len(), 1, "{none_left:?}");
+    assert!(none_left[0].contains("no lockfile skip"), "{none_left:?}");
+    // The cap is the workspace's, over files and other entries.
+    let cap = boneli_workspace::DEFAULT_MAX_NODES;
+    assert!(!super::over_node_cap(cap - 1, 1));
+    assert!(super::over_node_cap(cap, 1));
     // A drawn row git judges `other_database`, and a runner skip git
     // passes: both refused, by row id and by class, naming no owner.
     let row = lines[0].owner.clone();
@@ -1468,6 +2085,14 @@ fn preflight_judges_rows_and_samples_by_class() {
         super::GitJudged::Judged(judged_as(l))
     });
     assert_eq!(failures, ["p01: the commit could not be fetched"]);
+    let failures = super::preflight_judgements(&list, &lines, &mut |owner, _, _| {
+        if owner == row {
+            return super::GitJudged::TooLarge;
+        }
+        let l = lines.iter().find(|l| l.owner == owner).expect("a line");
+        super::GitJudged::Judged(judged_as(l))
+    });
+    assert_eq!(failures, ["p01: the tree is over the workspace's cap"]);
     let mut fewer = lines.clone();
     fewer.retain(|l| l.owner != row);
     let failures = super::preflight_judgements(&list, &fewer, &mut |_, _, _| {

@@ -238,9 +238,11 @@ pub fn is_workflow(path: &str) -> bool {
     })
 }
 
-/// Whether `path` is a compose file: `compose.yml`, `docker-compose.yml`,
-/// `compose.<x>.yml` or `docker-compose.<x>.yml`, also as `.yaml`, at
-/// any depth outside `node_modules/`.
+/// Whether `path` is a compose file: a name `docker-compose*.yml` or
+/// `compose*.yml`, also as `.yaml` (so `compose.yml`,
+/// `docker-compose.test.yml`, `docker-compose-test.yml`, `compose-dev.yaml`),
+/// at any depth outside `node_modules/`. A name the pattern takes that
+/// is no compose file only adds lines to read (ADR-078 D10).
 pub fn is_compose(path: &str) -> bool {
     let mut components = path.split('/');
     let name = components.next_back().unwrap_or("");
@@ -253,13 +255,7 @@ pub fn is_compose(path: &str) -> bool {
     else {
         return false;
     };
-    let Some(rest) = stem
-        .strip_prefix("docker-compose")
-        .or_else(|| stem.strip_prefix("compose"))
-    else {
-        return false;
-    };
-    rest.is_empty() || rest.strip_prefix('.').is_some_and(|x| !x.is_empty())
+    stem.starts_with("docker-compose") || stem.starts_with("compose")
 }
 
 /// The workflow and compose files of a listing, in its order, and
@@ -328,13 +324,66 @@ fn is_blank(c: char) -> bool {
     c == ' ' || c == '\t'
 }
 
+/// Whether `line` (its comment removed) holds an `image` key inside a flow
+/// mapping: `image`, `"image"` or `'image'` right after a `{` or a `,`
+/// outside quotes (blanks between them allowed), then blanks and `:`, as
+/// in `db: {image: mysql:8}` or `- { "image": "mongo:7" }`. The rule reads
+/// no flow mapping, so such a line fails closed (ADR-078 D10).
+fn flow_image_key(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut previous: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i];
+        if let Some(q) = quote {
+            if q == b'"' && c == b'\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+                previous = Some(c);
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(previous, Some(b'{' | b',')) {
+            let rest = line.get(i..).unwrap_or("");
+            let key = ["image", "\"image\"", "'image'"]
+                .iter()
+                .find_map(|k| rest.strip_prefix(k));
+            if key.is_some_and(|after| after.trim_start_matches(is_blank).starts_with(':')) {
+                return true;
+            }
+        }
+        if c == b'"' || c == b'\'' {
+            quote = Some(c);
+        }
+        if c != b' ' && c != b'\t' {
+            previous = Some(c);
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Whether `rest` is an explicit `? image` key, whose value is on the next
+/// line.
+fn explicit_image_key(rest: &str) -> bool {
+    rest.strip_prefix('?').is_some_and(|key| {
+        key.starts_with(is_blank) && ["image", "\"image\"", "'image'"].contains(&key.trim())
+    })
+}
+
 /// The line read by the rule: after its comment is removed, a line
 /// `<blanks>[- ]image: <value>` with its value on that line, a plain,
 /// `'…'` or `"…"` scalar and nothing after it. An empty value, a value
 /// that starts with `&`, `*`, `!`, `|`, `>`, `{` or `[`, a quoted scalar
 /// with an escape or a quote inside or anything after it, a plain scalar
-/// holding a quote or `: `, and a key spelled `"image"`, `'image'` or
-/// `image :` are `Undetermined`.
+/// holding a quote or `: `, a key spelled `"image"`, `'image'` or
+/// `image :`, an explicit `? image` key and an `image` key inside a flow
+/// mapping are `Undetermined`.
 pub fn image_line(line: &str) -> Line {
     let line = line.strip_suffix('\r').unwrap_or(line);
     let line = strip_comment(line).trim_end_matches(is_blank);
@@ -348,6 +397,8 @@ pub fn image_line(line: &str) -> Line {
         let odd_key = ["\"image\":", "'image':"]
             .iter()
             .any(|k| rest.starts_with(k))
+            || flow_image_key(rest)
+            || explicit_image_key(rest)
             || rest.strip_prefix("image").is_some_and(|r| {
                 r.starts_with(is_blank) && r.trim_start_matches(is_blank).starts_with(':')
             });
@@ -409,9 +460,11 @@ pub enum ImageClass {
 
 /// The engines whose image marks another database: a last path
 /// component that starts with one of these (ADR-078 D10).
-pub const OTHER_DATABASES: [&str; 10] = [
+pub const OTHER_DATABASES: [&str; 12] = [
     "mysql",
     "mariadb",
+    "percona",
+    "azure-sql-edge",
     "mongo",
     "cockroach",
     "clickhouse",
@@ -718,70 +771,126 @@ pub fn script_runner(package_json: &[u8]) -> Result<Option<Runner>, Why> {
     Ok(found)
 }
 
-/// Whether a root lockfile names the `vitest` package: `None` when the
-/// rule cannot read its form (an npm lockfile of version 1, whose keys
-/// are bare names).
+/// Whether a root lockfile installs the `vitest` package: `None` when the
+/// rule cannot read its form (ADR-078 D10). Only a package entry counts,
+/// or a direct dependency of an importer; a `vitest` that another package
+/// names under `peerDependencies`, `peerDependenciesMeta`,
+/// `optionalDependencies` or `dependencies` never does, since a peer
+/// range (`@testing-library/jest-dom` 6: `vitest: '>= 0.32'`) installs
+/// nothing.
 ///
-/// - npm (`package-lock.json`): a key `"node_modules/vitest"` or one
-///   ending in `/node_modules/vitest"`;
-/// - Yarn and pnpm: a key (a line's text before its closing `:` or its
-///   first `: `) one of whose `, `-separated descriptors, quotes and a
-///   leading `/` dropped, is the package `vitest` (`vitest@…`, `vitest/…`
-///   or `vitest`): Yarn 1 `vitest@^1.0.0:`, Yarn berry
-///   `"vitest@npm:4.1.8":`, pnpm 5 `/vitest/0.34.6:`, pnpm 6
-///   `/vitest@1.0.0:`, pnpm 9 `vitest@1.2.3:` and an importer's
-///   `vitest:`. A scoped name (`@vitest/…`) or a longer one
-///   (`vitest-environment-nuxt`) is not.
+/// - npm (`package-lock.json`, lockfile version 2 or 3): read as JSON,
+///   a key of `packages` that is `node_modules/vitest` or ends in
+///   `/node_modules/vitest`. Version 1 (whose keys are bare names, so a
+///   nested `vitest` cannot be told from a top one), another version and
+///   a file that is no such JSON are `None`.
+/// - Yarn (1 and berry): an unindented entry key one of whose
+///   `, `-separated descriptors, quotes dropped, is the package `vitest`
+///   (`vitest@^1.0.0:`, `"vitest@npm:4.1.8":`).
+/// - pnpm: a key indented by 2 under the top-level `packages:` or
+///   `snapshots:` whose name, quotes and a leading `/` dropped, is
+///   `vitest` (pnpm 5 `/vitest/0.34.6:`, pnpm 6 `/vitest@1.0.0:`, pnpm 9
+///   `vitest@1.2.3:` and `vitest@1.2.3(@types/node@20.1.0):`); or a key
+///   `vitest` of an importer's `dependencies` or `devDependencies` (pnpm
+///   6 and later under `importers:`, pnpm 5 at the top level).
+///
+/// A scoped name (`@vitest/…`) or a longer one (`vitest-environment-nuxt`)
+/// is not vitest.
 pub fn lockfile_names_vitest(lock: Lockfile, bytes: &[u8]) -> Option<bool> {
-    let text = String::from_utf8_lossy(bytes);
     match lock {
-        Lockfile::Npm => {
-            for line in text.lines() {
-                let t = line.trim();
-                if let Some(v) = t.strip_prefix("\"lockfileVersion\":") {
-                    let v = v.trim().trim_end_matches(',').trim();
-                    if v == "1" {
-                        return None;
-                    }
-                }
-                if let Some(rest) = t.strip_prefix('"')
-                    && let Some((key, after)) = rest.split_once('"')
-                    && after.trim_start().starts_with(':')
-                    && (key == "node_modules/vitest" || key.ends_with("/node_modules/vitest"))
-                {
-                    return Some(true);
-                }
+        Lockfile::Npm => npm_names_vitest(bytes),
+        Lockfile::Yarn => Some(yarn_names_vitest(&String::from_utf8_lossy(bytes))),
+        Lockfile::Pnpm => Some(pnpm_names_vitest(&String::from_utf8_lossy(bytes))),
+    }
+}
+
+/// The package name of a lockfile descriptor: quotes and a leading `/`
+/// dropped, up to the first `@` or `/` after its first character; `None`
+/// for a scoped name.
+fn descriptor_name(descriptor: &str) -> Option<&str> {
+    let d = descriptor.trim().trim_matches(['"', '\'']);
+    let d = d.strip_prefix('/').unwrap_or(d);
+    if d.starts_with('@') {
+        return None;
+    }
+    d.split(['@', '/', '(']).next()
+}
+
+fn npm_names_vitest(bytes: &[u8]) -> Option<bool> {
+    let limits = boneli_json::Limits::new(bytes.len().max(1), 64, bytes.len().max(1)).ok()?;
+    let value = boneli_json::parse(bytes, &limits).ok()?;
+    let version = value.get("lockfileVersion")?.as_number()?.as_u64()?;
+    if !(2..=3).contains(&version) {
+        return None;
+    }
+    let packages = value.get("packages")?.as_object()?;
+    Some(
+        packages
+            .keys()
+            .any(|k| k == "node_modules/vitest" || k.ends_with("/node_modules/vitest")),
+    )
+}
+
+/// A YAML-ish line's indentation in spaces and its key, when the line is
+/// `<key>:` or `<key>: <value>` (a comment line and a list item are not).
+fn lock_key(line: &str) -> Option<(usize, &str)> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let text = line.trim_start_matches(' ');
+    let indent = line.len() - text.len();
+    if text.is_empty() || text.starts_with('#') || text.starts_with('-') {
+        return None;
+    }
+    let key = match text.strip_suffix(':') {
+        Some(key) => key,
+        None => &text[..text.find(": ")?],
+    };
+    Some((indent, key))
+}
+
+fn yarn_names_vitest(text: &str) -> bool {
+    text.lines()
+        .filter_map(lock_key)
+        .filter(|(indent, _)| *indent == 0)
+        .any(|(_, key)| {
+            key.split(", ")
+                .any(|d| descriptor_name(d) == Some("vitest"))
+        })
+}
+
+fn pnpm_names_vitest(text: &str) -> bool {
+    // The top-level section, and inside `importers:` the importer's
+    // dependency section.
+    let mut section = "";
+    let mut importer_section = "";
+    for (indent, key) in text.lines().filter_map(lock_key) {
+        let key_name = key.trim_matches(['"', '\'']);
+        let names_vitest = match (indent, section) {
+            (0, _) => {
+                section = key_name;
+                importer_section = "";
+                false
             }
-            Some(false)
-        }
-        Lockfile::Pnpm | Lockfile::Yarn => {
-            for line in text.lines() {
-                let t = line.trim();
-                if t.is_empty() || t.starts_with('#') {
-                    continue;
-                }
-                let key = match t.strip_suffix(':') {
-                    Some(key) => key,
-                    None => match t.find(": ") {
-                        Some(at) => &t[..at],
-                        None => continue,
-                    },
-                };
-                for part in key.split(", ") {
-                    let p = part.trim().trim_matches(['"', '\'']);
-                    let p = p.strip_prefix('/').unwrap_or(p);
-                    if p.starts_with('@') {
-                        continue;
-                    }
-                    let name = p.split(['@', '/']).next().unwrap_or("");
-                    if name == "vitest" {
-                        return Some(true);
-                    }
-                }
+            (2, "packages" | "snapshots") => descriptor_name(key) == Some("vitest"),
+            (2, "dependencies" | "devDependencies") => key_name == "vitest",
+            (2, "importers") => {
+                importer_section = "";
+                false
             }
-            Some(false)
+            (4, "importers") => {
+                importer_section = key_name;
+                false
+            }
+            (6, "importers") => {
+                key_name == "vitest"
+                    && matches!(importer_section, "dependencies" | "devDependencies")
+            }
+            _ => false,
+        };
+        if names_vitest {
+            return true;
         }
     }
+    false
 }
 
 /// The OSI-approved licenses GitHub can report as a search item's

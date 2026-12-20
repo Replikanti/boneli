@@ -11,9 +11,12 @@
 //! 0700, the out directory's rules): `pool-<step>.tsv`, each written once
 //! with its query's `total_count`; `screen.tsv`, one line per candidate,
 //! appended with `fdatasync` (a torn last line is cut away on resume and
-//! that candidate screened again); and `list.toml`, written once. Stdout
-//! carries counts, positions and criterion names only.
+//! that candidate screened again); and `list.toml`, written once. The pool
+//! files and `screen.tsv` begin with the draw date, and a directory of
+//! another date is refused: the commits are cut by it. Stdout carries
+//! counts, positions and criterion names only.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -92,7 +95,8 @@ pub struct Call {
     pub max_body: u64,
 }
 
-/// An answer: its status, the rate-limit fields and the body.
+/// An answer: its status, the rate-limit fields, a redirect's target and
+/// the body.
 #[derive(Clone, Debug)]
 pub struct Reply {
     pub status: u16,
@@ -102,6 +106,8 @@ pub struct Reply {
     pub reset: Option<u64>,
     /// `retry-after`, in seconds.
     pub retry_after: Option<u64>,
+    /// `location`.
+    pub location: Option<String>,
     pub body: Vec<u8>,
 }
 
@@ -175,6 +181,20 @@ enum Outcome {
     TooLarge,
 }
 
+/// What a call that may be redirected came to.
+enum Sent {
+    Answered(Outcome),
+    /// A 301 and its `location`.
+    Moved(Option<String>),
+}
+
+/// A candidate's commit, and the owner and name GitHub has now for a
+/// repository renamed since it was listed.
+struct Taken {
+    commit: String,
+    renamed: Option<(String, String)>,
+}
+
 /// The real API: `api.github.com` over `TlsDial`, one connection per call,
 /// with the token as `Bearer`.
 pub struct HttpsApi {
@@ -246,6 +266,12 @@ impl Api for HttpsApi {
         let remaining = header_u64(&response.head, "x-ratelimit-remaining");
         let reset = header_u64(&response.head, "x-ratelimit-reset");
         let retry_after = header_u64(&response.head, "retry-after");
+        let location = response
+            .head
+            .headers
+            .get("location")
+            .and_then(|v| std::str::from_utf8(v).ok())
+            .map(str::to_owned);
         let mut bytes = Vec::new();
         response.read_to_end(&mut bytes).map_err(|e| {
             if too_large(&e) {
@@ -259,6 +285,7 @@ impl Api for HttpsApi {
             remaining,
             reset,
             retry_after,
+            location,
             body: bytes,
         })
     }
@@ -269,6 +296,8 @@ enum Status {
     Ok,
     /// The repository's state: gone, empty, blocked.
     State,
+    /// GitHub's answer for a renamed repository.
+    Moved,
     /// Repeated once on a new connection (ADR-066's rule).
     Repeat,
     /// The screen cannot go on.
@@ -278,6 +307,7 @@ enum Status {
 fn status_kind(status: u16) -> Status {
     match status {
         200..=299 => Status::Ok,
+        301 => Status::Moved,
         404 | 409 | 410 | 451 => Status::State,
         500..=599 => Status::Repeat,
         _ => Status::Stop,
@@ -342,9 +372,18 @@ impl<'a> Screener<'a> {
         }
     }
 
+    /// One call as [`Screener::send_or_moved`] sends it; a redirect stops
+    /// the screen.
+    fn send(&mut self, call: &Call) -> Result<Outcome, Stop> {
+        match self.send_or_moved(call)? {
+            Sent::Answered(outcome) => Ok(outcome),
+            Sent::Moved(_) => Err(failed(format!("{} was redirected", call.bucket_name()))),
+        }
+    }
+
     /// One call with its pace, rate-limit waits and one repeat of a 5xx
     /// or a failed connection.
-    fn send(&mut self, call: &Call) -> Result<Outcome, Stop> {
+    fn send_or_moved(&mut self, call: &Call) -> Result<Sent, Stop> {
         let mut repeated = false;
         let mut waits = 0;
         loop {
@@ -362,7 +401,7 @@ impl<'a> Screener<'a> {
             self.next[b] = self.clock.now_ms() + pace;
             let reply = match self.api.call(call) {
                 Ok(reply) => reply,
-                Err(Failure::TooLarge) => return Ok(Outcome::TooLarge),
+                Err(Failure::TooLarge) => return Ok(Sent::Answered(Outcome::TooLarge)),
                 Err(Failure::Connection) if !repeated => {
                     repeated = true;
                     continue;
@@ -431,23 +470,35 @@ impl<'a> Screener<'a> {
                         reply.status
                     )));
                 }
-                Status::Ok | Status::State => return Ok(Outcome::Reply(reply)),
+                Status::Moved => return Ok(Sent::Moved(reply.location)),
+                Status::Ok | Status::State => return Ok(Sent::Answered(Outcome::Reply(reply))),
             }
         }
     }
 
     /// The default branch's last commit at or before 00:00 UTC of the
     /// draw date; `Err(State)` when there is none or the repository is
-    /// gone.
-    fn commit(&mut self, item: &PoolItem) -> Result<Result<String, Why>, Stop> {
-        let target = format!(
-            "/repos/{}/{}/commits?sha={}&until={}T00:00:00Z&per_page=1",
-            item.owner,
-            item.name,
+    /// gone. A repository renamed since the listing answers 301: the same
+    /// query goes once to the repository the answer names, and the commit's
+    /// own URL gives the new owner and name (ADR-078 D10).
+    fn commit(&mut self, item: &PoolItem) -> Result<Result<Taken, Why>, Stop> {
+        let query = format!(
+            "sha={}&until={}T00:00:00Z&per_page=1",
             encode(&item.default_branch, true),
             self.date
         );
-        let reply = match self.send(&rest(target, 1 << 20))? {
+        let call = |path: &str| rest(format!("{path}?{query}"), 1 << 20);
+        let listed = format!("/repos/{}/{}/commits", item.owner, item.name);
+        let (outcome, moved) = match self.send_or_moved(&call(&listed))? {
+            Sent::Answered(outcome) => (outcome, false),
+            Sent::Moved(location) => {
+                let path = location.as_deref().and_then(moved_commits).ok_or_else(|| {
+                    failed("a renamed repository's redirect names no repository of api.github.com")
+                })?;
+                (self.send(&call(path))?, true)
+            }
+        };
+        let reply = match outcome {
             Outcome::TooLarge => return Ok(Err(Why::Bound)),
             Outcome::Reply(r) => r,
         };
@@ -466,7 +517,20 @@ impl<'a> Screener<'a> {
             .and_then(Value::as_str)
             .filter(|s| s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .ok_or_else(|| failed("the commits answer names no commit"))?;
-        Ok(Ok(sha.to_ascii_lowercase()))
+        let renamed = if moved {
+            let name = first
+                .get("url")
+                .and_then(Value::as_str)
+                .and_then(|url| commit_repository(url, sha))
+                .ok_or_else(|| failed("a renamed repository's commit names no repository"))?;
+            Some(name)
+        } else {
+            None
+        };
+        Ok(Ok(Taken {
+            commit: sha.to_ascii_lowercase(),
+            renamed,
+        }))
     }
 
     /// The rule's judgement of `item` at `commit`, from `lockfile` on.
@@ -559,6 +623,35 @@ fn rest(target: String, max_body: u64) -> Call {
         body: None,
         max_body,
     }
+}
+
+/// The path of a 301's `location` for a commits call, without its query:
+/// `https://api.github.com/repositories/<id>/commits`, which GitHub
+/// answers, or `https://api.github.com/repos/<owner>/<name>/commits`;
+/// `None` for anything else.
+fn moved_commits(location: &str) -> Option<&str> {
+    let path = location.strip_prefix("https://api.github.com")?;
+    let path = path.split('?').next()?;
+    let repository = path.strip_suffix("/commits")?;
+    let by_id = repository
+        .strip_prefix("/repositories/")
+        .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+    let by_name = repository
+        .strip_prefix("/repos/")
+        .is_some_and(|r| github_repository(&format!("https://github.com/{r}")).is_some());
+    (by_id || by_name).then_some(path)
+}
+
+/// The owner and name in a commit's API URL,
+/// `https://api.github.com/repos/<owner>/<name>/commits/<sha>`.
+fn commit_repository(url: &str, sha: &str) -> Option<(String, String)> {
+    let repository = url
+        .strip_prefix("https://api.github.com/repos/")?
+        .strip_suffix(sha)?
+        .strip_suffix("/commits/")?;
+    let url = format!("https://github.com/{repository}");
+    let (owner, name) = github_repository(&url)?;
+    Some((owner.to_owned(), name.to_owned()))
 }
 
 /// `text` percent-encoded for a query value: unreserved characters kept
@@ -1035,7 +1128,7 @@ fn read_slice(s: &mut Screener<'_>, slice: &Slice, count: u64) -> Result<Vec<Poo
 }
 
 fn union(leaves: &[(Slice, Vec<PoolItem>)]) -> Vec<PoolItem> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut out = Vec::new();
     for (_, items) in leaves {
         for item in items {
@@ -1097,10 +1190,20 @@ fn io(what: &str, e: std::io::Error) -> Stop {
     failed(format!("{what}: {}", e.kind()))
 }
 
-/// Writes `pool` to `path` once: a new file of mode 0600, synced, then
-/// renamed into place.
-pub fn write_pool(path: &Path, pool: &Pool) -> Result<(), Stop> {
-    let mut text = format!("total\t{}\n", pool.total);
+/// The pool file of step `step`.
+pub fn pool_file(step: u8) -> String {
+    format!("pool-{step}.tsv")
+}
+
+/// The header of step `step`'s pool file: the draw date and the query.
+fn pool_header(date: &str, step: u8) -> String {
+    format!("date\t{date}\nquery\t{}\n", pool_query(step, date))
+}
+
+/// Writes step `step`'s `pool`, listed on `date`, to `path` once: a new
+/// file of mode 0600, synced, then renamed into place.
+pub fn write_pool(path: &Path, date: &str, step: u8, pool: &Pool) -> Result<(), Stop> {
+    let mut text = format!("{}total\t{}\n", pool_header(date, step), pool.total);
     for item in &pool.items {
         text.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\n",
@@ -1131,10 +1234,24 @@ pub fn write_pool(path: &Path, pool: &Pool) -> Result<(), Stop> {
     Ok(())
 }
 
-/// Reads a pool file back: its total must be its number of lines.
-pub fn read_pool(path: &Path) -> Result<Pool, String> {
+/// Reads step `step`'s pool file back: its draw date must be `date`, its
+/// query the step's on that date, and its total its number of lines.
+pub fn read_pool(path: &Path, date: &str, step: u8) -> Result<Pool, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("the pool file: {}", e.kind()))?;
-    let mut lines = text.lines();
+    let first = text.lines().next().and_then(|l| l.strip_prefix("date\t"));
+    match first {
+        Some(written) if written == date => {}
+        Some(_) => {
+            return Err(
+                "the pool file was listed on another date than BONELI_BENCH_DRAW_DATE".to_owned(),
+            );
+        }
+        None => return Err("the pool file names no draw date".to_owned()),
+    }
+    let body = text
+        .strip_prefix(&pool_header(date, step))
+        .ok_or("the pool file's query is not its step's")?;
+    let mut lines = body.lines();
     let total: u64 = lines
         .next()
         .and_then(|l| l.strip_prefix("total\t"))
@@ -1143,7 +1260,7 @@ pub fn read_pool(path: &Path) -> Result<Pool, String> {
     let mut items = Vec::new();
     for (k, line) in lines.enumerate() {
         let f: Vec<&str> = line.split('\t').collect();
-        let bad = || format!("the pool file's line {} is refused", k + 2);
+        let bad = || format!("the pool file's line {} is refused", k + 4);
         let [owner, name, branch, license, template] = f[..] else {
             return Err(bad());
         };
@@ -1176,8 +1293,12 @@ pub struct ScreenLine {
     pub step: u8,
     /// From 1, in the salted order of the step's new candidates.
     pub position: u64,
+    /// The repository's owner and name when it was screened.
     pub owner: String,
     pub name: String,
+    /// The owner and name the pool lists, when GitHub answered that the
+    /// repository was renamed since.
+    pub listed: Option<(String, String)>,
     /// The commit the rule read, once taken.
     pub commit: Option<String>,
     pub verdict: Verdict,
@@ -1202,17 +1323,26 @@ fn opt<T: fmt::Display>(v: &Option<T>) -> String {
 }
 
 impl ScreenLine {
-    /// The line, tab-separated: step, position, owner, name, commit,
-    /// criterion, why, test files, official, derived, other database,
-    /// undetermined lines, other images, REST calls, GraphQL queries.
+    /// The owner and name the pool lists.
+    pub fn listed_as(&self) -> (&str, &str) {
+        self.listed
+            .as_ref()
+            .map_or((&self.owner, &self.name), |(o, n)| (o, n))
+    }
+
+    /// The line, tab-separated: step, position, owner, name, the listed
+    /// `owner/name` of a renamed repository, commit, criterion, why, test
+    /// files, official, derived, other database, undetermined lines, other
+    /// images, REST calls, GraphQL queries.
     pub fn render(&self) -> String {
         let i = self.images;
         format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             self.step,
             self.position,
             self.owner,
             self.name,
+            opt(&self.listed.as_ref().map(|(o, n)| format!("{o}/{n}"))),
             opt(&self.commit),
             verdict_name(self.verdict),
             self.why.map_or("-", Why::name),
@@ -1229,9 +1359,17 @@ impl ScreenLine {
 
     fn parse(line: &str) -> Option<ScreenLine> {
         let f: Vec<&str> = line.split('\t').collect();
-        if f.len() != 15 {
+        if f.len() != 16 {
             return None;
         }
+        let listed = match f[4] {
+            "-" => None,
+            text => {
+                let url = format!("https://github.com/{text}");
+                let (o, n) = github_repository(&url)?;
+                Some((o.to_owned(), n.to_owned()))
+            }
+        };
         let num = |s: &str| -> Option<Option<u64>> {
             if s == "-" {
                 Some(None)
@@ -1239,15 +1377,15 @@ impl ScreenLine {
                 s.parse().ok().map(Some)
             }
         };
-        let verdict = match f[5] {
+        let verdict = match f[6] {
             "pass" => Verdict::Pass,
             other => Verdict::Skip(Skip::parse(other)?),
         };
-        let why = match f[6] {
+        let why = match f[7] {
             "-" => None,
             w => Some(Why::parse(w)?),
         };
-        let commit = match f[4] {
+        let commit = match f[5] {
             "-" => None,
             c if c.len() == 40
                 && c.bytes()
@@ -1258,11 +1396,11 @@ impl ScreenLine {
             _ => return None,
         };
         let counts = [
-            num(f[8])?,
             num(f[9])?,
             num(f[10])?,
             num(f[11])?,
             num(f[12])?,
+            num(f[13])?,
         ];
         let images = match counts {
             [
@@ -1287,21 +1425,29 @@ impl ScreenLine {
             position: f[1].parse().ok().filter(|p| *p >= 1)?,
             owner: f[2].to_owned(),
             name: f[3].to_owned(),
+            listed,
             commit,
             verdict,
             why,
-            test_files: num(f[7])?,
+            test_files: num(f[8])?,
             images,
-            rest: f[13].parse().ok()?,
-            graphql: f[14].parse().ok()?,
+            rest: f[14].parse().ok()?,
+            graphql: f[15].parse().ok()?,
         })
     }
 }
 
-/// The lines of a screen log and the length of its good part: a last
-/// line without its newline (a torn write) is dropped; any complete line
-/// the format refuses is an error naming its number.
-pub fn parse_screen_log(bytes: &[u8]) -> Result<(Vec<ScreenLine>, usize), String> {
+/// The first line of `screen.tsv`.
+fn log_header(date: &str) -> String {
+    format!("date\t{date}\n")
+}
+
+/// The lines of the screen log drawn on `date` and the length of its good
+/// part. The first line must be that date's header: the commits of a log
+/// of another date were cut by that date. A last line without its newline
+/// (a torn write) is dropped; any complete line the format refuses is an
+/// error naming its number.
+pub fn parse_screen_log(bytes: &[u8], date: &str) -> Result<(Vec<ScreenLine>, usize), String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "screen.tsv is not UTF-8".to_owned())?;
     let mut lines = Vec::new();
     let mut good = 0;
@@ -1309,10 +1455,21 @@ pub fn parse_screen_log(bytes: &[u8]) -> Result<(Vec<ScreenLine>, usize), String
         let Some(line) = chunk.strip_suffix('\n') else {
             break;
         };
+        good += chunk.len();
+        if k == 0 {
+            match line.strip_prefix("date\t") {
+                Some(written) if written == date => continue,
+                Some(_) => {
+                    return Err(
+                        "screen.tsv is of another draw date than BONELI_BENCH_DRAW_DATE".to_owned(),
+                    );
+                }
+                None => return Err("screen.tsv names no draw date".to_owned()),
+            }
+        }
         let parsed = ScreenLine::parse(line)
             .ok_or_else(|| format!("screen.tsv: line {} is refused", k + 1))?;
         lines.push(parsed);
-        good += chunk.len();
     }
     Ok((lines, good))
 }
@@ -1350,31 +1507,31 @@ impl ScreenDir {
         &self.path
     }
 
-    /// Step `step`'s pool: read back when it was written, else listed, and
-    /// only on the draw date.
+    /// Step `step`'s pool: read back when it was written for this draw
+    /// date, else listed, and only on that date.
     pub fn pool(&self, s: &mut Screener<'_>, step: u8) -> Result<Pool, Stop> {
-        let path = self.path.join(format!("pool-{step}.tsv"));
+        let path = self.path.join(pool_file(step));
         if path.exists() {
-            return read_pool(&path).map_err(failed);
+            return read_pool(&path, &s.date, step).map_err(failed);
         }
         if date_of_ms(s.clock.now_ms()) != s.date {
             return Err(Stop::NotTheDrawDate);
         }
         let pool = list_pool(s, step)?;
-        write_pool(&path, &pool)?;
+        write_pool(&path, &s.date, step, &pool)?;
         Ok(pool)
     }
 
-    /// The log so far; a torn last line is cut away, so its candidate is
-    /// screened again.
-    pub fn resume(&self) -> Result<Vec<ScreenLine>, Stop> {
+    /// The log of the draw date `date` so far; a torn last line is cut
+    /// away, so its candidate is screened again.
+    pub fn resume(&self, date: &str) -> Result<Vec<ScreenLine>, Stop> {
         let path = self.path.join(SCREEN_LOG);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(e) => return Err(io("screen.tsv", e)),
         };
-        let (lines, good) = parse_screen_log(&bytes).map_err(failed)?;
+        let (lines, good) = parse_screen_log(&bytes, date).map_err(failed)?;
         if good < bytes.len() {
             let file = OpenOptions::new()
                 .write(true)
@@ -1387,18 +1544,42 @@ impl ScreenDir {
         Ok(lines)
     }
 
-    /// Appends `line` (mode 0600) and syncs it.
-    pub fn append(&self, line: &ScreenLine) -> Result<(), Stop> {
+    /// Appends `line` (mode 0600), after the header of `date` in an empty
+    /// log, and syncs it.
+    pub fn append(&self, date: &str, line: &ScreenLine) -> Result<(), Stop> {
         let mut file = OpenOptions::new()
             .append(true)
             .create(true)
             .mode(0o600)
             .open(self.path.join(SCREEN_LOG))
             .map_err(|e| io("screen.tsv", e))?;
-        file.write_all(line.render().as_bytes())
+        let empty = file.metadata().map_err(|e| io("screen.tsv", e))?.len() == 0;
+        let mut text = if empty {
+            log_header(date)
+        } else {
+            String::new()
+        };
+        text.push_str(&line.render());
+        file.write_all(text.as_bytes())
             .and_then(|()| file.sync_data())
             .map_err(|e| io("screen.tsv", e))
     }
+}
+
+/// The screen log of a finished screen directory, whose three pool files
+/// and log must all be of the draw date `date`, the log without a torn
+/// line.
+pub fn finished_log(dir: &Path, date: &str) -> Result<Vec<ScreenLine>, String> {
+    for step in 0..=LAST_STEP {
+        read_pool(&dir.join(pool_file(step)), date, step)
+            .map_err(|e| format!("{}: {e}", pool_file(step)))?;
+    }
+    let log = fs::read(dir.join(SCREEN_LOG)).map_err(|e| format!("screen.tsv: {}", e.kind()))?;
+    let (lines, good) = parse_screen_log(&log, date)?;
+    if good != log.len() {
+        return Err("screen.tsv ends in a torn line".to_owned());
+    }
+    Ok(lines)
 }
 
 // ------------------------------------------------------------ a candidate
@@ -1406,27 +1587,32 @@ impl ScreenDir {
 /// Screens one candidate: `excluded` (the public rows, the operator's
 /// exclusions and template repositories, each pair lowercase) and
 /// `license` from the search fields, with no call; then the commit and the
-/// rule. The line's step and position are the caller's.
+/// rule. A repository renamed since the listing is judged under its new
+/// name, which must be no excluded one; when `candidates` (the keys of
+/// the walk's candidates and of its lines) holds that name, the repository
+/// is another candidate too and this one is `undetermined` (`state`), so
+/// none is drawn twice. The line's step and position are the caller's.
 pub fn screen_candidate(
     s: &mut Screener<'_>,
     item: &PoolItem,
     excluded: &[(String, String)],
     public: &[(String, String)],
+    candidates: &BTreeSet<String>,
 ) -> Result<ScreenLine, Stop> {
     s.rest = 0;
     s.graphql = 0;
-    let key = (
-        item.owner.to_ascii_lowercase(),
-        item.name.to_ascii_lowercase(),
-    );
-    let is_public = public
-        .iter()
-        .any(|(o, n)| o.eq_ignore_ascii_case(&key.0) && n.eq_ignore_ascii_case(&key.1));
+    let barred = |i: &PoolItem| {
+        public
+            .iter()
+            .chain(excluded)
+            .any(|(o, n)| o.eq_ignore_ascii_case(&i.owner) && n.eq_ignore_ascii_case(&i.name))
+    };
     let mut line = ScreenLine {
         step: 0,
         position: 0,
         owner: item.owner.clone(),
         name: item.name.clone(),
+        listed: None,
         commit: None,
         verdict: Verdict::Pass,
         why: None,
@@ -1435,16 +1621,32 @@ pub fn screen_candidate(
         rest: 0,
         graphql: 0,
     };
-    let judged = if is_public || excluded.contains(&key) || item.template {
+    let judged = if barred(item) || item.template {
         Judgement::skipped(Skip::Excluded)
     } else if !license_passes(item.license.as_deref()) {
         Judgement::skipped(Skip::License)
     } else {
         match s.commit(item)? {
             Err(why) => Judgement::undetermined(why),
-            Ok(commit) => {
+            Ok(Taken { commit, renamed }) => {
                 line.commit = Some(commit.clone());
-                s.judge_commit(item, &commit)?
+                let mut now = item.clone();
+                if let Some((owner, name)) = renamed {
+                    (now.owner, now.name) = (owner, name);
+                }
+                let moved = now.key() != item.key();
+                if moved {
+                    line.listed = Some((item.owner.clone(), item.name.clone()));
+                    line.owner.clone_from(&now.owner);
+                    line.name.clone_from(&now.name);
+                }
+                if moved && barred(&now) {
+                    Judgement::skipped(Skip::Excluded)
+                } else if moved && candidates.contains(&now.key()) {
+                    Judgement::undetermined(Why::State)
+                } else {
+                    s.judge_commit(&now, &commit)?
+                }
             }
         }
     };
@@ -1510,9 +1712,13 @@ pub fn render_list(
     }
     let passes = lines.iter().filter(|l| l.verdict == Verdict::Pass);
     for (k, l) in passes.enumerate() {
+        let listed = l
+            .listed
+            .as_ref()
+            .map_or_else(String::new, |(o, n)| format!("listed = \"{o}/{n}\"\n"));
         text.push_str(&format!(
-            "\n[[row]]\nid = \"p{:02}\"\nurl = \"https://github.com/{}/{}\"\ncommit = \"{}\"\n\
-             step = {}\nother_images = {}\n",
+            "\n[[row]]\nid = \"p{:02}\"\nurl = \"https://github.com/{}/{}\"\n{listed}\
+             commit = \"{}\"\nstep = {}\nother_images = {}\n",
             k + 1,
             l.owner,
             l.name,
@@ -1528,7 +1734,7 @@ pub fn render_list(
 /// k's candidates that no earlier step's pool holds, by ascending salted
 /// hash; and the size of the union of the pools up to each step.
 pub fn walk_order(salt: &Salt, pools: &[Pool]) -> (Vec<Vec<PoolItem>>, Vec<u64>) {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     let mut steps = Vec::new();
     let mut unions = Vec::new();
     for pool in pools {
@@ -1563,7 +1769,7 @@ pub fn screen_walk(
     public: &[(String, String)],
 ) -> Result<Drawn, Stop> {
     let (steps, unions) = walk_order(salt, pools);
-    let mut lines = dir.resume()?;
+    let mut lines = dir.resume(&s.date)?;
     // The log must be this walk's prefix.
     let walk: Vec<(u8, u64, &PoolItem)> = steps
         .iter()
@@ -1577,8 +1783,7 @@ pub fn screen_walk(
         .collect();
     for (line, (step, position, item)) in lines.iter().zip(&walk) {
         if (line.step, line.position) != (*step, *position)
-            || line.owner != item.owner
-            || line.name != item.name
+            || line.listed_as() != (item.owner.as_str(), item.name.as_str())
         {
             return Err(failed(format!(
                 "screen.tsv: the line at step {} position {} is not this walk's candidate",
@@ -1589,16 +1794,20 @@ pub fn screen_walk(
     if lines.len() > walk.len() {
         return Err(failed("screen.tsv holds more lines than the walk"));
     }
+    let line_key = |l: &ScreenLine| format!("{}/{}", l.owner, l.name).to_ascii_lowercase();
+    let mut candidates: BTreeSet<String> = walk.iter().map(|(_, _, i)| i.key()).collect();
+    candidates.extend(lines.iter().map(line_key));
     let mut passes = lines.iter().filter(|l| l.verdict == Verdict::Pass).count();
     let start = lines.len();
     for (step, position, item) in &walk[start..] {
         if passes == DRAWN_ROWS {
             break;
         }
-        let mut line = screen_candidate(s, item, excluded, public)?;
+        let mut line = screen_candidate(s, item, excluded, public, &candidates)?;
         line.step = *step;
         line.position = *position;
-        dir.append(&line)?;
+        dir.append(&s.date, &line)?;
+        candidates.insert(line_key(&line));
         if line.verdict == Verdict::Pass {
             passes += 1;
         }

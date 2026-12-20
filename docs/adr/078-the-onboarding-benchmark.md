@@ -448,7 +448,10 @@ row and the field, never a value or an unknown key's name
   to 2), `exhausted`
   (only at step 2), `[screen]` with `pool`, `screened` and the ten skip
   counts of D3, and `[[row]]` tables with `id`, `url`, `commit`, `step`
-  and `other_images`. It holds exactly 18 rows `p01` to `p18` in that
+  and `other_images`, and `listed` (`<owner>/<name>`) for a repository
+  that was renamed between the listing and its screen: `url` is its name
+  now, `listed` the one the pool holds, which orders the draw (D10). It
+  holds exactly 18 rows `p01` to `p18` in that
   order; only an exhausted list may hold 0 to 17. A URL is exactly
   `https://github.com/<owner>/<name>` (owner `[A-Za-z0-9-]{1,39}`, name
   `[A-Za-z0-9._-]{1,100}`, not `.` or `..`, no `.git`), so a look-alike
@@ -457,7 +460,8 @@ row and the field, never a value or an unknown key's name
   repository appears twice (ASCII case-insensitive, as GitHub names
   are) and none is a public row's, whose owner and name come from
   `replicas/*.toml`. The rows are in draw order: steps never decrease,
-  and within a step the salted hashes ascend. `screened` is the rows
+  and within a step the salted hashes (of `listed` where a row has it)
+  ascend. `screened` is the rows
   plus the ten skip counts and at most `pool`; an exhausted list
   screened the whole pool.
 - **Which files a row needs** (`BONELI_BENCH_ROW`: exactly `cal-diy`,
@@ -689,7 +693,7 @@ void stays void.
   so it cannot name a repository (`aggregate_names_no_repository`: two
   draws with other repositories render byte-identical blocks). Before
   printing, every line is checked against each drawn row's URL, its
-  `owner/name`, the first 7 hex characters of its commit (every longer
+  `owner/name` (and the name a renamed row was listed under), the first 7 hex characters of its commit (every longer
   prefix contains them; 7 is git's short form) and its id, all ASCII
   case-insensitive, and against the token, playbook and draw-salt
   fragments; a hit
@@ -754,10 +758,13 @@ from the git tree it fetches (below).
 **The PostgreSQL criterion** (the operator's rule, STOP 1 on #15). It is
 read at the pinned commit from every `.github/workflows/*.yml` and
 `*.yaml` file (direct children only, as GitHub runs them) and every
-compose file (`compose.yml`, `docker-compose.yml`, `compose.<x>.yml`,
-`docker-compose.<x>.yml`, also as `.yaml`, at any depth outside
-`node_modules/`). There is no YAML reader; the rule is lexical, over
-lines.
+compose file (every name `docker-compose*.yml` or `compose*.yml`, also
+as `.yaml`, at any depth outside `node_modules/`, so
+`docker-compose-test.yml` and `compose-dev.yaml` too; a name the pattern
+takes that is no compose file, as `composer.yml`, only adds lines to
+read). There is no YAML reader; the rule is lexical, over lines. The
+operator allows no second database engine, so every form the rule cannot
+read fails closed (2026-12-20).
 
 - **Image line:** after a comment is removed (`#` at the line start or
   after a blank, outside quotes), a line `<blanks>[- ]image: <value>`
@@ -771,8 +778,11 @@ lines.
   a reference outside the image grammar in lowercase printable ASCII
   (look-alike letters, zero-width or other non-ASCII characters, upper
   case, an empty or doubled path component, a digest that is not
-  `sha256:` and 64 hex); and a key spelled otherwise, `"image":`,
-  `'image':` or `image :`, which YAML reads as the same key. A variable
+  `sha256:` and 64 hex); a key spelled otherwise, `"image":`,
+  `'image':`, `image :` or an explicit `? image`, which YAML reads as the
+  same key; and an `image` key inside a flow mapping, in any of these
+  spellings right after a `{` or a `,` outside quotes
+  (`db: {image: mysql:8}`), whatever its value. A variable
   in the tag only (`postgres:${PG:-16}`, `postgres:${{ matrix.pg }}`)
   keeps the repository, and the line counts.
 - **Classes.** Official postgres: `postgres`, `library/postgres`,
@@ -784,7 +794,8 @@ lines.
   `pgvector` or `timescale` (also `registry-1.docker.io/library/postgres`
   and `localhost:5000/postgres`, which are other registries' copies).
   Other database engine: a last component that starts with `mysql`,
-  `mariadb`, `mongo`, `cockroach`, `clickhouse`, `cassandra`, `scylla`,
+  `mariadb`, `percona` (a MySQL server), `azure-sql-edge` (SQL Server),
+  `mongo`, `cockroach`, `clickhouse`, `cassandra`, `scylla`,
   `couchdb`, `neo4j` or `surrealdb`, or a repository that holds `mssql`.
   Anything else is another image, counted by its repository without
   the tag, so `mailhog/mailhog:v1` and `mailhog/mailhog:latest` count
@@ -819,17 +830,25 @@ lines.
   `…/node`) and later a word `--test`; commands split at `;`, `|`, `&`,
   `(`, `)` and line breaks, words at blanks, quotes around a word
   dropped. Only when no script decides is the root lockfile read, and
-  only when there is exactly one: npm's (lockfile version 2 or 3) by a
-  key `"node_modules/vitest"` or `"…/node_modules/vitest"`, Yarn's and
-  pnpm's by a key one of whose `, `-separated descriptors is the
-  package `vitest` (Yarn 1 `vitest@^1.0.0:`, Yarn berry
-  `"vitest@npm:4.1.8":`, pnpm 5 `/vitest/0.34.6:`, pnpm 6
-  `/vitest@1.0.0:`, pnpm 9 `vitest@1.2.3:`, an importer's `vitest:`);
-  `@vitest/coverage-v8`, `vitest-environment-nuxt` and `vite@5` are not.
-  A `package.json` that is no JSON object or has a script that is no
-  string, two root lockfiles with no deciding script and an npm lockfile
+  only when there is exactly one, and only an entry of an installed
+  package counts: npm's (lockfile version 2 or 3), read as JSON, by a
+  key `node_modules/vitest` or `…/node_modules/vitest` of `packages`;
+  Yarn's by an unindented key one of whose `, `-separated descriptors is
+  the package `vitest` (Yarn 1 `vitest@^1.0.0:`, Yarn berry
+  `"vitest@npm:4.1.8":`); pnpm's by a key of `packages:` or `snapshots:`
+  (pnpm 5 `/vitest/0.34.6:`, pnpm 6 `/vitest@1.0.0:`, pnpm 9
+  `vitest@1.2.3:`) or a `vitest:` in an importer's `dependencies` or
+  `devDependencies`. A `vitest` another package names as a dependency, a
+  peer or an optional peer installs nothing and does not count: a Jest
+  project's lockfile holds one through `@testing-library/jest-dom` 6
+  (peer `vitest: '>= 0.32'`) or `@vitest/eslint-plugin` (peer
+  `vitest: '*'`), and would pass otherwise.
+  `@vitest/coverage-v8`, `vitest-environment-nuxt` and `vite@5` are not
+  vitest. A `package.json` that is no JSON object or has a script that is
+  no string, two root lockfiles with no deciding script, an npm lockfile
   of version 1 (keys are bare names, so a nested `vitest` cannot be told
-  from a top one) are `undetermined`.
+  from a top one) and one that is not JSON of version 2 or 3 with
+  `packages` are `undetermined`.
 - `license`: the search item's `license.spdx_id` is one of 38 ids:
   GitHub detects only the 47 licenses of choosealicense.com, and these
   38 of them carry `isOsiApproved` in the SPDX license list (release of
@@ -885,9 +904,11 @@ JSON goes through `boneli-json`.
   and `BONELI_BENCH_SCREEN_DIR` (the out directory's rules and lock,
   D8).
 - **Outputs, private, mode 0600:** `pool-<step>.tsv`, each step's
-  listing with the query's `total_count`, written once (synced, then
-  renamed) and read back on any later run; `screen.tsv`, one line per
-  candidate (step, position, owner, name, commit, criterion, why,
+  listing after its draw date, its query and the query's `total_count`,
+  written once (synced, then renamed) and read back on any later run;
+  `screen.tsv`, the draw date and then one line per candidate (step,
+  position, owner, name, a renamed repository's listed name, commit,
+  criterion, why,
   test files, the four image counts, other images, REST calls, GraphQL
   queries), appended with `fdatasync`; and `list.toml` (D4), written once
   when 18 pass or step 2 runs out, after the harness's own parser has
@@ -895,6 +916,12 @@ JSON goes through `boneli-json`.
   and that candidate screened again; a log that is not this walk's
   prefix stops the run. Stdout carries counts, positions and criterion
   names only.
+- **One directory, one draw date.** The commits are cut by the draw date,
+  so a screen resumed under another one would mix two cuts in one list.
+  Every pool file and `screen.tsv` begin with their date; a resume, the
+  check before `list.toml` is written and `bench::preflight` refuse a
+  pool file, a log or a list whose date is not `BONELI_BENCH_DRAW_DATE`,
+  or a pool file that holds another query than its step's.
 - **Listing:** all three steps' pools are listed up front, on the draw
   date only (a pool file already written is read on any date), so a
   screen that runs past midnight still walks the draw date's pools. The
@@ -913,7 +940,23 @@ JSON goes through `boneli-json`.
   source and the root `package.json` as `object(expression:)` aliases,
   the expressions sent as variables, never in the query text, and the
   root lockfile as a raw blob only when no root script decides the
-  runner: at most 3 REST calls and 1 GraphQL query.
+  runner: at most 3 REST calls and 1 GraphQL query (4 and 1 for a
+  renamed repository).
+- **A renamed repository.** GitHub answers 301 to a call under a
+  repository's old name, and a pool file is never changed, so without a
+  rule one rename would stop every resume at the same candidate. A 301
+  of the `commits` call is followed once, only to
+  `https://api.github.com/repositories/<id>/commits` (what GitHub answers,
+  probed 2026-12-20) or `https://api.github.com/repos/<owner>/<name>/commits`,
+  with the screen's own query. The commit's own `url` there names the new
+  owner and name: the rule judges the repository under them, and
+  `screen.tsv` and the list carry them beside the listed name, by which
+  the draw stays ordered and the log stays the walk's prefix. If the new
+  name is an excluded repository's or a public row's, the candidate is
+  `excluded`; if the walk or an earlier line holds it, the repository is
+  another candidate too and this one is `undetermined` (`state`), so none
+  is drawn twice. A second redirect, another target, a 301 of any other
+  call and every other 3xx stop the screen.
 - **Caps** per candidate: 100 files and 4 MiB per query by the tree's
   sizes (Cal.diy, the larger public row, needs 56 files and about
   136 KB: one query returned all 50 of its workflow files at a cost of
@@ -943,10 +986,13 @@ JSON goes through `boneli-json`.
   form, class, criterion and the attribution order; a fake GitHub API on
   a fake clock for the calls, the caps, the waits, the stop on a second
   failure, the pacing, the slicing and its re-read, the listing date,
-  the resume of a torn log and the list the harness reads back. Seven
+  the resume of a torn log, a directory of another date, a renamed
+  repository and the list the harness reads back. Seven
   hand-applied mutants of the client (no repeat of a 5xx, no re-read of
   short slices, no cut of a torn line, no rate-limit wait, a listing on
-  any date, a files cap one higher, no pacing) each fail a fixture.
+  any date, a files cap one higher, no pacing) each fail a fixture, and
+  so do 16 of the rules review run 1 of PR #395 added (the rename, the
+  dates, preflight's replacement, the lockfiles and the second engine).
 - **Known answers** (`bench::screen_known_answers`, in `oci-acceptance`,
   job `screen known answers`, with the workflow's token): both public
   rows at their `replicas/*.toml` commits through the real API, about
@@ -966,14 +1012,20 @@ JSON goes through `boneli-json`.
   | Verdict | pass | pass |
 
 - **Preflight's re-judgement** (`bench::preflight`, needs
-  `BONELI_BENCH_SCREEN_DIR` too): the screen log's passes must be the
-  list's rows in order; every drawn row is fetched by git (`GitCli`) and
+  `BONELI_BENCH_SCREEN_DIR` and `BONELI_BENCH_DRAW_DATE` too): the list,
+  the pool files and the screen log must be of that date; the log's
+  passes must be the list's rows in order; every drawn row is fetched by git (`GitCli`) and
   judged again by the same rule over `Git::files` and `Git::read`, and
   must pass with the screen's test files and image counts; then the first
   2 skips of each class git can judge (`lockfile`, `test_files`,
   `no_postgres`, `postgres_image`, `other_database`, `runner` and
   `undetermined` of `form`; at most 14) are judged again and must keep
-  their class. One git cannot fetch is replaced by the next of its class.
+  their class. Only a sample whose tree holds more than the workspace's
+  200,000 entries (`DEFAULT_MAX_NODES`, counted over git's listing) is
+  replaced by the next of its class. Any other git failure, of a row or
+  of a sample, fails preflight, and so does a class whose candidates were
+  all over the cap: a network that drops after the rows would otherwise
+  judge no skip again and pass.
   `excluded` and `license` come from the search's fields, which git does
   not see, and an `undetermined` of `bound` or `state` depends on the
   API's own limits, so they are not sampled. A failure names the row id

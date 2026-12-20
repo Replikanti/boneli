@@ -501,6 +501,8 @@ undetermined = 0
 [[row]]
 id = "p01"
 url = "https://github.com/<owner>/<name>"
+# listed = "<owner>/<name>"  # only for a repository renamed since the
+#                            # listing: its name in the pool
 commit = "<40 lowercase hex>"
 step = 0
 other_images = 0
@@ -538,15 +540,17 @@ draw date. It needs no prepared host and starts no pod. Its variables:
   at while writing the frozen version, and the public rows' mirrors
   they know of.
 - `BONELI_BENCH_DRAW_DATE`: `YYYY-MM-DD`; the pools are listed only on
-  that UTC date.
+  that UTC date, and a screen directory whose files carry another date
+  is refused: a new draw date needs a new directory.
 - `BONELI_BENCH_SCREEN_DIR`: the private screen directory, under the
   out directory's rules and lock.
 
-It writes, each at mode 0600: `pool-0.tsv` to `pool-2.tsv`, each step's
-listing with its search's `total_count`, written once on the draw date
-and read back on later runs; `screen.tsv`, one line per screened
-candidate (step, position, owner, name, commit, criterion, why, the
-counts and the calls), synced after every line; and `list.toml`, once,
+It writes, each at mode 0600: `pool-0.tsv` to `pool-2.tsv`, the draw
+date, each step's query and its listing with the search's `total_count`,
+written once on the draw date and read back on later runs; `screen.tsv`,
+the draw date and then one line per screened candidate (step, position,
+owner, name, the listed name of a repository renamed since, commit,
+criterion, why, the counts and the calls), synced after every line; and `list.toml`, once,
 when 18 pass or step 2 runs out. A run that stops (an outage, a rate
 limit that does not lift, a killed process) is started again with the
 same variables and resumes after the last whole line. It prints counts,
@@ -555,11 +559,15 @@ at most about 4.6 h through step 0 and 10.6 h through step 2; it stops
 at the 18th pass. The screen directory, with the list, goes to the
 private repository.
 
-`bench::preflight` reads `screen.tsv` from `BONELI_BENCH_SCREEN_DIR`
-too: the list's rows must be its passes, every drawn row is judged
-again by the same rule over its git tree and must pass with equal
-counts, and the first 2 skips of each class git can judge must keep
-their class.
+`bench::preflight` reads `BONELI_BENCH_SCREEN_DIR` too: the list, the
+pool files and `screen.tsv` must be of `BONELI_BENCH_DRAW_DATE`, the
+list's rows must be the log's passes, every drawn row is judged again by
+the same rule over its git tree and must pass with equal counts, and the
+first 2 skips of each class git can judge must keep their class. A
+commit git cannot fetch or read fails it, a sample's too, so a run the
+network broke is started again; only a sampled skip whose tree is over
+the workspace's cap of 200,000 entries is replaced by the next of its
+class, and a class left with none judged fails.
 
 `bench::screen_known_answers` runs the screen's client on the two
 public rows and checks ADR-078 D10's table; it needs only
@@ -580,6 +588,7 @@ env BONELI_BENCH_RUN=<run file> BONELI_BENCH_SALT_FILE=<salt file> \
 # The list and the run file agree, every drawn row's commit can be
 # fetched and is judged again by git, and so is a sample of the skips.
 env BONELI_BENCH_RUN=<run file> BONELI_BENCH_LIST=<list> \
+  BONELI_BENCH_DRAW_DATE=YYYY-MM-DD \
   BONELI_BENCH_SCREEN_DIR=<screen directory> \
   cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
   -- --ignored --nocapture --exact bench::preflight

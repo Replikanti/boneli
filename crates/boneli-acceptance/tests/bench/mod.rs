@@ -316,7 +316,15 @@ fn screen() {
         drawn.exhausted,
     );
     let list = parse_list(&text, &public, DRAW_COMMITMENTS)
+        .and_then(|list| list.drawn_on(&date).map(|()| list))
         .unwrap_or_else(|e| panic!("bench screen: the list it would write is refused: {e}"));
+    // What is on disk is this draw date's, whole, and what was walked.
+    let log =
+        screen::finished_log(dir.path(), &date).unwrap_or_else(|e| panic!("{SCREEN_DIR_VAR}: {e}"));
+    assert!(
+        log == drawn.lines,
+        "{SCREEN_DIR_VAR}: screen.tsv is not the walk's lines"
+    );
     let mut file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -369,27 +377,28 @@ fn screen_known_answers() {
     );
 }
 
-/// Before any drawn row: the run file and the list agree; the screen log
+/// Before any drawn row: the run file and the list agree; the list, the
+/// pool files and the screen log are of `BONELI_BENCH_DRAW_DATE`; the log
 /// holds the list's rows as its passes; every drawn row's commit is
 /// fetched by git and judged again by the rule over its git tree, which
 /// must pass with the screen's counts; and the first 2 skips of each class
 /// git can judge are judged again and must keep their class (ADR-078 D10).
-/// Prints counts and row ids only.
+/// Any git failure fails it. Prints counts and row ids only.
 #[test]
-#[ignore = "network: fetches every drawn row's commit and the sampled skips' from GitHub; needs BONELI_BENCH_RUN, BONELI_BENCH_LIST and BONELI_BENCH_SCREEN_DIR"]
+#[ignore = "network: fetches every drawn row's commit and the sampled skips' from GitHub; needs BONELI_BENCH_RUN, BONELI_BENCH_LIST, BONELI_BENCH_DRAW_DATE and BONELI_BENCH_SCREEN_DIR"]
 fn preflight() {
     let (_run, list) = preflight_inputs(&env, &public_repositories(), DRAW_COMMITMENTS)
         .unwrap_or_else(|e| refused(e));
+    let date = draw_date(&env);
+    list.drawn_on(&date).unwrap_or_else(|error| {
+        refused(VarError {
+            var: LIST_VAR,
+            error,
+        })
+    });
     let screen_dir = required(&env, SCREEN_DIR_VAR, "the private screen directory");
-    let log = std::fs::read(Path::new(&screen_dir).join(screen::SCREEN_LOG))
-        .unwrap_or_else(|e| panic!("{SCREEN_DIR_VAR}: screen.tsv: {}", e.kind()));
-    let (lines, good) =
-        screen::parse_screen_log(&log).unwrap_or_else(|e| panic!("{SCREEN_DIR_VAR}: {e}"));
-    assert_eq!(
-        good,
-        log.len(),
-        "{SCREEN_DIR_VAR}: screen.tsv ends in a torn line"
-    );
+    let lines = screen::finished_log(Path::new(&screen_dir), &date)
+        .unwrap_or_else(|e| panic!("{SCREEN_DIR_VAR}: {e}"));
     let scratch = Scratch::new("bench-preflight");
     let git = GitCli::open(GitCliConfig {
         git: host_git(),
@@ -410,12 +419,16 @@ fn preflight() {
     assert!(failures.is_empty(), "bench preflight: {failures:#?}");
 }
 
-/// What git says of one commit: its judgement, or why it has none
-/// (`Fetch` may be replaced by the next sample, `Unknown` never).
+/// What git says of one commit: its judgement, or why it has none. Only a
+/// `TooLarge` sample is replaced by the next one; `Fetch` and `Unknown`
+/// always fail preflight.
 pub enum GitJudged {
     Judged(Judgement),
-    /// The commit could not be fetched or read (a tree over
-    /// `DEFAULT_MAX_NODES`, a network failure).
+    /// The tree holds more than `DEFAULT_MAX_NODES` entries, over what a
+    /// row's workspace may hold.
+    TooLarge,
+    /// The commit could not be fetched or read: the network, GitHub's
+    /// throttling, git itself.
     Fetch,
     /// The repository has no such commit.
     Unknown,
@@ -433,6 +446,9 @@ fn git_judgement(git: &GitCli, owner: &str, name: &str, commit: &str) -> GitJudg
     let Ok(files) = git.files(&checkout) else {
         return GitJudged::Fetch;
     };
+    if over_node_cap(files.files.len(), files.others.len()) {
+        return GitJudged::TooLarge;
+    }
     let mut source = GitSource {
         git,
         checkout: &checkout,
@@ -442,6 +458,13 @@ fn git_judgement(git: &GitCli, owner: &str, name: &str, commit: &str) -> GitJudg
         Ok(judged) => GitJudged::Judged(judged),
         Err(()) => GitJudged::Fetch,
     }
+}
+
+/// Whether a tree of `files` files and `others` other entries is over the
+/// workspace's cap. No git call names that cap as its failure, so it is
+/// counted here.
+pub fn over_node_cap(files: usize, others: usize) -> bool {
+    files + others > DEFAULT_MAX_NODES
 }
 
 /// The rule's source over a git checkout: `Git::files` as the listing,
@@ -515,6 +538,7 @@ pub fn preflight_judgements(
     for (row, line) in list.rows.iter().zip(&passes) {
         let same = row.owner == line.owner
             && row.name == line.name
+            && row.listed == line.listed
             && Some(&row.commit) == line.commit.as_ref()
             && row.step == line.step
             && Some(row.other_images) == line.images.map(|i| i.other_images);
@@ -531,6 +555,9 @@ pub fn preflight_judgements(
                     failures.push(e);
                 }
             }
+            GitJudged::TooLarge => {
+                failures.push(format!("{}: the tree is over the workspace's cap", row.id))
+            }
             GitJudged::Fetch => {
                 failures.push(format!("{}: the commit could not be fetched", row.id))
             }
@@ -541,6 +568,8 @@ pub fn preflight_judgements(
     }
     for skip in rule::SKIPS {
         let mut judged = 0;
+        let mut too_large = 0;
+        let before = failures.len();
         for line in lines
             .iter()
             .filter(|l| l.verdict == rule::Verdict::Skip(skip) && screen::sampled(l))
@@ -558,15 +587,25 @@ pub fn preflight_judgements(
                     }
                 }
                 // Replaced by the next of its class.
-                GitJudged::Fetch => {}
+                GitJudged::TooLarge => too_large += 1,
+                GitJudged::Fetch => {
+                    failures.push(format!("{id}: the commit could not be fetched"));
+                    break;
+                }
                 GitJudged::Unknown => {
-                    failures.push(format!("{id}: the repository has no such commit"))
+                    failures.push(format!("{id}: the repository has no such commit"));
+                    break;
                 }
             }
         }
+        if judged == 0 && too_large > 0 && failures.len() == before {
+            failures.push(format!(
+                "no {} skip was judged again: all {too_large} are over the workspace's cap",
+                skip.name()
+            ));
+        }
         println!(
-            "bench preflight: {} skip(s) of {} judged again by git",
-            judged,
+            "bench preflight: {judged} skip(s) of {} judged again by git, {too_large} over the cap",
             skip.name()
         );
     }

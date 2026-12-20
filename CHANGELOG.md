@@ -2707,10 +2707,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   slices, the salted order from the round's committed salt
   (`BONELI_BENCH_SALT_FILE`), at most 3 REST calls and 1 GraphQL query
   per candidate under caps, paced to 4,500 calls an hour, an outage never
-  counted as a skip, a resumable `fdatasync`ed screen log and the list
-  written once in `BONELI_BENCH_SCREEN_DIR`. `bench::preflight` judges
+  counted as a skip, a repository renamed since the listing followed once
+  and judged under its new name, a resumable `fdatasync`ed screen log and
+  the list written once in `BONELI_BENCH_SCREEN_DIR`, whose files carry
+  the draw date and are refused under another. `bench::preflight` judges
   every drawn row and the first 2 skips of each class again by the same
-  rule over the git tree. `bench::screen_known_answers` checks the rule
+  rule over the git tree, and any git failure fails it. `bench::screen_known_answers` checks the rule
   on Cal.diy and Documenso through the real API in `oci-acceptance`'s
   new job `screen known answers`. `is_test_file` moved from `row.rs` to
   `rule.rs`.
