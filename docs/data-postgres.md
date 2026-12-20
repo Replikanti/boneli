@@ -59,8 +59,9 @@ A load opens the file only if (ADR-056 D2, ADR-059):
     ACFS, IBRIX, PanFS, StorNext and the shared folders of VMware and
     Parallels. A lookup through one of them above the dump is not
     refused; the bounded wait below covers its hang;
-  - overlayfs, eCryptfs and aufs are refused where the dump sits, but not
-    above it (an overlay at `/` on ostree or composefs hosts is fine for
+  - overlayfs, eCryptfs, aufs and shiftfs (the root of an old LXD
+    container, ADR-110 D8) are refused where the dump sits, but not above
+    it (an overlay at `/` on ostree or composefs hosts is fine for
     a dump on the local file system at `/var`);
 - the runner's `/proc/self/mountinfo` can be read and parsed and has a
   mount that covers the dump's path. This holds also under

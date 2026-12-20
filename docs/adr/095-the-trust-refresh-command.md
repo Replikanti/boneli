@@ -319,7 +319,8 @@ layers), which remove trees only they make.
   mount below such a tree is crossed. It is on main before this PR and
   needs a mount made by root inside the image store's private root. The same mount check is carried
   to part 6 of #32 (the image policy), where `remove_all` takes
-  `remove_tree_where`; the third review of this PR found it. The other
+  `remove_tree_where`; the third review of this PR found it. ADR-110 D7
+  closes it. The other
   callers (the run store, the sealed layers) remove trees they make
   themselves.
 - **Compare by `st_dev` and the path below the mount point.** `st_dev`

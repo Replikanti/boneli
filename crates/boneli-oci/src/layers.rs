@@ -801,11 +801,37 @@ fn kernel_lacks_time_namespaces(ns: &Path) -> bool {
         && fs::symlink_metadata(ns.join("time")).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
 }
 
-/// Removes a temporary tree whose directories may have any final mode.
-/// Best effort; the store removes what is left of dead processes when it
-/// opens.
-fn remove_tree(path: &Path) {
-    let _ = boneli_private_dir::remove_tree(path);
+/// Removes `path`, a tree or a file under a name the cache never lists,
+/// whose directories may have any final mode. Best effort: what stays is
+/// an owned name, which a later sweep removes once its owner is gone.
+///
+/// It never crosses a mount (ADR-110, D7): every directory it enters,
+/// `path` included, must be on the mount of the directory `path` lies in.
+/// A store makes no mount, so one below a tree is someone else's, such as a
+/// bind mount of another store, and what it shows is not this store's to
+/// delete. The removal ends there, and what went before stays removed. The
+/// mount id tells, not `st_dev`, which a bind mount of the same file system
+/// shares.
+pub(crate) fn remove_tree(path: &Path) {
+    let _ = remove_on_one_mount(path);
+}
+
+fn remove_on_one_mount(path: &Path) -> io::Result<()> {
+    let mount = |at: &Path| {
+        boneli_sys::fs::mount_id(at).map_err(|e| io::Error::other(format!("{}: {e}", at.display())))
+    };
+    let on = mount(path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let enter = |at: &Path| {
+        if mount(at)? == on {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "{}: another mount is there",
+                at.display()
+            )))
+        }
+    };
+    boneli_private_dir::remove_tree_where(path, &enter).map(|_| ())
 }
 
 #[cfg(test)]

@@ -54,7 +54,8 @@ is resolved and checked where it points.
 
 ```text
 <trust dir>/
-  trusted_root.json   the file the verifier reads (#32 points it here)
+  trusted_root.json   the file the verifier reads: a trust of the image
+                      policy with `root = "sigstore"` (docs/cli.md)
   tuf/
     root.json         the newest verified root, as fetched
     timestamp.json    the last verified timestamp, as fetched
@@ -158,10 +159,11 @@ in different bytes: the TUF file is pretty-printed (31,645 bytes on
 same output for both. Keep the file apart from the public-good
 `trusted_root.json`: each trust names its own root.
 
-**The opt-in.** Until the runner's policy file has a key for it (#32,
-#33), the opt-in is the library call `Trust::with_no_log()` on a trust
-over this root, after certificate claims (`with_certificate_claims`,
-ADR-034) that bind the source repository. It is refused when the root
+**The opt-in** is `no_log = true` on a trust with `root = "github"` in
+`[[images.signatures.trusts]]` ([`cli.md`](cli.md), "The image policy";
+ADR-110), beside a `certificate_claims` table (ADR-034) that binds the
+source repository; the library call under it is `Trust::with_no_log()`.
+It is refused when the root
 lists any log, when the root has no timestamp authority, when an
 identity's SAN prefix does not name at least an owner
 (`https://github.com/<owner>/`), and when the certificate claims do not
@@ -175,10 +177,11 @@ calling your `release.yml` gets a leaf with your workflow in the SAN and
 its own repository in the Source Repository URI (1.12) and ID (1.15).
 The root is shared by every private repository on GitHub, and with no
 log nobody would ever see such a signature, so the opt-in needs one of:
-an exact 1.12 rule (`ClaimMatch::Exact("https://github.com/<owner>/<repo>")`),
+an exact 1.12 rule
+(`certificate_claims.repository = "https://github.com/<owner>/<repo>"`),
 a 1.12 prefix that names at least an owner
-(`https://github.com/<owner>/`), or the repository ID
-(`with_repository_id`, 1.15). Prefer the ID: a repository name can be
+(`repository_prefix = "https://github.com/<owner>/"`), or the repository
+ID (`repository_id`, 1.15). Prefer the ID: a repository name can be
 renamed or registered again by someone else, and the numeric ID never
 moves to another repository. Since certificate claims refuse keys, a
 no-log trust holds no keys.
@@ -217,8 +220,9 @@ directory with its own `lock`, `tuf/` and `tuf/pin`:
   github/     trust directory for tuf-repo.github.com (pin: GitHub's v3)
 ```
 
-Each trust in the verifier's configuration (#32) names its own
-`trusted_root.json`. Two rules keep a refresh of one root out of the
+Each keyless trust of the image policy names one of the two with its key
+`root`, and `boneli` reads `<trust base>/<root>/trusted_root.json`
+(ADR-110 D6). Two rules keep a refresh of one root out of the
 other's directory:
 
 - **One directory per pin.** A directory belongs to the pin in its

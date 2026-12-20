@@ -150,7 +150,7 @@ pub(crate) fn argv_exposure(mounts: &[Mount]) -> Option<String> {
 /// one can wait as well as a read; a walk through a stacking one above the
 /// dump's own file system is not refused (an overlay at `/` on ostree and
 /// composefs hosts).
-pub(crate) const REFUSED: [(u64, &[&str], &str, bool); 27] = boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS;
+pub(crate) const REFUSED: [(u64, &[&str], &str, bool); 28] = boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS;
 
 /// Which refused file system the `f_type` `magic` is, if any.
 pub(crate) fn refused_magic(magic: u64) -> Option<&'static str> {
@@ -427,6 +427,7 @@ mod tests {
             (b"pvfs2", "OrangeFS", false),
             (b"vboxsf", "VirtualBox shared folders (vboxsf)", false),
             (b"aufs", "aufs, a stacking file system", true),
+            (b"shiftfs", "shiftfs, a stacking file system", true),
         ] {
             assert_eq!(
                 refused_name(name),
@@ -456,8 +457,9 @@ mod tests {
         }
     }
 
-    /// The list is exactly ADR-059 D5's 27 magics: ADR-056's 15 and the 12
-    /// it adds, as literals, so dropping or changing one entry fails.
+    /// The list is exactly ADR-059 D5's 27 magics, ADR-056's 15 and the 12
+    /// it adds, and ADR-110 D8's shiftfs, as literals, so dropping or
+    /// changing one entry fails.
     #[test]
     fn refused_list_is_derived() {
         let got: std::collections::BTreeSet<u64> = REFUSED.iter().map(|r| r.0).collect();
@@ -493,13 +495,21 @@ mod tests {
             0xBACB_ACBC, // vmhgfs
             0x2003_0528, // OrangeFS
         ];
-        let want: std::collections::BTreeSet<u64> =
-            adr_056.iter().chain(adr_058.iter()).copied().collect();
-        assert_eq!(want.len(), 27);
+        // shiftfs: SHIFTFS_MAGIC, "jejb" in ASCII, in the uapi magic.h of
+        // Ubuntu's kernels, which carried it as a patch.
+        let adr_110 = [u64::from(u32::from_be_bytes(*b"jejb"))];
+        let want: std::collections::BTreeSet<u64> = adr_056
+            .iter()
+            .chain(adr_058.iter())
+            .chain(adr_110.iter())
+            .copied()
+            .collect();
+        assert_eq!(want.len(), 28);
         assert_eq!(got, want);
-        // aufs stacks, as overlayfs and eCryptfs do; no other new entry.
+        // aufs and shiftfs stack, as overlayfs and eCryptfs do; no other
+        // later entry.
         let stacking: Vec<u64> = REFUSED.iter().filter(|r| r.3).map(|r| r.0).collect();
-        assert_eq!(stacking, [0x794C_7630, 0xF15F, 0x6175_6673]);
+        assert_eq!(stacking, [0x794C_7630, 0xF15F, 0x6175_6673, 0x6A65_6A62]);
     }
 
     /// A refused mount at the path or above it is found, on whole

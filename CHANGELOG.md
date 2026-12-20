@@ -3532,6 +3532,21 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   300 recent Cal.diy fix commits: 29 inconclusive, from 15; the 14 new
   ones all change the root `yarn.lock`, which the patch policy refuses
   first, and the other 285 are unchanged.
+- The image policy of `boneli` (ADR-110, accepted, #32 part 6):
+  `[images]` takes the registries an image may come from with their token
+  and redirect hosts, `default_registry`, and `[images.signatures]` with a
+  default, rules per registry, repository or prefix, and named trusts of
+  public keys or of keyless identities under Sigstore's or GitHub's
+  trusted root, with SLSA claims, certificate claims and the no-log
+  opt-in. Every value goes through the constructors of `boneli-oci` and
+  `boneli-sigstore`, whose refusals name the key. A rule that cannot be
+  built, a trust nobody uses, a missing key file and a missing
+  `trusted_root.json` end the command with 2 before anything is made.
+  Without the keys `boneli` pulls as before. Every pull of `boneli run`
+  and the store `boneli check` opens are under the policy, and each start
+  logs it as `images.policy`.
+- `boneli-oci`: `Registry::shares_a_host`, whether an image name could mean
+  either of two registries (ADR-110 D3).
 
 ### Changed
 
@@ -4191,6 +4206,13 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `UnhandledShape::FileCase`), and `node_fixture_end_to_end` runs the P2
   file's single command in the pinned `node:22`. The live acceptance is
   part 9 now.
+- `boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS` has `shiftfs`, its 28th type
+  (ADR-110 D8). Playbooks on it are refused, also where it shows the type
+  of the file system below it: the playbook check now compares the name
+  of the mount in `/proc/self/mountinfo` too. `boneli-data-postgres`
+  refuses a registered dump that lies on a shiftfs mount, such as the root
+  of an old LXD container; one on a local file system mounted below it
+  loads as before.
 
 ### Fixed
 
@@ -4813,3 +4835,8 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   their data, not run), and 1 is refused as data-only. An expectation in a code file
   the fix changes or adds, and one moved to the fix's own output, stay
   open (ADR-108 D7).
+- `boneli-oci` removes no tree across a mount (ADR-110 D7): the sweep of a
+  dead process's `.tmp-` names, the removal after an eviction and that of
+  a staged layer stop at a directory on another mount, so a directory
+  bound below such a tree keeps its files. The host test
+  `host::the_sweep_crosses_no_mount` lost them before.

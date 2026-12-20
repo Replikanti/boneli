@@ -357,7 +357,7 @@ impl Doomed {
     /// never lists.
     pub(crate) fn remove(self) {
         for tree in &self.0 {
-            let _ = boneli_private_dir::remove_tree(tree);
+            layers::remove_tree(tree);
             reached(Step::Removed);
         }
     }
@@ -719,7 +719,8 @@ fn trim_locked(
 /// by hand. An error is another store's sweep that removed it first, or a
 /// tree that cannot be removed by path (one deeper than `PATH_MAX` under
 /// this root's path, left by a process that reached the root through a
-/// shorter one).
+/// shorter one), or one with a mount below it, which no removal crosses
+/// (ADR-110, D7).
 pub(crate) fn sweep(root: &Path, judge: &Judge) -> Result<(), Error> {
     let dirs = [
         root.join("blobs").join("sha256"),
@@ -807,10 +808,11 @@ fn take_over(names: &[PathBuf], dirs: &[PathBuf]) -> (Vec<PathBuf>, bool) {
     (taken, all)
 }
 
-/// Removes every path in `names`, each one tried even after a failure.
+/// Removes every path in `names`, each one tried even after a failure and
+/// none across a mount ([`layers::remove_tree`]).
 fn remove_all(names: &[PathBuf]) {
     for name in names {
-        let _ = boneli_private_dir::remove_tree(name);
+        layers::remove_tree(name);
     }
 }
 

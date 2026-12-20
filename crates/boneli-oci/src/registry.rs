@@ -231,6 +231,16 @@ impl Registry {
         }
     }
 
+    /// Whether an image name could mean either of the two: one's name or
+    /// API host, its port aside, is the other's. [`select`] takes the first
+    /// that serves a host, so a signature rule on the name of the second
+    /// would not be asked of such an image.
+    pub fn shares_a_host(&self, other: &Registry) -> bool {
+        [&self.name, &self.api.0]
+            .into_iter()
+            .any(|host| *host == other.name || *host == other.api.0)
+    }
+
     fn is_api(&self, url: &Url) -> bool {
         url.host == self.api.0 && url.port == self.api.1
     }
