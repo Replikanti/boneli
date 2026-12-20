@@ -3,12 +3,16 @@
 A release is a `vX.Y.Z` git tag on a commit in `main`. Pushing the tag runs
 [`.github/workflows/release.yml`](../.github/workflows/release.yml), which
 tests the workspace, builds the packages listed in
-[`tools/release-packages`](../tools/release-packages) for Linux x86_64 and
-aarch64, and publishes one archive per architecture with a SHA-256 sidecar
-as a GitHub Release, with the matching [`CHANGELOG.md`](../CHANGELOG.md)
-section as release notes. Nothing is published to crates.io
-(`publish = false`). Decisions and their reasons:
-[ADR-019](adr/019-release-process-and-third-party-notices.md).
+[`tools/release-packages`](../tools/release-packages) (the CLI `boneli` and
+`boneli-egress`) for Linux x86_64 and aarch64 against glibc, and those in
+[`tools/release-packages-musl`](../tools/release-packages-musl) (the shim
+`boneli-shim`) as static musl binaries, and publishes four archives, one
+per architecture and libc, each with a SHA-256 sidecar, as a GitHub
+Release, with the matching [`CHANGELOG.md`](../CHANGELOG.md) section as
+release notes. Nothing is published to crates.io (`publish = false`).
+Decisions and their reasons:
+[ADR-019](adr/019-release-process-and-third-party-notices.md) and
+[ADR-111](adr/111-the-cli-and-the-static-shim-ship.md).
 
 ## Versioning
 
@@ -36,18 +40,20 @@ patch. The single source of truth is `[workspace.package] version` in
    immediately: `git tag vX.Y.Z <merge-sha> && git push origin vX.Y.Z`. A
    merge without the tag is not a release.
 3. **Verify.** The release holds, for `<arch>` in `x86_64` and `aarch64`,
-   `boneli-vX.Y.Z-linux-<arch>.tar.gz` and its `.sha256`. Download them and
-   run `sha256sum -c boneli-vX.Y.Z-linux-<arch>.tar.gz.sha256`; then
-   `tar -tzf` lists exactly the directory `boneli-vX.Y.Z-linux-<arch>/` with
-   the binaries, `LICENSE` and `THIRD-PARTY-NOTICES.txt`.
+   `boneli-vX.Y.Z-linux-<arch>.tar.gz` (glibc: `boneli`, `boneli-egress`)
+   and `boneli-vX.Y.Z-linux-<arch>-musl.tar.gz` (static: `boneli-shim`),
+   each with its `.sha256`. Download them and run `sha256sum -c` on each
+   sidecar; then `tar -tzf` lists exactly one directory named like the
+   archive with the binaries, `LICENSE` and `THIRD-PARTY-NOTICES.txt`.
 
 ## What the workflow checks
 
 Before building anything, on tag pushes, `tools/release-check.sh`: the tag
 is exactly `v` + the workspace version, the tagged commit is an ancestor of
 `origin/main`, `CHANGELOG.md` has a non-empty section for it (no release with
-an empty body), and every package in `tools/release-packages` is a member
-with a binary target and not one of the test or tool roots
+an empty body), and every package in `tools/release-packages` and
+`tools/release-packages-musl` is a member with a binary target and not one
+of the test or tool roots
 (`boneli-replay-check`, `boneli-acceptance`, `boneli-arch-check`). Then, on
 each architecture, `cargo test --workspace --locked`, a `--locked` release
 build of the listed packages (a drifting `Cargo.lock` fails the release),
@@ -56,8 +62,16 @@ hold the Rust standard library's notices from the toolchain, then every
 license, copyright, copying and notice file of every bundled crate,
 nested ones included; the step fails when the toolchain lacks its notices
 or a bundled crate ships no license file at its top level, and nothing is
-packaged then. `publish` runs only for a tag push and only when both
-architectures built, and it is the one job with a write token. It requires
+packaged then. The musl job (`build-musl`) builds the musl list for
+`<arch>-unknown-linux-musl` on the same runners, runs
+`binary::shim_binary_is_static` on every binary of it (no program
+interpreter, no shared library, the runner's machine) and only then
+writes the notices and the archive. Its notices also carry musl's
+`COPYRIGHT`, vendored as `tools/licenses/musl-<version>-COPYRIGHT` and
+pinned by SHA-256 in `tools/third-party-notices.sh`; the step fails when
+the file is not the pinned one or when the toolchain's self-contained
+`libc.a` is another musl version. `publish` runs only for a tag push and
+only when all four legs built, and it is the one job with a write token. It requires
 that the tag still points at the commit the run built, before and after
 creating the release.
 
@@ -67,23 +81,28 @@ tools/test-release.sh` tests all of the tooling; CI runs it in `check`.
 
 ## Platform floor
 
-Linux on x86_64 or aarch64 with glibc 2.35 or newer: the binaries are built
+The glibc archives (the CLI and the egress) need Linux on x86_64 or
+aarch64 with glibc 2.35 or newer: the binaries are built
 natively on Ubuntu 22.04, and a binary needs at least the glibc of its
 builder. The sandbox runtime needs Linux 6.1 (ADR-044), so the hosts that
 can run it mostly have this glibc (Ubuntu 22.04 has 2.35, Debian 12
 has 2.36). Hosts on an older glibc build from source; Amazon Linux 2023
 is one of them: its kernel is 6.1 or newer, its glibc 2.34 (ADR-044).
+The musl archive (the shim) is static and needs no C library on the host;
+it runs inside the sandboxes.
 
 ## Dry run
 
 A pull request that changes the release files, and
 `Actions > Release > Run workflow` (or `gh workflow run release.yml`), build
 and test exactly like a tag push and upload the archives as the artifacts
-`dist-x86_64` and `dist-aarch64` (named `boneli-dev-<sha>-linux-<arch>`),
-but never publish, also when dispatched on a tag ref (the tag guard runs
-then). A dispatch on `main` also rehearses the publish path: it creates a
-draft release with the archives, checks its asset list and checksums, and
-deletes it again, also when a step before failed. GitHub creates a draft's
+`dist-<arch>` and `dist-<arch>-musl` (named
+`boneli-dev-<sha>-linux-<arch>[-musl]`), but never publish, also when
+dispatched on a tag ref (the tag guard runs then). A dispatch on a branch
+(`gh workflow run release.yml --ref <branch>`) also rehearses the publish
+path: it creates a draft release with the archives, holds its asset list
+to the four archives and four sidecars publish requires, checks the
+checksums, and deletes it again, also when a step before failed. GitHub creates a draft's
 tag only on publishing, so no tag appears. Use it after changing the
 workflow or the toolchain, before cutting a tag.
 
@@ -102,11 +121,29 @@ patch version instead.
 
 ## A new binary
 
-Add its package to `tools/release-packages` in the PR that makes it
-shippable (the runner, #33, and the CLI, #32). `tools/release-check.sh
---packages` refuses a package that is not a member, has no binary target or
-is a test or tool root. The notices follow from the dependency graph. A
-crate without a license file turns `check` red on every PR when it sits
-under `boneli-https` or `boneli-egress` (`tools/test-release.sh` runs the
-notices over both), and the release dry run red for any listed package: the
-PR that edits `tools/release-packages` runs it.
+Add its package to `tools/release-packages` (a glibc archive) or to
+`tools/release-packages-musl` (a static musl archive) in the PR that makes
+it shippable (the runner, #33). `tools/release-check.sh` refuses, in every
+mode, a package of either list that is not a member, has no binary target
+or is a test or tool root, and either list when it is empty. A binary of
+the musl list must pass the static check; one that links C code needs a C
+toolchain the runners lack and a notices rule for it (ADR-111).
+
+The notices follow from the dependency graph. A crate without a license
+file turns `check` red on every PR when it sits under `boneli-https` or
+under a package of either list (`tools/test-release.sh` runs the notices
+over them), and the release dry run red as well: the PR that edits either
+list runs it.
+
+## A new musl
+
+The musl in the musl archives is the one the release toolchain's
+self-contained `libc.a` was built from, and the notices carry that
+version's `COPYRIGHT`. When a Rust release moves to another musl, the
+notices step and the `check` job's `notices_real_graph_shim_musl` fail and
+name the version the toolchain has. Take that version's `COPYRIGHT` from
+the musl release tarball (`https://musl.libc.org/releases/`), commit it as
+`tools/licenses/musl-<version>-COPYRIGHT` in place of the old one, and set
+`musl_version` and `musl_sha256` in `tools/third-party-notices.sh`; the
+tests read the version from there. Record in the PR where the version came
+from (ADR-111, D3).

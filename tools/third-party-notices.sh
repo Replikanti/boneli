@@ -1,6 +1,6 @@
 #!/bin/sh
 # Writes the third-party notices of a release archive to stdout (#22,
-# ADR-019). Usage:
+# ADR-019, ADR-111). Usage:
 #
 #   tools/third-party-notices.sh <target-triple> <package>...
 #
@@ -18,12 +18,14 @@
 # locale, so it does not depend on tree order or locale. A section for the
 # Rust standard library comes first (see below); it fails the same way when
 # the toolchain does not ship its notices.
+# For a *-linux-musl target a section for musl libc follows it, with
+# musl's COPYRIGHT as vendored in tools/licenses/ (see below, ADR-111).
 #
 # NOTICES_CRATES (a file of `cargo tree --format '{p}'` output),
 # NOTICES_METADATA (a file of `cargo metadata` JSON) and NOTICES_SYSROOT
 # (a toolchain root) replace the cargo and rustc calls;
 # tools/test-release.sh feeds fixtures through them. POSIX sh, dash-safe;
-# needs cargo, rustc and jq.
+# needs cargo, rustc and jq, and for a musl target sha256sum and ar.
 set -eu
 export LC_ALL=C
 
@@ -181,21 +183,77 @@ fi
   emit "$sysroot" < "$tmp/std-files"
 } > "$tmp/std"
 
+# A static musl binary also holds musl libc: the target's self-contained
+# libc.a of the toolchain is linked into it (ADR-050 D8, ADR-111 D3). The
+# toolchain's COPYRIGHT-library.html names musl only as the source of some
+# libm code, so musl's own COPYRIGHT goes in, as vendored in
+# tools/licenses/ and pinned below by SHA-256. Fail closed: the file
+# missing, a symlink or not the pinned bytes; a toolchain whose libc.a
+# carries another musl version than the file's (its version.lo holds the
+# string musl's src/internal/version.c compiles in), or none; a musl target
+# other than *-linux-musl. A glibc target reads none of it.
+musl_version=1.2.5
+musl_sha256=f9bc4423732350eb0b3f7ed7e91d530298476f8fec0c6c427a1c04ade22655af
+musl_file=tools/licenses/musl-$musl_version-COPYRIGHT
+: > "$tmp/musl"
+case $target in
+  *-linux-musl)
+    f="$root/$musl_file"
+    if [ ! -f "$f" ] || [ -L "$f" ]; then
+      printf 'musl %s: %s is missing or not a regular file\n' "$musl_version" "$musl_file" >> "$tmp/missing"
+    elif [ "$(sha256sum < "$f" | cut -d ' ' -f 1)" != "$musl_sha256" ]; then
+      printf 'musl %s: %s is not the pinned file (SHA-256 %s)\n' "$musl_version" "$musl_file" "$musl_sha256" >> "$tmp/missing"
+    fi
+    libc="$sysroot/lib/rustlib/$target/lib/self-contained/libc.a"
+    if [ ! -f "$libc" ]; then
+      printf 'musl %s: no self-contained libc.a in the toolchain at %s\n' "$musl_version" "$libc" >> "$tmp/missing"
+    else
+      # Every printable run that is a whole version number; the compiler's
+      # own version in the object's comment is not a whole run.
+      have=$( (ar p "$libc" version.lo || true) | tr -c '[:print:]' '\n' \
+        | grep -xE '[0-9]+\.[0-9]+\.[0-9]+' | sort -u | tr '\n' ' ')
+      [ "$have" = "$musl_version " ] \
+        || printf 'musl %s: the toolchain'"'"'s libc.a at %s holds musl version(s) "%s", not %s; vendor its COPYRIGHT (ADR-111)\n' \
+          "$musl_version" "$libc" "${have% }" "$musl_version" >> "$tmp/missing"
+    fi
+    {
+      printf '%s\nmusl %s\nLicense: MIT\nRepository: https://git.musl-libc.org/cgit/musl\n%s\n\n' \
+        "$sep" "$musl_version" "$sep"
+      printf 'musl libc, linked statically from the self-contained libc.a of\n%s for %s. Its COPYRIGHT file, reproduced verbatim.\n\n' \
+        "$rustc_version" "$target"
+      printf '==> COPYRIGHT <==\n'
+      cat "$f" 2> /dev/null || true
+      printf '\n'
+    } > "$tmp/musl"
+    ;;
+  *musl*)
+    printf '%s: a musl target without a rule for its libc notices (ADR-111)\n' "$target" >> "$tmp/missing"
+    ;;
+esac
+
 if [ -s "$tmp/missing" ]; then
   sed 's/^/third-party-notices: /' "$tmp/missing" >&2
   echo "third-party-notices: no notices written; every bundled crate must ship its license text" >&2
   exit 1
 fi
 
+contains="the Rust
+standard library and the third-party crates listed below"
+also="."
+if [ -s "$tmp/musl" ]; then
+  contains="the Rust
+standard library, musl libc and the third-party crates listed below"
+  also="; for musl libc, its
+COPYRIGHT file."
+fi
 cat <<EOF
 THIRD-PARTY NOTICES
 
 The binaries in this archive are boneli (https://github.com/Replikanti/boneli),
-licensed under the Apache License 2.0 (see LICENSE). They contain the Rust
-standard library and the third-party crates listed below. For each crate,
+licensed under the Apache License 2.0 (see LICENSE). They contain ${contains}. For each crate,
 its license, copyright, copying and notice files, at any depth of its
 published source, are reproduced verbatim; for the standard library, the
-notices its toolchain ships.
+notices its toolchain ships${also}
 
 Target: ${target}
 Packages: ${packages}
@@ -203,4 +261,5 @@ Third-party crates: ${count}
 
 EOF
 cat "$tmp/std"
+cat "$tmp/musl"
 cat "$tmp/body"

@@ -3582,6 +3582,20 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `run_bench_scoring_inputs_pass_the_real_verifier` in
   `boneli-verifier-replica`. `docs/bench.md` says what a round does,
   counts and prints.
+- The release ships the CLI and the shim (ADR-111, #32 part 7):
+  `tools/release-packages` gains `boneli-cli` (binary `boneli`), and the
+  new `tools/release-packages-musl` lists `boneli-shim`, which a release
+  builds per architecture as a static musl binary in
+  `boneli-<tag>-linux-<arch>-musl.tar.gz`, next to the glibc archive.
+  `tools/release-check.sh` holds both lists to the same rules in every
+  mode (`--musl-packages`, `--musl-bins`). Every binary of a musl archive
+  passes `binary::shim_binary_is_static` before it is packaged. Its
+  `THIRD-PARTY-NOTICES.txt` carries musl's `COPYRIGHT`, vendored as
+  `tools/licenses/musl-1.2.5-COPYRIGHT` and pinned by SHA-256; the
+  notices fail closed on another file or when the toolchain's
+  self-contained `libc.a` is another musl version. Publishing waits for
+  all four archives, and a dispatch on any branch, not only `main`,
+  rehearses the publish path with a draft release.
 
 ### Changed
 

@@ -1,0 +1,6 @@
+# Packages a release ships as static musl binaries, one archive per
+# architecture next to the glibc one (ADR-111): the same rules as
+# tools/release-packages (tools/release-check.sh, docs/release.md), and
+# every binary passes the static check before it is packaged. The shim runs
+# inside the sandboxes, where no host glibc is (ADR-050, D8).
+boneli-shim
