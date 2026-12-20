@@ -4157,16 +4157,16 @@
    "title": "replica(twenty): build-front-component-shared-dependencies flakes on arm64 (one sighting)",
    "epic": null,
    "order": 164,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "9d5873ef",
    "user": "ylohnitram",
    "machine": "df82df",
    "session": true,
    "dispatched": true,
    "parked": null,
-   "pr": null,
+   "pr": 401,
    "note": "scout NO-GO: one sighting (1/82 arm64, 0/83 x86_64); likely cause Twenty's 10 s esbuild limit; decision: note in twenty.toml and close, or wait",
-   "updated_at": "2026-12-20T19:41:02+00:00",
+   "updated_at": "2026-12-20T19:41:40+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4205,14 +4205,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T16:44:44+00:00",
-   "issue": 15,
-   "from": "implementing",
-   "to": "implementing",
-   "by": "dispatch",
-   "note": "its flow went on in a branch of its conversation: e7bfafcd → e187ff77"
-  },
   {
    "at": "2026-12-19T16:44:49+00:00",
    "issue": 32,
@@ -4604,6 +4596,14 @@
    "to": "implementing",
    "by": "9d5873ef",
    "note": null
+  },
+  {
+   "at": "2026-12-20T19:41:40+00:00",
+   "issue": 398,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "9d5873ef",
+   "note": null
   }
  ],
  "open": [
@@ -4641,7 +4641,7 @@
   398
  ],
  "xopen": [],
- "updated_at": "2026-12-20T19:41:02+00:00",
+ "updated_at": "2026-12-20T19:41:40+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
