@@ -363,14 +363,20 @@ layer is the follow-up of decision 4.
   1. Install scripts, prepare steps and the install's environment (D6).
   2. The workspace pattern matcher reads only literal segments and
      whole-segment `*`; a member under another pattern keeps its bun
-     lockfile counted, which can only make a fix inconclusive.
+     lockfile counted, which can only make a fix inconclusive (but for
+     the exception of limit 3).
   3. The bun member exception models bun's walk as bun 1.3.14 and 1.1.45
      behave on the layouts of the Record; a bun version that walks
      otherwise is not covered. Where the probe errs on the side of
      counting (an unreadable manifest above, which bun skips; a
      `package.json` link whose target is named or has no `workspaces`
      key, which bun follows and keeps the root), a fix can only become
-     inconclusive.
+     inconclusive, with one exception QA found: where a member's own
+     lockfile is the only record of the extended name, counting it makes
+     the name an external base, so the same layout without the link is
+     `Unreadable` and with it the scoped gap. A fix cannot add the link
+     or the lockfile (`ChangedByFix`), and the layout needs a root
+     lockfile without the name's entry, which a frozen install refuses.
   4. A held name declared `workspace:<range>` under npm: npm was not
      checked (D3); a lockfile that holds only the workspace link and a
      frozen `npm ci` keep it sound.
