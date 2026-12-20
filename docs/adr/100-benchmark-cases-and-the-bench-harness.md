@@ -1249,9 +1249,11 @@ Cal.diy-sized replica (D6). Two keep a flaky oracle at about 1 in 500
 per case for a build that is run once per case.
 
 **Where it proves less.** An oracle that checks the fix's form instead of
-the behavior (an exact new message text) refuses correct fixes, so it can
-only lower Fix. An oracle that tests another bug than the ticket's cannot
-be detected mechanically and likewise only lowers Fix. A test that fails
+the behavior (an exact new message text) refuses correct fixes worded
+otherwise, which then miss Fix, and passes a fix that gives the text
+whether or not it fixes the bug. An oracle that tests another bug than the
+ticket's cannot be detected mechanically; Fix then scores fixes of that
+bug, not of the ticket's. A test that fails
 for a reason other than the bug is refused only when that reason is not
 an assertion (R and C must fail on an assertion and agree case by case,
 ADR-065 D7). A dependency that carried the fix would let the oracle pass
@@ -1312,27 +1314,44 @@ fixed commit or to the base, or its fix did not apply to the base; the
 git port's `Failed` covers both a patch that does not apply and a
 failure of the host, so the kind names neither (the other variants of
 `GitError` name the runner's own commit, checkout or branch and are
-`call`). `test-path`: the applied test is not one new regular file on
-the fixed commit, as the change it made there shows, because the
-original fix has a file at or around its path; the verifier requires
-exactly one new file of a test, so the check cannot be made.
+`call`). `test-path`: the original fix leaves a file at, above or beneath
+the test's path, so the test cannot be one new regular file on the fixed
+commit, which the verifier requires of a test, and the check cannot be
+made. Git refuses to create a file there (`git apply --cached` answers
+`Failed`), so when the test does not apply to the fixed commit scoring
+places it on the base, where the run's gate placed it, and compares the
+path of the one new file it makes there with every file the original fix
+adds or changes, equal, above or beneath by whole components: a collision
+is `test-path`, any other `Failed` stays `apply`, and a test that cannot
+be placed on the base either, or is no one new file there, keeps the first
+failure's `apply`. A git that overwrote the file instead would apply the
+test, and the change it made there, no new file, gives `test-path` too.
+The kind comes from paths and the error's variant, never from its text;
+the lookup costs 2 git calls and changes no rate, since both kinds are
+unscorable.
 `oracle-path`: the agent's fix changes something at, above or beneath the
 oracle's path that is not the run's own test at exactly that path
 (another file there, the oracle's own bytes included, or a file above or
 beneath it): the oracle added on top would replace the agent's own work
 or be refused, so the fix cannot be judged with the oracle. Each kind is
-printed per metric (D10) and none is a hit, so it lowers its rate.
+printed per metric (D10) and none is a hit: it counts as a miss in its
+rate.
 
-The replacement of the run's own test can only lower a rate, never raise
-one: the gate judges the agent's fix with one file of the agent's taken
-away, so a fix that passes only with its own test file in place (one
-that reads it) misses, a wrong fix its own test accepts misses on the
-oracle, and a hit needs the oracle to pass on the agent's code with
-nothing of the agent's at that path. The replacement hands the gate
-nothing the agent wrote there: the scoring diff holds the oracle at that
-path, byte for byte. Before this rule such a fix was `oracle-path`, a miss whatever its
-code did; now it gets the mark the gate gives the fix with the oracle,
-the same input every other delivered fix is scored on.
+What the replacement of the run's own test guarantees: it never credits
+code that the oracle and the gate do not accept, and nothing the agent
+wrote at that path reaches the gates. The scoring diff holds the oracle
+at that path, byte for byte, so a fix that passes only with its own test
+file in place (one that reads it) misses, a wrong fix its own test
+accepts misses on the oracle, and a hit needs the oracle to pass on the
+agent's code. It does raise a rate against the rule it replaced: such a
+fix was `oracle-path` before, a miss whatever its code did, and now gets
+the mark the gate gives the fix with the oracle, the same input every
+other delivered fix is scored on (scenario `oracle-path-collision`). It
+can also score a fix higher than the same fix with its test elsewhere,
+where the agent's test stays beside the oracle and may disturb it
+(shared state, or two script files that declare one name and fail the
+typecheck); that is reasoning, not a run. Either way the mark is the
+gate's on the agent's code with the oracle.
 
 Every shape at the oracle's path has one outcome
 (`every_shape_at_the_oracle_path_has_one_outcome`):
@@ -1343,7 +1362,7 @@ Every shape at the oracle's path has one outcome
 | any other file (the oracle's own bytes or a copy of a test that lies elsewhere included), executable or not | `oracle-path` |
 | its own test, made executable by the fix | the run's fix gate requires the test unchanged, kind included: not delivered, a miss |
 | a symlink or a gitlink of the fix | the run's patch gate refuses a gitlink, and a symlink at a path it knows as a test's (ADR-013): not delivered, a miss; a symlink it lets pass is `oracle-path` |
-| a file above or beneath the path | `oracle-path` |
+| a file above or beneath the path, its own test there included | `oracle-path` |
 | a test that is no regular file, or a test patch of several files | the verifier refuses it on the base (ADR-065 D4), so the run ends `JobFailed` there: a miss of the reproduction and the fix |
 
 Scoring does not rest on those gates: it reads the logged test and
@@ -1351,19 +1370,18 @@ the fix's change there by the same rule (one new regular file; same path,
 kind and bytes), so such a shape would be `test-path` and `oracle-path`
 if a gate let it through (unit tests over every `EntryKind`).
 
-**What a mark can only lower.** A run is scored on what it reached. A job
+**What is never a hit.** A run is scored on what it reached. A job
 failure (`RunEnd::JobFailed` with the event the run awaited) or an output
 the domain refused ends the run before later events, so the marks those
 events would have given are misses; a hit needs the events of a step
 that succeeded and a verifier check of what it wrote, and a failure
-appends neither, so a failure can never make a hit. `JobFailure` carries
+appends neither, so a failure is never a hit. `JobFailure` carries
 an origin only for the verifier's refusals of its inputs (ADR-087), so a
 failure on the runner's side (an agent API that is down) and the agent's
 own cannot be told apart from the run's end; both count as misses of the
-agent, so a rate is a lower bound when such ends occur, and the
-aggregate counts every end by kind so a reader sees how many there were.
-An `Unscorable` mark and an oracle that tests the fix's form (D7) lower a
-rate the same way. Nothing raises one but a hit.
+agent, and the aggregate counts every end by kind so a reader sees how
+many there were. An `Unscorable` mark counts as a miss the same way. Only
+a hit counts for a rate.
 
 **Contamination.** A probe record (`Probe`, D2) names a model, the day it
 was probed, the paths the model guessed and whether that was a hit; the
@@ -1485,7 +1503,9 @@ oracle's path or text, a truth label or a canary
 **The scoring inputs.** The verifier's preconditions decide what scoring
 hands it. `check_reproduction(fixed, test)` requires one new regular
 file; scoring applies the test on the fixed commit first and asks only
-when the change is exactly that (else `test-path`). `verify_fix(base,
+when the change is exactly that (else `test-path`, or `apply` when git
+refuses the test for anything but a file of the original fix at, above or
+beneath its path, D8). `verify_fix(base,
 diff, test)` requires the test in the diff, unchanged, and a change
 outside it; scoring adds the oracle to the agent's fix (replacing the
 run's own test when it sits at the oracle's path, D8) and hands the
@@ -1514,7 +1534,10 @@ calls, 3 evidence reads, 1 run log load and 2 verifier calls (the
 reproduction check only after the run's reproduction gate passed, the
 fix gate only after the run delivered; 2 of the git calls and 1 of the
 reads only when the fix holds a file at the oracle's path, to place the
-logged test on the base). On the replica verifier that is
+logged test on the base; 2 more git calls when git refuses the test on
+the fixed commit, to place it on the base, and then no reproduction
+check: the two never meet, since a case whose fix touches the oracle's
+path is not built). On the replica verifier that is
 one rig (one prepare of the replica), the run's own pods, and for
 scoring at most one more pod and one more fix gate, up to 2,425.5 s on a
 Cal.diy-sized replica (D6), derived, not measured. A case retried after
@@ -1786,14 +1809,18 @@ case are part 6's (D11).
 
 - Part 5 adds `RunBench` and the scoring of D8 to D10. Each rule,
   bound and order of `run_bench.rs`, `bench.rs` and the relaxed
-  `upstream_form` was switched off by hand, one at a time (75 breaks:
+  `upstream_form` was switched off by hand, one at a time (87 breaks:
   the cutoff tie, a round without a cutoff, the probe's model, the
   calibration's stamp and its four marks, the patch-limit split both
   ways, the retry and the void rule, the rig's close, the neutral key,
   the key's replacement, scoring from the stored log, the test-path and
-  oracle-path rules, the run's own test at the oracle's path (refused
+  oracle-path rules, the test-path lookup on the base for a test git
+  refuses (left out, only the exact path, any path, by text prefix, the
+  fix's removals counted, on the fixed tree instead of the base, by the
+  error's text, a failed placement named by its own error, every error
+  looked up), the run's own test at the oracle's path (refused
   again, taken from the diff instead of the log, without its path or
-  its entry compared), the span bounds, the verified filter, the
+  its entry compared, or taken as such above or beneath the path), the span bounds, the verified filter, the
   reproduction and fix marks, the nearest rank, the order of the
   exclusions, the name escape and its bound, the leakage scan before a
   run, a stale case, the oracle's, the decoy's and the questions
@@ -1807,15 +1834,19 @@ case are part 6's (D11).
   ends, set C and the cutoff, the order of the exclusions, the line and
   the byte limit, the key of a second try, the kinds and the number of
   files of a test and of a file at the oracle's path, several truth spans
-  and files, a CRLF truth line, and p90 at ten values). 68 failed at
-  least one test. The other seven change nothing observable and are kept
-  as they are: taking the first instead of the last of each of the five
-  events scoring reads from the log (the run state machine waits for each
-  once, so a log holds at most one), printing the questions control's
-  fixed question in `ControlAnswers`'s `Debug` instead of its count (it
-  is a constant and hides nothing), and handing that control the oracle's
-  test too (its triage asks and the run ends, so no agent job reads it).
-  The pull request's body lists each break with the tests it failed.
+  and files, a CRLF truth line, and p90 at ten values). 79 failed at
+  least one test, all 87 run again on the last commit. The other eight
+  change nothing observable and are kept as they are: taking the first
+  instead of the last of each of the five events scoring reads from the
+  log (the run state machine waits for each once, so a log holds at most
+  one), printing the questions control's fixed question in
+  `ControlAnswers`'s `Debug` instead of its count (it is a constant and
+  hides nothing), handing that control the oracle's test too (its
+  triage asks and the run ends, so no agent job reads it), and placing
+  the logged test on the fixed commit instead of the base where the fix
+  holds it at the oracle's path (`BuildCase` refuses a fix that touches
+  the oracle's path, so both trees hold the same there). The pull
+  request's body lists each break with the tests it failed.
 - Scoring costs, per case, at most one more pod (the reproduction check
   on the fixed commit) and one more fix gate than the run's own, a fix
   gate taking up to 2,425.5 s on a Cal.diy-sized replica (D6, D9,

@@ -3562,8 +3562,10 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the agent's test on the fixed commit and its fix with the oracle
   through the fix gate, the run's own test replaced by the oracle when
   it sits at the oracle's path (any other file there, above or beneath
-  is `oracle-path`), and a failed apply named `apply`, never
-  `test-path`. Control agents oracle, decoy and questions
+  is `oracle-path`), a test git refuses on the fixed commit named
+  `test-path` when the original fix leaves a file at, above or beneath
+  its path (compared on the base, by paths) and `apply` otherwise.
+  Control agents oracle, decoy and questions
   (`oracle_answers`, `decoy_answers`, `questions_answers`, the only
   makers of `ControlAnswers`, whose `Debug` prints counts);
   `RoundReport` with private fields read through `aggregate()` and

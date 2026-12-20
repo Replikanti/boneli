@@ -87,12 +87,13 @@ pub enum Unscorable {
     /// case repository or the verifier.
     Call,
     /// A patch of the run (its test or its fix) did not apply to the tree
-    /// scoring puts it on. The git port's `Failed` does not say whether the
-    /// patch or the host is at fault, so neither is named.
+    /// scoring puts it on, for a reason other than [`Unscorable::TestPath`]'s.
+    /// The git port's `Failed` does not say whether the patch or the host
+    /// is at fault, so neither is named.
     Apply,
-    /// The agent's reproduction test is no new file on the fixed tree (the
-    /// original fix holds a file at its path or beside it), as the change
-    /// the applied test makes shows.
+    /// The agent's reproduction test cannot be one new file on the fixed
+    /// tree: the original fix leaves a file at, above or beneath its path.
+    /// Read from paths: the test's on the base and the fix's.
     TestPath,
     /// The agent's fix holds a file at, above or beneath the oracle's path
     /// that is not the run's own reproduction test.

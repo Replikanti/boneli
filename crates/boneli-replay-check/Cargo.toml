@@ -22,6 +22,7 @@ boneli-app.workspace = true
 boneli-memory.workspace = true
 
 [dev-dependencies]
+boneli-git-cli.workspace = true
 # The file store's acceptance test (#4, ADR-012): `DebugTicket` on
 # `FsStore` with the corpus's job adapters, replayed after a restart. A
 # root may depend on an adapter; as a dev-dependency it stays out of the

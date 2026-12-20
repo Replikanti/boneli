@@ -216,6 +216,7 @@ version = "0.0.0"
 dependencies = [
  "boneli-app",
  "boneli-domain",
+ "boneli-git-cli",
  "boneli-memory",
  "boneli-store-fs",
 ]

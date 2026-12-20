@@ -2,13 +2,14 @@
 //! edge cases of #16 part 5, each on the in-memory adapters, and the
 //! fault matrix's invariants.
 
-use boneli_app::{CaseResult, FaultOrigin, RoundAgent, RoundReport, RunBenchError, Side};
+use boneli_app::{CaseResult, FaultOrigin, GitError, RoundAgent, RoundReport, RunBenchError, Side};
 use boneli_domain::{CaseScore, EventKind, Exclusion, Mark, PatchLimits, RunEnd, Unscorable};
 use boneli_memory::pack_diff;
+use boneli_replay_check::app::every_git_error;
 use boneli_replay_check::bench_app::{
     AGENT_TEST, AGENT_TEST_PATH, BenchCall, BenchFault, BenchFaultKind, BenchPlayed, BenchScenario,
-    LINK, Measured, NEEDS, RoundSpec, Tamper, WANTS, fault_base, fault_bases, fault_scenarios,
-    hand_written, measured, play, real_case_as, render, scenario,
+    LINK, Measured, NEEDS, RATE, RoundSpec, Tamper, WANTS, fault_base, fault_bases,
+    fault_scenarios, hand_written, measured, play, real_case_as, render, scenario,
 };
 use boneli_replay_check::case_app::{
     CORRECT, INJECTED, ORACLE, ORACLE_PATH, REAL, UPSTREAM, injected_case, real_case, tree_path,
@@ -124,23 +125,169 @@ fn reproduction_truth_table() {
     assert_eq!(s.fix, Mark::Hit, "the fix is scored on its own");
 }
 
+/// Each way the original fix can hold a file at, above or beneath the
+/// agent's test path: the name, the agent's test path, and the file the
+/// fix adds. The git of the corpus refuses to create the test there, as
+/// the git adapter does.
+const COLLISIONS: [(&str, &str, (&str, &str)); 4] = [
+    (
+        "other-bytes",
+        AGENT_TEST_PATH,
+        (AGENT_TEST_PATH, "// kept\n"),
+    ),
+    ("same-bytes", AGENT_TEST_PATH, (AGENT_TEST_PATH, AGENT_TEST)),
+    (
+        "beneath",
+        AGENT_TEST_PATH,
+        ("test/cart.test.js/kept.js", "// kept\n"),
+    ),
+    ("above", "spec/cart.test.js", ("spec", "// kept\n")),
+];
+
+/// A measured round of the agent with its test at `test`, where the
+/// original fix of [`REAL`] also adds the file `added`.
+fn fix_adds(name: &str, test: &str, added: (&str, &str)) -> BenchScenario {
+    let mut s = measured(name);
+    s.measured.test.0 = String::from(test);
+    s.cases[0].1.fix = Some(real_fix_with(&[added]));
+    s
+}
+
 #[test]
 fn reproduction_path_collision() {
-    // The original fix adds a file at the agent's test path, so the test
-    // is no new file on the fixed tree.
-    let mut collision = measured("test-path-collision");
-    collision.cases[0].1.fix = Some(real_fix_with(&[(AGENT_TEST_PATH, "// kept\n")]));
-    let played = play(&collision);
-    let report = only(&played);
-    let s = score(report, REAL);
+    // The original fix adds a file at, above or beneath the agent's test
+    // path, so git refuses to create the test on the fixed tree.
+    for (name, test, added) in COLLISIONS {
+        let played = play(&fix_adds(name, test, added));
+        let report = only(&played);
+        let s = score(report, REAL);
+        assert_eq!(
+            s.reproduction,
+            Mark::Unscorable(Unscorable::TestPath),
+            "{name}"
+        );
+        // The kind moves no other mark, and not the next case's.
+        assert_eq!((s.file, s.span, s.fix), (Mark::Hit, Mark::Hit, Mark::Hit));
+        assert_eq!(score(report, INJECTED).reproduction, Mark::Hit, "{name}");
+        let text = report.aggregate().render();
+        assert!(text.contains("\nreproduction 1 of 2\n"), "{text}");
+        assert!(
+            text.contains("unscorable reproduction test-path 1\n"),
+            "{text}"
+        );
+        assert!(text.contains("unscorable reproduction apply 0\n"), "{text}");
+    }
+    // A git that overwrites the file instead is read by the change it
+    // made: no new file. The corpus's git does so at a path that another
+    // case's source commit holds, such as this one.
+    let played = play(&fix_adds("overwritten", RATE.0, (RATE.0, "// kept\n")));
+    let s = score(only(&played), REAL);
     assert_eq!(s.reproduction, Mark::Unscorable(Unscorable::TestPath));
-    assert_eq!(score(report, INJECTED).reproduction, Mark::Hit);
-    assert!(
-        report
-            .aggregate()
-            .render()
-            .contains("unscorable reproduction test-path 1\n")
+    let applies = |p: &BenchPlayed| p.calls.iter().filter(|c| **c == BenchCall::Apply).count();
+    let refused = play(&fix_adds("refused", COLLISIONS[0].1, COLLISIONS[0].2));
+    assert_eq!(applies(&played) + 1, applies(&refused), "not refused");
+    // A file beside the test's path, its name the start of the test's
+    // path, is no collision.
+    for added in ["test/cart.test.jsx", "test/cart.test"] {
+        let played = play(&fix_adds("beside", AGENT_TEST_PATH, (added, "// kept\n")));
+        let s = score(only(&played), REAL);
+        assert_eq!(s.reproduction, Mark::Hit, "{added}");
+    }
+}
+
+#[test]
+fn a_collision_is_read_from_paths_and_never_hides_a_failed_placement() {
+    // A round over REAL alone, with these faults: the reproduction mark and
+    // the calls.
+    let faulted = |mut s: BenchScenario, faults: &[(BenchCall, usize, GitError)]| {
+        s.cases.truncate(1);
+        s.build.truncate(1);
+        s.faults = faults
+            .iter()
+            .map(|(call, occurrence, error)| BenchFault {
+                call: *call,
+                occurrence: *occurrence,
+                kind: BenchFaultKind::Git(error.clone()),
+            })
+            .collect();
+        let played = play(&s);
+        (score(only(&played), REAL).reproduction, played.calls)
+    };
+    let (_, test, added) = COLLISIONS[0];
+    let collision = || fix_adds("collision", test, added);
+    let count = |calls: &[BenchCall], call| calls.iter().filter(|c| **c == call).count();
+
+    let (mark, calls) = faulted(collision(), &[]);
+    assert_eq!(mark, Mark::Unscorable(Unscorable::TestPath));
+    let (control, plain) = faulted(measured("no-collision"), &[]);
+    assert_eq!(control, Mark::Hit);
+    // The collision costs one apply on the base and one reading of its
+    // change, and saves the reading on the fixed tree and the check.
+    assert_eq!(
+        count(&calls, BenchCall::Apply),
+        count(&plain, BenchCall::Apply) + 1
     );
+    assert_eq!(
+        count(&calls, BenchCall::PatchBetween),
+        count(&plain, BenchCall::PatchBetween)
+    );
+    assert_eq!(
+        count(&calls, BenchCall::CheckReproduction) + 1,
+        count(&plain, BenchCall::CheckReproduction)
+    );
+    // The applies in order: the run's fix, the test on the fixed tree, on
+    // the base, the fix for the oracle.
+    let applies = count(&calls, BenchCall::Apply);
+    let on_base = applies - 1;
+    let on_fixed = on_base - 1;
+    let failed = GitError::Failed {
+        detail: String::from("already exists in index"),
+    };
+
+    // No collision, and an error that says there is one: the text is not
+    // read.
+    let (mark, _) = faulted(
+        measured("no-collision"),
+        &[(BenchCall::Apply, on_fixed, failed.clone())],
+    );
+    assert_eq!(mark, Mark::Unscorable(Unscorable::Apply));
+
+    // A collision whose placement on the base fails too, at either call
+    // and in any way, keeps the first failure's kind.
+    let reading = {
+        let position = calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c == BenchCall::Apply)
+            .nth(on_base - 1)
+            .map(|(k, _)| k)
+            .expect("the apply on the base");
+        count(&calls[..position], BenchCall::PatchBetween) + 1
+    };
+    for (call, occurrence) in [
+        (BenchCall::Apply, on_base),
+        (BenchCall::PatchBetween, reading),
+    ] {
+        for error in every_git_error() {
+            let (mark, _) = faulted(collision(), &[(call, occurrence, error.clone())]);
+            assert_eq!(
+                mark,
+                Mark::Unscorable(Unscorable::Apply),
+                "{call:?} {error:?}"
+            );
+        }
+    }
+
+    // Another error of the first apply names the runner's own call, and
+    // nothing is placed on the base for it.
+    for error in every_git_error() {
+        if matches!(error, GitError::Failed { .. }) {
+            continue;
+        }
+        let (mark, calls) = faulted(collision(), &[(BenchCall::Apply, on_fixed, error)]);
+        assert_eq!(mark, Mark::Unscorable(Unscorable::Call));
+        assert_eq!(count(&calls, BenchCall::Apply), applies - 1);
+    }
 }
 
 #[test]
@@ -285,6 +432,22 @@ fn every_shape_at_the_oracle_path_has_one_outcome() {
             Measured {
                 test: (String::from("spec/a.test.js"), String::from(AGENT_TEST)),
                 extra: vec![(String::from("test"), String::from("// x\n"))],
+                ..Measured::good()
+            },
+            refused,
+        ),
+        (
+            "own-test-beneath",
+            Measured {
+                test: (format!("{ORACLE_PATH}/x.test.js"), String::from(AGENT_TEST)),
+                ..Measured::good()
+            },
+            refused,
+        ),
+        (
+            "own-test-above",
+            Measured {
+                test: (String::from("test"), String::from(AGENT_TEST)),
                 ..Measured::good()
             },
             refused,

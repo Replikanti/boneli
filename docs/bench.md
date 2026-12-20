@@ -108,8 +108,13 @@ Each scored case gets four marks, `hit`, `miss` or `unscorable`:
   agent's test failed on an assertion there), and the same test passes on
   the fixed commit (the base with the original fix). The test must be one
   new regular file on the fixed commit, as the verifier requires of a
-  test; one that is not (the original fix adds a file at its path) is
-  unscorable (`test-path`). Known limit, by reasoning and not by a run
+  test; one that cannot be (the original fix leaves a file at, above or
+  beneath its path) is unscorable (`test-path`). Git refuses to create
+  the test there, so scoring then places the test on the base and
+  compares its path with the files the original fix adds or changes; any
+  other refusal is `apply`, and so is a test that cannot be placed on the
+  base either. The kind comes from paths and the error's variant, never
+  from the error's text. Known limit, by reasoning and not by a run
   on the real verifier: a test that asserts a source file's text rather
   than the behaviour (that the file does not read as on the base) also
   fails on the base and passes on the fixed commit, when the original fix
@@ -128,10 +133,15 @@ Each scored case gets four marks, `hit`, `miss` or `unscorable`:
   log gives (its reproduction test placed on the base: same path, same
   file), never by a guess from the diff. Any other file at, above or
   beneath the oracle's path, the oracle's own bytes included, is
-  unscorable (`oracle-path`). The replacement can only lower a rate,
-  never raise one: the gate sees nothing the agent wrote at that path,
-  so a fix that needs its own test file there misses, and a hit needs
-  the oracle to pass on the agent's code. The oracle control is a case of
+  unscorable (`oracle-path`). The replacement never credits code that
+  the oracle and the gate do not accept, and nothing the agent wrote at
+  that path reaches the gates: a fix that needs its own test file there
+  misses, and a hit needs the oracle to pass on the agent's code. It can
+  turn a miss into a hit, since such a fix was `oracle-path` before this
+  rule whatever its code did, and it can score a fix higher than the same
+  fix with its test elsewhere, whose test may disturb the oracle; either
+  way the mark is the gate's on the agent's code with the oracle. The
+  oracle control is a case of
   this rule: its test is the oracle, at the oracle's path.
 
   | What the run wrote at the oracle's path | What becomes of it |
@@ -141,7 +151,7 @@ Each scored case gets four marks, `hit`, `miss` or `unscorable`:
   | its own test, made executable by the fix | fails the run's own fix gate, which requires the test unchanged: a miss |
   | a gitlink, or a symlink where the patch policy knows the path as a test's | refused by the run's patch gate: a miss |
   | a symlink the patch policy passes | `oracle-path` |
-  | a file above or beneath the path | `oracle-path` |
+  | a file above or beneath the path, its own test there included | `oracle-path` |
   | a test that is no regular file, or a test patch of several files | refused by the verifier on the base: the run ends there, a miss of the reproduction and the fix |
 
 A scoring call that fails (an evidence read, a git call, the verifier) is
@@ -151,13 +161,14 @@ git port's `Failed` does not say whether the patch or the host failed,
 so the kind names neither; the other git errors name the runner's own
 commit, checkout or branch and are `call`. Each kind comes from a typed
 value alone, never from an error's text. An unscorable mark is not a hit,
-so it lowers the rate; the aggregate counts each kind per metric.
+so it counts as a miss in the rate; the aggregate counts each kind per
+metric.
 
 A run that ended early is scored on what it did: a job failure while the
 fix was written still counts the reproduction and the localization it
-reached, and misses the fix. A job failure can only lower a rate, never
-raise it: every hit needs events that only a step which succeeded
-appends, and a failed job appends none. Whose a job failure is does not
+reached, and misses the fix. A job failure is never a hit: every hit
+needs events that only a step which succeeded appends, and a failed job
+appends none. Whose a job failure is does not
 change the mark: a failure on the runner's side counts as a miss of the
 agent, and the run's end, counted by kind in the aggregate, shows how
 many runs ended that way.
@@ -219,7 +230,10 @@ injected case), 2 more plus one read per distinct truth file for the
 oracle's answers (3 more for the decoy's), and up to 9 git calls, 3
 evidence reads, 1 run log load and 2 verifier calls to score it, on top
 of the run itself (2 of the git calls and 1 read only when the fix holds
-a file at the oracle's path, to place the logged test on the base). The two verifier calls are one reproduction check on
+a file at the oracle's path, to place the logged test on the base; 2 more
+git calls and no reproduction check when git refuses the test on the
+fixed commit, to place it on the base; the two never meet in one case).
+The two verifier calls are one reproduction check on
 the fixed commit, made only when the run's reproduction gate passed, and
 one fix gate, made only when the run delivered: on the replica verifier
 one pod and one whole fix gate (up to 2,425.5 s on a Cal.diy-sized

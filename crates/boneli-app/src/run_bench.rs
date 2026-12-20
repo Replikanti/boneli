@@ -906,7 +906,10 @@ impl RunBench<'_> {
     }
 
     /// The agent's test on the fixed tree: it must be one new regular file
-    /// there, as the verifier requires of a test, else `TestPath`.
+    /// there, as the verifier requires of a test, else `TestPath`. The git
+    /// adapter refuses to create a file where the original fix holds one
+    /// at, above or beneath the path, so a refused test is looked up by its
+    /// path ([`Self::refused_test`]).
     fn reproduction_on_fixed(
         &self,
         rig: &dyn CaseRig,
@@ -914,12 +917,27 @@ impl RunBench<'_> {
         prepared: &Prepared,
         test: &[u8],
     ) -> Result<TestStatus, Unscorable> {
-        if self.new_file(&prepared.fixed, test)?.is_none() {
-            return Err(Unscorable::TestPath);
+        match self.new_file(&prepared.fixed, test) {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(Unscorable::TestPath),
+            Err(Unscorable::Apply) => return Err(self.refused_test(prepared, test)),
+            Err(other) => return Err(other),
         }
         rig.verifier()
             .check_reproduction(&built.fixed, test)
             .map_err(|_| Unscorable::Call)
+    }
+
+    /// The kind of a test that git did not apply to the fixed tree:
+    /// `TestPath` when the one new file it is on the base lies at, above or
+    /// beneath a file the original fix leaves, else `Apply`. A test that
+    /// cannot be placed on the base either, or is no one new file there,
+    /// gives no path to compare, so the first failure's `Apply` stands.
+    fn refused_test(&self, prepared: &Prepared, test: &[u8]) -> Unscorable {
+        match self.new_file(&prepared.base, test) {
+            Ok(Some((path, _))) if meets(&prepared.fix, &path) => Unscorable::TestPath,
+            _ => Unscorable::Apply,
+        }
     }
 
     /// The one new regular file, its path and entry, that `patch` makes on
@@ -1008,6 +1026,15 @@ fn added_file(patch: &Patch) -> Option<(String, Entry)> {
     }
 }
 
+/// Whether `patch` leaves a file at, above or beneath `path`: one it adds
+/// or changes, not one it removes.
+fn meets(patch: &Patch, path: &str) -> bool {
+    patch
+        .changes
+        .iter()
+        .any(|c| c.after.is_some() && overlaps(&c.path, path))
+}
+
 /// Whether `change`, at the oracle's path, is the run's own test `own`:
 /// the same path and the same entry, its kind included.
 fn is_own_test(change: &Change, own: Option<&(String, Entry)>) -> bool {
@@ -1017,7 +1044,9 @@ fn is_own_test(change: &Change, own: Option<&(String, Entry)>) -> bool {
 /// The unscorable kind of a failed `Git::apply` of a run's patch, from the
 /// error's variant alone (ADR-100, D8): `Failed` can be the patch's or the
 /// host's, so it is `Apply`; the others name a commit, a checkout or a
-/// branch of the runner's own calls, so they are `Call`.
+/// branch of the runner's own calls, so they are `Call`. A reproduction
+/// test's `Failed` on the fixed tree is then looked up by its path
+/// (`RunBench::refused_test`).
 fn apply_failure(error: GitError) -> Unscorable {
     match error {
         GitError::Failed { .. } => Unscorable::Apply,
@@ -1192,6 +1221,37 @@ mod tests {
         let elsewhere = (String::from("test/b.js"), entry(EntryKind::File, "t"));
         let there = change(path, None, Some(entry(EntryKind::File, "t")));
         assert!(!is_own_test(&there, Some(&elsewhere)), "a copy of the test");
+    }
+
+    /// A file the original fix leaves meets a test's path by whole
+    /// components: at, above or beneath it. A file it removes is not there
+    /// to meet (ADR-100, D8).
+    #[test]
+    fn a_fix_meets_a_path_by_the_files_it_leaves() {
+        let test = "test/cart.test.js";
+        let file = || Some(entry(EntryKind::File, "x"));
+        let patch = |changes| Patch {
+            changes,
+            base_links: Vec::new(),
+        };
+        for (path, expected) in [
+            (test, true),
+            ("test", true),
+            ("test/cart.test.js/a.js", true),
+            ("test/cart.test.jsx", false),
+            ("test/cart.test", false),
+            ("tes", false),
+            ("cart.test.js", false),
+        ] {
+            let other = || change("lib/sum.js", file(), file());
+            for before in [None, file()] {
+                let left = patch(vec![other(), change(path, before, file())]);
+                assert_eq!(meets(&left, test), expected, "{path}");
+            }
+            let removed = patch(vec![other(), change(path, file(), None)]);
+            assert!(!meets(&removed, test), "{path} removed");
+        }
+        assert!(!meets(&patch(Vec::new()), test));
     }
 
     /// The line a control quotes is the one the citation rule reads: split

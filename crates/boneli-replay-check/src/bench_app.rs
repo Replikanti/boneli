@@ -13,7 +13,9 @@
 //! has the correct loop bound (or the text a test line [`WANTS`]) and
 //! every file a [`NEEDS`] line of it names holds that line's text, fails
 //! on an assertion when it has the buggy one, and errors otherwise. The
-//! agent ([`BenchAgent`]) answers
+//! case repository's git refuses to create a file where the tree holds
+//! one at, above or beneath its path, as `git apply --cached` does, where
+//! the memory adapter would overwrite it. The agent ([`BenchAgent`]) answers
 //! from fixed answers, the measured ones or a control's, and records every
 //! request it gets. Every case here is invented; none is a real
 //! benchmark case.
@@ -626,8 +628,16 @@ impl Git for RecordingGit<'_> {
         })
     }
     fn apply(&self, c: &CheckoutId, d: &[u8]) -> Result<CheckoutId, GitError> {
-        self.recorder
-            .git(BenchCall::Apply, || self.inner.apply(c, d))
+        self.recorder.git(BenchCall::Apply, || {
+            let tree = self.inner.snapshot(c)?;
+            let tree = unpack_tree(&tree).map_err(|detail| GitError::Failed { detail })?;
+            if let Some(path) = refused_creation(&tree, d) {
+                return Err(GitError::Failed {
+                    detail: format!("{path}: already exists in the tree"),
+                });
+            }
+            self.inner.apply(c, d)
+        })
     }
     fn patch_between(
         &self,
@@ -660,6 +670,35 @@ impl Git for RecordingGit<'_> {
         self.recorder
             .git(BenchCall::Push, || self.inner.push(c, b, i))
     }
+}
+
+/// The first path `diff` creates that `tree` holds already, or holds a file
+/// above or beneath: `git apply --cached`, the git adapter's `apply`,
+/// refuses such a creation, where the memory adapter overwrites. The
+/// memory format does not say whether a change creates its file, so a
+/// path that no commit of [`repository`] holds counts as created: every
+/// diff of the corpus is made against one of those commits or the base of
+/// a case, which holds the same paths.
+fn refused_creation(tree: &Tree, diff: &[u8]) -> Option<String> {
+    let sources = repository();
+    let under = |inner: &[u8], outer: &[u8]| {
+        inner
+            .strip_prefix(outer)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
+    };
+    diff_changes(diff)?
+        .into_iter()
+        .filter(|(_, after)| after.is_some())
+        .map(|(path, _)| path)
+        .filter(|path| {
+            let held = |c: &GitCommit| c.files.keys().any(|p| p.as_bytes() == path.as_slice());
+            !sources.iter().any(held)
+        })
+        .find(|path| {
+            tree.keys()
+                .any(|p| under(p.as_bytes(), path) || under(path, p.as_bytes()))
+        })
+        .map(|path| String::from_utf8_lossy(&path).into_owned())
 }
 
 /// What a file of the corpus starts with to stand for a symlink to the
