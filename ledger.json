@@ -175,11 +175,11 @@
    "title": "Case format and case builder: rebuild from the base SHA, sanitized issue, hidden oracle",
    "epic": 25,
    "order": 23,
-   "state": "pr-review",
+   "state": "implementing",
    "owner": "aaca5fc2",
    "pr": 394,
-   "note": "PR 5 of 6 open (#394: RunBench, scoring, round aggregate); QA and review run 1 next",
-   "updated_at": "2026-12-20T15:05:29+00:00",
+   "note": "PR 5 of 6 merged (#394: RunBench, scoring, round aggregate); PR 6 next (end to end on real adapters, by-hand build, ADR accepted)",
+   "updated_at": "2026-12-20T23:06:38+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -4206,14 +4206,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T18:36:47+00:00",
-   "issue": 291,
-   "from": "pr-review",
-   "to": "done",
-   "by": "f614616c",
-   "note": null
-  },
-  {
    "at": "2026-12-19T18:36:51+00:00",
    "issue": 292,
    "from": "blocked",
@@ -4604,6 +4596,14 @@
    "to": "pr-review",
    "by": "cd2ea30c",
    "note": "PR 7 #402 (release packaging, ADR-111, Closes #32) review run 1 + QA"
+  },
+  {
+   "at": "2026-12-20T23:06:38+00:00",
+   "issue": 16,
+   "from": "pr-review",
+   "to": "implementing",
+   "by": "aaca5fc2",
+   "note": "PR 5 of 6 merged (#394: RunBench, scoring, round aggregate); PR 6 next (end to end on real adapters, by-hand build, ADR accepted)"
   }
  ],
  "open": [
@@ -4640,7 +4640,7 @@
   398
  ],
  "xopen": [],
- "updated_at": "2026-12-20T23:04:55+00:00",
+ "updated_at": "2026-12-20T23:06:38+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
