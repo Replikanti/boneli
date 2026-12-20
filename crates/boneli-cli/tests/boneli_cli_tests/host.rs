@@ -62,7 +62,9 @@ fn check_builds_the_linux_adapter() {
     let names: Vec<_> = lines.iter().map(|l| text(l, "event")).collect();
     assert_eq!(names[0], "sandbox.selected");
     assert_eq!(text(&lines[0], "adapter"), "linux");
-    let (disk, overridden): (Vec<_>, Vec<_>) = lines[1..]
+    assert_eq!(names[1], "images.policy");
+    assert_eq!(text(&lines[1], "default"), "off");
+    let (disk, overridden): (Vec<_>, Vec<_>) = lines[2..]
         .iter()
         .partition(|l| text(l, "event") == "sandbox.layer_disk");
     for line in &overridden {

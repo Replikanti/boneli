@@ -110,12 +110,54 @@ fn a_shared_cgroup_is_refused() {
     assert!(out.stdout.is_empty());
     let lines = events(&out.stderr);
     let names: Vec<_> = lines.iter().map(|l| text(l, "event")).collect();
-    assert_eq!(names, ["sandbox.selected", "start.failed"]);
-    let why = text(&lines[1], "error");
+    assert_eq!(names, ["sandbox.selected", "images.policy", "start.failed"]);
+    let why = text(&lines[2], "error");
     assert!(why.contains("systemd-run --user --scope"), "{why}");
     let after = std::fs::read_to_string("/proc/self/cgroup").expect("the cgroup");
     assert_eq!(before, after);
     assert_eq!(scratch.process_dirs(), 0);
+}
+
+/// `check` ends with 2 on an image policy it cannot build, here for a key
+/// file that is not there, and makes nothing; a misspelled key is the
+/// file's problem and named as one.
+#[test]
+fn a_policy_that_cannot_be_built_exits_2() {
+    let scratch = Scratch::new();
+    stub_egress(&scratch);
+    let key = scratch.path().join("gone.pem");
+    let policy = |keys: &str| {
+        format!(
+            "{}[images.signatures]\ndefault = \"required\"\ndefault_trust = \"t\"\n\
+             [[images.signatures.trusts]]\nname = \"t\"\n{keys} = [\"{}\"]\n",
+            config(&scratch, ""),
+            key.display()
+        )
+    };
+    for (keys, event, want) in [
+        (
+            "keys",
+            "start.failed",
+            "images.signatures.trusts[0].keys[0] ",
+        ),
+        (
+            "key",
+            "config.error",
+            "images.signatures.trusts[0].keys is missing",
+        ),
+    ] {
+        let file = scratch.file("boneli.toml", policy(keys).as_bytes());
+        let out = run(boneli().arg("check").arg("--config").arg(&file));
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty());
+        let lines = events(&out.stderr);
+        let said = lines
+            .iter()
+            .any(|l| text(l, "event") == event && text(l, "error").starts_with(want));
+        assert!(said, "{lines:?}");
+        assert!(!scratch.work().exists());
+        assert!(!scratch.path().join("i").exists());
+    }
 }
 
 /// `trust refresh`'s command line and a file without the root: exit 2,

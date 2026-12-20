@@ -2615,3 +2615,25 @@ fn reset_then_early_input_fails_after_two_dials() {
         }
     }
 }
+
+/// Two registries an image name could mean either of: the name or the API
+/// host of one is the other's, whatever the ports (ADR-110, D3).
+#[test]
+fn registries_that_share_a_host() {
+    let registry = |name: &str, api: &str| Registry::new(name, api, &[], &[]).expect("a registry");
+    let hub = Registry::docker_hub();
+    for (other, shares) in [
+        (hub.clone(), true),
+        (registry("docker.io", "m.example"), true),
+        (registry("registry-1.docker.io", "m.example"), true),
+        (registry("m.example", "docker.io"), true),
+        (registry("m.example", "registry-1.docker.io:5000"), true),
+        (registry("m.example", "m.example"), false),
+        // A token host is in no image name.
+        (registry("auth.docker.io", "auth.docker.io"), false),
+        (registry("sub.docker.io", "api.docker.io"), false),
+    ] {
+        assert_eq!(hub.shares_a_host(&other), shares, "{other:?}");
+        assert_eq!(other.shares_a_host(&hub), shares, "{other:?}");
+    }
+}

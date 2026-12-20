@@ -485,7 +485,13 @@ pub fn open_read_nonblocking(path: &std::path::Path) -> std::io::Result<std::fs:
 /// magic in filesystem/FhgfsOpsSuper.h), `pvfs2` (fs/orangefs/
 /// orangefs-mod.c), `aufs` (aufs' include/uapi/linux/aufs_type.h) and
 /// `vboxsf` (fs/vboxsf/super.c); the others are by magic only.
-pub const NOT_LOCAL_FILE_SYSTEMS: [(u64, &[&str], &str, bool); 27] = [
+///
+/// ADR-110 D8 adds shiftfs, the patch Ubuntu's kernels carried: both from
+/// Ubuntu's jammy kernel tree, `SHIFTFS_MAGIC` in its
+/// include/uapi/linux/magic.h and the name in its fs/shiftfs.c. Mounted
+/// with `passthrough=1` or `3`, as LXD did, it answers `statfs` with its
+/// lower file system's type, so there only the name in mountinfo tells.
+pub const NOT_LOCAL_FILE_SYSTEMS: [(u64, &[&str], &str, bool); 28] = [
     (0x6969, &["nfs", "nfs4"], "NFS", false),
     (0x517b, &["smbfs"], "SMB", false),
     (0xff53_4d42, &["cifs"], "CIFS", false),
@@ -528,6 +534,12 @@ pub const NOT_LOCAL_FILE_SYSTEMS: [(u64, &[&str], &str, bool); 27] = [
     ),
     (0xbacb_acbc, &[], "VMware shared folders (vmhgfs)", false),
     (0x2003_0528, &["pvfs2"], "OrangeFS", false),
+    (
+        0x6a65_6a62,
+        &["shiftfs"],
+        "shiftfs, a stacking file system",
+        true,
+    ),
 ];
 
 /// The attributes in which Linux file systems show an ACL beyond the mode

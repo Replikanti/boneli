@@ -46,6 +46,7 @@ use boneli_store_fs::FsStore;
 use crate::config::{self, ClaudeCode, Config};
 use crate::egress::{self, Sessions};
 use crate::ids::RandomIds;
+use crate::images::ImageDial;
 use crate::log::{self, Level, Log};
 use crate::pods::{AgentPods, Replicas};
 use crate::run::{self, AgentJob, AgentRun, Agents, Plan, Ports, ProbeSpec, RunHost};
@@ -115,6 +116,8 @@ pub struct Seams {
     pub sessions_view: Option<SessionsView>,
     /// The agent's share of its pod.
     pub extra: AgentExtra,
+    /// Where the image store's connections go in place of its registries.
+    pub images_dial: Option<ImageDial>,
 }
 
 impl Seams {
@@ -128,6 +131,7 @@ impl Seams {
             sandbox_view: None,
             sessions_view: None,
             extra: AGENT_EXTRA,
+            images_dial: None,
         })
     }
 }
@@ -547,7 +551,7 @@ impl Agents for ClaudeAgents<'_> {
 pub fn with(
     files: &Files<'_>,
     adapters: &[Adapter],
-    seams: Seams,
+    mut seams: Seams,
     out: &mut dyn Write,
     log: &Log,
 ) -> u8 {
@@ -568,7 +572,8 @@ pub fn with(
             return EXIT_CONFIG;
         }
     };
-    let runtime = match startup::start(&inputs.config, adapters, log) {
+    let runtime = match startup::start_over(&inputs.config, adapters, seams.images_dial.take(), log)
+    {
         Ok(runtime) => runtime,
         Err(why) => {
             log.event(Level::Error, "start.failed", [("error", why.into())]);

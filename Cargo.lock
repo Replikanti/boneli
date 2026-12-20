@@ -96,6 +96,7 @@ dependencies = [
  "boneli-private-dir",
  "boneli-replica-toml",
  "boneli-sandbox-linux",
+ "boneli-sigstore",
  "boneli-store-fs",
  "boneli-sys",
  "boneli-toml",

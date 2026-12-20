@@ -59,6 +59,7 @@ fn least_config_has_the_defaults() {
             images: Images {
                 root: "/i".into(),
                 cache_budget: 21_488_017_408,
+                policy: ImagePolicy::absent(),
             },
             sandbox: SandboxChoice {
                 adapter: None,
@@ -645,6 +646,40 @@ fn every_key_is_documented() {
         "store.root",
         "images.root",
         "images.cache_budget",
+        "images.registries",
+        "images.default_registry",
+        "images.registries[].name",
+        "images.registries[].api",
+        "images.registries[].token_hosts",
+        "images.registries[].redirect_suffixes",
+        "images.registries[].redirect_hosts",
+        "images.signatures.default",
+        "images.signatures.default_trust",
+        "images.signatures.agent_exemptions",
+        "images.signatures.rules[].registry",
+        "images.signatures.rules[].repository",
+        "images.signatures.rules[].repository_prefix",
+        "images.signatures.rules[].requirement",
+        "images.signatures.rules[].trust",
+        "images.signatures.trusts[].name",
+        "images.signatures.trusts[].keys",
+        "images.signatures.trusts[].root",
+        "images.signatures.trusts[].predicate_types",
+        "images.signatures.trusts[].no_log",
+        "images.signatures.trusts[].identities[].issuer",
+        "images.signatures.trusts[].identities[].email",
+        "images.signatures.trusts[].identities[].uri",
+        "images.signatures.trusts[].identities[].uri_prefix",
+        "images.signatures.trusts[].claims.builder_id",
+        "images.signatures.trusts[].claims.repository",
+        "images.signatures.trusts[].claims.ref",
+        "images.signatures.trusts[].claims.materials",
+        "images.signatures.trusts[].certificate_claims.repository",
+        "images.signatures.trusts[].certificate_claims.ref",
+        "images.signatures.trusts[].certificate_claims.repository_id",
+        "images.signatures.trusts[].certificate_claims.workflow_path",
+        "images.signatures.trusts[].certificate_claims.triggers",
+        "images.signatures.trusts[].certificate_claims.statement_agreement",
         "sandbox.adapter",
         "sandbox.linux.shim",
         "sandbox.linux.layer_disk_budget",
@@ -677,7 +712,7 @@ fn every_key_is_documented() {
     }
 }
 
-fn docs() -> String {
+pub(super) fn docs() -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/cli.md");
     fs::read_to_string(path).expect("docs/cli.md")
 }

@@ -467,6 +467,85 @@ mod host {
         drop(first);
     }
 
+    const SWEEP_CHILD: &str = "BONELI_OCI_SWEEP_CHILD";
+
+    /// The sweep of a dead owner's names stops at a mount (ADR-110, D7):
+    /// another store's directory bound below a staged tree, as that tree
+    /// itself, or below a tree an owner without a lock file left, keeps its
+    /// files. What lies on the store's own mount still goes, and the store
+    /// opens. A bind of a directory of the same file system has the same
+    /// `st_dev`, so only the mount id tells it apart.
+    #[test]
+    #[ignore = "host: needs an unprivileged user namespace"]
+    fn the_sweep_crosses_no_mount() {
+        if let Some(dir) = std::env::var_os(SWEEP_CHILD) {
+            sweep_child(&PathBuf::from(dir));
+            return;
+        }
+        in_mount_namespace(
+            "host::the_sweep_crosses_no_mount",
+            "mount -t tmpfs -o mode=0700 boneli-oci-sweep /mnt",
+            SWEEP_CHILD,
+            "/mnt",
+        );
+    }
+
+    fn sweep_child(dir: &Path) {
+        let fake = Fake::new(|_| unreachable!("open makes no request"));
+        let root = dir.join("store");
+        drop(open(&root, &fake));
+        let boot = crate::support::boot_hex();
+        let ns = crate::support::own_pidns();
+        let start = crate::support::start_of("self");
+        let layers = root.join("layers/sha256");
+        // No process has these pids; the first owner has a lock file nobody
+        // holds, the second one none, so the sweep takes both of its ways.
+        let locked = crate::support::owner_token(&boot, ns, 4_194_302, start);
+        let unlocked = crate::support::owner_token(&boot, ns, 4_194_303, start);
+        std::fs::write(root.join("locks/owners").join(&locked), b"").expect("owner lock");
+        let bind = |name: &str, at: &Path| {
+            let kept = dir.join(name);
+            std::fs::create_dir_all(kept.join("sub")).expect("a store");
+            std::fs::write(kept.join("sub/blob"), b"precious").expect("a blob");
+            std::fs::create_dir_all(at).expect("the mount point");
+            let status = Command::new("mount")
+                .arg("--bind")
+                .arg(&kept)
+                .arg(at)
+                .status()
+                .expect("run mount");
+            assert!(status.success(), "bind {name}");
+            kept.join("sub/blob")
+        };
+        let named = |token: &str, n| layers.join(crate::support::owned_name(".tmp-", token, n));
+        let kept = [
+            bind("below", &named(&locked, 1).join("usr/lib/x")),
+            bind("top", &named(&locked, 2)),
+            bind("below-unlocked", &named(&unlocked, 3).join("usr/lib/x")),
+            bind("top-unlocked", &named(&unlocked, 4)),
+        ];
+        let plain = [named(&locked, 5), named(&unlocked, 6)];
+        for path in &plain {
+            std::fs::create_dir_all(path.join("usr")).expect("staging");
+        }
+        // Twice: the second open finds what the first one left, under the
+        // names the first one gave it.
+        for _ in 0..2 {
+            drop(open(&root, &fake));
+            for blob in &kept {
+                assert_eq!(
+                    std::fs::read(blob).ok().as_deref(),
+                    Some(&b"precious"[..]),
+                    "{} was removed",
+                    blob.display()
+                );
+            }
+        }
+        for path in &plain {
+            assert!(!path.exists(), "{} was kept", path.display());
+        }
+    }
+
     const PIDPROC_CHILD: &str = "BONELI_OCI_PIDPROC_CHILD";
 
     /// The second review of #60: under a `/proc` that shows only process

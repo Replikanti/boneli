@@ -35,6 +35,9 @@ boneli-sys.workspace = true
 boneli-egress-process.workspace = true
 boneli-oci.workspace = true
 boneli-sandbox-linux.workspace = true
+# The trusts of the image policy: identities, claims and the trusted roots
+# (ADR-029, ADR-110).
+boneli-sigstore.workspace = true
 # The TUF refresh of the trusted roots (ADR-033, ADR-041, ADR-095).
 boneli-tuf.workspace = true
 # The playbooks: their type, their version (ADR-078) and the rules every

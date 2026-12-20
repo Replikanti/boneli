@@ -993,10 +993,11 @@ fn extended_acls_are_refused() {
 #[test]
 fn acl_verdict_fails_closed() {
     const EXT4: u64 = 0xef53;
-    assert_eq!(acl_verdict(Ok(EXT4), Ok(Vec::new())), None);
+    let local = || Ok(b"ext4".to_vec());
+    assert_eq!(acl_verdict(Ok(EXT4), local(), Ok(Vec::new())), None);
     // Every type of the runner's one list, the stacking ones included.
     for (magic, _, name, _) in boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS {
-        let why = acl_verdict(Ok(magic), Ok(Vec::new())).expect("refused");
+        let why = acl_verdict(Ok(magic), local(), Ok(Vec::new())).expect("refused");
         assert!(
             why.contains(name) && why.contains("local file system"),
             "{why}"
@@ -1016,18 +1017,33 @@ fn acl_verdict_fails_closed() {
         (0x794c_7630, "overlayfs"),
         (0xf15f, "eCryptfs"),
         (0x6175_6673, "aufs"),
+        (0x6a65_6a62, "shiftfs"),
     ] {
-        let why = acl_verdict(Ok(magic), Ok(Vec::new())).expect("refused");
+        let why = acl_verdict(Ok(magic), local(), Ok(Vec::new())).expect("refused");
         assert!(why.contains(name), "{why}");
     }
-    let why = acl_verdict(Err(String::from("EIO")), Ok(Vec::new())).expect("refused");
+    // By the mount's name alone, where `fstatfs` shows the lower file
+    // system's type: shiftfs with `passthrough=3`, as LXD mounted it.
+    for (_, names, name, _) in boneli_sys::fs::NOT_LOCAL_FILE_SYSTEMS {
+        for mounted in names {
+            let mounted = Ok(mounted.as_bytes().to_vec());
+            let why = acl_verdict(Ok(EXT4), mounted, Ok(Vec::new())).expect("refused");
+            assert!(why.contains(name), "{why}");
+        }
+    }
+    let shiftfs = Ok(b"shiftfs".to_vec());
+    let why = acl_verdict(Ok(EXT4), shiftfs, Ok(Vec::new())).expect("refused");
+    assert!(why.contains("shiftfs, a stacking file system"), "{why}");
+    let why = acl_verdict(Ok(EXT4), Err(String::from("no line")), Ok(Vec::new())).expect("refused");
+    assert!(why.contains("file system cannot be told: no line"), "{why}");
+    let why = acl_verdict(Err(String::from("EIO")), local(), Ok(Vec::new())).expect("refused");
     assert!(why.contains("file system cannot be told: EIO"), "{why}");
-    let why = acl_verdict(Ok(EXT4), Err(String::from("EIO"))).expect("refused");
+    let why = acl_verdict(Ok(EXT4), local(), Err(String::from("EIO"))).expect("refused");
     assert!(why.contains("ACL cannot be read: EIO"), "{why}");
-    let why = acl_verdict(Ok(EXT4), Ok(vec!["system.posix_acl_access"])).expect("refused");
+    let why = acl_verdict(Ok(EXT4), local(), Ok(vec!["system.posix_acl_access"])).expect("refused");
     assert!(why.contains("setfacl -b"), "{why}");
     for name in ["system.nfs4_acl", "system.cifs_acl"] {
-        let why = acl_verdict(Ok(EXT4), Ok(vec![name])).expect("refused");
+        let why = acl_verdict(Ok(EXT4), local(), Ok(vec![name])).expect("refused");
         assert!(
             why.contains(name) && why.contains("network file system"),
             "{why}"
@@ -1036,13 +1052,17 @@ fn acl_verdict_fails_closed() {
     }
     let why = acl_verdict(
         Ok(EXT4),
+        local(),
         Ok(vec!["system.posix_acl_access", "system.nfs4_acl"]),
     )
     .expect("refused");
     assert!(why.contains("network file system"), "{why}");
     // Every name the system call layer reads is one the verdict weighs.
     for name in boneli_sys::fs::ACL_NAMES {
-        assert!(acl_verdict(Ok(EXT4), Ok(vec![name])).is_some(), "{name}");
+        assert!(
+            acl_verdict(Ok(EXT4), local(), Ok(vec![name])).is_some(),
+            "{name}"
+        );
     }
 }
 

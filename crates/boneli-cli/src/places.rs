@@ -18,6 +18,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -46,6 +47,9 @@ struct Mount {
     root: PathBuf,
     /// Field 5, unescaped.
     point: PathBuf,
+    /// The first field after the separator `-`, as written: the file
+    /// system's type name. `None` on a line that ends before it.
+    fs_type: Option<Vec<u8>>,
 }
 
 /// A directory's file system and its path in it.
@@ -104,26 +108,29 @@ impl Mounts {
         Ok(Mounts { lines, no_id })
     }
 
-    /// The place of `existing`, a resolved directory that exists on the
-    /// mount `id` (`boneli_sys::fs::mount_id`), with `missing`, the names
-    /// still to be made below it, appended.
-    pub(crate) fn place(&self, existing: &Path, id: u64, missing: &Path) -> Result<Place, String> {
+    /// The one line of the mount `id`.
+    fn mount(&self, id: u64) -> Result<&Mount, String> {
         if let Some(why) = &self.no_id {
             return Err(format!("mountinfo has a line with {why}"));
         }
         let mut lines = self.lines.iter().filter(|m| m.id == id);
         let (Some(line), None) = (lines.next(), lines.next()) else {
-            return Err(format!(
-                "{}: its mount has not exactly one line in mountinfo",
-                existing.display()
+            return Err(String::from(
+                "its mount has not exactly one line in mountinfo",
             ));
         };
-        let mount = line.mount.as_ref().map_err(|why| {
-            format!(
-                "{}: its mount's line cannot be read: {why}",
-                existing.display()
-            )
-        })?;
+        line.mount
+            .as_ref()
+            .map_err(|why| format!("its mount's line cannot be read: {why}"))
+    }
+
+    /// The place of `existing`, a resolved directory that exists on the
+    /// mount `id` (`boneli_sys::fs::mount_id`), with `missing`, the names
+    /// still to be made below it, appended.
+    pub(crate) fn place(&self, existing: &Path, id: u64, missing: &Path) -> Result<Place, String> {
+        let mount = self
+            .mount(id)
+            .map_err(|why| format!("{}: {why}", existing.display()))?;
         // The mount point is where this process sees the mount, so a
         // resolved path on it starts with it.
         let Ok(below) = existing.strip_prefix(&mount.point) else {
@@ -156,8 +163,26 @@ impl Mounts {
     }
 }
 
+/// The type name, as mountinfo writes it, of the file system the open
+/// `file` is on, told by its descriptor's mount (`mnt_id` in its `fdinfo`)
+/// and not by a path. A stacking file system can pass its lower one's
+/// `statfs` through (shiftfs under LXD did, ADR-110 D8), so the number
+/// `fstatfs` gives is not enough to know one.
+pub(crate) fn mount_type(file: &fs::File) -> Result<Vec<u8>, String> {
+    let info = format!("/proc/self/fdinfo/{}", file.as_raw_fd());
+    let text = fs::read_to_string(&info).map_err(|e| format!("{info}: {e}"))?;
+    let id = text
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:"))
+        .and_then(|id| id.trim().parse().ok())
+        .ok_or_else(|| format!("{info} has no mount id"))?;
+    let mounts = Mounts::read()?;
+    let name = mounts.mount(id)?.fs_type.clone();
+    name.ok_or_else(|| String::from("its mount's line in mountinfo names no file system type"))
+}
+
 impl Mount {
-    /// Fields 2 to 5 of a line whose id was read.
+    /// Fields 2 to 5 of a line whose id was read, and the type name.
     fn parse<'a>(mut fields: impl Iterator<Item = &'a [u8]>) -> Result<Mount, String> {
         let mut next = |name: &str| fields.next().ok_or_else(|| format!("no {name}"));
         next("parent id")?;
@@ -170,6 +195,13 @@ impl Mount {
         if !well_formed {
             return Err(String::from("a device that is not major:minor"));
         }
+        // Field 6, the options, then any number of optional fields, `-`.
+        let fs_type = fields
+            .skip(1)
+            .skip_while(|f| *f != b"-")
+            .nth(1)
+            .filter(|t| !t.is_empty())
+            .map(<[u8]>::to_vec);
         let path = |field: &[u8]| -> Result<PathBuf, String> {
             let bytes = unescape(field).ok_or("a path with a broken escape")?;
             if bytes.first() != Some(&b'/') {
@@ -181,6 +213,7 @@ impl Mount {
             device: device.to_vec(),
             root: path(root)?,
             point: path(point)?,
+            fs_type,
         })
     }
 }
@@ -311,6 +344,44 @@ pub(crate) mod tests {
             assert!(why.contains("no mount id"), "{said}: {why}");
         }
         assert_eq!(unescape(b"/a\\011\\012\\134"), Some(b"/a\t\n\\".to_vec()));
+    }
+
+    /// The type name follows the separator, whatever optional fields stand
+    /// before it; a line without one still has a place, but no type.
+    #[test]
+    fn type_names_follow_the_separator() {
+        let table = b"\
+30 1 0:40 / /a rw shared:1 master:2 - shiftfs /lower rw,passthrough=3
+31 1 0:41 / /b rw - ext4 /dev/vda rw
+32 1 0:42 / /c rw shared:3
+33 1 0:43 / /d rw -
+";
+        let mounts = Mounts::parse(table).expect("a table");
+        let name = |id| mounts.mount(id).expect("a line").fs_type.clone();
+        assert_eq!(name(30).as_deref(), Some(&b"shiftfs"[..]));
+        assert_eq!(name(31).as_deref(), Some(&b"ext4"[..]));
+        assert_eq!((name(32), name(33)), (None, None));
+        for (path, id) in [("/c", 32), ("/d", 33)] {
+            mounts
+                .place(Path::new(path), id, Path::new(""))
+                .expect(path);
+        }
+    }
+
+    /// The descriptor's own mount is read: `/proc` is a proc, and the type
+    /// of a file on it does not depend on the path it was opened by. With
+    /// no line for that mount nothing is told.
+    #[test]
+    fn mount_types_come_from_the_descriptor() {
+        for path in ["/proc/self/status", "/proc"] {
+            let file = fs::File::open(path).expect(path);
+            assert_eq!(mount_type(&file).expect(path), b"proc");
+        }
+        let file = fs::File::open("/proc/self/status").expect("open");
+        TABLE_OVERRIDE.with(|t| *t.borrow_mut() = Some(b"1 0 0:1 / / rw - ext4 d rw\n".to_vec()));
+        let got = mount_type(&file);
+        TABLE_OVERRIDE.with(|t| *t.borrow_mut() = None);
+        assert!(got.expect_err("no line").contains("exactly one line"));
     }
 
     /// This process's own table locates its own directories.

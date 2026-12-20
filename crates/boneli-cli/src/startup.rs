@@ -1,16 +1,18 @@
 //! What every command that uses a sandbox starts with (ADR-093, D6): the
-//! choice of the adapter, the rules of the egress program, this process's
-//! directory after the sweep, the image store, and the adapter itself.
+//! choice of the adapter, the rules of the egress program, the image policy
+//! with the files it names (ADR-110), this process's directory after the
+//! sweep, the image store, and the adapter itself.
 
 use std::sync::Arc;
 
 use boneli_app::Sandbox;
+use boneli_json::Value;
 use boneli_oci::OciImageStore;
 use boneli_sandbox_linux::check_program;
 
 use crate::cgroup;
-use crate::config::Config;
-use crate::images::{self, OciRootfs};
+use crate::config::{Asked, Config, ImagePolicy};
+use crate::images::{self, ImageDial, OciRootfs};
 use crate::log::{Level, Log};
 use crate::sandbox::{self, Adapter, DiskCell, Inputs};
 use crate::tls::KexRouter;
@@ -38,6 +40,17 @@ pub struct Runtime {
 /// the whole start's: the selected adapter is built once, and no other is
 /// tried in its place (ADR-054, D2).
 pub fn start(config: &Config, adapters: &[Adapter], log: &Log) -> Result<Runtime, String> {
+    start_over(config, adapters, None, log)
+}
+
+/// [`start`], with the image store's connections over `images_dial` where a
+/// test gives one.
+pub(crate) fn start_over(
+    config: &Config,
+    adapters: &[Adapter],
+    images_dial: Option<ImageDial>,
+    log: &Log,
+) -> Result<Runtime, String> {
     let (adapter, construct) = sandbox::select(config.sandbox.adapter.as_deref(), adapters)?;
     log.event(
         Level::Info,
@@ -47,11 +60,16 @@ pub fn start(config: &Config, adapters: &[Adapter], log: &Log) -> Result<Runtime
     // Before anything is made: every session starts this program as this
     // user, outside the sandbox, and it decides what a pod may reach.
     check_program(&config.egress.binary).map_err(|e| format!("egress.binary: {e}"))?;
+    // Before anything is made too: what cannot be checked as the file says
+    // is not pulled at all.
+    let signatures = config.images.policy.build(config.trust.as_ref())?;
+    log_policy(&config.images.policy, log);
     let cgroup = cgroup::own();
     let work =
         WorkDir::open(&config.work, cgroup.as_deref().ok(), log).map_err(|e| e.to_string())?;
     let dial = KexRouter::new(&config.tls, log)?;
-    let images = images::open(config, dial.clone())?;
+    let images_dial = images_dial.unwrap_or_else(|| Box::new(dial.clone()));
+    let images = images::open(config, signatures, images_dial)?;
     let disk = DiskCell::default();
     let sandbox = construct(Inputs {
         keys: &config.sandbox,
@@ -70,6 +88,48 @@ pub fn start(config: &Config, adapters: &[Adapter], log: &Log) -> Result<Runtime
         adapter,
         disk,
     })
+}
+
+/// Says which policy holds, so a log shows that no signature was asked for
+/// and an operator who thinks otherwise can see it.
+fn log_policy(policy: &ImagePolicy, log: &Log) {
+    let names = |names: Vec<String>| Value::Array(names.into_iter().map(Value::from).collect());
+    let default = match policy.default {
+        Asked::Off => "off",
+        Asked::Required(_) => "required",
+    };
+    let (required, off) = policy.counts();
+    let count = |n: usize| Value::from(u64::try_from(n).unwrap_or(u64::MAX));
+    log.event(
+        Level::Info,
+        "images.policy",
+        [
+            (
+                "registries",
+                names(
+                    policy
+                        .registries
+                        .iter()
+                        .map(|r| r.name().to_owned())
+                        .collect(),
+                ),
+            ),
+            ("default_registry", policy.default_registry.name().into()),
+            ("default", default.into()),
+            ("required_rules", count(required)),
+            ("off_rules", count(off)),
+            (
+                "agent_exemptions",
+                names(
+                    policy
+                        .agent_exemptions
+                        .iter()
+                        .map(|e| format!("{}/{}", e.registry, e.scope.as_str()))
+                        .collect(),
+                ),
+            ),
+        ],
+    );
 }
 
 #[cfg(test)]
@@ -169,9 +229,19 @@ mod tests {
         assert_eq!(runtime.adapter, "linux");
         assert_eq!(
             lines.events(),
-            ["sandbox.selected", "work.foreign_kept", "constructed"]
+            [
+                "sandbox.selected",
+                "images.policy",
+                "work.foreign_kept",
+                "constructed"
+            ]
         );
         assert_eq!(text(&lines.objects()[0], "adapter"), "linux");
+        // Without a policy in the file the log says that nothing is asked.
+        let policy = format!("{:?}", lines.objects()[1]);
+        for said in ["\"default\"", "\"off\"", "docker.io/library/"] {
+            assert!(policy.contains(said), "{policy}");
+        }
         let dir = runtime.work.path().to_path_buf();
         drop(runtime);
         assert!(!dir.exists());
