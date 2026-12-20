@@ -4157,7 +4157,7 @@
    "title": "replica(twenty): build-front-component-shared-dependencies flakes on arm64 (one sighting)",
    "epic": null,
    "order": 164,
-   "state": "claimed",
+   "state": "stopped",
    "owner": "9d5873ef",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -4165,8 +4165,8 @@
    "dispatched": true,
    "parked": null,
    "pr": null,
-   "note": "",
-   "updated_at": "2026-12-20T18:20:24+00:00",
+   "note": "scout NO-GO: one sighting (1/82 arm64, 0/83 x86_64); likely cause Twenty's 10 s esbuild limit; decision: note in twenty.toml and close, or wait",
+   "updated_at": "2026-12-20T18:33:23+00:00",
    "priority": "P3",
    "size": "small",
    "deps": [],
@@ -4205,14 +4205,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T16:32:34+00:00",
-   "issue": 354,
-   "from": "pr-review",
-   "to": "done",
-   "by": "8cc1f5d0",
-   "note": null
-  },
   {
    "at": "2026-12-19T16:32:38+00:00",
    "issue": 375,
@@ -4604,6 +4596,14 @@
    "to": "implementing",
    "by": "cd2ea30c",
    "note": "PR 5 #369 merged; live M0 held (2 of 3 runs, 29,637 uUSD total); docs PR #399 accepts ADR-106; PR 6 image policy next"
+  },
+  {
+   "at": "2026-12-20T18:33:23+00:00",
+   "issue": 398,
+   "from": "claimed",
+   "to": "stopped",
+   "by": "9d5873ef",
+   "note": "scout NO-GO: one sighting (1/82 arm64, 0/83 x86_64); likely cause Twenty's 10 s esbuild limit; decision: note in twenty.toml and close, or wait"
   }
  ],
  "open": [
@@ -4641,7 +4641,7 @@
   398
  ],
  "xopen": [],
- "updated_at": "2026-12-20T18:28:01+00:00",
+ "updated_at": "2026-12-20T18:33:23+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
