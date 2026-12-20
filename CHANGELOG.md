@@ -2705,12 +2705,12 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   applies it through GitHub's REST and GraphQL APIs: the pools of the
   three fallback steps listed on the draw date in star and push-date
   slices, the salted order from the round's committed salt
-  (`BONELI_BENCH_SALT_FILE`), at most 3 REST calls and 1 GraphQL query
-  per candidate under caps, paced to 4,500 calls an hour, an outage never
+  (`BONELI_BENCH_SALT_FILE`), at most 3 REST calls (4 for a renamed
+  repository) and 1 GraphQL query per candidate under caps, paced to 4,500 calls an hour, an outage never
   counted as a skip, a repository renamed since the listing followed once
   and judged under its new name, the excluded repositories barred under
-  their current names too, a repository GitHub blocks recorded as its own
-  state, a resumable `fdatasync`ed screen log and
+  their current names too, a repository GitHub blocks or its owner's IP
+  allow list refuses recorded as its own state, a resumable `fdatasync`ed screen log and
   the list written once in `BONELI_BENCH_SCREEN_DIR`, whose files carry
   the draw date and are refused under another. `bench::preflight` judges
   every drawn row and the first 2 skips of each class again by the same

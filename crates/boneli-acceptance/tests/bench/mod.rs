@@ -582,6 +582,7 @@ pub fn preflight_judgements(
     'classes: for skip in rule::SKIPS {
         let mut judged = 0;
         let mut replaced = 0;
+        let mut gone = 0;
         for line in lines
             .iter()
             .filter(|l| l.verdict == rule::Verdict::Skip(skip) && screen::sampled(l))
@@ -603,6 +604,7 @@ pub fn preflight_judgements(
                 GitJudged::Fetch | GitJudged::Unknown => {
                     lost += 1;
                     replaced += 1;
+                    gone += 1;
                     if lost > screen::MAX_REPLACED {
                         failures.push(format!(
                             "{id}: the commit could not be fetched, as {} samples before it: an \
@@ -618,7 +620,8 @@ pub fn preflight_judgements(
         // every class has min(2, its candidates not replaced) judged.
         if judged == 0 && replaced > 0 {
             failures.push(format!(
-                "no {} skip was judged again: all {replaced} of its candidates were replaced",
+                "no {} skip was judged again: all {replaced} of its candidates were replaced, \
+                 {gone} of them not fetched",
                 skip.name()
             ));
         }

@@ -1264,9 +1264,69 @@ fn screen_api_failures_never_skip() {
         let next = screened(&mut s, &item("c", "d")).expect("a line");
         assert_eq!(next.verdict, Verdict::Pass);
     }
+    // A repository whose owner admits only listed IP addresses: its state
+    // too, by the REST message and by the GraphQL error.
+    let allow_list = r#"{"message": "Although you appear to have the correct authorization credentials, the `x` organization has an IP allow list enabled, and your IP address is not permitted to access this resource.", "documentation_url": "https://docs.github.com/rest"}"#;
+    let refused = |extension: &str| {
+        ok(&format!(
+            r#"{{"data": {{"repository": null}}, "errors": [{{"type": "FORBIDDEN", "path": ["repository"], "extensions": {{"saml_failure": false, "ip_allow_list_failure": {extension}}}, "message": "x"}}]}}"#
+        ))
+    };
+    for (answers, state) in [
+        (
+            vec![ok(allow_list).map(|r| Reply { status: 403, ..r })],
+            true,
+        ),
+        (vec![commits(), passing_tree(), refused("true")], true),
+        (vec![commits(), passing_tree(), refused("false")], false),
+        (vec![commits(), passing_tree(), refused("\"true\"")], false),
+        (
+            vec![
+                commits(),
+                passing_tree(),
+                ok(
+                    r#"{"data": {"repository": null}, "errors": [{"type": "NOT_FOUND", "message": "x"}]}"#,
+                ),
+            ],
+            true,
+        ),
+        (
+            vec![
+                commits(),
+                passing_tree(),
+                ok(
+                    r#"{"data": {"repository": null}, "errors": [{"type": "NOT_FOUND", "message": "x"}, {"type": "INTERNAL", "message": "x"}]}"#,
+                ),
+            ],
+            false,
+        ),
+    ] {
+        let mut answers = answers;
+        answers.extend([
+            commits(),
+            passing_tree(),
+            blobs(&[WORKFLOW, VITEST_PACKAGE]),
+        ]);
+        let api = Fake::new(answers);
+        let mut s = screener(&api, &clock);
+        match screened(&mut s, &item("a", "b")) {
+            Ok(line) if state => {
+                assert_eq!(
+                    (line.verdict, line.why),
+                    (Verdict::Skip(Skip::Undetermined), Some(Why::State))
+                );
+                let next = screened(&mut s, &item("c", "d")).expect("a line");
+                assert_eq!(next.verdict, Verdict::Pass);
+            }
+            Err(_) if !state => {}
+            other => panic!("{state}: {:?}", other.map(|l| l.render())),
+        }
+    }
     // Any other 403 stops, whatever it says of a block.
     for body in [
         r#"{"message": "Resource not accessible by integration"}"#,
+        r#"{"message": "the organization has an IP allow list enabled"}"#,
+        r#"{"message": ["IP allow list enabled, not permitted to access this resource"]}"#,
         r#"{"message": "Repository access blocked"}"#,
         r#"{"message": "x", "block": null}"#,
         r#"{"message": "x", "block": "tos"}"#,
@@ -2312,6 +2372,23 @@ fn preflight_judges_rows_and_samples_by_class() {
     });
     assert_eq!(failures, Vec::<String>::new());
     assert_eq!(asked.len(), 18 + 2 + 1 + 1);
+    // A row whose listed name is not its pass's (QA round 2 of #395).
+    for listed in [Some(("other".to_owned(), "r".to_owned())), None] {
+        let mut wrong = list.clone();
+        wrong.rows[0].listed = listed.clone();
+        if wrong.rows[0].listed == lines[0].listed {
+            wrong.rows[0].listed = Some((lines[0].owner.clone(), "renamed".to_owned()));
+        }
+        let failures = super::preflight_judgements(&wrong, &lines, &mut |owner, _, _| {
+            let l = lines.iter().find(|l| l.owner == owner).expect("a line");
+            super::GitJudged::Judged(judged_as(l))
+        });
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(
+            failures[0].contains("the list's row is not the screen log's pass"),
+            "{failures:?}"
+        );
+    }
     for k in [7, 9, 13, 17] {
         assert!(!asked.contains(&lines[k].owner), "line {k} was sampled");
     }
@@ -2376,6 +2453,10 @@ fn preflight_judges_rows_and_samples_by_class() {
         let (failures, _) = failing(&[11], failure);
         assert_eq!(failures.len(), 1, "{failures:?}");
         assert!(failures[0].contains("no lockfile skip"), "{failures:?}");
+        assert!(
+            failures[0].contains("1 of them not fetched"),
+            "{failures:?}"
+        );
     }
     // Trees over the cap are no outage: replaced without counting, also
     // beside as many failed fetches as may be replaced.
@@ -2390,6 +2471,10 @@ fn preflight_judges_rows_and_samples_by_class() {
     });
     assert_eq!(failures.len(), 1, "{failures:?}");
     assert!(failures[0].contains("no lockfile skip"), "{failures:?}");
+    assert!(
+        failures[0].contains("0 of them not fetched"),
+        "{failures:?}"
+    );
     let (failures, _) = failing(&[2, 5], || super::GitJudged::TooLarge);
     assert_eq!(failures, Vec::<String>::new());
     let (failures, samples) = failing(&[2, 5, 7, 11, 15], || super::GitJudged::TooLarge);

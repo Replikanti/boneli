@@ -320,10 +320,42 @@ fn json(bytes: &[u8], max: usize) -> Result<Value, Stop> {
     boneli_json::parse(bytes, &limits).map_err(|e| failed(format!("an answer is no JSON: {e}")))
 }
 
-/// Whether a 403's body says that GitHub blocks the repository itself: it
-/// holds a `block` object (ADR-078 D10).
-fn blocked(body: &[u8]) -> bool {
-    json(body, body.len()).is_ok_and(|v| v.get("block").is_some_and(|b| b.as_object().is_some()))
+/// Whether a 403's body says that the repository itself is closed to the
+/// screen (ADR-078 D10): GitHub blocks it (a `block` object), or its owner
+/// admits only listed IP addresses (a `message` that says so).
+fn own_state(body: &[u8]) -> bool {
+    json(body, body.len()).is_ok_and(|v| {
+        v.get("block").is_some_and(|b| b.as_object().is_some())
+            || v.get("message")
+                .and_then(Value::as_str)
+                .is_some_and(names_ip_allow_list)
+    })
+}
+
+/// Whether a message is GitHub's refusal by an IP allow list: "Although
+/// you appear to have the correct authorization credentials, the `<owner>`
+/// organization has an IP allow list enabled, and your IP address is not
+/// permitted to access this resource."
+fn names_ip_allow_list(message: &str) -> bool {
+    message.contains("IP allow list enabled")
+        && message.contains("not permitted to access this resource")
+}
+
+/// Whether a GraphQL error is the repository's own state: it does not
+/// exist (`NOT_FOUND`), or its owner's IP allow list refused the token
+/// (`FORBIDDEN` with `extensions.ip_allow_list_failure` true).
+fn own_state_error(error: &Value) -> bool {
+    match error.get("type").and_then(Value::as_str) {
+        Some("NOT_FOUND") => true,
+        Some("FORBIDDEN") => {
+            error
+                .get("extensions")
+                .and_then(|x| x.get("ip_allow_list_failure"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        }
+        _ => false,
+    }
 }
 
 fn rate_limited(value: &Value) -> bool {
@@ -417,7 +449,7 @@ impl<'a> Screener<'a> {
                     return Err(failed(format!("{} failed twice", call.bucket_name())));
                 }
             };
-            if reply.status == 403 && blocked(&reply.body) {
+            if reply.status == 403 && own_state(&reply.body) {
                 // The repository's own state, as the 451 of a takedown.
                 reply.status = 451;
             }
@@ -809,10 +841,7 @@ impl ApiSource<'_, '_> {
         }
         let value = json(&reply.body, reply.body.len())?;
         if let Some(errors) = value.get("errors").and_then(Value::as_array) {
-            let not_found = errors
-                .iter()
-                .all(|e| e.get("type").and_then(Value::as_str) == Some("NOT_FOUND"));
-            if not_found && !errors.is_empty() {
+            if !errors.is_empty() && errors.iter().all(own_state_error) {
                 return Ok(Err(Why::State));
             }
             return Err(failed("a GraphQL query answered errors"));

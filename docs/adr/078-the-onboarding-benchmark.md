@@ -713,6 +713,23 @@ the version frozen); `bench::preflight`; run `p01` to `p<k>` in order,
 then the void rows once more; the closing qualification; then
 `bench::aggregate`.
 
+**A drawn commit gone before preflight.** A drawn row whose commit
+preflight cannot fetch, or a sampled class all of whose candidates are
+gone, fails preflight. The operator runs preflight again at least an
+hour later. When the second run fails with the same lines and each is a
+row's "the commit could not be fetched" or "the repository has no such
+commit", or a class's "no … skip was judged again" whose candidates
+were all not fetched (the line says how many were), the run goes on by
+hand: the row stays in the list and is run as any other, so `bench::row`
+records it `void.fetch` (D6), and it is not replaced, since a
+replacement picked after the draw was seen could steer it; a class whose
+candidates are all gone counts as sampled with zero judged. Any other
+failure, or a line that changed between the two runs, stops the run as
+before. Why by hand: preflight writes nothing, and holding the first
+run's failures for the second would need a state file of its own for a
+case no run has met (git fetched 172 of 172 pool repositories in review
+run 3). This rule was set before the draw date.
+
 **Stop rule.** A usage limit pauses the run (the build it hit is
 `void.api` and reruns at the end); two void rows in a row stop it to fix
 the host. Nothing stops the run on results, which would bias N; every
@@ -1011,7 +1028,17 @@ JSON goes through `boneli-json`.
   blocked", "block": {"reason", "created_at", "html_url"}}`, and none
   with a 403. The 403 with that object is from documentation only:
   GitHub's OpenAPI description gives it for gists (`forbidden_gist`) and
-  names neither a 403 nor a 451 for `commits`.
+  names neither a 403 nor a 451 for `commits`. A repository whose owner
+  admits only listed IP addresses is its own state too, for the same
+  reason (review run 3 of PR #395): a 403 whose `message` says the
+  organization "has an IP allow list enabled" and the address "is not
+  permitted to access this resource", and a GraphQL error of type
+  `FORBIDDEN` with `extensions.ip_allow_list_failure` true. Neither form
+  is measured: GitHub's documentation says an allow list also refuses
+  tokens on public resources, the wording and the error's fields are
+  from public reports of client code, and a step-2 pool of 15,988
+  repositories read with an OAuth token gave no such error (review run
+  3). Any other GraphQL error stops the screen, as before.
 
 **Testing the screen before it decides anything.**
 - **Fixtures** (`bench::screen_edge::`, every `cargo test`): every line
