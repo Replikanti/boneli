@@ -206,8 +206,8 @@
    "state": "pr-review",
    "owner": "0080c58f",
    "pr": 311,
-   "note": "PR C #395 open (screen tool), QA + review running. Laptop qualification passed 12-20 (performance mode). Then rows 1-2.",
-   "updated_at": "2026-12-20T15:34:51+00:00",
+   "note": "PR C #395: review run 1 findings fixed (da197f4a), review run 2 running, then QA on the final head and merge. Then rows 1-2 (laptop, performance mode).",
+   "updated_at": "2026-12-20T18:22:17+00:00",
    "priority": "P2",
    "size": "medium",
    "deps": [
@@ -4206,14 +4206,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T13:49:50+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 5 #369 fix round 2 running; QA ship-it; review run 3 next (last)"
-  },
-  {
    "at": "2026-12-19T14:21:19+00:00",
    "issue": 349,
    "from": "claimed",
@@ -4604,6 +4596,14 @@
    "to": "blocked",
    "by": "sync",
    "note": null
+  },
+  {
+   "at": "2026-12-20T18:22:17+00:00",
+   "issue": 15,
+   "from": "pr-review",
+   "to": "pr-review",
+   "by": "0080c58f",
+   "note": "PR C #395: review run 1 findings fixed (da197f4a), review run 2 running, then QA on the final head and merge. Then rows 1-2 (laptop, performance mode)."
   }
  ],
  "open": [
@@ -4641,7 +4641,7 @@
   398
  ],
  "xopen": [],
- "updated_at": "2026-12-20T18:20:53+00:00",
+ "updated_at": "2026-12-20T18:22:17+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
