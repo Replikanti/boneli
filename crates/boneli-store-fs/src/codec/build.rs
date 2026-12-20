@@ -149,6 +149,8 @@ fn plant_case_name(case: PlantCase) -> &'static str {
         PlantCase::Worker => "Worker",
         PlantCase::Crawler => "Crawler",
         PlantCase::Crash => "Crash",
+        PlantCase::Idle => "Idle",
+        PlantCase::Late => "Late",
     }
 }
 
@@ -309,6 +311,7 @@ fn plant_run_value(run: &PlantRun) -> Value {
             green,
             suites,
             cases,
+            unplanted_failures,
         } => {
             o.insert("kind", "Ran");
             o.insert("green", *green);
@@ -327,6 +330,7 @@ fn plant_run_value(run: &PlantRun) -> Value {
                         .collect(),
                 ),
             );
+            o.insert("unplanted_failures", *unplanted_failures);
         }
     }
     Value::Object(o)
@@ -697,11 +701,16 @@ fn plant_run(value: &Value) -> Decoded<PlantRun> {
             })
         }
         "Ran" => {
-            let o = object(value, "run", &["kind", "green", "suites", "cases"])?;
+            let o = object(
+                value,
+                "run",
+                &["kind", "green", "suites", "cases", "unplanted_failures"],
+            )?;
             Ok(PlantRun::Ran {
                 green: boolean(o, "green")?,
                 suites: string_list(o, "suites")?,
                 cases: array(o, "cases", planted)?,
+                unplanted_failures: number(o, "unplanted_failures")?,
             })
         }
         _ => Err(UNKNOWN_KIND),
@@ -1060,7 +1069,9 @@ mod tests {
             PlantCase::Todo => Some(PlantCase::Worker),
             PlantCase::Worker => Some(PlantCase::Crawler),
             PlantCase::Crawler => Some(PlantCase::Crash),
-            PlantCase::Crash => None,
+            PlantCase::Crash => Some(PlantCase::Idle),
+            PlantCase::Idle => Some(PlantCase::Late),
+            PlantCase::Late => None,
         })
     }
 
@@ -1183,11 +1194,13 @@ mod tests {
                 green,
                 suites: vec![],
                 cases: vec![],
+                unplanted_failures: 0,
             });
             all.push(PlantRun::Ran {
                 green,
                 suites: texts(),
                 cases: cases.clone(),
+                unplanted_failures: u64::MAX,
             });
         }
         all
@@ -1385,7 +1398,7 @@ mod tests {
         assert_eq!(PLANT_PODS.to_vec(), every_pod());
         assert_eq!(PlantCase::ALL.to_vec(), every_case());
         assert_eq!(PLANTED_OUTCOMES.to_vec(), every_outcome());
-        assert_eq!(every_selection().len(), 11);
+        assert_eq!(every_selection().len(), 13);
         assert_eq!(CodeCheck::ALL.to_vec(), every_check());
         assert_eq!(ProbePod::ALL.to_vec(), every_probe_pod());
         assert_eq!(CHECK_OUTCOMES.to_vec(), every_check_outcome());
@@ -1480,6 +1493,8 @@ mod tests {
             (PlantCase::Worker, "Worker"),
             (PlantCase::Crawler, "Crawler"),
             (PlantCase::Crash, "Crash"),
+            (PlantCase::Idle, "Idle"),
+            (PlantCase::Late, "Late"),
         ];
         let outcomes = [
             (PlantedOutcome::Passed, "Passed"),
@@ -1598,13 +1613,14 @@ mod tests {
                             green: false,
                             suites: vec![String::from("s")],
                             cases: vec![(case, outcome)],
+                            unplanted_failures: 0,
                         },
                     ),
                     line(
                         r#"{"kind":"PassFail"}"#,
                         r#"{"kind":"File"}"#,
                         &format!(
-                            r#"{{"kind":"Ran","green":false,"suites":["s"],"cases":[{{"case":"{name}","outcome":"{said}"}}]}}"#
+                            r#"{{"kind":"Ran","green":false,"suites":["s"],"cases":[{{"case":"{name}","outcome":"{said}"}}],"unplanted_failures":0}}"#
                         ),
                     ),
                 );
@@ -1713,7 +1729,7 @@ mod tests {
             "\n",
             r#"{"event":"ChecksProbed","declared":[{"check":"Lint","after_setup":false},{"check":"Typecheck","after_setup":true}],"places":["src/a.ts","lib/b.ts"],"skipped_l":["lib/b.ts"],"skipped_t":["lib/b.ts"],"observations":[{"check":"Lint","pod":"L","run":{"kind":"Ran","status":{"kind":"Code","code":1},"outcome":"Findings","tail":"src/a.ts:1 lint"}},{"check":"Lint","pod":"T","run":{"kind":"Ran","status":{"kind":"Code","code":0},"outcome":"Clean","tail":""}},{"check":"Typecheck","pod":"L","run":{"kind":"Ran","status":{"kind":"TimedOut"},"outcome":"Broken","tail":"..."}},{"check":"Typecheck","pod":"T","run":{"kind":"Refused","detail":"no pod T"}}],"usage":{"cost_micro_usd":0,"duration_ms":55}}"#,
             "\n",
-            r#"{"event":"PlantsFinished","observations":[{"suite":"unit","pod":{"kind":"PassFail"},"selection":{"kind":"Single","case":"Flaky"},"run":{"kind":"Ran","green":false,"suites":["unit"],"cases":[{"case":"Flaky","outcome":"Failed"}]}},{"suite":"unit","pod":{"kind":"Unhandled"},"selection":{"kind":"File"},"run":{"kind":"NoReport"}},{"suite":"unit","pod":{"kind":"PassFail"},"selection":{"kind":"Suite"},"run":{"kind":"Refused","detail":"no pod"}},{"suite":"unit","pod":{"kind":"Unhandled"},"selection":{"kind":"Single","case":"Unhandled"},"run":{"kind":"FileFailedAlone","detail":"the file failed"}},{"suite":"unit","pod":{"kind":"Guard","arm":"Restart"},"selection":{"kind":"Suite"},"run":{"kind":"Ran","green":false,"suites":["unit"],"cases":[{"case":"Todo","outcome":"Skipped"},{"case":"Crash","outcome":"Passed"}]}}],"guarded":["unit"],"usage":{"cost_micro_usd":0,"duration_ms":60}}"#,
+            r#"{"event":"PlantsFinished","observations":[{"suite":"unit","pod":{"kind":"PassFail"},"selection":{"kind":"Single","case":"Flaky"},"run":{"kind":"Ran","green":false,"suites":["unit"],"cases":[{"case":"Flaky","outcome":"Failed"}],"unplanted_failures":0}},{"suite":"unit","pod":{"kind":"Unhandled"},"selection":{"kind":"File"},"run":{"kind":"NoReport"}},{"suite":"unit","pod":{"kind":"PassFail"},"selection":{"kind":"Suite"},"run":{"kind":"Refused","detail":"no pod"}},{"suite":"unit","pod":{"kind":"Unhandled"},"selection":{"kind":"Single","case":"Unhandled"},"run":{"kind":"FileFailedAlone","detail":"the file failed"}},{"suite":"unit","pod":{"kind":"Guard","arm":"Restart"},"selection":{"kind":"Suite"},"run":{"kind":"Ran","green":false,"suites":["unit"],"cases":[{"case":"Todo","outcome":"Skipped"},{"case":"Crash","outcome":"Passed"}],"unplanted_failures":3}}],"guarded":["unit"],"usage":{"cost_micro_usd":0,"duration_ms":60}}"#,
             "\n",
             r#"{"event":"Adopted","config":"sha256:a1","usage":{"cost_micro_usd":0,"duration_ms":0}}"#,
             "\n",
@@ -1839,6 +1855,7 @@ mod tests {
                             green: false,
                             suites: vec![String::from("unit")],
                             cases: vec![(PlantCase::Flaky, PlantedOutcome::Failed)],
+                            unplanted_failures: 0,
                         },
                     },
                     PlantObservation {
@@ -1874,6 +1891,7 @@ mod tests {
                                 (PlantCase::Todo, PlantedOutcome::Skipped),
                                 (PlantCase::Crash, PlantedOutcome::Passed),
                             ],
+                            unplanted_failures: 3,
                         },
                     },
                 ],
@@ -1959,7 +1977,7 @@ mod tests {
             trial(r#"{"kind":"Green","passed":[{"suite":"s","passed":0}]}"#),
             obs(
                 suite,
-                r#"{"kind":"Ran","green":true,"suites":[],"cases":[]}"#,
+                r#"{"kind":"Ran","green":true,"suites":[],"cases":[],"unplanted_failures":0}"#,
             ),
             format!(
                 r#"{{"event":"ConfirmationFinished","run":4294967295,"result":{{"kind":"Green","passed":[]}},{u}}}"#
@@ -2226,10 +2244,11 @@ mod tests {
     /// The largest details the use case writes fit a line (ADR-072, D10):
     /// a `JobFailed` or a refused trial with a detail at `cap_detail`'s
     /// bound of every byte escaped to 6, and a `PlantsFinished` of 16
-    /// suites × (9 + 8) planted runs, P3's included (ADR-105), each refused
-    /// with a detail at `MAX_PLANT_DETAIL_BYTES` (4 KiB) and a suite name at
-    /// 63 bytes, and 16 guarded suites, all escaped: 4 KiB is the largest
-    /// whole KiB that fits, 5 KiB does not.
+    /// suites × (9 + 12) planted runs, P3's included (ADR-105), each
+    /// refused with a detail at `MAX_PLANT_DETAIL_BYTES` (3,584 bytes) and a
+    /// suite name at 63 bytes, and 16 guarded suites, all escaped: 3,584 is
+    /// the largest multiple of 512 bytes that fits, 4,096 does not
+    /// (8,436,810 bytes).
     #[test]
     fn capped_details_fit_a_line() {
         let cap = boneli_app::MAX_DETAIL_BYTES;
@@ -2275,10 +2294,10 @@ mod tests {
                 usage: max,
             })
         };
-        assert_eq!(boneli_app::MAX_PLANT_DETAIL_BYTES, 4 * 1_024);
+        assert_eq!(boneli_app::MAX_PLANT_DETAIL_BYTES, 7 * 512);
         let at = plants(boneli_app::MAX_PLANT_DETAIL_BYTES).expect("fits");
-        assert_eq!(at.len(), 6_830_986);
-        assert!(plants(5 * 1_024).is_err());
+        assert_eq!(at.len(), 7_404_618);
+        assert!(plants(8 * 512).is_err());
     }
 
     /// No error of the build codec carries content: a marker in a key, a

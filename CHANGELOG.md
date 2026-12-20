@@ -3428,20 +3428,26 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `GUARD_RESTART_BYTES`, 32,768) and a keeper; for each suite of such a
   runner the builder opens pod P3 (`PlantPod::Guard(GuardArm)`), a
   `Verify` pod without the tally broker, and runs `REQUIRED_GUARD`'s
-  eight runs, each armed plant by a token routed to no suite; a guard
+  twelve runs (R9 to R12 select the todo, crash, idle and late cases by
+  their own names, so a single command that keeps the guard only for the
+  `File` selection's catch-all pattern is refused), each armed plant by a
+  token routed to no suite; a guard
   name that is tracked, routes elsewhere or is not listed gives the
   suite no place. Judge rule J11 (`JudgeRule::Guard(GuardRule)`:
   `Control`, `Todo`, `Worker`, `Crawler`, `Crash`, `Idle`, `Late`,
   `Restart`, `Link`) reads P3's runs for every suite in
-  `PlantsFinished::guarded`. Build log v4 (pods as objects, four plant
-  cases, `guarded`; v1 to v3 refused), `MAX_PLANT_DETAIL_BYTES` 9,216 →
-  4,096, 272 observations at most. The in-memory replica answers the
-  guard plants (`GuardGaps`). `JEST` is still not in `PLANT_TEMPLATES`.
+  `PlantsFinished::guarded`; a run whose answer is its red must also hold
+  no failed or errored case, counted beside the planted ones in
+  `PlantRun::Ran::unplanted_failures`. Build log v4 (pods as objects, six
+  plant cases, `guarded`, `unplanted_failures`; v1 to v3 refused),
+  `MAX_PLANT_DETAIL_BYTES` 9,216 → 3,584, 336 observations at most. The
+  in-memory replica answers the guard plants (`GuardGaps`). `JEST` is still not in `PLANT_TEMPLATES`.
   Acceptance: `agent::env_builder::jest_fixture`'s configuration without
-  the guard is now refused (J11 `Todo`), and nine rows join it, five
+  the guard is now refused (J11 `Todo`), and ten rows join it, five
   guard mutants, `--detectOpenHandles`, `haste.enableSymlinks`, an
-  in-band single command and a preload that disarms the guard, each
-  refused by its first rule, with P3's time printed.
+  in-band single command, a preload that disarms the guard and a single
+  command guarded for whole files only, each refused by its first rule,
+  with P3's time printed.
 
 ### Changed
 

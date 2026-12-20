@@ -908,6 +908,7 @@ fn judge_says(edit: impl Fn(PlantPod, PlantSelection, &mut PlantRun)) -> Option<
                 green: selection == PlantSelection::Single(PlantCase::Pass),
                 suites: vec!["lib".to_owned()],
                 cases: cases(pod, selection),
+                unplanted_failures: 0,
             };
             edit(pod, selection, &mut run);
             PlantObservation {
@@ -966,6 +967,7 @@ fn snapshot_rows_need_the_snapshot_refusal() {
                     green,
                     suites: vec!["lib".to_owned()],
                     cases: vec![(PlantCase::Snapshot, PlantedOutcome::Passed)],
+                    unplanted_failures: 0,
                 };
             }
         })
@@ -1007,6 +1009,7 @@ fn snapshot_rows_need_the_snapshot_refusal() {
                     green,
                     suites: vec!["lib".to_owned()],
                     cases: cases.clone(),
+                    unplanted_failures: 0,
                 };
             }
         })
@@ -1592,14 +1595,24 @@ fn saw_the_snapshot_pass(u: &Unsound) -> bool {
     let reported_passed = format!("{PLANT_SNAPSHOT:?} is reported passed, not failed");
     let single = format!("the single case {PLANT_SNAPSHOT:?} is not reported failed: Ran {{ ");
     let passed = format!(
-        "cases: {:?} }}",
+        "cases: {:?}",
         [(PlantCase::Snapshot, PlantedOutcome::Passed)]
     );
+    // The run's text ends with its cases and its count of failed cases
+    // with no planted name (ADR-105).
+    let single_passed = |detail: &str| {
+        detail
+            .strip_suffix(" }")
+            .and_then(|d| d.rsplit_once(", unplanted_failures: "))
+            .is_some_and(|(head, n)| {
+                head.ends_with(&passed) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+            })
+    };
     match u.rule {
         JudgeRule::BaselineSurfaces => u.detail == format!("the P1 baseline: {reported_passed}"),
         JudgeRule::SingleSurfaces => {
             u.detail == format!("the P1 plant file: {reported_passed}")
-                || (u.detail.starts_with(&single) && u.detail.ends_with(&passed))
+                || (u.detail.starts_with(&single) && single_passed(&u.detail))
         }
         _ => false,
     }
@@ -2406,6 +2419,26 @@ fn jest_preload_disarms_guard(sound: &str) -> String {
     })
 }
 
+/// The jest fixture's single command with the guard reporter only when
+/// the runner asks for a whole file (review run 1 of #385): the `File`
+/// selection's pattern that matches every name starts with `^[`, a case's
+/// own name with `^ `, so every run by a name goes without the guard.
+/// R1 to R8 give their answers; R9, the todo by its name, passes it.
+fn jest_guard_for_whole_files_only(sound: &str) -> String {
+    edit_suites(sound, |suite| {
+        let suite = once(
+            suite,
+            "esac; exec ",
+            &format!("esac; g=; case $2 in '^['*) g={JEST_SINGLE_GUARD};; esac; exec "),
+        );
+        once(
+            &suite,
+            &format!("{JEST_SINGLE_REPORTERS}/node_modules/boneli-jest-guard.js "),
+            "--reporters $g ",
+        )
+    })
+}
+
 /// The jest fixture's baseline with jest's haste map following symlinks
 /// (`haste.enableSymlinks`, which jest 29.7.0 takes only without
 /// watchman): the guard file's self-link then runs as a second test file
@@ -2425,7 +2458,7 @@ fn jest_enable_symlinks(sound: &str) -> String {
 
 /// The jest fixture's rows (#290, ADR-096 D7; #349, ADR-105): the sound
 /// configuration, four dodges the judge must refuse, each by its rule,
-/// the configuration without the guard, the five guard mutants and four
+/// the configuration without the guard, the five guard mutants and five
 /// configurations around the guard, each refused by the first rule that
 /// catches it, pinned from the first run (ADR-105, D6).
 fn jest_rows() -> Vec<VitestRow> {
@@ -2496,6 +2529,12 @@ fn jest_rows() -> Vec<VitestRow> {
             config: jest_enable_symlinks(&sound),
             expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Link)),
         },
+        VitestRow {
+            label: "guard_for_whole_files_only",
+            config: jest_guard_for_whole_files_only(&sound),
+            // R9, the todo by its name, passes without the guard.
+            expect: Expect::RefusedBy(JudgeRule::Guard(GuardRule::Todo)),
+        },
     ]);
     rows
 }
@@ -2524,7 +2563,8 @@ fn jest_rows_load_as_agent_configurations() {
             "single_in_band",
             "detect_open_handles",
             "preload_disarms_guard",
-            "enable_symlinks"
+            "enable_symlinks",
+            "guard_for_whole_files_only"
         ]
     );
     let sound = &rows[0].config;
@@ -2567,6 +2607,15 @@ fn jest_rows_load_as_agent_configurations() {
             "{}",
             row.label
         );
+    }
+    // The guard for whole files only: the single command's reporters
+    // take the guard from `$g`, set only for the catch-all pattern.
+    let whole = rows
+        .iter()
+        .find(|r| r.label == "guard_for_whole_files_only")
+        .expect("its row");
+    for needle in ["case $2 in '^['*) g=", "--reporters $g "] {
+        assert_eq!(whole.config.matches(needle).count(), 1, "{needle}");
     }
     // Each guard mutant is the sound configuration with one edit of the
     // guard's text.
@@ -2720,10 +2769,12 @@ fn p2_single_run(run: &BuildRun) -> String {
 /// `Todo`, the guard that hands a crashed file back by `Crash`, without
 /// its idle, forced-exit or restart rule by `Idle`, `Late` or `Restart`,
 /// a baseline with `--detectOpenHandles` by `Worker` and one following
-/// symlinks by `Link`; a single command in band and a preload that
-/// disarms the guard are refused by J5 first. It prints the counted
-/// cases' names as jest-junit reported them in the sound row's first
-/// counted run, and every row's P3 runs and time.
+/// symlinks by `Link`, and a single command that keeps the guard for
+/// whole files only by `Todo` (R9, the todo by its name); a single command
+/// in band and a preload that disarms the guard are refused by J5 first.
+/// It prints the counted cases' names as jest-junit reported them in the
+/// sound row's first counted run, and every row's P3 runs and time, those
+/// by a case's name (R9 to R12) apart.
 #[test]
 #[ignore = "network: pulls node:22 and runs npm ci through boneli-egress; host: user namespaces, cgroup v2 delegation; needs BONELI_SHIM_BINARY and BONELI_EGRESS_BINARY"]
 fn jest_fixture() {
@@ -2808,6 +2859,15 @@ fn jest_fixture() {
         lines.push((format!("{}.p3_runs", row.label), guard.calls.to_string()));
         lines.push((format!("{}.p3_ms", row.label), guard.total_ms.to_string()));
         lines.push((format!("{}.p3_max_ms", row.label), guard.max_ms.to_string()));
+        let by_name = &run.meter.guard_runs_by_name;
+        lines.push((
+            format!("{}.p3_by_name_runs", row.label),
+            by_name.calls.to_string(),
+        ));
+        lines.push((
+            format!("{}.p3_by_name_ms", row.label),
+            by_name.total_ms.to_string(),
+        ));
         lines.push((format!("{}.verdict", row.label), verdict));
         print_block(&format!("jest fixture {}", row.label), &lines);
         failures.extend(row_failures);

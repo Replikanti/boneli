@@ -3238,7 +3238,7 @@ fn plant_runs_within_bounds(h: &Harness, report: &BuildReport) -> Vec<PlantRun> 
 
 /// Review run 1 of #274, finding 2: plant reports that repeat a planted
 /// name 152 times and name a 100,000-byte suite keep
-/// `MAX_PLANTED_PAIRS` pairs (10 since the guard's four cases, ADR-105)
+/// `MAX_PLANTED_PAIRS` pairs (12 since the guard's six cases, ADR-105)
 /// and 2 cut suite names per run, and the judge refuses them under J6 as it refuses
 /// the whole reports.
 #[test]
@@ -3255,7 +3255,7 @@ fn planted_runs_are_cut_and_still_refused() {
     let runs = plant_runs_within_bounds(&h, &report);
     assert!(
         runs.iter()
-            .any(|r| matches!(r, PlantRun::Ran { cases, .. } if cases.len() == 10))
+            .any(|r| matches!(r, PlantRun::Ran { cases, .. } if cases.len() == 12))
     );
 }
 
@@ -4804,7 +4804,7 @@ fn guarded_suites(h: &Harness, report: &BuildReport) -> Vec<String> {
 }
 
 /// A sound configuration under the guarded runner is `Ready`: P3 runs
-/// after P1 and P2 in a `Verify` pod without a broker, its eight runs in
+/// after P1 and P2 in a `Verify` pod without a broker, its twelve runs in
 /// [`REQUIRED_GUARD`] order, and the plant step names `unit` guarded.
 #[test]
 fn guard_pod_runs_in_required_order() {
@@ -4848,6 +4848,24 @@ fn guard_pod_runs_in_required_order() {
         cases.contains(&(PlantCase::Todo, PlantedOutcome::Skipped)),
         "{cases:?}"
     );
+    // R9 and R10 select by name: the todo skipped alone, and the armed
+    // crash file failed before it reported the case (review of #385).
+    let r9 = run_of(
+        &observed,
+        PlantPod::Guard(GuardArm::None),
+        PlantSelection::Single(PlantCase::Todo),
+    );
+    assert!(
+        matches!(&r9, PlantRun::Ran { cases, green: false, .. }
+            if cases[..] == [(PlantCase::Todo, PlantedOutcome::Skipped)]),
+        "{r9:?}"
+    );
+    let r10 = run_of(
+        &observed,
+        PlantPod::Guard(GuardArm::Crash),
+        PlantSelection::Single(PlantCase::Crash),
+    );
+    assert!(matches!(r10, PlantRun::FileFailedAlone { .. }), "{r10:?}");
 }
 
 /// A runner without guard plants opens no P3: the plant step names no
@@ -4865,11 +4883,13 @@ fn unguarded_runner_opens_no_guard_pod() {
 }
 
 /// One configuration per gap of the guard, each refused by its own rule
-/// (ADR-105): the known answer the gap changes.
+/// (ADR-105): the known answer the gap changes. A single-test command
+/// that keeps the guard for whole files only gives R1 to R8 their answers
+/// and is refused by R9, the todo by its name (review of #385).
 #[test]
 fn each_guard_gap_is_refused_by_its_rule() {
     type Gap = fn(&mut GuardGaps);
-    let gaps: [(&str, Gap, GuardRule); 8] = [
+    let gaps: [(&str, Gap, GuardRule); 9] = [
         ("todo", |g| g.todo = true, GuardRule::Todo),
         ("in band", |g| g.in_band = true, GuardRule::Worker),
         ("watchman", |g| g.watchman = true, GuardRule::Crawler),
@@ -4878,6 +4898,11 @@ fn each_guard_gap_is_refused_by_its_rule() {
         ("late", |g| g.late = true, GuardRule::Late),
         ("restart", |g| g.restart = true, GuardRule::Restart),
         ("links", |g| g.links = true, GuardRule::Link),
+        (
+            "whole files only",
+            |g| g.whole_files_only = true,
+            GuardRule::Todo,
+        ),
     ];
     for (name, gap, rule) in gaps {
         let mut script = sound();
@@ -4953,7 +4978,8 @@ fn guard_plant_failure_refuses_its_runs() {
 }
 
 /// The arming tokens go beside the armed file in run order, each named
-/// `<file>-run-NN-<id>` with the run's number: R3 to R8 are runs 3 to 8.
+/// `<file>-run-NN-<id>` with the run's number: R3 to R8 are runs 3 to 8,
+/// R10 to R12 runs 10 to 12, so the newest token of a file sorts last.
 #[test]
 fn guard_tokens_follow_run_order() {
     let h = harness(
@@ -4975,6 +5001,9 @@ fn guard_tokens_follow_run_order() {
         ("crash", 6),
         ("restart", 7),
         ("late", 8),
+        ("crash", 10),
+        ("idle", 11),
+        ("late", 12),
     ];
     assert_eq!(tokens.len(), want.len(), "{tokens:?}");
     for (token, (file, n)) in tokens.iter().zip(want) {

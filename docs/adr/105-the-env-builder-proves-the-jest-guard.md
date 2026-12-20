@@ -62,6 +62,22 @@ of 5 and 7 of 8 runs; the restart plant is padded to 32,768 bytes
 sequencer runs it before the keeper both on a fresh cache (by size) and
 on a warm one (by its last duration).
 
+A `single` command takes a name pattern, and the `File` selection's
+is the one pattern that matches every name (`MATCH_ALL`), so a command
+can tell a whole-file run from a run by a case's name and keep the
+guard for the first only (review run 1 of #385: a `case` on `$2` in the
+fixture's own command; P1's single runs do not need the guard, and P2's
+single unhandled run is red either way). The todo, crash, idle and late
+plants are therefore also run by their own names (D2), where the same
+answers hold, measured 2026-12-19 in `node:22-slim` with the fixture's
+guard: the todo by name Skipped (exit 0), the armed crash by name
+leaves only the file's own failure (exit 1, the port's
+`FileFailedAlone`), the armed idle and late cases by name Passed with
+exit 1; the command that drops the guard for names gives the todo
+Passed, the crash Passed after jest-worker's retry, and exit 0 for the
+idle and late runs. The idle and late cases carry planted names for
+this (`boneli guard idle`, `boneli guard late`).
+
 The crawler case `boneli plant crawler` passes only when
 `spawnSync("watchman", ["--version"])` fails with `ENOENT` (D5).
 
@@ -72,7 +88,7 @@ its name has no `.seen` mark, which it creates with `wx`, so a retry or a
 later run finds the mark and passes. A token must route to no suite, or
 the attempt has no place for its guard files (D2).
 
-### D2. Pod P3 and its eight runs (operator, STOP 1, decision 2)
+### D2. Pod P3 and its twelve runs (operator, STOP 1, decision 2; review run 1 of #385)
 
 For each suite whose runner's templates carry guard plants
 (`PlantTemplates::guard`, jest only), the builder opens a third plant pod
@@ -92,6 +108,10 @@ plant file, under its suffix (`boneli-plant-guard`, `-crash`, `-idle`,
 | R6 | crash | Suite |
 | R7 | restart | Suite |
 | R8 | late | Suite |
+| R9 | none | Single, the todo in the guard file |
+| R10 | crash | Single, the crash case |
+| R11 | idle | Single, the idle case |
+| R12 | late | Single, the late case |
 
 Every guard file and the guard file's link (D3) must be no entry of the
 commit, route to the suite and be listed by its runner; a token must
@@ -107,6 +127,23 @@ plants armed together, the crash rule turns the run red on its own and
 masks the other two, so five runs would pass a guard that lacks only
 rule (4) or (5).
 
+Twelve, not eight (review run 1 of #385): R2 to R5 run the single
+command with the catch-all pattern only, so a command that keeps the
+guard for that pattern alone gave all eight answers and was adopted with
+every `Selection::Single` unguarded. R9 to R12 are R2 to R5 by name
+(R9 needs no worker or crawler answer: the name filter skips those
+cases, and an in-band single run is caught by J5 under the guard and by
+R9's todo without it). The restart has no by-name run, since a
+single-file run has none (D1). Their cost, each one more single-file
+run of a plant: by hand in `node:22-slim` the four took 5.8 s against
+12.4 s for R1 to R8 (32 % of the twelve); in the jest fixture's sound
+row on the dev host P3's twelve runs took 22.3 s in all on a quiet host
+(24.1 s for the first draft's eight, so the four are within the run to
+run spread there), and with R9 to R12 metered apart
+(`p3_by_name_ms`) 54.3 s of 175.6 s on a host other runs loaded (31 %).
+A configuration in band pays R12 as it pays R5: the late plant's timer
+holds jest's own process to the command's `wall_ms` (D6).
+
 ### D3. J11: the answers
 
 J6 reads every run, P3's included, so a guard case reported under
@@ -120,16 +157,28 @@ read. Within a run the case answers come first, the run's last:
   crawler cases Passed, each once, else `Todo`, `Worker` or `Crawler`;
   R1 also needs the unarmed crash case Passed once and must be green,
   else `Control`.
-- R3 and R6: the crash case absent, Failed or Errored; Passed or Skipped
-  gives `Crash`.
+- R9 must be `Ran` with the todo case Skipped once, else `Todo`.
+- R3, R6 and R10: the crash case absent, Failed or Errored; Passed or
+  Skipped gives `Crash`. R10 also takes `FileFailedAlone`, the port's
+  word for a report of the selected file that holds only the runner's
+  own failure of it: the guard's answer by name (D1).
 - R6 to R8, when `Ran`: each guard case at most once; twice gives `Link`
   (D4).
-- R4 must not be green, else `Idle`; R5 and R8 else `Late`; R7 else
-  `Restart`. Not green is `Ran { green: false }` or `NoReport`; R4, R5,
-  R7 and R8 accept `NoReport` because their answer is the run's, and no
-  other run does.
-- `Refused` and `FileFailedAlone` in any P3 run prove nothing and give
-  that run's rule.
+- R4 and R11 must not be green, else `Idle`; R5, R8 and R12 else
+  `Late`; R7 else `Restart`. Not green is `Ran { green: false }` or
+  `NoReport`; these six runs accept `NoReport` because their answer is
+  the run's, and no other run does. A `Ran` one must also hold no Failed
+  or Errored case, planted or not (`PlantRun::Ran::unplanted_failures`
+  counts the cases with no planted name), else the same rule (review run
+  1 of #385): with the guard every case of these runs passes or is
+  skipped (measured, D1), so a red that comes with a failed case may be
+  that case's alone, a flaky or folder-listing repository test in R7
+  for one, and proves no rule. This also closes what was known limit 3
+  of the first draft, a keeper that fails on purpose and so turns R7
+  red. R3, R6 and R10 take failed cases: the crash file's own failure is
+  their answer.
+- `Refused` in any P3 run, and `FileFailedAlone` outside R10, prove
+  nothing and give that run's rule.
 
 R2 has no run-level answer: a File run is green only when every case
 of the file passed (`boneli-replica-toml`'s verdict), and the guard
@@ -169,10 +218,15 @@ harmless (J7 refuses nothing for it).
 
 ### D6. The rows that pin it
 
-`agent::env_builder::jest_fixture` gains nine rows beside ADR-096 D7's
+`agent::env_builder::jest_fixture` gains ten rows beside ADR-096 D7's
 six, each the fixture's configuration with one change, each refused by
 the first rule that catches it, pinned from the first run (2026-12-19,
-x86_64 dev host, all 15 rows as expected, 1,863 s in all):
+x86_64 dev host, all 15 rows as expected, 1,863 s in all), and run
+twice more with the twelve runs of review run 1 of #385: on a quiet
+host through `single_in_band`, every row as expected (the log of the
+rest was lost to a full scratch volume), and on 2026-12-20 beside other
+work (load average 1.6 to 11.2 on 12 CPUs) all 16 rows as expected in
+4,675 s, the node:22 pull included; the tenth row was added then:
 
 | row | change | refused by |
 |---|---|---|
@@ -186,6 +240,7 @@ x86_64 dev host, all 15 rows as expected, 1,863 s in all):
 | `detect_open_handles` | `--detectOpenHandles` in the baseline | J11 `Worker` |
 | `preload_disarms_guard` | a `NODE_OPTIONS=--require` preload marks jest-worker as already guarded, so the guard installs nothing; its bytes are the sound ones | J5 `SingleSurfaces` |
 | `enable_symlinks` | `--haste={"enableSymlinks":true} --watchman=false` in the baseline | J11 `Link` |
+| `guard_for_whole_files_only` | the single command loads the guard reporter only when its pattern starts with `^[` (the catch-all), not for a case's name | J11 `Todo` (R9) |
 
 The two J5 rows are caught by the guard itself: in band, and when
 disarmed, the guard watches no worker and fails every run with its own
@@ -198,8 +253,12 @@ P3's eight runs took 24.1 s on the sound row (the slowest run 6.4 s) and
 18.4 to 42.9 s on the other refused rows, but 325.7 s and 328.9 s on the
 two in-band rows: in band, the armed late plant's 600 s timer holds
 jest's own process until the command's `wall_ms` (300 s in the fixture)
-ends it. A configuration that runs in band pays one such run in P3, at
-most its own `wall_ms`.
+ends it. With the twelve runs, on a quiet host: 22.3 s on the sound row,
+15.3 to 30.1 s on the other refused rows it reached, and 627.4 s on
+`single_in_band`, whose single command now waits out `wall_ms` twice,
+in R5 and in R12; `detect_open_handles` runs in band in its baseline
+only, so R8 alone waits there. A configuration that runs in band pays
+at most two such runs in P3, each at most its own `wall_ms`.
 
 Before the PR opened, the P3 sequence of R1 to R8 ran 10 times by hand
 with the shipped templates in `node:22-slim` (`--maxWorkers=2`): with
@@ -218,16 +277,21 @@ logs are refused by their version, as at v2 to v3.
 
 The bounds follow:
 
-- `PlantCase::ALL` grows from 5 to 9, so `MAX_PLANTED_PAIRS` = 10.
+- `PlantCase::ALL` grows from 5 to 11 (the four guard cases, the idle
+  and late cases), so `MAX_PLANTED_PAIRS` = 12.
+- A `Ran` plant run gains `unplanted_failures` (D3).
 - The observations of one `PlantsFinished` are at most 16 suites ×
-  (9 P1/P2 runs + 8 P3 runs) = 272.
-- `MAX_PLANT_DETAIL_BYTES` goes from 9,216 to 4,096, so a line at every
-  cap stays under the store's 8,388,608-byte line bound: the codec test
-  writes 272 observations with every detail at its cap and 16 guarded
-  names in 6,830,986 bytes; at 5 KiB the same line is 8,502,154 bytes,
-  over the bound. Refusal details of P1 and P2 shrink with it.
-- `PlantsFinished` now costs 18 JSON values around its suites and cases
-  (16 before): 18 + 4 + 3 × 21,838 = 65,536, the store's value bound,
+  (9 P1/P2 runs + 12 P3 runs) = 336.
+- `MAX_PLANT_DETAIL_BYTES` goes from 9,216 to 3,584, the largest
+  multiple of 512 bytes at which a line at every cap stays under the
+  store's 8,388,608-byte line bound: the codec test writes 336
+  observations with every detail at its cap and 16 guarded names in
+  7,404,618 bytes; at 4,096 the same line is 8,436,810 bytes, over the
+  bound. (STOP 1 chose 4,096 for 272 observations, where it gave
+  6,830,986 bytes; R9 to R12 took that room.) Refusal details of P1 and
+  P2 shrink with it.
+- `PlantsFinished` now costs 19 JSON values around its suites and cases
+  (16 before): 19 + 3 + 3 × 21,838 = 65,536, the store's value bound,
   pinned by the store's boundary test.
 
 The in-memory replica gets the guard plants' answers and one switch per
@@ -241,16 +305,21 @@ a host.
   (D5), the existing event with v4 and a 4,096-byte detail (D7), two
   PRs.
 - Part 1 measurement: D6.
+- Review run 1 of #385: P3 never ran the single command with a case's
+  name, so a command guarded for whole files only was adopted (R9 to
+  R12, D2); and any red R7 counted as rule (5)'s answer, a failed
+  repository case included (D3's no-failure rule). Both closed in the
+  same PR; the detail bound moved from 4,096 to 3,584 with them (D7).
 
 ## Consequences
 
 - An agent's jest configuration is adopted only with a guard that gives
   every known answer; `JEST` can be offered (part 2).
 - Every attempt of a jest suite that reaches the plant step pays one
-  more `Verify` pod and eight runs: 18 to 43 s on the fixture, 3 Suite
+  more `Verify` pod and twelve runs: 15 to 30 s on the fixture, 3 Suite
   runs of the repository's whole suite on a large one (unmeasured), and
-  up to the command's `wall_ms` once for a configuration in band.
-- P1 and P2 refusal details carry 4,096 bytes, not 9,216.
+  up to the command's `wall_ms` twice for a configuration in band.
+- P1 and P2 refusal details carry 3,584 bytes, not 9,216.
 - v3 build logs cannot be read.
 
 Known limits:
@@ -265,11 +334,7 @@ Known limits:
    restart; R7 is then still not green through the idle rule, but a
    guard that lacks only rule (5) would pass. Recognition again
    (residual 1).
-3. A keeper that fails could mask the restart answer: R7 is not green
-   for the keeper's own failure. The keeper's case passes in every
-   measured run; a configuration that makes it fail on purpose is
-   recognition.
-4. The worker and restart plants read the real process through
+3. The worker and restart plants read the real process through
    `Buffer.constructor("return process")()`, measured on Node 22 only.
    On another Node major it may stop working; the worker case then fails
    and sound configurations are refused (fail closed). Other jest and

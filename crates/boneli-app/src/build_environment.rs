@@ -11,8 +11,8 @@ use core::fmt;
 use core::fmt::Write as _;
 
 use boneli_domain::build_judge::{
-    GuardArm, PLANT_CRASH, PLANT_CRAWLER, PLANT_FAIL, PLANT_FLAKY, PLANT_PASS, PLANT_SNAPSHOT,
-    PLANT_TODO, PLANT_UNHANDLED, PLANT_WORKER, REQUIRED_GUARD,
+    GuardArm, PLANT_CRASH, PLANT_CRAWLER, PLANT_FAIL, PLANT_FLAKY, PLANT_IDLE, PLANT_LATE,
+    PLANT_PASS, PLANT_SNAPSHOT, PLANT_TODO, PLANT_UNHANDLED, PLANT_WORKER, REQUIRED_GUARD,
 };
 use boneli_domain::values::is_blank;
 use boneli_domain::{
@@ -1055,12 +1055,18 @@ fn plant_run(
         }
     };
     let mut cases = Vec::new();
+    let mut unplanted_failures = 0u64;
     for run in &report.runs {
         for case in &run.cases {
             let Some(planted) = PlantCase::ALL
                 .into_iter()
                 .find(|c| names.of(&[], c.name()) == case.name)
             else {
+                // A failure that is no plant's: P3 needs to know a red run
+                // had one (ADR-105).
+                if matches!(case.outcome, CaseOutcome::Failed | CaseOutcome::Errored) {
+                    unplanted_failures = unplanted_failures.saturating_add(1);
+                }
                 continue;
             };
             let outcome = match case.outcome {
@@ -1076,6 +1082,7 @@ fn plant_run(
         green: report.green,
         suites: report.runs.iter().map(|r| r.suite.clone()).collect(),
         cases,
+        unplanted_failures,
     }
 }
 
@@ -1281,6 +1288,8 @@ fn request_problem(request: &BuildRequest) -> Option<String> {
             let holds = [
                 (0, &[PLANT_TODO, PLANT_WORKER, PLANT_CRAWLER][..]),
                 (1, &[PLANT_CRASH][..]),
+                (2, &[PLANT_IDLE][..]),
+                (3, &[PLANT_LATE][..]),
             ];
             for (k, names) in holds {
                 if let Some(name) = names.iter().find(|name| !guard.files[k].contains(*name)) {
@@ -2754,7 +2763,7 @@ impl BuildEnvironment<'_> {
 
     /// P3 for one spot (ADR-105): a `Verify` pod without a broker, the six
     /// guard files planted once beside the spot's plant file under its
-    /// suffix, then the eight runs of [`REQUIRED_GUARD`] in order, each
+    /// suffix, then the twelve runs of [`REQUIRED_GUARD`] in order, each
     /// armed run after the token of its armed file. Every run's
     /// observation is recorded; a place the files cannot take, a pod that
     /// does not open, files or a token that cannot be planted refuse the
@@ -2838,11 +2847,17 @@ impl BuildEnvironment<'_> {
                         break;
                     }
                 }
+                // R9 to R12 select a case by its own name in the armed
+                // file (the guard file for R9), so the single-test command
+                // gets a name, not the `File` selection's catch-all.
+                let file = files[armed.unwrap_or(0)].clone();
                 let chosen = match selection {
-                    PlantSelection::File => Selection::File {
-                        file: files[armed.unwrap_or(0)].clone(),
+                    PlantSelection::File => Selection::File { file },
+                    PlantSelection::Single(case) => Selection::Single {
+                        file,
+                        name: spot.runner.names.of(&[], case.name()),
                     },
-                    PlantSelection::Suite | PlantSelection::Single(_) => Selection::Suite {
+                    PlantSelection::Suite => Selection::Suite {
                         suite: spot.suite.clone(),
                     },
                 };
@@ -4577,6 +4592,75 @@ mod tests {
         assert!(!file.is_case(2, "fa suite one > fa case assertion"));
         assert!(!file.is_case(2, " fa suite one fa case assertion"));
         assert!(!file.is_case(2, "fa suite one fa case assertion "));
+    }
+
+    /// A planted run counts the report's failed and errored cases that
+    /// have no planted name, over every suite of the report: the
+    /// repository's and the runner's own failure of a file (review of
+    /// #385). Passed and skipped ones do not count, nor does a planted
+    /// case that failed, which is in `cases`.
+    #[test]
+    fn unplanted_failures_are_counted() {
+        let run = |suite: &str, cases: Vec<TestCase>| SuiteRun {
+            suite: String::from(suite),
+            status: ExitStatus::Code(1),
+            cases,
+            refusals: Refusals::none(),
+        };
+        let report = TestReport {
+            runs: vec![
+                run(
+                    "unit",
+                    vec![
+                        case(" boneli guard restart", CaseOutcome::Passed),
+                        case(" boneli plant worker", CaseOutcome::Failed),
+                        case("repo a", CaseOutcome::Failed),
+                        case("repo b", CaseOutcome::Passed),
+                        case("repo c", CaseOutcome::Skipped),
+                    ],
+                ),
+                run(
+                    "api",
+                    vec![
+                        case(
+                            "test/boneli-plant-guard-crash.test.js",
+                            CaseOutcome::Errored,
+                        ),
+                        case(" boneli guard idle", CaseOutcome::Passed),
+                    ],
+                ),
+            ],
+            green: false,
+        };
+        match plant_run(Ok(report), ReportNames::Spaced, &Selection::Baseline) {
+            PlantRun::Ran {
+                cases,
+                unplanted_failures,
+                ..
+            } => {
+                assert_eq!(
+                    cases,
+                    [
+                        (PlantCase::Worker, PlantedOutcome::Failed),
+                        (PlantCase::Idle, PlantedOutcome::Passed),
+                    ]
+                );
+                // `boneli guard restart` is no planted name.
+                assert_eq!(unplanted_failures, 2);
+            }
+            other => panic!("{other:?}"),
+        }
+        let clean = TestReport {
+            runs: vec![run("unit", vec![case("repo a", CaseOutcome::Passed)])],
+            green: false,
+        };
+        assert!(matches!(
+            plant_run(Ok(clean), ReportNames::Spaced, &Selection::Baseline),
+            PlantRun::Ran {
+                unplanted_failures: 0,
+                ..
+            }
+        ));
     }
 
     /// A planted case is read from a report, and selected alone, by the

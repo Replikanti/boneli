@@ -1347,6 +1347,7 @@ fn b_plants(broken: (PlantCase, PlantedOutcome), usage: Usage) -> BuildEvent {
         green,
         suites: vec![String::from("unit")],
         cases,
+        unplanted_failures: 0,
     };
     let obs = |pod, selection, run| PlantObservation {
         suite: String::from("unit"),
@@ -1390,11 +1391,11 @@ fn b_plants(broken: (PlantCase, PlantedOutcome), usage: Usage) -> BuildEvent {
 }
 
 /// The planted runs of a sound configuration whose suite `unit` is
-/// guarded (ADR-105): its nine P1 and P2 runs and its eight P3 runs, the
+/// guarded (ADR-105): its nine P1 and P2 runs and its twelve P3 runs, the
 /// restart run (R7) green when `restart_green`, which J11 refuses.
 fn b_guarded_plants(restart_green: bool) -> BuildEvent {
-    use PlantCase::{Crash, Crawler, Todo, Worker};
-    use PlantSelection::{File, Suite};
+    use PlantCase::{Crash, Crawler, Idle, Late, Todo, Worker};
+    use PlantSelection::{File, Single, Suite};
     use PlantedOutcome::{Passed, Skipped};
     let BuildEvent::PlantsFinished {
         mut observations,
@@ -1411,6 +1412,7 @@ fn b_guarded_plants(restart_green: bool) -> BuildEvent {
         green,
         suites: vec![String::from("unit")],
         cases,
+        unplanted_failures: 0,
     };
     let runs = [
         (GuardArm::None, Suite, ran(true, whole.clone())),
@@ -1421,6 +1423,31 @@ fn b_guarded_plants(restart_green: bool) -> BuildEvent {
         (GuardArm::Crash, Suite, ran(false, guard_file)),
         (GuardArm::Restart, Suite, ran(restart_green, whole.clone())),
         (GuardArm::Late, Suite, ran(false, whole)),
+        (
+            GuardArm::None,
+            Single(Todo),
+            ran(
+                false,
+                vec![(Todo, Skipped), (Worker, Skipped), (Crawler, Skipped)],
+            ),
+        ),
+        (
+            GuardArm::Crash,
+            Single(Crash),
+            PlantRun::FileFailedAlone {
+                detail: String::from("the file failed"),
+            },
+        ),
+        (
+            GuardArm::Idle,
+            Single(Idle),
+            ran(false, vec![(Idle, Passed)]),
+        ),
+        (
+            GuardArm::Late,
+            Single(Late),
+            ran(false, vec![(Late, Passed)]),
+        ),
     ];
     observations.extend(
         runs.into_iter()

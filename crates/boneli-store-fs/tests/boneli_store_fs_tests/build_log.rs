@@ -336,6 +336,7 @@ fn repeated_cases(suites: usize, cases: usize) -> BuildEvent {
                 green: false,
                 suites: vec![String::from("unit"); suites],
                 cases: vec![(PlantCase::Pass, PlantedOutcome::Passed); cases],
+                unplanted_failures: 0,
             },
         }],
         guarded: vec![],
@@ -345,18 +346,19 @@ fn repeated_cases(suites: usize, cases: usize) -> BuildEvent {
 
 /// An event over the value limit cannot be appended: the append is
 /// `Unavailable` naming the limit, the file is byte for byte as before,
-/// and the log loads as it was. Such an event costs 18 values around its
+/// and the log loads as it was. Such an event costs 19 values around its
 /// suites and cases (version 4: the pod an object, the `guarded` array,
-/// ADR-105), 1 per suite and 3 per case (D10): 4 suites and 21,838 cases
-/// are exactly `MAX_VALUES`, one suite more is over.
+/// a run's `unplanted_failures`, ADR-105), 1 per suite and 3 per case
+/// (D10): 3 suites and 21,838 cases are exactly `MAX_VALUES`, one suite
+/// more is over.
 #[test]
 fn build_value_limit_boundary() {
-    assert_eq!(18 + 4 + 3 * 21_838, MAX_VALUES);
+    assert_eq!(19 + 3 + 3 * 21_838, MAX_VALUES);
     let (fresh, build, path) = one_build("build-values");
-    let fits = repeated_cases(4, 21_838);
+    let fits = repeated_cases(3, 21_838);
     BuildStore::append(&fresh, &build, &fits).expect("exactly the limit fits");
     let before = std::fs::read(&path).expect("read");
-    let over = repeated_cases(5, 21_838);
+    let over = repeated_cases(4, 21_838);
     let refused = unwritable_detail(BuildStore::append(&fresh, &build, &over));
     assert!(refused.contains("TooManyValues"), "{refused}");
     assert_eq!(std::fs::read(&path).expect("read"), before);
@@ -604,6 +606,7 @@ fn largest_bounded_events_fit() {
                 green: false,
                 suites: vec![escaped(MAX_CUT_NAME_BYTES); MAX_PLANT_SUITES],
                 cases: vec![(PlantCase::Unhandled, PlantedOutcome::Skipped); MAX_PLANTED_PAIRS],
+                unplanted_failures: u64::MAX,
             }),
             guarded: vec![escaped(MAX_BUILD_NAME_BYTES); MAX_BUILD_SUITES],
             usage: most_usage(),

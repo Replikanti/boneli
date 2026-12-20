@@ -1022,6 +1022,7 @@ mod judge_evidence {
             green,
             suites: vec!["node".to_owned()],
             cases: cases.to_vec(),
+            unplanted_failures: 0,
         };
         let p1 = [
             (PlantCase::Pass, PlantedOutcome::Passed),

@@ -419,6 +419,9 @@ pub struct Meter {
     /// The `test` calls of guard pods (#349, ADR-105): run ids that end
     /// in `-p3-<suite>`.
     pub guard_runs: Timing,
+    /// The `Single` ones among them, R9 to R12 (review run 1 of #385):
+    /// the four runs by a case's own name.
+    pub guard_runs_by_name: Timing,
 }
 
 /// The counts of one counted run's reports, its suites' merged, as the
@@ -686,6 +689,9 @@ impl Replica for Metered<'_> {
         let mut meter = self.meter.lock().unwrap_or_else(PoisonError::into_inner);
         if run.as_str().contains("-p3-") {
             meter.guard_runs.add(ms);
+            if matches!(selection, Selection::Single { .. }) {
+                meter.guard_runs_by_name.add(ms);
+            }
         }
         if counted {
             let total = meter

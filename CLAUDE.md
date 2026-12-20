@@ -1118,8 +1118,9 @@ alone, `cmd || cmd`, `jest.retryTimes(2)`, no `--ci` and
 rule, and so must the guard proof's rows (#349, ADR-105): the
 configuration without the guard, five guard mutants each by its J11
 rule, `--detectOpenHandles` (J11 `Worker`), `haste.enableSymlinks`
-(J11 `Link`), and an in-band single command and a preload that disarms
-the guard (J5 first); every row prints P3's time; next to the
+(J11 `Link`), a single command guarded for whole files only (J11
+`Todo`), and an in-band single command and a preload that disarms the
+guard (J5 first); every row prints P3's time; next to the
 test ports' contract suites `socket_tally_passes_contract` (every `cargo
 test`) and `egress_process_passes_contract` (needs
 `BONELI_EGRESS_BINARY`). Setup and what each line means:

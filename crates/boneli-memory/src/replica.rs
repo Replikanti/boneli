@@ -162,6 +162,11 @@ pub struct GuardGaps {
     /// The crawl follows symlinks: the guard file runs twice, once by its
     /// link.
     pub links: bool,
+    /// The single-test command keeps the guard only for a whole file, the
+    /// `File` selection's pattern that matches every name: a run by a
+    /// case's own name lacks rules 1, 3, 4 and 5 (review of #385, which
+    /// built it from the fixture's command).
+    pub whole_files_only: bool,
 }
 
 /// How a runner reports an unhandled error it shows (ADR-072, D15).
@@ -2259,7 +2264,15 @@ fn cases_of_file(
     else {
         return Ok(None);
     };
-    let pipeline = script.single_pipeline.unwrap_or(script.pipeline);
+    let mut pipeline = script.single_pipeline.unwrap_or(script.pipeline);
+    if name.is_some() && pipeline.guard_gaps.whole_files_only {
+        let gaps = &mut pipeline.guard_gaps;
+        gaps.todo = true;
+        gaps.reruns_crashed = true;
+        gaps.idle = true;
+        gaps.late = true;
+        gaps.restart = true;
+    }
     let routing = Routing {
         suffixes: command_suffixes(script),
         overlapping: script.overlapping,

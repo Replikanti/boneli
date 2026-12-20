@@ -167,9 +167,10 @@ pub struct GuardTemplates {
     pub guard: &'static str,
     /// `-crash`: the crash case.
     pub crash: &'static str,
-    /// `-idle`: a case with no planted name, armed in R4.
+    /// `-idle`: the idle case, armed in R4 and, by its name, in R11.
     pub idle: &'static str,
-    /// `-late`: a case with no planted name, armed in R5 and R8.
+    /// `-late`: the late case, armed in R5 and R8 and, by its name, in
+    /// R12.
     pub late: &'static str,
     /// `-restart`: a case with no planted name, armed in R7, which
     /// [`padded_restart`] pads to [`GUARD_RESTART_BYTES`].
@@ -1384,8 +1385,8 @@ mod tests {
     use crate::replica::{MAX_PLANT_BYTES, plant_problem};
     use alloc::vec;
     use boneli_domain::build_judge::{
-        PLANT_CRASH, PLANT_CRAWLER, PLANT_FAIL, PLANT_FLAKY, PLANT_PASS, PLANT_SNAPSHOT,
-        PLANT_TODO, PLANT_UNHANDLED, PLANT_WORKER,
+        PLANT_CRASH, PLANT_CRAWLER, PLANT_FAIL, PLANT_FLAKY, PLANT_IDLE, PLANT_LATE, PLANT_PASS,
+        PLANT_SNAPSHOT, PLANT_TODO, PLANT_UNHANDLED, PLANT_WORKER,
     };
 
     /// Every runner's templates: those offered to the agent and jest's,
@@ -1449,18 +1450,25 @@ mod tests {
 
     /// Each guard plant names its own case and no other planted name
     /// (ADR-105): the guard file the todo, worker and crawler cases, the
-    /// crash plant the crash case, the idle, late, restart and keeper
+    /// crash, idle and late plants their own case, the restart and keeper
     /// plants none, and only the guard file names its link.
     #[test]
     fn jest_guard_templates_name_their_cases() {
         let guard = JEST.guard.expect("jest has guard plants");
         let count = |text: &str, name: &str| text.matches(&alloc::format!("\"{name}\"")).count();
-        let names = [PLANT_TODO, PLANT_WORKER, PLANT_CRAWLER, PLANT_CRASH];
+        let names = [
+            PLANT_TODO,
+            PLANT_WORKER,
+            PLANT_CRAWLER,
+            PLANT_CRASH,
+            PLANT_IDLE,
+            PLANT_LATE,
+        ];
         let texts = [
             (guard.guard, &[PLANT_TODO, PLANT_WORKER, PLANT_CRAWLER][..]),
             (guard.crash, &[PLANT_CRASH][..]),
-            (guard.idle, &[][..]),
-            (guard.late, &[][..]),
+            (guard.idle, &[PLANT_IDLE][..]),
+            (guard.late, &[PLANT_LATE][..]),
             (guard.restart, &[][..]),
             (guard.keeper, &[][..]),
         ];

@@ -25,8 +25,8 @@ use crate::job::cap_text;
 
 /// The most suites a build logs: plans in a proposal and suites in a
 /// green run's passed counts. The replica format's `MAX_SUITES`: one plan
-/// per suite, so a plant step holds at most 16 × (9 + 8) = 272
-/// observations: nine of P1 and P2 and eight of P3 per suite (ADR-105).
+/// per suite, so a plant step holds at most 16 × (9 + 12) = 336
+/// observations: nine of P1 and P2 and twelve of P3 per suite (ADR-105).
 pub const MAX_BUILD_SUITES: usize = 16;
 
 /// The longest suite or runner name, in bytes: the format's suite name
@@ -40,7 +40,7 @@ pub const MAX_BUILD_NAME_BYTES: usize = 63;
 pub const MAX_CUT_NAME_BYTES: usize = MAX_BUILD_NAME_BYTES + 3;
 
 /// The most `(case, outcome)` pairs a planted run keeps: one more than
-/// there are planted names (9), so a run with more pairs keeps a doubled
+/// there are planted names (11), so a run with more pairs keeps a doubled
 /// name, which J6 refuses as it refuses the whole list.
 pub const MAX_PLANTED_PAIRS: usize = PlantCase::ALL.len() + 1;
 
@@ -48,13 +48,14 @@ pub const MAX_PLANTED_PAIRS: usize = PlantCase::ALL.len() + 1;
 /// more than its own suite, and two names show it.
 pub const MAX_PLANT_SUITES: usize = 2;
 
-/// The longest detail of a refused planted run, in bytes: 4 KiB (ADR-105).
-/// 272 observations of a detail this long and a 63-byte suite name, and
-/// 16 guarded suite names of 63 bytes, each byte escaped to 6, make a
-/// `PlantsFinished` line of 6,830,986 bytes; 5 KiB would make one of
-/// 8,502,154, over the 8 MiB line bound (version 3's 9 KiB held for 144
-/// observations).
-pub const MAX_PLANT_DETAIL_BYTES: usize = 4_096;
+/// The longest detail of a refused planted run, in bytes: 3,584, the
+/// largest multiple of 512 that fits (ADR-105). 336 observations of a
+/// detail this long and a 63-byte suite name, and 16 guarded suite names
+/// of 63 bytes, each byte escaped to 6, make a `PlantsFinished` line of
+/// 7,404,618 bytes; 4,096 would make one of 8,436,810, over the 8 MiB line
+/// bound (version 3's 9 KiB held for 144 observations, 4 KiB for the 272
+/// of P3's first eight runs).
+pub const MAX_PLANT_DETAIL_BYTES: usize = 3_584;
 
 /// The most hosts an egress session may allow, and so the most entries
 /// of its connections: the format's `MAX_EGRESS`.
@@ -211,9 +212,11 @@ pub fn logged_plant_run(run: PlantRun) -> PlantRun {
             green,
             suites,
             mut cases,
+            unplanted_failures,
         } => {
             cases.truncate(MAX_PLANTED_PAIRS);
             PlantRun::Ran {
+                unplanted_failures,
                 green,
                 suites: suites
                     .into_iter()
@@ -298,11 +301,20 @@ mod tests {
             green: false,
             suites,
             cases,
+            unplanted_failures: 7,
         });
-        let PlantRun::Ran { suites, cases, .. } = logged else {
+        let PlantRun::Ran {
+            suites,
+            cases,
+            unplanted_failures,
+            ..
+        } = logged
+        else {
             panic!("ran");
         };
         assert_eq!(cases.len(), MAX_PLANTED_PAIRS);
+        // The count is kept whole: J11 reads it (ADR-105).
+        assert_eq!(unplanted_failures, 7);
         assert_eq!(suites, vec![format!("{}…", "x".repeat(63)), s("unit")]);
         let whole = PlantRun::Ran {
             green: true,
@@ -311,6 +323,7 @@ mod tests {
                 (PlantCase::Pass, PlantedOutcome::Passed),
                 (PlantCase::Fail, PlantedOutcome::Failed),
             ],
+            unplanted_failures: u64::MAX,
         };
         assert_eq!(logged_plant_run(whole.clone()), whole);
         let PlantRun::Refused { detail } = logged_plant_run(PlantRun::Refused {

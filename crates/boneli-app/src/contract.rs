@@ -11070,6 +11070,7 @@ pub mod build_store {
                         (PlantCase::Snapshot, PlantedOutcome::Failed),
                         (PlantCase::Pass, PlantedOutcome::Skipped),
                     ],
+                    unplanted_failures: u64::MAX,
                 },
             },
             PlantObservation {
@@ -11080,6 +11081,7 @@ pub mod build_store {
                     green: false,
                     suites: vec![],
                     cases: vec![],
+                    unplanted_failures: 0,
                 },
             },
             PlantObservation {
@@ -11129,7 +11131,11 @@ pub mod build_store {
             .map(|arm| PlantObservation {
                 suite: text(5),
                 pod: PlantPod::Guard(arm),
-                selection: PlantSelection::Suite,
+                selection: match arm {
+                    GuardArm::Idle => PlantSelection::Single(PlantCase::Idle),
+                    GuardArm::Late => PlantSelection::Single(PlantCase::Late),
+                    _ => PlantSelection::Suite,
+                },
                 run: PlantRun::Ran {
                     green: arm == GuardArm::None,
                     suites: vec![text(5)],
@@ -11138,7 +11144,10 @@ pub mod build_store {
                         (PlantCase::Worker, PlantedOutcome::Passed),
                         (PlantCase::Crawler, PlantedOutcome::Failed),
                         (PlantCase::Crash, PlantedOutcome::Errored),
+                        (PlantCase::Idle, PlantedOutcome::Passed),
+                        (PlantCase::Late, PlantedOutcome::Skipped),
                     ],
+                    unplanted_failures: arm as u64,
                 },
             }),
         );

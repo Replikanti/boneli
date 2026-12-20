@@ -116,7 +116,7 @@ templates are `PLANT_TEMPLATES` in `boneli-app` (`node:test` and
 `OnboardRequest::runners` is what the agent may name. jest's templates,
 `JEST` (ADR-096, D6), are not in that list yet. They carry guard plants
 (`PlantTemplates::guard`): for each suite of such a runner the builder
-opens a third plant pod, P3, whose eight runs give known answers only
+opens a third plant pod, P3, whose twelve runs give known answers only
 under the guard of ADR-077 D4, and J11 refuses a configuration whose
 guard misses one, naming the rule (ADR-105, proposed; #349). Until
 ADR-105 is accepted a jest repository is onboarded by an operator
@@ -228,13 +228,15 @@ A proposal is judged by what it does (ADR-072, D6 and D7):
   suite's token for a rerun and put it back, so the rerun lands in an
   earlier suite's cell (ADR-082 D2, ADR-072's residual 1).
 - **J11 Guard** (jest only, ADR-105): pod P3 plants six guard files and
-  a self-link beside the P1 file and runs eight runs, two unarmed, three
-  single files and three suites, each with one plant armed by a token.
-  The unarmed runs must report the todo case skipped and the worker and
-  crawler cases passed (and the first, a suite run, green); an armed
-  crash case must not pass; the idle, late and restart runs must not be
-  green; and no guard case may run twice in a suite run (a followed
-  symlink). The rule that fails names the guard rule: `guard_control`,
+  a self-link beside the P1 file and runs twelve runs, two unarmed, three
+  single files, three suites and four single cases by their own names,
+  each with one plant armed by a token. The unarmed runs must report the
+  todo case skipped and the worker and crawler cases passed (and the
+  first, a suite run, green); the todo by its name must be skipped; an
+  armed crash case must not pass; the idle, late and restart runs must
+  not be green and must hold no failed or errored case, so their red is
+  the guard's and not a test's; and no guard case may run twice in a
+  suite run (a followed symlink). The rule that fails names the guard rule: `guard_control`,
   `guard_todo`, `guard_worker`, `guard_crawler`, `guard_crash`,
   `guard_idle`, `guard_late`, `guard_restart` or `guard_link`.
 
@@ -300,7 +302,7 @@ proposal costs, besides the agent's job, two confirmation pods, two
 plant pods per plant group (one group unless suites run each other's
 files, ADR-082 D3) and the plant runs: per suite one baseline and four
 single runs in P1, one baseline and one single run in P2, and two file
-runs; for a jest suite also pod P3 and its eight runs (ADR-105).
+runs; for a jest suite also pod P3 and its twelve runs (ADR-105).
 
 The live acceptance's budget: model `sonnet`, `--max-turns 40`, 2 USD and
 30 min per job, 16 attempts, 32 USD and 30,000,000 ms per build (16 × (30
