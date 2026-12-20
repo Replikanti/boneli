@@ -743,6 +743,241 @@ agent through `run_row`: run file, out directory and lock, record and
 its read-back, class green. It runs in `oci-acceptance` on both legs, so
 the whole row path runs before any paid row.
 
+### D10. The screen: the PostgreSQL criterion's lexical form and the tool
+
+The screen (part 3 of #15) applies D3 through GitHub's API. Its rule is
+plain functions in `tests/support/bench/rule.rs` over a tree listing and
+file bytes, so two sources feed the same rule: the screen reads the
+listing and the files from the API, and `bench::preflight` reads them
+from the git tree it fetches (below).
+
+**The PostgreSQL criterion** (the operator's rule, STOP 1 on #15). It is
+read at the pinned commit from every `.github/workflows/*.yml` and
+`*.yaml` file (direct children only, as GitHub runs them) and every
+compose file (`compose.yml`, `docker-compose.yml`, `compose.<x>.yml`,
+`docker-compose.<x>.yml`, also as `.yaml`, at any depth outside
+`node_modules/`). There is no YAML reader; the rule is lexical, over
+lines.
+
+- **Image line:** after a comment is removed (`#` at the line start or
+  after a blank, outside quotes), a line `<blanks>[- ]image: <value>`
+  with the whole value on that line: a plain, `'…'` or `"…"` scalar and
+  nothing after it.
+- **Fails closed (`undetermined`):** an empty value; a value that begins
+  with `&`, `*`, `!`, `|`, `>`, `{` or `[`; a quoted scalar with an
+  escape or anything after its closing quote; a plain value with a
+  blank or a `: ` in it; a repository part (before the tag's `:` or the
+  `@`) that holds `$`, so an image picked by a variable or `${{ … }}`;
+  a reference outside the image grammar in lowercase printable ASCII
+  (look-alike letters, zero-width or other non-ASCII characters, upper
+  case, an empty or doubled path component, a digest that is not
+  `sha256:` and 64 hex); and a key spelled otherwise, `"image":`,
+  `'image':` or `image :`, which YAML reads as the same key. A variable
+  in the tag only (`postgres:${PG:-16}`, `postgres:${{ matrix.pg }}`)
+  keeps the repository, and the line counts.
+- **Classes.** Official postgres: `postgres`, `library/postgres`,
+  `docker.io/postgres`, `docker.io/library/postgres`,
+  `index.docker.io/library/postgres`, any tag, an optional
+  `@sha256:<64 hex>`; `docker.io/postgres` is Docker's own short form of
+  that repository and pulls the same image. Derived postgres: any other
+  reference whose last path component contains `postgres`, `postgis`,
+  `pgvector` or `timescale` (also `registry-1.docker.io/library/postgres`
+  and `localhost:5000/postgres`, which are other registries' copies).
+  Other database engine: a last component that starts with `mysql`,
+  `mariadb`, `mongo`, `cockroach`, `clickhouse`, `cassandra`, `scylla`,
+  `couchdb`, `neo4j` or `surrealdb`, or a repository that holds `mssql`.
+  Anything else is another image, counted by its repository without
+  the tag, so `mailhog/mailhog:v1` and `mailhog/mailhog:latest` count
+  once.
+- **Judgement** over all image lines of a candidate, in D3's order:
+  neither an official nor a derived postgres image → `no_postgres`; a
+  derived one → `postgres_image`; an other database engine →
+  `other_database`; otherwise it passes, with `other_images` the number
+  of distinct other repositories. A fail-closed line leaves a criterion
+  open unless a line already decides it: with `${IMAGE}` and a derived
+  postgres the candidate is `postgres_image`, with `${IMAGE}` and only
+  `postgres:16` it is `undetermined`, since the variable may be MySQL.
+- **Why these classes.** A derived image is outside the policy catalogue
+  (official postgres 15 and 17 only), so its row would measure the
+  catalogue. A second database engine marks a multi-database project,
+  typically an ORM or a driver, not a PostgreSQL application. Other
+  images (mail catchers, caches, object stores, the project's own image)
+  are counted, not filtered: both public rows declare such images and
+  run their vitest suites green with PostgreSQL as their only service
+  (`replicas/*.toml`).
+
+**The other criteria' forms.**
+- `lockfile`: a root `package-lock.json`, `yarn.lock` or
+  `pnpm-lock.yaml` that is a file (mode 100644 or 100755); one that is
+  a symlink or a submodule, with no other, is `undetermined`.
+- `test_files`: the paths of files that `test_name_matches` takes for
+  a default name of any plant template (`PLANT_TEMPLATES`, ADR-072 D13),
+  the same function the harness counts with; 1 to 512 pass.
+- `runner`: a root `package.json` script decides first: vitest when a
+  script runs a word `vitest` (or a path ending in `/vitest`) in any of
+  its commands, `node:test` when one command holds a word `node` (or
+  `…/node`) and later a word `--test`; commands split at `;`, `|`, `&`,
+  `(`, `)` and line breaks, words at blanks, quotes around a word
+  dropped. Only when no script decides is the root lockfile read, and
+  only when there is exactly one: npm's (lockfile version 2 or 3) by a
+  key `"node_modules/vitest"` or `"…/node_modules/vitest"`, Yarn's and
+  pnpm's by a key one of whose `, `-separated descriptors is the
+  package `vitest` (Yarn 1 `vitest@^1.0.0:`, Yarn berry
+  `"vitest@npm:4.1.8":`, pnpm 5 `/vitest/0.34.6:`, pnpm 6
+  `/vitest@1.0.0:`, pnpm 9 `vitest@1.2.3:`, an importer's `vitest:`);
+  `@vitest/coverage-v8`, `vitest-environment-nuxt` and `vite@5` are not.
+  A `package.json` that is no JSON object or has a script that is no
+  string, two root lockfiles with no deciding script and an npm lockfile
+  of version 1 (keys are bare names, so a nested `vitest` cannot be told
+  from a top one) are `undetermined`.
+- `license`: the search item's `license.spdx_id` is one of 38 ids:
+  GitHub detects only the 47 licenses of choosealicense.com, and these
+  38 of them carry `isOsiApproved` in the SPDX license list (release of
+  2026-11-25). The nine others (`BSD-3-Clause-Clear`, `BSD-4-Clause`,
+  `CC-BY-4.0`, `CC-BY-SA-4.0`, `CC0-1.0`, `GFDL-1.3`, `ODbL-1.0`, `Vim`,
+  `WTFPL`), `NOASSERTION` and no license fail.
+- `excluded`: the two public rows by owner and name from
+  `replicas/*.toml` (ASCII case-insensitive), template repositories
+  (`is_template`) and every `owner/name` line of the operator's
+  exclusion file. Mirrors of the public rows are not detected; the
+  operator lists the ones they know of.
+
+**What this form does not recognise** (against a job-based form that
+would read the workflow's jobs):
+1. Which job runs the tests: an image line anywhere counts, in an e2e
+   job or in a compose file for local development.
+2. Test jobs reached through package scripts, `turbo` or reusable
+   workflows. The runner signal is the root lockfile or a root script,
+   so `node:test` used only in a workspace's script is missed, and a
+   vitest that is only a transitive dependency counts.
+3. A whole image picked by a matrix or a variable, YAML anchors,
+   aliases and block forms: `undetermined`.
+4. PostgreSQL from apt, a setup action, `docker run` in a step,
+   testcontainers or PGlite: `no_postgres`.
+
+**Why not the job-based form.** It needs a reader for workflow YAML
+(jobs, steps, services, matrices), and the workspace has none: an own
+parser on the scale of `boneli-toml`, or a new crate with an ADR. It
+also needs shell word splitting and the script semantics of npm, pnpm,
+yarn and turbo. And at the pinned commits it rejects both public rows
+(Cal.diy's vitest job declares mailhog beside postgres, and Documenso's
+only CI test step runs Playwright), so its precision measures CI layout
+rather than a PostgreSQL application.
+
+**The tool.** `bench::screen` (`tests/bench/screen.rs`, target
+`boneli_acceptance_claude_code`), `#[ignore = "network: ..."]`, run by
+hand on the draw date. No new crate: the calls follow the `Rest` client
+of `tests/github.rs` (`TlsDial`, one `boneli-http` connection per call),
+JSON goes through `boneli-json`.
+
+- **Inputs:** `BONELI_BENCH_RUN` (the playbook version frozen into the
+  list, and its round, which must be 1: a later round needs the earlier
+  rounds' versions and drawn rows, which this tool does not take yet),
+  `BONELI_BENCH_SALT_FILE` (the round's salt, under the token file's
+  rules, 64 lowercase hex characters whose SHA-256 is that round's
+  `DRAW_COMMITMENTS` entry; part 2 replaced the planned public salt by
+  commit and reveal, D3, so the tool takes the salt as a secret input and
+  writes it only into the list), `BONELI_BENCH_GITHUB_TOKEN_FILE` (a
+  token that reads public repositories only, printable ASCII, 20 to 255
+  bytes), `BONELI_BENCH_EXCLUDE` (the operator's attested exclusions,
+  at most 65,536 bytes), `BONELI_BENCH_DRAW_DATE` (`YYYY-MM-DD`, UTC)
+  and `BONELI_BENCH_SCREEN_DIR` (the out directory's rules and lock,
+  D8).
+- **Outputs, private, mode 0600:** `pool-<step>.tsv`, each step's
+  listing with the query's `total_count`, written once (synced, then
+  renamed) and read back on any later run; `screen.tsv`, one line per
+  candidate (step, position, owner, name, commit, criterion, why,
+  test files, the four image counts, other images, REST calls, GraphQL
+  queries), appended with `fdatasync`; and `list.toml` (D4), written once
+  when 18 pass or step 2 runs out, after the harness's own parser has
+  read it. A torn last line of `screen.tsv` is cut away on the next run
+  and that candidate screened again; a log that is not this walk's
+  prefix stops the run. Stdout carries counts, positions and criterion
+  names only.
+- **Listing:** all three steps' pools are listed up front, on the draw
+  date only (a pool file already written is read on any date), so a
+  screen that runs past midnight still walks the draw date's pools. The
+  search answers at most 1,000 results per query, so a query over 1,000
+  is cut by stars (`[lo, 2lo − 1]` and `[2lo, ∞)` first, then halves)
+  and, at one star count, by push date; each slice is read in pages of
+  100. The union must hold `total_count` candidates; while it does not,
+  every slice whose count changed is read again, at most 3 times, then
+  the run stops. Step k walks only the candidates no earlier step's pool
+  holds, by ascending salted hash; the list's `pool` is the size of the
+  union of the pools up to its step.
+- **Calls per candidate:** none for `excluded` and `license` (the search
+  item's fields); else REST `commits?sha=<default
+  branch>&until=<date>T00:00:00Z&per_page=1`, REST
+  `git/trees/<commit>?recursive=1`, one GraphQL query with every image
+  source and the root `package.json` as `object(expression:)` aliases,
+  the expressions sent as variables, never in the query text, and the
+  root lockfile as a raw blob only when no root script decides the
+  runner: at most 3 REST calls and 1 GraphQL query.
+- **Caps** per candidate: 100 files and 4 MiB per query by the tree's
+  sizes (Cal.diy, the larger public row, needs 56 files and about
+  136 KB: one query returned all 50 of its workflow files at a cost of
+  1 point), 64 MiB per lockfile (the public rows' are 1,498,966 and
+  1,174,242 bytes, so the cap is over 40 times theirs and bounds only a
+  hostile file), 32 MiB per tree answer. A truncated tree, a cap reached,
+  an `isTruncated` or binary blob → `undetermined` (`bound` or `form`).
+- **Pacing:** 4,500 REST calls and 4,500 GraphQL points per hour (one
+  call per 800 ms; a query that cost n points waits n × 800 ms), of the
+  token's 5,000 each, and 25 searches per minute (one per 2,400 ms), of
+  30. The worst case is 6,828 × 3 = 20,484 REST calls, about 4.6 h, for
+  step 0 and 15,924 × 3 = 47,772, about 10.6 h, through step 2 (pool
+  sizes of 2026-12-12), plus under 10 minutes of search; the screen
+  stops at the 18th pass.
+- **Failures never become skips.** A 403 or 429 with `retry-after`, or
+  with `x-ratelimit-remaining` 0 and a reset, and GraphQL's
+  `RATE_LIMITED` answer wait for the reset (at most 8 waits per call,
+  then the run stops). A 5xx or a failed connection is repeated once on
+  a new connection (ADR-066's rule); a second failure stops the run
+  without a line for that candidate, so it is screened again on the
+  next run. A 401, 400, 422 or another 403 stops at once. A repository
+  that answers 404, 409, 410 or 451, or that has no commit at the cut,
+  is the candidate's state: `undetermined` (`state`).
+
+**Testing the screen before it decides anything.**
+- **Fixtures** (`bench::screen_edge::`, every `cargo test`): every line
+  form, class, criterion and the attribution order; a fake GitHub API on
+  a fake clock for the calls, the caps, the waits, the stop on a second
+  failure, the pacing, the slicing and its re-read, the listing date,
+  the resume of a torn log and the list the harness reads back. Seven
+  hand-applied mutants of the client (no repeat of a 5xx, no re-read of
+  short slices, no cut of a torn line, no rate-limit wait, a listing on
+  any date, a files cap one higher, no pacing) each fail a fixture.
+- **Known answers** (`bench::screen_known_answers`, in `oci-acceptance`,
+  job `screen known answers`, with the workflow's token): both public
+  rows at their `replicas/*.toml` commits through the real API, about
+  10 calls. Measured on 2026-12-20 (a run by hand, before CI):
+
+  | | Cal.diy `ae027bb7` | Documenso `17e302a1` |
+  |---|---|---|
+  | Language, license | TypeScript, MIT | TypeScript, AGPL-3.0 |
+  | Lockfile | `yarn.lock` | `package-lock.json` |
+  | Default-name test files | 500 | 253 |
+  | Files read (workflows, compose) | 50, 5 | 14, 3 |
+  | Official postgres lines | 13 (`postgres:18`, `postgres`) | 3 (`postgres:15`, compose only) |
+  | Derived, other database, fail-closed | 0, 0, 0 | 0, 0, 0 |
+  | Other images | 3 | 4 |
+  | Root script | vitest | none |
+  | Lockfile names vitest | yes | yes |
+  | Verdict | pass | pass |
+
+- **Preflight's re-judgement** (`bench::preflight`, needs
+  `BONELI_BENCH_SCREEN_DIR` too): the screen log's passes must be the
+  list's rows in order; every drawn row is fetched by git (`GitCli`) and
+  judged again by the same rule over `Git::files` and `Git::read`, and
+  must pass with the screen's test files and image counts; then the first
+  2 skips of each class git can judge (`lockfile`, `test_files`,
+  `no_postgres`, `postgres_image`, `other_database`, `runner` and
+  `undetermined` of `form`; at most 14) are judged again and must keep
+  their class. One git cannot fetch is replaced by the next of its class.
+  `excluded` and `license` come from the search's fields, which git does
+  not see, and an `undetermined` of `bound` or `state` depends on the
+  API's own limits, so they are not sampled. A failure names the row id
+  or the class, never a repository.
+
 ## Consequences
 
 - **Positive:** every vitest-specific claim of ADR-072 D7, D13 and D15 is
@@ -781,6 +1016,14 @@ the whole row path runs before any paid row.
 - **Negative:** every playbook version that draws needs a fresh salt
   and a commitment merged before its draw (D3), so a later round's rows
   are not the next of round 1's order and their pools differ by date.
+- **Negative:** the screen's criterion is lexical (D10): it counts an
+  image line in any job or compose file and misses PostgreSQL provided
+  any other way, so the drawn rows are repositories that name the
+  official image somewhere, not every PostgreSQL application.
+- **Positive:** the screen and preflight share one rule over two
+  sources, so a misjudged class shows before any drawn row runs.
+- **Negative:** the screen takes round 1 only; a later round needs it to
+  read the earlier rounds' versions and rows first.
 - **Negative:** the aggregate's textual guard can withhold a clean block
   when a commit's 7-hex prefix equals a number it prints; the run then
   fails and the operator reads why privately.
@@ -806,6 +1049,10 @@ the whole row path runs before any paid row.
   runner runs the debugger over cases (plan step 6); this is 20 builds
   run by hand on the fixture's rig, and a crate would add an ADR and
   policy edges nothing reuses.
+- **A private screen tool beside the list.** The private repository has
+  no code and keeps its CI to seconds, so the tool would run there
+  untested and unreviewed, and preflight could not share its rule; the
+  rule is public, only the names and the list are private (D10).
 - **Reject records under mixed host settings.** Both public rows would
   run again after any host move, at up to 64 USD; the clock-bound rule
   (D5) keeps what a clock did not end.
@@ -814,5 +1061,6 @@ the whole row path runs before any paid row.
 
 Part 4 of #15 records the benchmark's aggregate; until then the vitest
 rows' measured numbers above come from part 1's runs. Part 2 added D3 to
-D9; part 3 adds D10 (the PostgreSQL criterion's lexical form and the
-screen).
+D9; part 3 added D10 (the PostgreSQL criterion's lexical form and the
+screen) with its known answers, measured by hand and in
+`oci-acceptance`'s job `screen known answers`.

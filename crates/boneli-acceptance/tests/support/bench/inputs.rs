@@ -268,7 +268,7 @@ impl List {
 
 /// Reads a private file: the token file's rules, at most `cap` bytes,
 /// UTF-8.
-fn read_private(path: &Path, cap: usize) -> Result<String, InputError> {
+pub fn read_private(path: &Path, cap: usize) -> Result<String, InputError> {
     let file = open_private(path).map_err(InputError::File)?;
     let mut bytes = Vec::new();
     file.take(cap as u64 + 1)

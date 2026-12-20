@@ -1164,14 +1164,22 @@ call is comes from its typed origin alone (ADR-087), never from its
 text, and whether a clock ended it from its clock mark alone
 (`ReplicaError::timed_out()`, ADR-087 D6), which makes the row
 `clock_bound` whatever the origin.
-`bench::preflight` (the list and the run file; fetches every drawn
-commit) and `bench::aggregate` (no host; the list, the out directory,
-the token file and the playbook directory for its guard) complete it.
-All three are `#[ignore]`d, in no workflow and run by hand; nothing of a
+`bench::screen` (no host; the draw on its date: the selection rule of
+ADR-078 D10, `tests/support/bench/rule.rs`, through GitHub's API, into a
+private screen directory with the pools, a resumable screen log and the
+list), `bench::preflight` (the list, the run file and the screen log;
+fetches every drawn commit and judges it and a sample of the skips again
+by the same rule over the git tree) and `bench::aggregate` (no host; the
+list, the out directory, the token file and the playbook directory for
+its guard) complete it. All four are `#[ignore]`d, in no workflow and
+run by hand; `bench::screen_known_answers` runs the screen's client on
+the two public rows in `oci-acceptance`'s job `screen known answers`
+with the workflow's token. Nothing of a
 drawn row is part of this repository, and a drawn row prints only its id
 and class; a `defect` row fails. The input, record, class and aggregate
 rules and the guards' wiring (`bench::edge::`, on an invented salt with
-its own commitment) run in every `cargo test`, and
+its own commitment) and the screen's rule and client on fixtures and a
+fake API (`bench::screen_edge::`) run in every `cargo test`, and
 `agent::env_builder::bench_row_scripted` runs the fixture as a row with
 a scripted agent in `oci-acceptance`. Formats and commands:
 `docs/env-builder.md`, "The onboarding benchmark".

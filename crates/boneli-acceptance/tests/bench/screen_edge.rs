@@ -1,0 +1,1342 @@
+//! The screen's rule and its client on fixtures (#15, ADR-078 D10), run
+//! by every `cargo test`: every image line form and class, the judgement
+//! and its attribution order, the runner signals, the caps, the API
+//! failures on a fake GitHub API and a fake clock, the resume of the
+//! screen log and the listing date, and preflight's re-judgement. Every
+//! repository named here is invented.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+
+use crate::support::Scratch;
+use crate::support::bench::rule::{
+    Check, ImageClass, ImageCounts, Images, Judgement, Line, Listing, Lockfile, MAX_COUNTED_FILES,
+    Runner, Skip, Source, Stage, Verdict, Why, image_class, image_line, is_compose, is_workflow,
+    judge, license_passes, listing_of, lockfile_names_vitest, read_from, script_runner,
+    script_runs,
+};
+use crate::support::bench::{Salt, commitment_of};
+
+use super::screen::{
+    Api, Bucket, Call, Clock, Failure, GITHUB_TOKEN_BYTES, LOCKFILE_BYTES, PoolItem, QUERY_BYTES,
+    QUERY_FILES, Reply, ScreenDir, ScreenLine, Screener, Stop, days_before, list_pool,
+    parse_exclusions, parse_screen_log, pool_query, read_pool, rejudge, render_list,
+    screen_candidate, write_pool,
+};
+
+// ------------------------------------------------------------ fixtures
+
+/// An invented salt and its commitment (not `DRAW_COMMITMENTS`').
+const TEST_SALT: &str = "15e3ab8b7c9f33291ef0281b32e89c2aa0219eaab4f77878e700b59b197ca16e";
+
+fn salt() -> Salt {
+    Salt::parse(TEST_SALT, &commitment_of(TEST_SALT)).expect("the invented salt")
+}
+
+/// An in-memory source: a listing and the files' bytes.
+struct Mem {
+    listing: Result<Listing, Why>,
+    files: BTreeMap<String, Vec<u8>>,
+    reads: Vec<Stage>,
+}
+
+impl Mem {
+    fn new(files: &[(&str, &str)], others: &[&str]) -> Mem {
+        let paths: Vec<&str> = files.iter().map(|(p, _)| *p).collect();
+        Mem {
+            listing: Ok(listing_of(&paths, others)),
+            files: files
+                .iter()
+                .map(|(p, b)| ((*p).to_owned(), b.as_bytes().to_vec()))
+                .collect(),
+            reads: Vec::new(),
+        }
+    }
+}
+
+impl Source for Mem {
+    type Error = ();
+
+    fn listing(&mut self) -> Result<Result<Listing, Why>, ()> {
+        Ok(self.listing.clone())
+    }
+
+    fn read(&mut self, stage: Stage, paths: &[String]) -> Result<Result<Vec<Vec<u8>>, Why>, ()> {
+        self.reads.push(stage);
+        Ok(read_from(&self.files, paths))
+    }
+}
+
+/// `n` test files by vitest's default names.
+fn tests(n: usize) -> Vec<(String, String)> {
+    (0..n)
+        .map(|k| (format!("src/t{k}.test.ts"), String::new()))
+        .collect()
+}
+
+const VITEST_PACKAGE: &str = r#"{"scripts": {"test": "TZ=UTC vitest run"}}"#;
+
+/// A candidate that passes: a lockfile, one test file, a workflow with
+/// postgres and a root script that runs vitest; `extra` added or replacing.
+fn candidate(extra: &[(&str, &str)], drop: &[&str]) -> Mem {
+    let mut files: BTreeMap<String, String> = [
+        ("yarn.lock", "vitest@^1.0.0:\n  version \"1.0.0\"\n"),
+        ("package.json", VITEST_PACKAGE),
+        ("src/a.test.ts", ""),
+        (
+            ".github/workflows/ci.yml",
+            "services:\n  db:\n    image: postgres:16\n",
+        ),
+    ]
+    .iter()
+    .map(|(p, b)| ((*p).to_owned(), (*b).to_owned()))
+    .collect();
+    for (p, b) in extra {
+        files.insert((*p).to_owned(), (*b).to_owned());
+    }
+    for p in drop {
+        files.remove(*p);
+    }
+    let list: Vec<(&str, &str)> = files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    Mem::new(&list, &[])
+}
+
+fn verdict(mem: &mut Mem) -> Judgement {
+    judge(mem).expect("no stop")
+}
+
+fn image(line: &str) -> Option<ImageClass> {
+    match image_line(line) {
+        Line::None => None,
+        Line::Undetermined => Some(ImageClass::Undetermined),
+        Line::Image(r) => Some(image_class(&r)),
+    }
+}
+
+// ------------------------------------------------------------ the rule
+
+#[test]
+fn screen_image_lines() {
+    let hex = "a".repeat(64);
+    for line in [
+        "image: postgres:16".to_owned(),
+        "  - image: \"postgres:16-alpine\"".to_owned(),
+        format!("    image: 'docker.io/library/postgres@sha256:{hex}'"),
+        "image: postgres:16 # mysql later".to_owned(),
+        "image: postgres:${{ matrix.pg }}".to_owned(),
+        "image: postgres:${PG:-16}".to_owned(),
+        "image: postgres:16\r".to_owned(),
+        "-\timage: postgres".to_owned(),
+    ] {
+        assert_eq!(image(&line), Some(ImageClass::Official), "{line:?}");
+    }
+    for line in [
+        "image:",
+        "image: ",
+        "image: &pg postgres:16",
+        "image: *pg",
+        "image: >-",
+        "image: |",
+        "image: !tag postgres",
+        "image: {",
+        "image: [postgres]",
+        "image: ${{ matrix.image }}",
+        "image: ${IMAGE}",
+        "image: ${REGISTRY}/postgres:16",
+        "image: 'postgres:16' extra",
+        "image: \"postgres\\t\"",
+        "image: postgres:16 extra",
+        "image: 'it''s'",
+        "image: \"\"",
+        "image: a: b",
+        // Extra fail-closed forms: the key spelled otherwise.
+        "\"image\": postgres:16",
+        "'image': postgres:16",
+        "image : postgres:16",
+    ] {
+        assert_eq!(image(line), Some(ImageClass::Undetermined), "{line:?}");
+    }
+    for line in [
+        "# image: mysql:8",
+        "  # image: mysql:8",
+        "push-image: mysql:8",
+        "image:mysql",
+        "images: mysql:8",
+        "run: echo image: mysql:8",
+        "",
+    ] {
+        assert_eq!(image(line), None, "{line:?}");
+    }
+    // A `#` inside quotes or a word is no comment.
+    assert_eq!(
+        image("image: \"post#gres\""),
+        Some(ImageClass::Undetermined)
+    );
+}
+
+#[test]
+fn screen_image_classes() {
+    for reference in [
+        "pоstgres:16",      // Cyrillic о
+        "post\u{200b}gres", // zero-width space
+        "Postgres:16",
+        "postgres@sha256:abc",
+        "postgres@sha512:".to_owned().as_str(),
+        "postgres:bad tag",
+        "GHCR.io/acme/postgres",
+        "acme//postgres",
+        "acme/-postgres",
+    ] {
+        assert_eq!(
+            image_class(reference),
+            ImageClass::Undetermined,
+            "{reference:?}"
+        );
+    }
+    for reference in [
+        "postgres",
+        "postgres:16",
+        "library/postgres:17",
+        "docker.io/library/postgres:15",
+        "index.docker.io/library/postgres",
+        // Docker's own short form of the same repository.
+        "docker.io/postgres:16",
+    ] {
+        assert_eq!(
+            image_class(reference),
+            ImageClass::Official,
+            "{reference:?}"
+        );
+    }
+    for reference in [
+        "ghcr.io/acme/postgres:16",
+        "pgvector/pgvector:pg16",
+        "postgis/postgis",
+        "timescale/timescaledb:latest-pg16",
+        "bitnami/postgresql:16",
+        "localhost:5000/postgres:16",
+        "registry-1.docker.io/library/postgres",
+    ] {
+        assert_eq!(image_class(reference), ImageClass::Derived, "{reference:?}");
+    }
+    for reference in [
+        "mysql:8",
+        "mongo:7",
+        "mariadb",
+        "mcr.microsoft.com/mssql/server:2022-latest",
+        "clickhouse/clickhouse-server",
+        "neo4j:5",
+    ] {
+        assert_eq!(
+            image_class(reference),
+            ImageClass::OtherDatabase,
+            "{reference:?}"
+        );
+    }
+    assert_eq!(image_class("redis"), ImageClass::Other("redis".to_owned()));
+    assert_eq!(
+        image_class("docker.io/library/redis:7"),
+        ImageClass::Other("redis".to_owned())
+    );
+    assert_eq!(
+        image_class("mailhog/mailhog:v1"),
+        ImageClass::Other("mailhog/mailhog".to_owned())
+    );
+    assert_eq!(
+        image_class("registry.example.com/acme/app:1"),
+        ImageClass::Other("registry.example.com/acme/app".to_owned())
+    );
+}
+
+#[test]
+fn screen_source_files() {
+    for path in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/e2e.yaml",
+        "docker-compose.yml",
+        "compose.yaml",
+        "apps/web/test/docker-compose.yml",
+        "docker/testing/compose.yml",
+        "compose.override.yml",
+        "docker-compose.ci.yaml",
+    ] {
+        assert!(is_workflow(path) || is_compose(path), "{path}");
+    }
+    for path in [
+        ".github/workflows/sub/ci.yml",
+        ".github/workflows/.yml",
+        ".github/workflows/ci.json",
+        "docs/docker-compose.mdx",
+        "node_modules/x/docker-compose.yml",
+        "a/node_modules/compose.yml",
+        "compose..yml",
+        "my-compose.yml",
+        "composer.yml",
+    ] {
+        assert!(!is_workflow(path) && !is_compose(path), "{path}");
+    }
+}
+
+#[test]
+fn screen_judgement() {
+    let judged = |files: &[(&str, &str)]| {
+        let extra: Vec<(&str, &str)> = files.to_vec();
+        let mut mem = candidate(&extra, &[".github/workflows/ci.yml"]);
+        verdict(&mut mem)
+    };
+    let compose = |images: &[&str]| -> String {
+        images
+            .iter()
+            .map(|i| format!("    image: {i}\n"))
+            .collect::<String>()
+    };
+    let both = compose(&["postgres:16", "ghcr.io/acme/postgres:16"]);
+    assert_eq!(
+        judged(&[("compose.yml", &both)]).verdict,
+        Verdict::Skip(Skip::PostgresImage)
+    );
+    let derived = compose(&["pgvector/pgvector:pg16"]);
+    assert_eq!(
+        judged(&[("compose.yml", &derived)]).verdict,
+        Verdict::Skip(Skip::PostgresImage)
+    );
+    let mysql = compose(&["postgres:16", "mysql:8"]);
+    assert_eq!(
+        judged(&[("compose.yml", &mysql)]).verdict,
+        Verdict::Skip(Skip::OtherDatabase)
+    );
+    let others = compose(&[
+        "postgres:16",
+        "redis",
+        "mailhog/mailhog:v1",
+        "mailhog/mailhog:latest",
+    ]);
+    let pass = judged(&[("compose.yml", &others)]);
+    assert_eq!(pass.verdict, Verdict::Pass);
+    assert_eq!(pass.images.expect("read").other_images, 2);
+    assert_eq!(
+        judged(&[("compose.yml", "services: {}\n")]).verdict,
+        Verdict::Skip(Skip::NoPostgres)
+    );
+    assert_eq!(judged(&[]).verdict, Verdict::Skip(Skip::NoPostgres));
+    // An undetermined line leaves a criterion open unless a line decides
+    // it.
+    let open = compose(&["postgres:16", "${IMAGE}"]);
+    let j = judged(&[("compose.yml", &open)]);
+    assert_eq!(j.verdict, Verdict::Skip(Skip::Undetermined));
+    assert_eq!(j.why, Some(Why::Form));
+    let decided = compose(&["ghcr.io/acme/postgres:16", "${IMAGE}"]);
+    assert_eq!(
+        judged(&[("compose.yml", &decided)]).verdict,
+        Verdict::Skip(Skip::PostgresImage)
+    );
+    let unknown_only = compose(&["${IMAGE}"]);
+    assert_eq!(
+        judged(&[("compose.yml", &unknown_only)]).verdict,
+        Verdict::Skip(Skip::Undetermined)
+    );
+    let images = Images::scan(&[open.as_bytes()]);
+    assert_eq!(
+        images.checks().map(|(_, c)| c),
+        [
+            Check::Pass,
+            Check::Unknown(Why::Form),
+            Check::Unknown(Why::Form)
+        ]
+    );
+    // A workflow that is a symlink cannot be read: undetermined.
+    let mut linked = candidate(&[], &[]);
+    linked.listing = Ok(listing_of(
+        &[
+            "yarn.lock",
+            "package.json",
+            "src/a.test.ts",
+            ".github/workflows/ci.yml",
+        ],
+        &[".github/workflows/other.yml"],
+    ));
+    let j = verdict(&mut linked);
+    assert_eq!(
+        (j.verdict, j.why),
+        (Verdict::Skip(Skip::Undetermined), Some(Why::Form))
+    );
+}
+
+#[test]
+fn screen_runner_signals() {
+    for (lock, text) in [
+        (Lockfile::Yarn, "vitest@^1.0.0:\n  version \"1.0.0\"\n"),
+        (Lockfile::Yarn, "\"vitest@npm:4.1.8\":\n  version: 4.1.8\n"),
+        (
+            Lockfile::Yarn,
+            "\"vite@npm:5\", \"vitest@npm:^4.1.8, vitest@npm:4.1.8\":\n",
+        ),
+        (Lockfile::Pnpm, "packages:\n  /vitest/0.34.6:\n"),
+        (Lockfile::Pnpm, "packages:\n  /vitest@1.0.0:\n"),
+        (Lockfile::Pnpm, "packages:\n  vitest@1.2.3:\n"),
+        (
+            Lockfile::Pnpm,
+            "snapshots:\n  vitest@1.2.3(@types/node@20.1.0):\n",
+        ),
+        (
+            Lockfile::Pnpm,
+            "importers:\n  .:\n    devDependencies:\n      vitest:\n",
+        ),
+        (Lockfile::Pnpm, "  '/vitest@1.0.0':\n"),
+        (
+            Lockfile::Npm,
+            "{\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"node_modules/vitest\": {\n",
+        ),
+        (
+            Lockfile::Npm,
+            "    \"node_modules/a/node_modules/vitest\": {\n",
+        ),
+    ] {
+        assert_eq!(
+            lockfile_names_vitest(lock, text.as_bytes()),
+            Some(true),
+            "{text:?}"
+        );
+    }
+    for (lock, text) in [
+        (Lockfile::Yarn, "\"@vitest/coverage-v8@npm:1.0.0\":\n"),
+        (Lockfile::Yarn, "vitest-environment-nuxt@^1.0.0:\n"),
+        (
+            Lockfile::Yarn,
+            "vite@5:\n  dependencies:\n    vitest \"^1\"\n",
+        ),
+        (Lockfile::Pnpm, "  /@vitest/coverage-v8@1.0.0:\n"),
+        (Lockfile::Pnpm, "  resolution: vitest@1\n"),
+        (
+            Lockfile::Npm,
+            "    \"node_modules/@vitest/coverage-v8\": {\n",
+        ),
+        (
+            Lockfile::Npm,
+            "    \"node_modules/vitest-environment-nuxt\": {\n",
+        ),
+        (Lockfile::Npm, "    \"node_modules/vite\": {\n"),
+    ] {
+        assert_eq!(
+            lockfile_names_vitest(lock, text.as_bytes()),
+            Some(false),
+            "{text:?}"
+        );
+    }
+    // An npm lockfile of version 1 keys packages by bare name: undecided.
+    assert_eq!(
+        lockfile_names_vitest(Lockfile::Npm, b"{\n  \"lockfileVersion\": 1,\n"),
+        None
+    );
+    assert_eq!(script_runs("node --test"), Some(Runner::NodeTest));
+    assert_eq!(
+        script_runs("node --test-reporter=spec --test test/"),
+        Some(Runner::NodeTest)
+    );
+    assert_eq!(script_runs("TZ=UTC vitest run"), Some(Runner::Vitest));
+    assert_eq!(script_runs("npx vitest"), Some(Runner::Vitest));
+    assert_eq!(
+        script_runs("yarn build && ./node_modules/.bin/vitest"),
+        Some(Runner::Vitest)
+    );
+    assert_eq!(script_runs("node scripts/x.js; echo --test"), None);
+    assert_eq!(script_runs("vitest-preview"), None);
+    assert_eq!(script_runs("turbo run test"), None);
+    assert_eq!(
+        script_runner(br#"{"scripts": {"t": "node --test"}}"#),
+        Ok(Some(Runner::NodeTest))
+    );
+    assert_eq!(script_runner(br#"{"name": "x"}"#), Ok(None));
+    assert_eq!(script_runner(br#"{"scripts": {"t": 1}}"#), Err(Why::Form));
+    assert_eq!(script_runner(br#"{"scripts": []}"#), Err(Why::Form));
+    assert_eq!(script_runner(b"[]"), Err(Why::Form));
+    assert_eq!(script_runner(b"{"), Err(Why::Form));
+    // The runner through the judgement: a root script decides without the
+    // lockfile; otherwise the lockfile does, read alone.
+    let mut scripted = candidate(&[], &[]);
+    assert_eq!(verdict(&mut scripted).verdict, Verdict::Pass);
+    assert_eq!(scripted.reads, [Stage::Files]);
+    let mut locked = candidate(&[("package.json", "{}")], &[]);
+    assert_eq!(verdict(&mut locked).verdict, Verdict::Pass);
+    assert_eq!(locked.reads, [Stage::Files, Stage::Lockfile]);
+    let mut neither = candidate(&[("package.json", "{}"), ("yarn.lock", "vite@5:\n")], &[]);
+    assert_eq!(verdict(&mut neither).verdict, Verdict::Skip(Skip::Runner));
+    // Extra: two root lockfiles and no deciding script.
+    let mut two = candidate(&[("package.json", "{}"), ("package-lock.json", "{}")], &[]);
+    let j = verdict(&mut two);
+    assert_eq!(
+        (j.verdict, j.why),
+        (Verdict::Skip(Skip::Undetermined), Some(Why::Form))
+    );
+    // Two lockfiles, but a root script decides: passes.
+    let mut decided = candidate(&[("package-lock.json", "{}")], &[]);
+    assert_eq!(verdict(&mut decided).verdict, Verdict::Pass);
+}
+
+#[test]
+fn screen_counts_once_in_order() {
+    // No lockfile and no postgres: counted under `lockfile` only, with
+    // nothing read.
+    let mut mem = candidate(&[], &["yarn.lock", ".github/workflows/ci.yml"]);
+    assert_eq!(verdict(&mut mem).verdict, Verdict::Skip(Skip::Lockfile));
+    assert!(mem.reads.is_empty());
+    // 513 test files and mysql:8: `test_files`.
+    let many = tests(MAX_COUNTED_FILES + 1);
+    let mut extra: Vec<(&str, &str)> = many.iter().map(|(p, b)| (p.as_str(), b.as_str())).collect();
+    extra.push(("compose.yml", "    image: mysql:8\n"));
+    let mut mem = candidate(&extra, &[]);
+    let j = verdict(&mut mem);
+    assert_eq!(j.verdict, Verdict::Skip(Skip::TestFiles));
+    assert_eq!(j.test_files, Some(MAX_COUNTED_FILES as u64 + 2));
+    // 512 in all passes, 0 fails.
+    let many = tests(MAX_COUNTED_FILES - 1);
+    let extra: Vec<(&str, &str)> = many.iter().map(|(p, b)| (p.as_str(), b.as_str())).collect();
+    assert_eq!(verdict(&mut candidate(&extra, &[])).verdict, Verdict::Pass);
+    assert_eq!(
+        verdict(&mut candidate(&[], &["src/a.test.ts"])).verdict,
+        Verdict::Skip(Skip::TestFiles)
+    );
+    // A lockfile that is a symlink, and no other: undetermined.
+    let mut linked = candidate(&[], &["yarn.lock"]);
+    linked.listing = Ok(listing_of(
+        &["package.json", "src/a.test.ts", ".github/workflows/ci.yml"],
+        &["yarn.lock"],
+    ));
+    assert_eq!(
+        verdict(&mut linked).verdict,
+        Verdict::Skip(Skip::Undetermined)
+    );
+    // A listing the source could not give whole: undetermined, bound.
+    let mut truncated = candidate(&[], &[]);
+    truncated.listing = Err(Why::Bound);
+    let j = verdict(&mut truncated);
+    assert_eq!(
+        (j.verdict, j.why),
+        (Verdict::Skip(Skip::Undetermined), Some(Why::Bound))
+    );
+}
+
+#[test]
+fn screen_licenses() {
+    for id in [
+        "MIT",
+        "Apache-2.0",
+        "AGPL-3.0",
+        "GPL-3.0",
+        "BSD-3-Clause",
+        "ISC",
+        "MPL-2.0",
+    ] {
+        assert!(license_passes(Some(id)), "{id}");
+    }
+    for id in [
+        None,
+        Some("NOASSERTION"),
+        Some("CC0-1.0"),
+        Some("WTFPL"),
+        Some("BSD-4-Clause"),
+        Some("mit"),
+        Some("Elastic-2.0"),
+        Some("BUSL-1.1"),
+    ] {
+        assert!(!license_passes(id), "{id:?}");
+    }
+}
+
+// ------------------------------------------------------------ the client
+
+/// A fake GitHub API: answers in order, every call recorded.
+struct Fake {
+    answers: RefCell<VecDeque<Result<Reply, Failure>>>,
+    calls: RefCell<Vec<Call>>,
+}
+
+impl Fake {
+    fn new(answers: Vec<Result<Reply, Failure>>) -> Fake {
+        Fake {
+            answers: RefCell::new(answers.into()),
+            calls: RefCell::new(Vec::new()),
+        }
+    }
+}
+
+impl Api for Fake {
+    fn call(&self, call: &Call) -> Result<Reply, Failure> {
+        self.calls.borrow_mut().push(call.clone());
+        self.answers
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| panic!("no answer left for {}", call.target))
+    }
+}
+
+/// A fake clock: sleeping moves it.
+struct FakeClock(Cell<u64>);
+
+impl Clock for FakeClock {
+    fn now_ms(&self) -> u64 {
+        self.0.get()
+    }
+    fn sleep_ms(&self, ms: u64) {
+        self.0.set(self.0.get() + ms);
+    }
+}
+
+fn ok(body: &str) -> Result<Reply, Failure> {
+    Ok(Reply {
+        status: 200,
+        remaining: None,
+        reset: None,
+        retry_after: None,
+        body: body.as_bytes().to_vec(),
+    })
+}
+
+fn status(code: u16) -> Result<Reply, Failure> {
+    Ok(Reply {
+        status: code,
+        remaining: None,
+        reset: None,
+        retry_after: None,
+        body: b"{}".to_vec(),
+    })
+}
+
+const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+fn item(owner: &str, name: &str) -> PoolItem {
+    PoolItem {
+        owner: owner.to_owned(),
+        name: name.to_owned(),
+        default_branch: "main".to_owned(),
+        license: Some("MIT".to_owned()),
+        template: false,
+    }
+}
+
+fn commits() -> Result<Reply, Failure> {
+    ok(&format!("[{{\"sha\": \"{SHA}\"}}]"))
+}
+
+/// A tree of `entries` (path, size).
+fn tree(entries: &[(&str, u64)], truncated: bool) -> Result<Reply, Failure> {
+    let items: Vec<String> = entries
+        .iter()
+        .map(|(p, s)| {
+            format!("{{\"path\": \"{p}\", \"mode\": \"100644\", \"type\": \"blob\", \"sha\": \"{SHA}\", \"size\": {s}}}")
+        })
+        .collect();
+    ok(&format!(
+        "{{\"sha\": \"{SHA}\", \"truncated\": {truncated}, \"tree\": [{}]}}",
+        items.join(",")
+    ))
+}
+
+/// A GraphQL answer with one blob per text.
+fn blobs(texts: &[&str]) -> Result<Reply, Failure> {
+    let fields: Vec<String> = texts
+        .iter()
+        .enumerate()
+        .map(|(k, t)| {
+            let text = boneli_json::to_string(&boneli_json::Value::from(*t)).expect("json");
+            format!(
+                "\"f{k}\": {{\"byteSize\": {}, \"isBinary\": false, \"isTruncated\": false, \"text\": {text}}}",
+                t.len()
+            )
+        })
+        .collect();
+    ok(&format!(
+        "{{\"data\": {{\"rateLimit\": {{\"cost\": 1}}, \"repository\": {{{}}}}}}}",
+        fields.join(",")
+    ))
+}
+
+const WORKFLOW: &str = "jobs:\n  t:\n    services:\n      db:\n        image: postgres:16\n";
+
+fn screener<'a>(api: &'a Fake, clock: &'a FakeClock) -> Screener<'a> {
+    Screener::new(api, clock, "2026-12-20".to_owned())
+}
+
+/// The standard passing candidate's tree.
+fn passing_tree() -> Result<Reply, Failure> {
+    tree(
+        &[
+            (".github/workflows/ci.yml", WORKFLOW.len() as u64),
+            ("package.json", VITEST_PACKAGE.len() as u64),
+            ("src/a.test.ts", 1),
+            ("yarn.lock", 10),
+        ],
+        false,
+    )
+}
+
+#[test]
+fn screen_screens_a_candidate_through_the_api() {
+    let api = Fake::new(vec![
+        commits(),
+        passing_tree(),
+        blobs(&[WORKFLOW, VITEST_PACKAGE]),
+    ]);
+    let clock = FakeClock(Cell::new(1_000_000));
+    let mut s = screener(&api, &clock);
+    let line = screen_candidate(&mut s, &item("acme", "app"), &[], &[]).expect("screened");
+    assert_eq!(line.verdict, Verdict::Pass);
+    assert_eq!(line.commit.as_deref(), Some(SHA));
+    assert_eq!(line.test_files, Some(1));
+    assert_eq!(
+        line.images,
+        Some(ImageCounts {
+            official: 1,
+            ..ImageCounts::default()
+        })
+    );
+    assert_eq!((line.rest, line.graphql), (2, 1));
+    let calls = api.calls.borrow();
+    assert!(
+        calls[0]
+            .target
+            .starts_with("/repos/acme/app/commits?sha=main&until=2026-12-20T00:00:00Z&per_page=1")
+    );
+    assert!(
+        calls[1]
+            .target
+            .starts_with(&format!("/repos/acme/app/git/trees/{SHA}?recursive=1"))
+    );
+    assert_eq!(calls[2].bucket, Bucket::Graphql);
+    // The paths go as variables, never into the query text.
+    let body = String::from_utf8(calls[2].body.clone().expect("a body")).expect("utf-8");
+    assert!(body.contains(&format!("{SHA}:.github/workflows/ci.yml")));
+    // Excluded and license skips call nothing.
+    let excluded = screen_candidate(
+        &mut s,
+        &item("Acme", "App"),
+        &[("acme".into(), "app".into())],
+        &[],
+    )
+    .expect("screened");
+    assert_eq!(excluded.verdict, Verdict::Skip(Skip::Excluded));
+    let mut template = item("x", "y");
+    template.template = true;
+    assert_eq!(
+        screen_candidate(&mut s, &template, &[], &[])
+            .expect("screened")
+            .verdict,
+        Verdict::Skip(Skip::Excluded)
+    );
+    let mut unlicensed = item("x", "y");
+    unlicensed.license = Some("NOASSERTION".to_owned());
+    assert_eq!(
+        screen_candidate(&mut s, &unlicensed, &[], &[])
+            .expect("screened")
+            .verdict,
+        Verdict::Skip(Skip::License)
+    );
+    assert_eq!(api.calls.borrow().len(), 3);
+}
+
+#[test]
+fn screen_caps() {
+    let clock = FakeClock(Cell::new(0));
+    // QUERY_FILES workflow files are read in one query, one more is not.
+    let names: Vec<String> = (0..=QUERY_FILES)
+        .map(|k| format!(".github/workflows/w{k:03}.yml"))
+        .collect();
+    // package.json decides nothing, so the lockfile is read too.
+    let run = |n_workflows: usize, sizes: u64, lock: u64| -> (Judgement, usize) {
+        let mut entries: Vec<(&str, u64)> = names[..n_workflows]
+            .iter()
+            .map(|p| (p.as_str(), sizes))
+            .collect();
+        entries.extend([
+            ("package.json", 2),
+            ("src/a.test.ts", 1),
+            ("yarn.lock", lock),
+        ]);
+        let mut answers = vec![tree(&entries, false)];
+        // package.json is one of the query's files.
+        if n_workflows < QUERY_FILES && sizes * n_workflows as u64 + 2 <= QUERY_BYTES {
+            let mut texts = vec!["image: postgres"; n_workflows];
+            texts.push("{}");
+            answers.push(blobs(&texts));
+            if lock <= LOCKFILE_BYTES {
+                answers.push(ok("vitest@^1.0.0:\n"));
+            }
+        }
+        let api = Fake::new(answers);
+        let mut s = screener(&api, &clock);
+        let j = s.judge_commit(&item("a", "b"), SHA).expect("no stop");
+        let n = api.calls.borrow().len();
+        (j, n)
+    };
+    let bound = (Verdict::Skip(Skip::Undetermined), Some(Why::Bound));
+    // 99 workflows + package.json = 100 files: read.
+    let (j, n) = run(QUERY_FILES - 1, 1, 1);
+    assert_eq!((j.verdict, n), (Verdict::Pass, 3));
+    // 100 workflows + package.json = 101: undetermined, no query sent.
+    let (j, n) = run(QUERY_FILES, 1, 1);
+    assert_eq!(((j.verdict, j.why), n), (bound, 1));
+    // 4 MiB in all: read; one byte more: undetermined.
+    let (j, n) = run(2, (QUERY_BYTES - 2) / 2, 1);
+    assert_eq!((j.verdict, n), (Verdict::Pass, 3));
+    let (j, n) = run(2, (QUERY_BYTES - 2) / 2 + 1, 1);
+    assert_eq!(((j.verdict, j.why), n), (bound, 1));
+    // A 64 MiB lockfile is read, one byte more is not.
+    let (j, n) = run(1, 1, LOCKFILE_BYTES);
+    assert_eq!((j.verdict, n), (Verdict::Pass, 3));
+    let (j, n) = run(1, 1, LOCKFILE_BYTES + 1);
+    assert_eq!(((j.verdict, j.why), n), (bound, 2));
+    // A truncated tree.
+    let api = Fake::new(vec![tree(&[("yarn.lock", 1)], true)]);
+    let mut s = screener(&api, &clock);
+    let j = s.judge_commit(&item("a", "b"), SHA).expect("no stop");
+    assert_eq!(
+        (j.verdict, j.why),
+        (Verdict::Skip(Skip::Undetermined), Some(Why::Bound))
+    );
+    // A truncated blob.
+    let truncated = ok(
+        "{\"data\": {\"rateLimit\": {\"cost\": 1}, \"repository\": {\"f0\": {\"byteSize\": 9, \"isBinary\": false, \"isTruncated\": true, \"text\": \"x\"}, \"f1\": {\"byteSize\": 2, \"isBinary\": false, \"isTruncated\": false, \"text\": \"{}\"}}}}",
+    );
+    let api = Fake::new(vec![
+        tree(
+            &[
+                (".github/workflows/a.yml", 9),
+                ("package.json", 2),
+                ("src/a.test.ts", 1),
+                ("yarn.lock", 1),
+            ],
+            false,
+        ),
+        truncated,
+    ]);
+    let mut s = screener(&api, &clock);
+    let j = s.judge_commit(&item("a", "b"), SHA).expect("no stop");
+    assert_eq!(
+        (j.verdict, j.why),
+        (Verdict::Skip(Skip::Undetermined), Some(Why::Bound))
+    );
+}
+
+#[test]
+fn screen_api_failures_never_skip() {
+    // A 5xx, then 200: judged.
+    let api = Fake::new(vec![
+        status(502),
+        commits(),
+        passing_tree(),
+        blobs(&[WORKFLOW, VITEST_PACKAGE]),
+    ]);
+    let clock = FakeClock(Cell::new(0));
+    let mut s = screener(&api, &clock);
+    let line = screen_candidate(&mut s, &item("a", "b"), &[], &[]).expect("judged");
+    assert_eq!(line.verdict, Verdict::Pass);
+    assert_eq!(line.rest, 3);
+    // A connection failure, then 200: judged.
+    let api = Fake::new(vec![
+        Err(Failure::Connection),
+        commits(),
+        passing_tree(),
+        blobs(&[WORKFLOW, VITEST_PACKAGE]),
+    ]);
+    let mut s = screener(&api, &clock);
+    assert!(screen_candidate(&mut s, &item("a", "b"), &[], &[]).is_ok());
+    // A 5xx twice: the screen stops, no line.
+    for second in [status(500), Err(Failure::Connection)] {
+        let api = Fake::new(vec![commits(), status(503), second]);
+        let mut s = screener(&api, &clock);
+        assert!(matches!(
+            screen_candidate(&mut s, &item("a", "b"), &[], &[]),
+            Err(Stop::Failed { .. })
+        ));
+    }
+    // A 401 or a 403 without a rate limit stops at once.
+    for code in [401, 403, 422] {
+        let api = Fake::new(vec![status(code)]);
+        let mut s = screener(&api, &clock);
+        assert!(
+            screen_candidate(&mut s, &item("a", "b"), &[], &[]).is_err(),
+            "{code}"
+        );
+        assert_eq!(api.calls.borrow().len(), 1);
+    }
+    // A repository gone between the listing and its screen: its state.
+    for code in [404, 409, 451] {
+        let api = Fake::new(vec![status(code)]);
+        let mut s = screener(&api, &clock);
+        let line = screen_candidate(&mut s, &item("a", "b"), &[], &[]).expect("a line");
+        assert_eq!(
+            (line.verdict, line.why),
+            (Verdict::Skip(Skip::Undetermined), Some(Why::State))
+        );
+    }
+    // No commit at the cut: its state.
+    let api = Fake::new(vec![ok("[]")]);
+    let mut s = screener(&api, &clock);
+    let line = screen_candidate(&mut s, &item("a", "b"), &[], &[]).expect("a line");
+    assert_eq!(line.why, Some(Why::State));
+    // A 403 with a reset waits on the clock until the reset, then goes on.
+    let clock = FakeClock(Cell::new(1_000_000));
+    let limited = Ok(Reply {
+        status: 403,
+        remaining: Some(0),
+        reset: Some(1_600),
+        retry_after: None,
+        body: b"{}".to_vec(),
+    });
+    let api = Fake::new(vec![
+        limited,
+        commits(),
+        passing_tree(),
+        blobs(&[WORKFLOW, VITEST_PACKAGE]),
+    ]);
+    let mut s = screener(&api, &clock);
+    let line = screen_candidate(&mut s, &item("a", "b"), &[], &[]).expect("judged");
+    assert_eq!(line.verdict, Verdict::Pass);
+    assert!(clock.now_ms() >= 1_601_000, "{}", clock.now_ms());
+    // A 429 with retry-after waits that long.
+    let clock = FakeClock(Cell::new(0));
+    let api = Fake::new(vec![
+        Ok(Reply {
+            status: 429,
+            remaining: None,
+            reset: None,
+            retry_after: Some(60),
+            body: Vec::new(),
+        }),
+        commits(),
+        passing_tree(),
+        blobs(&[WORKFLOW, VITEST_PACKAGE]),
+    ]);
+    let mut s = screener(&api, &clock);
+    assert!(screen_candidate(&mut s, &item("a", "b"), &[], &[]).is_ok());
+    assert!(clock.now_ms() >= 60_000);
+    // GraphQL's rate limit answers 200 with an error.
+    let clock = FakeClock(Cell::new(0));
+    let api = Fake::new(vec![
+        commits(),
+        passing_tree(),
+        Ok(Reply {
+            status: 200,
+            remaining: Some(0),
+            reset: Some(100),
+            retry_after: None,
+            body: br#"{"errors": [{"type": "RATE_LIMITED", "message": "x"}]}"#.to_vec(),
+        }),
+        blobs(&[WORKFLOW, VITEST_PACKAGE]),
+    ]);
+    let mut s = screener(&api, &clock);
+    assert_eq!(
+        screen_candidate(&mut s, &item("a", "b"), &[], &[])
+            .expect("judged")
+            .verdict,
+        Verdict::Pass
+    );
+    assert!(clock.now_ms() >= 101_000);
+}
+
+#[test]
+fn screen_paces_its_calls() {
+    // Three candidates' worth of REST calls take at least the pace.
+    let mut answers = Vec::new();
+    for _ in 0..3 {
+        answers.extend([
+            commits(),
+            passing_tree(),
+            blobs(&[WORKFLOW, VITEST_PACKAGE]),
+        ]);
+    }
+    let api = Fake::new(answers);
+    let clock = FakeClock(Cell::new(0));
+    let mut s = screener(&api, &clock);
+    for _ in 0..3 {
+        screen_candidate(&mut s, &item("a", "b"), &[], &[]).expect("judged");
+    }
+    // 6 REST calls, 5 gaps of 800 ms at least.
+    assert!(clock.now_ms() >= 5 * 800, "{}", clock.now_ms());
+}
+
+// ------------------------------------------------------------ the pool
+
+fn search_page(total: u64, names: &[(&str, &str)]) -> Result<Reply, Failure> {
+    let items: Vec<String> = names
+        .iter()
+        .map(|(o, n)| {
+            format!(
+                "{{\"name\": \"{n}\", \"owner\": {{\"login\": \"{o}\"}}, \"default_branch\": \"main\", \"is_template\": false, \"license\": {{\"spdx_id\": \"MIT\"}}}}"
+            )
+        })
+        .collect();
+    ok(&format!(
+        "{{\"total_count\": {total}, \"incomplete_results\": false, \"items\": [{}]}}",
+        items.join(",")
+    ))
+}
+
+#[test]
+fn screen_slices_the_pool() {
+    let clock = FakeClock(Cell::new(0));
+    // The whole query holds 1,500: over the search's 1,000, so it is cut
+    // by stars. Here the fake answers: whole count 1,500; [500, 999] 900
+    // (read in 9 pages of 100); [1000, ∞) 600 (6 pages).
+    let mut answers = vec![search_page(1_500, &[])];
+    answers.push(search_page(900, &[]));
+    let names: Vec<(String, String)> = (0..1_500)
+        .map(|k| ("o".to_owned(), format!("r{k}")))
+        .collect();
+    for page in 0..9 {
+        let slice: Vec<(&str, &str)> = names[page * 100..(page + 1) * 100]
+            .iter()
+            .map(|(o, n)| (o.as_str(), n.as_str()))
+            .collect();
+        answers.push(search_page(900, &slice));
+    }
+    answers.push(search_page(600, &[]));
+    for page in 0..6 {
+        let slice: Vec<(&str, &str)> = names[900 + page * 100..900 + (page + 1) * 100]
+            .iter()
+            .map(|(o, n)| (o.as_str(), n.as_str()))
+            .collect();
+        answers.push(search_page(600, &slice));
+    }
+    let api = Fake::new(answers);
+    let mut s = screener(&api, &clock);
+    let pool = list_pool(&mut s, 0).expect("listed");
+    assert_eq!(pool.total, 1_500);
+    assert_eq!(pool.items.len(), 1_500);
+    let calls = api.calls.borrow();
+    assert!(calls.iter().all(|c| c.bucket == Bucket::Search));
+    assert!(
+        calls[1].target.contains("stars%3A500..999"),
+        "{}",
+        calls[1].target
+    );
+    // 25 searches a minute at most.
+    assert!(clock.now_ms() >= (calls.len() as u64 - 1) * 2_400);
+    drop(calls);
+    // A slice whose union falls one short of the total is read again.
+    let mut answers = vec![search_page(3, &[])];
+    answers.push(search_page(3, &[("o", "a"), ("o", "b")]));
+    // Recount: still 3, so read again.
+    answers.push(search_page(3, &[]));
+    answers.push(search_page(3, &[("o", "a"), ("o", "b"), ("o", "c")]));
+    let api = Fake::new(answers);
+    let mut s = screener(&api, &clock);
+    let pool = list_pool(&mut s, 0).expect("listed");
+    assert_eq!(pool.items.len(), 3);
+    // The query of each step.
+    assert_eq!(
+        pool_query(0, "2026-12-20"),
+        "language:TypeScript stars:>=500 pushed:>=2026-09-21 archived:false fork:false"
+    );
+    assert_eq!(
+        pool_query(2, "2026-12-20"),
+        "language:TypeScript stars:>=200 pushed:>=2025-12-20 archived:false fork:false"
+    );
+    assert_eq!(days_before("2024-03-01", 1), "2024-02-29");
+}
+
+#[test]
+fn screen_lists_only_on_the_draw_date() {
+    let scratch = Scratch::new("screen-date");
+    let dir = scratch.path("screen");
+    fs::create_dir(&dir).expect("dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("mode");
+    let screen = ScreenDir::at(&dir);
+    let clock = FakeClock(Cell::new(0));
+    let api = Fake::new(vec![]);
+    // The clock reads 1970-01-01: another date than the draw's.
+    let mut s = screener(&api, &clock);
+    match screen.pool(&mut s, 0) {
+        Err(Stop::NotTheDrawDate) => {}
+        other => panic!("{:?}", other.map(|p| p.total)),
+    }
+    assert!(api.calls.borrow().is_empty());
+    // A pool written on the date is read back on any later day.
+    let pool = super::screen::Pool {
+        total: 2,
+        items: vec![item("o", "a"), item("o", "b")],
+    };
+    write_pool(&dir.join("pool-0.tsv"), &pool).expect("written");
+    let mode = fs::metadata(dir.join("pool-0.tsv"))
+        .expect("meta")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    assert_eq!(screen.pool(&mut s, 0).expect("read").items, pool.items);
+    assert_eq!(read_pool(&dir.join("pool-0.tsv")).expect("read"), pool);
+    // A pool file whose lines are not its total is refused.
+    fs::write(dir.join("pool-1.tsv"), "total\t3\no\ta\tmain\tMIT\t0\n").expect("write");
+    assert!(read_pool(&dir.join("pool-1.tsv")).is_err());
+}
+
+fn line(position: u64, owner: &str, verdict: Verdict) -> ScreenLine {
+    ScreenLine {
+        step: 0,
+        position,
+        owner: owner.to_owned(),
+        name: "r".to_owned(),
+        commit: Some(SHA.to_owned()),
+        verdict,
+        why: None,
+        test_files: Some(3),
+        images: Some(ImageCounts::default()),
+        rest: 2,
+        graphql: 1,
+    }
+}
+
+#[test]
+fn screen_resumes() {
+    let a = line(1, "a", Verdict::Pass);
+    let b = line(2, "b", Verdict::Skip(Skip::Runner));
+    let text = format!("{}{}", a.render(), b.render());
+    assert_eq!(
+        parse_screen_log(text.as_bytes()).expect("parsed"),
+        (vec![a.clone(), b.clone()], text.len())
+    );
+    // A torn last line is dropped: the log is good up to the line before.
+    let torn = format!("{}{}", a.render(), &b.render()[..10]);
+    assert_eq!(
+        parse_screen_log(torn.as_bytes()).expect("parsed"),
+        (vec![a.clone()], a.render().len())
+    );
+    // A bad complete line is refused, naming its number.
+    let bad = format!("{}x\ty\n", a.render());
+    assert!(
+        parse_screen_log(bad.as_bytes())
+            .expect_err("refused")
+            .contains("line 2")
+    );
+    // On disk: the torn tail is cut away and the candidate screened again.
+    let scratch = Scratch::new("screen-resume");
+    let dir = scratch.path("screen");
+    fs::create_dir(&dir).expect("dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("mode");
+    let screen = ScreenDir::at(&dir);
+    fs::write(dir.join("screen.tsv"), &torn).expect("write");
+    let lines = screen.resume().expect("resumed");
+    assert_eq!(lines, vec![a.clone()]);
+    assert_eq!(
+        fs::read(dir.join("screen.tsv")).expect("read"),
+        a.render().as_bytes()
+    );
+    screen.append(&b).expect("appended");
+    assert_eq!(screen.resume().expect("resumed"), vec![a, b]);
+}
+
+#[test]
+fn screen_writes_a_list_the_harness_reads() {
+    let salt = salt();
+    let commitment = commitment_of(TEST_SALT);
+    let mut lines = Vec::new();
+    // 18 passes in salted order and a few skips.
+    let mut owners: Vec<String> = (0..30).map(|k| format!("acme{k}")).collect();
+    owners.sort_by_key(|o| crate::support::bench::salted_hash(&salt, o, "r"));
+    for (k, owner) in owners.iter().enumerate() {
+        let verdict = if k % 5 == 4 {
+            Verdict::Skip(Skip::Runner)
+        } else {
+            Verdict::Pass
+        };
+        lines.push(line(k as u64 + 1, owner, verdict));
+        if lines.iter().filter(|l| l.verdict == Verdict::Pass).count() == 18 {
+            break;
+        }
+    }
+    let text = render_list(
+        &salt,
+        1,
+        "2026-12-20",
+        "sha256-0123456789abcdef",
+        &lines,
+        &[6_828, 11_887, 15_924],
+        false,
+    );
+    let list = crate::support::bench::inputs::parse_list(&text, &[], &[commitment.as_str()])
+        .expect("the harness reads the list");
+    assert_eq!(list.rows.len(), 18);
+    assert_eq!(list.screen.runner, (lines.len() - 18) as u64);
+    assert_eq!(list.screen.pool, 6_828);
+    assert!(!text.contains(TEST_SALT) || text.contains(&format!("salt = \"{TEST_SALT}\"")));
+    // The exclusion file's form.
+    assert_eq!(
+        parse_exclusions("acme/app\nO-w-n/na.me_x\n").expect("parsed"),
+        vec![
+            ("acme".to_owned(), "app".to_owned()),
+            ("o-w-n".to_owned(), "na.me_x".to_owned())
+        ]
+    );
+    for bad in [
+        "acme",
+        "acme/app/x",
+        "https://github.com/acme/app",
+        " acme/app",
+        "acme/..",
+    ] {
+        assert!(parse_exclusions(bad).is_err(), "{bad:?}");
+    }
+    assert!(GITHUB_TOKEN_BYTES.contains(&40));
+}
+
+// ------------------------------------------------------------ preflight
+
+#[test]
+fn preflight_rejudges_by_git() {
+    let pass = line(1, "a", Verdict::Pass);
+    // The git tree gives `other_database`: refused, naming the row.
+    let mut mem = candidate(&[("compose.yml", "    image: mysql:8\n")], &[]);
+    let judged = verdict(&mut mem);
+    let err = rejudge("p01", &pass, &judged).expect_err("refused");
+    assert!(err.contains("p01"), "{err}");
+    // 499 test files where the screen counted 500: refused.
+    let mut screened = pass.clone();
+    screened.test_files = Some(500);
+    let many = tests(498);
+    let extra: Vec<(&str, &str)> = many.iter().map(|(p, b)| (p.as_str(), b.as_str())).collect();
+    let judged = verdict(&mut candidate(&extra, &[]));
+    assert_eq!(judged.test_files, Some(499));
+    let err = rejudge("p01", &screened, &judged).expect_err("refused");
+    assert!(err.contains("test files"), "{err}");
+    // Equal: accepted.
+    let judged = verdict(&mut candidate(&[], &[]));
+    let mut same = pass.clone();
+    same.test_files = judged.test_files;
+    same.images = judged.images;
+    rejudge("p01", &same, &judged).expect("agrees");
+    // A sampled skip whose git verdict differs: refused, naming the class.
+    let skip = line(2, "b", Verdict::Skip(Skip::Runner));
+    let err = rejudge("sample", &skip, &judged).expect_err("refused");
+    assert!(err.contains("runner"), "{err}");
+}
+
+/// A screen log of 18 passes in salted order with skips among them, and
+/// the list rendered from it.
+fn drawn_log() -> (Vec<ScreenLine>, crate::support::bench::inputs::List) {
+    let salt = salt();
+    let mut owners: Vec<String> = (0..26).map(|k| format!("acme{k}")).collect();
+    owners.sort_by_key(|o| crate::support::bench::salted_hash(&salt, o, "r"));
+    let skips = [
+        (2, Skip::Runner),
+        (5, Skip::Runner),
+        (7, Skip::Runner),
+        (9, Skip::Excluded),
+        (11, Skip::Lockfile),
+        (13, Skip::Undetermined),
+        (15, Skip::Undetermined),
+        (17, Skip::License),
+    ];
+    let lines: Vec<ScreenLine> = owners
+        .iter()
+        .enumerate()
+        .map(|(k, owner)| {
+            let verdict = skips
+                .iter()
+                .find(|(at, _)| *at == k)
+                .map_or(Verdict::Pass, |(_, s)| Verdict::Skip(*s));
+            let mut l = line(k as u64 + 1, owner, verdict);
+            if k == 13 {
+                l.why = Some(Why::Bound);
+            }
+            if k == 15 {
+                l.why = Some(Why::Form);
+            }
+            l
+        })
+        .collect();
+    let text = render_list(
+        &salt,
+        1,
+        "2026-12-20",
+        "sha256-0123456789abcdef",
+        &lines,
+        &[26],
+        false,
+    );
+    let list =
+        crate::support::bench::inputs::parse_list(&text, &[], &[commitment_of(TEST_SALT).as_str()])
+            .expect("the list");
+    (lines, list)
+}
+
+fn judged_as(line: &ScreenLine) -> Judgement {
+    let mut j = Judgement::skipped(Skip::Runner);
+    j.verdict = line.verdict;
+    j.why = line.why;
+    j.test_files = line.test_files;
+    j.images = line.images;
+    j
+}
+
+#[test]
+fn preflight_judges_rows_and_samples_by_class() {
+    let (lines, list) = drawn_log();
+    assert_eq!(list.rows.len(), 18);
+    // Git agrees with every line: no failure; the passes and 2 runner
+    // skips, 1 lockfile skip and 1 undetermined of form are judged, never
+    // an excluded, license or bound line.
+    let mut asked = Vec::new();
+    let failures = super::preflight_judgements(&list, &lines, &mut |owner, _, _| {
+        asked.push(owner.to_owned());
+        let l = lines.iter().find(|l| l.owner == owner).expect("a line");
+        super::GitJudged::Judged(judged_as(l))
+    });
+    assert_eq!(failures, Vec::<String>::new());
+    assert_eq!(asked.len(), 18 + 2 + 1 + 1);
+    for k in [7, 9, 13, 17] {
+        assert!(!asked.contains(&lines[k].owner), "line {k} was sampled");
+    }
+    // The second runner skip cannot be fetched: the third replaces it.
+    let mut asked = Vec::new();
+    let second = lines[5].owner.clone();
+    let failures = super::preflight_judgements(&list, &lines, &mut |owner, _, _| {
+        asked.push(owner.to_owned());
+        if owner == second {
+            return super::GitJudged::Fetch;
+        }
+        let l = lines.iter().find(|l| l.owner == owner).expect("a line");
+        super::GitJudged::Judged(judged_as(l))
+    });
+    assert_eq!(failures, Vec::<String>::new());
+    assert!(asked.contains(&lines[7].owner));
+    // A drawn row git judges `other_database`, and a runner skip git
+    // passes: both refused, by row id and by class, naming no owner.
+    let row = lines[0].owner.clone();
+    let skip = lines[2].owner.clone();
+    let failures = super::preflight_judgements(&list, &lines, &mut |owner, _, _| {
+        let l = lines.iter().find(|l| l.owner == owner).expect("a line");
+        let mut j = judged_as(l);
+        if owner == row {
+            j.verdict = Verdict::Skip(Skip::OtherDatabase);
+        }
+        if owner == skip {
+            j.verdict = Verdict::Pass;
+        }
+        super::GitJudged::Judged(j)
+    });
+    assert_eq!(failures.len(), 2, "{failures:?}");
+    assert!(failures[0].starts_with("p01:"), "{failures:?}");
+    assert!(failures[1].contains("runner"), "{failures:?}");
+    assert!(failures.iter().all(|f| !f.contains("acme")), "{failures:?}");
+    // A drawn row whose commit git does not fetch fails; a log whose
+    // passes are not the list's rows fails before any fetch.
+    let failures = super::preflight_judgements(&list, &lines, &mut |owner, _, _| {
+        if owner == row {
+            return super::GitJudged::Fetch;
+        }
+        let l = lines.iter().find(|l| l.owner == owner).expect("a line");
+        super::GitJudged::Judged(judged_as(l))
+    });
+    assert_eq!(failures, ["p01: the commit could not be fetched"]);
+    let mut fewer = lines.clone();
+    fewer.retain(|l| l.owner != row);
+    let failures = super::preflight_judgements(&list, &fewer, &mut |_, _, _| {
+        panic!("no fetch before the log matches the list")
+    });
+    assert_eq!(failures.len(), 1, "{failures:?}");
+}

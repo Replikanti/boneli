@@ -2,9 +2,14 @@
 //! (`env_builder::fixture`) generalized from the fixture to a repository
 //! at a pinned commit, one row per `cargo test` run on the same rig.
 //!
+//! - `bench::screen` (`#[ignore]`, the draw; GitHub's API): the selection
+//!   rule over the pool, written to a private screen directory with the
+//!   list (ADR-078 D10); `bench::screen_known_answers` (`#[ignore]`) runs
+//!   the same client on the two public rows, in `oci-acceptance`.
 //! - `bench::preflight` (`#[ignore]`, no model, no pods): the run file
-//!   and the list agree on the playbook version, and every drawn row's
-//!   commit is fetched by git.
+//!   and the list agree on the playbook version, every drawn row's commit
+//!   is fetched by git and judged again by the rule over its git tree, and
+//!   so is a sample of the screen's skips.
 //! - `bench::row` (`#[ignore]`, the model): one row, named by
 //!   `BONELI_BENCH_ROW`, on the real `ClaudeCodeBuilder`; its private
 //!   block and its record go to `BONELI_BENCH_OUT`.
@@ -18,16 +23,22 @@
 //! in every `cargo test` (`edge`).
 
 mod edge;
+mod screen;
+mod screen_edge;
 
 use std::ffi::OsString;
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+
+use boneli_private_dir::secret::read_secret_file;
 use std::sync::Arc;
 
 use boneli_agent_claude_code::{
     Access, BinarySpec, BuilderConfig, ClaudeCodeBuilder, DEFAULT_PROXY_PORT, Playbook, VERSION,
     prepare_binary,
 };
-use boneli_app::{Git, GitError, Limits, RepoUrl, Sandbox};
+use boneli_app::{CheckoutId, Git, GitError, Limits, RelativePath, RepoUrl, Sandbox, TreeFiles};
 use boneli_domain::CommitSha;
 use boneli_git_cli::{GitCli, GitCliConfig, Transports};
 use boneli_sandbox_linux::SHIM_PATH;
@@ -40,20 +51,23 @@ use crate::env_builder::{
 use crate::support::bench::aggregate::{Identity, aggregate as pool, guard};
 use crate::support::bench::classify::{CallLog, JobFacts, RecGit, RecJobs, RecSandbox};
 use crate::support::bench::inputs::{
-    InputError, LIST_VAR, List, OUT_VAR, OutDir, VarError, check_playbook, checkout_and_target,
-    preflight_inputs, read_list, row_inputs,
+    InputError, LIST_VAR, List, OUT_VAR, OutDir, RUN_VAR, VarError, check_playbook,
+    checkout_and_target, parse_list, preflight_inputs, read_list, read_private, read_run_file,
+    row_inputs,
 };
 use crate::support::bench::record::{Class, Record, RowId};
 use crate::support::bench::row::{RowRun, RowSpec, run_row};
+use crate::support::bench::rule::{self, Judgement};
 use crate::support::bench::{
-    AgentSettings, DRAW_COMMITMENTS, public_repositories, public_row, row_budget, row_policy,
+    AgentSettings, DRAW_COMMITMENTS, LAST_STEP, Salt, public_repositories, public_row, row_budget,
+    row_policy,
 };
 use crate::support::egress::{EGRESS_BUILD, EGRESS_VAR, Egress};
 use crate::support::env_builder::{
     ATTEMPTS, BUILD_COST_MICRO_USD, Rig, RigRepository, print_block,
 };
 use crate::support::{
-    AGENT_USER, BENCH_CATALOGUE, BINARY_VAR, SHIM_VAR, Scratch, agent_sandbox, host_git,
+    AGENT_USER, BENCH_CATALOGUE, BINARY_VAR, SHIM_VAR, Scratch, agent_sandbox, dial, host_git,
     named_binary, node_image, real_binary, this_pin,
 };
 use crate::{API_HOST, TOKEN_FILE_VAR, read_token_file};
@@ -163,14 +177,219 @@ pub fn settle(
     })
 }
 
-/// Before any drawn row: the run file and the list agree, and every drawn
-/// row's commit can be fetched by git (an `UnknownCommit` means the list
-/// is wrong). Prints counts and row ids only.
+/// The variable that names the screen's private directory (ADR-078 D10).
+pub const SCREEN_DIR_VAR: &str = "BONELI_BENCH_SCREEN_DIR";
+/// The variable that names the token file of a token that reads public
+/// repositories only.
+pub const GITHUB_TOKEN_VAR: &str = "BONELI_BENCH_GITHUB_TOKEN_FILE";
+/// The variable that names the operator's attested exclusions.
+pub const EXCLUDE_VAR: &str = "BONELI_BENCH_EXCLUDE";
+/// The variable that names the file of the round's draw salt.
+pub const SALT_VAR: &str = "BONELI_BENCH_SALT_FILE";
+/// The variable that names the draw date, `YYYY-MM-DD` (UTC).
+pub const DRAW_DATE_VAR: &str = "BONELI_BENCH_DRAW_DATE";
+
+/// The exclusion file's cap: about 40 bytes a line.
+const EXCLUDE_BYTES: usize = 65_536;
+
+/// The GitHub token from its file under the secret-file rules: printable
+/// ASCII without a blank. Never printed.
+fn github_token(get: Vars<'_>) -> String {
+    let path = required(
+        get,
+        GITHUB_TOKEN_VAR,
+        "a GitHub token that reads public repositories only",
+    );
+    let bytes = read_secret_file(
+        Path::new(&path),
+        *screen::GITHUB_TOKEN_BYTES.start(),
+        *screen::GITHUB_TOKEN_BYTES.end(),
+    )
+    .unwrap_or_else(|e| panic!("{GITHUB_TOKEN_VAR}: the token file is refused: {e}"))
+    .take();
+    if !bytes.iter().all(|b| b.is_ascii_graphic()) {
+        panic!("{GITHUB_TOKEN_VAR}: the token holds a byte outside printable ASCII");
+    }
+    String::from_utf8(bytes).expect("ASCII")
+}
+
+/// The draw date: a `YYYY-MM-DD` day.
+fn draw_date(get: Vars<'_>) -> String {
+    let value = required(get, DRAW_DATE_VAR, "the draw date, YYYY-MM-DD (UTC)");
+    let date = value
+        .to_str()
+        .filter(|d| {
+            d.len() == 10
+                && d.bytes().enumerate().all(|(k, b)| {
+                    if k == 4 || k == 7 {
+                        b == b'-'
+                    } else {
+                        b.is_ascii_digit()
+                    }
+                })
+        })
+        .filter(|d| screen::days_before(d, 0) == *d)
+        .unwrap_or_else(|| panic!("{DRAW_DATE_VAR}: not a YYYY-MM-DD date"));
+    date.to_owned()
+}
+
+/// The draw (ADR-078 D10): lists each step's pool on the draw date,
+/// screens the round's salted order with the rule until 18 pass or step 2
+/// runs out, and writes the list once. Resumes from the screen log.
 #[test]
-#[ignore = "network: fetches every drawn row's commit from GitHub; needs BONELI_BENCH_RUN and BONELI_BENCH_LIST"]
+#[ignore = "network: the draw, run by hand on the draw date; lists GitHub's search and screens candidates through the API; needs BONELI_BENCH_RUN, BONELI_BENCH_GITHUB_TOKEN_FILE, BONELI_BENCH_EXCLUDE, BONELI_BENCH_SALT_FILE, BONELI_BENCH_DRAW_DATE and BONELI_BENCH_SCREEN_DIR"]
+fn screen() {
+    let get: Vars<'_> = &env;
+    let run_path = required(get, RUN_VAR, "the private run file");
+    let run = read_run_file(Path::new(&run_path)).unwrap_or_else(|error| {
+        refused(VarError {
+            var: RUN_VAR,
+            error,
+        })
+    });
+    // A later round names its earlier rounds' versions and excludes their
+    // rows (ADR-078 D3, D4): the screen writes round 1 only.
+    assert_eq!(run.round, 1, "{RUN_VAR}: the screen draws round 1 only");
+    let commitment = DRAW_COMMITMENTS[0];
+    let salt_path = required(get, SALT_VAR, "the round's draw salt, 64 lowercase hex");
+    let salt_bytes = read_secret_file(Path::new(&salt_path), 64, 64)
+        .unwrap_or_else(|e| panic!("{SALT_VAR}: the salt file is refused: {e}"))
+        .take();
+    let salt = std::str::from_utf8(&salt_bytes)
+        .ok()
+        .and_then(|t| Salt::parse(t, commitment).ok())
+        .unwrap_or_else(|| {
+            panic!("{SALT_VAR}: not 64 lowercase hex characters that hash to round 1's commitment")
+        });
+    let token = github_token(get);
+    let exclude_path = required(get, EXCLUDE_VAR, "the operator's attested exclusions");
+    let excluded = read_private(Path::new(&exclude_path), EXCLUDE_BYTES)
+        .map_err(|e| e.to_string())
+        .and_then(|text| screen::parse_exclusions(&text))
+        .unwrap_or_else(|e| panic!("{EXCLUDE_VAR}: {e}"));
+    let date = draw_date(get);
+    let (checkout, target) = checkout_and_target();
+    let out = OutDir::open(
+        Path::new(&required(
+            get,
+            SCREEN_DIR_VAR,
+            "the private screen directory, mode 0700",
+        )),
+        &checkout,
+        &target,
+    )
+    .unwrap_or_else(|error| {
+        refused(VarError {
+            var: SCREEN_DIR_VAR,
+            error,
+        })
+    });
+    let dir = screen::ScreenDir::open(out);
+    let list_path = dir.path().join(screen::LIST_FILE);
+    assert!(
+        !list_path.exists(),
+        "{SCREEN_DIR_VAR}: the list is written once, and it exists"
+    );
+    let api = screen::HttpsApi::new(*dial(), &token);
+    let clock = screen::SystemClock;
+    let mut s = screen::Screener::new(&api, &clock, date.clone());
+    let stop = |e: screen::Stop| -> ! { panic!("bench screen: {e}") };
+    let pools: Vec<screen::Pool> = (0..=LAST_STEP)
+        .map(|step| dir.pool(&mut s, step).unwrap_or_else(|e| stop(e)))
+        .collect();
+    for (step, pool) in pools.iter().enumerate() {
+        println!(
+            "bench screen: pool of step {step}: {} candidates",
+            pool.total
+        );
+    }
+    let public = public_repositories();
+    let drawn = screen::screen_walk(&mut s, &dir, &salt, &pools, &excluded, &public)
+        .unwrap_or_else(|e| stop(e));
+    let text = screen::render_list(
+        &salt,
+        run.round,
+        &date,
+        &run.playbook_version,
+        &drawn.lines,
+        &drawn.unions,
+        drawn.exhausted,
+    );
+    let list = parse_list(&text, &public, DRAW_COMMITMENTS)
+        .unwrap_or_else(|e| panic!("bench screen: the list it would write is refused: {e}"));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&list_path)
+        .unwrap_or_else(|e| panic!("bench screen: list.toml: {}", e.kind()));
+    file.write_all(text.as_bytes())
+        .and_then(|()| file.sync_all())
+        .unwrap_or_else(|e| panic!("bench screen: list.toml: {}", e.kind()));
+    println!(
+        "bench screen: {} row(s), step {}, exhausted {}, pool {}, screened {}",
+        list.rows.len(),
+        list.step,
+        list.exhausted,
+        list.screen.pool,
+        list.screen.screened
+    );
+    for (name, n) in list.screen.skips() {
+        println!("bench screen: {name} {n}");
+    }
+}
+
+/// The screen's known answers (ADR-078 D10): both public rows through the
+/// real API at their `replicas/*.toml` commits, `excluded` left out; every
+/// value of D10's table. About 10 calls.
+#[test]
+#[ignore = "network: reads the two public rows through GitHub's REST and GraphQL APIs; needs BONELI_BENCH_GITHUB_TOKEN_FILE"]
+fn screen_known_answers() {
+    let token = github_token(&env);
+    let api = screen::HttpsApi::new(*dial(), &token);
+    let clock = screen::SystemClock;
+    let today = screen::date_of_ms(screen::Clock::now_ms(&clock));
+    let mut s = screen::Screener::new(&api, &clock, today);
+    let mut failures = Vec::new();
+    for answer in screen::KNOWN_ANSWERS {
+        let row = public_row(answer.row);
+        let got = screen::known_answer(&mut s, &row.owner, &row.name, &row.commit)
+            .unwrap_or_else(|e| panic!("bench screen_known_answers {}: {e}", answer.row));
+        println!("bench screen_known_answers {}: {got:?}", answer.row);
+        failures.extend(
+            answer
+                .check(&got)
+                .into_iter()
+                .map(|f| format!("{}: {f}", answer.row)),
+        );
+    }
+    assert!(
+        failures.is_empty(),
+        "bench screen_known_answers: {failures:#?}"
+    );
+}
+
+/// Before any drawn row: the run file and the list agree; the screen log
+/// holds the list's rows as its passes; every drawn row's commit is
+/// fetched by git and judged again by the rule over its git tree, which
+/// must pass with the screen's counts; and the first 2 skips of each class
+/// git can judge are judged again and must keep their class (ADR-078 D10).
+/// Prints counts and row ids only.
+#[test]
+#[ignore = "network: fetches every drawn row's commit and the sampled skips' from GitHub; needs BONELI_BENCH_RUN, BONELI_BENCH_LIST and BONELI_BENCH_SCREEN_DIR"]
 fn preflight() {
     let (_run, list) = preflight_inputs(&env, &public_repositories(), DRAW_COMMITMENTS)
         .unwrap_or_else(|e| refused(e));
+    let screen_dir = required(&env, SCREEN_DIR_VAR, "the private screen directory");
+    let log = std::fs::read(Path::new(&screen_dir).join(screen::SCREEN_LOG))
+        .unwrap_or_else(|e| panic!("{SCREEN_DIR_VAR}: screen.tsv: {}", e.kind()));
+    let (lines, good) =
+        screen::parse_screen_log(&log).unwrap_or_else(|e| panic!("{SCREEN_DIR_VAR}: {e}"));
+    assert_eq!(
+        good,
+        log.len(),
+        "{SCREEN_DIR_VAR}: screen.tsv ends in a torn line"
+    );
     let scratch = Scratch::new("bench-preflight");
     let git = GitCli::open(GitCliConfig {
         git: host_git(),
@@ -180,24 +399,178 @@ fn preflight() {
         credentials: None,
     })
     .unwrap_or_else(|e| panic!("open git: {e}"));
-    let mut failures = Vec::new();
-    for row in &list.rows {
-        let commit = CommitSha::parse(&row.commit).expect("the list's commit form");
-        // The error's text may hold the URL: only the row id is printed.
-        match git.fetch_base(&RepoUrl::new(row.url()), &commit) {
-            Ok(_) => {}
-            Err(GitError::UnknownCommit) => {
-                failures.push(format!("{}: the repository has no such commit", row.id));
-            }
-            Err(_) => failures.push(format!("{}: the commit could not be fetched", row.id)),
-        }
-    }
+    let failures = preflight_judgements(&list, &lines, &mut |owner, name, commit| {
+        git_judgement(&git, owner, name, commit)
+    });
     println!(
-        "bench preflight: {} drawn row(s), {} fetched",
+        "bench preflight: {} drawn row(s), {} failure(s)",
         list.rows.len(),
-        list.rows.len() - failures.len()
+        failures.len()
     );
     assert!(failures.is_empty(), "bench preflight: {failures:#?}");
+}
+
+/// What git says of one commit: its judgement, or why it has none
+/// (`Fetch` may be replaced by the next sample, `Unknown` never).
+pub enum GitJudged {
+    Judged(Judgement),
+    /// The commit could not be fetched or read (a tree over
+    /// `DEFAULT_MAX_NODES`, a network failure).
+    Fetch,
+    /// The repository has no such commit.
+    Unknown,
+}
+
+/// The rule over `owner/name` at `commit`, fetched by `git`.
+fn git_judgement(git: &GitCli, owner: &str, name: &str, commit: &str) -> GitJudged {
+    let sha = CommitSha::parse(commit).expect("the screen's commit form");
+    let url = RepoUrl::new(format!("https://github.com/{owner}/{name}"));
+    let checkout = match git.fetch_base(&url, &sha) {
+        Ok(c) => c,
+        Err(GitError::UnknownCommit) => return GitJudged::Unknown,
+        Err(_) => return GitJudged::Fetch,
+    };
+    let Ok(files) = git.files(&checkout) else {
+        return GitJudged::Fetch;
+    };
+    let mut source = GitSource {
+        git,
+        checkout: &checkout,
+        files: Some(files),
+    };
+    match rule::judge(&mut source) {
+        Ok(judged) => GitJudged::Judged(judged),
+        Err(()) => GitJudged::Fetch,
+    }
+}
+
+/// The rule's source over a git checkout: `Git::files` as the listing,
+/// `Git::read` for the bytes; no caps.
+struct GitSource<'g> {
+    git: &'g dyn Git,
+    checkout: &'g CheckoutId,
+    files: Option<TreeFiles>,
+}
+
+impl rule::Source for GitSource<'_> {
+    type Error = ();
+
+    fn listing(&mut self) -> Result<Result<rule::Listing, rule::Why>, ()> {
+        let files = self.files.take().ok_or(())?;
+        let mut entries: Vec<rule::Entry> = files
+            .files
+            .iter()
+            .map(|p| rule::Entry {
+                path: p.as_str().to_owned(),
+                file: true,
+            })
+            .collect();
+        entries.extend(files.others.iter().map(|p| rule::Entry {
+            path: String::from_utf8_lossy(p.as_bytes()).into_owned(),
+            file: false,
+        }));
+        Ok(Ok(rule::Listing { entries }))
+    }
+
+    fn read(
+        &mut self,
+        _stage: rule::Stage,
+        paths: &[String],
+    ) -> Result<Result<Vec<Vec<u8>>, rule::Why>, ()> {
+        let mut out = Vec::with_capacity(paths.len());
+        for p in paths {
+            let path = RelativePath::parse(p).map_err(|_| ())?;
+            match self.git.read(self.checkout, &path) {
+                Ok(Some(bytes)) => out.push(bytes),
+                Ok(None) => return Ok(Err(rule::Why::State)),
+                Err(_) => return Err(()),
+            }
+        }
+        Ok(Ok(out))
+    }
+}
+
+/// Preflight's checks of the screen log against the list and of git's
+/// judgements against the screen's, through `judge` (git, or a test's
+/// fake). Every failure names a row id, a class and a field, never a
+/// repository.
+pub fn preflight_judgements(
+    list: &List,
+    lines: &[screen::ScreenLine],
+    judge: &mut dyn FnMut(&str, &str, &str) -> GitJudged,
+) -> Vec<String> {
+    let mut failures = Vec::new();
+    let passes: Vec<&screen::ScreenLine> = lines
+        .iter()
+        .filter(|l| l.verdict == rule::Verdict::Pass)
+        .collect();
+    if passes.len() != list.rows.len() {
+        failures.push(format!(
+            "screen.tsv holds {} pass(es), the list {} row(s)",
+            passes.len(),
+            list.rows.len()
+        ));
+        return failures;
+    }
+    for (row, line) in list.rows.iter().zip(&passes) {
+        let same = row.owner == line.owner
+            && row.name == line.name
+            && Some(&row.commit) == line.commit.as_ref()
+            && row.step == line.step
+            && Some(row.other_images) == line.images.map(|i| i.other_images);
+        if !same {
+            failures.push(format!(
+                "{}: the list's row is not the screen log's pass",
+                row.id
+            ));
+            continue;
+        }
+        match judge(&row.owner, &row.name, &row.commit) {
+            GitJudged::Judged(judged) => {
+                if let Err(e) = screen::rejudge(&row.id.to_string(), line, &judged) {
+                    failures.push(e);
+                }
+            }
+            GitJudged::Fetch => {
+                failures.push(format!("{}: the commit could not be fetched", row.id))
+            }
+            GitJudged::Unknown => {
+                failures.push(format!("{}: the repository has no such commit", row.id));
+            }
+        }
+    }
+    for skip in rule::SKIPS {
+        let mut judged = 0;
+        for line in lines
+            .iter()
+            .filter(|l| l.verdict == rule::Verdict::Skip(skip) && screen::sampled(l))
+        {
+            if judged == screen::SAMPLES_PER_CLASS {
+                break;
+            }
+            let id = format!("a sampled {} skip", skip.name());
+            let commit = line.commit.as_deref().expect("sampled lines have a commit");
+            match judge(&line.owner, &line.name, commit) {
+                GitJudged::Judged(git) => {
+                    judged += 1;
+                    if let Err(e) = screen::rejudge(&id, line, &git) {
+                        failures.push(e);
+                    }
+                }
+                // Replaced by the next of its class.
+                GitJudged::Fetch => {}
+                GitJudged::Unknown => {
+                    failures.push(format!("{id}: the repository has no such commit"))
+                }
+            }
+        }
+        println!(
+            "bench preflight: {} skip(s) of {} judged again by git",
+            judged,
+            skip.name()
+        );
+    }
+    failures
 }
 
 /// One row of the benchmark on the real `ClaudeCodeBuilder` (ADR-078 D6):

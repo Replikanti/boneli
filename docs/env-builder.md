@@ -522,12 +522,65 @@ fresh salt, its commitment appended to `DRAW_COMMITMENTS` by a pull
 request merged before its draw date, never a published salt's order,
 and every earlier round's rows excluded.
 
+**The screen** (`bench::screen`, ADR-078 D10) writes the list on the
+draw date. It needs no prepared host and starts no pod. Its variables:
+
+- `BONELI_BENCH_RUN`: the run file; its playbook version is frozen into
+  the list, and its round must be 1.
+- `BONELI_BENCH_SALT_FILE`: the round's salt, 64 lowercase hex
+  characters, under the token file's rules; refused when its SHA-256 is
+  not the round's entry in `DRAW_COMMITMENTS`. Only the list holds it.
+- `BONELI_BENCH_GITHUB_TOKEN_FILE`: a GitHub token that reads public
+  repositories only, under the token file's rules; never printed.
+- `BONELI_BENCH_EXCLUDE`: the operator's attested exclusions, one
+  `owner/name` per line (at most 65,536 bytes, the token file's rules):
+  every repository the playbook's author configured by hand or looked
+  at while writing the frozen version, and the public rows' mirrors
+  they know of.
+- `BONELI_BENCH_DRAW_DATE`: `YYYY-MM-DD`; the pools are listed only on
+  that UTC date.
+- `BONELI_BENCH_SCREEN_DIR`: the private screen directory, under the
+  out directory's rules and lock.
+
+It writes, each at mode 0600: `pool-0.tsv` to `pool-2.tsv`, each step's
+listing with its search's `total_count`, written once on the draw date
+and read back on later runs; `screen.tsv`, one line per screened
+candidate (step, position, owner, name, commit, criterion, why, the
+counts and the calls), synced after every line; and `list.toml`, once,
+when 18 pass or step 2 runs out. A run that stops (an outage, a rate
+limit that does not lift, a killed process) is started again with the
+same variables and resumes after the last whole line. It prints counts,
+positions and criterion names only. At the pace of ADR-078 D10 it takes
+at most about 4.6 h through step 0 and 10.6 h through step 2; it stops
+at the 18th pass. The screen directory, with the list, goes to the
+private repository.
+
+`bench::preflight` reads `screen.tsv` from `BONELI_BENCH_SCREEN_DIR`
+too: the list's rows must be its passes, every drawn row is judged
+again by the same rule over its git tree and must pass with equal
+counts, and the first 2 skips of each class git can judge must keep
+their class.
+
+`bench::screen_known_answers` runs the screen's client on the two
+public rows and checks ADR-078 D10's table; it needs only
+`BONELI_BENCH_GITHUB_TOKEN_FILE` and runs in `oci-acceptance`.
+
 **Commands.** Each runs on a prepared host as the live acceptance does;
 `preflight` and `aggregate` start no pod.
 
 ```sh
-# Every drawn row's commit can be fetched, the list and the run file agree.
+# The draw: pools, screen log and list in the screen directory.
+env BONELI_BENCH_RUN=<run file> BONELI_BENCH_SALT_FILE=<salt file> \
+  BONELI_BENCH_GITHUB_TOKEN_FILE=<token file> \
+  BONELI_BENCH_EXCLUDE=<exclusion file> BONELI_BENCH_DRAW_DATE=YYYY-MM-DD \
+  BONELI_BENCH_SCREEN_DIR=<screen directory> \
+  cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
+  -- --ignored --nocapture --exact bench::screen
+
+# The list and the run file agree, every drawn row's commit can be
+# fetched and is judged again by git, and so is a sample of the skips.
 env BONELI_BENCH_RUN=<run file> BONELI_BENCH_LIST=<list> \
+  BONELI_BENCH_SCREEN_DIR=<screen directory> \
   cargo test -p boneli-acceptance --test boneli_acceptance_claude_code \
   -- --ignored --nocapture --exact bench::preflight
 

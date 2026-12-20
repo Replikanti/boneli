@@ -2695,6 +2695,25 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   mutants. Split
   from #311 (part 2a of #15) so the port change is reviewed on its own.
   `TreeError::into_sandbox()` replaces its `From` conversion.
+- The onboarding benchmark's screen, part 3 of #15 (ADR-078, still
+  proposed, D10): `boneli-acceptance`'s `tests/support/bench/rule.rs`
+  holds the selection rule as plain functions over a tree listing and
+  file bytes (the PostgreSQL criterion's lexical form over `image:` lines
+  of workflow and compose files, its classes and fail-closed forms, the
+  lockfile, test-file, runner and license criteria, and the attribution
+  order). `bench::screen` (`#[ignore]`, run by hand on the draw date)
+  applies it through GitHub's REST and GraphQL APIs: the pools of the
+  three fallback steps listed on the draw date in star and push-date
+  slices, the salted order from the round's committed salt
+  (`BONELI_BENCH_SALT_FILE`), at most 3 REST calls and 1 GraphQL query
+  per candidate under caps, paced to 4,500 calls an hour, an outage never
+  counted as a skip, a resumable `fdatasync`ed screen log and the list
+  written once in `BONELI_BENCH_SCREEN_DIR`. `bench::preflight` judges
+  every drawn row and the first 2 skips of each class again by the same
+  rule over the git tree. `bench::screen_known_answers` checks the rule
+  on Cal.diy and Documenso through the real API in `oci-acceptance`'s
+  new job `screen known answers`. `is_test_file` moved from `row.rs` to
+  `rule.rs`.
 - The onboarding benchmark's harness, part 2 of #15 (ADR-078, still
   proposed, D3 to D9): `boneli-acceptance`'s `tests/support/bench/` reads
   the private run file and list (`BONELI_BENCH_RUN`, `BONELI_BENCH_LIST`,
