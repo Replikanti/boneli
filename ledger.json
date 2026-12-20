@@ -4181,7 +4181,7 @@
    "title": "feat(env-builder): prove jest rule (2) from outside the test process before offering JEST",
    "epic": null,
    "order": 165,
-   "state": "ready",
+   "state": "blocked",
    "owner": null,
    "user": null,
    "machine": null,
@@ -4190,10 +4190,11 @@
    "parked": null,
    "pr": null,
    "note": "added by sync — run reorder",
-   "updated_at": "2026-12-20T18:20:15+00:00",
+   "updated_at": "2026-12-20T18:20:45+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
+    349,
     389
    ],
    "xdeps": [],
@@ -4204,14 +4205,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T13:36:52+00:00",
-   "issue": 349,
-   "from": "ready",
-   "to": "claimed",
-   "by": "e12f4496",
-   "note": "dispatched"
-  },
   {
    "at": "2026-12-19T13:49:50+00:00",
    "issue": 32,
@@ -4603,6 +4596,14 @@
    "to": "claimed",
    "by": "9d5873ef",
    "note": "dispatched"
+  },
+  {
+   "at": "2026-12-20T18:20:45+00:00",
+   "issue": 397,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4640,7 +4641,7 @@
   398
  ],
  "xopen": [],
- "updated_at": "2026-12-20T18:20:38+00:00",
+ "updated_at": "2026-12-20T18:20:45+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
