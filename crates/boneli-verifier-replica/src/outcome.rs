@@ -34,7 +34,8 @@
 //! the error a matcher or an `assert` caught included, nor one that holds
 //! jest-snapshot's words for a snapshot it did not write, nor one that
 //! holds the code of a Node file-system error a change to the workspace
-//! tree can cause or end ([`SYSTEM_ERROR_CODES`]), under any runner
+//! tree can cause or end ([`SYSTEM_ERROR_CODES`]) or the words a C library
+//! or a shell writes for one ([`SYSTEM_ERROR_PHRASES`]), under any runner
 //! (ADR-096 D2, ADR-104 D3, ADR-105 D2). Under vitest the missing symbol is a
 //! heuristic over message text (ADR-065 D6), and a plain `Error` with
 //! vitest's snapshot message is an assertion only when one of vitest's two
@@ -90,7 +91,8 @@ pub const VITEST_ASSERTION: &str = "AssertionError";
 /// [`VITEST_TIMEOUT`] or [`VITEST_HOOK_TIMEOUT`] (ADR-065 D6, operator
 /// decision on review run 2 of part 2), or it is vitest's snapshot message
 /// with no comparison after it ([`VITEST_SNAPSHOT`], ADR-104 D2); a failure
-/// that holds one of [`SYSTEM_ERROR_CODES`] never gets here (ADR-105 D2).
+/// that holds one of [`SYSTEM_ERROR_CODES`] or [`SYSTEM_ERROR_PHRASES`]
+/// never gets here (ADR-105 D2 and D3).
 pub const VITEST_ERROR: &str = "Error";
 
 /// The start and the end of vitest's message for a snapshot that did not
@@ -221,6 +223,55 @@ pub const SYSTEM_ERROR_CODES: [&str; 8] = [
     "EPERM",
 ];
 
+/// The words a C library or a shell writes for the codes of
+/// [`SYSTEM_ERROR_CODES`] when a child process meets the tree difference
+/// (ADR-105, D3): a program run through `execSync`, `execFileSync` or
+/// `spawnSync` prints them on its standard error, Node puts that output in
+/// the error's message, and no Node code goes with it. Measured in the
+/// three replica images (Debian's glibc, dash 0.5, bash 5 and GNU
+/// coreutils) and in Alpine (musl, busybox), #374's review round:
+///
+/// - `ENOENT`: `No such file` (glibc and musl's `No such file or
+///   directory`, and dash's own word for a script it cannot open), `no
+///   such file` (busybox's redirect), `: not found` (dash and busybox
+///   running a program the tree lacks), `command not found` (bash),
+///   `Directory nonexistent` (dash's redirect into a folder the tree
+///   lacks), `nonexistent directory` (busybox's) and `can't cd to` (dash's
+///   and busybox's `cd`, which dash writes with no reason);
+/// - `ENOTDIR`: `Not a directory`;
+/// - `EISDIR`: `Is a directory`;
+/// - `EEXIST`: `File exists`, and `cannot overwrite existing file` (bash
+///   under `set -C`);
+/// - `ENOTEMPTY`: `Directory not empty`;
+/// - `ELOOP`: `Too many levels of symbolic links` (glibc) and `Symbolic
+///   link loop` (musl);
+/// - `EACCES`: `Permission denied`;
+/// - `EPERM`: `Operation not permitted` (musl's `ln`), and `hard link not
+///   allowed for directory` (GNU `ln`, which refuses a folder before it
+///   calls `link`).
+///
+/// Each counts as a whole word as a code does, case and all, but only at
+/// an edge that is a word byte: `: not found` may follow any byte.
+pub const SYSTEM_ERROR_PHRASES: [&str; 17] = [
+    "No such file",
+    "no such file",
+    ": not found",
+    "command not found",
+    "Directory nonexistent",
+    "nonexistent directory",
+    "can't cd to",
+    "Not a directory",
+    "Is a directory",
+    "File exists",
+    "cannot overwrite existing file",
+    "Directory not empty",
+    "Too many levels of symbolic links",
+    "Symbolic link loop",
+    "Permission denied",
+    "Operation not permitted",
+    "hard link not allowed for directory",
+];
+
 /// How the runner says a failure inside a case ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ended {
@@ -243,10 +294,11 @@ pub enum Ended {
 /// runner (ADR-104 D3), and a vitest snapshot failure with no comparison
 /// after its message ([`vitest_snapshot_unwritten`], ADR-104 D2): the fix
 /// would only have to ship the snapshot. So is one whose message or text
-/// holds one of [`SYSTEM_ERROR_CODES`] as a whole word ([`system_error`],
-/// ADR-105 D2), under any runner and before its type is read, the error a
-/// matcher or an `assert` caught included: the fix would only have to add,
-/// remove or replace a file. A failure with neither a type
+/// holds one of [`SYSTEM_ERROR_CODES`] or [`SYSTEM_ERROR_PHRASES`] as a
+/// whole word ([`system_error`], ADR-105 D2 and D3), under any runner and
+/// before its type is read, the error a matcher or an `assert` caught
+/// included: the fix would only have to add, remove or replace a file. A
+/// failure with neither a type
 /// nor a message is jest-junit's, read by jest's text ([`jest_ended`],
 /// ADR-096 D2).
 pub fn failure_ended(failure: &CaseFailure) -> Ended {
@@ -352,22 +404,31 @@ fn vitest_snapshot_compared(message: &str, text: &str) -> bool {
             .is_some_and(|(_, next)| next.starts_with(VITEST_SNAPSHOT_RECEIVED))
 }
 
-/// Whether a text holds one of [`SYSTEM_ERROR_CODES`] as a whole word
-/// (ADR-105, D2): at some occurrence, neither the byte before it nor the
-/// byte after it is an ASCII letter, an ASCII digit or `_`. Any other byte
-/// beside it (punctuation, white space, a byte of a character that is not
-/// ASCII) or the text's own start or end counts as a boundary, which fails
-/// closed. Bytes are read through `get`, so no text can make it panic.
+/// Whether a text holds one of [`SYSTEM_ERROR_CODES`] or
+/// [`SYSTEM_ERROR_PHRASES`] as a whole word (ADR-105, D2 and D3).
 fn system_error(text: &str) -> bool {
+    SYSTEM_ERROR_CODES
+        .iter()
+        .chain(SYSTEM_ERROR_PHRASES.iter())
+        .any(|word| holds_word(text, word))
+}
+
+/// Whether `text` holds `word` as a whole word: at some occurrence, the
+/// byte after it is no word byte (an ASCII letter, an ASCII digit or `_`),
+/// and neither is the byte before it when the word starts with a word
+/// byte. Any other byte beside it (punctuation, white space, a byte of a
+/// character that is not ASCII) or the text's own start or end counts as a
+/// boundary, which fails closed; a word that starts with no word byte (the
+/// `:` of `: not found`) needs none before it. Every word ends with a word
+/// byte (pinned by `every_shell_word_is_measured`). Bytes are read through
+/// `get`, so no text can make it panic.
+fn holds_word(text: &str, word: &str) -> bool {
     let bytes = text.as_bytes();
-    let word = |at: Option<usize>| {
-        at.and_then(|i| bytes.get(i))
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-    };
-    SYSTEM_ERROR_CODES.iter().any(|code| {
-        text.match_indices(code)
-            .any(|(at, _)| !word(at.checked_sub(1)) && !word(Some(at + code.len())))
-    })
+    let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    let glued = |at: Option<usize>| at.and_then(|i| bytes.get(i)).is_some_and(is_word);
+    let starts = word.as_bytes().first().is_some_and(is_word);
+    text.match_indices(word)
+        .any(|(at, _)| !(starts && glued(at.checked_sub(1))) && !glued(Some(at + word.len())))
 }
 
 /// Whether a text shows one of [`MISSING_SYMBOL`].

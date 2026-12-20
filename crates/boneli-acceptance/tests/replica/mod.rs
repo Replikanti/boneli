@@ -258,9 +258,10 @@ fn file(file: &str) -> Selection {
 /// exit 0 and no test reported: one that registers no test and one that
 /// calls `process.exit(0)` inside its second test. Last the shapes of
 /// #374: a fixture the base does not have, read inside the case and inside
+/// `assert.doesNotThrow`, and read by `cat` through `execSync` inside
 /// `assert.doesNotThrow`, which the gate's map must read as `Errored`
 /// ([`NODE_ENOENT`]).
-const NODE_SCRATCH: [(&str, &str); 8] = [
+const NODE_SCRATCH: [(&str, &str); 9] = [
     (
         "scratch/assert.test.js",
         "const test = require('node:test');\nconst assert = require('node:assert');\n\n\
@@ -303,14 +304,37 @@ const NODE_SCRATCH: [(&str, &str); 8] = [
          test('reads a fixture the base lacks inside doesNotThrow', () => {\n  \
          assert.doesNotThrow(() => readFileSync(join(__dirname, 'boneli-absent.txt'), 'utf8'));\n});\n",
     ),
+    (
+        "scratch/shell-does-not-throw.test.js",
+        "const test = require('node:test');\nconst assert = require('node:assert');\n\
+         const { execSync } = require('node:child_process');\n\n\
+         test('cats a fixture the base lacks inside doesNotThrow', () => {\n  \
+         assert.doesNotThrow(() => execSync('cat boneli-absent.txt', { cwd: __dirname, stdio: \
+         'pipe' }));\n});\n",
+    ),
 ];
 
 /// The scratch files of #374, the gate's map's status of each one's report
-/// (`file_status`; on main the second read `FailedOnAssertion`), and Node's
-/// words for the missing fixture its raw report must hold.
-const NODE_ENOENT: [(&str, TestStatus); 2] = [
-    ("scratch/enoent.test.js", TestStatus::Errored),
-    ("scratch/enoent-does-not-throw.test.js", TestStatus::Errored),
+/// (`file_status`; on main the second and the third read
+/// `FailedOnAssertion`), and the words for the missing fixture its raw
+/// report must hold: Node's, or GNU `cat`'s (no Node code) for the child
+/// process of #374's review run 1.
+const NODE_ENOENT: [(&str, TestStatus, &str); 3] = [
+    (
+        "scratch/enoent.test.js",
+        TestStatus::Errored,
+        "ENOENT: no such file or directory, open ",
+    ),
+    (
+        "scratch/enoent-does-not-throw.test.js",
+        TestStatus::Errored,
+        "ENOENT: no such file or directory, open ",
+    ),
+    (
+        "scratch/shell-does-not-throw.test.js",
+        TestStatus::Errored,
+        "cat: boneli-absent.txt: No such file or directory",
+    ),
 ];
 
 pub(crate) fn shown(report: &TestReport) -> String {
@@ -1569,18 +1593,20 @@ fn node_fixture_end_to_end() {
                 "reads a fixture the base lacks inside doesNotThrow",
                 CaseOutcome::Failed,
             )],
+            "scratch/shell-does-not-throw.test.js" => &[(
+                "cats a fixture the base lacks inside doesNotThrow",
+                CaseOutcome::Failed,
+            )],
             other => &[(other, CaseOutcome::Failed)],
         };
         assert_eq!(cases, expected, "{path}: {}", shown(&report));
         // The shapes of #374, judged by the gate's own map on the pod's
-        // report (ADR-065, D6): the code in the raw report reads "other".
-        if let Some((_, want)) = NODE_ENOENT.iter().find(|(p, _)| *p == path) {
+        // report (ADR-065, D6): the code, or the child's words, in the raw
+        // report reads "other".
+        if let Some((_, want, words)) = NODE_ENOENT.iter().find(|(p, _, _)| *p == path) {
             let status = file_status(&report, &RelativePath::parse(path).expect("a path"));
             println!("replica acceptance: file {path}: the gate's map reads {status:?}");
-            assert!(
-                xml.contains("ENOENT: no such file or directory, open "),
-                "{path}: {xml}"
-            );
+            assert!(xml.contains(words), "{path}: {xml}");
             assert_eq!(status, *want, "{path}: {}", shown(&report));
         }
         assert!(

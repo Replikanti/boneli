@@ -9,10 +9,12 @@ which ADR-065 D6's row 10 reads as an assertion; a fix that only adds
 the fixture, holding the base's output, then passes the fix gate without
 changing the product. The same holds for the error caught by a matcher
 (`.not.toThrow()`, `.resolves`, `toThrow(...)`) under vitest and jest,
-and by `assert.doesNotThrow` under Node's runner. This ADR reads a
-failure that holds the code of a Node file-system error a change to the
-workspace tree can cause or end as "other", under every runner (D2),
-for eight codes (D3).
+and by `assert.doesNotThrow` under Node's runner, and for a child
+process (`execSync("cat fixture.txt")`) that meets the missing file and
+says so in its own words. This ADR reads a failure that holds the code
+of a Node file-system error a change to the workspace tree can cause or
+end, or the words a C library or a shell writes for one, as "other",
+under every runner (D2), for eight codes and their words (D3).
 
 It amends ADR-065 D6 (one more rule before the table's rows, so a
 `type="Error"` failure holding a code is no longer row 10) and ADR-096
@@ -78,6 +80,20 @@ write the same words; only Node's internal line numbers differ.
   `Cannot find module` under both environments.
 - A refused connection: vitest `type="Error"`, message `connect
   ECONNREFUSED 127.0.0.1:1`, row 10.
+- A child process that meets the same difference (#374's review run
+  1): `execSync` and `execFileSync` throw `Command failed: <command>`
+  followed by the child's standard error, and the error's serialized
+  properties are `status`, `signal`, `output`, `pid`, `stdout` and
+  `stderr`, with no code. vitest writes it as `type="Error"`, row 10;
+  inside `.not.toThrow()` it is an `AssertionError` whose message vitest
+  cuts before the child's words, which are in the text. jest's
+  `.not.toThrow()` and Node's `assert.doesNotThrow` around it were
+  assertions too; the thrown forms under jest and Node were "other"
+  already. The child's words are the C library's (`cat: fixture.txt: No
+  such file or directory`) or the shell's own (dash's `sh: 0: cannot open
+  ./gen.sh: No such file`, `/bin/sh: 1: ./tool.sh: not found`). So a fix
+  made of such a test and the file, the script or its exec bit passed
+  the fix gate after the first version of this ADR as G3 did before it.
 
 ## Decision
 
@@ -115,11 +131,43 @@ on main) and the Node fixture two (thrown, and inside
 `assert.doesNotThrow`, `FailedOnAssertion` on main), all `Errored`
 here, with the start of each failure and Node's words pinned.
 
+Sixteen more shape files run a child through `execSync` (#374's review
+run 1); the word is the child's own line, pinned whole, and none of
+those lines holds a code:
+
+| Shape | What it runs | Word | Main | This ADR |
+|---|---|---|---|---|
+| shell-cat-missing | `cat` of a missing fixture | `No such file` (GNU `cat`) | FailedOnAssertion | Errored |
+| shell-sh-missing | `sh ./boneli-absent.sh` | `No such file` (dash) | FailedOnAssertion | Errored |
+| shell-not-executable | a file mode 0644 | `Permission denied` (dash) | FailedOnAssertion | Errored |
+| shell-not-to-throw | `cat` of a missing fixture inside `.not.toThrow()` | `No such file` (GNU `cat`, in the text) | FailedOnAssertion | Errored |
+| shell-exec-missing | `./boneli-absent-tool` | `: not found` (dash) | FailedOnAssertion | Errored |
+| shell-bash-missing | `bash -c boneli-absent-tool` | `command not found` (bash) | FailedOnAssertion | Errored |
+| shell-redirect-missing | `echo 2 > boneli-absent/out` | `Directory nonexistent` (dash) | FailedOnAssertion | Errored |
+| shell-cd-missing | `cd boneli-absent` | `can't cd to` (dash) | FailedOnAssertion | Errored |
+| shell-not-dir | `ls` of its own file as a folder | `Not a directory` | FailedOnAssertion | Errored |
+| shell-is-dir | `cat` of its own folder | `Is a directory` | FailedOnAssertion | Errored |
+| shell-exists | `mkdir` of its own folder | `File exists` | FailedOnAssertion | Errored |
+| shell-not-empty | `rmdir` of a folder with a file | `Directory not empty` | FailedOnAssertion | Errored |
+| shell-loop | `cat` through two links to each other | `Too many levels of symbolic links` | FailedOnAssertion | Errored |
+| shell-link-dir | `ln` of its own folder | `hard link not allowed for directory` (GNU `ln`) | FailedOnAssertion | Errored |
+| shell-noclobber | `bash -c "set -C; echo 2 > <own file>"` | `cannot overwrite existing file` (bash) | FailedOnAssertion | Errored |
+| not-found-word | `expect("Booking not found").toBe("y")` | `Booking not found` | FailedOnAssertion | FailedOnAssertion |
+
+Main's column for these sixteen rests on the unit vectors (the measured
+reports read through the gate's map at c3c55d2f) and on the reviewer's
+container run, not on a pod run. The jest fixture adds
+`shell-not-to-throw` (the `cat` inside `.not.toThrow()`, jest's matcher
+hint and GNU `cat`'s line pinned) and the Node fixture
+`shell-does-not-throw` (inside `assert.doesNotThrow`), both
+`FailedOnAssertion` on main and `Errored` here.
+
 ### D2. The rule
 
 `outcome::failure_ended` reads a `<failure>` as "other" when its message
-attribute or its text holds one of `SYSTEM_ERROR_CODES` as a whole word,
-for every runner and before its type is read: after the missing-symbol
+attribute or its text holds one of `SYSTEM_ERROR_CODES` or
+`SYSTEM_ERROR_PHRASES` (D3) as a whole word, for every runner and before
+its type is read: after the missing-symbol
 words (ADR-065 D6) and jest-snapshot's words (ADR-104 D3), before the
 table's rows. A test-level `<error>` is "other" already.
 
@@ -133,6 +181,12 @@ table's rows. A test-level `<error>` is "other" already.
   Node never writes (lower case, a Cyrillic `Е`, fullwidth letters, a
   zero-width space inside) do not count: only a test that rewrote the
   error makes them, the tampering ADR-065 D6 names.
+- **A word of D3's second table** is held the same way, case and all,
+  with one difference: an edge that is no word byte needs no boundary.
+  `: not found` starts with `:`, so dash's `./tool.sh: not found` counts,
+  where the byte before the colon is a letter; the colon is what keeps a
+  product's `Booking not found` an assertion. Every word ends with a word
+  byte (a unit test pins it).
 - **Message and text.** vitest cuts a matcher's message short, so the
   code can be in the text only; jest has no message attribute; Node puts
   it in both.
@@ -175,6 +229,45 @@ a one-off network fault is refused by R/C agreement and T2 already
 depend on the pod, not on the tree; a fault of the pod on one run is
 refused by the same agreement.
 
+The same differences reach a test through a child process too, whose
+words carry no code (Context), so each code also joins with the words
+a C library or a shell writes for it (#374's review run 1, the
+reviewer's remedy (a), chosen within decision 2 at STOP 1). Measured in
+the three replica images by digest (node:22 and node:24 on Debian 12,
+node:26 on Debian 13: glibc, dash, bash 5, GNU coreutils; the same words
+in all three) and in Alpine 3.23 (musl, busybox) for each tree
+difference of the first table, through `cat`, `ls`, `mkdir`, `rmdir`,
+`ln`, `mv`, `cp`, `git`, `python3`, a script, a program, a redirect and
+`cd`, by dash and by bash:
+
+| Code | Words | Who writes them |
+|---|---|---|
+| `ENOENT` | `No such file` | glibc and musl (`No such file or directory`), dash for a script or a redirect it cannot open |
+| | `no such file` | busybox for a redirect it cannot open |
+| | `: not found` | dash and busybox for a program the tree lacks (`/bin/sh: 1: ./tool.sh: not found`) |
+| | `command not found` | bash for a program on no `PATH` folder |
+| | `Directory nonexistent` | dash for a redirect into a folder the tree lacks (also `ENOTDIR`) |
+| | `nonexistent directory` | busybox, the same |
+| | `can't cd to` | dash's `cd`, which gives no reason (also `ENOTDIR`, `ELOOP`), and busybox's |
+| `ENOTDIR` | `Not a directory` | glibc, musl, bash |
+| `EISDIR` | `Is a directory` | glibc, musl, dash and bash for a redirect onto a folder |
+| `EEXIST` | `File exists` | glibc, musl, dash under `set -C` |
+| | `cannot overwrite existing file` | bash under `set -C` |
+| `ENOTEMPTY` | `Directory not empty` | glibc, musl |
+| `ELOOP` | `Too many levels of symbolic links` | glibc |
+| | `Symbolic link loop` | musl |
+| `EACCES` | `Permission denied` | glibc, musl, dash and bash for a file without its exec bit, or a folder run |
+| `EPERM` | `Operation not permitted` | musl's `ln` of a folder (glibc writes it for `link` too) |
+| | `hard link not allowed for directory` | GNU `ln`, which refuses a folder before it calls `link` |
+
+`No such file` holds glibc's longer form, so that form is no word of its
+own. Matched as written: dash, bash, coreutils and both C libraries
+write these words in English under the images' default locale (none
+sets `LANG`). Words no measured program wrote for a tree difference
+(Go's lower-case `permission denied`, a tool's own sentence such as
+`tsc`'s `File '<path>' not found` or npm's `Missing script`) are not
+here (D5).
+
 ### D4. The honest cost
 
 Corpus: ADR-081 D4's query (`is:merged fix in:title`, the first 300 per
@@ -206,6 +299,26 @@ through a helper outside the test file, and one Twenty fix of more than
 300 files whose diff the API does not serve was flagged by its test
 files alone.
 
+The words of D3 (#374's review run 1), on the same 231 fixes: a fix was
+flagged when a changed test file, read whole at the merge commit, holds
+one of the seventeen words (as a whole word, as D2 reads it) or calls a
+child process (`exec*`, `spawn*`, `fork`, `execa`, `$` templates), or
+when its non-test diff adds or removes one of the words or a child
+process call: 2 fixes, both Twenty, both read. One test file starts a
+child through `execa` with `reject: false` and changed only its cleanup
+(a `process.kill` that may meet `ESRCH`, a code of no rule); its base run
+holds none of the words. The other is a product line `.exec(label)` of a
+regular expression, no child. So 0 fixes would fail their reproduction
+with one of the words: 0 of the hole's shape, 0 where the product reads
+a path the fix adds, 0 where the words name a path the fix does not add,
+and 0 false refusals of a word in a value or a name; derived by reading,
+not run. The bare `not found` would have flagged 155 lines of test files
+(`throw new Error('Document not found')`, `it('... is not found')`) and
+48 of product diffs, which is why dash's form keeps its colon. A search
+of the three repositories' default branches on GitHub for each word but
+`: not found` (the search drops the colon) found one, `Permission
+denied` in a Documenso documentation page, no code.
+
 ### D5. Known limits
 
 1. **A test that checks the tree without letting the error through.**
@@ -219,7 +332,9 @@ files alone.
 2. **False refusals, failing closed.** A code as a value a failed
    matcher compares (`expect(err.code).toBe("ENOENT")` with the
    product's `EACCES`), in a test name a snapshot message carries, or in
-   any message, reads "other". 0 such tests by reading in D4's corpus.
+   any message, reads "other", and so does a word of D3 there
+   (`expect(message).toBe("Permission denied")`). 0 such tests by
+   reading in D4's corpus, for the codes and for the words.
 3. **A refused connection stays an assertion** (D3). A reproduction that
    connects to a port nothing serves on the base reproduces there and
    needs a fix to make something serve it, which only the product's code
@@ -229,6 +344,16 @@ files alone.
    raw-form checks of D1 fail the pinned replicas' and fixtures' runs on
    any change of words; a new runner needs its shapes measured, as
    ADR-096 D4 item 5 asks.
+5. **A child's own words.** A program that reports the missing file in
+   a sentence of its own and no strerror (`tsc`'s `File '<path>' not
+   found`, git's `pathspec '<path>' did not match any files`, npm's
+   `Missing script`, Go's lower-case `no such file or directory` counts
+   but its `permission denied` does not), a localized C library under a
+   `LANG` the replica sets, or a child whose output the test compares
+   without letting it through (`spawnSync(...).status`), stays an
+   assertion: the same family as item 1, #375. The words of D3 are those
+   the replica images' shells and core tools write; a new image or tool
+   needs its words measured as D3's were.
 
 ## Record
 
@@ -294,15 +419,17 @@ files alone.
 
 - A reproduction that fails on a Node file-system error of D3, thrown or
   caught by a matcher or an `assert`, under vitest, jest or Node's
-  runner, fails the reproduction gate as `Errored`, and a fix that only
-  adds, removes or replaces the file it reads no longer passes the fix
-  gate: `reproduction_test` is `Unknown`.
+  runner, or on a child process that writes D3's words for one, fails
+  the reproduction gate as `Errored`, and a fix that only adds, removes
+  or replaces the file it reads, or that only adds a script or its exec
+  bit, no longer passes the fix gate: `reproduction_test` is `Unknown`.
+  What stays open is D5 items 1 and 5 (#375).
 - A reproduction that reads a file the base has and fails an assertion
   still reproduces (control C2).
 - A refused connection is row 10 as before.
-- The scratch pods of both vitest replicas run eighteen more files, the
-  jest and Node fixtures three and two, and `replica::documenso` runs the
-  fixture gates G3, R3 and C2.
+- The scratch pods of both vitest replicas run thirty-four more files,
+  the jest and Node fixtures four and three, and `replica::documenso`
+  runs the fixture gates G3, R3 and C2.
 
 ## Alternatives considered
 
@@ -317,11 +444,23 @@ files alone.
   `expect.extend` matcher, ADR-065 D6's reason for row 10.
 - **Network and DNS codes too** (option (b) of decision 2). Closes no
   hole (D3) and changes ADR-065 D6's environment-fault design.
+- **A child's error as a known limit only** (the reviewer's remedy (b)
+  for #374's review run 1). It leaves the hole open for the commonest
+  shapes of a fixture read by a test (`cat`, a script, its exec bit),
+  while the words cost 0 by D4.
+- **The words only after `Command failed:`**, Node's prefix for a
+  child's error. It would refuse fewer product messages that hold a word,
+  but it misses a child's standard error that a matcher compares
+  (`expect(spawnSync(...).stderr.toString()).toBe("")`), and D4 counts
+  those product messages as 0.
+- **Words matched without case.** It would add Go's lower-case forms but
+  turns HTTP's `Not Found`-style product text into candidates for every
+  word; no measured program of the replica images needs it.
 
 ## Accept when
 
 Both legs of `replica-acceptance` (Cal.diy and Documenso) and
 `oci-acceptance` are green on the fix commit: every shape gives the
-status of D1's table with its word, the jest and Node fixtures' shapes
+status of D1's tables with its word, the jest and Node fixtures' shapes
 are `Errored`, G3 fails the fix gate with `reproduction_test` `Unknown`,
 R3 is `Errored`, and C2 reproduces.

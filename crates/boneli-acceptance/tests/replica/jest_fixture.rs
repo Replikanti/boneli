@@ -152,8 +152,9 @@ const SINGLES: [(&str, &str); 4] = [
 /// `moduleNameMapper` of `jest.config.js` maps to a file that is not
 /// there, loaded inside `.not.toThrow()` and inside `.resolves`. Then the
 /// shapes of #374: a fixture the base does not have, read inside the case,
-/// inside `.not.toThrow()` and inside `.resolves`.
-const JEST_SCRATCH: [(&str, &str); 32] = [
+/// inside `.not.toThrow()` and inside `.resolves`, and read by `cat`
+/// through `execSync` inside `.not.toThrow()`.
+const JEST_SCRATCH: [(&str, &str); 33] = [
     (
         "scratch/assert.test.js",
         "describe(\"shape\", () => {\n  test(\"passes first\", () => {\n    expect(1).toBe(1);\n  });\n\n  \
@@ -299,6 +300,13 @@ const JEST_SCRATCH: [(&str, &str); 32] = [
          require(\"node:path\");\n\ndescribe(\"shape\", () => {\n  test(\"awaits a fixture the \
          base lacks inside resolves\", async () => {\n    await expect(readFile(join(__dirname, \
          \"boneli-absent.txt\"), \"utf8\")).resolves.toBe(\"2\");\n  });\n});\n",
+    ),
+    (
+        "scratch/shell-not-to-throw.test.js",
+        "const { execSync } = require(\"node:child_process\");\n\n\
+         describe(\"shape\", () => {\n  test(\"cats a fixture the base lacks inside not.toThrow\", \
+         () => {\n    expect(() => execSync(\"cat boneli-absent.txt\", { cwd: __dirname, stdio: \
+         \"pipe\" })).not.toThrow();\n  });\n});\n",
     ),
 ];
 
@@ -1324,6 +1332,16 @@ const ENOENT_SHAPES: [(&str, &str); 3] = [
 /// [`ENOENT_SHAPES`].
 const ENOENT_WORDS: &str = "ENOENT: no such file or directory, open ";
 
+/// The scratch file of #374's review run 1, how its raw report must start
+/// its failure (jest's matcher hint), and the child's line its text must
+/// hold: GNU `cat`'s words for the missing fixture, no Node code, the one
+/// thing that reads it "other" (ADR-105, D3).
+const SHELL_SHAPE: (&str, &str, &str) = (
+    "scratch/shell-not-to-throw.test.js",
+    "<failure>Error: expect(received).not.toThrow()",
+    "cat: boneli-absent.txt: No such file or directory",
+);
+
 /// What the gate's map (`file_status`) must read from each scratch file's
 /// report (ADR-096, D1): an assertion for a failed `expect` (in the test,
 /// in its `beforeEach`, on a received value with a control character and
@@ -1334,7 +1352,8 @@ const ENOENT_WORDS: &str = "ENOENT: no such file or directory, open ";
 /// hook's error or timeout, a missing export, `node:assert`, a rejection,
 /// a matcher without a hint, a snapshot jest did not write, a missing
 /// mapped module, the `<error>` of a file that does not load, and a
-/// fixture the base lacks, thrown or caught by a matcher, #374).
+/// fixture the base lacks, thrown or caught by a matcher, or met by a
+/// child process, #374).
 fn gate_status(path: &str) -> TestStatus {
     match path {
         "scratch/assert.test.js"
@@ -1469,6 +1488,12 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
                     Failed,
                 )]
             }
+            "scratch/shell-not-to-throw.test.js" => {
+                vec![(
+                    "shape cats a fixture the base lacks inside not.toThrow",
+                    Failed,
+                )]
+            }
             // The unhandled rejection ends the worker, and the guard makes
             // that end the file's result: a file that failed to run, run
             // once.
@@ -1501,6 +1526,12 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
         {
             wrong.push(format!(
                 "{path}: no failure starting {start:?} holding the code"
+            ));
+        }
+        let (shell_path, shell_start, shell_line) = SHELL_SHAPE;
+        if path == shell_path && (!xml.contains(shell_start) || !xml.contains(shell_line)) {
+            wrong.push(format!(
+                "{path}: no failure starting {shell_start:?} holding {shell_line:?}"
             ));
         }
         if path == "scratch/rejection.test.js" {

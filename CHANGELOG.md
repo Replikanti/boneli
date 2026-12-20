@@ -4758,3 +4758,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   words pinned, the jest and Node fixtures three and two, and
   `replica::documenso` runs the fixture gates G3, R3 and C2. A test that
   checks the tree without letting the error through stays open (#375).
+  The words a C library or a shell writes for the same eight codes count
+  too (seventeen, measured in the replica images and in Alpine, such as
+  `No such file`, dash's `: not found`, `Permission denied`), so the same
+  difference met by a child process (`execSync("cat fixture.txt")`, a
+  missing script or tool, a file without its exec bit), whose error holds
+  no Node code, is no assertion either; sixteen more shell shapes run in
+  the vitest scratch pods and one more in each of the jest and Node
+  fixtures.

@@ -31,8 +31,9 @@ use boneli_domain::{
 use boneli_memory::{GitCommit, MemoryGit, Tree, pack_diff, pack_tree, unpack_tree};
 
 use crate::outcome::{
-    Ended, FixRuns, JEST_SNAPSHOT_NOT_WRITTEN, Later, agree, failure_ended, file_status,
-    file_status_against, fix_status, later_status, passes_alike, reproduces_alike,
+    Ended, FixRuns, JEST_SNAPSHOT_NOT_WRITTEN, Later, SYSTEM_ERROR_CODES, SYSTEM_ERROR_PHRASES,
+    agree, failure_ended, file_status, file_status_against, fix_status, later_status, passes_alike,
+    reproduces_alike,
 };
 use crate::previously_green::{Side, clean, previously_green};
 use crate::{ReplicaVerifier, VerifierConfig};
@@ -4945,10 +4946,10 @@ fn system_error_code_is_a_whole_word() {
         "ENOENT9",
         "9ENOENT",
         "expected 'XENOENT_' to be 'y'",
-        "enoent: no such file",
-        "\u{415}NOENT: no such file",
-        "\u{ff25}\u{ff2e}\u{ff2f}\u{ff25}\u{ff2e}\u{ff34}: no such file",
-        "ENO\u{200b}ENT: no such file",
+        "enoent: the file is missing",
+        "\u{415}NOENT: the file is missing",
+        "\u{ff25}\u{ff2e}\u{ff2f}\u{ff25}\u{ff2e}\u{ff34}: the file is missing",
+        "ENO\u{200b}ENT: the file is missing",
         "EACCESS",
         "EPERMS",
         "ELOOPS",
@@ -5124,6 +5125,491 @@ fn refused_connection_stays_row_10() {
         ),
     );
     assert_eq!(failure_ended(&refused), Ended::Assertion);
+}
+
+// #374, review run 1: the same tree differences met by a child process.
+// Node's `execSync` and `execFileSync` throw `Command failed: <command>`
+// followed by what the child wrote on its standard error, and no Node
+// code; the child writes the C library's or its own words for the error
+// (ADR-105, D3). The vectors are real ones, as the reader gives them
+// (a line break in the message attribute read as a space), from the
+// reports of vitest 4.1.8 on node:22 and 4.1.12 on node:24 (the replica
+// images by digest; the same words in both), jest 29.7.0 and Node
+// 22.23.5's runner on node:22, each run on a shape file in a container
+// with no network. Paths are rewritten to Documenso's scratch folder in
+// the pod. The busybox and musl lines were measured in Alpine 3.23 and
+// are put in vitest's form for a child's error.
+
+/// vitest: `execSync(command)` that failed with `stderr` (one line) and
+/// `status`, thrown inside the case. The frames are the shape's `sh`
+/// helper `helper` and the case's line `at`.
+fn vitest_shell(command: &str, stderr: &str, status: u8, helper: &str, at: &str) -> CaseFailure {
+    let (_, frame) = FS_SCRATCH;
+    let len = stderr.len() + 1;
+    failure(
+        Some("Error"),
+        Some(&format!("Command failed: {command} {stderr} ")),
+        &format!(
+            "\nError: Command failed: {command}\n{stderr}\n\n \u{276f} sh {frame}{helper}\n \
+             \u{276f} {frame}{at}\n\n{}\nSerialized Error: {{ status: {status}, signal: null, \
+             output: [ null, '<Buffer(0) ...>', '<Buffer({len}) ...>' ], pid: 136, stdout: \
+             '<Buffer(0) ...>', stderr: '<Buffer({len}) ...>' }}\n            ",
+            vitest_rule()
+        ),
+    )
+}
+
+/// vitest: one shape per word of [`SYSTEM_ERROR_PHRASES`], each the only
+/// word of the rule in its failure, as the replica images' dash, bash and
+/// GNU coreutils write them, then busybox's and musl's.
+fn vitest_shell_errors() -> Vec<(&'static str, CaseFailure)> {
+    let (dir, _) = FS_SCRATCH;
+    let here = dir.trim_end_matches('/');
+    let shell = |stem: &str, command: &str, stderr: &str, status: u8, line: u32| {
+        vitest_shell(
+            command,
+            stderr,
+            status,
+            &format!("{stem}.test.ts:10:41"),
+            &format!("{stem}.test.ts:{line}:10"),
+        )
+    };
+    vec![
+        (
+            "GNU cat of a missing fixture: No such file",
+            shell(
+                "shell-cat-missing",
+                "cat boneli-absent.txt",
+                "cat: boneli-absent.txt: No such file or directory",
+                1,
+                14,
+            ),
+        ),
+        (
+            "dash running a missing script: No such file",
+            shell(
+                "shell-sh-missing",
+                "sh ./boneli-absent.sh",
+                "sh: 0: cannot open ./boneli-absent.sh: No such file",
+                2,
+                14,
+            ),
+        ),
+        (
+            "dash running a missing tool: : not found",
+            shell(
+                "shell-exec-missing",
+                "./boneli-absent-tool",
+                "/bin/sh: 1: ./boneli-absent-tool: not found",
+                127,
+                14,
+            ),
+        ),
+        (
+            "bash running a missing tool: command not found",
+            shell(
+                "shell-bash-missing",
+                "bash -c boneli-absent-tool",
+                "bash: line 1: boneli-absent-tool: command not found",
+                127,
+                14,
+            ),
+        ),
+        (
+            "dash writing into a missing folder: Directory nonexistent",
+            shell(
+                "shell-redirect-missing",
+                "echo 2 > boneli-absent/out && echo 2",
+                "/bin/sh: 1: cannot create boneli-absent/out: Directory nonexistent",
+                2,
+                14,
+            ),
+        ),
+        (
+            "dash entering a missing folder: can't cd to",
+            shell(
+                "shell-cd-missing",
+                "cd boneli-absent && echo 2",
+                "/bin/sh: 1: cd: can't cd to boneli-absent",
+                2,
+                14,
+            ),
+        ),
+        (
+            "GNU ls of a file as a folder: Not a directory",
+            shell(
+                "shell-not-dir",
+                &format!("ls {dir}shell-not-dir.test.ts/"),
+                &format!("ls: cannot access '{dir}shell-not-dir.test.ts/': Not a directory"),
+                2,
+                14,
+            ),
+        ),
+        (
+            "GNU cat of a folder: Is a directory",
+            shell(
+                "shell-is-dir",
+                &format!("cat {here}"),
+                &format!("cat: {here}: Is a directory"),
+                1,
+                14,
+            ),
+        ),
+        (
+            "GNU mkdir of a folder that is there: File exists",
+            shell(
+                "shell-exists",
+                &format!("mkdir {here}"),
+                &format!("mkdir: cannot create directory '{here}': File exists"),
+                1,
+                14,
+            ),
+        ),
+        (
+            "bash under set -C: cannot overwrite existing file",
+            shell(
+                "shell-bash-noclobber",
+                &format!("bash -c \"set -C; echo 2 > {dir}shell-bash-noclobber.test.ts\""),
+                &format!(
+                    "bash: line 1: {dir}shell-bash-noclobber.test.ts: cannot overwrite existing \
+                     file"
+                ),
+                1,
+                14,
+            ),
+        ),
+        (
+            "GNU rmdir of a folder that is not empty: Directory not empty",
+            shell(
+                "shell-not-empty",
+                "rmdir /tmp/boneli-Yz9i4t",
+                "rmdir: failed to remove '/tmp/boneli-Yz9i4t': Directory not empty",
+                1,
+                16,
+            ),
+        ),
+        (
+            "GNU cat through a link loop: Too many levels of symbolic links",
+            shell(
+                "shell-loop",
+                "cat /tmp/boneli-oyVlV3/a",
+                "cat: /tmp/boneli-oyVlV3/a: Too many levels of symbolic links",
+                1,
+                17,
+            ),
+        ),
+        (
+            "dash running a file without its exec bit: Permission denied",
+            shell(
+                "shell-not-executable",
+                "/tmp/boneli-OoHkdB/tool",
+                "/bin/sh: 1: /tmp/boneli-OoHkdB/tool: Permission denied",
+                126,
+                16,
+            ),
+        ),
+        (
+            "GNU ln of a folder: hard link not allowed for directory",
+            shell(
+                "shell-link-dir",
+                &format!("ln {here} {dir}boneli-link"),
+                &format!("ln: {here}: hard link not allowed for directory"),
+                1,
+                14,
+            ),
+        ),
+        (
+            "busybox reading a missing fixture: no such file",
+            shell(
+                "shell-busybox-missing",
+                "cat < boneli-absent.txt",
+                "sh: can't open boneli-absent.txt: no such file",
+                1,
+                14,
+            ),
+        ),
+        (
+            "busybox writing into a missing folder: nonexistent directory",
+            shell(
+                "shell-busybox-redirect",
+                "echo 2 > boneli-absent/out",
+                "sh: can't create boneli-absent/out: nonexistent directory",
+                1,
+                14,
+            ),
+        ),
+        (
+            "musl cat through a link loop: Symbolic link loop",
+            shell(
+                "shell-musl-loop",
+                "cat /tmp/boneli-oyVlV3/a",
+                "cat: can't open '/tmp/boneli-oyVlV3/a': Symbolic link loop",
+                1,
+                17,
+            ),
+        ),
+        (
+            "busybox ln of a folder: Operation not permitted",
+            shell(
+                "shell-busybox-link-dir",
+                &format!("ln {here} {dir}boneli-link"),
+                &format!("ln: {dir}boneli-link: Operation not permitted"),
+                1,
+                14,
+            ),
+        ),
+    ]
+}
+
+/// The child's error of a missing fixture caught by a matcher or an
+/// `assert`: vitest's `.not.toThrow()` (its message cut short before the
+/// child's words), jest's `.not.toThrow()` and Node's
+/// `assert.doesNotThrow`, then the error thrown under jest and Node.
+fn shell_error_other_runners() -> Vec<(&'static str, CaseFailure)> {
+    let (_, frame) = FS_SCRATCH;
+    let child = "Command failed: cat boneli-absent.txt\ncat: boneli-absent.txt: No such file or \
+                 directory\n";
+    let unwanted = format!("Got unwanted exception.\nActual message: \"{child}\"");
+    vec![
+        (
+            "vitest: not.toThrow",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "expected [Function] to not throw an error but 'Error: Command failed: cat \
+                     boneli-abs\u{2026}' was thrown",
+                ),
+                &format!(
+                    "\nAssertionError: expected [Function] to not throw an error but 'Error: \
+                     Command failed: cat boneli-abs\u{2026}' was thrown\n\n- \
+                     Expected:\nundefined\n\n+ Received:\n\"Error: {child}\"\n\n \u{276f} \
+                     {frame}shell-not-to-throw.test.ts:14:49\n            "
+                ),
+            ),
+        ),
+        (
+            "jest: not.toThrow",
+            jest_failure(&format!(
+                "Error: expect(received).not.toThrow()\n\nError name:    \"Error\"\nError \
+                 message: \"{child}\"\n\n      3 | describe(\"shape\", () => {{\n      4 |   \
+                 test(\"cats a fixture the base lacks inside not.toThrow\", () => {{\n    > 5 \
+                 |     expect(() => execSync(\"cat boneli-absent.txt\", {{ cwd: __dirname, \
+                 stdio: \"pipe\" }})).not.toThrow();\n        |                  ^\n      6 |   \
+                 }});\n      7 | }});\n      8 |\n\n      at \
+                 scratch/shell-not-to-throw.test.js:5:18"
+            )),
+        ),
+        (
+            "Node: assert.doesNotThrow",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Got unwanted exception.Actual message: &quot;Command failed: cat \
+                     boneli-absent.txtcat: boneli-absent.txt: No such file or directory&quot;",
+                ),
+                &format!(
+                    "\n[Error [ERR_TEST_FAILURE]: {unwanted}] {{\n  code: 'ERR_TEST_FAILURE',\n  \
+                     failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: \
+                     Got unwanted exception.\n  Actual message: \"{child}\"\n      at \
+                     TestContext.<anonymous> \
+                     (/workspace/scratch/shell-does-not-throw.test.js:6:10) {{\n    \
+                     generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: Error: \
+                     {child}\n        at genericNodeError (node:internal/errors:983:15)\n  \
+                     }}\n}}\n\t\t"
+                ),
+            ),
+        ),
+        (
+            "jest: thrown inside the case",
+            jest_failure(&format!(
+                "Error: {child}\n    at genericNodeError (node:internal/errors:983:15)\n    at \
+                 Object.<anonymous> (/workspace/scratch/shell-thrown.test.js:5:12)"
+            )),
+        ),
+        (
+            "Node: thrown inside the case",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "Command failed: cat boneli-absent.txtcat: boneli-absent.txt: No such file \
+                     or directory",
+                ),
+                &format!(
+                    "\n[Error [ERR_TEST_FAILURE]: {child}] {{\n  code: 'ERR_TEST_FAILURE',\n  \
+                     failureType: 'testCodeFailure',\n  cause: Error: {child}\n      at \
+                     genericNodeError (node:internal/errors:983:15)\n      at \
+                     TestContext.<anonymous> (/workspace/scratch/shell-thrown.test.js:6:22) \
+                     {{\n    status: 1,\n    signal: null\n  }}\n}}\n\t\t"
+                ),
+            ),
+        ),
+    ]
+}
+
+/// #374, review run 1: a missing fixture, a missing script or tool, a
+/// file without its exec bit and every other tree difference of the rule,
+/// met by a child process, reads "other" by the child's words alone, so
+/// its file is `Errored`, and R and C that hold it judge no fix even when
+/// A and A' pass: a fix made of the test and the file no longer passes.
+#[test]
+fn shell_error_is_no_assertion() {
+    let p = rel(REPRO);
+    let passed = report(
+        ExitStatus::Code(0),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+        ],
+    );
+    for (what, failure) in vitest_shell_errors() {
+        assert!(
+            !SYSTEM_ERROR_CODES
+                .iter()
+                .any(|code| failure.text.contains(code)),
+            "{what}: holds a code"
+        );
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        let r = one_failure(failure);
+        assert_eq!(file_status(&r, &p), TestStatus::Errored, "{what}");
+        assert_eq!(
+            fix_status(&r, &r, FixRuns::Ran(&passed, &passed), &p),
+            TestStatus::Unknown,
+            "{what}"
+        );
+    }
+}
+
+/// #374, review run 1: each word of [`SYSTEM_ERROR_PHRASES`] reads "other"
+/// on its own: every vector of [`vitest_shell_errors`] holds exactly one,
+/// and every word is held by one of them, in its message and its text.
+/// Every word ends with a word byte, which the whole-word check assumes.
+#[test]
+fn every_shell_word_is_measured() {
+    let vectors = vitest_shell_errors();
+    for word in SYSTEM_ERROR_PHRASES {
+        assert!(
+            word.bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "{word:?}: ends with no word byte"
+        );
+        assert!(
+            vectors.iter().any(|(_, f)| f.text.contains(word)
+                && f.message.as_deref().is_some_and(|m| m.contains(word))),
+            "{word:?}: no vector"
+        );
+    }
+    for (what, failure) in &vectors {
+        let held: Vec<&str> = SYSTEM_ERROR_PHRASES
+            .into_iter()
+            .filter(|w| failure.text.contains(w))
+            .collect();
+        assert_eq!(held.len(), 1, "{what}: {held:?}");
+    }
+}
+
+/// #374, review run 1: the child's words count for every runner and when
+/// a matcher or an `assert` caught the error: vitest's `.not.toThrow()`
+/// (the words in the text only, past vitest's cut), jest's `.not.toThrow()`
+/// (no message attribute) and Node's `assert.doesNotThrow` (its message
+/// attribute with the line breaks gone) were assertions; the thrown forms
+/// under jest and Node were "other" already and stay so.
+#[test]
+fn shell_error_for_every_runner() {
+    let file = rel(REPRO);
+    for (what, failure) in shell_error_other_runners() {
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        assert_eq!(
+            file_status(&one_failure(failure), &file),
+            TestStatus::Errored,
+            "{what}"
+        );
+    }
+}
+
+/// #374, review run 1: the child's words count in the message or in the
+/// text, as a code does: past vitest's cut they are in the text only, and
+/// a word only in the message attribute (no such report measured) reads
+/// "other" as well.
+#[test]
+fn shell_word_reads_message_and_text() {
+    let in_message = failure(
+        Some("Error"),
+        Some("Command failed: ./tool.sh /bin/sh: 1: ./tool.sh: Permission denied "),
+        "\nError: Command failed: ./tool.sh\n \u{276f} t/x.test.ts:3:9\n",
+    );
+    assert_eq!(failure_ended(&in_message), Ended::Other, "the message only");
+    let in_text = failure(
+        Some("AssertionError"),
+        Some(
+            "expected [Function] to not throw an error but 'Error: Command failed: ./to\u{2026}' was thrown",
+        ),
+        "\nAssertionError: expected [Function] to not throw an error\n\n+ Received:\n\"Error: \
+         Command failed: ./tool.sh\n/bin/sh: 1: ./tool.sh: Permission denied\n\"\n",
+    );
+    assert_eq!(failure_ended(&in_text), Ended::Other, "the text only");
+}
+
+/// #374, review run 1: a word of [`SYSTEM_ERROR_PHRASES`] counts as a
+/// whole word, case and all, as a code does: not glued to a word byte at
+/// an edge that is a word byte. `: not found` starts with `:`, so any byte
+/// may come before it (dash's `./tool: not found`). A product's own `not
+/// found` without the colon stays an assertion (the measured control).
+#[test]
+fn shell_word_is_a_whole_word() {
+    let with = |text: &str| failure(Some("AssertionError"), Some("expected 1 to be 2"), text);
+    for text in [
+        "No such file",
+        "x: No such file or directory",
+        "sh: 1: ./tool.sh: not found",
+        "tool.sh: not found\n",
+        "x\u{e9}Permission denied",
+        "(File exists)",
+        "'Is a directory'",
+        "can't cd to dir",
+    ] {
+        assert_eq!(failure_ended(&with(text)), Ended::Other, "{text:?}");
+    }
+    for text in [
+        "XNo such file",
+        "No such filesystem",
+        "No_such file",
+        "NO SUCH FILE",
+        "tool.sh: not founder",
+        "tool.sh:not found",
+        "Booking not found",
+        "Permission denied_x",
+        "permission denied",
+        "Filexists",
+        "commandnot found",
+        "can't cd tour",
+    ] {
+        assert_eq!(failure_ended(&with(text)), Ended::Assertion, "{text:?}");
+    }
+    let product = vitest_caught(
+        "expected 'Booking not found' to be 'y' // Object.is equality",
+        "\n\nExpected: \"y\"\nReceived: \"Booking not found\"\n",
+        "not-found-word.test.ts:14:31",
+    );
+    assert_eq!(failure_ended(&product), Ended::Assertion, "the control");
+}
+
+/// #374, review run 1: a false refusal the words accept, which fails
+/// closed: a product message holding one, compared by a failed matcher
+/// (`expect(message).toBe("Permission denied")`), reads "other". 0 such
+/// tests in ADR-105 D4's corpus.
+#[test]
+fn shell_word_in_a_value_is_refused() {
+    let value = vitest_caught(
+        "expected 'Forbidden' to be 'Permission denied' // Object.is equality",
+        "\n\nExpected: \"Permission denied\"\nReceived: \"Forbidden\"\n",
+        "word-value.test.ts:14:22",
+    );
+    assert_eq!(failure_ended(&value), Ended::Other);
+    assert_eq!(
+        file_status(&one_failure(value), &rel(REPRO)),
+        TestStatus::Errored
+    );
 }
 
 /// The fix gate's agreement reads jest's failures by how they ended

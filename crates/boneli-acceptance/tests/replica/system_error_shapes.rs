@@ -12,6 +12,14 @@
 //! 1 of #374), a dynamic `import()` of a missing JSON file (the loader's
 //! words, read since ADR-065 D6), a file that reads its own bytes and then
 //! fails a `toBe`, and a code inside a longer word.
+//!
+//! Then the same tree differences met by a child process (#374's review
+//! run 1): `execSync` of `cat`, `sh`, a missing tool, a file without its
+//! exec bit and the other commands of [`shell_shapes`], whose error holds
+//! only the words dash, bash and GNU coreutils of the replica's image
+//! write (ADR-105, D3), each pinned by the child's own line; and a
+//! product's `not found` without the shell's colon, which stays an
+//! assertion.
 
 use boneli_domain::TestStatus;
 
@@ -209,16 +217,174 @@ pub(super) fn shapes() -> Vec<Shape> {
     ]
 }
 
+/// What a shape that runs a child imports after [`HEAD`]: `execSync`,
+/// and `sh`, which runs a command in the shape's folder and gives its
+/// output. A failed command throws `Command failed: <command>` with the
+/// child's standard error.
+const SHELL: &str = "import { execSync } from \"node:child_process\";\n\
+     const sh = (cmd: string) => execSync(cmd, { cwd: here, stdio: \"pipe\" }).toString();\n\n";
+
+/// A shape that runs a child, must read `Errored` and hold `line`, the
+/// child's own words, in its first failure.
+fn shell(stem: &'static str, line: &str, name: &str, body: &str) -> Shape {
+    Shape {
+        stem,
+        text: format!("{HEAD}{SHELL}test(\"{name}\", async () => {{\n  {body}\n}});\n"),
+        status: TestStatus::Errored,
+        form: Form::Holds(String::from(line)),
+    }
+}
+
+/// The sixteen shapes of a child process. Fifteen must be `Errored` (on
+/// main all fifteen read `FailedOnAssertion`): the review's four (`cat` of
+/// a missing fixture, `sh` of a missing script, a file without its exec
+/// bit run, and the `cat` inside `.not.toThrow()`), a missing tool run by
+/// dash and by bash, a redirect into a missing folder, `cd` into one, and
+/// one per other code by GNU coreutils (`ls`, `cat`, `mkdir`, `rmdir`, a
+/// link loop, `ln`) and bash under `set -C`. One `FailedOnAssertion` on
+/// both: a product's `not found`.
+pub(super) fn shell_shapes() -> Vec<Shape> {
+    vec![
+        shell(
+            "shell-cat-missing",
+            "cat: boneli-absent.txt: No such file or directory",
+            "cats a fixture the base lacks",
+            "expect(sh(\"cat boneli-absent.txt\").trim()).toBe(\"2\");",
+        ),
+        shell(
+            "shell-sh-missing",
+            "cannot open ./boneli-absent.sh: No such file\n",
+            "runs a script the base lacks",
+            "expect(sh(\"sh ./boneli-absent.sh\").trim()).toBe(\"2\");",
+        ),
+        shell(
+            "shell-not-executable",
+            "/tool: Permission denied",
+            "runs a file without its exec bit through the shell",
+            "const d = mkdtempSync(join(tmpdir(), \"boneli-\"));\n  \
+             writeFileSync(join(d, \"tool\"), \"#!/bin/sh\\necho 2\\n\", { mode: 0o644 });\n  \
+             expect(sh(join(d, \"tool\")).trim()).toBe(\"2\");",
+        ),
+        shell(
+            "shell-not-to-throw",
+            "cat: boneli-absent.txt: No such file or directory",
+            "cats a fixture the base lacks inside not.toThrow",
+            "expect(() => sh(\"cat boneli-absent.txt\")).not.toThrow();",
+        ),
+        shell(
+            "shell-exec-missing",
+            "./boneli-absent-tool: not found",
+            "runs a tool the base lacks through the shell",
+            "expect(sh(\"./boneli-absent-tool\").trim()).toBe(\"2\");",
+        ),
+        shell(
+            "shell-bash-missing",
+            "boneli-absent-tool: command not found",
+            "runs a tool the base lacks through bash",
+            "expect(sh(\"bash -c boneli-absent-tool\").trim()).toBe(\"2\");",
+        ),
+        shell(
+            "shell-redirect-missing",
+            "cannot create boneli-absent/out: Directory nonexistent",
+            "writes into a folder the base lacks",
+            "expect(sh(\"echo 2 > boneli-absent/out && echo 2\").trim()).toBe(\"2\");",
+        ),
+        shell(
+            "shell-cd-missing",
+            "cd: can't cd to boneli-absent",
+            "enters a folder the base lacks",
+            "expect(sh(\"cd boneli-absent && echo 2\").trim()).toBe(\"2\");",
+        ),
+        shell(
+            "shell-not-dir",
+            "shell-not-dir.test.ts/': Not a directory",
+            "lists its own file as a folder through the shell",
+            "expect(sh(`ls ${ownFile}/`).trim()).toBe(\"\");",
+        ),
+        shell(
+            "shell-is-dir",
+            "boneli-scratch: Is a directory",
+            "cats its own folder",
+            "expect(sh(`cat ${here}`).trim()).toBe(\"2\");",
+        ),
+        shell(
+            "shell-exists",
+            "boneli-scratch': File exists",
+            "makes its own folder through the shell",
+            "sh(`mkdir ${here}`);\n  expect(1).toBe(1);",
+        ),
+        shell(
+            "shell-not-empty",
+            "': Directory not empty",
+            "removes a folder that is not empty through the shell",
+            "const d = mkdtempSync(join(tmpdir(), \"boneli-\"));\n  \
+             writeFileSync(join(d, \"x\"), \"x\");\n  sh(`rmdir ${d}`);\n  expect(1).toBe(1);",
+        ),
+        shell(
+            "shell-loop",
+            "/a: Too many levels of symbolic links",
+            "cats through a link loop",
+            "const d = mkdtempSync(join(tmpdir(), \"boneli-\"));\n  \
+             symlinkSync(join(d, \"b\"), join(d, \"a\"));\n  \
+             symlinkSync(join(d, \"a\"), join(d, \"b\"));\n  \
+             expect(sh(`cat ${join(d, \"a\")}`).trim()).toBe(\"2\");",
+        ),
+        shell(
+            "shell-link-dir",
+            "boneli-scratch: hard link not allowed for directory",
+            "links its own folder through the shell",
+            "sh(`ln ${here} ${join(here, \"boneli-link\")}`);\n  expect(1).toBe(1);",
+        ),
+        shell(
+            "shell-noclobber",
+            "shell-noclobber.test.ts: cannot overwrite existing file",
+            "overwrites its own file under set -C",
+            "expect(sh(`bash -c \"set -C; echo 2 > ${ownFile}\"`).trim()).toBe(\"\");",
+        ),
+        Shape {
+            stem: "not-found-word",
+            text: format!(
+                "{HEAD}{SHELL}test(\"a product message that says not found\", async () => \
+                 {{\n  expect(\"Booking not found\").toBe(\"y\");\n}});\n"
+            ),
+            status: TestStatus::FailedOnAssertion,
+            form: Form::Holds(String::from("Booking not found")),
+        },
+    ]
+}
+
 #[test]
-fn eighteen_shapes_with_their_statuses() {
+fn thirty_four_shapes_with_their_statuses() {
     let out = super::redact::Out::plain();
-    let shapes = shapes();
-    let count = |status| shapes.iter().filter(|s| s.status == status).count();
+    let (shapes, shell) = (shapes(), shell_shapes());
+    let count = |shapes: &[Shape], status| shapes.iter().filter(|s| s.status == status).count();
     out.check(shapes.len() == 18, || format!("{} shapes", shapes.len()));
     out.check(
-        count(TestStatus::Errored) == 14 && count(TestStatus::FailedOnAssertion) == 4,
+        count(&shapes, TestStatus::Errored) == 14
+            && count(&shapes, TestStatus::FailedOnAssertion) == 4,
         || String::from("the statuses"),
     );
-    let stems: std::collections::BTreeSet<&str> = shapes.iter().map(|s| s.stem).collect();
-    out.check(stems.len() == 18, || String::from("unique stems"));
+    out.check(shell.len() == 16, || {
+        format!("{} shell shapes", shell.len())
+    });
+    out.check(
+        count(&shell, TestStatus::Errored) == 15
+            && count(&shell, TestStatus::FailedOnAssertion) == 1,
+        || String::from("the shell shapes' statuses"),
+    );
+    let stems: std::collections::BTreeSet<&str> =
+        shapes.iter().chain(&shell).map(|s| s.stem).collect();
+    out.check(stems.len() == 34, || String::from("unique stems"));
+    // The child's words are the only thing that reads the fifteen "other":
+    // none of their lines holds a code of the rule.
+    for s in &shell {
+        if let Form::Holds(line) = &s.form {
+            out.check(
+                !boneli_verifier_replica::outcome::SYSTEM_ERROR_CODES
+                    .iter()
+                    .any(|c| line.contains(c)),
+                || format!("{}: a code in its line", s.stem),
+            );
+        }
+    }
 }
