@@ -4127,25 +4127,33 @@
    "xdeps": [],
    "areas": [],
    "manual": false
+  },
+  {
+   "issue": 396,
+   "title": "fix(gates): a reproduction failing through an execa child on a missing file must not read as an assertion",
+   "epic": null,
+   "order": 163,
+   "state": "blocked",
+   "owner": null,
+   "user": null,
+   "machine": null,
+   "session": null,
+   "dispatched": null,
+   "parked": null,
+   "pr": null,
+   "note": "added by sync — run reorder",
+   "updated_at": "2026-12-20T16:08:43+00:00",
+   "priority": "P2",
+   "size": "?",
+   "deps": [
+    374
+   ],
+   "xdeps": [],
+   "areas": [],
+   "manual": false
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T12:18:50+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 5 #369 review run 2 + QA recheck"
-  },
-  {
-   "at": "2026-12-19T12:54:44+00:00",
-   "issue": 368,
-   "from": "pr-review",
-   "to": "done",
-   "by": "27d3b594",
-   "note": null
-  },
   {
    "at": "2026-12-19T12:54:51+00:00",
    "issue": 382,
@@ -4529,6 +4537,22 @@
    "to": "pr-review",
    "by": "e187ff77",
    "note": "PR C #395 open (screen tool), QA + review running. Laptop qualification passed 12-20 (performance mode). Then rows 1-2."
+  },
+  {
+   "at": "2026-12-20T16:08:43+00:00",
+   "issue": 396,
+   "from": null,
+   "to": "ready",
+   "by": "sync",
+   "note": "added"
+  },
+  {
+   "at": "2026-12-20T16:08:43+00:00",
+   "issue": 396,
+   "from": "ready",
+   "to": "blocked",
+   "by": "sync",
+   "note": null
   }
  ],
  "open": [
@@ -4561,10 +4585,11 @@
   390,
   391,
   392,
-  393
+  393,
+  396
  ],
  "xopen": [],
- "updated_at": "2026-12-20T15:34:51+00:00",
+ "updated_at": "2026-12-20T16:08:43+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
