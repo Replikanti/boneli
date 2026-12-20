@@ -175,11 +175,11 @@
    "title": "Case format and case builder: rebuild from the base SHA, sanitized issue, hidden oracle",
    "epic": 25,
    "order": 23,
-   "state": "implementing",
+   "state": "pr-review",
    "owner": "aaca5fc2",
-   "pr": 388,
-   "note": "PR 4 of 6 merged (#388: BuildCase, CaseRigs seam, replay corpus); PR 5 next (RunBench, scoring, metrics)",
-   "updated_at": "2026-12-20T12:08:10+00:00",
+   "pr": 394,
+   "note": "PR 5 of 6 open (#394: RunBench, scoring, round aggregate); QA and review run 1 next",
+   "updated_at": "2026-12-20T15:05:29+00:00",
    "priority": "P2",
    "size": "large",
    "deps": [
@@ -4131,14 +4131,6 @@
  ],
  "log": [
   {
-   "at": "2026-12-19T07:53:00+00:00",
-   "issue": 32,
-   "from": "pr-review",
-   "to": "pr-review",
-   "by": "cd2ea30c",
-   "note": "PR 5 #369 fix round 1 running (3 review + 3 QA findings)"
-  },
-  {
    "at": "2026-12-19T08:10:19+00:00",
    "issue": 357,
    "from": "pr-review",
@@ -4529,6 +4521,14 @@
    "to": "implementing",
    "by": "e187ff77",
    "note": "PR A #297, port #317, PR B #311 merged. Laptop qualification passed 12-20 in performance mode (counted 258-284 s, Ready attempt 1). Benchmark runs need EPP performance + dispatcher paused. Next PR C."
+  },
+  {
+   "at": "2026-12-20T15:05:29+00:00",
+   "issue": 16,
+   "from": "implementing",
+   "to": "pr-review",
+   "by": "aaca5fc2",
+   "note": "PR 5 of 6 open (#394: RunBench, scoring, round aggregate); QA and review run 1 next"
   }
  ],
  "open": [
@@ -4564,7 +4564,7 @@
   393
  ],
  "xopen": [],
- "updated_at": "2026-12-20T14:36:53+00:00",
+ "updated_at": "2026-12-20T15:05:29+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
