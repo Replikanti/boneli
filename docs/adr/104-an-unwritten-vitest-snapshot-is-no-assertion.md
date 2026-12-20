@@ -202,7 +202,7 @@ D4.
    read of a fixture file all let a test read an expectation that a fix
    can rewrite. One mechanism closes all of them, so they share one
    follow-up: #375. The replicas' counts of resolver lines at the pin
-   are in the Record.
+   are in the Record. Closed by ADR-108 (pod D).
 2. **A wrapper that rewords the snapshot error.** A matcher that
    catches vitest's snapshot error and throws its own words is the
    test's own code; it stays under ADR-065 D6's rule that the test is
@@ -241,7 +241,8 @@ D4.
    widened from an expectation read from a base file the fix rewrites to
    one a non-code file the fix adds or rewrites supplies; its candidate
    mechanism, judging a fix that changes no code outside the test as a
-   test-only fix, covers this form and the marker-file form too.
+   test-only fix, covers this form and the marker-file form too. Closed
+   by ADR-108 (D2, and pod D for a fix that also changes code).
 
 ## Record
 

@@ -4805,3 +4805,36 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Command failed: ...`) or after a header line, but not right after
   another error's name (`AssertionError: `); four more vitest shapes, all
   `Errored`.
+- `boneli-verifier-replica` (#375, ADR-108, accepted): a fix whose test
+  passes only through a file that is no code no longer passes the fix
+  gate. A file is code when its name ends with one of the 11 module
+  extensions `tsc` resolves (`MODULE_EXTENSIONS`, now public in
+  `boneli-app`), byte for byte. A fix that changes no code outside its
+  test is judged as a fix that changes only the test
+  (`FixRuns::TestOnly` is now `NoCodeChange`): `FailedOnAssertion` with
+  no run on F. A fix that changes code and another file gets one more
+  `Verify` pod after F2, pod D: F's tree with the fix's modified and
+  removed code put back to the base's bytes through `Git::with_files`,
+  where the test runs twice (`verify-file-without-code`, `…-again`) and
+  the reproduction's cases (those R failed) must fail in both runs,
+  alike, whatever the file's other cases do, else the fix fails
+  (`FailedOnAssertion` when one of them passes, counted per name against
+  R, `Unknown` otherwise; a workload failure of D's open or of its runs,
+  on the base's code beside the fix's data, is `Unknown` too, a host one
+  a job failure); a fix whose code
+  changes cannot be put back (only additions or kind changes) fails
+  with no pod D. The five planted forms (a custom snapshot
+  resolver's file, a file snapshot of a base file, a fixture read, a
+  self-written `.snap`, a marker) passed the gate on main on both legs
+  and fail now, with or without a comment in a code file beside them;
+  the acceptance gains them in `verifier::gates_end_to_end`,
+  `replica::jest_fixture_end_to_end` (the fixture project gets a
+  `snapshotResolver`, a runner path) and `replica::documenso`, and the
+  fixture's lint-switch gates open pod D (181 pods before #375's gates).
+  On the 767 merged human fixes of ADR-081 D4, 44 of the 232 that change
+  a test file open pod D, none of whose data alone passes its
+  reproduction (by reading), at most 9 of which D could refuse because
+  its runs or its open do not show the reproduction (by the kind of
+  their data, not run), and 1 is refused as data-only. An expectation in a code file
+  the fix changes or adds, and one moved to the fix's own output, stay
+  open (ADR-108 D7).
