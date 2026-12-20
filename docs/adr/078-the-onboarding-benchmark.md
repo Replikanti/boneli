@@ -878,8 +878,9 @@ JSON goes through `boneli-json`.
   `DRAW_COMMITMENTS` entry; part 2 replaced the planned public salt by
   commit and reveal, D3, so the tool takes the salt as a secret input and
   writes it only into the list), `BONELI_BENCH_GITHUB_TOKEN_FILE` (a
-  token that reads public repositories only, printable ASCII, 20 to 255
-  bytes), `BONELI_BENCH_EXCLUDE` (the operator's attested exclusions,
+  token that reads public repositories only, printable ASCII, 20 to
+  4,096 bytes: the Actions token held more than 255 on the job's first
+  run), `BONELI_BENCH_EXCLUDE` (the operator's attested exclusions,
   at most 65,536 bytes), `BONELI_BENCH_DRAW_DATE` (`YYYY-MM-DD`, UTC)
   and `BONELI_BENCH_SCREEN_DIR` (the out directory's rules and lock,
   D8).

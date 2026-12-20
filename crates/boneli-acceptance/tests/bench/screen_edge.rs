@@ -1181,7 +1181,8 @@ fn screen_writes_a_list_the_harness_reads() {
     ] {
         assert!(parse_exclusions(bad).is_err(), "{bad:?}");
     }
-    assert!(GITHUB_TOKEN_BYTES.contains(&40));
+    // A classic token, and an Actions token of more than 255 bytes.
+    assert!(GITHUB_TOKEN_BYTES.contains(&40) && GITHUB_TOKEN_BYTES.contains(&300));
 }
 
 // ------------------------------------------------------------ preflight

@@ -46,9 +46,11 @@ pub const QUERY_BYTES: u64 = 4 << 20;
 /// and 1.2 MB.
 pub const LOCKFILE_BYTES: u64 = 64 << 20;
 
-/// The lengths a GitHub token's text may have: the classic and the
-/// Actions token are 40 characters, a fine-grained one 93.
-pub const GITHUB_TOKEN_BYTES: RangeInclusive<usize> = 20..=255;
+/// The lengths a GitHub token's text may have. A classic token is 40
+/// characters and a fine-grained one 93, but the Actions token of
+/// `oci-acceptance` held more than 255 bytes (its first run, 2026-12-20),
+/// so the bound refuses only a file that is plainly something else.
+pub const GITHUB_TOKEN_BYTES: RangeInclusive<usize> = 20..=4_096;
 
 /// The search answers at most 1,000 results per query.
 pub const SEARCH_RESULTS: u64 = 1_000;
