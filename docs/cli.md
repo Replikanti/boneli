@@ -154,7 +154,7 @@ playbooks = "/etc/boneli/playbooks"
 binary = "/usr/lib/boneli/claude"
 token_file = "/run/user/1000/boneli/token"
 model = "haiku"
-max_turns = 10
+max_turns = 30
 max_job_cost_micro_usd = 250000
 
 [agent.claude_code.limits.triage]
@@ -345,8 +345,9 @@ The demo runs triage on the shipped Documenso replica and costs at most
    `demo.toml`. A run makes one triage job, a single claude exec with no
    retry, capped by `max_job_cost_micro_usd`: at most 250,000 µUSD plus
    what claude charges in the one turn in which it passes the cap, far
-   inside the dollar (each live triage so far: 660 to 1,149 µUSD,
-   ADR-053).
+   inside the dollar (the three live runs on Documenso charged 8,366 to
+   12,355 µUSD, ADR-106). `max_turns` is 30 because the same triage took
+   9 turns in one run and 11 in another, and stopped at a limit of 10.
 7. `ticket.toml`: the ticket above with `key = "documenso/documenso#1"`
    and a title and body of the operator's choice, owned by the runner's
    user, mode 0600, in a directory only root or that user can change, as
@@ -356,7 +357,9 @@ The demo runs triage on the shipped Documenso replica and costs at most
 9. In the same kind of scope: `boneli run --config demo.toml --replica
    replicas/documenso.toml --ticket ticket.toml`. Expected: 0, 586
    baseline cases passed, both refusals and the control held, one
-   transcript, three egress logs.
+   transcript, three egress logs. The run prints no memory or process
+   peaks; read `memory.peak` and `pids.peak` of the pods' cgroups, below
+   the scope's, while it runs.
 
 ## Refreshing the trusted roots
 
