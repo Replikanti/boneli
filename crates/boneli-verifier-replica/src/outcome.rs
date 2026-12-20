@@ -35,8 +35,10 @@
 //! jest-snapshot's words for a snapshot it did not write, nor one that
 //! holds the code of a Node file-system error a change to the workspace
 //! tree can cause or end ([`SYSTEM_ERROR_CODES`]) or the words a C library
-//! or a shell writes for one ([`SYSTEM_ERROR_PHRASES`]), under any runner
-//! (ADR-096 D2, ADR-104 D3, ADR-105 D2). Under vitest the missing symbol is a
+//! or a shell writes for one ([`SYSTEM_ERROR_PHRASES`]), nor one that holds
+//! Node's prefix for a child process that failed ([`NODE_CHILD_FAILED`])
+//! where Node's message starts, under any runner (ADR-096 D2, ADR-104 D3,
+//! ADR-105 D2 and D3). Under vitest the missing symbol is a
 //! heuristic over message text (ADR-065 D6), and a plain `Error` with
 //! vitest's snapshot message is an assertion only when one of vitest's two
 //! comparison blocks follows the message in its text; without one, vitest
@@ -91,8 +93,9 @@ pub const VITEST_ASSERTION: &str = "AssertionError";
 /// [`VITEST_TIMEOUT`] or [`VITEST_HOOK_TIMEOUT`] (ADR-065 D6, operator
 /// decision on review run 2 of part 2), or it is vitest's snapshot message
 /// with no comparison after it ([`VITEST_SNAPSHOT`], ADR-104 D2); a failure
-/// that holds one of [`SYSTEM_ERROR_CODES`] or [`SYSTEM_ERROR_PHRASES`]
-/// never gets here (ADR-105 D2 and D3).
+/// that holds one of [`SYSTEM_ERROR_CODES`] or [`SYSTEM_ERROR_PHRASES`],
+/// or [`NODE_CHILD_FAILED`] where Node's message starts, never gets here
+/// (ADR-105 D2 and D3).
 pub const VITEST_ERROR: &str = "Error";
 
 /// The start and the end of vitest's message for a snapshot that did not
@@ -272,6 +275,30 @@ pub const SYSTEM_ERROR_PHRASES: [&str; 17] = [
     "hard link not allowed for directory",
 ];
 
+/// Node's prefix for a child process that failed: `execSync`,
+/// `execFileSync`, `exec` and `execFile` throw an `Error` whose message is
+/// `Command failed: <command>`, followed by the child's standard error only
+/// when Node captured some (ADR-105, D3). With the child's standard error
+/// inherited, ignored or merged into a `stdout` the runner prints as a
+/// buffer, the prefix is all the report holds of a fixture, a script or an
+/// exec bit the base lacks (#374, review run 2), so a failure that holds
+/// it where Node's message starts ([`NODE_CHILD_FAILED_AFTER`]) is no
+/// assertion. A reproduction that runs the product's own program to a
+/// non-zero exit through these calls reads "other" too, failing closed
+/// (ADR-105, D5).
+pub const NODE_CHILD_FAILED: &str = "Command failed: ";
+
+/// Where a runner writes the start of a Node error's message, measured
+/// under vitest 4.1.8 and 4.1.12, jest 29.7.0 and Node 22's and 24's
+/// runner (ADR-105, D3): besides the start of the message attribute or
+/// the text, after the error's name `Error: ` (vitest's text, `Caused by:
+/// Error: `, jest's `[Error: `, Node's `cause: Error: ` and `actual:
+/// Error: `), with no word byte before `Error`, and after the quote that
+/// opens a matcher's or an `assert`'s value (`'Error: `, `but got
+/// 'Command failed: `, `Received: "`, jest's `Error message: "` and
+/// `Received message:   "`, Node's `Actual message: "`).
+pub const NODE_CHILD_FAILED_AFTER: [&str; 3] = ["Error: ", "'", "\""];
+
 /// How the runner says a failure inside a case ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Ended {
@@ -295,9 +322,11 @@ pub enum Ended {
 /// after its message ([`vitest_snapshot_unwritten`], ADR-104 D2): the fix
 /// would only have to ship the snapshot. So is one whose message or text
 /// holds one of [`SYSTEM_ERROR_CODES`] or [`SYSTEM_ERROR_PHRASES`] as a
-/// whole word ([`system_error`], ADR-105 D2 and D3), under any runner and
-/// before its type is read, the error a matcher or an `assert` caught
-/// included: the fix would only have to add, remove or replace a file. A
+/// whole word ([`system_error`], ADR-105 D2 and D3), or Node's prefix for
+/// a child that failed where Node's message starts ([`child_failed`], D3),
+/// under any runner and before its type is read, the error a matcher or an
+/// `assert` caught included: the fix would only have to add, remove or
+/// replace a file. A
 /// failure with neither a type
 /// nor a message is jest-junit's, read by jest's text ([`jest_ended`],
 /// ADR-096 D2).
@@ -314,6 +343,9 @@ pub fn failure_ended(failure: &CaseFailure) -> Ended {
         return Ended::Other;
     }
     if system_error(message) || system_error(text) {
+        return Ended::Other;
+    }
+    if child_failed(message) || child_failed(text) {
         return Ended::Other;
     }
     match failure.type_name.as_deref() {
@@ -411,6 +443,29 @@ fn system_error(text: &str) -> bool {
         .iter()
         .chain(SYSTEM_ERROR_PHRASES.iter())
         .any(|word| holds_word(text, word))
+}
+
+/// Whether a text holds [`NODE_CHILD_FAILED`] where Node's message starts
+/// (ADR-105, D3): at the text's start, or right after one of
+/// [`NODE_CHILD_FAILED_AFTER`], `Error: ` only when no word byte comes
+/// before it. Case and spacing as Node writes them; bytes are read through
+/// `get`, so no text can make it panic.
+fn child_failed(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let is_word = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_';
+    text.match_indices(NODE_CHILD_FAILED).any(|(at, _)| {
+        at == 0
+            || NODE_CHILD_FAILED_AFTER.iter().any(|after| {
+                at.checked_sub(after.len()).is_some_and(|start| {
+                    bytes.get(start..at) == Some(after.as_bytes())
+                        && !(after.starts_with(VITEST_ERROR)
+                            && start
+                                .checked_sub(1)
+                                .and_then(|i| bytes.get(i))
+                                .is_some_and(is_word))
+                })
+            })
+    })
 }
 
 /// Whether `text` holds `word` as a whole word: at some occurrence, the

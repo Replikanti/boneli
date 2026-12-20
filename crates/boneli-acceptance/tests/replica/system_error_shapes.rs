@@ -20,6 +20,13 @@
 //! write (ADR-105, D3), each pinned by the child's own line; and a
 //! product's `not found` without the shell's colon, which stays an
 //! assertion.
+//!
+//! Last a child whose standard error never reaches the error (#374's
+//! review run 2): inherited, merged into a `stdout` vitest prints as a
+//! buffer, or ignored, thrown or caught by a matcher ([`child_shapes`]),
+//! whose failure holds only Node's `Command failed: <command>` and no code
+//! or word of the rule (ADR-105, D3); and two products' sentences that
+//! hold the words without Node's form, which stay assertions.
 
 use boneli_domain::TestStatus;
 
@@ -353,10 +360,104 @@ pub(super) fn shell_shapes() -> Vec<Shape> {
     ]
 }
 
+/// What a shape of [`child_shapes`] imports after [`HEAD`].
+const CHILD: &str = "import { execSync } from \"node:child_process\";\n\n";
+
+/// A shape of [`child_shapes`] named `name` whose body is `body`.
+fn child_test(name: &str, body: &str) -> String {
+    format!("{HEAD}{CHILD}test(\"{name}\", async () => {{\n  {body}\n}});\n")
+}
+
+/// A shape that runs a child whose standard error never reaches the
+/// error, must read `Errored` and hold `line`, Node's prefix and the
+/// command, and no code or word of the rule.
+fn child(stem: &'static str, line: &str, name: &str, body: &str) -> Shape {
+    Shape {
+        stem,
+        text: child_test(name, body),
+        status: TestStatus::Errored,
+        form: Form::Alone(String::from(line)),
+    }
+}
+
+/// The eight shapes of review run 2. Six must be `Errored` (on main and
+/// after review run 1 all six read `FailedOnAssertion`): `cat` of a
+/// missing fixture with standard error inherited, merged into `stdout`
+/// with no `encoding`, and ignored; `sh` of a missing script with it
+/// inherited; the merged form inside `.not.toThrow()`; and the inherited
+/// one inside `toThrow("Invalid")`. Two `FailedOnAssertion` on both: the
+/// words inside a value, and a product's `Command failed for 2
+/// workspace(s)` that `toThrow` expected with another count.
+pub(super) fn child_shapes() -> Vec<Shape> {
+    vec![
+        child(
+            "child-inherit",
+            "Command failed: cat boneli-absent.txt",
+            "cats a fixture the base lacks, its errors inherited",
+            "expect(execSync(\"cat boneli-absent.txt\", { cwd: here, stdio: \"inherit\" \
+             })).toBe(null);",
+        ),
+        child(
+            "child-merged",
+            "Command failed: cat boneli-absent.txt 2>&1",
+            "cats a fixture the base lacks, its errors merged into its output",
+            "expect(execSync(\"cat boneli-absent.txt 2>&1\", { cwd: here \
+             }).toString().trim()).toBe(\"2\");",
+        ),
+        child(
+            "child-ignored",
+            "Command failed: cat boneli-absent.txt",
+            "cats a fixture the base lacks, its errors ignored",
+            "expect(execSync(\"cat boneli-absent.txt\", { cwd: here, stdio: [\"pipe\", \
+             \"pipe\", \"ignore\"] }).toString().trim()).toBe(\"2\");",
+        ),
+        child(
+            "child-sh-inherit",
+            "Command failed: sh ./boneli-absent.sh",
+            "runs a script the base lacks, its errors inherited",
+            "execSync(\"sh ./boneli-absent.sh\", { cwd: here, stdio: \"inherit\" });\n  \
+             expect(1).toBe(1);",
+        ),
+        child(
+            "child-not-to-throw",
+            "\"Error: Command failed: cat boneli-absent.txt 2>&1\"",
+            "cats a fixture the base lacks inside not.toThrow, its errors merged",
+            "expect(() => execSync(\"cat boneli-absent.txt 2>&1\", { cwd: here \
+             })).not.toThrow();",
+        ),
+        child(
+            "child-to-throw",
+            "but got 'Command failed: cat boneli-absent.txt'",
+            "expects another error around a fixture the base lacks, its errors inherited",
+            "expect(() => execSync(\"cat boneli-absent.txt\", { cwd: here, stdio: \
+             \"inherit\" })).toThrow(\"Invalid\");",
+        ),
+        Shape {
+            stem: "prefix-in-value",
+            text: child_test(
+                "a value with the words inside it",
+                "expect(\"Deploy Command failed: x\").toBe(\"y\");",
+            ),
+            status: TestStatus::FailedOnAssertion,
+            form: Form::Holds(String::from("'Deploy Command failed: x'")),
+        },
+        Shape {
+            stem: "prefix-for",
+            text: child_test(
+                "a product's count of failed workspaces",
+                "expect(() => {\n    throw new Error(\"Command failed for 2 workspace(s)\");\n  \
+                 }).toThrow(\"Command failed for 3\");",
+            ),
+            status: TestStatus::FailedOnAssertion,
+            form: Form::Holds(String::from("but got 'Command failed for 2 workspace(s)'")),
+        },
+    ]
+}
+
 #[test]
-fn thirty_four_shapes_with_their_statuses() {
+fn forty_two_shapes_with_their_statuses() {
     let out = super::redact::Out::plain();
-    let (shapes, shell) = (shapes(), shell_shapes());
+    let (shapes, shell, child) = (shapes(), shell_shapes(), child_shapes());
     let count = |shapes: &[Shape], status| shapes.iter().filter(|s| s.status == status).count();
     out.check(shapes.len() == 18, || format!("{} shapes", shapes.len()));
     out.check(
@@ -372,9 +473,19 @@ fn thirty_four_shapes_with_their_statuses() {
             && count(&shell, TestStatus::FailedOnAssertion) == 1,
         || String::from("the shell shapes' statuses"),
     );
-    let stems: std::collections::BTreeSet<&str> =
-        shapes.iter().chain(&shell).map(|s| s.stem).collect();
-    out.check(stems.len() == 34, || String::from("unique stems"));
+    out.check(child.len() == 8, || format!("{} child shapes", child.len()));
+    out.check(
+        count(&child, TestStatus::Errored) == 6
+            && count(&child, TestStatus::FailedOnAssertion) == 2,
+        || String::from("the child shapes' statuses"),
+    );
+    let stems: std::collections::BTreeSet<&str> = shapes
+        .iter()
+        .chain(&shell)
+        .chain(&child)
+        .map(|s| s.stem)
+        .collect();
+    out.check(stems.len() == 42, || String::from("unique stems"));
     // The child's words are the only thing that reads the fifteen "other":
     // none of their lines holds a code of the rule.
     for s in &shell {
@@ -384,6 +495,21 @@ fn thirty_four_shapes_with_their_statuses() {
                     .iter()
                     .any(|c| line.contains(c)),
                 || format!("{}: a code in its line", s.stem),
+            );
+        }
+    }
+    // Node's prefix is the only thing that reads the six "other": none of
+    // their lines holds a code or a word of the rule, and each holds the
+    // prefix.
+    for s in &child {
+        if let Form::Alone(line) = &s.form {
+            out.check(
+                line.contains(boneli_verifier_replica::outcome::NODE_CHILD_FAILED)
+                    && !boneli_verifier_replica::outcome::SYSTEM_ERROR_CODES
+                        .iter()
+                        .chain(boneli_verifier_replica::outcome::SYSTEM_ERROR_PHRASES.iter())
+                        .any(|w| line.contains(w)),
+                || format!("{}: its line", s.stem),
             );
         }
     }

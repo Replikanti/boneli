@@ -4765,4 +4765,11 @@ project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   missing script or tool, a file without its exec bit), whose error holds
   no Node code, is no assertion either; sixteen more shell shapes run in
   the vitest scratch pods and one more in each of the jest and Node
-  fixtures.
+  fixtures. A child whose standard error never reaches the error
+  (inherited, ignored, or merged into an output the runner prints as a
+  buffer) leaves only Node's `Command failed: <command>`, so that prefix
+  counts too where Node's message starts (the start of the message or
+  the text, after `Error: `, after an opening quote); a product's
+  `Command failed for ...` and execa's `Command failed with exit code`
+  stay assertions. Eight more vitest shapes, six of them `Errored`, and
+  one more in each of the jest and Node fixtures.

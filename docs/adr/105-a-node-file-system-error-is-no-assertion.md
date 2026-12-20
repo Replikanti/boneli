@@ -13,8 +13,10 @@ and by `assert.doesNotThrow` under Node's runner, and for a child
 process (`execSync("cat fixture.txt")`) that meets the missing file and
 says so in its own words. This ADR reads a failure that holds the code
 of a Node file-system error a change to the workspace tree can cause or
-end, or the words a C library or a shell writes for one, as "other",
-under every runner (D2), for eight codes and their words (D3).
+end, or the words a C library or a shell writes for one, or Node's
+`Command failed: ` prefix for a child process where Node's message
+starts, as "other", under every runner (D2), for eight codes, their
+words and the prefix (D3).
 
 It amends ADR-065 D6 (one more rule before the table's rows, so a
 `type="Error"` failure holding a code is no longer row 10) and ADR-096
@@ -94,6 +96,29 @@ write the same words; only Node's internal line numbers differ.
   ./gen.sh: No such file`, `/bin/sh: 1: ./tool.sh: not found`). So a fix
   made of such a test and the file, the script or its exec bit passed
   the fix gate after the first version of this ADR as G3 did before it.
+- A child whose standard error never reaches the error (#374's review
+  run 2), measured on the same images with vitest 4.1.8 and 4.1.12, jest
+  29.7.0 and Node 22.23.4's and 24.23.0's runner: Node appends the
+  child's standard error to `Command failed: <command>` only when it
+  captured some, so with `stdio: "inherit"` (the child writes to the
+  runner's own stream, which reaches no `<failure>`), with standard
+  error ignored, and with `2>&1` and no `encoding` (the words are in a
+  `stdout` vitest serializes as `'<Buffer(44) ...>'`) the message is the
+  prefix and the command alone, and the serialized properties hold `null`
+  or a buffer's length. Thrown, that is vitest's `type="Error"`, row 10;
+  inside `.not.toThrow()` it is `'Error: Command failed: cat fixture.tx…'`
+  in the message and `"Error: Command failed: <command>"` in the text,
+  inside `toThrow("Invalid")` `but got 'Command failed: <command>'`,
+  inside `.resolves` around `exec` `promise rejected "Error: Command
+  failed: …"` (there the child's words are in the serialized `stdout`
+  and count already). jest's `.not.toThrow()` writes `Error message:
+  "Command failed: <command>"`, its `toThrow` `Received message:
+  "Command failed: …"`, its `.resolves` `[Error: Command failed: …`;
+  Node's `assert.doesNotThrow` `Actual message: "Command failed: …"` and
+  `assert.throws` `'Error: Command failed: …'`, each also as `cause:
+  Error: ` or `actual: Error: ` in Node's text. All of these were
+  assertions after the second version of this ADR, so a fix made of
+  such a test and the fixture or the script still passed.
 
 ## Decision
 
@@ -162,6 +187,31 @@ hint and GNU `cat`'s line pinned) and the Node fixture
 `shell-does-not-throw` (inside `assert.doesNotThrow`), both
 `FailedOnAssertion` on main and `Errored` here.
 
+Eight more shape files run a child whose standard error never reaches
+the error (#374's review run 2); each `Errored` one's first failure must
+hold the line given here and no code or word of D3, so Node's prefix is
+the only thing that reads it "other":
+
+| Shape | What it runs | Line | Main | This ADR |
+|---|---|---|---|---|
+| child-inherit | `cat` of a missing fixture, `stdio: "inherit"` | `Command failed: cat boneli-absent.txt` | FailedOnAssertion | Errored |
+| child-merged | the same with `2>&1`, no `encoding` | `Command failed: cat boneli-absent.txt 2>&1` | FailedOnAssertion | Errored |
+| child-ignored | the same with standard error `ignore` | `Command failed: cat boneli-absent.txt` | FailedOnAssertion | Errored |
+| child-sh-inherit | `sh ./boneli-absent.sh`, `stdio: "inherit"` | `Command failed: sh ./boneli-absent.sh` | FailedOnAssertion | Errored |
+| child-not-to-throw | child-merged inside `.not.toThrow()` | `"Error: Command failed: cat boneli-absent.txt 2>&1"` | FailedOnAssertion | Errored |
+| child-to-throw | child-inherit inside `toThrow("Invalid")` | `but got 'Command failed: cat boneli-absent.txt'` | FailedOnAssertion | Errored |
+| prefix-in-value | `expect("Deploy Command failed: x").toBe("y")` | `'Deploy Command failed: x'` | FailedOnAssertion | FailedOnAssertion |
+| prefix-for | a product's `Command failed for 2 workspace(s)` that `toThrow` expected with 3 | `but got 'Command failed for 2 workspace(s)'` | FailedOnAssertion | FailedOnAssertion |
+
+Main's column for these eight rests on the unit vectors (the measured
+reports read through the gate's map at the review run's commit) and on
+the reviewer's container run. The jest fixture adds `child-not-to-throw`
+(inherited, inside `.not.toThrow()`, jest's matcher hint and `Error
+message: "Command failed: cat boneli-absent.txt"` pinned) and the Node
+fixture `child-does-not-throw` (inherited, inside `assert.doesNotThrow`),
+each report holding no code or word of D3, both `FailedOnAssertion`
+before and `Errored` here.
+
 ### D2. The rule
 
 `outcome::failure_ended` reads a `<failure>` as "other" when its message
@@ -187,6 +237,17 @@ table's rows. A test-level `<error>` is "other" already.
   where the byte before the colon is a letter; the colon is what keeps a
   product's `Booking not found` an assertion. Every word ends with a word
   byte (a unit test pins it).
+- **Node's prefix where Node's message starts** (D3's last part): a
+  failure that holds `Command failed: ` at the start of its message or
+  its text, right after `Error: ` with no word byte before `Error`, or
+  right after a `'` or a `"`, reads "other" too, in the same place in
+  the order. These are the places a runner writes a Node error's message
+  (Context). Anywhere else it stays an assertion: inside a sentence
+  (`Deploy Command failed: x`), after another error's name
+  (`AssertionError: `, `TypeError: `), after a backquote or a
+  parenthesis, without its colon or its space, in another case, or as
+  `Command failed for` or execa's `Command failed with exit code`. A
+  line break is no anchor: no runner writes the prefix after one alone.
 - **Message and text.** vitest cuts a matcher's message short, so the
   code can be in the text only; jest has no message attribute; Node puts
   it in both.
@@ -268,6 +329,22 @@ sets `LANG`). Words no measured program wrote for a tree difference
 `tsc`'s `File '<path>' not found` or npm's `Missing script`) are not
 here (D5).
 
+A child's words reach the report only when Node captured them (Context,
+#374's review run 2). When they do not, the report holds Node's prefix
+and the command, so the prefix joins as well (the reviewer's remedy (a),
+chosen by the operator at STOP 2 on the condition that it costs no
+honest reproduction, D4):
+
+| Prefix | Who writes it | Where a runner puts it |
+|---|---|---|
+| `Command failed: ` | Node's `execSync`, `execFileSync`, `exec` and `execFile` for a child that ended with a non-zero status or a signal | the start of the message attribute, after `Error: ` (vitest's text, `Caused by: Error: `, jest's `[Error: `, Node's `cause: Error: ` and `actual: Error: `), after `'` (vitest's `'Error: Command failed: …'` and `but got 'Command failed: …'`, Node's `assert.throws` input) and after `"` (vitest's `Received:`, jest's `Error message:` and `Received message:`, Node's `Actual message:`) |
+
+The prefix says only that a child failed, not why, so it also reads
+"other" for a child that fails for a reason the tree does not decide,
+such as the product's own program ending non-zero (D5 item 6). It is
+read in the places Node's message starts, not anywhere, so a sentence
+of the product's that holds the words reads as before.
+
 ### D4. The honest cost
 
 Corpus: ADR-081 D4's query (`is:merged fix in:title`, the first 300 per
@@ -319,6 +396,35 @@ of the three repositories' default branches on GitHub for each word but
 `: not found` (the search drops the colon) found one, `Permission
 denied` in a Documenso documentation page, no code.
 
+Node's prefix (#374's review run 2), on the same 231 fixes and their
+509 test files that exist at the merge commit (the other 7 the fix
+deletes): a fix was flagged when a changed test file, read whole at the
+merge commit, holds `command failed` in any case or calls a child
+process (`exec*`, `spawn*`, `fork`, `execa`, `child_process`, `$`
+templates), or when its diff adds or removes `command failed` in any
+case or, outside the tests, a child process call: 3 fixes, all read.
+Twenty's fix above (`execa` with `reject: false`, which throws nothing),
+its `.exec(label)` of a regular expression, and a Cal.diy comment that
+names `` $` `` as a replacement pattern. No test file and no diff line
+of the 231 holds `command failed` in any case. The method misses a child
+started through a helper outside the test file or through the product,
+so every test file of Twenty's CLI package in the corpus (22 files of 15
+fixes) was read for how it starts the CLI: 13 through `runCliForTest`,
+which calls the CLI's `runCli` in the test's own process (read at two
+merge commits), the other 9 by calling product modules. The package's
+product code (searched on the default branch) starts children with
+`fork` and `spawn` (no prefix) or `execa` 5 (its own `Command failed with
+exit code N: `, D5 item 7), never with Node's `exec*`. So 0 fixes would fail their reproduction with Node's prefix:
+0 where a product's program fails through `execSync` and the like (the
+reviewer's trade-off), 0 where a value or a name holds the prefix, and
+0 of the hole's shape; derived by reading, not run. A search of the
+three default branches on GitHub for `"Command failed"` found 9 files:
+Twenty's command runners write `Command failed for N workspace(s)` and
+log `Command failed` with no colon, a Twenty CLI message reads `The
+proxy header command failed`, a Cal.diy script prints `the curl command
+failed with`, and the rest are documentation or a test of those
+runners; none is Node's prefix where D2 reads it.
+
 ### D5. Known limits
 
 1. **A test that checks the tree without letting the error through.**
@@ -350,10 +456,27 @@ denied` in a Documenso documentation page, no code.
    `Missing script`, Go's lower-case `no such file or directory` counts
    but its `permission denied` does not), a localized C library under a
    `LANG` the replica sets, or a child whose output the test compares
-   without letting it through (`spawnSync(...).status`), stays an
-   assertion: the same family as item 1, #375. The words of D3 are those
-   the replica images' shells and core tools write; a new image or tool
-   needs its words measured as D3's were.
+   without letting it through (`spawnSync(...).status`, an `exec` callback
+   whose error the test does not pass on), stays an assertion: the same
+   family as item 1, #375. A child whose error Node throws is read by its
+   prefix (D3) whether or not its words reached the report. The words of
+   D3 are those the replica images' shells and core tools write; a new
+   image or tool needs its words measured as D3's were.
+6. **A reproduction that runs the product's own program to a failure.**
+   A test that runs the product's CLI or script through `execSync` and
+   the like and fails because it exits non-zero on the base reads
+   "other" by Node's prefix, so the reproduction gate refuses it and a
+   real fix of that program cannot pass the fix gate on it: a false
+   refusal that fails closed (D4: 0 such reproductions in the corpus,
+   Twenty's CLI tests run the CLI in the test's own process). Such a
+   test that checks `spawnSync(...).status` or the output instead reads
+   as an assertion (item 5).
+7. **Another library's prefix.** execa writes `Command failed with exit
+   code N: <command>` (and others their own), which D2 does not read, so
+   a child run through execa whose words do not reach the error stays an
+   assertion as Node's did before. Not measured in a pod; Twenty's CLI
+   runs its children through execa 5 in its product code, with its own
+   messages around them.
 
 ## Record
 
@@ -435,21 +558,39 @@ denied` in a Documenso documentation page, no code.
   before checked for every word, for none, the words in the message
   only, in the text only (22 mutants; the last survived its first run,
   and `shell_word_reads_message_and_text` was added for it).
+- Review run 2 (CONFIRMED): a child whose standard error was inherited,
+  ignored or merged into an unencoded `stdout`, thrown or inside
+  `.not.toThrow()`, left only `Command failed: <command>`, read as an
+  assertion, so a fixture-only fix still passed. Fixed by D3's prefix,
+  after D4's check of its cost on the corpus came out 0 (the operator's
+  condition at STOP 2). Measured as Context says; the new unit tests
+  failed 4 of 4 on the commit before the rule (the three controls of
+  `child_failed_controls` passed there as pins, its last assertion, a
+  value that starts with the prefix, failed).
+- Hand mutants of the prefix, each killed by the unit tests: the prefix
+  not read, read in the message only, in the text only, the text's start
+  dropped, read anywhere, each of the three anchors dropped, `Error`'s
+  boundary dropped, the boundary required before every anchor, the
+  prefix without its space, without its colon, `Error:` without its
+  space, the rule read only under vitest's `Error` (14 mutants).
 
 ## Consequences
 
 - A reproduction that fails on a Node file-system error of D3, thrown or
   caught by a matcher or an `assert`, under vitest, jest or Node's
-  runner, or on a child process that writes D3's words for one, fails
-  the reproduction gate as `Errored`, and a fix that only adds, removes
-  or replaces the file it reads, or that only adds a script or its exec
-  bit, no longer passes the fix gate: `reproduction_test` is `Unknown`.
-  What stays open is D5 items 1 and 5 (#375).
+  runner, or on a child process that writes D3's words for one or whose
+  error Node throws with its prefix, fails the reproduction gate as
+  `Errored`, and a fix that only adds, removes or replaces the file it
+  reads, or that only adds a script or its exec bit, no longer passes the
+  fix gate: `reproduction_test` is `Unknown`. What stays open is D5 items
+  1 and 5 (#375) and 7.
+- A reproduction that runs the product's own program through `execSync`
+  to a non-zero exit is refused (D5 item 6).
 - A reproduction that reads a file the base has and fails an assertion
   still reproduces (control C2).
 - A refused connection is row 10 as before.
-- The scratch pods of both vitest replicas run thirty-four more files,
-  the jest and Node fixtures four and three, and `replica::documenso`
+- The scratch pods of both vitest replicas run forty-two more files,
+  the jest and Node fixtures five and four, and `replica::documenso`
   runs the fixture gates G3, R3 and C2.
 
 ## Alternatives considered
@@ -473,7 +614,15 @@ denied` in a Documenso documentation page, no code.
   child's error. It would refuse fewer product messages that hold a word,
   but it misses a child's standard error that a matcher compares
   (`expect(spawnSync(...).stderr.toString()).toBe("")`), and D4 counts
-  those product messages as 0.
+  those product messages as 0. D3 reads the prefix on its own instead.
+- **The child's error as a known limit** (the reviewer's remedy (b) for
+  #374's review run 2): name the inherited, ignored and merged forms in
+  D5 and pin one. It leaves open the ordinary way a test runs a build or
+  generator script (`stdio: "inherit"`), while the prefix costs 0 by D4.
+- **The prefix anywhere, or after any byte that is no word byte.** Also
+  refuses a product's sentence that holds the words after a space
+  (`Deploy Command failed: x`), which no runner writes for Node's error;
+  D2's places cover every measured form.
 - **Words matched without case.** It would add Go's lower-case forms but
   turns HTTP's `Not Found`-style product text into candidates for every
   word; no measured program of the replica images needs it.
@@ -482,6 +631,7 @@ denied` in a Documenso documentation page, no code.
 
 Both legs of `replica-acceptance` (Cal.diy and Documenso) and
 `oci-acceptance` are green on the fix commit: every shape gives the
-status of D1's tables with its word, the jest and Node fixtures' shapes
-are `Errored`, G3 fails the fix gate with `reproduction_test` `Unknown`,
+status of D1's tables with its word (the child shapes with Node's prefix
+and no code or word of D3), the jest and Node fixtures' shapes are
+`Errored`, G3 fails the fix gate with `reproduction_test` `Unknown`,
 R3 is `Errored`, and C2 reproduces.

@@ -59,7 +59,7 @@ use boneli_app::{
 };
 use boneli_domain::TestStatus;
 use boneli_replica_toml::{LoadPolicy, ReplicaPods, load};
-use boneli_verifier_replica::outcome::file_status;
+use boneli_verifier_replica::outcome::{SYSTEM_ERROR_CODES, SYSTEM_ERROR_PHRASES, file_status};
 
 use super::driver::sealed;
 use super::{
@@ -153,8 +153,9 @@ const SINGLES: [(&str, &str); 4] = [
 /// there, loaded inside `.not.toThrow()` and inside `.resolves`. Then the
 /// shapes of #374: a fixture the base does not have, read inside the case,
 /// inside `.not.toThrow()` and inside `.resolves`, and read by `cat`
-/// through `execSync` inside `.not.toThrow()`.
-const JEST_SCRATCH: [(&str, &str); 33] = [
+/// through `execSync` inside `.not.toThrow()`, with the child's standard
+/// error captured (review run 1) and inherited (review run 2).
+const JEST_SCRATCH: [(&str, &str); 34] = [
     (
         "scratch/assert.test.js",
         "describe(\"shape\", () => {\n  test(\"passes first\", () => {\n    expect(1).toBe(1);\n  });\n\n  \
@@ -307,6 +308,13 @@ const JEST_SCRATCH: [(&str, &str); 33] = [
          describe(\"shape\", () => {\n  test(\"cats a fixture the base lacks inside not.toThrow\", \
          () => {\n    expect(() => execSync(\"cat boneli-absent.txt\", { cwd: __dirname, stdio: \
          \"pipe\" })).not.toThrow();\n  });\n});\n",
+    ),
+    (
+        "scratch/child-not-to-throw.test.js",
+        "const { execSync } = require(\"node:child_process\");\n\n\
+         describe(\"shape\", () => {\n  test(\"cats a fixture the base lacks inside not.toThrow, \
+         its errors inherited\", () => {\n    expect(() => execSync(\"cat boneli-absent.txt\", { \
+         cwd: __dirname, stdio: \"inherit\" })).not.toThrow();\n  });\n});\n",
     ),
 ];
 
@@ -1342,6 +1350,17 @@ const SHELL_SHAPE: (&str, &str, &str) = (
     "cat: boneli-absent.txt: No such file or directory",
 );
 
+/// The scratch file of #374's review run 2, how its raw report must start
+/// its failure (jest's matcher hint), and what its text must hold: Node's
+/// prefix and the command, the child's own words gone to the runner's
+/// standard error, so the prefix is the one thing that reads it "other"
+/// (ADR-105, D3); the report must hold no code or word of the rule.
+const CHILD_SHAPE: (&str, &str, &str) = (
+    "scratch/child-not-to-throw.test.js",
+    "<failure>Error: expect(received).not.toThrow()",
+    "Error message: &quot;Command failed: cat boneli-absent.txt&quot;",
+);
+
 /// What the gate's map (`file_status`) must read from each scratch file's
 /// report (ADR-096, D1): an assertion for a failed `expect` (in the test,
 /// in its `beforeEach`, on a received value with a control character and
@@ -1494,6 +1513,12 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
                     Failed,
                 )]
             }
+            "scratch/child-not-to-throw.test.js" => {
+                vec![(
+                    "shape cats a fixture the base lacks inside not.toThrow, its errors inherited",
+                    Failed,
+                )]
+            }
             // The unhandled rejection ends the worker, and the guard makes
             // that end the file's result: a file that failed to run, run
             // once.
@@ -1532,6 +1557,19 @@ fn file_shapes(pods: &Pods, pod: &ReplicaPodId) {
         if path == shell_path && (!xml.contains(shell_start) || !xml.contains(shell_line)) {
             wrong.push(format!(
                 "{path}: no failure starting {shell_start:?} holding {shell_line:?}"
+            ));
+        }
+        let (child_path, child_start, child_line) = CHILD_SHAPE;
+        if path == child_path
+            && (!xml.contains(child_start)
+                || !xml.contains(child_line)
+                || SYSTEM_ERROR_CODES
+                    .iter()
+                    .chain(SYSTEM_ERROR_PHRASES.iter())
+                    .any(|w| xml.contains(w)))
+        {
+            wrong.push(format!(
+                "{path}: no failure starting {child_start:?} holding {child_line:?} alone"
             ));
         }
         if path == "scratch/rejection.test.js" {

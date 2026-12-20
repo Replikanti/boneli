@@ -5612,6 +5612,363 @@ fn shell_word_in_a_value_is_refused() {
     );
 }
 
+// #374, review run 2: a child whose standard error never reaches the
+// error. With `stdio: "inherit"` the child writes to the runner's own
+// stream, with `2>&1` and no `encoding` its words are in a `stdout` that
+// vitest writes as `'<Buffer(44) ...>'`, and with standard error ignored
+// they are gone, so Node's `Command failed: <command>` is all the report
+// holds (ADR-105, D3). The vectors are real ones, as the reader gives
+// them, from the reports of vitest 4.1.8 on node:22 and 4.1.12 on node:24
+// (the same in both), jest 29.7.0 and Node 22.23.4's runner on node:22,
+// each run on a shape file in a container with no network; paths are
+// rewritten to Documenso's scratch folder in the pod and the fixtures'
+// `scratch/`, stacks are cut as above.
+
+/// vitest: a child that failed with `status` and with its standard error
+/// kept out of the error, thrown inside the case; `output` is what vitest
+/// serializes for the child's three streams.
+fn vitest_child(command: &str, status: u8, output: [&str; 3], at: &str) -> CaseFailure {
+    let [stdin, stdout, stderr] = output;
+    vitest_thrown(
+        &format!("Command failed: {command}"),
+        at,
+        &format!(
+            "status: {status}, signal: null, output: [ {stdin}, {stdout}, {stderr} ], pid: 34, \
+             stdout: {stdout}, stderr: {stderr}"
+        ),
+    )
+}
+
+/// The child failures of review run 2 under every runner, none holding a
+/// code or a word of the rule: vitest's thrown forms (standard error
+/// inherited, merged into `stdout`, ignored, and a script run by `sh`
+/// with it inherited), the same caught by `.not.toThrow()` (merged and
+/// inherited), by `toThrow("Invalid")` and by `.resolves` around `exec`;
+/// jest's `.not.toThrow()`, `toThrow` and `.resolves`; Node's
+/// `assert.doesNotThrow` and `assert.throws`.
+fn child_failed_errors() -> Vec<(&'static str, CaseFailure)> {
+    let (_, frame) = FS_SCRATCH;
+    let merged = "cat boneli-absent.txt 2>&1";
+    let unwanted = |command: &str| {
+        let actual =
+            format!("Got unwanted exception.\nActual message: \"Command failed: {command}\"");
+        failure(
+            Some("testCodeFailure"),
+            Some(&format!(
+                "Got unwanted exception.Actual message: &quot;Command failed: {command}&quot;"
+            )),
+            &format!(
+                "\n[Error [ERR_TEST_FAILURE]: {actual}] {{\n  code: 'ERR_TEST_FAILURE',\n  \
+                 failureType: 'testCodeFailure',\n  cause: AssertionError [ERR_ASSERTION]: Got \
+                 unwanted exception.\n  Actual message: \"Command failed: {command}\"\n      at \
+                 TestContext.<anonymous> (/workspace/scratch/child-does-not-throw.test.js:6:10) \
+                 {{\n    generatedMessage: false,\n    code: 'ERR_ASSERTION',\n    actual: Error: \
+                 Command failed: {command}\n        at genericNodeError \
+                 (node:internal/errors:983:15)\n  }}\n}}\n\t\t"
+            ),
+        )
+    };
+    vec![
+        (
+            "vitest: standard error inherited",
+            vitest_child(
+                "cat boneli-absent.txt",
+                1,
+                ["null", "null", "null"],
+                "child-inherit.test.ts:14:10",
+            ),
+        ),
+        (
+            "vitest: standard error merged into stdout, no encoding",
+            vitest_child(
+                merged,
+                1,
+                ["null", "'<Buffer(44) ...>'", "'<Buffer(0) ...>'"],
+                "child-merged.test.ts:14:10",
+            ),
+        ),
+        (
+            "vitest: standard error ignored",
+            vitest_child(
+                "cat boneli-absent.txt",
+                1,
+                ["null", "'<Buffer(0) ...>'", "null"],
+                "child-ignored.test.ts:14:10",
+            ),
+        ),
+        (
+            "vitest: a script run by sh, standard error inherited",
+            vitest_child(
+                "sh ./boneli-absent.sh",
+                2,
+                ["null", "null", "null"],
+                "child-sh-inherit.test.ts:14:3",
+            ),
+        ),
+        (
+            "vitest: not.toThrow, merged",
+            vitest_caught(
+                "expected [Function] to not throw an error but 'Error: Command failed: cat \
+                 boneli-abs\u{2026}' was thrown",
+                &format!(
+                    "\n\n- Expected:\nundefined\n\n+ Received:\n\"Error: Command failed: \
+                     {merged}\"\n"
+                ),
+                "child-not-to-throw.test.ts:14:49",
+            ),
+        ),
+        (
+            "vitest: not.toThrow, inherited",
+            vitest_caught(
+                "expected [Function] to not throw an error but 'Error: Command failed: cat \
+                 boneli-abs\u{2026}' was thrown",
+                "\n\n- Expected:\nundefined\n\n+ Received:\n\"Error: Command failed: cat \
+                 boneli-absent.txt\"\n",
+                "child-not-to-throw-inherit.test.ts:14:49",
+            ),
+        ),
+        (
+            "vitest: toThrow(\"Invalid\"), inherited",
+            vitest_caught(
+                "expected [Function] to throw error including 'Invalid' but got 'Command \
+                 failed: cat boneli-absent.txt'",
+                "\n\nExpected: \"Invalid\"\nReceived: \"Command failed: cat \
+                 boneli-absent.txt\"\n",
+                "child-to-throw.test.ts:14:49",
+            ),
+        ),
+        (
+            "vitest: resolves around exec, merged",
+            failure(
+                Some("AssertionError"),
+                Some(
+                    "promise rejected \"Error: Command failed: cat boneli-absent.txt 2>\u{2026} \
+                     { \u{2026}(6) }\" instead of resolving",
+                ),
+                &format!(
+                    "\nAssertionError: promise rejected \"Error: Command failed: cat \
+                     boneli-absent.txt 2>\u{2026} {{ \u{2026}(6) }}\" instead of resolving\n \
+                     \u{276f} {frame}child-resolves.test.ts:14:49\n\nCaused by: Error: Command \
+                     failed: {merged}\n\n{}\nSerialized Error: {{ code: 1, killed: false, \
+                     signal: null, cmd: '{merged}' }}\n            ",
+                    vitest_rule()
+                ),
+            ),
+        ),
+        (
+            "jest: not.toThrow, inherited",
+            jest_failure(
+                "Error: expect(received).not.toThrow()\n\nError name:    \"Error\"\nError \
+                 message: \"Command failed: cat boneli-absent.txt\"\n\n      4 |   test(\"cats \
+                 a fixture the base lacks inside not.toThrow\", () => {\n    > 5 |     \
+                 expect(() => execSync(\"cat boneli-absent.txt\", { cwd: __dirname, stdio: \
+                 \"inherit\" })).not.toThrow();\n        |                  ^\n\n      at \
+                 scratch/child-not-to-throw.test.js:5:18",
+            ),
+        ),
+        (
+            "jest: toThrow, inherited",
+            jest_failure(
+                "Error: expect(received).toThrow(expected)\n\nExpected substring: \
+                 \"Invalid\"\nReceived message:   \"Command failed: cat boneli-absent.txt\"\n\n \
+                 at scratch/child-to-throw.test.js:5:18",
+            ),
+        ),
+        (
+            "jest: resolves around exec, merged",
+            jest_failure(&format!(
+                "Error: expect(received).resolves.toBeDefined()\n\nReceived promise rejected \
+                 instead of resolved\nRejected to value: [Error: Command failed: {merged}\n]\n\n \
+                 at scratch/child-resolves.test.js:5:18"
+            )),
+        ),
+        (
+            "Node: assert.doesNotThrow, inherited",
+            unwanted("cat boneli-absent.txt"),
+        ),
+        ("Node: assert.doesNotThrow, merged", unwanted(merged)),
+        (
+            "Node: assert.throws, inherited",
+            failure(
+                Some("testCodeFailure"),
+                Some(
+                    "The input did not match the regular expression /Invalid/. Input:'Error: \
+                     Command failed: cat boneli-absent.txt'",
+                ),
+                "\n[Error [ERR_TEST_FAILURE]: The input did not match the regular expression \
+                 /Invalid/. Input:\n\n'Error: Command failed: cat boneli-absent.txt'\n] {\n  \
+                 code: 'ERR_TEST_FAILURE',\n  failureType: 'testCodeFailure',\n  cause: \
+                 AssertionError [ERR_ASSERTION]: The input did not match the regular expression \
+                 /Invalid/. Input:\n  \n  'Error: Command failed: cat boneli-absent.txt'\n  \n    \
+                 generatedMessage: true,\n    code: 'ERR_ASSERTION',\n    actual: Error: Command \
+                 failed: cat boneli-absent.txt\n    expected: /Invalid/,\n    operator: \
+                 'throws'\n  }\n}\n\t\t",
+            ),
+        ),
+    ]
+}
+
+/// #374, review run 2: a child's error whose standard error never reached
+/// it holds no code and no word of the rule, only Node's prefix; it reads
+/// "other" under every runner, thrown or caught, so its file is `Errored`,
+/// and R and C that hold it judge no fix even when A and A' pass: a fix
+/// made of the test and the fixture or the script no longer passes.
+#[test]
+fn child_failed_without_its_words_is_no_assertion() {
+    let p = rel(REPRO);
+    let passed = report(
+        ExitStatus::Code(0),
+        vec![
+            case(REPRO, "passes first", CaseOutcome::Passed),
+            case(REPRO, "fails on the bug", CaseOutcome::Passed),
+        ],
+    );
+    for (what, failure) in child_failed_errors() {
+        let held = |s: &str| {
+            failure.text.contains(s) || failure.message.as_deref().is_some_and(|m| m.contains(s))
+        };
+        assert!(
+            !SYSTEM_ERROR_CODES
+                .iter()
+                .chain(SYSTEM_ERROR_PHRASES.iter())
+                .any(|w| held(w)),
+            "{what}: holds a code or a word"
+        );
+        assert_eq!(failure_ended(&failure), Ended::Other, "{what}");
+        let r = one_failure(failure);
+        assert_eq!(file_status(&r, &p), TestStatus::Errored, "{what}");
+        assert_eq!(
+            fix_status(&r, &r, FixRuns::Ran(&passed, &passed), &p),
+            TestStatus::Unknown,
+            "{what}"
+        );
+    }
+}
+
+/// #374, review run 2: Node's prefix counts where Node's message starts:
+/// at the start of the message or the text, after `Error: ` (the error's
+/// name, also inside `[Error: ` and `cause: Error: `), and after a quote
+/// that opens a matcher's or an `assert`'s value, whatever comes before
+/// the quote. Anywhere else, inside a
+/// sentence, after another error's name, in another case or without its
+/// colon and space it stays an assertion: a product's `Command failed for
+/// 2 workspace(s)` and execa's `Command failed with exit code 1: ` are not
+/// Node's prefix.
+#[test]
+fn child_failed_prefix_is_anchored() {
+    let with = |text: &str| failure(Some("AssertionError"), Some("expected 1 to be 2"), text);
+    for text in [
+        "Command failed: cat x",
+        "\nError: Command failed: cat x",
+        "x Error: Command failed: cat x",
+        "[Error: Command failed: cat x\n]",
+        "cause: Error: Command failed: cat x",
+        "'Command failed: cat x'",
+        "Received: \"Command failed: cat x\"",
+        "Input:'Error: Command failed: cat x'",
+        "got'Command failed: cat x'",
+        "got\"Command failed: cat x\"",
+    ] {
+        assert_eq!(failure_ended(&with(text)), Ended::Other, "{text:?}");
+    }
+    for text in [
+        "Deploy Command failed: cat x",
+        "\nCommand failed: cat x",
+        "XCommand failed: cat x",
+        "AssertionError: Command failed: cat x",
+        "TypeError: Command failed: cat x",
+        "error: Command failed: cat x",
+        "ERROR: Command failed: cat x",
+        "Error:Command failed: cat x",
+        "Error:  Command failed: cat x",
+        "`Command failed: cat x`",
+        "(Command failed: cat x)",
+        "command failed: cat x",
+        "COMMAND FAILED: cat x",
+        "'Command failed:cat x'",
+        "'Command failed : cat x'",
+        "'Command failed for 2 workspace(s)'",
+        "Command failed for 2 workspace(s). See the workspace errors above.",
+        "Command failed with exit code 1: cat x",
+        "'Command failed'",
+        "Command failed",
+    ] {
+        assert_eq!(failure_ended(&with(text)), Ended::Assertion, "{text:?}");
+    }
+}
+
+/// #374, review run 2: the prefix counts in the message or in the text:
+/// past vitest's cut only the text may keep it, and jest has no message.
+#[test]
+fn child_failed_reads_message_and_text() {
+    let in_message = failure(
+        Some("Error"),
+        Some("Command failed: cat boneli-absent.txt"),
+        "\n \u{276f} t/x.test.ts:3:9\n",
+    );
+    assert_eq!(failure_ended(&in_message), Ended::Other, "the message only");
+    let in_text = failure(
+        Some("AssertionError"),
+        Some("expected [Function] to not throw an error"),
+        "\n\n+ Received:\n\"Error: Command failed: cat boneli-absent.txt\"\n",
+    );
+    assert_eq!(failure_ended(&in_text), Ended::Other, "the text only");
+}
+
+/// #374, review run 2, measured controls: a product's sentences that hold
+/// the words without Node's form stay assertions under vitest, the
+/// reviewer's run 2 vectors aside (`Deploy Command failed: x` as a value,
+/// a product's `Command failed for 2 workspace(s)` that `toThrow`
+/// expected with another count, and a thrown error in execa's form, whose
+/// prefix is not read: ADR-105 D5). A value that starts with the prefix
+/// reads "other", failing closed: 0 such tests in D4's corpus.
+#[test]
+fn child_failed_controls() {
+    let file = rel(REPRO);
+    for (what, control) in [
+        (
+            "a value with the words inside it",
+            vitest_caught(
+                "expected 'Deploy Command failed: x' to be 'y' // Object.is equality",
+                "\n\nExpected: \"y\"\nReceived: \"Deploy Command failed: x\"\n",
+                "prefix-mid-value.test.ts:14:62",
+            ),
+        ),
+        (
+            "a product's count of failed workspaces",
+            vitest_caught(
+                "expected [Function] to throw error including 'Command failed for 3' but got \
+                 'Command failed for 2 workspace(s)'",
+                "\n\nExpected: \"Command failed for 3\"\nReceived: \"Command failed for 2 \
+                 workspace(s)\"\n",
+                "prefix-for.test.ts:14:105",
+            ),
+        ),
+        (
+            "execa's form, thrown",
+            failure(
+                Some("Error"),
+                Some("Command failed with exit code 1: cat fixture.txt"),
+                "\nError: Command failed with exit code 1: cat fixture.txt\n \u{276f} \
+                 child.test.js:20:38\n            ",
+            ),
+        ),
+    ] {
+        assert_eq!(failure_ended(&control), Ended::Assertion, "{what}");
+        assert_eq!(
+            file_status(&one_failure(control), &file),
+            TestStatus::FailedOnAssertion,
+            "{what}"
+        );
+    }
+    let value = vitest_caught(
+        "expected 'Command failed: x' to be 'y' // Object.is equality",
+        "\n\nExpected: \"y\"\nReceived: \"Command failed: x\"\n",
+        "prefix-value.test.ts:14:62",
+    );
+    assert_eq!(failure_ended(&value), Ended::Other);
+}
+
 /// The fix gate's agreement reads jest's failures by how they ended
 /// (ADR-065, D7): R and C that both fail on a jest assertion agree and
 /// judge the fix, one that ended on a timeout instead does not, and A and

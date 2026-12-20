@@ -45,6 +45,11 @@ pub(super) enum Form {
     Differs(String),
     /// A message or a text that holds this.
     Holds(String),
+    /// A message or a text that holds this, and neither holds a code or a
+    /// word of ADR-105's rule (`SYSTEM_ERROR_CODES`,
+    /// `SYSTEM_ERROR_PHRASES`): only Node's prefix for a child that failed
+    /// can read it "other" (#374, review run 2).
+    Alone(String),
     /// Only the status is pinned.
     Status,
 }
@@ -344,6 +349,14 @@ pub(super) fn judge_as(
                     .any(|block| text.starts_with(&format!("{}{block}", lead(want))))
         }
         Form::Holds(want) => message.contains(want.as_str()) || text.contains(want.as_str()),
+        Form::Alone(want) => {
+            use boneli_verifier_replica::outcome::{SYSTEM_ERROR_CODES, SYSTEM_ERROR_PHRASES};
+            (message.contains(want.as_str()) || text.contains(want.as_str()))
+                && !SYSTEM_ERROR_CODES
+                    .iter()
+                    .chain(SYSTEM_ERROR_PHRASES.iter())
+                    .any(|w| message.contains(w) || text.contains(w))
+        }
         Form::Status => true,
     };
     if !held {

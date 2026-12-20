@@ -259,9 +259,10 @@ fn file(file: &str) -> Selection {
 /// calls `process.exit(0)` inside its second test. Last the shapes of
 /// #374: a fixture the base does not have, read inside the case and inside
 /// `assert.doesNotThrow`, and read by `cat` through `execSync` inside
-/// `assert.doesNotThrow`, which the gate's map must read as `Errored`
-/// ([`NODE_ENOENT`]).
-const NODE_SCRATCH: [(&str, &str); 9] = [
+/// `assert.doesNotThrow`, with the child's standard error captured (review
+/// run 1) and inherited (review run 2), which the gate's map must read as
+/// `Errored` ([`NODE_ENOENT`]).
+const NODE_SCRATCH: [(&str, &str); 10] = [
     (
         "scratch/assert.test.js",
         "const test = require('node:test');\nconst assert = require('node:assert');\n\n\
@@ -312,14 +313,23 @@ const NODE_SCRATCH: [(&str, &str); 9] = [
          assert.doesNotThrow(() => execSync('cat boneli-absent.txt', { cwd: __dirname, stdio: \
          'pipe' }));\n});\n",
     ),
+    (
+        "scratch/child-does-not-throw.test.js",
+        "const test = require('node:test');\nconst assert = require('node:assert');\n\
+         const { execSync } = require('node:child_process');\n\n\
+         test('cats a fixture the base lacks inside doesNotThrow, its errors inherited', () => {\n  \
+         assert.doesNotThrow(() => execSync('cat boneli-absent.txt', { cwd: __dirname, stdio: \
+         'inherit' }));\n});\n",
+    ),
 ];
 
 /// The scratch files of #374, the gate's map's status of each one's report
 /// (`file_status`; on main the second and the third read
 /// `FailedOnAssertion`), and the words for the missing fixture its raw
 /// report must hold: Node's, or GNU `cat`'s (no Node code) for the child
-/// process of #374's review run 1.
-const NODE_ENOENT: [(&str, TestStatus, &str); 3] = [
+/// process of #374's review run 1, or Node's prefix alone for the child
+/// whose standard error was inherited (review run 2; [`NODE_CHILD_ALONE`]).
+const NODE_ENOENT: [(&str, TestStatus, &str); 4] = [
     (
         "scratch/enoent.test.js",
         TestStatus::Errored,
@@ -335,7 +345,17 @@ const NODE_ENOENT: [(&str, TestStatus, &str); 3] = [
         TestStatus::Errored,
         "cat: boneli-absent.txt: No such file or directory",
     ),
+    (
+        NODE_CHILD_ALONE,
+        TestStatus::Errored,
+        "Command failed: cat boneli-absent.txt",
+    ),
 ];
+
+/// The scratch file of #374's review run 2, whose raw report must hold no
+/// code or word of ADR-105's rule: Node's prefix is the one thing that
+/// reads it "other".
+const NODE_CHILD_ALONE: &str = "scratch/child-does-not-throw.test.js";
 
 pub(crate) fn shown(report: &TestReport) -> String {
     let mut out = format!("green {}", report.green);
@@ -1597,6 +1617,10 @@ fn node_fixture_end_to_end() {
                 "cats a fixture the base lacks inside doesNotThrow",
                 CaseOutcome::Failed,
             )],
+            "scratch/child-does-not-throw.test.js" => &[(
+                "cats a fixture the base lacks inside doesNotThrow, its errors inherited",
+                CaseOutcome::Failed,
+            )],
             other => &[(other, CaseOutcome::Failed)],
         };
         assert_eq!(cases, expected, "{path}: {}", shown(&report));
@@ -1607,6 +1631,16 @@ fn node_fixture_end_to_end() {
             let status = file_status(&report, &RelativePath::parse(path).expect("a path"));
             println!("replica acceptance: file {path}: the gate's map reads {status:?}");
             assert!(xml.contains(words), "{path}: {xml}");
+            if path == NODE_CHILD_ALONE {
+                use boneli_verifier_replica::outcome::{SYSTEM_ERROR_CODES, SYSTEM_ERROR_PHRASES};
+                assert!(
+                    !SYSTEM_ERROR_CODES
+                        .iter()
+                        .chain(SYSTEM_ERROR_PHRASES.iter())
+                        .any(|w| xml.contains(w)),
+                    "{path}: a code or a word beside Node's prefix: {xml}"
+                );
+            }
             assert_eq!(status, *want, "{path}: {}", shown(&report));
         }
         assert!(

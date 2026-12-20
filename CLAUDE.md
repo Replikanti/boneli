@@ -674,8 +674,8 @@ the real `boneli-egress` named by `BONELI_EGRESS_BINARY` (`cargo build
 --release --locked -p boneli-egress`; it fails, naming the variable, when
 it is unset) and the static shim, then an offline `Verify` pod with
 PostgreSQL, a database copy per run and Node's `junit` reporter (its
-scratch files include three missing-fixture shapes the gate's map must
-read `Errored`, one through a child process, ADR-105); it
+scratch files include four missing-fixture shapes the gate's map must
+read `Errored`, two through a child process, ADR-105); it
 prints every step's wall time, the egress records and the pod's Node
 version. Its `replica::artifact_placement` places an operator artifact
 of 200,000 bytes, served by an in-test fake origin, into a real `node:22`
@@ -783,8 +783,8 @@ custom snapshot resolver, counts only (#354, ADR-104), and on a vitest
 replica its scratch pod also runs twenty snapshot shapes
 (`snapshot_shapes.rs`), each judged by the gate's own map and its first
 failure's raw form pinned (a snapshot vitest does not have and one that
-differs, ADR-104 D1) and thirty-four file-system error shapes
-(`system_error_shapes.rs`, #374, ADR-105 D1, sixteen of them through a
+differs, ADR-104 D1) and forty-two file-system error shapes
+(`system_error_shapes.rs`, #374, ADR-105 D1, twenty-four of them about a
 child process), each judged the same way;
 the driver fails on them after the replica's gate calls, so one run
 shows both. It runs the gates' base-link rule on the
@@ -841,7 +841,8 @@ configuration's own through the egress, then in `Verify` pods with no
 service and no data the report layout, single tests, the selections
 that are not green, whole files, the File shapes (jest's failure shapes
 of #290 among them and the missing fixture of #374, read and run
-through `cat`, each report judged
+through `cat` with the child's errors captured and inherited, each
+report judged
 by the gate's own map, ADR-096, ADR-105),
 todos, a worker that exits, a worker force-exited at the end, which
 fails the run, a case name with control characters, jest-worker's
