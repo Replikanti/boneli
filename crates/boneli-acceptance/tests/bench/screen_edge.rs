@@ -17,13 +17,13 @@ use crate::support::bench::rule::{
     judge, license_passes, listing_of, lockfile_names_vitest, read_from, script_runner,
     script_runs,
 };
-use crate::support::bench::{Salt, commitment_of};
+use crate::support::bench::{DRAWN_ROWS, Salt, commitment_of, salted_hash};
 
 use super::screen::{
-    Api, Bucket, Call, Clock, Failure, GITHUB_TOKEN_BYTES, LOCKFILE_BYTES, PoolItem, QUERY_BYTES,
-    QUERY_FILES, Reply, ScreenDir, ScreenLine, Screener, Stop, days_before, list_pool,
+    Api, Bucket, Call, Clock, Failure, GITHUB_TOKEN_BYTES, LOCKFILE_BYTES, Pool, PoolItem,
+    QUERY_BYTES, QUERY_FILES, Reply, ScreenDir, ScreenLine, Screener, Stop, days_before, list_pool,
     parse_exclusions, parse_screen_log, pool_query, read_pool, rejudge, render_list,
-    screen_candidate, write_pool,
+    screen_candidate, screen_walk, walk_order, write_pool,
 };
 
 // ------------------------------------------------------------ fixtures
@@ -1128,6 +1128,140 @@ fn screen_resumes() {
     );
     screen.append(&b).expect("appended");
     assert_eq!(screen.resume().expect("resumed"), vec![a, b]);
+}
+
+/// A pool of candidates the search lists with no license, so each is
+/// skipped at once and no call is made for it.
+fn bare_pool(owners: &[&str]) -> Pool {
+    Pool {
+        total: owners.len() as u64,
+        items: owners
+            .iter()
+            .map(|o| PoolItem {
+                license: None,
+                ..item(o, "r")
+            })
+            .collect(),
+    }
+}
+
+fn screen_dir(scratch: &Scratch, name: &str) -> ScreenDir {
+    let dir = scratch.path(name);
+    fs::create_dir(&dir).expect("dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("mode");
+    ScreenDir::at(&dir)
+}
+
+#[test]
+fn screen_walks_the_steps_in_salted_order() {
+    let salt = salt();
+    // Each step's pool holds the previous one's (ADR-078 D3): step 1 adds
+    // `b0` and `b1` (and names `a1` in another case), step 2 adds `c0`, `c1`.
+    let pools = vec![
+        bare_pool(&["a0", "a1", "a2"]),
+        bare_pool(&["a0", "A1", "a2", "b0", "b1"]),
+        bare_pool(&["a0", "a1", "a2", "b0", "b1", "c0", "c1"]),
+    ];
+    let (steps, unions) = walk_order(&salt, &pools);
+    assert_eq!(unions, vec![3, 5, 7]);
+    let owners =
+        |step: &Vec<PoolItem>| -> Vec<String> { step.iter().map(|i| i.owner.clone()).collect() };
+    let by_hash = |names: &[&str]| -> Vec<String> {
+        let mut names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+        names.sort_by_key(|n| salted_hash(&salt, n, "r"));
+        names
+    };
+    // A step walks only the candidates no earlier step holds, by ascending
+    // salted hash.
+    assert_eq!(owners(&steps[0]), by_hash(&["a0", "a1", "a2"]));
+    assert_eq!(owners(&steps[1]), by_hash(&["b0", "b1"]));
+    assert_eq!(owners(&steps[2]), by_hash(&["c0", "c1"]));
+
+    // The walk screens every step in that order, with no pass: exhausted.
+    let scratch = Scratch::new("screen-walk");
+    let dir = screen_dir(&scratch, "walk");
+    let api = Fake::new(Vec::new());
+    let clock = FakeClock(Cell::new(0));
+    let mut s = screener(&api, &clock);
+    let drawn = screen_walk(&mut s, &dir, &salt, &pools, &[], &[]).expect("walked");
+    assert!(drawn.exhausted);
+    assert_eq!(drawn.unions, vec![3, 5, 7]);
+    let walked: Vec<(u8, u64, String)> = drawn
+        .lines
+        .iter()
+        .map(|l| (l.step, l.position, l.owner.clone()))
+        .collect();
+    let expected: Vec<(u8, u64, String)> = steps
+        .iter()
+        .enumerate()
+        .flat_map(|(k, step)| {
+            step.iter()
+                .enumerate()
+                .map(move |(p, i)| (k as u8, p as u64 + 1, i.owner.clone()))
+        })
+        .collect();
+    assert_eq!(walked.len(), 7);
+    assert_eq!(walked, expected);
+    assert!(
+        drawn
+            .lines
+            .iter()
+            .all(|l| l.verdict == Verdict::Skip(Skip::License))
+    );
+    assert!(api.calls.borrow().is_empty());
+    // A second run resumes from the whole log: the same lines, no new line.
+    let log = fs::read(dir.path().join("screen.tsv")).expect("log");
+    let again = screen_walk(&mut s, &dir, &salt, &pools, &[], &[]).expect("walked");
+    assert_eq!(again.lines, drawn.lines);
+    assert_eq!(fs::read(dir.path().join("screen.tsv")).expect("log"), log);
+    // A log that is not this walk's prefix stops the run.
+    let other = screen_dir(&scratch, "other");
+    let mut wrong = drawn.lines[0].clone();
+    wrong.owner = "someone-else".to_owned();
+    other.append(&wrong).expect("appended");
+    assert!(matches!(
+        screen_walk(&mut s, &other, &salt, &pools, &[], &[]),
+        Err(Stop::Failed { .. })
+    ));
+}
+
+#[test]
+fn screen_stops_at_the_eighteenth_pass() {
+    let salt = salt();
+    let owners: Vec<String> = (0..DRAWN_ROWS + 2).map(|k| format!("p{k}")).collect();
+    let names: Vec<&str> = owners.iter().map(String::as_str).collect();
+    // Every candidate has a license, so each one costs its three calls.
+    let mut pools = vec![bare_pool(&names), bare_pool(&names), bare_pool(&names)];
+    for pool in &mut pools {
+        for i in &mut pool.items {
+            i.license = Some("MIT".to_owned());
+        }
+    }
+    let mut answers = Vec::new();
+    for _ in 0..DRAWN_ROWS {
+        answers.push(commits());
+        answers.push(passing_tree());
+        answers.push(blobs(&[WORKFLOW, VITEST_PACKAGE]));
+    }
+    let api = Fake::new(answers);
+    let clock = FakeClock(Cell::new(0));
+    let mut s = screener(&api, &clock);
+    let scratch = Scratch::new("screen-stop");
+    let dir = screen_dir(&scratch, "stop");
+    let drawn = screen_walk(&mut s, &dir, &salt, &pools, &[], &[]).expect("walked");
+    // It stops at the 18th pass: the 19th and 20th are never screened and
+    // no later step is walked.
+    assert!(!drawn.exhausted);
+    assert_eq!(drawn.lines.len(), DRAWN_ROWS);
+    assert!(drawn.lines.iter().all(|l| l.verdict == Verdict::Pass));
+    assert!(drawn.lines.iter().all(|l| l.step == 0));
+    assert_eq!(api.calls.borrow().len(), 3 * DRAWN_ROWS);
+    let log = fs::read(dir.path().join("screen.tsv")).expect("log");
+    assert_eq!(
+        parse_screen_log(&log).expect("parsed").0,
+        drawn.lines,
+        "every line is in the log"
+    );
 }
 
 #[test]
