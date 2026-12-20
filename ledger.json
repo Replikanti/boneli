@@ -3975,7 +3975,7 @@
    "title": "fix(gates): a vitest reproduction failing on a missing fixture (ENOENT) must not read as an assertion",
    "epic": null,
    "order": 156,
-   "state": "stopped",
+   "state": "pr-review",
    "owner": "0a9a1d21",
    "user": "ylohnitram",
    "machine": "df82df",
@@ -3983,8 +3983,8 @@
    "dispatched": true,
    "parked": null,
    "pr": 384,
-   "note": "STOP 2 on PR #384: review run 2 finding (child stderr not in message), operator picks remedy",
-   "updated_at": "2026-12-20T07:13:13+00:00",
+   "note": "fix round 2: Command failed prefix (operator at STOP 2)",
+   "updated_at": "2026-12-20T09:25:11+00:00",
    "priority": "P1",
    "size": "medium",
    "deps": [],
@@ -4042,14 +4042,6 @@
   }
  ],
  "log": [
-  {
-   "at": "2026-12-19T02:30:13+00:00",
-   "issue": 354,
-   "from": "claimed",
-   "to": "plan-review",
-   "by": "8cc1f5d0",
-   "note": null
-  },
   {
    "at": "2026-12-19T02:39:34+00:00",
    "issue": 354,
@@ -4441,6 +4433,14 @@
    "to": "stopped",
    "by": "0a9a1d21",
    "note": "STOP 2 on PR #384: review run 2 finding (child stderr not in message), operator picks remedy"
+  },
+  {
+   "at": "2026-12-20T09:25:11+00:00",
+   "issue": 374,
+   "from": "stopped",
+   "to": "pr-review",
+   "by": "0a9a1d21",
+   "note": "fix round 2: Command failed prefix (operator at STOP 2)"
   }
  ],
  "open": [
@@ -4473,7 +4473,7 @@
   382
  ],
  "xopen": [],
- "updated_at": "2026-12-20T07:13:13+00:00",
+ "updated_at": "2026-12-20T09:25:11+00:00",
  "wip_auto": true,
  "pushers": {
   "at": "2026-11-20T12:19:33+00:00",
@@ -4483,7 +4483,7 @@
  },
  "shared": true,
  "visibility": {
-  "at": 1797736583,
+  "at": 1797758711,
   "private": false
  },
  "schema": 2,
