@@ -573,6 +573,17 @@ runners; none is Node's prefix where D2 reads it.
   boundary dropped, the boundary required before every anchor, the
   prefix without its space, without its colon, `Error:` without its
   space, the rule read only under vitest's `Error` (14 mutants).
+- Review run 2 fix push, commit 4d79cfc6 (rebased on main), CI run
+  50615260454, `oci-acceptance` run 50615260430, `replica-acceptance` run
+  50615260479, `pod-order` run 50615260446 and `floor` run 50615260428,
+  all green on x86_64 and arm64 at their first attempt:
+  - Cal.diy (jsdom) and Documenso: the eight child shapes at their status
+    in D1's third table, each `Errored` one holding Node's prefix and no
+    code or word of D3 in its report, next to the thirty-four shapes of
+    the first two tables.
+  - jest and Node fixtures: `child-not-to-throw` and
+    `child-does-not-throw` `Errored`, their raw reports holding Node's
+    prefix and no code or word of D3.
 
 ## Consequences
 
